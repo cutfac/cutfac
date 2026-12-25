@@ -1,0 +1,527 @@
+namespace cutfac.core
+
+struct AcpServerInfo {
+    pub command: str
+    pub args: Vec<str>
+    pub disabled: bool
+    pub board_env: bool
+    pub remote_fields: bool
+}
+
+struct AcpClientEntry {
+    pub type_str: str
+    pub command: Vec<str>
+    pub disabled: bool
+    pub board_env: bool
+    pub remote_fields: bool
+}
+
+priv fn acp_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn acp_basename(path: str) -> str {
+    let start: u64 = 0
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            start = i + 1
+            break
+        }
+    }
+    path[start..].clone()
+}
+
+priv fn acp_is_cutfac_bin(path: str) -> bool {
+    let base = acp_lower(acp_basename(path))
+    base == "cutfac" || base == "cutfac.exe" || base == "content-factory" ||
+    base == "content-factory.exe"
+}
+
+priv fn acp_is_bun_bin(path: str) -> bool {
+    let base = acp_lower(acp_basename(path))
+    base == "bun" || base == "bun.exe"
+}
+
+priv fn acp_is_source_cli(path: str) -> bool {
+    let clean = path.replace("\\", "/").trim()
+    clean == "src/cli.ts" || clean.ends_with("/src/cli.ts")
+}
+
+priv fn acp_has_board_env(node: std.json.DocNode) -> bool {
+    let fields = node.fields()
+    let it = fields
+    while it.next(node) is .Some(f) {
+        if f.key_str() == "CUTFAC_ACP_BOARD" {
+            return true
+        }
+    }
+    false
+}
+
+fn acp_parse_server(node: std.json.DocNode) -> Option<AcpServerInfo> {
+    if !node.is_object() || json_dup_keys_any(node) {
+        return .None
+    }
+    let command = ""
+    let args: Vec<str> = []
+    let disabled = false
+    let board_env = false
+    let remote_fields = false
+    let fields = node.fields()
+    let it = fields
+    while it.next(node) is .Some(f) {
+        let key = f.key_str()
+        if key == "command" {
+            let .Some(cmd) = f.value.as_str() else {
+                return .None
+            }
+            command = cmd.clone()
+        } else if key == "args" {
+            if !f.value.is_array() {
+                return .None
+            }
+            let i: u64 = 0
+            while i < f.value.len() {
+                let .Some(item) = f.value.at(i) else {
+                    return .None
+                }
+                let .Some(text) = item.as_str() else {
+                    return .None
+                }
+                args.push(text.clone())
+                i += 1
+            }
+        } else if key == "disabled" {
+            let .Some(flag) = f.value.as_bool() else {
+                return .None
+            }
+            disabled = flag
+        } else if key == "env" || key == "environment" {
+            if !f.value.is_object() {
+                return .None
+            }
+            if acp_has_board_env(f.value) {
+                board_env = true
+            }
+        } else if key == "url" || key == "httpUrl" || key == "serverUrl" ||
+            key == "headers" || key == "transport" {
+            remote_fields = true
+        } else if key == "type" {
+            if f.value.as_str() is .Some(kind) && (kind == "stdio" || kind == "local") {
+                // Standard stdio/local entry marker; not a remote transport.
+            } else {
+                remote_fields = true
+            }
+        }
+    }
+    .Some(AcpServerInfo { command, args, disabled, board_env, remote_fields })
+}
+
+fn acp_parse_client_entry(node: std.json.DocNode) -> Option<AcpClientEntry> {
+    if !node.is_object() || json_dup_keys_any(node) {
+        return .None
+    }
+    let type_str = ""
+    let command: Vec<str> = []
+    let disabled = false
+    let board_env = false
+    let remote_fields = false
+    let fields = node.fields()
+    let it = fields
+    while it.next(node) is .Some(f) {
+        let key = f.key_str()
+        if key == "type" {
+            let .Some(text) = f.value.as_str() else {
+                return .None
+            }
+            type_str = text.clone()
+        } else if key == "command" {
+            if !f.value.is_array() {
+                return .None
+            }
+            let i: u64 = 0
+            while i < f.value.len() {
+                let .Some(item) = f.value.at(i) else {
+                    return .None
+                }
+                let .Some(text) = item.as_str() else {
+                    return .None
+                }
+                command.push(text.clone())
+                i += 1
+            }
+        } else if key == "disabled" {
+            let .Some(flag) = f.value.as_bool() else {
+                return .None
+            }
+            disabled = flag
+        } else if key == "env" || key == "environment" {
+            if !f.value.is_object() {
+                return .None
+            }
+            if acp_has_board_env(f.value) {
+                board_env = true
+            }
+        } else if key == "url" || key == "httpUrl" || key == "serverUrl" ||
+            key == "headers" || key == "transport" {
+            remote_fields = true
+        }
+    }
+    .Some(AcpClientEntry { type_str, command, disabled, board_env, remote_fields })
+}
+
+priv fn acp_named_cutfac(name: str) -> bool {
+    name == "cutfac" || name == "content-factory" ||
+    (name.starts_with("cutfac-") && name.len() > 7) ||
+    (name.starts_with("content-factory-") && name.len() > 16)
+}
+
+priv fn acp_known_server(name: str, info: AcpServerInfo) -> bool {
+    let named = acp_named_cutfac(name)
+    let cmd_known = acp_is_cutfac_bin(info.command)
+    let mcp_found = false
+    let mcp_idx: u64 = 0
+    let j: u64 = 0
+    while j < info.args.len() {
+        if info.args[j] == "mcp" && !mcp_found {
+            mcp_found = true
+            mcp_idx = j
+        }
+        j += 1
+    }
+    let entry_known = false
+    if mcp_found && mcp_idx > 0 {
+        let entry = info.args[mcp_idx - 1]
+        if acp_is_cutfac_bin(entry) || acp_is_source_cli(entry) {
+            entry_known = true
+        }
+    }
+    let opt_like = false
+    let i: u64 = 0
+    while i < info.args.len() {
+        let arg = info.args[i]
+        if arg == "--workspace" || arg.starts_with("--workspace=") ||
+            arg == "--no-feedback" || arg == "--run" || arg.starts_with("--run=") {
+            opt_like = true
+        }
+        i += 1
+    }
+    cmd_known || entry_known || (named && (mcp_found || opt_like))
+}
+
+/// Whether `command` + `args` (which start with `mcp ...`) is a persistent Cutfac server for
+/// `root`; `require_feedback` makes --no-feedback mandatory instead of optional.
+fn acp_safe_command(
+    command: str,
+    args: Vec<str>,
+    root: str,
+    require_feedback: bool,
+) -> bool {
+    let start: u64 = 0
+    if acp_is_bun_bin(command) && args.len() > 0 && acp_is_source_cli(args[0]) {
+        start = 1
+    } else if !acp_is_cutfac_bin(command) {
+        return false
+    }
+    if args.len() <= start || args[start] != "mcp" {
+        return false
+    }
+    let opts_start = start + 1
+    let total = args.len() - opts_start
+    let feedback_count: u64 = 0
+    let feedback_pos: u64 = 0
+    let i = opts_start
+    while i < args.len() {
+        if args[i] == "--no-feedback" {
+            feedback_count += 1
+            feedback_pos = i - opts_start
+        }
+        i += 1
+    }
+    if require_feedback {
+        if feedback_count != 1 {
+            return false
+        }
+    } else if feedback_count > 1 {
+        return false
+    }
+    let core_start = opts_start
+    let core_len = total
+    if feedback_count == 1 {
+        if feedback_pos == 0 {
+            core_start = opts_start + 1
+            core_len = total - 1
+        } else if feedback_pos + 1 == total {
+            core_len = total - 1
+        } else {
+            return false
+        }
+    }
+    if core_len == 2 {
+        return args[core_start] == "--workspace" && args[core_start + 1] == root
+    }
+    if core_len == 1 {
+        return args[core_start] == "--workspace=$root"
+    }
+    false
+}
+
+fn acp_server_shape_cutfac(info: AcpServerInfo) -> bool {
+    if info.remote_fields || info.command.is_empty() {
+        return false
+    }
+    let start: u64 = 0
+    if acp_is_bun_bin(info.command) && info.args.len() > 0 && acp_is_source_cli(info.args[0]) {
+        start = 1
+    } else if acp_is_cutfac_bin(info.command) {
+        start = 0
+    } else {
+        return false
+    }
+    info.args.len() > start && info.args[start] == "mcp"
+}
+
+fn acp_client_shape_cutfac(entry: AcpClientEntry) -> bool {
+    if entry.remote_fields || entry.type_str != "local" || entry.command.len() == 0 {
+        return false
+    }
+    let start: u64 = 0
+    if acp_is_bun_bin(entry.command[0]) && entry.command.len() > 1 &&
+        acp_is_source_cli(entry.command[1]) {
+        start = 2
+    } else if acp_is_cutfac_bin(entry.command[0]) {
+        start = 1
+    } else {
+        return false
+    }
+    entry.command.len() > start && entry.command[start] == "mcp"
+}
+
+fn acp_safe_antigravity(info: AcpServerInfo, root: str) -> bool {
+    if info.board_env || info.remote_fields {
+        return false
+    }
+    acp_safe_command(info.command, info.args, root, true)
+}
+
+priv fn acp_known_opencode(name: str, entry: AcpClientEntry) -> bool {
+    let named = acp_named_cutfac(name)
+    let cmd_known = false
+    if entry.command.len() > 0 {
+        if acp_is_cutfac_bin(entry.command[0]) {
+            cmd_known = true
+        } else if acp_is_bun_bin(entry.command[0]) && entry.command.len() > 1 &&
+            acp_is_source_cli(entry.command[1]) {
+            cmd_known = true
+        }
+    }
+    let arg_known = false
+    let i: u64 = 0
+    while i < entry.command.len() {
+        let arg = entry.command[i]
+        if acp_is_cutfac_bin(arg) || acp_is_source_cli(arg) {
+            arg_known = true
+        }
+        i += 1
+    }
+    let opt_like = false
+    let j: u64 = 0
+    while j < entry.command.len() {
+        let arg = entry.command[j]
+        if arg == "--workspace" || arg.starts_with("--workspace=") ||
+            arg == "--no-feedback" || arg == "--run" || arg.starts_with("--run=") {
+            opt_like = true
+        }
+        j += 1
+    }
+    let reserved = name == "cutfac" || name == "content-factory"
+    reserved || cmd_known || arg_known || (named && opt_like)
+}
+
+fn acp_safe_opencode(entry: AcpClientEntry, root: str) -> bool {
+    if entry.board_env || entry.remote_fields || entry.type_str != "local" ||
+        entry.command.len() == 0 {
+        return false
+    }
+    let args: Vec<str> = []
+    let i: u64 = 1
+    while i < entry.command.len() {
+        args.push(entry.command[i].clone())
+        i += 1
+    }
+    acp_safe_command(entry.command[0], args, root, false)
+}
+
+priv fn acp_malformed_message(file: str) -> str {
+    "Cannot safely read Cutfac MCP settings in $file. Check permissions and use a valid JSON object with unique keys."
+}
+
+priv fn acp_conflict_message(file: str, agent_label: str) -> str {
+    "Disable or remove conflicting Cutfac MCP servers in $file, then reconnect $agent_label in this workspace. Reserve 'cutfac' for the board; persistent servers need one --workspace for this folder and no --run."
+}
+
+priv fn acp_antigravity_problem(ws: Workspace) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let file = ".agents/mcp_config.json"
+    let raw_opt = setup_read_optional_text(ws, file)?
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let root_path = setup_canonical_root(ws)?
+    let norm_opt = setup_normalize_json(raw)
+    let .Some(norm) = norm_opt else {
+        return .Some(acp_malformed_message(file))
+    }
+    let doc_opt = setup_parse_json_plain(norm)
+    let .Some(doc) = doc_opt else {
+        return .Some(acp_malformed_message(file))
+    }
+    let root = doc.root()
+    if !root.is_object() || json_dup_keys_any(root) {
+        return .Some(acp_malformed_message(file))
+    }
+    let .Some(servers) = root.get("mcpServers") else {
+        return .None
+    }
+    if !servers.is_object() {
+        return .Some(acp_malformed_message(file))
+    }
+    let fields = servers.fields()
+    let it = fields
+    while it.next(servers) is .Some(f) {
+        let name = f.key_str()
+        let .Some(info) = acp_parse_server(f.value) else {
+            return .Some(acp_malformed_message(file))
+        }
+        if !info.disabled {
+            if name == "cutfac" {
+                return .Some(acp_conflict_message(file, "Antigravity"))
+            }
+            if acp_known_server(name, info) && !acp_safe_antigravity(info, root_path) {
+                return .Some(acp_conflict_message(file, "Antigravity"))
+            }
+        }
+    }
+    .None
+}
+
+priv fn acp_opencode_file_problem(
+    file: str,
+    raw: str,
+    root_path: str,
+) -> Option<str> {
+    let norm_opt = setup_normalize_json(raw)
+    let .Some(norm) = norm_opt else {
+        return .Some(acp_malformed_message(file))
+    }
+    let doc_opt = setup_parse_json_plain(norm)
+    let .Some(doc) = doc_opt else {
+        return .Some(acp_malformed_message(file))
+    }
+    let root = doc.root()
+    if !root.is_object() || json_dup_keys_any(root) {
+        return .Some(acp_malformed_message(file))
+    }
+    let .Some(mcp) = root.get("mcp") else {
+        return .None
+    }
+    if !mcp.is_object() {
+        return .Some(acp_malformed_message(file))
+    }
+    let fields = mcp.fields()
+    let it = fields
+    while it.next(mcp) is .Some(f) {
+        let name = f.key_str()
+        if name == "servers" {
+            if !f.value.is_object() {
+                return .Some(acp_malformed_message(file))
+            }
+            let sfields = f.value.fields()
+            let sit = sfields
+            while sit.next(f.value) is .Some(sf) {
+                let sname = sf.key_str()
+                let parsed = acp_parse_client_entry(sf.value)
+                if parsed is .Some(entry) {
+                    if !entry.disabled {
+                        if acp_known_opencode(sname, entry) && !acp_safe_opencode(entry, root_path) {
+                            return .Some(acp_conflict_message(file, "OpenCode"))
+                        }
+                    }
+                } else if acp_named_cutfac(sname) {
+                    return .Some(acp_malformed_message(file))
+                }
+            }
+        } else if f.value.is_object() {
+            let parsed = acp_parse_client_entry(f.value)
+            if parsed is .Some(entry) {
+                if !entry.disabled {
+                    if acp_known_opencode(name, entry) && !acp_safe_opencode(entry, root_path) {
+                        return .Some(acp_conflict_message(file, "OpenCode"))
+                    }
+                }
+            } else if acp_named_cutfac(name) {
+                return .Some(acp_malformed_message(file))
+            }
+        }
+    }
+    .None
+}
+
+priv fn acp_opencode_problem(ws: Workspace) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let files: Vec<str> = [
+        "opencode.json",
+        "opencode.jsonc",
+        ".opencode/opencode.json",
+        ".opencode/opencode.jsonc",
+    ]
+    let root_path = setup_canonical_root(ws)?
+    let i: u64 = 0
+    while i < files.len() {
+        let file = files[i]
+        let raw_opt = setup_read_optional_text(ws, file)?
+        if raw_opt is .Some(raw) {
+            let problem = acp_opencode_file_problem(file, raw, root_path)
+            if problem is .Some(message) {
+                return .Some(message)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Unsafe or malformed workspace-local ACP registrations, if any.
+fn acp_registration_problem(
+    ws: Workspace,
+    agent: AgentName,
+) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    match agent {
+        .Antigravity => acp_antigravity_problem(ws)?
+        .OpenCode => acp_opencode_problem(ws)?
+        _ => .None
+    }
+}
+
+/// Fail closed when an ACP agent would load an unsafe Cutfac registration from the workspace.
+pub fn acp_registration_guard(
+    ws: Workspace,
+    agent: AgentName,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let problem = acp_registration_problem(ws, agent)?
+    if problem is .Some(message) {
+        fail .InvalidConfig { message }
+    }
+}

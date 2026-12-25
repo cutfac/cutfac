@@ -1,0 +1,1489 @@
+namespace cutfac.core
+
+// Lifecycle and refusal tests for production_json: real image probing, style-frame storage,
+// adoption preview, adopting picked cuts and production validation.
+
+@derive(Eq, Show)
+struct AdoptTestReply {
+    ok: bool
+    tag: str
+    message: str
+}
+
+priv fn at_call(ws: Workspace, id: str, req: str) -> AdoptTestReply needs { std.sys.Fs } {
+    try {
+        let _ = production_json(ws, id, req)?
+        AdoptTestReply { ok: true, tag: "", message: "" }
+    } catch {
+        PlanningError.Conflict { message } => AdoptTestReply {
+            ok: false,
+            tag: "conflict",
+            message,
+        }
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } => AdoptTestReply {
+            ok: false,
+            tag: "planning",
+            message: "",
+        }
+        CompositionError.StaleRevision { expected, actual } => AdoptTestReply {
+            ok: false,
+            tag: "stale",
+            message: "$expected>$actual",
+        }
+        CompositionError.InvalidFps { .. } |
+        CompositionError.InvalidRange { .. } |
+        CompositionError.SceneNotFound { .. } => AdoptTestReply {
+            ok: false,
+            tag: "composition",
+            message: "",
+        }
+        WorkspaceError.NotFound { message } => AdoptTestReply {
+            ok: false,
+            tag: "workspace",
+            message,
+        }
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => AdoptTestReply {
+            ok: false,
+            tag: "workspace",
+            message: "",
+        }
+    }
+}
+
+priv fn at_obj(k1: str, v1: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(k1, v1)
+    o.finish()
+}
+
+priv fn at_push_bytes(mut b: std.bytes.Bytes, bytes: Vec<u8>) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        b.push_byte(bytes[i])
+        i += 1
+    }
+}
+
+priv fn at_push_be32(mut b: std.bytes.Bytes, n: u64) {
+    b.push_byte(((n >> 24) & 255).to_u8())
+    b.push_byte(((n >> 16) & 255).to_u8())
+    b.push_byte(((n >> 8) & 255).to_u8())
+    b.push_byte((n & 255).to_u8())
+}
+
+priv fn at_push_le24(mut b: std.bytes.Bytes, n: u64) {
+    b.push_byte((n & 255).to_u8())
+    b.push_byte(((n >> 8) & 255).to_u8())
+    b.push_byte(((n >> 16) & 255).to_u8())
+}
+
+priv fn at_push_le32(mut b: std.bytes.Bytes, n: u64) {
+    b.push_byte((n & 255).to_u8())
+    b.push_byte(((n >> 8) & 255).to_u8())
+    b.push_byte(((n >> 16) & 255).to_u8())
+    b.push_byte(((n >> 24) & 255).to_u8())
+}
+
+priv fn at_push_str(mut b: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        b.push_byte(s.byte(i))
+        i += 1
+    }
+}
+
+priv fn at_png_chunk(mut b: std.bytes.Bytes, typ: str, data: Vec<u8>) {
+    at_push_be32(mut b, data.len())
+    let crc_buf = std.bytes.Bytes.with_capacity(4 + data.len())
+    at_push_str(mut crc_buf, typ)
+    at_push_bytes(mut crc_buf, data.clone())
+    let crc = std.hash.crc32(crc_buf.view_of())
+    at_push_str(mut b, typ)
+    at_push_bytes(mut b, data)
+    at_push_be32(mut b, crc.to_u64())
+}
+
+const AT_JPEG_64X48_HEX: str = "ffd8ffe000104a46494600010100000100010000ffdb004300030202020202030202020303030304060404040404080606050609080a0a090809090a0c0f0c0a0b0e0b09090d110d0e0f101011100a0c12131210130f101010ffdb00430103030304030408040408100b090b1010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010ffc00011080030004003011100021101031101ffc4001500010100000000000000000000000000000007ffc40014100100000000000000000000000000000000ffc4001501010100000000000000000000000000000007ffc40014110100000000000000000000000000000000ffda000c03010002110311003f00912b69780000000000000000000000000000000000000000000000000000000000000000000000ffd9"
+
+const AT_WEBP_120X80_HEX: str = "52494646600000005745425056503820540000003005009d012a780050003e9148a14ca5a4232220c800b012096900d6d680000637ba9be8da8738ca01eea6fa36a1ce327fa000feeb36fffc923d5cc393ffa146ca24fc3746d5f26c27c263410638400000000000"
+
+const AT_WEBP_LOSSLESS_120X80_HEX: str = "5249464624000000574542505650384c170000002f77c013000750b3ce34b3ff610012c2fffd5244ff535700"
+
+priv fn at_hex(raw: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(raw) ?? []
+}
+
+/// Real RGB scanlines for a small solid-noise PNG.
+priv fn at_png_scanlines(width: u64, height: u64) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    let y: u64 = 0
+    while y < height {
+        raw.push(0)
+        let x: u64 = 0
+        while x < width * 3 {
+            raw.push(((x * 7 + y * 13) & 255).to_u8())
+            x += 1
+        }
+        y += 1
+    }
+    raw
+}
+
+priv fn at_png_build(width: u64, height: u64, zdata: Vec<u8>, parts: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(zdata.len() + 96)
+    b.push_byte(137)
+    b.push_byte(80)
+    b.push_byte(78)
+    b.push_byte(71)
+    b.push_byte(13)
+    b.push_byte(10)
+    b.push_byte(26)
+    b.push_byte(10)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    at_push_be32(mut ihdr, width)
+    at_push_be32(mut ihdr, height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    at_png_chunk(mut b, "IHDR", std.bytes.Bytes.into_vec(move ihdr))
+    if parts <= 1 {
+        at_png_chunk(mut b, "IDAT", zdata)
+    } else {
+        let first = zdata.len() / 2
+        let one = at_slice(zdata.clone(), 0, first)
+        let two = at_slice(zdata, first, zdata.len())
+        at_png_chunk(mut b, "IDAT", one)
+        at_png_chunk(mut b, "IDAT", two)
+    }
+    let empty: Vec<u8> = []
+    at_png_chunk(mut b, "IEND", empty)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Complete, genuinely decodable PNG bytes: real scanlines compressed as one zlib stream.
+priv fn at_png(width: u64, height: u64) -> Vec<u8> {
+    let raw = at_png_scanlines(width, height)
+    let zdata = std.compress.deflate.deflate_zlib(raw.view_of())
+    at_png_build(width, height, zdata, 1)
+}
+
+priv fn at_png_multi_idat(width: u64, height: u64) -> Vec<u8> {
+    let raw = at_png_scanlines(width, height)
+    let zdata = std.compress.deflate.deflate_zlib(raw.view_of())
+    at_png_build(width, height, zdata, 2)
+}
+
+priv fn at_png_empty_idat(width: u64, height: u64) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    at_png_build(width, height, empty, 1)
+}
+
+/// Header-only oversized dimensions (the decoder refuses them by pixel budget before inflating).
+priv fn at_png_oversized(width: u64, height: u64) -> Vec<u8> {
+    let raw = at_png_scanlines(2, 2)
+    let zdata = std.compress.deflate.deflate_zlib(raw.view_of())
+    at_png_build(width, height, zdata, 1)
+}
+
+/// Real decodable baseline JPEG (64x48) fixture bytes.
+priv fn at_jpeg(width: u64, height: u64) -> Vec<u8> {
+    let _ = width
+    let _ = height
+    at_hex(AT_JPEG_64X48_HEX)
+}
+
+/// Real decodable lossy WebP (120x80) fixture bytes.
+priv fn at_webp(width: u64, height: u64) -> Vec<u8> {
+    let _ = width
+    let _ = height
+    at_hex(AT_WEBP_120X80_HEX)
+}
+
+/// Real decodable lossless WebP (120x80, VP8L) fixture bytes.
+priv fn at_webp_lossless() -> Vec<u8> {
+    at_hex(AT_WEBP_LOSSLESS_120X80_HEX)
+}
+
+/// A VP8X canvas chunk with no VP8/VP8L image payload, which must be refused.
+priv fn at_webp_vp8x_only(width: u64, height: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40)
+    at_push_str(mut b, "RIFF")
+    at_push_le32(mut b, 22)
+    at_push_str(mut b, "WEBP")
+    at_push_str(mut b, "VP8X")
+    at_push_le32(mut b, 10)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    at_push_le24(mut b, width - 1)
+    at_push_le24(mut b, height - 1)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn at_slice(bytes: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = start
+    while i < end {
+        out.push(bytes[i])
+        i += 1
+    }
+    out
+}
+
+priv fn at_with_byte(bytes: Vec<u8>, index: u64, value: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if i == index {
+            out.push(value)
+        } else {
+            out.push(bytes[i])
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn at_frame(background: str, layers: Vec<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("width", pj_u64(160))
+    o.push("height", pj_u64(90))
+    o.push("background", pj_str(background))
+    o.push("layers", pj_list(layers))
+    o.finish()
+}
+
+priv fn at_image_layer(id: str, src: str, x: f64, y: f64, width: f64, height: f64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", pj_str("image"))
+    o.push("id", pj_str(id))
+    o.push("src", pj_str(src))
+    o.push("x", sj_num_value(x))
+    o.push("y", sj_num_value(y))
+    o.push("width", sj_num_value(width))
+    o.push("height", sj_num_value(height))
+    o.finish()
+}
+
+priv fn at_still(scene: str, digest: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("src", pj_str("history/compositions/assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"))
+    o.push("width", pj_u64(160))
+    o.push("height", pj_u64(90))
+    o.push("scene", pj_str(scene))
+    o.push("revision", pj_str("rev-1"))
+    o.push("digest", pj_str(digest))
+    o.push("time", pj_f64(0.0))
+    o.finish()
+}
+
+priv fn at_shot(
+    id: str,
+    seconds: f64,
+    still_digest: str,
+    frame: Option<std.json.Value>,
+) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", pj_str(id))
+    o.push("seconds", pj_f64(seconds))
+    o.push("sketch", pj_str(""))
+    o.push("visual", pj_str("Beat"))
+    o.push("line", pj_str(""))
+    o.push("purpose", pj_str("Beat"))
+    if !still_digest.is_empty() {
+        o.push("still", at_still(id, still_digest))
+    }
+    if frame is .Some(f) {
+        o.push("frame", f)
+    }
+    o.finish()
+}
+
+priv fn at_plan(shots: Vec<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("title", pj_str("Cuts"))
+    o.push("why", pj_str("Change"))
+    o.push("shots", pj_list(shots))
+    o.finish()
+}
+
+priv fn at_version(id: str, parent: str, plan: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", pj_str(id))
+    o.push("feedbackId", pj_str("fb-$id"))
+    o.push("index", pj_u64(0))
+    o.push("at", pj_str("2026-01-01T00:00:00.000Z"))
+    if !parent.is_empty() {
+        o.push("parent", pj_str(parent))
+    }
+    o.push("manual", pj_bool(true))
+    let value = std.json.object()
+    value.push("kind", pj_str("board"))
+    value.push("plan", plan)
+    o.push("value", value.finish())
+    o.finish()
+}
+
+priv fn at_outline_version(id: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", pj_str(id))
+    o.push("feedbackId", pj_str("fb-$id"))
+    o.push("index", pj_u64(0))
+    o.push("at", pj_str("2026-01-01T00:00:00.000Z"))
+    o.push("manual", pj_bool(true))
+    let outline = std.json.object()
+    outline.push("title", pj_str("Outline"))
+    outline.push("hook", pj_str("Hook"))
+    outline.push("cast", pj_str("Cast"))
+    outline.push("story", pj_str("Story"))
+    outline.push("look", pj_str("Look"))
+    outline.push("script", pj_str("Script"))
+    let value = std.json.object()
+    value.push("kind", pj_str("outline"))
+    value.push("outline", outline.finish())
+    o.push("value", value.finish())
+    o.finish()
+}
+
+priv fn at_seed_planning(
+    ws: Workspace,
+    item_id: str,
+    created: str,
+    versions: Vec<std.json.Value>,
+    current: str,
+) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let book = std.json.object()
+    book.push("version", pj_u64(1))
+    book.push("created", pj_str(created))
+    book.push("revision", pj_u64(1))
+    book.push("versions", pj_list(versions))
+    book.push("drafts", pj_list([]))
+    book.push("current", pj_str(current))
+    let canvas = std.json.object()
+    canvas.push("items", pj_list([]))
+    book.push("canvas", canvas.finish())
+    let req = at_obj("planning", book.finish())
+    let _ = planning_json(ws, item_id, std.json.Value.encode(req))?
+    ()
+}
+
+priv fn at_add_draft(ws: Workspace, item_id: str, token: str) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let root = at_parse(planning_json(ws, item_id, "{}")?)
+    let book = sj_get(root, "planning") ?? .Null
+    let rev = sj_get_str(root, "revision") ?? ""
+    let draft_plan = at_plan([at_shot("s1", 1.0, "", .None)])
+    let draft = std.json.object()
+    draft.push("base", pj_str("v1"))
+    draft.push("token", pj_str(token))
+    let value = std.json.object()
+    value.push("kind", pj_str("board"))
+    value.push("plan", draft_plan)
+    draft.push("value", value.finish())
+    let drafts = sj_get(book, "drafts") ?? .Null
+    let existing = pj_array_items(drafts) ?? []
+    existing.push(draft.finish())
+    let next = pj_set(book, "drafts", pj_list(existing))
+    let req = std.json.object()
+    req.push("revision", pj_str(rev))
+    req.push("planning", next)
+    let _ = planning_json(ws, item_id, std.json.Value.encode(req.finish()))?
+    ()
+}
+
+priv fn at_create_film(ws: Workspace, item_id: str, film: std.json.Value) -> str needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let req = at_obj("film", film)
+    let reply = compose_json(ws, item_id, std.json.Value.encode(req))?
+    let root = std.json.Value.parse(reply) ?? .Null
+    let composition = sj_get(root, "composition") ?? .Null
+    sj_get_str(composition, "revision") ?? ""
+}
+
+priv fn at_parse(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) ?? .Null
+}
+
+@derive(Eq, Show)
+struct AdoptPrepReply {
+    ok: bool
+    tag: str
+    message: str
+}
+
+priv fn at_comp_call(ws: Workspace, id: str, request: std.json.Value) -> AdoptPrepReply needs { std.sys.Fs } {
+    try {
+        let _ = compose_json(ws, id, std.json.Value.encode(request))?
+        AdoptPrepReply { ok: true, tag: "", message: "" }
+    } catch {
+        CompositionError.StaleRevision { expected, actual } => AdoptPrepReply {
+            ok: false,
+            tag: "stale",
+            message: "$expected>$actual",
+        }
+        CompositionError.SceneNotFound { id } => AdoptPrepReply {
+            ok: false,
+            tag: "denied",
+            message: id,
+        }
+        CompositionError.InvalidFps { .. } |
+        CompositionError.InvalidRange { .. } => AdoptPrepReply {
+            ok: false,
+            tag: "composition",
+            message: "",
+        }
+        WorkspaceError.NotFound { message } => AdoptPrepReply {
+            ok: false,
+            tag: "workspace",
+            message,
+        }
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => AdoptPrepReply {
+            ok: false,
+            tag: "workspace",
+            message: "",
+        }
+    }
+}
+
+priv fn at_feedback(
+    ws: Workspace,
+    item_id: str,
+    fb_id: str,
+    output: str,
+    plan: std.json.Value,
+    shots: Vec<str>,
+    revision: str,
+    with_adopt: bool,
+) needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let creative = std.json.object()
+    creative.push("kind", pj_str("produce"))
+    creative.push("plan", plan)
+    if with_adopt {
+        let shot_vals: Vec<std.json.Value> = []
+        let i: u64 = 0
+        while i < shots.len() {
+            shot_vals.push(pj_str(shots[i]))
+            i += 1
+        }
+        let adopt = std.json.object()
+        adopt.push("shots", pj_list(shot_vals))
+        adopt.push("revision", pj_str(revision))
+        creative.push("adopt", adopt.finish())
+    }
+    let root = std.json.object()
+    root.push("creative", creative.finish())
+    let fb = Feedback {
+        id: fb_id.clone(),
+        at: "2026-01-01T00:00:00.000Z",
+        body: "Apply cuts",
+        status: "open",
+        media: output.clone(),
+        raw_json: std.json.Value.encode(root.finish()),
+    }
+    let _ = add_feedback_full(ws, item_id, fb)?
+    ()
+}
+
+const AT_PREVIEW_FILM: str = r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":30,"background":"#000000","layers":[]},{"id":"s2","frames":60,"background":"#111111","layers":[]},{"id":"s3","frames":30,"background":"#222222","layers":[]},{"id":"s4","frames":15,"background":"#333333","layers":[],"clip":{"id":"s4","from":0,"until":15}},{"id":"mid","frames":15,"background":"#444444","layers":[]},{"id":"s4-2","frames":15,"background":"#555555","layers":[],"clip":{"id":"s4","from":15,"until":30}}]}"##
+
+const AT_SIMPLE_FILM: str = r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":30,"background":"#111111","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##
+
+priv fn at_probe_conflict(bytes: Vec<u8>, ext: str, name: str) -> bool {
+    try {
+        let _ = style_probe_bytes(bytes.view_of(), ext, name)?
+        false
+    } catch {
+        PlanningError.Conflict { message } => message.contains(name)
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } => false
+    }
+}
+
+test "style_probe_bytes accepts real PNG, JPEG and WebP headers and refuses bad or mismatched files" {
+    let png = at_png(40, 30)
+    let size = style_probe_bytes(png.view_of(), "png", "a.png")?
+    assert size == (40, 30)
+
+    let split_png = at_png_multi_idat(40, 30)
+    assert style_probe_bytes(split_png.view_of(), "png", "split.png")? == (40, 30)
+
+    let jpeg = at_jpeg(64, 48)
+    assert style_probe_bytes(jpeg.view_of(), "jpg", "a.jpg")? == (64, 48)
+    assert style_probe_bytes(jpeg.view_of(), "jpeg", "a.jpeg")? == (64, 48)
+
+    let webp = at_webp(120, 80)
+    assert style_probe_bytes(webp.view_of(), "webp", "a.webp")? == (120, 80)
+    let lossless = at_webp_lossless()
+    assert style_probe_bytes(lossless.view_of(), "webp", "lossless.webp")? == (120, 80)
+
+    assert at_probe_conflict(std.bytes.of_str("not an image"), "png", "bad.png")
+    assert at_probe_conflict(png, "jpg", "misnamed.jpg")
+    assert at_probe_conflict(at_png_oversized(70000, 70000), "png", "huge.png")
+    assert at_probe_conflict(at_png_empty_idat(40, 30), "png", "empty.png")
+    assert at_probe_conflict(at_webp_vp8x_only(120, 80), "webp", "canvas-only.webp")
+
+    // Truncated or corrupt payloads are refused even when the header looks right.
+    let truncated_png = at_slice(png.clone(), 0, png.len() - 4)
+    let bad_crc = at_with_byte(png.clone(), 23, 99)
+    let truncated_jpeg = at_slice(jpeg.clone(), 0, jpeg.len() - 2)
+    let bad_riff = at_with_byte(webp.clone(), 4, 0)
+    let missing_iend = at_slice(png.clone(), 0, png.len() - 12)
+    let invalid_filter: Vec<u8> = [5, 0, 0, 0]
+    let bad_row = at_png_build(1, 1, std.compress.deflate.deflate_zlib(invalid_filter.view_of()), 1)
+    for bad in [
+        (bad_row, "png", "filter.png"),
+        (at_png_oversized(40, 30), "png", "short-rows.png"),
+        (at_with_byte(webp, 22, 255), "webp", "partition.webp"),
+        (at_with_byte(lossless, 24, 224), "webp", "version.webp"),
+        (truncated_png, "png", "truncated.png"),
+        (bad_crc, "png", "crc.png"),
+        (missing_iend, "png", "noend.png"),
+        (truncated_jpeg, "jpg", "truncated.jpg"),
+        (bad_riff, "webp", "riff.webp"),
+    ] {
+        let (bytes, ext, name) = bad
+        assert at_probe_conflict(bytes, ext, name)
+    }
+}
+
+test "production_json adoption-preview reports cuts, blocks, shift, moved, touched and sound" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Adopt Preview", "", "", "")?
+        let film = at_parse(AT_PREVIEW_FILM)
+        let _ = at_create_film(ws, id, film.clone())?
+
+        let norm = prod_normalize_film(film.clone())?
+        let scenes = sj_scenes(norm)
+        let s1_digest = prod_scene_digest(scenes[0])
+        let s1_shot = at_shot("s1", 1.5, s1_digest, .None)
+        let s2_old_still = at_shot("s2", 1.0, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", .None)
+        let parent = at_version("v0", "", at_plan([
+            s1_shot.clone(),
+            s2_old_still,
+            at_shot("s3", 1.0, "", .None),
+            at_shot("s4", 1.0, "", .None),
+            at_shot("s5", 1.0, "", .None),
+        ]))
+        let base = at_version("v1", "v0", at_plan([
+            s1_shot,
+            at_shot("s2", 1.0, "", .None),
+            at_shot("s3", 1.0, "", .None),
+            at_shot("s4", 1.0, "", .None),
+            at_shot("s5", 1.0, "", .None),
+        ]))
+        at_seed_planning(ws, id, doc.created, [parent, base.clone(), at_outline_version("outline-1")], "v1")?
+
+        let req = r##"{"kind":"adoption-preview","base":"v1","shots":["s1","s2","s4","s5"]}"##
+        let raw = production_json(ws, id, req)?
+        let root = at_parse(raw)
+        let cuts = sj_get(root, "cuts") ?? .Null
+        assert cuts.len() == 2
+        let c0 = (cuts.at(0) ?? .Null).clone()
+        assert sj_get_str(c0, "shot") == .Some("s1")
+        assert sj_get_u64(c0, "number") == .Some(1)
+        assert sj_get_u64(c0, "scene") == .Some(1)
+        assert (sj_get_f64(c0, "start") ?? -1.0) == 0.0
+        assert (sj_get_f64(c0, "end") ?? -1.0) == 1.0
+        assert (sj_get_f64(c0, "seconds") ?? -1.0) == 1.5
+        let c1 = (cuts.at(1) ?? .Null).clone()
+        assert sj_get_str(c1, "shot") == .Some("s2")
+        assert sj_get_u64(c1, "number") == .Some(2)
+        assert sj_get_u64(c1, "scene") == .Some(2)
+        assert (sj_get_f64(c1, "start") ?? -1.0) == 1.0
+        assert (sj_get_f64(c1, "end") ?? -1.0) == 3.0
+        let blocked = sj_get(root, "blocked") ?? .Null
+        assert blocked.len() == 2
+        let b0 = (blocked.at(0) ?? .Null).clone()
+        let b1 = (blocked.at(1) ?? .Null).clone()
+        assert sj_get_str(b0, "shot") == .Some("s4") && sj_get_str(b0, "reason") == .Some("pieces")
+        assert sj_get_str(b1, "shot") == .Some("s5") && sj_get_str(b1, "reason") == .Some("missing")
+        // -15 frames at 30fps.
+        let shift = sj_get_f64(root, "shift") ?? 0.0
+        assert shift > -0.5001 && shift < -0.4999
+        let moved = sj_get(root, "moved") ?? .Null
+        assert moved.len() == 4
+        assert (moved.at(0) ?? .Null).as_u64() == .Some(3)
+        assert (moved.at(3) ?? .Null).as_u64() == .Some(6)
+        let touched = sj_get(root, "touched") ?? .Null
+        assert touched.len() == 1
+        assert (touched.at(0) ?? .Null).as_str() == .Some("s2")
+        assert sj_get_bool(root, "sound") == .Some(false)
+
+        // Invalid base, outline base, unknown shot, bad shots and missing film are refused.
+        let no_base = at_call(ws, id, r##"{"kind":"adoption-preview","base":"nope","shots":["s1"]}"##)
+        assert !no_base.ok && no_base.tag == "conflict"
+        let outline = at_call(ws, id, r##"{"kind":"adoption-preview","base":"outline-1","shots":["s1"]}"##)
+        assert !outline.ok && outline.tag == "conflict"
+        let unknown = at_call(ws, id, r##"{"kind":"adoption-preview","base":"v1","shots":["s1","zz"]}"##)
+        assert !unknown.ok && unknown.message == "This storyboard has no cuts zz."
+        let dup = at_call(ws, id, r##"{"kind":"adoption-preview","base":"v1","shots":["s1","s1"]}"##)
+        assert !dup.ok && dup.tag == "conflict"
+        let empty = at_call(ws, id, r##"{"kind":"adoption-preview","base":"v1","shots":[]}"##)
+        assert !empty.ok && empty.tag == "conflict"
+        let malformed = at_call(ws, id, "not json")
+        assert !malformed.ok && malformed.tag == "conflict"
+
+        let (empty_id, empty_doc) = create_item(ws, "No Film", "", "", "")?
+        at_seed_planning(ws, empty_id, empty_doc.created, [at_version("v1", "", at_plan([at_shot("s1", 1.0, "", .None)]))], "v1")?
+        let no_film = at_call(ws, empty_id, r##"{"kind":"adoption-preview","base":"v1","shots":["s1"]}"##)
+        assert !no_film.ok && no_film.message == "This item has no video to apply cuts to."
+    }
+}
+
+test "production_json adoption-preview reads a draft plan, reports sound, and lists net-zero moves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Sound Preview", "", "", "")?
+        let film = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"music":{"src":"music.mp3"},"scenes":[{"id":"s1","frames":30,"background":"#111111","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":60,"background":"#333333","layers":[]},{"id":"s4","frames":30,"background":"#444444","layers":[]}]}"##)
+        ws.write_text("items/$id/music.mp3", "music-bytes")?
+        let _ = at_create_film(ws, id, film.clone())?
+        at_seed_planning(ws, id, doc.created, [at_version("v1", "", at_plan([
+            at_shot("s1", 2.0, "", .None),
+            at_shot("s2", 1.0, "", .None),
+            at_shot("s3", 1.0, "", .None),
+            at_shot("s4", 1.0, "", .None),
+        ]))], "v1")?
+        let req = r##"{"kind":"adoption-preview","base":"v1","shots":["s1","s3"]}"##
+        let root = at_parse(production_json(ws, id, req)?)
+        // +30 and -30 frames cancel on the frame grid.
+        assert (sj_get_f64(root, "shift") ?? 1.0) == 0.0
+        let moved = sj_get(root, "moved") ?? .Null
+        assert moved.len() == 1
+        assert (moved.at(0) ?? .Null).as_u64() == .Some(2)
+        assert sj_get_bool(root, "sound") == .Some(true)
+
+        // A draft plan overrides the base version for numbering, seconds and cut ids.
+        let draft = at_plan([
+            at_shot("s2", 2.0, "", .None),
+            at_shot("s1", 1.5, "", .None),
+        ])
+        let req_obj = std.json.object()
+        req_obj.push("kind", pj_str("adoption-preview"))
+        req_obj.push("base", pj_str("v1"))
+        req_obj.push("shots", pj_list([pj_str("s1")]))
+        req_obj.push("plan", draft)
+        let preview = at_parse(production_json(ws, id, std.json.Value.encode(req_obj.finish()))?)
+        let cuts = sj_get(preview, "cuts") ?? .Null
+        assert cuts.len() == 1
+        let cut = (cuts.at(0) ?? .Null).clone()
+        assert sj_get_u64(cut, "number") == .Some(2)
+        assert sj_get_u64(cut, "scene") == .Some(1)
+        assert (sj_get_f64(cut, "seconds") ?? 0.0) == 1.5
+    }
+}
+
+test "production_json adopt saves picked cuts, keeps kept material and music, and refuses stale or changed film" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Adopt Save", "", "", "")?
+        let base_film = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"music":{"src":"music.mp3"},"scenes":[{"id":"s1","frames":30,"background":"#111111","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        ws.write_text("items/$id/music.mp3", "music-v1")?
+        let live_rev = at_create_film(ws, id, base_film.clone())?
+        at_seed_planning(ws, id, doc.created, [at_version("v1", "", at_plan([
+            at_shot("s1", 1.5, "", .None),
+            at_shot("s2", 1.0, "", .None),
+            at_shot("s3", 1.0, "", .None),
+        ]))], "v1")?
+
+        // Only the adopted cut changes; s2, s3, music, output and format stay intact.
+        let changed = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"music":{"src":"music.mp3"},"scenes":[{"id":"s1","frames":45,"background":"#abcdef","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        let req = std.json.object()
+        req.push("kind", pj_str("adopt"))
+        req.push("revision", pj_str(live_rev))
+        req.push("film", changed.clone())
+        req.push("base", pj_str("v1"))
+        req.push("shots", pj_list([pj_str("s1")]))
+        let saved_raw = production_json(ws, id, std.json.Value.encode(req.finish()))?
+        let saved = at_parse(saved_raw)
+        let rev1 = sj_get_str(saved, "revision") ?? ""
+        assert !rev1.is_empty() && rev1 != live_rev
+        assert (sj_get(saved, "resizedArtwork") ?? .Null).len() == 0
+        let .Some((film1, live1)) = prod_live_film(ws, id)? else {
+            assert false
+            return
+        }
+        assert live1 == rev1
+        let scenes1 = sj_scenes(film1)
+        assert scenes1.len() == 3
+        assert sj_get_f64(scenes1[0], "frames") == .Some(45.0)
+        assert sj_get_str(scenes1[0], "background") == .Some("#abcdef")
+        assert sj_get_str(scenes1[1], "background") == .Some("#222222")
+        assert sj_get_str(scenes1[2], "background") == .Some("#333333")
+        assert sj_get_str(film1, "output") == .Some("Master.mp4")
+        assert sj_get(film1, "music") == sj_get(base_film, "music")
+
+        // A second save must name the exact live revision from the first save.
+        let changed2 = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"music":{"src":"music.mp3"},"scenes":[{"id":"s1","frames":60,"background":"#123456","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        let req2 = std.json.object()
+        req2.push("kind", pj_str("adopt"))
+        req2.push("revision", pj_str(rev1))
+        req2.push("film", changed2)
+        req2.push("base", pj_str("v1"))
+        req2.push("shots", pj_list([pj_str("s1")]))
+        let saved2 = at_parse(production_json(ws, id, std.json.Value.encode(req2.finish()))?)
+        let rev2 = sj_get_str(saved2, "revision") ?? ""
+        let .Some((film2, live2)) = prod_live_film(ws, id)? else {
+            assert false
+            return
+        }
+        assert live2 == rev2 && rev2 != rev1
+        assert sj_get_f64(sj_scenes(film2)[0], "frames") == .Some(60.0)
+
+        // A stale revision is refused.
+        let stale_req = std.json.object()
+        stale_req.push("kind", pj_str("adopt"))
+        stale_req.push("revision", pj_str(live_rev))
+        stale_req.push("film", changed.clone())
+        stale_req.push("base", pj_str("v1"))
+        stale_req.push("shots", pj_list([pj_str("s1")]))
+        let stale = at_call(ws, id, std.json.Value.encode(stale_req.finish()))
+        assert !stale.ok && stale.tag == "conflict"
+        assert stale.message == ADOPTION_CHANGED
+
+        // Changing a kept scene is refused and leaves the live film alone.
+        let .Some((before, before_rev)) = prod_live_film(ws, id)? else {
+            assert false
+            return
+        }
+        let bad_kept = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"music":{"src":"music.mp3"},"scenes":[{"id":"s1","frames":60,"background":"#123456","layers":[]},{"id":"s2","frames":30,"background":"#999999","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        let kept_req = std.json.object()
+        kept_req.push("kind", pj_str("adopt"))
+        kept_req.push("revision", pj_str(before_rev))
+        kept_req.push("film", bad_kept.clone())
+        kept_req.push("base", pj_str("v1"))
+        kept_req.push("shots", pj_list([pj_str("s1")]))
+        let kept = at_call(ws, id, std.json.Value.encode(kept_req.finish()))
+        assert !kept.ok && kept.tag == "conflict"
+        assert kept.message == "This request applies only cuts s1. Keep scenes s2–s3 and the music exactly as they are."
+
+        // Changing the music is refused with the same kept-material message.
+        let bad_music = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"music":{"src":"other.mp3"},"scenes":[{"id":"s1","frames":60,"background":"#123456","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        let music_req = std.json.object()
+        music_req.push("kind", pj_str("adopt"))
+        music_req.push("revision", pj_str(before_rev))
+        music_req.push("film", bad_music)
+        music_req.push("base", pj_str("v1"))
+        music_req.push("shots", pj_list([pj_str("s1")]))
+        let music = at_call(ws, id, std.json.Value.encode(music_req.finish()))
+        assert !music.ok && music.message == kept.message
+
+        // Changing the format is refused as kept material.
+        let bad_format = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":24,"den":1},"width":160,"height":90,"music":{"src":"music.mp3"},"scenes":[{"id":"s1","frames":60,"background":"#123456","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        let format_req = std.json.object()
+        format_req.push("kind", pj_str("adopt"))
+        format_req.push("revision", pj_str(before_rev))
+        format_req.push("film", bad_format)
+        format_req.push("base", pj_str("v1"))
+        format_req.push("shots", pj_list([pj_str("s1")]))
+        let format = at_call(ws, id, std.json.Value.encode(format_req.finish()))
+        assert !format.ok && format.message == kept.message
+
+        // Changing the output name is refused.
+        let bad_output = at_parse(r##"{"version":1,"output":"Other.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"music":{"src":"music.mp3"},"scenes":[{"id":"s1","frames":60,"background":"#123456","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        let output_req = std.json.object()
+        output_req.push("kind", pj_str("adopt"))
+        output_req.push("revision", pj_str(before_rev))
+        output_req.push("film", bad_output)
+        output_req.push("base", pj_str("v1"))
+        output_req.push("shots", pj_list([pj_str("s1")]))
+        let output = at_call(ws, id, std.json.Value.encode(output_req.finish()))
+        assert !output.ok && output.message == "Keep this composition's output name."
+
+        // No film write happened from any refusal.
+        let .Some((after, after_rev)) = prod_live_film(ws, id)? else {
+            assert false
+            return
+        }
+        assert after_rev == before_rev && after == before
+
+        // Unknown cut and missing plan are refused.
+        let unknown_req = std.json.object()
+        unknown_req.push("kind", pj_str("adopt"))
+        unknown_req.push("revision", pj_str(before_rev))
+        unknown_req.push("film", before.clone())
+        unknown_req.push("base", pj_str("v1"))
+        unknown_req.push("shots", pj_list([pj_str("zz")]))
+        let unknown = at_call(ws, id, std.json.Value.encode(unknown_req.finish()))
+        assert !unknown.ok && unknown.message == "The production plan has no cuts zz."
+        let no_plan = at_call(ws, id, r##"{"kind":"adopt","revision":"x","film":{},"shots":["s1"]}"##)
+        assert !no_plan.ok && no_plan.tag == "conflict"
+        assert no_plan.message == "Adopt cuts of the production plan."
+    }
+}
+
+test "production_json adopt refuses blocked cuts and applies checked style-frame artwork only to adopted shots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Adopt Art", "", "", "")?
+
+        // Blocked cut: the shot plays in two pieces and the row has no cut for the second piece.
+        let split_film = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s4","frames":15,"background":"#111111","layers":[],"clip":{"id":"s4","from":0,"until":15}},{"id":"mid","frames":15,"background":"#222222","layers":[]},{"id":"s4-2","frames":15,"background":"#333333","layers":[],"clip":{"id":"s4","from":15,"until":30}}]}"##)
+        let split_rev = at_create_film(ws, id, split_film.clone())?
+        at_seed_planning(ws, id, doc.created, [at_version("v1", "", at_plan([
+            at_shot("s4", 1.0, "", .None),
+            at_shot("mid", 1.0, "", .None),
+        ]))], "v1")?
+        let blocked_req = std.json.object()
+        blocked_req.push("kind", pj_str("adopt"))
+        blocked_req.push("revision", pj_str(split_rev))
+        blocked_req.push("film", split_film)
+        blocked_req.push("base", pj_str("v1"))
+        blocked_req.push("shots", pj_list([pj_str("s4")]))
+        let blocked = at_call(ws, id, std.json.Value.encode(blocked_req.finish()))
+        assert !blocked.ok && blocked.tag == "conflict"
+        assert blocked.message == "Pick these cuts again: cut 1 (s4, in pieces)."
+
+        // Style-frame artwork on a second item.
+        let (art_id, art_doc) = create_item(ws, "Adopt Style", "", "", "")?
+        let art_film = at_parse(AT_SIMPLE_FILM)
+        let art_rev = at_create_film(ws, art_id, art_film.clone())?
+        let png = at_png(40, 40)
+        let digest = style_sha256_hex(png.view_of())
+        let asset = style_asset_path(digest, "png")
+        ws.mkdir("items/$art_id/history/compositions/assets")?
+        ws.write_bytes("items/$art_id/$asset", png.clone())?
+        let frame1 = at_frame("#101943", [at_image_layer("art", asset.clone(), 80.0, 45.0, 40.0, 40.0)])
+        let missing_frame = at_frame("#202020", [at_image_layer("art", "history/compositions/assets/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png", 80.0, 45.0, 40.0, 40.0)])
+        // Shot 2's frame image is intentionally missing; adopting only s1 must not check it.
+        let art_plan = at_plan([
+            at_shot("s1", 1.0, "", .Some(frame1.clone())),
+            at_shot("s2", 1.0, "", .Some(missing_frame.clone())),
+            at_shot("s3", 1.0, "", .None),
+        ])
+        at_seed_planning(ws, art_id, art_doc.created, [at_version("v1", "", art_plan)], "v1")?
+        at_feedback(ws, art_id, "art-prod", "Master.mp4", art_plan, ["s1"], art_rev, true)?
+
+        let composed = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":30,"background":"#111111","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        let req = std.json.object()
+        req.push("kind", pj_str("adopt"))
+        req.push("revision", pj_str(art_rev))
+        req.push("film", composed.clone())
+        req.push("base", pj_str("v1"))
+        req.push("shots", pj_list([pj_str("s1")]))
+        req.push("feedbackId", pj_str("art-prod"))
+        let saved = at_parse(production_json(ws, art_id, std.json.Value.encode(req.finish()))?)
+        assert (sj_get(saved, "resizedArtwork") ?? .Null).len() == 0
+        let .Some((film_after, rev_after)) = prod_live_film(ws, art_id)? else {
+            assert false
+            return
+        }
+        let scenes = sj_scenes(film_after)
+        assert sj_get_str(scenes[0], "background") == .Some("#101943")
+        let layers0 = sj_get(scenes[0], "layers") ?? .Null
+        assert layers0.len() == 1
+        let art0 = (layers0.at(0) ?? .Null).clone()
+        assert sj_get_str(art0, "id") == .Some("art")
+        assert sj_get_str(art0, "src") == .Some(asset.clone())
+        assert sj_get(scenes[1], "background") == .Some(pj_str("#222222"))
+        assert sj_get(scenes[1], "layers") == .Some(pj_list([]))
+
+        // Resized artwork is reported relative to the approved planned size.
+        let wider = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":30,"background":"#101943","layers":[{"kind":"image","id":"art","src":"history/compositions/assets/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png","x":80,"y":45,"width":60,"height":40}]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        // Use the real asset path inside the wider scene.
+        let wider_scene = sj_get(wider, "scenes") ?? .Null
+        let wider_first = (wider_scene.at(0) ?? .Null).clone()
+        let real_layer = at_image_layer("art", asset.clone(), 80.0, 45.0, 60.0, 40.0)
+        let real_layers = pj_list([real_layer])
+        let wider_first = pj_set(wider_first, "layers", real_layers)
+        let wider_scenes: Vec<std.json.Value> = []
+        wider_scenes.push(wider_first)
+        wider_scenes.push((wider_scene.at(1) ?? .Null).clone())
+        wider_scenes.push((wider_scene.at(2) ?? .Null).clone())
+        let wider = pj_set(wider.clone(), "scenes", pj_list(wider_scenes))
+        let req2 = std.json.object()
+        req2.push("kind", pj_str("adopt"))
+        req2.push("revision", pj_str(rev_after))
+        req2.push("film", wider)
+        req2.push("base", pj_str("v1"))
+        req2.push("shots", pj_list([pj_str("s1")]))
+        req2.push("feedbackId", pj_str("art-prod"))
+        let saved2 = at_parse(production_json(ws, art_id, std.json.Value.encode(req2.finish()))?)
+        let resized = sj_get(saved2, "resizedArtwork") ?? .Null
+        assert resized.len() == 1
+        let r0 = (resized.at(0) ?? .Null).clone()
+        assert sj_get_str(r0, "shot") == .Some("s1")
+        assert sj_get_str(r0, "layer") == .Some("art")
+        let planned = sj_get(r0, "planned") ?? .Null
+        let actual = sj_get(r0, "actual") ?? .Null
+        assert (planned.at(0) ?? .Null).as_u64() == .Some(40)
+        assert (planned.at(1) ?? .Null).as_u64() == .Some(40)
+        assert (actual.at(0) ?? .Null).as_u64() == .Some(60)
+        assert (actual.at(1) ?? .Null).as_u64() == .Some(40)
+
+        // Adopting s2 checks its missing artwork and refuses without writing film.
+        let .Some((current_art, rev_now)) = prod_live_film(ws, art_id)? else {
+            assert false
+            return
+        }
+        let req3 = std.json.object()
+        req3.push("kind", pj_str("adopt"))
+        req3.push("revision", pj_str(rev_now))
+        req3.push("film", current_art.clone())
+        req3.push("base", pj_str("v1"))
+        req3.push("shots", pj_list([pj_str("s2")]))
+        let missing = at_call(ws, art_id, std.json.Value.encode(req3.finish()))
+        assert !missing.ok && missing.tag == "conflict"
+        assert missing.message.contains("Missing storyboard image")
+        let .Some((still_after, still_rev)) = prod_live_film(ws, art_id)? else {
+            assert false
+            return
+        }
+        assert still_rev == rev_now && still_after == current_art
+    }
+}
+
+test "production_json style-frame checks and pins a real image into a new board version" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Style Frame", "", "", "")?
+        let old_still = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let original = at_plan([
+            at_shot("s1", 1.0, "", .None),
+            at_shot("s2", 2.0, old_still, .None),
+            at_shot("s3", 1.0, "", .None),
+        ])
+        at_seed_planning(ws, id, doc.created, [at_version("v1", "", original)], "v1")?
+        let edit = at_parse(r##"{"base":"v1","selected":[1,2],"styleFrames":true}"##)
+        let _ = add_feedback_full(ws, id, Feedback {
+            id: "req-1", at: "2026-01-01T00:00:00.000Z", body: "Paint shots 1 and 2", status: "open",
+            raw_json: std.json.Value.encode(at_obj("storyboard", pj_set(edit, "plan", original))),
+        })?
+        at_add_draft(ws, id, "tok-unrelated")?
+
+        let png = at_png(80, 40)
+        let digest = style_sha256_hex(png.view_of())
+        ws.mkdir("items/$id/artwork/req-1")?
+        ws.write_bytes("items/$id/artwork/req-1/paint.png", png.clone())?
+
+        let req = r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s2","src":"artwork/req-1/paint.png","width":160,"height":90,"background":"#101943","x":80,"y":45,"layerWidth":40,"layerHeight":40,"visual":"New boat"}"##
+        let saved = at_parse(production_json(ws, id, req)?)
+        let version_id = sj_get_str(saved, "version") ?? ""
+        assert version_id.len() > 0 && version_id != "v1"
+        let pinned = sj_get_str(saved, "src") ?? ""
+        assert pinned == style_asset_path(digest, "png")
+        assert (sj_get_str(saved, "digest") ?? "") == digest
+        assert sj_get_u64(saved, "width") == .Some(80)
+        assert sj_get_u64(saved, "height") == .Some(40)
+        assert ws.exists("items/$id/$pinned")?
+        let stored = ws.read_bytes("items/$id/$pinned")?
+        assert stored == png
+        assert style_sha256_hex(stored.view_of()) == digest
+
+        // The new version carries the pinned frame, drops the old still and is current.
+        let book_root = at_parse(planning_json(ws, id, "{}")?)
+        let book = sj_get(book_root, "planning") ?? .Null
+        assert sj_str_is(book, "current", version_id)
+        let versions = sj_book_versions(book)
+        assert versions.len() == 2
+        let drafts_after = sj_get(book, "drafts") ?? .Null
+        let draft_list = pj_array_items(drafts_after) ?? []
+        assert draft_list.len() == 1
+        assert sj_get_str(draft_list[0], "token") == .Some("tok-unrelated")
+        let new_version = versions[1].clone()
+        assert sj_get_str(new_version, "parent") == .Some("v1")
+        let new_plan = sj_version_plan(new_version) ?? .Null
+        let s2 = sj_find_plan_shot(new_plan, "s2") ?? .Null
+        assert !sj_present(s2, "still")
+        assert sj_get_str(s2, "visual") == .Some("New boat")
+        let frame = sj_get(s2, "frame") ?? .Null
+        assert sj_get_u64(frame, "width") == .Some(160)
+        assert sj_get_u64(frame, "height") == .Some(90)
+        assert sj_get_str(frame, "background") == .Some("#101943")
+        let layers = sj_get(frame, "layers") ?? .Null
+        let layer = (layers.at(0) ?? .Null).clone()
+        assert sj_get_str(layer, "id") == .Some("art")
+        assert sj_get_str(layer, "src") == .Some(pinned.clone())
+
+        // An expected planning revision that does not match the live plan is refused.
+        let wrong_rev = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/paint.png","revision":"wrong-token"}"##)
+        assert !wrong_rev.ok && wrong_rev.tag == "conflict"
+        assert wrong_rev.message.contains("plan changed")
+
+        // Refusals leave the planning versions and unrelated drafts unchanged.
+        let unselected = at_call(ws, id, std.json.Value.encode(pj_set(at_parse(req), "shot", pj_str("s3"))))
+        assert !unselected.ok && unselected.message.contains("selected shot")
+        let missing = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/none.png"}"##)
+        assert !missing.ok && missing.tag == "conflict"
+        assert missing.message.contains("Missing artwork image")
+        ws.write_text("items/$id/artwork/req-1/fake.png", "not a png")?
+        let fake = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/fake.png"}"##)
+        assert !fake.ok && fake.message.contains("Use a readable PNG, JPEG or WebP image")
+        let jpeg_named = at_jpeg(20, 20)
+        ws.write_bytes("items/$id/artwork/req-1/misnamed.jpg", jpeg_named.clone())?
+        ws.write_bytes("items/$id/artwork/req-1/misnamed.png", jpeg_named)?
+        let mismatch = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/misnamed.png"}"##)
+        assert !mismatch.ok && mismatch.message.contains("Use a readable PNG, JPEG or WebP image")
+        let escape = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"../secret.png"}"##)
+        assert !escape.ok && escape.tag == "conflict"
+        let no_cut = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"zz","src":"artwork/req-1/paint.png"}"##)
+        assert !no_cut.ok && no_cut.message == "This storyboard has no cut zz."
+        let no_base = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"nope","shot":"s1","src":"artwork/req-1/paint.png"}"##)
+        assert !no_base.ok && no_base.tag == "conflict"
+        let odd = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/paint.png","width":161,"height":90}"##)
+        assert !odd.ok && odd.tag == "conflict"
+
+        // Foreign source paths and truncated payloads are refused.
+        let foreign_abs = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"/tmp/paint.png"}"##)
+        assert !foreign_abs.ok && foreign_abs.tag == "conflict"
+        let foreign_escape = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"../secret.png"}"##)
+        assert !foreign_escape.ok && foreign_escape.tag == "conflict"
+        let foreign_nested = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"history/compositions/assets/../x.png"}"##)
+        assert !foreign_nested.ok && foreign_nested.tag == "conflict"
+        let truncated_png = at_slice(png.clone(), 0, png.len() - 4)
+        ws.write_bytes("items/$id/artwork/req-1/truncated.png", truncated_png)?
+        let truncated = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/truncated.png"}"##)
+        assert !truncated.ok && truncated.message.contains("Use a readable PNG, JPEG or WebP image")
+        let bad_crc = at_with_byte(png.clone(), 23, 99)
+        ws.write_bytes("items/$id/artwork/req-1/crc.png", bad_crc)?
+        let crc = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/crc.png"}"##)
+        assert !crc.ok && crc.message.contains("Use a readable PNG, JPEG or WebP image")
+
+        // Refusals preserve legacy pinned artwork, do not leave new pins, and leave the plan alone.
+        let assets_list = ws.list_dir("items/$id/history/compositions/assets")?
+        assert assets_list.len() == 1
+        let still_pinned = ws.read_bytes("items/$id/$pinned")?
+        assert still_pinned == png
+        let odd_png = at_png(41, 40)
+        ws.write_bytes("items/$id/artwork/req-1/other.png", odd_png)?
+        let odd_new = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/other.png","width":161,"height":90}"##)
+        assert !odd_new.ok && odd_new.tag == "conflict"
+        let assets_after = ws.list_dir("items/$id/history/compositions/assets")?
+        assert assets_after.len() == 1
+        assert ws.read_bytes("items/$id/$pinned")? == png
+        let after = at_parse(planning_json(ws, id, "{}")?)
+        assert sj_book_versions(sj_get(after, "planning") ?? .Null).len() == 2
+
+        // Reject invalid version metadata before publishing a shared pin.
+        let rollback_png = at_png(42, 40)
+        let rollback_digest = style_sha256_hex(rollback_png.view_of())
+        ws.write_bytes("items/$id/artwork/req-1/rollback.png", rollback_png)?
+        let rollback = at_call(ws, id, r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/rollback.png","width":160,"height":90,"origin":"bogus-origin"}"##)
+        assert !rollback.ok && rollback.tag == "conflict"
+        assert !ws.exists("items/$id/${style_asset_path(rollback_digest, "png")}")?
+        assert (ws.list_dir("items/$id/history/compositions/assets")?).len() == 1
+        assert ws.read_bytes("items/$id/$pinned")? == png
+        let after_rollback = at_parse(planning_json(ws, id, "{}")?)
+        assert sj_book_versions(sj_get(after_rollback, "planning") ?? .Null).len() == 2
+
+        // Reusing an approved pin is allowed; a foreign pin not in the plan is refused.
+        let foreign_png = at_png(44, 40)
+        let foreign_digest = style_sha256_hex(foreign_png.view_of())
+        let foreign_asset = style_asset_path(foreign_digest, "png")
+        ws.write_bytes("items/$id/$foreign_asset", foreign_png)?
+        let foreign_req = at_parse(r##"{"kind":"style-frame","feedbackId":"req-1","base":"v1","shot":"s1","src":"artwork/req-1/paint.png","width":160,"height":90,"layers":[{"id":"a","src":"history/compositions/assets/PLACEHOLDER","x":40,"y":45,"width":40,"height":40}]}"##)
+        let foreign_layers = sj_get(foreign_req, "layers") ?? .Null
+        let foreign_layer = (foreign_layers.at(0) ?? .Null).clone()
+        let patched_layer = pj_set(foreign_layer, "src", sj_str_value(foreign_asset.clone()))
+        let foreign_req2 = pj_set(foreign_req, "layers", pj_list([patched_layer]))
+        let foreign_pin = at_call(ws, id, std.json.Value.encode(foreign_req2))
+        assert !foreign_pin.ok && foreign_pin.tag == "conflict"
+        assert foreign_pin.message.contains("approved artwork pins")
+
+        // Safe nested item ids resolve through Workspace.item_dir, while unknown/unsafe ids fail.
+        assert item_dir(ws, "nested/child")? == "items/nested/child"
+        let nested_missing = at_call(ws, "nested/missing", r##"{"kind":"production"}"##)
+        assert !nested_missing.ok && nested_missing.tag == "workspace"
+        assert nested_missing.message == "Unknown item nested/missing."
+        let unsafe = at_call(ws, "../escape", r##"{"kind":"production"}"##)
+        assert !unsafe.ok && unsafe.tag == "workspace"
+
+        // A damaged pinned asset is refused on later production checks.
+        ws.write_text("items/$id/$pinned", "corrupted")?
+        let plan_now = at_parse(r##"{"title":"Cuts","why":"Change","shots":[{"id":"s2","seconds":2.0,"sketch":"","visual":"Beat","line":"","purpose":"Beat","frame":{"width":160,"height":90,"background":"#101943","layers":[{"kind":"image","id":"art","src":"history/compositions/assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png","x":80,"y":45,"width":40,"height":40}]}}]}"##)
+        let _ = plan_now
+        let prod_req = std.json.object()
+        prod_req.push("kind", pj_str("production"))
+        let plan_with_pin = at_plan([
+            at_shot("s2", 2.0, "", .Some(at_frame("#101943", [at_image_layer("art", pinned.clone(), 80.0, 45.0, 40.0, 40.0)]))),
+        ])
+        prod_req.push("plan", plan_with_pin)
+        let damaged = at_call(ws, id, std.json.Value.encode(prod_req.finish()))
+        assert !damaged.ok && damaged.tag == "conflict"
+        assert damaged.message.contains("Storyboard image changed")
+
+        // Retrying the style-frame request restores the damaged pin from its verified bytes.
+        let restored = at_parse(production_json(ws, id, req)?)
+        assert (sj_get_str(restored, "digest") ?? "") == digest
+        assert ws.read_bytes("items/$id/$pinned")? == png
+        assert style_sha256_hex((ws.read_bytes("items/$id/$pinned")?).view_of()) == digest
+        let after_restore = at_parse(planning_json(ws, id, "{}")?)
+        assert sj_get_str(restored, "version") == .Some(version_id)
+        assert sj_book_versions(sj_get(after_restore, "planning") ?? .Null).len() == 2
+    }
+}
+
+test "production_json production preflight validates plans and adoptions read-only and checks adopted artwork" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Production", "", "", "")?
+        let film = at_parse(AT_SIMPLE_FILM)
+        let live_rev = at_create_film(ws, id, film.clone())?
+        let png = at_png(40, 40)
+        let digest = style_sha256_hex(png.view_of())
+        let asset = style_asset_path(digest, "png")
+        ws.mkdir("items/$id/history/compositions/assets")?
+        ws.write_bytes("items/$id/$asset", png)?
+        let missing_asset = "history/compositions/assets/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.png"
+        at_seed_planning(ws, id, doc.created, [at_version("v1", "", at_plan([
+            at_shot("s1", 1.0, "", .Some(at_frame("#101943", [at_image_layer("art", asset.clone(), 80.0, 45.0, 40.0, 40.0)]))),
+            at_shot("s2", 1.0, "", .Some(at_frame("#202020", [at_image_layer("art", missing_asset.clone(), 80.0, 45.0, 40.0, 40.0)]))),
+            at_shot("s3", 1.0, "", .None),
+        ]))], "v1")?
+
+        let full_plan = at_plan([
+            at_shot("s1", 1.2, "", .Some(at_frame("#101943", [at_image_layer("art", asset.clone(), 80.0, 45.0, 40.0, 40.0)]))),
+            at_shot("s2", 1.0, "", .Some(at_frame("#202020", [at_image_layer("art", missing_asset.clone(), 80.0, 45.0, 40.0, 40.0)]))),
+            at_shot("s3", 1.0, "", .None),
+        ])
+
+        // A whole production checks all of its artwork and refuses the missing image.
+        let req = std.json.object()
+        req.push("kind", pj_str("production"))
+        req.push("plan", full_plan.clone())
+        let missing = at_call(ws, id, std.json.Value.encode(req.finish()))
+        assert !missing.ok && missing.tag == "conflict"
+        assert missing.message.contains("Missing storyboard image")
+
+        // An adopted production preflight checks only the adopted cuts and is read-only:
+        // no version is appended, no draft is erased and the current row/version stays put.
+        at_feedback(ws, id, "prod-plan", "Master.mp4", full_plan, ["s1"], live_rev, true)?
+        let book_before = ws.read_text("items/$id/planning.json")?
+        let req2 = std.json.object()
+        req2.push("kind", pj_str("production"))
+        req2.push("base", pj_str("v1"))
+        req2.push("feedbackId", pj_str("prod-plan"))
+        req2.push("plan", full_plan.clone())
+        let adopt_obj = std.json.object()
+        adopt_obj.push("shots", pj_list([pj_str("s1")]))
+        adopt_obj.push("revision", pj_str(live_rev))
+        req2.push("adopt", adopt_obj.finish())
+        let approved = req2.finish()
+        let ok = at_parse(production_json(ws, id, std.json.Value.encode(approved))?)
+        assert sj_get_bool(ok, "ok") == .Some(true)
+        assert sj_get(ok, "version").is_none()
+        let adoption = sj_get(ok, "adoption") ?? .Null
+        assert sj_get_bool(adoption, "valid") == .Some(true)
+        assert sj_str_is(adoption, "revision", live_rev)
+        let contradictory = pj_set(approved, "shots", pj_list([pj_str("s3")]))
+        let denied = at_call(ws, id, std.json.Value.encode(contradictory))
+        assert !denied.ok && denied.message.contains("shots must agree")
+        let unauthorized = pj_set(approved, "feedbackId", pj_str("nonexistent"))
+        let unknown = at_call(ws, id, std.json.Value.encode(unauthorized))
+        assert !unknown.ok && unknown.message.contains("eligible open production")
+        assert ws.read_text("items/$id/planning.json")? == book_before
+        let book_root = at_parse(planning_json(ws, id, "{}")?)
+        let book = sj_get(book_root, "planning") ?? .Null
+        assert sj_get_str(book, "current") == .Some("v1")
+        assert sj_book_versions(book).len() == 1
+
+        // A stale adoption revision and a blocked cut are refused without changing the plan.
+        let stale_obj = std.json.object()
+        stale_obj.push("shots", pj_list([pj_str("s1")]))
+        stale_obj.push("revision", pj_str("old-rev"))
+        let stale_req = std.json.object()
+        stale_req.push("kind", pj_str("production"))
+        stale_req.push("plan", full_plan.clone())
+        stale_req.push("adopt", stale_obj.finish())
+        stale_req.push("revision", pj_str(live_rev))
+        let stale = at_call(ws, id, std.json.Value.encode(stale_req.finish()))
+        assert !stale.ok && stale.tag == "conflict" && stale.message == ADOPTION_CHANGED
+
+        let bad_plan = at_parse(r##"{"title":"Cuts","why":"Change","shots":[{"id":"s1","seconds":1.0,"sketch":"","visual":"","line":"","purpose":"Beat"}]}"##)
+        let empty_visual = at_call(ws, id, std.json.Value.encode({
+            let r = std.json.object()
+            r.push("kind", pj_str("production"))
+            r.push("plan", bad_plan)
+            r.finish()
+        }))
+        assert !empty_visual.ok && empty_visual.tag == "conflict"
+        let no_plan = at_call(ws, id, r##"{"kind":"production"}"##)
+        assert !no_plan.ok && no_plan.message == "A production needs a storyboard plan."
+        let unknown_base = at_call(ws, id, r##"{"kind":"production","base":"nope","plan":{"title":"Cuts","why":"Change","shots":[{"id":"s1","seconds":1.0,"sketch":"","visual":"Beat","line":"","purpose":"Beat"}]}}"##)
+        assert !unknown_base.ok && unknown_base.tag == "conflict"
+
+        // Every preflight left the planning book byte for byte unchanged.
+        assert ws.read_text("items/$id/planning.json")? == book_before
+        let after = at_parse(planning_json(ws, id, "{}")?)
+        assert sj_book_versions(sj_get(after, "planning") ?? .Null).len() == 1
+    }
+}
+
+test "prepare_production_film guards pending adoptions, applies approved artwork and records lineage" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Prepare Prod", "", "", "")?
+        let base_film = at_parse(AT_SIMPLE_FILM)
+        let live_rev = at_create_film(ws, id, base_film.clone())?
+        let .Some((_, current_rev)) = prod_live_film(ws, id)? else {
+            assert false
+            return
+        }
+        assert current_rev == live_rev
+        at_seed_planning(ws, id, doc.created, [at_version("v1", "", at_plan([
+            at_shot("s1", 1.0, "", .None),
+            at_shot("s2", 1.0, "", .None),
+            at_shot("s3", 1.0, "", .None),
+        ]))], "v1")?
+        let plan_before = ws.read_text("items/$id/planning.json")?
+
+        let png = at_png(40, 40)
+        let digest = style_sha256_hex(png.view_of())
+        let asset = style_asset_path(digest, "png")
+        ws.mkdir("items/$id/history/compositions/assets")?
+        ws.write_bytes("items/$id/$asset", png)?
+        let missing = "history/compositions/assets/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.png"
+        let production_plan = at_plan([
+            at_shot("s1", 1.0, "", .Some(at_frame("#101943", [at_image_layer("art", asset.clone(), 80.0, 45.0, 40.0, 40.0)]))),
+            at_shot("s2", 1.0, "", .Some(at_frame("#202020", [at_image_layer("art", missing, 80.0, 45.0, 40.0, 40.0)]))),
+            at_shot("s3", 1.0, "", .None),
+        ])
+        at_feedback(ws, id, "prod-old", "Master.mp4", production_plan.clone(), ["s1"], live_rev, true)?
+        at_feedback(ws, id, "prod-1", "Master.mp4", production_plan.clone(), ["s1"], live_rev, true)?
+
+        let changed = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":45,"background":"#abcdef","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+
+        // A film without feedbackId cannot bypass the pending adoption through the real store.
+        let no_fb = std.json.object()
+        no_fb.push("revision", pj_str(live_rev))
+        no_fb.push("film", changed.clone())
+        let bypass = at_comp_call(ws, id, no_fb.finish())
+        assert !bypass.ok && bypass.tag == "denied"
+        assert bypass.message == "This request applies only cuts s1. Compose the whole film with film and feedbackId prod-1 instead of a film without feedbackId."
+
+        // A patch or command cannot bypass it either, even naming another feedback.
+        let patch = std.json.object()
+        patch.push("revision", pj_str(live_rev))
+        patch.push("patch", at_obj("range", at_obj("from", pj_u64(0))))
+        let patch_bad = at_comp_call(ws, id, patch.finish())
+        assert !patch_bad.ok && patch_bad.tag == "denied"
+        assert patch_bad.message == "This request applies only cuts s1. Compose the whole film with film and feedbackId prod-1 instead of a patch or command."
+        let command = std.json.object()
+        command.push("revision", pj_str(live_rev))
+        command.push("feedbackId", pj_str("other-feedback"))
+        command.push("command", at_obj("kind", pj_str("split")))
+        let command_bad = at_comp_call(ws, id, command.finish())
+        assert !command_bad.ok && command_bad.tag == "denied"
+        assert command_bad.message.contains("feedbackId prod-1") && command_bad.message.contains("a patch or command")
+
+        // Naming a different or fake feedback for a film is refused too.
+        let other_fb = std.json.object()
+        other_fb.push("revision", pj_str(live_rev))
+        other_fb.push("feedbackId", pj_str("prod-old"))
+        other_fb.push("film", changed.clone())
+        let other = at_comp_call(ws, id, other_fb.finish())
+        assert !other.ok && other.tag == "denied"
+        assert other.message.contains("feedbackId prod-1")
+
+        // The caller's revision must be the exact live revision.
+        let stale = std.json.object()
+        stale.push("revision", pj_str("old-revision"))
+        stale.push("feedbackId", pj_str("prod-1"))
+        stale.push("film", changed.clone())
+        let stale_reply = at_comp_call(ws, id, stale.finish())
+        assert !stale_reply.ok && stale_reply.tag == "stale"
+        assert stale_reply.message == "old-revision>$live_rev"
+
+        // Kept scenes, music and format stay untouched.
+        let bad_kept = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":45,"background":"#abcdef","layers":[]},{"id":"s2","frames":30,"background":"#999999","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        let kept_req = std.json.object()
+        kept_req.push("revision", pj_str(live_rev))
+        kept_req.push("feedbackId", pj_str("prod-1"))
+        kept_req.push("film", bad_kept)
+        let kept = at_comp_call(ws, id, kept_req.finish())
+        assert !kept.ok && kept.tag == "denied"
+        assert kept.message == "This request applies only cuts s1. Keep scenes s2–s3 and the music exactly as they are."
+
+        // A matching film goes through compose_json: approved artwork is applied, fake provenance
+        // is discarded, and the store commits lineage under its lock.
+        let good = std.json.object()
+        good.push("revision", pj_str(live_rev))
+        good.push("feedbackId", pj_str("prod-1"))
+        good.push("productionAdoption", at_obj("feedbackId", pj_str("fake")))
+        good.push("adoptionProvenance", at_obj("feedbackId", pj_str("fake")))
+        good.push("film", changed.clone())
+        let good_req = std.json.Value.encode(good.finish())
+        let saved = at_parse(compose_json(ws, id, good_req)?)
+        let new_rev = sj_get_str(sj_get(saved, "updated") ?? .Null, "revision") ?? ""
+        assert !new_rev.is_empty() && new_rev != live_rev
+        let resized = sj_get(saved, "resizedArtwork") ?? .Null
+        assert resized.is_array() && resized.len() == 0
+        let .Some((after_first, live_after)) = prod_live_film(ws, id)? else {
+            assert false
+            return
+        }
+        assert live_after == new_rev
+        let adj_scenes = sj_scenes(after_first)
+        assert sj_get_str(adj_scenes[0], "background") == .Some("#101943")
+        let layers0 = sj_get(adj_scenes[0], "layers") ?? .Null
+        assert layers0.len() == 1
+        assert sj_get_str((layers0.at(0) ?? .Null).clone(), "src") == .Some(asset.clone())
+        assert sj_get_str(adj_scenes[1], "background") == .Some("#222222")
+        assert sj_get_str(adj_scenes[2], "background") == .Some("#333333")
+        // Preparation never touches the planning book.
+        assert ws.read_text("items/$id/planning.json")? == plan_before
+        // Only verified provenance was committed; the supplied fake ids were discarded.
+        assert ws.exists(adopt_lineage_rel(ws, id))?
+        let entries = adopt_lineage_entry_list(ws, id)
+        assert entries.len() == 1
+        let entry = entries[0].clone()
+        assert sj_str_is(entry, "revision", new_rev)
+        assert sj_get_str(entry, "feedbackId") == .Some("prod-1")
+        assert sj_get_str(entry, "output") == .Some("Master.mp4")
+        assert sj_str_is(entry, "previous", live_rev)
+        assert sj_str_is(entry, "checkedRevision", live_rev)
+        assert adopt_chain_reaches(ws, id, new_rev.clone(), live_rev.clone(), "prod-1", "Master.mp4")
+        assert !adopt_chain_reaches(ws, id, "arbitrary-rev", live_rev.clone(), "prod-1", "Master.mp4")
+        assert !adopt_chain_reaches(ws, id, new_rev.clone(), "wrong-checked", "prod-1", "Master.mp4")
+        assert !adopt_chain_reaches(ws, id, new_rev.clone(), live_rev.clone(), "other-prod", "Master.mp4")
+
+        // A second save continues along this production's verified previous chain; the adopted
+        // scene can change again through the real compose path.
+        let first_scene = pj_set(adj_scenes[0].clone(), "frames", pj_u64(60))
+        let second_scenes: Vec<std.json.Value> = []
+        second_scenes.push(first_scene)
+        second_scenes.push(adj_scenes[1].clone())
+        second_scenes.push(adj_scenes[2].clone())
+        let second_film = pj_set(after_first.clone(), "scenes", pj_list(second_scenes))
+        let req2 = std.json.object()
+        req2.push("revision", pj_str(new_rev))
+        req2.push("feedbackId", pj_str("prod-1"))
+        req2.push("film", second_film)
+        let saved2 = at_parse(compose_json(ws, id, std.json.Value.encode(req2.finish()))?)
+        let rev2 = sj_get_str(sj_get(saved2, "updated") ?? .Null, "revision") ?? ""
+        assert !rev2.is_empty() && rev2 != new_rev
+        let .Some((after_second, live_second)) = prod_live_film(ws, id)? else {
+            assert false
+            return
+        }
+        assert live_second == rev2
+        assert sj_get_f64(sj_scenes(after_second)[0], "frames") == .Some(60.0)
+        let entries2 = adopt_lineage_entry_list(ws, id)
+        assert entries2.len() == 2
+        assert sj_str_is(entries2[1], "previous", new_rev)
+        assert sj_str_is(entries2[1], "checkedRevision", live_rev)
+
+        // A previous pointer alone cannot authorize continuation across a different root.
+        let wrong_root = pj_set(entries2[0], "checkedRevision", pj_str("unrelated"))
+        let broken = at_obj("entries", pj_list([wrong_root, entries2[1].clone()]))
+        ws.write_text(adopt_lineage_rel(ws, id), std.json.Value.encode(broken))?
+        let continuation = std.json.object()
+        continuation.push("revision", pj_str(rev2))
+        continuation.push("feedbackId", pj_str("prod-1"))
+        continuation.push("film", after_first.clone())
+        let broken_reply = at_comp_call(ws, id, continuation.finish())
+        assert broken_reply.tag == "stale" && broken_reply.message == "$live_rev>$rev2"
+
+        // A stale caller revision is refused even after lineage was recorded.
+        let stale_again = std.json.object()
+        stale_again.push("revision", pj_str(new_rev))
+        stale_again.push("feedbackId", pj_str("prod-1"))
+        stale_again.push("film", after_first.clone())
+        let stale_reply2 = at_comp_call(ws, id, stale_again.finish())
+        assert !stale_reply2.ok && stale_reply2.tag == "stale"
+        assert stale_reply2.message == "$new_rev>$rev2"
+
+        // An ordinary production (no adopt) applies approved artwork by clip identity.
+        let (ord_id, _) = create_item(ws, "Ordinary Production", "", "", "")?
+        ws.mkdir("items/$ord_id/history/compositions/assets")?
+        ws.write_bytes("items/$ord_id/$asset", png.clone())?
+        let ord_film = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":15,"background":"#111111","layers":[],"clip":{"id":"s1","from":0,"until":15}},{"id":"s1-2","frames":15,"background":"#111111","layers":[],"clip":{"id":"s1","from":15,"until":30}},{"id":"s2","frames":30,"background":"#222222","layers":[]}]}"##)
+        let ord_rev = at_create_film(ws, ord_id, ord_film.clone())?
+        let ord_plan = at_plan([
+            at_shot("s1", 1.0, "", .Some(at_frame("#334455", [at_image_layer("art", asset.clone(), 80.0, 45.0, 40.0, 40.0)]))),
+            at_shot("s2", 1.0, "", .None),
+        ])
+        at_feedback(ws, ord_id, "prod-ord", "Master.mp4", ord_plan, [], ord_rev, false)?
+        let ord_req = std.json.object()
+        ord_req.push("revision", pj_str(ord_rev))
+        ord_req.push("feedbackId", pj_str("prod-ord"))
+        ord_req.push("film", ord_film)
+        let ord_saved = at_parse(compose_json(ws, ord_id, std.json.Value.encode(ord_req.finish()))?)
+        let ord_resized = sj_get(ord_saved, "resizedArtwork") ?? .Null
+        assert ord_resized.is_array() && ord_resized.len() == 0
+        let .Some((ord_after, _)) = prod_live_film(ws, ord_id)? else {
+            assert false
+            return
+        }
+        let ord_scenes = sj_scenes(ord_after)
+        // Both pieces of the split clip receive the approved artwork.
+        assert sj_get_str(ord_scenes[0], "background") == .Some("#334455")
+        assert sj_get_str(ord_scenes[1], "background") == .Some("#334455")
+        assert (sj_get(ord_scenes[0], "layers") ?? .Null).len() == 1
+        assert (sj_get(ord_scenes[1], "layers") ?? .Null).len() == 1
+        assert sj_get_str(ord_scenes[2], "background") == .Some("#222222")
+
+        // Requests without writes, or items without a pending adoption, pass through unchanged.
+        let (id2, _) = create_item(ws, "No Adoption", "", "", "")?
+        let rev_id2 = at_create_film(ws, id2, base_film.clone())?
+        let pass = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":30,"background":"#111111","layers":[]},{"id":"s2","frames":30,"background":"#222222","layers":[]},{"id":"s3","frames":30,"background":"#333333","layers":[]}]}"##)
+        let pass_req = std.json.object()
+        pass_req.push("revision", pj_str(rev_id2))
+        pass_req.push("film", pass)
+        let _ = compose_json(ws, id2, std.json.Value.encode(pass_req.finish()))?
+        let .Some((cur2, _)) = prod_live_film(ws, id2)? else {
+            assert false
+            return
+        }
+        let plain = at_obj("revision", pj_str(rev_id2))
+        let unchanged = prepare_production_film(ws, id2, cur2.clone(), plain.clone())?
+        assert unchanged == plain
+        assert prepare_production_film(ws, id2, cur2.clone(), at_parse(r##"{"revision":"x","command":{"kind":"split"}}"##))?.is_object()
+    }
+}
+
+test "prepare_production_film preserves explicit audio and effective scene sound on adopted cuts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Audio Preserve", "", "", "")?
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/old.mp4", "old video")?
+        ws.write_text("items/$id/references/new.mp4", "new video")?
+        ws.write_text("items/$id/references/voice.mp3", "retained voice")?
+        let base_film = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":30,"background":"#111111","layers":[],"video":{"src":"references/old.mp4"},"audio":{"src":"references/voice.mp3"}},{"id":"s2","frames":30,"background":"#222222","layers":[]}]}"##)
+        let live_rev = at_create_film(ws, id, base_film.clone())?
+        at_seed_planning(ws, id, doc.created, [at_version("v1", "", at_plan([
+            at_shot("s1", 1.0, "", .None),
+            at_shot("s2", 1.0, "", .None),
+        ]))], "v1")?
+        let plan = at_plan([
+            at_shot("s1", 1.0, "", .None),
+            at_shot("s2", 1.0, "", .None),
+        ])
+        at_feedback(ws, id, "prod-audio", "Master.mp4", plan, ["s1"], live_rev, true)?
+        let composed = at_parse(r##"{"version":1,"output":"Master.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s1","frames":30,"background":"#abcdef","layers":[],"video":{"src":"references/new.mp4"}},{"id":"s2","frames":30,"background":"#222222","layers":[]}]}"##)
+        let req = std.json.object()
+        req.push("revision", pj_str(live_rev))
+        req.push("feedbackId", pj_str("prod-audio"))
+        req.push("film", composed)
+        let _ = compose_json(ws, id, std.json.Value.encode(req.finish()))?
+        let .Some((after, _)) = prod_live_film(ws, id)? else {
+            assert false
+            return
+        }
+        let s1 = sj_scenes(after)[0].clone()
+        // Explicit voice audio is kept.
+        assert sj_get_str(sj_get(s1, "audio") ?? .Null, "src") == .Some("references/voice.mp3")
+        // The old video's effective sound is retained via clipAudio when video changes.
+        assert sj_get(s1, "clipAudio") == sj_get(sj_scenes(base_film)[0], "video")
+        assert sj_get_str(sj_get(s1, "video") ?? .Null, "src") == .Some("references/new.mp4")
+    }
+}

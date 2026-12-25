@@ -1,0 +1,388 @@
+namespace cutfac.core
+
+/// The first heading and first real paragraph of a README, note, or page text.
+@derive(Eq, Show, std.Json)
+pub struct LearnTextSummary {
+    pub title: Option<str> = .None
+    pub description: str = ""
+}
+
+/// Split on `\n`, keeping empty entries the way JavaScript's split does.
+pub fn learn_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let len = text.len()
+    while at <= len {
+        let nl = std.text.find_sub_in(text, at, len, "\n")
+        let .Some(found) = nl else {
+            out.push(text[at..len].clone())
+            break
+        }
+        out.push(text[at..found].clone())
+        at = found + 1
+    }
+    out
+}
+
+/// The first `n` characters of `text`.
+pub fn learn_take_chars(text: str, n: u64) -> str {
+    if n == 0 { return "" }
+    let at: u64 = 0
+    let count: u64 = 0
+    let len = text.len()
+    while at < len && count < n {
+        let b = text.byte(at)
+        let width: u64 = if b < 0x80 {
+            1
+        } else if b >= 0xF0 {
+            4
+        } else if b >= 0xE0 {
+            3
+        } else if b >= 0xC0 {
+            2
+        } else {
+            1
+        }
+        at += width
+        count += 1
+    }
+    let end = if at > len { len } else { at }
+    text[0..end].clone()
+}
+
+/// Cut `text` to `max_chars` characters, ending with an ellipsis when cut.
+pub fn learn_clip(text: str, max_chars: u64) -> str {
+    if max_chars == 0 { return "" }
+    if std.text.char_count(text) <= max_chars {
+        return text.clone()
+    }
+    let head = learn_take_chars(text, max_chars - 1)
+    let trimmed = head.trim_end().clone()
+    "$trimmed…"
+}
+
+priv fn learn_is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11
+}
+
+/// Collapse runs of ASCII whitespace to one space and trim.
+pub fn learn_collapse_ws(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let pending = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if learn_is_ws_byte(b) {
+            pending = true
+        } else {
+            if pending && out.len() > 0 {
+                out.push_byte(32)
+            }
+            pending = false
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn learn_one_line(text: str) -> str {
+    let line = learn_collapse_ws(text)
+    if line.is_empty() {
+        "Untitled"
+    } else {
+        line
+    }
+}
+
+priv fn learn_remove_md_images(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 1 < s.len() && s.byte(i) == 33 && s.byte(i + 1) == 91 {
+            let close = std.text.find_sub_in(s, i + 2, s.len(), "]")
+            if close is .Some(c) {
+                if c + 1 < s.len() && s.byte(c + 1) == 40 {
+                    let rparen = std.text.find_sub_in(s, c + 2, s.len(), ")")
+                    if rparen is .Some(r) {
+                        i = r + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn learn_unwrap_md_links(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 91 {
+            let close = std.text.find_sub_in(s, i + 1, s.len(), "]")
+            if close is .Some(c) {
+                if c + 1 < s.len() && s.byte(c + 1) == 40 {
+                    let rparen = std.text.find_sub_in(s, c + 2, s.len(), ")")
+                    if rparen is .Some(r) {
+                        let inner = s[(i + 1)..c].clone()
+                        out.push_str(inner)
+                        i = r + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn learn_strip_tags(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 60 {
+            let gt = std.text.find_sub_in(s, i + 1, s.len(), ">")
+            if gt is .Some(g) {
+                i = g + 1
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Markdown inline syntax and HTML tags dropped, whitespace collapsed.
+pub fn learn_plain(markdown: str) -> str {
+    let s = learn_remove_md_images(markdown)
+    let s = learn_unwrap_md_links(s)
+    let s = learn_strip_tags(s)
+    let s = std.text.replace(s, "**", "")
+    let s = std.text.replace(s, "__", "")
+    let s = std.text.replace(s, "`", "")
+    learn_collapse_ws(s)
+}
+
+priv fn learn_strip_front_matter(text: str) -> str {
+    if !text.starts_with("---\n") {
+        return text.clone()
+    }
+    let close = std.text.find_sub_in(text, 4, text.len(), "\n---\n")
+    if close is .Some(at) {
+        text[(at + 5)..text.len()].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn learn_strip_comments(text: str) -> str {
+    let current = text.clone()
+    loop {
+        let start = std.text.find_sub_in(current, 0, current.len(), "<!--")
+        let .Some(s) = start else { break }
+        let close = std.text.find_sub_in(current, s + 4, current.len(), "-->")
+        let .Some(e) = close else { break }
+        let prefix = current[0..s].clone()
+        let suffix = current[(e + 3)..current.len()].clone()
+        current = "$prefix$suffix"
+    }
+    current
+}
+
+priv fn learn_heading_title(body: str) -> Option<str> {
+    for line in learn_split_lines(body) {
+        if line.len() >= 3 && line.byte(0) == 35 && line.byte(1) == 32 {
+            let rest = line[2..line.len()].trim().clone()
+            if rest.is_empty() { continue }
+            let end_init = rest.len()
+            let mut_end = end_init
+            while mut_end > 0 && rest.byte(mut_end - 1) == 35 {
+                mut_end -= 1
+            }
+            let raw = rest[0..mut_end].trim().clone()
+            let title = learn_plain(raw)
+            if !title.is_empty() {
+                return .Some(title)
+            }
+        }
+    }
+    .None
+}
+
+priv fn learn_is_setext_underline(block: str) -> bool {
+    let nl = std.text.find_sub_in(block, 0, block.len(), "\n")
+    let .Some(_) = nl else { return false }
+    let last_start = block.rfind("\n") ?? 0
+    let tail = block[(last_start + 1)..block.len()].trim_end().clone()
+    if tail.is_empty() { return false }
+    let first = tail.byte(0)
+    if first != 45 && first != 61 { return false }
+    let i: u64 = 0
+    while i < tail.len() {
+        if tail.byte(i) != first { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn learn_is_paragraph_block(block: str) -> bool {
+    let trimmed = block.trim().clone()
+    if trimmed.is_empty() { return false }
+    if trimmed.starts_with("#") || trimmed.starts_with("<") || trimmed.starts_with("![") ||
+        trimmed.starts_with("[![") || trimmed.starts_with("```") || trimmed.starts_with("~~~") ||
+        trimmed.starts_with("|") || trimmed.starts_with("---") || trimmed.starts_with("===") ||
+        trimmed.starts_with("* * *") {
+        return false
+    }
+    if learn_is_setext_underline(trimmed) { return false }
+    !learn_plain(trimmed).is_empty()
+}
+
+priv fn learn_split_blocks(body: str) -> Vec<str> {
+    let blocks: Vec<str> = []
+    let current = std.bytes.Bytes.with_capacity(256)
+    let has_line = false
+    for line in learn_split_lines(body) {
+        if line.trim().is_empty() {
+            if has_line {
+                blocks.push(current.to_str() ?? "")
+                current.clear()
+                has_line = false
+            }
+        } else {
+            if has_line {
+                current.push_byte(10)
+            }
+            current.push_str(line)
+            has_line = true
+        }
+    }
+    if has_line {
+        blocks.push(current.to_str() ?? "")
+    }
+    blocks
+}
+
+priv fn learn_unquote_block(block: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(block.len())
+    let first = true
+    for line in learn_split_lines(block) {
+        if !first {
+            out.push_byte(10)
+        }
+        first = false
+        if line.starts_with(">") {
+            let rest = line[1..line.len()].clone()
+            if rest.starts_with(" ") || rest.starts_with("\t") {
+                out.push_str(rest[1..rest.len()].clone())
+            } else {
+                out.push_str(rest)
+            }
+        } else {
+            out.push_str(line)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn learn_summarize(markdown: str) -> LearnTextSummary {
+    let body = learn_strip_front_matter(markdown)
+    let body = learn_strip_comments(body)
+    let title = learn_heading_title(body)
+    let blocks = learn_split_blocks(body)
+    let description = ""
+    for block in blocks {
+        if learn_is_paragraph_block(block) {
+            let plain = learn_plain(learn_unquote_block(block.trim().clone()))
+            description = learn_clip(plain, 500)
+            break
+        }
+    }
+    LearnTextSummary { title, description }
+}
+
+/// The first sentence of a description, trimmed to store listing length.
+pub fn learn_first_sentence(text: str) -> str {
+    let line = ""
+    for candidate in learn_split_lines(text) {
+        let trimmed = candidate.trim()
+        if !trimmed.is_empty() {
+            line = trimmed.clone()
+            break
+        }
+    }
+    if line.is_empty() { return "" }
+    let bytes = line
+    let cut: Option<u64> = .None
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes.byte(i)
+        if b == 46 || b == 33 || b == 63 {
+            let next = i + 1
+            if next >= bytes.len() || learn_is_ws_byte(bytes.byte(next)) {
+                cut = .Some(next)
+                break
+            }
+        }
+        i += 1
+    }
+    let sentence = match cut {
+        .Some(end) => bytes[0..end].clone()
+        .None => line.clone()
+    }
+    if std.text.char_count(sentence) > 160 {
+        let head = learn_take_chars(sentence, 157).trim_end().clone()
+        "$head…"
+    } else {
+        sentence
+    }
+}
+
+/// "Duolingo: Language Lessons" -> "Duolingo"; store titles often append a tagline.
+pub fn learn_short_name(name: str) -> str {
+    let best: Option<u64> = .None
+    let i: u64 = 1
+    while i < name.len() {
+        let b = name.byte(i)
+        let mut_cut = false
+        if b == 58 {
+            // ':' followed by whitespace
+            if i + 1 < name.len() && learn_is_ws_byte(name.byte(i + 1)) {
+                mut_cut = true
+            }
+        } else if b == 45 || b == 124 {
+            if learn_is_ws_byte(name.byte(i - 1)) && i + 1 < name.len() &&
+                learn_is_ws_byte(name.byte(i + 1)) {
+                mut_cut = true
+            }
+        } else if b == 0xE2 && i + 2 < name.len() && name.byte(i + 1) == 0x80 &&
+            (name.byte(i + 2) == 0x93 || name.byte(i + 2) == 0x94) {
+            // en/em dash, usually wrapped in spaces
+            if learn_is_ws_byte(name.byte(i - 1)) {
+                mut_cut = true
+            }
+        }
+        if mut_cut {
+            if best is .None || i < (best ?? i) {
+                best = .Some(i)
+            }
+            break
+        }
+        i += 1
+    }
+    let short = match best {
+        .Some(end) => name[0..end].trim().clone()
+        .None => name.trim().clone()
+    }
+    if short.is_empty() {
+        name.trim().clone()
+    } else {
+        short
+    }
+}

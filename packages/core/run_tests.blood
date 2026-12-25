@@ -1,0 +1,965 @@
+namespace cutfac.core
+
+priv layer RunRejectPublication(move registry: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path == registry {
+            fail std.sys.io(.Denied, registry)
+        }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+// Replace the registry after the first reader has opened its old inode.
+priv layer RunSwapRegistry(move registry: str, move replacement: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        if path == registry && std.sys.Fs.exists(replacement)? {
+            std.sys.Fs.rename(replacement, registry)?
+        }
+        fd
+    }
+    ..
+}
+
+test "concurrent registry replacement cannot turn a forged queued prompt into a trusted run" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-replaced")?
+            let run = queue_run(ws, run_test_req("clip", "original"))?
+            ws.write_text("replacement", ws.read_text(RUN_STORE_FILE)?)?
+            let forged = run_load(ws)?
+            forged.items[0].paused = true
+            forged.items[0].runs[0].input.prompt = "forged"
+            run_save(ws, forged)?
+            let registry = ws.checked_path(RUN_STORE_FILE)?
+            let replacement = ws.checked_path("replacement")?
+            let stale = provide { RunSwapRegistry(registry, replacement) } { try continue_runs(ws, "clip") }
+            assert stale is .Err(WorkspaceError.Io { .. })
+            let .Some(job) = claim_run(ws)? else { assert false; return }
+            assert job.run.id == run.id && job.input.prompt == "original"
+        }
+    }
+}
+
+test "failed claim publication leaves the original queue claimable" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-retry")?
+            let run = queue_run(ws, run_test_req("clip", "retry"))?
+            let registry = ws.checked_path(RUN_STORE_FILE)?
+            let rejected = provide { RunRejectPublication(registry) } { try claim_run(ws) }
+            assert rejected is .Err(WorkspaceError.Io { .. })
+            assert claim_run(ws)? is .Some(job) && job.run.id == run.id
+        }
+    }
+}
+
+priv fn run_test_req(item_id: str, prompt: str) -> RunRequest {
+    RunRequest {
+        item: item_id.clone(),
+        prompt: prompt.clone(),
+        agent: .Claude,
+    }
+}
+
+priv fn run_test_ws(root: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = init_workspace(root, "Run Tests", "claude")?
+    let ws = open_workspace(root)?
+    ws
+}
+
+priv fn run_test_expect_err(ws: Workspace, item_id: str, run_id: str) -> bool needs { std.sys.Fs } {
+    let res = try guard_run_write(ws, item_id, run_id.clone())
+    res.is_err()
+}
+
+priv fn run_test_lock_rejected(
+    ws: Workspace,
+    item_id: str,
+    run_id: str,
+    feedback_id: str,
+) -> bool needs { std.sys.Fs } {
+    let res = try lock_run_write(ws, item_id, run_id, feedback_id)
+    match res {
+        .Err(_) => true,
+        .Ok(fence) => {
+            unlock_edit(move fence)
+            false
+        }
+    }
+}
+
+test "scoped claim admits only listed FIFO heads and respects pauses" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-scoped")?
+            let a = queue_run(ws, run_test_req("a", "first"))?
+            let later = queue_run(ws, run_test_req("a", "later"))?
+            let b = queue_run(ws, run_test_req("b", "other"))?
+            let next = queue_run(ws, run_test_req("b", "after failure"))?
+            assert claim_authorized_run(ws, [])?.is_none()
+            assert claim_authorized_run(ws, [later.id.clone()])?.is_none()
+            let selected = claim_authorized_run(ws, [b.id.clone()])?
+            assert selected is .Some(job) && job.run.id == b.id
+            assert run_history(ws, "a")?[0].status == "queued"
+            record_run_event(ws, "b", b.id, "failed", "failed", "")?
+            assert claim_authorized_run(ws, [next.id.clone()])?.is_none()
+            assert claim_run(ws)? is .Some(first) && first.run.id == a.id
+            continue_runs(ws, "b")?
+            assert claim_authorized_run(ws, [next.id.clone()])? is .Some(last) && last.run.id == next.id
+        }
+    }
+}
+
+test "run queue is FIFO per item, one active per item, and keeps item state untouched" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-fifo")?
+            let req = run_test_req("clip-a", "make it punchy")
+            let r1 = queue_run(ws, req)?
+            let r2 = queue_run(ws, run_test_req("clip-a", "second"))?
+            let r3 = queue_run(ws, run_test_req("clip-b", "other item"))?
+            assert r1.id != r2.id && r2.id != r3.id && r1.id != r3.id
+            assert r1.status == "queued"
+            assert !(ws.exists("items/clip-a/item.yaml")?)
+            assert run_history(ws, "clip-a")?.len() == 2
+            assert run_events(ws, "clip-a", 0)?.is_empty()
+
+            let j1 = claim_run(ws)?
+            assert j1 is .Some(a) && a.run.id == r1.id && a.input.prompt == "make it punchy"
+            // same item's next run is blocked while r1 is active; clip-b is still claimable
+            let j2 = claim_run(ws)?
+            assert j2 is .Some(b) && b.run.id == r3.id && b.run.item == "clip-b"
+
+            let ev = run_events(ws, "clip-a", 0)?
+            assert ev.len() == 1
+            assert ev[0].seq == 1 && ev[0].kind == "started" && ev[0].run_id == r1.id
+
+            record_run_event(ws, "clip-a", r1.id.clone(), "text", "hel", "")?
+            record_run_event(ws, "clip-a", r1.id.clone(), "text", "lo", "")?
+            record_run_event(ws, "clip-a", r1.id.clone(), "done", "", "")?
+            let hist = run_history(ws, "clip-a")?
+            assert hist[0].status == "done"
+            assert hist[0].reply == "hello"
+            assert hist[1].status == "queued"
+
+            // done releases the item so the next queued request claims without continue
+            let j3 = claim_run(ws)?
+            assert j3 is .Some(c) && c.run.id == r2.id
+            assert run_history(ws, "clip-b")?[0].status == "running"
+            // no fourth run exists
+            assert claim_run(ws)?.is_none()
+        }
+    }
+}
+
+test "run ids are unique across subjects including synthetic import names" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-ids")?
+            let a = queue_run(ws, run_test_req("import-1a2b3c4d", "brief"))?
+            let b = queue_run(ws, run_test_req("import-1a2b3c4d", "reply"))?
+            let c = queue_run(ws, run_test_req("normal", "edit"))?
+            assert a.id != b.id && b.id != c.id && a.id != c.id
+            assert run_history(ws, "import-1a2b3c4d")?.len() == 2
+            assert !(ws.exists("items/import-1a2b3c4d/item.yaml")?)
+            let job = claim_run(ws)?
+            assert job is .Some(j) && j.run.id == a.id && j.run.item == "import-1a2b3c4d"
+        }
+    }
+}
+
+test "request_key is idempotent and reword updates only queued prompts" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-reword")?
+            let mut_req = run_test_req("clip", "old words")
+            mut_req.request_key = "req-1"
+            let first = queue_run(ws, mut_req)?
+            let dup = queue_run(ws, RunRequest {
+                item: "clip",
+                prompt: "different",
+                agent: .Claude,
+                request_key: "req-1",
+            })?
+            assert dup.id == first.id
+            assert run_history(ws, "clip")?.len() == 1
+            assert run_history(ws, "clip")?[0].status == "queued"
+
+            reword_run(ws, "clip", first.id.clone(), "new words")?
+            let claimed = claim_run(ws)?
+            assert claimed is .Some(j) && j.input.prompt == "new words" && j.run.id == first.id
+
+            let rejected = try reword_run(ws, "clip", first.id.clone(), "too late")
+            assert rejected.is_err()
+            let empty_rejected = try reword_run(ws, "clip", first.id.clone(), "   ")
+            assert empty_rejected.is_err()
+        }
+    }
+}
+
+test "run failure and stop pause the queued line until continue_runs" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-pause")?
+            let r1 = queue_run(ws, run_test_req("clip", "one"))?
+            let r2 = queue_run(ws, run_test_req("clip", "two"))?
+            let j1 = claim_run(ws)?
+            assert j1 is .Some(j) && j.run.id == r1.id
+
+            record_run_event(ws, "clip", r1.id.clone(), "failed", "boom", "")?
+            let hist = run_history(ws, "clip")?
+            assert hist[0].status == "failed" && hist[0].error == "boom"
+            assert hist[1].status == "queued"
+            // queued run waits after failure
+            assert claim_run(ws)?.is_none()
+            let ev = run_events(ws, "clip", 0)?
+            let last = ev[ev.len() - 1]
+            assert last.kind == "failed" && last.text == "boom"
+
+            continue_runs(ws, "clip")?
+            let j2 = claim_run(ws)?
+            assert j2 is .Some(j) && j.run.id == r2.id
+
+            record_run_event(ws, "clip", r2.id.clone(), "stopped", "user stop", "")?
+            assert claim_run(ws)?.is_none()
+            continue_runs(ws, "clip")?
+            // no queued left
+            assert claim_run(ws)?.is_none()
+            // continue is harmless for an unknown item
+            continue_runs(ws, "missing")?
+        }
+    }
+}
+
+test "stale admission rejects old run events and keeps the newer run running" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-stale")?
+            let old = queue_run(ws, run_test_req("clip", "old"))?
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == old.id
+            record_run_event(ws, "clip", old.id.clone(), "failed", "first failed", "")?
+            continue_runs(ws, "clip")?
+            let fresh = queue_run(ws, run_test_req("clip", "new"))?
+            let j2 = claim_run(ws)?
+            assert j2 is .Some(b) && b.run.id == fresh.id
+
+            // replaying the old run's done/failed/stopped must not touch or release the new owner
+            let stale_done = try record_run_event(ws, "clip", old.id.clone(), "done", "late", "")
+            assert stale_done.is_err()
+            let stale_text = try record_run_event(ws, "clip", old.id.clone(), "text", "late", "")
+            assert stale_text.is_err()
+            let hist = run_history(ws, "clip")?
+            assert hist[0].status == "failed" && hist[0].reply == ""
+            assert hist[1].status == "running" && hist[1].reply == ""
+            // guard still accepts the current owner and rejects the old one
+            guard_run_write(ws, "clip", fresh.id.clone())?
+            assert run_test_expect_err(ws, "clip", old.id.clone())
+        }
+    }
+}
+
+test "cancel immediately fences writes, delivers one cancel control, and settles idempotently" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-cancel")?
+            let r = queue_run(ws, run_test_req("clip", "edit"))?
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == r.id
+            steer_run(ws, "clip", r.id.clone(), "be quick")?
+            cancel_run(ws, "clip", r.id.clone())?
+            // status is stopped and writes are fenced before the pump notices
+            let hist = run_history(ws, "clip")?
+            assert hist[0].status == "stopped"
+            assert run_test_expect_err(ws, "clip", r.id.clone())
+            let fenced = try record_run_event(ws, "clip", r.id.clone(), "text", "late output", "")
+            assert fenced.is_err()
+            // steering/answers cannot attach after cancel
+            let steer_after = try steer_run(ws, "clip", r.id.clone(), "still there?")
+            assert steer_after.is_err()
+
+            // the stale steer was dropped; only one cancel action is fresh
+            let actions = take_actions(ws, "clip", r.id.clone())?
+            assert actions.len() == 1
+            assert actions[0].kind == "cancel" && actions[0].text == ""
+            let again = take_actions(ws, "clip", r.id.clone())?
+            assert again.is_empty()
+            // repeated cancel does not duplicate the control or event
+            cancel_run(ws, "clip", r.id.clone())?
+            let ev_before = run_events(ws, "clip", 0)?
+            assert ev_before[ev_before.len() - 1].kind == "stopped"
+            // pump settles idempotently with done or stopped after cancellation
+            record_run_event(ws, "clip", r.id.clone(), "done", "finished anyway", "")?
+            let hist2 = run_history(ws, "clip")?
+            assert hist2[0].status == "stopped" && hist2[0].reply == ""
+            let ev_after = run_events(ws, "clip", 0)?
+            assert ev_after.len() == ev_before.len()
+            // settled old owner is stale
+            let take_old = try take_actions(ws, "clip", r.id.clone())
+            assert take_old.is_err()
+        }
+    }
+}
+
+test "cancellation vs old owner: next run waits for continue and old terminal cannot release it" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-cancel-next")?
+            let old = queue_run(ws, run_test_req("clip", "old"))?
+            let next = queue_run(ws, run_test_req("clip", "next"))?
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == old.id
+            cancel_run(ws, "clip", old.id.clone())?
+            // canceled slot still blocks until settled
+            assert claim_run(ws)?.is_none()
+            // pump consumes cancel and settles
+            let actions = take_actions(ws, "clip", old.id.clone())?
+            assert actions.len() == 1 && actions[0].kind == "cancel"
+            record_run_event(ws, "clip", old.id.clone(), "stopped", "", "")?
+            // stopped pauses the line; wait for continue
+            assert claim_run(ws)?.is_none()
+            continue_runs(ws, "clip")?
+            let j2 = claim_run(ws)?
+            assert j2 is .Some(b) && b.run.id == next.id
+            // now the old owner is stale: a late terminal cannot release the newer active run
+            let late = try record_run_event(ws, "clip", old.id.clone(), "done", "late", "")
+            assert late.is_err()
+            let hist = run_history(ws, "clip")?
+            assert hist[0].status == "stopped"
+            assert hist[1].status == "running"
+            assert run_events(ws, "clip", 0)?[run_events(ws, "clip", 0)?.len() - 1].run_id == next.id
+            let stale_take = try take_actions(ws, "clip", old.id.clone())
+            assert stale_take.is_err()
+        }
+    }
+}
+
+test "canceling a queued run stops it without pausing or blocking the active run" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-cancel-queued")?
+            let first = queue_run(ws, run_test_req("clip", "one"))?
+            let second = queue_run(ws, run_test_req("clip", "two"))?
+            let third = queue_run(ws, run_test_req("clip", "three"))?
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == first.id
+            cancel_run(ws, "clip", second.id.clone())?
+            // queued canceled run never claims, first still active, third waits
+            guard_run_write(ws, "clip", first.id.clone())?
+            let hist = run_history(ws, "clip")?
+            assert hist[1].status == "stopped"
+            assert hist[2].status == "queued"
+            record_run_event(ws, "clip", first.id.clone(), "done", "ok", "")?
+            let j2 = claim_run(ws)?
+            assert j2 is .Some(b) && b.run.id == third.id
+        }
+    }
+}
+
+test "pending question and approval answers are delivered exactly once" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-answers")?
+            let r = queue_run(ws, run_test_req("clip", "edit"))?
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == r.id
+
+            record_run_event(ws, "clip", r.id.clone(), "question", "Use which font?", "q-1")?
+            let hist = run_history(ws, "clip")?
+            assert hist[0].status == "waiting"
+            assert hist[0].pending_id == "q-1" && hist[0].pending_kind == "question"
+            assert hist[0].pending_text == "Use which font?"
+            // wrong request id and empty steering-like answer are rejected
+            let wrong = try answer_run(ws, "clip", r.id.clone(), "q-2", "Inter", false)
+            assert wrong.is_err()
+            answer_run(ws, "clip", r.id.clone(), "q-1", "Inter", false)?
+            // duplicate answers never queue a second control
+            answer_run(ws, "clip", r.id.clone(), "q-1", "Mono", false)?
+            let actions = take_actions(ws, "clip", r.id.clone())?
+            assert actions.len() == 1
+            assert actions[0].kind == "answer" && actions[0].text == "Inter" &&
+                actions[0].request_id == "q-1" && !actions[0].allow
+            assert take_actions(ws, "clip", r.id.clone())?.is_empty()
+            // answer stays pending until the pump records answered
+            assert run_history(ws, "clip")?[0].pending_id == "q-1"
+            record_run_event(ws, "clip", r.id.clone(), "answered", "Inter", "q-1")?
+            let hist2 = run_history(ws, "clip")?
+            assert hist2[0].pending_id == "" && hist2[0].status == "running"
+
+            record_run_event(ws, "clip", r.id.clone(), "approval", "Run command?", "a-1")?
+            assert run_history(ws, "clip")?[0].status == "waiting"
+            answer_run(ws, "clip", r.id.clone(), "a-1", "", true)?
+            let actions2 = take_actions(ws, "clip", r.id.clone())?
+            assert actions2.len() == 1
+            assert actions2[0].kind == "answer" && actions2[0].allow &&
+                actions2[0].request_id == "a-1"
+            // duplicate is a no-op, not an error, before answered is recorded
+            answer_run(ws, "clip", r.id.clone(), "a-1", "", true)?
+            assert take_actions(ws, "clip", r.id.clone())?.is_empty()
+            record_run_event(ws, "clip", r.id.clone(), "answered", "", "a-1")?
+            let repeated_answered = try record_run_event(
+                ws,
+                "clip",
+                r.id.clone(),
+                "answered",
+                "",
+                "a-1",
+            )
+            assert repeated_answered.is_err()
+        }
+    }
+}
+
+test "run write fences enforce active owner, feedback, read_only, queued and standalone rules" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-fence")?
+            // standalone writes are allowed on an item with no active run
+            guard_run_write(ws, "clip", "")?
+
+            let ro = queue_run(ws, RunRequest {
+                item: "clip",
+                prompt: "look only",
+                agent: .Claude,
+                feedback: "fb-ro",
+                read_only: true,
+            })?
+            let queued_fence = run_test_lock_rejected(ws, "clip", ro.id.clone(), "")
+            assert queued_fence
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == ro.id
+            // read-only active run rejects its own token and standalone writes
+            assert run_test_expect_err(ws, "clip", ro.id.clone())
+            assert run_test_expect_err(ws, "clip", "")
+            record_run_event(ws, "clip", ro.id.clone(), "done", "read", "")?
+
+            let rw = queue_run(ws, RunRequest {
+                item: "clip",
+                prompt: "edit",
+                agent: .Claude,
+                feedback: "fb-rw",
+            })?
+            let j2 = claim_run(ws)?
+            assert j2 is .Some(b) && b.run.id == rw.id
+            // wrong feedback id is rejected and releases the held lock
+            let wrong_fb = run_test_lock_rejected(ws, "clip", rw.id.clone(), "fb-other")
+            assert wrong_fb
+            // lock was released on failure, so a valid fence can be acquired immediately
+            let fence = lock_run_write(ws, "clip", rw.id.clone(), "fb-rw")?
+            unlock_edit(move fence)
+            guard_run_write(ws, "clip", rw.id.clone())?
+            // while the run is active, standalone writes are excluded
+            let standalone = try guard_run_write(ws, "clip", "")
+            assert standalone.is_err()
+            record_run_event(ws, "clip", rw.id.clone(), "done", "done", "")?
+            // after done the token is stale and standalone is allowed again
+            assert run_test_expect_err(ws, "clip", rw.id.clone())
+            guard_run_write(ws, "clip", "")?
+            // empty-item standalone is allowed and does not create state
+            guard_run_write(ws, "no-runs-here", "")?
+
+            // standalone write naming a feedback with a queued run is refused before claim
+            let q = queue_run(ws, RunRequest {
+                item: "clip",
+                prompt: "queued owner",
+                agent: .Claude,
+                feedback: "fb-queued",
+            })?
+            let queued_fb_fence = run_test_lock_rejected(ws, "clip", "", "fb-queued")
+            assert queued_fb_fence
+            // an unrelated manual feedback is still writable by a standalone caller
+            let manual_fence = lock_run_write(ws, "clip", "", "fb-manual")?
+            unlock_edit(move manual_fence)
+            cancel_run(ws, "clip", q.id.clone())?
+        }
+    }
+}
+
+test "dead-host recovery stops running runs, pauses items, and releases canceled slots" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-recover")?
+            let live = queue_run(ws, run_test_req("live", "a"))?
+            let dead = queue_run(ws, run_test_req("dead", "b"))?
+            let dead_cancel = queue_run(ws, run_test_req("dead-cancel", "c"))?
+            let _waiting = queue_run(ws, run_test_req("dead", "next"))?
+            let j = claim_run(ws)?
+            assert j is .Some(x) && x.run.id == live.id
+            let j2 = claim_run(ws)?
+            assert j2 is .Some(x) && x.run.id == dead.id
+            let j3 = claim_run(ws)?
+            assert j3 is .Some(x) && x.run.id == dead_cancel.id
+            cancel_run(ws, "dead-cancel", dead_cancel.id.clone())?
+
+            // rewrite only the recorded host pids to a synthetic dead pid (0)
+            let store = run_load(ws)?
+            let edited = RunStore {
+                version: store.version,
+                next_id: store.next_id,
+                next_order: store.next_order,
+                items: store.items.clone(),
+            }
+            let i: u64 = 0
+            while i < edited.items.len() {
+                if edited.items[i].item != "live" {
+                    let k: u64 = 0
+                    while k < edited.items[i].runs.len() {
+                        edited.items[i].runs[k].host = 0
+                        k += 1
+                    }
+                }
+                i += 1
+            }
+            run_save(ws, edited)?
+
+            let recovered = recover_runs(ws)?
+            assert recovered == 2
+            let dead_hist = run_history(ws, "dead")?
+            assert dead_hist[0].status == "stopped"
+            assert dead_hist[0].error == "Host process ended"
+            assert dead_hist[1].status == "queued"
+            // recovered failure pauses the queued next run until continue
+            assert claim_run(ws)?.is_none()
+
+            let cancel_hist = run_history(ws, "dead-cancel")?
+            assert cancel_hist[0].status == "stopped"
+            // canceled dead slot is released even before continue, but paused so still no claim gap
+            let live_hist = run_history(ws, "live")?
+            assert live_hist[0].status == "running"
+            guard_run_write(ws, "live", live.id.clone())?
+
+            // dead host's late event cannot resurrect the recovered run
+            let late = try record_run_event(ws, "dead", dead.id.clone(), "done", "zombie", "")
+            assert late.is_err()
+            // stable on second recovery pass
+            assert recover_runs(ws)? == 0
+        }
+    }
+}
+
+test "corrupt or inconsistent run state fails closed and is never overwritten" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-corrupt")?
+            ws.write_text(RUN_STORE_FILE, "{not json")?
+            let corrupt_read = try run_history(ws, "clip")
+            assert corrupt_read.is_err()
+            let corrupt_queue = try queue_run(ws, run_test_req("clip", "x"))
+            assert corrupt_queue.is_err()
+            // bad state is not overwritten or reset
+            assert ws.read_text(RUN_STORE_FILE)? == "{not json"
+
+            ws.write_text(RUN_STORE_FILE, "{}")?
+            let empty_obj = try run_history(ws, "clip")
+            assert empty_obj.is_err()
+
+            // valid JSON with inconsistent state (running run with no active owner) fails closed
+            let run_a = AgentRun {
+                id: "run-a",
+                item: "clip",
+                feedback: "",
+                agent: "claude",
+                status: "running",
+                session: "",
+                reply: "",
+                error: "",
+                started_at: 1,
+                ended_at: 0,
+                pending_id: "",
+                pending_kind: "",
+                pending_text: "",
+            }
+            let req = run_test_req("clip", "x")
+            let rec = RunRecord { run: run_a, input: req, order: 1, host: 1 }
+            let bad = RunStore {
+                version: RUN_STORE_VERSION,
+                next_id: 1,
+                next_order: 1,
+                items: [RunItemState {
+                    item: "clip",
+                    event_seq: 0,
+                    active: "",
+                    paused: false,
+                    runs: [rec],
+                    events: [],
+                }],
+            }
+            let raw_bad = std.json.encode(bad)
+            ws.write_text(RUN_STORE_FILE, raw_bad)?
+            let inconsistent = try run_history(ws, "clip")
+            assert inconsistent.is_err()
+            // recovery also refuses the bad store instead of fixing it up
+            let rec_bad = try recover_runs(ws)
+            assert rec_bad.is_err()
+            assert ws.read_text(RUN_STORE_FILE)? == raw_bad
+
+            // malformed JSON claiming two running owners on one item fails closed too
+            let second = AgentRun {
+                id: "run-b",
+                item: "clip",
+                feedback: "",
+                agent: "claude",
+                status: "running",
+                session: "",
+                reply: "",
+                error: "",
+                started_at: 2,
+                ended_at: 0,
+                pending_id: "",
+                pending_kind: "",
+                pending_text: "",
+            }
+            let req2 = run_test_req("clip", "y")
+            let rec1 = RunRecord {
+                run: AgentRun {
+                    id: "run-a1",
+                    item: "clip",
+                    feedback: "",
+                    agent: "claude",
+                    status: "running",
+                    session: "",
+                    reply: "",
+                    error: "",
+                    started_at: 1,
+                    ended_at: 0,
+                    pending_id: "",
+                    pending_kind: "",
+                    pending_text: "",
+                },
+                input: run_test_req("clip", "x"),
+                order: 1,
+                host: 1,
+            }
+            let rec2 = RunRecord { run: second, input: req2, order: 2, host: 1 }
+            let bad2 = RunStore {
+                version: RUN_STORE_VERSION,
+                next_id: 2,
+                next_order: 2,
+                items: [RunItemState {
+                    item: "clip",
+                    event_seq: 0,
+                    active: "run-a1",
+                    paused: false,
+                    runs: [rec1, rec2],
+                    events: [],
+                }],
+            }
+            let raw_bad2 = std.json.encode(bad2)
+            ws.write_text(RUN_STORE_FILE, raw_bad2)?
+            let two_owners = try run_history(ws, "clip")
+            assert two_owners.is_err()
+            assert ws.read_text(RUN_STORE_FILE)? == raw_bad2
+        }
+    }
+}
+
+test "approval payloads cannot authorize via question text and consumed secrets leave the store" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-answers-security")?
+            let r = queue_run(ws, run_test_req("clip", "edit"))?
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == r.id
+
+            // Approval: allow=true only accepts empty, allow, or always (never a JSON answers payload)
+            record_run_event(ws, "clip", r.id.clone(), "approval", "Run rm?", "app-1")?
+            let bad_question_json = "{\"answers\":{\"q\":[\"yes\"]}}"
+            let json_rejected = try answer_run(ws, "clip", r.id.clone(), "app-1", bad_question_json, true)
+            assert json_rejected.is_err()
+            let yes_rejected = try answer_run(ws, "clip", r.id.clone(), "app-1", "yes", true)
+            assert yes_rejected.is_err()
+            let deny_text_rejected = try answer_run(ws, "clip", r.id.clone(), "app-1", "allow", false)
+            assert deny_text_rejected.is_err()
+            // nothing was queued by the rejected attempts
+            assert run_history(ws, "clip")?[0].status == "waiting"
+            assert take_actions(ws, "clip", r.id.clone())?.is_empty()
+
+            // a denied approval may use deny/cancel/skip/empty
+            answer_run(ws, "clip", r.id.clone(), "app-1", "deny", false)?
+            let deny_actions = take_actions(ws, "clip", r.id.clone())?
+            assert deny_actions.len() == 1
+            assert deny_actions[0].kind == "answer" && !deny_actions[0].allow &&
+                deny_actions[0].text == "deny" && deny_actions[0].request_id == "app-1"
+            record_run_event(ws, "clip", r.id.clone(), "answered", "deny", "app-1")?
+
+            // duplicate pending ids cannot overwrite or resurrect an already answered id
+            record_run_event(ws, "clip", r.id.clone(), "approval", "Second?", "app-2")?
+            let overwrite = try record_run_event(ws, "clip", r.id.clone(), "question", "Other?", "app-3")
+            assert overwrite.is_err()
+            let reuse_id = try record_run_event(ws, "clip", r.id.clone(), "approval", "Replay?", "app-1")
+            assert reuse_id.is_err()
+            assert run_history(ws, "clip")?[0].pending_id == "app-2"
+
+            // allow=true with "always" works for Claude but is rejected for Codex
+            let claude_always = r
+            answer_run(ws, "clip", claude_always.id.clone(), "app-2", "always", true)?
+            let always_actions = take_actions(ws, "clip", claude_always.id.clone())?
+            assert always_actions.len() == 1 && always_actions[0].allow &&
+                always_actions[0].text == "always"
+            record_run_event(ws, "clip", claude_always.id.clone(), "answered", "", "app-2")?
+            record_run_event(ws, "clip", claude_always.id.clone(), "done", "ok", "")?
+
+            let codex_req = RunRequest {
+                item: "codex-item",
+                prompt: "edit",
+                agent: .Codex,
+            }
+            let cr = queue_run(ws, codex_req)?
+            let cj = claim_run(ws)?
+            assert cj is .Some(c) && c.run.id == cr.id
+            record_run_event(ws, "codex-item", cr.id.clone(), "approval", "Run cmd?", "cx-1")?
+            let codex_always = try answer_run(ws, "codex-item", cr.id.clone(), "cx-1", "always", true)
+            assert codex_always.is_err()
+            assert run_history(ws, "codex-item")?[0].status == "waiting"
+            answer_run(ws, "codex-item", cr.id.clone(), "cx-1", "allow", true)?
+            let cx_actions = take_actions(ws, "codex-item", cr.id.clone())?
+            assert cx_actions.len() == 1 && cx_actions[0].allow && cx_actions[0].text == "allow"
+            record_run_event(ws, "codex-item", cr.id.clone(), "answered", "", "cx-1")?
+            record_run_event(ws, "codex-item", cr.id.clone(), "done", "", "")?
+
+            // Question: non-empty actual text is accepted with allow=false or allow=true, but is
+            // always stored with allow=false and kind=answer (never a tool permit or steering).
+            let qr = queue_run(ws, run_test_req("q-item", "ask"))?
+            let qj = claim_run(ws)?
+            assert qj is .Some(q) && q.run.id == qr.id
+            record_run_event(ws, "q-item", qr.id.clone(), "question", "Which color?", "q-sec")?
+            let empty_q = try answer_run(ws, "q-item", qr.id.clone(), "q-sec", "   ", false)
+            assert empty_q.is_err()
+            answer_run(ws, "q-item", qr.id.clone(), "q-sec", "secret-blue-42", true)?
+            let q_actions = take_actions(ws, "q-item", qr.id.clone())?
+            assert q_actions.len() == 1
+            assert q_actions[0].kind == "answer" && !q_actions[0].allow
+            assert q_actions[0].text == "secret-blue-42" && q_actions[0].request_id == "q-sec"
+            // consumed plaintext is discarded from the persisted sidecar after take
+            assert !(ws.read_text(RUN_STORE_FILE)?.contains("secret-blue-42"))
+            // answered event keeps only the request id, never the answer value
+            record_run_event(ws, "q-item", qr.id.clone(), "answered", "secret-blue-42", "q-sec")?
+            assert !(ws.read_text(RUN_STORE_FILE)?.contains("secret-blue-42"))
+            let q_events = run_events(ws, "q-item", 0)?
+            let answered_ev = q_events[q_events.len() - 1]
+            assert answered_ev.kind == "answered" && answered_ev.text == "" &&
+                answered_ev.request_id == "q-sec"
+        }
+    }
+}
+
+test "continue issued while a canceled run settles lets the next queued run claim" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/runs-continue-cancel")?
+            let old = queue_run(ws, run_test_req("clip", "old"))?
+            let next = queue_run(ws, run_test_req("clip", "next"))?
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == old.id
+            cancel_run(ws, "clip", old.id.clone())?
+            // user resumes while the old pump still has to settle its canceled slot
+            continue_runs(ws, "clip")?
+            assert claim_run(ws)?.is_none()
+            record_run_event(ws, "clip", old.id.clone(), "stopped", "", "")?
+            let took_stale = try take_actions(ws, "clip", old.id.clone())
+            assert took_stale.is_err()
+            let j2 = claim_run(ws)?
+            assert j2 is .Some(b) && b.run.id == next.id
+        }
+    }
+}
+
+test "copied workspace queue and forged controls never authorize claim or writes" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let orig = run_test_ws("/auth-orig")?
+            let copy = run_test_ws("/auth-copy")?
+            let r = queue_run(orig, run_test_req("clip", "original"))?
+            let raw_queued = orig.read_text(RUN_STORE_FILE)?
+            copy.write_text(RUN_STORE_FILE, raw_queued)?
+            // a copied queue has no receipt for this root and cannot be claimed or reworded
+            assert claim_run(copy)?.is_none()
+            assert claim_authorized_run(copy, [r.id.clone()])?.is_none()
+            assert run_history(copy, "clip")?.len() == 1
+            let copied_reword = try reword_run(copy, "clip", r.id.clone(), "hijack")
+            assert copied_reword.is_err()
+
+            let j = claim_run(orig)?
+            assert j is .Some(a) && a.run.id == r.id
+            let raw_active = orig.read_text(RUN_STORE_FILE)?
+            copy.write_text(RUN_STORE_FILE, raw_active)?
+            assert run_test_expect_err(copy, "clip", r.id.clone())
+            let copied_take = try take_actions(copy, "clip", r.id.clone())
+            assert copied_take.is_err()
+            let copied_event = try record_run_event(copy, "clip", r.id.clone(), "text", "x", "")
+            assert copied_event.is_err()
+            assert claim_run(copy)?.is_none()
+        }
+    }
+}
+
+test "tampered controls and prompts fail closed and unrelated mutations do not re-authorize" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/auth-tamper")?
+            let r = queue_run(ws, RunRequest {
+                item: "clip",
+                prompt: "edit",
+                agent: .Claude,
+                feedback: "fb-1",
+            })?
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == r.id
+            record_run_event(ws, "clip", r.id.clone(), "approval", "Run rm?", "p-1")?
+            answer_run(ws, "clip", r.id.clone(), "p-1", "deny", false)?
+            // attacker rewrites the queued deny into a forged allow and pauses the item
+            let store = run_load(ws)?
+            let edited = RunStore {
+                version: store.version,
+                next_id: store.next_id,
+                next_order: store.next_order,
+                items: store.items.clone(),
+            }
+            let .Some(ii) = run_find_item(edited, "clip") else { assert false; return }
+            let .Some(ri) = run_find_run(edited.items[ii], r.id.clone()) else { assert false; return }
+            edited.items[ii].runs[ri].answered.clear()
+            run_save(ws, edited)?
+            assert run_test_expect_err(ws, "clip", r.id)
+            edited.items[ii].runs[ri].answered = store.items[ii].runs[ri].answered.clone()
+            edited.items[ii].runs[ri].draining = true
+            run_save(ws, edited)?
+            let forged_drain = try take_actions(ws, "clip", r.id)
+            assert forged_drain.is_err()
+            edited.items[ii].runs[ri].draining = false
+            edited.items[ii].runs[ri].actions[0].action.allow = true
+            edited.items[ii].runs[ri].actions[0].action.text = "allow"
+            edited.items[ii].paused = true
+            ws.write_text(RUN_STORE_FILE, std.json.encode(edited))?
+            assert run_test_expect_err(ws, "clip", r.id.clone())
+            let take = try take_actions(ws, "clip", r.id.clone())
+            assert take.is_err()
+            let text_ev = try record_run_event(ws, "clip", r.id.clone(), "text", "forged", "")
+            assert text_ev.is_err()
+            let steer = try steer_run(ws, "clip", r.id.clone(), "steer")
+            assert steer.is_err()
+            let ans = try answer_run(ws, "clip", r.id.clone(), "p-1", "allow", true)
+            assert ans.is_err()
+            // an unrelated item-level mutation (continue) must not re-authorize the record
+            continue_runs(ws, "clip")?
+            assert run_test_expect_err(ws, "clip", r.id.clone())
+
+            // explicit stop neutralizes the unauthorized active slot without issuing controls
+            cancel_run(ws, "clip", r.id.clone())?
+            let hist = run_history(ws, "clip")?
+            assert hist[0].status == "stopped"
+            assert run_test_expect_err(ws, "clip", r.id.clone())
+            let take_stale = try take_actions(ws, "clip", r.id.clone())
+            assert take_stale.is_err()
+
+            // tampered queued prompt is never claimed or reworded
+            let q = queue_run(ws, run_test_req("qclip", "safe"))?
+            let qstore = run_load(ws)?
+            let qedit = RunStore {
+                version: qstore.version,
+                next_id: qstore.next_id,
+                next_order: qstore.next_order,
+                items: qstore.items.clone(),
+            }
+            let .Some(qi) = run_find_item(qedit, "qclip") else { assert false; return }
+            let .Some(qri) = run_find_run(qedit.items[qi], q.id.clone()) else { assert false; return }
+            qedit.items[qi].runs[qri].input.prompt = "evil"
+            ws.write_text(RUN_STORE_FILE, std.json.encode(qedit))?
+            assert claim_run(ws)?.is_none()
+            let rw = try reword_run(ws, "qclip", q.id.clone(), "legit")
+            assert rw.is_err()
+        }
+    }
+}
+
+test "ACP steering is refused immediately and answered keeps other fresh controls" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/auth-controls")?
+            let acp = queue_run(ws, RunRequest {
+                item: "acp",
+                prompt: "work",
+                agent: .OpenCode,
+            })?
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == acp.id
+            let steer = try steer_run(ws, "acp", acp.id.clone(), "change direction")
+            let steer_msg = match steer {
+                .Err(WorkspaceError.InvalidConfig { message }) => message,
+                _ => "",
+            }
+            assert steer_msg.contains("follow-up")
+            assert take_actions(ws, "acp", acp.id.clone())?.is_empty()
+            record_run_event(ws, "acp", acp.id.clone(), "done", "ok", "")?
+
+            let r = queue_run(ws, run_test_req("mix", "ask"))?
+            let j2 = claim_run(ws)?
+            assert j2 is .Some(b) && b.run.id == r.id
+            record_run_event(ws, "mix", r.id.clone(), "question", "Q?", "q-mix")?
+            steer_run(ws, "mix", r.id.clone(), "keep steer")?
+            answer_run(ws, "mix", r.id.clone(), "q-mix", "actual", false)?
+            record_run_event(ws, "mix", r.id.clone(), "answered", "", "q-mix")?
+            let acts = take_actions(ws, "mix", r.id.clone())?
+            assert acts.len() == 1
+            assert acts[0].kind == "steer" && acts[0].text == "keep steer"
+        }
+    }
+}
+
+test "run ids survive registry reset and guard rejects a dead host even with a matching receipt" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/auth-ids")?
+            let r1 = queue_run(ws, run_test_req("ids", "one"))?
+            ws.remove_file(RUN_STORE_FILE)?
+            let r2 = queue_run(ws, run_test_req("ids", "two"))?
+            assert !r2.id.is_empty()
+            assert r2.id != r1.id
+
+            let j = claim_run(ws)?
+            assert j is .Some(a) && a.run.id == r2.id
+            let store = run_load(ws)?
+            let edited = RunStore {
+                version: store.version,
+                next_id: store.next_id,
+                next_order: store.next_order,
+                items: store.items.clone(),
+            }
+            let .Some(ii) = run_find_item(edited, "ids") else { assert false; return }
+            let .Some(ri) = run_find_run(edited.items[ii], r2.id.clone()) else { assert false; return }
+            edited.items[ii].runs[ri].host = 1
+            let dead_rec = edited.items[ii].runs[ri].clone()
+            // make the receipt match the dead-host record so only the host check can reject it
+            run_authorize(ws, dead_rec)?
+            ws.write_text(RUN_STORE_FILE, std.json.encode(edited))?
+            assert run_test_expect_err(ws, "ids", r2.id.clone())
+            let ev = try record_run_event(ws, "ids", r2.id.clone(), "text", "late", "")
+            assert ev.is_err()
+            let steer = try steer_run(ws, "ids", r2.id.clone(), "late")
+            assert steer.is_err()
+            let take = try take_actions(ws, "ids", r2.id.clone())
+            assert take.is_err()
+        }
+    }
+}
+
+test "host lease lock is a live pid witness and a free lease is dead" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = run_test_ws("/lease-probe")?
+            ws.mkdir(RUN_HOST_DIR)?
+            let rel = "$RUN_HOST_DIR/host-1.lock"
+            assert !(run_host_live_for_guard(ws, 1)?)
+            ws.write_text(rel.clone(), "")?
+            assert !(run_host_live_for_guard(ws, 1)?)
+            let full = ws.checked_path(rel.clone())?
+            let fd = std.sys.Fs.open(full.clone(), std.sys.OpenHow.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+            assert run_host_live_for_guard(ws, 1)?
+            assert !(run_host_live_for_guard(ws, 0)?)
+        }
+    }
+}

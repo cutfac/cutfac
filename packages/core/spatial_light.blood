@@ -1,0 +1,233 @@
+namespace cutfac.core
+
+const SPL_INV_PI: f64 = 0.318_309_886_183_790_7
+
+fn spl_unit(x: f64) -> f64 {
+    if x > 0.0 { sp_clamp(x, 0.0, 1.0) } else { 0.0 }
+}
+
+fn spl_srgb(x: f64) -> f64 {
+    let c = spl_unit(x)
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        spl_unit(1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055)
+    }
+}
+
+fn spl_rrt(x: f64) -> f64 {
+    if x > 1.0e12 {
+        return 1.0 / 0.983_729
+    }
+    (x * (x + 0.024_578_6) - 0.000_090_537) /
+        (x * (0.983_729 * x + 0.432_951) + 0.238_081)
+}
+
+// ACES fitted RRT+ODT with the Three.js exposure convention. Only the
+// final display RGB is clipped; the material and light sums remain linear.
+fn spl_display(color: SpV, exposure: f64) -> SpV {
+    let c = sp_scale(color, exposure / 0.6)
+    let r = spl_rrt(c.x * 0.59719 + c.y * 0.35458 + c.z * 0.04823)
+    let g = spl_rrt(c.x * 0.07600 + c.y * 0.90834 + c.z * 0.01566)
+    let b = spl_rrt(c.x * 0.02840 + c.y * 0.13383 + c.z * 0.83777)
+    sp_v(
+        spl_srgb(1.60475 * r - 0.53108 * g - 0.07367 * b),
+        spl_srgb(-0.10208 * r + 1.10813 * g - 0.00605 * b),
+        spl_srgb(-0.00327 * r - 0.07276 * g + 1.07602 * b),
+    )
+}
+
+fn spl_normal(
+    asset: SpAsset, mat: SpMaterial, sample: SpVertex, tangent: SpV, bitangent: SpV,
+) -> SpV {
+    // Rasterization already flipped the interpolated normal for back faces.
+    // Recover the UV frame's handedness rather than assuming positive UV area.
+    let n = sp_norm(sample.n)
+    if mat.normal_tex == 0 {
+        return n
+    }
+    let t = sp_norm(sp_sub(tangent, sp_scale(n, sp_dot(n, tangent))))
+    let b = sp_cross(n, t)
+    let handed = sp_dot(b, bitangent)
+    if handed == 0.0 || !std.f64.is_finite(handed) {
+        return n
+    }
+    if handed < 0.0 {
+        b = sp_scale(b, -1.0)
+    }
+    let m = spl_sample(asset, mat.normal_tex, sample.u, sample.v, .Data).rgb
+    let xy = sp_add(sp_scale(t, 2.0 * m.x - 1.0), sp_scale(b, 2.0 * m.y - 1.0))
+    let mapped = sp_norm(sp_add(sp_scale(xy, mat.normal_scale), sp_scale(n, 2.0 * m.z - 1.0)))
+    if sp_dot(mapped, mapped) > 0.0 { mapped } else { n }
+}
+
+fn spl_fifth(x: f64) -> f64 {
+    let sq = x * x
+    sq * sq * x
+}
+
+struct SplSurface {
+    n: SpV
+    eye: SpV
+    nv: f64
+    diffuse: SpV
+    f0: SpV
+    rough: f64
+    a2: f64
+    smith_v: f64
+}
+
+// Isotropic GGX, height-correlated Smith visibility G/(4 NoL NoV),
+// Schlick Fresnel and a Lambertian substrate. Includes the cosine factor.
+fn spl_brdf(s: SplSurface, l: SpV, nl: f64) -> SpV {
+    let h = sp_norm(sp_add(s.eye, l))
+    let nh = spl_unit(sp_dot(s.n, h))
+    let vh = spl_unit(sp_dot(s.eye, h))
+    let den = nh * nh * (s.a2 - 1.0) + 1.0
+    let distribution = s.a2 * SPL_INV_PI / (den * den)
+    let smith_l = std.f64.sqrt(s.a2 + (1.0 - s.a2) * nl * nl)
+    let visibility = 0.5 / (nl * s.smith_v + s.nv * smith_l)
+    let white = sp_v(1.0, 1.0, 1.0)
+    let f = sp_lerp(s.f0, white, spl_fifth(1.0 - vh))
+    let diffuse = sp_scale(sp_mul(sp_sub(white, f), s.diffuse), SPL_INV_PI)
+    sp_scale(sp_add(diffuse, sp_scale(f, distribution * visibility)), nl)
+}
+
+fn spl_attenuation(light: SpLight, d: f64, l: SpV) -> f64 {
+    if light.distance > 0.0 && d >= light.distance {
+        return 0.0
+    }
+    let falloff = 1.0
+    if light.kind == 4 {
+        let cone = sp_dot(l, sp_norm(sp_sub(light.pos, light.target)))
+        let outer = std.f64.cos(light.angle)
+        if cone < outer {
+            return 0.0
+        }
+        let inner = std.f64.cos(light.angle * (1.0 - light.penumbra))
+        if cone < inner {
+            let t = (cone - outer) / (inner - outer)
+            falloff = t * t * (3.0 - 2.0 * t)
+        }
+    }
+    if light.distance > 0.0 {
+        let r = d / light.distance
+        let window = 1.0 - r * r * r * r
+        falloff *= window * window
+    }
+    let decay = if light.decay == 2.0 { d * d } else { std.f64.pow(d, light.decay) }
+    falloff / std.f64.max(decay, 0.01)
+}
+
+fn spl_direct(
+    s: SplSurface, p: SpV, light: SpLight, index: u64, receive: bool, shadows: Vec<SpShadow>,
+) -> SpV {
+    let intensity = light.intensity
+    let l = SpV {}
+    if light.kind == 2 {
+        l = sp_norm(sp_sub(light.pos, light.target))
+    } else {
+        let delta = sp_sub(light.pos, p)
+        let distance = sp_len(delta)
+        if distance <= 1.0e-12 || !std.f64.is_finite(distance) {
+            return SpV {}
+        }
+        l = sp_scale(delta, 1.0 / distance)
+        intensity *= spl_attenuation(light, distance, l)
+    }
+    let nl = spl_unit(sp_dot(s.n, l))
+    if nl == 0.0 || intensity <= 0.0 {
+        return SpV {}
+    }
+    if receive && light.cast {
+        intensity *= spl_unit(sp_shadow_visibility(shadows, index, p))
+    }
+    sp_scale(sp_mul(light.color, spl_brdf(s, l, nl)), intensity)
+}
+
+// Analytic substitute for a prefiltered studio cubemap. Widen the two
+// reflected softboxes with roughness, reducing their peak radiance.
+fn spl_softbox(r: SpV, axis: SpV, width: f64, blur: f64) -> f64 {
+    let d = 1.0 - spl_unit(sp_dot(r, axis))
+    let w = width + blur
+    width * w / ((w + d) * (w + d))
+}
+
+fn spl_studio(s: SplSurface) -> SpV {
+    let r = sp_sub(sp_scale(s.n, 2.0 * s.nv), s.eye)
+    let blur = s.rough * s.rough
+    let key = spl_softbox(r, sp_v(-0.48, 0.8, 0.36), 0.045, blur)
+    let rim = spl_softbox(r, sp_v(0.8, 0.36, -0.48), 0.025, blur)
+    let wall = sp_v(0.24, 0.22, 0.20)
+    let ceiling = sp_v(0.75, 0.79, 0.86)
+    let diffuse = sp_lerp(wall, ceiling, 0.5 + 0.4 * s.n.y)
+    let spec = sp_lerp(wall, ceiling, 0.5 + 0.5 * r.y * (1.0 - blur))
+    spec = sp_add(spec, sp_add(sp_scale(sp_v(6.0, 5.7, 5.2), key), sp_scale(sp_v(4.0, 4.6, 5.0), rim)))
+    let grazing = 1.0 - s.rough
+    let f90 = sp_v(
+        std.f64.max(s.f0.x, grazing),
+        std.f64.max(s.f0.y, grazing),
+        std.f64.max(s.f0.z, grazing),
+    )
+    let f = sp_lerp(s.f0, f90, spl_fifth(1.0 - s.nv))
+    let kd = sp_mul(s.diffuse, sp_sub(sp_v(1.0, 1.0, 1.0), f))
+    sp_add(sp_mul(kd, diffuse), sp_scale(sp_mul(f, spec), 1.0 - 0.6 * blur))
+}
+
+fn sp_shade(
+    scene: SpScene, camera: SpView, asset: SpAsset, mat: SpMaterial, sample: SpVertex,
+    tangent: SpV, bitangent: SpV, receive: bool, shadows: Vec<SpShadow>,
+) -> (SpV, f64) {
+    let tex = spl_sample(asset, mat.base_tex, sample.u, sample.v, .Color)
+    let alpha = spl_alpha(mat, sample.alpha, tex.alpha)
+    if alpha == 0.0 {
+        return (SpV {}, 0.0)
+    }
+    let base = sp_mul(sp_mul(mat.base, sample.color), tex.rgb)
+    if mat.unlit {
+        return (spl_display(base, scene.exposure), alpha)
+    }
+    let mr = spl_sample(asset, mat.mr_tex, sample.u, sample.v, .Data).rgb
+    let metal = spl_unit(mat.metal * mr.z)
+    let rough = std.f64.max(0.045, spl_unit(mat.rough * mr.y))
+    let a2 = rough * rough * rough * rough
+    let n = spl_normal(asset, mat, sample, tangent, bitangent)
+    let eye = sp_norm(sp_sub(camera.eye, sample.p))
+    let nv = std.f64.max(1.0e-6, spl_unit(sp_dot(n, eye)))
+    let s = SplSurface {
+        n, eye, nv, rough, a2,
+        diffuse: sp_scale(base, 1.0 - metal)
+        f0: sp_lerp(sp_v(0.04, 0.04, 0.04), base, metal)
+        smith_v: std.f64.sqrt(a2 + (1.0 - a2) * nv * nv)
+    }
+    let radiance = mat.emission
+    if mat.emission_tex != 0 {
+        let em = spl_sample(asset, mat.emission_tex, sample.u, sample.v, .Color)
+        radiance = sp_mul(radiance, em.rgb)
+    }
+    let irradiance = SpV {}
+    let i: u64 = 0
+    while i < scene.lights.len() {
+        let light = scene.lights[i]
+        if light.kind <= 1 {
+            let color = light.color
+            if light.kind == 1 {
+                let sky = 0.5 + 0.5 * sp_dot(n, sp_norm(light.pos))
+                color = sp_lerp(light.ground, color, sky)
+            }
+            irradiance = sp_add(irradiance, sp_scale(color, light.intensity))
+        } else {
+            radiance = sp_add(radiance, spl_direct(s, sample.p, light, i, receive, shadows))
+        }
+        i += 1
+    }
+    let indirect = sp_scale(sp_mul(s.diffuse, irradiance), SPL_INV_PI)
+    if scene.studio {
+        indirect = sp_add(indirect, spl_studio(s))
+    }
+    if mat.occlusion_tex != 0 {
+        let ao = spl_sample(asset, mat.occlusion_tex, sample.u, sample.v, .Data)
+        indirect = sp_scale(indirect, spl_unit(1.0 + mat.occlusion_strength * (ao.rgb.x - 1.0)))
+    }
+    (spl_display(sp_add(radiance, indirect), scene.exposure), alpha)
+}

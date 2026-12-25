@@ -1,0 +1,115 @@
+namespace cutfac.ui
+
+// Real bounded channels, no worker: inspect exactly what could leave the
+// window and deliver controlled replies without invoking a CLI or network.
+priv fn platform_test_ports() -> JobPorts {
+    JobPorts {
+        requests: std.sync.Channel.new<DesktopJob>(2)
+        replies: std.sync.Channel.new<DesktopReply>(2)
+    }
+}
+
+test "platform feedback queues only the reviewed message and never attaches slash logs" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "queue")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let ports = platform_test_ports()
+            defer release_job_ports(move ports)
+            defer close_job_ports(ports)
+            let s = platform_test_state()
+            s.platform.profile.dir = "/profile"
+            s.chat.draft = "keep my prompt"
+            open_studio_feedback(mut s, "slash", "first")
+            on_platform(ws, mut s, .FeedbackLogs)
+            on_platform(ws, mut s, .ReviewFeedback)
+            let _ = pump_desktop_jobs(ws, mut s, ports)
+            assert ports.requests.try_recv().is_err()
+            on_platform(ws, mut s, .FeedbackMessage("revised"))
+            on_platform(ws, mut s, .Confirm)
+            let _ = pump_desktop_jobs(ws, mut s, ports)
+            assert ports.requests.try_recv().is_err()
+            on_platform(ws, mut s, .FeedbackEmail("reply@example.invalid"))
+            on_platform(ws, mut s, .ReviewFeedback)
+            on_platform(ws, mut s, .Confirm)
+            assert pump_desktop_jobs(ws, mut s, ports)
+            let .Ok(job) = ports.requests.try_recv() else { assert false; return }
+            assert job.kind == "feedback" && job.via == "slash" && !job.logs
+            assert job.text == "revised" && job.email == "reply@example.invalid"
+            on_platform(ws, mut s, .Close)
+            open_studio_feedback(mut s, "board", "a new message")
+            assert ports.replies.try_send(DesktopReply { kind: "feedback", serial: job.serial, ok: true }).is_ok()
+            let _ = pump_desktop_jobs(ws, mut s, ports)
+            assert s.platform.feedback.message == "a new message" && s.platform.feedback.email.is_empty()
+            assert s.chat.draft == "keep my prompt"
+            on_platform(ws, mut s, .ReviewFeedback)
+            on_platform(ws, mut s, .Close)
+            let _ = pump_desktop_jobs(ws, mut s, ports)
+            assert ports.requests.try_recv().is_err()
+        }
+    }
+}
+
+test "platform proofreading sends only opted-in speech and guards correction and Undo on disk" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "queue")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let (id, doc) = cutfac.core.create_item(ws, "Clip", "", "", "")?
+            cutfac.core.save_chat_draft(ws, id, "Earlier draft:")?
+            let ports = platform_test_ports()
+            defer release_job_ports(move ports)
+            defer close_job_ports(ports)
+            let s = platform_test_state()
+            s.items = cutfac.core.list_items(ws)?
+            s.selected_doc = .Some(doc.clone())
+            s.platform.profile.dir = "/profile"
+            load_platform(ws, mut s)
+            load_chat(ws, mut s, true)
+            s.platform.open = true
+            s.platform.section = .Dictation
+            s.platform.dictation_item = id.clone()
+            s.platform.dictation_item_created = doc.created.clone()
+            platform_test_set_dictation(mut s, "done", "Keep the music")
+            assert pump_platform(ws, mut s)
+            assert cutfac.core.load_chat_draft(ws, id)? == "Earlier draft: Keep the music"
+            on_platform(ws, mut s, .CorrectDictation)
+            on_platform(ws, mut s, .Confirm)
+            let _ = pump_desktop_jobs(ws, mut s, ports)
+            // The workspace's queue agent must never be silently replaced by an installed CLI.
+            assert ports.requests.try_recv().is_err()
+            s.chat.agent = "codex"
+            on_platform(ws, mut s, .CorrectDictation)
+            let _ = pump_desktop_jobs(ws, mut s, ports)
+            assert ports.requests.try_recv().is_err()
+            on_platform(ws, mut s, .Confirm)
+            assert pump_desktop_jobs(ws, mut s, ports)
+            let .Ok(job) = ports.requests.try_recv() else { assert false; return }
+            assert job.kind == "correct" && job.text == "Keep the music" && job.agent == "codex"
+            assert job.profile.workspace.is_empty() && job.profile.dir.is_empty()
+            let reply = DesktopReply { kind: "correct", serial: job.serial, ok: true, text: "Keep the music." }
+            assert ports.replies.try_send(reply.clone()).is_ok()
+            assert pump_desktop_jobs(ws, mut s, ports)
+            assert cutfac.core.load_chat_draft(ws, id)? == "Earlier draft: Keep the music."
+            on_platform(ws, mut s, .UndoCorrection)
+            assert cutfac.core.load_chat_draft(ws, id)? == "Earlier draft: Keep the music"
+            assert ports.replies.try_send(move reply).is_ok()
+            let _ = pump_desktop_jobs(ws, mut s, ports)
+            assert s.chat.draft == "Earlier draft: Keep the music"
+            // A different writer can win while the correction is in flight.
+            platform_test_set_dictation(mut s, "done", "Fade out")
+            s.platform.dictation_handled = false
+            s.platform.dictation_last_status = "transcribing"
+            assert pump_platform(ws, mut s)
+            on_platform(ws, mut s, .CorrectDictation)
+            on_platform(ws, mut s, .Confirm)
+            assert pump_desktop_jobs(ws, mut s, ports)
+            let .Ok(next) = ports.requests.try_recv() else { assert false; return }
+            cutfac.core.save_chat_draft(ws, id, "other window")?
+            assert ports.replies.try_send(DesktopReply { kind: "correct", serial: next.serial, ok: true, text: "Fade out." }).is_ok()
+            assert pump_desktop_jobs(ws, mut s, ports)
+            assert cutfac.core.load_chat_draft(ws, id)? == "other window"
+            assert !s.platform.error_text.is_empty()
+        }
+    }
+}

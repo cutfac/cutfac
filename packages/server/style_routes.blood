@@ -1,0 +1,177 @@
+namespace cutfac.server
+
+// Style-check board routes. Shared check storage/comparison comes from cutfac.mcp so the
+// HTTP board and check_style_frames read and write the same check.json and revision token.
+
+priv fn sr_style_error_reply(e: cutfac.mcp.StyleError) -> HttpReply {
+    match e {
+        cutfac.mcp.StyleError.Invalid { message } => error_reply(400, message)
+        cutfac.mcp.StyleError.NotFound { message } => error_reply(404, message)
+        cutfac.mcp.StyleError.Conflict { message } => error_reply(409, message)
+        cutfac.mcp.StyleError.Stale { part, current } => stale_reply(part, current)
+    }
+}
+
+priv fn sr_opt_str_field(v: std.json.Value, key: str) -> Option<Option<str>> {
+    match cutfac.core.pj_get(v, key) {
+        .None => .Some(.None)
+        .Some(f) => {
+            if f.is_null() {
+                return .Some(.None)
+            }
+            match f.as_str() {
+                .Some(s) => .Some(.Some(s.clone()))
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn sr_parse_frame_value(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= 0.0 && std.f64.floor(f) == f && f <= 9007199254740992.0 {
+            return .Some(f.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn sr_style_check_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let id = match query_value(query.clone(), "id") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                return error_reply(400, "Missing id query parameter")
+            }
+            trimmed.clone()
+        }
+        .None => return error_reply(400, "Missing id query parameter")
+    }
+    let production = match query_value(query, "production") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                return error_reply(400, "Missing production query parameter")
+            }
+            trimmed.clone()
+        }
+        .None => return error_reply(400, "Missing production query parameter")
+    }
+    match cutfac.mcp.style_check_view_json(ws, id, production) {
+        .Ok(body) => json_reply(200, body)
+        .Err(e) => sr_style_error_reply(e)
+    }
+}
+
+priv fn sr_style_frame_post(
+    ws: cutfac.core.Workspace,
+    query: str,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match query_value(query, "id") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                return error_reply(400, "Missing id query parameter")
+            }
+            trimmed.clone()
+        }
+        .None => return error_reply(400, "Missing id query parameter")
+    }
+    let root = try {
+        std.json.Value.parse(body)?
+    } catch {
+        _ => return error_reply(400, "Invalid style frame payload")
+    }
+    if !root.is_object() {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let production = match cutfac.core.pj_get(root.clone(), "production") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let trimmed = s.trim()
+                if trimmed.is_empty() {
+                    return error_reply(400, "Invalid production field")
+                }
+                trimmed.clone()
+            }
+            .None => return error_reply(400, "Invalid production field")
+        }
+        .None => return error_reply(400, "Invalid production field")
+    }
+    let shot = match cutfac.core.pj_get(root.clone(), "shot") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let trimmed = s.trim()
+                if trimmed.is_empty() {
+                    return error_reply(400, "Invalid shot field")
+                }
+                trimmed.clone()
+            }
+            .None => return error_reply(400, "Invalid shot field")
+        }
+        .None => return error_reply(400, "Invalid shot field")
+    }
+    let frame = match cutfac.core.pj_get(root.clone(), "frame") {
+        .Some(v) => match sr_parse_frame_value(v) {
+            .Some(n) => n
+            .None => return error_reply(400, "Invalid frame field")
+        }
+        .None => return error_reply(400, "Invalid frame field")
+    }
+    let if_match: Option<cutfac.mcp.StyleIfMatch> = match cutfac.core.pj_get(root.clone(), "ifMatch") {
+        .Some(iv) => {
+            if iv.is_null() {
+                .None
+            } else {
+                if !iv.is_object() {
+                    return error_reply(400, "Invalid ifMatch field")
+                }
+                let owner = match cutfac.core.pj_get_str(iv.clone(), "owner") {
+                    .Some(s) => s
+                    .None => return error_reply(400, "Invalid ifMatch field")
+                }
+                let film = match sr_opt_str_field(iv.clone(), "film") {
+                    .Some(v) => v
+                    .None => return error_reply(400, "Invalid ifMatch field")
+                }
+                let style = match sr_opt_str_field(iv.clone(), "style") {
+                    .Some(v) => v
+                    .None => return error_reply(400, "Invalid ifMatch field")
+                }
+                let keys: Vec<str> = ["item", "planning", "history", "kept"]
+                let k: u64 = 0
+                while k < keys.len() {
+                    match sr_opt_str_field(iv.clone(), keys[k].clone()) {
+                        .Some(_) => {}
+                        .None => return error_reply(400, "Invalid ifMatch field")
+                    }
+                    k += 1
+                }
+                .Some(cutfac.mcp.StyleIfMatch { owner, film, style })
+            }
+        }
+        .None => .None
+    }
+    match cutfac.mcp.style_choose_frame_json(ws, id, production, shot, frame, if_match) {
+        .Ok(out) => json_reply(200, out)
+        .Err(e) => sr_style_error_reply(e)
+    }
+}
+
+pub fn route_style(
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match (method, path) {
+        ("GET", "/api/item/style-check") => .Some(sr_style_check_get(ws, query))
+        ("POST", "/api/item/style-check/frame") => .Some(sr_style_frame_post(ws, query, body))
+        _ => .None
+    }
+}

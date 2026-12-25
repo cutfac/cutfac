@@ -1,0 +1,230 @@
+namespace cutfac.desktop
+
+test "update retries failures at four hours, not before, and preserves a ready download" {
+    let state = UpdateState {}
+    assert update_due(state, false, 0)
+    state.checked = .Some(42)
+    state.status = "failed"
+    assert !update_due(state, false, 14400000000041)
+    assert update_due(state, false, 14400000000042)
+    assert update_due(state, true, 43)
+    state.status = "ready"
+    assert !update_due(state, true, 14400000000042)
+}
+
+test "update coverage is inclusive and cannot grant a downgrade or a future release" {
+    assert update_decision("1.0.0", 10, "1.1.0", 20, 30, .Some(20)) == "available"
+    assert update_decision("1.0.0", 10, "1.1.0", 21, 30, .Some(20)) == "expired"
+    assert update_decision("1.0.0", 10, "1.1.0", 21, 30, .None) == "available"
+    assert update_decision("1.0.0", 10, "1.1.0", 31, 30, .None) == "failed"
+    assert update_decision("1.0.0", 10, "1.1.0", 9, 30, .None) == "failed"
+    assert update_decision("1.0.0", 10, "0.9.9", 20, 30, .None) == "current"
+}
+
+test "update rereads a renewed cutoff and shares one refresh with the signed candidate" {
+    provide { std.sys.MemFs } {
+        let refreshed = false
+        let feed = update_review(mut refreshed, |required| {
+            let raw = std.sys.Fs.read_text("/cutoff") ?? "20"
+            let end = std.num.parse_u64(raw) ?? 0
+            assert required == (end == 25)
+            update_decision("1.0.0", 10, "1.1.0", 25, 30, .Some(end))
+        }, || {
+            let _ = std.sys.write_text("/cutoff", "25") ?? ()
+            "granted"
+        })
+        assert feed == "available"
+        // The signed build is one millisecond later than the advertised date.
+        let signed = update_review(mut refreshed, |required| {
+            assert required
+            update_decision("1.0.0", 10, "1.1.0", 26, 30, .Some(25))
+        }, || { assert false; "granted" })
+        assert signed == "expired"
+    }
+}
+
+test "update never upgrades a held offer from a failed refresh or an unchanged cutoff" {
+    let refreshed = false
+    assert update_review(mut refreshed, |required| {
+        if required { "available" } else { "expired" }
+    }, || "unavailable") == "expired"
+    refreshed = false
+    assert update_review(mut refreshed, |_| "expired", || "granted") == "expired"
+    refreshed = false
+    assert update_review(mut refreshed, |_| "available", || { assert false; "unavailable" }) == "available"
+    assert !refreshed
+}
+
+test "update swaps only after staging and restores the old bundle on failed confirmation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/active")?
+        let .Some(id) = update_candidate("/staged")? else { assert false; return }
+        std.sys.write_text("/active/version", "old")?
+        std.sys.write_text("/staged/version", "new")?
+        let preserve = false
+        assert !update_swap("/active", "/staged", mut preserve, || {
+            assert (std.sys.Fs.read_text("/active/version") ?? "") == "new"
+            false
+        })?
+        assert !preserve
+        assert std.sys.Fs.read_text("/active/version")? == "old"
+        assert update_swap("/active", "/staged", mut preserve, || true)?
+        assert std.sys.Fs.read_text("/active/version")? == "new"
+        assert !update_remove_candidate("/staged", id)?
+        assert std.sys.Fs.read_text("/staged/version")? == "old"
+        let result = update_swap("/active", "/staged", mut preserve, || {
+            // Lose the new entry after exchange: no way to swap back.
+            let _ = std.sys.Fs.rename("/active", "/moved") ?? ()
+            false
+        }) ?? false
+        assert !result && preserve
+        assert std.sys.Fs.read_text("/staged/version")? == "new"
+    }
+}
+
+test "update cleanup consumes only its own download, including before a nonreturning restart" {
+    provide { std.sys.MemFs } {
+        let dir = "/profile/.cutfac-update-42"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/update.zip", "archive")?
+        let .Some(first) = update_receipt(dir, 42)? else { assert false; return }
+        assert update_owned("/profile", first)? == dir
+        update_discard("/profile", first)
+        assert !std.sys.Fs.exists(dir)?
+
+        // A stale ticket must not delete a replacement with identical bytes.
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/update.zip", "archive")?
+        update_discard("/profile", first)
+        assert std.sys.Fs.read_text("$dir/update.zip")? == "archive"
+        let .Some(next) = update_receipt(dir, 42)? else { assert false; return }
+        std.sys.Fs.rename("$dir/update.zip", "$dir/other")?
+        std.sys.write_text("$dir/update.zip", "archive")?
+        update_discard("/profile", next)
+        assert std.sys.Fs.read_text("$dir/update.zip")? == "archive"
+        let .Some(last) = update_receipt(dir, 42)? else { assert false; return }
+        update_discard("/profile", last)
+        assert !std.sys.Fs.exists("$dir/update.zip")?
+        assert std.sys.Fs.read_text("$dir/other")? == "archive"
+    }
+}
+
+test "update selects the versioned arm64 ZIP and its own hash and UTC release time" {
+    let digest = "3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw=="
+    let head = "version: 1.10.0\nreleaseDate: '2024-02-29T01:00:00.123+01:00'\nfiles:\n  - url: cutfac-1.10.0-arm64.dmg\n    size: 9\n"
+    let zip = "  - url: cutfac-1.10.0-arm64.zip\n    size: 3\n    sha512: $digest\n"
+    let .Some(offer) = update_feed("$head$zip") else { assert false; return }
+    assert offer.released == 1709164800123
+    assert offer.size == 3
+    provide { UpdateKit } {
+        assert offer.digest == update_digest("abc")
+        assert offer.digest != update_digest("abd")
+    }
+    for bad in [
+        "$head$zip$zip",
+        "$head$zip\nversion: 1.10.0",
+        "$head  - url: ../cutfac-1.10.0-arm64.zip\n    size: 3\n    sha512: $digest",
+        "$head  - url: cutfac-1.10.0-arm64.zip\n    size: 268435457\n    sha512: $digest",
+        "$head  - url: cutfac-1.10.0-arm64.zip\n    size: 3\n    sha512: abc",
+        "version: 1.10.0\nreleaseDate: 2023-02-29T00:00:00Z\nfiles:\n$zip",
+    ] { assert update_feed(bad).is_none() }
+}
+
+test "update orders SemVer by numeric core and prerelease, excluding metadata" {
+    let order = ["1.2.99", "1.10.0-alpha.2", "1.10.0-alpha.11", "1.10.0-beta", "1.10.0", "2.0.0"]
+    for i in 1..order.len() {
+        assert update_newer(order[i], order[i - 1])
+        assert !update_newer(order[i - 1], order[i])
+    }
+    assert !update_newer("2.0.0+new", "2.0.0+old")
+    for bad in ["02.0.0", "2.0", "2.0.0-01", "2.0.0+", "2.0.0-alpha..1", "2.0.0/../../bad"] {
+        assert !update_newer(bad, "1.0.0")
+    }
+}
+
+// Minimal stored ZIP. Both the central directory and local records are
+// real; malicious fixtures differ by one member or its Unix mode/size.
+priv fn update_zip_fixture(extra: str, mode: u32, length: u32) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    for name in ["Cutfac.app/Contents/MacOS/cutfac", "Cutfac.app/Contents/Info.plist", extra.clone()] {
+        let offset = data.len().to_u32()
+        let attrs = if name == extra { mode } else { 0o100644u32 }
+        let size = if name == extra { length } else { 3u32 }
+        let common = std.bytes.Bytes.new()
+        common.push_u16_le(20)
+        common.push_u64_le(0)
+        common.push_u32_le(0x352441c2)
+        common.push_u32_le(3)
+        common.push_u32_le(size)
+        common.push_u16_le(name.len().to_u16())
+        common.push_u16_le(0)
+        data.push_u32_le(0x04034b50)
+        data.push_bytes(common.view_of())
+        data.push_str(name)
+        data.push_str("abc")
+        index.push_u32_le(0x02014b50)
+        index.push_u16_le(0x314)
+        index.push_bytes(common.view_of())
+        index.push_u32_le(0)
+        index.push_u16_le(0)
+        index.push_u32_le(attrs << 16)
+        index.push_u32_le(offset)
+        index.push_str(name)
+    }
+    let start = data.len().to_u32()
+    data.push_bytes(index.view_of())
+    data.push_u32_le(0x06054b50)
+    data.push_u32_le(0)
+    data.push_u16_le(3)
+    data.push_u16_le(3)
+    data.push_u32_le(index.len().to_u32())
+    data.push_u32_le(start)
+    data.push_u16_le(0)
+    data
+}
+
+test "update extracts only regular bounded members beneath one app, never links or traversal" {
+    provide { std.sys.MemFs, UpdateKit } {
+        let good = "Cutfac.app/Contents/Resources/example"
+        let zip = update_zip_fixture(good, 0o100644, 3)
+        std.sys.Fs.make_dir_all("/stage")?
+        assert update_unpack(zip.view_of(), "/stage")
+        assert std.sys.Fs.read_text("/stage/$good")? == "abc"
+        let mismatch = update_zip_fixture(good, 0o100644, 3)
+        mismatch.set(30, 47)
+        let huge = update_zip_fixture(good, 0o100644, 3)
+        huge.put_u16_le(huge.len() - 12, 65535)
+        for bad in [
+            move mismatch,
+            move huge,
+            update_zip_fixture("Cutfac.app/../../escape", 0o100644, 3),
+            update_zip_fixture("/escape", 0o100644, 3),
+            update_zip_fixture(good, 0o120777, 3),
+            update_zip_fixture(good, 0o100644, 400000000),
+            update_zip_fixture("Cutfac.app/Contents/Info.plist", 0o100644, 3),
+        ] {
+            std.sys.Fs.remove_tree("/stage")?
+            std.sys.Fs.make_dir_all("/stage")?
+            assert !update_unpack(bad.view_of(), "/stage")
+            assert !std.sys.Fs.exists("/escape")?
+        }
+    }
+}
+
+test "update rehashes the private download before opening a fresh install tree" {
+    provide { std.sys.MemFs, UpdateKit } {
+        let zip = update_zip_fixture("Cutfac.app/Contents/Resources/a", 0o100644, 3)
+        let other = update_zip_fixture("Cutfac.app/Contents/Resources/b", 0o100644, 3)
+        let offer = UpdateOffer {
+            version: "2.0.0", file: "cutfac-2.0.0-arm64.zip", released: 1709164800123,
+            digest: update_digest(zip.view_of()), size: zip.len(),
+        }
+        std.sys.Fs.make_dir_all("/install")?
+        std.sys.Fs.write_atomic("/update.zip", other.view_of())?
+        assert !update_extract("/update.zip", offer, "/install")?
+        assert !std.sys.Fs.exists("/install/Cutfac.app")?
+        std.sys.Fs.write_atomic("/update.zip", zip.view_of())?
+        assert update_extract("/update.zip", offer, "/install")?
+    }
+}

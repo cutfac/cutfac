@@ -1,0 +1,278 @@
+namespace cutfac.server
+
+// Prepare and apply a revision-checked storyboard selection.
+
+priv const WP_MAX_SHOT_FIELDS: u64 = 768
+
+priv fn wp_produce_call(ws: cutfac.core.Workspace, id: str, request: str) -> WpCall needs { std.sys.Fs } {
+    try {
+        let raw = cutfac.core.production_json(ws, id, request)?
+        WpCall { status: 200, body: raw }
+    } catch {
+        cutfac.core.PlanningError.Conflict { .. } |
+        cutfac.core.CompositionError.StaleRevision { .. } => WpCall { status: 409, body: "" }
+        cutfac.core.PlanningError.ItemNotFound { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } |
+        cutfac.core.WorkspaceError.NotFound { .. } => WpCall { status: 404, body: "" }
+        cutfac.core.WorkspaceError.Io { .. } => WpCall { status: 500, body: "" }
+        cutfac.core.PlanningError.CanvasFull { .. } |
+        cutfac.core.PlanningError.OutOfSelection { .. } |
+        cutfac.core.PlanningError.CannotRemoveRow { .. } |
+        cutfac.core.CompositionError.InvalidFps { .. } |
+        cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => WpCall { status: 400, body: "" }
+    }
+}
+
+priv fn wp_shot_values(shots: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for shot in shots { values.push(wp_sv(shot)) }
+    wp_list(values)
+}
+
+priv fn wp_preview_request(base: str, shots: Vec<str>) -> str {
+    let req = std.json.object()
+    req.push("kind", wp_sv("adoption-preview"))
+    req.push("base", wp_sv(base))
+    req.push("shots", wp_shot_values(shots))
+    std.json.encode(req.finish())
+}
+
+priv fn wp_shot_by_id(shots: Vec<WpShot>, id: str) -> Option<WpShot> {
+    let i: u64 = 0
+    while i < shots.len() {
+        if shots[i].id == id {
+            return .Some(shots[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Build the film JSON for adoption with core film DOM helpers: only the picked scenes change
+/// frames to match the plan cuts; every other scene, layer, music and project field stays intact.
+priv fn wp_adopt_film_value(comp_root: view std.json.Value, shots: Vec<WpShot>, picked: Vec<str>) -> Option<std.json.Value> {
+    let .Some(film_val) = wp_live_film_value(comp_root) else {
+        return .None
+    }
+    if !film_val.is_object() {
+        return .None
+    }
+    let .Some(scenes_doc) = film_val.get_view("scenes") else {
+        return .None
+    }
+    let .Some(scenes) = cutfac.core.fm_array_items(scenes_doc) else {
+        return .None
+    }
+    let fps = cutfac.core.sj_fps(film_val) ?? return .None
+    let film_width = wp_ju64(film_val, "width")
+    if film_width == 0 {
+        film_width = WP_WIDTH
+    }
+    let film_height = wp_ju64(film_val, "height")
+    if film_height == 0 {
+        film_height = WP_HEIGHT
+    }
+    let next: Vec<std.json.Value> = []
+    for scene in move scenes {
+        let scene_id = wp_jstr(scene, "id")
+        let updated = scene
+        if wp_list_has(picked, scene_id) {
+            if wp_shot_by_id(shots, scene_id) is .Some(shot) {
+                let frames = cutfac.core.sj_frames_at(fps, shot.seconds)
+                let use_frames = if frames < 1 { 1 } else { frames }
+                updated = cutfac.core.fm_set(updated, "frames", wp_uv(use_frames))
+                if wp_caption_text(shot.line, shot.visual) is .Some(caption) {
+                    updated = wp_scene_with_caption(updated, caption, film_width, film_height)
+                }
+            }
+        }
+        next.push(updated)
+    }
+    .Some(cutfac.core.fm_set(film_val, "scenes", wp_list(next)))
+}
+
+priv fn wp_produce_error(ko: bool, status: u16) -> HttpReply {
+    if status == 404 {
+        return web_error(ko, 404, "The film or a cut could not be found. Reload and try again.", "필름이나 컷을 찾을 수 없습니다. 다시 불러온 뒤 시도하세요.")
+    }
+    if status == 409 {
+        return web_error(ko, 409, "The film or storyboard changed since it was checked. Preview the cuts again and retry.", "확인한 뒤 필름이나 스토리보드가 바뀌었습니다. 컷을 다시 미리 본 뒤 시도하세요.")
+    }
+    if status == 500 {
+        return web_error(ko, 500, "The cuts could not be applied. Check the workspace and try again.", "컷을 적용하지 못했습니다. 워크스페이스를 확인한 뒤 다시 시도하세요.")
+    }
+    web_error(ko, 400, "Those cuts or this request could not be applied. Check the cuts and try again.", "선택한 컷이나 요청을 적용하지 못했습니다. 컷을 확인한 뒤 다시 시도하세요.")
+}
+
+priv fn wp_post_produce(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> HttpReply needs { std.sys.Fs, WebAdmission } {
+    let tab = match wp_tab_value(p, "film") {
+        .Some(t) => t
+        .None => return web_error(ko, 400, "Invalid tab.", "잘못된 탭입니다."),
+    }
+    let id = web_get(p, "id")
+    let op = web_get(p, "op").trim().clone()
+    if op != "preview" && op != "adopt" {
+        return web_error(ko, 400, "Unknown production action. Reload the film and try again.", "알 수 없는 제작 작업입니다. 필름을 다시 불러온 뒤 시도하세요.")
+    }
+    let allowed: Vec<str> = ["action", "id", "lang", "tab", "op", "revision", "base", "plan_revision"]
+    if op == "adopt" {
+        allowed.push("confirm")
+    }
+    let base = web_get(p, "base")
+    let revision = web_get(p, "revision")
+    let plan_revision = web_get(p, "plan_revision")
+    if !wp_token_ok(base, 256) {
+        return web_error(ko, 400, "Choose a storyboard version to preview cuts from.", "컷을 미리 볼 스토리보드 버전을 선택하세요.")
+    }
+    if !wp_token_ok(revision, 512) || !wp_token_ok(plan_revision, 512) {
+        return web_error(ko, 400, "The form is missing a revision. Reload the page and try again.", "양식에 버전 정보가 없습니다. 페이지를 새로고침한 뒤 다시 시도하세요.")
+    }
+    if !wp_only_keys_shots(p, allowed, WP_MAX_SHOT_FIELDS) {
+        return wp_unexpected_field(ko)
+    }
+    if op == "adopt" {
+        let confirm = web_get(p, "confirm")
+        if confirm.is_empty() {
+            return web_error(ko, 403, "Check the confirmation box before applying cuts. Nothing was changed.", "컷을 적용하기 전에 확인란을 체크해 주세요. 아무것도 바꾸지 않았습니다.")
+        }
+        if confirm != "adopt" {
+            return web_error(ko, 400, "Invalid adoption confirmation.", "잘못된 적용 확인 값입니다.")
+        }
+    }
+    let .Some(plan_root) = wp_plan_read(ws, id) else {
+        return web_error(ko, 400, "The plan could not be read, so no cuts were applied.", "기획을 읽지 못해 컷을 적용하지 않았습니다.")
+    }
+    let live_plan_rev = wp_jstr(plan_root, "revision")
+    if live_plan_rev.is_empty() || plan_revision != live_plan_rev {
+        return wp_stale_plan_error(ko)
+    }
+    let book = wp_book_from(plan_root)
+    let .Some(version) = wp_find_version(book, base) else {
+        return web_error(ko, 400, "That storyboard version is no longer available. Reload and preview again.", "그 스토리보드 버전은 이제 사용할 수 없습니다. 다시 불러와 미리 보세요.")
+    }
+    if version.kind != "board" || version.shots.is_empty() {
+        return web_error(ko, 400, "Choose a storyboard version with cuts.", "컷이 있는 스토리보드 버전을 선택하세요.")
+    }
+    let shots = version.shots
+    // Reject unknown or out-of-range cut keys before reading any selection.
+    if !wp_only_keys_shots(p, allowed, shots.len()) {
+        return web_error(ko, 400, "Invalid cut selection. Reload and preview again.", "컷 선택이 올바르지 않습니다. 다시 불러와 미리 보세요.")
+    }
+    let picked: Vec<str> = []
+    let pick_indices: Vec<str> = []
+    let si: u64 = 0
+    while si < shots.len() {
+        let key = "shot-${si + 1}"
+        if web_has(p, key) {
+            if web_get(p, key) != "1" {
+                return web_error(ko, 400, "Invalid cut selection. Reload and preview again.", "컷 선택이 올바르지 않습니다. 다시 불러와 미리 보세요.")
+            }
+            // The plan revision above matches the live plan, so this index maps to the exact live shot id.
+            picked.push(shots[si].id.clone())
+            pick_indices.push("${si + 1}")
+        }
+        si += 1
+    }
+    if picked.is_empty() {
+        return web_error(ko, 400, "Pick at least one cut.", "컷을 하나 이상 선택하세요.")
+    }
+    let .Some(comp_root) = wp_comp_read(ws, id) else {
+        return web_error(ko, 400, "The film could not be read, so no cuts were applied.", "필름을 읽지 못해 컷을 적용하지 않았습니다.")
+    }
+    let film = wp_film_from(comp_root)
+    if !film.exists {
+        return web_error(ko, 400, "There is no film to apply cuts to yet. Create a film first.", "컷을 적용할 필름이 아직 없습니다. 먼저 필름을 만드세요.")
+    }
+    if film.revision.is_empty() || revision != film.revision {
+        return wp_stale_film_error(ko)
+    }
+
+    if op == "preview" {
+        let call = wp_produce_call(ws, id, wp_preview_request(base, picked))
+        if call.status != 200 {
+            return wp_produce_error(ko, call.status)
+        }
+        if wp_adopt_result_revision(call.body) != revision || !wp_plan_matches(ws, id, plan_revision) {
+            return wp_produce_error(ko, 409)
+        }
+        let url = wp_tab_url(id, tab, ko)
+        url = wp_append_query(url, "adopt_base", base)
+        url = wp_append_query(url, "adopt_rev", plan_revision)
+        url = wp_append_query(url, "adopt_film", film.revision)
+        url = wp_append_query(url, "adopt_pick", std.text.join(pick_indices, ","))
+        return web_redirect(url)
+    }
+
+    let .Some(film_val) = wp_adopt_film_value(comp_root, shots, picked) else {
+        return web_error(ko, 400, "The film could not be prepared for adoption. Reload and try again.", "적용할 필름을 준비하지 못했습니다. 다시 불러온 뒤 시도하세요.")
+    }
+    if !wp_layers_fit_film(film_val) {
+        return web_error(ko, 400, "These cuts do not fit the film. Check the captions and layer timing, or pick a longer cut.", "컷이 필름에 맞지 않습니다. 자막과 레이어 시간을 확인하거나 더 긴 컷을 고르세요.")
+    }
+    let .Some(live_film_val) = wp_live_film_value(comp_root) else {
+        return web_error(ko, 400, "The live film could not be read, so no cuts were applied.", "현재 필름을 읽지 못해 컷을 적용하지 않았습니다.")
+    }
+    // Pin the exact checked board. Merely having a style frame does not imply a change:
+    // compare the result after the same artwork and sound merge used by adopt_request.
+    let .Some(raw_book) = wp_jval(plan_root, "planning") else {
+        return wp_stale_plan_error(ko)
+    }
+    let .Some(raw_version) = cutfac.core.sj_find_version(raw_book, base) else {
+        return wp_stale_plan_error(ko)
+    }
+    let .Some(plan) = cutfac.core.sj_version_plan(raw_version) else {
+        return wp_stale_plan_error(ko)
+    }
+    cutfac.core.adopt_check_cuts(live_film_val, plan, picked) ?? return wp_produce_error(ko, 400)
+    let (painted, _) = cutfac.core.adopt_apply_artwork(ws, id, film_val, plan, picked) ?? return wp_produce_error(ko, 400)
+    let ready = cutfac.core.adopt_preserve_audio(live_film_val, painted, picked, false)
+    let before = cutfac.core.prod_normalize_film(live_film_val) ?? return wp_produce_error(ko, 400)
+    let after = cutfac.core.prod_normalize_film(ready) ?? return wp_produce_error(ko, 400)
+    if cutfac.core.sj_canonical_value(before) == cutfac.core.sj_canonical_value(after) {
+        return web_error(ko, 409, "These cuts already match the film, so there was nothing to adopt.", "선택한 컷이 이미 필름과 같아 적용할 변경이 없습니다.")
+    }
+    let req = std.json.object()
+    req.push("kind", wp_sv("adopt"))
+    req.push("revision", wp_sv(revision))
+    req.push("base", wp_sv(base))
+    req.push("plan", plan)
+    req.push("shots", wp_shot_values(picked))
+    req.push("film", film_val)
+    let request = std.json.encode(req.finish())
+    if web_admit(ws, id, ko) is .Some(err) {
+        return err
+    }
+    if !wp_plan_matches(ws, id, plan_revision) {
+        return wp_stale_plan_error(ko)
+    }
+    let call = wp_produce_call(ws, id, request)
+    if call.status != 200 {
+        return wp_produce_error(ko, call.status)
+    }
+    let new_rev = wp_adopt_result_revision(call.body)
+    if new_rev.is_empty() {
+        return web_error(ko, 500, "The adoption result could not be verified. Reload the film to check what changed.", "적용 결과를 확인하지 못했습니다. 필름을 다시 불러와 변경 여부를 확인하세요.")
+    }
+    if new_rev == revision {
+        return web_error(ko, 409, "These cuts already match the film, so there was nothing to adopt.", "선택한 컷이 이미 필름과 같아 적용할 변경이 없습니다.")
+    }
+    web_redirect(wp_tab_url(id, tab, ko))
+}
+
+priv fn wp_adopt_result_revision(raw: str) -> str {
+    let .Some(root) = wp_json_parse(raw) else {
+        return ""
+    }
+    let rev = wp_jstr(root, "revision")
+    if !rev.is_empty() {
+        return rev
+    }
+    if root.get_view("composition") is .Some(comp) {
+        if comp.is_object() && !comp.is_null() {
+            return wp_jstr(comp, "revision")
+        }
+    }
+    ""
+}

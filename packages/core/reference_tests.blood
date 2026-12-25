@@ -1,0 +1,193 @@
+namespace cutfac.core
+
+priv fn reft_rejects_remove(ws: Workspace, item: str, path: str) -> bool needs { std.sys.Fs } fails {} {
+    let result = try remove_reference(ws, item, path)
+    result.is_err()
+}
+
+priv fn reft_find(list: Vec<Reference>, path: str) -> Option<Reference> {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].path == path {
+            return .Some(list[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+test "references add, suffix collisions, keep nested folders, list sorted, and never clobber item.yaml" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Refs", "", "", "existing notes")?
+        let base = "items/$id"
+        let item_before = ws.read_text("$base/item.yaml")?
+
+        let logo = add_reference(ws, id, "logo.png", std.bytes.of_str("first"))?
+        assert logo.path == "references/logo.png"
+        assert logo.name == "logo.png"
+        assert logo.size == 5
+        assert logo.kind == "image"
+        assert !logo.dir
+        assert ws.read_text("$base/references/logo.png")? == "first"
+
+        // Same name differing only in ASCII case gets a suffix; the first file stays.
+        let logo2 = add_reference(ws, id, "Logo.PNG", std.bytes.of_str("second"))?
+        assert logo2.path == "references/Logo-2.PNG"
+        assert logo2.name == "Logo-2.PNG"
+        assert ws.read_text("$base/references/logo.png")? == "first"
+        assert ws.read_text("$base/references/Logo-2.PNG")? == "second"
+
+        let nested = add_reference(ws, id, "photos/2024/a.jpg", std.bytes.of_str("img"))?
+        assert nested.path == "references/photos/2024/a.jpg"
+        assert nested.kind == "image"
+        let nested2 = add_reference(ws, id, "photos/2024/a.jpg", std.bytes.of_str("img2"))?
+        assert nested2.path == "references/photos/2024/a-2.jpg"
+        assert ws.read_text("$base/references/photos/2024/a.jpg")? == "img"
+        assert ws.read_text("$base/references/photos/2024/a-2.jpg")? == "img2"
+
+        let clip = add_reference(ws, id, "how-to-cook-rice.mp4", std.bytes.of_str("clip"))?
+        assert clip.kind == "video"
+        let script = add_reference(ws, id, "script.txt", std.bytes.of_str("txt"))?
+        assert script.kind == ""
+
+        let listed = list_references(ws, id)?
+        assert listed.len() == 5
+        assert reft_find(listed.clone(), "references/Logo-2.PNG").is_some()
+        assert reft_find(listed.clone(), "references/how-to-cook-rice.mp4").is_some()
+        assert reft_find(listed.clone(), "references/logo.png").is_some()
+        assert reft_find(listed.clone(), "references/script.txt").is_some()
+        assert reft_find(listed.clone(), "references/photos") is .Some(photos) &&
+            photos.dir && photos.kind == "" && photos.size == 7
+
+        // References never touch item.yaml or existing unrelated files.
+        assert ws.read_text("$base/item.yaml")? == item_before
+        ws.write_text("$base/notes.md", "mine")?
+        let _ = add_reference(ws, id, "script-2.txt", std.bytes.of_str("more"))?
+        assert ws.read_text("$base/notes.md")? == "mine"
+
+        // Removing a top-level file or a whole folder works.
+        remove_reference(ws, id, "references/Logo-2.PNG")?
+        assert !(ws.exists("$base/references/Logo-2.PNG")?)
+        remove_reference(ws, id, "references/photos")?
+        assert !(ws.exists("$base/references/photos")?)
+
+        let after = list_references(ws, id)?
+        assert reft_find(after.clone(), "references/photos").is_none()
+        assert reft_find(after.clone(), "references/logo.png").is_some()
+        assert reft_find(after.clone(), "references/Logo-2.PNG").is_none()
+        assert after.len() == 4
+    }
+}
+
+test "references refuse escapes and nested removals, and removing a gone reference succeeds" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Safe", "", "", "")?
+        let base = "items/$id"
+        let _ = add_reference(ws, id, "photos/a.jpg", std.bytes.of_str("img"))?
+
+        for bad in [
+            "references/../item.yaml",
+            "item.yaml",
+            "edits/frame.png",
+            "references/photos/a.jpg",
+            "../outside.png",
+            "/abs.png",
+            "references",
+        ] {
+            assert reft_rejects_remove(ws, id, bad)
+        }
+        assert ws.read_text("$base/item.yaml")?.contains("Safe")
+
+        // Adding an unsafe name fails and writes nothing.
+        let bad_add = try {
+            let _ = add_reference(ws, id, "../escape.png", std.bytes.of_str("x"))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert bad_add
+        let bad_hidden = try {
+            let _ = add_reference(ws, id, ".hidden", std.bytes.of_str("x"))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert bad_hidden
+        assert !(ws.exists("$base/references/.hidden")?)
+
+        // Already gone is left so, not an error.
+        remove_reference(ws, id, "references/gone.png")?
+        assert list_references(ws, id)?.len() == 1
+    }
+}
+
+test "reference collisions treat NFC and NFD Korean names as the same file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Unicode", "", "", "")?
+        let base = "items/$id"
+
+        let nfc = add_reference(ws, id, "영상.png", std.bytes.of_str("first"))?
+        assert nfc.path == "references/영상.png"
+
+        let nfd_bytes = std.bytes.Bytes.with_capacity(16)
+        // NFD "영상.png" = U+110B U+1167 U+11AB U+1109 U+1161 U+11BC ".png"
+        for b in [225u8, 132, 139, 225, 133, 167, 225, 134, 188, 225, 132, 137, 225, 133, 161, 225, 134, 188, 46, 112, 110, 103] {
+            nfd_bytes.push_byte(b)
+        }
+        let nfd = nfd_bytes.to_str()?
+        let second = add_reference(ws, id, nfd, std.bytes.of_str("second"))?
+        assert second.path != nfc.path
+        assert second.path.starts_with("references/")
+        assert second.path.ends_with("-2.png")
+        assert ws.read_text("$base/references/영상.png")? == "first"
+        assert ws.read_text("$base/${second.path}")? == "second"
+        assert list_references(ws, id)?.len() == 2
+    }
+}
+
+
+test "reference stamps refuse replacing a file put under the same name since it was listed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Stamped", "", "", "")?
+        let base = "items/$id"
+
+        let _ = add_reference(ws, id, "logo.png", std.bytes.of_str("old"))?
+        let .Some(seen) = reference_stamp(ws, id, "references/logo.png")? else {
+            assert false
+            return
+        }
+        // Replace under the same name with different bytes.
+        ws.write_text("$base/references/logo.png", "the new logo")?
+        let refused = try {
+            remove_reference_checked(ws, id, "references/logo.png", seen.clone())?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert refused
+        assert ws.read_text("$base/references/logo.png")? == "the new logo"
+
+        let .Some(fresh) = reference_stamp(ws, id, "references/logo.png")? else {
+            assert false
+            return
+        }
+        assert fresh.size != seen.size
+        remove_reference_checked(ws, id, "references/logo.png", fresh)?
+        assert !(ws.exists("$base/references/logo.png")?)
+        // Already gone is left so.
+        assert reference_stamp(ws, id, "references/logo.png")?.is_none()
+        let gone_stamp = ReferenceStamp { path: "references/logo.png", size: 0, mtime_ns: 0 }
+        remove_reference_checked(ws, id, "references/logo.png", gone_stamp)?
+    }
+}

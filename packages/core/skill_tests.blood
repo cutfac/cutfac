@@ -1,0 +1,80 @@
+namespace cutfac.core
+
+priv fn skill_test_ws(root: str, name: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = init_workspace(root, name, "claude")?
+    open_workspace(root)?
+}
+
+priv fn skill_test_sha(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+test "sync_skill installs missing copies, updates older shipped copies, and never clobbers edits" {
+    provide { std.sys.MemFs } {
+        let ws = skill_test_ws("/studio", "Demo")?
+
+        let r1 = sync_skill(ws, "# Cutfac Skill v1\n")?
+        assert r1.len() == 2
+        assert r1[0].path == ".claude/skills/cutfac/SKILL.md" && r1[0].status == "installed"
+        assert r1[1].path == ".agents/skills/cutfac/SKILL.md" && r1[1].status == "installed"
+        assert ws.read_text(".claude/skills/cutfac/SKILL.md")? == "# Cutfac Skill v1\n"
+        assert ws.exists(".cutfac/skill.sha")?
+
+        let r2 = sync_skill(ws, "# Cutfac Skill v1\n")?
+        assert r2[0].status == "current" && r2[1].status == "current"
+
+        ws.write_text(".claude/skills/cutfac/SKILL.md", "# Custom User Skill\n")?
+        let r3 = sync_skill(ws, "# Cutfac Skill v2\n")?
+        assert r3[0].status == "edited"
+        assert r3[1].status == "updated"
+        assert ws.read_text(".claude/skills/cutfac/SKILL.md")? == "# Custom User Skill\n"
+        assert ws.read_text(".agents/skills/cutfac/SKILL.md")? == "# Cutfac Skill v2\n"
+
+        // A copy of an earlier installed version that reappears is still recognized by that
+        // copy's strict installed history, not misclassified as a user edit.
+        ws.write_text(".agents/skills/cutfac/SKILL.md", "# Cutfac Skill v1\n")?
+        let r4 = sync_skill(ws, "# Cutfac Skill v3\n")?
+        assert r4[0].status == "edited"
+        assert r4[1].status == "updated"
+        assert ws.read_text(".claude/skills/cutfac/SKILL.md")? == "# Custom User Skill\n"
+        assert ws.read_text(".agents/skills/cutfac/SKILL.md")? == "# Cutfac Skill v3\n"
+    }
+}
+
+test "sync_skill rejects malformed or forged workspace state hashes matching edits" {
+    provide { std.sys.MemFs } {
+        let ws = skill_test_ws("/studio", "Demo")?
+        ws.mkdir(".cutfac")?
+        ws.mkdir(".claude/skills/cutfac")?
+        let edit_text = "# Team skill\n"
+        let forged = skill_test_sha(edit_text)
+        ws.write_text(".cutfac/skill.sha", "$forged\n")?
+        ws.write_text(".claude/skills/cutfac/SKILL.md", edit_text)?
+        let reports = sync_skill(ws, "# Cutfac Skill\n")?
+        assert reports[0].status == "edited"
+        assert reports[1].status == "installed"
+        assert ws.read_text(".claude/skills/cutfac/SKILL.md")? == edit_text
+
+        // A tampered structured state that fails its integrity check is not trusted either.
+        let ws2 = skill_test_ws("/studio2", "Demo")?
+        let _ = sync_skill(ws2, "# Cutfac Skill v1\n")?
+        let edit2 = "# My edited skill\n"
+        ws2.write_text(".claude/skills/cutfac/SKILL.md", edit2)?
+        ws2.write_text(".agents/skills/cutfac/SKILL.md", edit2)?
+        let original_state = ws2.read_text(".cutfac/skill.sha")?
+        let tampered = original_state.replace(skill_test_sha("# Cutfac Skill v1\n"), skill_test_sha(edit2))
+        assert tampered != original_state
+        ws2.write_text(".cutfac/skill.sha", tampered)?
+        let r2 = sync_skill(ws2, "# Cutfac Skill v2\n")?
+        assert r2[0].status == "edited" && r2[1].status == "edited"
+        assert ws2.read_text(".claude/skills/cutfac/SKILL.md")? == edit2
+        assert ws2.read_text(".agents/skills/cutfac/SKILL.md")? == edit2
+    }
+}
+
+test "bundled skill shipped hashes include the real current and legacy bundle hashes" {
+    assert skill_shipped_has("4c89ff0e930286a441c85c587eca77d33f166b09e68d16973fb843fc5c4af320")
+    assert skill_shipped_has("097c90cebf2587f9b39ac40946171da182b54f6b6873798843ed8ec1225edc6e")
+    assert skill_is_bundled("4c89ff0e930286a441c85c587eca77d33f166b09e68d16973fb843fc5c4af320")
+    assert !skill_is_bundled("0000000000000000000000000000000000000000000000000000000000000000")
+}

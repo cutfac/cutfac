@@ -1,0 +1,1113 @@
+namespace cutfac.core
+
+/// Durable wall-clock timestamp in nanoseconds since the Unix epoch (0 when before it).
+pub fn run_wall_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0u64 } else { ns.to_u64() }
+}
+
+pub fn run_find_item(store: RunStore, item: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.items.len() {
+        if store.items[i].item == item {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn run_find_run(item_state: RunItemState, run_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < item_state.runs.len() {
+        if item_state.runs[i].run.id == run_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn run_contains_str(values: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < values.len() {
+        if values[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn run_status_ok(status: str) -> bool {
+    status == "queued" || status == "running" || status == "waiting" ||
+    status == "done" || status == "failed" || status == "stopped"
+}
+
+priv fn run_event_kind_ok(kind: str) -> bool {
+    kind == "started" || kind == "session" || kind == "text" || kind == "progress" ||
+    kind == "question" || kind == "approval" || kind == "answered" ||
+    kind == "done" || kind == "failed" || kind == "stopped"
+}
+
+priv fn run_kind_terminal(kind: str) -> bool {
+    kind == "done" || kind == "failed" || kind == "stopped"
+}
+
+pub fn run_validate_store(store: RunStore) -> () fails { WorkspaceError } {
+    if store.version != RUN_STORE_VERSION {
+        fail .InvalidConfig { message: "Unsupported run store version" }
+    }
+    if store.next_id == 18446744073709551615 || store.next_order == 18446744073709551615 {
+        fail .InvalidConfig { message: "Run registry sequence exhausted" }
+    }
+    let seen_items: Vec<str> = []
+    let seen_ids: Vec<str> = []
+    let i: u64 = 0
+    while i < store.items.len() {
+        let st = store.items[i]
+        if st.item.is_empty() {
+            fail .InvalidConfig { message: "Run store item name is empty" }
+        }
+        if run_contains_str(seen_items.clone(), st.item.clone()) {
+            fail .InvalidConfig { message: "Run store has duplicate item state" }
+        }
+        seen_items.push(st.item.clone())
+        if st.events.len() != st.event_seq {
+            fail .InvalidConfig { message: "Run store event cursor is inconsistent" }
+        }
+        let j: u64 = 0
+        while j < st.runs.len() {
+            let rec = st.runs[j]
+            let rid = rec.run.id.clone()
+            if rid.is_empty() {
+                fail .InvalidConfig { message: "Run store has a run without an id" }
+            }
+            if run_contains_str(seen_ids.clone(), rid.clone()) {
+                fail .InvalidConfig { message: "Run store has duplicate run ids" }
+            }
+            seen_ids.push(rid.clone())
+            if rec.run.item != st.item || rec.input.item != st.item {
+                fail .InvalidConfig { message: "Run store record belongs to a different item" }
+            }
+            if rec.run.feedback != rec.input.feedback {
+                fail .InvalidConfig { message: "Run feedback does not match its request" }
+            }
+            if rec.run.agent != rec.input.agent.as_str() {
+                fail .InvalidConfig { message: "Run agent does not match its request" }
+            }
+            if !run_status_ok(rec.run.status.clone()) {
+                fail .InvalidConfig { message: "Run store has an unknown run status" }
+            }
+            if rec.run.status == "waiting" {
+                if rec.run.pending_id.is_empty() ||
+                    (rec.run.pending_kind != "question" && rec.run.pending_kind != "approval") {
+                    fail .InvalidConfig { message: "Waiting run is missing its pending request" }
+                }
+            } else if !rec.run.pending_id.is_empty() ||
+                !rec.run.pending_kind.is_empty() || !rec.run.pending_text.is_empty() {
+                fail .InvalidConfig { message: "Non-waiting run still has a pending request" }
+            }
+            if rec.run.status == "queued" && rec.run.started_at != 0 {
+                fail .InvalidConfig { message: "Queued run has a start time" }
+            }
+            if rec.canceled && rec.run.status != "stopped" {
+                fail .InvalidConfig { message: "Canceled run is not stopped" }
+            }
+            let k: u64 = 0
+            while k < rec.actions.len() {
+                let ak = rec.actions[k].action.kind.clone()
+                if ak != "answer" && ak != "steer" && ak != "cancel" {
+                    fail .InvalidConfig { message: "Run store has an unknown control action" }
+                }
+                k += 1
+            }
+            j += 1
+        }
+        if !st.active.is_empty() {
+            let .Some(ai) = run_find_run(st, st.active.clone()) else {
+                fail .InvalidConfig { message: "Active run is missing from the item" }
+            }
+            let arec = st.runs[ai]
+            if arec.run.status != "running" && arec.run.status != "waiting" &&
+                !(arec.run.status == "stopped" && arec.canceled) {
+                fail .InvalidConfig { message: "Active run state is inconsistent" }
+            }
+            let owner_check: u64 = 0
+            while owner_check < st.runs.len() {
+                let other = st.runs[owner_check]
+                if other.run.id != st.active &&
+                    (other.run.status == "running" || other.run.status == "waiting") {
+                    fail .InvalidConfig { message: "Run store has multiple running owners for one item" }
+                }
+                owner_check += 1
+            }
+        } else {
+            let r: u64 = 0
+            while r < st.runs.len() {
+                if st.runs[r].run.status == "running" || st.runs[r].run.status == "waiting" {
+                    fail .InvalidConfig { message: "Running run is not marked active" }
+                }
+                r += 1
+            }
+        }
+        let e: u64 = 0
+        while e < st.events.len() {
+            let ev = st.events[e]
+            if ev.seq != e + 1 {
+                fail .InvalidConfig { message: "Run store event sequence is not contiguous" }
+            }
+            if ev.item != st.item {
+                fail .InvalidConfig { message: "Run store event belongs to a different item" }
+            }
+            if run_find_run(st, ev.run_id.clone()).is_none() {
+                fail .InvalidConfig { message: "Run store event names an unknown run" }
+            }
+            e += 1
+        }
+        i += 1
+    }
+    ()
+}
+
+/// Read and validate the run store. A missing store is empty; corrupt or inconsistent state fails
+/// closed instead of being reset or overwritten.
+pub fn run_load(ws: Workspace) -> RunStore needs { std.sys.Fs } fails { WorkspaceError } {
+    let raw = try {
+        ws.read_text(RUN_STORE_FILE)?
+    } catch {
+        WorkspaceError.NotFound { .. } => return RunStore {},
+        e => fail e,
+    }
+    let store = try {
+        std.json.decode<RunStore>(raw)?
+    } catch {
+        _ => fail .InvalidConfig { message: "Run store is corrupt" }
+    }
+    run_validate_store(store)?
+    store
+}
+
+/// Low-level validated atomic publication without authority side effects (used for synthetic
+/// setup and tests). All queue/control mutations go through `run_commit` instead.
+pub fn run_save(ws: Workspace, store: RunStore) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    run_validate_store(store)?
+    let encoded = std.json.encode(store)
+    ws.write_bytes(RUN_STORE_FILE, std.bytes.of_str(encoded))?
+    ()
+}
+
+/// The caller holds the registry lock. Records are append-only, so compare every
+/// change with the exact input snapshot, never with a fresh, possibly replaced registry.
+priv fn run_commit(ws: Workspace, prev: RunStore, next: RunStore, cleanup: bool) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    run_validate_store(next)?
+    if run_load(ws)? != prev {
+        fail .Io { message: "Run registry changed; retry" }
+    }
+    let changed: Vec<RunRecord> = []
+    let released: Vec<str> = []
+    if next.items.len() < prev.items.len() {
+        fail .InvalidConfig { message: "Run history cannot be removed" }
+    }
+    let i: u64 = 0
+    while i < next.items.len() {
+        let ns = next.items[i]
+        let ps = if i < prev.items.len() { prev.items[i].clone() } else { RunItemState { item: ns.item.clone() } }
+        if ns.item != ps.item || ns.runs.len() < ps.runs.len() {
+            fail .InvalidConfig { message: "Run history cannot be replaced" }
+        }
+        let j: u64 = 0
+        while j < ns.runs.len() {
+            let rec = ns.runs[j]
+            let id = rec.run.id.clone()
+            if j >= ps.runs.len() {
+                if rec.run.status != "queued" || rec.host != 0 || rec.draining || !rec.actions.is_empty() || !rec.answered.is_empty() {
+                    fail .InvalidConfig { message: "Invalid initial run state" }
+                }
+                changed.push(rec.clone())
+            } else {
+                let old = ps.runs[j]
+                if old.run.id != id {
+                    fail .InvalidConfig { message: "Run identities cannot change" }
+                }
+                // Settling a consumed cancel changes only the active slot.
+                if rec != old || (ps.active == id && ns.active != id) {
+                    let terminal = ns.active != id && run_kind_terminal(rec.run.status)
+                    if !(cleanup && terminal) && !run_authorized(ws, old)? {
+                        fail .InvalidConfig { message: "Run record is not authorized: $id" }
+                    }
+                    if terminal { released.push(id.clone()) } else { changed.push(rec.clone()) }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    run_publish_changes(ws, prev, next, changed, released)?
+}
+
+priv fn run_append_event(
+    mut next: RunStore,
+    ii: u64,
+    run_id: str,
+    kind: str,
+    text: str,
+    request_id: str,
+    at: u64,
+) {
+    let seq = next.items[ii].event_seq + 1
+    let item_name = next.items[ii].item.clone()
+    next.items[ii].event_seq = seq
+    next.items[ii].events.push(RunEvent {
+        seq,
+        run_id: run_id.clone(),
+        item: item_name,
+        kind: kind.clone(),
+        text: text.clone(),
+        request_id: request_id.clone(),
+        at,
+    })
+}
+
+priv fn run_new_agent_run(id: str, input: RunRequest) -> AgentRun {
+    AgentRun {
+        id: id.clone(),
+        item: input.item.clone(),
+        feedback: input.feedback.clone(),
+        agent: input.agent.as_str(),
+        status: "queued",
+        session: "",
+        reply: "",
+        error: "",
+        started_at: 0,
+        ended_at: 0,
+        pending_id: "",
+        pending_kind: "",
+        pending_text: "",
+    }
+}
+
+/// Durably queue a run at the tail of the item's FIFO line. Never touches item.yaml and never
+/// loads executables or permissions from the workspace. A non-empty `request_key` is idempotent
+/// per item. Queued runs wait while the item is paused after a stop/failure until continue_runs.
+pub fn queue_run(
+    ws: Workspace,
+    input: RunRequest,
+) -> AgentRun needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    queue_run_locked(ws, input)?
+}
+
+/// Queue a run while the caller already holds the run-registry lock (for example an import
+/// worker reserving and queuing under the same critical section). Do not call this while holding
+/// the workspace edit lock; acquire the run lock first when both are needed.
+pub fn queue_run_locked(
+    ws: Workspace,
+    input: RunRequest,
+) -> AgentRun needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    if input.item.is_empty() {
+        fail .InvalidConfig { message: "Run item is empty" }
+    }
+    let store = run_load(ws)?
+    let next = RunStore {
+        version: RUN_STORE_VERSION,
+        next_id: store.next_id,
+        next_order: store.next_order,
+        items: store.items.clone(),
+    }
+    match run_find_item(store, input.item.clone()) {
+        .Some(ii) => {
+            let existing = store.items[ii]
+            if !input.request_key.is_empty() {
+                let k: u64 = 0
+                while k < existing.runs.len() {
+                    if existing.runs[k].input.request_key == input.request_key {
+                        if !run_authorized(ws, existing.runs[k])? {
+                            fail .InvalidConfig { message: "Existing request is not authorized" }
+                        }
+                        return existing.runs[k].run.clone()
+                    }
+                    k += 1
+                }
+            }
+            let id_num = store.next_id + 1
+            let order = store.next_order + 1
+            let run_id = new_run_identity()?
+            let run = run_new_agent_run(run_id, input.clone())
+            let rec = RunRecord {
+                run: run.clone(),
+                input: input.clone(),
+                order,
+                host: 0,
+                canceled: false,
+                actions: [],
+                answered: [],
+            }
+            next.next_id = id_num
+            next.next_order = order
+            next.items[ii].runs.push(rec)
+            run_commit(ws, store, next, false)?
+            run
+        }
+        .None => {
+            let id_num = store.next_id + 1
+            let order = store.next_order + 1
+            let run_id = new_run_identity()?
+            let run = run_new_agent_run(run_id, input.clone())
+            let rec = RunRecord {
+                run: run.clone(),
+                input: input.clone(),
+                order,
+                host: 0,
+                canceled: false,
+                actions: [],
+                answered: [],
+            }
+            let runs: Vec<RunRecord> = [rec]
+            let st = RunItemState {
+                item: input.item.clone(),
+                event_seq: 0,
+                active: "",
+                paused: false,
+                runs,
+                events: [],
+            }
+            next.next_id = id_num
+            next.next_order = order
+            next.items.push(st)
+            run_commit(ws, store, next, false)?
+            run
+        }
+    }
+}
+
+/// All runs queued for an item, oldest first. A missing item has no runs.
+pub fn run_history(ws: Workspace, item: str) -> Vec<AgentRun> needs { std.sys.Fs } fails { WorkspaceError } {
+    let store = run_load(ws)?
+    let out: Vec<AgentRun> = []
+    if run_find_item(store, item) is .Some(ii) {
+        let runs = store.items[ii].runs
+        let i: u64 = 0
+        while i < runs.len() {
+            out.push(runs[i].run.clone())
+            i += 1
+        }
+    }
+    out
+}
+
+/// Events for an item with seq strictly greater than `after`, oldest first.
+pub fn run_events(ws: Workspace, item: str, after: u64) -> Vec<RunEvent> needs { std.sys.Fs } fails { WorkspaceError } {
+    let store = run_load(ws)?
+    let out: Vec<RunEvent> = []
+    if run_find_item(store, item) is .Some(ii) {
+        let events = store.items[ii].events
+        let i: u64 = 0
+        while i < events.len() {
+            if events[i].seq > after {
+                out.push(events[i].clone())
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Claim the oldest claimable queued run on a non-paused item with no active run. Records the
+/// claiming host pid, moves the run to running and appends the persistent `started` event under
+/// the run-registry lock.
+pub fn claim_run(
+    ws: Workspace,
+) -> Option<RunJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    run_claim_head(ws, .None)?
+}
+
+/// A scoped runner may only claim a head explicitly admitted by its caller.
+/// The caller's list narrows, but never substitutes for, the external receipt.
+pub fn claim_authorized_run(
+    ws: Workspace,
+    authorized: Vec<str>,
+) -> Option<RunJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    run_claim_head(ws, .Some(authorized.clone()))?
+}
+
+priv fn run_claim_head(
+    ws: Workspace,
+    authorized: Option<Vec<str>>,
+) -> Option<RunJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let next = RunStore {
+        version: RUN_STORE_VERSION,
+        next_id: store.next_id,
+        next_order: store.next_order,
+        items: store.items.clone(),
+    }
+    let best_order: u64 = 0
+    let best_item: i64 = -1
+    let best_run: i64 = -1
+    let i: u64 = 0
+    while i < store.items.len() {
+        let st = store.items[i]
+        if st.active.is_empty() && !st.paused {
+            let j: u64 = 0
+            while j < st.runs.len() {
+                let rec = st.runs[j]
+                if rec.run.status == "queued" {
+                    let admitted = match authorized {
+                        .Some(ids) => run_contains_str(ids, rec.run.id),
+                        .None => true,
+                    }
+                    if admitted && (best_item < 0 || rec.order < best_order) && run_authorized(ws, rec)? {
+                        best_order = rec.order
+                        best_item = i.to_i64()
+                        best_run = j.to_i64()
+                    }
+                    break
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    if best_item < 0 {
+        return .None
+    }
+    let bi = best_item.to_u64()
+    let bj = best_run.to_u64()
+    run_host_lease_acquire(ws)?
+    let now = run_wall_now()
+    let pid = std.os.current_pid().to_u64()
+    let run_id = next.items[bi].runs[bj].run.id.clone()
+    next.items[bi].runs[bj].run.status = "running"
+    next.items[bi].runs[bj].run.started_at = now
+    next.items[bi].runs[bj].run.ended_at = 0
+    next.items[bi].runs[bj].run.error = ""
+    next.items[bi].runs[bj].host = pid
+    next.items[bi].runs[bj].canceled = false
+    next.items[bi].active = run_id.clone()
+    run_append_event(mut next, bi, run_id.clone(), "started", "", "", now)
+    let run = next.items[bi].runs[bj].run.clone()
+    let input = next.items[bi].runs[bj].input.clone()
+    run_commit(ws, store, next, false)?
+    .Some(RunJob { run, input })
+}
+
+/// Record a run event atomically with status/pending/seq updates. Non-terminal events require the
+/// active, non-canceled owner. Terminal transitions are conditional on being that owner; a stale
+/// or canceled run can never resurrect or release a newer run.
+pub fn record_run_event(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+    kind: str,
+    text: str,
+    request_id: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let .Some(ii) = run_find_item(store, item) else {
+        fail .NotFound { message: "No such run item: $item" }
+    }
+    let .Some(ri) = run_find_run(store.items[ii], run_id) else {
+        fail .NotFound { message: "No such run: $run_id" }
+    }
+    if !run_event_kind_ok(kind) {
+        fail .InvalidConfig { message: "Unknown run event kind: $kind" }
+    }
+    let st = store.items[ii]
+    let rec = st.runs[ri]
+    if st.active != run_id {
+        fail .InvalidConfig { message: "Run is not the active owner: $run_id" }
+    }
+    if !run_host_live_for_guard(ws, rec.host)? {
+        fail .InvalidConfig { message: "Run host is no longer live: $run_id" }
+    }
+    let now = run_wall_now()
+    let next = RunStore {
+        version: RUN_STORE_VERSION,
+        next_id: store.next_id,
+        next_order: store.next_order,
+        items: store.items.clone(),
+    }
+    if rec.canceled {
+        if run_kind_terminal(kind) {
+            // The cancellation already published stopped; let the old pump settle idempotently.
+            next.items[ii].runs[ri].run.status = "stopped"
+            next.items[ii].runs[ri].run.pending_id = ""
+            next.items[ii].runs[ri].run.pending_kind = ""
+            next.items[ii].runs[ri].run.pending_text = ""
+            if next.items[ii].runs[ri].run.ended_at == 0 {
+                next.items[ii].runs[ri].run.ended_at = now
+            }
+            next.items[ii].runs[ri].actions.clear()
+            next.items[ii].active = ""
+            // cancel_run already paused the item; keep paused as-is so an explicit
+            // continue_runs issued while the old pump was settling is not undone.
+            run_commit(ws, store, next, false)?
+            return ()
+        }
+        fail .InvalidConfig { message: "Run was canceled: $run_id" }
+    }
+    if rec.run.status != "running" && rec.run.status != "waiting" {
+        fail .InvalidConfig { message: "Run is not active: $run_id" }
+    }
+    if kind == "started" {
+        // claim_run records the started event; replaying it is a harmless no-op.
+        return ()
+    }
+    if kind == "done" {
+        next.items[ii].runs[ri].run.status = "done"
+        next.items[ii].runs[ri].run.ended_at = now
+        next.items[ii].runs[ri].run.error = ""
+        next.items[ii].runs[ri].run.pending_id = ""
+        next.items[ii].runs[ri].run.pending_kind = ""
+        next.items[ii].runs[ri].run.pending_text = ""
+        if !text.is_empty() {
+            next.items[ii].runs[ri].run.reply = text.clone()
+        }
+        next.items[ii].runs[ri].actions.clear()
+        next.items[ii].active = ""
+        let rid = next.items[ii].runs[ri].run.id.clone()
+        run_append_event(mut next, ii, rid, "done", text, request_id, now)
+        run_commit(ws, store, next, false)?
+        return ()
+    }
+    if kind == "failed" {
+        next.items[ii].runs[ri].run.status = "failed"
+        next.items[ii].runs[ri].run.ended_at = now
+        next.items[ii].runs[ri].run.error = text.clone()
+        next.items[ii].runs[ri].run.pending_id = ""
+        next.items[ii].runs[ri].run.pending_kind = ""
+        next.items[ii].runs[ri].run.pending_text = ""
+        next.items[ii].runs[ri].actions.clear()
+        next.items[ii].active = ""
+        next.items[ii].paused = true
+        let rid = next.items[ii].runs[ri].run.id.clone()
+        run_append_event(mut next, ii, rid, "failed", text, request_id, now)
+        run_commit(ws, store, next, false)?
+        return ()
+    }
+    if kind == "stopped" {
+        next.items[ii].runs[ri].run.status = "stopped"
+        next.items[ii].runs[ri].run.ended_at = now
+        next.items[ii].runs[ri].run.pending_id = ""
+        next.items[ii].runs[ri].run.pending_kind = ""
+        next.items[ii].runs[ri].run.pending_text = ""
+        next.items[ii].runs[ri].actions.clear()
+        next.items[ii].active = ""
+        next.items[ii].paused = true
+        let rid = next.items[ii].runs[ri].run.id.clone()
+        run_append_event(mut next, ii, rid, "stopped", text, request_id, now)
+        run_commit(ws, store, next, false)?
+        return ()
+    }
+    if kind == "session" {
+        next.items[ii].runs[ri].run.session = text.clone()
+        let rid = next.items[ii].runs[ri].run.id.clone()
+        run_append_event(mut next, ii, rid, "session", text, request_id, now)
+        run_commit(ws, store, next, false)?
+        return ()
+    }
+    if kind == "text" {
+        let accumulated = next.items[ii].runs[ri].run.reply.clone()
+        next.items[ii].runs[ri].run.reply = "$accumulated$text"
+        let rid = next.items[ii].runs[ri].run.id.clone()
+        run_append_event(mut next, ii, rid, "text", text, request_id, now)
+        run_commit(ws, store, next, false)?
+        return ()
+    }
+    if kind == "progress" {
+        let rid = next.items[ii].runs[ri].run.id.clone()
+        run_append_event(mut next, ii, rid, "progress", text, request_id, now)
+        run_commit(ws, store, next, false)?
+        return ()
+    }
+    if kind == "question" || kind == "approval" {
+        if !rec.run.pending_id.is_empty() {
+            fail .InvalidConfig { message: "Another request is already pending for this run" }
+        }
+        if run_contains_str(rec.answered.clone(), request_id.clone()) {
+            fail .InvalidConfig { message: "Request id was already answered: $request_id" }
+        }
+        next.items[ii].runs[ri].run.status = "waiting"
+        next.items[ii].runs[ri].run.pending_id = request_id.clone()
+        next.items[ii].runs[ri].run.pending_kind = kind.clone()
+        next.items[ii].runs[ri].run.pending_text = text.clone()
+        let rid = next.items[ii].runs[ri].run.id.clone()
+        run_append_event(mut next, ii, rid, kind, text, request_id, now)
+        run_commit(ws, store, next, false)?
+        return ()
+    }
+    // answered
+    if rec.run.pending_id != request_id {
+        fail .InvalidConfig { message: "No pending request matches: $request_id" }
+    }
+    next.items[ii].runs[ri].run.status = "running"
+    next.items[ii].runs[ri].run.pending_id = ""
+    next.items[ii].runs[ri].run.pending_kind = ""
+    next.items[ii].runs[ri].run.pending_text = ""
+    // Keep unrelated fresh controls (for example steering or a newer pending answer);
+    // only an unconsumed control for this answered request is stale.
+    let kept_actions: Vec<RunQueuedAction> = []
+    let ak: u64 = 0
+    while ak < rec.actions.len() {
+        let qa = rec.actions[ak]
+        if qa.fresh && qa.action.kind == "answer" && qa.action.request_id == request_id {
+            ak += 1
+            continue
+        }
+        kept_actions.push(qa.clone())
+        ak += 1
+    }
+    next.items[ii].runs[ri].actions = kept_actions
+    let rid = next.items[ii].runs[ri].run.id.clone()
+    // Never persist the user's answer value; the durable event keeps only the request id.
+    run_append_event(mut next, ii, rid, "answered", "", request_id, now)
+    run_commit(ws, store, next, false)?
+    ()
+}
+
+/// Atomically take every fresh control queued for the active owner. Stale/non-owner run ids fail.
+pub fn take_actions(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+) -> Vec<RunAction> needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let .Some(ii) = run_find_item(store, item) else {
+        fail .NotFound { message: "No such run item: $item" }
+    }
+    let .Some(ri) = run_find_run(store.items[ii], run_id) else {
+        fail .NotFound { message: "No such run: $run_id" }
+    }
+    let st = store.items[ii]
+    if st.active != run_id {
+        fail .InvalidConfig { message: "Stale run owner: $run_id" }
+    }
+    let rec = st.runs[ri]
+    if !run_authorized(ws, rec)? {
+        fail .InvalidConfig { message: "Run record is not authorized: $run_id" }
+    }
+    if !run_host_live_for_guard(ws, rec.host)? {
+        fail .InvalidConfig { message: "Run host is no longer live: $run_id" }
+    }
+    let out: Vec<RunAction> = []
+    let next = RunStore {
+        version: RUN_STORE_VERSION,
+        next_id: store.next_id,
+        next_order: store.next_order,
+        items: store.items.clone(),
+    }
+    let kept: Vec<RunQueuedAction> = []
+    let k: u64 = 0
+    while k < rec.actions.len() {
+        if rec.actions[k].fresh {
+            out.push(rec.actions[k].action.clone())
+        } else {
+            kept.push(rec.actions[k].clone())
+        }
+        k += 1
+    }
+    if !out.is_empty() {
+        // Consumed controls leave the store entirely so their plaintext is not kept on disk.
+        next.items[ii].runs[ri].actions = kept
+        run_commit(ws, store, next, false)?
+    }
+    out
+}
+
+/// Cancel a queued or active run. Canceling the active run immediately marks it stopped, revokes
+/// writes (the fence rejects it), queues one `cancel` control for the pump, and pauses the item.
+/// The active slot stays held until the pump records its terminal event or recovery releases it.
+pub fn cancel_run(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let .Some(ii) = run_find_item(store, item) else {
+        fail .NotFound { message: "No such run item: $item" }
+    }
+    let .Some(ri) = run_find_run(store.items[ii], run_id) else {
+        fail .NotFound { message: "No such run: $run_id" }
+    }
+    let st = store.items[ii]
+    let rec = st.runs[ri]
+    let authorized = run_authorized(ws, rec)?
+    let now = run_wall_now()
+    if st.active == run_id {
+        if rec.canceled {
+            if authorized {
+                return ()
+            }
+            // An unauthorized/tampered active slot is neutralized immediately.
+            let next = RunStore {
+                version: RUN_STORE_VERSION,
+                next_id: store.next_id,
+                next_order: store.next_order,
+                items: store.items.clone(),
+            }
+            next.items[ii].runs[ri].actions.clear()
+            next.items[ii].runs[ri].run.status = "stopped"
+            next.items[ii].runs[ri].run.pending_id = ""
+            next.items[ii].runs[ri].run.pending_kind = ""
+            next.items[ii].runs[ri].run.pending_text = ""
+            next.items[ii].active = ""
+            next.items[ii].paused = true
+            run_commit(ws, store, next, true)?
+            return ()
+        }
+        if rec.run.status != "running" && rec.run.status != "waiting" {
+            fail .InvalidConfig { message: "Run is already finished: $run_id" }
+        }
+        let next = RunStore {
+            version: RUN_STORE_VERSION,
+            next_id: store.next_id,
+            next_order: store.next_order,
+            items: store.items.clone(),
+        }
+        next.items[ii].runs[ri].canceled = true
+        next.items[ii].runs[ri].run.status = "stopped"
+        next.items[ii].runs[ri].run.ended_at = now
+        next.items[ii].runs[ri].run.pending_id = ""
+        next.items[ii].runs[ri].run.pending_kind = ""
+        next.items[ii].runs[ri].run.pending_text = ""
+        next.items[ii].runs[ri].actions.clear()
+        if authorized {
+            next.items[ii].runs[ri].actions.push(RunQueuedAction {
+                action: RunAction { kind: "cancel", text: "", request_id: "", allow: false },
+                fresh: true,
+            })
+        } else {
+            // Never deliver controls for an unauthorized record; release the slot now.
+            next.items[ii].active = ""
+        }
+        next.items[ii].paused = true
+        run_append_event(mut next, ii, run_id.clone(), "stopped", "", "", now)
+        run_commit(ws, store, next, true)?
+        return ()
+    }
+    if rec.run.status == "queued" {
+        let next = RunStore {
+            version: RUN_STORE_VERSION,
+            next_id: store.next_id,
+            next_order: store.next_order,
+            items: store.items.clone(),
+        }
+        next.items[ii].runs[ri].canceled = true
+        next.items[ii].runs[ri].run.status = "stopped"
+        next.items[ii].runs[ri].run.ended_at = now
+        next.items[ii].runs[ri].run.pending_id = ""
+        next.items[ii].runs[ri].run.pending_kind = ""
+        next.items[ii].runs[ri].run.pending_text = ""
+        next.items[ii].runs[ri].actions.clear()
+        run_append_event(mut next, ii, run_id.clone(), "stopped", "", "", now)
+        run_commit(ws, store, next, true)?
+        return ()
+    }
+    if rec.run.status == "stopped" && rec.canceled {
+        return ()
+    }
+    fail .InvalidConfig { message: "Run is not active: $run_id" }
+}
+
+/// Queue a steering delta for the active run; returned once by take_actions.
+pub fn steer_run(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+    text: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    if text.trim().is_empty() {
+        fail .InvalidConfig { message: "Steering text is empty" }
+    }
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let .Some(ii) = run_find_item(store, item) else {
+        fail .NotFound { message: "No such run item: $item" }
+    }
+    let .Some(ri) = run_find_run(store.items[ii], run_id) else {
+        fail .NotFound { message: "No such run: $run_id" }
+    }
+    let st = store.items[ii]
+    let rec = st.runs[ri]
+    if rec.run.agent == "opencode" || rec.run.agent == "antigravity" {
+        fail .InvalidConfig { message: "ACP runs cannot be steered; queue a follow-up request instead" }
+    }
+    if st.active != run_id || rec.canceled || rec.draining {
+        fail .InvalidConfig { message: "Run is not active: $run_id" }
+    }
+    if !run_authorized(ws, rec)? {
+        fail .InvalidConfig { message: "Run record is not authorized: $run_id" }
+    }
+    if !run_host_live_for_guard(ws, rec.host)? {
+        fail .InvalidConfig { message: "Run host is no longer live: $run_id" }
+    }
+    if rec.run.status != "running" && rec.run.status != "waiting" {
+        fail .InvalidConfig { message: "Run is not running: $run_id" }
+    }
+    let next = RunStore {
+        version: RUN_STORE_VERSION,
+        next_id: store.next_id,
+        next_order: store.next_order,
+        items: store.items.clone(),
+    }
+    next.items[ii].runs[ri].actions.push(RunQueuedAction {
+        action: RunAction { kind: "steer", text: text.clone(), request_id: "", allow: false },
+        fresh: true,
+    })
+    run_commit(ws, store, next, false)?
+    ()
+}
+
+/// Answer the active run's pending question/approval exactly once. Duplicate answers to the same
+/// request id are idempotent no-ops; no second control is queued.
+pub fn answer_run(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+    request_id: str,
+    answer: str,
+    allow: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let .Some(ii) = run_find_item(store, item) else {
+        fail .NotFound { message: "No such run item: $item" }
+    }
+    let .Some(ri) = run_find_run(store.items[ii], run_id) else {
+        fail .NotFound { message: "No such run: $run_id" }
+    }
+    let st = store.items[ii]
+    let rec = st.runs[ri]
+    if st.active != run_id || rec.canceled || rec.draining {
+        fail .InvalidConfig { message: "Run is not active: $run_id" }
+    }
+    if !run_authorized(ws, rec)? {
+        fail .InvalidConfig { message: "Run record is not authorized: $run_id" }
+    }
+    if !run_host_live_for_guard(ws, rec.host)? {
+        fail .InvalidConfig { message: "Run host is no longer live: $run_id" }
+    }
+    if rec.run.status != "waiting" {
+        fail .InvalidConfig { message: "Run is not waiting for an answer: $run_id" }
+    }
+    if rec.run.pending_id != request_id {
+        fail .InvalidConfig { message: "No pending request matches: $request_id" }
+    }
+    let pending_kind = rec.run.pending_kind.clone()
+    let action_text = ""
+    let action_allow = false
+    if pending_kind == "approval" {
+        let token = answer.trim()
+        if allow {
+            if token.is_empty() || token == "allow" {
+                action_text = token.clone()
+                action_allow = true
+            } else if token == "always" {
+                if rec.run.agent == "codex" {
+                    fail .InvalidConfig { message: "Always approval is not supported for codex" }
+                }
+                action_text = token.clone()
+                action_allow = true
+            } else {
+                fail .InvalidConfig { message: "Approval answer must be allow, always, deny, cancel, skip, or empty" }
+            }
+        } else {
+            if token.is_empty() || token == "deny" || token == "cancel" || token == "skip" {
+                action_text = token.clone()
+                action_allow = false
+            } else {
+                fail .InvalidConfig { message: "Denied approval answer must be deny, cancel, skip, or empty" }
+            }
+        }
+    } else if pending_kind == "question" {
+        if answer.trim().is_empty() {
+            fail .InvalidConfig { message: "Question answer is empty" }
+        }
+        // A question answer is never a tool authorization and is never promoted to steering.
+        action_text = answer.clone()
+        action_allow = false
+    } else {
+        fail .InvalidConfig { message: "Pending request is not answerable" }
+    }
+    if run_contains_str(rec.answered.clone(), request_id.clone()) {
+        return ()
+    }
+    let next = RunStore {
+        version: RUN_STORE_VERSION,
+        next_id: store.next_id,
+        next_order: store.next_order,
+        items: store.items.clone(),
+    }
+    next.items[ii].runs[ri].answered.push(request_id.clone())
+    next.items[ii].runs[ri].actions.push(RunQueuedAction {
+        action: RunAction {
+            kind: "answer",
+            text: action_text,
+            request_id: request_id.clone(),
+            allow: action_allow,
+        },
+        fresh: true,
+    })
+    run_commit(ws, store, next, false)?
+    ()
+}
+
+/// Resume an item's queued line after a failed or stopped run.
+pub fn continue_runs(
+    ws: Workspace,
+    item: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let .Some(ii) = run_find_item(store, item) else {
+        return ()
+    }
+    if !store.items[ii].paused {
+        return ()
+    }
+    let next = RunStore {
+        version: RUN_STORE_VERSION,
+        next_id: store.next_id,
+        next_order: store.next_order,
+        items: store.items.clone(),
+    }
+    next.items[ii].paused = false
+    run_commit(ws, store, next, false)?
+    ()
+}
+
+/// Reword a queued run before it is claimed. Active or ended runs cannot be reworded.
+pub fn reword_run(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+    prompt: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    if prompt.trim().is_empty() {
+        fail .InvalidConfig { message: "Run prompt is empty" }
+    }
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let .Some(ii) = run_find_item(store, item) else {
+        fail .NotFound { message: "No such run item: $item" }
+    }
+    let .Some(ri) = run_find_run(store.items[ii], run_id) else {
+        fail .NotFound { message: "No such run: $run_id" }
+    }
+    let rec = store.items[ii].runs[ri]
+    if !run_authorized(ws, rec)? {
+        fail .InvalidConfig { message: "Run record is not authorized: $run_id" }
+    }
+    if rec.run.status != "queued" {
+        fail .InvalidConfig { message: "Only queued runs can be reworded: $run_id" }
+    }
+    let next = RunStore {
+        version: RUN_STORE_VERSION,
+        next_id: store.next_id,
+        next_order: store.next_order,
+        items: store.items.clone(),
+    }
+    next.items[ii].runs[ri].input.prompt = prompt.clone()
+    run_commit(ws, store, next, false)?
+    ()
+}
+
+/// Settle active runs whose host process is gone as stopped (pausing the item), or release an
+/// already-canceled run left pending by a dead pump. Returns how many active slots were settled.
+pub fn recover_runs(
+    ws: Workspace,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let next = RunStore {
+        version: RUN_STORE_VERSION,
+        next_id: store.next_id,
+        next_order: store.next_order,
+        items: store.items.clone(),
+    }
+    let now = run_wall_now()
+    let settled: u64 = 0
+    let i: u64 = 0
+    while i < store.items.len() {
+        let st = store.items[i]
+        if !st.active.is_empty() {
+            let rid = st.active.clone()
+            match run_find_run(st, rid) {
+                .Some(ri) => {
+                    let rec = st.runs[ri]
+                    if !run_host_alive(rec.host) {
+                        if rec.canceled {
+                            next.items[i].active = ""
+                            next.items[i].runs[ri].actions.clear()
+                            settled += 1
+                        } else {
+                            next.items[i].runs[ri].run.status = "stopped"
+                            next.items[i].runs[ri].run.error = "Host process ended"
+                            next.items[i].runs[ri].run.ended_at = now
+                            next.items[i].runs[ri].run.pending_id = ""
+                            next.items[i].runs[ri].run.pending_kind = ""
+                            next.items[i].runs[ri].run.pending_text = ""
+                            next.items[i].runs[ri].actions.clear()
+                            next.items[i].active = ""
+                            next.items[i].paused = true
+                            let run_id = next.items[i].runs[ri].run.id.clone()
+                            run_append_event(
+                                mut next,
+                                i,
+                                run_id,
+                                "stopped",
+                                "Host process ended",
+                                "",
+                                now,
+                            )
+                            settled += 1
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    if settled > 0 {
+        run_commit(ws, store, next, true)?
+    }
+    settled
+}
+
+/// Fence further external writes while the process drains to its actual exit status.
+pub fn begin_run_drain(ws: Workspace, item: str, run_id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = run_lock_acquire(ws)?
+    defer unlock_edit(move lock)
+    let store = run_load(ws)?
+    let .Some(ii) = run_find_item(store, item) else {
+        fail .NotFound { message: "Unknown run item" }
+    }
+    let .Some(ri) = run_find_run(store.items[ii], run_id) else {
+        fail .NotFound { message: "Unknown run" }
+    }
+    let rec = store.items[ii].runs[ri]
+    if store.items[ii].active != run_id || rec.canceled || rec.host != std.os.current_pid().to_u64() || !run_authorized(ws, rec)? {
+        fail .InvalidConfig { message: "Run is not the active owner" }
+    }
+    if !rec.draining {
+        let next = store.clone()
+        next.items[ii].runs[ri].draining = true
+        run_commit(ws, store, next, false)?
+    }
+}

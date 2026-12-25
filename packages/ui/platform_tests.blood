@@ -1,0 +1,632 @@
+namespace cutfac.ui
+
+// Platform/desktop panel tests. All desktop profile state uses isolated explicit MemFs paths;
+// no test calls speech, permission requests, network, account, license or updater actions.
+
+priv fn platform_test_state() -> StudioState {
+    StudioState {
+        workspace_name: "Studio"
+        workspace_root: "/studio"
+    }
+}
+
+priv fn platform_test_set_dictation(mut s: StudioState, status: str, text: str) {
+    s.platform.dictation_workspace = s.workspace_root.clone()
+    s.platform.dictation.status = status.clone()
+    s.platform.dictation.text = text.clone()
+}
+
+priv fn platform_test_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
+    draw_platform(s, mut v, 900.0, 600.0)
+}
+
+test "load_platform stays filesystem-only and applies an attached profile locale" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+
+        // Unattached state never overrides locale or reads desktop data.
+        let s = platform_test_state()
+        s.ko = true
+        load_platform(ws, mut s)
+        assert s.ko
+        assert s.platform.entries.is_empty()
+        assert !s.platform.library_loaded
+
+        // A profile without an explicit app-owned dir is treated as unattached.
+        s.platform.profile.locale = "en"
+        s.platform.profile.auto_correct = false
+        load_platform(ws, mut s)
+        assert s.ko
+        assert !s.platform.auto_correct
+
+        // Attached profile propagates locale and dictation preference; library loads on Open.
+        s.platform.profile.dir = "/profile"
+        load_platform(ws, mut s)
+        assert !s.ko
+        assert !s.platform.auto_correct
+        assert s.platform.entries.is_empty()
+        assert !s.platform.library_loaded
+    }
+}
+
+test "detached platform guards desktop actions and closes cleanly" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+
+            let s = platform_test_state()
+            on_platform(ws, mut s, PlatformMsg.Open)
+            assert s.platform.open
+            assert s.platform.entries.is_empty()
+            assert !s.platform.library_loaded
+            assert s.platform.error_text.is_empty()
+
+            on_platform(ws, mut s, PlatformMsg.CreateWorkspace)
+            assert !s.platform.error_text.is_empty()
+            assert s.platform.switch_to.is_empty()
+
+            s.platform.error_text = ""
+            on_platform(ws, mut s, PlatformMsg.SaveSharing)
+            assert !s.platform.error_text.is_empty()
+            assert s.platform.share_errors.is_none()
+            assert s.platform.share_stats.is_none()
+
+            s.platform.error_text = ""
+            s.platform.license_input = "TEST-KEY"
+            on_platform(ws, mut s, PlatformMsg.LicenseActivate)
+            assert !s.platform.error_text.is_empty()
+            assert s.platform.license_status.is_empty()
+            assert s.platform.confirm.is_empty()
+            assert s.platform.license_input == "TEST-KEY"
+
+            s.platform.error_text = ""
+            on_platform(ws, mut s, PlatformMsg.CheckUpdates)
+            assert !s.platform.error_text.is_empty()
+            assert s.platform.confirm.is_empty()
+            assert !s.platform.plan_loaded
+            assert s.platform.update.status == "idle"
+
+            s.platform.error_text = ""
+            on_platform(ws, mut s, PlatformMsg.RefreshPlan)
+            assert !s.platform.error_text.is_empty()
+            assert !s.platform.plan_loaded
+
+            on_platform(ws, mut s, PlatformMsg.Close)
+            assert !s.platform.open
+        }
+    }
+}
+
+test "release actions arm a confirmation and never run without Confirm" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let s = platform_test_state()
+            s.platform.profile.dir = "/profile"
+            s.platform.profile.locale = "en"
+            s.platform.open = true
+
+            // Empty license input is rejected before arming.
+            on_platform(ws, mut s, PlatformMsg.LicenseActivate)
+            assert s.platform.confirm.is_empty()
+            assert !s.platform.error_text.is_empty()
+
+            s.platform.license_input = "TEST-KEY"
+            on_platform(ws, mut s, PlatformMsg.LicenseActivate)
+            assert s.platform.confirm == "activate"
+            assert s.platform.license_status.is_empty()
+
+            // Editing the key cancels a stale activation confirmation.
+            on_platform(ws, mut s, PlatformMsg.LicenseInput("TEST-KEY-2"))
+            assert s.platform.confirm.is_empty()
+
+            on_platform(ws, mut s, PlatformMsg.CheckUpdates)
+            assert s.platform.confirm == "check_updates"
+            assert s.platform.update.status == "idle"
+            assert s.platform.update.checked.is_none()
+
+            on_platform(ws, mut s, PlatformMsg.LicenseRefresh)
+            assert s.platform.confirm == "license_refresh"
+            on_platform(ws, mut s, PlatformMsg.LicenseDeactivate)
+            assert s.platform.confirm == "license_deactivate"
+            on_platform(ws, mut s, PlatformMsg.LicenseRenewal)
+            assert s.platform.confirm == "license_renewal"
+            assert s.platform.renewal_url.is_empty()
+            assert s.platform.license_status.is_empty()
+
+            // Install requires a downloaded, ready update; otherwise it errors without arming.
+            s.platform.error_text = ""
+            on_platform(ws, mut s, PlatformMsg.InstallUpdate(true))
+            assert s.platform.confirm.is_empty()
+            assert !s.platform.error_text.is_empty()
+            assert s.platform.update.status == "idle"
+
+            s.platform.update.status = "ready"
+            s.platform.error_text = ""
+            on_platform(ws, mut s, PlatformMsg.InstallUpdate(false))
+            assert !s.platform.install_on_quit && !s.platform.restart_requested
+            on_platform(ws, mut s, PlatformMsg.Cancel)
+            assert s.platform.confirm.is_empty() && !s.platform.install_on_quit
+            on_platform(ws, mut s, .InstallUpdate(false))
+            on_platform(ws, mut s, .Confirm)
+            assert s.platform.install_on_quit && !s.platform.restart_requested
+            assert s.platform.update.status == "ready"
+            on_platform(ws, mut s, .InstallUpdate(true))
+            on_platform(ws, mut s, .Confirm)
+            assert s.platform.restart_requested && s.platform.update.status == "ready"
+
+            // Without sharing availability, renewing reports the limit and never arms.
+            on_platform(ws, mut s, PlatformMsg.RenewInstallId)
+            assert s.platform.confirm.is_empty()
+            assert !s.platform.error_text.is_empty()
+            assert s.platform.share_errors.is_none()
+            assert s.platform.share_stats.is_none()
+
+            // Confirm with nothing armed is inert.
+            s.platform.error_text = ""
+            on_platform(ws, mut s, PlatformMsg.Confirm)
+            assert s.platform.confirm.is_empty()
+            assert s.platform.queued.is_empty()
+            assert s.platform.error_text.is_empty()
+            assert s.platform.update.status == "ready"
+            assert s.platform.license_status.is_empty()
+
+            // Confirm queues the release action for the next tick without running it; Cancel
+            // before the tick removes the queued request.
+            on_platform(ws, mut s, PlatformMsg.CheckUpdates)
+            assert s.platform.confirm.is_empty()
+            s.platform.update.status = "current"
+            on_platform(ws, mut s, PlatformMsg.CheckUpdates)
+            assert s.platform.confirm == "check_updates"
+            on_platform(ws, mut s, PlatformMsg.Confirm)
+            assert s.platform.confirm.is_empty()
+            assert s.platform.queued == "check_updates"
+            assert s.platform.update.status == "current"
+            assert s.platform.update.checked.is_none()
+            on_platform(ws, mut s, PlatformMsg.Cancel)
+            assert s.platform.queued.is_empty()
+            assert s.platform.update.status == "current"
+            assert s.platform.update.checked.is_none()
+
+            // Closing the panel clears a confirmed-but-unstarted request too.
+            on_platform(ws, mut s, PlatformMsg.LicenseRefresh)
+            on_platform(ws, mut s, PlatformMsg.Confirm)
+            assert s.platform.queued == "license_refresh"
+            on_platform(ws, mut s, PlatformMsg.Close)
+            assert s.platform.queued.is_empty()
+            assert s.platform.open == false
+            assert s.platform.license_status.is_empty()
+        }
+    }
+}
+
+test "platform renewal preserves the latest choices even if the panel has stale consent" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let s = platform_test_state()
+            s.platform.profile.dir = "/profile"
+            s.platform.open = true
+            cutfac.desktop.save_sharing(s.platform.profile, .Some(true), .Some(false), false)?
+            s.platform.sharing = cutfac.desktop.sharing(s.platform.profile)
+            let previous = s.platform.sharing.install_id.clone()
+            s.platform.sharing.available = true
+            on_platform(ws, mut s, .RenewInstallId)
+            on_platform(ws, mut s, .Confirm)
+            // A different window withdrew consent while the confirmation was up.
+            cutfac.desktop.save_sharing(s.platform.profile, .Some(false), .Some(true), false)?
+            assert pump_platform(ws, mut s)
+            let saved = cutfac.desktop.sharing(s.platform.profile)
+            assert saved.install_id.is_some() && saved.install_id != previous
+            assert saved.error_reports is .Some(false)
+            assert saved.usage_stats is .Some(true)
+        }
+    }
+}
+
+test "onboarding sharing write failure leaves the prepared workspace and draft ready to retry" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let s = PlatformSetupState {
+                profile: cutfac.desktop.Profile {
+                    dir: "/setup-privacy", library: "/library", locale: "ko", step: "folder",
+                    draft: cutfac.desktop.Draft { purpose: "brand" },
+                }
+                sharing_available: true
+                sharing_loaded: true
+            }
+            let ws = cutfac.desktop.prepare_setup(mut s.profile)?
+            let cmds = ui.Cmds.new<PlatformSetupMsg>()
+            on_setup(mut s, .ShareErrors(false), mut cmds)
+            cutfac.desktop.write_record(s.profile.dir, "telemetry.json", "not JSON")?
+            on_setup(mut s, .StartMaking, mut cmds)
+            assert !s.done && !s.error_text.is_empty()
+            let saved = cutfac.desktop.load_profile("/setup-privacy")?
+            assert saved.workspace.is_empty() && saved.prepared == ws.root
+            assert saved.draft.purpose == "brand" && saved.draft.share_errors is .Some(false)
+            cutfac.desktop.write_record(s.profile.dir, "telemetry.json", "{}")?
+            on_setup(mut s, .StartMaking, mut cmds)
+            assert s.done && s.workspace_root == ws.root
+            let sharing = cutfac.desktop.sharing(s.profile)
+            assert sharing.error_reports is .Some(false) && sharing.usage_stats.is_none()
+        }
+    }
+}
+
+test "dictation inserts once for its own item, persists the draft, and close cancels and resets" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let (id1, doc) = cutfac.core.create_item(ws, "Launch Teaser", "reel", "3-second hook", "First cut")?
+
+            let s = platform_test_state()
+            s.items = cutfac.core.list_items(ws)?
+            s.selected_index = 0
+            s.selected_doc = .Some(doc.clone())
+            load_chat(ws, mut s, true)
+            s.platform.profile.dir = "/profile"
+            s.platform.profile.locale = "en"
+            s.platform.open = true
+            s.platform.section = .Dictation
+            s.chat.draft = "Make the hook"
+            s.playing = true
+
+            // Recording started on this item; completion appends and saves the draft once.
+            s.platform.dictation_item = id1.clone()
+            s.platform.dictation_item_created = doc.created.clone()
+            platform_test_set_dictation(mut s, "done", "punchier")
+            s.platform.dictation_handled = false
+            s.platform.dictation_last_status = "recording"
+
+            assert pump_platform(ws, mut s)
+            assert s.chat.draft == "Make the hook punchier"
+            assert cutfac.core.load_chat_draft(ws, id1)? == "Make the hook punchier"
+            assert !s.playing
+            assert s.platform.dictation_handled
+
+            // A repeated pump neither duplicates text nor asks for another redraw.
+            assert !pump_platform(ws, mut s)
+            assert s.chat.draft == "Make the hook punchier"
+            assert cutfac.core.load_chat_draft(ws, id1)? == "Make the hook punchier"
+
+            // A transcript recorded for another item is refused.
+            s.platform.dictation_item = "some-other-item"
+            s.platform.dictation_item_created = doc.created.clone()
+            platform_test_set_dictation(mut s, "done", "should not land")
+            s.platform.dictation_handled = false
+            s.platform.dictation_last_status = "recording"
+            s.platform.error_text = ""
+            assert pump_platform(ws, mut s)
+            assert s.chat.draft == "Make the hook punchier"
+            assert cutfac.core.load_chat_draft(ws, id1)? == "Make the hook punchier"
+            assert !s.platform.error_text.is_empty()
+            assert platform_dictation_status(s) == "idle" && platform_dictation_text(s).is_empty()
+
+            // A transcript recorded before the item was replaced (same id, new created) is refused.
+            s.platform.dictation_item = id1.clone()
+            s.platform.dictation_item_created = doc.created.clone()
+            s.selected_doc = .Some(cutfac.core.ItemDoc { title: "Launch Teaser", created: "t2" })
+            platform_test_set_dictation(mut s, "done", "stale item text")
+            s.platform.dictation_handled = false
+            s.platform.dictation_last_status = "transcribing"
+            s.platform.error_text = ""
+            assert pump_platform(ws, mut s)
+            assert s.chat.draft == "Make the hook punchier"
+            assert cutfac.core.load_chat_draft(ws, id1)? == "Make the hook punchier"
+            assert !s.platform.error_text.is_empty()
+            s.selected_doc = .Some(doc.clone())
+
+            // A failed dictation surfaces the error and never touches the draft.
+            s.platform.dictation_item = id1.clone()
+            s.platform.dictation_item_created = doc.created.clone()
+            platform_test_set_dictation(mut s, "failed", "should not land")
+            s.platform.dictation_handled = false
+            s.platform.dictation_last_status = "transcribing"
+            s.platform.error_text = ""
+            assert pump_platform(ws, mut s)
+            assert s.chat.draft == "Make the hook punchier"
+            assert !s.platform.error_text.is_empty()
+
+            // Closing while a transcript is pending cancels and clears it, so reopening on
+            // another item can never insert the old text.
+            platform_test_set_dictation(mut s, "done", "pending text")
+            s.platform.dictation_handled = false
+            s.platform.dictation_last_status = "transcribing"
+            s.platform.open = true
+            close_platform(mut s)
+            assert !s.platform.open
+            assert platform_dictation_status(s) == "idle"
+            assert platform_dictation_text(s).is_empty()
+            assert s.platform.dictation_item.is_empty()
+            assert s.platform.dictation_item_created.is_empty()
+            assert !s.platform.dictation_handled
+
+            s.platform.open = true
+            assert !pump_platform(ws, mut s)
+            assert s.chat.draft == "Make the hook punchier"
+            assert cutfac.core.load_chat_draft(ws, id1)? == "Make the hook punchier"
+
+            // Leaving the dictation controls must end capture before the next tick.
+            s.platform.dictation_item = id1.clone()
+            s.platform.dictation_item_created = doc.created.clone()
+            platform_test_set_dictation(mut s, "recording", "")
+            on_platform(ws, mut s, .Section(1u8))
+            assert platform_dictation_status(s) == "idle"
+
+            // A result arriving after an external draft write must not clobber it.
+            on_platform(ws, mut s, .Section(2u8))
+            s.platform.dictation_item = id1.clone()
+            s.platform.dictation_item_created = doc.created.clone()
+            s.platform.dictation_last_status = "transcribing"
+            platform_test_set_dictation(mut s, "done", "late words")
+            cutfac.core.save_chat_draft(ws, id1, "newer draft")?
+            assert pump_platform(ws, mut s)
+            assert cutfac.core.load_chat_draft(ws, id1)? == "newer draft"
+            assert !s.platform.error_text.is_empty()
+            close_platform(mut s)
+            s.platform.open = true
+
+            // Without a selected item, Start is refused before calling the speech service.
+            s.items = []
+            s.selected_index = 0
+            on_platform(ws, mut s, PlatformMsg.DictationStart)
+            assert platform_dictation_status(s) == "idle"
+            assert !s.platform.error_text.is_empty()
+            assert s.platform.dictation_item.is_empty()
+        }
+    }
+}
+
+test "onboarding edits persist answers and prepare, reopen, then skip the workspace" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let p = cutfac.desktop.Profile {
+                dir: "/setup-profile"
+                library: "/library"
+                locale: "en"
+            }
+            let s = PlatformSetupState { profile: move p }
+            let cmds = ui.Cmds.new<PlatformSetupMsg>()
+
+            on_setup(mut s, PlatformSetupMsg.GetStarted, mut cmds)
+            assert s.profile.step == "agent"
+            let after_start = cutfac.desktop.load_profile("/setup-profile")?
+            assert after_start.step == "agent"
+
+            on_setup(mut s, PlatformSetupMsg.SetLocale("ko"), mut cmds)
+            assert s.profile.locale == "ko"
+            let korean = cutfac.desktop.load_profile("/setup-profile")?
+            assert korean.locale == "ko"
+
+            on_setup(mut s, PlatformSetupMsg.PickAgent("codex"), mut cmds)
+            on_setup(mut s, PlatformSetupMsg.PickAgent("not-an-agent"), mut cmds)
+            assert s.profile.draft.agent == "codex"
+
+            on_setup(mut s, PlatformSetupMsg.Next, mut cmds)
+            assert s.profile.step == "make"
+            on_setup(mut s, PlatformSetupMsg.PickPurpose("custom"), mut cmds)
+            assert s.profile.draft.purpose.is_empty()
+            on_setup(mut s, PlatformSetupMsg.PickPurpose("own"), mut cmds)
+            assert s.profile.draft.purpose == "own"
+            // "own" needs the user's own words before prepare will accept it.
+            on_setup(mut s, PlatformSetupMsg.Next, mut cmds)
+            assert s.profile.step == "make"
+            assert !s.error_text.is_empty()
+
+            on_setup(mut s, PlatformSetupMsg.TogglePlatform("tiktok"), mut cmds)
+            on_setup(mut s, PlatformSetupMsg.TogglePlatform("shorts"), mut cmds)
+            on_setup(mut s, PlatformSetupMsg.TogglePlatform("shorts"), mut cmds)
+            assert s.profile.draft.platforms.len() == 1
+            assert s.profile.draft.platforms[0] == "tiktok"
+            on_setup(mut s, PlatformSetupMsg.BodyChanged("Short product clips in my own words"), mut cmds)
+            on_setup(mut s, PlatformSetupMsg.SourceChanged("https://example.com"), mut cmds)
+            on_setup(mut s, PlatformSetupMsg.AddSource, mut cmds)
+            assert s.profile.draft.sources.len() == 1
+            assert s.source_input.is_empty()
+            on_setup(mut s, PlatformSetupMsg.SourceChanged(""), mut cmds)
+            on_setup(mut s, PlatformSetupMsg.AddSource, mut cmds)
+            assert !s.error_text.is_empty()
+            assert s.profile.draft.sources.len() == 1
+
+            // Completing make creates the workspace once and records the answers.
+            s.error_text = ""
+            on_setup(mut s, PlatformSetupMsg.Next, mut cmds)
+            assert s.profile.step == "access"
+            let prepared_root = s.workspace_root.clone()
+            assert prepared_root.starts_with("/library/")
+            assert s.profile.prepared == prepared_root
+
+            let saved = cutfac.desktop.load_profile("/setup-profile")?
+            assert saved.step == "access"
+            assert saved.locale == "ko"
+            assert saved.draft.agent == "codex"
+            assert saved.draft.purpose == "own"
+            assert saved.draft.platforms.len() == 1
+            assert saved.draft.platforms[0] == "tiktok"
+            assert saved.draft.body == "Short product clips in my own words"
+            assert saved.draft.sources.len() == 1
+            assert saved.prepared == prepared_root
+
+            // Reopen from the persisted profile: the prepared workspace is reused, not duplicated.
+            let reopened = PlatformSetupState { profile: move saved }
+            on_setup(mut reopened, PlatformSetupMsg.Back, mut cmds)
+            assert reopened.profile.step == "make"
+            on_setup(mut reopened, PlatformSetupMsg.Next, mut cmds)
+            assert reopened.profile.step == "access"
+            assert reopened.workspace_root == prepared_root
+            let listed = cutfac.desktop.list_workspaces(reopened.profile)
+            assert listed.len() == 1
+
+            // Walking to Ready hydrates sharing controls (unavailable in this test build).
+            on_setup(mut reopened, PlatformSetupMsg.Next, mut cmds)
+            assert reopened.profile.step == "folder"
+            assert reopened.sharing_loaded
+            assert !reopened.sharing_available
+
+            // Explicit Skip finishes, persists the profile and opens the prepared workspace.
+            on_setup(mut reopened, PlatformSetupMsg.Skip, mut cmds)
+            assert reopened.done
+            assert reopened.workspace_root == prepared_root
+            let finished = cutfac.desktop.load_profile("/setup-profile")?
+            assert finished.step == "empty"
+            assert finished.workspace == prepared_root
+            assert finished.draft.purpose.is_empty()
+
+            let ws = cutfac.core.open_workspace(prepared_root)?
+            assert ws.root == prepared_root
+            assert ws.read_text(cutfac.core.BRIEF_FILE)?.contains("Short product clips in my own words")
+        }
+    }
+}
+
+test "onboarding Start making finishes the prepared workspace and clears the draft" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let p = cutfac.desktop.Profile {
+                dir: "/setup-finish"
+                library: "/library"
+                locale: "en"
+                step: "make"
+            }
+            let s = PlatformSetupState { profile: move p }
+            let cmds = ui.Cmds.new<PlatformSetupMsg>()
+
+            on_setup(mut s, PlatformSetupMsg.ToggleBriefSkipped, mut cmds)
+            on_setup(mut s, PlatformSetupMsg.Next, mut cmds)
+            assert s.profile.step == "access"
+            let prepared_root = s.workspace_root.clone()
+            assert prepared_root.starts_with("/library/")
+
+            // Resumed folder state without hydration: Start making loads sharing first.
+            s.profile.step = "folder"
+            s.sharing_loaded = false
+            on_setup(mut s, PlatformSetupMsg.StartMaking, mut cmds)
+            assert s.done
+            assert s.workspace_root == prepared_root
+            let finished = cutfac.desktop.load_profile("/setup-finish")?
+            assert finished.step == "empty"
+            assert finished.workspace == prepared_root
+            assert finished.draft.brief_skipped == false
+        }
+    }
+}
+
+test "draw_platform renders detached state and every attached section headlessly" {
+    let s = platform_test_state()
+    s.platform.open = true
+    let w = ui.Scene.open<StudioMsg>(256, 900.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+
+    // Detached notice.
+    let kind = w.step_with(s, mut sh, ui.OutlineText {}, platform_test_draw)
+    assert !(kind is .Idle)
+
+    // Attached profile with representative data in every section.
+    s.platform.profile.dir = "/profile"
+    s.platform.profile.library = "/library"
+    s.platform.profile.locale = "ko"
+    s.platform.profile.workspace = "/studio"
+    s.platform.profile.step = "empty"
+    s.platform.entries = [
+        cutfac.desktop.LibraryEntry { name: "Studio", path: "/studio" },
+        cutfac.desktop.LibraryEntry { name: "Other", path: "/library/workspaces/other" },
+    ]
+    s.platform.new_name = "Next Project"
+    s.platform.notice = "Library refreshed."
+    s.platform.confirm = "check_updates"
+    s.platform.plan_loaded = true
+    s.platform.plan.edition = "desktop"
+    s.platform.plan.paid = true
+    s.platform.plan.used = 2u64
+    s.platform.plan.limit = 5u64
+    s.platform.license_input = "TEST-KEY"
+    s.platform.license_status = "granted"
+    s.platform.renewal_url = "https://cutfac.com/renew"
+    platform_test_set_dictation(mut s, "recording", "Sample transcript")
+    s.platform.sharing.available = true
+    s.platform.share_errors = .Some(true)
+    s.platform.share_stats = .None
+    s.platform.privacy_loaded = true
+    s.platform.update.status = "ready"
+    s.platform.update.version = "2.1.0"
+
+    let ix: u8 = 0
+    while ix < PLATFORM_SECTION_COUNT {
+        s.platform.section = PlatformSection.from_index(ix)
+        if ix == 5u8 {
+            s.platform.update.status = "current"
+            s.platform.confirm = ""
+        }
+        if ix == 0u8 {
+            s.platform.new_name = ""
+        }
+        if ix == 3u8 {
+            s.platform.error_text = "Could not save sharing."
+        } else {
+            s.platform.error_text = ""
+        }
+        s.ko = ix % 2u8 == 0u8
+        w.invalidate()
+        let k = w.step_with(s, mut sh, ui.OutlineText {}, platform_test_draw)
+        assert !(k is .Idle)
+        ix += 1u8
+    }
+    // Unloaded plan branch with an attached profile.
+    s.platform.plan_loaded = false
+    s.platform.plan.edition = "open-source"
+    s.platform.section = .Plan
+    w.invalidate()
+    let k2 = w.step_with(s, mut sh, ui.OutlineText {}, platform_test_draw)
+    assert !(k2 is .Idle)
+    w.close()
+}
+
+test "setup window renders every onboarding step headlessly" {
+    let p = cutfac.desktop.Profile {
+        dir: "/setup-profile"
+        library: "/library"
+        locale: "en"
+        step: "welcome"
+    }
+    let s = PlatformSetupState { profile: move p }
+    s.error_text = "Example error"
+    s.source_input = "https://example.com"
+    s.permission_screen = "authorized"
+    s.permission_accessibility = "undetermined"
+    s.sharing_available = true
+    s.profile.draft.share_errors = .Some(true)
+    s.profile.draft.share_usage = .Some(false)
+    s.profile.draft.platforms = ["tiktok"]
+    s.profile.draft.purpose = "own"
+
+    let steps = ["welcome", "agent", "make", "access", "folder", "empty"]
+    let w = ui.Scene.open<PlatformSetupMsg>(256, 780.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    let i: u64 = 0
+    while i < steps.len() {
+        s.profile.step = steps[i].clone()
+        s.profile.locale = if i % 2u64 == 0u64 { "en" } else { "ko" }
+        w.invalidate()
+        let k = w.step_with(s, mut sh, ui.OutlineText {}, draw_setup)
+        assert !(k is .Idle)
+        i += 1u64
+    }
+    let header = ui.key("setup-root").child("setup-content").child("setup-header")
+    let bounds = w.rect_of(header) ?? ui.Rect.zero()
+    assert bounds.y >= 35.0 && bounds.bottom() <= 640.0
+    w.close()
+}
+
+test "error window renders headlessly" {
+    let s = PlatformSetupErrorState { message: "Could not load the desktop profile." }
+    let w = ui.Scene.open<PlatformSetupErrorMsg>(64, 580.0, 240.0)
+    let sh = ui.Window.headless(.Dark)
+    let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_setup_error)
+    assert !(kind is .Idle)
+    w.close()
+}

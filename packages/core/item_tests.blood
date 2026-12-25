@@ -1,0 +1,819 @@
+namespace cutfac.core
+
+test "persistence timestamps use wall clock ISO milliseconds, not monotonic ns" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1700000000123456789 })
+        let expected = "2023-11-14T22:13:20.123Z"
+        assert persistence_now_iso() == expected
+
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Clock Clip", "", "", "")?
+        assert doc.created == expected
+        assert doc.updated == expected
+        let fb = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "Time me" })?
+        assert fb.at == expected
+        let updated = update_item(ws, id, .Some("Clock Clip 2"), .None, .None, .None)?
+        assert updated.updated == expected
+    }
+}
+
+test "raw item reads and checked writes validate, guard, and reject stale revisions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Raw Clip", "", "", "first")?
+        let rel = "items/$id/item.yaml"
+
+        let initial = ws.read_text(rel)?
+        let original = "title: \"Raw Clip\"\nstatus: drafting\nnotes: first\ncustomTop:\n  keep: yes\nfeedback:\n  - id: fb-1\n    at: \"2026-01-01T00:00:00Z\"\n    body: \"Keep me\"\n    author: you\n    status: open\n    customNested: [1, 2]\n"
+        let saved = write_item_checked(ws, id, original, text_revision(initial))?
+        assert ws.read_text(rel)? == original
+        assert read_item_raw(ws, id)? == original
+        assert saved.raw_yaml == original
+        assert saved.title == "Raw Clip"
+        assert saved.feedback.len() == 1
+        assert saved.feedback[0].id == "fb-1"
+
+        // The raw text keeps nested metadata the struct does not model.
+        let rev = text_revision(original)
+        let loaded = get_item(ws, id)?
+        assert loaded.raw_yaml == original
+        assert loaded.feedback[0].body == "Keep me"
+
+        // Wrong and empty expected revisions fail with the current hash and write nothing.
+        let wrong = try {
+            let _ = write_item_checked(ws, id, "title: \"Bad\"\nstatus: drafting\n", "0000000000000000000000000000000000000000000000000000000000000000")?
+            ""
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.clone()
+            err => fail err
+        }
+        assert wrong.contains("STALE_REVISION:item:$rev")
+        assert wrong.contains("Read the item again and retry")
+        assert ws.read_text(rel)? == original
+
+        let empty_rev = try {
+            let _ = write_item_checked(ws, id, "title: \"Bad\"\nstatus: drafting\n", "")?
+            false
+        } catch { WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:item:"), err => fail err }
+        assert empty_rev
+        assert ws.read_text(rel)? == original
+
+        // Invalid YAML is refused before replacing the file.
+        let invalid = try {
+            let _ = write_item_checked(ws, id, "title: [broken", rev)?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert invalid
+        assert ws.read_text(rel)? == original
+
+        // A missing item and an escaping id fail distinctly.
+        let missing = try {
+            let _ = read_item_raw(ws, "does-not-exist")?
+            false
+        } catch { WorkspaceError.NotFound { .. } => true, err => fail err }
+        assert missing
+        let escape = try {
+            let _ = read_item_raw(ws, "../secret")?
+            false
+        } catch { WorkspaceError.PathEscape { .. } => true, err => fail err }
+        assert escape
+    }
+}
+
+test "update_item_checked preserves unknowns, returns written raw, and stale writes change nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Update Clip", "", "", "")?
+        let rel = "items/$id/item.yaml"
+
+        // Seed unknown top-level and nested feedback metadata that must survive the edit.
+        let seed = "title: \"Update Clip\"\nstatus: drafting\ncreated: \"2026-01-02T03:04:05Z\"\ncustomTop:\n  keep: yes\nfeedback:\n  - id: fb-seed\n    at: \"2026-01-02T03:04:06Z\"\n    body: seed\n    requestKey: seed-key\n    extra:\n      nested: true\n"
+        let initial = ws.read_text(rel)?
+        let _ = write_item_checked(ws, id, seed, text_revision(initial))?
+        let rev = text_revision(seed)
+
+        for invalid in ["pending", "idea", " review "] {
+            let rejected = try {
+                let _ = update_item_checked(ws, id, .Some("Lost"), .Some(invalid.clone()), .None, .None, rev)?
+                false
+            } catch {
+                WorkspaceError.InvalidConfig { message } => message.contains("status")
+                err => fail err
+            }
+            assert rejected
+            assert ws.read_text(rel)? == seed
+        }
+
+        let updated = update_item_checked(
+            ws,
+            id,
+            .Some("Renamed Clip"),
+            .Some("review"),
+            .Some("New hook"),
+            .Some("New notes"),
+            rev,
+        )?
+        assert updated.title == "Renamed Clip"
+        assert updated.status == "review"
+        assert updated.hook == "New hook"
+        assert updated.notes == "New notes"
+        assert updated.created == "2026-01-02T03:04:05Z"
+        assert !updated.updated.is_empty() && updated.updated != "2026-01-02T03:04:05Z"
+        let disk = ws.read_text(rel)?
+        assert updated.raw_yaml == disk
+        assert disk.contains("customTop")
+        assert disk.contains("keep")
+        assert disk.contains("seed-key")
+        assert disk.contains("nested")
+
+        // The detail change is recorded once in history; a stale write adds nothing.
+        let hist_after_update = load_history_checked(ws, id)?
+        assert hist_after_update.entries.len() == 1
+        let detail_entry = hist_after_update.entries[0].clone()
+        assert detail_entry.kind == "details"
+        assert detail_entry.after.title == .Some("Renamed Clip")
+        assert detail_entry.before.title == .Some("Update Clip")
+
+        // A stale revision is rejected without touching the item or its history.
+        let stale = try {
+            let _ = update_item_checked(ws, id, .Some("Lost"), .None, .None, .None, rev)?
+            ""
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.clone()
+            err => fail err
+        }
+        assert stale.contains("STALE_REVISION:item:${text_revision(disk)}")
+        assert stale.contains("Read the item again and retry")
+        assert ws.read_text(rel)? == disk
+
+        let empty = try {
+            let _ = update_item_checked(ws, id, .Some("Lost"), .None, .None, .None, "")?
+            false
+        } catch { WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:item:"), err => fail err }
+        assert empty
+        assert ws.read_text(rel)? == disk
+        assert load_history_checked(ws, id)?.entries.len() == 1
+
+        // The legacy signature still updates without an explicit revision and keeps raw_yaml exact.
+        let legacy = update_item(ws, id, .Some("Legacy Name"), .None, .None, .None)?
+        assert legacy.title == "Legacy Name"
+        assert legacy.raw_yaml == ws.read_text(rel)?
+        assert ws.read_text(rel)?.contains("customTop")
+        assert ws.read_text(rel)?.contains("seed-key")
+        assert load_history_checked(ws, id)?.entries.len() == 2
+    }
+}
+
+test "update_item_checked rolls back the item when recording its details fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Rollback Clip", "", "", "")?
+        let rel = "items/$id/item.yaml"
+        let before = ws.read_text(rel)?
+        let rev = text_revision(before)
+
+        // A file where the history folder belongs makes details recording fail.
+        ws.write_bytes("items/$id/history", std.bytes.of_str("not a folder"))?
+        let failed = try {
+            let _ = update_item_checked(ws, id, .Some("Changed"), .None, .None, .None, rev)?
+            false
+        } catch { WorkspaceError.Io { .. } | WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert failed
+        assert ws.read_text(rel)? == before
+    }
+}
+
+test "add_feedback_full fills blanks, stays idempotent by request key, and validates input" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Feedback Clip", "", "", "")?
+        ws.write_text("items/$id/video.mp4", "clip")?
+        let rel = "items/$id/item.yaml"
+
+        let fb = Feedback {
+            id: "",
+            at: "",
+            body: "  Make the hook pop  ",
+            author: "",
+            status: "",
+            media: "video.mp4",
+            timecode: 0.0,
+            end: 2.0,
+            variants_wanted: 2,
+            request_key: "req-1",
+        }
+        let one = add_feedback_full(ws, id, fb)?
+        assert !one.id.is_empty()
+        assert !one.at.is_empty()
+        assert one.at.contains("T")
+        assert one.body == "Make the hook pop"
+        assert one.author == "you"
+        assert one.status == "open"
+        assert one.request_key == "req-1"
+        let rollback = "items/$id/edits/${one.id}/before.mp4"
+        assert ws.read_text(rollback)? == "clip"
+        assert feedback_json(one).contains("edits/${one.id}/before.mp4")
+        ws.write_text("items/$id/video.mp4", "new bytes")?
+        let count = get_item(ws, id)?.feedback.len()
+        assert count == 1
+
+        // Repeating the request key returns the first entry and writes nothing new.
+        let before_retry = ws.read_text(rel)?
+        let retry = add_feedback_full(
+            ws,
+            id,
+            Feedback {
+                id: "",
+                at: "",
+                body: "Different body",
+                request_key: "req-1",
+            },
+        )?
+        assert retry.id == one.id
+        assert retry.body == "Make the hook pop"
+        assert ws.read_text(rollback)? == "clip"
+        assert ws.read_text(rel)? == before_retry
+        assert get_item(ws, id)?.feedback.len() == 1
+
+        // Bad bodies, statuses, ranges, paths, regions, and keys never get saved.
+        let bad_body = try {
+            let _ = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "   " })?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert bad_body
+        let bad_status = try {
+            let _ = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "ok", status: "pending" })?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert bad_status
+        let zero_simple = try {
+            let _ = add_feedback(ws, id, "Try zero", "", -1.0, -1.0, 0)?
+            false
+        } catch { WorkspaceError.InvalidConfig { message } => message.contains("Variants"), err => fail err }
+        let zero_full = try {
+            let _ = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "Try zero", variants_wanted: 0 })?
+            false
+        } catch { WorkspaceError.InvalidConfig { message } => message.contains("Variants"), err => fail err }
+        assert zero_simple && zero_full
+        let bad_range = try {
+            let _ = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "ok", timecode: 2.0, end: 2.0 })?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert bad_range
+        let ranges: Vec<(f64, f64)> = [
+            (-2.0, -1.0), (-1.0, -0.5), (0.0, -2.0), (-1.0, 1.0),
+            (std.f64.NAN, -1.0), (0.0, std.f64.INFINITY), (1.0, std.f64.NAN),
+        ]
+        for range_pair in ranges {
+            let rejected = try {
+                let _ = add_feedback(ws, id, "ok", "video.mp4", range_pair.0, range_pair.1, 1)?
+                false
+            } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+            assert rejected
+        }
+        let bad_media = try {
+            let _ = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "ok", media: "../escape.mp4" })?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert bad_media
+        let bad_region = try {
+            let _ = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "ok", r#region: .Some(Region { x: -0.5, y: 0.0, w: 0.5, h: 0.5, at: 0.0 }) })?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert bad_region
+        let bad_key = try {
+            let long_key = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+            let _ = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "ok", request_key: long_key })?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert bad_key
+        assert ws.read_text(rel)? == before_retry
+
+        // Done items return to review when a new request arrives.
+        let _ = update_item(ws, id, .None, .Some("done"), .None, .None)?
+        let second = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "Another pass" })?
+        assert second.id != one.id
+        assert get_item(ws, id)?.status == "review"
+
+        // Resolving once keeps that resolution when resolved again.
+        let first = resolve_feedback(ws, id, one.id, "Fixed hook")?
+        assert first
+        let resolved_once = get_item(ws, id)?
+        let entry_once = resolved_once.feedback[0].clone()
+        assert entry_once.status == "resolved"
+        assert entry_once.resolution == "Fixed hook"
+        assert !entry_once.resolved_at.is_empty()
+        assert resolve_feedback(ws, id, one.id, "Second note")?
+        let entry_twice = get_item(ws, id)?.feedback[0].clone()
+        assert entry_twice.resolution == "Fixed hook"
+        assert entry_twice.resolved_at == entry_once.resolved_at
+        assert !resolve_feedback(ws, id, "missing-feedback", "nope")?
+    }
+}
+
+test "add_feedback_full request keys already stored inside followUps stay idempotent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("items/follow-item")?
+        let seed = "title: \"Follow Item\"\nstatus: drafting\nfeedback:\n  - id: fb-parent\n    at: \"2026-01-01T00:00:00Z\"\n    body: Parent request\n    author: you\n    status: open\n    requestKey: key-parent\n    followUps:\n      - id: fb-child\n        at: \"2026-01-01T00:00:01Z\"\n        body: Follow up\n        requestKey: key-follow\n"
+        ws.write_text("items/follow-item/item.yaml", seed)?
+
+        let duplicate = add_feedback_checked(ws, "follow-item", Feedback {
+            id: "",
+            at: "",
+            body: "Repeated follow up",
+            request_key: "key-follow",
+        }, "revision-before-follow-up")?
+        assert duplicate.id == "fb-parent"
+        assert get_item(ws, "follow-item")?.feedback.len() == 1
+
+        let steered = add_feedback_outcome(ws, "follow-item", Feedback {
+            id: "", at: "", body: "", request_key: "key-follow",
+        }, .Some(""), .Some("stale"))?
+        assert steered.duplicate && steered.steered && steered.feedback.id == "fb-parent"
+        let direct = add_feedback_outcome(ws, "follow-item", Feedback {
+            id: "",
+            at: "",
+            body: "Repeated parent",
+            request_key: "key-parent",
+        }, .None, .None)?
+        assert direct.duplicate && !direct.steered && direct.feedback.id == "fb-parent"
+        assert ws.read_text("items/follow-item/item.yaml")? == seed
+    }
+}
+
+test "checked requests distinguish owner and item conflicts and preserve Unicode retries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, initial) = create_item(ws, "Checks", "", "", "")?
+        let rev = text_revision(initial.raw_yaml)
+        let key = "${"한".repeat(94)}🎞"
+        let request = Feedback { id: "", at: "", body: "First", request_key: key.clone() }
+        let stale_owner = try {
+            let _ = add_feedback_full_checked(ws, id, request, "old-owner", rev)?
+            ""
+        } catch { WorkspaceError.InvalidConfig { message } => message.clone(), err => fail err }
+        assert stale_owner.starts_with("STALE_REVISION:owner:${initial.created} ")
+        assert read_item_raw(ws, id)? == initial.raw_yaml
+        let added = add_feedback_outcome(ws, id, request, .Some(initial.created.clone()), .Some(rev.clone()))?
+        assert !added.duplicate && !added.steered
+        let first = added.feedback
+        let disk = read_item_raw(ws, id)?
+        assert first.request_key == key
+        assert add_feedback_full_checked(ws, id, request, initial.created, rev)?.id == first.id
+        let different = Feedback { id: "", at: "", body: "Second", request_key: "next" }
+        let stale_item = try {
+            let _ = add_feedback_full_checked(ws, id, different, initial.created, rev)?
+            ""
+        } catch { WorkspaceError.InvalidConfig { message } => message.clone(), err => fail err }
+        assert stale_item.starts_with("STALE_REVISION:item:${text_revision(disk)} ")
+        let too_long = try {
+            let _ = add_feedback_full(ws, id, Feedback { id: "", at: "", body: "Over", request_key: "${key}x" })?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert too_long
+        assert read_item_raw(ws, id)? == disk
+    }
+}
+
+test "resolution clears queued settings without changing verdicts or other raw fields" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Resolve", "", "", "")?
+        let pending = add_feedback_full(ws, id, Feedback {
+            id: "", at: "", body: "Queued",
+            raw_json: "{\"waiting\":\"codex\",\"model\":\"demo\",\"effort\":\"high\",\"unknown\":\"keep\"}",
+        })?
+        let decided = add_feedback_full(ws, id, Feedback {
+            id: "", at: "", body: "Decided", decision: "approved",
+        })?
+        assert resolve_feedback(ws, id, pending.id, "Fixed")?
+        let after = get_item(ws, id)?
+        let fields = std.json.Value.parse(after.feedback[0].raw_json)?
+        assert !pj_has(fields, "waiting") && !pj_has(fields, "model") && !pj_has(fields, "effort")
+        assert pj_get_str(fields, "unknown") == .Some("keep")
+        assert resolve_feedback(ws, id, decided.id, "Too late")?
+        assert read_item_raw(ws, id)? == after.raw_yaml
+    }
+}
+
+test "resolution checks the item incarnation and text before accepting a running agent's reply" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, initial) = create_item(ws, "Running", "", "", "")?
+        let running = add_feedback_full(ws, id, Feedback {
+            id: "current", at: "", body: "Edit",
+            raw_json: "{\"waiting\":\"codex\",\"run\":{\"id\":\"r1\",\"agent\":\"codex\",\"status\":\"running\",\"startedAt\":\"t0\",\"extra\":42}}",
+        })?
+        let finished = add_feedback_full(ws, id, Feedback {
+            id: "finished", at: "", body: "Old",
+            raw_json: "{\"run\":{\"id\":\"r0\",\"agent\":\"codex\",\"status\":\"done\",\"startedAt\":\"t0\"}}",
+        })?
+        let before = read_item_raw(ws, id)?
+        let rev = text_revision(before)
+        let owner = initial.created
+        let stale_owner = try {
+            let _ = resolve_feedback_checked(ws, id, running.id, "No", .None, .Some("r1"), .Some("old"), .Some(rev.clone()))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:owner:$owner ")
+            err => fail err
+        }
+        assert stale_owner
+        for token in ["", "stale"] {
+            let stale = try {
+                let _ = resolve_feedback_checked(ws, id, running.id, "No", .None, .Some("r1"), .Some(owner.clone()), .Some(token.clone()))?
+                false
+            } catch {
+                WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:item:$rev ")
+                err => fail err
+            }
+            assert stale
+        }
+        assert resolve_feedback_checked(ws, id, running.id, "Late", .Some("Ignore"), .Some("r0"), .None, .None)?
+        assert resolve_feedback_checked(ws, id, finished.id, "Late", .Some("Ignore"), .Some("r0"), .None, .None)?
+        assert read_item_raw(ws, id)? == before
+        assert resolve_feedback_checked(ws, id, running.id, "Fixed", .Some("\u{FEFF}  다음 컷은? \n"), .Some("r1"), .Some(owner), .Some(rev))?
+        let saved = get_item(ws, id)?.feedback[0].clone()
+        assert saved.status == "resolved" && saved.resolution == "Fixed"
+        let fields = std.json.Value.parse(saved.raw_json)?
+        assert !pj_has(fields, "waiting")
+        let .Some(run) = fields.get_view("run") else { assert false }
+        assert pj_get_str(run, "suggestion") == .Some("다음 컷은?")
+        assert pj_has(run, "extra")
+    }
+}
+
+test "late drafts respect verdicts and only safe single-line suggestions reach the composer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Verdict", "", "", "")?
+        let entry = add_feedback_full(ws, id, Feedback {
+            id: "decided", at: "", body: "Edit", status: "resolved",
+            decision: "approved", resolution: "User approved", resolved_at: "earlier",
+            raw_json: "{\"run\":{\"id\":\"r1\",\"agent\":\"codex\",\"status\":\"running\",\"startedAt\":\"t0\"}}",
+        })?
+        let limit = "🎞".repeat(60)
+        assert resolve_feedback_checked(ws, id, entry.id, "Agent note", .Some(limit.clone()), .Some("r1"), .None, .None)?
+        let saved = get_item(ws, id)?
+        let decided = saved.feedback[0].clone()
+        assert decided.decision == "approved" && decided.resolution == "User approved" && decided.resolved_at == "earlier"
+        let fields = std.json.Value.parse(decided.raw_json)?
+        let .Some(run) = fields.get_view("run") else { assert false }
+        assert pj_get_str(run, "suggestion") == .Some(limit.clone())
+        let bad: Vec<str> = ["   ", "  /run", "${limit}x", "a\nb", "a\tb", "a\u{85}b", "a\u{061C}b",
+            "a\u{200F}b", "a\u{2028}b", "a\u{2029}b", "a\u{202E}b", "a\u{2066}b"]
+        for text in bad {
+            assert resolve_feedback_checked(ws, id, entry.id, "Overwrite", .Some(text.clone()), .Some("r1"), .None, .None)?
+            assert read_item_raw(ws, id)? == saved.raw_yaml
+        }
+    }
+}
+
+test "feedback admission rejects unsafe metadata and rolls back only its own evidence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, initial) = create_item(ws, "Evidence", "", "", "")?
+        let dir = "items/$id"
+        ws.write_text("$dir/clip.mp4", "original")?
+        ws.write_text("$dir/edits/prior/before.mp4", "older request")?
+        for invalid in ["prior", "../escaped", "a/b", ".hidden"] {
+            let rejected = try {
+                let _ = add_feedback_full(ws, id, Feedback {
+                    id: invalid.clone(), at: "", body: "No", media: "clip.mp4",
+                })?
+                false
+            } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+            assert rejected
+        }
+        for raw in ["{\"context\":{\"before\":\"../outside\"}}", "{\"attachments\":[\"item.yaml\"]}", "{\"waiting\":\"unknown\"}"] {
+            let rejected = try {
+                let _ = add_feedback_full(ws, id, Feedback {
+                    id: "bad", at: "", body: "No", media: "clip.mp4", raw_json: raw.clone(),
+                })?
+                false
+            } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+            assert rejected
+            assert !(ws.exists("$dir/edits/bad/before.mp4")?)
+        }
+        assert ws.read_text("$dir/edits/prior/before.mp4")? == "older request"
+        assert read_item_raw(ws, id)? == initial.raw_yaml
+    }
+}
+
+test "create_item_full uses format prefixes, duplicate suffixes, adoption, and inputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("formats/reel")?
+        let format_yaml = "title: Reel\ndescription: Short vertical\ninputs:\n  - id: tone\n    title: Tone\n    default: friendly\n  - id: cta\n    title: CTA\n"
+        ws.write_text("formats/reel/format.yaml", format_yaml)?
+
+        let (id1, doc1) = create_item_full(ws, "  Launch Teaser  ", "reel", "3s hook", "first cut", "", "{\"cta\":\"Shop now\"}")?
+        assert id1 == "reel/launch-teaser"
+        assert doc1.title == "Launch Teaser"
+        assert doc1.format == "reel"
+        assert doc1.created.contains("T")
+        let raw1 = ws.read_text("items/$id1/item.yaml")?
+        assert doc1.raw_yaml == raw1
+        assert raw1.contains("cta") && raw1.contains("Shop now")
+        assert raw1.contains("tone") && raw1.contains("friendly")
+
+        // Blank inputs still fill the format's default values.
+        let (id2, _) = create_item_full(ws, "Launch Teaser", "reel", "", "", "", "")?
+        assert id2 == "reel/launch-teaser-2"
+        assert ws.read_text("items/$id2/item.yaml")?.contains("friendly")
+
+        let (id3, _) = create_item(ws, "Launch Teaser", "reel", "", "")?
+        assert id3 == "reel/launch-teaser-3"
+
+        // Explicit ids adopt an empty folder without items, but never an item or its parent.
+        ws.mkdir("items/campaigns/adopted")?
+        ws.write_text("items/campaigns/adopted/notes.md", "kept")?
+        let (adopted_id, adopted_doc) = create_item_full(ws, "Adopted Clip", "", "", "", "campaigns/adopted", "")?
+        assert adopted_id == "campaigns/adopted"
+        assert adopted_doc.title == "Adopted Clip"
+        assert ws.exists("items/campaigns/adopted/notes.md")?
+
+        let (duplicate_id, _) = create_item_full(ws, "Adopted Again", "", "", "", "campaigns/adopted", "")?
+        assert duplicate_id == "campaigns/adopted-2"
+        assert get_item(ws, adopted_id)?.title == "Adopted Clip"
+
+        // Suffixes truncate just the last component, not the enclosing folder or a UTF-8 scalar.
+        let limit = "한".repeat(85)
+        let (long_id, _) = create_item_full(ws, "Original", "", "", "", "campaigns/$limit", "")?
+        let (other_id, _) = create_item_full(ws, "New", "", "", "", long_id, "")?
+        assert other_id == "campaigns/${"한".repeat(84)}-2"
+        assert get_item(ws, long_id)?.title == "Original"
+
+        ws.mkdir("items/campaigns/group")?
+        ws.mkdir("items/campaigns/group/child")?
+        ws.write_text("items/campaigns/group/child/item.yaml", "title: Child\nstatus: drafting\n")?
+        let (group_id, _) = create_item_full(ws, "Group Item", "", "", "", "campaigns/group", "")?
+        assert group_id == "campaigns/group-2"
+        assert get_item(ws, "campaigns/group/child")?.title == "Child"
+
+        // Blank titles and bad ids fail before creating folders.
+        let blank = try {
+            let _ = create_item_full(ws, "   ", "", "", "", "", "")?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert blank
+        let bad_id = try {
+            let _ = create_item_full(ws, "Bad Id", "", "", "", "../escape", "")?
+            false
+        } catch { WorkspaceError.PathEscape { .. } => true, err => fail err }
+        assert bad_id
+        for hidden in ["campaigns/.private", "review/a", "reel/history/b", "a/b/c/d/e/f", "campaigns/adopted/inner"] {
+            let rejected = try {
+                let _ = create_item_full(ws, "Unreachable", "", "", "", hidden, "")?
+                false
+            } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+            assert rejected
+            assert !(ws.exists("items/$hidden/item.yaml")?)
+        }
+        let (visible, _) = create_item(ws, "History", "", "", "")?
+        assert visible == "history-2"
+    }
+}
+
+test "patch_item_checked replaces format and sources under a revision guard" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("formats/reel")?
+        ws.write_text("formats/reel/format.yaml", "title: Reel\ndescription: Short\n")?
+        let (id, _) = create_item_full(ws, "Patch Clip", "reel", "", "", "", "")?
+        let rel = "items/$id/item.yaml"
+        let before = ws.read_text(rel)?
+        let rev = text_revision(before)
+
+        let patched = patch_item_checked(
+            ws,
+            id,
+            .Some("Patched Clip"),
+            .Some("review"),
+            .None,
+            .Some("notes"),
+            .Some("shorts"),
+            .Some("[{\"path\":\"notes.md\"}]"),
+            rev,
+        )?
+        assert patched.title == "Patched Clip"
+        assert patched.status == "review"
+        assert patched.format == "shorts"
+        assert patched.notes == "notes"
+        let disk = ws.read_text(rel)?
+        assert patched.raw_yaml == disk
+        assert disk.contains("shorts")
+        assert disk.contains("notes.md")
+
+        let stale = try {
+            let _ = patch_item_checked(ws, id, .Some("Lost"), .None, .None, .None, .Some("x"), .None, rev)?
+            false
+        } catch { WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:item:"), err => fail err }
+        assert stale
+        assert ws.read_text(rel)? == disk
+
+        let empty = try {
+            let _ = patch_item_checked(ws, id, .None, .None, .None, .None, .None, .None, "")?
+            false
+        } catch { WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:item:"), err => fail err }
+        assert empty
+        assert ws.read_text(rel)? == disk
+    }
+}
+
+test "nested item discovery, corrupt files, open feedback, and overview counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        ws.mkdir("items/reels/one")?
+        ws.write_text("items/reels/one/item.yaml", "title: One\nstatus: review\nfeedback:\n  - id: fb-a\n    at: x\n    body: A\n    author: you\n    status: open\n  - id: fb-b\n    at: y\n    body: B\n    author: you\n    status: resolved\n    decision: approved\n")?
+        ws.write_text("items/reels/one/clip.mp4", "bytes")?
+        ws.write_text("items/reels/one/HELLO.MP4", "upper-bytes")?
+        ws.write_text("items/reels/one/.scratch.mp4", "hidden")?
+        ws.write_text("items/reels/one/loop.gif", "gif")?
+        ws.write_text("items/reels/one/movie.M4V", "movie")?
+        ws.write_text("items/reels/one/notes.TXT", "not media")?
+        ws.mkdir("items/reels/one/fake.mp4")?
+        ws.mkdir("items/reels/two")?
+        ws.write_text("items/reels/two/item.yaml", "title: Two\nstatus: done\n")?
+        ws.write_text("items/stray.txt", "not a folder")?
+        ws.mkdir("items/empty")?
+        ws.mkdir("items/node_modules/pkg")?
+        ws.write_text("items/node_modules/pkg/item.yaml", "title: Hidden\nstatus: drafting\n")?
+        ws.mkdir("items/history/old")?
+        ws.write_text("items/history/old/item.yaml", "title: History\nstatus: drafting\n")?
+        ws.mkdir("items/deep/one/two/three/four")?
+        ws.write_text("items/deep/one/two/three/four/item.yaml", "title: Deep\nstatus: archived\n")?
+        ws.mkdir("items/deep/one/two/three/four/five")?
+        ws.write_text("items/deep/one/two/three/four/five/item.yaml", "title: Too Deep\nstatus: drafting\n")?
+
+        let items = list_items(ws)?
+        let ids: Vec<str> = []
+        let i: u64 = 0
+        while i < items.len() {
+            ids.push(items[i].id.clone())
+            i += 1
+        }
+        assert ids.contains("reels/one")
+        assert ids.contains("reels/two")
+        assert ids.contains("deep/one/two/three/four")
+        assert !ids.contains("empty")
+        assert !ids.contains("node_modules/pkg")
+        assert !ids.contains("history/old")
+        assert !ids.contains("deep/one/two/three/four/five")
+
+        let one_idx = 0
+        let j: u64 = 0
+        while j < items.len() {
+            if items[j].id == "reels/one" {
+                one_idx = j
+            }
+            j += 1
+        }
+        assert items[one_idx].title == "One"
+        assert items[one_idx].revision == text_revision(ws.read_text("items/reels/one/item.yaml")?)
+        assert items[one_idx].media_count == 4
+        assert items[one_idx].open_feedback == 1
+
+        let missing = try {
+            let _ = get_item(ws, "empty")?
+            false
+        } catch { WorkspaceError.NotFound { .. } => true, err => fail err }
+        assert missing
+        assert get_item(ws, "reels/one")?.feedback.len() == 2
+
+        let open = open_feedback(ws)?
+        assert open.len() == 1
+        assert open[0].item_id == "reels/one"
+        assert open[0].title == "One"
+        assert open[0].abs_dir == "/studio/items/reels/one"
+        assert open[0].feedback.id == "fb-a"
+
+        let ov = workspace_overview(ws)?
+        assert ov.total_items == 3
+        assert ov.review_count == 1
+        assert ov.done_count == 1
+        assert ov.archived_count == 1
+        assert ov.open_feedback == 1
+
+        let _ = create_learned(ws, CreateLearnedInput { id: "study", kind: "video", title: "Study" })?
+        ws.mkdir("learned/unrelated")?
+        ws.write_text("learned/stray.txt", "not an entry")?
+        ws.write_text("learned/incomplete/learned.yaml", "title: No kind\n")?
+        let ov_learned = workspace_overview(ws)?
+        assert ov_learned.learned.len() == 1
+        assert ov_learned.learned[0].id == "study"
+        assert ov_learned.notices.len() == 1
+        assert ov_learned.notices[0].starts_with("/studio/brief.md doesn't exist yet")
+
+        let _ = update_brief(ws, "# Studio Brief\n")?
+        let ov_briefed = workspace_overview(ws)?
+        assert ov_briefed.notices.is_empty()
+        ws.remove_file(BRIEF_FILE)?
+        let ov_missing = workspace_overview(ws)?
+        assert ov_missing.notices.len() == 1
+        assert ov_missing.notices[0].starts_with("/studio/brief.md doesn't exist yet")
+    }
+}
+
+test "invalid nested items fail list, open feedback, and overview instead of being skipped" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("items/good")?
+        ws.write_text("items/good/item.yaml", "title: Good\nstatus: drafting\n")?
+        ws.mkdir("items/group/bad")?
+        ws.write_text("items/group/bad/item.yaml", "title: [broken")?
+
+        let list_failed = try {
+            let _ = list_items(ws)?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert list_failed
+        let open_failed = try {
+            let _ = open_feedback(ws)?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert open_failed
+        let overview_failed = try {
+            let _ = workspace_overview(ws)?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert overview_failed
+        let read_missing = try {
+            let _ = get_item(ws, "group/bad")?
+            false
+        } catch { WorkspaceError.InvalidConfig { .. } => true, err => fail err }
+        assert read_missing
+        assert read_item_raw(ws, "group/bad")? == "title: [broken"
+
+        ws.write_text("items/group/bad/item.yaml", "title: Recovered\nstatus: drafting\n")?
+        let recovered = list_items(ws)?
+        assert recovered.len() == 2
+        assert workspace_overview(ws)?.total_items == 2
+    }
+}
+
+test "list_formats lists only readable format folders and derives summaries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("formats/alpha")?
+        ws.write_text("formats/alpha/format.yaml", "title: Alpha Reel\ndescription: Vertical opener\n")?
+        ws.mkdir("formats/beta")?
+        ws.write_text("formats/beta/format.yaml", "title: Beta Reel\nsummary: Summary description\n")?
+        ws.mkdir("formats/garbled")?
+        ws.write_text("formats/garbled/format.yaml", "title: [\n")?
+        ws.mkdir("formats/notitle")?
+        ws.write_text("formats/notitle/format.yaml", "summary: No title here\ninputs: nope\n")?
+        ws.mkdir("formats/empty")?
+        ws.mkdir("formats/numeric")?
+        ws.write_text("formats/numeric/format.yaml", "title: 123\n")?
+        ws.mkdir("formats/invalid")?
+        ws.write_text("formats/invalid/format.yaml", "title: Invalid\nskills: [{name: 1}]\n")?
+        ws.write_text("formats/stray.txt", "not a folder")?
+
+        let formats = list_formats(ws)?
+        assert formats.len() == 2
+        let ids: Vec<str> = []
+        let i: u64 = 0
+        while i < formats.len() {
+            ids.push(formats[i].id.clone())
+            i += 1
+        }
+        assert ids.contains("alpha")
+        assert ids.contains("beta")
+        assert !ids.contains("garbled")
+        assert !ids.contains("notitle")
+        assert !ids.contains("empty")
+        assert !ids.contains("stray.txt")
+
+        let j: u64 = 0
+        while j < formats.len() {
+            if formats[j].id == "alpha" {
+                assert formats[j].title == "Alpha Reel"
+                assert formats[j].description == "Vertical opener"
+            } else if formats[j].id == "beta" {
+                assert formats[j].title == "Beta Reel"
+                assert formats[j].description == "Summary description"
+            }
+            j += 1
+        }
+        let _ = workspace_overview(ws)?
+    }
+}

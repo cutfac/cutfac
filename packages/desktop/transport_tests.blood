@@ -1,0 +1,119 @@
+namespace cutfac.desktop
+
+test "transport binds license credentials and methods to exact endpoints" {
+    let url = "https://cutfac.com/api/license"
+    assert web_allowed("GET", url, "fixture", "device", "id-1", "")
+    assert web_allowed("DELETE", "$url/activations/id-1", "fixture", "", "", "")
+    assert web_allowed("POST", "$url/renewal?locale=ko", "fixture", "", "", "")
+    assert web_allowed("GET", "https://cutfac.com/api/updates/mac/latest-mac.yml", "", "", "", "")
+    let report = "https://us.i.posthog.com/i/v0/e/"
+    assert web_allowed("POST", report, "", "", "", "{}")
+    assert !web_allowed("POST", report, "fixture", "", "", "{}")
+    assert !web_allowed("POST", report, "", "device", "", "{}")
+    assert !web_allowed("GET", "$url?key=fixture", "fixture", "", "", "")
+    assert !web_allowed("DELETE", "$url/activations/..", "fixture", "", "", "")
+    assert !web_allowed("DELETE", "$url/activations/id%2f1", "fixture", "", "", "")
+    assert !web_allowed("POST", "$url/activations", "fixture", "", "", "@file")
+    assert !web_allowed("GET", url, "fixture\r\nX: injected", "", "", "")
+    assert !web_allowed("GET", url, "fixture", "id\0tail", "", "")
+    assert !web_allowed("GET", url, "fixture", "id", "a\"\nurl=x", "")
+}
+
+test "transport accepts printable license punctuation without creating curl directives" {
+    let punctuation = "!#%&'()*,:;<>?@[\\]^`{|}~\""
+    assert web_allowed("GET", WEB_LICENSE, punctuation, "", "", "")
+    let full = ""
+    while full.len() < 128 { full.push("x") }
+    assert web_allowed("GET", WEB_LICENSE, full, "", "", "")
+    assert !web_allowed("GET", WEB_LICENSE, "${full}x", "", "", "")
+    for invalid in ["", " ", "a\tb", "a\0b", "a\nurl=x", "é"] {
+        assert !web_allowed("GET", WEB_LICENSE, invalid, "", "", "")
+    }
+    let key = "a\\\"b\\nurl=x\\"
+    assert web_allowed("GET", WEB_LICENSE, key, "", "", "")
+    let config = web_config("GET", WEB_LICENSE, key, "", "", "")
+    assert config.ends_with("header = \"Authorization: Bearer a\\\\\\\"b\\\\nurl=x\\\\\"\n")
+}
+
+test "transport keeps JSON on a single quoted curl config line" {
+    let body = "{\n\"label\":\"a\\\"\\nurl = x\"\n}"
+    assert web_allowed("POST", WEB_ACTIVATIONS, "fixture", "", "", body)
+    let config = web_config("POST", WEB_ACTIVATIONS, "fixture", "", "", body)
+    assert config.ends_with("data-raw = \"{\\n\\\"label\\\":\\\"a\\\\\\\"\\\\nurl = x\\\"\\n}\"\n")
+    let command = web_command("", 8, 262144)
+    assert command.args[0] == "-q"
+    let .Some(env) = command.env else { assert false; return }
+    assert env.is_empty()
+}
+
+test "transport permits only feedback forms with a non-injectable content type" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("message=hello%20there")
+    assert web_form(WEB_FEEDBACK, "application/x-www-form-urlencoded", data)
+    data.clear()
+    data.push_str("--abc\r\nbinary\0\r\n--abc--\r\n")
+    let mime = "multipart/form-data; boundary=abc"
+    assert web_form(WEB_FEEDBACK, mime, data)
+    assert !web_form(WEB_LICENSE, mime, data)
+    assert !web_form(WEB_FEEDBACK, "$mime\r\nX: y", data)
+    assert !web_form(WEB_FEEDBACK, "${mime}d", data)
+}
+
+test "transport restricts updates to the requested file and HTTPS distribution" {
+    let file = "cutfac-1.2.3-arm64.zip"
+    assert web_archive("https://cutfac.com/api/updates/mac/$file")
+    assert !web_archive("https://cutfac.com/api/updates/mac/../$file")
+    assert web_redirect("https://d123.cloudfront.net/releases/$file?Expires=12&Signature=abc", file)
+    for host in ["evil.net", "d123.cloudfront.net.evil", "evil@d123.cloudfront.net",
+        "d123.cloudfront.net:8080", "d123.other.cloudfront.net"] {
+        assert !web_redirect("https://$host/$file", file)
+    }
+    assert !web_redirect("http://d123.cloudfront.net/$file", file)
+    assert !web_redirect("https://d123.cloudfront.net/../$file", file)
+    assert !web_redirect("https://d123.cloudfront.net/other.zip", file)
+    assert !web_redirect("https://d123.cloudfront.net/$file?x=\"\nurl=bad", file)
+    assert !web_redirect("https://d123.cloudfront.net/%2e%2e/$file", file)
+    assert !web_redirect("https://d123.cloudfront.net/$file#fragment", file)
+}
+
+test "transport response trailer preserves binary payload and refuses truncation or excess" {
+    let data = std.bytes.Bytes.new()
+    data.push_byte(255)
+    data.push_str("\0\n\n200\n\n200")
+    let (code, url) = web_decode(mut data, 7)
+    assert code == 200 && url == "" && data.len() == 7 && data.byte(0) == 255
+    let (over, _) = web_decode(mut data, 1)
+    assert over == 0
+    data.clear()
+    data.push_str("err\n\n401")
+    let (denied, _) = web_decode(mut data, 3)
+    assert denied == 401 && data.to_str()? == "err"
+    let (bad, _) = web_decode(mut data, 3)
+    assert bad == 0
+    data.clear()
+    data.push_str("\n\n204")
+    let (empty, location) = web_decode(mut data, 0)
+    assert empty == 204 && location.is_empty() && data.is_empty()
+}
+
+test "transport creates private downloads without overwriting or following links" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/app", 448)?
+        std.sys.Fs.create_dir_mode("/outside", 448)?
+        assert web_save("/app", "/app/update.zip", "original")?
+        // MemFs ignores creation modes. Supply mode bits on its directory stat.
+        let st = std.sys.Fs.lstat("/app")?
+        st.mode = 448
+        assert web_private_parent(st)
+        st.mode = 456
+        assert !web_private_parent(st)
+        st.mode = 449
+        assert !web_private_parent(st)
+        assert !(web_save("/app", "/app/update.zip", "replacement") ?? false)
+        assert std.sys.Fs.read_text("/app/update.zip")? == "original"
+        assert !web_save("/app", "/app/../outside/update.zip", "bad")?
+        std.sys.Fs.symlink("/outside", "/app/link")?
+        assert !(web_save("/app", "/app/link/update.zip", "bad") ?? false)
+        assert !std.sys.Fs.exists("/outside/update.zip")?
+    }
+}

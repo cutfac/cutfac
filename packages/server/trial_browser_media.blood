@@ -1,0 +1,207 @@
+namespace cutfac.server
+
+priv const TB_PREVIEW_MAX_BYTES: u64 = 8388608
+
+priv fn tb_media_mime(name: str) -> Option<str> {
+    let lower = tb_ascii_lower(name)
+    if lower.ends_with(".mp4") { return .Some("video/mp4") }
+    if lower.ends_with(".jpg") { return .Some("image/jpeg") }
+    if lower.ends_with(".png") { return .Some("image/png") }
+    if lower.ends_with(".webp") { return .Some("image/webp") }
+    .None
+}
+
+priv fn tb_parse_round(raw: str) -> Option<i64> {
+    if raw.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn tb_handle_download(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs } {
+    if !tb_form_content_type_ok(headers) {
+        return tb_empty(400)
+    }
+    let .Some(fields) = tb_parse_form(body) else {
+        return tb_empty(400)
+    }
+    let allowed: Vec<str> = ["access", "round", "name"]
+    if !tb_fields_allowed(fields, allowed) {
+        return tb_empty(400)
+    }
+    let access = tb_field(fields, "access") ?? ""
+    let .Some(round_raw) = tb_field(fields, "round") else {
+        return tb_empty(400)
+    }
+    let .Some(round) = tb_parse_round(round_raw) else {
+        return tb_empty(400)
+    }
+    let .Some(name) = tb_field(fields, "name") else {
+        return tb_empty(400)
+    }
+    trial_download_reply(ws, access, round, name)
+}
+
+priv fn tb_preview_fallback(access: str, round: i64, name: str, message: str) -> HttpReply {
+    let out = std.bytes.Bytes.with_capacity(2400 + message.len() + name.len() + access.len())
+    out.push_str("<div class=\"stack error-page\">\n<div>\n<h1>파일을 바로 열 수 없어요</h1>\n<p class=\"lede\">")
+    out.push_str(tb_esc(message))
+    out.push_str("</p>\n<p class=\"note\">파일 이름: ")
+    out.push_str(tb_esc(name))
+    out.push_str("</p>\n</div>\n<div class=\"card\"><form method=\"post\" action=\"/try/download\">")
+    out.push_str(tb_hidden("access", access))
+    out.push_str(tb_hidden("round", "${round}"))
+    out.push_str(tb_hidden("name", name))
+    out.push_str("<button class=\"btn btn-primary\" type=\"submit\">원본 파일 저장</button></form></div>\n<div class=\"actions-row\"><form method=\"post\" action=\"/try/status\">")
+    out.push_str(tb_hidden("access", access))
+    out.push_str("<button class=\"btn btn-ghost\" type=\"submit\">제작 현황으로 돌아가기</button></form></div>\n</div>")
+    let html = tb_page("Cutfac · 파일 미리 보기", out.to_str() ?? "")
+    HttpReply {
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        body: html,
+    }
+}
+
+priv fn tb_preview_inner(
+    access: str,
+    round: i64,
+    name: str,
+    mime: str,
+    b64: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 3200 + name.len() + access.len())
+    out.push_str("<div class=\"stack results\">\n<div><h1>파일 미리 보기</h1>\n<p class=\"lede\">")
+    out.push_str(tb_esc(name))
+    out.push_str("</p></div>\n<div class=\"preview-media\">")
+    if mime == "video/mp4" {
+        out.push_str("<video controls playsinline muted aria-label=\"")
+        out.push_str(tb_esc(name))
+        out.push_str("\" src=\"data:video/mp4;base64,")
+        out.push_str(b64)
+        out.push_str("\"></video>")
+    } else {
+        out.push_str("<img src=\"data:")
+        out.push_str(tb_esc(mime))
+        out.push_str(";base64,")
+        out.push_str(b64)
+        out.push_str("\" alt=\"")
+        out.push_str(tb_esc(name))
+        out.push_str("\">")
+    }
+    out.push_str("</div>\n<p class=\"note\">")
+    if mime == "video/mp4" {
+        out.push_str("영상이 바로 재생되지 않으면 아래에서 저장한 뒤 재생해 주세요.")
+    } else {
+        out.push_str("이미지는 이 화면에서 바로 볼 수 있어요. 원본이 필요하면 아래에서 저장하세요.")
+    }
+    out.push_str("</p>\n<div class=\"card preview-actions\"><form method=\"post\" action=\"/try/download\">")
+    out.push_str(tb_hidden("access", access))
+    out.push_str(tb_hidden("round", "${round}"))
+    out.push_str(tb_hidden("name", name))
+    out.push_str("<button class=\"btn btn-primary\" type=\"submit\">원본 파일 저장</button></form><form method=\"post\" action=\"/try/status\">")
+    out.push_str(tb_hidden("access", access))
+    out.push_str("<button class=\"btn btn-ghost\" type=\"submit\">제작 현황으로 돌아가기</button></form></div>\n</div>")
+    out.to_str() ?? ""
+}
+
+fn tb_handle_preview(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs } {
+    if !tb_form_content_type_ok(headers) {
+        return tb_empty(400)
+    }
+    let .Some(fields) = tb_parse_form(body) else {
+        return tb_empty(400)
+    }
+    let allowed: Vec<str> = ["access", "round", "name"]
+    if !tb_fields_allowed(fields, allowed) {
+        return tb_empty(400)
+    }
+    let access = tb_field(fields, "access") ?? ""
+    let .Some(round_raw) = tb_field(fields, "round") else {
+        return tb_empty(400)
+    }
+    let .Some(round) = tb_parse_round(round_raw) else {
+        return tb_empty(400)
+    }
+    let .Some(name) = tb_field(fields, "name") else {
+        return tb_empty(400)
+    }
+    let reply = trial_download_reply(ws, access, round, name)
+    if reply.status != 200 {
+        return reply
+    }
+    if !cutfac.core.valid_trial_asset(name) {
+        return reply
+    }
+    let .Some(mime) = tb_media_mime(name) else {
+        return reply
+    }
+    let rel = reply.file_rel.clone()
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(ws.stat(rel.clone())?)
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => .None,
+        cutfac.core.WorkspaceError.PathEscape { .. } => .None,
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => .None,
+        cutfac.core.WorkspaceError.Io { .. } => .None,
+    }
+    let .Some(st) = stat_opt else {
+        return tb_empty(404)
+    }
+    if st.kind != .File {
+        return tb_empty(404)
+    }
+    if st.nlink > 1 || st.len > TB_PREVIEW_MAX_BYTES {
+        return tb_preview_fallback(access, round, name, "파일 상태를 다시 확인하지 못하거나 8 MiB보다 커서 화면에서 바로 열지 않고 저장으로 안내해요.")
+    }
+    let read_result: Result<Vec<u8>, cutfac.core.WorkspaceError> = try {
+        .Ok(ws.trial_read_bounded(rel.clone(), TB_PREVIEW_MAX_BYTES)?)
+    } catch {
+        err => .Err(err)
+    }
+    let bytes = match read_result {
+        .Ok(value) => value,
+        .Err(cutfac.core.WorkspaceError.NotFound { .. }) => return tb_empty(404),
+        .Err(_) => return tb_preview_fallback(access, round, name, "파일 상태를 다시 확인하지 못해 화면에서 바로 열지 않고 저장으로 안내해요."),
+    }
+    if bytes.len() == 0 || bytes.len() > TB_PREVIEW_MAX_BYTES {
+        return tb_preview_fallback(access, round, name, "파일 상태를 다시 확인하지 못하거나 8 MiB보다 커서 화면에서 바로 열지 않고 저장으로 안내해요.")
+    }
+    let stat2_opt: Option<std.sys.Stat> = try {
+        .Some(ws.stat(rel.clone())?)
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => .None,
+        cutfac.core.WorkspaceError.PathEscape { .. } => .None,
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => .None,
+        cutfac.core.WorkspaceError.Io { .. } => .None,
+    }
+    let .Some(st2) = stat2_opt else {
+        return tb_empty(404)
+    }
+    if st2.kind != .File || st2.nlink > 1 || st2.len > TB_PREVIEW_MAX_BYTES || st2.len != bytes.len() {
+        return tb_preview_fallback(access, round, name, "파일 상태를 다시 확인하지 못해 화면에서 바로 열지 않고 저장으로 안내해요.")
+    }
+    let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+    let html = tb_page(
+        "Cutfac · 파일 미리 보기",
+        tb_preview_inner(access, round, name, mime, b64),
+    )
+    HttpReply {
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        body: html,
+    }
+}

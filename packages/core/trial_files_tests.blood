@@ -1,0 +1,121 @@
+namespace cutfac.core
+
+priv fn tr_hardlink(from_abs: str, to_abs: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from_abs), std.path.OsPath.from_str(to_abs))?
+    ()
+}
+
+priv fn tr_bounded_fails(ws: Workspace, rel: str, limit: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let data = ws.trial_read_bounded(rel, limit)?
+        let _ = data
+        false
+    } catch {
+        WorkspaceError.NotFound { .. } => true
+        WorkspaceError.PathEscape { .. } => true
+        WorkspaceError.InvalidConfig { .. } => true
+        WorkspaceError.Io { .. } => true
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real filesystem: disk failure, hard links, and symlinks fail closed through checked paths and locking
+
+test "trial disk failures, hard links, lock guards, and symlinked state fail closed on disk" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-trial-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(std.test.TempDir.path(t))?
+        let root = std.path.join(base, "studio")
+        let _ = init_workspace(root, "Trial Demo", "claude")?
+        let ws = open_workspace(root)?
+        let key_a = tr_access_a()
+        let root_a = "orders/${tr_sha_hex(key_a)}"
+        let order = tr_test_order()
+
+        // A regular file where the orders directory belongs makes submit fail as Storage.
+        ws.write_text("orders", "blocker")?
+        assert tr_submit_err(ws, key_a, order) == .Some(.Storage)
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+        ws.remove_file("orders")?
+        trial_submit(ws, key_a, order)?
+        assert trial_status(ws, key_a)?.created.len() > 0
+
+        let v1 = "$root_a/v1"
+        ws.mkdir(v1)?
+        ws.write_text("$v1/final.jpg", "real-approved")?
+        ws.write_text("$v1/ready.yaml", "files: [final.jpg]\ncaption: Finished\n")?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+
+        ws.write_text("secret/victim.jpg", "outside-approved")?
+        ws.write_text("secret/manifest.yaml", "files: [final.jpg]\ncaption: Finished\n")?
+        ws.write_text("secret/ticket.yaml", ws.read_text("$root_a/request.yaml")?)?
+        ws.write_text("secret/lock-target", "x")?
+
+        // A second hard link makes an asset, manifest, or ticket unsafe and is Storage.
+        tr_hardlink(ws.resolve("$v1/final.jpg")?, ws.resolve("secret/final-hard.jpg")?)?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+        assert tr_file_try(ws, key_a, 1, "final.jpg").1 == .Some(.Storage)
+        std.sys.Fs.remove(ws.resolve("secret/final-hard.jpg")?)?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+
+        tr_hardlink(ws.resolve("$v1/ready.yaml")?, ws.resolve("secret/ready-hard.yaml")?)?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+        assert tr_revise_err(ws, key_a, TrialRevision { round: 1, message: "hardlink" }) == .Some(.Storage)
+        std.sys.Fs.remove(ws.resolve("secret/ready-hard.yaml")?)?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+
+        tr_hardlink(ws.resolve("$root_a/request.yaml")?, ws.resolve("secret/request-hard.yaml")?)?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+        assert tr_submit_err(ws, key_a, order) == .Some(.Storage)
+        std.sys.Fs.remove(ws.resolve("secret/request-hard.yaml")?)?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+
+        // Symlinked approved asset is Storage for status and download, never delivered.
+        ws.remove_file("$v1/final.jpg")?
+        std.sys.Fs.symlink(ws.resolve("secret/victim.jpg")?, ws.resolve("$v1/final.jpg")?)?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+        assert tr_file_try(ws, key_a, 1, "final.jpg").1 == .Some(.Storage)
+        std.sys.Fs.remove(ws.resolve("$v1/final.jpg")?)?
+        ws.write_text("$v1/final.jpg", "real-approved")?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+
+        // Symlinked ready.yaml is Storage and blocks revise, not an ignored manifest.
+        ws.remove_file("$v1/ready.yaml")?
+        std.sys.Fs.symlink(ws.resolve("secret/manifest.yaml")?, ws.resolve("$v1/ready.yaml")?)?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+        assert tr_revise_err(ws, key_a, TrialRevision { round: 1, message: "retry" }) == .Some(.Storage)
+        std.sys.Fs.remove(ws.resolve("$v1/ready.yaml")?)?
+        ws.write_text("$v1/ready.yaml", "files: [final.jpg]\ncaption: Finished\n")?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+
+        // Symlinked request.yaml is Storage for status and submit, never a fresh ticket.
+        let request_path = "$root_a/request.yaml"
+        let original = ws.read_text(request_path)?
+        ws.remove_file(request_path)?
+        std.sys.Fs.symlink(ws.resolve("secret/ticket.yaml")?, ws.resolve(request_path)?)?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+        assert tr_submit_err(ws, key_a, order) == .Some(.Storage)
+        std.sys.Fs.remove(ws.resolve(request_path)?)?
+        ws.write_text(request_path, original)?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+
+        // A symlinked edit lock blocks writes rather than bypassing the workspace lock.
+        std.sys.Fs.remove(ws.resolve(".cutfac/edit.lock")?)?
+        std.sys.Fs.symlink(ws.resolve("secret/lock-target")?, ws.resolve(".cutfac/edit.lock")?)?
+        assert tr_submit_err(ws, key_a, order) == .Some(.Storage)
+        assert tr_revise_err(ws, key_a, TrialRevision { round: 1, message: "retry" }) == .Some(.Storage)
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+        std.sys.Fs.remove(ws.resolve(".cutfac/edit.lock")?)?
+        trial_submit(ws, key_a, order)?
+        trial_revise(ws, key_a, TrialRevision { round: 1, message: "after lock" })?
+        assert trial_status(ws, key_a)?.changes.len() == 1
+
+        // A hard-linked edit lock is refused by the workspace lock guard, not silently used.
+        tr_hardlink(ws.resolve(".cutfac/edit.lock")?, ws.resolve("secret/edit-lock-hard")?)?
+        assert tr_submit_err(ws, key_a, order) == .Some(.Storage)
+        assert tr_revise_err(ws, key_a, TrialRevision { round: 2, message: "hard lock" }) == .Some(.Storage)
+        std.sys.Fs.remove(ws.resolve("secret/edit-lock-hard")?)?
+        trial_submit(ws, key_a, order)?
+    }
+}

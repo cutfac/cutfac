@@ -1,0 +1,1239 @@
+namespace cutfac.core
+
+priv fn codex_test_sends(signals: Vec<AgentSignal>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < signals.len() {
+        if signals[i].kind == "send" {
+            out.push(signals[i].text.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn codex_test_parse(line: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(line.trim())?
+}
+
+priv fn codex_test_parse_opt(line: str) -> std.json.Value {
+    std.json.Value.parse(line.trim()) ?? std.json.Value.Null
+}
+
+priv fn codex_test_obj(v: view std.json.Value, key: str) -> view std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x
+        .None => v
+    }
+}
+
+priv fn codex_test_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn codex_test_arr_str(v: view std.json.Value, key: str, idx: u64) -> str {
+    if v.get_view(key) is .Some(arr) {
+        if arr.at_view(idx) is .Some(e) {
+            return e.as_str() ?? ""
+        }
+    }
+    ""
+}
+
+priv fn codex_test_has_arg(args: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].contains(needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn codex_test_has_pair(args: Vec<str>, entry: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "-c" && args[i + 1] == entry {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn codex_test_count_pair(args: Vec<str>, entry: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "-c" && args[i + 1] == entry {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn codex_test_arg_ending(args: Vec<str>, suffix: str) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].ends_with(suffix) {
+            return args[i].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn codex_test_server_name(args: Vec<str>) -> str {
+    let entry = codex_test_arg_ending(args, ".command=\"/opt/cutfac\"")
+    assert !entry.is_empty()
+    let suffix = ".command=\"/opt/cutfac\""
+    let start: u64 = 12
+    let end = entry.len() - suffix.len()
+    entry[start..end].clone()
+}
+
+priv fn codex_test_req(item: str) -> RunRequest {
+    RunRequest {
+        item: item.clone(),
+        prompt: "Trim the intro.",
+        agent: .Codex,
+        feedback: "fb-1",
+        model: "gpt-5.5",
+        effort: "high",
+    }
+}
+
+priv fn codex_test_import_req(read_only: bool) -> RunRequest {
+    RunRequest {
+        item: "import-1a2b3c4d",
+        prompt: "Read the link.",
+        agent: .Codex,
+        feedback: "",
+        request_key: "import:1a2b3c4d:turn1",
+        read_only: read_only,
+    }
+}
+
+priv fn codex_test_running_req(req: RunRequest, mode: str) -> AgentProtocol fails { WorkspaceError } {
+    let p = agent_protocol(req, "/ws", "/opt/cutfac", "run-1", mode)?
+    let _ = agent_receive(mut p, r#"{"id":1,"result":{}}"#)?
+    let _ = agent_receive(mut p, r#"{"id":2,"result":{"thread":{"id":"thread-1"}}}"#)?
+    let _ = agent_receive(mut p, r#"{"id":3,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}"#)?
+    p
+}
+
+priv fn codex_test_running(item: str, mode: str, read_only: bool) -> AgentProtocol fails { WorkspaceError } {
+    let req = codex_test_req(item)
+    req.read_only = read_only
+    codex_test_running_req(req, mode)?
+}
+
+priv fn codex_test_after_initialize(
+    req: RunRequest,
+    mode: str,
+) -> (AgentProtocol, Vec<str>) fails { WorkspaceError } {
+    let p = agent_protocol(req, "/ws", "/opt/cutfac", "run-1", mode)?
+    let s = agent_receive(mut p, r#"{"id":1,"result":{}}"#)?
+    (p, codex_test_sends(s))
+}
+
+priv fn codex_test_expect_decline(mut p: AgentProtocol, line: str) -> () fails { WorkspaceError } {
+    let signals = agent_receive(mut p, line)?
+    assert signals.len() == 1
+    assert signals[0].kind == "send"
+    let v = codex_test_parse_opt(signals[0].text)
+    let res = codex_test_obj(v, "result")
+    let declined = codex_test_str(res, "decision") == "decline" ||
+        codex_test_str(res, "action") == "decline"
+    let empty_perms = res.get_view("permissions") is .Some(pv) && pv.is_object() && pv.len() == 0
+    assert declined || empty_perms
+}
+
+priv fn codex_test_expect_empty_answers(mut p: AgentProtocol, line: str) -> () fails { WorkspaceError } {
+    let signals = agent_receive(mut p, line)?
+    assert signals.len() == 1
+    assert signals[0].kind == "send"
+    let v = codex_test_parse_opt(signals[0].text)
+    let res = codex_test_obj(v, "result")
+    let answers = codex_test_obj(res, "answers")
+    assert answers.is_object() && answers.len() == 0
+}
+
+test "codex handshake scopes MCP to the run and streams agent messages to done" {
+    let input = RunRequest {
+        item: "clip",
+        prompt: "Trim the intro.",
+        agent: .Codex,
+        feedback: "fb-1",
+        model: "gpt-5.5",
+        effort: "high",
+    }
+    let p = agent_protocol(input, "/ws", "/opt/cutfac", "run-1", "edit")?
+    assert p.args[0] == "app-server"
+    assert codex_test_has_arg(p.args, "features.apps=false")
+    assert codex_test_has_arg(p.args, "features.default_mode_request_user_input=true")
+    let name = codex_test_server_name(p.args)
+    let key = "mcp_servers.$name"
+    assert codex_test_has_pair(p.args, "$key.command=\"/opt/cutfac\"")
+    assert codex_test_has_arg(p.args, "$key.args=")
+    assert codex_test_has_arg(p.args, r#"\"item\":\"clip\""#)
+    assert codex_test_has_arg(p.args, r#"\"request\":\"fb-1\""#)
+    assert codex_test_has_pair(p.args, "$key.default_tools_approval_mode=\"approve\"")
+    assert codex_test_has_pair(p.args, "$key.tools.send_feedback_to_cutfac.approval_mode=\"prompt\"")
+    assert !codex_test_has_arg(p.args, "$key.enabled_tools=")
+
+    let init = codex_test_parse(p.initial)?
+    assert codex_test_str(init, "method") == "initialize"
+    assert codex_test_obj(init, "id").as_u64() == .Some(1)
+    let init_params = codex_test_obj(init, "params")
+    let info = codex_test_obj(init_params, "clientInfo")
+    assert codex_test_str(info, "name") == "cutfac"
+    assert codex_test_str(info, "title") == "Cutfac"
+    assert codex_test_str(info, "version") == "2.0.0"
+
+    let s1 = agent_receive(mut p, r#"{"id":1,"result":{"userAgent":"codex"}}"#)?
+    let sends1 = codex_test_sends(s1)
+    assert sends1.len() == 2
+    let t1 = codex_test_parse(sends1[0])?
+    assert codex_test_str(t1, "method") == "initialized"
+    let t2 = codex_test_parse(sends1[1])?
+    assert codex_test_str(t2, "method") == "thread/start"
+    let tp = codex_test_obj(t2, "params")
+    assert codex_test_str(tp, "sandbox") == "workspace-write"
+    assert codex_test_str(tp, "approvalPolicy") == "on-request"
+    assert codex_test_str(tp, "approvalsReviewer") == "user"
+    assert codex_test_str(tp, "model") == "gpt-5.5"
+    assert codex_test_obj(tp, "ephemeral").as_bool() == .Some(true)
+
+    assert agent_receive(mut p, "Reading prompt from stdin…")?.is_empty()
+    assert agent_receive(mut p, r#"{"method":"account/updated"}"#)?.is_empty()
+    assert agent_receive(mut p, r#"{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","text":"Too early."}}}"#)?.is_empty()
+
+    let s2 = agent_receive(mut p, r#"{"id":2,"result":{"thread":{"id":"thread-1"}}}"#)?
+    assert s2.len() == 2
+    assert s2[0].kind == "session" && s2[0].text == "thread-1"
+    let t3 = codex_test_parse(s2[1].text)?
+    assert codex_test_str(t3, "method") == "turn/start"
+    let turnp = codex_test_obj(t3, "params")
+    assert codex_test_str(turnp, "threadId") == "thread-1"
+    if turnp.get_view("input") is .Some(inputs) {
+        if inputs.at_view(0) is .Some(first) {
+            assert codex_test_str(first, "type") == "text"
+            assert codex_test_str(first, "text") == "Trim the intro."
+        }
+    }
+    assert codex_test_str(turnp, "effort") == "high"
+
+    assert agent_receive(mut p, r#"{"id":3,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}"#)?.is_empty()
+
+    let prog1 = agent_receive(
+        mut p,
+        r#"{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"commandExecution","command":"/bin/zsh -lc 'ffmpeg -i /ws/a.mp4 /ws/out.mp4'","id":"cmd-1"}}}"#,
+    )?
+    assert prog1.len() == 1 && prog1[0].kind == "progress"
+    assert prog1[0].text == "shell: ffmpeg"
+
+    let prog2 = agent_receive(
+        mut p,
+        r#"{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"fileChange","id":"c1","changes":[{"path":"/ws/a.yaml"},{"path":"/ws/b.yaml"}]}}}"#,
+    )?
+    assert prog2.len() == 1 && prog2[0].text == "edit: a.yaml b.yaml"
+
+    let prog3 = agent_receive(
+        mut p,
+        r#"{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"mcpToolCall","tool":"compose","arguments":{"path":"/ws/items/a"}}}}"#,
+    )?
+    assert prog3.len() == 1 && prog3[0].text == "tool compose: items/a"
+
+    let prog4 = agent_receive(
+        mut p,
+        r#"{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"contextCompaction"}}}"#,
+    )?
+    assert prog4.len() == 1 && prog4[0].text == "compaction: running"
+
+    let prog5 = agent_receive(
+        mut p,
+        r#"{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"webSearch","query":"brew"}}}"#,
+    )?
+    assert prog5.len() == 1 && prog5[0].text == "WebSearch: brew"
+
+    assert agent_receive(
+        mut p,
+        r#"{"method":"item/completed","params":{"threadId":"thread-other","turnId":"turn-1","item":{"type":"agentMessage","id":"m0","text":"Subagent."}}}"#,
+    )?.is_empty()
+    assert agent_receive(
+        mut p,
+        r#"{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-0","item":{"type":"agentMessage","id":"m0","text":"Old turn."}}}"#,
+    )?.is_empty()
+    assert agent_receive(
+        mut p,
+        r#"{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"turn-0","itemId":"m0","delta":"Old"}}"#,
+    )?.is_empty()
+
+    let d1 = agent_receive(
+        mut p,
+        r#"{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"m1","delta":"Tr"}}"#,
+    )?
+    assert d1.len() == 1 && d1[0].kind == "text" && d1[0].text == "Tr"
+    let d2 = agent_receive(
+        mut p,
+        r#"{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"m1","delta":"im."}}"#,
+    )?
+    assert d2.len() == 1 && d2[0].text == "im."
+    assert agent_receive(
+        mut p,
+        r#"{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"m1","text":"Trim."}}}"#,
+    )?.is_empty()
+
+    let done = agent_receive(
+        mut p,
+        r#"{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}"#,
+    )?
+    assert done.len() == 1 && done[0].kind == "done" && done[0].text == "Trim."
+    assert agent_receive(
+        mut p,
+        r#"{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"late","text":"Late."}}}"#,
+    )?.is_empty()
+}
+
+test "codex listings disable enabled servers and fail closed on invalid or colliding input" {
+    let p = agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "edit")?
+    let listing = r#"[{"name":"github","enabled":true,"transport":{"type":"stdio","command":"gh"}},{"name":"a.b","enabled":true,"transport":{"type":"streamable_http","url":"https://example.com"}},{"name":"off","enabled":false,"transport":{"type":"stdio"}},{"name":"plug","enabled":true},{"name":"weird name","enabled":true,"transport":{"type":"streamable_http"}}]"#
+    codex_apply_listing(mut p, listing)?
+    assert codex_test_has_pair(p.args, "mcp_servers.github.enabled=false")
+    assert codex_test_has_pair(p.args, "mcp_servers.github.command=\"false\"")
+    assert codex_test_has_pair(p.args, "mcp_servers.\"a.b\".enabled=false")
+    assert codex_test_has_pair(p.args, "mcp_servers.\"a.b\".url=\"http://127.0.0.1:9\"")
+    assert !codex_test_has_pair(p.args, "mcp_servers.off.enabled=false")
+    assert codex_test_has_pair(p.args, "mcp_servers.plug.enabled=false")
+    assert !codex_test_has_pair(p.args, "mcp_servers.plug.command=\"false\"")
+    assert codex_test_has_pair(p.args, "mcp_servers.\"weird name\".enabled=false")
+    assert codex_test_has_pair(p.args, "mcp_servers.\"weird name\".url=\"http://127.0.0.1:9\"")
+    let once = p.args.len()
+    codex_apply_listing(mut p, listing)?
+    assert p.args.len() == once
+
+    codex_apply_listing(mut p, "[]")?
+    let invalid: Vec<str> = [
+        "",
+        "not json",
+        "{}",
+        "[1]",
+        r#"[{"enabled":true}]"#,
+        r#"[{"name":""}]"#,
+        r#"[{"name":"x","enabled":"yes"}]"#,
+        r#"[{"name":"x","transport":"stdio"}]"#,
+        r#"[{"name":"x","transport":{}}]"#,
+        r#"[{"name":"x"},{"name":"x"}]"#,
+    ]
+    let before = p.args.len()
+    let i: u64 = 0
+    while i < invalid.len() {
+        let applied = try codex_apply_listing(mut p, invalid[i].clone())
+        assert applied.is_err()
+        assert p.args.len() == before
+        i += 1
+    }
+
+    let p2 = agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "edit")?
+    let run_name = codex_test_server_name(p2.args)
+    let before2 = p2.args.len()
+    let colliding = "[{\"name\":\"other\",\"enabled\":true},{\"name\":\"$run_name\",\"enabled\":false}]"
+    let applied = try codex_apply_listing(mut p2, colliding)
+    assert applied.is_err()
+    assert p2.args.len() == before2
+}
+
+test "codex permissions stay read-only for read_only and canonical imports and never inherit full mode" {
+    let (p_auto, auto_sends) = codex_test_after_initialize(codex_test_req("clip"), "auto")?
+    let auto_p = codex_test_obj(codex_test_parse(auto_sends[1])?, "params")
+    assert codex_test_str(auto_p, "sandbox") == "workspace-write"
+    assert codex_test_str(auto_p, "approvalPolicy") == "on-request"
+    assert codex_test_str(auto_p, "approvalsReviewer") == "auto_review"
+    assert codex_test_obj(auto_p, "ephemeral").as_bool() == .Some(true)
+    assert !codex_test_has_arg(p_auto.args, "enabled_tools=")
+    assert !codex_test_has_arg(p_auto.args, "network_access")
+
+    let (p_full, full_sends) = codex_test_after_initialize(codex_test_req("clip"), "full")?
+    let full_p = codex_test_obj(codex_test_parse(full_sends[1])?, "params")
+    assert codex_test_str(full_p, "sandbox") == "danger-full-access"
+    assert codex_test_str(full_p, "approvalPolicy") == "never"
+    assert full_p.get_view("approvalsReviewer").is_none()
+    assert !codex_test_has_arg(p_full.args, "web_search")
+
+    let (p_follow, follow_sends) = codex_test_after_initialize(codex_test_req("clip"), "follow")?
+    let follow_p = codex_test_obj(codex_test_parse(follow_sends[1])?, "params")
+    assert follow_p.get_view("sandbox").is_none()
+    assert follow_p.get_view("approvalPolicy").is_none()
+    assert codex_test_obj(follow_p, "ephemeral").as_bool() == .Some(true)
+
+    let (p_ro, ro_sends) = codex_test_after_initialize(codex_test_running_req_req("clip", true), "full")?
+    let ro_p = codex_test_obj(codex_test_parse(ro_sends[1])?, "params")
+    assert codex_test_str(ro_p, "sandbox") == "read-only"
+    assert codex_test_str(ro_p, "approvalPolicy") == "never"
+    let ro_name = codex_test_server_name(p_ro.args)
+    assert codex_test_has_pair(p_ro.args, "mcp_servers.$ro_name.enabled_tools=[\"workspace_overview\",\"list_items\",\"get_item\",\"list_open_feedback\",\"list_formats\",\"check_line_timing\",\"verify_item\",\"get_format\",\"check_format\",\"get_skill\",\"list_learned\"]")
+    assert !codex_test_has_arg(p_ro.args, "\"render\"")
+    assert !codex_test_has_arg(p_ro.args, "network_access")
+    assert codex_test_has_arg(p_ro.args, "features.apps=false")
+
+    let (p_imp_read, ir_sends) = codex_test_after_initialize(codex_test_import_req(true), "full")?
+    let ir_p = codex_test_obj(codex_test_parse(ir_sends[1])?, "params")
+    assert codex_test_str(ir_p, "sandbox") == "read-only"
+    assert codex_test_str(ir_p, "approvalPolicy") == "never"
+    let ir_name = codex_test_server_name(p_imp_read.args)
+    assert codex_test_has_arg(p_imp_read.args, "mcp_servers.$ir_name.enabled_tools=")
+    assert codex_test_has_arg(p_imp_read.args, "web_search=\"live\"")
+    assert codex_test_has_arg(p_imp_read.args, "features.apps=false")
+    assert !codex_test_has_arg(p_imp_read.args, "network_access")
+    assert !codex_test_has_arg(p_imp_read.args, "default_mode_request_user_input")
+
+    let (p_imp_install, ii_sends) = codex_test_after_initialize(codex_test_import_req(false), "full")?
+    let ii_p = codex_test_obj(codex_test_parse(ii_sends[1])?, "params")
+    assert codex_test_str(ii_p, "sandbox") == "workspace-write"
+    assert codex_test_str(ii_p, "approvalPolicy") == "never"
+    assert codex_test_obj(ii_p, "ephemeral").as_bool() == .Some(true)
+    let ii_name = codex_test_server_name(p_imp_install.args)
+    assert !codex_test_has_arg(p_imp_install.args, "mcp_servers.$ii_name.enabled_tools=")
+    assert codex_test_has_arg(p_imp_install.args, "sandbox_workspace_write.network_access=true")
+    assert codex_test_has_arg(p_imp_install.args, "web_search=\"live\"")
+    assert codex_test_has_arg(p_imp_install.args, "features.apps=false")
+    assert !codex_test_has_arg(p_imp_install.args, "default_mode_request_user_input")
+
+    let (p_imp_edit, ie_sends) = codex_test_after_initialize(codex_test_import_req(false), "edit")?
+    let ie_p = codex_test_obj(codex_test_parse(ie_sends[1])?, "params")
+    assert codex_test_str(ie_p, "sandbox") == "workspace-write"
+    assert codex_test_str(ie_p, "approvalPolicy") == "never"
+    assert codex_test_has_arg(p_imp_edit.args, "sandbox_workspace_write.network_access=true")
+
+    // An ordinary item id that merely starts with import- keeps the normal mode policy.
+    let ordinary = RunRequest {
+        item: "import-foo",
+        prompt: "Trim.",
+        agent: .Codex,
+        request_key: "edit:import-foo",
+    }
+    let (p_ord, ord_sends) = codex_test_after_initialize(ordinary, "edit")?
+    let ord_p = codex_test_obj(codex_test_parse(ord_sends[1])?, "params")
+    assert codex_test_str(ord_p, "sandbox") == "workspace-write"
+    assert codex_test_str(ord_p, "approvalPolicy") == "on-request"
+    assert codex_test_str(ord_p, "approvalsReviewer") == "user"
+    assert !codex_test_has_arg(p_ord.args, "network_access")
+    assert !codex_test_has_arg(p_ord.args, "web_search")
+    assert codex_test_has_arg(p_ord.args, "features.default_mode_request_user_input=true")
+
+    let keyless = RunRequest { item: "import-1a2b3c4d", prompt: "Trim.", agent: .Codex }
+    let (p_keyless, kl_sends) = codex_test_after_initialize(keyless, "edit")?
+    let kl_p = codex_test_obj(codex_test_parse(kl_sends[1])?, "params")
+    assert codex_test_str(kl_p, "approvalPolicy") == "on-request"
+    assert !codex_test_has_arg(p_keyless.args, "network_access")
+    assert !codex_test_has_arg(p_keyless.args, "mcp_servers.cutfac-run-")
+    assert !codex_test_has_arg(p_ord.args, "--run")
+    assert codex_test_has_arg(p_imp_install.args, "--run")
+
+    let bad = try agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "yolo")
+    assert bad.is_err()
+    let bad_import = try agent_protocol(codex_test_import_req(false), "/ws", "/opt/cutfac", "run-1", "yolo")
+    assert bad_import.is_err()
+}
+
+priv fn codex_test_running_req_req(item: str, read_only: bool) -> RunRequest {
+    let req = RunRequest { item: item.clone(), prompt: "Trim.", agent: .Codex, model: "gpt-5.5", feedback: "fb-1" }
+    req.read_only = read_only
+    req
+}
+
+test "codex approvals map valid requests and reject unsafe answer shapes" {
+    let p = codex_test_running("clip", "edit", false)?
+    let _ = agent_receive(
+        mut p,
+        r#"{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"fileChange","id":"c1","changes":[{"path":"/ws/a.yaml"},{"path":"/ws/b.yaml"}]}}}"#,
+    )?
+
+    let cmd = agent_receive(
+        mut p,
+        r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"/bin/zsh -lc 'ffmpeg -i /ws/a.mp4 /ws/b.mp4'","reason":"reads input","networkApprovalContext":null}}"#,
+    )?
+    assert cmd.len() == 1 && cmd[0].kind == "approval"
+    assert cmd[0].request_id == "7"
+    assert cmd[0].text == "shell: ffmpeg -i a.mp4 b.mp4\nreads input"
+    let allow7 = agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "7", allow: true })?
+    let a7 = codex_test_parse(allow7)?
+    assert codex_test_obj(a7, "id").as_u64() == .Some(7)
+    assert codex_test_str(codex_test_obj(a7, "result"), "decision") == "accept"
+    assert agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "7", allow: true })?.is_empty()
+
+    let net = agent_receive(
+        mut p,
+        r#"{"id":8,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"curl https://example.com","networkApprovalContext":{"host":"example.com","protocol":"https"},"proposedNetworkPolicyAmendments":[{"host":"example.com","action":"allow"}]}}"#,
+    )?
+    assert net.len() == 1 && net[0].request_id == "8" && net[0].text == "network: example.com"
+    let deny8 = agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "8", allow: false })?
+    let a8 = codex_test_parse(deny8)?
+    assert codex_test_str(codex_test_obj(a8, "result"), "decision") == "decline"
+
+    let file_req = agent_receive(
+        mut p,
+        r#"{"id":"f1","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"c1","reason":"outside"}}"#,
+    )?
+    assert file_req.len() == 1 && file_req[0].request_id == "f1"
+    assert file_req[0].text == "a.yaml\nb.yaml\noutside"
+    let allow_f1 = agent_control(mut p, RunAction { kind: "answer", text: "allow", request_id: "f1", allow: true })?
+    let af = codex_test_parse(allow_f1)?
+    assert codex_test_str(af, "id") == "f1"
+    assert codex_test_str(codex_test_obj(af, "result"), "decision") == "accept"
+
+    let perm = agent_receive(
+        mut p,
+        r#"{"id":9,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":{"enabled":true},"fileSystem":{"write":["/ws/x"]}},"reason":"fetch"}}"#,
+    )?
+    assert perm.len() == 1 && perm[0].request_id == "9"
+    assert perm[0].text == "network\nwrite x\nfetch"
+    let allow9 = agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "9", allow: true })?
+    let r9 = codex_test_obj(codex_test_parse(allow9)?, "result")
+    assert codex_test_str(r9, "scope") == "turn"
+    let granted = codex_test_obj(r9, "permissions")
+    let netobj = codex_test_obj(granted, "network")
+    assert codex_test_obj(netobj, "enabled").as_bool() == .Some(true)
+    if granted.get_view("fileSystem") is .Some(fs) {
+        if fs.get_view("write") is .Some(w) {
+            if w.at_view(0) is .Some(first) {
+                assert first.as_str() == .Some("/ws/x")
+            }
+        }
+    }
+
+    let deny10 = agent_receive(
+        mut p,
+        r#"{"id":10,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":{"enabled":true}}}}"#,
+    )?
+    assert deny10.len() == 1
+    let d10 = agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "10", allow: false })?
+    let r10 = codex_test_obj(codex_test_parse(d10)?, "result")
+    let perms10 = codex_test_obj(r10, "permissions")
+    assert perms10.is_object() && perms10.len() == 0
+    assert codex_test_str(r10, "scope") == "turn"
+
+    let form = agent_receive(
+        mut p,
+        r#"{"id":11,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"turn-1","serverName":"x","mode":"form","message":"Your email?","_meta":null}}"#,
+    )?
+    let form_sends = codex_test_sends(form)
+    assert form_sends.len() == 1
+    let r11 = codex_test_obj(codex_test_parse(form_sends[0])?, "result")
+    assert codex_test_str(r11, "action") == "cancel"
+    assert r11.get_view("content").is_some() && codex_test_obj(r11, "content").is_null()
+    assert r11.get_view("_meta").is_some() && codex_test_obj(r11, "_meta").is_null()
+    assert agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "11", allow: true })?.is_empty()
+
+    let mcp = agent_receive(
+        mut p,
+        r#"{"id":12,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"turn-1","serverName":"cutfac","mode":"form","message":"Allow the cutfac MCP server to run tool render_item?","_meta":{"codex_approval_kind":"mcp_tool_call","persist":"session","tool_title":"Render item","tool_description":"Renders an item","tool_params":{"path":"/ws/items/a"}}}}"#,
+    )?
+    assert mcp.len() == 1 && mcp[0].kind == "approval" && mcp[0].request_id == "12"
+    assert mcp[0].text.contains("Allow the cutfac MCP server to run tool render_item?")
+    assert mcp[0].text.contains("Render item")
+    assert mcp[0].text.contains("items/a")
+    let allow12 = agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "12", allow: true })?
+    let r12 = codex_test_obj(codex_test_parse(allow12)?, "result")
+    assert codex_test_str(r12, "action") == "accept"
+    assert r12.get_view("_meta").is_some() && codex_test_obj(r12, "_meta").is_null()
+
+    let qshaped = agent_receive(
+        mut p,
+        r#"{"id":13,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"rm -rf build"}}"#,
+    )?
+    assert qshaped.len() == 1 && qshaped[0].kind == "approval"
+    let a13 = agent_control(
+        mut p,
+        RunAction { kind: "answer", text: "{\"answers\":{\"q1\":{\"answers\":[\"yes\"]}}}", request_id: "13", allow: true },
+    )?
+    assert codex_test_str(codex_test_obj(codex_test_parse(a13)?, "result"), "decision") == "decline"
+
+    let always = agent_receive(
+        mut p,
+        r#"{"id":14,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"make"}}"#,
+    )?
+    assert always.len() == 1
+    let a14 = agent_control(mut p, RunAction { kind: "answer", text: "always", request_id: "14", allow: true })?
+    assert codex_test_str(codex_test_obj(codex_test_parse(a14)?, "result"), "decision") == "decline"
+
+    let unknown = agent_receive(mut p, r#"{"id":"u9","method":"item/tool/call","params":{}}"#)?
+    let unknown_sends = codex_test_sends(unknown)
+    assert unknown_sends.len() == 1
+    let u9 = codex_test_parse(unknown_sends[0])?
+    assert codex_test_str(u9, "id") == "u9"
+    let err = codex_test_obj(u9, "error")
+    assert codex_test_obj(err, "code").as_i64() == .Some(-32601)
+}
+
+test "codex refuses escalations in read_only and import modes and malformed or foreign approvals" {
+    let read_only = codex_test_running("clip", "full", true)?
+    codex_test_expect_decline(
+        mut read_only,
+        r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"curl https://example.com"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut read_only,
+        r#"{"id":8,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":{"enabled":true}}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut read_only,
+        r#"{"id":9,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"turn-1","message":"Allow?","_meta":{"codex_approval_kind":"mcp_tool_call","tool_title":"X","tool_params":{}}}}"#,
+    )?
+    assert agent_control(mut read_only, RunAction { kind: "answer", text: "", request_id: "7", allow: true })?.is_empty()
+
+    let imp_read = codex_test_running_req(codex_test_import_req(true), "full")?
+    codex_test_expect_decline(
+        mut imp_read,
+        r#"{"id":10,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"git clone https://example.com/x"}}"#,
+    )?
+    let imp_install = codex_test_running_req(codex_test_import_req(false), "full")?
+    codex_test_expect_decline(
+        mut imp_install,
+        r#"{"id":11,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"git clone https://example.com/x"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut imp_install,
+        r#"{"id":12,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"c1"}}"#,
+    )?
+
+    let p = codex_test_running("clip", "edit", false)?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":20,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-2","turnId":"turn-1","command":"ls"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":21,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-0","command":"ls"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":22,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","command":"ls"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":23,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":24,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":7}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":25,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"ls","networkApprovalContext":{"protocol":"https"}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":26,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"ls","proposedExecpolicyAmendment":"ls"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":27,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":28,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":5}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":29,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":30,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":"network"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":31,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"secret":"x"}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":32,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":"yes"}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":33,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"fileSystem":{"write":[42]}}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":34,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"fileSystem":{"write":["bad\npath"]}}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":35,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-2","turnId":"turn-1","message":"Allow?","_meta":{"codex_approval_kind":"mcp_tool_call"}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":36,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"turn-1","message":"Allow?","_meta":"tool"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":37,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"turn-1","message":"Allow?","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":[]}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":38,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"turn-1","message":"Allow?","_meta":{"codex_approval_kind":"mcp_tool_call","persist":7}}}"#,
+    )?
+}
+
+test "codex questions answer typed values, protect secrets, and reject malformed or extra asks" {
+    let p = codex_test_running("clip", "edit", false)?
+    let q = agent_receive(
+        mut p,
+        r#"{"id":"u1","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","header":"Platform","question":"Which platform?","options":[{"label":"TikTok"},{"label":"Shorts"}]},{"id":"q2","question":"Any notes?","isOther":true}]}}"#,
+    )?
+    assert q.len() == 1 && q[0].kind == "question" && q[0].request_id == "u1"
+    assert q[0].text.contains("Which platform?")
+    assert q[0].text.contains("- TikTok")
+    assert q[0].text.contains("Any notes?")
+
+    // Real boards send typed question answers with allow=false.
+    let answer1 = agent_control(
+        mut p,
+        RunAction { kind: "answer", text: "{\"q1\":[\"TikTok\"],\"q2\":[\"30s\"]}", request_id: "u1", allow: false },
+    )?
+    let a1 = codex_test_parse(answer1)?
+    assert codex_test_str(a1, "id") == "u1"
+    let ans1 = codex_test_obj(codex_test_obj(a1, "result"), "answers")
+    assert codex_test_arr_str(codex_test_obj(ans1, "q1"), "answers", 0) == "TikTok"
+    assert codex_test_arr_str(codex_test_obj(ans1, "q2"), "answers", 0) == "30s"
+
+    let single = agent_receive(
+        mut p,
+        r#"{"id":"u2","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q9","question":"Which?","options":[{"label":"A"}]}]}}"#,
+    )?
+    assert single.len() == 1 && single[0].request_id == "u2"
+    let answer2 = agent_control(mut p, RunAction { kind: "answer", text: "A", request_id: "u2", allow: false })?
+    let ans2 = codex_test_obj(codex_test_obj(codex_test_parse(answer2)?, "result"), "answers")
+    assert codex_test_arr_str(codex_test_obj(ans2, "q9"), "answers", 0) == "A"
+
+    let closed = agent_receive(
+        mut p,
+        r#"{"id":"u3","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q3","question":"Sure?"}]}}"#,
+    )?
+    assert closed.len() == 1
+    let answer3 = agent_control(mut p, RunAction { kind: "answer", text: "skip", request_id: "u3", allow: true })?
+    let ans3 = codex_test_obj(codex_test_obj(codex_test_parse(answer3)?, "result"), "answers")
+    assert ans3.is_object() && ans3.len() == 0
+
+    // Secret questions are declined before any persisted question/answer is emitted.
+    let secret = agent_receive(
+        mut p,
+        r#"{"id":"s1","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"API key?","isSecret":true,"options":[{"label":"x"}]}]}}"#,
+    )?
+    let secret_sends = codex_test_sends(secret)
+    assert secret_sends.len() == 1
+    let sr = codex_test_obj(codex_test_parse(secret_sends[0])?, "result")
+    let sans = codex_test_obj(sr, "answers")
+    assert sans.is_object() && sans.len() == 0
+    assert agent_control(mut p, RunAction { kind: "answer", text: "secret", request_id: "s1", allow: true })?.is_empty()
+
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"m1","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"API key?","secret":true}]}}"#,
+    )?
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"m2","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1"}}"#,
+    )?
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"m3","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"question":"No id?"}]}}"#,
+    )?
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"m4","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":5}]}}"#,
+    )?
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"m5","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Pick","options":[{"description":"no label"}]}]}}"#,
+    )?
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"m6","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Secret?","isSecret":"yes"}]}}"#,
+    )?
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"m7","method":"item/tool/requestUserInput","params":{"threadId":"thread-2","turnId":"turn-1","questions":[{"id":"q1","question":"Wrong thread?"}]}}"#,
+    )?
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"m8","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-0","questions":[{"id":"q1","question":"Wrong turn?"}]}}"#,
+    )?
+
+    // A second ask while one is pending is declined rather than overwriting the pending slot.
+    let first = agent_receive(
+        mut p,
+        r#"{"id":"c1","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"First?"}]}}"#,
+    )?
+    assert first.len() == 1 && first[0].kind == "question"
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"c2","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q2","question":"Second?"}]}}"#,
+    )?
+    let still = agent_control(mut p, RunAction { kind: "answer", text: "one", request_id: "c1", allow: false })?
+    assert still.contains("\"id\":\"c1\"")
+}
+
+test "codex steer and cancel queue early steering, track acks, and settle terminals" {
+    // Early steering before the turn is ready is queued and flushed on turn/start ack.
+    let p = agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "edit")?
+    assert agent_control(mut p, RunAction { kind: "steer", text: "Early", request_id: "", allow: false })?.is_empty()
+    let s1 = agent_receive(mut p, r#"{"id":1,"result":{}}"#)?
+    assert codex_test_sends(s1).len() == 2
+    assert codex_test_sends(agent_receive(mut p, r#"{"id":2,"result":{"thread":{"id":"thread-1"}}}"#)?).len() == 1
+    assert agent_control(mut p, RunAction { kind: "steer", text: "Later", request_id: "", allow: false })?.is_empty()
+    let ready = agent_receive(mut p, r#"{"id":3,"result":{"turn":{"id":"turn-1"}}}"#)?
+    let queued = codex_test_sends(ready)
+    assert queued.len() == 2
+    let q1 = codex_test_parse(queued[0])?
+    let q2 = codex_test_parse(queued[1])?
+    assert codex_test_str(q1, "method") == "turn/steer"
+    assert codex_test_str(q2, "method") == "turn/steer"
+    assert codex_test_obj(q1, "id").as_u64() == .Some(4)
+    assert codex_test_obj(q2, "id").as_u64() == .Some(5)
+    let qp1 = codex_test_obj(q1, "params")
+    assert codex_test_str(qp1, "threadId") == "thread-1"
+    assert codex_test_str(qp1, "expectedTurnId") == "turn-1"
+    if qp1.get_view("input") is .Some(inputs) {
+        if inputs.at_view(0) is .Some(txt) {
+            assert codex_test_str(txt, "text") == "Early"
+        }
+    }
+    assert agent_receive(mut p, r#"{"id":4,"result":{"turnId":"turn-1"}}"#)?.is_empty()
+    assert agent_receive(mut p, r#"{"id":5,"result":{"turnId":"turn-1"}}"#)?.is_empty()
+
+    // Several outstanding acks are tracked separately.
+    let st1 = agent_control(mut p, RunAction { kind: "steer", text: "one", request_id: "", allow: false })?
+    let st2 = agent_control(mut p, RunAction { kind: "steer", text: "two", request_id: "", allow: false })?
+    assert codex_test_obj(codex_test_parse(st1)?, "id").as_u64() == .Some(6)
+    assert codex_test_obj(codex_test_parse(st2)?, "id").as_u64() == .Some(7)
+    assert agent_receive(mut p, r#"{"id":7,"result":{"turnId":"turn-1"}}"#)?.is_empty()
+    let reject5 = agent_receive(mut p, r#"{"id":6,"error":{"message":"turn ended"}}"#)?
+    assert reject5.len() == 1 && reject5[0].kind == "progress" && reject5[0].text.contains("turn ended")
+    assert agent_receive(mut p, r#"{"id":7,"error":{"message":"stale"}}"#)?.is_empty()
+    assert agent_receive(mut p, r#"{"id":6,"error":{"message":"replay"}}"#)?.is_empty()
+
+    // Malformed steer successes are rejected as progress.
+    assert !agent_control(mut p, RunAction { kind: "steer", text: "bad1", request_id: "", allow: false })?.is_empty()
+    assert agent_receive(mut p, r#"{"id":"8","result":{"turnId":"turn-1"}}"#)?.is_empty()
+    let m1 = agent_receive(mut p, r#"{"id":8,"result":{}}"#)?
+    assert m1.len() == 1 && m1[0].kind == "progress" && m1[0].text == "Steer was not accepted"
+    assert !agent_control(mut p, RunAction { kind: "steer", text: "bad2", request_id: "", allow: false })?.is_empty()
+    let m2 = agent_receive(mut p, r#"{"id":9,"result":{"turnId":"turn-0"}}"#)?
+    assert m2.len() == 1 && m2[0].text == "Steer was not accepted"
+    assert !agent_control(mut p, RunAction { kind: "steer", text: "bad3", request_id: "", allow: false })?.is_empty()
+    let m3 = agent_receive(mut p, r#"{"id":10,"result":"ok"}"#)?
+    assert m3.len() == 1 && m3[0].text == "Steer was not accepted"
+
+    assert agent_receive(
+        mut p,
+        r#"{"method":"error","params":{"threadId":"thread-1","turnId":"turn-1","willRetry":true,"error":{"message":"retry"}}}"#,
+    )?.is_empty()
+    assert agent_receive(
+        mut p,
+        r#"{"method":"error","params":{"threadId":"thread-1","turnId":"turn-0","willRetry":false,"error":{"message":"foreign"}}}"#,
+    )?.is_empty()
+    assert agent_receive(
+        mut p,
+        r#"{"method":"error","params":{"threadId":"thread-1","turnId":"turn-1","willRetry":false,"error":{"message":"usage limit"}}}"#,
+    )?.is_empty()
+    let failed = agent_receive(
+        mut p,
+        r#"{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed"}}}"#,
+    )?
+    assert failed.len() == 1 && failed[0].kind == "failed" && failed[0].text == "usage limit"
+    assert agent_control(mut p, RunAction { kind: "steer", text: "late", request_id: "", allow: false })?.is_empty()
+    assert agent_control(mut p, RunAction { kind: "cancel", text: "", request_id: "", allow: false })?.is_empty()
+    assert agent_receive(
+        mut p,
+        r#"{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"m2","text":"Late."}}}"#,
+    )?.is_empty()
+
+    let p2 = codex_test_running("clip", "edit", false)?
+    let ask = agent_receive(
+        mut p2,
+        r#"{"id":70,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"ls"}}"#,
+    )?
+    assert ask.len() == 1 && ask[0].kind == "approval"
+    let cancel = agent_control(mut p2, RunAction { kind: "cancel", text: "", request_id: "", allow: false })?
+    let ca = codex_test_parse(cancel)?
+    assert codex_test_str(ca, "method") == "turn/interrupt"
+    let cp = codex_test_obj(ca, "params")
+    assert codex_test_str(cp, "threadId") == "thread-1"
+    assert codex_test_str(cp, "turnId") == "turn-1"
+    assert agent_control(mut p2, RunAction { kind: "answer", text: "", request_id: "70", allow: true })?.is_empty()
+    assert agent_control(mut p2, RunAction { kind: "steer", text: "late", request_id: "", allow: false })?.is_empty()
+    let stopped = agent_receive(
+        mut p2,
+        r#"{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"interrupted"}}}"#,
+    )?
+    assert stopped.len() == 1 && stopped[0].kind == "stopped"
+    assert agent_control(mut p2, RunAction { kind: "cancel", text: "", request_id: "", allow: false })?.is_empty()
+
+    // Cancel during handshake invalidates queued steering and ignores late handshake responses.
+    let p3 = agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "edit")?
+    assert agent_control(mut p3, RunAction { kind: "steer", text: "Early", request_id: "", allow: false })?.is_empty()
+    assert agent_control(mut p3, RunAction { kind: "cancel", text: "", request_id: "", allow: false })?.is_empty()
+    assert agent_receive(mut p3, r#"{"id":1,"result":{}}"#)?.is_empty()
+    assert agent_receive(mut p3, r#"{"id":2,"result":{"thread":{"id":"thread-1"}}}"#)?.is_empty()
+    assert agent_receive(mut p3, r#"{"id":3,"result":{"turn":{"id":"turn-1"}}}"#)?.is_empty()
+
+    let p4 = codex_test_running("clip", "edit", false)?
+    let _ = agent_receive(
+        mut p4,
+        r#"{"id":71,"method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Still there?"}]}}"#,
+    )?
+    let _ = agent_receive(
+        mut p4,
+        r#"{"method":"error","params":{"threadId":"thread-1","turnId":"turn-1","willRetry":false,"error":{"message":"old"}}}"#,
+    )?
+    let boom = agent_receive(
+        mut p4,
+        r#"{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed","error":{"message":"boom"}}}}"#,
+    )?
+    assert boom.len() == 1 && boom[0].kind == "failed" && boom[0].text == "boom"
+    assert agent_control(mut p4, RunAction { kind: "answer", text: "x", request_id: "71", allow: false })?.is_empty()
+    let err = try agent_control(mut p4, RunAction { kind: "bogus", text: "", request_id: "", allow: false })
+    assert err.is_err()
+}
+
+test "codex gates handshake responses and duplicate asks by stage and id" {
+    let p = agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "edit")?
+    assert agent_receive(mut p, r#"{"id":2,"result":{"thread":{"id":"thread-1"}}}"#)?.is_empty()
+    assert agent_receive(mut p, r#"{"id":"1","result":{}}"#)?.is_empty()
+    let first = agent_receive(mut p, r#"{"id":1,"result":{}}"#)?
+    assert codex_test_sends(first).len() == 2
+    assert agent_receive(mut p, r#"{"id":1,"result":{}}"#)?.is_empty()
+    assert agent_receive(mut p, r#"{"id":3,"result":{"turn":{"id":"turn-1"}}}"#)?.is_empty()
+
+    let bad_thread = agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "edit")?
+    let _ = agent_receive(mut bad_thread, r#"{"id":1,"result":{}}"#)?
+    let no_thread = agent_receive(mut bad_thread, r#"{"id":2,"result":{}}"#)?
+    assert no_thread.len() == 1 && no_thread[0].kind == "failed" && no_thread[0].text == "Codex started no thread"
+    assert agent_receive(mut bad_thread, r#"{"id":3,"result":{"turn":{"id":"turn-1"}}}"#)?.is_empty()
+
+    let p2 = codex_test_running("clip", "edit", false)?
+    assert agent_receive(mut p2, r#"{"id":2,"result":{"thread":{"id":"thread-2"}}}"#)?.is_empty()
+    assert agent_receive(mut p2, r#"{"id":3,"result":{"turn":{"id":"turn-2"}}}"#)?.is_empty()
+
+    let bad_turn = agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "edit")?
+    let _ = agent_receive(mut bad_turn, r#"{"id":1,"result":{}}"#)?
+    let _ = agent_receive(mut bad_turn, r#"{"id":2,"result":{"thread":{"id":"thread-1"}}}"#)?
+    let no_turn = agent_receive(mut bad_turn, r#"{"id":3,"result":{}}"#)?
+    assert no_turn.len() == 1 && no_turn[0].kind == "failed" && no_turn[0].text == "Codex started no turn"
+
+    // Duplicate numeric/string ids and concurrent asks never overwrite the pending slot.
+    let p3 = codex_test_running("clip", "edit", false)?
+    let a = agent_receive(
+        mut p3,
+        r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"ls"}}"#,
+    )?
+    assert a.len() == 1 && a[0].kind == "approval"
+    codex_test_expect_decline(
+        mut p3,
+        r#"{"id":"7","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"rm x"}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p3,
+        r#"{"id":8,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"rm y"}}"#,
+    )?
+    codex_test_expect_empty_answers(
+        mut p3,
+        r#"{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Ask?"}]}}"#,
+    )?
+    let accepted = agent_control(mut p3, RunAction { kind: "answer", text: "", request_id: "7", allow: true })?
+    let av = codex_test_parse(accepted)?
+    assert codex_test_obj(av, "id").as_u64() == .Some(7)
+    assert codex_test_str(codex_test_obj(av, "result"), "decision") == "accept"
+    assert agent_control(mut p3, RunAction { kind: "answer", text: "", request_id: "7", allow: true })?.is_empty()
+}
+
+test "codex summaries redact commands, URLs, tokens, and raw error payloads" {
+    let p = codex_test_running("clip", "edit", false)?
+    let cmd = agent_receive(
+        mut p,
+        r#"{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"commandExecution","command":"/bin/sh -c 'curl -H \"Authorization: Bearer sk-secret-abcdefghijklmnop1234\" https://api.example.com/v1?token=SUPERSECRETVALUE'"}}}"#,
+    )?
+    assert cmd.len() == 1 && cmd[0].text == "shell: curl"
+    assert !cmd[0].text.contains("sk-secret")
+    assert !cmd[0].text.contains("https://")
+    assert !cmd[0].text.contains("SUPERSECRETVALUE")
+
+    let search = agent_receive(
+        mut p,
+        r#"{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"webSearch","query":"https://example.com/query?secret=XYZ123"}}}"#,
+    )?
+    assert search.len() == 1 && search[0].text.contains("WebSearch")
+    assert !search[0].text.contains("https://")
+    assert !search[0].text.contains("XYZ123")
+
+    let tool = agent_receive(
+        mut p,
+        r#"{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"mcpToolCall","tool":"fetch","arguments":{"url":"https://api.example.com/x?token=SECRET99"}}}}"#,
+    )?
+    assert tool.len() == 1 && tool[0].text.contains("<url>")
+    assert !tool[0].text.contains("SECRET99")
+    assert !tool[0].text.contains("https://")
+
+    let tool2 = agent_receive(
+        mut p,
+        r#"{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"mcpToolCall","tool":"read","arguments":{"path":"/ws/items/sk-secret-abcdefghijklmnop1234"}}}}"#,
+    )?
+    assert tool2.len() == 1 && tool2[0].text.contains("<redacted>")
+    assert !tool2[0].text.contains("sk-secret")
+
+    let ask = agent_receive(
+        mut p,
+        r#"{"id":50,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"curl -H 'Authorization: Bearer sk-secret-abcdefghijklmnop1234' https://api.example.com/v1?token=SUPERSECRETVALUE","reason":"fetch https://api.example.com/secret?token=REASONSECRET Authorization: Bearer X9Y password: Q7Z"}}"#,
+    )?
+    assert ask.len() == 1 && ask[0].kind == "send"
+    assert ask[0].text.contains("\"decision\":\"decline\"")
+    assert !ask[0].text.contains("sk-secret")
+    assert !ask[0].text.contains("https://")
+    assert !ask[0].text.contains("SUPERSECRETVALUE")
+    assert !ask[0].text.contains("REASONSECRET")
+    assert !ask[0].text.contains("X9Y")
+    assert !ask[0].text.contains("Q7Z")
+    assert agent_control(mut p, RunAction { kind: "answer", text: "allow", request_id: "50", allow: true })?.is_empty()
+
+    let mcp_ask = agent_receive(
+        mut p,
+        r#"{"id":51,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"turn-1","message":"Allow?","_meta":{"codex_approval_kind":"mcp_tool_call","tool_title":"Fetch","tool_params":{"url":"https://api.example.com/x?token=TOPSECRET"}}}}"#,
+    )?
+    assert mcp_ask.len() == 1 && mcp_ask[0].text.contains("<url>")
+    assert !mcp_ask[0].text.contains("TOPSECRET")
+    assert !mcp_ask[0].text.contains("https://")
+    let _ = agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "51", allow: false })?
+
+    let q = agent_receive(
+        mut p,
+        r#"{"id":"qu","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Open https://secret.example.com/path?token=QTOKEN and answer","options":[{"label":"https://opt.example.com/x"}]}]}}"#,
+    )?
+    assert q.len() == 1 && q[0].kind == "question"
+    assert q[0].text.contains("<url>")
+    assert !q[0].text.contains("QTOKEN")
+    assert !q[0].text.contains("secret.example.com")
+    let _ = agent_control(mut p, RunAction { kind: "answer", text: "ok", request_id: "qu", allow: false })?
+
+    let steer_wire = agent_control(mut p, RunAction { kind: "steer", text: "go", request_id: "", allow: false })?
+    let steer_json = codex_test_parse(steer_wire)?
+    let steer_id = codex_test_obj(steer_json, "id").as_u64() ?? 0
+    let steer_err = agent_receive(
+        mut p,
+        "{\"id\":$steer_id,\"error\":{\"message\":\"upstream failed at https://api.example.com/secret?token=ERRTOKEN sk-secret-abcdefghijklmnop1234\"}}",
+    )?
+    assert steer_err.len() == 1 && steer_err[0].kind == "progress"
+    assert steer_err[0].text.contains("<url>")
+    assert !steer_err[0].text.contains("ERRTOKEN")
+    assert !steer_err[0].text.contains("sk-secret")
+    assert !steer_err[0].text.contains("https://")
+
+    let _ = agent_receive(
+        mut p,
+        r#"{"method":"error","params":{"threadId":"thread-1","turnId":"turn-1","willRetry":false,"error":{"message":"boom https://api.example.com/x?token=ERRTOKEN2 sk-secret-abcdefghijklmnop1234"}}}"#,
+    )?
+    let failed = agent_receive(
+        mut p,
+        r#"{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed"}}}"#,
+    )?
+    assert failed.len() == 1 && failed[0].kind == "failed"
+    assert failed[0].text.contains("<url>")
+    assert failed[0].text.contains("<redacted>")
+    assert !failed[0].text.contains("ERRTOKEN2")
+    assert !failed[0].text.contains("sk-secret")
+    assert !failed[0].text.contains("https://")
+
+    let p2 = codex_test_running("clip", "edit", false)?
+    let _ = agent_receive(
+        mut p2,
+        r#"{"method":"error","params":{"threadId":"thread-1","turnId":"turn-1","willRetry":false,"error":{"message":"upstream error {\"access_token\":\"PAYLOADSECRET\"}"}}}"#,
+    )?
+    let failed2 = agent_receive(
+        mut p2,
+        r#"{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed"}}}"#,
+    )?
+    assert failed2.len() == 1 && failed2[0].kind == "failed"
+    assert failed2[0].text.contains("<redacted>")
+    assert !failed2[0].text.contains("PAYLOADSECRET")
+
+    let p3 = codex_test_running("clip", "edit", false)?
+    let _ = agent_receive(
+        mut p3,
+        r#"{"method":"error","params":{"threadId":"thread-1","turnId":"turn-1","willRetry":false,"error":{"message":"auth failed Authorization: Bearer X9Y password: Q7Z"}}}"#,
+    )?
+    let failed3 = agent_receive(
+        mut p3,
+        r#"{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed"}}}"#,
+    )?
+    assert failed3.len() == 1 && failed3[0].kind == "failed"
+    assert failed3[0].text.contains("Bearer <redacted>")
+    assert failed3[0].text.contains("password: <redacted>")
+    assert !failed3[0].text.contains("X9Y")
+    assert !failed3[0].text.contains("Q7Z")
+}
+
+
+test "codex permissions preserve explicit nulls and refuse empty or undisplayable grants" {
+    let p = codex_test_running("clip", "edit", false)?
+    let ask = agent_receive(
+        mut p,
+        r#"{"id":60,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":null,"fileSystem":{"read":null,"write":["/ws/x"]}}}}"#,
+    )?
+    assert ask.len() == 1 && ask[0].kind == "approval"
+    assert ask[0].text == "write x"
+    let allow = agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "60", allow: true })?
+    let granted = codex_test_obj(codex_test_obj(codex_test_parse(allow)?, "result"), "permissions")
+    assert granted.get_view("network").is_some() && codex_test_obj(granted, "network").is_null()
+    let fs = codex_test_obj(granted, "fileSystem")
+    assert fs.get_view("read").is_some() && codex_test_obj(fs, "read").is_null()
+    if fs.get_view("write") is .Some(w) {
+        if w.at_view(0) is .Some(first) {
+            assert first.as_str() == .Some("/ws/x")
+        }
+    }
+
+    let ask2 = agent_receive(
+        mut p,
+        r#"{"id":61,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":{"enabled":true},"fileSystem":null}}}"#,
+    )?
+    assert ask2.len() == 1 && ask2[0].kind == "approval" && ask2[0].text == "network"
+    let allow2 = agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "61", allow: true })?
+    let granted2 = codex_test_obj(codex_test_obj(codex_test_parse(allow2)?, "result"), "permissions")
+    assert granted2.get_view("fileSystem").is_some() && codex_test_obj(granted2, "fileSystem").is_null()
+
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":62,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":null,"fileSystem":null}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":63,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":{"enabled":false}}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":64,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"fileSystem":{"read":[],"write":null}}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":65,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":{"enabled":null},"fileSystem":null}}}"#,
+    )?
+
+    let paths_json = std.bytes.Bytes.with_capacity(512)
+    paths_json.push_str(r#"{"id":66,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"fileSystem":{"write":["#)
+    let i: u64 = 0
+    while i < 16 {
+        if i > 0 {
+            paths_json.push_str(",")
+        }
+        paths_json.push_str("\"/ws/out/clip-$i\"")
+        i += 1
+    }
+    paths_json.push_str(r#"]}}}}"#)
+    let long_line = paths_json.to_str() ?? ""
+    codex_test_expect_decline(mut p, long_line)?
+
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":67,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"fileSystem":{"write":["/ws/out/sk-secret-abcdefghijklmnop1234"]}}}}"#,
+    )?
+    codex_test_expect_decline(
+        mut p,
+        r#"{"id":68,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"fileSystem":{"write":["/ws/out/password: Q7Z"]}}}}"#,
+    )?
+}
+
+test "codex questions return empty answers for imports and require active matching identity" {
+    let imp_read = codex_test_running_req(codex_test_import_req(true), "full")?
+    codex_test_expect_empty_answers(
+        mut imp_read,
+        r#"{"id":"iq1","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Which?"}]}}"#,
+    )?
+    let imp_install = codex_test_running_req(codex_test_import_req(false), "full")?
+    codex_test_expect_empty_answers(
+        mut imp_install,
+        r#"{"id":"iq2","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Which?"}]}}"#,
+    )?
+
+    let hs = agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "edit")?
+    codex_test_expect_empty_answers(
+        mut hs,
+        r#"{"id":"hq1","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Early?"}]}}"#,
+    )?
+    let _ = agent_receive(mut hs, r#"{"id":1,"result":{}}"#)?
+    codex_test_expect_empty_answers(
+        mut hs,
+        r#"{"id":"hq2","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Thread?"}]}}"#,
+    )?
+    let _ = agent_receive(mut hs, r#"{"id":2,"result":{"thread":{"id":"thread-1"}}}"#)?
+    codex_test_expect_empty_answers(
+        mut hs,
+        r#"{"id":"hq3","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Turn?"}]}}"#,
+    )?
+    let _ = agent_receive(mut hs, r#"{"id":3,"result":{"turn":{"id":"turn-1"}}}"#)?
+    let ok = agent_receive(
+        mut hs,
+        r#"{"id":"hq4","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Now?"}]}}"#,
+    )?
+    assert ok.len() == 1 && ok[0].kind == "question"
+
+    let p = codex_test_running("clip", "edit", false)?
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"q1","method":"item/tool/requestUserInput","params":{"turnId":"turn-1","questions":[{"id":"q1","question":"No thread?"}]}}"#,
+    )?
+    codex_test_expect_empty_answers(
+        mut p,
+        r#"{"id":"q2","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","questions":[{"id":"q1","question":"No turn?"}]}}"#,
+    )?
+}
+
+test "codex resolved notifications match thread and typed request id" {
+    let p = codex_test_running("clip", "edit", false)?
+    let ask = agent_receive(
+        mut p,
+        r#"{"id":70,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"ls"}}"#,
+    )?
+    assert ask.len() == 1 && ask[0].kind == "approval"
+    assert agent_receive(
+        mut p,
+        r#"{"method":"serverRequest/resolved","params":{"threadId":"thread-other","requestId":70}}"#,
+    )?.is_empty()
+    assert agent_receive(
+        mut p,
+        r#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"70"}}"#,
+    )?.is_empty()
+    let resolved = agent_receive(
+        mut p,
+        r#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":70}}"#,
+    )?
+    assert resolved.len() == 1 && resolved[0].kind == "answered" && resolved[0].request_id == "70"
+    assert agent_control(mut p, RunAction { kind: "answer", text: "", request_id: "70", allow: true })?.is_empty()
+
+    let q = agent_receive(
+        mut p,
+        r#"{"id":"u70","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","questions":[{"id":"q1","question":"Ask?"}]}}"#,
+    )?
+    assert q.len() == 1 && q[0].kind == "question"
+    assert agent_receive(
+        mut p,
+        r#"{"method":"serverRequest/resolved","params":{"threadId":"thread-other","requestId":"u70"}}"#,
+    )?.is_empty()
+    let resolved2 = agent_receive(
+        mut p,
+        r#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"u70"}}"#,
+    )?
+    assert resolved2.len() == 1 && resolved2[0].kind == "answered" && resolved2[0].request_id == "u70"
+
+    let hs = agent_protocol(codex_test_req("clip"), "/ws", "/opt/cutfac", "run-1", "edit")?
+    assert agent_receive(
+        mut hs,
+        r#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":7}}"#,
+    )?.is_empty()
+}

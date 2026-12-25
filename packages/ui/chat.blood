@@ -1,0 +1,2885 @@
+namespace cutfac.ui
+
+pub struct ChatUnsaved {
+    pub item: str
+    pub created: str
+    pub text: str
+}
+
+/// Side-panel chat state: native input composer, selection-linked feedback, review, variants and
+/// the live agent stream bound to one explicit request. All durable state lives in cutfac.core
+/// workspace files; this struct holds only transient UI/run projection.
+pub struct ChatState {
+    pub loaded: bool = false
+    pub draft: str = ""
+    pub draft_disk: str = ""
+    pub draft_conflict: bool = false
+    pub unsaved: Vec<ChatUnsaved> = []
+    pub active: bool = false
+    pub running: bool = false
+    pub recovered: bool = false
+    /// Provider choice preserved verbatim from the workspace config ("queue" means store without
+    /// spawning; unsupported providers fail closed instead of being remapped to another agent).
+    pub agent: str = ""
+    pub variants_wanted: u64 = 1
+    pub target_item: str = ""
+    pub target_created: str = ""
+    pub run_item: str = ""
+    pub run_id: str = ""
+    pub run_feedback: str = ""
+    pub run_status: str = ""
+    pub run_reply: str = ""
+    pub run_error: str = ""
+    pub run_session: str = ""
+    pub pending_submit_key: str = ""
+    pub pending_submit_feedback: str = ""
+    pub pending_submit_text: str = ""
+    pub pending_submit_run_key: str = ""
+    pub pending_run_feedback: str = ""
+    pub pending_run_key: str = ""
+    pub runs: Vec<cutfac.core.AgentRun> = []
+    pub events: Vec<cutfac.core.RunEvent> = []
+    pub event_cursor: u64 = 0
+    pub pending_item: str = ""
+    pub pending_run: str = ""
+    pub pending_id: str = ""
+    pub pending_kind: str = ""
+    pub pending_text: str = ""
+    pub pending_answered_key: str = ""
+    pub answer_draft: str = ""
+    pub queued: u64 = 0
+    pub can_continue: bool = false
+    /// Workspace runner state is independent of the selected item's stream.
+    pub authorized_runs: Vec<str> = []
+    pub paused: bool = false
+    pub selected_feedback: str = ""
+    pub compare_feedback: str = ""
+    pub preview_feedback: str = ""
+    pub preview_label: str = ""
+    pub preview_id: str = ""
+    pub preview_file: str = ""
+    pub preview_restore_media: str = ""
+    pub notice: str = ""
+    pub error: str = ""
+}
+
+/// Every user action the chat pane can take. Enter/Send follows the desktop follow-up preference
+/// while an agent is running; Alternate is Command-Enter; Queue and Steer are explicit controls.
+pub enum ChatMsg {
+    Draft(str)
+    DraftFor(str, str, str)
+    SubmitFor(str, str, str, str)
+    ContinueFor(str, str, Vec<str>)
+    PendingFor(str, str, str)
+    ReloadDraft
+    Answer(str)
+    SetAgent(u8)
+    SetVariants(u64)
+    Note
+    Send
+    Alternate
+    Queue
+    Steer
+    Stop
+    AnswerSend
+    AnswerAllow
+    AnswerDeny
+    AnswerSkip
+    Run(str)
+    Continue
+    Approve(str)
+    Restore(str)
+    Compare(str)
+    CloseCompare
+    PreviewVariant(str, str)
+    PreviewOriginal(str)
+    PickVariant(str, str, str)
+    RestoreVersion(str)
+    Refresh
+}
+
+pub const CHAT_MAX_VARIANTS: u64 = 4u64
+
+/// Old queues can contain a raw command or the wrapped request produced by
+/// core.edit_prompt. Neither should become launchable by clicking Resume.
+priv fn chat_prompt_feedback(prompt: str) -> Option<str> {
+    if cutfac.desktop.slash_feedback(prompt) is .Some(message) { return .Some(message) }
+    let prefix = "Request: "
+    for line in prompt.split("\n") {
+        if line.starts_with(prefix) {
+            return cutfac.desktop.slash_feedback(line[prefix.len()..])
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn chat_fail(mut s: StudioState, text: str) {
+    s.chat.error = text.clone()
+    s.chat.notice = ""
+    s.status_banner = text.clone()
+}
+
+priv fn chat_ok(mut s: StudioState, text: str) {
+    s.chat.error = ""
+    s.chat.notice = text.clone()
+    s.status_banner = text.clone()
+}
+
+priv fn chat_workspace_error(mut s: StudioState, prefix: str, err: cutfac.core.WorkspaceError) {
+    chat_fail(mut s, "$prefix${describe_workspace_error(err)}")
+}
+
+priv fn chat_ok_after_clear(mut s: StudioState, cleared: bool, success: str) {
+    if cleared {
+        chat_ok(mut s, success)
+    } else {
+        s.chat.notice = success.clone()
+        s.chat.error = tr(
+            s.ko,
+            "Saved, but kept a newer draft on disk. Your text is still in the box; copy it before Reload draft.",
+            "저장했지만 디스크의 더 새로운 초안을 유지했습니다. 입력 내용은 상자에 남아 있습니다. 복사한 뒤 초안을 다시 불러오세요.",
+        )
+        s.status_banner = s.chat.error.clone()
+    }
+}
+
+priv fn chat_sec(value: f64) -> str {
+    let v = if value > 0.0 { value } else { 0.0 }
+    let tenths = (v * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+priv fn chat_truncate(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let cut = cutfac.core.truncate_bytes(text, max_bytes)
+    "$cut…"
+}
+
+priv fn chat_rel_safe(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") {
+        return false
+    }
+    let parts = rel.split("/")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Item-relative path for a variant file stored either item-relative (`edits/...`) or
+/// workspace-relative (`items/<id>/edits/...`). Empty when the path is unsafe/unrelated.
+priv fn chat_variant_item_rel(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+    file: str,
+) -> str {
+    let f = file.trim().clone()
+    if f.is_empty() || f.starts_with("/") || f.contains("\\") {
+        return ""
+    }
+    let dir = cutfac.core.item_dir(ws, item_id) ?? ""
+    if dir.is_empty() { return "" }
+    let prefix = "$dir/"
+    if f.starts_with(prefix) {
+        let rel = f[prefix.len()..].clone()
+        if chat_rel_safe(rel.clone()) {
+            return rel
+        }
+        return ""
+    }
+    if f.starts_with("edits/") && chat_rel_safe(f) {
+        return f
+    }
+    ""
+}
+
+priv fn chat_item_rel_exists(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+    rel: str,
+) -> bool needs { std.sys.Fs } {
+    if rel.is_empty() || !chat_rel_safe(rel.clone()) {
+        return false
+    }
+    let dir = cutfac.core.item_dir(ws, item_id) ?? ""
+    if dir.is_empty() { return false }
+    let result = try ws.stat("$dir/$rel")
+    result is .Ok(st) && st.kind is std.sys.FileKind.File && st.len > 0u64
+}
+
+/// Clock ticks and local counters can repeat after a restart or in a second
+/// window. A collision would silently return an older idempotent request.
+priv fn chat_next_key(mut s: StudioState, prefix: str) -> str needs { std.sys.Fs } {
+    try {
+        let id = cutfac.core.new_run_identity()?
+        "$prefix-$id"
+    } catch {
+        e => {
+            chat_workspace_error(mut s, tr(s.ko, "Could not prepare the request: ", "요청을 준비하지 못했습니다: "), e)
+            ""
+        }
+    }
+}
+
+priv fn chat_find_feedback_in_doc(doc: cutfac.core.ItemDoc, fid: str) -> Option<cutfac.core.Feedback> {
+    let i: u64 = 0u64
+    while i < doc.feedback.len() {
+        if doc.feedback[i].id == fid {
+            return .Some(doc.feedback[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn chat_find_feedback(s: StudioState, fid: str) -> Option<cutfac.core.Feedback> {
+    let .Some(doc) = s.selected_doc.clone() else { return .None }
+    chat_find_feedback_in_doc(doc, fid)
+}
+
+priv fn chat_find_variant(
+    fb: cutfac.core.Feedback,
+    variant_id: str,
+) -> Option<cutfac.core.Variant> {
+    if variant_id.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < fb.variants_saved.len() {
+        if fb.variants_saved[i].id == variant_id {
+            return .Some(fb.variants_saved[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn chat_latest_run_index(s: StudioState, fid: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < s.chat.runs.len() {
+        if s.chat.runs[i].feedback == fid {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn chat_feedback_run_active(s: StudioState, fid: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.chat.runs.len() {
+        if s.chat.runs[i].feedback == fid {
+            let status = s.chat.runs[i].status.clone()
+            if status == "queued" || status == "running" || status == "waiting" {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn chat_can_steer(s: StudioState) -> bool {
+    if !s.chat.running || s.chat.run_item != s.selected_id() || chat_agent_supported(s.chat.agent).is_none() {
+        return false
+    }
+    for run in s.chat.runs {
+        if run.id == s.chat.run_id {
+            return run.item == s.chat.run_item && run.agent == s.chat.agent
+        }
+    }
+    false
+}
+
+/// Steering only sends plain text. A multi-take request needs a separate
+/// feedback snapshot, even if Enter normally steers the running agent.
+priv fn chat_follow_queue(s: StudioState) -> bool {
+    s.chat.variants_wanted > 1u64 || s.platform.profile.follow_up == "queue"
+}
+
+priv fn chat_agent_supported(choice: str) -> Option<cutfac.core.AgentName> {
+    match choice.trim() {
+        "claude" => .Some(.Claude)
+        "codex" => .Some(.Codex)
+        _ => .None
+    }
+}
+
+priv fn chat_agent_label(ko: bool, choice: str) -> str {
+    match choice.trim() {
+        "claude" => "Claude"
+        "codex" => "Codex"
+        "queue" => tr(ko, "Queue (no agent)", "대기열 (에이전트 없음)")
+        "" => tr(ko, "Choose agent", "에이전트 선택")
+        "opencode" => "OpenCode"
+        "antigravity" => "Antigravity"
+        other => other.clone()
+    }
+}
+
+priv fn chat_agent_next_index(choice: str) -> u8 {
+    match choice.trim() {
+        "claude" => 1u8
+        "codex" => 2u8
+        _ => 0u8
+    }
+}
+
+priv fn chat_agent_from_index(ix: u8) -> str {
+    match ix {
+        1u8 => "codex"
+        2u8 => "queue"
+        0u8 => "claude"
+        _ => ""
+    }
+}
+
+priv fn chat_run_status_label(ko: bool, status: str) -> str {
+    match status {
+        "queued" => tr(ko, "Queued", "대기 중")
+        "running" => tr(ko, "Working", "작업 중")
+        "waiting" => tr(ko, "Waiting for you", "답변 기다리는 중")
+        "done" => tr(ko, "Done", "완료")
+        "failed" => tr(ko, "Failed", "실패")
+        "stopped" => tr(ko, "Stopped", "중지됨")
+        _ => status.clone()
+    }
+}
+
+priv fn chat_feedback_status_label(ko: bool, fb: cutfac.core.Feedback) -> str {
+    if fb.is_open() {
+        tr(ko, "Open", "열림")
+    } else {
+        match fb.decision.clone() {
+            "approved" => {
+                let picked = fb.variants_picked.clone()
+                if picked.is_empty() {
+                    tr(ko, "Kept", "유지됨")
+                } else {
+                    tr(ko, "Kept $picked", "$picked 선택됨")
+                }
+            }
+            "restored" => tr(ko, "Rolled back", "되돌림"),
+            _ => tr(ko, "Resolved", "해결됨"),
+        }
+    }
+}
+
+priv fn chat_feedback_tone(fb: cutfac.core.Feedback) -> ui.kit.BadgeTone {
+    if fb.is_open() {
+        .Warn
+    } else if fb.decision == "approved" {
+        .Ok
+    } else {
+        .Neutral
+    }
+}
+
+priv fn chat_selection_text(s: StudioState) -> str {
+    let parts: Vec<str> = []
+    if s.active_tab is .Storyboard {
+        if s.story.selection.is_empty() {
+            return tr(s.ko, "Storyboard", "스토리보드")
+        }
+        let ids = std.text.join(s.story.selection.clone(), ", ")
+        let rev = s.story.plan_revision.clone()
+        if rev.is_empty() {
+            parts.push(tr(s.ko, "story $ids", "스토리 $ids"))
+        } else {
+            parts.push(tr(s.ko, "story $ids · plan $rev", "스토리 $ids · 기획 $rev"))
+        }
+        if s.story.selection_invalid {
+            parts.push(tr(s.ko, "(selection out of date)", "(선택 갱신 필요)"))
+        }
+        return std.text.join(parts, " · ")
+    }
+    if s.selected_composition is .Some(comp) && !edit_file_mode(s) {
+        let output = cutfac.core.fm_get_str(comp.film, "output") ?? ""
+        parts.push(tr(s.ko, "film $output", "편집 영상 $output"))
+    } else if !s.media.is_empty() {
+        parts.push(tr(s.ko, "media ${s.media}", "미디어 ${s.media}"))
+    }
+    if s.range_start >= 0.0 {
+        if s.range_end > s.range_start {
+            parts.push(tr(
+                s.ko,
+                "range ${chat_sec(s.range_start)}–${chat_sec(s.range_end)}s",
+                "구간 ${chat_sec(s.range_start)}–${chat_sec(s.range_end)}초",
+            ))
+        } else {
+            parts.push(tr(s.ko, "at ${chat_sec(s.range_start)}s", "${chat_sec(s.range_start)}초"))
+        }
+    } else if s.playhead > 0.0 {
+        parts.push(tr(s.ko, "at ${chat_sec(s.playhead)}s", "${chat_sec(s.playhead)}초"))
+    }
+    match s.r#region {
+        .Some(reg) => {
+            parts.push(tr(s.ko, "box at ${chat_sec(reg.at)}s", "${chat_sec(reg.at)}초 영역"))
+        }
+        .None => {}
+    }
+    if parts.is_empty() {
+        tr(s.ko, "Whole item", "항목 전체")
+    } else {
+        std.text.join(parts, " · ")
+    }
+}
+
+priv fn chat_feedback_target_text(ko: bool, fb: cutfac.core.Feedback) -> str {
+    let parts: Vec<str> = []
+    if fb.timecode >= 0.0 {
+        if fb.end > fb.timecode {
+            parts.push(tr(
+                ko,
+                "${chat_sec(fb.timecode)}–${chat_sec(fb.end)}s",
+                "${chat_sec(fb.timecode)}–${chat_sec(fb.end)}초",
+            ))
+        } else {
+            parts.push(tr(ko, "at ${chat_sec(fb.timecode)}s", "${chat_sec(fb.timecode)}초"))
+        }
+    }
+    match fb.r#region {
+        .Some(reg) => {
+            parts.push(tr(ko, "box at ${chat_sec(reg.at)}s", "${chat_sec(reg.at)}초 영역"))
+        }
+        .None => {}
+    }
+    if !fb.media.is_empty() {
+        parts.push(fb.media.clone())
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Selection-linked request body: video selection is carried in feedback fields; storyboard
+/// canvas/shot selection has no dedicated field, so the original selection ids and planning
+/// revision are recorded in the persisted text prompt at submit time.
+priv fn chat_body_with_story(
+    user_text: str,
+    selection: Vec<str>,
+    plan_revision: str,
+    ko: bool,
+) -> str {
+    if selection.is_empty() {
+        return user_text.clone()
+    }
+    let ids = std.text.join(selection, ", ")
+    let label = tr(ko, "Selected storyboard items", "선택한 스토리보드 항목")
+    let rev_label = tr(ko, "Planning revision", "기획 리비전")
+    let line = if plan_revision.is_empty() {
+        "$label: $ids"
+    } else {
+        "$label: $ids\n$rev_label: $plan_revision"
+    }
+    if user_text.trim().is_empty() {
+        return line
+    }
+    "$user_text\n\n$line"
+}
+
+/// One immutable description of what the next Note/Send request points at.
+priv struct ChatTargetSpec {
+    pub ok: bool = true
+    pub error: str = ""
+    pub body: str = ""
+    pub media: str = ""
+    pub timecode: f64 = -1.0
+    pub end: f64 = -1.0
+    pub r#region: Option<cutfac.core.Region> = .None
+    pub attachments: Vec<str> = []
+    pub story_selection: Vec<str> = []
+    pub plan_revision: str = ""
+}
+
+priv fn chat_single_media_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.contains("\\") || name.contains("/") ||
+        name == "." || name == ".." || name.contains("..") {
+        return false
+    }
+    true
+}
+
+/// Resolve the target before any work is charged. A storyboard request carries only its original
+/// selected planning items + revision (no unrelated video selection); a selected reference is an
+/// attachment, not a media target; unsupported/missing targets fail closed and keep the draft.
+priv fn chat_build_target(
+    ws: cutfac.core.Workspace,
+    s: StudioState,
+    user_text: str,
+) -> ChatTargetSpec needs { std.sys.Fs } {
+    let spec = ChatTargetSpec { body: user_text.trim().clone() }
+    let id = s.selected_id()
+    if s.active_tab is .Storyboard {
+        if s.story.selection_invalid || s.story.item_id != id || s.story.item_created != s.chat.target_created ||
+            (!s.story.selection.is_empty() && (!s.story.loaded || s.story.plan_revision.is_empty() ||
+                cutfac.core.load_planning(ws, id).read_token != s.story.plan_revision)) {
+            spec.ok = false
+            spec.error = tr(
+                s.ko,
+                "The planning selection is out of date. Select the storyboard items again.",
+                "스토리보드 선택이 오래되었습니다. 항목을 다시 선택하세요.",
+            )
+            return spec
+        }
+        spec.story_selection = s.story.selection.clone()
+        spec.plan_revision = s.story.plan_revision.clone()
+        spec.body = chat_body_with_story(
+            spec.body.clone(),
+            spec.story_selection.clone(),
+            spec.plan_revision.clone(),
+            s.ko,
+        )
+        return spec
+    }
+
+    let media = ""
+    let attachments: Vec<str> = []
+    if !s.chat.preview_feedback.is_empty() {
+        spec.ok = false
+        spec.error = tr(s.ko, "Close the preview before targeting live media.", "실제 미디어에 요청하려면 미리보기를 닫으세요.")
+        return spec
+    }
+    let has_selection = s.range_start >= 0.0 || s.range_end >= 0.0 || s.r#region is .Some(_)
+    if s.edit.item_id != id || s.edit.range_active || s.edit.region_active ||
+        !std.f64.is_finite(s.range_start) || !std.f64.is_finite(s.range_end) ||
+        (s.range_end >= 0.0 && (s.range_start < 0.0 || s.range_end < s.range_start)) {
+        spec.ok = false
+        spec.error = tr(s.ko, "Select the range or box again on this media.", "이 미디어에서 구간이나 영역을 다시 선택하세요.")
+        return spec
+    }
+    if s.selected_composition is .Some(comp) && !edit_file_mode(s) {
+        // Timeline coordinates point at the live film, never the temporary
+        // preview under review/ranges or a coincidentally visible source.
+        let (raw, err) = edit_call_compose(ws, id, "{}")
+        let output = cutfac.core.fm_get_str(comp.film, "output") ?? ""
+        if !err.is_empty() || !s.edit.load_error.is_empty() || !chat_single_media_name(output) ||
+            s.edit.revision.is_empty() || edit_envelope_revision(raw) != s.edit.revision {
+            spec.ok = false
+            spec.error = tr(s.ko, "The film changed. Reload before sending.", "편집 영상이 바뀌었습니다. 다시 불러온 뒤 전송하세요.")
+            return spec
+        }
+        media = output
+    } else if !s.media.is_empty() {
+        let cur = s.media.clone()
+        if cur.starts_with("references/") {
+            if cur.split("/").len() != 2u64 || !chat_item_rel_exists(ws, id, cur) {
+                spec.ok = false
+                spec.error = tr(s.ko, "The selected reference is missing or invalid.", "선택한 참고 파일이 없거나 올바르지 않습니다.")
+                return spec
+            }
+            if has_selection {
+                spec.ok = false
+                spec.error = tr(s.ko, "A range or box cannot target a reference file.", "구간이나 영역은 참고 파일을 대상으로 할 수 없습니다.")
+                return spec
+            }
+            attachments.push(cur.clone())
+        } else if !chat_single_media_name(cur) || !chat_item_rel_exists(ws, id, cur) {
+            spec.ok = false
+            spec.error = tr(s.ko, "The selected media is missing or invalid.", "선택한 미디어가 없거나 올바르지 않습니다.")
+            return spec
+        } else if has_selection && (s.media_sig_name != cur || s.media_sig != media_signature(ws, id, cur)) {
+            spec.ok = false
+            spec.error = tr(s.ko, "The media changed. Select the range or box again.", "미디어가 바뀌었습니다. 구간이나 영역을 다시 선택하세요.")
+            return spec
+        } else {
+            media = cur
+        }
+    } else if has_selection {
+        spec.ok = false
+        spec.error = tr(s.ko, "Select media before targeting a range or box.", "구간이나 영역 대상을 지정하려면 먼저 미디어를 선택하세요.")
+        return spec
+    }
+
+    if media.is_empty() {
+        spec.attachments = attachments.clone()
+        return spec
+    }
+
+    // Preserve range/point and box together; an in-only range is a point (end stays unset).
+    let tc = -1.0
+    let en = -1.0
+    if s.range_start >= 0.0 && std.f64.is_finite(s.range_start) {
+        tc = s.range_start
+        if s.range_end >= 0.0 && std.f64.is_finite(s.range_end) && s.range_end > tc {
+            en = s.range_end
+        }
+    } else if s.playhead >= 0.0 && std.f64.is_finite(s.playhead) {
+        tc = s.playhead
+    }
+    let reg_opt: Option<cutfac.core.Region> = .None
+    match s.r#region {
+        .Some(reg) => {
+            if !std.f64.is_finite(reg.x) || !std.f64.is_finite(reg.y) ||
+                !std.f64.is_finite(reg.w) || !std.f64.is_finite(reg.h) ||
+                !std.f64.is_finite(reg.at) || !reg.is_valid() {
+                spec.ok = false
+                spec.error = tr(
+                    s.ko,
+                    "The selected box is invalid. Draw the box again.",
+                    "선택한 영역이 올바르지 않습니다. 영역을 다시 그려 주세요.",
+                )
+                return spec
+            }
+            reg_opt = .Some(reg)
+        }
+        .None => {}
+    }
+    spec.media = media
+    spec.timecode = tc
+    spec.end = en
+    spec.r#region = reg_opt
+    spec.attachments = attachments.clone()
+    spec
+}
+
+priv fn chat_spec_fingerprint(spec: ChatTargetSpec) -> str {
+    let att = std.text.join(spec.attachments.clone(), ",")
+    let reg = match spec.r#region {
+        .Some(r) => "${r.x},${r.y},${r.w},${r.h},${r.at}"
+        .None => ""
+    }
+    "${spec.body}|${spec.media}|${spec.timecode}|${spec.end}|$reg|$att"
+}
+
+/// Sanitize pending approval/question text for full display: keep printable UTF-8 plus newlines
+/// and tabs (tabs become spaces); drop other control bytes instead of truncating the content.
+priv fn chat_sanitize_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 13u8 {
+            // CR / CRLF collapses to one newline; the LF is kept when present.
+            let next_is_lf = i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8
+            if !next_is_lf {
+                out.push_byte(10u8)
+            }
+        } else if b == 9u8 {
+            out.push_byte(32u8)
+        } else if b < 32u8 || b == 127u8 {
+            // drop other control bytes
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn chat_media_ext(media: str) -> str {
+    let base = media.trim().clone()
+    let at = base.rfind(".") ?? 0u64
+    if at == 0u64 || at + 1u64 >= base.len() { return "bin" }
+    let ext = cutfac.core.slugify(base[at + 1u64..].clone())
+    if ext.is_empty() { "bin" } else { ext }
+}
+
+/// The request's immutable before-media baseline (never the mutable live media file).
+priv fn chat_before_rel(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+    fb: cutfac.core.Feedback,
+) -> str needs { std.sys.Fs } {
+    let media = if !fb.variants_media.is_empty() { fb.variants_media.clone() } else { fb.media.clone() }
+    if !chat_single_media_name(media) || !chat_single_media_name(fb.id) {
+        return ""
+    }
+    let ext = chat_media_ext(media)
+    let rel = "edits/${fb.id}/before.$ext"
+    if chat_item_rel_exists(ws, item_id.clone(), rel.clone()) {
+        return rel
+    }
+    ""
+}
+
+/// Selections belong to one concrete media file, never to its before/after takes.
+priv fn chat_show_media(ws: cutfac.core.Workspace, mut s: StudioState, file: str) needs { std.sys.Fs } {
+    s.media = file.clone()
+    s.playing = false
+    s.playhead = 0.0
+    s.duration = 0.0
+    s.range_start = -1.0
+    s.range_end = -1.0
+    s.r#region = .None
+    s.edit.range_active = false
+    s.edit.region_active = false
+    s.seek_serial += 1u64
+    refresh_media_signature(ws, mut s)
+}
+
+priv fn chat_start_preview(
+    ws: cutfac.core.Workspace, mut s: StudioState, fid: str, variant_id: str, label: str, file: str,
+) needs { std.sys.Fs } {
+    if s.chat.preview_feedback.is_empty() || s.media != s.chat.preview_file {
+        s.chat.preview_restore_media = s.media.clone()
+    }
+    chat_show_media(ws, mut s, file)
+    s.chat.preview_file = file.clone()
+    s.chat.preview_feedback = fid.clone()
+    s.chat.preview_label = label.clone()
+    s.chat.preview_id = variant_id.clone()
+    s.chat.selected_feedback = fid.clone()
+}
+
+priv fn chat_forget_preview(mut s: StudioState) {
+    s.chat.preview_feedback = ""
+    s.chat.preview_label = ""
+    s.chat.preview_id = ""
+    s.chat.preview_file = ""
+    s.chat.preview_restore_media = ""
+}
+
+/// Leaving a comparison restores the pre-preview media target and asks the player to seek/reload.
+priv fn chat_exit_preview(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs } {
+    let was_previewing = !s.chat.preview_feedback.is_empty() && s.media == s.chat.preview_file
+    let restore = s.chat.preview_restore_media.clone()
+    chat_forget_preview(mut s)
+    if !was_previewing { return }
+    let id = s.selected_id()
+    if !id.is_empty() && chat_item_rel_exists(ws, id, restore) {
+        chat_show_media(ws, mut s, restore)
+    } else {
+        chat_show_media(ws, mut s, "")
+    }
+}
+
+priv fn chat_vec_has(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn chat_vec_remove(items: Vec<str>, needle: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] != needle {
+            out.push(items[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn chat_read_disk_draft(
+    ws: cutfac.core.Workspace,
+    id: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if id.is_empty() {
+        return .None
+    }
+    let draft = try cutfac.core.load_chat_draft(ws, id)
+    draft.ok()
+}
+
+priv fn chat_check_owner(ws: cutfac.core.Workspace, s: StudioState) -> cutfac.core.ItemDoc
+    needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let id = s.selected_id()
+    let .Some(selected) = s.selected_doc else {
+        fail .InvalidConfig { message: tr(s.ko, "Select an item first.", "먼저 항목을 선택하세요.") }
+    }
+    if id.is_empty() || s.workspace_root != ws.root || id != s.chat.target_item ||
+        selected.created != s.chat.target_created {
+        fail .InvalidConfig { message: tr(s.ko, "Selection changed. Reload the item.", "선택이 바뀌었습니다. 항목을 다시 불러오세요.") }
+    }
+    let doc = cutfac.core.get_item(ws, id)?
+    if doc.created != s.chat.target_created {
+        fail .InvalidConfig { message: tr(s.ko, "This item was replaced. Reload it.", "항목이 교체되었습니다. 다시 불러오세요.") }
+    }
+    doc
+}
+
+/// save_chat_draft takes its own lock and has no compare-and-set parameter. Do the
+/// identity check, exact comparison (including a deletion), and write under one
+/// workspace edit lock; don't recursively call the locking writer here.
+priv fn chat_commit_draft(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    text: str,
+    expected: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    if s.chat.draft_conflict {
+        chat_fail(mut s, tr(s.ko, "Copy your text, then reload the draft.", "입력 내용을 복사한 뒤 초안을 다시 불러오세요."))
+        return false
+    }
+    let id = s.selected_id()
+    let saved = try {
+        let lock = ws.lock_edit()?
+        defer cutfac.core.unlock_edit(move lock)
+        let _ = chat_check_owner(ws, s)?
+        let disk = cutfac.core.load_chat_draft(ws, id)?
+        if expected is .Some(original) && disk != original {
+            false
+        } else if disk == text {
+            true
+        } else if disk != s.chat.draft_disk {
+            false
+        } else {
+            let dir = cutfac.core.item_dir(ws, id)?
+            let rel = "$dir/.chat-draft"
+            if text.is_empty() {
+                ws.remove_file(rel)?
+            } else {
+                ws.write_text(rel, text)?
+            }
+            true
+        }
+    } catch {
+        e => {
+            s.chat.draft_conflict = true
+            chat_workspace_error(mut s, tr(s.ko, "Could not save the draft: ", "초안을 저장하지 못했습니다: "), e)
+            return false
+        }
+    }
+    if !saved {
+        s.chat.draft_conflict = true
+        chat_fail(mut s, tr(s.ko, "Draft changed on disk. Copy your text, then reload.", "디스크의 초안이 바뀌었습니다. 내용을 복사한 뒤 다시 불러오세요."))
+        return false
+    }
+    s.chat.draft = text.clone()
+    s.chat.draft_disk = text.clone()
+    s.chat.error = ""
+    true
+}
+
+/// Apply a correction or its Undo only to the exact persisted text that
+/// Platform captured for this item. The disk comparison runs under the lock.
+pub fn replace_chat_draft(
+    ws: cutfac.core.Workspace, mut s: StudioState, expected: str, replacement: str,
+) -> bool needs { std.sys.Fs } {
+    if s.chat.draft != expected || s.chat.draft_disk != expected || s.chat.draft_conflict {
+        chat_fail(mut s, tr(s.ko, "The draft changed. Your text was kept.", "초안이 바뀌어 입력한 내용을 유지했습니다."))
+        return false
+    }
+    chat_commit_draft(ws, mut s, replacement, .Some(expected.clone()))
+}
+
+/// Platform validates the recording's owner. Chat additionally checks the loaded
+/// item and disk draft before inserting; failure leaves the in-memory text intact.
+pub fn append_dictation(ws: cutfac.core.Workspace, mut s: StudioState, text: str) -> bool needs { std.sys.Fs } {
+    let transcript = text.trim().clone()
+    if transcript.is_empty() { return false }
+    let draft = s.chat.draft.clone()
+    let sep = if draft.is_empty() || draft.ends_with(" ") || draft.ends_with("\n") ||
+        draft.ends_with("\r") || draft.ends_with("\t") { "" } else { " " }
+    let expected = s.chat.draft_disk.clone()
+    if !chat_commit_draft(ws, mut s, "$draft$sep$transcript", .Some(move expected)) { return false }
+    s.playing = false
+    true
+}
+
+priv fn chat_can_submit(ws: cutfac.core.Workspace, mut s: StudioState) -> bool needs { std.sys.Fs } {
+    if !s.chat.draft_conflict {
+        let id = s.selected_id()
+        if chat_read_disk_draft(ws, id) is .Some(disk) && disk == s.chat.draft_disk {
+            return true
+        }
+    }
+    s.chat.draft_conflict = true
+    chat_fail(mut s, tr(s.ko, "Check the disk draft before sending. Copy your text, then reload.", "전송하기 전에 디스크의 초안을 확인하세요. 내용을 복사한 뒤 다시 불러오세요."))
+    false
+}
+
+/// Charge/validate the item before an explicit edit, version pick or agent start. Source builds
+/// are unrestricted; desktop builds fail visibly when the plan cannot start work.
+priv fn chat_work_on(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    id: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요."))
+        return false
+    }
+    let failed: Option<str> = try {
+        cutfac.desktop.work_on(ws, id.clone())?
+        .None
+    } catch {
+        e => .Some(cutfac.ui.describe_workspace_error(e))
+    }
+    match failed {
+        .Some(message) => {
+            chat_fail(mut s, tr(s.ko, "Could not start work: $message", "작업을 시작하지 못했습니다: $message"))
+            false
+        }
+        .None => true
+    }
+}
+
+/// Recover stale run records once, only on the user's first explicit agent action.
+priv fn chat_recover(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if s.chat.recovered {
+        return true
+    }
+    let failed: Option<str> = try {
+        let _ = cutfac.core.recover_runs(ws)?
+        .None
+    } catch {
+        e => .Some(cutfac.ui.describe_workspace_error(e))
+    }
+    match failed {
+        .Some(message) => {
+            chat_fail(mut s, tr(s.ko, "Could not recover interrupted runs: $message", "중단된 실행을 복구하지 못했습니다: $message"))
+            false
+        }
+        .None => {
+            s.chat.recovered = true
+            true
+        }
+    }
+}
+
+priv fn chat_current_feedback(ws: cutfac.core.Workspace, s: StudioState, fid: str) -> cutfac.core.Feedback
+    needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let doc = chat_check_owner(ws, s)?
+    if chat_find_feedback_in_doc(doc, fid) is .Some(fb) && chat_find_feedback(s, fid) is .Some(shown) {
+        if fb == shown { return fb }
+    }
+    fail .InvalidConfig { message: tr(s.ko, "The request changed. Reload it first.", "요청이 바뀌었습니다. 먼저 다시 불러오세요.") }
+}
+
+// ---------------------------------------------------------------------------
+// Loading and streaming synchronization
+// ---------------------------------------------------------------------------
+
+priv fn chat_window_events(
+    events: Vec<cutfac.core.RunEvent>,
+) -> Vec<cutfac.core.RunEvent> {
+    if events.len() <= 400u64 {
+        return events.clone()
+    }
+    let keep = 300u64
+    let start = events.len() - keep
+    let out: Vec<cutfac.core.RunEvent> = []
+    let i: u64 = start
+    while i < events.len() {
+        out.push(events[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Drop spent grants. A pause revokes outstanding grants on that item; only
+/// explicit Resume can authorize them again. This projection never grants work.
+priv fn chat_pending_grants(store: cutfac.core.RunStore, authorized: Vec<str>) -> Vec<str> {
+    let pending: Vec<str> = []
+    if authorized.is_empty() { return pending }
+    let i = 0u64
+    while i < store.items.len() {
+        let st = store.items[i]
+        if !st.paused {
+            let j = 0u64
+            while j < st.runs.len() {
+                let run = st.runs[j].run
+                if run.status == "queued" {
+                    // An unlisted head blocks this item's FIFO, not unrelated
+                    // items. Don't spin indefinitely or silently skip it.
+                    if !chat_vec_has(authorized, run.id) || chat_agent_supported(run.agent).is_none() ||
+                        chat_prompt_feedback(st.runs[j].input.prompt).is_some() { break }
+                    pending.push(run.id.clone())
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    pending
+}
+
+priv fn chat_authorize_run(mut s: StudioState, run_id: str) {
+    if run_id.is_empty() {
+        return
+    }
+    if !chat_vec_has(s.chat.authorized_runs, run_id) {
+        s.chat.authorized_runs.push(run_id.clone())
+    }
+    s.chat.active = true
+}
+
+priv fn chat_queued_ids(s: StudioState) -> Vec<str> {
+    let ids: Vec<str> = []
+    let i = 0u64
+    while i < s.chat.runs.len() {
+        let run = s.chat.runs[i]
+        if run.item == s.chat.target_item && run.status == "queued" &&
+            chat_agent_supported(run.agent).is_some() && !run.feedback.is_empty() {
+            ids.push(run.id.clone())
+        }
+        i += 1u64
+    }
+    ids
+}
+
+priv fn chat_pending_answered_key(s: StudioState) -> str {
+    if s.chat.pending_id.is_empty() {
+        return ""
+    }
+    "${s.chat.pending_item}|${s.chat.pending_run}|${s.chat.pending_id}"
+}
+
+priv fn chat_apply_runs(
+    mut s: StudioState,
+    id: str,
+    move runs: Vec<cutfac.core.AgentRun>,
+    reset: bool,
+) {
+    let chosen: Option<cutfac.core.AgentRun> = .None
+    let queued: u64 = 0u64
+    let i: u64 = 0u64
+    while i < runs.len() {
+        if runs[i].status == "queued" {
+            queued += 1u64
+        }
+        i += 1u64
+    }
+    // run_load validates single ownership. Display that owner, otherwise
+    // the first queued job (the Cancel button's target), then the last result.
+    for run in runs {
+        if run.status == "running" || run.status == "waiting" {
+            chosen = .Some(run.clone())
+            break
+        }
+        if chosen.is_none() && run.status == "queued" {
+            chosen = .Some(run.clone())
+        }
+    }
+    if chosen is .None && !runs.is_empty() {
+        chosen = .Some(runs[runs.len() - 1u64].clone())
+    }
+    s.chat.runs = move runs
+    s.chat.queued = queued
+    match chosen {
+        .Some(run) => {
+            s.chat.run_item = id.clone()
+            s.chat.run_id = run.id.clone()
+            s.chat.run_feedback = run.feedback.clone()
+            s.chat.run_status = run.status.clone()
+            s.chat.run_reply = run.reply.clone()
+            s.chat.run_error = run.error.clone()
+            s.chat.run_session = run.session.clone()
+            s.chat.running = run.status == "running" || run.status == "waiting"
+            if !run.pending_id.is_empty() {
+                let pkey = "$id|${run.id}|${run.pending_id}"
+                if !s.chat.pending_answered_key.is_empty() && s.chat.pending_answered_key != pkey {
+                    s.chat.pending_answered_key = ""
+                }
+                if s.chat.pending_id != run.pending_id || s.chat.pending_run != run.id {
+                    s.chat.answer_draft = ""
+                }
+                s.chat.pending_item = id.clone()
+                s.chat.pending_run = run.id.clone()
+                s.chat.pending_id = run.pending_id.clone()
+                s.chat.pending_kind = run.pending_kind.clone()
+                s.chat.pending_text = run.pending_text.clone()
+            } else {
+                s.chat.pending_item = ""
+                s.chat.pending_run = ""
+                s.chat.pending_id = ""
+                s.chat.pending_kind = ""
+                s.chat.pending_text = ""
+                s.chat.pending_answered_key = ""
+            }
+            s.chat.can_continue = false
+            let eligible = chat_queued_ids(s)
+            let j = 0u64
+            while j < eligible.len() {
+                if s.chat.paused || !chat_vec_has(s.chat.authorized_runs, eligible[j]) {
+                    s.chat.can_continue = true
+                    break
+                }
+                j += 1u64
+            }
+        }
+        .None => {
+            if reset || s.chat.run_item == id {
+                s.chat.run_item = ""
+                s.chat.run_id = ""
+                s.chat.run_feedback = ""
+                s.chat.run_status = ""
+                s.chat.run_reply = ""
+                s.chat.run_error = ""
+                s.chat.run_session = ""
+                s.chat.running = false
+                s.chat.pending_item = ""
+                s.chat.pending_run = ""
+                s.chat.pending_id = ""
+                s.chat.pending_kind = ""
+                s.chat.pending_text = ""
+                s.chat.answer_draft = ""
+                s.chat.pending_answered_key = ""
+                s.chat.can_continue = queued > 0u64
+            }
+        }
+    }
+}
+
+priv fn chat_sync_item(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    id: str,
+    reset: bool,
+) -> bool needs { std.sys.Fs } {
+    let before_cursor = s.chat.event_cursor
+    let before_continue = s.chat.can_continue
+    let before_paused = s.chat.paused
+
+    if reset {
+        s.chat.events = []
+        s.chat.event_cursor = 0u64
+        s.chat.runs = []
+    }
+
+    let store = try {
+        cutfac.core.run_load(ws)?
+    } catch {
+        e => {
+            chat_workspace_error(mut s, tr(s.ko, "Could not read the run queue: ", "실행 대기열을 읽지 못했습니다: "), e)
+            return true
+        }
+    }
+    s.chat.authorized_runs = chat_pending_grants(store, s.chat.authorized_runs)
+    let runs: Vec<cutfac.core.AgentRun> = []
+    s.chat.paused = false
+    if cutfac.core.run_find_item(store, id) is .Some(ix) {
+        let item = store.items[ix]
+        s.chat.paused = item.paused
+        let i = 0u64
+        while i < item.runs.len() {
+            runs.push(item.runs[i].run.clone())
+            i += 1u64
+        }
+        if item.event_seq != s.chat.event_cursor {
+            s.chat.events = chat_window_events(item.events)
+            s.chat.event_cursor = item.event_seq
+        }
+    } else {
+        s.chat.events = []
+        s.chat.event_cursor = 0u64
+    }
+    let changed = reset || before_cursor != s.chat.event_cursor || before_paused != s.chat.paused || runs != s.chat.runs
+    chat_apply_runs(mut s, id, move runs, reset)
+    changed || before_continue != s.chat.can_continue
+}
+
+pub fn load_chat(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    changed: bool,
+) needs { std.sys.Fs } {
+    let id = s.selected_id()
+    let created = match s.selected_doc.clone() {
+        .Some(doc) => doc.created.clone()
+        .None => ""
+    }
+    let item_changed = changed || !s.chat.loaded || s.chat.target_item != id || s.chat.target_created != created
+    if item_changed {
+        let next = ChatState {
+            loaded: true
+            target_item: id.clone()
+            target_created: created.clone()
+            active: s.chat.active
+            authorized_runs: s.chat.authorized_runs.clone()
+            recovered: s.chat.recovered
+            agent: if s.chat.loaded { s.chat.agent.clone() } else { ws.config.default_agent.trim().clone() }
+            variants_wanted: s.chat.variants_wanted
+            unsaved: s.chat.unsaved.clone()
+        }
+        if !s.chat.target_item.is_empty() && s.chat.draft != s.chat.draft_disk {
+            next.unsaved.push(ChatUnsaved {
+                item: s.chat.target_item.clone()
+                created: s.chat.target_created.clone()
+                text: s.chat.draft.clone()
+            })
+        }
+        s.chat = move next
+        if id.is_empty() { return }
+        if chat_read_disk_draft(ws, id) is .Some(disk) {
+            s.chat.draft = disk.clone()
+            s.chat.draft_disk = disk
+        } else {
+            s.chat.draft_conflict = true
+            chat_fail(mut s, tr(s.ko, "Could not read the draft.", "초안을 읽지 못했습니다."))
+        }
+        let i = 0u64
+        while i < s.chat.unsaved.len() {
+            if s.chat.unsaved[i].item == id && s.chat.unsaved[i].created == created {
+                let saved = try { s.chat.unsaved.remove(i)? } catch { std.NotFound { .. } => break }
+                s.chat.draft = saved.text
+                s.chat.draft_conflict = s.chat.draft_conflict || s.chat.draft != s.chat.draft_disk
+                break
+            }
+            i += 1u64
+        }
+        let _ = chat_sync_item(ws, mut s, id.clone(), true)
+    } else {
+        if id.is_empty() { return }
+        // Reconcile a draft changed by another window without clobbering local unsaved text.
+        match chat_read_disk_draft(ws, id.clone()) {
+            .Some(disk) => {
+                if disk != s.chat.draft_disk && disk != s.chat.draft {
+                    if !s.chat.draft_conflict && s.chat.draft.is_empty() && s.chat.draft_disk.is_empty() {
+                        s.chat.draft = disk.clone()
+                        s.chat.draft_disk = disk
+                        s.chat.draft_conflict = false
+                    } else {
+                        s.chat.draft_conflict = true
+                        s.chat.error = tr(
+                            s.ko,
+                            "The draft changed on disk; your text was not saved. Copy it, then Reload draft.",
+                            "디스크의 임시 저장이 바뀌었습니다. 입력 내용은 저장되지 않았습니다. 복사한 뒤 초안 다시 불러오기를 하세요.",
+                        )
+                        s.status_banner = s.chat.error.clone()
+                    }
+                } else if disk == s.chat.draft {
+                    s.chat.draft_disk = disk
+                    s.chat.draft_conflict = false
+                }
+            }
+            .None => {
+                s.chat.draft_conflict = true
+                chat_fail(mut s, tr(s.ko, "Could not read the draft.", "초안을 읽지 못했습니다."))
+            }
+        }
+        let _ = chat_sync_item(ws, mut s, id.clone(), false)
+    }
+
+    if !s.chat.compare_feedback.is_empty() && chat_find_feedback(s, s.chat.compare_feedback.clone()).is_none() {
+        s.chat.compare_feedback = ""
+    }
+    if !s.chat.selected_feedback.is_empty() && chat_find_feedback(s, s.chat.selected_feedback.clone()).is_none() {
+        s.chat.selected_feedback = ""
+    }
+    if !s.chat.preview_feedback.is_empty() {
+        if s.media != s.chat.preview_file {
+            chat_forget_preview(mut s)
+        } else if chat_find_feedback(s, s.chat.preview_feedback) is .Some(fb) {
+            if !s.chat.preview_id.is_empty() && chat_find_variant(fb, s.chat.preview_id).is_none() {
+                chat_exit_preview(ws, mut s)
+            }
+        } else {
+            chat_exit_preview(ws, mut s)
+        }
+    }
+}
+
+/// Runner lifetime belongs to the workspace, not the selected stream. Only the
+/// pump's return value can prove a canceled or no-longer-visible child is gone.
+pub fn pump_chat(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    mut runner: cutfac.core.AgentRunner,
+) -> bool needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Net,
+    cutfac.desktop.DesktopHost
+} {
+    if !s.chat.active {
+        return false
+    }
+    let id = s.selected_id()
+    let before_status = s.chat.run_status.clone()
+    let before_run = s.chat.run_id.clone()
+    // A separate window may have reworded a queued prompt since admission.
+    // Narrow the allow-list again, without ever withholding a drain tick.
+    let grants: Vec<str> = []
+    if !s.chat.authorized_runs.is_empty() {
+        let read = try cutfac.core.run_load(ws)
+        if read is .Ok(store) { grants = chat_pending_grants(store, s.chat.authorized_runs) }
+    }
+    let active_count = try {
+        // Never call the unscoped core pump, even after scanning the queue: it
+        // could claim an unrelated request between the scan and its own lock.
+        cutfac.core.pump_authorized_runs(ws, mut runner, grants)?
+    } catch {
+        e => {
+            chat_workspace_error(mut s, tr(s.ko, "Agent runner failed: ", "에이전트 실행 오류: "), e)
+            return true
+        }
+    }
+    let changed = chat_sync_item(ws, mut s, id, false)
+    if !id.is_empty() && (before_status != s.chat.run_status || before_run != s.chat.run_id) {
+        refresh_studio(ws, mut s, id)
+    }
+    s.chat.active = active_count > 0u64 || !s.chat.authorized_runs.is_empty()
+    changed || !s.chat.active
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+priv fn chat_note_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    if id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요."))
+        return
+    }
+    let text = s.chat.draft.trim().clone()
+    if text.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Write a note first.", "먼저 메모를 입력하세요."))
+        return
+    }
+    let spec = chat_build_target(ws, s, text.clone())
+    if !spec.ok {
+        chat_fail(mut s, spec.error.clone())
+        return
+    }
+    if !chat_work_on(ws, mut s, id.clone()) {
+        return
+    }
+    let key = chat_next_key(mut s, "chat-note")
+    if key.is_empty() { return }
+    let input = cutfac.core.EditRequest {
+        body: spec.body.clone()
+        media: spec.media.clone()
+        timecode: spec.timecode
+        end: spec.end
+        r#region: spec.r#region
+        variants_wanted: s.chat.variants_wanted
+        request_key: key
+        attachments: spec.attachments.clone()
+    }
+    let saved: Option<cutfac.core.Feedback> = try {
+        .Some(cutfac.core.request_edit(ws, id.clone(), input)?)
+    } catch {
+        e => {
+            chat_workspace_error(mut s, tr(s.ko, "Could not save the note: ", "메모를 저장하지 못했습니다: "), e)
+            .None
+        }
+    }
+    match saved {
+        .Some(fb_out) => {
+            let cleared = chat_commit_draft(ws, mut s, "", .None)
+            refresh_studio(ws, mut s, id.clone())
+            s.chat.selected_feedback = fb_out.id.clone()
+            chat_ok_after_clear(
+                mut s,
+                cleared,
+                tr(s.ko, "Saved note ${fb_out.id} — no agent started", "메모 ${fb_out.id} 저장됨 — 에이전트 실행 없음"),
+            )
+        }
+        .None => {}
+    }
+}
+
+priv fn chat_queue_request(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    queued_notice: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    if id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요."))
+        return
+    }
+    let text = s.chat.draft.trim().clone()
+    if text.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Write a request first.", "먼저 요청을 입력하세요."))
+        return
+    }
+    let spec = chat_build_target(ws, s, text.clone())
+    if !spec.ok {
+        chat_fail(mut s, spec.error.clone())
+        return
+    }
+    let choice = s.chat.agent.trim().clone()
+    let no_spawn = choice == "queue"
+    let run_agent_opt = chat_agent_supported(choice.clone())
+    if !no_spawn && run_agent_opt is .None {
+        chat_fail(
+            mut s,
+            tr(
+                s.ko,
+                "Agent '$choice' is not supported for native runs. Choose Claude, Codex, or Queue (no agent).",
+                "에이전트 '$choice'은(는) 네이티브 실행에서 지원되지 않습니다. Claude, Codex 또는 대기열(에이전트 없음)을 선택하세요.",
+            ),
+        )
+        return
+    }
+    if !no_spawn {
+        if !chat_recover(ws, mut s) {
+            return
+        }
+    }
+    if !chat_work_on(ws, mut s, id.clone()) {
+        return
+    }
+    let fingerprint = "$choice|${s.chat.variants_wanted}|${chat_spec_fingerprint(spec)}"
+    let reuse = !s.chat.pending_submit_feedback.is_empty() &&
+        s.chat.pending_submit_text == fingerprint &&
+        s.chat.target_item == id
+    let fb_key = if reuse {
+        s.chat.pending_submit_key.clone()
+    } else {
+        chat_next_key(mut s, "chat-fb")
+    }
+    if fb_key.is_empty() { return }
+    if !reuse { s.chat.pending_submit_run_key = "" }
+    let input = cutfac.core.EditRequest {
+        body: spec.body.clone()
+        media: spec.media.clone()
+        timecode: spec.timecode
+        end: spec.end
+        r#region: spec.r#region
+        variants_wanted: s.chat.variants_wanted
+        request_key: fb_key.clone()
+        attachments: spec.attachments.clone()
+    }
+    let fb_opt: Option<cutfac.core.Feedback> = try {
+        .Some(cutfac.core.request_edit(ws, id.clone(), input)?)
+    } catch {
+        e => {
+            chat_workspace_error(mut s, tr(s.ko, "Could not save the request: ", "요청을 저장하지 못했습니다: "), e)
+            .None
+        }
+    }
+    match fb_opt {
+        .Some(fb) => {
+            // Persist the accepted request key + feedback id before queueing so a failed run
+            // queue retry reuses the same feedback/run keys instead of duplicating the request.
+            s.chat.pending_submit_key = fb_key.clone()
+            s.chat.pending_submit_feedback = fb.id.clone()
+            s.chat.pending_submit_text = fingerprint.clone()
+            // request_edit may have cleared our matching disk draft; record that baseline so a
+            // later failed queue refresh keeps the user's text in the composer for a safe retry.
+            match chat_read_disk_draft(ws, id.clone()) {
+                .Some(disk_now) => {
+                    if disk_now.is_empty() {
+                        s.chat.draft_disk = ""
+                        s.chat.draft_conflict = false
+                    }
+                }
+                .None => {}
+            }
+            if no_spawn {
+                let cleared = chat_commit_draft(ws, mut s, "", .None)
+                s.chat.pending_submit_key = ""
+                s.chat.pending_submit_feedback = ""
+                s.chat.pending_submit_text = ""
+                s.chat.pending_submit_run_key = ""
+                refresh_studio(ws, mut s, id.clone())
+                s.chat.selected_feedback = fb.id.clone()
+                chat_ok_after_clear(
+                    mut s,
+                    cleared,
+                    tr(
+                        s.ko,
+                        "Saved request ${fb.id} without starting an agent (Queue).",
+                        "에이전트 실행 없이 요청 ${fb.id}을(를) 저장했습니다 (대기열).",
+                    ),
+                )
+                return
+            }
+            let .Some(agent_enum) = run_agent_opt else {
+                chat_fail(mut s, tr(s.ko, "Choose a supported agent.", "지원되는 에이전트를 선택하세요."))
+                return
+            }
+            let prompt_opt: Option<str> = try {
+                .Some(cutfac.core.edit_prompt(ws, id.clone(), fb.id.clone())?)
+            } catch {
+                e => {
+                    refresh_studio(ws, mut s, id.clone())
+                    s.chat.selected_feedback = fb.id.clone()
+                    chat_workspace_error(mut s, tr(s.ko, "Could not build the agent prompt (request ${fb.id} was saved; retry reuses it): ", "에이전트 프롬프트를 만들지 못했습니다 (요청 ${fb.id}은(는) 저장됨, 다시 시도 시 재사용): "), e)
+                    .None
+                }
+            }
+            match prompt_opt {
+                .Some(prompt) => {
+                    // Re-read prompts can come from an older idempotent request.
+                    if chat_prompt_feedback(prompt) is .Some(message) {
+                        open_studio_feedback(mut s, "slash", message)
+                        return
+                    }
+                    let run_key = if !s.chat.pending_submit_run_key.is_empty() {
+                        s.chat.pending_submit_run_key.clone()
+                    } else {
+                        let k = chat_next_key(mut s, "chat-run")
+                        if k.is_empty() { return }
+                        s.chat.pending_submit_run_key = k.clone()
+                        k
+                    }
+                    let run_opt: Option<cutfac.core.AgentRun> = try {
+                        .Some(cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+                            item: id.clone()
+                            prompt: prompt.clone()
+                            agent: agent_enum
+                            feedback: fb.id.clone()
+                            request_key: run_key
+                        })?)
+                    } catch {
+                        e => {
+                            refresh_studio(ws, mut s, id.clone())
+                            s.chat.selected_feedback = fb.id.clone()
+                            chat_workspace_error(mut s, tr(s.ko, "Could not queue the agent run (request ${fb.id} was saved; retry reuses it): ", "에이전트 실행을 대기열에 넣지 못했습니다 (요청 ${fb.id}은(는) 저장됨, 다시 시도 시 재사용): "), e)
+                            .None
+                        }
+                    }
+                    match run_opt {
+                        .Some(run) => {
+                            if run.item != id || run.feedback != fb.id || run.agent != choice {
+                                chat_fail(mut s, tr(s.ko, "The queued request changed. Reload first.", "대기 중인 요청이 바뀌었습니다. 먼저 다시 불러오세요."))
+                                return
+                            }
+                            if run.status == "queued" { chat_authorize_run(mut s, run.id) }
+                            s.chat.pending_submit_key = ""
+                            s.chat.pending_submit_feedback = ""
+                            s.chat.pending_submit_text = ""
+                            s.chat.pending_submit_run_key = ""
+                            let cleared = chat_commit_draft(ws, mut s, "", .None)
+                            refresh_studio(ws, mut s, id.clone())
+                            if s.chat.paused {
+                                chat_ok_after_clear(mut s, cleared, tr(s.ko, "Queue paused. Resume to start ${fb.id}.", "대기열이 일시 정지되었습니다. ${fb.id}을(를) 시작하려면 계속을 누르세요."))
+                            } else if queued_notice {
+                                chat_ok_after_clear(
+                                    mut s,
+                                    cleared,
+                                    tr(s.ko, "Queued request ${fb.id}", "요청 ${fb.id}을(를) 대기열에 추가했습니다"),
+                                )
+                            } else {
+                                chat_ok_after_clear(
+                                    mut s,
+                                    cleared,
+                                    tr(
+                                        s.ko,
+                                        "Queued request ${fb.id} for ${chat_agent_label(s.ko, choice)}",
+                                        "${chat_agent_label(s.ko, choice)}에 요청 ${fb.id} 대기 중",
+                                    ),
+                                )
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn chat_steer_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let text = s.chat.draft.trim().clone()
+    if text.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Write a steer message first.", "먼저 반영할 내용을 입력하세요."))
+        return
+    }
+    let cur = s.selected_id()
+    let mut_item = s.chat.run_item.clone()
+    let mut_run = s.chat.run_id.clone()
+    if !chat_can_steer(s) {
+        chat_fail(mut s, tr(s.ko, "No agent is running on this item.", "이 항목에서 실행 중인 에이전트가 없습니다."))
+        return
+    }
+    let failed: Option<str> = try {
+        cutfac.core.steer_run(ws, mut_item, mut_run, text)?
+        .None
+    } catch {
+        e => .Some(cutfac.ui.describe_workspace_error(e))
+    }
+    match failed {
+        .Some(message) => {
+            chat_fail(mut s, tr(s.ko, "Could not steer the agent: $message", "에이전트에 반영하지 못했습니다: $message"))
+        }
+        .None => {
+            let cleared = chat_commit_draft(ws, mut s, "", .None)
+            if cur == mut_item {
+                let _ = chat_sync_item(ws, mut s, cur.clone(), false)
+            }
+            chat_ok_after_clear(mut s, cleared, tr(s.ko, "Steer queued for the agent's next step", "에이전트 다음 단계에 반영하도록 대기했습니다"))
+        }
+    }
+}
+
+priv fn chat_stop_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let cur = s.selected_id()
+    let mut_item = s.chat.run_item.clone()
+    let mut_run = s.chat.run_id.clone()
+    if mut_item.is_empty() || mut_run.is_empty() || mut_item != cur {
+        chat_fail(mut s, tr(s.ko, "No agent is running to stop.", "중지할 에이전트 실행이 없습니다."))
+        return
+    }
+    let failed: Option<str> = try {
+        cutfac.core.cancel_run(ws, mut_item.clone(), mut_run.clone())?
+        .None
+    } catch {
+        e => .Some(cutfac.ui.describe_workspace_error(e))
+    }
+    match failed {
+        .Some(message) => {
+            chat_fail(mut s, tr(s.ko, "Could not stop the agent: $message", "에이전트를 중지하지 못했습니다: $message"))
+        }
+        .None => {
+            s.chat.authorized_runs = chat_vec_remove(s.chat.authorized_runs.clone(), mut_run.clone())
+            if cur == mut_item {
+                let _ = chat_sync_item(ws, mut s, cur.clone(), false)
+                if s.selected_id() == cur {
+                    refresh_studio(ws, mut s, cur.clone())
+                }
+            }
+            // The canceled child may still own a process group or a final store
+            // write. Only pump_chat may clear the workspace's active latch.
+            chat_ok(mut s, tr(s.ko, "Stop requested for the running agent", "실행 중인 에이전트에 중지를 요청했습니다"))
+        }
+    }
+}
+
+priv fn chat_answer_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    answer: str,
+    allow: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let request_id = s.chat.pending_id.clone()
+    if request_id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Nothing is waiting for an answer.", "답변을 기다리는 요청이 없습니다."))
+        return
+    }
+    let mut_item = if !s.chat.pending_item.is_empty() { s.chat.pending_item.clone() } else { s.chat.run_item.clone() }
+    if mut_item.is_empty() {
+        mut_item = s.selected_id()
+    }
+    let mut_run = if !s.chat.pending_run.is_empty() { s.chat.pending_run.clone() } else { s.chat.run_id.clone() }
+    if mut_item.is_empty() || mut_run.is_empty() || mut_item != s.selected_id() || mut_run != s.chat.run_id {
+        chat_fail(mut s, tr(s.ko, "Could not find the waiting run.", "대기 중인 실행을 찾지 못했습니다."))
+        return
+    }
+    let pkey = chat_pending_answered_key(s)
+    if !pkey.is_empty() && s.chat.pending_answered_key == pkey {
+        chat_ok(mut s, tr(s.ko, "Answer already queued; waiting for the agent to continue.", "답변은 이미 대기 중입니다. 에이전트가 이어서 처리하기를 기다리는 중입니다."))
+        return
+    }
+    let failed: Option<str> = try {
+        cutfac.core.answer_run(ws, mut_item.clone(), mut_run.clone(), request_id.clone(), answer.clone(), allow)?
+        .None
+    } catch {
+        e => .Some(cutfac.ui.describe_workspace_error(e))
+    }
+    match failed {
+        .Some(message) => {
+            chat_fail(mut s, tr(s.ko, "Could not queue the answer: $message", "답변을 대기열에 넣지 못했습니다: $message"))
+        }
+        .None => {
+            // The answer is queued for the pump; keep the pending card suppressed until its ack
+            // clears or replaces this exact item|run|request id.
+            s.chat.pending_answered_key = pkey
+            s.chat.answer_draft = ""
+            let cur = s.selected_id()
+            if cur == mut_item {
+                let _ = chat_sync_item(ws, mut s, cur.clone(), false)
+            }
+            chat_ok(mut s, tr(s.ko, "Answer queued for the agent", "답변을 에이전트 대기열에 넣었습니다"))
+        }
+    }
+}
+
+priv fn chat_run_feedback_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    fid: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    if id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요."))
+        return
+    }
+    let fb = try {
+        chat_current_feedback(ws, s, fid)?
+    } catch {
+        e => {
+            chat_workspace_error(mut s, "", e)
+            return
+        }
+    }
+    if cutfac.desktop.slash_feedback(fb.body) is .Some(message) {
+        open_studio_feedback(mut s, "slash", message)
+        return
+    }
+    if !fb.decision.is_empty() {
+        chat_fail(mut s, tr(s.ko, "That request is already decided.", "이미 결정된 요청입니다."))
+        return
+    }
+    if chat_feedback_run_active(s, fid.clone()) {
+        chat_fail(mut s, tr(s.ko, "This request already has a queued or running agent run.", "이 요청에는 이미 대기 중이거나 실행 중인 에이전트가 있습니다."))
+        return
+    }
+    let choice = s.chat.agent.trim().clone()
+    if choice == "queue" {
+        chat_fail(
+            mut s,
+            tr(
+                s.ko,
+                "Queue stores requests without starting an agent. Choose Claude or Codex to run this request.",
+                "대기열은 에이전트를 실행하지 않고 요청만 저장합니다. 실행하려면 Claude 또는 Codex를 선택하세요.",
+            ),
+        )
+        return
+    }
+    let .Some(agent_enum) = chat_agent_supported(choice) else {
+        chat_fail(
+            mut s,
+            tr(
+                s.ko,
+                "Agent '$choice' is not supported for native runs. Choose Claude, Codex, or Queue (no agent).",
+                "에이전트 '$choice'은(는) 네이티브 실행에서 지원되지 않습니다. Claude, Codex 또는 대기열(에이전트 없음)을 선택하세요.",
+            ),
+        )
+        return
+    }
+    if !chat_recover(ws, mut s) {
+        return
+    }
+    if !chat_work_on(ws, mut s, id.clone()) {
+        return
+    }
+    let prompt_opt: Option<str> = try {
+        .Some(cutfac.core.edit_prompt(ws, id.clone(), fid.clone())?)
+    } catch {
+        e => {
+            chat_workspace_error(mut s, tr(s.ko, "Could not build the agent prompt: ", "에이전트 프롬프트를 만들지 못했습니다: "), e)
+            .None
+        }
+    }
+    match prompt_opt {
+        .Some(prompt) => {
+            if chat_prompt_feedback(prompt) is .Some(message) {
+                open_studio_feedback(mut s, "slash", message)
+                return
+            }
+            let run_key = if s.chat.pending_run_feedback == fid && !s.chat.pending_run_key.is_empty() {
+                s.chat.pending_run_key.clone()
+            } else {
+                let k = chat_next_key(mut s, "chat-run")
+                if k.is_empty() { return }
+                s.chat.pending_run_feedback = fid.clone()
+                s.chat.pending_run_key = k.clone()
+                k
+            }
+            let run_opt: Option<cutfac.core.AgentRun> = try {
+                .Some(cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+                    item: id.clone()
+                    prompt: prompt.clone()
+                    agent: agent_enum
+                    feedback: fid.clone()
+                    request_key: run_key
+                })?)
+            } catch {
+                e => {
+                    chat_workspace_error(mut s, tr(s.ko, "Could not queue the agent run (retry reuses the same run key): ", "에이전트 실행을 대기열에 넣지 못했습니다 (다시 시도 시 같은 실행 키 재사용): "), e)
+                    .None
+                }
+            }
+            match run_opt {
+                .Some(run) => {
+                    if run.item != id || run.feedback != fid || run.agent != choice {
+                        chat_fail(mut s, tr(s.ko, "The queued request changed. Reload first.", "대기 중인 요청이 바뀌었습니다. 먼저 다시 불러오세요."))
+                        return
+                    }
+                    if run.status == "queued" { chat_authorize_run(mut s, run.id) }
+                    s.chat.pending_run_feedback = ""
+                    s.chat.pending_run_key = ""
+                    refresh_studio(ws, mut s, id.clone())
+                    chat_ok(mut s, tr(s.ko, "Queued ${chat_agent_label(s.ko, choice.clone())} for ${fid}", "${fid}에 ${chat_agent_label(s.ko, choice.clone())} 실행을 대기열에 넣었습니다"))
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn chat_continue_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    if id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요."))
+        return
+    }
+    // Snapshot what the user saw, before recovery or the registry mutation.
+    // Never authorize a job that arrived after the Continue button was drawn.
+    let grants = chat_queued_ids(s)
+    if !s.chat.can_continue || grants.is_empty() || grants.len() != s.chat.queued {
+        chat_fail(mut s, tr(s.ko, "No supported queue to resume. Check the listed agents.", "재개할 수 있는 대기열이 없습니다. 표시된 에이전트를 확인하세요."))
+        return
+    }
+    if !chat_recover(ws, mut s) { return }
+    let failed: Option<str> = try {
+        let store = cutfac.core.run_load(ws)?
+        let .Some(ix) = cutfac.core.run_find_item(store, id) else {
+            chat_fail(mut s, tr(s.ko, "This queue is no longer available.", "이 대기열은 더 이상 사용할 수 없습니다."))
+            return
+        }
+        let item = store.items[ix]
+        let doc = chat_check_owner(ws, s)?
+        let current: Vec<str> = []
+        for record in item.runs {
+            if record.run.status == "queued" {
+                if chat_find_feedback_in_doc(doc, record.run.feedback) is .Some(fb) &&
+                    cutfac.desktop.slash_feedback(fb.body) is .Some(message) {
+                    open_studio_feedback(mut s, "slash", message)
+                    return
+                }
+                if chat_prompt_feedback(record.input.prompt) is .Some(message) {
+                    open_studio_feedback(mut s, "slash", message)
+                    return
+                }
+                if !cutfac.core.run_authorized(ws, record)? {
+                    chat_fail(mut s, tr(s.ko, "An unverified request cannot be started.", "확인되지 않은 요청을 실행할 수 없습니다."))
+                    return
+                }
+                current.push(record.run.id.clone())
+            }
+        }
+        if item.paused != s.chat.paused || current != grants {
+            chat_fail(mut s, tr(s.ko, "Queue changed. Reload and review it again.", "대기열이 바뀌었습니다. 다시 불러온 뒤 확인하세요."))
+            return
+        }
+        if !chat_work_on(ws, mut s, id) { return }
+        if item.paused { cutfac.core.continue_runs(ws, id)? }
+        .None
+    } catch {
+        e => .Some(cutfac.ui.describe_workspace_error(e))
+    }
+    match failed {
+        .Some(message) => {
+            chat_fail(mut s, tr(s.ko, "Could not resume queued requests: $message", "대기 중인 요청을 다시 시작하지 못했습니다: $message"))
+        }
+        .None => {
+            for rid in grants { chat_authorize_run(mut s, rid) }
+            refresh_studio(ws, mut s, id.clone())
+            chat_ok(mut s, tr(s.ko, "Resumed queued requests", "대기 중인 요청을 다시 시작했습니다"))
+        }
+    }
+}
+
+/// Keep the registry fence until the underlying edit commits. The standalone
+/// fence rejects both active owners and queued work for this feedback id.
+priv fn chat_review_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    fid: str,
+    decision: str,
+    variant_id: str,
+    label: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    let media = try {
+        let fence = cutfac.core.lock_run_write(ws, id, "", fid)?
+        defer cutfac.core.unlock_edit(move fence)
+        let fb = chat_current_feedback(ws, s, fid)?
+        if !fb.awaits_decision() || (decision == "approved" && !fb.variants_saved.is_empty()) {
+            chat_fail(mut s, tr(s.ko, "There is no result ready for this decision.", "아직 결정할 수 있는 결과가 없습니다."))
+            return
+        }
+        if decision == "pick" {
+            let take = chat_find_variant(fb, variant_id)
+            if !(take is .Some(v) && v.label == label) {
+                chat_fail(mut s, tr(s.ko, "That take changed. Reopen compare.", "버전이 바뀌었습니다. 비교를 다시 여세요."))
+                return
+            }
+        }
+        if !chat_work_on(ws, mut s, id) { return }
+        if decision == "pick" {
+            let _ = cutfac.core.pick_variant(ws, id, fid, variant_id)?
+        } else if !(cutfac.core.decide_feedback(ws, id, fid, decision)?) {
+            chat_fail(mut s, tr(s.ko, "Could not apply that decision.", "결정을 적용할 수 없습니다."))
+            return
+        }
+        if fb.variants_media.is_empty() { fb.media.clone() } else { fb.variants_media.clone() }
+    } catch {
+        e => {
+            chat_workspace_error(mut s, tr(s.ko, "Could not apply that decision: ", "결정을 적용할 수 없습니다: "), e)
+            return
+        }
+    }
+    if decision != "approved" && chat_single_media_name(media) {
+        chat_forget_preview(mut s)
+        chat_show_media(ws, mut s, media)
+        s.media_serial += 1u64
+    } else {
+        chat_exit_preview(ws, mut s)
+    }
+    refresh_studio(ws, mut s, id)
+    s.chat.selected_feedback = fid.clone()
+    let notice = match decision {
+        "pick" => tr(s.ko, "Picked version $label", "버전 $label 선택됨")
+        "restored" => tr(s.ko, "Restored original for $fid", "$fid 원본 복원됨")
+        _ => tr(s.ko, "Approved request $fid", "요청 $fid 승인됨")
+    }
+    chat_ok(mut s, notice)
+}
+
+priv fn chat_preview_variant_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    fid: str,
+    variant_id: str,
+) needs { std.sys.Fs } {
+    let id = s.selected_id()
+    if id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요."))
+        return
+    }
+    let fb = try { chat_current_feedback(ws, s, fid)? } catch {
+        e => {
+            chat_workspace_error(mut s, "", e)
+            return
+        }
+    }
+    let .Some(variant) = chat_find_variant(fb, variant_id) else {
+        chat_fail(mut s, tr(s.ko, "That version no longer exists.", "해당 버전이 더 이상 없습니다."))
+        return
+    }
+    let rel = chat_variant_item_rel(ws, id.clone(), variant.file.clone())
+    let media = if fb.variants_media.is_empty() { fb.media.clone() } else { fb.variants_media.clone() }
+    if !chat_single_media_name(fid) || !chat_single_media_name(variant_id) || !chat_single_media_name(media) ||
+        rel != "edits/$fid/variants/$variant_id.${chat_media_ext(media)}" || !chat_item_rel_exists(ws, id, rel) {
+        chat_fail(mut s, tr(s.ko, "The file for version ${variant.label} is missing.", "버전 ${variant.label}의 파일이 없습니다."))
+        return
+    }
+    chat_start_preview(ws, mut s, fid, variant_id, variant.label, rel)
+    chat_ok(mut s, tr(s.ko, "Previewing version ${variant.label}", "버전 ${variant.label} 미리보기"))
+}
+
+priv fn chat_preview_original_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    fid: str,
+) needs { std.sys.Fs } {
+    let id = s.selected_id()
+    if id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요."))
+        return
+    }
+    let fb = try { chat_current_feedback(ws, s, fid)? } catch {
+        e => {
+            chat_workspace_error(mut s, "", e)
+            return
+        }
+    }
+    let before_rel = chat_before_rel(ws, id.clone(), fb.clone())
+    if before_rel.is_empty() {
+        chat_fail(
+            mut s,
+            tr(
+                s.ko,
+                "No before snapshot exists for this request, so the original cannot be previewed.",
+                "이 요청에는 이전 스냅샷이 없어 원본을 미리 볼 수 없습니다.",
+            ),
+        )
+        return
+    }
+    chat_start_preview(ws, mut s, fid, "", "before", before_rel)
+    chat_ok(mut s, tr(s.ko, "Previewing the before snapshot", "이전 스냅샷 미리보기"))
+}
+
+priv fn chat_restore_version_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    version_id: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    if id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요."))
+        return
+    }
+    let restored: Option<cutfac.core.HistoryVersion> = try {
+        let fence = cutfac.core.lock_run_write(ws, id, "", "")?
+        defer cutfac.core.unlock_edit(move fence)
+        let _ = chat_check_owner(ws, s)?
+        let runs = cutfac.core.run_history(ws, id)?
+        for run in runs {
+            if run.status == "queued" {
+                chat_fail(mut s, tr(s.ko, "Wait for queued work to finish before restoring.", "대기 중인 작업이 끝나면 복원하세요."))
+                return
+            }
+        }
+        if !chat_work_on(ws, mut s, id) { return }
+        .Some(cutfac.core.restore_version(ws, id.clone(), version_id.clone())?)
+    } catch {
+        e => {
+            chat_workspace_error(mut s, tr(s.ko, "Could not restore that version: ", "해당 버전을 복원하지 못했습니다: "), e)
+            .None
+        }
+    }
+    match restored {
+        .Some(version) => {
+            chat_forget_preview(mut s)
+            if !version.media.is_empty() && chat_rel_safe(version.media.clone()) {
+                chat_show_media(ws, mut s, version.media)
+            }
+            s.media_serial += 1u64
+            refresh_studio(ws, mut s, id.clone())
+            chat_ok(mut s, tr(s.ko, "Restored version ${version.id}", "버전 ${version.id}을(를) 복원했습니다"))
+        }
+        .None => {}
+    }
+}
+
+priv fn chat_refresh_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs } {
+    let id = s.selected_id()
+    refresh_studio(ws, mut s, id.clone())
+    chat_ok(mut s, tr(s.ko, "Chat reloaded from disk", "채팅을 디스크에서 다시 불러왔습니다"))
+}
+
+// ---------------------------------------------------------------------------
+priv fn chat_reload_draft_action(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs } {
+    let id = s.selected_id()
+    if id.is_empty() {
+        chat_fail(mut s, tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요."))
+        return
+    }
+    let disk = match chat_read_disk_draft(ws, id.clone()) {
+        .Some(value) => value
+        .None => {
+            chat_fail(mut s, tr(s.ko, "The draft could not be read. Your text was kept.", "초안을 읽지 못해 입력 내용을 유지했습니다."))
+            return
+        }
+    }
+    s.chat.draft = disk.clone()
+    s.chat.draft_disk = disk
+    s.chat.draft_conflict = false
+    chat_ok(mut s, tr(s.ko, "Loaded the draft from disk", "디스크에서 초안을 다시 불러왔습니다"))
+}
+
+// ---------------------------------------------------------------------------
+// Message routing
+// ---------------------------------------------------------------------------
+
+pub fn on_chat(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    move msg: ChatMsg,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if !(msg is .Refresh) {
+        let _ = try { chat_check_owner(ws, s)? } catch {
+            e => {
+                chat_workspace_error(mut s, "", e)
+                return
+            }
+        }
+    }
+    let action: ChatMsg = match move msg {
+        .DraftFor(item, created, text) => {
+            if item != s.chat.target_item || created != s.chat.target_created { return }
+            .Draft(move text)
+        }
+        .SubmitFor(item, created, run, kind) => {
+            if item != s.chat.target_item || created != s.chat.target_created || run != s.chat.run_id {
+                chat_fail(mut s, tr(s.ko, "The target changed. Check the request and try again.", "대상이 바뀌었습니다. 요청을 확인하고 다시 시도하세요."))
+                return
+            }
+            match kind {
+                "note" => .Note
+                "send" => .Send
+                "alternate" => .Alternate
+                "stop" => .Stop
+                _ => return
+            }
+        }
+        .ContinueFor(item, created, ids) => {
+            if item != s.chat.target_item || created != s.chat.target_created || ids != chat_queued_ids(s) {
+                chat_fail(mut s, tr(s.ko, "The queue changed. Review it again.", "대기열이 바뀌었습니다. 다시 확인하세요."))
+                return
+            }
+            .Continue
+        }
+        .PendingFor(key, kind, text) => {
+            if key.is_empty() || key != chat_pending_answered_key(s) {
+                chat_fail(mut s, tr(s.ko, "The agent request changed. Review it again.", "에이전트 요청이 바뀌었습니다. 다시 확인하세요."))
+                return
+            }
+            match kind {
+                "edit" => .Answer(move text)
+                "send" => .AnswerSend
+                "skip" => .AnswerSkip
+                "allow" => .AnswerAllow
+                "deny" => .AnswerDeny
+                _ => return
+            }
+        }
+        other => other
+    }
+    if action is .Note || action is .Send || action is .Alternate || action is .Queue || action is .Steer {
+        // Product feedback is never a note, a follow-up, or an agent prompt.
+        // Leave both drafts untouched: only the desktop panel can ask to send.
+        if cutfac.desktop.slash_feedback(s.chat.draft) is .Some(message) {
+            open_studio_feedback(mut s, "slash", message)
+            return
+        }
+        if !chat_can_submit(ws, mut s) { return }
+    } else if action is .AnswerSend {
+        if cutfac.desktop.slash_feedback(s.chat.answer_draft) is .Some(message) {
+            open_studio_feedback(mut s, "slash", message)
+            return
+        }
+    }
+    match move action {
+        .DraftFor(_, _, _) | .SubmitFor(_, _, _, _) | .ContinueFor(_, _, _) | .PendingFor(_, _, _) => {}
+        .Draft(text) => {
+            s.chat.draft = text.clone()
+            let _ = chat_commit_draft(ws, mut s, text, .None)
+        }
+        .ReloadDraft => chat_reload_draft_action(ws, mut s)
+        .Answer(text) => {
+            s.chat.answer_draft = text
+            s.chat.error = ""
+        }
+        .SetAgent(ix) => {
+            s.chat.agent = chat_agent_from_index(ix)
+            s.chat.error = ""
+            s.chat.notice = ""
+        }
+        .SetVariants(count) => {
+            let clamped = if count < 1u64 {
+                1u64
+            } else if count > CHAT_MAX_VARIANTS {
+                CHAT_MAX_VARIANTS
+            } else {
+                count
+            }
+            s.chat.variants_wanted = clamped
+            s.chat.error = ""
+            s.chat.notice = ""
+        }
+        .Note => chat_note_action(ws, mut s)
+        .Send => {
+            let active_run = chat_can_steer(s)
+            if active_run {
+                if chat_follow_queue(s) {
+                    chat_queue_request(ws, mut s, true)
+                } else {
+                    chat_steer_action(ws, mut s)
+                }
+            } else {
+                chat_queue_request(ws, mut s, false)
+            }
+        }
+        .Alternate => {
+            let active_run = chat_can_steer(s)
+            if active_run {
+                if chat_follow_queue(s) {
+                    chat_steer_action(ws, mut s)
+                } else {
+                    chat_queue_request(ws, mut s, true)
+                }
+            } else {
+                chat_queue_request(ws, mut s, false)
+            }
+        }
+        .Queue => chat_queue_request(ws, mut s, true)
+        .Steer => chat_steer_action(ws, mut s)
+        .Stop => chat_stop_action(ws, mut s)
+        .AnswerSend => {
+            if s.chat.pending_kind == "question" {
+                let text = s.chat.answer_draft.trim().clone()
+                if text.is_empty() {
+                    chat_fail(mut s, tr(s.ko, "Write an answer first.", "먼저 답변을 입력하세요."))
+                } else {
+                    chat_answer_action(ws, mut s, text, false)
+                }
+            } else if s.chat.pending_kind == "approval" {
+                chat_fail(mut s, tr(s.ko, "Use Allow once or Deny for an approval.", "승인 요청에는 한 번 허용 또는 거부를 선택하세요."))
+            } else {
+                chat_fail(mut s, tr(s.ko, "Nothing is waiting for an answer.", "답변을 기다리는 요청이 없습니다."))
+            }
+        }
+        .AnswerAllow => {
+            if s.chat.pending_kind == "approval" {
+                chat_answer_action(ws, mut s, "allow", true)
+            } else {
+                chat_fail(mut s, tr(s.ko, "There is no approval waiting.", "대기 중인 승인이 없습니다."))
+            }
+        }
+        .AnswerDeny => {
+            if s.chat.pending_kind == "approval" {
+                chat_answer_action(ws, mut s, "deny", false)
+            } else if s.chat.pending_kind == "question" {
+                chat_answer_action(ws, mut s, "skip", false)
+            } else {
+                chat_fail(mut s, tr(s.ko, "Nothing is waiting for an answer.", "답변을 기다리는 요청이 없습니다."))
+            }
+        }
+        .AnswerSkip => {
+            if s.chat.pending_kind == "question" {
+                chat_answer_action(ws, mut s, "skip", false)
+            } else if s.chat.pending_kind == "approval" {
+                chat_answer_action(ws, mut s, "deny", false)
+            } else {
+                chat_fail(mut s, tr(s.ko, "Nothing is waiting for an answer.", "답변을 기다리는 요청이 없습니다."))
+            }
+        }
+        .Run(fid) => chat_run_feedback_action(ws, mut s, fid)
+        .Continue => chat_continue_action(ws, mut s)
+        .Approve(fid) => chat_review_action(ws, mut s, fid, "approved", "", "")
+        .Restore(fid) => chat_review_action(ws, mut s, fid, "restored", "", "")
+        .Compare(fid) => {
+            s.chat.selected_feedback = fid.clone()
+            if s.chat.compare_feedback == fid {
+                s.chat.compare_feedback = ""
+                chat_exit_preview(ws, mut s)
+            } else {
+                if !s.chat.preview_feedback.is_empty() && s.chat.preview_feedback != fid {
+                    chat_exit_preview(ws, mut s)
+                }
+                s.chat.compare_feedback = fid
+            }
+            s.chat.error = ""
+        }
+        .CloseCompare => {
+            s.chat.compare_feedback = ""
+            chat_exit_preview(ws, mut s)
+            s.chat.error = ""
+        }
+        .PreviewVariant(fid, variant_id) => chat_preview_variant_action(ws, mut s, fid, variant_id)
+        .PreviewOriginal(fid) => chat_preview_original_action(ws, mut s, fid)
+        .PickVariant(fid, variant_id, label) => chat_review_action(ws, mut s, fid, "pick", variant_id, label)
+        .RestoreVersion(vid) => chat_restore_version_action(ws, mut s, vid)
+        .Refresh => chat_refresh_action(ws, mut s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+priv fn chat_colored_text(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    text: str,
+    color: ui.Color,
+) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(color)
+    })
+    v.text(key, text, st)
+}
+
+priv fn chat_event_kind_label(ko: bool, kind: str) -> str {
+    match kind {
+        "text" | "assistant" | "reply" => ""
+        "started" => tr(ko, "Started", "시작됨")
+        "progress" => tr(ko, "Progress", "진행")
+        "session" => tr(ko, "Session", "세션")
+        "tool" => tr(ko, "Tool", "도구")
+        "steer" => tr(ko, "Steer", "반영")
+        "answer" => tr(ko, "Answer", "답변")
+        "done" => tr(ko, "Done", "완료")
+        "failed" => tr(ko, "Failed", "실패")
+        "stopped" => tr(ko, "Stopped", "중지됨")
+        "question" => tr(ko, "Question", "질문")
+        "approval" => tr(ko, "Approval", "승인")
+        _ => kind.clone()
+    }
+}
+
+priv fn chat_event_line(ko: bool, kind: str, text: str) -> str {
+    let label = chat_event_kind_label(ko, kind)
+    if label.is_empty() {
+        return text.clone()
+    }
+    if text.is_empty() {
+        return label
+    }
+    "$label · $text"
+}
+
+priv fn draw_chat_selection(s: StudioState, mut v: ui.View<StudioMsg>, compact: bool) {
+    let label = tr(s.ko, "Target", "대상")
+    let value = chat_truncate(chat_selection_text(s), if compact { 110u64 } else { 180u64 })
+    studio_text(mut v, "chat-selection", "$label · $value", true)
+}
+
+priv fn draw_chat_stream(s: StudioState, mut v: ui.View<StudioMsg>, compact: bool) {
+    let has_run = !s.chat.run_id.is_empty() || !s.chat.runs.is_empty() || s.chat.running
+    if !has_run {
+        return
+    }
+    let run_id = s.chat.run_id.clone()
+    let status_label = chat_run_status_label(s.ko, s.chat.run_status.clone())
+    ui.kit.card_toned(mut v, "chat-stream-card", if s.chat.running { .Default } else { .Subtle }, .Dark) { mut v =>
+        v.row("chat-stream-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            studio_text(mut v, "chat-stream-title", tr(s.ko, "Agent stream", "에이전트 스트림"), false)
+            if !status_label.is_empty() {
+                studio_text(mut v, "chat-stream-status", status_label, true)
+            }
+        }
+        // Show the latest events for the bound run (older events remain on disk).
+        let match_total: u64 = 0u64
+        let i: u64 = 0u64
+        while i < s.chat.events.len() {
+            if run_id.is_empty() || s.chat.events[i].run_id == run_id {
+                match_total += 1u64
+            }
+            i += 1u64
+        }
+        let cap: u64 = if compact { 8u64 } else { 20u64 }
+        let cutoff: u64 = if match_total > cap { match_total - cap } else { 0u64 }
+        let seen: u64 = 0u64
+        let j: u64 = 0u64
+        while j < s.chat.events.len() {
+            let ev = s.chat.events[j].clone()
+            let matches = run_id.is_empty() || ev.run_id == run_id
+            if matches {
+                seen += 1u64
+                let is_pending_kind = ev.kind == "question" || ev.kind == "approval"
+                if !is_pending_kind && seen > cutoff {
+                    let line = chat_event_line(s.ko, ev.kind.clone(), ev.text.clone())
+                    if !line.is_empty() {
+                        v.col_ix(j, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            studio_text(mut v, "chat-event", chat_truncate(line.clone(), 260u64), true)
+                        })
+                    }
+                }
+            }
+            j += 1u64
+        }
+        if !s.chat.run_reply.is_empty() {
+            studio_text(mut v, "chat-reply", s.chat.run_reply.clone(), false)
+        }
+        if !s.chat.run_error.is_empty() {
+            chat_colored_text(mut v, "chat-run-error", tr(s.ko, "Failed: ${s.chat.run_error}", "실패: ${s.chat.run_error}"), studio_danger())
+        }
+        if s.chat.running {
+            studio_text(mut v, "chat-running-hint", tr(s.ko, "Working… use Stop to cancel.", "작업 중… 중지로 취소할 수 있습니다."), true)
+        }
+    }
+}
+
+priv fn draw_chat_queue(s: StudioState, mut v: ui.View<StudioMsg>) {
+    if s.chat.queued == 0u64 { return }
+    let title = if s.chat.paused { tr(s.ko, "Queue paused", "대기열 일시 정지") } else { tr(s.ko, "Queued requests", "대기 중인 요청") }
+    ui.kit.card_toned(mut v, "chat-queue-card", .Default, .Dark) { mut v =>
+        studio_heading(mut v, "chat-queue-title", title)
+        for run in s.chat.runs {
+            if run.status == "queued" {
+                let name = chat_agent_label(s.ko, run.agent)
+                studio_text(mut v, "chat-queue-${run.id}", "$name · ${run.feedback} · ${run.id}", true)
+            }
+        }
+        let ids = chat_queued_ids(s)
+        if ids.len() != s.chat.queued {
+            studio_text(mut v, "chat-queue-incompatible", tr(s.ko, "The queue includes an unsupported request.", "지원되지 않는 요청이 대기열에 있습니다."), true)
+        } else if s.chat.can_continue {
+            studio_button(
+                mut v, "chat-continue", tr(s.ko, "Run listed requests", "표시된 요청 실행"),
+                StudioMsg.Chat(.ContinueFor(s.chat.target_item.clone(), s.chat.target_created.clone(), move ids)), false,
+            )
+        }
+        if s.chat.run_status == "queued" {
+            studio_button(mut v, "chat-cancel-queued", tr(s.ko, "Cancel first request", "첫 번째 요청 취소"), chat_submit_msg(s, "stop"), false)
+        }
+    }
+}
+
+priv fn draw_chat_pending(s: StudioState, mut v: ui.View<StudioMsg>) {
+    if s.chat.pending_id.is_empty() {
+        return
+    }
+    let is_question = s.chat.pending_kind == "question"
+    let pkey = chat_pending_answered_key(s)
+    let answered = !pkey.is_empty() && s.chat.pending_answered_key == pkey
+    let title = if is_question {
+        tr(s.ko, "Agent question", "에이전트 질문")
+    } else {
+        tr(s.ko, "Approval needed", "승인 필요")
+    }
+    let full_text = chat_sanitize_text(s.chat.pending_text.clone())
+    ui.kit.card_toned(mut v, "chat-pending-card", .Default, .Dark) { mut v =>
+        studio_heading(mut v, "chat-pending-title", title)
+        if !full_text.is_empty() {
+            // Show the full sanitized text; long command/question details are not truncated.
+            studio_text(mut v, "chat-pending-text", full_text.clone(), false)
+        }
+        if answered {
+            studio_text(
+                mut v,
+                "chat-pending-answered",
+                tr(
+                    s.ko,
+                    "Answer queued — waiting for the agent to continue…",
+                    "답변 대기 중 — 에이전트가 이어서 처리하기를 기다리는 중…",
+                ),
+                true,
+            )
+        } else if is_question {
+            let spec = studio_field_style(mut v)
+            v.field("chat-answer-$pkey", tr(s.ko, "Answer", "답변"), s.chat.answer_draft, spec, |move val: str| StudioMsg.Chat(.PendingFor(pkey.clone(), "edit", move val)))
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Chat(.PendingFor(pkey.clone(), "send", "")))
+            v.row("chat-answer-actions", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                let can_answer = !s.chat.answer_draft.trim().is_empty()
+                studio_button(mut v, "chat-answer-send", tr(s.ko, "Send answer", "답변 보내기"), StudioMsg.Chat(.PendingFor(pkey.clone(), "send", "")), can_answer)
+                studio_button(mut v, "chat-answer-skip", tr(s.ko, "Skip", "건너뛰기"), StudioMsg.Chat(.PendingFor(pkey.clone(), "skip", "")), false)
+            }
+        } else {
+            v.row("chat-approval-actions", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                studio_button(mut v, "chat-allow-once", tr(s.ko, "Allow once", "한 번 허용"), StudioMsg.Chat(.PendingFor(pkey.clone(), "allow", "")), true)
+                studio_button(mut v, "chat-deny", tr(s.ko, "Deny", "거부"), StudioMsg.Chat(.PendingFor(pkey.clone(), "deny", "")), false)
+            }
+            studio_text(
+                mut v,
+                "chat-approval-note",
+                tr(
+                    s.ko,
+                    "Applies to this request only. Persistent grants stay in Settings.",
+                    "이 요청에만 적용됩니다. 지속 권한은 설정에서 관리합니다.",
+                ),
+                true,
+            )
+        }
+    }
+}
+
+priv fn draw_chat_compare(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    fb: cutfac.core.Feedback,
+    compact: bool,
+) {
+    let fid = fb.id.clone()
+    let busy_run = chat_feedback_run_active(s, fid.clone())
+    ui.kit.card_toned(mut v, "chat-compare-card", .Default, .Dark) { mut v =>
+        studio_heading(mut v, "chat-compare-title", tr(s.ko, "Compare versions", "버전 비교"))
+        if busy_run {
+            studio_text(
+                mut v,
+                "chat-compare-busy",
+                tr(s.ko, "This request is still queued or running. Comparing is preview-only until the agent finishes.", "이 요청은 아직 대기 중이거나 실행 중입니다. 에이전트가 끝날 때까지 비교는 미리보기만 가능합니다."),
+                true,
+            )
+        }
+        if fb.variants_saved.is_empty() {
+            studio_text(mut v, "chat-compare-empty", tr(s.ko, "No saved versions for this request.", "이 요청에 저장된 버전이 없습니다."), true)
+        } else {
+            let j: u64 = 0u64
+            while j < fb.variants_saved.len() {
+                let vv = fb.variants_saved[j].clone()
+                let label = vv.label.clone()
+                let picked = fb.decision == "approved" && fb.variants_picked == label
+                let previewing = s.chat.preview_feedback == fid && s.chat.preview_id == vv.id
+                v.col_ix(j, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.row("chat-variant-head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        studio_text(mut v, "chat-variant-label", label.clone(), false)
+                        let tag = if picked {
+                            tr(s.ko, "Picked", "선택됨")
+                        } else if previewing {
+                            tr(s.ko, "Previewing", "미리보기 중")
+                        } else if !vv.revision.is_empty() {
+                            tr(s.ko, "rev ${vv.revision}", "리비전 ${vv.revision}")
+                        } else {
+                            ""
+                        }
+                        if !tag.is_empty() {
+                            studio_text(mut v, "chat-variant-tag", tag, true)
+                        }
+                    }
+                    v.row("chat-variant-actions", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        studio_button(
+                            mut v,
+                            "chat-var-preview",
+                            if previewing { tr(s.ko, "Previewing", "미리보기 중") } else if compact { tr(s.ko, "View", "보기") } else { tr(s.ko, "Preview", "미리보기") },
+                            StudioMsg.Chat(.PreviewVariant(fid.clone(), vv.id.clone())),
+                            false,
+                        )
+                        if !busy_run && fb.awaits_decision() {
+                            studio_button(
+                                mut v,
+                                "chat-var-pick",
+                                if picked { tr(s.ko, "Picked", "선택됨") } else { tr(s.ko, "Pick", "선택") },
+                                StudioMsg.Chat(.PickVariant(fid.clone(), vv.id.clone(), label.clone())),
+                                false,
+                            )
+                        }
+                    }
+                }
+                j += 1u64
+            }
+        }
+        let orig_previewing = s.chat.preview_feedback == fid && s.chat.preview_id.is_empty()
+        v.row("chat-original-actions", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            studio_button(
+                mut v,
+                "chat-orig-preview",
+                if orig_previewing {
+                    tr(s.ko, "Previewing before", "이전 스냅샷 미리보기 중")
+                } else if compact {
+                    tr(s.ko, "Before", "이전")
+                } else {
+                    tr(s.ko, "Preview before", "이전 스냅샷 미리보기")
+                },
+                StudioMsg.Chat(.PreviewOriginal(fid.clone())),
+                false,
+            )
+            if !busy_run && fb.awaits_decision() {
+                studio_button(
+                    mut v,
+                    "chat-orig-restore",
+                    if compact { tr(s.ko, "Restore", "되돌리기") } else { tr(s.ko, "Restore original", "원본으로 되돌리기") },
+                    StudioMsg.Chat(.Restore(fid.clone())),
+                    false,
+                )
+            }
+        }
+        v.row("chat-compare-close-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            studio_button(mut v, "chat-compare-close", if compact { tr(s.ko, "Close", "닫기") } else { tr(s.ko, "Close compare", "비교 닫기") }, StudioMsg.Chat(.CloseCompare), false)
+        }
+    }
+}
+
+priv fn draw_chat_feedback(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    fb: cutfac.core.Feedback,
+    number: u64,
+    compact: bool,
+) {
+    let fid = fb.id.clone()
+    let is_compare = s.chat.compare_feedback == fid
+    let busy_run = chat_feedback_run_active(s, fid.clone())
+    let body_text = if fb.body.trim().is_empty() {
+        tr(s.ko, "(no text)", "(내용 없음)")
+    } else {
+        fb.body.clone()
+    }
+    ui.kit.card_toned(mut v, "chat-fb-card", if is_compare { .Default } else { .Subtle }, .Dark) { mut v =>
+        v.row("chat-fb-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            studio_text(mut v, "chat-fb-number", "#${number}", true)
+            v.row("chat-fb-badges", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                ui.kit.badge(mut v, "chat-fb-status", chat_feedback_status_label(s.ko, fb.clone()), chat_feedback_tone(fb.clone()), .Dark)
+            }
+        }
+        studio_text(mut v, "chat-fb-body", body_text, false)
+        let target = chat_feedback_target_text(s.ko, fb.clone())
+        if !target.is_empty() {
+            studio_text(mut v, "chat-fb-target", target, true)
+        }
+        if fb.variants_wanted > 1u64 {
+            let wanted = fb.variants_wanted
+            studio_text(mut v, "chat-fb-wanted", tr(s.ko, "Asked for $wanted versions", "버전 ${wanted}개 요청됨"), true)
+        }
+        match chat_latest_run_index(s, fid.clone()) {
+            .Some(ri) => {
+                let run = s.chat.runs[ri].clone()
+                let run_status = chat_run_status_label(s.ko, run.status.clone())
+                if !run_status.is_empty() {
+                    studio_text(mut v, "chat-fb-run-status", run_status, true)
+                }
+                if !run.reply.is_empty() {
+                    studio_text(mut v, "chat-fb-reply", run.reply.clone(), false)
+                }
+                if !run.error.is_empty() {
+                    chat_colored_text(mut v, "chat-fb-run-error", run.error.clone(), studio_danger())
+                }
+            }
+            .None => {}
+        }
+        if is_compare {
+            draw_chat_compare(s, mut v, fb.clone(), compact)
+        }
+        v.row("chat-fb-actions-1", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            studio_button(
+                mut v,
+                "chat-fb-compare",
+                if is_compare { tr(s.ko, "Comparing", "비교 중") } else { tr(s.ko, "Compare", "비교") },
+                StudioMsg.Chat(.Compare(fid.clone())),
+                false,
+            )
+            if fb.decision.is_empty() && !busy_run {
+                let has_run = chat_latest_run_index(s, fid.clone()).is_some()
+                studio_button(
+                    mut v,
+                    "chat-fb-run",
+                    if compact || !has_run { tr(s.ko, "Run", "실행") } else { tr(s.ko, "Run again", "다시 실행") },
+                    StudioMsg.Chat(.Run(fid.clone())),
+                    false,
+                )
+            }
+        }
+        if busy_run && fb.decision.is_empty() {
+            studio_text(
+                mut v,
+                "chat-fb-busy",
+                tr(s.ko, "Waiting for the agent — decisions and picks unlock when the run finishes.", "에이전트를 기다리는 중 — 실행이 끝나면 결정과 선택이 가능합니다."),
+                true,
+            )
+        }
+        if fb.awaits_decision() && fb.variants_saved.is_empty() && !busy_run {
+            v.row("chat-fb-actions-2", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                studio_button(mut v, "chat-fb-approve", tr(s.ko, "Approve", "승인"), StudioMsg.Chat(.Approve(fid.clone())), false)
+                studio_button(mut v, "chat-fb-restore", tr(s.ko, "Restore", "되돌리기"), StudioMsg.Chat(.Restore(fid.clone())), false)
+            }
+        }
+    }
+}
+
+priv fn draw_chat_review(s: StudioState, mut v: ui.View<StudioMsg>, compact: bool) {
+    let .Some(doc) = s.selected_doc.clone() else {
+        ui.kit.card_toned(mut v, "chat-empty-card", .Outlined, .Dark) { mut v =>
+            studio_text(
+                mut v,
+                "chat-empty",
+                tr(s.ko, "Select an item to write notes, review requests, and run the agent.", "메모를 쓰고 요청을 검토하며 에이전트를 실행할 항목을 선택하세요."),
+                true,
+            )
+        }
+        return
+    }
+
+    if !doc.feedback.is_empty() {
+        studio_heading(mut v, "chat-review-heading", tr(s.ko, "REQUESTS & REVIEW", "요청 및 검토"))
+        let i: u64 = 0u64
+        while i < doc.feedback.len() {
+            let fb = doc.feedback[i].clone()
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                draw_chat_feedback(s, mut v, fb, i + 1u64, compact)
+            }
+            i += 1u64
+        }
+    } else {
+        ui.kit.card_toned(mut v, "chat-empty-card", .Outlined, .Dark) { mut v =>
+            studio_text(
+                mut v,
+                "chat-empty",
+                tr(s.ko, "No requests yet. Write one above to send it to your agent, or save a note first.", "아직 요청이 없습니다. 위에 입력해 에이전트로 보내거나 먼저 메모로 저장하세요."),
+                true,
+            )
+        }
+    }
+
+    if !s.selected_history.versions.is_empty() {
+        studio_heading(mut v, "chat-history-heading", tr(s.ko, "VERSIONS", "버전 기록"))
+        let ver_count = s.selected_history.versions.len()
+        let start = if ver_count > 8u64 { ver_count - 8u64 } else { 0u64 }
+        let k: u64 = start
+        while k < ver_count {
+            let version = s.selected_history.versions[k].clone()
+            let vid = version.id.clone()
+            let vlabel = if version.label.is_empty() { version.id.clone() } else { version.label.clone() }
+            let summary = "v${vid} · ${vlabel}"
+            v.row_ix(k, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                studio_text(mut v, "chat-history-label", chat_truncate(summary, if compact { 100u64 } else { 170u64 }), true)
+                studio_button(
+                    mut v,
+                    "chat-history-restore",
+                    tr(s.ko, "Restore", "복원"),
+                    StudioMsg.Chat(.RestoreVersion(vid.clone())),
+                    false,
+                )
+            }
+            k += 1u64
+        }
+    }
+}
+
+priv fn chat_submit_msg(s: StudioState, action: str) -> StudioMsg {
+    StudioMsg.Chat(.SubmitFor(s.chat.target_item.clone(), s.chat.target_created.clone(), s.chat.run_id.clone(), action.clone()))
+}
+
+priv fn draw_chat_options(s: StudioState, mut v: ui.View<StudioMsg>, compact: bool) {
+    let takes = s.chat.variants_wanted
+    let next = if takes >= CHAT_MAX_VARIANTS { 1u64 } else { takes + 1u64 }
+    let agent = chat_agent_label(s.ko, s.chat.agent)
+    let short = if s.chat.agent == "queue" { tr(s.ko, "Queue", "대기열") } else { agent.clone() }
+    v.row("chat-options", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+            color: .Some(studio_ink())
+            bg: .Some(studio_surface_alt())
+            hover_bg: .Some(studio_border())
+            pressed_bg: .Some(studio_bg())
+            pad: ui.Insets.xy(4.0, 4.0)
+            radius: 7.0
+        })
+        let versions = if compact {
+            tr(s.ko, "Takes $takes/4", "버전 $takes/4")
+        } else {
+            tr(s.ko, "Versions: $takes/4", "버전: $takes/4")
+        }
+        v.button_box("chat-variants", versions, .Fill, .Fixed { pt: 28.0 }, st, StudioMsg.Chat(.SetVariants(next)))
+        v.describe(0, tr(s.ko, "Request $takes of 4 versions. Change to $next.", "최대 4개 중 ${takes}개 요청. ${next}개로 변경합니다."))
+        let label = if compact { short.clone() } else { tr(s.ko, "Agent: $agent", "에이전트: $agent") }
+        v.button_box("chat-agent", label, .Fill, .Fixed { pt: 28.0 }, st, StudioMsg.Chat(.SetAgent(chat_agent_next_index(s.chat.agent))))
+        v.describe(0, tr(s.ko, "Change agent: $agent", "에이전트 변경: $agent"))
+    }
+}
+
+priv fn draw_chat_composer(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    compact: bool,
+) {
+    let draft_empty = s.chat.draft.trim().is_empty()
+    let running = chat_can_steer(s)
+    let pending = !s.chat.pending_id.is_empty()
+    let follow_queue = chat_follow_queue(s)
+    let primary_gold = !draft_empty && !pending && !s.chat.draft_conflict
+
+    v.col("chat-composer", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("chat-input", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            let spec = studio_field_style(mut v)
+            v.field(
+                "chat-draft-${s.chat.target_item}-${s.chat.target_created}",
+                tr(s.ko, "Request", "요청"),
+                s.chat.draft,
+                spec,
+                |move val: str| StudioMsg.Chat(.DraftFor(s.chat.target_item.clone(), s.chat.target_created.clone(), move val)),
+            )
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, chat_submit_msg(s, "send"))
+            v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, chat_submit_msg(s, "alternate"))
+            if platform_attached(s) && !s.chat.target_item.is_empty() && !s.chat.draft_conflict {
+                studio_button(mut v, "chat-dictate", tr(s.ko, "Dictate", "받아쓰기"), .Menu("dictate"), false)
+                v.describe(0, tr(s.ko, "Start dictation for this request", "이 요청에 받아쓰기 시작"))
+            }
+        }
+        if s.chat.draft_conflict {
+            v.row("chat-draft-conflict-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                studio_text(mut v, "chat-draft-conflict", tr(s.ko, "Disk draft is newer; your text was not saved.", "디스크 초안이 더 최신입니다. 입력 내용은 저장되지 않았습니다."), true)
+                studio_button(mut v, "chat-reload-draft", tr(s.ko, "Reload draft", "초안 다시 불러오기"), StudioMsg.Chat(.ReloadDraft), false)
+            }
+        }
+
+        if cutfac.desktop.slash_feedback(s.chat.draft).is_some() {
+            v.row("chat-actions-1", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                let review = if compact { tr(s.ko, "Feedback", "의견 확인") } else { tr(s.ko, "Review feedback", "의견 확인") }
+                studio_button(mut v, "chat-primary", review, chat_submit_msg(s, "send"), true)
+                if s.chat.running {
+                    studio_button(mut v, "chat-stop", tr(s.ko, "Stop", "중지"), chat_submit_msg(s, "stop"), false)
+                }
+            }
+        } else if running {
+            let primary_label = if compact {
+                if follow_queue { tr(s.ko, "Queue", "대기열") } else { tr(s.ko, "Steer", "반영") }
+            } else if follow_queue {
+                tr(s.ko, "Queue (Enter)", "대기열 (Enter)")
+            } else {
+                tr(s.ko, "Steer (Enter)", "반영 (Enter)")
+            }
+            let alt_label = if compact {
+                if follow_queue { tr(s.ko, "Steer", "반영") } else { tr(s.ko, "Queue", "대기열") }
+            } else if follow_queue {
+                tr(s.ko, "Steer (⌘Enter)", "반영 (⌘Enter)")
+            } else {
+                tr(s.ko, "Queue (⌘Enter)", "대기열 (⌘Enter)")
+            }
+            v.row("chat-actions-1", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                studio_button(mut v, "chat-primary", primary_label, chat_submit_msg(s, "send"), primary_gold)
+                studio_button(mut v, "chat-alternate", alt_label, chat_submit_msg(s, "alternate"), false)
+            }
+            v.row("chat-actions-2", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                studio_button(mut v, "chat-note-run", tr(s.ko, "Note", "메모"), chat_submit_msg(s, "note"), false)
+                studio_button(mut v, "chat-stop", tr(s.ko, "Stop", "중지"), chat_submit_msg(s, "stop"), false)
+            }
+        } else {
+            v.row("chat-actions-1", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                studio_button(
+                    mut v,
+                    "chat-primary",
+                    if s.chat.agent == "queue" { tr(s.ko, "Save request", "요청 저장") } else if compact { tr(s.ko, "Send", "보내기") } else { tr(s.ko, "Send (Enter)", "보내기 (Enter)") },
+                    chat_submit_msg(s, "send"),
+                    primary_gold,
+                )
+                studio_button(mut v, "chat-note", tr(s.ko, "Note", "메모"), chat_submit_msg(s, "note"), false)
+                if s.chat.running {
+                    studio_button(mut v, "chat-stop", tr(s.ko, "Stop", "중지"), chat_submit_msg(s, "stop"), false)
+                }
+            }
+        }
+
+        draw_chat_options(s, mut v, compact)
+    }
+}
+
+pub fn draw_chat(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    width: f32,
+    height: f32,
+) {
+    if width <= 1.0 || height <= 1.0 {
+        return
+    }
+    let compact = width < 300.0 || height < 320.0
+    let tiny_h = height < 150.0
+    let pad = if compact { 8.0 } else { 12.0 }
+    let gap = if compact { 5.0 } else { 8.0 }
+    let root_st = v.style(ui.Style {
+        bg: .Some(studio_surface())
+        pad: ui.Insets.all(pad)
+        clip_children: true
+    })
+
+    v.col("chat-root", ui.Box { w: .Fill, h: .Fill, gap: gap, style: root_st }) { mut v =>
+        if !tiny_h {
+            v.row("chat-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                studio_heading(mut v, "chat-title", tr(s.ko, "CHAT", "채팅"))
+                if s.chat.running {
+                    studio_text(mut v, "chat-head-state", tr(s.ko, "Working", "작업 중"), true)
+                } else if s.chat.queued > 0u64 {
+                    let qn = s.chat.queued
+                    studio_text(mut v, "chat-head-state", tr(s.ko, "$qn queued", "$qn개 대기 중"), true)
+                }
+            }
+        }
+
+        if !tiny_h {
+            v.scroll("chat-scroll", ui.Box { w: .Fill, h: .Fill, gap: gap }, |mut v| {
+                draw_chat_selection(s, mut v, compact)
+                draw_chat_stream(s, mut v, compact)
+                draw_chat_queue(s, mut v)
+                draw_chat_pending(s, mut v)
+                draw_chat_review(s, mut v, compact)
+            })
+        }
+
+        if !s.chat.error.is_empty() {
+            chat_colored_text(mut v, "chat-error", chat_truncate(s.chat.error.clone(), if compact { 120u64 } else { 220u64 }), studio_danger())
+        } else if !s.chat.notice.is_empty() {
+            studio_text(mut v, "chat-notice", chat_truncate(s.chat.notice.clone(), if compact { 120u64 } else { 220u64 }), true)
+        }
+
+        draw_chat_composer(s, mut v, compact)
+    }
+}

@@ -1,0 +1,535 @@
+namespace cutfac.core
+
+priv fn fmt_get(v: view std.json.Value, key: str) -> std.json.Value {
+    fm_get(v, key) ?? .Null
+}
+
+priv fn fmt_at(v: view std.json.Value, i: u64) -> std.json.Value {
+    let .Some(item) = v.at_view(i) else { return .Null }
+    item.to_owned()
+}
+
+priv fn fmt_reject_range(raw: str) -> bool fails { std.json.Bad, CompositionError } {
+    // A malformed fixture would otherwise pass without reaching film validation.
+    let _ = std.json.Value.parse(raw)?
+    try {
+        let _ = decode_composition(raw)?
+        false
+    } catch {
+        CompositionError.InvalidRange { .. } => true
+        err => fail err
+    }
+}
+
+test "film path, item id, and output guards are strict" {
+    assert film_path_ok("references/one.mp4")
+    assert film_path_ok("history/compositions/assets/a.mp4")
+    assert film_path_ok("[9x16] Study.mp4")
+    assert fp_same_path_ci("references/É.png", "references/é.png")
+    assert fp_same_path_ci("references/é.png", "references/é.png")
+    assert !fp_same_path_ci("references/cafe.png", "references/café.png")
+    assert !fp_same_path_ci("references/a.png", "references/b.png")
+    assert film_output_ok("É.MP4")
+    assert !film_output_ok("film．mp4")
+    assert !film_output_ok("film.ｍｐ４")
+    assert fv_name_ok("فقرة")
+    assert !fv_name_ok("a×b")
+    assert fv_name_ok("한글_1-a")
+    assert !film_path_ok("")
+    assert !film_path_ok("/abs.mp4")
+    assert !film_path_ok("../escape.mp4")
+    assert !film_path_ok("refs/../escape.mp4")
+    assert !film_path_ok("refs/.hidden.png")
+    assert !film_path_ok("refs\\one.mp4")
+    assert !film_path_ok("file:one.mp4")
+    assert !film_path_ok("refs/%2e%2e/one.mp4")
+    assert !film_path_ok("refs/one.mp4?x=1")
+    assert !film_path_ok("refs/one.mp4\n")
+    assert !film_path_ok(" refs/one.mp4")
+    assert !film_path_ok("refs/one.mp4 ")
+
+    assert film_item_ok("item-1")
+    assert film_item_ok("숏폼-테스트")
+    assert film_item_ok("hooks/first-try")
+    assert film_item_ok("My Folder/First Try")
+    assert film_item_ok("그룹/첫 시도")
+    assert !film_item_ok("")
+    assert !film_item_ok("../item")
+    assert !film_item_ok("hooks/../item")
+    assert !film_item_ok("group/.hidden")
+    assert !film_item_ok("/absolute")
+    assert !film_item_ok("group//item")
+    assert !film_item_ok("group/item/")
+    assert !film_item_ok("group\\item")
+    assert !film_item_ok("file:item")
+    assert !film_item_ok("item?x")
+    assert !film_item_ok("item%2e")
+    assert !film_item_ok("item\n")
+    let long_seg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert !film_item_ok(long_seg)
+    let ok_seg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert film_item_ok(ok_seg)
+
+    assert film_output_ok("film.mp4")
+    assert film_output_ok("[9x16] Study.MP4")
+    assert !film_output_ok("")
+    assert !film_output_ok(".mp4")
+    assert !film_output_ok("film.mov")
+    assert !film_output_ok("dir/film.mp4")
+    assert !film_output_ok("../film.mp4")
+    assert !film_output_ok("film.mp4\n")
+}
+
+test "simplified composition projects to canonical main film and round-trips" {
+    let comp = Composition {
+        fps: 30,
+        width: 640,
+        height: 360,
+        scenes: [
+            Scene {
+                id: "a",
+                frames: 90,
+                source: "references/one.mp4",
+                captions: [
+                    CaptionLayer {
+                        id: "cap-1",
+                        text: "Hello",
+                        x: 0.5,
+                        y: 0.8,
+                        font_size: 48,
+                        color: "#ffffff",
+                    },
+                ],
+            },
+            Scene { id: "b", frames: 30, source: "references/still.png", captions: [] },
+        ],
+    }
+    validate_composition(comp)?
+    let film = film_normalized(comp)?
+    assert (fmt_get(film, "version").as_u64() ?? 0) == 1
+    assert (fmt_get(film, "output").as_str() ?? "") == "render.mp4"
+    assert (fmt_get(fmt_get(film, "fps"), "num").as_u64() ?? 0) == 30
+    assert (fmt_get(fmt_get(film, "fps"), "den").as_u64() ?? 0) == 1
+    let scenes = fmt_get(film, "scenes")
+    assert scenes.len() == 2
+    let a = fmt_at(scenes, 0)
+    assert (fmt_get(a, "background").as_str() ?? "") == "#000000"
+    assert (fmt_get(fmt_get(a, "video"), "src").as_str() ?? "") == "references/one.mp4"
+    let layers = fmt_get(a, "layers")
+    assert layers.len() == 1
+    let text = fmt_at(layers, 0)
+    assert (fmt_get(text, "kind").as_str() ?? "") == "text"
+    assert (fmt_get(text, "x").as_i64() ?? 0) == 320
+    assert (fmt_get(text, "y").as_i64() ?? 0) == 288
+    assert (fmt_get(text, "size").as_u64() ?? 0) == 48
+    let b = fmt_at(scenes, 1)
+    let b_layers = fmt_get(b, "layers")
+    assert b_layers.len() == 1
+    let still = fmt_at(b_layers, 0)
+    assert (fmt_get(still, "kind").as_str() ?? "") == "image"
+    assert (fmt_get(still, "src").as_str() ?? "") == "references/still.png"
+    assert (fmt_get(still, "width").as_u64() ?? 0) == 640
+
+    let encoded = encode_composition(comp)
+    let loaded = decode_composition(encoded)?
+    assert loaded == comp
+    assert loaded.revision_digest() == comp.revision_digest()
+    assert encode_composition(loaded) == encoded
+}
+
+test "main decode preserves unknown fields, rational fps, and projection defaults" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30000,"den":1001},"custom":{"keep":[1,2]},"music":{"src":"references/song.wav","volume":0.5},"scenes":[{"id":"a","frames":30,"background":"#123456","future":"x","layers":[{"kind":"box","id":"card","x":10,"y":20,"width":30,"height":40,"color":"#ff0000","extra":true},{"kind":"text","id":"title","text":"Hi","size":20,"color":"#ffffff","x":50,"y":60,"from":2,"until":20,"easing":"easeOut"}],"video":{"src":"references/one.mp4"}}]}"##
+    let comp = decode_composition(raw)?
+    assert comp.fps == 30
+    assert comp.width == 320
+    assert comp.height == 180
+    assert comp.scenes.len() == 1
+    assert comp.scenes[0].id == "a"
+    assert comp.scenes[0].frames == 30
+    assert comp.scenes[0].source == "references/one.mp4"
+    assert comp.scenes[0].captions.len() == 1
+    assert comp.scenes[0].captions[0].id == "title"
+    assert comp.scenes[0].captions[0].text == "Hi"
+    let out = encode_composition(comp)
+    assert out.contains("\"num\":30000")
+    assert out.contains("\"den\":1001")
+    assert out.contains("\"custom\":{\"keep\":[1,2]}")
+    assert out.contains("\"future\":\"x\"")
+    assert out.contains("\"extra\":true")
+    assert out.contains("\"easing\":\"easeOut\"")
+    let out_v = std.json.Value.parse(out)?
+    assert (fmt_get(fmt_get(out_v, "fps"), "num").as_u64() ?? 0) == 30000
+    assert (fmt_get(fmt_get(out_v, "fps"), "den").as_u64() ?? 0) == 1001
+}
+
+test "main projection edits native values without discarding original fields" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30000,"den":1001},"unknown":42,"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[{"kind":"box","id":"card","x":10,"y":20,"width":30,"height":40,"color":"#ff0000","opacity":0.5},{"kind":"text","id":"title","text":"Hi","size":20,"color":"#ffffff","x":50,"y":60,"from":2,"until":20,"easing":"easeOut","customText":1}],"video":{"src":"references/one.mp4","volume":0.25,"customTrack":true}}]}"##
+    let comp = decode_composition(raw)?
+    let edited = comp.clone()
+    edited.scenes[0].frames = 40
+    edited.scenes[0].captions[0].text = "Hello"
+    edited.scenes[0].source = "references/two.mp4"
+    let out = encode_composition(edited)
+    // unchanged rational fps is kept when native fps did not change
+    assert out.contains("\"num\":30000")
+    assert out.contains("\"den\":1001")
+    assert out.contains("\"unknown\":42")
+    assert out.contains("\"customTrack\":true")
+    assert out.contains("\"customText\":1")
+    assert out.contains("\"easing\":\"easeOut\"")
+    assert out.contains("\"id\":\"card\"")
+    assert out.contains("\"opacity\":0.5")
+    assert out.contains("\"frames\":40")
+    assert out.contains("\"text\":\"Hello\"")
+    assert out.contains("\"src\":\"references/two.mp4\"")
+    // untouched caption x/y stay exact pixels
+    assert out.contains("\"x\":50")
+    assert out.contains("\"y\":60")
+
+    let rate_extension = r#"{"num":30000,"den":1001,"metadata":{"tags":["camera",7]}}"#
+    let extended = std.text.replace(raw, r#"{"num":30000,"den":1001}"#, rate_extension)
+    let changed_fps = decode_composition(extended)?
+    assert encode_composition(changed_fps) == extended
+    changed_fps.fps = 60
+    let fps_out = encode_composition(changed_fps)
+    assert fps_out == std.text.replace(extended, "\"num\":30000,\"den\":1001", "\"num\":60,\"den\":1")
+
+    // Resizing the canvas maps normalized caption positions to the new pixels.
+    let resized = comp.clone()
+    resized.width = 640
+    resized.height = 360
+    let resized_out = encode_composition(resized)
+    assert resized_out.contains("\"width\":640")
+    // original caption x=50 of 320 -> 100 of 640; y=60 of 180 -> 120 of 360
+    assert resized_out.contains("\"x\":100")
+    assert resized_out.contains("\"y\":120")
+    // unknown layer/scene fields still survive a native edit
+    assert resized_out.contains("\"customText\":1")
+    assert resized_out.contains("\"customTrack\":true")
+
+    // Shrinking a scene below an existing layer range is rejected, not truncated.
+    let too_small = comp.clone()
+    too_small.scenes[0].frames = 10
+    assert encode_composition(too_small).is_empty()
+}
+
+test "main projection rejects unsupported structural edits" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[],"video":{"src":"references/one.mp4"}}]}"##
+    let comp = decode_composition(raw)?
+    let renamed = comp.clone()
+    renamed.scenes[0].id = "b"
+    let failed = try {
+        let _ = film_normalized(renamed)?
+        false
+    } catch {
+        CompositionError.InvalidRange { .. } => true
+        err => fail err
+    }
+    assert failed
+    // Switching footage to a still source would discard video-only fields.
+    let switch_kind = comp.clone()
+    switch_kind.scenes[0].source = "references/still.png"
+    assert encode_composition(switch_kind).is_empty()
+
+    // Duplicate scene ids remain invalid.
+    let dup = comp.clone()
+    dup.scenes.push(Scene { id: "a", frames: 10 })
+    let dup_failed = try {
+        validate_composition(dup)?
+        false
+    } catch {
+        CompositionError.InvalidRange { .. } => true
+        err => fail err
+    }
+    assert dup_failed
+
+    // Pure additions are representable from the simplified scene.
+    let extra = comp.clone()
+    extra.scenes.push(Scene { id: "b", frames: 10 })
+    let added = std.json.Value.parse(encode_composition(extra))?
+    let added_scenes = fmt_get(added, "scenes")
+    assert added_scenes.len() == 2
+    assert (fmt_get(fmt_at(added_scenes, 1), "id").as_str() ?? "") == "b"
+}
+
+test "film sources collect distinct media and GLB references in order" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"references/song.wav"},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[{"kind":"image","id":"pic","src":"references/pic.png","x":10,"y":10,"width":20,"height":20},{"kind":"scene3d","id":"stage","x":10,"y":10,"width":40,"height":40,"camera":{"fov":40,"position":[0,1,3],"target":[0,0,0]},"objects":[{"kind":"glb","id":"toy","src":"references/toy.glb"},{"kind":"glb","id":"toy2","src":"references/toy.glb"}]}],"video":{"src":"references/one.mp4"},"audio":{"src":"references/voice.wav"},"clipAudio":{"src":"references/one.mp4"}}]}"##
+    let film = std.json.Value.parse(raw)?
+    let sources = film_sources(film)
+    assert sources.len() == 5
+    assert sources[0] == "references/song.wav"
+    assert sources[1] == "references/one.mp4"
+    assert sources[2] == "references/voice.wav"
+    assert sources[3] == "references/pic.png"
+    assert sources[4] == "references/toy.glb"
+}
+
+test "main validation rejects unsafe paths, bad timings, duplicates, and oversized inputs" {
+    let good = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[]}]}"##
+    let comp = decode_composition(good)?
+    assert comp.scenes.len() == 1
+
+    let bad_path = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[],"video":{"src":"../escape.mp4"}}]}"##
+    assert fmt_reject_range(bad_path)?
+
+    let bad_output = r##"{"version":1,"output":"../escape.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[]}]}"##
+    assert fmt_reject_range(bad_output)?
+
+    let dup_scene = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[]},{"id":"a","frames":5,"background":"#000000","layers":[]}]}"##
+    assert fmt_reject_range(dup_scene)?
+
+    let dup_layer = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[{"kind":"box","id":"x","x":0,"y":0,"width":10,"height":10,"color":"#000000"},{"kind":"box","id":"x","x":0,"y":0,"width":10,"height":10,"color":"#000000"}]}]}"##
+    assert fmt_reject_range(dup_layer)?
+
+    let bad_fps = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":0,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[]}]}"##
+    let fps_variant = try {
+        let _ = decode_composition(bad_fps)?
+        false
+    } catch {
+        CompositionError.InvalidFps { fps } => fps == 0
+        err => fail err
+    }
+    assert fps_variant
+
+    let huge = r##"{"version":1,"output":"film.mp4","width":4096,"height":4096,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[]}]}"##
+    assert fmt_reject_range(huge)?
+
+    let empty_main = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[]}"##
+    assert fmt_reject_range(empty_main)?
+
+    // empty simplified films are rejected for save/render too
+    let empty_failed = try {
+        validate_composition(Composition {})?
+        false
+    } catch {
+        CompositionError.InvalidRange { .. } => true
+        err => fail err
+    }
+    assert empty_failed
+    assert encode_composition(Composition {}).is_empty()
+
+    let bad_fps_comp = Composition { fps: 0, scenes: [Scene { id: "a", frames: 10 }] }
+    let bad_simplified_fps = try {
+        validate_composition(bad_fps_comp)?
+        false
+    } catch {
+        CompositionError.InvalidFps { fps } => fps == 0
+        err => fail err
+    }
+    assert bad_simplified_fps
+
+    // unversioned main documents and embedded non-null film must not flatten to simplified
+    let unversioned_main = r##"{"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[]}]}"##
+    assert fmt_reject_range(unversioned_main)?
+    let unversioned_layers = r##"{"fps":30,"width":320,"height":180,"scenes":[{"id":"a","frames":30,"layers":[]}]}"##
+    assert fmt_reject_range(unversioned_layers)?
+    let embedded_film = r##"{"fps":30,"width":320,"height":180,"scenes":[],"film":{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[]}}"##
+    assert fmt_reject_range(embedded_film)?
+    let unicode_collision = r##"{"version":1,"output":"É.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[],"video":{"src":"é.mp4"}}]}"##
+    assert fmt_reject_range(unicode_collision)?
+}
+
+test "fractional fps keeps exact rational duration and lossless main round-trip" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30000,"den":1001},"scenes":[{"id":"a","frames":30,"background":"#123456","layers":[{"kind":"text","id":"t","text":"Hi","size":20,"color":"#ffffff","x":160,"y":90}],"unknownScene":true}]}"##
+    let comp = decode_composition(raw)?
+    assert comp.fps == 30
+    assert comp.total_frames() == 30
+    assert comp.duration_seconds() == 30.0 * 1001.0 / 30000.0
+    assert comp.scene_range("a") == .Some((0, 30))
+    assert composition_rate(comp) == (30000, 1001)
+    assert seconds_at(comp, 30) == 30.0 * 1001.0 / 30000.0
+    assert frame_at(comp, 1.0) == 29
+    assert frame_until(comp, 1.0) == 30
+    assert frame_at(comp, 0.5) == 14
+    assert frame_until(comp, 0.5) == 15
+    assert sample_at(comp, 30) == 48048
+    assert sample_at(comp, 1) == 1602
+    assert frame_at(comp, 1e30) == COMPOSITION_MAX_FRAME
+    assert frame_until(comp, 1e30) == COMPOSITION_MAX_FRAME
+    assert sample_at(comp, COMPOSITION_MAX_FRAME * 2) <= COMPOSITION_MAX_FRAME * 48000
+
+    let encoded = encode_composition(comp)
+    let parsed = std.json.Value.parse(encoded)?
+    assert (fmt_get(fmt_get(parsed, "fps"), "num").as_u64() ?? 0) == 30000
+    assert (fmt_get(fmt_get(parsed, "fps"), "den").as_u64() ?? 0) == 1001
+    assert encoded.contains("\"unknownScene\":true")
+    let again = decode_composition(encoded)?
+    assert again == comp
+    assert again.duration_seconds() == comp.duration_seconds()
+    assert again.revision_digest() == comp.revision_digest()
+
+    // Editing scene data keeps the original fractional rate.
+    let edited = comp.clone()
+    edited.scenes[0].frames = 60
+    let edited_enc = encode_composition(edited)
+    assert edited_enc.contains("\"num\":30000")
+    assert edited_enc.contains("\"den\":1001")
+    let edited_dec = decode_composition(edited_enc)?
+    assert edited_dec.duration_seconds() == 60.0 * 1001.0 / 30000.0
+    assert edited_dec.scenes[0].frames == 60
+
+    // Changing the native rate in memory overrides the rounded projection for duration too.
+    let faster = comp.clone()
+    faster.fps = 60
+    assert faster.duration_seconds() == 30.0 / 60.0
+    assert composition_rate(faster) == (60, 1)
+    assert sample_at(faster, 30) == 24000
+
+    // One hour is the duration bound, not a per-scene rounded fps bound.
+    let exactly_one_hour = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":1,"den":1},"scenes":[{"id":"a","frames":3600,"background":"#123456","layers":[]}]}"##
+    let ok_comp = decode_composition(exactly_one_hour)?
+    assert ok_comp.duration_seconds() == 3600.0
+    let over_one_hour = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":1,"den":1},"scenes":[{"id":"a","frames":3601,"background":"#123456","layers":[]}]}"##
+    assert fmt_reject_range(over_one_hour)?
+}
+
+test "scene3d glb paths are guarded while spatial validation stays external" {
+    let base = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[{"kind":"scene3d","id":"s","x":0,"y":0,"width":100,"height":100,"camera":{"fov":40,"position":[0,1,3],"target":[0,0,0]},"objects":[{"kind":"glb","id":"m","src":"SRC"}]}]}]}"##
+    let bad_raw = std.text.replace(base, "SRC", "../escape.glb")
+    assert fmt_reject_range(bad_raw)?
+    let bad_ext = std.text.replace(base, "SRC", "references/model.obj")
+    assert fmt_reject_range(bad_ext)?
+}
+
+test "composition equality compares both normalized films transitively" {
+    let canonical = r##"{"version":1,"output":"render.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[]}]}"##
+    let simple = Composition {
+        fps: 30,
+        width: 320,
+        height: 180,
+        scenes: [Scene { id: "a", frames: 30, source: "", captions: [] }],
+    }
+    let from_main = decode_composition(canonical)?
+    let from_main_again = decode_composition(canonical)?
+    let with_unknown = decode_composition(r##"{"version":1,"output":"render.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[],"extra":1}]}"##)?
+    assert simple == from_main
+    assert from_main == simple
+    assert from_main == from_main_again
+    assert simple == from_main_again
+    assert simple != with_unknown
+    assert from_main != with_unknown
+}
+
+test "fractional clip coordinates validate and round-trip" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#000000","clip":{"id":"shot","from":0.5,"until":30.5},"fadeIn":5,"fadeInOffset":2,"layers":[]}]}"##
+    let comp = decode_composition(raw)?
+    let out = encode_composition(comp)
+    assert out == raw
+    assert out.contains("\"from\":0.5")
+    assert out.contains("\"until\":30.5")
+
+    let bad = std.text.replace(raw, "\"until\":30.5", "\"until\":0.25")
+    assert fmt_reject_range(bad)?
+    let huge_clip = std.text.replace(raw, "\"until\":30.5", "\"until\":20000000")
+    assert fmt_reject_range(huge_clip)?
+}
+
+test "main projection reorders scenes by stable id and inserts still sources behind titles" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#123456","unknownA":true,"layers":[{"kind":"text","id":"title","text":"Hi","size":20,"color":"#ffffff","x":160,"y":90,"from":2,"until":20,"customText":1}]},{"id":"b","frames":20,"background":"#654321","unknownB":true,"layers":[{"kind":"box","id":"card","x":10,"y":20,"width":30,"height":40,"color":"#ff0000"}]}]}"##
+    let comp = decode_composition(raw)?
+    let reordered = comp.clone()
+    let b = reordered.scenes[1].clone()
+    let a = reordered.scenes[0].clone()
+    reordered.scenes = [b, a]
+    let out = encode_composition(reordered)
+    assert out.contains("\"id\":\"b\"")
+    let parsed = std.json.Value.parse(out)?
+    let scenes = fmt_get(parsed, "scenes")
+    assert (fmt_get(fmt_at(scenes, 0), "id").as_str() ?? "") == "b"
+    assert (fmt_get(fmt_at(scenes, 1), "id").as_str() ?? "") == "a"
+    assert out.contains("\"unknownA\":true")
+    assert out.contains("\"unknownB\":true")
+    assert out.contains("\"customText\":1")
+    assert out.contains("\"from\":2")
+    let reloaded = decode_composition(out)?
+    assert reloaded.scenes[0].id == "b"
+    assert reloaded.scenes[1].id == "a"
+    assert encode_composition(reloaded).contains("\"unknownA\":true")
+
+    let still = comp.clone()
+    still.scenes[0].source = "references/still.png"
+    let still_out = encode_composition(still)
+    let still_parsed = std.json.Value.parse(still_out)?
+    let layers = fmt_get(fmt_at(fmt_get(still_parsed, "scenes"), 0), "layers")
+    assert (fmt_get(fmt_at(layers, 0), "kind").as_str() ?? "") == "image"
+    assert (fmt_get(fmt_at(layers, 0), "src").as_str() ?? "") == "references/still.png"
+    assert (fmt_get(fmt_at(layers, 1), "id").as_str() ?? "") == "title"
+    assert still_out.contains("\"customText\":1")
+    assert still_out.contains("\"from\":2")
+}
+
+test "replacing a caption id creates a new layer without inheriting old timing" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[{"kind":"text","id":"old","text":"Old","size":20,"color":"#ffffff","x":20,"y":30,"from":5,"until":25,"opacity":0.5,"customText":1},{"kind":"text","id":"keep","text":"Keep","size":20,"color":"#ffffff","x":40,"y":50,"from":1,"until":20,"easing":"easeOut"}]}]}"##
+    let comp = decode_composition(raw)?
+    let edited = comp.clone()
+    edited.scenes[0].captions[0].id = "new"
+    edited.scenes[0].captions[0].text = "New"
+    let out = encode_composition(edited)
+    let parsed = std.json.Value.parse(out)?
+    let layers = fmt_get(fmt_at(fmt_get(parsed, "scenes"), 0), "layers")
+    // Surviving "keep" stays in its original slot; fresh "new" is appended.
+    assert (fmt_get(fmt_at(layers, 0), "id").as_str() ?? "") == "keep"
+    assert (fmt_get(fmt_at(layers, 0), "from").as_u64() ?? 0) == 1
+    assert (fmt_get(fmt_at(layers, 0), "easing").as_str() ?? "") == "easeOut"
+    assert (fmt_get(fmt_at(layers, 1), "id").as_str() ?? "") == "new"
+    assert (fmt_get(fmt_at(layers, 1), "text").as_str() ?? "") == "New"
+    assert fmt_get(fmt_at(layers, 1), "from").is_null()
+    assert fmt_get(fmt_at(layers, 1), "until").is_null()
+    assert fmt_get(fmt_at(layers, 1), "opacity").is_null()
+    assert fmt_get(fmt_at(layers, 1), "customText").is_null()
+}
+
+test "deleting a caption keeps surviving captions in their original slots" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[{"kind":"text","id":"A","text":"A","size":20,"color":"#ffffff","x":20,"y":30},{"kind":"image","id":"cover","src":"references/cover.png","x":160,"y":90,"width":320,"height":180},{"kind":"text","id":"B","text":"B","size":20,"color":"#ffffff","x":40,"y":50,"from":2,"until":25}]}]}"##
+    let comp = decode_composition(raw)?
+    let edited = comp.clone()
+    edited.scenes[0].captions = [edited.scenes[0].captions[1].clone()]
+    let out = encode_composition(edited)
+    let parsed = std.json.Value.parse(out)?
+    let layers = fmt_get(fmt_at(fmt_get(parsed, "scenes"), 0), "layers")
+    assert layers.len() == 2
+    assert (fmt_get(fmt_at(layers, 0), "kind").as_str() ?? "") == "image"
+    assert (fmt_get(fmt_at(layers, 0), "id").as_str() ?? "") == "cover"
+    assert (fmt_get(fmt_at(layers, 1), "kind").as_str() ?? "") == "text"
+    assert (fmt_get(fmt_at(layers, 1), "id").as_str() ?? "") == "B"
+    assert (fmt_get(fmt_at(layers, 1), "from").as_u64() ?? 0) == 2
+    assert (fmt_get(fmt_at(layers, 1), "until").as_u64() ?? 0) == 25
+}
+
+test "normalized main output enforces the 512 KiB limit after projection" {
+    let big_text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let captions: Vec<CaptionLayer> = []
+    let c: u64 = 0
+    while c < 40 {
+        captions.push(CaptionLayer {
+            id: "c-$c",
+            text: big_text.clone(),
+            x: 0.5,
+            y: 0.5,
+            font_size: 4,
+            color: "#ffffff",
+        })
+        c += 1
+    }
+    let scenes: Vec<Scene> = []
+    let s: u64 = 0
+    while s < 20 {
+        scenes.push(Scene {
+            id: "s-$s",
+            frames: 30,
+            source: "",
+            captions: captions.clone(),
+        })
+        s += 1
+    }
+    let comp = Composition { fps: 30, width: 320, height: 180, scenes: scenes, film: .Null }
+    let failed = try {
+        validate_composition(comp)?
+        false
+    } catch {
+        CompositionError.InvalidRange { .. } => true
+        err => fail err
+    }
+    assert failed
+    assert encode_composition(comp).is_empty()
+}

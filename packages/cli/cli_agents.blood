@@ -1,0 +1,167 @@
+namespace cutfac
+
+@derive(Eq, Show)
+pub enum AgentsPlan {
+    Run { json: bool }
+    Usage { message: str }
+}
+
+pub fn agent_state_label(state: str) -> str {
+    match state {
+        "ready" => "ready"
+        "outdated" => "needs an update"
+        "signedOut" => "needs a sign-in"
+        "missing" => "not installed"
+        _ => state.clone()
+    }
+}
+
+/// Lines printed by `cutfac agents`, matching the original layout.
+pub fn format_agent_rows(rows: Vec<cutfac.core.AgentReadiness>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i].clone()
+        let named = if row.version.is_empty() {
+            row.agent.clone()
+        } else {
+            "${row.agent} ${row.version}"
+        }
+        let mark = if row.state == "ready" { "✓" } else { "–" }
+        let base = "  $mark ${pad_end(named, 16)} ${agent_state_label(row.state.clone())}"
+        let line = if row.fix.is_empty() { base } else { "$base: ${row.fix}" }
+        lines.push(move line)
+        i += 1
+    }
+    lines
+}
+
+/// JSON for `cutfac agents --json`: an array of `{agent,state,version?,fix?}` in that order,
+/// omitting empty optional values as the original schema did.
+pub fn agent_rows_json(rows: Vec<cutfac.core.AgentReadiness>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("[")
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i].clone()
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("{\"agent\":")
+        out.push_str(json_quote(row.agent.clone()))
+        out.push_str(",\"state\":")
+        out.push_str(json_quote(row.state.clone()))
+        if !row.version.is_empty() {
+            out.push_str(",\"version\":")
+            out.push_str(json_quote(row.version.clone()))
+        }
+        if !row.fix.is_empty() {
+            out.push_str(",\"fix\":")
+            out.push_str(json_quote(row.fix.clone()))
+        }
+        out.push_str("}")
+        i += 1
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+/// First executable-looking match for `bin` in a colon-separated PATH. Pure lookup; never runs it.
+pub fn find_binary(bin: str, path_env: str) -> Option<str> needs { std.sys.Fs } {
+    let dirs = path_env.split(":")
+    let i: u64 = 0
+    while i < dirs.len() {
+        let dir = dirs[i].trim().clone()
+        if !dir.is_empty() {
+            let candidate = if dir == "/" {
+                "/$bin".clone()
+            } else {
+                "$dir/$bin".clone()
+            }
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate.clone()))?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match st_opt {
+                .Some(st) => {
+                    if st.kind == std.sys.FileKind.File {
+                        let exec_ok = st.mode == 0 || (st.mode & 0o111) != 0
+                        if exec_ok {
+                            return .Some(candidate)
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Check each agent CLI found on PATH through core's version-only readiness probe. Core runs
+/// only `--version`; it never starts a model turn or checks an account.
+pub fn check_agents() -> Vec<cutfac.core.AgentReadiness> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let path_env = match std.sys.Env.var("PATH") {
+        .Some(v) => v
+        .None => ""
+    }
+    let agents: Vec<cutfac.core.AgentName> = [
+        cutfac.core.AgentName.Claude,
+        cutfac.core.AgentName.Codex,
+        cutfac.core.AgentName.OpenCode,
+        cutfac.core.AgentName.Antigravity,
+    ]
+    let rows: Vec<cutfac.core.AgentReadiness> = []
+    let i: u64 = 0
+    while i < agents.len() {
+        let agent = agents[i]
+        let program = match find_binary(agent.binary(), path_env) {
+            .Some(found) => found
+            .None => ""
+        }
+        rows.push(cutfac.core.check_agent_program(agent, program))
+        i += 1
+    }
+    rows
+}
+
+pub fn plan_agents(args: Vec<str>) -> AgentsPlan {
+    let spec = OptSpec { value_flags: [], bool_flags: ["--json"] }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return AgentsPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 0 {
+        return AgentsPlan.Usage { message: "unexpected argument" }
+    }
+    AgentsPlan.Run { json: parsed.has("--json") }
+}
+
+/// `cutfac agents [--json]` — readiness of known agent CLIs; needs no workspace.
+pub fn cmd_agents(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("agents"))
+        return 0
+    }
+    match plan_agents(args) {
+        .Usage { message } => usage_error("agents", message)
+        .Run { json } => {
+            let rows = check_agents()
+            if json {
+                if print_line(agent_rows_json(rows)) { 0 } else { 1 }
+            } else {
+                let lines = format_agent_rows(rows)
+                let i: u64 = 0
+                while i < lines.len() {
+                    if !print_line(lines[i].clone()) {
+                        return 1
+                    }
+                    i += 1
+                }
+                0
+            }
+        }
+    }
+}

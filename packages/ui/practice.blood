@@ -1,0 +1,241 @@
+namespace cutfac.ui
+
+// The first-run window and the Desktop → Setup panel use the same catalog and
+// selection rules. Only the explicit Create action authorizes a single copy.
+struct PracticePicker {
+    open: bool = false
+    lang: str = ""
+    samples: Vec<cutfac.core.Sample> = []
+    selected: str = ""
+    pending: bool = false
+    error_text: str = ""
+}
+
+enum PracticeMsg {
+    Browse
+    Pick(str, str)
+    Create(str, str)
+    Back
+}
+
+priv fn practice_executable() -> str needs { std.sys.Fs, cutfac.desktop.DesktopHost }
+    fails { cutfac.core.WorkspaceError } {
+    let pool = cutfac.desktop.HostNative.push()
+    defer cutfac.desktop.HostNative.pop(pool)
+    let bundle = cutfac.desktop.HostNative.bundle(cutfac.desktop.HostNative.bundle_class())
+    let root = cutfac.desktop.HostNative.utf8(cutfac.desktop.HostNative.path(bundle)) ?? ""
+    let path = cutfac.desktop.HostNative.utf8(cutfac.desktop.HostNative.executable(bundle)) ?? ""
+    if !path.starts_with("/") || (std.text.lower(root).ends_with(".app") && path != "$root/Contents/MacOS/cutfac") {
+        fail .InvalidConfig { message: "Could not locate the Cutfac executable." }
+    }
+    // macOS may report a temporary executable via /var or /tmp. Accept only
+    // the exact system alias, never a linked app, resource root, or ancestor.
+    if path.starts_with("/var/") || path.starts_with("/tmp/") {
+        let canonical = std.sys.Fs.resolve(path) ?? ""
+        if canonical == "/private$path" { return canonical }
+    }
+    path
+}
+
+priv fn practice_unavailable(ko: bool) -> str {
+    tr(ko,
+        "The sample files are missing or could not be verified. Reinstall Cutfac with its samples, then retry.",
+        "샘플 파일이 없거나 확인할 수 없습니다. 샘플이 포함된 Cutfac을 다시 설치한 뒤 재시도하세요.",
+    )
+}
+
+priv fn practice_browse(mut picker: PracticePicker, ko: bool) needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    let lang = if ko { "ko" } else { "en" }
+    picker = PracticePicker { open: true, lang: lang.clone() }
+    picker.samples = try {
+        cutfac.core.list_samples_at(practice_executable()?, lang)?
+    } catch {
+        err => {
+            picker.error_text = "${practice_unavailable(ko)} ${describe_workspace_error(err)}"
+            return
+        }
+    }
+    if picker.samples.is_empty() {
+        picker.error_text = practice_unavailable(ko)
+    }
+}
+
+priv fn practice_title(picker: PracticePicker, id: str) -> str {
+    for sample in picker.samples {
+        if sample.id == id { return sample.title.trim().clone() }
+    }
+    ""
+}
+
+priv fn on_practice(mut picker: PracticePicker, ko: bool, move msg: PracticeMsg)
+    needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    if msg is .Back {
+        picker = PracticePicker {}
+        return
+    }
+    if picker.pending { return }
+    match move msg {
+        .Browse => practice_browse(mut picker, ko)
+        .Pick(id, lang) => {
+            if picker.open && picker.lang == lang && !practice_title(picker, id).is_empty() {
+                picker.selected = id
+                picker.error_text = ""
+            }
+        }
+        .Create(id, lang) => {
+            if picker.open && picker.lang == lang && picker.selected == id && !id.is_empty() {
+                picker.pending = true
+                picker.error_text = ""
+            }
+        }
+        .Back => ()
+    }
+}
+
+// Never persist or accept a resource path from the workspace, profile or UI.
+// Consume the request before any I/O, including the first-run profile commit.
+priv fn practice_prepare(mut picker: PracticePicker, ko: bool) -> Option<cutfac.core.PreparedSample>
+    needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    if !picker.open || !picker.pending { return .None }
+    picker.pending = false
+    let lang = if ko { "ko" } else { "en" }
+    let id = picker.selected.clone()
+    if picker.lang != lang || practice_title(picker, id).is_empty() {
+        practice_browse(mut picker, ko)
+        return .None
+    }
+    try {
+        .Some(cutfac.core.prepare_sample(practice_executable()?, id, lang)?)
+    } catch {
+        err => {
+            picker.error_text = "${practice_unavailable(ko)} ${describe_workspace_error(err)}"
+            .None
+        }
+    }
+}
+
+priv fn practice_install(
+    ws: cutfac.core.Workspace, mut picker: PracticePicker, prepared: cutfac.core.PreparedSample,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = picker.selected.clone()
+    let title = practice_title(picker, id)
+    let ko = picker.lang == "ko"
+    let (item_id, _) = try {
+        cutfac.desktop.create_practice_item(ws, title, id, prepared)?
+    } catch {
+        err => {
+            let detail = describe_workspace_error(err)
+            picker.error_text = if detail.contains("free version") {
+                tr(ko,
+                    "You've reached the free video limit. Open an existing video or check Desktop → Plan.",
+                    "무료 영상 한도에 도달했습니다. 기존 영상을 열거나 데스크톱 → 요금제를 확인하세요.",
+                )
+            } else {
+                tr(ko,
+                    "Could not create the sample. Check workspace access and available space, then retry. $detail",
+                    "샘플을 만들지 못했습니다. 작업공간 접근 권한과 여유 공간을 확인한 뒤 다시 시도하세요. $detail",
+                )
+            }
+            return .None
+        }
+    }
+    .Some(item_id)
+}
+
+priv fn practice_open(ws: cutfac.core.Workspace, mut s: StudioState, item_id: str) needs { std.sys.Fs } {
+    refresh_studio(ws, mut s, item_id)
+    s.playing = false
+    if s.selected_id() != item_id || s.selected_doc.is_none() || s.media.is_empty() {
+        s.active_tab = .Board
+        s.status_banner = tr(s.ko,
+            "Sample created ($item_id). Refresh the board to open it.",
+            "샘플을 만들었습니다($item_id). 보드를 새로고침한 뒤 열어 주세요.",
+        )
+        return
+    }
+    s.active_tab = .Editor
+    if s.platform.profile.workspace == ws.root {
+        s.platform.profile.page = studio_page(s)
+    }
+    s.status_banner = tr(s.ko, "Practice video · $item_id", "연습용 영상 · $item_id")
+}
+
+priv fn practice_setup_copy(mut s: PlatformSetupState, mut cmds: ui.Cmds<PlatformSetupMsg>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let ko = platform_setup_ko(s)
+    let .Some(prepared) = practice_prepare(mut s.practice, ko) else { return }
+    let skip = platform_setup_step(s) == "welcome"
+    let .Some(ws) = platform_setup_finish(mut s, skip) else { return }
+    // Setup has committed. If installation fails, keep a way into this exact
+    // workspace; do not run setup again or silently retry a counted operation.
+    let .Some(id) = practice_install(ws, mut s.practice, prepared) else {
+        s.error_text = s.practice.error_text.clone()
+        s.practice = PracticePicker {}
+        return
+    }
+    s.profile.page = "#/item/${cutfac.core.encode_uri_component(id)}"
+    s.done = true
+    cmds.quit()
+}
+
+priv fn practice_panel_copy(ws: cutfac.core.Workspace, mut s: StudioState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let ko = s.ko
+    let .Some(prepared) = practice_prepare(mut s.platform.practice, ko) else { return }
+    let .Some(id) = practice_install(ws, mut s.platform.practice, prepared) else { return }
+    remember_editor(mut s)
+    close_platform(mut s)
+    practice_open(ws, mut s, id)
+}
+
+priv fn practice_style(ko: bool, id: str) -> str {
+    match id {
+        "bold" => tr(ko, "Bold · kinetic type", "강렬한 타이포그래피")
+        "calm" => tr(ko, "Calm · collection", "차분한 컬렉션 소개")
+        "playful" => tr(ko, "Playful · app features", "경쾌한 앱 기능 소개")
+        _ => id.clone()
+    }
+}
+
+priv fn draw_practice<Msg>(
+    picker: PracticePicker, ko: bool, skip_setup: bool, mut v: ui.View<Msg>, send: |move PracticeMsg| -> Msg,
+) {
+    if !picker.open {
+        platform_setup_button(mut v, "practice-browse", tr(ko, "Try a sample", "샘플로 연습하기"), send(.Browse), false)
+        return
+    }
+    let heading = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(studio_ink()) })
+    let body = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(studio_muted()) })
+    v.text("practice-heading", tr(ko, "Choose a practice video", "연습할 영상을 선택하세요"), heading)
+    if skip_setup {
+        v.text("practice-skip", tr(ko,
+            "Opening a copy skips setup and saves the video in your library.",
+            "복사본을 열면 초기 설정을 건너뛰고 라이브러리에 영상을 저장합니다.",
+        ), body)
+    }
+    v.text("practice-terms", tr(ko,
+        "The first practice copy on this Mac is free. Each later copy counts as a new video.",
+        "이 Mac에서 처음 만드는 연습용 복사본은 무료입니다. 다음 복사본부터는 새 영상으로 집계됩니다.",
+    ), body)
+    if !picker.error_text.is_empty() {
+        let danger = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(studio_danger()) })
+        v.text("practice-error", picker.error_text, danger)
+        platform_setup_button(mut v, "practice-retry", tr(ko, "Reload samples", "샘플 다시 불러오기"), send(.Browse), false)
+    }
+    if picker.pending {
+        v.text("practice-loading", tr(ko, "Verifying and copying the sample…", "샘플을 확인하고 복사하는 중…"), heading)
+    } else {
+        for sample in picker.samples {
+            let id = sample.id.clone()
+            let title = sample.title.clone()
+            let style = practice_style(ko, id)
+            let label = platform_setup_marked(picker.selected == id, "$title   ·   $style")
+            platform_setup_button(mut v, "practice-$id", label, send(.Pick(id, picker.lang.clone())), false)
+        }
+        if !picker.selected.is_empty() {
+            platform_setup_button(mut v, "practice-create", tr(ko, "Create and open copy", "복사본 만들고 열기"),
+                send(.Create(picker.selected.clone(), picker.lang.clone())), true)
+        }
+    }
+    platform_setup_button(mut v, "practice-back", tr(ko, "Cancel", "취소"), send(.Back), false)
+}

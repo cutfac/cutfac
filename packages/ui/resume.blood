@@ -1,0 +1,521 @@
+namespace cutfac.ui
+
+/// Version of the per-item editor resume envelope stored beside the main v1 editors file.
+pub const RESUME_VERSION: u64 = 1u64
+/// Only this many most recently remembered editor views survive in memory and on disk.
+pub const RESUME_RECENT_LIMIT: u64 = 48u64
+/// Unset range sentinel in StudioState (`range_start`, `range_end`).
+pub const RESUME_UNSET_RANGE: f64 = -1.0
+/// Bounded read/write size for the separate resume record.
+pub const RESUME_MAX_BYTES: u64 = 8_388_608u64
+
+/// One remembered item view. Identity is workspace + item id + item creation stamp so a deleted
+/// and recreated item with the same id never inherits the old item's position or selection.
+/// No draft text, requests, handles or agent state belong here.
+@derive(Eq, Show, std.Json)
+pub struct EditorResume {
+    pub workspace: str = ""
+    pub id: str = ""
+    pub created: str = ""
+    pub media: str = ""
+    /// Shell's checked size/mtime signature. Legacy unsigned media views are not restorable.
+    pub media_sig: str = ""
+    pub playhead: f64 = 0.0
+    pub range_start: f64 = RESUME_UNSET_RANGE
+    pub range_end: f64 = RESUME_UNSET_RANGE
+    pub region_rect: Option<cutfac.core.Region> = .None
+}
+
+/// Persisted envelope for the separate resume record. `workspace` must match the open workspace
+/// root before any entry is used.
+@derive(Eq, Show, std.Json)
+pub struct ResumeEnvelope {
+    pub version: u64 = RESUME_VERSION
+    pub workspace: str = ""
+    pub items: Vec<EditorResume> = []
+}
+
+/// In-memory recent views owned by StudioState.
+pub struct ResumeState {
+    pub items: Vec<EditorResume> = []
+    pub loaded: bool = false
+    pub loaded_workspace: str = ""
+    pub loaded_profile_dir: str = ""
+    /// A failed or unsupported persisted read must never be overwritten.
+    pub read_blocked: bool = false
+}
+
+priv fn resume_clean_root(path: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47 {
+        end -= 1u64
+    }
+    path[0..end].clone()
+}
+
+pub fn resume_same_workspace(a: str, b: str) -> bool {
+    let ca = resume_clean_root(a)
+    let cb = resume_clean_root(b)
+    !ca.is_empty() && ca == cb
+}
+
+/// True when the profile is an attached app-owned directory (absolute, not filesystem root) and
+/// its workspace matches the open workspace. Empty/default profiles (tests, unattached launch)
+/// fail closed and neither read nor write persisted editors.
+pub fn resume_profile_usable(profile: cutfac.desktop.Profile, workspace_root: str) -> bool {
+    if workspace_root.is_empty() || profile.workspace.is_empty() {
+        return false
+    }
+    let dir = resume_clean_root(profile.dir)
+    if dir.len() < 2u64 || !dir.starts_with("/") || dir.contains("\0") ||
+        dir.contains("/../") || dir.ends_with("/..") || dir.ends_with("/.") ||
+        dir.contains("/./") {
+        return false
+    }
+    resume_same_workspace(profile.workspace, workspace_root)
+}
+
+/// A nested item id such as `story/city` or a Korean id is valid when every segment is a plain
+/// non-empty name (no traversal, absolute path, backslash or NUL).
+pub fn resume_id_safe(id: str) -> bool {
+    if id.is_empty() || id.starts_with("/") || id.contains("\\") || id.contains("\0") {
+        return false
+    }
+    let parts = id.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Item-relative media path safety: nested Korean/format paths are allowed, but no absolute path,
+/// backslash, NUL or dot/empty segments.
+pub fn resume_media_safe(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") || rel.contains("\0") {
+        return false
+    }
+    let parts = rel.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == ".." || seg == "." {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// A remembered media path is valid only when it is safe and still present in the item's media.
+pub fn resume_media_available(media: str, media_files: Vec<str>) -> bool {
+    if !resume_media_safe(media) {
+        return false
+    }
+    let i: u64 = 0
+    while i < media_files.len() {
+        if media_files[i] == media {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn normalize_resume_playhead(playhead: f64, duration: f64) -> f64 {
+    if !std.f64.is_finite(playhead) {
+        return 0.0
+    }
+    let value = if playhead <= 0.0 { 0.0 } else { playhead }
+    if std.f64.is_finite(duration) && duration > 0.0 && value > duration {
+        duration
+    } else {
+        value
+    }
+}
+
+/// Ranges are either a valid ordered selection within the known duration or the unset sentinel.
+pub fn normalize_resume_range(start: f64, end: f64, duration: f64) -> (f64, f64) {
+    if !std.f64.is_finite(start) || !std.f64.is_finite(end) {
+        return (RESUME_UNSET_RANGE, RESUME_UNSET_RANGE)
+    }
+    if start < 0.0 || end <= start {
+        return (RESUME_UNSET_RANGE, RESUME_UNSET_RANGE)
+    }
+    let lo = start
+    let hi = end
+    let c_lo = lo
+    let c_hi = hi
+    if std.f64.is_finite(duration) && duration > 0.0 {
+        if c_lo > duration {
+            c_lo = duration
+        }
+        if c_hi > duration {
+            c_hi = duration
+        }
+    }
+    if c_lo < 0.0 || c_hi <= c_lo {
+        return (RESUME_UNSET_RANGE, RESUME_UNSET_RANGE)
+    }
+    (c_lo, c_hi)
+}
+
+/// Clamp a normalized region into the frame and valid time. Rejects non-finite, non-positive or
+/// unrecoverable boxes instead of persisting or restoring them.
+pub fn normalize_resume_region(
+    input: Option<cutfac.core.Region>,
+    duration: f64,
+) -> Option<cutfac.core.Region> {
+    let .Some(r) = input else { return .None }
+    if !std.f64.is_finite(r.x) || !std.f64.is_finite(r.y) || !std.f64.is_finite(r.w) ||
+        !std.f64.is_finite(r.h) || !std.f64.is_finite(r.at) {
+        return .None
+    }
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return .None
+    }
+    let x = std.f64.clamp(r.x, 0.0, 1.0)
+    let y = std.f64.clamp(r.y, 0.0, 1.0)
+    let w = std.f64.clamp(r.w, 0.0, 1.0)
+    let h = std.f64.clamp(r.h, 0.0, 1.0)
+    if x + w > 1.0 {
+        w = 1.0 - x
+    }
+    if y + h > 1.0 {
+        h = 1.0 - y
+    }
+    if w <= 0.0 || h <= 0.0 {
+        return .None
+    }
+    let at = if r.at < 0.0 { 0.0 } else { r.at }
+    if std.f64.is_finite(duration) && duration > 0.0 && at > duration {
+        at = duration
+    }
+    let out = cutfac.core.Region { x, y, w, h, at }
+    if out.is_valid() { .Some(out) } else { .None }
+}
+
+/// Separate app-owned record beside the main v1 editors file. The main `<fileKey>.json` envelope
+/// (including unknown fields and older drafts) is never read or rewritten here.
+priv fn resume_record_dir(profile: cutfac.desktop.Profile) -> str {
+    std.path.join(resume_clean_root(profile.dir), "editors")
+}
+
+pub fn resume_record_name(workspace_root: str) -> str {
+    "resume-${cutfac.core.file_key(resume_clean_root(workspace_root))}.json"
+}
+
+priv fn resume_contains_id(items: Vec<EditorResume>, id: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn resume_sanitize_entry(raw: EditorResume, workspace_root: str) -> Option<EditorResume> {
+    if !resume_id_safe(raw.id) || !resume_same_workspace(raw.workspace, workspace_root) {
+        return .None
+    }
+    if !raw.media.is_empty() && !resume_media_safe(raw.media) {
+        return .None
+    }
+    let playhead = normalize_resume_playhead(raw.playhead, 0.0)
+    let (range_start, range_end) = normalize_resume_range(raw.range_start, raw.range_end, 0.0)
+    let region_rect = normalize_resume_region(raw.region_rect, 0.0)
+    .Some(EditorResume {
+        workspace: workspace_root.clone()
+        id: raw.id.clone()
+        created: raw.created.clone()
+        media: raw.media.clone()
+        media_sig: raw.media_sig.clone()
+        playhead
+        range_start
+        range_end
+        region_rect
+    })
+}
+
+/// `.None` means the stored record is unsupported/corrupt for this workspace and must not be
+/// overwritten. `.Some(items)` is a valid v1 record (possibly empty).
+priv fn resume_decode(raw: str, workspace_root: str) -> Option<Vec<EditorResume>> {
+    if raw.is_empty() {
+        return .Some([])
+    }
+    let decoded: Option<ResumeEnvelope> = try {
+        .Some(std.json.decode<ResumeEnvelope>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(env) = decoded else { return .None }
+    if env.version != RESUME_VERSION {
+        return .None
+    }
+    if !resume_same_workspace(env.workspace, workspace_root) {
+        return .None
+    }
+    let out: Vec<EditorResume> = []
+    let i: u64 = 0
+    while i < env.items.len() && out.len() < RESUME_RECENT_LIMIT {
+        let maybe = resume_sanitize_entry(env.items[i].clone(), workspace_root)
+        if maybe is .Some(clean) {
+            if !resume_contains_id(out, clean.id) {
+                out.push(move clean)
+            }
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Read the separate resume record only for an attached matching profile. The boolean is true
+/// when the read failed or the record was unsupported, which blocks overwriting it.
+priv fn resume_read_disk(s: StudioState) -> (Vec<EditorResume>, bool) needs { std.sys.Fs } {
+    let root = s.workspace_root.clone()
+    let profile = s.platform.profile.clone()
+    if !resume_profile_usable(profile, root) {
+        return ([], false)
+    }
+    let dir = resume_record_dir(profile)
+    let name = resume_record_name(root)
+    let raw: Option<str> = try {
+        .Some(cutfac.desktop.read_record(dir, name, RESUME_MAX_BYTES)?)
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => .Some("")
+        cutfac.core.WorkspaceError.InvalidConfig { .. }
+        | cutfac.core.WorkspaceError.Io { .. }
+        | cutfac.core.WorkspaceError.PathEscape { .. } => .None
+    }
+    let .Some(text) = raw else { return ([], true) }
+    if text.is_empty() {
+        return ([], false)
+    }
+    match resume_decode(text, root) {
+        .Some(items) => (move items, false)
+        .None => ([], true)
+    }
+}
+
+priv fn resume_ensure_loaded(mut s: StudioState) needs { std.sys.Fs } {
+    let root = s.workspace_root.clone()
+    if root.is_empty() {
+        return
+    }
+    let profile = s.platform.profile.clone()
+    let profile_key = if resume_profile_usable(profile, root) {
+        resume_clean_root(profile.dir)
+    } else {
+        ""
+    }
+    let same_workspace = s.resume.loaded && resume_same_workspace(s.resume.loaded_workspace, root)
+    if same_workspace && s.resume.loaded_profile_dir == profile_key {
+        return
+    }
+
+    let (disk, blocked) = resume_read_disk(s)
+    s.resume.read_blocked = blocked
+    if blocked {
+        s.status_banner = tr(
+            s.ko,
+            "Couldn't load editor session.",
+            "에디터 세션을 불러오지 못했습니다.",
+        )
+    }
+
+    let merged: Vec<EditorResume> = []
+    // Keep in-memory views (they may be newer than disk). Entries from another workspace never
+    // match `root`, so this also prevents cross-workspace bleed on a reused state object.
+    let i: u64 = 0
+    while i < s.resume.items.len() && merged.len() < RESUME_RECENT_LIMIT {
+        let old = s.resume.items[i].clone()
+        if resume_same_workspace(old.workspace, root) && resume_id_safe(old.id) &&
+            !resume_contains_id(merged, old.id) {
+            merged.push(move old)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0
+    while j < disk.len() && merged.len() < RESUME_RECENT_LIMIT {
+        let entry = disk[j].clone()
+        if !resume_contains_id(merged, entry.id) {
+            merged.push(move entry)
+        }
+        j += 1u64
+    }
+    s.resume.items = move merged
+    s.resume.loaded = true
+    s.resume.loaded_workspace = root
+    s.resume.loaded_profile_dir = move profile_key
+}
+
+/// Capture the current item's editor selection before leaving it, keep at most 48 recent views in
+/// `ResumeState`, and persist the envelope in the separate resume record when the profile is
+/// attached and matches the open workspace. Never stores chat drafts, requests, handles or agent
+/// state, and never overwrites a failed/unsupported persisted read.
+pub fn remember_editor(mut s: StudioState) needs { std.sys.Fs } {
+    let root = s.workspace_root.clone()
+    if root.is_empty() {
+        return
+    }
+    let id = s.selected_id()
+    if !resume_id_safe(id) {
+        return
+    }
+    let .Some(doc) = s.selected_doc.clone() else { return }
+    let created = doc.created.clone()
+    // Never re-stat on capture: an external replacement may already have happened while
+    // this selection still belongs to the version the user saw.
+    // Only path_signature's regular-file variant is usable, never a failed stat or directory.
+    let signed = resume_media_available(s.media, s.media_files) &&
+        s.media_sig_name == s.media && s.media_sig.starts_with("f")
+    resume_ensure_loaded(mut s)
+
+    let next: Vec<EditorResume> = []
+    if signed || (s.media.is_empty() && s.media_files.is_empty()) {
+        let (range_start, range_end) = normalize_resume_range(s.range_start, s.range_end, s.duration)
+        next.push(EditorResume {
+            workspace: root.clone()
+            id: id.clone()
+            created
+            media: s.media.clone()
+            media_sig: if signed { s.media_sig.clone() } else { "" }
+            playhead: normalize_resume_playhead(s.playhead, s.duration)
+            range_start
+            range_end
+            region_rect: normalize_resume_region(s.region, s.duration)
+        })
+    }
+    let i: u64 = 0
+    while i < s.resume.items.len() && next.len() < RESUME_RECENT_LIMIT {
+        let old = s.resume.items[i].clone()
+        if resume_same_workspace(old.workspace, root) && old.id != id &&
+            !resume_contains_id(next, old.id) {
+            next.push(move old)
+        }
+        i += 1u64
+    }
+    s.resume.items = move next
+
+    let profile = s.platform.profile.clone()
+    let usable = resume_profile_usable(profile, root)
+    if usable && !s.resume.read_blocked {
+        let env = ResumeEnvelope {
+            version: RESUME_VERSION
+            workspace: root.clone()
+            items: s.resume.items.clone()
+        }
+        let encoded = std.json.encode(env)
+        let dir = resume_record_dir(profile)
+        let name = resume_record_name(root)
+        let saved = try {
+            cutfac.desktop.write_record(dir, name, encoded)?
+            true
+        } catch {
+            cutfac.core.WorkspaceError.NotFound { .. }
+            | cutfac.core.WorkspaceError.InvalidConfig { .. }
+            | cutfac.core.WorkspaceError.Io { .. }
+            | cutfac.core.WorkspaceError.PathEscape { .. } => false
+        }
+        if !saved {
+            s.status_banner = tr(
+                s.ko,
+                "Couldn't save editor session.",
+                "에디터 세션을 저장하지 못했습니다.",
+            )
+        }
+    }
+}
+
+/// The shell has already checked the initial media. For another choice, use the workspace's
+/// configured items directory without open_workspace's ancestor search or legacy migrations.
+priv fn resume_media_matches(s: StudioState, entry: EditorResume) -> bool needs { std.sys.Fs } {
+    if entry.media.is_empty() {
+        return s.media.is_empty() && s.media_files.is_empty() && entry.media_sig.is_empty()
+    }
+    if !entry.media_sig.starts_with("f") || !resume_media_available(entry.media, s.media_files) {
+        return false
+    }
+    if entry.media == s.media {
+        return s.media_sig_name == entry.media && s.media_sig == entry.media_sig
+    }
+    let probe = cutfac.core.Workspace {
+        root: s.workspace_root.clone()
+        config: cutfac.core.WorkspaceConfig { name: "" }
+    }
+    try {
+        let config = cutfac.core.parse_workspace_config(probe.read_text(cutfac.core.CONFIG_FILE)?)?
+        let ws = cutfac.core.Workspace { root: s.workspace_root.clone(), config }
+        media_signature(ws, s.selected_id(), entry.media) == entry.media_sig
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. }
+        | cutfac.core.WorkspaceError.InvalidConfig { .. }
+        | cutfac.core.WorkspaceError.Io { .. }
+        | cutfac.core.WorkspaceError.PathEscape { .. } => false
+    }
+}
+
+/// Restore the matching remembered view for the currently selected item. Always leaves playback
+/// paused, never writes persistence or starts requests, and restores selection/position/range/
+/// region only when the saved media signature matches (or both sides have no media). Media gone or
+/// changed leaves the fresh item state untouched.
+pub fn restore_editor(mut s: StudioState) needs { std.sys.Fs } {
+    s.playing = false
+    let root = s.workspace_root.clone()
+    if root.is_empty() {
+        return
+    }
+    let id = s.selected_id()
+    if !resume_id_safe(id) {
+        return
+    }
+    let .Some(doc) = s.selected_doc.clone() else { return }
+    let created = doc.created.clone()
+
+    resume_ensure_loaded(mut s)
+
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.resume.items.len() {
+        let e = s.resume.items[i].clone()
+        if resume_same_workspace(e.workspace, root) && e.id == id && e.created == created {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(at) = found else { return }
+    let entry = s.resume.items[at].clone()
+
+    if !resume_media_matches(s, entry) {
+        return
+    }
+
+    if entry.media != s.media {
+        // The default file's duration must not clip a longer alternate.
+        s.duration = 0.0
+        s.media = entry.media.clone()
+        s.media_sig_name = entry.media.clone()
+        s.media_sig = entry.media_sig.clone()
+    }
+    s.playhead = normalize_resume_playhead(entry.playhead, s.duration)
+    let (range_start, range_end) = normalize_resume_range(
+        entry.range_start,
+        entry.range_end,
+        s.duration,
+    )
+    s.range_start = range_start
+    s.range_end = range_end
+    s.region = normalize_resume_region(entry.region_rect, s.duration)
+    s.playing = false
+    s.seek_serial += 1u64
+}

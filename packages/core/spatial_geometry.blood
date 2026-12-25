@@ -1,0 +1,355 @@
+namespace cutfac.core
+
+// Pre-tessellated primitive geometry matching the web GPU asset path
+// (`gpu-scene3d-assets.ts` at 680c47787e): THREE.BoxGeometry(sx, sy, sz),
+// THREE.SphereGeometry(0.5, 32, 24).scale(sx, sy, sz),
+// THREE.CylinderGeometry(0.5, 0.5, 1, 32).scale(sx, sy, sz),
+// THREE.TorusGeometry(sx * 0.35, max(0.02, sy * 0.14), 24, 48) and
+// THREE.PlaneGeometry(sx, sy), including vertex order, UVs and CCW winding.
+
+const SG_PI: f64 = 3.141_592_653_589_793
+const SG_TAU: f64 = 6.283_185_307_179_586
+
+fn sg_axis(axis: u64, value: f64) -> SpV {
+    if axis == 0 {
+        SpV { x: value, y: 0.0, z: 0.0 }
+    } else if axis == 1 {
+        SpV { x: 0.0, y: value, z: 0.0 }
+    } else {
+        SpV { x: 0.0, y: 0.0, z: value }
+    }
+}
+
+/// Applies the inverse-transpose of a diagonal scale to a normal and normalizes,
+/// matching BufferGeometry.applyMatrix4 / Matrix3.getNormalMatrix.
+fn sg_scale_normal(n: SpV, sx: f64, sy: f64, sz: f64) -> SpV {
+    let x = if sx == 0.0 { 0.0 } else { n.x / sx }
+    let y = if sy == 0.0 { 0.0 } else { n.y / sy }
+    let z = if sz == 0.0 { 0.0 } else { n.z / sz }
+    sp_norm(SpV { x, y, z })
+}
+
+fn sg_box_face(
+    mut vertices: Vec<SpVertex>,
+    mut indices: Vec<u64>,
+    u_axis: u64,
+    v_axis: u64,
+    w_axis: u64,
+    udir: f64,
+    vdir: f64,
+    width: f64,
+    height: f64,
+    depth: f64
+) {
+    let base = vertices.len()
+    let u0 = -(width * 0.5) * udir
+    let u1 = (width * 0.5) * udir
+    let v0 = -(height * 0.5) * vdir
+    let v1 = (height * 0.5) * vdir
+    let w = depth * 0.5
+    let wu = sg_axis(u_axis, 1.0)
+    let wv = sg_axis(v_axis, 1.0)
+    let ww = sg_axis(w_axis, 1.0)
+    let p0 = sp_add(sp_add(sp_scale(wu, u0), sp_scale(wv, v0)), sp_scale(ww, w))
+    let p1 = sp_add(sp_add(sp_scale(wu, u1), sp_scale(wv, v0)), sp_scale(ww, w))
+    let p2 = sp_add(sp_add(sp_scale(wu, u0), sp_scale(wv, v1)), sp_scale(ww, w))
+    let p3 = sp_add(sp_add(sp_scale(wu, u1), sp_scale(wv, v1)), sp_scale(ww, w))
+    let nsign = if depth > 0.0 { 1.0 } else { -1.0 }
+    let n = sp_scale(ww, nsign)
+    vertices.push(SpVertex { p: p0, n, u: 0.0, v: 1.0 })
+    vertices.push(SpVertex { p: p1, n, u: 1.0, v: 1.0 })
+    vertices.push(SpVertex { p: p2, n, u: 0.0, v: 0.0 })
+    vertices.push(SpVertex { p: p3, n, u: 1.0, v: 0.0 })
+    indices.push(base)
+    indices.push(base + 2)
+    indices.push(base + 1)
+    indices.push(base + 2)
+    indices.push(base + 3)
+    indices.push(base + 1)
+}
+
+fn sg_box(obj: SpObject) -> SpMesh {
+    let sx = obj.size.x
+    let sy = obj.size.y
+    let sz = obj.size.z
+    let vertices: Vec<SpVertex> = Vec.with_capacity<SpVertex>(24)
+    let indices: Vec<u64> = Vec.with_capacity<u64>(36)
+    sg_box_face(mut vertices, mut indices, 2, 1, 0, -1.0, -1.0, sz, sy, sx)
+    sg_box_face(mut vertices, mut indices, 2, 1, 0, 1.0, -1.0, sz, sy, -sx)
+    sg_box_face(mut vertices, mut indices, 0, 2, 1, 1.0, 1.0, sx, sz, sy)
+    sg_box_face(mut vertices, mut indices, 0, 2, 1, 1.0, -1.0, sx, sz, -sy)
+    sg_box_face(mut vertices, mut indices, 0, 1, 2, 1.0, -1.0, sx, sy, sz)
+    sg_box_face(mut vertices, mut indices, 0, 1, 2, -1.0, -1.0, sx, sy, -sz)
+    SpMesh { vertices, indices, mat: obj.mat }
+}
+
+fn sg_sphere(obj: SpObject) -> SpMesh {
+    let sx = obj.size.x
+    let sy = obj.size.y
+    let sz = obj.size.z
+    let width_segments: u64 = 32
+    let height_segments: u64 = 24
+    let radius = 0.5
+    let stride = width_segments + 1
+    let vertices: Vec<SpVertex> = Vec.with_capacity<SpVertex>((height_segments + 1) * stride)
+    let indices: Vec<u64> = Vec.with_capacity<u64>(height_segments * width_segments * 6)
+    let iy: u64 = 0
+    while iy <= height_segments {
+        let v = iy.to_f64() / height_segments.to_f64()
+        let theta = v * SG_PI
+        let y = radius * std.f64.cos(theta)
+        let ring_sq = radius * radius - y * y
+        let ring = if ring_sq > 0.0 { std.f64.sqrt(ring_sq) } else { 0.0 }
+        let u_offset = if iy == 0 {
+            0.5 / width_segments.to_f64()
+        } else if iy == height_segments {
+            -0.5 / width_segments.to_f64()
+        } else {
+            0.0
+        }
+        let ix: u64 = 0
+        while ix <= width_segments {
+            let u = ix.to_f64() / width_segments.to_f64()
+            let phi = u * SG_TAU
+            let local = sp_v(-ring * std.f64.cos(phi), y, ring * std.f64.sin(phi))
+            let local_n = sp_norm(local)
+            let p = sp_v(local.x * sx, local.y * sy, local.z * sz)
+            let n = sg_scale_normal(local_n, sx, sy, sz)
+            vertices.push(SpVertex { p, n, u: u + u_offset, v: 1.0 - v })
+            ix += 1
+        }
+        iy += 1
+    }
+    let iy: u64 = 0
+    while iy < height_segments {
+        let ix: u64 = 0
+        while ix < width_segments {
+            let a = iy * stride + ix + 1
+            let b = iy * stride + ix
+            let c = (iy + 1) * stride + ix
+            let d = (iy + 1) * stride + ix + 1
+            if iy != 0 {
+                indices.push(a)
+                indices.push(b)
+                indices.push(d)
+            }
+            if iy != height_segments - 1 {
+                indices.push(b)
+                indices.push(c)
+                indices.push(d)
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+    SpMesh { vertices, indices, mat: obj.mat }
+}
+
+fn sg_cylinder_cap(
+    mut vertices: Vec<SpVertex>,
+    mut indices: Vec<u64>,
+    top: bool,
+    radial: u64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    half_height: f64,
+    radius: f64
+) {
+    let sign = if top { 1.0 } else { -1.0 }
+    let center_start = vertices.len()
+    let center_local_n = sp_v(0.0, sign, 0.0)
+    let center_n = sg_scale_normal(center_local_n, sx, sy, sz)
+    let center_p = sp_v(0.0, half_height * sign * sy, 0.0)
+    let x: u64 = 1
+    while x <= radial {
+        vertices.push(SpVertex { p: center_p, n: center_n, u: 0.5, v: 0.5 })
+        x += 1
+    }
+    let center_end = vertices.len()
+    let x: u64 = 0
+    while x <= radial {
+        let u = x.to_f64() / radial.to_f64()
+        let theta = u * SG_TAU
+        let cos_theta = std.f64.cos(theta)
+        let sin_theta = std.f64.sin(theta)
+        let p = sp_v(radius * sin_theta * sx, half_height * sign * sy, radius * cos_theta * sz)
+        vertices.push(SpVertex {
+            p
+            n: center_n
+            u: cos_theta * 0.5 + 0.5
+            v: sin_theta * 0.5 * sign + 0.5
+        })
+        x += 1
+    }
+    let x: u64 = 0
+    while x < radial {
+        let c = center_start + x
+        let i = center_end + x
+        if top {
+            indices.push(i)
+            indices.push(i + 1)
+            indices.push(c)
+        } else {
+            indices.push(i + 1)
+            indices.push(i)
+            indices.push(c)
+        }
+        x += 1
+    }
+}
+
+fn sg_cylinder(obj: SpObject) -> SpMesh {
+    let sx = obj.size.x
+    let sy = obj.size.y
+    let sz = obj.size.z
+    let radial: u64 = 32
+    let height_segments: u64 = 1
+    let radius_top = 0.5
+    let radius_bottom = 0.5
+    let height = 1.0
+    let half_height = height / 2.0
+    let slope = (radius_bottom - radius_top) / height
+    let stride = radial + 1
+    let vertices: Vec<SpVertex> = Vec.with_capacity<SpVertex>((height_segments + 1) * stride + 2 * (radial + radial + 1))
+    let indices: Vec<u64> = Vec.with_capacity<u64>(height_segments * radial * 6 + 2 * radial * 3)
+    let y: u64 = 0
+    while y <= height_segments {
+        let v = y.to_f64() / height_segments.to_f64()
+        let radius = v * (radius_bottom - radius_top) + radius_top
+        let x: u64 = 0
+        while x <= radial {
+            let u = x.to_f64() / radial.to_f64()
+            let theta = u * SG_TAU
+            let sin_theta = std.f64.sin(theta)
+            let cos_theta = std.f64.cos(theta)
+            let local = sp_v(radius * sin_theta, -v * height + half_height, radius * cos_theta)
+            let local_n = sp_norm(sp_v(sin_theta, slope, cos_theta))
+            let p = sp_v(local.x * sx, local.y * sy, local.z * sz)
+            let n = sg_scale_normal(local_n, sx, sy, sz)
+            vertices.push(SpVertex { p, n, u, v: 1.0 - v })
+            x += 1
+        }
+        y += 1
+    }
+    let x: u64 = 0
+    while x < radial {
+        let y: u64 = 0
+        while y < height_segments {
+            let row0 = y * stride
+            let row1 = (y + 1) * stride
+            let a = row0 + x
+            let b = row1 + x
+            let c = row1 + x + 1
+            let d = row0 + x + 1
+            // radiusTop > 0 and radiusBottom > 0 keep both cap faces at every row.
+            indices.push(a)
+            indices.push(b)
+            indices.push(d)
+            indices.push(b)
+            indices.push(c)
+            indices.push(d)
+            y += 1
+        }
+        x += 1
+    }
+    sg_cylinder_cap(mut vertices, mut indices, true, radial, sx, sy, sz, half_height, radius_top)
+    sg_cylinder_cap(mut vertices, mut indices, false, radial, sx, sy, sz, half_height, radius_bottom)
+    SpMesh { vertices, indices, mat: obj.mat }
+}
+
+fn sg_torus(obj: SpObject) -> SpMesh {
+    let radius = obj.size.x * 0.35
+    let tube = std.f64.max(0.02, obj.size.y * 0.14)
+    let radial_segments: u64 = 24
+    let tubular_segments: u64 = 48
+    let stride = tubular_segments + 1
+    let vertices: Vec<SpVertex> = Vec.with_capacity<SpVertex>((radial_segments + 1) * stride)
+    let indices: Vec<u64> = Vec.with_capacity<u64>(radial_segments * tubular_segments * 6)
+    let j: u64 = 0
+    while j <= radial_segments {
+        let v = j.to_f64() / radial_segments.to_f64() * SG_TAU
+        let cv = std.f64.cos(v)
+        let sv = std.f64.sin(v)
+        let i: u64 = 0
+        while i <= tubular_segments {
+            let u = i.to_f64() / tubular_segments.to_f64() * SG_TAU
+            let cu = std.f64.cos(u)
+            let su = std.f64.sin(u)
+            let rr = radius + tube * cv
+            let p = sp_v(rr * cu, rr * su, tube * sv)
+            let center = sp_v(radius * cu, radius * su, 0.0)
+            let n = sp_norm(sp_sub(p, center))
+            vertices.push(SpVertex {
+                p
+                n
+                u: i.to_f64() / tubular_segments.to_f64()
+                v: j.to_f64() / radial_segments.to_f64()
+            })
+            i += 1
+        }
+        j += 1
+    }
+    let j: u64 = 1
+    while j <= radial_segments {
+        let i: u64 = 1
+        while i <= tubular_segments {
+            let a = stride * j + i - 1
+            let b = stride * (j - 1) + i - 1
+            let c = stride * (j - 1) + i
+            let d = stride * j + i
+            indices.push(a)
+            indices.push(b)
+            indices.push(d)
+            indices.push(b)
+            indices.push(c)
+            indices.push(d)
+            i += 1
+        }
+        j += 1
+    }
+    SpMesh { vertices, indices, mat: obj.mat }
+}
+
+fn sg_plane(obj: SpObject) -> SpMesh {
+    let hw = obj.size.x / 2.0
+    let hh = obj.size.y / 2.0
+    let n = sp_v(0.0, 0.0, 1.0)
+    let vertices: Vec<SpVertex> = Vec.with_capacity<SpVertex>(4)
+    let indices: Vec<u64> = Vec.with_capacity<u64>(6)
+    vertices.push(SpVertex { p: sp_v(-hw, hh, 0.0), n, u: 0.0, v: 1.0 })
+    vertices.push(SpVertex { p: sp_v(hw, hh, 0.0), n, u: 1.0, v: 1.0 })
+    vertices.push(SpVertex { p: sp_v(-hw, -hh, 0.0), n, u: 0.0, v: 0.0 })
+    vertices.push(SpVertex { p: sp_v(hw, -hh, 0.0), n, u: 1.0, v: 0.0 })
+    indices.push(0)
+    indices.push(2)
+    indices.push(1)
+    indices.push(2)
+    indices.push(3)
+    indices.push(1)
+    SpMesh { vertices, indices, mat: obj.mat }
+}
+
+/// Tessellates a primitive object once with the exact web reference geometry.
+/// Callers store the returned SpMesh in SpAsset.meshes and draw by index.
+/// Unsupported shapes fail instead of silently producing a placeholder.
+fn sp_primitive(obj: SpObject) -> SpMesh fails { WorkspaceError } {
+    if obj.shape == "box" {
+        return sg_box(obj)
+    }
+    if obj.shape == "sphere" {
+        return sg_sphere(obj)
+    }
+    if obj.shape == "cylinder" {
+        return sg_cylinder(obj)
+    }
+    if obj.shape == "torus" {
+        return sg_torus(obj)
+    }
+    if obj.shape == "plane" {
+        return sg_plane(obj)
+    }
+    fail WorkspaceError.InvalidConfig {
+        message: "Unsupported primitive shape \"${obj.shape}\"; expected box, sphere, cylinder, torus or plane"
+    }
+}

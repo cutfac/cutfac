@@ -1,0 +1,1055 @@
+namespace cutfac.core
+
+// Self-contained glTF/GLB validation for film model assets.
+//
+// Mirrors the pre-port compositionModel contract: strict GLB envelope, glTF
+// 2.0 schema checks, no external or data hazards anywhere in the JSON tree,
+// embedded base64 buffers, static embedded PNG/JPEG/WebP textures with pixel
+// limits, and the shared live-model memory budget. Spatial geometry decoding
+// is deliberately out of scope.
+
+const CA_MAX_MODEL_BYTES: u64 = 134_217_728
+const CA_MAX_LIVE_MODEL_BYTES: u64 = 536_870_912
+const CA_MAX_TEXTURE_PIXELS: u64 = 33_554_432
+const CA_MAX_FLOATS: u64 = 67_108_864
+
+priv fn ca_ascii_lower(s: str) -> str {
+    fp_ascii_lower(s)
+}
+
+priv fn ca_starts_ci(a: str, b: str) -> bool {
+    if a.len() < b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65 && x <= 90 { x + 32 } else { x }
+        let ly = if y >= 65 && y <= 90 { y + 32 } else { y }
+        if lx != ly {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ca_is_attr_key(key: str) -> bool {
+    let low = ca_ascii_lower(key)
+    low == "copyright" || low == "generator" || low == "author" || low == "license" ||
+        low == "attribution" || low == "description" || low == "note" || low == "notes"
+}
+
+priv fn ca_trim(key: str) -> str {
+    let start = key.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for cp in key.chars() {
+        let next = at + (if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else { 4 })
+        if !unicode_is_js_space(cp) {
+            if start == key.len() { start = at }
+            end = next
+        }
+        at = next
+    }
+    if end == 0 { return "" }
+    key[start..end].clone()
+}
+
+priv fn ca_key_is_hazard(key: str) -> bool {
+    let t = ca_trim(key)
+    let low = ca_ascii_lower(t)
+    if low == "__proto__" || low == "prototype" || low == "constructor" {
+        return true
+    }
+    let suffixes: Vec<str> = ["uris", "uri", "urls", "url", "hrefs", "href", "srcs", "src"]
+    let i: u64 = 0
+    while i < suffixes.len() {
+        if low.ends_with(suffixes[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ca_key_is_file(key: str) -> bool {
+    let low = ca_ascii_lower(key)
+    low == "file" || low == "source" || low == "filename" || low == "resource"
+}
+
+priv fn ca_key_is_path(key: str) -> bool {
+    ca_ascii_lower(key).ends_with("path")
+}
+
+priv fn ca_path_value_ok(value: str) -> bool {
+    value == "translation" || value == "rotation" || value == "scale" || value == "weights" ||
+        value == "pointer"
+}
+
+priv fn ca_attr_link(value: str) -> bool {
+    let rest = ca_trim(value)
+    ca_starts_ci(rest, "http://") || ca_starts_ci(rest, "https://")
+}
+
+priv fn ca_external_value(value: str) -> bool {
+    let rest = ca_trim(value)
+    if rest.len() == 0 {
+        return false
+    }
+    if ca_starts_ci(rest.clone(), "http://") || ca_starts_ci(rest.clone(), "https://") ||
+        ca_starts_ci(rest.clone(), "http:") || ca_starts_ci(rest.clone(), "https:") ||
+        ca_starts_ci(rest.clone(), "data:") || ca_starts_ci(rest.clone(), "file:") ||
+        ca_starts_ci(rest.clone(), "blob:") || ca_starts_ci(rest.clone(), "javascript:") {
+        return true
+    }
+    if rest.len() >= 2 && ((rest.byte(0) == 47 || rest.byte(0) == 92) &&
+        (rest.byte(1) == 47 || rest.byte(1) == 92)) {
+        return true
+    }
+    if rest.len() >= 3 && rest.byte(0) == 46 && rest.byte(1) == 46 &&
+        (rest.byte(2) == 47 || rest.byte(2) == 92) {
+        return true
+    }
+    // Scheme:// check for arbitrary schemes.
+    let b0 = rest.byte(0)
+    let letter = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)
+    if letter {
+        let i: u64 = 1
+        while i < rest.len() {
+            let b = rest.byte(i)
+            if b == 58 {
+                if i + 2 < rest.len() && rest.byte(i + 1) == 47 && rest.byte(i + 2) == 47 {
+                    return true
+                }
+                break
+            }
+            let scheme_char = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+            if !scheme_char {
+                break
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+// Scan the unstripped JSON tree; only direct buffer/image URI members are allowed to hold data.
+priv fn ca_scan_node(node: view std.json.Value, depth: u64, kind: u64) -> bool {
+    if depth > 64 {
+        return false
+    }
+    if node.is_object() {
+        match node {
+            .Object { keys, values } => {
+                let n = std.buf.len(keys)
+                let i: u64 = 0
+                while i < n {
+                    let key = std.buf.view_of(keys)[i].clone()
+                    let child = std.buf.view_of(values)[i]
+                    let mut_next = false
+                    if kind == 1 && key == "uri" {
+                        mut_next = true
+                    }
+                    if !mut_next {
+                        if ca_is_attr_key(key.clone()) {
+                            if child.as_str() is .Some(sv) && ca_attr_link(sv) {
+                                mut_next = true
+                            }
+                        }
+                    }
+                    if !mut_next {
+                        if ca_key_is_hazard(key.clone()) {
+                            return false
+                        }
+                        if child.as_str() is .Some(sv) {
+                            if ca_external_value(sv) || ca_key_is_file(key.clone()) {
+                                return false
+                            }
+                            if ca_key_is_path(key.clone()) && !ca_path_value_ok(sv) {
+                                return false
+                            }
+                        }
+                        if child.is_object() || child.is_array() {
+                            let child_kind: u64 = if depth == 0 &&
+                                (key == "buffers" || key == "images") && child.is_array() {
+                                2
+                            } else {
+                                0
+                            }
+                            if !ca_scan_node(child, depth + 1, child_kind) {
+                                return false
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+            _ => return false
+        }
+        return true
+    }
+    if node.is_array() {
+        let n = node.len()
+        let i: u64 = 0
+        while i < n {
+            let .Some(child) = node.at_view(i) else { return false }
+            if child.as_str() is .Some(sv) {
+                if ca_external_value(sv) {
+                    return false
+                }
+            } else if child.is_object() || child.is_array() {
+                let child_kind: u64 = if kind == 2 && child.is_object() { 1 } else { 0 }
+                if !ca_scan_node(child, depth + 1, child_kind) {
+                    return false
+                }
+            }
+            i += 1
+        }
+        return true
+    }
+    true
+}
+
+priv fn ca_safe_fields(root: view std.json.Value) -> bool {
+    ca_scan_node(root, 0, 0)
+}
+
+// ---- JSON helpers ----------------------------------------------------------
+
+priv fn ca_json_int(v: view std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_i64() is .Some(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn ca_json_nonneg(v: view std.json.Value) -> Option<u64> {
+    ca_json_int(v)
+}
+
+priv fn ca_json_positive(v: view std.json.Value) -> Option<u64> {
+    let .Some(n) = ca_json_int(v) else { return .None }
+    if n == 0 {
+        return .None
+    }
+    .Some(n)
+}
+
+priv fn ca_field_nonneg(obj: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    ca_json_nonneg(v)
+}
+
+priv fn ca_field_positive(obj: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    ca_json_positive(v)
+}
+
+priv fn ca_opt_field_nonneg(obj: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .Some(0) }
+    ca_json_nonneg(v)
+}
+
+priv fn ca_opt_field_positive_ok(obj: view std.json.Value, key: str) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        return ca_json_positive(v).is_some()
+    }
+    true
+}
+
+priv fn ca_opt_field_string_ok(obj: view std.json.Value, key: str) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_str().is_some()
+    }
+    true
+}
+
+priv fn ca_opt_field_nonneg_ok(obj: view std.json.Value, key: str) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        return ca_json_nonneg(v).is_some()
+    }
+    true
+}
+
+priv fn ca_model_components(t: str) -> u64 {
+    if t == "SCALAR" {
+        return 1
+    }
+    if t == "VEC2" {
+        return 2
+    }
+    if t == "VEC3" {
+        return 3
+    }
+    if t == "VEC4" {
+        return 4
+    }
+    if t == "MAT2" {
+        return 4
+    }
+    if t == "MAT3" {
+        return 9
+    }
+    if t == "MAT4" {
+        return 16
+    }
+    0
+}
+
+priv fn ca_schema_buffers(root: view std.json.Value) -> bool {
+    let .Some(arr) = root.get_view("buffers") else { return true }
+    if !arr.is_array() {
+        return false
+    }
+    let i: u64 = 0
+    while i < arr.len() {
+        let .Some(item) = arr.at_view(i) else { return false }
+        if !item.is_object() {
+            return false
+        }
+        if ca_field_positive(item, "byteLength").is_none() {
+            return false
+        }
+        if !ca_opt_field_string_ok(item, "uri") {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ca_schema_views(root: view std.json.Value) -> bool {
+    let .Some(arr) = root.get_view("bufferViews") else { return true }
+    if !arr.is_array() {
+        return false
+    }
+    let i: u64 = 0
+    while i < arr.len() {
+        let .Some(item) = arr.at_view(i) else { return false }
+        if !item.is_object() {
+            return false
+        }
+        if ca_field_nonneg(item, "buffer").is_none() {
+            return false
+        }
+        if ca_field_positive(item, "byteLength").is_none() {
+            return false
+        }
+        if !ca_opt_field_nonneg_ok(item, "byteOffset") {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ca_schema_accessors(root: view std.json.Value) -> bool {
+    let .Some(arr) = root.get_view("accessors") else { return true }
+    if !arr.is_array() {
+        return false
+    }
+    let i: u64 = 0
+    while i < arr.len() {
+        let .Some(item) = arr.at_view(i) else { return false }
+        if !item.is_object() {
+            return false
+        }
+        if ca_field_positive(item, "count").is_none() {
+            return false
+        }
+        let .Some(tv) = item.get_view("type") else { return false }
+        let .Some(ts) = tv.as_str() else { return false }
+        if ca_model_components(ts) == 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ca_schema_images(root: view std.json.Value) -> bool {
+    let .Some(arr) = root.get_view("images") else { return true }
+    if !arr.is_array() || arr.len() > 256 {
+        return false
+    }
+    let i: u64 = 0
+    while i < arr.len() {
+        let .Some(item) = arr.at_view(i) else { return false }
+        if !item.is_object() {
+            return false
+        }
+        if !ca_opt_field_string_ok(item, "uri") ||
+            !ca_opt_field_nonneg_ok(item, "bufferView") ||
+            !ca_opt_field_string_ok(item, "mimeType") {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ca_schema_textures(root: view std.json.Value) -> bool {
+    let .Some(arr) = root.get_view("textures") else { return true }
+    if !arr.is_array() || arr.len() > 256 {
+        return false
+    }
+    let i: u64 = 0
+    while i < arr.len() {
+        let .Some(item) = arr.at_view(i) else { return false }
+        if !item.is_object() {
+            return false
+        }
+        if !ca_opt_field_nonneg_ok(item, "source") {
+            return false
+        }
+        if item.get_view("extensions") is .Some(ext) {
+            if !ext.is_object() {
+                return false
+            }
+            match ext {
+                .Object { keys, values } => {
+                    let n = std.buf.len(keys)
+                    let j: u64 = 0
+                    while j < n {
+                        let val = std.buf.view_of(values)[j]
+                        if !val.is_object() {
+                            return false
+                        }
+                        if ca_field_nonneg(val, "source").is_none() {
+                            return false
+                        }
+                        j += 1
+                    }
+                }
+                _ => return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ca_model_schema_ok(root: view std.json.Value) -> bool {
+    if !root.is_object() {
+        return false
+    }
+    let .Some(asset) = root.get_view("asset") else { return false }
+    if !asset.is_object() {
+        return false
+    }
+    let .Some(ver_v) = asset.get_view("version") else { return false }
+    let .Some(ver) = ver_v.as_str() else { return false }
+    if ver != "2.0" {
+        return false
+    }
+    ca_schema_buffers(root) && ca_schema_views(root) && ca_schema_accessors(root) &&
+        ca_schema_images(root) && ca_schema_textures(root)
+}
+
+// ---- Embedded data URIs ----------------------------------------------------
+
+priv fn ca_find_byte_str(s: str, want: u8) -> i64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == want {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn ca_is_b64_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 47
+}
+
+priv fn ca_embedded_len(value: str, image: bool) -> i64 {
+    if !value.starts_with("data:") {
+        return -1
+    }
+    let comma_i = ca_find_byte_str(value, 44)
+    if comma_i < 0 || comma_i > 64 {
+        return -1
+    }
+    let comma = comma_i.to_u64()
+    if comma < 6 {
+        return -1
+    }
+    let header = value[5..comma].clone()
+    if header.len() < 8 || !header.ends_with(";base64") {
+        return -1
+    }
+    let mime = ca_ascii_lower(header[0..header.len() - 7].clone())
+    let type_ok = if image {
+        mime == "image/png" || mime == "image/jpeg" || mime == "image/webp"
+    } else {
+        mime == "application/octet-stream" || mime == "application/gltf-buffer"
+    }
+    if !type_ok {
+        return -1
+    }
+    let payload = value[comma + 1..value.len()].clone()
+    if payload.len() == 0 || payload.len() % 4 != 0 {
+        return -1
+    }
+    let saw_pad = false
+    let pad_count: u64 = 0
+    let data_count: u64 = 0
+    let i: u64 = 0
+    while i < payload.len() {
+        let b = payload.byte(i)
+        if ca_is_b64_byte(b) {
+            if saw_pad {
+                return -1
+            }
+            data_count += 1
+        } else if b == 61 {
+            saw_pad = true
+            pad_count += 1
+            if pad_count > 2 {
+                return -1
+            }
+        } else {
+            return -1
+        }
+        i += 1
+    }
+    if data_count == 0 {
+        return -1
+    }
+    let pad: i64 = if pad_count == 2 { 2 } else if pad_count == 1 { 1 } else { 0 }
+    ((payload.len() / 4) * 3).to_i64() - pad
+}
+
+priv fn ca_data_payload(value: str) -> str {
+    let comma_i = ca_find_byte_str(value, 44)
+    if comma_i < 0 {
+        return ""
+    }
+    let comma = comma_i.to_u64()
+    value[comma + 1..value.len()].clone()
+}
+
+priv fn ca_data_mime(value: str) -> str {
+    let comma_i = ca_find_byte_str(value, 44)
+    if comma_i < 0 {
+        return ""
+    }
+    let comma = comma_i.to_u64()
+    if comma <= 5 {
+        return ""
+    }
+    let header = value[5..comma].clone()
+    let semis_i = ca_find_byte_str(header, 59)
+    if semis_i < 0 {
+        return ""
+    }
+    let semis = semis_i.to_u64()
+    ca_ascii_lower(header[0..semis].clone())
+}
+
+priv fn ca_decode_b64(payload: str) -> Option<Vec<u8>> {
+    try {
+        .Some(std.enc.base64_decode_vec(payload, std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+// ---- Texture pixel probing -------------------------------------------------
+
+priv fn ca_pixels(width: u64, height: u64) -> u64 {
+    if width <= 8192 && height <= 8192 {
+        return width * height
+    }
+    0
+}
+
+priv fn ca_png_pixels(b: [u8]) -> u64 {
+    if b.len() < 33 {
+        return 0
+    }
+    if b[0] != 0x89 || b[1] != 0x50 || b[2] != 0x4e || b[3] != 0x47 ||
+        b[4] != 0x0d || b[5] != 0x0a || b[6] != 0x1a || b[7] != 0x0a ||
+        ca_u32_be(b, 8) != 13 || ca_u32_be(b, 12) != 0x49484452 {
+        return 0
+    }
+    let width = ca_u32_be(b, 16).to_u64()
+    let height = ca_u32_be(b, 20).to_u64()
+    let offset: u64 = 33
+    let i: u64 = 0
+    while i < 512 && offset <= b.len() && b.len() - offset >= 12 {
+        let size = ca_u32_be(b, offset).to_u64()
+        let typ = ca_u32_be(b, offset + 4)
+        if size > b.len() - offset - 12 {
+            return 0
+        }
+        offset += 12 + size
+        if typ == 0x6163544c {
+            return 0
+        }
+        if typ == 0x49444154 {
+            return ca_pixels(width, height)
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn ca_jpeg_pixels(b: [u8]) -> u64 {
+    if b.len() < 2 || ca_u16_be(b, 0) != 0xffd8 {
+        return 0
+    }
+    let offset: u64 = 2
+    let i: u64 = 0
+    while i < 1024 && offset + 4 <= b.len() {
+        if b[offset] != 0xff {
+            return 0
+        }
+        let marker = b[offset + 1].to_u64()
+        if marker == 0xff {
+            offset += 1
+            i += 1
+            continue
+        }
+        let size = ca_u16_be(b, offset + 2).to_u64()
+        if size < 2 || offset + 2 + size > b.len() {
+            return 0
+        }
+        if marker >= 0xc0 && marker <= 0xc2 && size >= 8 {
+            let height = ca_u16_be(b, offset + 5).to_u64()
+            let width = ca_u16_be(b, offset + 7).to_u64()
+            return ca_pixels(width, height)
+        }
+        if marker == 0xda || marker == 0xd9 {
+            return 0
+        }
+        offset += size + 2
+        i += 1
+    }
+    0
+}
+
+priv fn ca_webp_pixels(b: [u8]) -> u64 {
+    if b.len() < 20 || ca_u32_be(b, 0) != 0x52494646 {
+        return 0
+    }
+    if ca_u32_le(b, 4).to_u64() + 8 != b.len() || ca_u32_be(b, 8) != 0x57454250 {
+        return 0
+    }
+    let offset: u64 = 12
+    let canvas: u64 = 0
+    let i: u64 = 0
+    while i < 64 && offset + 8 <= b.len() {
+        let typ = ca_u32_be(b, offset)
+        let size = ca_u32_le(b, offset + 4).to_u64()
+        offset += 8
+        if size > b.len() || offset + size > b.len() {
+            return 0
+        }
+        if typ == 0x56503858 {
+            if i != 0 || size != 10 || (b[offset] & 2) != 0 {
+                return 0
+            }
+            let w = 1 + (ca_u32_le(b, offset + 3).to_u64() >> 8)
+            let h = 1 + (ca_u32_le(b, offset + 6).to_u64() >> 8)
+            canvas = ca_pixels(w, h)
+            if canvas == 0 {
+                return 0
+            }
+        } else if typ == 0x5650384c {
+            if size < 5 || b[offset] != 0x2f {
+                return 0
+            }
+            let bits = ca_u32_le(b, offset + 1).to_u64()
+            let w = (bits & 16383) + 1
+            let h = ((bits >> 14) & 16383) + 1
+            let area = ca_pixels(w, h)
+            if canvas != 0 && canvas != area {
+                return 0
+            }
+            return area
+        } else if typ == 0x56503820 {
+            if size < 10 || b[offset + 3] != 0x9d || b[offset + 4] != 1 || b[offset + 5] != 0x2a {
+                return 0
+            }
+            let w = (ca_u16_le(b, offset + 6).to_u64() & 16383)
+            let h = (ca_u16_le(b, offset + 8).to_u64() & 16383)
+            let area = ca_pixels(w, h)
+            if canvas != 0 && canvas != area {
+                return 0
+            }
+            return area
+        } else if canvas == 0 || typ == 0x414e494d || typ == 0x414e4d46 {
+            return 0
+        }
+        offset += size + (size & 1)
+        i += 1
+    }
+    0
+}
+
+priv fn ca_u16_le(b: [u8], at: u64) -> u16 {
+    if !ca_has(b, at, 2) {
+        return 0
+    }
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn ca_model_texture_pixels(b: [u8], mime: str) -> u64 {
+    let low = ca_ascii_lower(mime)
+    if low == "image/png" {
+        return ca_png_pixels(b)
+    }
+    if low == "image/jpeg" {
+        return ca_jpeg_pixels(b)
+    }
+    if low == "image/webp" {
+        return ca_webp_pixels(b)
+    }
+    0
+}
+
+// ---- Buffer/view helpers ---------------------------------------------------
+
+priv fn ca_root_buffers(root: view std.json.Value) -> Option<view std.json.Value> {
+    root.get_view("buffers")
+}
+
+priv fn ca_root_views(root: view std.json.Value) -> Option<view std.json.Value> {
+    root.get_view("bufferViews")
+}
+
+priv fn ca_root_images(root: view std.json.Value) -> Option<view std.json.Value> {
+    root.get_view("images")
+}
+
+priv fn ca_root_textures(root: view std.json.Value) -> Option<view std.json.Value> {
+    root.get_view("textures")
+}
+
+priv fn ca_buffer_len(root: view std.json.Value, idx: u64) -> Option<u64> {
+    let .Some(buffers) = ca_root_buffers(root) else { return .None }
+    let .Some(item) = buffers.at_view(idx) else { return .None }
+    ca_field_positive(item, "byteLength")
+}
+
+priv fn ca_buffer_uri(root: view std.json.Value, idx: u64) -> Option<str> {
+    let .Some(buffers) = ca_root_buffers(root) else { return .None }
+    let .Some(item) = buffers.at_view(idx) else { return .None }
+    let .Some(u) = item.get_view("uri") else { return .None }
+    u.as_str()
+}
+
+priv fn ca_view_info(root: view std.json.Value, idx: u64) -> Option<(u64, u64, u64, bool)> {
+    let .Some(views) = ca_root_views(root) else { return .None }
+    let .Some(item) = views.at_view(idx) else { return .None }
+    let .Some(buffer) = ca_field_nonneg(item, "buffer") else { return .None }
+    let .Some(byte_len) = ca_field_positive(item, "byteLength") else { return .None }
+    let .Some(byte_off) = ca_opt_field_nonneg(item, "byteOffset") else { return .None }
+    let has_ext = item.get_view("extensions").is_some()
+    .Some((buffer, byte_off, byte_len, has_ext))
+}
+
+priv fn ca_model_texture_bytes(root: view std.json.Value, binary: [u8]) -> i64 {
+    let buffers_n: u64 = if ca_root_buffers(root) is .Some(bs) { bs.len() } else { 0 }
+    let decoded: Vec<Vec<u8>> = Vec.with_capacity(buffers_n)
+    let bi: u64 = 0
+    while bi < buffers_n {
+        if ca_buffer_uri(root, bi) is .Some(uri) {
+            if ca_embedded_len(uri, false) < 0 {
+                return -1
+            }
+            let payload = ca_data_payload(uri)
+            let .Some(bytes) = ca_decode_b64(payload) else { return -1 }
+            let expected = ca_buffer_len(root, bi) ?? 0
+            if bytes.len() != expected {
+                return -1
+            }
+            decoded.push(bytes)
+        } else {
+            let empty: Vec<u8> = []
+            decoded.push(empty)
+        }
+        bi += 1
+    }
+
+    let areas: Vec<u64> = []
+    let pixels: u64 = 0
+    if ca_root_images(root) is .Some(images) {
+        let ii: u64 = 0
+        while ii < images.len() {
+            let .Some(img) = images.at_view(ii) else { return -1 }
+            let area: u64 = 0
+            if img.get_view("uri") is .Some(uv) {
+                if img.get_view("bufferView").is_some() {
+                    return -1
+                }
+                let .Some(uri) = uv.as_str() else { return -1 }
+                let elen = ca_embedded_len(uri, true)
+                if elen <= 0 {
+                    return -1
+                }
+                let mime = ca_data_mime(uri)
+                if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" {
+                    return -1
+                }
+                if img.get_view("mimeType") is .Some(mv) {
+                    let .Some(mt) = mv.as_str() else { return -1 }
+                    if ca_ascii_lower(mt) != mime {
+                        return -1
+                    }
+                }
+                let payload = ca_data_payload(uri)
+                let .Some(bytes) = ca_decode_b64(payload) else { return -1 }
+                if bytes.len().to_i64() != elen {
+                    return -1
+                }
+                area = ca_model_texture_pixels(bytes.view_of(), mime)
+            } else {
+                let .Some(bv) = img.get_view("bufferView") else { return -1 }
+                let .Some(view_idx) = ca_json_nonneg(bv) else { return -1 }
+                let .Some(mt_v) = img.get_view("mimeType") else { return -1 }
+                let .Some(mime_raw) = mt_v.as_str() else { return -1 }
+                let .Some((buffer_idx, byte_off, byte_len, has_ext)) = ca_view_info(
+                    root,
+                    view_idx,
+                ) else {
+                    return -1
+                }
+                if has_ext {
+                    return -1
+                }
+                if ca_buffer_uri(root, buffer_idx) is .Some(_) {
+                    if buffer_idx >= decoded.len() {
+                        return -1
+                    }
+                    let data = decoded[buffer_idx].view_of()
+                    if byte_off > data.len() || byte_len > data.len() - byte_off {
+                        return -1
+                    }
+                    let slice: [u8] = data[byte_off..byte_off + byte_len]
+                    area = ca_model_texture_pixels(slice, mime_raw)
+                } else {
+                    if buffer_idx != 0 {
+                        return -1
+                    }
+                    if byte_off > binary.len() || byte_len > binary.len() - byte_off {
+                        return -1
+                    }
+                    let slice: [u8] = binary[byte_off..byte_off + byte_len]
+                    area = ca_model_texture_pixels(slice, mime_raw)
+                }
+            }
+            if area == 0 {
+                return -1
+            }
+            areas.push(area)
+            pixels += area
+            if pixels > CA_MAX_TEXTURE_PIXELS {
+                return -1
+            }
+            ii += 1
+        }
+    }
+
+    let seen: Set<u64> = Set.new<u64>()
+    if ca_root_textures(root) is .Some(textures) {
+        let ti: u64 = 0
+        while ti < textures.len() {
+            let .Some(tex) = textures.at_view(ti) else { return -1 }
+            let sources: Vec<u64> = []
+            if tex.get_view("extensions") is .Some(ext) {
+                match ext {
+                    .Object { keys, values } => {
+                        let n = std.buf.len(keys)
+                        let k: u64 = 0
+                        while k < n {
+                            let val = std.buf.view_of(values)[k]
+                            let .Some(s) = ca_field_nonneg(val, "source") else { return -1 }
+                            sources.push(s)
+                            k += 1
+                        }
+                    }
+                    _ => return -1
+                }
+            }
+            if tex.get_view("source") is .Some(sv) {
+                let .Some(s) = ca_json_nonneg(sv) else { return -1 }
+                sources.push(s)
+            }
+            if sources.len() == 0 {
+                return -1
+            }
+            let si: u64 = 0
+            while si < sources.len() {
+                let s = sources[si]
+                if s >= areas.len() {
+                    return -1
+                }
+                if seen.contains(s) {
+                    pixels += areas[s]
+                    if pixels > 44_739_242 {
+                        return -1
+                    }
+                }
+                seen.insert(s)
+                si += 1
+            }
+            ti += 1
+        }
+    }
+    (pixels * 12).to_i64()
+}
+
+// ---- Envelope and footprint ------------------------------------------------
+
+priv fn ca_model_estimate(json_bytes: [u8], binary: [u8], file_size: u64) -> bool {
+    let text = try {
+        std.text.from_utf8_slice(json_bytes)?
+    } catch {
+        std.Malformed { .. } => return false
+    }
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if !ca_model_schema_ok(root) {
+        return false
+    }
+    if !ca_safe_fields(root) {
+        return false
+    }
+
+    let floats: u64 = 0
+    if root.get_view("accessors") is .Some(accs) {
+        let ai: u64 = 0
+        while ai < accs.len() {
+            let .Some(acc) = accs.at_view(ai) else { return false }
+            let .Some(count) = ca_field_positive(acc, "count") else { return false }
+            if count > CA_MAX_FLOATS {
+                return false
+            }
+            let .Some(tv) = acc.get_view("type") else { return false }
+            let .Some(ts) = tv.as_str() else { return false }
+            let comps = ca_model_components(ts)
+            if comps == 0 {
+                return false
+            }
+            let add = count * comps
+            if add > CA_MAX_FLOATS || floats > CA_MAX_FLOATS - add {
+                return false
+            }
+            floats += add
+            ai += 1
+        }
+    }
+
+    let binary_len = binary.len()
+    let buffers_n: u64 = if ca_root_buffers(root) is .Some(bs) { bs.len() } else { 0 }
+    if binary_len > 0 {
+        if buffers_n == 0 || ca_buffer_uri(root, 0).is_some() {
+            return false
+        }
+    }
+    let bi: u64 = 0
+    while bi < buffers_n {
+        let .Some(buffers) = ca_root_buffers(root) else { return false }
+        let .Some(buf) = buffers.at_view(bi) else { return false }
+        let .Some(blen) = ca_field_positive(buf, "byteLength") else { return false }
+        if buf.get_view("uri") is .Some(uv) {
+            let .Some(uri) = uv.as_str() else { return false }
+            let elen = ca_embedded_len(uri, false)
+            if elen < 0 || elen.to_u64() != blen {
+                return false
+            }
+        } else {
+            if bi != 0 || binary_len < blen || binary_len - blen >= 4 {
+                return false
+            }
+        }
+        bi += 1
+    }
+
+    let cost = file_size + floats * 4
+    if cost > CA_MAX_LIVE_MODEL_BYTES {
+        return false
+    }
+    if root.get_view("bufferViews") is .Some(views) {
+        let vi: u64 = 0
+        while vi < views.len() {
+            let .Some(view) = views.at_view(vi) else { return false }
+            let .Some(bidx) = ca_field_nonneg(view, "buffer") else { return false }
+            let .Some(vlen) = ca_field_positive(view, "byteLength") else { return false }
+            let .Some(voff) = ca_opt_field_nonneg(view, "byteOffset") else { return false }
+            let .Some(blen) = ca_buffer_len(root, bidx) else { return false }
+            if voff > blen || vlen > blen - voff {
+                return false
+            }
+            if vlen > CA_MAX_LIVE_MODEL_BYTES - cost {
+                return false
+            }
+            cost += vlen
+            vi += 1
+        }
+    }
+    let tex = ca_model_texture_bytes(root, binary)
+    if tex < 0 {
+        return false
+    }
+    let tex_cost = tex.to_u64()
+    if tex_cost > CA_MAX_LIVE_MODEL_BYTES - cost {
+        return false
+    }
+    true
+}
+
+priv fn ca_model_footprint(b: [u8]) -> bool {
+    if b.len() < 4 || b.len() > CA_MAX_MODEL_BYTES {
+        return false
+    }
+    if ca_u32_le(b, 0) != 0x46546c67 {
+        return ca_model_estimate(b, [], b.len())
+    }
+    if b.len() < 20 {
+        return false
+    }
+    if ca_u32_le(b, 4) != 2 || ca_u32_le(b, 8).to_u64() != b.len() {
+        return false
+    }
+    if ca_u32_le(b, 16) != 0x4e4f534a {
+        return false
+    }
+    let json_len = ca_u32_le(b, 12).to_u64()
+    if json_len % 4 != 0 || json_len > b.len() - 20 {
+        return false
+    }
+    let end = 20 + json_len
+    if end == b.len() {
+        return ca_model_estimate(b[20..end], [], b.len())
+    }
+    if end > b.len() || b.len() - end <= 8 {
+        return false
+    }
+    if ca_u32_le(b, end + 4) != 0x004e4942 {
+        return false
+    }
+    let bin_len = ca_u32_le(b, end).to_u64()
+    if bin_len % 4 != 0 || bin_len != b.len() - end - 8 {
+        return false
+    }
+    ca_model_estimate(b[20..end], b[end + 8..end + 8 + bin_len], b.len())
+}
+
+pub fn ca_model_self_contained(b: [u8]) -> bool {
+    ca_model_footprint(b)
+}

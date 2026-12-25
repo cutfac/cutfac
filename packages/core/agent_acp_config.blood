@@ -1,0 +1,716 @@
+namespace cutfac.core
+
+// ACP session configuration negotiation (mode, model, effort): modern `configOptions` menus and
+// the older `modes`/`models` session blocks. Mirrors the oracle's fail-closed validation.
+
+@derive(Eq, Show, std.Json)
+pub struct AcpChoice {
+    pub found: bool = false
+    pub has_config_id: bool = false
+    pub config_id: str = ""
+    pub has_current: bool = false
+    pub current: str = ""
+    pub values: Vec<str> = []
+}
+
+pub enum AcpStep {
+    Prompt
+    Error { message: str }
+    Send {
+        id: u64
+        method: str
+        has_config: bool
+        config_id: str
+        value_key: str
+        value: str
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AcpResultInfo {
+    pub ok: bool = true
+    pub has_session_id: bool = false
+    pub session_id: str = ""
+    pub has_config: bool = false
+    pub config_raw: str = ""
+    pub has_modes: bool = false
+    pub modes_raw: str = ""
+    pub has_models: bool = false
+    pub models_raw: str = ""
+}
+
+pub fn acpx_agent_title(p: AgentProtocol) -> str {
+    match p.input.agent {
+        .OpenCode => "OpenCode"
+        .Antigravity => "Antigravity"
+        .Claude => "Claude"
+        .Codex => "Codex"
+    }
+}
+
+pub fn acpx_sign_in_command(p: AgentProtocol) -> str {
+    match p.input.agent {
+        .OpenCode => "opencode auth login"
+        .Antigravity => "agy login"
+        .Claude => ""
+        .Codex => ""
+    }
+}
+
+pub fn acpx_effective_mode(p: AgentProtocol) -> str {
+    let m = acpx_lower(p.mode.trim())
+    if m.is_empty() {
+        return "follow"
+    }
+    if m == "read-only" {
+        return "read_only"
+    }
+    m
+}
+
+pub fn acpx_mode_allowed(mode: str) -> bool {
+    mode == "follow" || mode == "edit" || mode == "auto" || mode == "full" || mode == "read_only"
+}
+
+pub fn acpx_is_import(p: AgentProtocol) -> bool {
+    agent_is_import(p.input) || acpx_effective_mode(p) == "read_only"
+}
+
+pub fn acpx_antigravity_mode_candidates(p: AgentProtocol) -> Vec<str> {
+    let mode = acpx_effective_mode(p)
+    if acpx_is_import(p) {
+        return []
+    }
+    if mode == "edit" {
+        return ["accept-edits"]
+    }
+    if mode == "auto" || mode == "full" {
+        return ["auto", "accept-edits"]
+    }
+    []
+}
+
+pub fn acpx_setting_wanted(p: AgentProtocol, setting: str) -> Vec<str> {
+    if setting == "mode" {
+        if p.input.agent is .Antigravity {
+            return acpx_antigravity_mode_candidates(p)
+        }
+        return []
+    }
+    if setting == "model" {
+        if p.input.model.is_empty() {
+            return []
+        }
+        return [p.input.model.clone()]
+    }
+    if setting == "effort" {
+        if p.input.effort.is_empty() {
+            return []
+        }
+        return [p.input.effort.clone()]
+    }
+    []
+}
+
+pub fn acpx_setting_keys(setting: str) -> Vec<str> {
+    if setting == "mode" {
+        return ["mode"]
+    }
+    if setting == "model" {
+        return ["model"]
+    }
+    if setting == "effort" {
+        return ["thought_level", "effort", "reasoning_effort"]
+    }
+    []
+}
+
+// Decode one config option entry; returns none when it doesn't match the oracle's strict shape.
+// The returned choice carries the option id, category and raw option entry when valid.
+struct AcpMenuOption {
+    pub id: str = ""
+    pub has_category: bool = false
+    pub category: str = ""
+    pub has_type: bool = false
+    pub type_ok: bool = true
+    pub has_current: bool = false
+    pub current: str = ""
+    pub options_ok: bool = true
+    pub has_options: bool = false
+    pub options: Vec<AcpOptionValue> = []
+}
+
+struct AcpOptionValue {
+    pub value: str = ""
+    pub nested_ok: bool = false
+    pub nested: Vec<str> = []
+}
+
+priv fn acpx_decode_option_entry(v: view std.json.Value) -> Option<AcpOptionValue> {
+    if !v.is_object() {
+        return .None
+    }
+    let value_nonnull = false
+    let value_text = ""
+    if v.get_view("value") is .Some(val) {
+        if val.is_null() {
+            // null value is valid but contributes nothing.
+        } else if val.as_str() is .Some(s) {
+            value_nonnull = true
+            value_text = s.clone()
+        } else {
+            return .None
+        }
+    }
+    if value_nonnull {
+        return .Some(AcpOptionValue { value: value_text })
+    }
+    let nested: Vec<str> = []
+    let nested_ok = true
+    if v.get_view("options") is .Some(opts) {
+        if opts.is_null() {
+            // nullable array
+        } else if opts.is_array() {
+            let i: u64 = 0
+            while i < opts.len() {
+                if opts.at_view(i) is .Some(item) {
+                    if item.is_object() {
+                        if item.get_view("value") is .Some(inner) {
+                            if inner.is_null() {
+                                // skip
+                            } else if inner.as_str() is .Some(s) {
+                                nested.push(s.clone())
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+        } else {
+            nested_ok = false
+        }
+    }
+    if !nested_ok {
+        return .None
+    }
+    .Some(AcpOptionValue { nested_ok: true, nested: nested })
+}
+
+priv fn acpx_decode_config_option(v: view std.json.Value) -> Option<AcpMenuOption> {
+    if !v.is_object() {
+        return .None
+    }
+    let id = match acpx_opt_str(v, "id") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if id.trim().is_empty() {
+        return .None
+    }
+    let menu = AcpMenuOption { id: id }
+    if v.get_view("category") is .Some(c) {
+        if c.is_null() {
+            // absent equivalent
+        } else if c.as_str() is .Some(s) {
+            menu.has_category = true
+            menu.category = s.clone()
+        } else {
+            return .None
+        }
+    }
+    if v.get_view("name") is .Some(nm) {
+        if nm.is_null() {
+            // optional nullable text
+        } else if nm.as_str() is .None {
+            return .None
+        }
+    }
+    if v.get_view("type") is .Some(t) {
+        if t.is_null() {
+            // allowed
+        } else if t.as_str() is .Some(s) {
+            if s != "select" {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    if v.get_view("currentValue") is .Some(cv) {
+        if cv.is_null() {
+            // absent
+        } else if cv.as_str() is .Some(s) {
+            menu.has_current = true
+            menu.current = s.clone()
+        } else {
+            return .None
+        }
+    }
+    if v.get_view("options") is .Some(opts) {
+        if opts.is_null() {
+            // no choices
+        } else if opts.is_array() {
+            menu.has_options = true
+            let i: u64 = 0
+            while i < opts.len() {
+                if opts.at_view(i) is .Some(entry) {
+                    if acpx_decode_option_entry(entry) is .Some(decoded) {
+                        if decoded.nested_ok {
+                            let j: u64 = 0
+                            while j < decoded.nested.len() {
+                                menu.options.push(AcpOptionValue { value: decoded.nested[j].clone() })
+                                j += 1
+                            }
+                        } else {
+                            menu.options.push(decoded)
+                        }
+                    }
+                }
+                i += 1
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(menu)
+}
+
+priv fn acpx_menu_choice(menu_raw: str, setting: str) -> AcpChoice {
+    // Menu raw is a JSON array; parse directly.
+    let parsed = acpx_raw_value(menu_raw)
+    if !parsed.is_array() {
+        return AcpChoice {}
+    }
+    let decoded: Vec<AcpMenuOption> = []
+    let i: u64 = 0
+    while i < parsed.len() {
+        if parsed.at_view(i) is .Some(entry) {
+            if acpx_decode_config_option(entry) is .Some(opt) {
+                decoded.push(opt)
+            }
+        }
+        i += 1
+    }
+    let keys = acpx_setting_keys(setting)
+    let found = false
+    let picked_index: u64 = 0
+    let chosen = AcpMenuOption {}
+    // First: category matches one of the setting's categories.
+    let i2: u64 = 0
+    while i2 < decoded.len() && !found {
+        if decoded[i2].has_category && acpx_contains_str(keys, decoded[i2].category) {
+            found = true
+            picked_index = i2
+        }
+        i2 += 1
+    }
+    // Second: id matches and category is absent / model_config.
+    if !found {
+        let i3: u64 = 0
+        while i3 < decoded.len() && !found {
+            let cat_ok = !decoded[i3].has_category || decoded[i3].category == "model_config"
+            if acpx_contains_str(keys, decoded[i3].id) && cat_ok {
+                found = true
+                picked_index = i3
+            }
+            i3 += 1
+        }
+    }
+    if !found {
+        return AcpChoice {}
+    }
+    chosen = decoded[picked_index].clone()
+    let values: Vec<str> = []
+    let j: u64 = 0
+    while j < chosen.options.len() {
+        values.push(chosen.options[j].value.clone())
+        j += 1
+    }
+    AcpChoice {
+        found: true,
+        has_config_id: true,
+        config_id: chosen.id.clone(),
+        has_current: chosen.has_current,
+        current: chosen.current.clone(),
+        values: values,
+    }
+}
+
+priv fn acpx_legacy_modes_choice(modes_raw: str, setting: str) -> AcpChoice {
+    if modes_raw.is_empty() || setting != "mode" {
+        return AcpChoice {}
+    }
+    let v = acpx_raw_value(modes_raw)
+    if !v.is_object() {
+        return AcpChoice {}
+    }
+    let choice = AcpChoice { found: true }
+    if acpx_opt_str(v, "currentModeId") is .Some(cur) {
+        choice.has_current = true
+        choice.current = cur.clone()
+    }
+    if acpx_opt_arr(v, "availableModes") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list[i].is_object() {
+                if acpx_opt_str(list[i], "id") is .Some(id) {
+                    choice.values.push(id.clone())
+                }
+            }
+            i += 1
+        }
+    }
+    choice
+}
+
+priv fn acpx_legacy_models_choice(models_raw: str, setting: str) -> AcpChoice {
+    if models_raw.is_empty() || setting != "model" {
+        return AcpChoice {}
+    }
+    let v = acpx_raw_value(models_raw)
+    if !v.is_object() {
+        return AcpChoice {}
+    }
+    let choice = AcpChoice { found: true }
+    if acpx_opt_str(v, "currentModelId") is .Some(cur) {
+        choice.has_current = true
+        choice.current = cur.clone()
+    }
+    if acpx_opt_arr(v, "availableModels") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list[i].is_object() {
+                if acpx_opt_str(list[i], "modelId") is .Some(id) {
+                    choice.values.push(id.clone())
+                }
+            }
+            i += 1
+        }
+    }
+    choice
+}
+
+pub fn acpx_choice(state: AcpState, setting: str) -> AcpChoice {
+    let menu = acpx_menu_choice(state.menu_raw, setting)
+    if menu.found {
+        return menu
+    }
+    let legacy = acpx_legacy_modes_choice(state.modes_raw, setting)
+    if legacy.found {
+        return legacy
+    }
+    acpx_legacy_models_choice(state.models_raw, setting)
+}
+
+pub fn acpx_unavailable(p: AgentProtocol, setting: str) -> AcpStep {
+    let title = acpx_agent_title(p)
+    AcpStep.Error {
+        message: "$title could not apply the selected $setting. Choose another $setting and try again.",
+    }
+}
+
+pub fn acpx_changed_setting(p: AgentProtocol, setting: str) -> AcpStep {
+    let title = acpx_agent_title(p)
+    AcpStep.Error {
+        message: "$title changed the selected $setting. Choose another $setting and try again.",
+    }
+}
+
+pub fn acpx_session_result_info(result: view std.json.Value) -> AcpResultInfo {
+    let info = AcpResultInfo {}
+    if !result.is_object() {
+        info.ok = false
+        return info
+    }
+    if result.get_view("sessionId") is .Some(sv) {
+        if sv.is_null() {
+            // optional text
+        } else if sv.as_str() is .Some(s) {
+            info.has_session_id = true
+            info.session_id = s.clone()
+        } else {
+            info.ok = false
+            return info
+        }
+    }
+    if result.get_view("configOptions") is .Some(cv) {
+        if cv.is_null() {
+            // absent equivalent
+        } else if cv.is_array() {
+            let i: u64 = 0
+            while i < cv.len() {
+                if cv.at_view(i) is .Some(e) {
+                    if !e.is_object() {
+                        info.ok = false
+                        return info
+                    }
+                }
+                i += 1
+            }
+            info.has_config = true
+            info.config_raw = acpx_encode_view(cv)
+        } else {
+            info.ok = false
+            return info
+        }
+    }
+    if result.get_view("modes") is .Some(mv) {
+        if mv.is_null() {
+            // absent
+        } else if mv.is_object() {
+            if mv.get_view("currentModeId") is .Some(cv) {
+                if !cv.is_null() && cv.as_str() is .None {
+                    info.ok = false
+                    return info
+                }
+            }
+            if mv.get_view("availableModes") is .Some(av) {
+                if !av.is_null() {
+                    if av.is_array() {
+                        let i: u64 = 0
+                        while i < av.len() {
+                            if av.at_view(i) is .Some(e) {
+                                if !e.is_object() || e.get_view("id") is .None {
+                                    info.ok = false
+                                    return info
+                                }
+                                if acpx_opt_str(e, "id") is .None {
+                                    info.ok = false
+                                    return info
+                                }
+                            }
+                            i += 1
+                        }
+                    } else {
+                        info.ok = false
+                        return info
+                    }
+                }
+            }
+            info.has_modes = true
+            info.modes_raw = acpx_encode_view(mv)
+        } else {
+            info.ok = false
+            return info
+        }
+    }
+    if result.get_view("models") is .Some(mv) {
+        if mv.is_null() {
+            // absent
+        } else if mv.is_object() {
+            if mv.get_view("currentModelId") is .Some(cv) {
+                if !cv.is_null() && cv.as_str() is .None {
+                    info.ok = false
+                    return info
+                }
+            }
+            if mv.get_view("availableModels") is .Some(av) {
+                if !av.is_null() {
+                    if av.is_array() {
+                        let i: u64 = 0
+                        while i < av.len() {
+                            if av.at_view(i) is .Some(e) {
+                                if !e.is_object() || acpx_opt_str(e, "modelId") is .None {
+                                    info.ok = false
+                                    return info
+                                }
+                            }
+                            i += 1
+                        }
+                    } else {
+                        info.ok = false
+                        return info
+                    }
+                }
+            }
+            info.has_models = true
+            info.models_raw = acpx_encode_view(mv)
+        } else {
+            info.ok = false
+            return info
+        }
+    }
+    info
+}
+
+priv fn acpx_setting_matches(choice: AcpChoice, wanted: str) -> bool {
+    if !choice.found || !choice.has_current {
+        return false
+    }
+    choice.current == wanted
+}
+
+// Returns the setting whose selected value no longer matches (or the pending selector that
+// disappeared), or "" when everything stays in sync.
+priv fn acpx_refresh_one(
+    state: AcpState,
+    setting: str,
+    wanted: str,
+    pending: str,
+    info: AcpResultInfo,
+) -> str {
+    if wanted.is_empty() {
+        return ""
+    }
+    let choice = acpx_choice(state, setting.clone())
+    let refreshed = if choice.found && choice.has_config_id {
+        info.has_config
+    } else if setting == "mode" {
+        info.has_modes
+    } else if setting == "model" {
+        info.has_models
+    } else {
+        false
+    }
+    if refreshed && !acpx_setting_matches(choice.clone(), wanted.clone()) {
+        return setting.clone()
+    }
+    if pending == setting {
+        if !choice.found || !choice.has_config_id || choice.config_id != state.pending_config {
+            return setting.clone()
+        }
+    }
+    ""
+}
+
+// Returns the setting whose selected value no longer matches (or the pending selector that
+// disappeared), or "" when everything stays in sync.
+pub fn acpx_refresh(mut state: AcpState, info: AcpResultInfo) -> str {
+    let pending = state.pending_setting.clone()
+    if !pending.is_empty() && !info.has_config {
+        return pending
+    }
+    if info.has_config {
+        state.menu_raw = info.config_raw.clone()
+    }
+    if info.has_modes {
+        state.modes_raw = info.modes_raw.clone()
+    }
+    if info.has_models {
+        state.models_raw = info.models_raw.clone()
+    }
+    let m = acpx_refresh_one(state, "mode", state.selected_mode, pending.clone(), info.clone())
+    if !m.is_empty() {
+        return m
+    }
+    let mo = acpx_refresh_one(state, "model", state.selected_model, pending.clone(), info.clone())
+    if !mo.is_empty() {
+        return mo
+    }
+    let e = acpx_refresh_one(state, "effort", state.selected_effort, pending, info)
+    if !e.is_empty() {
+        return e
+    }
+    ""
+}
+
+// Advance to the next configuration request, or to the prompt when all selections are settled.
+pub fn acpx_next_step(p: AgentProtocol, mut state: AcpState) -> AcpStep {
+    while !state.remaining.is_empty() {
+        let setting = state.remaining[0].clone()
+        state.remaining = state.remaining.slice(1, state.remaining.len())
+        let wanted = acpx_setting_wanted(p, setting.clone())
+        if wanted.is_empty() {
+            continue
+        }
+        let choice = acpx_choice(state, setting.clone())
+        if !choice.found {
+            return acpx_unavailable(p, setting)
+        }
+        let selected = ""
+        let found_value = false
+        let i: u64 = 0
+        while i < wanted.len() {
+            if acpx_contains_str(choice.values, wanted[i]) {
+                selected = wanted[i].clone()
+                found_value = true
+                break
+            }
+            i += 1
+        }
+        if !found_value {
+            return acpx_unavailable(p, setting)
+        }
+        if setting == "mode" {
+            state.selected_mode = selected.clone()
+        } else if setting == "model" {
+            state.selected_model = selected.clone()
+        } else if setting == "effort" {
+            state.selected_effort = selected.clone()
+        }
+        if choice.has_current && choice.current == selected {
+            continue
+        }
+        if choice.has_config_id {
+            state.pending_setting = setting.clone()
+            state.pending_config = choice.config_id.clone()
+            let id = if setting == "mode" {
+                ACP_MODE_ID
+            } else if setting == "model" {
+                ACP_MODEL_ID
+            } else {
+                ACP_EFFORT_ID
+            }
+            return .Send {
+                id: id,
+                method: "session/set_config_option",
+                has_config: true,
+                config_id: choice.config_id.clone(),
+                value_key: "value",
+                value: selected,
+            }
+        }
+        if setting == "mode" {
+            return .Send {
+                id: ACP_MODE_ID,
+                method: "session/set_mode",
+                has_config: false,
+                config_id: "",
+                value_key: "modeId",
+                value: selected,
+            }
+        }
+        if setting == "model" {
+            return .Send {
+                id: ACP_MODEL_ID,
+                method: "session/set_model",
+                has_config: false,
+                config_id: "",
+                value_key: "modelId",
+                value: selected,
+            }
+        }
+        return acpx_unavailable(p, setting)
+    }
+    .Prompt
+}
+
+pub fn acpx_config_send_line(p: AgentProtocol, step: AcpStep) -> str {
+    match step {
+        .Send { id, method, has_config, config_id, value_key, value } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("jsonrpc", "2.0")
+            w.field_u64("id", id)
+            w.field_str("method", method)
+            w.key("params")
+            w.begin_object()
+            w.field_str("sessionId", p.session)
+            if has_config {
+                w.field_str("configId", config_id)
+            }
+            w.field_str(value_key, value)
+            w.end_object()
+            w.end_object()
+            acpx_wire_line(move w)
+        }
+        _ => "",
+    }
+}
+
+pub fn acpx_step_error_message(step: AcpStep) -> str {
+    match step {
+        .Error { message } => message.clone(),
+        _ => "",
+    }
+}

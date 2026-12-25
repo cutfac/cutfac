@@ -1,0 +1,465 @@
+namespace cutfac.core
+
+// Prompt text and message assembly for template imports. Mirrors the reference prompts in
+// importPrompts.ts: the first message, each turn after it, and the conversation so far when
+// there is no session to resume.
+
+const IMPORT_SKILL_SECTION: str = r#""Import a template from a link" in the cutfac skill"#
+
+const IMPORT_BRIEF_SECTION: str = r#""Make a template from the brief" in the cutfac skill"#
+
+const IMPORT_BLOCKED_NOTE: str = r#"(Installing and writing are still blocked. When you are ready, ask the user to press Allow.)"#
+
+const IMPORT_BOARD_BLOCKS: Vec<str> = [
+    r#"Ask only what you cannot settle reasonably, one question at a time, and keep them few. To ask, end your reply with the question in this block, then wait for the answer:"#,
+    r#"```question"#,
+    r#"Which product should the videos promote?"#,
+    r#"- The budgeting app"#,
+    r#"- The web dashboard"#,
+    r#"```"#,
+    r#"The first line is the question, and each `- ` line an answer the user can pick with one click; they may also answer in their own words. Put two or three likely answers, and nothing after the block."#,
+    r#"When check_format passes, end your reply with what you settled without asking, a few words each, in this block:"#,
+    r#"```settled"#,
+    r#"- 30 seconds"#,
+    r#"- Large captions"#,
+    r#"```"#,
+]
+
+const IMPORT_READ_FIRST: Vec<str> = [
+    r#"For now you can only read: the link, the web, and the workspace. Installing, downloading, and writing stay blocked until the user presses Allow on the board."#,
+    r#"Read the link and what it points to, then end your reply with:"#,
+    r#"- what the template makes, and whether it becomes one format or several;"#,
+    r#"- every skill, package, and program it needs: where it comes from, what it is for, its license, and how it gets installed;"#,
+    r#"- the files you will write in the workspace."#,
+    r#"After Allow you may fetch skills only with `git clone` or `curl` on the raw URL, into `.agents/skills/<name>/`; the board copies them to `.claude/skills/`. Packages and programs are the user's to install, so give them the exact commands."#,
+    r#"Then ask the user to press Allow. If you cannot read the link, say so and ask the user to paste what it shows."#,
+]
+
+const IMPORT_WRITE_RULES: Vec<str> = [
+    r#"You may write in the workspace now; there is nothing for the user to allow:"#,
+    r#"- Install a skill you need under `.agents/skills/<name>/`, copied byte for byte with `git clone` or `curl` on the raw URL; the board copies it to `.claude/skills/`."#,
+    r#"- Programs and system packages are the user's to install. Give the exact commands and keep the programs in the format's `requires`."#,
+    r#"- If a download, command, or write is refused, do not look for a way around it: tell the user what it was for and give them the command to run themselves."#,
+]
+
+const IMPORT_ALLOW_LINES: Vec<str> = [
+    r#"The user pressed Allow on the board. Go ahead with what you listed, and nothing more:"#,
+    r#"- Install skills in the workspace under `.agents/skills/<name>/`; the board copies each new skill folder to `.claude/skills/`. If you cannot write there, use `.claude/skills/<name>/`."#,
+    r#"- Copy files byte for byte with `git clone` or `curl` on the raw URL. Never retype them from a summary."#,
+    r#"- Programs and system packages (brew, apt, pip, npm -g, uv tool) are the user's to install. Give the exact commands and keep the programs in the format's `requires`."#,
+    r#"- If a download, command, or write is refused, do not look for a way around it: tell the user what it was for and give them the command to run themselves."#,
+    r#"- Then call save_format, write the README, choice files, and previews into the folder it returns, and call check_format until the template is ready or only the user's steps are left."#,
+    r#"End with what you installed, what the template makes, and what the user still has to do."#,
+]
+
+const IMPORT_LEARN_LINES: Vec<str> = [
+    r#"The user told you what they make in brief.md and gave you material, which about.md lists. You are running in the background while they carry on in Cutfac."#,
+    r#"Read brief.md, then each section of about.md that says it is not read yet: read its link or folder, rewrite the section with what matters for short videos about it (what it is, who it is for, their own words, the claims it can back up, how it looks, how it sounds), and delete the not-read line. Keep each section's `<!-- learned:id -->` line."#,
+    r#"Write only about.md. Make no template, video, or other file, and install nothing."#,
+    r#"If a source can't be read, leave its section as it is and say which one."#,
+    r#"End with one or two short sentences on what you learned, then three first videos the user could make right away from it, for the platforms in brief.md, in this block and nothing after it. Each line is the platform (tiktok, shorts, reels or other), the length in seconds, a short title under 20 characters, and the request to make it, detailed enough that this one request makes a good first cut: the hook in the first second, each beat in order with what is on screen and any caption or voice, and how it ends, in three to five sentences on the one line. Write the title and the request in the language you write to them in:"#,
+    r#"```ideas"#,
+    r#"- tiktok 15 | Fix it by talking | Open on a clumsy cut in a finished video with the caption "This part looks off". Draw a box around it and say "make it faster", then show the cut fixed in place. End on the app's name with "Fix it by saying it"."#,
+    r#"```"#,
+]
+
+/// A link import reads first; a brief import without a link makes its own template from the
+/// start, and a learn import only writes about.md, so both may write from the start.
+priv fn import_prompt_allowed_from_start(kind: str, link: str) -> bool {
+    (kind == "brief" && link.is_empty()) || kind == "learn"
+}
+
+/// The rules the agent follows once the user pressed Allow.
+priv fn import_prompt_allow_rules() -> str {
+    std.text.join(IMPORT_ALLOW_LINES, "\n")
+}
+
+/// Normalize a locale's primary language subtag to lowercase, or none when it is not a locale.
+priv fn import_lang_primary(locale: str) -> Option<str> {
+    let raw = locale.trim()
+    if raw.is_empty() || raw.len() > 35 {
+        return .None
+    }
+    let primary = std.bytes.Bytes.with_capacity(3)
+    let i: u64 = 0
+    let seg: u64 = 0
+    let seg_len: u64 = 0
+    let bad = false
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 45 || b == 95 {
+            if seg_len == 0 {
+                bad = true
+                break
+            }
+            if seg == 0 && (seg_len < 2 || seg_len > 3) {
+                bad = true
+                break
+            }
+            seg += 1
+            seg_len = 0
+            i += 1
+            continue
+        }
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        if seg == 0 {
+            if !alpha {
+                bad = true
+                break
+            }
+            let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+            primary.push_byte(lower)
+            seg_len += 1
+            if seg_len > 3 {
+                bad = true
+                break
+            }
+        } else {
+            if !(alpha || digit) {
+                bad = true
+                break
+            }
+            seg_len += 1
+            if seg_len > 8 {
+                bad = true
+                break
+            }
+        }
+        i += 1
+    }
+    if bad || seg_len == 0 {
+        return .None
+    }
+    if seg == 0 && (seg_len < 2 || seg_len > 3) {
+        return .None
+    }
+    if primary.len() < 2 {
+        return .None
+    }
+    .Some(primary.to_str() ?? "")
+}
+
+/// The English name of a locale's language, such as "Korean" for ko or ko-KR; none for a bad tag.
+priv fn import_language_name(locale: str) -> Option<str> {
+    let primary = import_lang_primary(locale) ?? ""
+    if primary.is_empty() {
+        return .None
+    }
+    match primary {
+        "af" => .Some("Afrikaans")
+        "am" => .Some("Amharic")
+        "ar" => .Some("Arabic")
+        "az" => .Some("Azerbaijani")
+        "be" => .Some("Belarusian")
+        "bg" => .Some("Bulgarian")
+        "bn" => .Some("Bangla")
+        "bs" => .Some("Bosnian")
+        "ca" => .Some("Catalan")
+        "cs" => .Some("Czech")
+        "cy" => .Some("Welsh")
+        "da" => .Some("Danish")
+        "de" => .Some("German")
+        "el" => .Some("Greek")
+        "en" => .Some("English")
+        "eo" => .Some("Esperanto")
+        "es" => .Some("Spanish")
+        "et" => .Some("Estonian")
+        "eu" => .Some("Basque")
+        "fa" => .Some("Persian")
+        "fi" => .Some("Finnish")
+        "fil" => .Some("Filipino")
+        "fr" => .Some("French")
+        "ga" => .Some("Irish")
+        "gl" => .Some("Galician")
+        "gu" => .Some("Gujarati")
+        "he" => .Some("Hebrew")
+        "hi" => .Some("Hindi")
+        "hr" => .Some("Croatian")
+        "hu" => .Some("Hungarian")
+        "hy" => .Some("Armenian")
+        "id" => .Some("Indonesian")
+        "is" => .Some("Icelandic")
+        "it" => .Some("Italian")
+        "ja" => .Some("Japanese")
+        "ka" => .Some("Georgian")
+        "kk" => .Some("Kazakh")
+        "km" => .Some("Khmer")
+        "kn" => .Some("Kannada")
+        "ko" => .Some("Korean")
+        "lo" => .Some("Lao")
+        "lt" => .Some("Lithuanian")
+        "lv" => .Some("Latvian")
+        "mk" => .Some("Macedonian")
+        "ml" => .Some("Malayalam")
+        "mn" => .Some("Mongolian")
+        "mr" => .Some("Marathi")
+        "ms" => .Some("Malay")
+        "my" => .Some("Burmese")
+        "nb" => .Some("Norwegian Bokmal")
+        "ne" => .Some("Nepali")
+        "nl" => .Some("Dutch")
+        "nn" => .Some("Norwegian Nynorsk")
+        "no" => .Some("Norwegian")
+        "pa" => .Some("Punjabi")
+        "pl" => .Some("Polish")
+        "pt" => .Some("Portuguese")
+        "ro" => .Some("Romanian")
+        "ru" => .Some("Russian")
+        "si" => .Some("Sinhala")
+        "sk" => .Some("Slovak")
+        "sl" => .Some("Slovenian")
+        "sq" => .Some("Albanian")
+        "sr" => .Some("Serbian")
+        "sv" => .Some("Swedish")
+        "sw" => .Some("Swahili")
+        "ta" => .Some("Tamil")
+        "te" => .Some("Telugu")
+        "th" => .Some("Thai")
+        "tl" => .Some("Tagalog")
+        "tr" => .Some("Turkish")
+        "uk" => .Some("Ukrainian")
+        "ur" => .Some("Urdu")
+        "uz" => .Some("Uzbek")
+        "vi" => .Some("Vietnamese")
+        "zh" => .Some("Chinese")
+        "zu" => .Some("Zulu")
+        _ => .None
+    }
+}
+
+/// The lines that hand the agent the files a turn carries, after a blank line; none without any.
+/// `folder` is the import's folder, as an absolute path.
+priv fn import_prompt_attached_lines(attachments: Vec<str>, folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if attachments.is_empty() {
+        return move out
+    }
+    out.push("")
+    out.push(r#"Files the user attached. Open them and never change them; if the template needs any, copy them into the folder save_format returns:"#)
+    let i: u64 = 0
+    while i < attachments.len() {
+        out.push("- $folder/${attachments[i]}")
+        i += 1
+    }
+    move out
+}
+
+/// How the agent talks to the user, last in every first message.
+priv fn import_prompt_voice_lines(locale: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let name = import_language_name(locale)
+    if name is .Some(lang) {
+        out.push("Write to the user in $lang.")
+    }
+    out.push(r#"Keep replies short and plain; the user may not be a developer."#)
+    move out
+}
+
+priv fn import_prompt_first_turn(doc: ImportRecord) -> Option<ImportTurn> {
+    let i: u64 = 0
+    while i < doc.turns.len() {
+        if doc.turns[i].kind == "start" {
+            return .Some(ImportTurn {
+                id: doc.turns[i].id.clone(),
+                kind: doc.turns[i].kind.clone(),
+                body: doc.turns[i].body.clone(),
+                run_id: doc.turns[i].run_id.clone(),
+                attachments: doc.turns[i].attachments.clone(),
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn import_prompt_push_lines(mut out: Vec<str>, lines: Vec<str>) {
+    let i: u64 = 0
+    while i < lines.len() {
+        out.push(lines[i].clone())
+        i += 1
+    }
+}
+
+/// The first message of a link import: read the link and any files the user attached, report what
+/// the template needs, and wait for the user to press Allow.
+priv fn import_prompt_link_start(doc: ImportRecord, folder: str) -> str {
+    let out: Vec<str> = []
+    let link = if doc.link.is_empty() { "a link" } else { doc.link.clone() }
+    out.push("The user wants to bring in a template from $link. You are running from the Cutfac board, which shows the user your replies and sends you theirs.")
+    out.push("Follow $IMPORT_SKILL_SECTION; call get_skill if you do not have it.")
+    let attachments: Vec<str> = []
+    if import_prompt_first_turn(doc) is .Some(start) {
+        attachments = start.attachments
+    }
+    import_prompt_push_lines(mut out, import_prompt_attached_lines(attachments, folder))
+    out.push("")
+    import_prompt_push_lines(mut out, IMPORT_READ_FIRST)
+    out.push("")
+    import_prompt_push_lines(mut out, import_prompt_voice_lines(doc.locale))
+    move std.text.join(out, "\n")
+}
+
+/// The first message of a brief import: make one template for the person the workspace brief
+/// describes, starting from the link when the user picked one.
+priv fn import_prompt_brief_start(doc: ImportRecord, folder: str) -> str {
+    let out: Vec<str> = []
+    out.push("The user is setting up Cutfac and wants their first template. You are running from the Cutfac board, which shows the user your replies and sends you theirs.")
+    out.push("Follow $IMPORT_BRIEF_SECTION; call get_skill if you do not have it.")
+    if doc.link.is_empty() {
+        out.push("The user picked no reference: start from what you know and what the brief says.")
+    } else {
+        out.push("The user picked ${doc.link} as the reference to start from.")
+    }
+    let attachments: Vec<str> = []
+    if import_prompt_first_turn(doc) is .Some(start) {
+        attachments = start.attachments
+    }
+    import_prompt_push_lines(mut out, import_prompt_attached_lines(attachments, folder))
+    out.push("")
+    if doc.link.is_empty() {
+        import_prompt_push_lines(mut out, IMPORT_WRITE_RULES)
+    } else {
+        import_prompt_push_lines(mut out, IMPORT_READ_FIRST)
+    }
+    out.push("")
+    import_prompt_push_lines(mut out, IMPORT_BOARD_BLOCKS)
+    out.push("")
+    import_prompt_push_lines(mut out, import_prompt_voice_lines(doc.locale))
+    move std.text.join(out, "\n")
+}
+
+/// The first message of a learn import: read about.md's unread sources into it and write nothing
+/// else.
+priv fn import_prompt_learn_start(doc: ImportRecord) -> str {
+    let out: Vec<str> = []
+    import_prompt_push_lines(mut out, IMPORT_LEARN_LINES)
+    out.push("")
+    import_prompt_push_lines(mut out, import_prompt_voice_lines(doc.locale))
+    move std.text.join(out, "\n")
+}
+
+priv fn import_prompt_start(doc: ImportRecord, folder: str) -> str {
+    if doc.kind == "brief" {
+        return import_prompt_brief_start(doc, folder)
+    }
+    if doc.kind == "learn" {
+        return import_prompt_learn_start(doc)
+    }
+    import_prompt_link_start(doc, folder)
+}
+
+priv fn import_prompt_with_rules(body: str) -> str {
+    let rules = import_prompt_allow_rules()
+    if body.is_empty() {
+        return rules
+    }
+    "$rules\n\nThe user added: $body"
+}
+
+/// The message for one turn, in a session that already has the ones before it.
+/// `heard` is whether this session already carries the Allow rules.
+priv fn import_prompt_turn_message(
+    doc: ImportRecord,
+    turn: ImportTurn,
+    folder: str,
+    heard: bool,
+) -> str {
+    if turn.kind == "start" {
+        return import_prompt_start(doc, folder)
+    }
+    let files = import_prompt_attached_lines(turn.attachments.clone(), folder)
+    if turn.kind == "allow" {
+        let out: Vec<str> = [import_prompt_with_rules(turn.body.clone())]
+        import_prompt_push_lines(mut out, files)
+        return std.text.join(out, "\n")
+    }
+    let out: Vec<str> = []
+    if !doc.allowed {
+        out.push(turn.body.clone())
+        import_prompt_push_lines(mut out, files)
+        out.push("")
+        out.push(IMPORT_BLOCKED_NOTE.clone())
+        return std.text.join(out, "\n")
+    }
+    if heard {
+        out.push(turn.body.clone())
+    } else {
+        out.push(import_prompt_with_rules(turn.body.clone()))
+    }
+    import_prompt_push_lines(mut out, files)
+    move std.text.join(out, "\n")
+}
+
+/// One earlier turn as the conversation shows it.
+priv fn import_prompt_transcript_lines(turn: ImportTurn, folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if turn.kind != "start" {
+        if turn.kind == "allow" {
+            out.push(std.text.trim_end("User: (pressed Allow) ${turn.body}"))
+        } else {
+            out.push("User: ${turn.body}")
+        }
+    }
+    if turn.kind != "start" && !turn.attachments.is_empty() {
+        out.push("User attached:")
+        let i: u64 = 0
+        while i < turn.attachments.len() {
+            out.push("- $folder/${turn.attachments[i]}")
+            i += 1
+        }
+    }
+    move out
+}
+
+/// The message for `turn` when the agent has no session to resume: the first turn, or one after
+/// the session was lost, carrying the conversation so far. `heard` applies to an early turn with
+/// no earlier turns; after earlier turns the session has not heard the Allow rules, so the turn
+/// carries them again once allowed.
+priv fn import_prompt_fresh_prompt(
+    doc: ImportRecord,
+    turn: ImportTurn,
+    folder: str,
+    heard: bool,
+    replies: Vec<str>,
+) -> str {
+    let at: i64 = -1
+    let i: u64 = 0
+    while i < doc.turns.len() {
+        if doc.turns[i].id == turn.id {
+            at = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if turn.kind == "start" || at <= 0 {
+        return import_prompt_turn_message(doc.clone(), turn, folder, heard)
+    }
+    let out: Vec<str> = []
+    out.push(import_prompt_start(doc, folder))
+    out.push("")
+    out.push("The conversation so far:")
+    out.push("")
+    let count: u64 = at.to_u64()
+    let j: u64 = 0
+    while j < count {
+        let entry = ImportTurn {
+            id: doc.turns[j].id.clone(),
+            kind: doc.turns[j].kind.clone(),
+            body: doc.turns[j].body.clone(),
+            run_id: doc.turns[j].run_id.clone(),
+            attachments: doc.turns[j].attachments.clone(),
+        }
+        import_prompt_push_lines(mut out, import_prompt_transcript_lines(entry, folder))
+        let reply = if j < replies.len() { replies[j].clone() } else { "" }
+        if !reply.is_empty() {
+            out.push("You: $reply")
+        }
+        j += 1
+    }
+    out.push("")
+    let fresh_heard = import_prompt_allowed_from_start(doc.kind, doc.link)
+    out.push(import_prompt_turn_message(doc, turn, folder, fresh_heard))
+    move std.text.join(out, "
+")
+}

@@ -1,0 +1,119 @@
+namespace cutfac.core
+
+priv fn perm_mode_valid(mode: str) -> bool {
+    mode == "follow" || mode == "edit" || mode == "auto" || mode == "full"
+}
+
+/// Relaxed read of a stored string field: missing or malformed stores fall back to defaults;
+/// symlink or I/O failures reject, and malformed or duplicate nested records are not read.
+priv fn perm_store_str(
+    settings: Workspace,
+    file: str,
+    record_key: str,
+    field_key: str,
+) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let raw_opt = setup_read_optional_text(settings, file)?
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let doc_opt = setup_parse_json_plain(raw)
+    let .Some(doc) = doc_opt else {
+        return .None
+    }
+    let root = doc.root()
+    if !root.is_object() || json_dup_keys_any(root) {
+        return .None
+    }
+    let vfields = root.fields()
+    let vit = vfields
+    while vit.next(root) is .Some(vf) {
+        if !vf.value.is_object() {
+            return .None
+        }
+    }
+    let fields = root.fields()
+    let it = fields
+    while it.next(root) is .Some(f) {
+        if f.key_str() == record_key && f.value.is_object() {
+            let rec = f.value
+            let rfields = rec.fields()
+            let rit = rfields
+            while rit.next(rec) is .Some(rf) {
+                if rf.key_str() == field_key {
+                    if rf.value.as_str() is .Some(text) {
+                        return .Some(text.clone())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn perm_stored_mode(settings: Workspace, agent: AgentName) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let stored_opt = perm_store_str(settings, "agents.json", agent.as_str(), "permissions")?
+    let .Some(stored) = stored_opt else {
+        return .None
+    }
+    if !perm_mode_valid(stored) {
+        return .None
+    }
+    .Some(stored)
+}
+
+pub fn agent_permission(
+    settings: Workspace,
+    agent: AgentName,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = setup_canonical_settings_root(settings)?
+    let stored = perm_stored_mode(settings, agent)?
+    match agent {
+        .OpenCode => {
+            if stored is .Some(mode) {
+                if mode == "full" {
+                    return "full"
+                }
+            }
+            "edit"
+        }
+        .Antigravity => {
+            if stored is .Some(mode) {
+                if mode == "full" {
+                    return "auto"
+                }
+                if mode == "follow" || mode == "edit" || mode == "auto" {
+                    return mode.clone()
+                }
+            }
+            "follow"
+        }
+        .Claude | .Codex => {
+            if stored is .Some(mode) {
+                return mode.clone()
+            }
+            "follow"
+        }
+    }
+}
+
+pub fn set_agent_permission(
+    settings: Workspace,
+    agent: AgentName,
+    mode: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if !perm_mode_valid(mode) {
+        fail .InvalidConfig {
+            message: "Unknown permission mode '$mode'; expected follow, edit, auto or full",
+        }
+    }
+    let _ = setup_canonical_settings_root(settings)?
+    let lock = settings.lock_edit()?
+    defer unlock_edit(move lock)
+    trust_store_update_locked(
+        settings,
+        "agents.json",
+        agent.as_str(),
+        "permissions",
+        trust_quote(mode),
+    )?
+}

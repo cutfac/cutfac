@@ -1,0 +1,522 @@
+namespace cutfac.core
+
+/// A source that carries audio, probed once per render.
+priv struct AudRenderSource {
+    path: str
+    channels: u64
+    has_audio: bool
+}
+
+/// One parsed track reference from a film DOM.
+priv struct AudRenderTrack {
+    src: str
+    offset: f64 = 0.0
+    phase: f64 = 0.0
+    speed: f64 = 1.0
+    volume: f64 = 1.0
+}
+
+/// One contiguous output segment in a lane.
+priv struct AudRenderCue {
+    path: str
+    channels: u64
+    volume: f64
+    speed: f64
+    start: u64
+    delay: u64
+    count: u64
+}
+
+/// Decoder trimming threshold below which seeking would drop the first AAC frame.
+priv const AUD_RENDER_TRIM_AFTER_DECODE: u64 = 2048
+
+/// Audio input formats accepted by the film model; playlists and URLs are never allowed.
+priv const AUD_RENDER_FORMAT_WHITELIST: str = "mov,matroska,webm,wav,mp3,flac,aac"
+
+priv fn aud_json_f64(obj: view std.json.Value, key: str) -> Option<f64> {
+    let .Some(val) = obj.get_view(key) else { return .None }
+    if val.as_f64() is .Some(n) {
+        return .Some(n)
+    }
+    if val.as_str() is .Some(s) {
+        let parsed = std.num.parse_f64(s.trim()) ?? -1.0
+        if parsed >= 0.0 {
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+priv fn aud_json_u64(obj: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(val) = obj.get_view(key) else { return .None }
+    if val.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if val.as_str() is .Some(s) {
+        return try {
+            .Some(std.num.parse_u64(s.trim())?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+    }
+    .None
+}
+
+priv fn aud_json_str(obj: view std.json.Value, key: str) -> str {
+    let .Some(val) = obj.get_view(key) else { return "" }
+    val.as_str() ?? ""
+}
+
+priv fn aud_parse_track(val: view std.json.Value) -> Option<AudRenderTrack> {
+    if !val.is_object() {
+        return .None
+    }
+    let src = aud_json_str(val, "src")
+    if src.is_empty() {
+        return .None
+    }
+    let offset = aud_json_f64(val, "offset") ?? 0.0
+    let phase = aud_json_f64(val, "phase") ?? 0.0
+    let speed = aud_json_f64(val, "speed") ?? 1.0
+    let volume = aud_json_f64(val, "volume") ?? 1.0
+    .Some(AudRenderTrack { src, offset, phase, speed, volume })
+}
+
+priv fn aud_src_ext_ok(src: str) -> bool {
+    let lower = std.text.lower(src)
+    lower.ends_with(".mp3") || lower.ends_with(".m4a") || lower.ends_with(".wav") ||
+    lower.ends_with(".mp4") || lower.ends_with(".m4v") || lower.ends_with(".webm") ||
+    lower.ends_with(".mov")
+}
+
+/// Bounded stereo silence for films with no audible cues, including muted clips.
+priv fn aud_silence_chain(total: u64) -> str {
+    "anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp,atrim=end_sample=${total},asetpts=N/SR/TB[sound]"
+}
+
+/// Convert an absolute timeline/source frame position at a rational rate to 48 kHz samples.
+priv fn aud_sample_at(num: f64, den: f64, frame: f64) -> u64 {
+    if frame <= 0.0 {
+        return 0
+    }
+    let value = frame * den * 48000.0 / num
+    let rounded = value.round()
+    if rounded <= 0.0 {
+        0
+    } else {
+        rounded.to_u64()
+    }
+}
+
+priv fn aud_pad6(v: u64) -> str {
+    if v < 10 {
+        "00000$v"
+    } else if v < 100 {
+        "0000$v"
+    } else if v < 1000 {
+        "000$v"
+    } else if v < 10000 {
+        "00$v"
+    } else if v < 100000 {
+        "0$v"
+    } else {
+        "$v"
+    }
+}
+
+/// Format an exact 48 kHz sample count as seconds with microsecond precision.
+priv fn aud_seconds_samples(samples: u64) -> str {
+    let whole = samples / 48000
+    let rem = samples % 48000
+    let micros = (rem * 1_000_000 + 24_000) / 48_000
+    if micros >= 1_000_000 {
+        let w = whole + 1
+        "$w.000000"
+    } else {
+        "$whole.${aud_pad6(micros)}"
+    }
+}
+
+/// Format a non-negative duration in seconds with microsecond precision.
+priv fn aud_seconds_f64(seconds: f64) -> str {
+    if seconds <= 0.0 {
+        return "0.000000"
+    }
+    let scaled = (seconds * 1_000_000.0 + 0.5).to_u64()
+    let whole = scaled / 1_000_000
+    let micros = scaled % 1_000_000
+    "$whole.${aud_pad6(micros)}"
+}
+
+/// Read the first audio stream's channel count with a local-file-only ffprobe invocation.
+priv fn aud_probe_channels(path: str) -> u64 needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        AUD_RENDER_FORMAT_WHITELIST.clone(),
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=channels",
+        "-of",
+        "default=nk=1:nw=1",
+        path.clone(),
+    ]
+    let out = run_tool("ffprobe", args)?
+    let trimmed = out.stdout.trim()
+    std.num.parse_u64(trimmed) ?? 0
+}
+
+priv fn aud_add_track(
+    ws: Workspace,
+    item_dir: str,
+    rate_num: f64,
+    rate_den: f64,
+    first: u64,
+    src: str,
+    offset: f64,
+    phase: f64,
+    speed: f64,
+    volume: f64,
+    local_offset: f64,
+    from_frame: f64,
+    until_frame: f64,
+    mut cache: Map<str, AudRenderSource>,
+    mut lane: Vec<AudRenderCue>,
+) -> () needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    if volume == 0.0 {
+        return
+    }
+    if speed <= 0.0 {
+        fail MediaError.ParseFailed { message: "Audio speed must be positive" }
+    }
+    let full = ws.checked_path("${item_dir}/${src}")?
+    if !film_path_ok(src) || !aud_src_ext_ok(src) {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Unsafe audio path: $src",
+        }
+    }
+
+    let cached = false
+    let path = ""
+    let channels: u64 = 0
+    let has_audio = false
+    if cache.lookup(src) is .Some(info) {
+        path = info.path.clone()
+        channels = info.channels
+        has_audio = info.has_audio
+        cached = true
+    }
+    if !cached {
+        let probe = probe_media(full)?
+        if probe.has_audio {
+            has_audio = true
+            channels = aud_probe_channels(full)?
+        }
+        path = full.clone()
+        cache.insert(src.clone(), AudRenderSource {
+            path: path.clone(),
+            channels,
+            has_audio,
+        })
+    }
+    if !has_audio {
+        return
+    }
+
+    let source_frame = offset + phase + local_offset * speed
+    let start = aud_sample_at(rate_num, rate_den, source_frame)
+    let from_sample = aud_sample_at(rate_num, rate_den, from_frame)
+    let until_sample = aud_sample_at(rate_num, rate_den, until_frame)
+    let delay = if from_sample > first { from_sample - first } else { 0 }
+    if until_sample <= from_sample {
+        return
+    }
+    let count = until_sample - from_sample
+
+    if lane.len() > 0 {
+        let last_idx = lane.len() - 1
+        let last_path = lane[last_idx].path.clone()
+        let last_speed = lane[last_idx].speed
+        let last_volume = lane[last_idx].volume
+        let last_delay = lane[last_idx].delay
+        let last_count = lane[last_idx].count
+        let last_start = lane[last_idx].start
+        let expected = last_start.to_f64() + last_count.to_f64() * last_speed - start.to_f64()
+        let diff = if expected < 0.0 { -expected } else { expected }
+        if last_path == path && last_speed == speed && last_volume == volume &&
+            last_delay + last_count == delay && diff <= 1.0 {
+            lane[last_idx].count = last_count + count
+            return
+        }
+    }
+
+    let cue = AudRenderCue {
+        path: path.clone(),
+        channels,
+        volume,
+        speed,
+        start,
+        delay,
+        count,
+    }
+    lane.push(move cue)
+}
+
+/// Append FFmpeg inputs and filter fragments for the film's soundtrack, returning the
+/// unbracketed final audio label, or "" when no source contributes audio in the range.
+pub fn render_audio(
+    ws: Workspace,
+    item_dir: str,
+    film: std.json.Value,
+    from: u64,
+    until: u64,
+    mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    if !film.is_object() {
+        fail MediaError.ParseFailed { message: "Film must be a JSON object" }
+    }
+    if until <= from {
+        fail MediaError.ParseFailed { message: "Audio range must be non-empty" }
+    }
+
+    let rate_num: f64 = 0.0
+    let rate_den: f64 = 1.0
+    let .Some(fps_val) = film.get_view("fps") else {
+        fail MediaError.ParseFailed { message: "Film is missing fps" }
+    }
+    if fps_val.is_object() {
+        rate_num = aud_json_f64(fps_val, "num") ?? 0.0
+        rate_den = aud_json_f64(fps_val, "den") ?? 0.0
+    } else if fps_val.as_f64() is .Some(n) {
+        rate_num = n
+        rate_den = 1.0
+    }
+    if rate_num <= 0.0 || rate_den <= 0.0 {
+        fail MediaError.ParseFailed { message: "Film has an invalid fps" }
+    }
+
+    let first = aud_sample_at(rate_num, rate_den, from.to_f64())
+    let end_sample = aud_sample_at(rate_num, rate_den, until.to_f64())
+    if end_sample <= first {
+        fail MediaError.ParseFailed { message: "Audio range has no samples" }
+    }
+    let total = end_sample - first
+
+    // Production video arguments can carry global -copyts; seeking audio inputs there keeps
+    // source timestamps and shifts the onset. Decode from the start and trim absolutely instead.
+    let has_copyts = false
+    let ga: u64 = 0
+    while ga < graph.args.len() {
+        if graph.args[ga] == "-copyts" {
+            has_copyts = true
+        }
+        ga += 1
+    }
+
+    let .Some(scenes_val) = film.get_view("scenes") else {
+        fail MediaError.ParseFailed { message: "Film is missing scenes" }
+    }
+    if !scenes_val.is_array() {
+        fail MediaError.ParseFailed { message: "Film scenes must be an array" }
+    }
+
+    let cache: Map<str, AudRenderSource> = Map.new()
+    let music: Vec<AudRenderCue> = []
+    let clips: Vec<AudRenderCue> = []
+    let voices: Vec<AudRenderCue> = []
+
+    let from_f = from.to_f64()
+    let until_f = until.to_f64()
+
+    if film.get_view("music") is .Some(mv) {
+        if mv.is_object() {
+            if aud_parse_track(mv) is .Some(mt) {
+                aud_add_track(
+                    ws, item_dir, rate_num, rate_den, first,
+                    mt.src, mt.offset, mt.phase, mt.speed, mt.volume,
+                    from_f, from_f, until_f,
+                    mut cache, mut music,
+                )?
+            }
+        }
+    }
+
+    let timeline_cursor: u64 = 0
+    let scene_count = scenes_val.len()
+    let i: u64 = 0
+    while i < scene_count {
+        let .Some(scene_val) = scenes_val.at_view(i) else {
+            fail MediaError.ParseFailed { message: "Film scene must be an object" }
+        }
+        if !scene_val.is_object() {
+            fail MediaError.ParseFailed { message: "Film scene must be an object" }
+        }
+        let frames = aud_json_u64(scene_val, "frames") ?? 0
+        let shot_from = timeline_cursor
+        let shot_until = timeline_cursor + frames
+        if shot_until > from && shot_from < until {
+            let local_from = if from > shot_from { from - shot_from } else { 0 }
+            let until_local = if until > shot_from { until - shot_from } else { 0 }
+            let local_until = if until_local < frames { until_local } else { frames }
+            if local_from < local_until {
+                let global_from = shot_from + local_from
+                let global_until = shot_from + local_until
+                let local_f = local_from.to_f64()
+                let gfrom_f = global_from.to_f64()
+                let guntil_f = global_until.to_f64()
+
+                // clipAudio replaces the video's own sound when present; volume 0 silences it.
+                let clip_opt: Option<AudRenderTrack> = .None
+                let has_clip = false
+                if scene_val.get_view("clipAudio") is .Some(ca) {
+                    if ca.is_object() {
+                        clip_opt = aud_parse_track(ca)
+                        has_clip = true
+                    }
+                }
+                if !has_clip {
+                    if scene_val.get_view("video") is .Some(vv) {
+                        if vv.is_object() {
+                            clip_opt = aud_parse_track(vv)
+                        }
+                    }
+                }
+                if clip_opt is .Some(ct) {
+                    aud_add_track(
+                        ws, item_dir, rate_num, rate_den, first,
+                        ct.src, ct.offset, ct.phase, ct.speed, ct.volume,
+                        local_f, gfrom_f, guntil_f,
+                        mut cache, mut clips,
+                    )?
+                }
+
+                let voice_opt: Option<AudRenderTrack> = .None
+                if scene_val.get_view("audio") is .Some(av) {
+                    if av.is_object() {
+                        voice_opt = aud_parse_track(av)
+                    }
+                }
+                if voice_opt is .Some(vt) {
+                    aud_add_track(
+                        ws, item_dir, rate_num, rate_den, first,
+                        vt.src, vt.offset, vt.phase, vt.speed, vt.volume,
+                        local_f, gfrom_f, guntil_f,
+                        mut cache, mut voices,
+                    )?
+                }
+            }
+        }
+        timeline_cursor = shot_until
+        i += 1
+    }
+
+    let tracks: Vec<Vec<AudRenderCue>> = []
+    if music.len() > 0 {
+        tracks.push(move music)
+    }
+    if clips.len() > 0 {
+        tracks.push(move clips)
+    }
+    if voices.len() > 0 {
+        tracks.push(move voices)
+    }
+    if tracks.is_empty() {
+        graph.filters.push(aud_silence_chain(total))
+        return "sound"
+    }
+
+    let lanes: Vec<str> = []
+    let seq: u64 = 0
+    let ti: u64 = 0
+    while ti < tracks.len() {
+        let track_len = tracks[ti].len()
+        if track_len > 0 {
+            let labels: Vec<str> = []
+            let lane_cursor: u64 = 0
+            let j: u64 = 0
+            while j < track_len {
+                let cue = tracks[ti][j]
+                let cue_delay = cue.delay
+                let cue_count = cue.count
+                let cue_start = cue.start
+                let cue_speed = cue.speed
+                let cue_volume = cue.volume
+                let cue_channels = cue.channels
+                let cue_path = cue.path.clone()
+
+                if cue_delay > lane_cursor {
+                    let gap = cue_delay - lane_cursor
+                    let gap_label = "audgap${seq}"
+                    graph.filters.push(
+                        "anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp,atrim=end_sample=${gap}[${gap_label}]",
+                    )
+                    labels.push("[${gap_label}]")
+                }
+
+                let input_idx = graph.inputs
+                graph.args.push("-protocol_whitelist")
+                graph.args.push("file")
+                graph.args.push("-format_whitelist")
+                graph.args.push(AUD_RENDER_FORMAT_WHITELIST.clone())
+                graph.args.push("-threads")
+                graph.args.push("2")
+                let unseeked = cue_start < AUD_RENDER_TRIM_AFTER_DECODE || has_copyts
+                if !unseeked {
+                    graph.args.push("-ss")
+                    graph.args.push(aud_seconds_samples(cue_start))
+                }
+                let head = if unseeked { cue_start.to_f64() } else { 0.0 }
+                let span = (head + cue_count.to_f64() * cue_speed) / 48000.0 + 0.05
+                graph.args.push("-t")
+                graph.args.push(aud_seconds_f64(span))
+                graph.args.push("-i")
+                graph.args.push(cue_path)
+                graph.inputs = input_idx + 1
+
+                let trim = if unseeked {
+                    ",atrim=start_sample=${cue_start},asetpts=PTS-STARTPTS"
+                } else {
+                    ""
+                }
+                let upmix = if cue_channels == 1 { "pan=stereo|c0=c0|c1=c0," } else { "" }
+                let tempo: str = if cue_speed == 1.0 {
+                    ""
+                } else if cue_speed > 2.0 || cue_speed < 0.5 {
+                    let sq = cue_speed.sqrt()
+                    "atempo=${sq},atempo=${sq},"
+                } else {
+                    "atempo=${cue_speed},"
+                }
+                let cue_label = "aud${seq}"
+                graph.filters.push(
+                    "[${input_idx}:a:0]aresample=48000:async=1:first_pts=0:min_hard_comp=0.005${trim},${upmix}aformat=sample_fmts=fltp:channel_layouts=stereo,${tempo}volume=${cue_volume},apad=whole_len=${cue_count},atrim=end_sample=${cue_count},asetpts=N/SR/TB[${cue_label}]",
+                )
+                labels.push("[${cue_label}]")
+                lane_cursor = cue_delay + cue_count
+                seq += 1
+                j += 1
+            }
+            let out_label = "audtrack${lanes.len()}"
+            let joined = std.text.join(labels, "")
+            graph.filters.push(
+                "${joined}concat=n=${labels.len()}:v=0:a=1,asetpts=N/SR/TB[${out_label}]",
+            )
+            lanes.push("[${out_label}]")
+        }
+        ti += 1
+    }
+    if lanes.is_empty() {
+        graph.filters.push(aud_silence_chain(total))
+        return "sound"
+    }
+    let joined_lanes = std.text.join(lanes, "")
+    graph.filters.push(
+        "${joined_lanes}amix=inputs=${lanes.len()}:normalize=0,apad,atrim=end_sample=${total},asetpts=N/SR/TB[sound]",
+    )
+    "sound"
+}

@@ -1,0 +1,2815 @@
+namespace cutfac.core
+
+// Codex `app-server` protocol adapter. Everything here is wire-only: synthetic JSONL in,
+// AgentSignal/outgoing JSONL out. No process, filesystem, or network effects.
+
+@derive(std.Json)
+struct CodexProtoQuestion {
+    pub id: str
+    pub question: str = ""
+}
+
+@derive(std.Json)
+struct CodexProtoAsk {
+    pub id: str
+    pub is_num: bool = false
+    pub id_num: u64 = 0
+    pub id_text: str = ""
+    pub kind: str = "approval"
+    pub subkind: str = ""
+    pub method: str = ""
+    pub permissions_raw: str = ""
+    pub mcp_call: bool = false
+    pub questions: Vec<CodexProtoQuestion> = []
+}
+
+@derive(std.Json)
+struct CodexProtoChange {
+    pub id: str
+    pub paths: Vec<str> = []
+}
+
+@derive(std.Json)
+struct CodexProtoState {
+    pub asks: Vec<CodexProtoAsk> = []
+    pub changes: Vec<CodexProtoChange> = []
+    pub deltas: Vec<str> = []
+    pub reply: str = ""
+    pub error: str = ""
+    pub queued_steers: Vec<str> = []
+    pub steer_acks: Vec<CodexSteerAck> = []
+    pub seen_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+struct CodexSteerAck {
+    pub id: str
+}
+
+priv struct CodexQuestionParse {
+    pub valid: bool = false
+    pub secret: bool = false
+    pub questions: Vec<CodexProtoQuestion> = []
+}
+
+@derive(std.Json)
+priv struct CodexListedServer {
+    pub name: str
+    pub enabled: bool = true
+    pub transport: str = ""
+}
+
+priv enum CodexWireId {
+    Num { n: u64 }
+    Str { s: str }
+}
+
+fn CodexWireId.key(id: CodexWireId) -> str {
+    match id {
+        .Num { n } => std.text.show(n)
+        .Str { s } => s.clone()
+    }
+}
+
+fn CodexWireId.is_num(id: CodexWireId) -> bool {
+    match id {
+        .Num { .. } => true
+        .Str { .. } => false
+    }
+}
+
+fn CodexWireId.num(id: CodexWireId) -> u64 {
+    match id {
+        .Num { n } => n
+        .Str { .. } => 0
+    }
+}
+
+fn CodexWireId.text(id: CodexWireId) -> str {
+    match id {
+        .Num { .. } => ""
+        .Str { s } => s.clone()
+    }
+}
+
+priv struct CodexPlan {
+    pub is_import: bool = false
+    pub read_only: bool = false
+    pub sandbox: str = ""
+    pub approval_policy: str = ""
+    pub approvals_reviewer: str = ""
+    pub read_tools: bool = false
+    pub network_access: bool = false
+    pub web_search: bool = false
+    pub apps_off: bool = true
+    pub add_asks: bool = true
+}
+
+priv fn codex_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn codex_read_tools() -> Vec<str> {
+    let names: Vec<str> = [
+        "workspace_overview",
+        "list_items",
+        "get_item",
+        "list_open_feedback",
+        "list_formats",
+        "check_line_timing",
+        "verify_item",
+        "get_format",
+        "check_format",
+        "get_skill",
+        "list_learned",
+    ]
+    names
+}
+
+priv fn codex_plan(p: AgentProtocol) -> CodexPlan fails { WorkspaceError } {
+    let mode = codex_lower(p.mode.trim())
+    let allowed = mode.is_empty() || mode == "follow" || mode == "edit" || mode == "auto" ||
+        mode == "full" || mode == "read_only" || mode == "read-only" || mode == "readonly"
+    if !allowed {
+        fail .InvalidConfig { message: "Unsupported Codex permission mode" }
+    }
+
+    let is_import = agent_is_import(p.input)
+    let read_only = p.input.read_only || mode == "read_only" || mode == "read-only" ||
+        mode == "readonly"
+
+    if is_import {
+        let plan = CodexPlan {
+            is_import: true,
+            read_only: read_only,
+            approval_policy: "never",
+            apps_off: true,
+            web_search: true,
+            add_asks: false,
+        }
+        if read_only {
+            plan.sandbox = "read-only"
+            plan.read_tools = true
+        } else {
+            plan.sandbox = "workspace-write"
+            plan.network_access = true
+        }
+        return plan
+    }
+
+    if read_only {
+        return CodexPlan {
+            read_only: true,
+            sandbox: "read-only",
+            approval_policy: "never",
+            read_tools: true,
+            apps_off: true,
+            add_asks: true,
+        }
+    }
+
+    match mode {
+        "follow" => CodexPlan { apps_off: true, add_asks: true }
+        "auto" => CodexPlan {
+            sandbox: "workspace-write",
+            approval_policy: "on-request",
+            approvals_reviewer: "auto_review",
+            apps_off: true,
+            add_asks: true,
+        }
+        "full" => CodexPlan {
+            sandbox: "danger-full-access",
+            approval_policy: "never",
+            apps_off: true,
+            add_asks: true,
+        }
+        _ => CodexPlan {
+            sandbox: "workspace-write",
+            approval_policy: "on-request",
+            approvals_reviewer: "user",
+            apps_off: true,
+            add_asks: true,
+        }
+    }
+}
+
+priv fn codex_restricted(p: AgentProtocol) -> bool {
+    let mode = codex_lower(p.mode.trim())
+    agent_is_import(p.input) || p.input.read_only || mode == "read_only" || mode == "read-only" ||
+        mode == "readonly"
+}
+
+priv fn codex_toml_key(name: str) -> str {
+    if name.is_empty() {
+        return std.json.encode(name)
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let bare = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+            b == 95 || b == 45
+        if !bare {
+            return std.json.encode(name)
+        }
+        i += 1
+    }
+    name.clone()
+}
+
+priv fn codex_parse_listing(listing: str) -> Vec<CodexListedServer> fails { WorkspaceError } {
+    let trimmed = listing.trim()
+    if !trimmed.starts_with("[") {
+        fail .InvalidConfig { message: "Codex MCP server listing is not a JSON array" }
+    }
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidConfig { message: "Codex MCP server listing is not valid JSON" }
+    }
+    if !root.is_array() {
+        fail .InvalidConfig { message: "Codex MCP server listing is not a JSON array" }
+    }
+    let out: Vec<CodexListedServer> = []
+    let i: u64 = 0
+    while i < root.len() {
+        let .Some(entry) = root.at_view(i) else {
+            fail .InvalidConfig { message: "Codex MCP server listing has an invalid entry" }
+        }
+        if !entry.is_object() {
+            fail .InvalidConfig { message: "Codex MCP server listing has an invalid entry" }
+        }
+        let .Some(name_view) = entry.get_view("name") else {
+            fail .InvalidConfig { message: "Codex MCP server listing is missing a server name" }
+        }
+        let name = match name_view.as_str() {
+            .Some(n) => n
+            .None => fail .InvalidConfig { message: "Codex MCP server listing has an invalid server name" }
+        }
+        if name.trim().is_empty() {
+            fail .InvalidConfig { message: "Codex MCP server listing has an empty server name" }
+        }
+        let j: u64 = 0
+        while j < out.len() {
+            if out[j].name == name {
+                fail .InvalidConfig { message: "Codex MCP server listing repeats a server name" }
+            }
+            j += 1
+        }
+        let enabled = true
+        if entry.get_view("enabled") is .Some(ev) {
+            match ev.as_bool() {
+                .Some(b) => enabled = b
+                .None => fail .InvalidConfig { message: "Codex MCP server listing has an invalid enabled flag" }
+            }
+        }
+        let transport = ""
+        if entry.get_view("transport") is .Some(tv) {
+            if !tv.is_null() {
+                if !tv.is_object() {
+                    fail .InvalidConfig { message: "Codex MCP server listing has an invalid transport" }
+                }
+                let .Some(type_view) = tv.get_view("type") else {
+                    fail .InvalidConfig { message: "Codex MCP server listing is missing a transport type" }
+                }
+                let kind = match type_view.as_str() {
+                    .Some(t) => t
+                    .None => fail .InvalidConfig { message: "Codex MCP server listing has an invalid transport type" }
+                }
+                if kind == "stdio" {
+                    transport = kind.clone()
+                } else if kind == "streamable_http" {
+                    transport = kind.clone()
+                }
+            }
+        }
+        out.push(CodexListedServer { name: name.clone(), enabled: enabled, transport: transport.clone() })
+        i += 1
+    }
+    out
+}
+
+pub fn codex_apply_listing(mut p: AgentProtocol, listing: str) -> () fails { WorkspaceError } {
+    let servers = codex_parse_listing(listing)?
+    let run_name = codex_run_server_name(p)
+    let i: u64 = 0
+    while i < servers.len() {
+        if agent_mcp_mountable(p) && servers[i].name == run_name {
+            fail .InvalidConfig { message: "Codex MCP server listing collides with this run's server name" }
+        }
+        i += 1
+    }
+    let entries: Vec<str> = []
+    i = 0
+    while i < servers.len() {
+        let server = servers[i].clone()
+        if server.enabled {
+            let key = "mcp_servers.${codex_toml_key(server.name)}"
+            entries.push("$key.enabled=false")
+            if server.transport == "stdio" {
+                entries.push("$key.command=\"false\"")
+            } else if server.transport == "streamable_http" {
+                entries.push("$key.url=\"http://127.0.0.1:9\"")
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < entries.len() {
+        if !codex_contains(p.args, entries[i]) {
+            codex_add_config(mut p.args, entries[i].clone())
+        }
+        i += 1
+    }
+}
+
+priv fn codex_run_server_name(p: AgentProtocol) -> str {
+    let root_hash = fnv1a(if p.root.is_empty() { "root" } else { p.root })
+    let run_text = if p.run_id.is_empty() { "run" } else { p.run_id }
+    let run_hash = fnv1a(run_text)
+    "cutfac-run-${root_hash[0..6]}-${run_hash[0..6]}"
+}
+
+priv fn codex_add_config(mut args: Vec<str>, entry: str) {
+    args.push("-c")
+    args.push(entry.clone())
+}
+
+priv fn codex_fallback_cli(cli_bin: str) -> str {
+    if cli_bin.trim().is_empty() { "cutfac" } else { cli_bin.clone() }
+}
+
+priv fn codex_mcp_config_entries(p: AgentProtocol, plan: CodexPlan) -> Vec<str> {
+    let entries: Vec<str> = []
+    if agent_mcp_mountable(p) {
+        let name = codex_run_server_name(p)
+        let key = "mcp_servers.$name"
+        let command = codex_fallback_cli(p.cli_bin)
+        let mcp_args = agent_mcp_args(p)
+        entries.push("$key.command=${std.json.encode(command)}")
+        entries.push("$key.args=${std.json.encode(mcp_args)}")
+        entries.push("$key.default_tools_approval_mode=\"approve\"")
+        entries.push("$key.tools.send_feedback_to_cutfac.approval_mode=\"prompt\"")
+        if plan.read_tools {
+            entries.push("$key.enabled_tools=${std.json.encode(codex_read_tools())}")
+        }
+    }
+    if plan.network_access {
+        entries.push("sandbox_workspace_write.network_access=true")
+    }
+    if plan.web_search {
+        entries.push("web_search=\"live\"")
+    }
+    if plan.apps_off {
+        entries.push("features.apps=false")
+    }
+    if plan.add_asks {
+        entries.push("features.default_mode_request_user_input=true")
+    }
+    entries
+}
+
+priv fn codex_initialize_line() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", 1)
+    w.field_str("method", "initialize")
+    w.key("params")
+    w.begin_object()
+    w.key("clientInfo")
+    w.begin_object()
+    w.field_str("name", "cutfac")
+    w.field_str("title", "Cutfac")
+    w.field_str("version", "2.0.0")
+    w.end_object()
+    w.field_null("capabilities")
+    w.end_object()
+    w.end_object()
+    let body = w.finish()
+    "$body\n"
+}
+
+pub fn codex_setup(mut p: AgentProtocol) -> () fails { WorkspaceError } {
+    let plan = codex_plan(p)?
+    let args: Vec<str> = ["app-server"]
+    let entries = codex_mcp_config_entries(p, plan)
+    let i: u64 = 0
+    while i < entries.len() {
+        codex_add_config(mut args, entries[i].clone())
+        i += 1
+    }
+    p.args = args
+    p.initial = codex_initialize_line()
+    p.session = ""
+    p.turn = ""
+    p.stage = "handshake"
+    p.counter = 3
+    p.pending = ""
+}
+
+priv fn codex_load_state(p: AgentProtocol) -> CodexProtoState {
+    if p.pending.is_empty() {
+        return CodexProtoState {}
+    }
+    std.json.decode<CodexProtoState>(p.pending) ?? CodexProtoState {}
+}
+
+priv fn codex_str_field(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+priv fn codex_opt_str(v: view std.json.Value, key: str) -> str {
+    codex_str_field(v, key) ?? ""
+}
+
+priv fn codex_bool_field(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        return x.as_bool() ?? false
+    }
+    false
+}
+
+priv fn codex_contains(items: Vec<str>, value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn codex_remove_str(items: Vec<str>, value: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] != value {
+            kept.push(items[i].clone())
+        }
+        i += 1
+    }
+    kept
+}
+
+priv fn codex_push_signal(mut signals: Vec<AgentSignal>, kind: str, text: str, request_id: str) {
+    signals.push(AgentSignal { kind: kind.clone(), text: text.clone(), request_id: request_id.clone() })
+}
+
+priv fn codex_push_send(mut signals: Vec<AgentSignal>, wire: str) {
+    signals.push(AgentSignal { kind: "send", text: wire.clone(), request_id: "" })
+}
+
+priv fn codex_id_of_value(raw: view std.json.Value) -> Option<CodexWireId> {
+    if raw.as_u64() is .Some(n) {
+        return .Some(.Num { n: n })
+    }
+    if raw.as_i64() is .Some(n) {
+        if n >= 0 {
+            return .Some(.Num { n: n.to_u64() })
+        }
+    }
+    if raw.as_str() is .Some(s) {
+        return .Some(.Str { s: s })
+    }
+    .None
+}
+
+priv fn codex_parse_id(v: view std.json.Value) -> Option<CodexWireId> {
+    let .Some(raw) = v.get_view("id") else { return .None }
+    codex_id_of_value(raw)
+}
+
+priv fn codex_write_id(mut w: std.json.Writer, id: CodexWireId) {
+    match id {
+        .Num { n } => w.u64(n)
+        .Str { s } => w.str(s)
+    }
+}
+
+priv fn codex_write_ask_id(mut w: std.json.Writer, ask: CodexProtoAsk) {
+    if ask.is_num {
+        w.u64(ask.id_num)
+    } else {
+        w.str(ask.id_text)
+    }
+}
+
+priv fn codex_wire_line(move w: std.json.Writer) -> str {
+    let body = w.finish()
+    "$body\n"
+}
+
+priv fn codex_thread_line(p: AgentProtocol) -> str fails { WorkspaceError } {
+    let plan = codex_plan(p)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", 2)
+    w.field_str("method", "thread/start")
+    w.key("params")
+    w.begin_object()
+    if !plan.sandbox.is_empty() {
+        w.field_str("sandbox", plan.sandbox)
+    }
+    if !plan.approval_policy.is_empty() {
+        w.field_str("approvalPolicy", plan.approval_policy)
+    }
+    if !plan.approvals_reviewer.is_empty() {
+        w.field_str("approvalsReviewer", plan.approvals_reviewer)
+    }
+    let model = p.input.model.trim()
+    if !model.is_empty() {
+        w.field_str("model", model)
+    }
+    w.field_bool("ephemeral", true)
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_initialized_line() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("method", "initialized")
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_turn_line(p: AgentProtocol) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", 3)
+    w.field_str("method", "turn/start")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", p.session)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", p.input.prompt)
+    w.key("text_elements")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    let effort = p.input.effort.trim()
+    if !effort.is_empty() {
+        w.field_str("effort", effort)
+    }
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_answer_error_reply(id: CodexWireId, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    codex_write_id(mut w, id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_show_path(text: str, root: str) -> str {
+    if root.is_empty() {
+        return text.clone()
+    }
+    if text == root {
+        return "."
+    }
+    if root == "/" {
+        if text.len() > 1 && text.byte(0) == 47 {
+            return text[1..].clone()
+        }
+        return text.clone()
+    }
+    let prefixed = "$root/"
+    if text.starts_with(prefixed) {
+        return text[prefixed.len()..].clone()
+    }
+    text.clone()
+}
+
+priv fn codex_path_boundary(b: u8) -> bool {
+    b <= 32 || b == 34 || b == 39 || b == 61 || b == 58 || b == 40 || b == 91 ||
+        b == 123 || b == 44 || b == 59 || b == 38 || b == 124 || b == 60 || b == 62 ||
+        b == 96
+}
+
+priv fn codex_show_operation(text: str, root: str) -> str {
+    if root.is_empty() || root == "/" {
+        return text.clone()
+    }
+    let prefixed = "$root/"
+    let plen = prefixed.len()
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if i + plen <= n && text[i..i + plen] == prefixed &&
+            (i == 0 || codex_path_boundary(text.byte(i - 1))) {
+            i += plen
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn codex_clamp(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    if max <= 4 {
+        return truncate_bytes(text, max)
+    }
+    let head = truncate_bytes(text, max - 3)
+    let out = head.clone()
+    out.push("…")
+    out
+}
+
+priv fn codex_host_bytes_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 255 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+            b == 46 || b == 45 || b == 95 || b == 58 || b == 91 || b == 93
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn codex_redact_urls(text: str) -> str {
+    let lower = codex_lower(text)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let https = i + 8 <= n && lower.byte(i) == 104 && lower.byte(i + 1) == 116 &&
+            lower.byte(i + 2) == 116 && lower.byte(i + 3) == 112 && lower.byte(i + 4) == 115 &&
+            lower.byte(i + 5) == 58 && lower.byte(i + 6) == 47 && lower.byte(i + 7) == 47
+        let http = i + 7 <= n && lower.byte(i) == 104 && lower.byte(i + 1) == 116 &&
+            lower.byte(i + 2) == 116 && lower.byte(i + 3) == 112 && lower.byte(i + 4) == 58 &&
+            lower.byte(i + 5) == 47 && lower.byte(i + 6) == 47
+        if https || http {
+            out.push_str("<url>")
+            i += if https { 8 } else { 7 }
+            while i < n {
+                let b = text.byte(i)
+                let stop = b <= 32 || b == 34 || b == 39 || b == 96 || b == 60 || b == 62 ||
+                    b == 41 || b == 93 || b == 44 || b == 59
+                if stop {
+                    break
+                }
+                i += 1
+            }
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn codex_token_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+        b == 95 || b == 45 || b == 43 || b == 61 || b == 46 || b == 47
+}
+
+priv fn codex_startswith_token_prefix(run: str) -> bool {
+    run.starts_with("sk-") || run.starts_with("ghp_") || run.starts_with("gho_") ||
+        run.starts_with("xoxb-") || run.starts_with("xoxp-") || run.starts_with("AKIA") ||
+        run.starts_with("AIza")
+}
+
+priv fn codex_redact_tokens(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if !codex_token_byte(text.byte(i)) {
+            out.push_byte(text.byte(i))
+            i += 1
+            continue
+        }
+        let start = i
+        let has_eq = false
+        while i < n && codex_token_byte(text.byte(i)) {
+            if text.byte(i) == 61 {
+                has_eq = true
+            }
+            i += 1
+        }
+        let run = text[start..i]
+        let len = i - start
+        let redact = len >= 24 || (has_eq && len >= 8) || codex_startswith_token_prefix(run)
+        if redact {
+            out.push_str("<redacted>")
+        } else {
+            let j = start
+            while j < i {
+                out.push_byte(text.byte(j))
+                j += 1
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn codex_word_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+priv fn codex_bytes_copy(mut out: std.bytes.Bytes, text: str, from: u64, to: u64) {
+    let i: u64 = from
+    while i < to {
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+}
+
+priv fn codex_redact_context(text: str) -> str {
+    let lower = codex_lower(text)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let keys: Vec<str> = [
+        "proxy-authorization",
+        "authorization",
+        "refresh_token",
+        "access_token",
+        "client_secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "secret",
+        "token",
+        "bearer",
+    ]
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let boundary = i == 0 || !codex_word_byte(text.byte(i - 1))
+        let matched = false
+        let key_name = ""
+        let key_len: u64 = 0
+        if boundary {
+            let k: u64 = 0
+            while k < keys.len() && !matched {
+                let key = keys[k]
+                let kl = key.len()
+                if i + kl <= n {
+                    let eq = true
+                    let q: u64 = 0
+                    while q < kl {
+                        if lower.byte(i + q) != key.byte(q) {
+                            eq = false
+                        }
+                        q += 1
+                    }
+                    if eq {
+                        matched = true
+                        key_name = key.clone()
+                        key_len = kl
+                    }
+                }
+                k += 1
+            }
+        }
+        if !matched {
+            out.push_byte(text.byte(i))
+            i += 1
+            continue
+        }
+        let j = i + key_len
+        let allow_space = key_name == "bearer"
+        if j < n && (text.byte(j) == 34 || text.byte(j) == 39) {
+            j += 1
+        }
+        while j < n && (text.byte(j) == 32 || text.byte(j) == 9) {
+            j += 1
+        }
+        let has_sep = j < n && (text.byte(j) == 58 || text.byte(j) == 61)
+        if !has_sep && !allow_space {
+            out.push_byte(text.byte(i))
+            i += 1
+            continue
+        }
+        if has_sep {
+            j += 1
+        }
+        while j < n && (text.byte(j) == 32 || text.byte(j) == 9) {
+            j += 1
+        }
+        if key_name == "authorization" || key_name == "proxy-authorization" ||
+            key_name == "bearer" {
+            if j + 6 <= n && lower.byte(j) == 98 && lower.byte(j + 1) == 101 &&
+                lower.byte(j + 2) == 97 && lower.byte(j + 3) == 114 &&
+                lower.byte(j + 4) == 101 && lower.byte(j + 5) == 114 &&
+                (j + 6 == n || !codex_word_byte(text.byte(j + 6))) {
+                j += 6
+                while j < n && (text.byte(j) == 32 || text.byte(j) == 9) {
+                    j += 1
+                }
+            }
+        }
+        if j >= n {
+            codex_bytes_copy(mut out, text, i, j)
+            i = n
+            continue
+        }
+        let qb = text.byte(j)
+        if qb == 34 || qb == 39 {
+            let close = j + 1
+            while close < n && text.byte(close) != qb {
+                close += 1
+            }
+            if close > j + 1 {
+                codex_bytes_copy(mut out, text, i, j + 1)
+                out.push_str("<redacted>")
+                if close < n {
+                    out.push_byte(qb)
+                    i = close + 1
+                } else {
+                    i = n
+                }
+            } else {
+                codex_bytes_copy(mut out, text, i, close + 1)
+                i = close + 1
+            }
+            continue
+        }
+        let value_end = j
+        while value_end < n {
+            let b = text.byte(value_end)
+            if b <= 32 || b == 44 || b == 59 || b == 125 || b == 93 || b == 41 ||
+                b == 34 || b == 39 {
+                break
+            }
+            value_end += 1
+        }
+        if value_end > j {
+            codex_bytes_copy(mut out, text, i, j)
+            out.push_str("<redacted>")
+            i = value_end
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn codex_safe_full(text: str) -> str {
+    if text.trim().is_empty() {
+        return ""
+    }
+    let urls = codex_redact_urls(text)
+    let contextual = codex_redact_context(urls)
+    let tokens = codex_redact_tokens(contextual)
+    let out = std.bytes.Bytes.with_capacity(tokens.len())
+    let i: u64 = 0
+    while i < tokens.len() {
+        let b = tokens.byte(i)
+        if b == 13 || b == 9 || (b < 32 && b != 10) || b == 127 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let clean = out.to_str() ?? ""
+    clean.trim()
+}
+
+priv fn codex_safe_text(text: str, max: u64) -> str {
+    codex_clamp(codex_safe_full(text), max)
+}
+
+priv fn codex_safe_error(text: str) -> str {
+    let base = codex_safe_text(text, 160)
+    if base.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    let i: u64 = 0
+    let n = base.len()
+    while i < n {
+        let b = base.byte(i)
+        if b == 34 {
+            out.push_byte(34)
+            i += 1
+            let any = false
+            while i < n {
+                if base.byte(i) == 34 {
+                    break
+                }
+                any = true
+                i += 1
+            }
+            if any {
+                out.push_str("<redacted>")
+            }
+            if i < n {
+                out.push_byte(34)
+                i += 1
+            }
+        } else if b == 39 {
+            out.push_byte(39)
+            i += 1
+            let any = false
+            while i < n {
+                if base.byte(i) == 39 {
+                    break
+                }
+                any = true
+                i += 1
+            }
+            if any {
+                out.push_str("<redacted>")
+            }
+            if i < n {
+                out.push_byte(39)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let quoted = out.to_str() ?? base
+    let parts = quoted.split(" ")
+    let words: Vec<str> = []
+    let prev = ""
+    let k: u64 = 0
+    while k < parts.len() {
+        let part = parts[k].clone()
+        let low = codex_lower(part.trim())
+        let sensitive = prev == "bearer" || prev == "token" || prev == "secret" ||
+            prev == "password" || prev == "authorization" || prev == "apikey" ||
+            prev == "api_key"
+        if sensitive && part.len() >= 6 && !part.starts_with("<") {
+            words.push("<redacted>")
+        } else {
+            words.push(part.clone())
+        }
+        prev = low
+        k += 1
+    }
+    let joined = std.text.join(words, " ")
+    codex_clamp(joined.trim(), 160)
+}
+
+priv fn codex_command_program(command: str) -> str {
+    let script = codex_shell_script(command)
+    let trimmed = script.trim()
+    if trimmed.is_empty() {
+        return "command"
+    }
+    let end = trimmed.len()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    let token = trimmed[0..end].clone()
+    if token.is_empty() || token.contains("=") {
+        return "command"
+    }
+    let k: u64 = 0
+    while k < token.len() {
+        let b = token.byte(k)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+            b == 46 || b == 95 || b == 45 || b == 43 || b == 47
+        if !ok {
+            return "command"
+        }
+        k += 1
+    }
+    let slash: u64 = 0
+    let has_slash = false
+    k = 0
+    while k < token.len() {
+        if token.byte(k) == 47 {
+            slash = k
+            has_slash = true
+        }
+        k += 1
+    }
+    let name = if has_slash { token[slash + 1..].clone() } else { token.clone() }
+    if name.is_empty() {
+        return "command"
+    }
+    if name.len() > 32 {
+        name = truncate_bytes(name, 32)
+    }
+    let safe = codex_safe_text(name, 32)
+    if safe.is_empty() || safe.contains("<") || safe.contains(">") || safe.contains("…") {
+        return "command"
+    }
+    safe
+}
+
+priv fn codex_command_summary(command: str) -> str {
+    let program = codex_command_program(command)
+    if program == "command" {
+        return "shell"
+    }
+    "shell: $program"
+}
+
+// A command reduced from a shell wrapper such as `/bin/zsh -lc 'ffmpeg -i a.mp4 out.mp4'`.
+priv fn codex_shell_script(command: str) -> str {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.with_capacity(64)
+    let started = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    let ok = true
+    while i < command.len() {
+        let b = command.byte(i)
+        if quote == 39 {
+            if b == 39 {
+                quote = 0
+            } else {
+                word.push_byte(b)
+            }
+        } else if quote == 34 {
+            if b == 34 {
+                quote = 0
+            } else if b == 92 && i + 1 < command.len() {
+                let n = command.byte(i + 1)
+                if n == 36 || n == 96 || n == 34 || n == 92 || n == 10 {
+                    i += 1
+                    word.push_byte(n)
+                } else {
+                    word.push_byte(b)
+                }
+            } else {
+                word.push_byte(b)
+            }
+        } else if b == 92 && i + 1 < command.len() {
+            i += 1
+            word.push_byte(command.byte(i))
+            started = true
+        } else if b == 39 || b == 34 {
+            quote = b
+            started = true
+        } else if b == 32 || b == 9 || b == 10 || b == 13 {
+            if started {
+                words.push(word.to_str() ?? "")
+                word.clear()
+                started = false
+            }
+        } else {
+            word.push_byte(b)
+            started = true
+        }
+        i += 1
+    }
+    if quote != 0 {
+        ok = false
+    }
+    if started {
+        words.push(word.to_str() ?? "")
+    }
+    if !ok || words.len() != 3 {
+        return command.clone()
+    }
+    let shell = words[0]
+    let slash: u64 = 0
+    let has_slash = false
+    let k: u64 = 0
+    while k < shell.len() {
+        if shell.byte(k) == 47 {
+            slash = k
+            has_slash = true
+        }
+        k += 1
+    }
+    let name = if has_slash { shell[slash + 1..].clone() } else { shell.clone() }
+    let flag = words[1]
+    let is_script_flag = flag == "-c" || flag == "-lc"
+    if (name == "sh" || name == "bash" || name == "zsh") && is_script_flag {
+        return words[2].clone()
+    }
+    command.clone()
+}
+
+priv fn codex_main_argument(input: view std.json.Value, root: str) -> Option<str> {
+    let keys: Vec<str> = ["command", "file_path", "filePath", "path", "pattern", "url"]
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if input.get_view(key) is .Some(v) {
+            if v.is_null() {
+                i += 1
+                continue
+            }
+            let text = ""
+            if v.as_str() is .Some(s) {
+                text = s
+            } else if v.is_array() {
+                let parts: Vec<str> = []
+                let j: u64 = 0
+                while j < v.len() {
+                    if v.at_view(j) is .Some(e) {
+                        if e.as_str() is .Some(s) {
+                            parts.push(s)
+                        }
+                    }
+                    j += 1
+                }
+                if !parts.is_empty() {
+                    text = std.text.join(parts, " ")
+                }
+            } else {
+                i += 1
+                continue
+            }
+            if text.is_empty() {
+                i += 1
+                continue
+            }
+            if key == "url" {
+                let shown_url = codex_safe_full(text)
+                if shown_url.is_empty() {
+                    return .Some("<url>")
+                }
+                return .Some(shown_url)
+            }
+            if key == "command" {
+                return .Some(codex_command_summary(text))
+            }
+            let shown = codex_safe_text(codex_show_path(text, root), 120)
+            if shown.is_empty() {
+                return .Some("<path>")
+            }
+            return .Some(shown)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn codex_reason_suffix(base: str, reason: str) -> str {
+    if reason.trim().is_empty() {
+        return base.clone()
+    }
+    if base.is_empty() {
+        return reason.clone()
+    }
+    "$base\n$reason"
+}
+
+priv fn codex_asked_access(asked: view std.json.Value, root: str) -> str {
+    let lines: Vec<str> = []
+    if asked.get_view("network") is .Some(net) {
+        if codex_bool_field(net, "enabled") {
+            lines.push("network")
+        }
+    }
+    if asked.get_view("fileSystem") is .Some(fs) {
+        if fs.get_view("read") is .Some(arr) {
+            if arr.is_array() {
+                let i: u64 = 0
+                while i < arr.len() {
+                    if arr.at_view(i) is .Some(e) {
+                        if e.as_str() is .Some(s) {
+                            lines.push("read ${codex_show_path(s, root)}")
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        if fs.get_view("write") is .Some(arr) {
+            if arr.is_array() {
+                let i: u64 = 0
+                while i < arr.len() {
+                    if arr.at_view(i) is .Some(e) {
+                        if e.as_str() is .Some(s) {
+                            lines.push("write ${codex_show_path(s, root)}")
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return "permissions requested"
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn codex_remove_ask(asks: Vec<CodexProtoAsk>, id: str) -> Vec<CodexProtoAsk> {
+    let kept: Vec<CodexProtoAsk> = []
+    let i: u64 = 0
+    while i < asks.len() {
+        if asks[i].id != id {
+            kept.push(asks[i].clone())
+        }
+        i += 1
+    }
+    kept
+}
+
+priv fn codex_find_ask(asks: Vec<CodexProtoAsk>, id: str) -> Option<CodexProtoAsk> {
+    let i: u64 = 0
+    while i < asks.len() {
+        if asks[i].id == id {
+            return .Some(asks[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn codex_store_ask(mut state: CodexProtoState, ask: CodexProtoAsk) {
+    state.asks.push(ask.clone())
+}
+
+priv fn codex_save_change(mut state: CodexProtoState, change: CodexProtoChange) {
+    let kept: Vec<CodexProtoChange> = []
+    let i: u64 = 0
+    while i < state.changes.len() {
+        if state.changes[i].id != change.id {
+            kept.push(state.changes[i].clone())
+        }
+        i += 1
+    }
+    kept.push(change.clone())
+    state.changes = kept
+}
+
+priv fn codex_change_paths(changes: Vec<CodexProtoChange>, id: str) -> Vec<str> {
+    let i: u64 = 0
+    while i < changes.len() {
+        if changes[i].id == id {
+            return changes[i].paths.clone()
+        }
+        i += 1
+    }
+    []
+}
+
+priv fn codex_question_summary(qs: Vec<CodexProtoQuestion>, params: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < qs.len() {
+        let text = codex_safe_text(qs[i].question, 240)
+        if !text.is_empty() {
+            let line = text.clone()
+            // Options are part of what the user chooses between, so show them in the notice.
+            if params.get_view("questions") is .Some(arr) {
+                if arr.at_view(i) is .Some(q) {
+                    if q.get_view("options") is .Some(opts) {
+                        if opts.is_array() {
+                            let j: u64 = 0
+                            while j < opts.len() {
+                                if opts.at_view(j) is .Some(opt) {
+                                    let label = codex_safe_text(codex_opt_str(opt, "label"), 80)
+                                    if !label.is_empty() {
+                                        line.push("\n- $label")
+                                    }
+                                }
+                                j += 1
+                            }
+                        }
+                    }
+                }
+            }
+            lines.push(line)
+        }
+        i += 1
+    }
+    if lines.is_empty() {
+        return "Question from Codex"
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn codex_opt_str_or_null_ok(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        return x.is_null() || x.as_str().is_some()
+    }
+    true
+}
+
+priv fn codex_opt_bool_or_null_ok(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        return x.is_null() || x.as_bool().is_some()
+    }
+    true
+}
+
+priv fn codex_path_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 4096 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn codex_string_array_ok(arr: view std.json.Value, allow_empty: bool) -> bool {
+    if !arr.is_array() {
+        return false
+    }
+    if !allow_empty && arr.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < arr.len() {
+        let .Some(e) = arr.at_view(i) else { return false }
+        let .Some(s) = e.as_str() else { return false }
+        if !codex_path_ok(s) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn codex_keys_only(v: view std.json.Value, allowed: Vec<str>) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let allowed_ok = false
+                let j: u64 = 0
+                while j < allowed.len() {
+                    if allowed[j] == keys[i] {
+                        allowed_ok = true
+                    }
+                    j += 1
+                }
+                if !allowed_ok {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn codex_req_identity_ok(p: AgentProtocol, params: view std.json.Value) -> bool {
+    if p.stage != "running" || p.session.is_empty() || p.turn.is_empty() {
+        return false
+    }
+    let thread = codex_opt_str(params, "threadId")
+    let turn = codex_opt_str(params, "turnId")
+    !thread.is_empty() && thread == p.session && !turn.is_empty() && turn == p.turn
+}
+
+priv fn codex_host_ok(s: str) -> bool {
+    if !codex_host_bytes_ok(s) {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn codex_command_request_ok(params: view std.json.Value) -> bool {
+    if !params.is_object() {
+        return false
+    }
+    let .Some(cv) = params.get_view("command") else { return false }
+    let .Some(command) = cv.as_str() else { return false }
+    if command.trim().is_empty() || command.len() > 32768 {
+        return false
+    }
+    if !codex_opt_str_or_null_ok(params, "reason") {
+        return false
+    }
+    if params.get_view("networkApprovalContext") is .Some(nv) {
+        if !nv.is_null() {
+            if !nv.is_object() {
+                return false
+            }
+            let .Some(hv) = nv.get_view("host") else { return false }
+            let .Some(host) = hv.as_str() else { return false }
+            if !codex_host_ok(host) {
+                return false
+            }
+            if !codex_opt_str_or_null_ok(nv, "protocol") {
+                return false
+            }
+        }
+    }
+    if params.get_view("proposedExecpolicyAmendment") is .Some(pv) {
+        if !pv.is_null() {
+            if !codex_string_array_ok(pv, false) {
+                return false
+            }
+        }
+    }
+    if params.get_view("proposedNetworkPolicyAmendments") is .Some(av) {
+        if !av.is_null() {
+            if !av.is_array() {
+                return false
+            }
+            let i: u64 = 0
+            while i < av.len() {
+                let .Some(e) = av.at_view(i) else { return false }
+                if !e.is_object() {
+                    return false
+                }
+                let .Some(hv) = e.get_view("host") else { return false }
+                let .Some(host) = hv.as_str() else { return false }
+                if !codex_host_ok(host) {
+                    return false
+                }
+                let .Some(av2) = e.get_view("action") else { return false }
+                let .Some(action) = av2.as_str() else { return false }
+                if action != "allow" && action != "deny" {
+                    return false
+                }
+                i += 1
+            }
+        }
+    }
+    true
+}
+
+priv fn codex_file_request_ok(params: view std.json.Value) -> bool {
+    if !params.is_object() {
+        return false
+    }
+    if !codex_opt_str_or_null_ok(params, "itemId") {
+        return false
+    }
+    if !codex_opt_str_or_null_ok(params, "grantRoot") {
+        return false
+    }
+    if !codex_opt_str_or_null_ok(params, "reason") {
+        return false
+    }
+    let item_id = codex_opt_str(params, "itemId")
+    let grant = codex_opt_str(params, "grantRoot")
+    if item_id.trim().is_empty() && grant.trim().is_empty() {
+        return false
+    }
+    if !item_id.is_empty() && !codex_path_ok(item_id) {
+        return false
+    }
+    if !grant.is_empty() && !codex_path_ok(grant) {
+        return false
+    }
+    true
+}
+
+priv fn codex_permissions_shape_ok(asked: view std.json.Value) -> bool {
+    if !asked.is_object() {
+        return false
+    }
+    let allowed_top: Vec<str> = ["network", "fileSystem"]
+    if !codex_keys_only(asked, allowed_top) {
+        return false
+    }
+    let grant = false
+    if asked.get_view("network") is .Some(nv) {
+        if !nv.is_null() {
+            if !nv.is_object() {
+                return false
+            }
+            let allowed_net: Vec<str> = ["enabled"]
+            if !codex_keys_only(nv, allowed_net) {
+                return false
+            }
+            if nv.get_view("enabled") is .Some(ev) {
+                if !ev.is_null() {
+                    match ev.as_bool() {
+                        .Some(true) => grant = true
+                        .Some(false) => {}
+                        .None => return false
+                    }
+                }
+            }
+        }
+    }
+    if asked.get_view("fileSystem") is .Some(fv) {
+        if !fv.is_null() {
+            if !fv.is_object() {
+                return false
+            }
+            let allowed_fs: Vec<str> = ["read", "write"]
+            if !codex_keys_only(fv, allowed_fs) {
+                return false
+            }
+            if fv.get_view("read") is .Some(rv) {
+                if !rv.is_null() {
+                    if !codex_string_array_ok(rv, true) {
+                        return false
+                    }
+                    if rv.len() > 0 {
+                        grant = true
+                    }
+                }
+            }
+            if fv.get_view("write") is .Some(wv) {
+                if !wv.is_null() {
+                    if !codex_string_array_ok(wv, true) {
+                        return false
+                    }
+                    if wv.len() > 0 {
+                        grant = true
+                    }
+                }
+            }
+        }
+    }
+    grant
+}
+
+priv fn codex_permissions_request_ok(params: view std.json.Value) -> bool {
+    if !params.is_object() {
+        return false
+    }
+    if !codex_opt_str_or_null_ok(params, "reason") {
+        return false
+    }
+    let .Some(asked) = params.get_view("permissions") else { return false }
+    if asked.is_null() {
+        return false
+    }
+    codex_permissions_shape_ok(asked)
+}
+
+priv fn codex_mcp_request_ok(params: view std.json.Value) -> bool {
+    if !params.is_object() {
+        return false
+    }
+    if !codex_opt_str_or_null_ok(params, "message") {
+        return false
+    }
+    if !codex_opt_str_or_null_ok(params, "serverName") {
+        return false
+    }
+    if params.get_view("_meta") is .Some(meta) {
+        if !meta.is_null() {
+            if !meta.is_object() {
+                return false
+            }
+            if !codex_opt_str_or_null_ok(meta, "codex_approval_kind") ||
+                !codex_opt_str_or_null_ok(meta, "tool_title") ||
+                !codex_opt_str_or_null_ok(meta, "tool_description") {
+                return false
+            }
+            if meta.get_view("tool_params") is .Some(tp) {
+                if !tp.is_null() && !tp.is_object() {
+                    return false
+                }
+            }
+            if meta.get_view("persist") is .Some(pv) {
+                if !pv.is_null() {
+                    if pv.as_str().is_some() {
+                        // one persistence scope string
+                    } else if pv.is_array() {
+                        if !codex_string_array_ok(pv, true) {
+                            return false
+                        }
+                    } else {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn codex_parse_questions(params: view std.json.Value) -> CodexQuestionParse {
+    if !params.is_object() {
+        return CodexQuestionParse {}
+    }
+    let .Some(arr) = params.get_view("questions") else { return CodexQuestionParse {} }
+    if !arr.is_array() {
+        return CodexQuestionParse {}
+    }
+    let qs: Vec<CodexProtoQuestion> = []
+    let secret = false
+    let ok = true
+    let i: u64 = 0
+    while i < arr.len() && ok {
+        let .Some(q) = arr.at_view(i) else {
+            ok = false
+            continue
+        }
+        if !q.is_object() {
+            ok = false
+            continue
+        }
+        let qid = ""
+        if q.get_view("id") is .Some(v) {
+            let .Some(s) = v.as_str() else {
+                ok = false
+                continue
+            }
+            if s.trim().is_empty() || !codex_path_ok(s) {
+                ok = false
+                continue
+            }
+            qid = s
+        } else {
+            ok = false
+            continue
+        }
+        let question = ""
+        if q.get_view("question") is .Some(v) {
+            let .Some(s) = v.as_str() else {
+                ok = false
+                continue
+            }
+            if s.trim().is_empty() {
+                ok = false
+                continue
+            }
+            question = s
+        } else {
+            ok = false
+            continue
+        }
+        if !codex_opt_str_or_null_ok(q, "header") {
+            ok = false
+            continue
+        }
+        if !codex_opt_bool_or_null_ok(q, "isOther") || !codex_opt_bool_or_null_ok(q, "isSecret") ||
+            !codex_opt_bool_or_null_ok(q, "secret") {
+            ok = false
+            continue
+        }
+        if q.get_view("isSecret") is .Some(sv) {
+            if sv.as_bool() ?? false {
+                secret = true
+            }
+        }
+        if q.get_view("secret") is .Some(sv) {
+            if sv.as_bool() ?? false {
+                secret = true
+            }
+        }
+        if q.get_view("options") is .Some(ov) {
+            if !ov.is_null() {
+                if !ov.is_array() {
+                    ok = false
+                    continue
+                }
+                let j: u64 = 0
+                while j < ov.len() && ok {
+                    let .Some(opt) = ov.at_view(j) else {
+                        ok = false
+                        continue
+                    }
+                    if !opt.is_object() {
+                        ok = false
+                        continue
+                    }
+                    let .Some(lv) = opt.get_view("label") else {
+                        ok = false
+                        continue
+                    }
+                    let .Some(label) = lv.as_str() else {
+                        ok = false
+                        continue
+                    }
+                    if label.trim().is_empty() || !codex_path_ok(label) {
+                        ok = false
+                        continue
+                    }
+                    if !codex_opt_str_or_null_ok(opt, "description") {
+                        ok = false
+                        continue
+                    }
+                    j += 1
+                }
+                if !ok {
+                    continue
+                }
+            }
+        }
+        qs.push(CodexProtoQuestion { id: qid.clone(), question: question.clone() })
+        i += 1
+    }
+    if !ok {
+        return CodexQuestionParse {}
+    }
+    CodexQuestionParse { valid: true, secret: secret, questions: qs }
+}
+
+priv fn codex_question_shaped(text: str) -> bool {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    root.is_object() && root.get_view("answers").is_some()
+}
+
+priv fn codex_decision_line(id: CodexWireId, decision: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    codex_write_id(mut w, id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("decision", decision)
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_empty_permissions_line(id: CodexWireId) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    codex_write_id(mut w, id)
+    w.key("result")
+    w.begin_object()
+    w.key("permissions")
+    w.begin_object()
+    w.end_object()
+    w.field_str("scope", "turn")
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_mcp_result_line(id: CodexWireId, action: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    codex_write_id(mut w, id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("action", action)
+    w.field_null("content")
+    w.field_null("_meta")
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_answers_empty_line(id: CodexWireId) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    codex_write_id(mut w, id)
+    w.key("result")
+    w.begin_object()
+    w.key("answers")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_displayable(text: str, max: u64) -> bool {
+    if text.len() > max {
+        return false
+    }
+    codex_safe_full(text) == text
+}
+
+priv fn codex_decline_for_method(id: CodexWireId, method: str) -> str {
+    if method == "item/permissions/requestApproval" {
+        return codex_empty_permissions_line(id)
+    }
+    if method == "mcpServer/elicitation/request" {
+        return codex_mcp_result_line(id, "decline")
+    }
+    codex_decision_line(id, "decline")
+}
+
+priv fn codex_handle_server_request(
+    p: AgentProtocol,
+    id: CodexWireId,
+    method: str,
+    params: view std.json.Value,
+    mut state: CodexProtoState,
+    mut signals: Vec<AgentSignal>,
+) {
+    let key = id.key()
+    let is_num = id.is_num()
+    let id_num = id.num()
+    let id_text = id.text()
+    let approval_method = method == "item/commandExecution/requestApproval" ||
+        method == "item/fileChange/requestApproval" ||
+        method == "item/permissions/requestApproval" ||
+        method == "mcpServer/elicitation/request"
+
+    if key.trim().is_empty() || !codex_path_ok(key) || !codex_displayable(key, 256) ||
+        codex_contains(state.seen_ids, key) {
+        if method == "item/tool/requestUserInput" {
+            codex_push_send(mut signals, codex_answers_empty_line(id))
+        } else if approval_method {
+            codex_push_send(mut signals, codex_decline_for_method(id, method))
+        } else {
+            codex_push_send(
+                mut signals,
+                codex_answer_error_reply(id, -32600, "Request id was already used"),
+            )
+        }
+        return
+    }
+    state.seen_ids.push(key.clone())
+
+    if approval_method {
+        let valid = codex_req_identity_ok(p, params) && (match method {
+            "item/commandExecution/requestApproval" => codex_command_request_ok(params)
+            "item/fileChange/requestApproval" => codex_file_request_ok(params)
+            "item/permissions/requestApproval" => codex_permissions_request_ok(params)
+            "mcpServer/elicitation/request" => codex_mcp_request_ok(params)
+            _ => false
+        })
+        if !valid {
+            codex_push_send(mut signals, codex_decline_for_method(id, method))
+            return
+        }
+        if method == "mcpServer/elicitation/request" {
+            let meta = params.get_view("_meta")
+            let is_tool_call = false
+            if meta is .Some(m) {
+                if !m.is_null() {
+                    is_tool_call = codex_opt_str(m, "codex_approval_kind") == "mcp_tool_call"
+                }
+            }
+            if !is_tool_call {
+                codex_push_send(mut signals, codex_mcp_result_line(id, "cancel"))
+                return
+            }
+        }
+        if codex_restricted(p) || state.asks.len() > 0 {
+            codex_push_send(mut signals, codex_decline_for_method(id, method))
+            return
+        }
+    }
+
+    if method == "item/commandExecution/requestApproval" {
+        let command = codex_opt_str(params, "command")
+        let is_network = params.get_view("networkApprovalContext") is .Some(net) && !net.is_null()
+        let base = ""
+        if is_network {
+            let host = ""
+            if params.get_view("networkApprovalContext") is .Some(net) {
+                host = codex_opt_str(net, "host")
+            }
+            if !codex_displayable(host, 120) {
+                codex_push_send(mut signals, codex_decline_for_method(id, method))
+                return
+            }
+            base = "network: $host"
+        } else {
+            let operation = codex_show_operation(codex_shell_script(command), p.root)
+            let safe_operation = codex_safe_full(operation)
+            if safe_operation.is_empty() || safe_operation.len() > 512 ||
+                safe_operation != operation {
+                codex_push_send(mut signals, codex_decline_for_method(id, method))
+                return
+            }
+            base = "shell: $safe_operation"
+        }
+        let reason = codex_safe_text(codex_show_path(codex_opt_str(params, "reason"), p.root), 160)
+        let text = codex_reason_suffix(base, reason)
+        let ask = CodexProtoAsk {
+            id: key.clone(),
+            is_num: is_num,
+            id_num: id_num,
+            id_text: id_text,
+            kind: "approval",
+            subkind: if is_network { "network" } else { "command" },
+            method: method.clone(),
+        }
+        codex_store_ask(mut state, ask)
+        codex_push_signal(mut signals, "approval", text, key)
+        return
+    }
+
+    if method == "item/fileChange/requestApproval" {
+        let item_id = codex_opt_str(params, "itemId")
+        let paths = if item_id.is_empty() { [] } else { codex_change_paths(state.changes, item_id) }
+        let detail = ""
+        if !paths.is_empty() {
+            let shown: Vec<str> = []
+            let i: u64 = 0
+            while i < paths.len() {
+                shown.push(codex_show_path(paths[i], p.root))
+                i += 1
+            }
+            detail = std.text.join(shown, "\n")
+        } else if params.get_view("grantRoot") is .Some(g) {
+            if g.as_str() is .Some(s) {
+                detail = codex_show_path(s, p.root)
+            }
+        }
+        if detail.is_empty() || !codex_displayable(detail, 240) {
+            codex_push_send(mut signals, codex_decline_for_method(id, method))
+            return
+        }
+        let base = detail
+        let reason = codex_safe_text(codex_show_path(codex_opt_str(params, "reason"), p.root), 160)
+        let text = codex_reason_suffix(base, reason)
+        let ask = CodexProtoAsk {
+            id: key.clone(),
+            is_num: is_num,
+            id_num: id_num,
+            id_text: id_text,
+            kind: "approval",
+            subkind: "edit",
+            method: method.clone(),
+        }
+        codex_store_ask(mut state, ask)
+        codex_push_signal(mut signals, "approval", text, key)
+        return
+    }
+
+    if method == "item/permissions/requestApproval" {
+        let raw = "{}"
+        let base = "permissions requested"
+        if params.get_view("permissions") is .Some(asked) {
+            base = codex_asked_access(asked, p.root)
+            if !codex_displayable(base, 240) {
+                codex_push_send(mut signals, codex_decline_for_method(id, method))
+                return
+            }
+            raw = std.json.Value.encode(asked.clone())
+        }
+        let reason = codex_safe_text(codex_show_path(codex_opt_str(params, "reason"), p.root), 160)
+        let text = codex_reason_suffix(base, reason)
+        let ask = CodexProtoAsk {
+            id: key.clone(),
+            is_num: is_num,
+            id_num: id_num,
+            id_text: id_text,
+            kind: "approval",
+            subkind: "access",
+            method: method.clone(),
+            permissions_raw: raw,
+        }
+        codex_store_ask(mut state, ask)
+        codex_push_signal(mut signals, "approval", text, key)
+        return
+    }
+
+    if method == "mcpServer/elicitation/request" {
+        let title = codex_safe_text(codex_opt_str(params, "message"), 160)
+        if params.get_view("_meta") is .Some(meta) {
+            if !meta.is_null() {
+                let tool = {
+                    let t = codex_safe_text(codex_opt_str(meta, "tool_title"), 80)
+                    if t.is_empty() { codex_safe_text(codex_opt_str(params, "serverName"), 80) } else { t }
+                }
+                let desc = codex_safe_text(codex_opt_str(meta, "tool_description"), 160)
+                let arg = ""
+                if meta.get_view("tool_params") is .Some(input) {
+                    if !input.is_null() {
+                        if codex_main_argument(input, p.root) is .Some(detail) {
+                            arg = detail
+                        }
+                    }
+                }
+                if title.is_empty() {
+                    title = tool.clone()
+                } else if !tool.is_empty() {
+                    title = "$title\ntool: $tool"
+                }
+                if !arg.is_empty() {
+                    title = "$title\n$arg"
+                }
+                if !desc.trim().is_empty() {
+                    title = codex_reason_suffix(title, desc)
+                }
+            }
+        }
+        let ask = CodexProtoAsk {
+            id: key.clone(),
+            is_num: is_num,
+            id_num: id_num,
+            id_text: id_text,
+            kind: "approval",
+            subkind: "mcp",
+            method: method.clone(),
+            mcp_call: true,
+        }
+        codex_store_ask(mut state, ask)
+        codex_push_signal(mut signals, "approval", title, key)
+        return
+    }
+
+    if method == "item/tool/requestUserInput" {
+        if agent_is_import(p.input) || p.stage != "running" ||
+            !codex_req_identity_ok(p, params) {
+            codex_push_send(mut signals, codex_answers_empty_line(id))
+            return
+        }
+        let parsed = codex_parse_questions(params)
+        if !parsed.valid || parsed.secret || parsed.questions.is_empty() ||
+            state.asks.len() > 0 {
+            codex_push_send(mut signals, codex_answers_empty_line(id))
+            return
+        }
+        let summary = codex_safe_text(codex_question_summary(parsed.questions, params), 400)
+        let ask = CodexProtoAsk {
+            id: key.clone(),
+            is_num: is_num,
+            id_num: id_num,
+            id_text: id_text,
+            kind: "question",
+            subkind: "question",
+            method: method.clone(),
+            questions: parsed.questions,
+        }
+        codex_store_ask(mut state, ask)
+        codex_push_signal(mut signals, "question", summary, key)
+        return
+    }
+
+    codex_push_send(
+        mut signals,
+        codex_answer_error_reply(id, -32601, "The Cutfac board doesn't answer this kind of request."),
+    )
+}
+
+priv fn codex_find_ask_typed(asks: Vec<CodexProtoAsk>, id: CodexWireId) -> Option<CodexProtoAsk> {
+    let want_num = id.is_num()
+    let want_num_value = id.num()
+    let want_text = id.text()
+    let i: u64 = 0
+    while i < asks.len() {
+        if want_num {
+            if asks[i].is_num && asks[i].id_num == want_num_value {
+                return .Some(asks[i].clone())
+            }
+        } else {
+            if !asks[i].is_num && asks[i].id_text == want_text {
+                return .Some(asks[i].clone())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn codex_handle_resolved(params: view std.json.Value, mut state: CodexProtoState, mut signals: Vec<AgentSignal>) {
+    let .Some(raw) = params.get_view("requestId") else { return }
+    let .Some(id) = codex_id_of_value(raw) else { return }
+    let key = id.key()
+    if !codex_contains(state.seen_ids, key) {
+        state.seen_ids.push(key)
+    }
+    let .Some(ask) = codex_find_ask_typed(state.asks, id) else { return }
+    state.asks = codex_remove_ask(state.asks, ask.id)
+    codex_push_signal(mut signals, "answered", "", ask.id)
+}
+
+priv fn codex_item_started(
+    item: view std.json.Value,
+    p: AgentProtocol,
+    mut state: CodexProtoState,
+    mut signals: Vec<AgentSignal>,
+) {
+    let kind = codex_opt_str(item, "type")
+    if kind == "commandExecution" {
+        let command = codex_opt_str(item, "command")
+        let program = codex_command_program(command)
+        let text = if program == "command" { "shell" } else { "shell: $program" }
+        codex_push_signal(mut signals, "progress", text, "")
+        return
+    }
+    if kind == "fileChange" {
+        let paths: Vec<str> = []
+        if item.get_view("changes") is .Some(arr) {
+            if arr.is_array() {
+                let i: u64 = 0
+                while i < arr.len() {
+                    if arr.at_view(i) is .Some(change) {
+                        let path = codex_opt_str(change, "path")
+                        if !path.is_empty() {
+                            paths.push(path)
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        let item_id = codex_opt_str(item, "id")
+        if !item_id.is_empty() {
+            codex_save_change(mut state, CodexProtoChange { id: item_id, paths: paths.clone() })
+        }
+        let shown: Vec<str> = []
+        let i: u64 = 0
+        while i < paths.len() {
+            shown.push(codex_safe_text(codex_show_path(paths[i], p.root), 120))
+            i += 1
+        }
+        let detail = codex_clamp(std.text.join(shown, " "), 160)
+        let text = if detail.is_empty() { "edit" } else { "edit: $detail" }
+        codex_push_signal(mut signals, "progress", text, "")
+        return
+    }
+    if kind == "mcpToolCall" || kind == "dynamicToolCall" {
+        let tool = codex_safe_text(codex_opt_str(item, "tool"), 40)
+        if tool.is_empty() {
+            tool = "tool"
+        }
+        let detail = ""
+        if item.get_view("arguments") is .Some(args) {
+            if codex_main_argument(args, p.root) is .Some(d) {
+                detail = codex_clamp(d, 160)
+            }
+        }
+        let text = if detail.is_empty() { "tool $tool" } else { "tool $tool: $detail" }
+        codex_push_signal(mut signals, "progress", text, "")
+        return
+    }
+    if kind == "contextCompaction" {
+        codex_push_signal(mut signals, "progress", "compaction: running", "")
+    }
+}
+
+priv fn codex_item_completed(
+    item: view std.json.Value,
+    p: AgentProtocol,
+    mut state: CodexProtoState,
+    mut signals: Vec<AgentSignal>,
+) {
+    let kind = codex_opt_str(item, "type")
+    if kind == "agentMessage" {
+        let text = codex_opt_str(item, "text")
+        if text.trim().is_empty() {
+            return
+        }
+        let item_id = codex_opt_str(item, "id")
+        let streamed = !item_id.is_empty() && codex_contains(state.deltas, item_id)
+        if streamed {
+            state.deltas = codex_remove_str(state.deltas, item_id)
+        }
+        state.reply = text.clone()
+        if !streamed {
+            codex_push_signal(mut signals, "text", text, "")
+        }
+        return
+    }
+    if kind == "webSearch" {
+        let query = codex_opt_str(item, "query")
+        let detail = codex_safe_text(codex_show_path(query, p.root), 80)
+        let text = if detail.is_empty() { "WebSearch" } else { "WebSearch: $detail" }
+        codex_push_signal(mut signals, "progress", text, "")
+        return
+    }
+    if kind == "contextCompaction" {
+        codex_push_signal(mut signals, "progress", "compaction: done", "")
+    }
+}
+
+priv fn codex_own_turn(p: AgentProtocol, turn_id: str) -> bool {
+    !p.turn.is_empty() && turn_id == p.turn
+}
+
+priv fn codex_turn_error_message(turn: view std.json.Value) -> str {
+    if turn.get_view("error") is .Some(err) {
+        if codex_str_field(err, "message") is .Some(m) {
+            return m
+        }
+    }
+    ""
+}
+
+priv fn codex_clear_controls(mut state: CodexProtoState) {
+    state.asks = []
+    state.queued_steers = []
+    state.steer_acks = []
+}
+
+priv fn codex_take_steer_ack(mut state: CodexProtoState, key: str) -> bool {
+    let kept: Vec<CodexSteerAck> = []
+    let found = false
+    let i: u64 = 0
+    while i < state.steer_acks.len() {
+        if !found && state.steer_acks[i].id == key {
+            found = true
+        } else {
+            kept.push(state.steer_acks[i].clone())
+        }
+        i += 1
+    }
+    state.steer_acks = kept
+    found
+}
+
+priv fn codex_new_steer_wire(mut p: AgentProtocol, text: str, mut state: CodexProtoState) -> str {
+    p.counter = p.counter + 1
+    let id = p.counter
+    state.steer_acks.push(CodexSteerAck { id: std.text.show(id) })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "turn/steer")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", p.session)
+    w.field_str("expectedTurnId", p.turn)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.key("text_elements")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_flush_queued_steers(
+    mut p: AgentProtocol,
+    mut state: CodexProtoState,
+    mut signals: Vec<AgentSignal>,
+) {
+    let queued = std.mem.take(mut state.queued_steers)
+    let i: u64 = 0
+    while i < queued.len() {
+        if !queued[i].trim().is_empty() && !p.session.is_empty() && !p.turn.is_empty() {
+            let wire = codex_new_steer_wire(mut p, queued[i].clone(), mut state)
+            codex_push_send(mut signals, wire)
+        }
+        i += 1
+    }
+}
+
+priv fn codex_handle_notification(
+    mut p: AgentProtocol,
+    method: str,
+    params: view std.json.Value,
+    mut state: CodexProtoState,
+    mut signals: Vec<AgentSignal>,
+) {
+    if p.session.is_empty() {
+        return
+    }
+    let thread = codex_opt_str(params, "threadId")
+    if thread != p.session {
+        return
+    }
+    if method == "serverRequest/resolved" {
+        if p.stage != "running" || p.turn.is_empty() ||
+            (params.get_view("turnId").is_some() && codex_opt_str(params, "turnId") != p.turn) {
+            return
+        }
+        codex_handle_resolved(params, mut state, mut signals)
+        return
+    }
+
+    let item_method = method == "item/started" || method == "item/completed" ||
+        method == "item/agentMessage/delta"
+    if item_method {
+        if p.stage != "running" || p.turn.is_empty() {
+            return
+        }
+        if codex_opt_str(params, "turnId") != p.turn {
+            return
+        }
+    }
+
+    if method == "item/started" {
+        if params.get_view("item") is .Some(item) {
+            codex_item_started(item, p, mut state, mut signals)
+        }
+        return
+    }
+    if method == "item/completed" {
+        if params.get_view("item") is .Some(item) {
+            codex_item_completed(item, p, mut state, mut signals)
+        }
+        return
+    }
+    if method == "item/agentMessage/delta" {
+        let delta = codex_opt_str(params, "delta")
+        if delta.is_empty() {
+            return
+        }
+        let item_id = codex_opt_str(params, "itemId")
+        if !item_id.is_empty() && !codex_contains(state.deltas, item_id) {
+            state.deltas.push(item_id)
+        }
+        codex_push_signal(mut signals, "text", delta, "")
+        return
+    }
+    if method == "error" {
+        if p.stage != "running" {
+            return
+        }
+        let will_retry = codex_bool_field(params, "willRetry")
+        let turn_id = codex_opt_str(params, "turnId")
+        if !will_retry && codex_own_turn(p, turn_id) {
+            if params.get_view("error") is .Some(err) {
+                if codex_str_field(err, "message") is .Some(message) {
+                    let safe = codex_safe_error(message)
+                    if !safe.is_empty() {
+                        state.error = safe
+                    }
+                }
+            }
+        }
+        return
+    }
+    if method == "turn/completed" {
+        if p.stage != "running" && p.stage != "cancelling" {
+            return
+        }
+        if params.get_view("turn") is .Some(turn) {
+            let turn_id = codex_opt_str(turn, "id")
+            if !codex_own_turn(p, turn_id) {
+                return
+            }
+            if p.stage == "cancelling" {
+                p.stage = "stopped"
+                codex_clear_controls(mut state)
+                codex_push_signal(mut signals, "stopped", "", "")
+                return
+            }
+            let status = codex_opt_str(turn, "status")
+            if status == "completed" {
+                p.stage = "done"
+                codex_clear_controls(mut state)
+                codex_push_signal(mut signals, "done", state.reply, "")
+            } else if status == "interrupted" || status == "cancelled" {
+                p.stage = "stopped"
+                codex_clear_controls(mut state)
+                codex_push_signal(mut signals, "stopped", "", "")
+            } else {
+                let message = codex_safe_error(codex_turn_error_message(turn))
+                if message.is_empty() {
+                    message = state.error.clone()
+                }
+                if message.is_empty() {
+                    message = "Codex failed"
+                }
+                p.stage = "failed"
+                codex_clear_controls(mut state)
+                codex_push_signal(mut signals, "failed", message, "")
+            }
+        }
+        return
+    }
+}
+
+priv fn codex_handle_response(
+    mut p: AgentProtocol,
+    id: CodexWireId,
+    root: view std.json.Value,
+    mut state: CodexProtoState,
+    mut signals: Vec<AgentSignal>,
+) fails { WorkspaceError } {
+    let is_num = id.is_num()
+    let num = id.num()
+    let key = id.key()
+    let stage = p.stage.clone()
+
+    if root.get_view("error") is .Some(err) && !err.is_null() {
+        let message = codex_safe_error(codex_opt_str(err, "message"))
+        let expected = is_num &&
+            ((num == 1 && stage == "handshake") || (num == 2 && stage == "thread") ||
+                (num == 3 && stage == "turn"))
+        if expected {
+            let final = if message.is_empty() { "Codex failed" } else { message }
+            p.stage = "failed"
+            codex_clear_controls(mut state)
+            codex_push_signal(mut signals, "failed", final, "")
+            return
+        }
+        if is_num && codex_take_steer_ack(mut state, key) {
+            let note = if message.is_empty() {
+                "Steer was not accepted"
+            } else {
+                "Steer was not accepted: $message"
+            }
+            codex_push_signal(mut signals, "progress", note, "")
+        }
+        return
+    }
+
+    if is_num && num == 1 {
+        if stage != "handshake" {
+            return
+        }
+        let ok = root.get_view("result") is .Some(result) && result.is_object()
+        if !ok {
+            p.stage = "failed"
+            codex_clear_controls(mut state)
+            codex_push_signal(mut signals, "failed", "Codex returned an invalid response", "")
+            return
+        }
+        p.stage = "thread"
+        codex_push_send(mut signals, codex_initialized_line())
+        codex_push_send(mut signals, codex_thread_line(p)?)
+        return
+    }
+
+    if is_num && num == 2 {
+        if stage != "thread" {
+            return
+        }
+        if root.get_view("result") is .Some(result) {
+            if result.is_object() && result.get_view("thread") is .Some(thread) {
+                if thread.is_object() {
+                    let thread_id = codex_opt_str(thread, "id")
+                    if !thread_id.trim().is_empty() && codex_path_ok(thread_id) && codex_displayable(thread_id, 256) {
+                        p.session = thread_id.clone()
+                        p.stage = "turn"
+                        codex_push_signal(mut signals, "session", thread_id, "")
+                        codex_push_send(mut signals, codex_turn_line(p))
+                        return
+                    }
+                }
+            }
+        }
+        p.stage = "failed"
+        codex_clear_controls(mut state)
+        codex_push_signal(mut signals, "failed", "Codex started no thread", "")
+        return
+    }
+
+    if is_num && num == 3 {
+        if stage != "turn" {
+            return
+        }
+        if root.get_view("result") is .Some(result) {
+            if result.is_object() && result.get_view("turn") is .Some(turn) {
+                if turn.is_object() {
+                    let turn_id = codex_opt_str(turn, "id")
+                    if !turn_id.trim().is_empty() && codex_path_ok(turn_id) && codex_displayable(turn_id, 256) {
+                        p.turn = turn_id
+                        p.stage = "running"
+                        codex_flush_queued_steers(mut p, mut state, mut signals)
+                        return
+                    }
+                }
+            }
+        }
+        p.stage = "failed"
+        codex_clear_controls(mut state)
+        codex_push_signal(mut signals, "failed", "Codex started no turn", "")
+        return
+    }
+
+    if is_num && codex_take_steer_ack(mut state, key) {
+        let valid = root.get_view("result") is .Some(result) && result.is_object() &&
+            result.get_view("turnId") is .Some(tv) && tv.as_str() is .Some(tid) &&
+            !p.turn.is_empty() && tid == p.turn
+        if !valid {
+            codex_push_signal(mut signals, "progress", "Steer was not accepted", "")
+        }
+    }
+}
+
+pub fn codex_receive(mut p: AgentProtocol, line: str) -> Vec<AgentSignal> fails { WorkspaceError } {
+    let trimmed = line.trim()
+    let signals: Vec<AgentSignal> = []
+    if trimmed.is_empty() {
+        return signals
+    }
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return signals
+    }
+    if !root.is_object() {
+        return signals
+    }
+    if p.stage == "done" || p.stage == "failed" || p.stage == "stopped" {
+        return signals
+    }
+
+    let state = codex_load_state(p)
+    let method_opt = codex_str_field(root, "method")
+
+    if p.stage == "cancelling" {
+        if method_opt is .Some(method) {
+            if method == "turn/completed" && codex_parse_id(root).is_none() {
+                let empty = std.json.Value.parse("{}") ?? std.json.Value.Null
+                if root.get_view("params") is .Some(params) {
+                    codex_handle_notification(mut p, method, params, mut state, mut signals)
+                } else {
+                    codex_handle_notification(mut p, method, empty, mut state, mut signals)
+                }
+                p.pending = std.json.encode(state)
+            }
+        }
+        return signals
+    }
+
+    if method_opt is .Some(method) {
+        if codex_parse_id(root) is .Some(id) {
+            let empty = std.json.Value.parse("{}") ?? std.json.Value.Null
+            if root.get_view("params") is .Some(params) {
+                codex_handle_server_request(p, id, method, params, mut state, mut signals)
+            } else {
+                codex_handle_server_request(p, id, method, empty, mut state, mut signals)
+            }
+        } else {
+            let empty = std.json.Value.parse("{}") ?? std.json.Value.Null
+            if root.get_view("params") is .Some(params) {
+                codex_handle_notification(mut p, method, params, mut state, mut signals)
+            } else {
+                codex_handle_notification(mut p, method, empty, mut state, mut signals)
+            }
+        }
+    } else if codex_parse_id(root) is .Some(id) {
+        codex_handle_response(mut p, id, root, mut state, mut signals)?
+    }
+
+    p.pending = std.json.encode(state)
+    signals
+}
+
+priv fn codex_answers_of(v: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.as_str() is .Some(s) {
+        if !s.trim().is_empty() {
+            out.push(s)
+        }
+        return out
+    }
+    if v.is_array() {
+        let i: u64 = 0
+        while i < v.len() {
+            if v.at_view(i) is .Some(e) {
+                if e.as_str() is .Some(s) {
+                    if !s.trim().is_empty() {
+                        out.push(s)
+                    }
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+    if v.is_object() {
+        if v.get_view("answers") is .Some(inner) {
+            return codex_answers_of(inner)
+        }
+    }
+    out
+}
+
+priv fn codex_answers_in(v: view std.json.Value, qid: str) -> Vec<str> {
+    if v.get_view(qid) is .Some(val) {
+        return codex_answers_of(val)
+    }
+    if v.get_view("answers") is .Some(wrapper) {
+        if wrapper.is_object() {
+            if wrapper.get_view(qid) is .Some(val) {
+                return codex_answers_of(val)
+            }
+        }
+    }
+    []
+}
+
+priv fn codex_question_reply(ask: CodexProtoAsk, text: str) -> str {
+    let trimmed = text.trim()
+    let lower = codex_lower(trimmed)
+    let closed = trimmed.is_empty() || lower == "skip" || lower == "deny" || lower == "cancel"
+    let answers: Vec<(str, Vec<str>)> = []
+    if !closed {
+        let parsed: Option<std.json.Value> = if trimmed.starts_with("{") {
+            try {
+                .Some(std.json.Value.parse(trimmed)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+        } else {
+            .None
+        }
+        if parsed is .Some(root) {
+            if root.is_object() {
+                let i: u64 = 0
+                while i < ask.questions.len() {
+                    let qid = ask.questions[i].id.clone()
+                    let vals = codex_answers_in(root, qid)
+                    if !vals.is_empty() {
+                        answers.push((qid.clone(), move vals))
+                    }
+                    i += 1
+                }
+            }
+        } else if !ask.questions.is_empty() {
+            let vals: Vec<str> = [trimmed.clone()]
+            answers.push((ask.questions[0].id.clone(), move vals))
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    codex_write_ask_id(mut w, ask)
+    w.key("result")
+    w.begin_object()
+    w.key("answers")
+    w.begin_object()
+    let i: u64 = 0
+    while i < answers.len() {
+        let (qid, vals) = answers[i].clone()
+        w.key(qid)
+        w.begin_object()
+        w.key("answers")
+        w.begin_array()
+        let j: u64 = 0
+        while j < vals.len() {
+            w.str(vals[j])
+            j += 1
+        }
+        w.end_array()
+        w.end_object()
+        i += 1
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+priv fn codex_approval_reply(ask: CodexProtoAsk, allow: bool) -> str {
+    if ask.subkind == "access" {
+        let parsed: std.json.Value = if allow && !ask.permissions_raw.is_empty() {
+            try {
+                std.json.Value.parse(ask.permissions_raw)?
+            } catch {
+                std.json.Bad { .. } => std.json.Value.parse("{}") ?? std.json.Value.Null
+            }
+        } else {
+            std.json.Value.parse("{}") ?? std.json.Value.Null
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("id")
+        codex_write_ask_id(mut w, ask)
+        w.key("result")
+        w.begin_object()
+        w.key("permissions")
+        w.value(parsed)
+        w.field_str("scope", "turn")
+        w.end_object()
+        w.end_object()
+        return codex_wire_line(move w)
+    }
+    if ask.subkind == "mcp" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("id")
+        codex_write_ask_id(mut w, ask)
+        w.key("result")
+        w.begin_object()
+        w.field_str("action", if allow { "accept" } else { "decline" })
+        w.field_null("content")
+        w.field_null("_meta")
+        w.end_object()
+        w.end_object()
+        return codex_wire_line(move w)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    codex_write_ask_id(mut w, ask)
+    w.key("result")
+    w.begin_object()
+    w.field_str("decision", if allow { "accept" } else { "decline" })
+    w.end_object()
+    w.end_object()
+    codex_wire_line(move w)
+}
+
+pub fn codex_control(mut p: AgentProtocol, action: RunAction) -> str fails { WorkspaceError } {
+    let kind = action.kind.trim()
+    let state = codex_load_state(p)
+
+    if kind == "answer" {
+        let request_id = action.request_id.trim()
+        if p.stage == "done" || p.stage == "failed" || p.stage == "stopped" ||
+            p.stage == "cancelling" {
+            p.pending = std.json.encode(state)
+            return ""
+        }
+        let .Some(ask) = codex_find_ask(state.asks, request_id) else {
+            return ""
+        }
+        state.asks = codex_remove_ask(state.asks, request_id)
+        p.pending = std.json.encode(state)
+        if ask.kind == "question" {
+            return codex_question_reply(ask, action.text)
+        }
+        let text_lower = codex_lower(action.text.trim())
+        let text_ok = text_lower.is_empty() || text_lower == "allow"
+        let allowed = action.allow && text_ok && !codex_question_shaped(action.text) &&
+            !codex_restricted(p)
+        return codex_approval_reply(ask, allowed)
+    }
+
+    if kind == "steer" {
+        let text = action.text.clone()
+        if text.trim().is_empty() {
+            p.pending = std.json.encode(state)
+            return ""
+        }
+        if p.stage == "done" || p.stage == "failed" || p.stage == "stopped" ||
+            p.stage == "cancelling" {
+            p.pending = std.json.encode(state)
+            return ""
+        }
+        if p.stage == "running" && !p.session.is_empty() && !p.turn.is_empty() {
+            let wire = codex_new_steer_wire(mut p, text, mut state)
+            p.pending = std.json.encode(state)
+            return wire
+        }
+        state.queued_steers.push(text)
+        p.pending = std.json.encode(state)
+        return ""
+    }
+
+    if kind == "cancel" {
+        if p.stage == "done" || p.stage == "failed" || p.stage == "stopped" ||
+            p.stage == "cancelling" {
+            p.pending = std.json.encode(state)
+            return ""
+        }
+        codex_clear_controls(mut state)
+        if p.session.is_empty() || p.turn.is_empty() {
+            p.stage = "cancelling"
+            p.pending = std.json.encode(state)
+            return ""
+        }
+        p.counter = p.counter + 1
+        let id = p.counter
+        p.stage = "cancelling"
+        p.pending = std.json.encode(state)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("id", id)
+        w.field_str("method", "turn/interrupt")
+        w.key("params")
+        w.begin_object()
+        w.field_str("threadId", p.session)
+        w.field_str("turnId", p.turn)
+        w.end_object()
+        w.end_object()
+        return codex_wire_line(move w)
+    }
+
+    p.pending = std.json.encode(state)
+    fail .InvalidConfig { message: "Unknown run action kind" }
+}

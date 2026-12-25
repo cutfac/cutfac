@@ -1,0 +1,194 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// Pure validation
+
+priv fn tr_is_trim_space(c: u32) -> bool {
+    c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D || c == 0x20 ||
+    c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+    c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F ||
+    c == 0x3000 || c == 0xFEFF
+}
+
+priv fn tr_utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c > 0xFFFF { n += 2 } else { n += 1 }
+    }
+    n
+}
+
+priv fn tr_is_blank(s: str) -> bool {
+    for c in s.chars() {
+        if !tr_is_trim_space(c) { return false }
+    }
+    true
+}
+
+pub fn valid_trial_access(access: str) -> bool {
+    if access.len() != 48 { return false }
+    let i: u64 = 0
+    while i < access.len() {
+        let b = access.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn valid_trial_asset(name: str) -> bool {
+    let n = name.len()
+    if n < 5 { return false }
+    let dot = std.text.find(name, ".") ?? n
+    if dot < 1 || dot > 80 || dot >= n { return false }
+    let i: u64 = 0
+    while i < dot {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 95 || b == 45
+        if !ok { return false }
+        i += 1
+    }
+    let ext = name[(dot + 1)..n]
+    ext == "mp4" || ext == "jpg" || ext == "png" || ext == "webp"
+}
+
+priv fn tr_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn tr_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn tr_is_ascii_alnum(b: u8) -> bool {
+    tr_is_ascii_alpha(b) || tr_is_ascii_digit(b)
+}
+
+priv fn tr_is_word_byte(b: u8) -> bool {
+    tr_is_ascii_alnum(b) || b == 95
+}
+
+priv fn tr_is_word_or_dash(b: u8) -> bool {
+    tr_is_word_byte(b) || b == 45
+}
+
+priv fn tr_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn tr_starts_at(s: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if s.byte(at + i) != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tr_alnum_run(s: str, at: u64, min: u64) -> bool {
+    if at + min > s.len() { return false }
+    let i: u64 = 0
+    while i < min {
+        if !tr_is_ascii_alnum(s.byte(at + i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tr_word_run(s: str, at: u64, min: u64) -> bool {
+    if at + min > s.len() { return false }
+    let i: u64 = 0
+    while i < min {
+        if !tr_is_word_byte(s.byte(at + i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tr_word_dash_run(s: str, at: u64, min: u64) -> bool {
+    if at + min > s.len() { return false }
+    let i: u64 = 0
+    while i < min {
+        if !tr_is_word_or_dash(s.byte(at + i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Credential-shaped tokens from the reference link guard (GitHub, GitLab, Slack, Anthropic,
+/// OpenAI, Stripe, Google, Hugging Face, npm). A token is only a token when not preceded by an
+/// ASCII letter or digit.
+priv fn tr_token_at(s: str, at: u64) -> bool {
+    if tr_starts_at(s, at, "gh") && at + 3 < s.len() && s.byte(at + 3) == 95 {
+        let kind = s.byte(at + 2)
+        if kind == 112 || kind == 111 || kind == 117 || kind == 115 || kind == 114 {
+            return tr_alnum_run(s, at + 4, 36)
+        }
+    }
+    if tr_starts_at(s, at, "github_pat_") {
+        return tr_word_run(s, at + 11, 22)
+    }
+    if tr_starts_at(s, at, "glpat-") {
+        return tr_word_dash_run(s, at + 6, 20)
+    }
+    if tr_starts_at(s, at, "xox") && at + 4 < s.len() && s.byte(at + 4) == 45 {
+        let kind = s.byte(at + 3)
+        if kind == 97 || kind == 98 || kind == 112 || kind == 111 || kind == 115 || kind == 114 {
+            return tr_word_dash_run(s, at + 5, 10)
+        }
+    }
+    if tr_starts_at(s, at, "sk-ant-") {
+        return tr_word_dash_run(s, at + 7, 20)
+    }
+    if tr_starts_at(s, at, "sk-proj-") {
+        return tr_word_dash_run(s, at + 8, 20)
+    }
+    if tr_starts_at(s, at, "rk_live_") {
+        return tr_alnum_run(s, at + 8, 20)
+    }
+    if tr_starts_at(s, at, "sk_live_") {
+        return tr_alnum_run(s, at + 8, 20)
+    }
+    if tr_starts_at(s, at, "AIza") {
+        return tr_word_dash_run(s, at + 4, 35)
+    }
+    if tr_starts_at(s, at, "hf_") {
+        return tr_alnum_run(s, at + 3, 34)
+    }
+    if tr_starts_at(s, at, "npm_") {
+        return tr_alnum_run(s, at + 4, 36)
+    }
+    false
+}
+
+priv fn tr_has_secret_token(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let boundary = i == 0 || !tr_is_ascii_alnum(s.byte(i - 1))
+        if boundary && tr_token_at(s, i) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn valid_trial_order(order: TrialOrder) -> bool {
+    if !tr_valid_product_url(order.product) { return false }
+    if tr_utf16_len(order.audience) > 120 { return false }
+    if tr_utf16_len(order.notes) > 600 { return false }
+    let style_ok = order.style == "전후 비교" || order.style == "3초 퀴즈" ||
+        order.style == "도구 추천"
+    if !style_ok { return false }
+    let channel_ok = order.channel == "Instagram" || order.channel == "TikTok" ||
+        order.channel == "YouTube Shorts"
+    channel_ok
+}
+
+priv fn tr_valid_post(text: str) -> bool {
+    if tr_utf16_len(text) > 600 { return false }
+    !tr_is_blank(text)
+}

@@ -1,0 +1,142 @@
+namespace cutfac.desktop
+
+@derive(Copy)
+@repr(transparent)
+priv struct PlacementObject { priv raw: u64 }
+
+// NSRect is four consecutive CGFloat values on 64-bit macOS.
+@repr(C)
+@derive(Copy, Eq, Show)
+priv struct PlacementRect {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+pub extern service PlacementKit {
+    fn push() -> u64 = "objc_autoreleasePoolPush"
+    fn pop(pool: u64) = "objc_autoreleasePoolPop"
+    @objc_class("NSApplication") fn application() -> PlacementObject
+    @objc_class("NSScreen") fn screen() -> PlacementObject
+    @objc("sharedApplication") fn shared(cls: PlacementObject) -> PlacementObject
+    @objc("mainWindow") fn main_window(app: PlacementObject) -> PlacementObject
+    @objc_class("NSPanel") fn panel() -> PlacementObject
+    @objc("isKindOfClass:") fn kind(obj: PlacementObject, cls: PlacementObject) -> bool
+    @objc("styleMask") fn style(window: PlacementObject) -> u64
+    @objc("isZoomed") fn zoomed(window: PlacementObject) -> bool
+    @objc("zoom:") fn zoom(window: PlacementObject, sender: PlacementObject)
+    @objc("frame") fn frame(obj: PlacementObject) -> PlacementRect
+    @objc("setFrame:display:") fn place(window: PlacementObject, move rect: PlacementRect, display: bool)
+    @objc("screens") fn screens(cls: PlacementObject) -> PlacementObject
+    @objc("count") fn count(array: PlacementObject) -> u64
+    @objc("objectAtIndex:") fn at(array: PlacementObject, index: u64) -> PlacementObject
+    @objc("visibleFrame") fn visible(screen: PlacementObject) -> PlacementRect
+}
+
+@derive(std.Json, Copy, Eq, Show)
+priv struct Placement {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    maximized: bool
+}
+
+@derive(std.Json, Copy)
+priv struct PlacementPatch { window: Placement }
+
+priv fn placement_decode(text: str) -> Option<Placement> {
+    let patch = try { std.json.decode<PlacementPatch>(text)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let p = patch.window
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) ||
+        !std.f64.is_finite(p.width) || !std.f64.is_finite(p.height) ||
+        p.width <= 0.0 || p.height <= 0.0 { return .None }
+    .Some(p)
+}
+
+// Settings use Electron's top-left origin, AppKit the bottom left of
+// the primary screen. Reflect about the same axis in both directions.
+priv fn placement_flip(r: PlacementRect, primary_height: f64) -> PlacementRect {
+    PlacementRect { x: r.x, y: primary_height - r.y - r.height, width: r.width, height: r.height }
+}
+
+priv fn placement_inside(value: f64, start: f64, room: f64) -> f64 {
+    (std.f64.min(start + room, std.f64.max(value, start)) + 0.5).floor()
+}
+
+priv fn placement_fit(p: Placement, areas: Vec<PlacementRect>) -> Option<PlacementRect> {
+    if areas.is_empty() { return .None }
+    let best = areas[0]
+    let most = 0.0
+    for a in areas {
+        let w = std.f64.min(p.x + p.width, a.x + a.width) - std.f64.max(p.x, a.x)
+        let h = std.f64.min(p.y + p.height, a.y + a.height) - std.f64.max(p.y, a.y)
+        if w > 0.0 && h > 0.0 && w * h > most {
+            most = w * h
+            best = a
+        }
+    }
+    let width = (std.f64.min(best.width, std.f64.max(960.0, p.width)) + 0.5).floor()
+    let height = (std.f64.min(best.height, std.f64.max(640.0, p.height)) + 0.5).floor()
+    // A disconnected display has no useful origin. Center on the primary.
+    let x = if most == 0.0 { best.x + (best.width - width) / 2.0 } else { p.x }
+    let y = if most == 0.0 { best.y + (best.height - height) / 2.0 } else { p.y }
+    .Some(PlacementRect {
+        x: placement_inside(x, best.x, best.width - width)
+        y: placement_inside(y, best.y, best.height - height)
+        width: width
+        height: height
+    })
+}
+
+priv fn placement_save(dir: str, frame: PlacementRect, zoomed: bool) needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let saved = placement_decode(settings_text(dir)?)
+    let window = Placement { x: frame.x, y: frame.y, width: frame.width, height: frame.height, maximized: zoomed }
+    if zoomed {
+        // AppKit exposes the zoomed frame, not the frame zoom: would restore.
+        // Keep the last normal bounds (or the board's initial size on first zoom).
+        window = saved ?? Placement { x: frame.x, y: frame.y, width: 1280.0, height: 860.0, maximized: true }
+        window.maximized = true
+    }
+    if saved == .Some(window) { return }
+    merge_settings(dir, std.json.encode(PlacementPatch { window: window }))?
+}
+
+priv fn placement_target() -> Option<(PlacementObject, PlacementObject, f64)> needs { PlacementKit } {
+    let window = PlacementKit.main_window(PlacementKit.shared(PlacementKit.application()))
+    if window.raw == 0 || PlacementKit.kind(window, PlacementKit.panel()) { return .None }
+    // Only titled, resizable windows. Ignore panels and transient full-screen frames.
+    let style = PlacementKit.style(window)
+    if (style & 9) != 9 || (style & (16 | 16384)) != 0 { return .None }
+    let screens = PlacementKit.screens(PlacementKit.screen())
+    if PlacementKit.count(screens) == 0 { return .None }
+    .Some((window, screens, PlacementKit.frame(PlacementKit.at(screens, 0)).height))
+}
+
+/// Called on the main thread once the studio window is main.
+pub fn restore_window(p: Profile) needs { std.sys.Fs, PlacementKit } fails { cutfac.core.WorkspaceError } {
+    let pool = PlacementKit.push()
+    defer PlacementKit.pop(pool)
+    let (window, screens, height) = placement_target() ?? return
+    let saved = placement_decode(settings_text(p.dir)?) ?? return
+    let areas: Vec<PlacementRect> = []
+    for i in 0..PlacementKit.count(screens) {
+        let area = PlacementKit.visible(PlacementKit.at(screens, i))
+        if area.width >= 1.0 && area.height >= 1.0 { areas.push(placement_flip(area, height)) }
+    }
+    let fitted = placement_fit(saved, areas) ?? return
+    PlacementKit.place(window, placement_flip(fitted, height), true)
+    if saved.maximized && !PlacementKit.zoomed(window) { PlacementKit.zoom(window, window) }
+}
+
+/// Called on the main thread before close and after debounced move/resize events.
+pub fn remember_window(p: Profile) needs { std.sys.Fs, PlacementKit } fails { cutfac.core.WorkspaceError } {
+    let pool = PlacementKit.push()
+    defer PlacementKit.pop(pool)
+    let (window, _, height) = placement_target() ?? return
+    let frame = placement_flip(PlacementKit.frame(window), height)
+    placement_save(p.dir, frame, PlacementKit.zoomed(window))?
+}

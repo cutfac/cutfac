@@ -1,0 +1,1644 @@
+namespace cutfac.core
+
+// Canvas JSON helpers: lossless planning-book canvas access, schema validation, canonical
+// item fingerprints and canvas edit request validation.
+
+pub struct CvObj {
+    pub keys: Vec<str>
+    pub values: Vec<std.json.Value>
+}
+
+pub fn cvj_obj() -> CvObj {
+    CvObj { keys: [], values: [] }
+}
+
+pub fn cvj_put(mut o: CvObj, key: str, move val: std.json.Value) {
+    o.keys.push(key.clone())
+    o.values.push(val)
+}
+
+pub fn cvj_obj_finish(move o: CvObj) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < o.keys.len() {
+        std.buf.push(mut keys, o.keys[i].clone())
+        std.buf.push(mut values, o.values[i].clone())
+        i += 1
+    }
+    .Object { keys, values }
+}
+
+pub fn cvj_num(n: f64) -> std.json.Value {
+    if !std.f64.is_finite(n) {
+        return .Null
+    }
+    if n == 0.0 {
+        let text = "0"
+        return .Number { value: .{ text } }
+    }
+    if std.f64.floor(n) == n && n >= -9007199254740992.0 && n <= 9007199254740992.0 {
+        let text = ""
+        text.push_i64(n.to_i64())
+        return .Number { value: .{ text } }
+    }
+    let text = ""
+    std.text.push_f64_shortest(mut text, n)
+    .Number { value: .{ text } }
+}
+
+pub fn cvj_str(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn cvj_u64(n: u64) -> std.json.Value {
+    .Number { value: .{ text: "${n}" } }
+}
+
+pub fn cvj_bool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+pub fn cvj_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut buf, items[i].clone())
+        i += 1
+    }
+    .List { items: buf }
+}
+
+pub fn cvj_fail(message: str) -> () fails { PlanningError } {
+    fail .Conflict { message: message.clone() }
+}
+
+pub fn cvj_get(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        if found.is_null() {
+            return .None
+        }
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+pub fn cvj_get_view(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+pub fn cvj_str_field(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn cvj_u64_field(v: view std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_u64() is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn cvj_f64_field(v: view std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+pub fn cvj_bool_field(v: view std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_bool() is .Some(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+pub fn cvj_has(v: view std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+pub fn cvj_has_nonnull(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(found) {
+        return !found.is_null()
+    }
+    false
+}
+
+pub fn cvj_list_items(v: view std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !v.is_array() {
+        return .None
+    }
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn cvj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let idx: u64 = n
+            let i: u64 = 0
+            while i < n {
+                if std.buf.view_of(keys)[i] == key {
+                    idx = i
+                    break
+                }
+                i += 1
+            }
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let j: u64 = 0
+            while j < n {
+                if j == idx {
+                    std.buf.push(mut nk, key.clone())
+                    std.buf.push(mut nv, val.clone())
+                } else {
+                    std.buf.push(mut nk, std.buf.view_of(keys)[j].clone())
+                    std.buf.push(mut nv, std.buf.view_of(values)[j].clone())
+                }
+                j += 1
+            }
+            if idx == n {
+                std.buf.push(mut nk, key.clone())
+                std.buf.push(mut nv, val.clone())
+            }
+            .Object { keys: nk, values: nv }
+        }
+        other => {
+            let o = cvj_obj()
+            cvj_put(mut o, key, val.clone())
+            cvj_obj_finish(move o)
+        }
+    }
+}
+
+pub fn cvj_remove(v: std.json.Value, key: str) -> std.json.Value {
+    if !v.is_object() {
+        return v.clone()
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i]
+                if k != key {
+                    std.buf.push(mut nk, k.clone())
+                    std.buf.push(mut nv, std.buf.view_of(values)[i].clone())
+                }
+                i += 1
+            }
+            .Object { keys: nk, values: nv }
+        }
+        _ => v.clone(),
+    }
+}
+
+pub fn cvj_merge_object(base: std.json.Value, patch: view std.json.Value) -> std.json.Value {
+    let out = base.clone()
+    match patch {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i].clone()
+                let v = std.buf.view_of(values)[i].clone()
+                out = cvj_set(out, k, v)
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn cvj_deep_eq(a: view std.json.Value, b: view std.json.Value) -> bool {
+    if a.is_null() || b.is_null() {
+        return a.is_null() && b.is_null()
+    }
+    if a.is_bool() {
+        return b.is_bool() && a.as_bool() == b.as_bool()
+    }
+    if a.is_number() {
+        if !b.is_number() {
+            return false
+        }
+        let .Some(x) = a.as_f64() else { return false }
+        let .Some(y) = b.as_f64() else { return false }
+        return x == y
+    }
+    if a.is_str() {
+        return b.is_str() && a.as_str() == b.as_str()
+    }
+    if a.is_array() {
+        if !b.is_array() || a.len() != b.len() {
+            return false
+        }
+        let i: u64 = 0
+        while i < a.len() {
+            let .Some(av) = a.at_view(i) else { return false }
+            let .Some(bv) = b.at_view(i) else { return false }
+            if !cvj_deep_eq(av, bv) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if a.is_object() {
+        if !b.is_object() {
+            return false
+        }
+        match a {
+            .Object { keys, values } => {
+                let n = std.buf.len(keys)
+                if n != b.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < n {
+                    let k = std.buf.view_of(keys)[i]
+                    let .Some(av) = b.get_view(k) else { return false }
+                    if !cvj_deep_eq(std.buf.view_of(values)[i], av) {
+                        return false
+                    }
+                    i += 1
+                }
+                return true
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn cvj_char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+pub fn cvj_valid_id(s: str) -> bool {
+    let n = cvj_char_len(s)
+    n > 0 && n <= 96
+}
+
+fn cvj_in_list(items: Vec<str>, s: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == s {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cvj_valid_enum(v: view std.json.Value, key: str, allowed: Vec<str>, optional: bool, where: str) -> () fails { PlanningError } {
+    let _ = optional
+    if v.get_view(key) is .Some(found) {
+        if found.is_null() {
+            cvj_fail("$where $key is invalid.")?
+            return
+        }
+        if found.as_str() is .Some(s) {
+            if cvj_in_list(allowed, s) {
+                return
+            }
+        }
+        cvj_fail("$where $key is invalid.")?
+    }
+}
+
+fn cvj_check_coord(v: view std.json.Value, key: str, where: str) -> () fails { PlanningError } {
+    if v.get_view(key) is .Some(found) {
+        if found.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) && n >= -1000000.0 && n <= 1000000.0 {
+                return
+            }
+        }
+        cvj_fail("$where $key is out of range.")?
+        return
+    }
+    cvj_fail("$where needs $key.")?
+}
+
+fn cvj_check_coord_opt(v: view std.json.Value, key: str, where: str) -> () fails { PlanningError } {
+    if v.get_view(key) is .Some(found) {
+        if found.is_null() {
+            return
+        }
+        if found.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) && n >= -1000000.0 && n <= 1000000.0 {
+                return
+            }
+        }
+        cvj_fail("$where $key is out of range.")?
+    }
+}
+
+fn cvj_check_range(v: view std.json.Value, key: str, lo: f64, hi: f64, where: str) -> () fails { PlanningError } {
+    if v.get_view(key) is .Some(found) {
+        if found.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) && n >= lo && n <= hi {
+                return
+            }
+        }
+        cvj_fail("$where $key is out of range.")?
+        return
+    }
+    cvj_fail("$where needs $key.")?
+}
+
+fn cvj_check_range_opt(v: view std.json.Value, key: str, lo: f64, hi: f64, where: str) -> () fails { PlanningError } {
+    if v.get_view(key) is .Some(found) {
+        if !found.is_null() {
+            if found.as_f64() is .Some(n) {
+                if std.f64.is_finite(n) && n >= lo && n <= hi {
+                    return
+                }
+            }
+        }
+        cvj_fail("$where $key is out of range.")?
+    }
+}
+
+fn cvj_check_str(v: view std.json.Value, key: str, max_chars: u64, where: str) -> () fails { PlanningError } {
+    if v.get_view(key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            if cvj_char_len(s) <= max_chars {
+                return
+            }
+        }
+        cvj_fail("$where $key must be a string of at most $max_chars characters.")?
+        return
+    }
+    cvj_fail("$where needs $key.")?
+}
+
+fn cvj_check_str_opt(v: view std.json.Value, key: str, max_chars: u64, where: str) -> () fails { PlanningError } {
+    if v.get_view(key) is .Some(found) {
+        if !found.is_null() {
+            if found.as_str() is .Some(s) {
+                if cvj_char_len(s) <= max_chars {
+                    return
+                }
+            }
+        }
+        cvj_fail("$where $key must be a string of at most $max_chars characters.")?
+    }
+}
+
+fn cvj_check_rev(v: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if v.get_view("rev") is .Some(found) {
+        if found.as_u64().is_some() {
+            return
+        }
+        cvj_fail("$where rev must be a non-negative integer.")?
+    }
+}
+
+pub fn cvj_reference_path_ok(path: str) -> bool {
+    if path.starts_with("references/") && path.len() > "references/".len() && path.len() <= 512 {
+        if !path.contains("\\") {
+            let clean = true
+            let i: u64 = 0
+            while i < path.len() {
+                let b = path.byte(i)
+                if b < 32 || b == 127 {
+                    clean = false
+                    break
+                }
+                i += 1
+            }
+            if clean {
+                let rest = path["references/".len()..].clone()
+                let parts = rest.split("/")
+                let j: u64 = 0
+                let mut_ok = true
+                while j < parts.len() {
+                    let seg = parts[j]
+                    if seg.is_empty() || seg == "." || seg == ".." {
+                        mut_ok = false
+                        break
+                    }
+                    j += 1
+                }
+                if mut_ok {
+                    return true
+                }
+            }
+        }
+    }
+    film_path_ok(path) && (fp_is_footage_path(path) || fp_is_audio_path(path) || fp_is_image_path(path))
+}
+
+fn cvj_validate_bind_target(to: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if to.as_str() is .Some(s) {
+        if !cvj_valid_id(s) {
+            cvj_fail("$where bind target id is invalid.")?
+        }
+        return
+    }
+    if to.is_object() {
+        let row = cvj_str_field(to, "row") ?? ""
+        let cut = cvj_str_field(to, "cut") ?? ""
+        if !cvj_valid_id(row) || cut.is_empty() {
+            cvj_fail("$where bind target is invalid.")?
+        }
+        return
+    }
+    cvj_fail("$where bind target is invalid.")?
+}
+
+fn cvj_validate_binding(bind: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !bind.is_object() {
+        cvj_fail("$where binding must be an object.")?
+        return
+    }
+    let .Some(to) = bind.get_view("to") else {
+        cvj_fail("$where binding needs to.")?
+        return
+    }
+    cvj_validate_bind_target(to, "$where binding")?
+    if bind.get_view("at") is .Some(at) {
+        if !at.is_null() {
+            if !at.is_object() {
+                cvj_fail("$where binding at must be an object.")?
+                return
+            }
+            cvj_check_range(at, "x", 0.0, 1.0, "$where binding at")?
+            cvj_check_range(at, "y", 0.0, 1.0, "$where binding at")?
+        }
+    }
+    if bind.get_view("exact") is .Some(exact) {
+        if !exact.is_null() {
+            if exact.as_bool() != .Some(true) {
+                cvj_fail("$where binding exact must be true.")?
+            }
+        }
+    }
+}
+
+fn cvj_validate_terminal(term: view std.json.Value, where: str, allow_bind: bool) -> () fails { PlanningError } {
+    if !term.is_object() {
+        cvj_fail("$where terminal must be an object.")?
+        return
+    }
+    cvj_check_coord(term, "x", "$where terminal")?
+    cvj_check_coord(term, "y", "$where terminal")?
+    if term.get_view("bind") is .Some(bind) {
+        if bind.is_null() || !allow_bind {
+            if bind.is_null() {
+                cvj_fail("$where bind is invalid.")?
+            } else {
+                cvj_fail("$where lines cannot bind.")?
+            }
+            return
+        }
+        cvj_validate_binding(bind, "$where terminal")?
+    }
+}
+
+fn cvj_validate_figure(item: view std.json.Value, kind: str, where: str) -> () fails { PlanningError } {
+    cvj_check_coord(item, "x", where)?
+    cvj_check_coord(item, "y", where)?
+    cvj_check_rev(item, where)?
+    cvj_valid_enum(item, "color", ["ink", "grey", "red", "orange", "yellow", "green", "blue", "violet"], true, where)?
+    cvj_valid_enum(item, "size", ["s", "m", "l", "xl"], true, where)?
+    cvj_check_str_opt(item, "text", 2000, where)?
+    if kind == "rect" || kind == "ellipse" {
+        cvj_check_range(item, "w", 1.0, 20000.0, where)?
+        cvj_check_range(item, "h", 1.0, 20000.0, where)?
+        cvj_valid_enum(item, "fill", ["none", "semi", "solid"], true, where)?
+        return
+    }
+    if kind == "text" {
+        let .Some(tv) = item.get_view("text") else {
+            cvj_fail("$where needs text.")?
+            return
+        }
+        let .Some(text) = tv.as_str() else {
+            cvj_fail("$where text must be a string.")?
+            return
+        }
+        if text.trim().is_empty() {
+            cvj_fail("$where needs non-empty text.")?
+        }
+        if cvj_char_len(text) > 2000 {
+            cvj_fail("$where text is too long.")?
+        }
+        cvj_check_range_opt(item, "w", 1.0, 20000.0, where)?
+        return
+    }
+    if kind == "arrow" {
+        let .Some(start) = item.get_view("start") else {
+            cvj_fail("$where arrow needs start.")?
+            return
+        }
+        let .Some(end) = item.get_view("end") else {
+            cvj_fail("$where arrow needs end.")?
+            return
+        }
+        cvj_validate_terminal(start, "$where start", true)?
+        cvj_validate_terminal(end, "$where end", true)?
+        cvj_check_range_opt(item, "bend", -20000.0, 20000.0, where)?
+        cvj_valid_enum(item, "motion", ["camera", "subject", "entrance"], true, where)?
+        return
+    }
+    if kind == "line" {
+        let .Some(start) = item.get_view("start") else {
+            cvj_fail("$where line needs start.")?
+            return
+        }
+        let .Some(end) = item.get_view("end") else {
+            cvj_fail("$where line needs end.")?
+            return
+        }
+        cvj_validate_terminal(start, "$where start", false)?
+        cvj_validate_terminal(end, "$where end", false)?
+        cvj_check_range_opt(item, "bend", -20000.0, 20000.0, where)?
+        return
+    }
+    cvj_fail("$where kind is invalid.")?
+}
+
+fn cvj_asset_src_ok(src: str) -> bool {
+    let prefix = "history/compositions/assets/"
+    if !src.starts_with(prefix) {
+        return false
+    }
+    let leaf = src[prefix.len()..]
+    if leaf.contains("/") {
+        return false
+    }
+    let dot = leaf.find(".") ?? leaf.len()
+    if dot != 64 || dot + 1 >= leaf.len() {
+        return false
+    }
+    let ext = leaf[dot + 1..]
+    if !(ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp") {
+        return false
+    }
+    let i: u64 = 0
+    while i < 64 {
+        let b = leaf.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn cvj_valid_color_hex(raw: str) -> bool {
+    if raw.len() != 7 || raw.byte(0) != 35 {
+        return false
+    }
+    let i: u64 = 1
+    while i < 7 {
+        let b = raw.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn cvj_validate_style_frame(frame: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !frame.is_object() {
+        cvj_fail("$where must be an object.")?
+        return
+    }
+    let .Some(w) = cvj_u64_field(frame, "width") else {
+        cvj_fail("$where needs width.")?
+        return
+    }
+    let .Some(h) = cvj_u64_field(frame, "height") else {
+        cvj_fail("$where needs height.")?
+        return
+    }
+    if w < 16 || h < 16 || w > 4096 || h > 4096 || w % 2 != 0 || h % 2 != 0 {
+        cvj_fail("$where width and height must be even numbers from 16 to 4096.")?
+    }
+    if w * h > 4096 * 2160 {
+        cvj_fail("$where exceeds the canvas limit.")?
+    }
+    let bg = cvj_str_field(frame, "background") ?? ""
+    if !cvj_valid_color_hex(bg) {
+        cvj_fail("$where needs a #rrggbb background.")?
+    }
+    let .Some(layers_view) = frame.get_view("layers") else {
+        cvj_fail("$where needs image layers.")?
+        return
+    }
+    if !layers_view.is_array() || layers_view.len() == 0 || layers_view.len() > 48 {
+        cvj_fail("$where needs 1 to 48 image layers.")?
+        return
+    }
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < layers_view.len() {
+        let .Some(layer) = layers_view.at_view(i) else {
+            cvj_fail("$where has an unreadable layer.")?
+            return
+        }
+        if !layer.is_object() {
+            cvj_fail("$where layer must be an object.")?
+            return
+        }
+        let id = cvj_str_field(layer, "id") ?? ""
+        if id.is_empty() || !cvj_valid_id(id) {
+            cvj_fail("$where layer needs a valid id.")?
+        }
+        if seen.contains(id) {
+            cvj_fail("$where repeats layer id $id.")?
+        }
+        seen.insert(id.clone())
+        if (cvj_str_field(layer, "kind") ?? "") != "image" {
+            cvj_fail("$where layer $id must be an image layer.")?
+        }
+        let src = cvj_str_field(layer, "src") ?? ""
+        if !cvj_asset_src_ok(src) {
+            cvj_fail("$where layer $id must use a pinned asset path.")?
+        }
+        let x = cvj_f64_field(layer, "x") ?? (w.to_f64() / 2.0)
+        let y = cvj_f64_field(layer, "y") ?? (h.to_f64() / 2.0)
+        let lw = cvj_f64_field(layer, "width") ?? w.to_f64()
+        let lh = cvj_f64_field(layer, "height") ?? h.to_f64()
+        if lw <= 0.0 || lh <= 0.0 ||
+            x + lw / 2.0 <= 0.0 || x - lw / 2.0 >= w.to_f64() ||
+            y + lh / 2.0 <= 0.0 || y - lh / 2.0 >= h.to_f64() {
+            cvj_fail("$where layer $id must sit inside the frame.")?
+        }
+        i += 1
+    }
+}
+
+fn cvj_validate_still(still: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !still.is_object() {
+        cvj_fail("$where must be an object.")?
+        return
+    }
+    let src = cvj_str_field(still, "src") ?? ""
+    if !cvj_asset_src_ok(src) {
+        cvj_fail("$where src must be a pinned asset path.")?
+    }
+    let .Some(w) = cvj_u64_field(still, "width") else { cvj_fail("$where needs width.")?; return }
+    let .Some(h) = cvj_u64_field(still, "height") else { cvj_fail("$where needs height.")?; return }
+    if w == 0 || h == 0 {
+        cvj_fail("$where needs positive width and height.")?
+    }
+    if (cvj_str_field(still, "scene") ?? "").is_empty() {
+        cvj_fail("$where needs scene.")?
+    }
+    if (cvj_str_field(still, "revision") ?? "").is_empty() {
+        cvj_fail("$where needs revision.")?
+    }
+    let digest = cvj_str_field(still, "digest") ?? ""
+    if digest.len() != 64 {
+        cvj_fail("$where digest must be 64 lowercase hex characters.")?
+    }
+    let k: u64 = 0
+    while k < 64 {
+        let b = digest.byte(k)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            cvj_fail("$where digest must be 64 lowercase hex characters.")?
+        }
+        k += 1
+    }
+    if cvj_f64_field(still, "time") is .Some(t) {
+        if t < 0.0 {
+            cvj_fail("$where time must be non-negative.")?
+        }
+    } else {
+        cvj_fail("$where needs time.")?
+    }
+}
+
+fn cvj_validate_shot(shot: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !shot.is_object() {
+        cvj_fail("$where must be a shot object.")?
+        return
+    }
+    if shot.get_view("id") is .Some(id_view) {
+        if !id_view.is_null() {
+            if id_view.as_str() is .Some(s) {
+                if s.is_empty() || s.len() > 256 {
+                    cvj_fail("$where shot id is invalid.")?
+                }
+            } else {
+                cvj_fail("$where shot id must be a string.")?
+            }
+        }
+    }
+    cvj_check_range(shot, "seconds", 0.01, 3600.0, where)?
+    cvj_check_str(shot, "sketch", 1000000, where)?
+    cvj_check_str_opt(shot, "drawing", 1000000, where)?
+    let visual = cvj_str_field(shot, "visual") ?? ""
+    if visual.trim().is_empty() {
+        cvj_fail("$where needs a non-empty visual.")?
+    }
+    cvj_check_str(shot, "line", 1000000, where)?
+    cvj_check_str(shot, "purpose", 1000000, where)?
+    if shot.get_view("figures") is .Some(figures) {
+        if !figures.is_null() {
+            if !figures.is_array() {
+                cvj_fail("$where figures must be an array.")?
+            } else if figures.len() > 64 {
+                cvj_fail("$where has too many figures.")?
+            }
+        }
+    }
+    if shot.get_view("frame") is .Some(frame) {
+        if !frame.is_null() {
+            cvj_validate_style_frame(frame, "$where frame")?
+        }
+    }
+    if shot.get_view("still") is .Some(still) {
+        if !still.is_null() {
+            cvj_validate_still(still, "$where still")?
+        }
+    }
+}
+
+pub fn cvj_validate_item(item: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !item.is_object() {
+        cvj_fail("$where must be a canvas item object.")?
+        return
+    }
+    let id = cvj_str_field(item, "id") ?? ""
+    if !cvj_valid_id(id) {
+        cvj_fail("$where needs a valid id.")?
+    }
+    let kind = cvj_str_field(item, "kind") ?? ""
+    if kind.is_empty() {
+        cvj_fail("$where needs a kind.")?
+        return
+    }
+    cvj_check_coord(item, "x", where)?
+    cvj_check_coord(item, "y", where)?
+    cvj_check_rev(item, where)?
+    if kind == "note" {
+        let .Some(tv) = item.get_view("text") else {
+            cvj_fail("$where note needs text.")?
+            return
+        }
+        let .Some(text) = tv.as_str() else {
+            cvj_fail("$where note text must be a string.")?
+            return
+        }
+        if cvj_char_len(text) > 4000 {
+            cvj_fail("$where note text is too long.")?
+        }
+        cvj_check_range_opt(item, "w", 120.0, 1600.0, where)?
+        cvj_check_range_opt(item, "h", 80.0, 1600.0, where)?
+        return
+    }
+    if kind == "cut" {
+        let .Some(shot) = item.get_view("shot") else {
+            cvj_fail("$where cut needs shot.")?
+            return
+        }
+        cvj_validate_shot(shot, "$where shot")?
+        return
+    }
+    if kind == "reference" {
+        let path = cvj_str_field(item, "path") ?? ""
+        if !cvj_reference_path_ok(path) {
+            cvj_fail("$where reference needs a clean references/ path.")?
+        }
+        return
+    }
+    if kind == "row" {
+        let version = cvj_str_field(item, "version") ?? ""
+        if version.is_empty() {
+            cvj_fail("$where row needs version.")?
+        }
+        return
+    }
+    if kind == "rect" || kind == "ellipse" || kind == "text" || kind == "arrow" || kind == "line" {
+        cvj_validate_figure(item, kind, where)?
+        return
+    }
+    cvj_fail("$where kind $kind is invalid.")?
+}
+
+fn cvj_validate_canvas(canvas: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !canvas.is_object() {
+        cvj_fail("$where canvas must be an object.")?
+        return
+    }
+    let .Some(items_view) = canvas.get_view("items") else {
+        cvj_fail("$where canvas needs items.")?
+        return
+    }
+    if !items_view.is_array() {
+        cvj_fail("$where canvas items must be an array.")?
+        return
+    }
+    let count = items_view.len()
+    if count > 400 {
+        cvj_fail("$where canvas holds at most 400 items.")?
+    }
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < count {
+        let .Some(item) = items_view.at_view(i) else {
+            cvj_fail("$where canvas item is unreadable.")?
+            return
+        }
+        let item_where = "$where item $i"
+        cvj_validate_item(item, item_where)?
+        let id = cvj_str_field(item, "id") ?? ""
+        if seen.contains(id) {
+            cvj_fail("$where canvas repeats item id $id.")?
+        }
+        seen.insert(id.clone())
+        i += 1
+    }
+}
+
+fn cvj_validate_skip(skip: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !skip.is_object() {
+        cvj_fail("$where skip must be an object.")?
+        return
+    }
+    let id = cvj_str_field(skip, "id") ?? ""
+    if !cvj_valid_id(id) {
+        cvj_fail("$where skip needs a valid id.")?
+    }
+    if skip.get_view("reason") is .Some(r) {
+        if r.as_str().is_none() {
+            cvj_fail("$where skip reason must be a string.")?
+        }
+    } else {
+        cvj_fail("$where skip needs reason.")?
+    }
+}
+
+fn cvj_validate_skips(v: view std.json.Value, key: str, where: str) -> () fails { PlanningError } {
+    if v.get_view(key) is .Some(list) {
+        if !list.is_array() {
+            cvj_fail("$where $key must be an array.")?
+            return
+        }
+        let i: u64 = 0
+        while i < list.len() {
+            let .Some(entry) = list.at_view(i) else {
+                cvj_fail("$where $key is unreadable.")?
+                return
+            }
+            cvj_validate_skip(entry, "$where $key[$i]")?
+            i += 1
+        }
+    } else {
+        cvj_fail("$where needs $key.")?
+    }
+}
+
+fn cvj_validate_terminal_input(term: view std.json.Value, where: str, allow_bind: bool) -> () fails { PlanningError } {
+    if !term.is_object() {
+        cvj_fail("$where terminal must be an object.")?
+        return
+    }
+    if term.get_view("to") is .Some(to) {
+        if to.is_null() {
+            cvj_fail("$where bind target is invalid.")?
+            return
+        }
+        if !allow_bind {
+            cvj_fail("$where lines cannot bind.")?
+            return
+        }
+        cvj_validate_bind_target(to, where)?
+        cvj_check_coord_opt(term, "x", where)?
+        cvj_check_coord_opt(term, "y", where)?
+        if term.get_view("at") is .Some(at) {
+            if at.is_null() || !at.is_object() {
+                cvj_fail("$where at must be an object.")?
+                return
+            }
+            cvj_check_range(at, "x", 0.0, 1.0, where)?
+            cvj_check_range(at, "y", 0.0, 1.0, where)?
+        }
+        return
+    }
+    cvj_check_coord(term, "x", where)?
+    cvj_check_coord(term, "y", where)?
+}
+
+fn cvj_validate_figure_input(fig: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !fig.is_object() {
+        cvj_fail("$where figure must be an object.")?
+        return
+    }
+    if cvj_has_nonnull(fig, "id") {
+        let id = cvj_str_field(fig, "id") ?? ""
+        if !cvj_valid_id(id) {
+            cvj_fail("$where figure id is invalid.")?
+        }
+    }
+    cvj_valid_enum(fig, "color", ["ink", "grey", "red", "orange", "yellow", "green", "blue", "violet"], true, where)?
+    cvj_valid_enum(fig, "size", ["s", "m", "l", "xl"], true, where)?
+    let kind = cvj_str_field(fig, "kind") ?? ""
+    if kind == "rect" || kind == "ellipse" {
+        cvj_check_coord(fig, "x", where)?
+        cvj_check_coord(fig, "y", where)?
+        cvj_check_range(fig, "w", 1.0, 20000.0, where)?
+        cvj_check_range(fig, "h", 1.0, 20000.0, where)?
+        cvj_valid_enum(fig, "fill", ["none", "semi", "solid"], true, where)?
+        cvj_check_str_opt(fig, "text", 2000, where)?
+        return
+    }
+    if kind == "text" {
+        cvj_check_coord(fig, "x", where)?
+        cvj_check_coord(fig, "y", where)?
+        let .Some(tv) = fig.get_view("text") else {
+            cvj_fail("$where text figure needs text.")?
+            return
+        }
+        let .Some(text) = tv.as_str() else {
+            cvj_fail("$where text figure text must be a string.")?
+            return
+        }
+        if text.trim().is_empty() {
+            cvj_fail("$where text figure needs non-empty text.")?
+        }
+        if cvj_char_len(text) > 2000 {
+            cvj_fail("$where text figure text is too long.")?
+        }
+        cvj_check_range_opt(fig, "w", 1.0, 20000.0, where)?
+        return
+    }
+    if kind == "arrow" {
+        let .Some(start) = fig.get_view("start") else { cvj_fail("$where arrow needs start.")?; return }
+        let .Some(end) = fig.get_view("end") else { cvj_fail("$where arrow needs end.")?; return }
+        cvj_validate_terminal_input(start, "$where start", true)?
+        cvj_validate_terminal_input(end, "$where end", true)?
+        cvj_check_range_opt(fig, "bend", -20000.0, 20000.0, where)?
+        cvj_valid_enum(fig, "motion", ["camera", "subject", "entrance"], true, where)?
+        cvj_check_str_opt(fig, "text", 2000, where)?
+        return
+    }
+    if kind == "line" {
+        let .Some(start) = fig.get_view("start") else { cvj_fail("$where line needs start.")?; return }
+        let .Some(end) = fig.get_view("end") else { cvj_fail("$where line needs end.")?; return }
+        cvj_validate_terminal_input(start, "$where start", false)?
+        cvj_validate_terminal_input(end, "$where end", false)?
+        cvj_check_range_opt(fig, "bend", -20000.0, 20000.0, where)?
+        return
+    }
+    cvj_fail("$where kind is invalid.")?
+}
+
+fn cvj_validate_write_text(v: view std.json.Value, key: str, where: str) -> () fails { PlanningError } {
+    let .Some(tv) = v.get_view(key) else {
+        cvj_fail("$where needs $key.")?
+        return
+    }
+    let .Some(text) = tv.as_str() else {
+        cvj_fail("$where $key must be a string.")?
+        return
+    }
+    if cvj_char_len(text) > 4000 {
+        cvj_fail("$where $key is too long.")?
+    }
+}
+
+pub fn cvj_validate_edit_op(op: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !op.is_object() {
+        cvj_fail("$where op must be an object.")?
+        return
+    }
+    let kind = cvj_str_field(op, "op") ?? ""
+    if kind == "add" {
+        if op.get_view("note") is .Some(note) {
+            if !note.is_null() {
+                if !note.is_object() {
+                    cvj_fail("$where add note must be an object.")?
+                    return
+                }
+                cvj_check_coord(note, "x", "$where note")?
+                cvj_check_coord(note, "y", "$where note")?
+                cvj_validate_write_text(note, "text", "$where note")?
+                cvj_check_range_opt(note, "w", 120.0, 1600.0, "$where note")?
+                cvj_check_range_opt(note, "h", 80.0, 1600.0, "$where note")?
+                return
+            }
+        }
+        if op.get_view("figure") is .Some(fig) {
+            if !fig.is_null() {
+                cvj_validate_figure_input(fig, "$where figure")?
+                return
+            }
+        }
+        cvj_fail("$where add needs note or figure.")?
+        return
+    }
+    let id = cvj_str_field(op, "id") ?? ""
+    if !cvj_valid_id(id) {
+        cvj_fail("$where needs a valid item id.")?
+    }
+    if kind == "move" {
+        cvj_check_coord(op, "x", where)?
+        cvj_check_coord(op, "y", where)?
+        return
+    }
+    if kind == "resize" {
+        cvj_check_range(op, "w", 1.0, 20000.0, where)?
+        cvj_check_range_opt(op, "h", 1.0, 20000.0, where)?
+        return
+    }
+    if kind == "write" {
+        cvj_validate_write_text(op, "text", where)?
+        return
+    }
+    if kind == "style" {
+        cvj_valid_enum(op, "color", ["ink", "grey", "red", "orange", "yellow", "green", "blue", "violet"], true, where)?
+        cvj_valid_enum(op, "size", ["s", "m", "l", "xl"], true, where)?
+        cvj_valid_enum(op, "fill", ["none", "semi", "solid"], true, where)?
+        if op.get_view("motion") is .Some(motion) {
+            if !motion.is_null() {
+                let .Some(ms) = motion.as_str() else {
+                    cvj_fail("$where motion is invalid.")?
+                    return
+                }
+                if !cvj_in_list(["camera", "subject", "entrance"], ms) {
+                    cvj_fail("$where motion is invalid.")?
+                }
+            }
+        }
+        return
+    }
+    if kind == "connect" {
+        if op.get_view("start") is .Some(start) {
+            cvj_validate_terminal_input(start, "$where start", true)?
+        }
+        if op.get_view("end") is .Some(end) {
+            cvj_validate_terminal_input(end, "$where end", true)?
+        }
+        cvj_check_range_opt(op, "bend", -20000.0, 20000.0, where)?
+        return
+    }
+    if kind == "cut" {
+        if op.get_view("visual") is .Some(vv) {
+            let .Some(vs) = vv.as_str() else {
+                cvj_fail("$where visual must be a string.")?
+                return
+            }
+            if vs.trim().is_empty() {
+                cvj_fail("$where visual cannot be empty.")?
+            }
+        }
+        if op.get_view("line") is .Some(lv) {
+            if lv.as_str().is_none() {
+                cvj_fail("$where line must be a string.")?
+            }
+        }
+        if op.get_view("purpose") is .Some(pv) {
+            if pv.as_str().is_none() {
+                cvj_fail("$where purpose must be a string.")?
+            }
+        }
+        if op.get_view("seconds") is .Some(sv) {
+            let .Some(secs) = sv.as_f64() else {
+                cvj_fail("$where seconds must be a number.")?
+                return
+            }
+            if !std.f64.is_finite(secs) || secs < 0.01 || secs > 3600.0 {
+                cvj_fail("$where seconds is out of range.")?
+            }
+        }
+        return
+    }
+    if kind == "remove" {
+        return
+    }
+    cvj_fail("$where op kind $kind is invalid.")?
+}
+
+fn cvj_validate_expected(v: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !v.is_object() {
+        cvj_fail("$where expected must be an object.")?
+        return
+    }
+    let has_absent = v.get_view("absent").is_some()
+    let has_rev = v.get_view("rev").is_some()
+    if !has_absent && !has_rev {
+        cvj_fail("$where expected needs rev or absent.")?
+        return
+    }
+    if has_absent {
+        if v.get_view("absent") is .Some(av) {
+            if av.as_bool() != .Some(true) {
+                cvj_fail("$where expected absent must be true.")?
+            }
+        }
+    }
+    if has_rev {
+        if v.get_view("rev") is .Some(rv) {
+            if rv.as_u64().is_none() {
+                cvj_fail("$where expected rev must be a non-negative integer.")?
+            }
+        }
+    }
+}
+
+fn cvj_check_expected_opt(op: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if op.get_view("expected") is .Some(ev) {
+        cvj_validate_expected(ev, where)?
+    }
+}
+
+fn cvj_check_index_opt(op: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if op.get_view("index") is .Some(iv) {
+        if iv.as_u64().is_none() {
+            cvj_fail("$where index must be a non-negative integer.")?
+        }
+    }
+}
+
+fn cvj_check_required_str(v: view std.json.Value, key: str, where: str) -> () fails { PlanningError } {
+    if v.get_view(key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            if !s.is_empty() {
+                return
+            }
+        }
+    }
+    cvj_fail("$where needs $key.")?
+}
+
+pub fn cvj_validate_board_op(op: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !op.is_object() {
+        cvj_fail("$where op must be an object.")?
+        return
+    }
+    let kind = cvj_str_field(op, "op") ?? ""
+    if kind == "add" {
+        let .Some(item) = op.get_view("item") else {
+            cvj_fail("$where add needs an item.")?
+            return
+        }
+        cvj_validate_item(item, "$where item")?
+        return
+    }
+    if kind == "put" {
+        let .Some(item) = op.get_view("item") else {
+            cvj_fail("$where put needs an item.")?
+            return
+        }
+        cvj_validate_item(item, "$where item")?
+        cvj_check_index_opt(op, where)?
+        cvj_check_expected_opt(op, where)?
+        return
+    }
+    let id = cvj_str_field(op, "id") ?? ""
+    if !cvj_valid_id(id) {
+        cvj_fail("$where needs a valid item id.")?
+    }
+    if kind == "move" {
+        cvj_check_coord(op, "x", where)?
+        cvj_check_coord(op, "y", where)?
+        cvj_check_expected_opt(op, where)?
+        return
+    }
+    if kind == "write" {
+        cvj_validate_write_text(op, "text", where)?
+        cvj_check_expected_opt(op, where)?
+        return
+    }
+    if kind == "show" {
+        cvj_check_required_str(op, "version", where)?
+        cvj_check_required_str(op, "expected", where)?
+        return
+    }
+    if kind == "remove" {
+        cvj_check_expected_opt(op, where)?
+        return
+    }
+    cvj_fail("$where op kind $kind is invalid.")?
+}
+
+pub fn cvj_validate_board_ops(ops: view std.json.Value) -> () fails { PlanningError } {
+    if !ops.is_array() {
+        cvj_fail("Canvas change ops must be an array.")?
+        return
+    }
+    if ops.len() == 0 || ops.len() > 800 {
+        cvj_fail("Canvas change ops count is out of range.")?
+    }
+    let i: u64 = 0
+    while i < ops.len() {
+        let .Some(op) = ops.at_view(i) else {
+            cvj_fail("Canvas change op is unreadable.")?
+            return
+        }
+        cvj_validate_board_op(op, "Canvas change op $i")?
+        i += 1
+    }
+}
+
+fn cvj_validate_edit_ops(ops: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !ops.is_array() {
+        cvj_fail("$where ops must be an array.")?
+        return
+    }
+    if ops.len() == 0 || ops.len() > 400 {
+        cvj_fail("$where ops count is out of range.")?
+    }
+    let i: u64 = 0
+    while i < ops.len() {
+        let .Some(op) = ops.at_view(i) else {
+            cvj_fail("$where op is unreadable.")?
+            return
+        }
+        cvj_validate_edit_op(op, "$where op $i")?
+        i += 1
+    }
+}
+
+fn cvj_validate_record(record: view std.json.Value, where: str) -> () fails { PlanningError } {
+    if !record.is_object() {
+        cvj_fail("$where canvas change record must be an object.")?
+        return
+    }
+    let feedback = cvj_str_field(record, "feedback") ?? ""
+    if feedback.is_empty() {
+        cvj_fail("$where canvas change needs feedback.")?
+    }
+    if record.get_view("revision") is .Some(rev) {
+        if rev.as_u64().is_none() {
+            cvj_fail("$where canvas change revision must be a non-negative integer.")?
+        }
+    } else {
+        cvj_fail("$where canvas change needs revision.")?
+    }
+    if record.get_view("at") is .Some(at) {
+        if at.as_str().is_none() {
+            cvj_fail("$where canvas change at must be a string.")?
+        }
+    } else {
+        cvj_fail("$where canvas change needs at.")?
+    }
+    let .Some(ops) = record.get_view("ops") else {
+        cvj_fail("$where canvas change needs ops.")?
+        return
+    }
+    if !ops.is_array() {
+        cvj_fail("$where canvas change ops must be an array.")?
+        return
+    }
+    let oi: u64 = 0
+    while oi < ops.len() {
+        let .Some(op) = ops.at_view(oi) else {
+            cvj_fail("$where canvas change op is unreadable.")?
+            return
+        }
+        cvj_validate_edit_op(op, "$where op")?
+        oi += 1
+    }
+    let .Some(entries) = record.get_view("entries") else {
+        cvj_fail("$where canvas change needs entries.")?
+        return
+    }
+    if !entries.is_array() {
+        cvj_fail("$where canvas change entries must be an array.")?
+        return
+    }
+    let ei: u64 = 0
+    while ei < entries.len() {
+        let .Some(entry) = entries.at_view(ei) else {
+            cvj_fail("$where canvas change entry is unreadable.")?
+            return
+        }
+        if !entry.is_object() {
+            cvj_fail("$where canvas change entry must be an object.")?
+        } else {
+            let id = cvj_str_field(entry, "id") ?? ""
+            if !cvj_valid_id(id) {
+                cvj_fail("$where entry needs a valid id.")?
+            }
+            let change = cvj_str_field(entry, "change") ?? ""
+            if !(change == "added" || change == "changed" || change == "removed") {
+                cvj_fail("$where entry change is invalid.")?
+            }
+            if entry.get_view("index") is .Some(idx) {
+                if idx.as_u64().is_none() {
+                    cvj_fail("$where entry index must be a non-negative integer.")?
+                }
+            } else {
+                cvj_fail("$where entry needs index.")?
+            }
+            if entry.get_view("before") is .Some(before) {
+                cvj_validate_item(before, "$where entry before")?
+            }
+        }
+        ei += 1
+    }
+    cvj_validate_skips(record, "skipped", where)?
+    if record.get_view("fingerprints") is .Some(fps) {
+        if !fps.is_object() {
+            cvj_fail("$where fingerprints must be an object.")?
+        } else {
+            match fps {
+                .Object { keys, values } => {
+                    let n = std.buf.len(keys)
+                    let ii: u64 = 0
+                    while ii < n {
+                        let k = std.buf.view_of(keys)[ii]
+                        if !cvj_valid_id(k) {
+                            cvj_fail("$where fingerprint key is invalid.")?
+                        }
+                        if std.buf.view_of(values)[ii].as_str().is_none() {
+                            cvj_fail("$where fingerprint must be a string.")?
+                        }
+                        ii += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if record.get_view("undone") is .Some(undone) {
+        if !undone.is_object() {
+            cvj_fail("$where undone must be an object.")?
+        } else {
+                if undone.get_view("revision") is .Some(rev) {
+                    if rev.as_u64().is_none() {
+                        cvj_fail("$where undone revision must be a non-negative integer.")?
+                    }
+                } else {
+                    cvj_fail("$where undone needs revision.")?
+                }
+                if undone.get_view("at") is .Some(at) {
+                    if at.as_str().is_none() {
+                        cvj_fail("$where undone at must be a string.")?
+                    }
+                } else {
+                    cvj_fail("$where undone needs at.")?
+                }
+                cvj_validate_skips(undone, "skipped", "$where undone")?
+            }
+    }
+}
+
+pub fn validate_canvas_book(book: std.json.Value) -> () fails { PlanningError } {
+    if !book.is_object() {
+        cvj_fail("Planning book must be an object.")?
+        return
+    }
+    if book.get_view("canvas") is .Some(canvas) {
+        cvj_validate_canvas(canvas, "Planning")?
+    }
+    if book.get_view("canvasChanges") is .Some(changes) {
+        if !changes.is_array() {
+            cvj_fail("Planning canvasChanges must be an array.")?
+        } else {
+            if changes.len() > 10 {
+                cvj_fail("Planning keeps at most 10 canvas changes.")?
+            }
+            let i: u64 = 0
+            while i < changes.len() {
+                let .Some(record) = changes.at_view(i) else {
+                    cvj_fail("Planning canvas change is unreadable.")?
+                    return
+                }
+                cvj_validate_record(record, "Planning canvasChanges[$i]")?
+                i += 1
+            }
+        }
+    }
+    if book.get_view("versions") is .Some(versions) {
+        if !versions.is_array() {
+            cvj_fail("Planning versions must be an array.")?
+        }
+    }
+    if book.get_view("drafts") is .Some(drafts) {
+        if !drafts.is_array() {
+            cvj_fail("Planning drafts must be an array.")?
+        }
+    }
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Canonical item fingerprints
+
+fn cvj_num_or_zero(v: view std.json.Value, key: str) -> f64 {
+    cvj_f64_field(v, key) ?? 0.0
+}
+
+fn cvj_canonical_terminal(term: view std.json.Value, origin_x: f64, origin_y: f64, bound_arrow: bool, mut out: CvObj) {
+    if bound_arrow {
+        if term.get_view("bind") is .Some(bind) {
+            if !bind.is_null() {
+                cvj_put(mut out, "bind", cvj_canonical_binding(bind))
+                return
+            }
+        }
+        cvj_put(mut out, "x", cvj_num(origin_x + cvj_num_or_zero(term, "x")))
+        cvj_put(mut out, "y", cvj_num(origin_y + cvj_num_or_zero(term, "y")))
+        return
+    }
+    cvj_put(mut out, "x", cvj_num(cvj_num_or_zero(term, "x")))
+    cvj_put(mut out, "y", cvj_num(cvj_num_or_zero(term, "y")))
+}
+
+fn cvj_canonical_binding(bind: view std.json.Value) -> std.json.Value {
+    let o = cvj_obj()
+    if bind.get_view("to") is .Some(to) {
+        if to.as_str() is .Some(ts) {
+            cvj_put(mut o, "to", cvj_str(ts))
+        } else if to.is_object() {
+            let inner = cvj_obj()
+            if cvj_str_field(to, "row") is .Some(row) {
+                cvj_put(mut inner, "row", cvj_str(row))
+            }
+            if cvj_str_field(to, "cut") is .Some(cut) {
+                cvj_put(mut inner, "cut", cvj_str(cut))
+            }
+            cvj_put(mut o, "to", cvj_obj_finish(move inner))
+        }
+    }
+    if bind.get_view("at") is .Some(at) {
+        if at.is_object() {
+            let a = cvj_obj()
+            cvj_put(mut a, "x", cvj_num(cvj_num_or_zero(at, "x")))
+            cvj_put(mut a, "y", cvj_num(cvj_num_or_zero(at, "y")))
+            cvj_put(mut o, "at", cvj_obj_finish(move a))
+        }
+    }
+    if bind.get_view("exact") is .Some(exact) {
+        if exact.as_bool() == .Some(true) {
+            cvj_put(mut o, "exact", cvj_bool(true))
+        }
+    }
+    cvj_obj_finish(move o)
+}
+
+fn cvj_canonical_shot(shot: view std.json.Value) -> std.json.Value {
+    let o = cvj_obj()
+    let names: Vec<str> = ["id", "seconds", "sketch", "drawing", "figures", "visual", "line", "purpose", "frame", "still"]
+    let i: u64 = 0
+    while i < names.len() {
+        let key = names[i]
+        if shot.get_view(key) is .Some(found) {
+            if !found.is_null() {
+                if key == "seconds" {
+                    cvj_put(mut o, key.clone(), cvj_num(cvj_num_or_zero(shot, "seconds")))
+                } else {
+                    cvj_put(mut o, key.clone(), found.to_owned())
+                }
+            }
+        }
+        i += 1
+    }
+    cvj_obj_finish(move o)
+}
+
+fn cvj_canonical_item(item: view std.json.Value) -> std.json.Value {
+    let kind = cvj_str_field(item, "kind") ?? ""
+    let id = cvj_str_field(item, "id") ?? ""
+    let o = cvj_obj()
+    cvj_put(mut o, "id", cvj_str(id))
+    if kind == "row" {
+        cvj_put(mut o, "kind", cvj_str("row"))
+        return cvj_obj_finish(move o)
+    }
+    if kind == "note" {
+        cvj_put(mut o, "kind", cvj_str("note"))
+        cvj_put(mut o, "text", cvj_str(cvj_str_field(item, "text") ?? ""))
+        if cvj_has_nonnull(item, "w") {
+            cvj_put(mut o, "w", cvj_num(cvj_num_or_zero(item, "w")))
+        }
+        if cvj_has_nonnull(item, "h") {
+            cvj_put(mut o, "h", cvj_num(cvj_num_or_zero(item, "h")))
+        }
+        return cvj_obj_finish(move o)
+    }
+    if kind == "reference" {
+        cvj_put(mut o, "kind", cvj_str("reference"))
+        cvj_put(mut o, "path", cvj_str(cvj_str_field(item, "path") ?? ""))
+        return cvj_obj_finish(move o)
+    }
+    if kind == "cut" {
+        cvj_put(mut o, "kind", cvj_str("cut"))
+        if item.get_view("shot") is .Some(shot) {
+            cvj_put(mut o, "shot", cvj_canonical_shot(shot))
+        }
+        return cvj_obj_finish(move o)
+    }
+    if cvj_str_field(item, "color") is .Some(color) {
+        cvj_put(mut o, "color", cvj_str(color))
+    }
+    if cvj_str_field(item, "size") is .Some(size) {
+        cvj_put(mut o, "size", cvj_str(size))
+    }
+    cvj_put(mut o, "kind", cvj_str(kind))
+    if kind == "arrow" || kind == "line" {
+        if kind == "arrow" {
+            if cvj_str_field(item, "motion") is .Some(motion) {
+                cvj_put(mut o, "motion", cvj_str(motion))
+            }
+        }
+        let bound_arrow = false
+        if kind == "arrow" {
+            if item.get_view("start") is .Some(start) {
+                if start.get_view("bind") is .Some(b) {
+                    if !b.is_null() {
+                        bound_arrow = true
+                    }
+                }
+            }
+            if item.get_view("end") is .Some(end) {
+                if end.get_view("bind") is .Some(b) {
+                    if !b.is_null() {
+                        bound_arrow = true
+                    }
+                }
+            }
+        }
+        let ox = cvj_num_or_zero(item, "x")
+        let oy = cvj_num_or_zero(item, "y")
+        if item.get_view("start") is .Some(start) {
+            let so = cvj_obj()
+            cvj_canonical_terminal(start, ox, oy, bound_arrow, mut so)
+            cvj_put(mut o, "start", cvj_obj_finish(move so))
+        } else {
+            cvj_put(mut o, "start", cvj_obj_finish(cvj_obj()))
+        }
+        if item.get_view("end") is .Some(end) {
+            let eo = cvj_obj()
+            cvj_canonical_terminal(end, ox, oy, bound_arrow, mut eo)
+            cvj_put(mut o, "end", cvj_obj_finish(move eo))
+        } else {
+            cvj_put(mut o, "end", cvj_obj_finish(cvj_obj()))
+        }
+        if cvj_has_nonnull(item, "bend") {
+            let b = cvj_num_or_zero(item, "bend")
+            if b != 0.0 {
+                cvj_put(mut o, "bend", cvj_num(b))
+            }
+        }
+        if kind == "arrow" {
+            if cvj_str_field(item, "text") is .Some(text) {
+                if !text.trim().is_empty() {
+                    cvj_put(mut o, "text", cvj_str(text))
+                }
+            }
+        }
+        return cvj_obj_finish(move o)
+    }
+    if kind == "text" {
+        cvj_put(mut o, "text", cvj_str(cvj_str_field(item, "text") ?? ""))
+        if cvj_has_nonnull(item, "w") {
+            cvj_put(mut o, "w", cvj_num(cvj_num_or_zero(item, "w")))
+        }
+        return cvj_obj_finish(move o)
+    }
+    cvj_put(mut o, "w", cvj_num(cvj_num_or_zero(item, "w")))
+    cvj_put(mut o, "h", cvj_num(cvj_num_or_zero(item, "h")))
+    if cvj_str_field(item, "fill") is .Some(fill) {
+        cvj_put(mut o, "fill", cvj_str(fill))
+    }
+    if cvj_str_field(item, "text") is .Some(text) {
+        if !text.trim().is_empty() {
+            cvj_put(mut o, "text", cvj_str(text))
+        }
+    }
+    cvj_obj_finish(move o)
+}
+
+pub fn canvas_fingerprint_value(item: std.json.Value) -> str {
+    let canonical = cvj_canonical_item(item)
+    fnv1a(std.json.encode(canonical))
+}

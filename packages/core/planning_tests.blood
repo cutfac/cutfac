@@ -1,0 +1,811 @@
+namespace cutfac.core
+
+// Lifecycle tests for the lossless planning book, native projection, and atomic canvas ops.
+
+priv fn pt_json(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) ?? std.json.Value.Null
+}
+
+priv fn pt_q(s: str) -> str {
+    std.json.encode(s.clone())
+}
+
+priv fn pt_native_conflict(ws: Workspace, id: str, doc: PlanningDoc) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = save_planning(ws, id, doc)?
+        false
+    } catch {
+        WorkspaceError.InvalidConfig { .. } => true
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn pt_conflict(ws: Workspace, id: str, req: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = planning_json(ws, id, req)?
+        false
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+        PlanningError.Conflict { .. } => true
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } => false
+    }
+}
+
+priv fn pt_board_version_json(id: str, title: str) -> str {
+    "{\"id\":${pt_q(id)},\"feedbackId\":\"fb-1\",\"index\":0,\"at\":\"t0\",\"value\":{\"kind\":\"board\",\"plan\":{\"title\":${pt_q(title)},\"why\":\"Because\",\"shots\":[{\"id\":\"s1\",\"seconds\":2.0,\"sketch\":\"\",\"visual\":\"Platform\",\"line\":\"Go\",\"purpose\":\"Opening\"}]}}}"
+}
+
+priv fn pt_draft_board(title: str) -> str {
+    "{\"kind\":\"board\",\"plan\":{\"title\":${pt_q(title)},\"why\":\"Because\",\"shots\":[{\"id\":\"s1\",\"seconds\":2.0,\"sketch\":\"\",\"visual\":\"Platform\",\"line\":\"Go\",\"purpose\":\"Opening\"}]}}"
+}
+
+test "planning_json lifecycle: create, draft, guards, checkpoint, discard, fork, row fork" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Return Plan", "", "", "")?
+
+        // Read on an absent planning.json derives a book without writing the file.
+        let read0 = pt_json(planning_json(ws, id, "{}")?)
+        assert read0.get_view("revision") is .Some(r0v) && r0v.as_str().is_some()
+        let plan0 = json_field_obj(read0, "planning")
+        assert (pj_get_u64(plan0, "revision") ?? 0) == 1
+        assert pj_list_len(pj_get(plan0, "versions") ?? pj_null()) == 0
+        assert !ws.exists("items/$id/planning.json")?
+        let rev0 = pj_get_str(read0, "revision") ?? ""
+
+        // Full book creation with a board version; revision advances and created is preserved.
+        let book = "{\"version\":1,\"created\":${pt_q(doc.created)},\"current\":\"v1\",\"versions\":[${pt_board_version_json("v1", "Return")}],\"drafts\":[]}"
+        let req_create = "{\"revision\":${pt_q(rev0)},\"planning\":$book}"
+        let saved = pt_json(planning_json(ws, id, req_create)?)
+        let plan1 = json_field_obj(saved, "planning")
+        assert (pj_get_u64(plan1, "revision") ?? 0) == 2
+        assert pj_get_str(plan1, "created") == .Some(doc.created.clone())
+        assert pj_list_len(pj_get(plan1, "versions") ?? pj_null()) == 1
+        // The response projects the derived main row without writing it.
+        let shown_canvas = pj_get(plan1, "canvas") ?? pj_null()
+        let shown_items = pj_get(shown_canvas, "items") ?? pj_null()
+        assert pj_list_len(shown_items) == 1
+        let rev1 = pj_get_str(saved, "revision") ?? ""
+        let on_disk = pt_json(ws.read_text("items/$id/planning.json")?)
+        assert pj_list_len(pj_get(on_disk, "versions") ?? pj_null()) == 1
+
+        // A stale revision is refused and leaves the file untouched.
+        let before_stale = ws.read_text("items/$id/planning.json")?
+        assert pt_conflict(ws, id, "{\"revision\":\"stale-rev\",\"change\":{\"kind\":\"discard\",\"base\":\"v1\",\"expected\":null}}")
+        assert ws.read_text("items/$id/planning.json")? == before_stale
+
+        // Draft with expected null; an owner mismatch is refused.
+        assert pt_conflict(ws, id, "{\"revision\":${pt_q(rev1)},\"owner\":\"another-owner\",\"change\":{\"kind\":\"draft\",\"base\":\"v1\",\"expected\":null,\"value\":${pt_draft_board("One")}}}")
+        let draft1 = pt_json(planning_json(ws, id, "{\"revision\":${pt_q(rev1)},\"change\":{\"kind\":\"draft\",\"base\":\"v1\",\"expected\":null,\"value\":${pt_draft_board("One")}}}")?)
+        let plan_d = json_field_obj(draft1, "planning")
+        let drafts_d = pj_get(plan_d, "drafts") ?? pj_null()
+        assert pj_list_len(drafts_d) == 1
+        let token1 = pj_get_str(pj_list_at(drafts_d, 0) ?? pj_null(), "token") ?? ""
+        assert !token1.is_empty()
+        let rev_d = pj_get_str(draft1, "revision") ?? ""
+
+        // Replacing a draft needs the current token; wrong token conflicts.
+        assert pt_conflict(ws, id, "{\"revision\":${pt_q(rev_d)},\"change\":{\"kind\":\"draft\",\"base\":\"v1\",\"expected\":\"wrong\",\"value\":${pt_draft_board("Two")}}}")
+        let draft2 = pt_json(planning_json(ws, id, "{\"revision\":${pt_q(rev_d)},\"change\":{\"kind\":\"draft\",\"base\":\"v1\",\"expected\":${pt_q(token1)},\"value\":${pt_draft_board("Two")}}}")?)
+        let token2 = pj_get_str(pj_list_at(pj_get(json_field_obj(draft2, "planning"), "drafts") ?? pj_null(), 0) ?? pj_null(), "token") ?? ""
+        assert !token2.is_empty() && token2 != token1
+        let rev_d2 = pj_get_str(draft2, "revision") ?? ""
+
+        // Checkpoint with a wrong token fails; the right token becomes a manual edit version.
+        assert pt_conflict(ws, id, "{\"revision\":${pt_q(rev_d2)},\"change\":{\"kind\":\"checkpoint\",\"base\":\"v1\",\"expected\":${pt_q(token1)}}}")
+        let checked = pt_json(planning_json(ws, id, "{\"revision\":${pt_q(rev_d2)},\"change\":{\"kind\":\"checkpoint\",\"base\":\"v1\",\"expected\":${pt_q(token2)}}}")?)
+        let plan_c = json_field_obj(checked, "planning")
+        let versions_c = pj_get(plan_c, "versions") ?? pj_null()
+        assert pj_list_len(versions_c) == 2
+        assert pj_get_str(plan_c, "current") == .Some(token2.clone())
+        assert pj_list_len(pj_get(plan_c, "drafts") ?? pj_null()) == 0
+        let newest = pj_list_at(versions_c, 1) ?? pj_null()
+        assert pj_get_str(newest, "origin") == .Some("edit")
+        assert pj_get_str(newest, "parent") == .Some("v1")
+        let rev_c = pj_get_str(checked, "revision") ?? ""
+
+        // Draft and discard: wrong token fails, matching token removes only that draft.
+        let draft3 = pt_json(planning_json(ws, id, "{\"revision\":${pt_q(rev_c)},\"change\":{\"kind\":\"draft\",\"base\":${pt_q(token2)},\"expected\":null,\"value\":${pt_draft_board("Three")}}}")?)
+        let token3 = pj_get_str(pj_list_at(pj_get(json_field_obj(draft3, "planning"), "drafts") ?? pj_null(), 0) ?? pj_null(), "token") ?? ""
+        let rev_d3 = pj_get_str(draft3, "revision") ?? ""
+        assert pt_conflict(ws, id, "{\"revision\":${pt_q(rev_d3)},\"change\":{\"kind\":\"discard\",\"base\":${pt_q(token2)},\"expected\":\"wrong\"}}")
+        let discarded = pt_json(planning_json(ws, id, "{\"revision\":${pt_q(rev_d3)},\"change\":{\"kind\":\"discard\",\"base\":${pt_q(token2)},\"expected\":${pt_q(token3)}}}")?)
+        assert pj_list_len(pj_get(json_field_obj(discarded, "planning"), "drafts") ?? pj_null()) == 0
+        let rev_x = pj_get_str(discarded, "revision") ?? ""
+
+        // Fork without a row appends a copy without changing current.
+        let fork_req = "{\"revision\":${pt_q(rev_x)},\"change\":{\"kind\":\"fork\",\"base\":${pt_q(token2)},\"value\":${pt_draft_board("Copy")}}}"
+        let forked = pt_json(planning_json(ws, id, fork_req)?)
+        let plan_f = json_field_obj(forked, "planning")
+        let versions_f = pj_get(plan_f, "versions") ?? pj_null()
+        assert pj_list_len(versions_f) == 3
+        let copy_v = pj_list_at(versions_f, 2) ?? pj_null()
+        assert pj_get_str(copy_v, "origin") == .Some("copy")
+        assert pj_get_bool(copy_v, "manual") == .Some(true)
+        assert pj_get_str(plan_f, "current") == .Some(token2.clone())
+        let copy_id = pj_get_str(copy_v, "id") ?? ""
+        assert !copy_id.is_empty() && copy_id != token2
+        let rev_f = pj_get_str(forked, "revision") ?? ""
+
+        // Fork into a canvas row materializes the canvas with a derived main row plus the copy.
+        let row_req = "{\"revision\":${pt_q(rev_f)},\"change\":{\"kind\":\"fork\",\"base\":${pt_q(token2)},\"value\":${pt_draft_board("Row copy")},\"row\":{\"id\":\"row-copy\",\"x\":10,\"y\":440}}}"
+        let with_row = pt_json(planning_json(ws, id, row_req)?)
+        let plan_r = json_field_obj(with_row, "planning")
+        let rows = pj_get(pj_get(plan_r, "canvas") ?? pj_null(), "items") ?? pj_null()
+        assert pj_list_len(rows) == 2
+        let main_row = pj_list_at(rows, 0) ?? pj_null()
+        assert pj_get_str(main_row, "id") == .Some("main")
+        let copy_row = pj_list_at(rows, 1) ?? pj_null()
+        assert pj_get_str(copy_row, "id") == .Some("row-copy")
+        assert pj_get_str(copy_row, "kind") == .Some("row")
+        assert pj_get_u64(copy_row, "rev") == .Some((pj_get_u64(plan_f, "revision") ?? 0) + 1)
+        let rev_r = pj_get_str(with_row, "revision") ?? ""
+
+        // Replaying the identical row fork changes nothing and keeps the revision token.
+        let replay_req = "{\"revision\":${pt_q(rev_r)},\"change\":{\"kind\":\"fork\",\"base\":${pt_q(token2)},\"value\":${pt_draft_board("Row copy")},\"row\":{\"id\":\"row-copy\",\"x\":10,\"y\":440}}}"
+        let replay = pt_json(planning_json(ws, id, replay_req)?)
+        assert pj_get_str(replay, "revision") == .Some(rev_r.clone())
+        assert pj_list_len(pj_get(pj_get(json_field_obj(replay, "planning"), "canvas") ?? pj_null(), "items") ?? pj_null()) == 2
+    }
+}
+
+test "planning_json rejects damaged, foreign, and inconsistent books without overwriting them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Strict Plan", "", "", "")?
+        let file = "items/$id/planning.json"
+
+        // Damaged JSON fails the read and stays byte-for-byte.
+        ws.write_text(file, "{")?
+        assert pt_conflict(ws, id, "{}")
+        assert ws.read_text(file)? == "{"
+
+        // A book created by another item (owner mismatch) is refused untouched.
+        let foreign = "{\"version\":1,\"created\":\"other-item\",\"versions\":[],\"drafts\":[]}"
+        ws.write_text(file, foreign)?
+        assert pt_conflict(ws, id, "{}")
+        assert ws.read_text(file)? == foreign
+
+        // Duplicate version ids fail validation and are not overwritten by a change.
+        let duplicate = "{\"version\":1,\"created\":${pt_q(doc.created)},\"versions\":[${pt_board_version_json("v1", "A")},${pt_board_version_json("v1", "B")}],\"drafts\":[]}"
+        ws.write_text(file, duplicate)?
+        assert pt_conflict(ws, id, "{}")
+        assert pt_conflict(ws, id, "{\"change\":{\"kind\":\"discard\",\"base\":\"v1\",\"expected\":null}}")
+        assert ws.read_text(file)? == duplicate
+
+        // Current pointing at a missing version fails.
+        let missing_current = "{\"version\":1,\"created\":${pt_q(doc.created)},\"current\":\"gone\",\"versions\":[${pt_board_version_json("v1", "A")}],\"drafts\":[]}"
+        ws.write_text(file, missing_current)?
+        assert pt_conflict(ws, id, "{}")
+        assert ws.read_text(file)? == missing_current
+
+        // A draft whose base is missing or whose kind differs fails validation.
+        let draft_missing = "{\"version\":1,\"created\":${pt_q(doc.created)},\"versions\":[${pt_board_version_json("v1", "A")}],\"drafts\":[{\"base\":\"gone\",\"token\":\"t1\",\"value\":${pt_draft_board("X")}}]}"
+        ws.write_text(file, draft_missing)?
+        assert pt_conflict(ws, id, "{}")
+        assert ws.read_text(file)? == draft_missing
+
+        let draft_kind = "{\"version\":1,\"created\":${pt_q(doc.created)},\"versions\":[${pt_board_version_json("v1", "A")}],\"drafts\":[{\"base\":\"v1\",\"token\":\"t1\",\"value\":{\"kind\":\"outline\",\"outline\":{\"title\":\"T\"}}}]}"
+        ws.write_text(file, draft_kind)?
+        assert pt_conflict(ws, id, "{}")
+        assert ws.read_text(file)? == draft_kind
+    }
+}
+
+priv fn json_field_obj(root: std.json.Value, key: str) -> std.json.Value {
+    pj_get(root, key) ?? pj_null()
+}
+
+test "planning.json and native load/save projection preserve the main book tree" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Projection Plan", "", "", "")?
+        let rev0 = pj_get_str(pt_json(planning_json(ws, id, "{}")?), "revision") ?? ""
+        let book = "{\"version\":1,\"created\":${pt_q(doc.created)},\"current\":\"v1\",\"versions\":[${pt_board_version_json("v1", "Return")}],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"note-1\",\"kind\":\"note\",\"x\":5,\"y\":6,\"text\":\"Hook\",\"rev\":1}]},\"custom\":{\"kept\":true}}"
+        let _ = planning_json(ws, id, "{\"revision\":${pt_q(rev0)},\"planning\":$book}")?
+
+        let native = load_planning(ws, id)
+        assert native.rev == 2
+        assert native.cuts.len() == 1
+        assert native.cuts[0].id == "s1"
+        assert native.cuts[0].line == "Go"
+        assert native.canvas.len() == 1
+        assert native.canvas[0].id == "note-1"
+        assert native.canvas[0].text == "Hook"
+
+        let edited = PlanningDoc {
+            rev: 7,
+            cuts: [
+                StoryCut { id: "s1", seconds: 2.0, line: "Changed line", visual: "Platform" },
+            ],
+            canvas: [
+                CanvasItem { id: "note-1", kind: "note", x: 11.0, y: 12.0, w: 240.0, h: 176.0, text: "New", rev: 3 },
+            ],
+            ..native
+        }
+        let saved_rev = save_planning(ws, id, edited)?
+        assert saved_rev == 3
+
+        let raw = ws.read_text("items/$id/planning.json")?
+        let tree = pt_json(raw)
+        // Main book members and unknown members survive the native projection write.
+        assert pj_get_str(tree, "created") == .Some(doc.created.clone())
+        assert pj_get_u64(tree, "revision") == .Some(3)
+        assert pj_list_len(pj_get(tree, "versions") ?? pj_null()) == 1
+        assert pj_get(pj_get(tree, "custom") ?? pj_null(), "kept") is .Some(k) && k.as_bool() == .Some(true)
+        let note = pj_list_at(pj_get(pj_get(tree, "canvas") ?? pj_null(), "items") ?? pj_null(), 0) ?? pj_null()
+        assert pj_get_str(note, "text") == .Some("New")
+        // The native save keeps the book readable through planning_json too.
+        let after = pt_json(planning_json(ws, id, "{}")?)
+        assert pj_get_u64(json_field_obj(after, "planning"), "revision") == .Some(3)
+        assert pj_get_str(json_field_obj(after, "planning"), "created") == .Some(doc.created.clone())
+    }
+}
+
+test "apply_canvas_ops is atomic, skips stale items, ignores no-ops, and sees same-batch items" {
+    let doc = PlanningDoc {
+        rev: 2,
+        cuts: [],
+        canvas: [
+            CanvasItem { id: "n1", kind: "note", x: 10.0, y: 10.0, w: 100.0, h: 60.0, text: "Hook", rev: 2 },
+            CanvasItem { id: "n2", kind: "note", x: 50.0, y: 50.0, w: 100.0, h: 60.0, text: "Keep", rev: 5 },
+            CanvasItem { id: "legacy", kind: "note", x: 1.0, y: 2.0, w: 100.0, h: 60.0, text: "Old", rev: 0 },
+            CanvasItem { id: "row-1", kind: "row", x: 0.0, y: 0.0, w: 0.0, h: 0.0, text: "", rev: 2 },
+        ],
+    }
+    let sel: Vec<str> = []
+    let ops: Vec<CanvasOp> = [
+        CanvasOp.AddNote { id: "n3", text: "Fresh", x: 0.0, y: 0.0, w: 80.0, h: 40.0 },
+        CanvasOp.Move { id: "n3", x: 30.0, y: 40.0 },
+        CanvasOp.WriteText { id: "n3", text: "Fresh later" },
+        CanvasOp.Resize { id: "n3", w: 120.0, h: 70.0 },
+        CanvasOp.Move { id: "n2", x: 99.0, y: 99.0 },
+        CanvasOp.Move { id: "legacy", x: 7.0, y: 8.0 },
+        CanvasOp.Remove { id: "n1" },
+        CanvasOp.AddNote { id: "n4", text: " Hook ", x: 0.0, y: 0.0, w: 80.0, h: 40.0 },
+        CanvasOp.Move { id: "n3", x: 30.0, y: 40.0 },
+    ]
+    let report = apply_canvas_ops(mut doc, ops, sel.clone(), 2)?
+    assert report.added == 2
+    assert report.changed == 4
+    assert report.removed == 1
+    assert report.skipped.len() == 1
+    assert pj_contains_str(report.skipped, "n2")
+
+    // n1 was removed, and its text no longer blocks the incoming note n4.
+    let n3 = materialize_note(doc, "n3")
+    assert n3.x == 30.0 && n3.y == 40.0
+    assert n3.text == "Fresh later"
+    assert n3.w == 120.0 && n3.h == 70.0
+    assert materialize_note(doc, "legacy").x == 7.0
+
+    // Failure atomicity: a later failing op leaves the document exactly as before.
+    let before = doc.clone()
+    let failing: Vec<CanvasOp> = [
+        CanvasOp.Move { id: "n3", x: 1.0, y: 1.0 },
+        CanvasOp.Resize { id: "row-1", w: 50.0, h: 50.0 },
+    ]
+    let failed = try {
+        let _ = apply_canvas_ops(mut doc, failing, sel.clone(), 10)?
+        false
+    } catch {
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } => false
+        PlanningError.Conflict { .. } => true
+    }
+    assert failed
+    assert doc == before
+
+    // Resize/write on a row and removing a row are refused without changing the document.
+    let row_ops: Vec<CanvasOp> = [
+        CanvasOp.WriteText { id: "row-1", text: "no" },
+    ]
+    let row_refused = try {
+        let _ = apply_canvas_ops(mut doc, row_ops, sel.clone(), 10)?
+        false
+    } catch {
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } => false
+        PlanningError.Conflict { .. } => true
+    }
+    assert row_refused
+    let remove_ops: Vec<CanvasOp> = [CanvasOp.Remove { id: "row-1" }]
+    let remove_refused = try {
+        let _ = apply_canvas_ops(mut doc, remove_ops, sel.clone(), 10)?
+        false
+    } catch {
+        PlanningError.CannotRemoveRow { .. } => true
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.Conflict { .. } => false
+    }
+    assert remove_refused
+    assert doc == before
+
+    // No-op moves/writes do not bump doc.rev or report a change; an unstamped rev=0 item is editable.
+    let rev_before = doc.rev
+    let noop_ops: Vec<CanvasOp> = [
+        CanvasOp.Move { id: "n3", x: 30.0, y: 40.0 },
+        CanvasOp.WriteText { id: "n3", text: "Fresh later" },
+        CanvasOp.Move { id: "legacy", x: 7.0, y: 8.0 },
+    ]
+    let noop = apply_canvas_ops(mut doc, noop_ops, sel, 10)?
+    assert noop.changed == 0 && noop.added == 0 && noop.removed == 0
+    assert doc.rev == rev_before
+}
+
+priv fn materialize_note(doc: PlanningDoc, id: str) -> CanvasItem {
+    let i: u64 = 0
+    while i < doc.canvas.len() {
+        if doc.canvas[i].id == id {
+            return doc.canvas[i].clone()
+        }
+        i += 1
+    }
+    CanvasItem { id: "", kind: "", x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+priv fn pt_planning_path_escape(ws: Workspace, id: str, req: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = planning_json(ws, id, req)?
+        false
+    } catch {
+        WorkspaceError.PathEscape { .. } => true
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } |
+        PlanningError.Conflict { .. } => false
+    }
+}
+
+priv fn pt_save_path_escape(ws: Workspace, id: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = save_planning(ws, id, PlanningDoc {})?
+        false
+    } catch {
+        WorkspaceError.PathEscape { .. } => true
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+test "planning_json guards ids, rejects empty files and malformed actions, and locks writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Guarded Plan", "", "", "")?
+        let file = "items/$id/planning.json"
+
+        // Invalid item ids never reach the workspace or item lookup.
+        assert pt_planning_path_escape(ws, "../escape", "{}")
+        assert pt_save_path_escape(ws, "../escape")
+        assert load_planning(ws, "../escape") == PlanningDoc {}
+
+        // An existing empty planning.json is damaged, not absent: reads fail and nothing overwrites it.
+        ws.write_text(file, "")?
+        assert pt_conflict(ws, id, "{}")
+        assert ws.read_text(file)? == ""
+        assert pt_conflict(ws, id, "{\"revision\":\"whatever\",\"planning\":{\"version\":1,\"versions\":[],\"drafts\":[]}}")
+        assert ws.read_text(file)? == ""
+
+        // Whitespace-only is likewise kept.
+        ws.write_text(file, "  \n")?
+        assert pt_conflict(ws, id, "{}")
+        assert ws.read_text(file)? == "  \n"
+
+        // Ambiguous and malformed actions are refused rather than read as empty requests.
+        let removed = try {
+            ws.remove_file(file)?
+            true
+        } catch {
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert removed
+        assert pt_conflict(ws, id, "{\"ops\":[],\"change\":{\"kind\":\"discard\",\"base\":\"v1\",\"expected\":null}}")
+        assert pt_conflict(ws, id, "{\"planning\":{\"version\":1},\"ops\":[]}")
+        assert pt_conflict(ws, id, "{\"change\":{\"kind\":\"discard\",\"base\":\"v1\",\"expected\":null},\"planning\":{}}")
+        assert pt_conflict(ws, id, "{\"ops\":\"not-an-array\"}")
+        assert pt_conflict(ws, id, "{\"ops\":null}")
+        assert pt_conflict(ws, id, "{\"change\":null}")
+        assert pt_conflict(ws, id, "{\"result\":{\"concepts\":[]}}")
+        assert pt_conflict(ws, id, "{\"feedbackId\":\"\",\"result\":{\"concepts\":[]}}")
+        assert pt_conflict(ws, id, "{\"feedbackId\":\"fb-1\",\"result\":\"bad\"}")
+        assert pt_conflict(ws, id, "{\"feedbackId\":\"fb-1\",\"result\":{\"concepts\":[]},\"change\":{\"kind\":\"discard\",\"base\":\"v1\",\"expected\":null}}")
+        assert pt_conflict(ws, id, "{\"feedbackId\":\"fb-1\",\"result\":{\"concepts\":[]},\"planning\":{\"version\":1}}")
+        assert pt_conflict(ws, id, "{\"feedbackId\":\"fb-1\",\"result\":{\"concepts\":[]},\"ops\":\"bad\"}")
+        assert !ws.exists(file)?
+
+        // A write succeeds under the workspace edit lock and leaves the lock file reusable.
+        let rev = pj_get_str(pt_json(planning_json(ws, id, "{}")?), "revision") ?? ""
+        let book = "{\"version\":1,\"created\":${pt_q(create_plan_created(ws, id))},\"versions\":[],\"drafts\":[]}"
+        let _ = planning_json(ws, id, "{\"revision\":${pt_q(rev)},\"planning\":$book}")?
+        assert ws.exists(file)?
+        let read = pt_json(planning_json(ws, id, "{}")?)
+        assert pj_get_str(json_field_obj(read, "planning"), "created") == .Some(create_plan_created(ws, id))
+    }
+}
+
+priv fn create_plan_created(ws: Workspace, id: str) -> str needs { std.sys.Fs } {
+    let doc = get_item(ws, id) ?? ItemDoc { title: "" }
+    doc.created
+}
+
+test "planning_json full book replacement derives revision from storage and rejects overflow" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Revision Plan", "", "", "")?
+        let file = "items/$id/planning.json"
+
+        // First creation on an absent file (derived numeric revision 1) saves revision 2.
+        let rev0 = pj_get_str(pt_json(planning_json(ws, id, "{}")?), "revision") ?? ""
+        let book0 = "{\"version\":1,\"created\":${pt_q(doc.created)},\"versions\":[${pt_board_version_json("v1", "Return")}],\"drafts\":[]}"
+        let created = pt_json(planning_json(ws, id, "{\"revision\":${pt_q(rev0)},\"planning\":$book0}")?)
+        assert pj_get_u64(json_field_obj(created, "planning"), "revision") == .Some(2)
+        let rev2 = pj_get_str(created, "revision") ?? ""
+
+        // Existing replacement requires the expected revision token.
+        let before = ws.read_text(file)?
+        let book1 = "{\"version\":1,\"created\":${pt_q(doc.created)},\"revision\":999,\"versions\":[${pt_board_version_json("v1", "Return")}],\"drafts\":[]}"
+        assert pt_conflict(ws, id, "{\"planning\":$book1}")
+        assert pt_conflict(ws, id, "{\"revision\":\"stale\",\"planning\":$book1}")
+        assert ws.read_text(file)? == before
+
+        // The stored book owns the next numeric revision; a client revision is ignored.
+        let replaced = pt_json(planning_json(ws, id, "{\"revision\":${pt_q(rev2)},\"planning\":$book1}")?)
+        assert pj_get_u64(json_field_obj(replaced, "planning"), "revision") == .Some(3)
+
+        // Revisions past the safe ceiling are rejected without touching the file.
+        let huge_book = "{\"version\":1,\"created\":${pt_q(doc.created)},\"revision\":18446744073709551615,\"versions\":[${pt_board_version_json("v1", "Return")}],\"drafts\":[]}"
+        ws.write_text(file, huge_book)?
+        assert pt_conflict(ws, id, "{}")
+        assert ws.read_text(file)? == huge_book
+
+        // A stored revision at the ceiling is readable, but any bump is refused (no overflow).
+        let edge_book = "{\"version\":1,\"created\":${pt_q(doc.created)},\"revision\":18446744073709551613,\"versions\":[${pt_board_version_json("v1", "Return")}],\"drafts\":[]}"
+        ws.write_text(file, edge_book)?
+        let edge = pt_json(planning_json(ws, id, "{}")?)
+        let edge_token = pj_get_str(edge, "revision") ?? ""
+        assert !edge_token.is_empty()
+        assert pt_conflict(ws, id, "{\"revision\":${pt_q(edge_token)},\"change\":{\"kind\":\"discard\",\"base\":\"v1\",\"expected\":null}}")
+        assert pt_conflict(ws, id, "{\"revision\":${pt_q(edge_token)},\"planning\":$book0}")
+        assert ws.read_text(file)? == edge_book
+    }
+}
+
+test "derived planning book reads prior versions from resolved feedback replies" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Derived Plan", "", "", "")?
+        let fb = add_feedback(ws, id, "/storyboard", "", -1.0, -1.0, 1)?
+        let concept = "{\"title\":\"Return\",\"why\":\"Waiting\",\"shots\":[{\"id\":\"s1\",\"seconds\":2.0,\"sketch\":\"\",\"drawing\":\"\",\"visual\":\"Platform\",\"line\":\"Go\",\"purpose\":\"Opening\"}]}"
+        let resolution = "{\"concepts\":[$concept]}"
+        assert resolve_feedback(ws, id, fb.id, resolution)?
+        assert !ws.exists("items/$id/planning.json")?
+
+        let read = pt_json(planning_json(ws, id, "{}")?)
+        let plan = json_field_obj(read, "planning")
+        let versions = pj_get(plan, "versions") ?? pj_null()
+        assert pj_list_len(versions) == 1
+        let ver = pj_list_at(versions, 0) ?? pj_null()
+        assert pj_get_str(ver, "id") == .Some("${fb.id}/0/result")
+        assert pj_get_str(ver, "feedbackId") == .Some(fb.id.clone())
+        assert pj_get_str(plan, "current") == .Some("${fb.id}/0/result")
+        let value = pj_get(ver, "value") ?? pj_null()
+        assert pj_get_str(value, "kind") == .Some("board")
+        let shots = pj_get(pj_get(value, "plan") ?? pj_null(), "shots") ?? pj_null()
+        assert pj_list_len(shots) == 1
+        assert !ws.exists("items/$id/planning.json")?
+
+        // Native projection of an absent plan uses the same derived versions.
+        let native = load_planning(ws, id)
+        assert native.cuts.len() == 1
+        assert native.cuts[0].line == "Go"
+    }
+}
+
+test "native save rejects damaged, foreign, and stale plans and keeps spec edits across JSON writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Native Save Plan", "", "", "")?
+        let file = "items/$id/planning.json"
+
+        // Damaged existing planning.json is refused under lock and left untouched.
+        ws.write_text(file, "{broken")?
+        let save_failed = try {
+            let _ = save_planning(ws, id, PlanningDoc {})?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert save_failed
+        assert ws.read_text(file)? == "{broken"
+
+        // A book owned by another item is refused untouched.
+        let foreign = "{\"version\":1,\"created\":\"other-item\",\"versions\":[],\"drafts\":[]}"
+        ws.write_text(file, foreign)?
+        let foreign_failed = try {
+            let _ = save_planning(ws, id, PlanningDoc {})?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert foreign_failed
+        assert ws.read_text(file)? == foreign
+        let cleared = try {
+            ws.remove_file(file)?
+            true
+        } catch {
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert cleared
+
+        // Valid main book with two shots, two notes, and unknown members on each level.
+        let version = "{\"id\":\"v1\",\"feedbackId\":\"fb-1\",\"index\":0,\"at\":\"t0\",\"value\":{\"kind\":\"board\",\"plan\":{\"title\":\"Return\",\"why\":\"Waiting\",\"shots\":[{\"id\":\"s1\",\"seconds\":2.0,\"sketch\":\"\",\"drawing\":\"\",\"visual\":\"Platform\",\"line\":\"Go\",\"purpose\":\"Opening\",\"extra\":\"keep-shot\"},{\"id\":\"s2\",\"seconds\":3.0,\"sketch\":\"\",\"drawing\":\"\",\"visual\":\"Steps\",\"line\":\"Stay\",\"purpose\":\"Ending\"}]}}}"
+        let book = "{\"version\":1,\"created\":${pt_q(doc.created)},\"current\":\"v1\",\"versions\":[$version],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"note-1\",\"kind\":\"note\",\"x\":5,\"y\":6,\"w\":240,\"h\":176,\"text\":\"Hook\",\"rev\":1,\"custom\":\"keep\"},{\"id\":\"note-2\",\"kind\":\"note\",\"x\":50,\"y\":60,\"w\":240,\"h\":176,\"text\":\"Drop\",\"rev\":1}]},\"future\":{\"keep\":true}}"
+        let rev0 = pj_get_str(pt_json(planning_json(ws, id, "{}")?), "revision") ?? ""
+        let _ = planning_json(ws, id, "{\"revision\":${pt_q(rev0)},\"planning\":$book}")?
+
+        // Stale native doc: planning_json advances the stored revision first.
+        let stale_doc = load_planning(ws, id)
+        assert stale_doc.rev == 2
+        let rev2 = pj_get_str(pt_json(planning_json(ws, id, "{}")?), "revision") ?? ""
+        let draft_req = "{\"revision\":${pt_q(rev2)},\"change\":{\"kind\":\"draft\",\"base\":\"v1\",\"expected\":null,\"value\":{\"kind\":\"board\",\"plan\":{\"title\":\"Draft\",\"why\":\"Now\",\"shots\":[{\"id\":\"s1\",\"seconds\":2.0,\"sketch\":\"\",\"visual\":\"Platform\",\"line\":\"Go\",\"purpose\":\"Opening\"}]}}}}"
+        let _ = planning_json(ws, id, draft_req)?
+        let before_stale = ws.read_text(file)?
+        let stale_failed = try {
+            let _ = save_planning(ws, id, stale_doc)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert stale_failed
+        assert ws.read_text(file)? == before_stale
+
+        // Fresh load, edit a cut, remove shot s2 and note-2, and save natively.
+        let doc_now = load_planning(ws, id)
+        let edited = PlanningDoc {
+            rev: 4,
+            cuts: [
+                StoryCut { id: "s1", seconds: 2.0, line: "Edited line", visual: "Platform" },
+            ],
+            canvas: [
+                CanvasItem { id: "note-1", kind: "note", x: 7.0, y: 8.0, w: 240.0, h: 176.0, text: "Updated", rev: 4 },
+            ],
+            ..doc_now
+        }
+        assert save_planning(ws, id, edited)? == 4
+        let saved = pt_json(ws.read_text(file)?)
+        // The agent's original is immutable; the draft owns the current shots.
+        let versions = pj_get(saved, "versions") ?? pj_null()
+        assert cvj_deep_eq(versions.at(0)?, pt_json(version))
+        let drafts = saved.get("drafts")?
+        assert drafts.len() == 1
+        let shot_list = drafts.at(0)?.get("value")?.get("plan")?.get("shots")?
+        assert pj_list_len(shot_list) == 1
+        let shot0 = pj_list_at(shot_list, 0) ?? pj_null()
+        assert pj_get_str(shot0, "id") == .Some("s1")
+        assert pj_get_str(shot0, "line") == .Some("Edited line")
+        assert pj_get_str(versions.at(0)?.get("value")?.get("plan")?.get("shots")?.at(0)?, "extra") == .Some("keep-shot")
+        let canvas_items = pj_get(pj_get(saved, "canvas") ?? pj_null(), "items") ?? pj_null()
+        assert pj_list_len(canvas_items) == 1
+        let note = pj_list_at(canvas_items, 0) ?? pj_null()
+        assert pj_get_str(note, "id") == .Some("note-1")
+        assert pj_get_str(note, "text") == .Some("Updated")
+        assert pj_get_str(note, "custom") == .Some("keep")
+        assert pj_get_bool(pj_get(saved, "future") ?? pj_null(), "keep") == .Some(true)
+
+        // A later planning_json mutation must keep the edited cut and removed note removed.
+        let rev_after = pj_get_str(pt_json(planning_json(ws, id, "{}")?), "revision") ?? ""
+        let fork_value = "{\"kind\":\"board\",\"plan\":{\"title\":\"Alt\",\"why\":\"Now\",\"shots\":[{\"id\":\"s1\",\"seconds\":2.0,\"sketch\":\"\",\"drawing\":\"\",\"visual\":\"Platform\",\"line\":\"Alt line\",\"purpose\":\"Opening\"}]}}"
+        let fork_again = "{\"revision\":${pt_q(rev_after)},\"change\":{\"kind\":\"fork\",\"base\":\"v1\",\"value\":$fork_value}}"
+        let _ = planning_json(ws, id, fork_again)?
+        let reloaded = load_planning(ws, id)
+        assert reloaded.cuts.len() == 1
+        assert reloaded.cuts[0].line == "Edited line"
+        assert reloaded.canvas.len() == 1
+        assert reloaded.canvas[0].id == "note-1"
+        let after_tree = pt_json(ws.read_text(file)?)
+        let after_notes = pj_get(pj_get(after_tree, "canvas") ?? pj_null(), "items") ?? pj_null()
+        assert pj_list_len(after_notes) == 1
+        assert pj_get_str(pj_list_at(after_notes, 0) ?? pj_null(), "custom") == .Some("keep")
+        assert pj_get_bool(pj_get(after_tree, "future") ?? pj_null(), "keep") == .Some(true)
+    }
+}
+
+test "native planning competing edits guard the original bytes and item, not mutable revisions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Competing", "", "", "")?
+        let (other, _) = create_item(ws, "Other", "", "", "")?
+        let file = "items/$id/planning.json"
+        let empty = load_planning(ws, id)
+        let first = empty.clone()
+        first.canvas.push(CanvasItem { id: "n", kind: "note", x: 1.0, y: 2.0, w: 240.0, h: 176.0, text: "Hook" })
+        first.rev = 2
+        assert save_planning(ws, id, first)? == 2
+        assert pt_native_conflict(ws, id, empty)
+        let a = load_planning(ws, id)
+        let b = std.json.decode<PlanningDoc>(std.json.encode(load_planning(ws, id)))?
+        let _ = apply_canvas_ops(mut a, [CanvasOp.Move { id: "n", x: 5.0, y: 6.0 }], [], 2)?
+        let _ = apply_canvas_ops(mut b, [CanvasOp.Remove { id: "n" }], [], 2)?
+        assert a.rev == b.rev
+        assert save_planning(ws, id, a)? == 3
+        let stored = ws.read_text(file)?
+        assert pt_native_conflict(ws, id, b)
+        b.rev = 999
+        assert pt_native_conflict(ws, id, b)
+        assert pt_native_conflict(ws, id, PlanningDoc { rev: 999 })
+        assert ws.read_text(file)? == stored
+        let read = load_planning(ws, id)
+        ws.write_text("items/$other/planning.json", stored)?
+        assert pt_native_conflict(ws, other, read)
+        assert ws.read_text("items/$other/planning.json")? == stored
+        ws.write_text(file, "$stored\n")?
+        assert pt_native_conflict(ws, id, read)
+        assert ws.read_text(file)? == "$stored\n"
+    }
+}
+
+test "native planning first cuts survive JSON canvas edits, native removal and draft checkpoint" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Native board", "", "", "")?
+        let native = load_planning(ws, id)
+        native.cuts.push(StoryCut { id: "a", seconds: 2.0, line: "First", visual: "Pier" })
+        let _ = save_planning(ws, id, native)?
+        let read = pt_json(planning_json(ws, id, "{}")?)
+        let book = read.get("planning")?
+        let base = book.get("current")?.as_str() ?? ""
+        let version = book.get("versions")?.at(0)?
+        assert pj_get_bool(version, "manual") == .Some(true)
+        assert pj_get_str(version, "id") == .Some(base.clone())
+        let token = read.get("revision")?.as_str() ?? ""
+        let _ = planning_json(ws, id, "{\"revision\":${pt_q(token)},\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"add\",\"item\":{\"id\":\"n\",\"kind\":\"note\",\"x\":1,\"y\":2,\"text\":\"Temporary\"}}]}}")?
+        let edit = load_planning(ws, id)
+        assert edit.cuts.len() == 1 && edit.cuts[0].line == "First"
+        edit.cuts[0].line = "Second"
+        let rev = edit.rev
+        let _ = apply_canvas_ops(mut edit, [CanvasOp.Remove { id: "n" }], [], rev)?
+        let _ = save_planning(ws, id, edit)?
+        let draft = pt_json(planning_json(ws, id, "{}")?)
+        let expected = draft.get("planning")?.get("drafts")?.at(0)?.get("token")?.as_str() ?? ""
+        let draft_rev = draft.get("revision")?.as_str() ?? ""
+        let checked = pt_json(planning_json(ws, id, "{\"revision\":${pt_q(draft_rev)},\"change\":{\"kind\":\"checkpoint\",\"base\":${pt_q(base)},\"expected\":${pt_q(expected)}}}")?)
+        let final_book = checked.get("planning")?
+        assert cvj_deep_eq(final_book.get("versions")?.at(0)?, version)
+        assert pj_get_str(final_book, "current") == .Some(expected)
+        let after = load_planning(ws, id)
+        assert after.cuts.len() == 1 && after.cuts[0].line == "Second"
+        for item in after.canvas { assert item.id != "n" }
+    }
+}
+
+test "planning migrates legacy native files and projection-only books on the first JSON edit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Imported board", "", "", "")?
+        let file = "items/$id/planning.json"
+        let cuts = r#"[{"id":"first","seconds":2.5,"line":"Legacy","visual":"Station","extra":true}]"#
+        let legacy = "{\"rev\":4,\"cuts\":$cuts,\"canvas\":[]}"
+        let projected = "{\"version\":1,\"created\":${pt_q(doc.created)},\"revision\":4,\"versions\":[],\"drafts\":[],\"cuts\":$cuts,\"canvas\":{\"items\":[]}}"
+        let imported = std.json.decode<PlanningDoc>(legacy)?
+        assert save_planning(ws, id, imported)? == 4
+        assert load_planning(ws, id) == imported
+        for raw in [legacy, projected] {
+            ws.write_text(file, raw)?
+            let read = pt_json(planning_json(ws, id, "{}")?)
+            let token = pj_get_str(read, "revision") ?? ""
+            assert ws.read_text(file)? == raw
+            let _ = planning_json(ws, id, "{\"revision\":${pt_q(token)},\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"add\",\"item\":{\"id\":\"n\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"Keep\"}}]}}")?
+            let saved = pt_json(ws.read_text(file)?)
+            assert pj_get_u64(saved, "revision") == .Some(5)
+            let version = saved.get("versions")?.at(0)?
+            assert pj_get_bool(version, "manual") == .Some(true)
+            let shot = version.get("value")?.get("plan")?.get("shots")?.at(0)?
+            assert pj_get_bool(shot, "extra") == .Some(true)
+            assert load_planning(ws, id).cuts == imported.cuts
+        }
+    }
+}
+
+test "derived planning prefers completed run sketches and preserves them on first native write" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Run board", "", "", "")?
+        let prior = load_planning(ws, id)
+        let reply = r#"{"concepts":[{"title":"Run","why":"Show","shots":[{"id":"shot","seconds":2,"sketch":"","visual":"Pier","line":"Reply","purpose":"","still":{"src":"bad"},"frame":{"src":"bad"}}]}]}"#
+        let _ = add_feedback_full(ws, id, Feedback {
+            id: "finished", at: "t0", body: "/storyboard", status: "resolved", resolution: "done",
+            raw_json: "{\"run\":{\"agent\":\"claude\",\"status\":\"done\",\"startedAt\":\"t0\",\"finishedAt\":\"t1\",\"reply\":${pt_q(reply)}}}"
+        })?
+        let edit = load_planning(ws, id)
+        assert edit.cuts.len() == 1 && edit.cuts[0].line == "Reply"
+        assert pt_native_conflict(ws, id, prior)
+        edit.cuts[0].line = "Mine"
+        let _ = save_planning(ws, id, edit)?
+        let saved = pt_json(ws.read_text("items/$id/planning.json")?)
+        let original = saved.get("versions")?.at(0)?
+        assert pj_get_str(original, "at") == .Some("t1")
+        let shot = original.get("value")?.get("plan")?.get("shots")?.at(0)?
+        assert pj_get_str(shot, "line") == .Some("Reply")
+        assert !pj_has(shot, "still") && !pj_has(shot, "frame")
+        assert pj_get_str(saved.get("drafts")?.at(0)?, "base") == .Some("finished/0/result")
+        assert load_planning(ws, id).cuts[0].line == "Mine"
+    }
+}
+
+test "planning_json full replacement requires complete shots and stamps only changed canvas items" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Replace", "", "", "")?
+        let version = pt_board_version_json("v1", "First")
+        let items = r#"[{"id":"n","kind":"note","x":1,"y":2,"text":"A","rev":2,"future":"keep"},{"id":"m","kind":"note","x":3,"y":4,"text":"B","rev":2}]"#
+        let raw = "{\"version\":1,\"created\":${pt_q(doc.created)},\"versions\":[$version],\"drafts\":[],\"canvas\":{\"items\":$items}}"
+        let saved = pt_json(planning_json(ws, id, "{\"planning\":$raw}")?)
+        let token = pj_get_str(saved, "revision") ?? ""
+        let before = ws.read_text("items/$id/planning.json")?
+        let original = pt_json(version)
+        let value = original.get("value")?
+        let plan = value.get("plan")?
+        let shot = plan.get("shots")?.at(0)?
+        let required: Vec<str> = ["sketch", "line", "purpose"]
+        for key in required {
+            let incomplete = pj_set(plan, "shots", pj_list([pj_remove(shot, key)]))
+            let bad_version = pj_set(original, "value", pj_set(value, "plan", incomplete))
+            let bad = pj_set(pt_json(raw), "versions", pj_list([bad_version]))
+            assert pt_conflict(ws, id, "{\"revision\":${pt_q(token)},\"planning\":${std.json.encode(bad)}}")
+        }
+        assert ws.read_text("items/$id/planning.json")? == before
+        let changed = pt_json(r#"[{"id":"n","kind":"note","x":5,"y":2,"text":"A","rev":1},{"id":"m","kind":"note","x":3,"y":4,"text":"B","rev":999}]"#)
+        let update = pj_set(pt_json(raw), "canvas", pj_obj1("items", changed))
+        let out = pt_json(planning_json(ws, id, "{\"revision\":${pt_q(token)},\"planning\":${std.json.encode(update)}}")?)
+        let new_items = out.get("planning")?.get("canvas")?.get("items")?
+        assert pj_get_u64(new_items.at(0)?, "rev") == .Some(3)
+        assert pj_get_str(new_items.at(0)?, "future") == .Some("keep")
+        assert pj_get_u64(new_items.at(1)?, "rev") == .Some(2)
+    }
+}

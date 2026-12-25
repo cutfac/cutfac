@@ -1,0 +1,227 @@
+namespace cutfac.desktop
+
+priv fn test_find_bytes(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || haystack.len() < needle.len() { return .None }
+    let last = haystack.len() - needle.len()
+    let i: u64 = 0
+    while i <= last {
+        let j: u64 = 0
+        while j < needle.len() && haystack[i + j] == needle[j] {
+            j += 1
+        }
+        if j == needle.len() { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+test "feedback validation rejects empty, long, and unknown sources" {
+    assert feedback_trim_message("  Love it  ") == .Some("Love it")
+    assert feedback_trim_message("").is_none()
+    assert feedback_trim_message(" \n\t ").is_none()
+    let full = "a".repeat(FEEDBACK_MAX_CHARS)
+    let trimmed_full = feedback_trim_message(full) ?? ""
+    assert trimmed_full.len() == FEEDBACK_MAX_CHARS
+    assert feedback_trim_message("a".repeat(FEEDBACK_MAX_CHARS + 1)).is_none()
+    let korean = "한".repeat(FEEDBACK_MAX_CHARS)
+    let trimmed_korean = feedback_trim_message(korean) ?? ""
+    assert std.text.char_count(trimmed_korean) == FEEDBACK_MAX_CHARS
+    assert feedback_trim_message("한".repeat(FEEDBACK_MAX_CHARS + 1)).is_none()
+
+    assert feedback_valid_via("board")
+    assert feedback_valid_via("slash")
+    assert feedback_valid_via("agent")
+    assert feedback_valid_via("failure")
+    assert !feedback_valid_via("")
+    assert !feedback_valid_via("web")
+    assert !feedback_valid_via("board secret")
+
+    provide { std.sys.Host, HostNative } {
+        assert !send_feedback("", "", "en", "board", "", false)
+        assert !send_feedback("hi", "", "en", "unknown", "", false)
+        assert !send_feedback("hi", "", "en", "board", "", false)
+    }
+}
+
+test "urlencoded feedback body carries every field safely" {
+    let body = feedback_urlencoded_body(
+        "Hi there & 100%",
+        "a+b@example.com",
+        "board",
+        "2.0.0",
+        "darwin",
+        "ko",
+        "claude-code 2.1",
+        "install-1",
+    )
+    assert body == "message=Hi%20there%20%26%20100%25&email=a%2Bb%40example.com&source=board&version=2.0.0&platform=darwin&locale=ko&agent=claude-code%202.1&install=install-1"
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        assert b >= 33 && b <= 126
+        i += 1
+    }
+    let korean = feedback_urlencoded_body(
+        "안녕", "", "agent", "2.0.0", "darwin", "ko", "", "",
+    )
+    assert korean == "message=%EC%95%88%EB%85%95&email=&source=agent&version=2.0.0&platform=darwin&locale=ko&agent=&install="
+
+    let plain = feedback_payload(
+        "It broke", "", "board", "2.0.0", "darwin", "en", "", "123e4567-e89b-42d3-a456-426614174000",
+        true, "",
+    )
+    assert plain.content_type == "application/x-www-form-urlencoded"
+    let plain_text = plain.body.to_str()?
+    assert std.json.Cursor.new("{\"b\":\"$plain_text\"}").str_or("b", "")? ==
+        "message=It%20broke&email=&source=board&version=2.0.0&platform=darwin&locale=en&agent=&install="
+    assert !plain_text.contains("123e4567")
+
+    assert feedback_logs_allowed("board", true)
+    assert feedback_logs_allowed("agent", true)
+    assert feedback_logs_allowed("failure", true)
+    assert !feedback_logs_allowed("slash", true)
+    assert !feedback_logs_allowed("board", false)
+}
+
+test "feedback delivery policy selects log attachment and install ID offline" {
+    let id = "123e4567-e89b-42d3-a456-426614174000"
+    let settings = PrivacySettings {
+        error_reports: .Some(true),
+        usage_stats: .Some(true),
+        install_id: .Some(id.clone()),
+    }
+    let recent = "# server-2026-10-28.log\n{\"level\":\"ERROR\"}\n"
+    let board = feedback_delivery(
+        "board", true, "It broke", "me@example.com", "en", "claude", recent, true, settings,
+    )
+    assert board.attach_logs
+    assert board.install == id
+    assert board.boundary == "----cutfac-boundary-0"
+
+    let slash = feedback_delivery(
+        "slash", true, "It broke", "", "en", "", recent, true, settings,
+    )
+    assert !slash.attach_logs
+    assert slash.install == ""
+    assert slash.boundary == ""
+
+    let asked_no = feedback_delivery(
+        "board", false, "It broke", "", "en", "", recent, true, settings,
+    )
+    assert !asked_no.attach_logs
+    assert asked_no.install == ""
+
+    let no_log = feedback_delivery(
+        "board", true, "It broke", "", "en", "", "", true, settings,
+    )
+    assert !no_log.attach_logs
+    assert no_log.install == ""
+
+    let unavailable = feedback_delivery(
+        "agent", true, "It broke", "", "en", "", recent, false, settings,
+    )
+    assert unavailable.attach_logs
+    assert unavailable.install == ""
+
+    let withdrawn = feedback_delivery(
+        "board", true, "It broke", "", "en", "", recent, true,
+        PrivacySettings {
+            error_reports: .Some(false),
+            usage_stats: .Some(true),
+            install_id: .Some(id.clone()),
+        },
+    )
+    assert withdrawn.attach_logs
+    assert withdrawn.install == ""
+
+    let unasked = feedback_delivery(
+        "board", true, "It broke", "", "en", "", recent, true,
+        PrivacySettings {
+            error_reports: .None,
+            usage_stats: .None,
+            install_id: .Some(id.clone()),
+        },
+    )
+    assert unasked.attach_logs
+    assert unasked.install == ""
+
+    let forged = feedback_delivery(
+        "board", true, "It broke", "", "en", "", recent, true,
+        PrivacySettings {
+            error_reports: .Some(true),
+            usage_stats: .None,
+            install_id: .Some("secret prompt"),
+        },
+    )
+    assert forged.attach_logs
+    assert forged.install == ""
+
+    let collisions = std.bytes.Bytes.with_capacity(256)
+    let i: u64 = 0
+    while i < 8 {
+        collisions.push_str("----cutfac-boundary-$i ")
+        i += 1
+    }
+    let blocked = feedback_delivery(
+        "board", true, collisions.to_str() ?? "", "", "en", "", recent, true, settings,
+    )
+    assert !blocked.attach_logs
+    assert blocked.install == ""
+    assert blocked.boundary == ""
+}
+
+test "multipart feedback attaches gzipped logs and stays inside the transport contract" {
+    let logs = "# server-2026-10-28.log\n{\"level\":\"ERROR\",\"message\":\"failed\"}\n"
+    assert feedback_boundary("It broke", "", "claude", "en", logs) == "----cutfac-boundary-0"
+    assert feedback_boundary("----cutfac-boundary-0 boom", "", "", "", "") ==
+        "----cutfac-boundary-1"
+
+    let boundary = feedback_boundary("It broke", "", "claude", "en", logs)
+    let install_id = "123e4567-e89b-42d3-a456-426614174000"
+    let body = feedback_multipart_body(
+        "It broke",
+        "me@example.com",
+        "board",
+        "2.0.0",
+        "darwin",
+        "en",
+        "claude",
+        install_id,
+        logs,
+        boundary,
+    )
+    assert body.len() <= 5242880
+    let bytes = body.view_of()
+    let prefix = std.bytes.of_str("--$boundary\r\n")
+    let suffix = std.bytes.of_str("\r\n--$boundary--\r\n")
+    assert std.bytes.starts_with(bytes, prefix.view_of())
+    assert std.bytes.ends_with(bytes, suffix.view_of())
+    let header = "--$boundary\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\nIt broke\r\n"
+    let header_bytes = std.bytes.of_str(header)
+    assert test_find_bytes(bytes, header_bytes.view_of()).is_some()
+    let logs_header = "--$boundary\r\nContent-Disposition: form-data; name=\"logs\"; filename=\"cutfac-logs.txt.gz\"\r\nContent-Type: application/gzip\r\n\r\n"
+    let header_raw = std.bytes.of_str(logs_header)
+    let .Some(at) = test_find_bytes(bytes, header_raw.view_of()) else {
+        assert false
+        return
+    }
+    let start = at + logs_header.len()
+    let end = body.len() - (boundary.len() + 8)
+    assert end > start
+    let gz = std.bytes.Bytes.with_capacity(end - start)
+    gz.push_bytes(bytes[start..end])
+    let raw = std.compress.gzip.decompress(gz.view_of(), 4096)?
+    let restored = std.bytes.Bytes.from_vec(move raw).to_str()?
+    assert restored == logs
+
+    let payload = feedback_payload(
+        "It broke", "me@example.com", "board", "2.0.0", "darwin", "en", "claude", install_id,
+        true, logs,
+    )
+    assert payload.content_type == "multipart/form-data; boundary=$boundary"
+    assert payload.body.len() == body.len()
+    let filename = std.bytes.of_str("filename=\"cutfac-logs.txt.gz\"")
+    assert test_find_bytes(payload.body.view_of(), filename.view_of()).is_some()
+    let id_bytes = std.bytes.of_str(install_id)
+    assert test_find_bytes(payload.body.view_of(), id_bytes.view_of()).is_some()
+}

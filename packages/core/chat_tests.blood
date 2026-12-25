@@ -1,0 +1,83 @@
+namespace cutfac.core
+
+priv fn chatt_rejects(ws: Workspace, item: str, input: EditRequest) -> bool needs { std.sys.Fs, std.sys.Clock } fails {} {
+    let result = try request_edit(ws, item, input)
+    result.is_err()
+}
+
+test "chat drafts save and load exactly per item and clear on empty save" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Draft", "", "", "")?
+        let (other, _) = create_item(ws, "Other", "", "", "")?
+
+        assert load_chat_draft(ws, id)? == ""
+        save_chat_draft(ws, id, "  Make it louder\n")?
+        assert load_chat_draft(ws, id)? == "  Make it louder\n"
+        // Another item has its own draft.
+        assert load_chat_draft(ws, other.clone())? == ""
+        save_chat_draft(ws, other.clone(), "Other idea")?
+        assert load_chat_draft(ws, id)? == "  Make it louder\n"
+        assert load_chat_draft(ws, other.clone())? == "Other idea"
+
+        // Drafts are kept beside the item and never touch item.yaml or references.
+        let item_yaml = ws.read_text("items/$id/item.yaml")?
+        assert load_chat_draft(ws, id)? == "  Make it louder\n"
+        assert ws.read_text("items/$id/item.yaml")? == item_yaml
+        assert list_references(ws, id)?.is_empty()
+
+        save_chat_draft(ws, id, "")?
+        assert load_chat_draft(ws, id)? == ""
+        assert load_chat_draft(ws, other.clone())? == "Other idea"
+    }
+}
+
+test "failed requests preserve the draft; accepted matching requests clear only their own draft" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Draft Keep", "", "", "")?
+        ws.write_text("items/$id/video.mp4", "v")?
+
+        save_chat_draft(ws, id, "Make the hook pop")?
+
+        // Validation failures never clear the draft.
+        assert chatt_rejects(ws, id, EditRequest { body: "   " })
+        assert chatt_rejects(ws, id, EditRequest { body: "Make the hook pop", media: "missing.mp4" })
+        assert chatt_rejects(ws, id, EditRequest { body: "Make the hook pop", attachments: ["references/gone.png"] })
+        assert chatt_rejects(ws, id, EditRequest { body: "Make the hook pop", variants_wanted: 9 })
+        assert load_chat_draft(ws, id)? == "Make the hook pop"
+
+        // A newer draft typed before the send is kept when a different body is accepted.
+        save_chat_draft(ws, id, "A newer idea")?
+        let other = request_edit(ws, id, EditRequest { body: "Make the hook pop" })?
+        assert other.id.starts_with("fb-")
+        assert load_chat_draft(ws, id)? == "A newer idea"
+
+        // An accepted request clears the draft only when it still matches (trimmed).
+        save_chat_draft(ws, id, "  A newer idea  ")?
+        let accepted = request_edit(ws, id, EditRequest { body: "A newer idea" })?
+        assert accepted.id != other.id
+        assert load_chat_draft(ws, id)? == ""
+    }
+}
+
+test "a late duplicate request replay never clears a draft typed since its acceptance" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Draft Late", "", "", "")?
+
+        save_chat_draft(ws, id, "Keyed request")?
+        let first = request_edit(ws, id, EditRequest { body: "Keyed request", request_key: "draft-key" })?
+        assert load_chat_draft(ws, id)? == ""
+
+        // The user types an identical message later; a late replay must leave it alone.
+        save_chat_draft(ws, id, "Keyed request")?
+        let replay = request_edit(ws, id, EditRequest { body: "Keyed request", request_key: "draft-key" })?
+        assert replay.id == first.id
+        assert load_chat_draft(ws, id)? == "Keyed request"
+        assert get_item(ws, id)?.feedback.len() == 1
+    }
+}

@@ -1,0 +1,42 @@
+namespace cutfac.core
+
+/// What the user asks for when they start an import.
+/// kind: link (bring in the template a link shows), brief (make one from the workspace brief),
+/// or learn (read about.md's unread sources into it, with no template).
+/// link is required for link imports and optional for brief/learn.
+@derive(Eq, Show, std.Json)
+pub struct NewImport {
+    pub agent: AgentName
+    pub kind: str = "link"
+    pub link: str = ""
+    pub locale: str = ""
+}
+
+/// One message from the user in an import and the run that answers it.
+/// kind: start (the first message), reply (an answer to the agent), allow (consent to install/write).
+/// attachments are relative to the import's folder, under files/ (for example "files/logo.png").
+@derive(Eq, Show, std.Json)
+pub struct ImportTurn {
+    pub id: str
+    pub kind: str
+    pub body: str
+    pub run_id: str
+    pub attachments: Vec<str>
+}
+
+/// A template import: its record, turns, consent, and what it added to the workspace.
+@derive(Eq, Show, std.Json)
+pub struct ImportRecord {
+    pub id: str
+    pub agent: AgentName
+    pub kind: str
+    pub link: str
+    pub locale: str
+    pub allowed: bool
+    pub closed: bool
+    pub turns: Vec<ImportTurn>
+    pub skills: Vec<str>
+    pub formats: Vec<str>
+    pub created: u64
+    pub updated: u64
+}

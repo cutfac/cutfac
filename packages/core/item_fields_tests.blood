@@ -1,0 +1,337 @@
+namespace cutfac.core
+
+priv fn fe_inputs_err(ws: Workspace, doc: ItemDoc, json: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = with_item_inputs(ws, doc, json)?
+        "unexpected success"
+    } catch {
+        WorkspaceError.InvalidConfig { message } => message.clone()
+        WorkspaceError.NotFound { .. } => "unexpected NotFound"
+        WorkspaceError.PathEscape { .. } => "unexpected PathEscape"
+        WorkspaceError.Io { .. } => "unexpected Io"
+    }
+}
+
+priv fn fe_sources_err(ws: Workspace, doc: ItemDoc, json: str) -> str {
+    try {
+        let _ = with_item_sources(ws, doc, json)?
+        "unexpected success"
+    } catch {
+        WorkspaceError.InvalidConfig { message } => message.clone()
+        WorkspaceError.NotFound { .. } => "unexpected NotFound"
+        WorkspaceError.PathEscape { .. } => "unexpected PathEscape"
+        WorkspaceError.Io { .. } => "unexpected Io"
+    }
+}
+
+test "with_item_inputs resolves defaults, trims values, keeps field order, and preserves unknowns" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("formats/reel")?
+        ws.write_text(
+            "formats/reel/format.yaml",
+            "title: Reel\ninputs:\n  - id: style\n    title: Style\n    default: swiss\n    choices:\n      - id: swiss\n        title: Swiss\n      - id: neon\n        title: Neon\n  - id: topic\n    title: Topic\n    required: true\n  - id: cta\n    title: CTA\n",
+        )?
+        let seed = "title: \"Morning routine\"\nstatus: drafting\nformat: reel\nsources:\n  - path: references/old.md\ncustomTop:\n  keep: yes\nfeedback:\n  - id: fb-1\n    at: \"2026-01-01T00:00:00Z\"\n    body: \"Keep me\"\n    author: you\n    status: open\n    extraNested: [1, 2]\n"
+        let base = parse_item_yaml(seed)?
+
+        let doc = with_item_inputs(ws, base, "{\"topic\":\" Forks \",\"cta\":\"\"}")?
+
+        assert doc.title == "Morning routine"
+        assert doc.format == "reel"
+        assert doc.status == "drafting"
+        assert doc.feedback.len() == 1 && doc.feedback[0].id == "fb-1"
+        let jtext = item_json(doc)
+        assert jtext.contains("\"style\":\"swiss\"")
+        assert jtext.contains("\"topic\":\"Forks\"")
+        assert !jtext.contains("\"cta\"")
+        assert jtext.find("\"style\"")? < jtext.find("\"topic\"")?
+        assert jtext.contains("\"customTop\":{\"keep\":\"yes\"}")
+        assert jtext.contains("\"extraNested\":[1,2]")
+        assert jtext.contains("references/old.md")
+
+        // The returned document roundtrips through parse_item_yaml and format_item_yaml.
+        let reparsed = parse_item_yaml(doc.raw_yaml)?
+        let reparsed_json = item_json(reparsed)
+        assert reparsed_json.contains("\"style\":\"swiss\"")
+        assert reparsed_json.contains("\"topic\":\"Forks\"")
+        assert reparsed_json.contains("customTop")
+        assert reparsed_json.contains("extraNested")
+        let formatted = parse_item_yaml(format_item_yaml(doc))?
+        let formatted_json = item_json(formatted)
+        assert formatted_json.contains("\"style\":\"swiss\"")
+        assert formatted_json.contains("\"topic\":\"Forks\"")
+        assert formatted_json.contains("customTop")
+
+        // The source document was not changed.
+        assert !item_json(base).contains("\"inputs\"")
+    }
+}
+
+test "with_item_inputs fills defaults for blank input and rejects required, choice, unknown, and format-less values" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("formats/reel")?
+        ws.write_text(
+            "formats/reel/format.yaml",
+            "title: Reel\ninputs:\n  - id: style\n    title: Style\n    default: swiss\n    choices:\n      - id: swiss\n        title: Swiss\n      - id: neon\n        title: Neon\n  - id: topic\n    title: Topic\n    required: true\n  - id: cta\n    title: CTA\n",
+        )?
+        let doc = parse_item_yaml("title: Clip\nstatus: drafting\nformat: reel\n")?
+
+        assert fe_inputs_err(ws, doc, "") == "Format reel needs Topic (topic)"
+        assert fe_inputs_err(ws, doc, "{\"topic\":\"   \"}") == "Format reel needs Topic (topic)"
+        assert fe_inputs_err(ws, doc, "{\"topic\":\"x\",\"mood\":\"calm\"}") == "Format reel has no input mood (its inputs: style, topic, cta)"
+        assert fe_inputs_err(ws, doc, "{\"topic\":\"x\",\"style\":\"pastel\"}") == "Style (style) must be one of swiss, neon"
+        assert fe_inputs_err(ws, doc, "[]") == "inputs must be a JSON object"
+        assert fe_inputs_err(ws, doc, "{\"topic\":3}") == "inputs must map input ids to strings"
+        assert fe_inputs_err(ws, doc, "{broken") == "inputs must be a JSON object"
+
+        // Blank input still fills defaults; an explicit choice is kept.
+        ws.mkdir("formats/look")?
+        ws.write_text("formats/look/format.yaml", "title: Look\ninputs:\n  - id: style\n    title: Style\n    default: swiss\n    choices:\n      - id: swiss\n        title: Swiss\n      - id: neon\n        title: Neon\n")?
+        let look = parse_item_yaml("title: Look\nstatus: drafting\nformat: look\n")?
+        let from_empty = with_item_inputs(ws, look, "")?
+        let from_obj = with_item_inputs(ws, look, "{}")?
+        let from_blank = with_item_inputs(ws, look, "{\"style\":\"   \"}")?
+        let from_choice = with_item_inputs(ws, look, "{\"style\":\"neon\"}")?
+        assert item_json(from_empty).contains("\"inputs\":{\"style\":\"swiss\"}")
+        assert item_json(from_obj).contains("\"inputs\":{\"style\":\"swiss\"}")
+        assert item_json(from_blank).contains("\"inputs\":{\"style\":\"swiss\"}")
+        assert item_json(from_choice).contains("\"inputs\":{\"style\":\"neon\"}")
+
+        // Optional fields without defaults resolve to no inputs at all.
+        ws.mkdir("formats/free")?
+        ws.write_text("formats/free/format.yaml", "title: Free\ninputs:\n  - id: cta\n    title: CTA\n")?
+        let free = parse_item_yaml("title: Free\nstatus: drafting\nformat: free\n")?
+        let free_out = with_item_inputs(ws, free, "")?
+        assert !item_json(free_out).contains("\"inputs\"")
+        assert !free_out.raw_yaml.contains("inputs:")
+
+        // A format without a format.yaml names no inputs.
+        let tips = parse_item_yaml("title: Tips\nstatus: drafting\nformat: tips\n")?
+        let tips_out = with_item_inputs(ws, tips, "")?
+        assert !item_json(tips_out).contains("\"inputs\"")
+        assert fe_inputs_err(ws, tips, "{\"style\":\"neon\"}") == "Format tips has no input style (its inputs: none)"
+
+        // An item without a format takes no inputs.
+        let plain = parse_item_yaml("title: Plain\nstatus: drafting\n")?
+        assert fe_inputs_err(ws, plain, "{\"style\":\"neon\"}") == "Inputs belong to a format; pick one first"
+        let plain_out = with_item_inputs(ws, plain, "")?
+        assert !item_json(plain_out).contains("\"inputs\"")
+
+        // Stale inputs are dropped when the item has no format.
+        let stale = parse_item_yaml("title: Stale\nstatus: drafting\ninputs:\n  style: neon\n")?
+        let stale_out = with_item_inputs(ws, stale, "")?
+        assert !item_json(stale_out).contains("\"inputs\"")
+        assert !stale_out.raw_yaml.contains("inputs:")
+
+        // A malformed format.yaml is refused rather than guessed at.
+        ws.mkdir("formats/bad")?
+        ws.write_text("formats/bad/format.yaml", "title: Bad\ninputs: nope\n")?
+        let bad = parse_item_yaml("title: Bad\nstatus: drafting\nformat: bad\n")?
+        assert fe_inputs_err(ws, bad, "") == "format.yaml inputs must be a list"
+
+        // Plain numbers and booleans are not strings; null is not a default, list, or bool.
+        ws.mkdir("formats/strict")?
+        let strict_doc = parse_item_yaml("title: Strict\nstatus: drafting\nformat: strict\n")?
+        ws.write_text("formats/strict/format.yaml", "title: 123\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml title must be a string"
+        ws.write_text("formats/strict/format.yaml", "title: true\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml title must be a string"
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs: null\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml inputs must be a list"
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs:\n  - id: 12\n    title: X\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml inputs[0].id must be a string"
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs:\n  - id: x\n    title: false\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml inputs[0].title must be a string"
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs:\n  - id: x\n    title: X\n    default: 5\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml inputs[0].default must be a string"
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs:\n  - id: x\n    title: X\n    default: null\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml inputs[0].default must be a string"
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs:\n  - id: x\n    title: X\n    required: \"true\"\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml inputs[0].required must be true or false"
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs:\n  - id: x\n    title: X\n    required: null\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml inputs[0].required must be true or false"
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs:\n  - id: x\n    title: X\n    choices: null\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml inputs[0].choices must be a list"
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs:\n  - id: x\n    title: X\n    choices:\n      - id: 1\n        title: One\n")?
+        assert fe_inputs_err(ws, strict_doc, "") == "format.yaml inputs[0].choices[0].id must be a string"
+        // A quoted numeric string stays a string.
+        ws.write_text("formats/strict/format.yaml", "title: Strict\ninputs:\n  - id: code\n    title: Code\n    default: \"42\"\n")?
+        let strict_out = with_item_inputs(ws, strict_doc, "")?
+        assert item_json(strict_out).contains("\"inputs\":{\"code\":\"42\"}")
+
+        // A freshly built document (no raw_yaml yet), as create_item_full passes it.
+        let fresh = ItemDoc { title: "Fresh", status: "drafting", format: "look" }
+        let fresh_out = with_item_inputs(ws, fresh, "{\"style\":\"neon\"}")?
+        assert fresh_out.title == "Fresh" && fresh_out.format == "look"
+        assert item_json(fresh_out).contains("\"inputs\":{\"style\":\"neon\"}")
+        let fresh_again = parse_item_yaml(fresh_out.raw_yaml)?
+        assert fresh_again.title == "Fresh"
+        assert item_json(fresh_again).contains("\"style\":\"neon\"")
+    }
+}
+
+test "with_item_sources cleans paths and links, dedupes in order, and preserves the rest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let seed = "title: \"Morning routine\"\nstatus: drafting\nformat: reel\ninputs:\n  style: neon\ncustomTop:\n  keep: yes\nsources:\n  - path: old.md\nfeedback:\n  - id: fb-1\n    at: \"2026-01-01T00:00:00Z\"\n    body: \"Keep me\"\n    author: you\n    status: open\n    extraNested: [1, 2]\n"
+        let base = parse_item_yaml(seed)?
+        let payload = "[{\"path\":\" /Volumes/Footage/plants/ \"},{\"path\":\"/studio/items/first-short\"},{\"path\":\"references/intro\"},{\"path\":\"../elsewhere\"},{\"url\":\"https://Example.org/guide/abc\"},{\"path\":\"/Volumes/Footage/plants\"},{\"url\":\"https://example.org/guide/abc\"},{\"path\":\"references/intro\"}]"
+
+        let doc = with_item_sources(ws, base, payload)?
+
+        let jtext = item_json(doc)
+        let jv = std.json.Value.parse(jtext)?
+        let .Some(sv) = jv.get_view("sources") else { assert false }
+        let items = pj_array_items(sv) ?? []
+        assert items.len() == 5
+        assert pj_get_str(items[0], "path") == .Some("/Volumes/Footage/plants")
+        assert pj_get_str(items[1], "path") == .Some("items/first-short")
+        assert pj_get_str(items[2], "path") == .Some("references/intro")
+        assert pj_get_str(items[3], "path") == .Some("/elsewhere")
+        assert pj_get_str(items[4], "url") == .Some("https://example.org/guide/abc")
+        assert doc.title == "Morning routine"
+        assert doc.format == "reel"
+        assert jtext.contains("\"customTop\":{\"keep\":\"yes\"}")
+        assert jtext.contains("\"inputs\":{\"style\":\"neon\"}")
+        assert jtext.contains("fb-1") && jtext.contains("extraNested")
+
+        // The returned document roundtrips through parse_item_yaml and format_item_yaml.
+        let reparsed = parse_item_yaml(doc.raw_yaml)?
+        assert item_json(reparsed).contains("items/first-short")
+        let formatted = parse_item_yaml(format_item_yaml(doc))?
+        assert item_json(formatted).contains("items/first-short")
+
+        // Blank input keeps the current sources; an empty list clears them.
+        let kept = with_item_sources(ws, base, "")?
+        assert item_json(kept).contains("old.md")
+        let cleared = with_item_sources(ws, doc, "[]")?
+        let cleared_json = item_json(cleared)
+        let cleared_val = std.json.Value.parse(cleared_json)?
+        let .Some(csv) = cleared_val.get_view("sources") else { assert false }
+        assert (pj_array_items(csv) ?? []).len() == 0
+
+        // A freshly built document (no raw_yaml yet) takes sources too.
+        let fresh = ItemDoc { title: "Fresh", status: "drafting" }
+        let fresh_out = with_item_sources(ws, fresh, "[{\"path\":\"notes.md\"}]")?
+        assert fresh_out.title == "Fresh"
+        let fresh_again = parse_item_yaml(fresh_out.raw_yaml)?
+        assert item_json(fresh_again).contains("notes.md")
+    }
+}
+
+test "with_item_sources rejects unsafe links and bad lists without echoing secrets" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let base = parse_item_yaml("title: Clip\nstatus: drafting\n")?
+
+        assert fe_sources_err(ws, base, "[{\"url\":\"ftp://example.com/file\"}]") == "A source link must start with http(s)://"
+        assert fe_sources_err(ws, base, "[{\"url\":\"not a url\"}]") == "A source link must start with http(s)://"
+        assert fe_sources_err(ws, base, "[{\"url\":\"https://user:pass@example.com/path\"}]") == "That link carries a login or token; use one without it"
+        let token = "${"ghp"}${"_"}${"a".repeat(36)}"
+        let secret_msg = fe_sources_err(ws, base, "[{\"url\":\"https://example.com/?t=$token\"}]")
+        assert secret_msg == "That link carries a login or token; use one without it"
+        assert !secret_msg.contains(token) && !secret_msg.contains("https://")
+        let frag_msg = fe_sources_err(ws, base, "[{\"url\":\"https://example.invalid/page#?token=synthetic-secret\"}]")
+        assert frag_msg == "That link carries a login or token; use one without it"
+        assert !frag_msg.contains("synthetic-secret") && !frag_msg.contains("example.invalid")
+        let harmless = with_item_sources(ws, base, "[{\"url\":\"https://example.invalid/page#?section=intro\"}]")?
+        assert item_json(harmless).contains("https://example.invalid/page#?section=intro")
+        assert fe_sources_err(ws, base, "[{\"path\":\"   \"}]") == "A source needs a path or a link"
+        assert fe_sources_err(ws, base, "[{\"path\":\"~/Movies/b-roll\"}]") == "Write the full path instead of ~/Movies/b-roll"
+        assert fe_sources_err(ws, base, "[{}]") == "A source must be a path or a link"
+        assert fe_sources_err(ws, base, "[\"not an object\"]") == "A source must be a path or a link"
+        assert fe_sources_err(ws, base, "[{\"path\":\"a\",\"url\":\"https://example.com\"}]") == "A source must be a path or a link"
+        assert fe_sources_err(ws, base, "[{\"path\":3}]") == "A source path must be text"
+        assert fe_sources_err(ws, base, "[{\"url\":\"https://example.com\"}") == "sources must be a JSON list"
+        assert fe_sources_err(ws, base, "{}") == "sources must be a JSON list"
+
+        let many: Vec<str> = []
+        let i: u64 = 0
+        while i < 21 {
+            many.push("{\"url\":\"https://example.com/$i\"}")
+            i += 1
+        }
+        assert fe_sources_err(ws, base, "[${std.text.join(many, ",")}]") == "An item can point at up to 20 sources"
+
+        let exactly: Vec<str> = []
+        let j: u64 = 0
+        while j < 20 {
+            exactly.push(many[j].clone())
+            j += 1
+        }
+        let ok = with_item_sources(ws, base, "[${std.text.join(exactly, ",")}]")?
+        let jv = std.json.Value.parse(item_json(ok))?
+        let .Some(sv) = jv.get_view("sources") else { assert false }
+        assert (pj_array_items(sv) ?? []).len() == 20
+
+        // Duplicates collapse before the cap is checked.
+        exactly.push(many[0].clone())
+        let deduped = with_item_sources(ws, base, "[${std.text.join(exactly, ",")}]")?
+        let dtext = item_json(deduped)
+        assert dtext.contains("https://example.com/19")
+        let base_json = item_json(base)
+        let base_val = std.json.Value.parse(base_json)?
+        let .Some(bsv) = base_val.get_view("sources") else { assert false }
+        assert bsv.is_array() && bsv.len() == 0
+        let .Some(sessions) = base_val.get_view("sessions") else { assert false }
+        assert sessions.is_object() && sessions.len() == 0
+        assert !base_json.contains("https://example.com")
+    }
+}
+
+test "with_item_sources keeps outside absolute paths absolute when the workspace root is relative" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rel_ws = Workspace { root: ".", config: WorkspaceConfig { name: "Dot" } }
+        let base = parse_item_yaml("title: Dot\nstatus: drafting\n")?
+        let doc = with_item_sources(
+            rel_ws,
+            base,
+            "[{\"path\":\"/outside/file.md\"},{\"path\":\"references/intro\"},{\"path\":\"../elsewhere\"}]",
+        )?
+        let jv = std.json.Value.parse(item_json(doc))?
+        let .Some(sv) = jv.get_view("sources") else { assert false }
+        let items = pj_array_items(sv) ?? []
+        assert items.len() == 3
+        assert pj_get_str(items[0], "path") == .Some("/outside/file.md")
+        assert pj_get_str(items[1], "path") == .Some("references/intro")
+        assert pj_get_str(items[2], "path") == .Some("../elsewhere")
+    }
+}
+
+test "with_item_inputs and with_item_sources preserve comments, tags, and region extras" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("formats/reel")?
+        ws.write_text("formats/reel/format.yaml", "title: Reel\ninputs:\n  - id: topic\n    title: Topic\n")?
+        let seed = "# leading comment\ntitle: Fixture\nstatus: drafting\nformat: reel\ncustomTag: !!str keep-me\ncomplex:\n  nested: [1, \"2\", {k: v}]\nfeedback:\n  - id: fb-1\n    at: t0\n    body: b\n    author: you\n    status: open\n    region:\n      x: 0.1\n      y: 0.2\n      w: 0.3\n      h: 0.4\n      at: 0.5\n      extra: KEEP_REGION_EXTRA\n    customFeedback: KEEP_FEEDBACK\n# trailing comment\n"
+        let base = parse_item_yaml(seed)?
+
+        let with_inputs = with_item_inputs(ws, base, "{\"topic\":\"Forks\"}")?
+        assert with_inputs.raw_yaml.starts_with("# leading comment")
+        assert with_inputs.raw_yaml.ends_with("# trailing comment\n")
+        assert with_inputs.raw_yaml.contains("!!str keep-me")
+        assert with_inputs.raw_yaml.contains("KEEP_REGION_EXTRA")
+        assert with_inputs.raw_yaml.contains("KEEP_FEEDBACK")
+        assert with_inputs.raw_yaml.contains("inputs:")
+        let inputs_back = parse_item_yaml(with_inputs.raw_yaml)?
+        assert item_json(inputs_back).contains("KEEP_REGION_EXTRA")
+        assert item_json(inputs_back).contains("\"topic\":\"Forks\"")
+
+        let with_sources = with_item_sources(ws, base, "[{\"path\":\"references/new.md\"}]")?
+        assert with_sources.raw_yaml.starts_with("# leading comment")
+        assert with_sources.raw_yaml.ends_with("# trailing comment\n")
+        assert with_sources.raw_yaml.contains("!!str keep-me")
+        assert with_sources.raw_yaml.contains("KEEP_REGION_EXTRA")
+        assert with_sources.raw_yaml.contains("references/new.md")
+        let sources_back = parse_item_yaml(with_sources.raw_yaml)?
+        assert item_json(sources_back).contains("KEEP_REGION_EXTRA")
+        assert item_json(sources_back).contains("references/new.md")
+    }
+}

@@ -1,0 +1,92 @@
+namespace cutfac.desktop
+
+// Core's checked installer owns rollback while installing. It releases its
+// receipts on success, before the separate desktop record can be committed.
+// Observe its exclusive publishes, not a directory listing: a file found
+// there later (even one with identical bytes) might not be ours.
+priv struct PracticeFile {
+    rel: str
+    source: std.sys.Stat
+    bytes: Vec<u8>
+}
+
+priv fn practice_path(
+    path: std.path.OsPath, dir: str, prefix: str,
+) -> str fails { std.sys.IoError } {
+    let full = path.to_str() ?? ""
+    if !full.starts_with("$prefix/") {
+        fail std.sys.io(.Invalid, dir)
+    }
+    let leaf = full[(prefix.len() + 1)..full.len()]
+    "$dir/$leaf"
+}
+
+// Both Workspace.publish_new_text and the sample installer write an entire
+// temporary file, then link it into place exclusively. Bind *their* bytes
+// and descriptor to that link. Never adopt the bytes of a replacement or
+// read unbounded data from a temporary path that may already have changed.
+priv layer PracticePublish(
+    ws: cutfac.core.Workspace,
+    dir: str,
+    prefix: str,
+    journal: std.sync.Mutex<Vec<PracticeFile>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        let source = std.sys.Fs.stat_fd(fd)?
+        if source.kind != .File || source.file_id().is_none() ||
+            source.nlink != 1 || source.len != bytes.len {
+            fail std.sys.io(.Invalid, dir)
+        }
+        let file = PracticeFile { rel: "", source, bytes: std.slice.to_vec(bytes) }
+        journal.with { mut files => files.push(move file) }
+    }
+
+    fn link_os(src: std.path.OsPath, dst: std.path.OsPath) fails { std.sys.IoError } {
+        let tmp = practice_path(src, dir, prefix)?
+        let rel = practice_path(dst, dir, prefix)?
+        let st = ws.stat(tmp) ?? fail std.sys.io(.Invalid, dir)
+        let index = journal.with { mut files =>
+            let n = files.len()
+            if n == 0 || !files[n - 1].rel.is_empty() || files[n - 1].source != st {
+                fail std.sys.io(.Invalid, dir)
+            }
+            n - 1
+        }
+        std.sys.Fs.link_os(src, dst)?
+        journal.with { mut files => files[index].rel = move rel }
+    }
+    ..
+}
+
+priv fn practice_owns(
+    ws: cutfac.core.Workspace,
+    item: PracticeItem,
+    file: PracticeFile,
+) -> bool needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    if file.rel.is_empty() { return false }
+    if ws.stat(item.dir)?.file_id() != .Some(item.folder) { return false }
+    let st = ws.stat(file.rel)?
+    if st.kind != .File || st.nlink != 1 || st.file_id() != file.source.file_id() ||
+        st.modified != file.source.modified || st.len != file.bytes.len() {
+        return false
+    }
+    ws.read_bytes(file.rel)? == file.bytes &&
+        ws.stat(item.dir)?.file_id() == .Some(item.folder) && ws.stat(file.rel)? == st
+}
+
+/// Under the edit lock, leave all directories, additions, edits, and
+/// replacements alone. Do not assume core has not already rolled back.
+priv fn practice_cleanup(
+    ws: cutfac.core.Workspace,
+    item: PracticeItem,
+    files: Vec<PracticeFile>,
+) needs { std.sys.Fs } {
+    for file in files {
+        if practice_owns(ws, item, file) ?? false {
+            // Cleanup is best effort: a failed removal must not prevent
+            // rolling back the other files or mask the original error.
+            ws.remove_file(file.rel) ?? continue
+        }
+    }
+}

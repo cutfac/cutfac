@@ -1,0 +1,186 @@
+namespace cutfac.desktop
+
+priv const JOBS_CAPACITY: u64 = 8
+priv const JOBS_LIVE: u8 = 0
+priv const JOBS_QUIT: u8 = 1
+priv const JOBS_RESTART: u8 = 2
+priv const JOBS_ABORT: u8 = 3
+
+priv struct DesktopJob {
+    id: u64
+    request: DesktopRequest
+}
+
+/// Borrowed by the caller for the whole studio, not owned by a workspace.
+/// A permit spans the input queue, execution and the unread reply. Neither
+/// end can block the other on a full queue, even if the UI stops polling.
+pub struct DesktopJobs {
+    priv requests: std.sync.Channel<DesktopJob>
+    priv replies: std.sync.Channel<DesktopReply>
+    priv permits: std.sync.Semaphore
+    priv intent: std.sync.Atomic<u8>
+}
+
+priv fn jobs_live(jobs: DesktopJobs) -> bool {
+    jobs.intent.load(.Acquire) == JOBS_LIVE && !std.tasks.scope_cancelled()
+}
+
+/// Reserve zero for automatic notifications. The caller supplies an ID
+/// unique across switches and ignores results for superseded drafts.
+pub fn submit_job(jobs: DesktopJobs, id: u64, move request: DesktopRequest) -> bool {
+    if id == 0 || !jobs_live(jobs) || !jobs.permits.try_acquire_one() { return false }
+    if jobs.requests.try_send(DesktopJob { id, request: move request }).is_ok() { return true }
+    jobs.permits.release(1)
+    false
+}
+
+pub fn take_job(jobs: DesktopJobs) -> Option<DesktopReply> {
+    if !jobs_live(jobs) { return .None }
+    let .Ok(reply) = jobs.replies.try_recv() else { return .None }
+    jobs.permits.release(1)
+    .Some(move reply)
+}
+
+/// A final quit decision, NOT a workspace change or dismissal of an offer.
+/// Only the host's subsequent successful return authorizes installation.
+pub fn finish_jobs(jobs: DesktopJobs, restart: bool) {
+    let intent = if restart { JOBS_RESTART } else { JOBS_QUIT }
+    let _ = jobs.intent.compare_exchange(JOBS_LIVE, intent, .AcqRel, .Acquire)
+}
+
+// The worker owns the one live update receipt. No window service or GUI
+// callback crosses into this capability set.
+priv shareable service JobsBackend {
+    fn release_build() -> bool
+    fn execute(id: u64, move request: DesktopRequest, mut update: UpdateState) -> Option<DesktopReply>
+    fn install(mut update: UpdateState, restart: bool)
+    fn discard(update: UpdateState)
+}
+
+priv layer NativeJobs: JobsBackend needs { std.sys.Fs, std.sys.Clock, std.sys.Process, DesktopWorker } {
+    fn release_build() -> bool { is_release() }
+
+    fn execute(id: u64, move request: DesktopRequest, mut update: UpdateState) -> Option<DesktopReply> {
+        perform_desktop_job(id, move request, mut update)
+    }
+
+    fn install(mut update: UpdateState, restart: bool) {
+        install_update(mut update, restart)
+    }
+
+    fn discard(update: UpdateState) {
+        if update.pending is .Some(.Download { receipt, .. }) {
+            update_discard(desktop_data(), receipt)
+        }
+    }
+}
+
+priv fn jobs_dispatch(jobs: DesktopJobs, id: u64, move request: DesktopRequest, mut update: UpdateState)
+    needs { JobsBackend } {
+    let .Some(reply) = JobsBackend.execute(id, move request, mut update) else {
+        if id != 0 { jobs.permits.release(1) }
+        return
+    }
+    // Automatic work never waits for the UI or takes a slot reserved by
+    // a manual request. Only its notification is expendable under pressure.
+    if id == 0 && !jobs.permits.try_acquire_one() { return }
+    if !jobs_live(jobs) || jobs.replies.try_send(move reply).is_err() {
+        jobs.permits.release(1)
+    }
+}
+
+priv fn jobs_worker(jobs: DesktopJobs, caller: u64, started: std.sync.WaitFlag)
+    needs { JobsBackend, std.sys.Clock } {
+    // PoolTasks can fall back to inline execution, or help at join. Neither
+    // is a background thread. Never wait for input or run a service there.
+    if std.perf.thread_id() == caller || !jobs_live(jobs) {
+        jobs.requests.close()
+        started.notify_all()
+        return
+    }
+    started.notify_all()
+    let release = JobsBackend.release_build()
+    let schedule = ServiceSchedule {}
+    let update = UpdateState {}
+    loop {
+        if std.tasks.scope_cancelled() || jobs.intent.load(.Acquire) == JOBS_ABORT { break }
+        if release && jobs_live(jobs) {
+            let (license, updates) = service_due(mut schedule, std.sys.Clock.now())
+            if license && jobs_live(jobs) { jobs_dispatch(jobs, 0, .RefreshLicense, mut update) }
+            if updates && jobs_live(jobs) { jobs_dispatch(jobs, 0, .CheckUpdates, mut update) }
+        }
+        // Timed receive parks a carrier, wakes immediately on submit/close
+        // or cancellation, and keeps checks independent of window ticks.
+        match jobs.requests.recv_timeout(1_000_000_000) {
+            .Ok(job) => {
+                if std.tasks.scope_cancelled() || jobs.intent.load(.Acquire) == JOBS_ABORT { break }
+                jobs_dispatch(jobs, job.id, move job.request, mut update)
+            }
+            .Err(.Timeout) => continue
+            .Err(.Closed) => break
+        }
+    }
+    // Closed-empty means all accepted work drained. Cancellation can also
+    // wake recv as Closed, without the host ever authorizing a shutdown.
+    let intent = jobs.intent.load(.Acquire)
+    if release && update.status == "ready" && (intent == JOBS_QUIT || intent == JOBS_RESTART) &&
+        jobs.requests.is_closed() && !std.tasks.scope_cancelled() {
+        JobsBackend.install(mut update, intent == JOBS_RESTART)
+    } else {
+        JobsBackend.discard(update)
+    }
+}
+
+priv fn jobs_release(move jobs: DesktopJobs) {
+    let DesktopJobs { requests, replies, .. } = move jobs
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+}
+
+// Inline the two callback boundaries so Blood sees that run itself is
+// local, even with unshareable window services in its effect row.
+@inline
+priv fn jobs_scope(run: |DesktopJobs| -> u8) -> u8
+    needs { std.sys.Clock, std.tasks.Tasks, JobsBackend } {
+    let jobs = DesktopJobs {
+        requests: std.sync.Channel.new<DesktopJob>(JOBS_CAPACITY),
+        replies: std.sync.Channel.new<DesktopReply>(JOBS_CAPACITY),
+        permits: std.sync.Semaphore.new(JOBS_CAPACITY),
+        intent: std.sync.Atomic.new<u8>(JOBS_LIVE),
+    }
+    defer jobs_release(move jobs)
+    let caller = std.perf.thread_id()
+    let started = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move started)
+    scope {
+        // A native window loop can hold a pool token indefinitely. On a
+        // single-token host, keep the window usable but refuse background work.
+        let worker: Option<std.tasks.Task<(), std.tasks.NoError>> = if std.tasks.Tasks.width() < 2 ||
+            std.tasks.scope_cancelled() {
+            jobs.intent.store(JOBS_ABORT, .Release)
+            .None
+        } else {
+            let task = fork { jobs_worker(jobs, caller, started) }
+            if !started.wait_cancel(.Some(250_000_000)) || jobs.requests.is_closed() {
+                jobs.intent.store(JOBS_ABORT, .Release)
+            }
+            .Some(move task)
+        }
+        let result = run(jobs)
+        if result != 0 || std.tasks.scope_cancelled() || jobs.intent.load(.Acquire) == JOBS_LIVE {
+            jobs.intent.store(JOBS_ABORT, .Release)
+        }
+        jobs.replies.close()
+        jobs.requests.close()
+        if move worker is .Some(task) { std.tasks.Task.join_ok(move task) }
+        result
+    }
+}
+
+/// Run the host exactly once on this thread, with a scoped worker outside
+/// its workspace loop. Closing the scope joins the worker before returning.
+@inline
+pub fn with_desktop_jobs(run: |DesktopJobs| -> u8) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, DesktopWorker } {
+    provide { NativeJobs } { jobs_scope(|jobs| run(jobs)) }
+}

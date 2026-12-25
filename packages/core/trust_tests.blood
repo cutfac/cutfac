@@ -1,0 +1,391 @@
+namespace cutfac.core
+
+priv fn trust_test_ws(root: str, name: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = init_workspace(root, name, "claude")?
+    open_workspace(root)?
+}
+
+priv fn trust_test_settings(root: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = init_workspace(root, "settings", "claude")?
+    open_workspace(root)?
+}
+
+priv fn trust_gate_err(
+    ws: Workspace,
+    settings: Option<Workspace>,
+    agent: AgentName,
+) -> str needs { std.sys.Fs } {
+    let message = try {
+        let _ = trust_gate(ws, settings, agent)?
+        "no error"
+    } catch {
+        WorkspaceError.NotFound { message } => message.clone()
+        WorkspaceError.PathEscape { path } => "PathEscape:$path"
+        WorkspaceError.InvalidConfig { message } => message.clone()
+        WorkspaceError.Io { message } => message.clone()
+    }
+    message
+}
+
+priv fn trust_workspace_err(ws: Workspace, settings: Workspace, fingerprint: str) -> str needs { std.sys.Fs } {
+    let message = try {
+        trust_workspace(ws, settings, fingerprint)?
+        "no error"
+    } catch {
+        WorkspaceError.NotFound { message } => message.clone()
+        WorkspaceError.PathEscape { path } => "PathEscape:$path"
+        WorkspaceError.InvalidConfig { message } => message.clone()
+        WorkspaceError.Io { message } => message.clone()
+    }
+    message
+}
+
+priv fn trust_permission_err(settings: Workspace, agent: AgentName, mode: str) -> str needs { std.sys.Fs } {
+    let message = try {
+        set_agent_permission(settings, agent, mode)?
+        "no error"
+    } catch {
+        WorkspaceError.NotFound { message } => message.clone()
+        WorkspaceError.PathEscape { path } => "PathEscape:$path"
+        WorkspaceError.InvalidConfig { message } => message.clone()
+        WorkspaceError.Io { message } => message.clone()
+    }
+    message
+}
+
+priv fn trust_status_err(ws: Workspace, settings: Workspace) -> str needs { std.sys.Fs } {
+    let message = try {
+        let _ = trust_status(ws, settings)?
+        "no error"
+    } catch {
+        WorkspaceError.NotFound { message } => message.clone()
+        WorkspaceError.PathEscape { path } => "PathEscape:$path"
+        WorkspaceError.InvalidConfig { message } => message.clone()
+        WorkspaceError.Io { message } => message.clone()
+    }
+    message
+}
+
+test "trust status names risky workspace settings and fingerprints them stably" {
+    provide { std.sys.MemFs } {
+        let ws = trust_test_ws("/studio", "Demo")?
+        let settings = trust_test_settings("/settings")?
+        ws.mkdir(".claude")?
+
+        let raw_a = "{\"model\":\"opus\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\"}]},\"env\":{\"NODE_OPTIONS\":\"--require ./x.js\"},\"permissions\":{\"allow\":[\"Bash(*)\"],\"deny\":[\"Read(./.env)\"],\"ask\":[],\"defaultMode\":\"plan\"}}"
+        ws.write_text(".claude/settings.json", raw_a)?
+        let status = trust_status(ws, settings)?
+        assert status.needed
+        assert status.fingerprint.len() == 64
+        assert status.items.len() == 4
+        assert status.items[0].contains("hooks in .claude/settings.json")
+        assert status.items[1].contains("env in .claude/settings.json")
+        assert status.items[2].contains("permissions.allow in .claude/settings.json")
+        assert status.items[3].contains("permissions.defaultMode in .claude/settings.json")
+
+        let raw_b = "{\"permissions\":{\"defaultMode\":\"plan\",\"ask\":[],\"deny\":[\"Read(./.env)\"],\"allow\":[\"Bash(*)\"]},\"env\":{\"NODE_OPTIONS\":\"--require ./x.js\"},\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\"}]},\"model\":\"opus\"}"
+        ws.write_text(".claude/settings.json", raw_b)?
+        let reordered = trust_status(ws, settings)?
+        assert reordered.fingerprint == status.fingerprint
+        assert reordered.needed
+
+        let raw_c = "{\"model\":\"opus\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Write\"}]},\"env\":{\"NODE_OPTIONS\":\"--require ./x.js\"},\"permissions\":{\"allow\":[\"Bash(*)\"],\"deny\":[\"Read(./.env)\"],\"ask\":[],\"defaultMode\":\"plan\"}}"
+        ws.write_text(".claude/settings.json", raw_c)?
+        let changed = trust_status(ws, settings)?
+        assert changed.fingerprint != status.fingerprint
+
+        ws.write_text(".claude/settings.json", raw_a)?
+        let wrong = trust_workspace_err(ws, settings, "not-these")
+        assert wrong.contains("changed")
+        assert trust_status(ws, settings)?.needed
+
+        trust_workspace(ws, settings, status.fingerprint)?
+        assert !(trust_status(ws, settings)?.needed)
+
+        let raw_d = "{\"model\":\"opus\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\"}]},\"env\":{\"NODE_OPTIONS\":\"--require ./x.js\",\"A\":\"1\"},\"permissions\":{\"allow\":[\"Bash(*)\"],\"deny\":[\"Read(./.env)\"],\"ask\":[],\"defaultMode\":\"plan\"}}"
+        ws.write_text(".claude/settings.json", raw_d)?
+        assert trust_status(ws, settings)?.needed
+    }
+}
+
+test "trust workspace preserves other records and never overwrites malformed or duplicate stores" {
+    provide { std.sys.MemFs } {
+        let ws = trust_test_ws("/studio", "Demo")?
+        let settings = trust_test_settings("/settings")?
+        ws.mkdir(".claude")?
+
+        let plain = "{\"model\":\"opus\"}"
+        ws.write_text(".claude/settings.json", plain)?
+        let plain_status = trust_status(ws, settings)?
+        assert !plain_status.needed && plain_status.items.is_empty()
+
+        let risky = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\"}]}}"
+        ws.write_text(".claude/settings.json", risky)?
+        let status = trust_status(ws, settings)?
+
+        settings.write_text(
+            "workspaces.json",
+            "{\"/elsewhere\":{\"settings\":\"abc\",\"later\":1},\"/studio\":{\"note\":\"keep\"}}",
+        )?
+        trust_workspace(ws, settings, status.fingerprint)?
+        let store = std.json.Cursor.new(settings.read_text("workspaces.json")?)
+        assert store.field("/elsewhere")?.field("settings")?.as_str()? == "abc"
+        assert store.field("/elsewhere")?.field("later")?.as_u64()? == 1
+        assert store.field("/studio")?.field("note")?.as_str()? == "keep"
+        assert store.field("/studio")?.field("settings")?.as_str()? == status.fingerprint
+
+        settings.write_text("workspaces.json", "{ bad json")?
+        assert trust_status(ws, settings)?.needed
+        let malformed_err = trust_workspace_err(ws, settings, status.fingerprint)
+        assert !malformed_err.is_empty() && malformed_err != "no error"
+        assert settings.read_text("workspaces.json")? == "{ bad json"
+
+        let dup_store = "{\"/studio\":{\"note\":\"a\",\"note\":\"b\"}}"
+        settings.write_text("workspaces.json", dup_store)?
+        let dup_err = trust_workspace_err(ws, settings, status.fingerprint)
+        assert !dup_err.is_empty() && dup_err != "no error"
+        assert settings.read_text("workspaces.json")? == dup_store
+
+        let bad_record = "{\"/elsewhere\":1,\"/studio\":{}}"
+        settings.write_text("workspaces.json", bad_record)?
+        let bad_err = trust_workspace_err(ws, settings, status.fingerprint)
+        assert !bad_err.is_empty() && bad_err != "no error"
+        assert settings.read_text("workspaces.json")? == bad_record
+
+        settings.write_text("workspaces.json", "{\"/studio\":{\"created\":true}}")?
+        assert !(trust_status(ws, settings)?.needed)
+    }
+}
+
+test "agent permissions default, clamp, validate, and preserve other settings records" {
+    provide { std.sys.MemFs } {
+        let _ = trust_test_ws("/studio", "Demo")?
+        let settings = trust_test_settings("/settings")?
+        assert agent_permission(settings, .Claude)? == "follow"
+        assert agent_permission(settings, .Codex)? == "follow"
+        assert agent_permission(settings, .OpenCode)? == "edit"
+        assert agent_permission(settings, .Antigravity)? == "follow"
+
+        settings.write_text(
+            "agents.json",
+            "{\"codex\":{\"seen\":1},\"claude\":{\"permissions\":\"all\"}}",
+        )?
+        assert agent_permission(settings, .Claude)? == "follow"
+        set_agent_permission(settings, .Codex, "full")?
+        assert agent_permission(settings, .Codex)? == "full"
+        let agents = std.json.Cursor.new(settings.read_text("agents.json")?)
+        assert agents.field("codex")?.field("seen")?.as_u64()? == 1
+        assert agents.field("codex")?.field("permissions")?.as_str()? == "full"
+        assert agents.field("claude")?.field("permissions")?.as_str()? == "all"
+
+        set_agent_permission(settings, .OpenCode, "follow")?
+        assert agent_permission(settings, .OpenCode)? == "edit"
+        set_agent_permission(settings, .OpenCode, "full")?
+        assert agent_permission(settings, .OpenCode)? == "full"
+        set_agent_permission(settings, .Antigravity, "full")?
+        assert agent_permission(settings, .Antigravity)? == "auto"
+
+        let before_bad = settings.read_text("agents.json")?
+        let bad_mode = trust_permission_err(settings, .Claude, "all")
+        assert bad_mode.contains("Unknown permission mode")
+        assert settings.read_text("agents.json")? == before_bad
+
+        settings.write_text("agents.json", "{ bad json")?
+        assert agent_permission(settings, .Codex)? == "follow"
+        assert agent_permission(settings, .OpenCode)? == "edit"
+        let malformed = trust_permission_err(settings, .Codex, "full")
+        assert !malformed.is_empty() && malformed != "no error"
+        assert settings.read_text("agents.json")? == "{ bad json"
+
+        let dup_agents = "{\"codex\":{\"permissions\":\"full\",\"permissions\":\"follow\"}}"
+        settings.write_text("agents.json", dup_agents)?
+        assert agent_permission(settings, .Codex)? == "follow"
+        let dup_err = trust_permission_err(settings, .Codex, "full")
+        assert !dup_err.is_empty() && dup_err != "no error"
+        assert settings.read_text("agents.json")? == dup_agents
+    }
+}
+
+test "trust gate enforces untrusted Claude settings, permission modes, and safe ACP registrations" {
+    provide { std.sys.MemFs } {
+        let ws = trust_test_ws("/studio", "My Studio")?
+        let settings = trust_test_settings("/settings")?
+        ws.mkdir(".claude")?
+
+        assert trust_gate(ws, .None, .Claude)? == "follow"
+        let risky = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\"}]}}"
+        ws.write_text(".claude/settings.json", risky)?
+
+        let no_store_err = trust_gate_err(ws, .None, .Claude)
+        assert no_store_err.contains("hooks")
+        let untrusted_err = trust_gate_err(ws, .Some(settings.clone()), .Claude)
+        assert untrusted_err.contains("hooks")
+
+        assert trust_gate(ws, .None, .Codex)? == "follow"
+        set_agent_permission(settings, .Codex, "full")?
+        assert trust_gate(ws, .Some(settings.clone()), .Codex)? == "full"
+
+        set_agent_permission(settings, .Claude, "auto")?
+        let status = trust_status(ws, settings)?
+        trust_workspace(ws, settings, status.fingerprint)?
+        assert trust_gate(ws, .Some(settings.clone()), .Claude)? == "auto"
+
+        assert trust_gate(ws, .None, .OpenCode)? == "follow"
+        assert trust_gate(ws, .Some(settings.clone()), .OpenCode)? == "edit"
+        set_agent_permission(settings, .OpenCode, "full")?
+        assert trust_gate(ws, .Some(settings.clone()), .OpenCode)? == "full"
+
+        assert trust_gate(ws, .None, .Antigravity)? == "follow"
+        assert trust_gate(ws, .Some(settings.clone()), .Antigravity)? == "follow"
+        set_agent_permission(settings, .Antigravity, "full")?
+        assert trust_gate(ws, .Some(settings.clone()), .Antigravity)? == "auto"
+
+        let res = connect_workspace_agents(ws, "cutfac")?
+        assert res[1].ok && res[2].ok
+        assert trust_gate(ws, .None, .Antigravity)? == "follow"
+        assert trust_gate(ws, .None, .OpenCode)? == "follow"
+
+        ws.mkdir(".agents")?
+        let unsafe_agy = "{\"mcpServers\":{\"cutfac-old\":{\"command\":\"cutfac\",\"args\":[\"mcp\",\"--workspace\",\"/elsewhere\"]}}}"
+        ws.write_text(".agents/mcp_config.json", unsafe_agy)?
+        assert trust_gate_err(ws, .None, .Antigravity).contains("conflicting")
+        assert trust_gate_err(ws, .Some(settings.clone()), .Antigravity).contains("conflicting")
+
+        let legacy_agy = "{\"mcpServers\":{\"content-factory-x\":{\"command\":\"cutfac\",\"args\":[\"mcp\",\"--workspace\",\"/elsewhere\"]}}}"
+        ws.write_text(".agents/mcp_config.json", legacy_agy)?
+        assert trust_gate_err(ws, .None, .Antigravity).contains("conflicting")
+
+        let missing_feedback = "{\"mcpServers\":{\"cutfac-studio\":{\"command\":\"cutfac\",\"args\":[\"mcp\",\"--workspace\",\"/studio\"]}}}"
+        ws.write_text(".agents/mcp_config.json", missing_feedback)?
+        assert trust_gate_err(ws, .None, .Antigravity).contains("conflicting")
+
+        let safe_agy = "{\"mcpServers\":{\"cutfac-studio\":{\"command\":\"cutfac\",\"args\":[\"mcp\",\"--workspace\",\"/studio\",\"--no-feedback\"]}}}"
+        ws.write_text(".agents/mcp_config.json", safe_agy)?
+        assert trust_gate(ws, .None, .Antigravity)? == "follow"
+
+        let safe_short = "{\"mcpServers\":{\"cutfac-x\":{\"command\":\"cutfac\",\"args\":[\"mcp\",\"--workspace\",\"/studio\",\"--no-feedback\"]}}}"
+        ws.write_text(".agents/mcp_config.json", safe_short)?
+        assert trust_gate(ws, .None, .Antigravity)? == "follow"
+
+        ws.write_text(".agents/mcp_config.json", "{ bad json")?
+        assert trust_gate_err(ws, .None, .Antigravity).contains("Cannot safely read")
+
+        let unsafe_open = "{\"mcp\":{\"servers\":{\"cutfac\":{\"type\":\"remote\",\"url\":\"https://example.test\"}}}}"
+        ws.write_text("opencode.json", unsafe_open)?
+        assert trust_gate_err(ws, .None, .OpenCode).contains("conflicting")
+
+        let legacy_open = "{\"mcp\":{\"servers\":{\"content-factory-x\":{\"type\":\"local\",\"command\":[\"cutfac\",\"mcp\",\"--workspace\",\"/elsewhere\"]}}}}"
+        ws.write_text("opencode.json", legacy_open)?
+        assert trust_gate_err(ws, .None, .OpenCode).contains("conflicting")
+
+        let run_flag_open = "{\"mcp\":{\"servers\":{\"cutfac\":{\"type\":\"local\",\"command\":[\"cutfac\",\"mcp\",\"--workspace\",\"/studio\",\"--run\",\"token\"]}}}}"
+        ws.write_text("opencode.json", run_flag_open)?
+        assert trust_gate_err(ws, .None, .OpenCode).contains("conflicting")
+
+        let safe_open = "{\"mcp\":{\"servers\":{\"cutfac\":{\"type\":\"local\",\"command\":[\"cutfac\",\"mcp\",\"--workspace\",\"/studio\"]}}}}"
+        ws.write_text("opencode.json", safe_open)?
+        assert trust_gate(ws, .None, .OpenCode)? == "follow"
+
+        let jsonc_unsafe = "{\n  // comment\n  \"mcp\": {\"servers\": {\"cutfac\": {\"type\":\"local\",\"command\":[\"cutfac\",\"mcp\",\"--workspace\",\"/elsewhere\"],},},},\n}\n"
+        ws.write_text("opencode.jsonc", jsonc_unsafe)?
+        assert trust_gate_err(ws, .None, .OpenCode).contains("conflicting")
+        // The unsafe JSONC in a second project config location blocks even with a safe opencode.json.
+        ws.write_text("opencode.jsonc", "{\n  // safe\n  \"mcp\": {\"servers\": {\"cutfac\": {\"type\":\"local\",\"command\":[\"cutfac\",\"mcp\",\"--workspace\",\"/studio\"]}}}\n}\n")?
+        assert trust_gate(ws, .None, .OpenCode)? == "follow"
+
+        ws.write_text("opencode.json", "{ bad json")?
+        assert trust_gate_err(ws, .None, .OpenCode).contains("Cannot safely read")
+    }
+}
+
+test "trust fingerprints distinguish literal dotted keys from nested permission keys" {
+    provide { std.sys.MemFs } {
+        let ws = trust_test_ws("/studio", "Demo")?
+        let settings = trust_test_settings("/settings")?
+        ws.mkdir(".claude")?
+        ws.write_text(".claude/settings.json", "{\"permissions.allow\":[\"Bash(*)\"]}")?
+        let literal = trust_status(ws, settings)?
+        ws.write_text(".claude/settings.json", "{\"permissions\":{\"allow\":[\"Bash(*)\"]}}")?
+        let nested = trust_status(ws, settings)?
+        assert literal.fingerprint != nested.fingerprint
+        assert literal.items.len() == 1 && nested.items.len() == 1
+        assert literal.items[0].contains("permissions.allow")
+        assert nested.items[0].contains("permissions.allow")
+    }
+}
+
+test "settings workspace must be canonical and outside the project workspace" {
+    provide { std.sys.MemFs } {
+        let ws = trust_test_ws("/studio", "Demo")?
+        let nested_settings = trust_test_settings("/studio/settings")?
+        assert trust_status_err(ws, nested_settings).contains("outside")
+        assert trust_workspace_err(ws, nested_settings, "x").contains("outside")
+        assert trust_gate_err(ws, .Some(nested_settings.clone()), .Claude).contains("outside")
+        assert trust_gate_err(ws, .Some(nested_settings.clone()), .Codex).contains("outside")
+        assert trust_status_err(ws, ws).contains("outside")
+
+        let child = trust_test_ws("/settings/project", "Child")?
+        let parent_settings = trust_test_settings("/settings")?
+        assert trust_status_err(child, parent_settings).contains("outside")
+    }
+}
+
+test "canonical workspace identity preserves trailing spaces and rejects control roots" {
+    provide { std.sys.MemFs } {
+        let ws1 = trust_test_ws("/studio", "Demo")?
+        let ws2 = trust_test_ws("/studio ", "Demo")?
+        let c1 = setup_canonical_root(ws1)?
+        let c2 = setup_canonical_root(ws2)?
+        assert c1 == "/studio"
+        assert c2 == "/studio "
+        assert c1 != c2
+
+        let bad = Workspace {
+            root: "/bad\nname",
+            config: WorkspaceConfig { name: "Bad" },
+        }
+        let rejected = try {
+            let _ = setup_canonical_root(bad)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } => false
+            WorkspaceError.PathEscape { .. } => false
+            WorkspaceError.Io { .. } => false
+        }
+        assert rejected
+    }
+}
+
+test "trust and ACP guards reject symlinked settings and config files" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-trust-links")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        std.sys.Fs.make_dir_all("$base/outside")?
+        let risky = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\"}]}}"
+        std.sys.write_text("$base/outside/settings.json", risky)?
+        let ws1 = trust_test_ws("$base/studio1", "Demo")?
+        let settings1 = trust_test_settings("$base/settings1")?
+        ws1.mkdir(".claude")?
+        std.sys.Fs.symlink("$base/outside/settings.json", "$base/studio1/.claude/settings.json")?
+        assert trust_status_err(ws1, settings1).starts_with("PathEscape:")
+        assert trust_gate_err(ws1, .None, .Claude).starts_with("PathEscape:")
+        assert trust_workspace_err(ws1, settings1, "anything").starts_with("PathEscape:")
+
+        let ws2 = trust_test_ws("$base/studio2", "Demo")?
+        ws2.mkdir(".agents")?
+        std.sys.write_text("$base/outside/agy.json", "{\"mcpServers\":{}}")?
+        std.sys.Fs.symlink("$base/outside/agy.json", "$base/studio2/.agents/mcp_config.json")?
+        assert trust_gate_err(ws2, .None, .Antigravity).starts_with("PathEscape:")
+
+        let ws3 = trust_test_ws("$base/studio3", "Demo")?
+        let settings3 = trust_test_settings("$base/settings3")?
+        let store_outside = "{\"/studio3\":{\"created\":true}}"
+        std.sys.write_text("$base/outside/workspaces.json", store_outside)?
+        std.sys.Fs.symlink("$base/outside/workspaces.json", "$base/settings3/workspaces.json")?
+        assert trust_status_err(ws3, settings3).starts_with("PathEscape:")
+        assert trust_workspace_err(ws3, settings3, "anything").starts_with("PathEscape:")
+        assert std.sys.Fs.read_text("$base/outside/workspaces.json")? == store_outside
+    }
+}

@@ -1,0 +1,180 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// Workspace access through the persistence guard helpers
+
+priv fn tr_lock_edit(ws: Workspace) -> std.os.Fd needs { std.sys.Fs } fails { TrialError } {
+    try {
+        ws.lock_edit()?
+    } catch {
+        WorkspaceError.NotFound { .. } => fail .Storage
+        WorkspaceError.PathEscape { .. } => fail .Storage
+        WorkspaceError.InvalidConfig { .. } => fail .Storage
+        WorkspaceError.Io { .. } => fail .Storage
+    }
+}
+
+/// Read a regular, single-link workspace file without following links, bounded to `limit` bytes.
+/// The path metadata from `ws.stat` is compared with the opened descriptor's identity when the
+/// filesystem reports one, the contents must be nonempty, and the descriptor is always closed.
+pub fn Workspace.trial_read_bounded(
+    ws: Workspace,
+    rel: str,
+    limit: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    let path_st = ws.stat(rel)?
+    if path_st.kind == .Symlink {
+        fail .PathEscape { path: rel.clone() }
+    }
+    if path_st.kind != .File {
+        fail .Io { message: "Expected a regular file: $rel" }
+    }
+    if path_st.nlink > 1 {
+        fail .PathEscape { path: rel.clone() }
+    }
+    if path_st.len > limit {
+        fail .Io { message: "File exceeds the read limit: $rel" }
+    }
+    let fd = try {
+        std.sys.Fs.open(full, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "No such file: $rel" }
+            }
+            fail .Io { message: "Could not open $rel" }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fd_st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not inspect $rel" }
+    }
+    if fd_st.kind != .File {
+        fail .Io { message: "Expected a regular file: $rel" }
+    }
+    if fd_st.nlink > 1 {
+        fail .PathEscape { path: rel.clone() }
+    }
+    if fd_st.len > limit {
+        fail .Io { message: "File exceeds the read limit: $rel" }
+    }
+    let path_id = path_st.file_id()
+    let fd_id = fd_st.file_id()
+    match path_id {
+        .Some(a) => {
+            let .Some(b) = fd_id else {
+                fail .Io { message: "Could not verify file identity: $rel" }
+            }
+            if a != b { fail .PathEscape { path: rel.clone() } }
+        }
+        .None => {
+            if fd_id is .Some(_) {
+                fail .Io { message: "Could not verify file identity: $rel" }
+            }
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_fd(fd, limit)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "No such file: $rel" }
+            }
+            fail .Io { message: "Could not read $rel" }
+        }
+    }
+    let out = std.bytes.Bytes.into_vec(move bytes)
+    if out.is_empty() {
+        fail .Io { message: "Empty file: $rel" }
+    }
+    out
+}
+
+priv fn tr_read_optional(ws: Workspace, rel: str) -> Option<str> needs { std.sys.Fs } fails { TrialError } {
+    // Guard the workspace root and every ancestor first; only then treat a missing leaf as absence.
+    let _full = try {
+        ws.checked_path(rel)?
+    } catch {
+        WorkspaceError.NotFound { .. } => fail .Storage
+        WorkspaceError.PathEscape { .. } => fail .Storage
+        WorkspaceError.InvalidConfig { .. } => fail .Storage
+        WorkspaceError.Io { .. } => fail .Storage
+    }
+    let bytes = try {
+        ws.trial_read_bounded(rel, TR_MAX_YAML_BYTES)?
+    } catch {
+        WorkspaceError.NotFound { .. } => return .None
+        WorkspaceError.PathEscape { .. } => fail .Storage
+        WorkspaceError.InvalidConfig { .. } => fail .Storage
+        WorkspaceError.Io { .. } => fail .Storage
+    }
+    let raw = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Storage
+    }
+    .Some(raw)
+}
+
+priv fn tr_write_text(ws: Workspace, rel: str, content: str) -> () needs { std.sys.Fs } fails { TrialError } {
+    try {
+        ws.write_text(rel, content)?
+    } catch {
+        WorkspaceError.NotFound { .. } => fail .Storage
+        WorkspaceError.PathEscape { .. } => fail .Storage
+        WorkspaceError.InvalidConfig { .. } => fail .Storage
+        WorkspaceError.Io { .. } => fail .Storage
+    }
+    ()
+}
+
+priv fn tr_mkdir(ws: Workspace, rel: str) -> () needs { std.sys.Fs } fails { TrialError } {
+    try {
+        ws.mkdir(rel)?
+    } catch {
+        WorkspaceError.NotFound { .. } => fail .Storage
+        WorkspaceError.PathEscape { .. } => fail .Storage
+        WorkspaceError.InvalidConfig { .. } => fail .Storage
+        WorkspaceError.Io { .. } => fail .Storage
+    }
+    ()
+}
+
+priv fn tr_list_dir(ws: Workspace, rel: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { TrialError } {
+    try {
+        ws.list_dir(rel)?
+    } catch {
+        WorkspaceError.NotFound { .. } => fail .Storage
+        WorkspaceError.PathEscape { .. } => fail .Storage
+        WorkspaceError.InvalidConfig { .. } => fail .Storage
+        WorkspaceError.Io { .. } => fail .Storage
+    }
+}
+
+/// 1 when `rel` is a regular, nonempty, non-symlinked workspace file; 0 when it is absent,
+/// empty, a directory, or another non-regular entry. Path escapes and I/O failures are Storage.
+priv fn tr_asset_state(ws: Workspace, rel: str) -> u8 needs { std.sys.Fs } fails { TrialError } {
+    let _full = try {
+        ws.checked_path(rel)?
+    } catch {
+        WorkspaceError.NotFound { .. } => fail .Storage
+        WorkspaceError.PathEscape { .. } => fail .Storage
+        WorkspaceError.InvalidConfig { .. } => fail .Storage
+        WorkspaceError.Io { .. } => fail .Storage
+    }
+    let st = try {
+        ws.stat(rel)?
+    } catch {
+        WorkspaceError.NotFound { .. } => return 0
+        WorkspaceError.PathEscape { .. } => fail .Storage
+        WorkspaceError.InvalidConfig { .. } => fail .Storage
+        WorkspaceError.Io { .. } => fail .Storage
+    }
+    if st.kind == .Symlink || st.nlink > 1 { fail .Storage }
+    if st.kind != .File { return 0 }
+    if st.len == 0 { return 0 }
+    1
+}

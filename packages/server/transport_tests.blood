@@ -1,0 +1,271 @@
+namespace cutfac.server
+
+test "transport_parse_head parses methods, targets, repeated headers and framing fields" {
+    let raw = "POST /api/item/edit?id=clip HTTP/1.1\r\nHost: 127.0.0.1:4317\r\nRange: bytes=0-9\r\nrange: bytes=1-2\r\nContent-Length: 42\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
+    let parsed = transport_parse_head(raw)
+    let .Ok(head) = parsed else {
+        assert false
+        return ()
+    }
+    assert head.method == "POST"
+    assert head.target == "/api/item/edit?id=clip"
+    assert head.version == "HTTP/1.1"
+    assert head.content_length == .Some(42)
+    assert head.has_content_length
+    assert head.has_transfer_encoding
+    assert head.has_expect
+    assert head.expect_continue
+    assert head.headers.contains(("range", "bytes=0-9"))
+    assert head.headers.contains(("range", "bytes=1-2"))
+    assert transport_header_count(head.headers.clone(), "range") == 2
+}
+
+test "transport_parse_head refuses malformed and conflicting requests" {
+    let missing_colon = transport_parse_head("GET / HTTP/1.1\nHost 127.0.0.1\n")
+    assert missing_colon.is_err()
+    let folded = transport_parse_head("GET / HTTP/1.1\nHost: 127.0.0.1\n folded\n")
+    assert folded.is_err()
+    let bad_cl = transport_parse_head("POST /api/items HTTP/1.1\nContent-Length: 1x\n")
+    assert bad_cl.is_err()
+    let conflicting = transport_parse_head("POST /api/items HTTP/1.1\nContent-Length: 1\nContent-Length: 2\n")
+    assert conflicting.is_err()
+    let absolute = transport_parse_head("GET http://evil.example/ HTTP/1.1\nHost: evil.example\n")
+    assert absolute.is_err()
+    let bad_version = transport_parse_head("GET / HTTP/9.9 extra\n")
+    assert bad_version.is_err()
+}
+
+test "transport_find_header_end_bytes finds CRLF and LF separators" {
+    let crlf: Vec<u8> = [71, 69, 84, 13, 10, 13, 10, 88]
+    assert transport_find_header_end_bytes(crlf.view_of()) == .Some((3, 4))
+    let lf: Vec<u8> = [71, 69, 84, 10, 10]
+    assert transport_find_header_end_bytes(lf.view_of()) == .Some((3, 2))
+    let missing: Vec<u8> = [71, 69, 84, 13, 10]
+    assert transport_find_header_end_bytes(missing.view_of()).is_none()
+}
+
+test "request guard allows loopback and same-origin browser requests" {
+    let ok_plain = transport_request_problem("GET", .Some("127.0.0.1:4317"), .None, .None, .None, .None, "127.0.0.1")
+    assert ok_plain.is_none()
+    let ok_missing_host = transport_request_problem("GET", .None, .None, .None, .None, .None, "127.0.0.1")
+    assert ok_missing_host.is_none()
+    let ok_same_origin = transport_request_problem("POST", .Some("127.0.0.1:4317"), .Some("http://127.0.0.1:4317"), .Some("same-origin"), .Some("cors"), .Some("empty"), "127.0.0.1")
+    assert ok_same_origin.is_none()
+    let ok_proxy = transport_request_problem("POST", .Some("localhost:5173"), .Some("http://localhost:5173"), .None, .Some("cors"), .None, "127.0.0.1")
+    assert ok_proxy.is_none()
+    let ok_loopbacks = ["localhost:4317", "app.localhost:4317", "[::1]:4317", "LOCALHOST:4317"]
+    for host in ok_loopbacks {
+        let owned = host.clone()
+        let r = transport_request_problem("GET", .Some(owned), .None, .None, .None, .None, "127.0.0.1")
+        assert r.is_none()
+    }
+    let ok_listen = transport_request_problem("GET", .Some("192.168.0.7:4317"), .None, .None, .None, .None, "192.168.0.7")
+    assert ok_listen.is_none()
+    let ok_wildcard = transport_request_problem("GET", .Some("studio.lan:4317"), .None, .None, .None, .None, "0.0.0.0")
+    assert ok_wildcard.is_none()
+}
+
+test "request guard rejects foreign Host, cross-origin, and cross-site requests" {
+    assert transport_request_problem("GET", .Some("evil.example:4317"), .None, .None, .None, .None, "127.0.0.1") == .Some("Unexpected host")
+    assert transport_request_problem("GET", .Some("evil.example"), .None, .None, .None, .None, "::1") == .Some("Unexpected host")
+    assert transport_request_problem("GET", .Some("[::1]:4317"), .None, .None, .None, .None, "127.0.0.1").is_none()
+    assert transport_request_problem("GET", .Some("evil.com:4317"), .None, .None, .None, .None, "127.0.0.1") == .Some("Unexpected host")
+    let bad_origins = ["https://evil.example", "null", "http://127.0.0.1:9999", "not a url", "http://127.0.0.1:4317.evil"]
+    for origin in bad_origins {
+        let owned = origin.clone()
+        assert transport_request_problem("POST", .Some("127.0.0.1:4317"), .Some(owned), .None, .None, .None, "127.0.0.1") == .Some("Cross-origin request")
+    }
+    assert transport_request_problem("POST", .None, .Some("http://127.0.0.1:4317"), .None, .None, .None, "127.0.0.1") == .Some("Cross-origin request")
+    for site in ["cross-site", "same-site"] {
+        let s1 = site.clone()
+        assert transport_request_problem("GET", .Some("127.0.0.1:4317"), .None, .Some(s1), .Some("no-cors"), .None, "127.0.0.1") == .Some("Cross-site request")
+        let s2 = site.clone()
+        assert transport_request_problem("POST", .Some("127.0.0.1:4317"), .None, .Some(s2), .Some("navigate"), .None, "127.0.0.1") == .Some("Cross-site request")
+        let s3 = site.clone()
+        assert transport_request_problem("GET", .Some("127.0.0.1:4317"), .None, .Some(s3), .Some("navigate"), .Some("iframe"), "127.0.0.1") == .Some("Cross-site request")
+        let s4 = site.clone()
+        assert transport_request_problem("GET", .Some("127.0.0.1:4317"), .None, .Some(s4), .Some("navigate"), .Some("document"), "127.0.0.1").is_none()
+        let s5 = site.clone()
+        assert transport_request_problem("HEAD", .Some("127.0.0.1:4317"), .None, .Some(s5), .Some("navigate"), .Some("document"), "127.0.0.1").is_none()
+    }
+    assert transport_request_problem("GET", .Some("127.0.0.1:4317"), .None, .Some("none"), .Some("navigate"), .Some("document"), "127.0.0.1").is_none()
+}
+
+test "guard rejects duplicate security headers before routing" {
+    let headers: Vec<(str, str)> = [
+        ("host", "127.0.0.1:4317"),
+        ("host", "evil.example"),
+        ("origin", "http://127.0.0.1:4317"),
+    ]
+    assert transport_guard_headers("POST", headers, "127.0.0.1") == .Some("Duplicate security header")
+    let origin_dup: Vec<(str, str)> = [
+        ("host", "127.0.0.1:4317"),
+        ("origin", "http://127.0.0.1:4317"),
+        ("origin", "http://evil.example"),
+    ]
+    assert transport_guard_headers("POST", origin_dup, "127.0.0.1") == .Some("Duplicate security header")
+}
+
+test "origin host comparison normalizes scheme, default ports, and IPv6" {
+    assert transport_origin_host("HTTP://LocalHost:80") == .Some("localhost")
+    assert transport_origin_host("https://example.test:443/path") == .Some("example.test")
+    assert transport_origin_host("http://127.0.0.1:4317/deep") == .Some("127.0.0.1:4317")
+    assert transport_origin_host("http://[::1]:4317") == .Some("[::1]:4317")
+    assert transport_origin_host("http://[::1]") == .Some("[::1]")
+    assert transport_origin_host("null").is_none()
+    assert transport_origin_host("http://").is_none()
+    assert transport_origin_host("http://host:bad").is_none()
+    assert transport_origin_host("1http://host").is_none()
+}
+
+test "path decoding rejects traversal and control bytes for file routes" {
+    assert transport_url_decode_path("items/clip/%5B9x16%5D%20video.mp4") == .Some("items/clip/[9x16] video.mp4")
+    assert transport_decode_segment("%2e%2e").is_none()
+    assert transport_decode_segment("a%2fb").is_none()
+    assert transport_decode_segment("a%5cb").is_none()
+    assert transport_decode_segment("a%00b").is_none()
+    assert transport_decode_segment("a%2").is_none()
+    assert transport_decode_segment("bad%zz").is_none()
+    assert transport_decode_segment("ok name") == .Some("ok name")
+    let (path, query) = transport_split_target("/api/item?id=x&y=2#frag")
+    assert path == "/api/item"
+    assert query == "id=x&y=2"
+}
+
+test "response head uses reason phrases, exact lengths, safe headers, and explicit type" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let extras: Vec<(str, str)> = [
+        ("Location", "/item?id=clip"),
+        ("Content-Length", "999"),
+        ("Content-Type", "text/evil"),
+        ("X-Bad", "a\r\nInjected: yes"),
+        ("Cache-Control", "no-store"),
+    ]
+    transport_append_response_head(mut out, 303, "text/html; charset=utf-8", .Some(0), extras)
+    let wire = out.to_str() ?? ""
+    assert wire.starts_with("HTTP/1.1 303 See Other\r\n")
+    assert std.text.contains(wire, "Content-Type: text/html; charset=utf-8\r\n")
+    assert std.text.contains(wire, "Content-Length: 0\r\n")
+    assert std.text.contains(wire, "Location: /item?id=clip\r\n")
+    assert std.text.contains(wire, "Cache-Control: no-store\r\n")
+    assert !std.text.contains(wire, "999")
+    assert !std.text.contains(wire, "X-Bad")
+    assert std.text.contains(wire, "Connection: close\r\n\r\n")
+
+    let stream_out = std.bytes.Bytes.with_capacity(128)
+    transport_append_response_head(mut stream_out, 200, "text/event-stream", .None, [("Cache-Control", "no-cache")])
+    let stream_wire = stream_out.to_str() ?? ""
+    assert !std.text.contains(stream_wire, "Content-Length")
+    assert std.text.contains(stream_wire, "Cache-Control: no-cache\r\n")
+    assert std.text.contains(stream_wire, "Connection: close\r\n\r\n")
+}
+
+test "safe filenames and multipart detection cover attachment and upload cases" {
+    assert transport_safe_filename("bad\r\nname\".mp4") == "bad__name_.mp4"
+    assert transport_safe_filename("  ") == "download"
+    let traversal = transport_safe_filename("../../../etc/passwd")
+    assert !traversal.contains("/") && !traversal.contains("\\")
+    assert traversal == ".._.._.._etc_passwd"
+    assert transport_is_multipart("multipart/form-data; boundary=abc")
+    assert transport_is_multipart("Multipart/Form-Data; boundary=abc")
+    assert !transport_is_multipart("application/json")
+    let trial = transport_trial_headers()
+    assert trial.contains(("Cache-Control", "no-store"))
+    assert trial.contains(("X-Content-Type-Options", "nosniff"))
+    assert trial.contains(("Referrer-Policy", "no-referrer"))
+    assert std.text.contains(transport_error_reply(403, "q\"x").body, "q\\\"x")
+}
+
+
+test "transport_parse_head rejects malformed Host values and HTTP versions" {
+    let bad_hosts = ["bad host", "localhost:abc", "localhost:", "[::1", "user@localhost", "localhost:80:90"]
+    for host in bad_hosts {
+        let raw = "GET / HTTP/1.1\r\nHost: $host\r\n\r\n"
+        assert transport_parse_head(raw).is_err()
+    }
+    assert transport_parse_head("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").is_ok()
+    assert transport_parse_head("GET / HTTP/1.1\r\nHost: [::1]:4317\r\n\r\n").is_ok()
+    assert transport_parse_head("GET / HTTP/2.0\r\nHost: localhost\r\n\r\n").is_err()
+    assert transport_parse_head("GET / HTTP/1.1 extra\r\nHost: localhost\r\n\r\n").is_err()
+}
+
+test "query and path decoding reject malformed or ambiguous percent input" {
+    assert transport_query_get("id=clip&x=1", "id") == .Found { value: "clip" }
+    assert transport_query_get("x=1", "id") == .Missing
+    assert transport_query_get("id=clip&id=other", "id") == .Invalid
+    assert transport_query_get("id=%ZZ", "id") == .Invalid
+    assert transport_query_get("x=a+b", "x") == .Found { value: "a b" }
+    assert transport_url_decode_path("a%20b") == .Some("a b")
+    assert transport_url_decode_path("a%2").is_none()
+    assert transport_url_decode_path("a%ZZ").is_none()
+    assert transport_url_decode_path("a%00b").is_none()
+    assert transport_url_decode_path("a%5Cb").is_none()
+}
+
+test "byte range classification distinguishes unsupported, partial, and unsatisfiable ranges" {
+    assert transport_range_for("items=0-1", 10) == .Whole
+    assert transport_range_for("bytes=0-1,4-5", 10) == .Whole
+    assert transport_range_for("bytes=-", 10) == .Whole
+    assert transport_range_for("bytes=abc-def", 10) == .Whole
+    assert transport_range_for("bytes=2-5", 10) == .Partial { start: 2, end: 5 }
+    assert transport_range_for("bytes=4-", 10) == .Partial { start: 4, end: 9 }
+    assert transport_range_for("bytes=-3", 10) == .Partial { start: 7, end: 9 }
+    assert transport_range_for("bytes=8-100", 10) == .Partial { start: 8, end: 9 }
+    assert transport_range_for("bytes=10-", 10) == .Unsatisfiable
+    assert transport_range_for("bytes=5-2", 10) == .Unsatisfiable
+    assert transport_range_for("bytes=-0", 10) == .Unsatisfiable
+    assert transport_range_for("bytes=0-1", 0) == .Unsatisfiable
+    let dups: Vec<(str, str)> = [("range", "bytes=0-1"), ("range", "bytes=2-3")]
+    assert transport_request_range(dups).is_none()
+}
+
+test "legacy request parser rejects invalid lengths and truncated UTF-8 without trapping" {
+    let bad_len = parse_http_request_with_headers("POST /api/items HTTP/1.1\r\nHost: localhost\r\nContent-Length: nope\r\n\r\n{}")
+    assert bad_len.is_none()
+    let cut = parse_http_request_with_headers("POST /api/items HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n한")
+    assert cut.is_none()
+    let okay = parse_http_request_with_headers("POST /api/items HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n한")
+    assert okay is .Some(parsed) && parsed.4 == "한"
+    let truncated = parse_http_request_with_headers("POST /api/items HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\n{\"a\":1}")
+    assert truncated is .Some(short) && short.4 == "{\"a\":1}"
+}
+
+test "stream admission validates item and import ids before SSE starts" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = cutfac.core.init_workspace("/studio", "Admission Tests", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let missing_id = transport_stream_admission(ws, "/api/item/run", "")
+            assert missing_id is .Some(reply) && reply.status == 400
+            let bad_item = transport_stream_admission(ws, "/api/item/render", "id=missing")
+            assert bad_item is .Some(reply) && reply.status == 404
+            let bad_query = transport_stream_admission(ws, "/api/item/run", "id=%ZZ")
+            assert bad_query is .Some(reply) && reply.status == 400
+            let missing_import = transport_stream_admission(ws, "/api/import/run", "id=zzzzzzzz")
+            assert missing_import is .Some(reply) && reply.status == 404
+            assert transport_stream_admission(ws, "/api/events", "").is_none()
+            let (id, _doc) = cutfac.core.create_item(ws, "Admission Clip", "", "", "")?
+            let query = "id=$id"
+            assert transport_stream_admission(ws, "/api/item/run", query).is_none()
+            assert transport_stream_admission(ws, "/api/item/render", query).is_none()
+        }
+    }
+}
+
+test "startup recovery preserves authorized queued runs for the first pump" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = cutfac.core.init_workspace("/studio", "Recovery Tests", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let r1 = cutfac.core.queue_run(ws, cutfac.core.RunRequest { item: "clip", prompt: "first", agent: .Claude })?
+            let r2 = cutfac.core.queue_run(ws, cutfac.core.RunRequest { item: "clip", prompt: "second", agent: .Claude })?
+            assert r1.status == "queued" && r2.status == "queued"
+            assert transport_recover_runs(ws)? == 0
+            let hist = cutfac.core.run_history(ws, "clip")?
+            assert hist.len() == 2
+            assert hist[0].status == "queued" && hist[1].status == "queued"
+            let claim = cutfac.core.claim_run(ws)?
+            assert claim is .Some(job) && job.run.id == r1.id
+        }
+    }
+}

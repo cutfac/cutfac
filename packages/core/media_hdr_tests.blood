@@ -1,0 +1,521 @@
+namespace cutfac.core
+
+priv fn hdr_test_probe(transfer: str, primaries: str, space: str, range: str) -> MediaProbe {
+    MediaProbe {
+        color_transfer: transfer.clone(),
+        color_primaries: primaries.clone(),
+        color_space: space.clone(),
+        color_range: range.clone(),
+    }
+}
+
+priv fn hdr_test_approx(actual: f64, expected: f64, tolerance: f64) -> bool {
+    std.f64.abs(actual - expected) <= tolerance
+}
+
+priv fn hdr_test_byte_near(actual: u8, expected: u64, tolerance: u64) -> bool {
+    let a = actual.to_u64()
+    if a >= expected {
+        a - expected <= tolerance
+    } else {
+        expected - a <= tolerance
+    }
+}
+
+test "source_color and hdr_source decode ffprobe color tags for SDR, HLG, and PQ" {
+    // Absent tags are SDR BT.709 limited range YUV.
+    let empty = MediaProbe {}
+    let plain = source_color(empty)
+    assert plain.transfer is .Sdr
+    assert plain.primaries is .Bt709
+    assert plain.matrix is .Bt709
+    assert plain.range is .Limited
+    assert hdr_source(empty).is_none()
+
+    // HLG BT.2020 limited matches the ffprobe tags for the decoded patch fixture.
+    let hlg = hdr_test_probe("arib-std-b67", "bt2020", "bt2020nc", "tv")
+    let hc = source_color(hlg)
+    assert hc.transfer is .Hlg
+    assert hc.primaries is .Bt2020
+    assert hc.matrix is .Bt2020
+    assert hc.range is .Limited
+    let .Some(hs) = hdr_source(hlg) else {
+        assert false
+        return
+    }
+    assert hs.transfer is .Hlg
+    assert hs.primaries is .Bt2020
+    assert hs.matrix is .Bt2020
+    assert hs.range is .Limited
+
+    // PQ BT.2020 full range.
+    let pq = hdr_test_probe("smpte2084", "bt2020", "bt2020c", "pc")
+    let pc = source_color(pq)
+    assert pc.transfer is .Pq
+    assert pc.primaries is .Bt2020
+    assert pc.matrix is .Bt2020
+    assert pc.range is .Full
+    let .Some(ps) = hdr_source(pq) else {
+        assert false
+        return
+    }
+    assert ps.transfer is .Pq
+    assert ps.range is .Full
+
+    // BT.709 primaries stay native; HLG still declares its transfer.
+    let hlg709_probe = hdr_test_probe("arib-std-b67", "bt709", "bt709", "tv")
+    let .Some(hlg709) = hdr_source(hlg709_probe) else {
+        assert false
+        return
+    }
+    assert hlg709.transfer is .Hlg
+    assert hlg709.primaries is .Bt709
+    assert hlg709.matrix is .Bt709
+    assert hlg709.range is .Limited
+
+    // BT.601 matrix is preserved, while unknown/other HDR tags fall back to BT.2020.
+    let .Some(bt601) = hdr_source(hdr_test_probe("arib-std-b67", "bt2020", "smpte170m", "tv")) else {
+        assert false
+        return
+    }
+    assert bt601.matrix is .Bt601
+    let .Some(other) = hdr_source(hdr_test_probe("smpte2084", "smpte431", "fcc", "pc")) else {
+        assert false
+        return
+    }
+    assert other.primaries is .Bt2020
+    assert other.matrix is .Bt2020
+    assert other.range is .Full
+
+    // Missing or unknown primaries/matrix on HDR use BT.2100's BT.2020 defaults, not BT.709.
+    let .Some(unspecified) = hdr_source(hdr_test_probe("arib-std-b67", "", "", "tv")) else {
+        assert false
+        return
+    }
+    assert unspecified.transfer is .Hlg
+    assert unspecified.primaries is .Bt2020
+    assert unspecified.matrix is .Bt2020
+    assert unspecified.range is .Limited
+
+    let .Some(unknown_hdr) = hdr_source(hdr_test_probe("smpte2084", "unknown", "unknown", "pc")) else {
+        assert false
+        return
+    }
+    assert unknown_hdr.transfer is .Pq
+    assert unknown_hdr.primaries is .Bt2020
+    assert unknown_hdr.matrix is .Bt2020
+    assert unknown_hdr.range is .Full
+
+    // Explicit BT.709 primaries and matrix are independent; each unspecified side defaults to BT.2020.
+    let .Some(explicit_primaries) = hdr_source(hdr_test_probe("smpte2084", "bt709", "", "tv")) else {
+        assert false
+        return
+    }
+    assert explicit_primaries.primaries is .Bt709
+    assert explicit_primaries.matrix is .Bt2020
+
+    let .Some(explicit_matrix) = hdr_source(hdr_test_probe("arib-std-b67", "", "bt709", "tv")) else {
+        assert false
+        return
+    }
+    assert explicit_matrix.primaries is .Bt2020
+    assert explicit_matrix.matrix is .Bt709
+
+    // Unknown tags are SDR BT.709; recognized non-BT.709 SDR tags retain their classification.
+    let unknown = hdr_test_probe("unknown", "unknown", "unknown", "unknown")
+    let uc = source_color(unknown)
+    assert uc.transfer is .Sdr
+    assert uc.primaries is .Bt709
+    assert uc.matrix is .Bt709
+    assert uc.range is .Limited
+    assert hdr_source(unknown).is_none()
+
+    let linear = hdr_test_probe("linear", "smpte431", "fcc", "pc")
+    let lc = source_color(linear)
+    assert lc.transfer is .Sdr
+    assert lc.primaries is .Other
+    assert lc.matrix is .Other
+    assert lc.range is .Full
+    assert hdr_source(linear).is_none()
+}
+
+test "hdr_to_sdr maps black, BT.2100 reference white, and gamut corners into BT.709" {
+    let sources: Vec<HdrSource> = [
+        HdrSource { transfer: .Hlg, primaries: .Bt2020, matrix: .Bt2020, range: .Limited },
+        HdrSource { transfer: .Hlg, primaries: .Bt709, matrix: .Bt709, range: .Limited },
+        HdrSource { transfer: .Pq, primaries: .Bt2020, matrix: .Bt2020, range: .Limited },
+        HdrSource { transfer: .Pq, primaries: .Bt709, matrix: .Bt709, range: .Limited },
+    ]
+    let i: u64 = 0
+    while i < sources.len() {
+        let source = sources[i]
+        let (br, bg, bb) = hdr_to_sdr(source, (0.0, 0.0, 0.0))
+        assert br == 0.0 && bg == 0.0 && bb == 0.0
+
+        let peak: f64 = if source.transfer is .Hlg { 1.0 } else { 0.751827 }
+        let (pr, pg, pb) = hdr_to_sdr(source, (peak, peak, peak))
+        assert hdr_test_approx(pr, 1.0, 0.000001)
+        assert hdr_test_approx(pg, 1.0, 0.000001)
+        assert hdr_test_approx(pb, 1.0, 0.000001)
+
+        // HLG 75% and PQ 203 nits land on the SDR reference white knee.
+        let signal: f64 = if source.transfer is .Hlg { 0.75 } else { 0.580689 }
+        let (kr, kg, kb) = hdr_to_sdr(source, (signal, signal, signal))
+        assert hdr_test_approx(kr, 0.735357, 0.001)
+        assert hdr_test_approx(kg, 0.735357, 0.001)
+        assert hdr_test_approx(kb, 0.735357, 0.001)
+        i += 1
+    }
+
+    // Neutral signal stays neutral and rises monotonically across levels.
+    let j: u64 = 0
+    while j < sources.len() {
+        let source = sources[j]
+        let prev_level = 0.0
+        let step: u64 = 1
+        while step <= 20 {
+            let level = step.to_f64() / 20.0
+            let (r, g, b) = hdr_to_sdr(source, (level, level, level))
+            assert std.f64.abs(r - g) < 0.001
+            assert std.f64.abs(r - b) < 0.001
+            assert r >= prev_level - 0.000001
+            prev_level = r
+            step += 1
+        }
+        j += 1
+    }
+
+    // Wide-gamut primaries stay inside the BT.709 SDR range.
+    let hlg2020 = sources[0]
+    let corners: Vec<(f64, f64, f64)> = [
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, 0.0, 1.0),
+        (1.0, 1.0, 0.0),
+        (0.0, 1.0, 1.0),
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, 1.0),
+        (0.032, 0.776, 0.0),
+        (0.713, 0.0, 0.76),
+    ]
+    let c: u64 = 0
+    while c < sources.len() {
+        let source = sources[c]
+        let k: u64 = 0
+        while k < corners.len() {
+            let (cr, cg, cb) = hdr_to_sdr(source, corners[k])
+            assert cr >= 0.0 && cr <= 1.0
+            assert cg >= 0.0 && cg <= 1.0
+            assert cb >= 0.0 && cb <= 1.0
+            k += 1
+        }
+        c += 1
+    }
+
+    let (gr, gg, gb) = hdr_to_sdr(hlg2020, (0.032, 0.776, 0.0))
+    assert gr == 0.0
+    assert hdr_test_approx(gg, 0.8033, 0.01)
+    assert gb == 0.0
+
+    // BT.709-primaries HLG skips the BT.2020 gamut matrix.
+    let hlg709 = sources[1]
+    let (wr, wg, wb) = hdr_to_sdr(hlg2020, (0.75, 0.75, 0.0))
+    let (nr, ng, nb) = hdr_to_sdr(hlg709, (0.75, 0.75, 0.0))
+    assert hdr_test_approx(wr, 0.755, 0.001)
+    assert hdr_test_approx(wg, 0.7343, 0.001)
+    assert hdr_test_approx(nr, 0.7307, 0.001)
+    assert hdr_test_approx(ng, 0.7307, 0.001)
+    assert hdr_test_approx(nb, 0.0, 0.000001)
+    assert hdr_test_approx(wb, 0.0, 0.000001)
+
+    let (rr, rg, rb) = hdr_to_sdr(hlg709, (1.0, 0.0, 0.0))
+    assert hdr_test_approx(rr, 1.0, 0.000001)
+    assert rg == 0.0 && rb == 0.0
+}
+
+test "hdr_lut_cube is a deterministic bounded 33-point cube with versioned names" {
+    let hlg2020 = HdrSource { transfer: .Hlg, primaries: .Bt2020, matrix: .Bt2020, range: .Limited }
+    let hlg709 = HdrSource { transfer: .Hlg, primaries: .Bt709, matrix: .Bt709, range: .Limited }
+    let pq2020 = HdrSource { transfer: .Pq, primaries: .Bt2020, matrix: .Bt2020, range: .Limited }
+
+    assert hdr_lut_file(hlg2020) == "hdr-hlg-bt2020-to-srgb-bt709-v1.cube"
+    assert hdr_lut_file(hlg709) == "hdr-hlg-bt709-to-srgb-bt709-v1.cube"
+    assert hdr_lut_file(pq2020) == "hdr-pq-bt2020-to-srgb-bt709-v1.cube"
+
+    let cube = hdr_lut_cube(hlg2020)
+    let lines = cube.trim_end().split("\n")
+    assert lines.len() == 4 + HDR_LUT_SIZE * HDR_LUT_SIZE * HDR_LUT_SIZE
+    assert lines[0] == "TITLE \"Cutfac HLG BT2020 BT.2100 to BT.709 SDR v1\""
+    assert lines[1] == "LUT_3D_SIZE 33"
+    assert lines[2] == "DOMAIN_MIN 0 0 0"
+    assert lines[3] == "DOMAIN_MAX 1 1 1"
+    assert lines[4] == "0.000000 0.000000 0.000000"
+    assert lines[lines.len() - 1] == "1.000000 1.000000 1.000000"
+    assert cube == hdr_lut_cube(hlg2020)
+    assert hdr_lut_cube(pq2020) != cube
+    assert hdr_lut_cube(hlg709) != cube
+
+    let i: u64 = 4
+    while i < lines.len() {
+        let values = lines[i].split(" ")
+        assert values.len() == 3
+        let k: u64 = 0
+        while k < 3 {
+            let number = std.num.parse_f64(values[k]) ?? -1.0
+            assert std.f64.is_finite(number)
+            assert number >= 0.0 && number <= 1.0
+            k += 1
+        }
+        i += 1
+    }
+}
+
+test "filter_path escapes option and graph metacharacters for ffmpeg" {
+    assert filter_path("a:b") == r#"a\\:b"#
+    assert filter_path("a,b") == r#"a\,b"#
+    assert filter_path("a;b") == r#"a\;b"#
+    assert filter_path("a[b]c") == r#"a\[b\]c"#
+    assert filter_path("a'b") == r#"a\\\'b"#
+    assert filter_path(r#"a\b"#) == r#"a\\\\b"#
+    assert filter_path("plain.cube") == "plain.cube"
+}
+
+test "media_hdr_filter returns empty for SDR and registers a temp LUT for HDR" {
+    provide { std.sys.MemFs } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let graph = RenderGraph { temp_prefix: "cache/render-a" }
+
+        let sdr_probe = hdr_test_probe("bt709", "bt709", "bt709", "tv")
+        let sdr_filter = media_hdr_filter(ws, sdr_probe, mut graph)?
+        assert sdr_filter.is_empty()
+        assert graph.temps.len() == 0
+
+        let hlg_probe = hdr_test_probe("arib-std-b67", "bt2020", "bt2020nc", "tv")
+        let filter = media_hdr_filter(ws, hlg_probe, mut graph)?
+        assert filter.ends_with("tetrahedral,")
+        assert filter.starts_with("scale=in_color_matrix=bt2020:in_range=tv:")
+        assert filter.contains("format=gbrp16le,lut3d=file=")
+        assert graph.temps.len() == 1
+        let temp_rel = graph.temps[0].clone()
+        assert temp_rel == "cache/render-a-hdr-hlg-bt2020-to-srgb-bt709-v1.cube"
+        assert ws.exists(temp_rel)?
+        let full = ws.resolve(temp_rel)?
+        assert filter == "${hdr_filter(full, HdrSource { transfer: .Hlg, primaries: .Bt2020, matrix: .Bt2020, range: .Limited })},"
+        assert ws.read_text(temp_rel)?
+            .starts_with("TITLE \"Cutfac HLG BT2020 BT.2100 to BT.709 SDR v1\"")
+
+        // Repeating the same source in one graph reuses the temp file and its registration.
+        let again = media_hdr_filter(ws, hlg_probe, mut graph)?
+        assert again == filter
+        assert graph.temps.len() == 1
+
+        let pq_graph = RenderGraph { temp_prefix: "cache/render-b" }
+        let pq_probe = hdr_test_probe("smpte2084", "bt2020", "bt2020c", "pc")
+        let pq_filter = media_hdr_filter(ws, pq_probe, mut pq_graph)?
+        assert pq_filter.starts_with("scale=in_color_matrix=bt2020:in_range=pc:")
+        assert pq_filter.ends_with("tetrahedral,")
+        assert pq_graph.temps.len() == 1
+        assert pq_graph.temps[0] == "cache/render-b-hdr-pq-bt2020-to-srgb-bt709-v1.cube"
+        assert ws.exists(pq_graph.temps[0].clone())?
+
+        let hlg709_probe = hdr_test_probe("arib-std-b67", "bt709", "bt709", "tv")
+        let hlg709_filter = media_hdr_filter(ws, hlg709_probe, mut pq_graph)?
+        assert hlg709_filter.starts_with("scale=in_color_matrix=bt709:in_range=tv:")
+        assert pq_graph.temps.len() == 2
+    }
+}
+
+test "media_hdr_filter refuses to overwrite an unregistered existing LUT path" {
+    provide { std.sys.MemFs } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let sentinel_rel = "cache/render-a-hdr-hlg-bt2020-to-srgb-bt709-v1.cube"
+        ws.write_text(sentinel_rel, "SENTINEL-CONTENT")?
+        let graph = RenderGraph { temp_prefix: "cache/render-a" }
+        let hlg_probe = hdr_test_probe("arib-std-b67", "bt2020", "bt2020nc", "tv")
+
+        let rejected = try {
+            let _ = media_hdr_filter(ws, hlg_probe, mut graph)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.Io { .. } |
+            MediaError.ToolUnavailable { .. } |
+            MediaError.CommandFailed { .. } |
+            MediaError.ParseFailed { .. } => false
+        }
+        assert rejected
+        assert graph.temps.len() == 0
+        assert ws.read_text(sentinel_rel)? == "SENTINEL-CONTENT"
+    }
+}
+
+priv fn hdr_test_decode_frame(clip_path: str, filter_fragment: str, raw_path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    let vf = "select='eq(n,2)',${filter_fragment}format=rgb24"
+    let args: Vec<str> = [
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        clip_path.clone(),
+        "-vf",
+        vf,
+        "-fps_mode",
+        "passthrough",
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        raw_path.clone(),
+    ]
+    let _ = run_tool("ffmpeg", args)?
+}
+
+test "decoded HLG patches follow media_hdr_filter through an escaped LUT path" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-hdr-hlg-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "HDR HLG", "claude")?
+        let ws = open_workspace(root)?
+        let clip = ws.resolve("hlg.mp4")?
+
+        let make_args: Vec<str> = [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:r=30:d=0.2",
+            "-vf",
+            "format=yuv420p10le,geq=lum='if(lt(X,32),502,940)':cb=512:cr=512,setparams=range=limited:colorspace=bt2020nc:color_primaries=bt2020:color_trc=arib-std-b67",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "log-level=error",
+            "-pix_fmt",
+            "yuv420p10le",
+            clip.clone(),
+        ]
+        let _ = run_tool("ffmpeg", make_args)?
+
+        let probe = probe_media(clip)?
+        assert probe.color_transfer == "arib-std-b67"
+        assert probe.color_primaries == "bt2020"
+        assert probe.color_space == "bt2020nc"
+        assert probe.color_range == "tv"
+
+        // The path exercises escaping of spaces, Korean text, quotes, commas, semicolons, and brackets.
+        let graph = RenderGraph { temp_prefix: "tmp/hdr 한 'quo' , ; [x]" }
+        let filter = media_hdr_filter(ws, probe, mut graph)?
+        assert !filter.is_empty()
+        assert filter.ends_with("tetrahedral,")
+        assert graph.temps.len() == 1
+        assert ws.exists(graph.temps[0].clone())?
+        assert filter.contains("in_color_matrix=bt2020:in_range=tv:")
+
+        let raw_path = std.path.join(std.test.TempDir.path(t), "hlg.raw")
+        hdr_test_decode_frame(clip, filter, raw_path)?
+        let raw = std.sys.Fs.read(raw_path)?
+        assert raw.len() == 64 * 64 * 3
+
+        // Left patch encodes HLG signal 0.5 -> SDR ~99; right patch signal 1.0 -> ~255.
+        let gray_offset = (32 * 64 + 16) * 3
+        let white_offset = (32 * 64 + 48) * 3
+        let g: u64 = 0
+        while g < 3 {
+            assert hdr_test_byte_near(raw[gray_offset + g], 99, 8)
+            assert hdr_test_byte_near(raw[white_offset + g], 255, 8)
+            g += 1
+        }
+    }
+}
+
+test "decoded full-range PQ patches follow media_hdr_filter's pc range handling" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-hdr-pq-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "HDR PQ", "claude")?
+        let ws = open_workspace(root)?
+        let clip = ws.resolve("pq-full.mp4")?
+
+        let make_args: Vec<str> = [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:r=30:d=0.2",
+            "-vf",
+            "format=yuv420p10le,geq=lum='if(lt(X,32),192,640)':cb=512:cr=512,setparams=range=full:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "lossless=1:log-level=error",
+            "-pix_fmt",
+            "yuv420p10le",
+            clip.clone(),
+        ]
+        let _ = run_tool("ffmpeg", make_args)?
+
+        let probe = probe_media(clip)?
+        assert probe.color_transfer == "smpte2084"
+        assert probe.color_primaries == "bt2020"
+        assert probe.color_space == "bt2020nc"
+        assert probe.color_range == "pc"
+
+        let graph = RenderGraph { temp_prefix: "tmp/hdr-pq" }
+        let filter = media_hdr_filter(ws, probe, mut graph)?
+        assert filter.starts_with("scale=in_color_matrix=bt2020:in_range=pc:")
+        assert filter.ends_with("tetrahedral,")
+        assert graph.temps.len() == 1
+        let lut_rel = graph.temps[0].clone()
+        assert ws.exists(lut_rel)?
+
+        let raw_path = std.path.join(std.test.TempDir.path(t), "pq.raw")
+        hdr_test_decode_frame(clip, filter, raw_path)?
+        let raw = std.sys.Fs.read(raw_path)?
+        assert raw.len() == 64 * 64 * 3
+
+        // Negative control: decode the same full-range file as if it were limited range.
+        let lut_full = ws.resolve(lut_rel)?
+        let wrong_source = HdrSource {
+            transfer: .Pq,
+            primaries: .Bt2020,
+            matrix: .Bt2020,
+            range: .Limited,
+        }
+        let wrong_filter = "${hdr_filter(lut_full, wrong_source)},"
+        let wrong_raw_path = std.path.join(std.test.TempDir.path(t), "pq-limited.raw")
+        hdr_test_decode_frame(clip, wrong_filter, wrong_raw_path)?
+        let wrong = std.sys.Fs.read(wrong_raw_path)?
+        assert wrong.len() == 64 * 64 * 3
+
+        // Full-range codes 192/1023 (~0.188) and 640/1023 (~0.626) map to SDR ~15 and ~213.
+        // Interpreting them as limited range produces ~8 and ~225, outside the tight tolerance.
+        let dark_offset = (32 * 64 + 16) * 3
+        let bright_offset = (32 * 64 + 48) * 3
+        let c: u64 = 0
+        while c < 3 {
+            assert hdr_test_byte_near(raw[dark_offset + c], 15, 4)
+            assert hdr_test_byte_near(raw[bright_offset + c], 213, 4)
+            assert hdr_test_byte_near(wrong[dark_offset + c], 8, 4)
+            assert hdr_test_byte_near(wrong[bright_offset + c], 225, 4)
+            assert !hdr_test_byte_near(wrong[dark_offset + c], 15, 4)
+            assert !hdr_test_byte_near(wrong[bright_offset + c], 213, 4)
+            c += 1
+        }
+    }
+}

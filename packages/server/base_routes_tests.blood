@@ -1,0 +1,816 @@
+namespace cutfac.server
+
+// Base API owner tests at the HTTP dispatch boundary: item details, checked PATCH/history
+// writes, idempotent brief/kept updates, live vs legacy creation, and private file policy.
+
+priv fn base_ws() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Base Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn base_obj(body: str) -> std.json.Value {
+    std.json.Value.parse(body.clone()) ?? std.json.Value.Null
+}
+
+priv fn base_field(obj: std.json.Value, key: str) -> std.json.Value {
+    cutfac.core.pj_get(obj, key.clone()) ?? std.json.Value.Null
+}
+
+priv fn base_str(obj: std.json.Value, key: str) -> str {
+    cutfac.core.pj_get_str(obj, key.clone()) ?? ""
+}
+
+priv fn base_arr(obj: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match cutfac.core.pj_get(obj, key.clone()) {
+        .Some(v) => cutfac.core.pj_array_items(v) ?? []
+        .None => []
+    }
+}
+
+test "board_item returns full detail with revisions and preserved unknown YAML" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        let (id, _) = cutfac.core.create_item(ws, "Raw Clip", "", "", "")?
+        let rel = "items/$id/item.yaml"
+        let seed = "title: \"Raw Clip\"\nstatus: drafting\ncreated: \"2026-01-01T00:00:00Z\"\ncustomTop:\n  keep: yes\nfeedback:\n  - id: fb-1\n    at: \"2026-01-01T00:00:00Z\"\n    body: \"Keep me\"\n    author: you\n    status: open\n    customNested: [1, 2]\n"
+        let old_raw = ws.read_text(rel.clone())?
+        let old_rev = cutfac.core.text_revision(old_raw)
+        let _ = cutfac.core.write_item_checked(ws, id.clone(), seed.clone(), old_rev)?
+        let seed_rev = cutfac.core.text_revision(seed.clone())
+        assert ws.read_text(rel.clone())? == seed
+
+        let got = dispatch_live(ws, "GET", "/api/item?id=$id", [], "")
+        assert got.status == 200
+        assert got.content_type == "application/json; charset=utf-8"
+        let body = base_obj(got.body)
+        assert base_str(body.clone(), "id") == id
+        assert base_str(body.clone(), "title") == "Raw Clip"
+        assert base_str(body.clone(), "status") == "drafting"
+        assert base_str(body.clone(), "created") == "2026-01-01T00:00:00Z"
+        let doc = base_field(body.clone(), "doc")
+        assert cutfac.core.pj_has(doc.clone(), "customTop")
+        let revs = base_field(body.clone(), "revisions")
+        assert base_str(revs.clone(), "item") == seed_rev
+        assert base_str(revs.clone(), "history") == "none"
+        assert base_str(revs.clone(), "kept") == "none"
+        assert base_str(body.clone(), "dir") == "items/$id"
+        assert cutfac.core.pj_has(body.clone(), "media")
+        assert cutfac.core.pj_has(body.clone(), "references")
+        assert cutfac.core.pj_has(body, "history")
+
+        let missing = dispatch_live(ws, "GET", "/api/item?id=missing", [], "")
+        assert missing.status == 404
+        assert missing.body.contains("Item not found")
+    }
+}
+
+test "item detail exposes media metrics, full main planning, draft frame, and reference metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        let (id, _) = cutfac.core.create_item(ws, "Media Clip", "", "", "")?
+        let dir = "items/$id"
+        let payload: Vec<u8> = [1, 2, 3, 4, 5]
+        let logo_bytes: Vec<u8> = [9, 8, 7]
+        let photo_bytes: Vec<u8> = [6, 5]
+        ws.write_bytes("$dir/clip.mp4", payload)?
+        ws.write_bytes("$dir/references/logo.png", logo_bytes)?
+        ws.mkdir("$dir/references/photos")?
+        ws.write_bytes("$dir/references/photos/a.jpg", photo_bytes)?
+
+        let planned = cutfac.core.save_planning(
+            ws,
+            id.clone(),
+            cutfac.core.PlanningDoc {
+                rev: 2,
+                cuts: [
+                    cutfac.core.StoryCut {
+                        id: "s1",
+                        seconds: 2.0,
+                        line: "Open",
+                    },
+                ],
+                canvas: [],
+            },
+        )?
+        assert planned == 2
+        let planning_raw = ws.read_text("$dir/planning.json")?
+        let planning_rev = cutfac.core.text_revision(planning_raw.clone())
+
+        let detail_reply = dispatch_live(ws, "GET", "/api/item?id=$id", [], "")
+        assert detail_reply.status == 200
+        let detail = base_obj(detail_reply.body)
+        let media = base_arr(detail.clone(), "media")
+        assert media.len() == 1
+        let video = media[0].clone()
+        assert base_str(video.clone(), "name") == "clip.mp4"
+        assert base_str(video.clone(), "kind") == "video"
+        assert cutfac.core.pj_get_u64(video.clone(), "size") == .Some(5)
+        match cutfac.core.pj_get(video, "mtime") {
+            .Some(v) => assert v.as_f64().is_some()
+            .None => assert false
+        }
+
+        let planning = base_field(detail.clone(), "planning")
+        assert cutfac.core.pj_get_u64(planning.clone(), "version") == .Some(1)
+        assert cutfac.core.pj_has(planning.clone(), "versions")
+        assert cutfac.core.pj_has(planning.clone(), "drafts")
+        assert cutfac.core.pj_has(planning.clone(), "canvas")
+        assert cutfac.core.pj_has(planning, "cuts")
+        assert base_str(base_field(detail.clone(), "revisions"), "planning") == planning_rev
+
+        let refs = base_arr(detail.clone(), "references")
+        assert refs.len() == 2
+        let logo = base_obj(std.json.encode(refs[0].clone()))
+        assert base_str(logo.clone(), "path") == "references/logo.png"
+        assert base_str(logo.clone(), "kind") == "image"
+        assert cutfac.core.pj_get_u64(logo, "size") == .Some(3)
+        let photos = base_obj(std.json.encode(refs[1].clone()))
+        assert base_str(photos.clone(), "path") == "references/photos"
+        assert cutfac.core.pj_get_bool(photos.clone(), "dir") == .Some(true)
+        assert cutfac.core.pj_get_u64(photos.clone(), "files") == .Some(1)
+        assert !cutfac.core.pj_has(photos, "kind")
+
+        // Draft frame only while no direct media exists, and only for a small preview.
+        let (draft_id, _) = cutfac.core.create_item(ws, "Draft Clip", "", "", "")?
+        ws.mkdir("items/$draft_id/frames")?
+        ws.write_bytes("items/$draft_id/frames/preview.jpg", std.bytes.of_str("tiny"))?
+        let draft_detail = base_obj(dispatch_live(ws, "GET", "/api/item?id=$draft_id", [], "").body)
+        match cutfac.core.pj_get(draft_detail.clone(), "draftFrame") {
+            .Some(v) => assert v.as_f64().is_some()
+            .None => assert false
+        }
+        // Remove media on the first item: now it has no direct media but does have a draft frame.
+        ws.write_bytes("$dir/frames/preview.jpg", std.bytes.of_str("tiny"))?
+        ws.remove_file("$dir/clip.mp4")?
+        let first_detail = base_obj(dispatch_live(ws, "GET", "/api/item?id=$id", [], "").body)
+        match cutfac.core.pj_get(first_detail, "draftFrame") {
+            .Some(v) => assert v.as_f64().is_some()
+            .None => assert false
+        }
+    }
+}
+
+test "PATCH /api/item checks owner and revision before preserving unknowns and returning detail" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        let (id, _) = cutfac.core.create_item(ws, "Raw Clip", "", "", "")?
+        let rel = "items/$id/item.yaml"
+        let seed = "title: \"Raw Clip\"\nstatus: drafting\ncreated: \"2026-01-01T00:00:00Z\"\ncustomTop:\n  keep: yes\nfeedback:\n  - id: fb-1\n    at: \"2026-01-01T00:00:00Z\"\n    body: \"Keep me\"\n    author: you\n    status: open\n    nested:\n      flag: true\n"
+        let old_raw = ws.read_text(rel.clone())?
+        let old_rev = cutfac.core.text_revision(old_raw)
+        let _ = cutfac.core.write_item_checked(ws, id.clone(), seed.clone(), old_rev)?
+        let seed_rev = cutfac.core.text_revision(seed.clone())
+
+        let patch_body = "{\"title\":\"Renamed Clip\",\"status\":\"review\",\"hook\":\"New hook\",\"notes\":\"New notes\",\"sources\":[{\"path\":\"brief.md\"}],\"ifMatch\":{\"owner\":\"2026-01-01T00:00:00Z\",\"item\":\"$seed_rev\"}}"
+        let patched = dispatch_live(ws, "PATCH", "/api/item?id=$id", [], patch_body)
+        assert patched.status == 200
+        let pbody = base_obj(patched.body)
+        assert base_str(pbody.clone(), "title") == "Renamed Clip"
+        assert base_str(pbody.clone(), "status") == "review"
+        assert base_str(pbody.clone(), "hook") == "New hook"
+        assert base_str(pbody.clone(), "notes") == "New notes"
+        let disk = ws.read_text(rel.clone())?
+        assert disk.contains("customTop")
+        assert disk.contains("keep: yes")
+        assert disk.contains("Keep me")
+        assert disk.contains("nested")
+        assert disk.contains("flag")
+        assert disk.contains("sources")
+        assert disk.contains("Renamed Clip")
+        let new_rev = cutfac.core.text_revision(disk.clone())
+        let revs = base_field(pbody.clone(), "revisions")
+        assert base_str(revs, "item") == new_rev
+        let doc = base_field(pbody.clone(), "doc")
+        assert cutfac.core.pj_has(doc, "customTop")
+        let history = base_field(pbody.clone(), "history")
+        let entries = base_arr(history, "entries")
+        assert entries.len() >= 1
+        let first_entry = base_obj(std.json.encode(entries[0].clone()))
+        assert base_str(first_entry, "kind") == "details"
+
+        // Stale item token refuses without changing bytes.
+        let stale = dispatch_live(
+            ws,
+            "PATCH",
+            "/api/item?id=$id",
+            [],
+            "{\"title\":\"Nope\",\"ifMatch\":{\"owner\":\"2026-01-01T00:00:00Z\",\"item\":\"$seed_rev\"}}",
+        )
+        assert stale.status == 409
+        let stale_obj = base_field(base_obj(stale.body), "stale")
+        assert base_str(stale_obj.clone(), "part") == "item"
+        assert base_str(stale_obj, "current") == new_rev
+        assert ws.read_text(rel.clone())? == disk
+
+        // Stale owner refuses before writing.
+        let owner_stale = dispatch_live(
+            ws,
+            "PATCH",
+            "/api/item?id=$id",
+            [],
+            "{\"title\":\"Nope\",\"ifMatch\":{\"owner\":\"old-owner\",\"item\":\"$new_rev\"}}",
+        )
+        assert owner_stale.status == 409
+        let owner_obj = base_field(base_obj(owner_stale.body), "stale")
+        assert base_str(owner_obj.clone(), "part") == "owner"
+        assert base_str(owner_obj, "current") == "2026-01-01T00:00:00Z"
+        assert ws.read_text(rel.clone())? == disk
+
+        // Invalid input is refused without writing.
+        let bad_status = dispatch_live(
+            ws,
+            "PATCH",
+            "/api/item?id=$id",
+            [],
+            "{\"status\":\"pending\",\"ifMatch\":{\"owner\":\"2026-01-01T00:00:00Z\",\"item\":\"$new_rev\"}}",
+        )
+        assert bad_status.status == 400
+        let empty_title = dispatch_live(
+            ws,
+            "PATCH",
+            "/api/item?id=$id",
+            [],
+            "{\"title\":\"  \",\"ifMatch\":{\"owner\":\"2026-01-01T00:00:00Z\",\"item\":\"$new_rev\"}}",
+        )
+        assert empty_title.status == 400
+        assert ws.read_text(rel)? == disk
+    }
+}
+
+test "history undo, redo, and version honor owners, tokens, and entry expectations" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        let (id, _) = cutfac.core.create_item(ws, "History Clip", "", "", "")?
+        let rel = "items/$id/video.mp4"
+        ws.write_text(rel.clone(), "one")?
+        let v1 = cutfac.core.record_media_unlocked(ws, id.clone(), "video.mp4", "Base", "")?
+        ws.write_text(rel.clone(), "two")?
+        let v2 = cutfac.core.record_media_unlocked(ws, id.clone(), "video.mp4", "Edit", "")?
+        let doc = cutfac.core.get_item(ws, id.clone())?
+        let owner = doc.created.clone()
+
+        let detail0 = base_obj(dispatch_live(ws, "GET", "/api/item?id=$id", [], "").body)
+        let rev0 = base_field(detail0, "revisions")
+        let history_rev = base_str(rev0, "history")
+        assert history_rev != "none"
+
+        // Stale history token refuses and leaves media untouched.
+        let stale = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/undo?id=$id",
+            [],
+            "{\"ifMatch\":{\"owner\":\"$owner\",\"history\":\"wrong\",\"film\":\"none\"}}",
+        )
+        assert stale.status == 409
+        let stale_obj = base_field(base_obj(stale.body), "stale")
+        assert base_str(stale_obj.clone(), "part") == "history"
+        assert base_str(stale_obj, "current") == history_rev
+        assert ws.read_text(rel.clone())? == "two"
+
+        // Stale owner refuses before writing.
+        let wrong_owner = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/undo?id=$id",
+            [],
+            "{\"ifMatch\":{\"owner\":\"wrong\",\"history\":\"$history_rev\"}}",
+        )
+        assert wrong_owner.status == 409
+        assert base_str(base_field(base_obj(wrong_owner.body), "stale"), "part") == "owner"
+        assert ws.read_text(rel.clone())? == "two"
+
+        // Wrong entry expectation refuses without undoing.
+        let wrong_entry = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/undo?id=$id",
+            [],
+            "{\"entry\":\"not-the-entry\",\"ifMatch\":{\"owner\":\"$owner\",\"history\":\"$history_rev\"}}",
+        )
+        assert wrong_entry.status == 409
+        assert base_str(base_field(base_obj(wrong_entry.body), "stale"), "part") == "history"
+        assert ws.read_text(rel.clone())? == "two"
+        assert cutfac.core.load_history_checked(ws, id.clone())?.cursor == 1
+
+        let undone = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/undo?id=$id",
+            [],
+            "{\"ifMatch\":{\"owner\":\"$owner\",\"history\":\"$history_rev\"}}",
+        )
+        assert undone.status == 200
+        assert ws.read_text(rel.clone())? == "one"
+        let udoc = base_obj(undone.body)
+        assert cutfac.core.load_history_checked(ws, id.clone())?.cursor == 0
+        assert base_str(base_field(udoc.clone(), "revisions"), "item") == cutfac.core.text_revision(ws.read_text("items/$id/item.yaml")?)
+
+        let again = dispatch_live(ws, "POST", "/api/item/history/undo?id=$id", [], "{}")
+        assert again.status == 400
+        assert again.body.contains("Nothing to undo")
+
+        let redone = dispatch_live(ws, "POST", "/api/item/history/redo?id=$id", [], "{}")
+        assert redone.status == 200
+        assert ws.read_text(rel.clone())? == "two"
+        assert cutfac.core.load_history_checked(ws, id.clone())?.cursor == 1
+
+        let redo_again = dispatch_live(ws, "POST", "/api/item/history/redo?id=$id", [], "{}")
+        assert redo_again.status == 400
+        assert redo_again.body.contains("Nothing to redo")
+
+        // Restore an older version with a checked write.
+        let detail1 = base_obj(dispatch_live(ws, "GET", "/api/item?id=$id", [], "").body)
+        let hist_rev1 = base_str(base_field(detail1, "revisions"), "history")
+        let stale_version = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/version?id=$id",
+            [],
+            "{\"versionId\":\"${v1.id}\",\"ifMatch\":{\"owner\":\"$owner\",\"history\":\"wrong\"}}",
+        )
+        assert stale_version.status == 409
+        assert ws.read_text(rel.clone())? == "two"
+
+        let restored = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/version?id=$id",
+            [],
+            "{\"versionId\":\"${v1.id}\",\"ifMatch\":{\"owner\":\"$owner\",\"history\":\"$hist_rev1\"}}",
+        )
+        assert restored.status == 200
+        assert ws.read_text(rel.clone())? == "one"
+        let rbody = base_obj(restored.body)
+        let hist_after = base_fields_load(ws, id.clone())
+        assert hist_after.entries.len() >= 2
+        assert hist_after.entries[hist_after.entries.len() - 1].kind == "media"
+        assert hist_after.entries[hist_after.entries.len() - 1].cause == "version"
+        assert cutfac.core.pj_has(rbody, "revisions")
+
+        let missing = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/version?id=$id",
+            [],
+            "{\"versionId\":\"missing-version\"}",
+        )
+        assert missing.status == 404
+        assert ws.read_text(rel.clone())? == "one"
+
+        // PATCH details are undoable with the same checked handler.
+        let detail2 = base_obj(dispatch_live(ws, "GET", "/api/item?id=$id", [], "").body)
+        let current_rev = base_str(base_field(detail2.clone(), "revisions"), "item")
+        let hist_rev2 = base_str(base_field(detail2, "revisions"), "history")
+        let patched = dispatch_live(
+            ws,
+            "PATCH",
+            "/api/item?id=$id",
+            [],
+            "{\"title\":\"Renamed History\",\"ifMatch\":{\"owner\":\"$owner\",\"item\":\"$current_rev\"}}",
+        )
+        assert patched.status == 200
+        assert cutfac.core.get_item(ws, id.clone())?.title == "Renamed History"
+        let after_patch_detail = base_obj(dispatch_live(ws, "GET", "/api/item?id=$id", [], "").body)
+        let hist_after_patch = base_str(base_field(after_patch_detail, "revisions"), "history")
+        let _ = hist_rev2
+        let undo_patch = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/undo?id=$id",
+            [],
+            "{\"ifMatch\":{\"owner\":\"$owner\",\"history\":\"$hist_after_patch\"}}",
+        )
+        assert undo_patch.status == 200
+        assert cutfac.core.get_item(ws, id.clone())?.title == "History Clip"
+        let _ = v2
+    }
+}
+
+priv fn base_fields_load(ws: cutfac.core.Workspace, id: str) -> cutfac.core.HistoryDoc needs { std.sys.Fs } {
+    cutfac.core.load_history_checked(ws, id) ?? cutfac.core.HistoryDoc {}
+}
+
+test "brief GET and PATCH keep the original view shape and validate input" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        let got = dispatch_live(ws, "GET", "/api/brief", [], "")
+        assert got.status == 200
+        let view0 = base_obj(got.body)
+        assert base_str(view0.clone(), "path") == "/studio/brief.md"
+        assert cutfac.core.pj_get_bool(view0.clone(), "exists") == .Some(false)
+        assert cutfac.core.pj_get(view0, "purpose") is .Some(p) && p.is_null()
+
+        let patched = dispatch_live(
+            ws,
+            "PATCH",
+            "/api/brief",
+            [],
+            "{\"purpose\":\"tips\",\"platforms\":[\"tiktok\",\"reels\"],\"body\":\"Quick dinners\"}",
+        )
+        assert patched.status == 200
+        let view1 = base_obj(patched.body)
+        assert base_str(view1.clone(), "purpose") == "tips"
+        assert base_arr(view1.clone(), "platforms").len() == 2
+        assert base_str(view1.clone(), "body") == "Quick dinners"
+        assert ws.read_text("brief.md")?.contains("purpose: tips")
+
+        // Later patch keeps fields it does not name.
+        let second = dispatch_live(ws, "PATCH", "/api/brief", [], "{\"body\":\"Cooking tips\"}")
+        assert second.status == 200
+        let view2 = base_obj(second.body)
+        assert base_str(view2.clone(), "purpose") == "tips"
+        assert base_arr(view2.clone(), "platforms").len() == 2
+        assert base_str(view2, "body") == "Cooking tips"
+
+        let bad_purpose = dispatch_live(ws, "PATCH", "/api/brief", [], "{\"purpose\":\"sales\"}")
+        assert bad_purpose.status == 400
+        assert ws.read_text("brief.md")?.contains("Cooking tips")
+        let bad_platform = dispatch_live(ws, "PATCH", "/api/brief", [], "{\"platforms\":[\"tiktok\",\"myspace\"]}")
+        assert bad_platform.status == 400
+        assert !ws.read_text("brief.md")?.contains("myspace")
+
+        let rev = cutfac.core.text_revision(ws.read_text("brief.md")?)
+        let good = dispatch_live(ws, "PATCH", "/api/brief", [], "{\"body\":\"First\",\"revision\":\"$rev\"}")
+        assert good.status == 200
+        let stale = dispatch_live(ws, "PATCH", "/api/brief", [], "{\"body\":\"Second\",\"revision\":\"$rev\"}")
+        assert stale.status == 409
+        assert ws.read_text("brief.md")?.contains("First")
+        assert !ws.read_text("brief.md")?.contains("Second")
+    }
+}
+
+test "kept videos add, list states, enforce limits, and check revisions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        let (owner, _) = cutfac.core.create_item(ws, "Owner", "", "", "")?
+        let (src, _) = cutfac.core.create_item(ws, "Source", "", "", "")?
+        let owner_created = cutfac.core.get_item(ws, owner.clone())?.created
+        let src_created = cutfac.core.get_item(ws, src.clone())?.created
+
+        let detail0 = base_obj(dispatch_live(ws, "GET", "/api/item?id=$owner", [], "").body)
+        assert base_arr(detail0.clone(), "kept").len() == 0
+        let kept_rev0 = base_str(base_field(detail0, "revisions"), "kept")
+        assert kept_rev0 == "none"
+
+        let add = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"add\":{\"kind\":\"item\",\"item\":{\"id\":\"$src\",\"created\":\"$src_created\"}}}",
+        )
+        assert add.status == 200
+        let after = base_obj(add.body)
+        let kept = base_arr(after.clone(), "kept")
+        assert kept.len() == 1
+        let entry = kept[0].clone()
+        assert base_str(base_field(entry.clone(), "pointer"), "kind") == "item"
+        assert base_str(base_field(base_field(entry.clone(), "pointer"), "item"), "id") == src
+        assert base_str(entry, "state") == "available"
+        let kept_rev1 = base_str(base_field(after, "revisions"), "kept")
+        assert kept_rev1 != "none"
+
+        // Stale kept token or owner refuses without writing.
+        let stale_kept = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"remove\":\"$src\",\"ifMatch\":{\"owner\":\"$owner_created\",\"kept\":\"wrong\"}}",
+        )
+        assert stale_kept.status == 409
+        assert base_str(base_field(base_obj(stale_kept.body), "stale"), "part") == "kept"
+        assert ws.read_text("items/$owner/pointers.json")?.contains(src)
+
+        let stale_owner = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"remove\":\"$src\",\"ifMatch\":{\"owner\":\"other\",\"kept\":\"$kept_rev1\"}}",
+        )
+        assert stale_owner.status == 409
+        assert base_str(base_field(base_obj(stale_owner.body), "stale"), "part") == "owner"
+        assert ws.read_text("items/$owner/pointers.json")?.contains(src)
+
+        // A source whose created timestamp changed is replaced, not silently kept.
+        let (other, _) = cutfac.core.create_item(ws, "Other", "", "", "")?
+        let replaced = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"add\":{\"kind\":\"item\",\"item\":{\"id\":\"$other\",\"created\":\"1999-01-01T00:00:00Z\"}}}",
+        )
+        assert replaced.status == 409
+        assert ws.read_text("items/$owner/pointers.json")?.contains(src)
+
+        // Remove returns the updated detail.
+        let removed = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"remove\":\"$src\",\"ifMatch\":{\"owner\":\"$owner_created\",\"kept\":\"$kept_rev1\"}}",
+        )
+        assert removed.status == 200
+        assert base_arr(base_obj(removed.body), "kept").len() == 0
+
+        // Missing target, self, partial pointers, and unknown changes are refused.
+        let missing = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"add\":{\"kind\":\"item\",\"item\":{\"id\":\"nowhere\"}}}",
+        )
+        assert missing.status == 404
+        let self_add = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"add\":{\"kind\":\"item\",\"item\":{\"id\":\"$owner\"}}}",
+        )
+        assert self_add.status == 400
+        let partial = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"add\":{\"kind\":\"item\",\"item\":{\"id\":\"$other\"},\"part\":{\"kind\":\"whole\"}}}",
+        )
+        assert partial.status == 400
+        let unknown = dispatch_live(ws, "POST", "/api/item/kept?id=$owner", [], "{\"keep\":\"$other\"}")
+        assert unknown.status == 400
+        let scene = "$owner/edits/scenes/abcdef12/1"
+        let on_scene = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$scene",
+            [],
+            "{\"add\":{\"kind\":\"item\",\"item\":{\"id\":\"$other\"}}}",
+        )
+        assert on_scene.status == 400
+        assert !ws.exists("items/$scene/pointers.json")?
+
+        // Reset keeps a canonical empty list and malformed pointers surface an error without hiding detail.
+        ws.write_text("items/$owner/pointers.json", "{ not json")?
+        let damaged = base_obj(dispatch_live(ws, "GET", "/api/item?id=$owner", [], "").body)
+        assert base_arr(damaged.clone(), "kept").len() == 0
+        assert base_str(damaged, "keptError") != ""
+        let reset = dispatch_live(ws, "POST", "/api/item/kept?id=$owner", [], "{\"reset\":true}")
+        assert reset.status == 200
+        assert base_arr(base_obj(reset.body), "kept").len() == 0
+        assert ws.read_text("items/$owner/pointers.json")?.contains("\"kept\":[]")
+    }
+}
+
+test "formats status, learned live shape, and truthful reporting state" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        ws.mkdir("formats/draft")?
+        ws.write_text("formats/draft/format.yaml", "title: Draft Format\ndescription: Demo\n")?
+        let statuses = dispatch_live(ws, "GET", "/api/formats/status", [], "")
+        assert statuses.status == 200
+        let list = base_obj(statuses.body)
+        let items_opt = cutfac.core.pj_array_items(list)
+        assert items_opt.is_some()
+        let items = items_opt ?? []
+        assert items.len() == 1
+        let status = base_obj(std.json.encode(items[0].clone()))
+        assert base_str(status.clone(), "id") == "draft"
+        let check = base_field(status, "check")
+        assert cutfac.core.pj_get_bool(check, "ready") == .Some(false)
+
+        let learned = dispatch_live(ws, "GET", "/api/learned", [], "")
+        assert learned.status == 200
+        let lbody = base_obj(learned.body)
+        assert base_arr(lbody.clone(), "learned").len() == 0
+        let legacy = dispatch_request(ws, "GET", "/api/learned", "")
+        assert legacy.status == 200
+        assert legacy.body == "[]"
+
+        let reports = dispatch_live(ws, "GET", "/api/error-reports", [], "")
+        assert reports.status == 200
+        let rbody = base_obj(reports.body)
+        assert cutfac.core.pj_get_bool(rbody.clone(), "available") == .Some(false)
+        let send = dispatch_live(ws, "POST", "/api/team-feedback", [], "{\"message\":\"hi\"}")
+        assert send.status == 503
+        let logs = dispatch_live(ws, "GET", "/api/team-feedback/logs", [], "")
+        assert logs.status == 200
+        let logs_body = base_obj(logs.body)
+        assert cutfac.core.pj_has(logs_body.clone(), "logs")
+        match cutfac.core.pj_get(logs_body.clone(), "logs") {
+            .Some(v) => assert v.is_null()
+            .None => assert false
+        }
+        assert cutfac.core.pj_get_u64(logs_body, "errors") == .Some(0)
+    }
+}
+
+test "live sample picker forwards form headers and preserves duplicate origins" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        let headers: Vec<(str, str)> = [
+            ("Host", "127.0.0.1:4317"),
+            ("Origin", "http://127.0.0.1:4317"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ]
+        // A blank title reaches localized form validation without installing a sample.
+        let body = "id=playful&lang=ko&title="
+        let invalid = dispatch_live(ws, "POST", "/api/samples/pick", headers, body)
+        assert invalid.status == 400 && invalid.body.contains("lang=\"ko\"")
+        headers.push(("origin", "http://127.0.0.1:4317"))
+        assert dispatch_live(ws, "POST", "/api/samples/pick", headers, body).status == 403
+    }
+}
+
+test "file_allowed blocks hidden, dangerous, escaping, and trial orders paths" {
+    assert file_allowed("items/reel/clip.mp4")
+    assert file_allowed("items/reel/brief.md")
+    assert file_allowed("items/reel/meta.json")
+    assert file_allowed("items/reel/refs/photo.png")
+    assert file_allowed("items/reel/preview.glb")
+    assert !file_allowed("")
+    assert !file_allowed("/etc/passwd")
+    assert !file_allowed("../secret.mp4")
+    assert !file_allowed("items/../secret.mp4")
+    assert !file_allowed("items/.hidden.mp4")
+    assert !file_allowed(".env")
+    assert !file_allowed(".git/config.json")
+    assert !file_allowed("items/reel/item.yaml")
+    assert !file_allowed("items/reel/run.sh")
+    assert !file_allowed("items/reel/index.html")
+    assert !file_allowed("items/reel/app.js")
+    assert !file_allowed("items/reel/style.css")
+    assert !file_allowed("items/reel/vector.svg")
+    assert !file_allowed("orders/abc/plan.json")
+    assert !file_allowed("orders/plan.json")
+    assert !file_allowed("Orders/order.json")
+    assert !file_allowed("items/reel/ORDERS/a.json")
+    assert !file_allowed("items/reel/script.exe")
+    assert !file_allowed("items/reel/.hidden/notes.md")
+    assert !file_allowed("items/reel/clip.mp4\\..\\secret")
+}
+
+test "live /files returns file_rel without materializing bytes and refuses private files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        ws.mkdir("items/reel")?
+        let payload: Vec<u8> = [0, 255, 254, 65, 66]
+        ws.write_bytes("items/reel/clip.mp4", payload.clone())?
+        ws.write_text("items/reel/notes.md", "# Notes\n")?
+        ws.write_text("items/reel/private.yaml", "secret: yes\n")?
+        ws.write_text("items/reel/index.html", "<script>x</script>\n")?
+        ws.write_text(".env", "SECRET=1\n")?
+        ws.mkdir("orders/order-1")?
+        ws.write_text("orders/order-1/plan.json", "{}")?
+        ws.mkdir("Orders/order-2")?
+        ws.write_text("Orders/order-2/plan.json", "{}")?
+        ws.write_text("orders.json", "{}")? // allowed extension json at root is not under orders/
+
+        let live = dispatch_live(ws, "GET", "/files/items/reel/clip.mp4", [], "")
+        assert live.status == 200
+        assert live.content_type == "video/mp4"
+        assert live.file_rel == "items/reel/clip.mp4"
+        assert live.body_bytes.is_empty()
+        assert live.body.is_empty()
+
+        let md = dispatch_live(ws, "GET", "/files/items/reel/notes.md", [], "")
+        assert md.status == 200
+        assert md.file_rel == "items/reel/notes.md"
+        assert md.content_type == "text/markdown; charset=utf-8"
+
+        assert dispatch_live(ws, "GET", "/files/items/reel/missing.mp4", [], "").status == 404
+        assert dispatch_live(ws, "GET", "/files/items/reel/private.yaml", [], "").status == 403
+        assert dispatch_live(ws, "GET", "/files/items/reel/index.html", [], "").status == 403
+        assert dispatch_live(ws, "GET", "/files/.env", [], "").status == 403
+        assert dispatch_live(ws, "GET", "/files/orders/order-1/plan.json", [], "").status == 403
+        assert dispatch_live(ws, "GET", "/files/Orders/order-2/plan.json", [], "").status == 403
+        assert dispatch_live(ws, "GET", "/files/..%2Fsecret", [], "").status == 403
+        assert dispatch_live(ws, "GET", "/files/items/reel", [], "").status == 404
+
+        // Legacy dispatch still materializes safe bytes and byte ranges.
+        let legacy = dispatch_request(ws, "GET", "/files/items/reel/clip.mp4", "")
+        assert legacy.status == 200
+        assert legacy.body_bytes == payload
+        assert legacy.file_rel == ""
+        let ranged = dispatch_request_with_headers(
+            ws,
+            "GET",
+            "/files/items/reel/clip.mp4",
+            [("Range", "bytes=1-3")],
+            "",
+        )
+        assert ranged.status == 206
+        assert ranged.body_bytes.len() == 3
+        assert ranged.body_bytes[0] == 255
+        assert ranged.body_bytes[2] == 65
+        assert ranged.extra_headers.contains(("Content-Range", "bytes 1-3/5"))
+    }
+}
+
+test "history and kept mutations fail closed while a run is queued or run state is unreadable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        let (owner, _) = cutfac.core.create_item(ws, "Owner", "", "", "")?
+        let (src, _) = cutfac.core.create_item(ws, "Source", "", "", "")?
+        ws.write_text("items/$owner/video.mp4", "one")?
+        let v1 = cutfac.core.record_media_unlocked(ws, owner.clone(), "video.mp4", "Base", "")?
+        ws.write_text("items/$owner/video.mp4", "two")?
+        let _v2 = cutfac.core.record_media_unlocked(ws, owner.clone(), "video.mp4", "Edit", "")?
+
+        let run = cutfac.core.queue_run(
+            ws,
+            cutfac.core.RunRequest {
+                item: owner.clone(),
+                prompt: "Edit",
+                agent: .Claude,
+            },
+        )?
+        assert run.status == "queued"
+
+        let undo_blocked = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/undo?id=$owner",
+            [],
+            "{}",
+        )
+        assert undo_blocked.status == 409
+        assert ws.read_text("items/$owner/video.mp4")? == "two"
+
+        let kept_blocked = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"add\":{\"kind\":\"item\",\"item\":{\"id\":\"$src\"}}}",
+        )
+        assert kept_blocked.status == 409
+        assert !ws.exists("items/$owner/pointers.json")?
+
+        // Cancelling the queued run lets the same undo proceed.
+        cutfac.core.cancel_run(ws, owner.clone(), run.id.clone())?
+        let undo_ok = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/undo?id=$owner",
+            [],
+            "{}",
+        )
+        assert undo_ok.status == 200
+        assert ws.read_text("items/$owner/video.mp4")? == "one"
+
+        // An unreadable run store also fails closed for history and kept writes.
+        ws.write_text(".cutfac/runs.json", "{not json")?
+        let corrupt_undo = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/history/redo?id=$owner",
+            [],
+            "{}",
+        )
+        assert corrupt_undo.status == 409
+        assert ws.read_text("items/$owner/video.mp4")? == "one"
+        let corrupt_kept = dispatch_live(
+            ws,
+            "POST",
+            "/api/item/kept?id=$owner",
+            [],
+            "{\"add\":{\"kind\":\"item\",\"item\":{\"id\":\"$src\"}}}",
+        )
+        assert corrupt_kept.status == 409
+        assert !ws.exists("items/$owner/pointers.json")?
+        let _ = v1
+    }
+}
+
+test "live POST /api/items returns 200 while legacy dispatch keeps 201" {
+    // MemFs isolates workspace and desktop profile paths; no real host settings are read.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = base_ws()?
+        let legacy = dispatch_request(ws, "POST", "/api/items", "{\"title\":\"Legacy Clip\"}")
+        assert legacy.status == 201
+        let live = dispatch_live(ws, "POST", "/api/items", [], "{\"title\":\"Live Clip\"}")
+        assert live.status == 200
+        let live_body = base_obj(live.body)
+        assert base_str(live_body.clone(), "title") == "Live Clip"
+        assert base_str(live_body.clone(), "status") == "drafting"
+        let legacy_body = base_obj(legacy.body)
+        assert base_str(legacy_body.clone(), "title") == "Legacy Clip"
+        let live_id = base_str(live_body.clone(), "id")
+        let legacy_id = base_str(legacy_body.clone(), "id")
+        let live_rev = cutfac.core.text_revision(ws.read_text("items/$live_id/item.yaml")?)
+        let legacy_rev = cutfac.core.text_revision(ws.read_text("items/$legacy_id/item.yaml")?)
+        assert base_str(base_field(live_body, "revisions"), "item") == live_rev
+        assert base_str(base_field(legacy_body, "revisions"), "item") == legacy_rev
+
+        let blank = dispatch_live(ws, "POST", "/api/items", [], "{\"title\":\"   \"}")
+        assert blank.status == 400
+        let malformed = dispatch_live(ws, "POST", "/api/items", [], "{")
+        assert malformed.status == 400
+    }
+}

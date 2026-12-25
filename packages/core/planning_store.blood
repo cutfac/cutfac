@@ -1,0 +1,285 @@
+namespace cutfac.core
+
+pub fn planning_file_rel(ws: Workspace, item_id: str) -> str {
+    let items_dir = ws.config.paths.items
+    "$items_dir/$item_id/planning.json"
+}
+
+pub fn planning_item_created(ws: Workspace, item_id: str) -> str needs { std.sys.Fs } {
+    let item = get_item(ws, item_id) ?? ItemDoc { title: "" }
+    item.created
+}
+
+pub fn is_planning_book(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    if pj_has(v, "version") || pj_has(v, "versions") || pj_has(v, "drafts") || pj_has(v, "current") {
+        return true
+    }
+    if v.get_view("canvas") is .Some(canvas) { return canvas.is_object() }
+    false
+}
+
+pub fn parse_planning_book(raw: str) -> Option<std.json.Value> {
+    let parsed = std.json.Value.parse(raw) ?? .Null
+    if is_planning_book(parsed) { .Some(parsed) } else { .None }
+}
+
+struct PlanningRead {
+    book: std.json.Value
+    token: str
+    exists: bool
+}
+
+/// One read path for native and JSON clients. A damaged file is never an empty plan.
+fn planning_read(ws: Workspace, item_id: str, item: ItemDoc) -> PlanningRead
+    needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let raw = try {
+        ws.read_text(planning_file_rel(ws, item_id))?
+    } catch {
+        WorkspaceError.NotFound { .. } => return PlanningRead {
+            book: planning_prior_planning(item)
+            token: "derived:${text_revision(item.raw_yaml)}"
+            exists: false
+        }
+        _ => ?
+    }
+    let parsed = std.json.Value.parse(raw) ?? .Null
+    let main = is_planning_book(parsed)
+    let book = if main {
+        planning_validate_book(parsed, item.created)?
+        parsed
+    } else {
+        // Pre-book native files contain an array-valued canvas. Retain extensions,
+        // but do not let default-valued PlanningDoc fields accept arbitrary objects.
+        let .Some(rev) = pj_get_u64(parsed, "rev") else { fail .Conflict { message: PLAN_UNREADABLE } }
+        let .Some(canvas) = pj_get(parsed, "canvas") else { fail .Conflict { message: PLAN_UNREADABLE } }
+        if !canvas.is_array() || !pj_has(parsed, "cuts") || pj_has(parsed, "created") || pj_has(parsed, "revision") {
+            fail .Conflict { message: PLAN_UNREADABLE }
+        }
+        let old = pj_remove(pj_remove(parsed, "rev"), "canvas")
+        let prior = pj_merge_object(old, planning_prior_planning(item))
+        let legacy = planning_set_revision(pj_set(prior, "canvas", pj_obj1("items", canvas)), rev)
+        planning_validate_book(legacy, item.created)?
+        legacy
+    }
+    // Older native saves put cuts beside an empty version list. Upgrade in memory
+    // before *any* change, so even a canvas-only write cannot wipe those cuts.
+    if (!main || planning_shown_board_id(book).is_empty()) && pj_has(book, "cuts") {
+        let cuts = try {
+            std.json.decode<Vec<StoryCut>>(std.json.encode(pj_get(book, "cuts") ?? .Null))?
+        } catch {
+            std.json.Bad { .. } => fail .Conflict { message: PLAN_UNREADABLE }
+        }
+        if !cuts.is_empty() {
+            book = native_write_cuts(book, item, cuts)?
+            planning_validate_book(book, item.created)?
+        }
+    }
+    PlanningRead { book, token: text_revision(raw), exists: true }
+}
+
+const PLAN_UNREADABLE: str = "Cannot read planning.json. Your plan has not been overwritten."
+
+priv fn native_owner(ws: Workspace, item_id: str, item: ItemDoc) -> str {
+    // Two items can share a creation timestamp, and even identical book bytes.
+    text_revision("${ws.root}\n${planning_file_rel(ws, item_id)}\n${item.created}")
+}
+
+// An old board may omit shot ids. Use the same collision-free projection on
+// read and write so editing an unnamed shot retains its drawing and metadata.
+priv fn native_numbered_shots(shots: std.json.Value) -> std.json.Value {
+    for i in 0..shots.len() {
+        if shots.at_view(i) is .Some(shot) && shot.get_view("id").is_none() {
+            let numbered = planning_identify_shots(pj_obj1("shots", shots), "cut", .None)
+            return pj_get(numbered, "shots") ?? pj_empty_list()
+        }
+    }
+    shots.clone()
+}
+
+priv fn native_cuts(book: std.json.Value) -> Vec<StoryCut> {
+    let cuts: Vec<StoryCut> = []
+    let .Some(shots) = planning_board_shots(book) else { return cuts }
+    for shot in (pj_array_items(native_numbered_shots(shots)) ?? []) {
+        cuts.push(StoryCut {
+            id: pj_get_str(shot, "id") ?? ""
+            seconds: pj_get_f64(shot, "seconds") ?? 0.0
+            line: pj_get_str(shot, "line") ?? ""
+            visual: pj_get_str(shot, "visual") ?? ""
+        })
+    }
+    cuts
+}
+
+priv fn native_canvas_item(item: std.json.Value) -> CanvasItem {
+    let kind = pj_get_str(item, "kind") ?? ""
+    let note = kind == "note"
+    CanvasItem {
+        id: pj_get_str(item, "id") ?? ""
+        kind
+        x: pj_get_f64(item, "x") ?? 0.0
+        y: pj_get_f64(item, "y") ?? 0.0
+        w: pj_get_f64(item, "w") ?? (if note { 240.0 } else { 0.0 })
+        h: pj_get_f64(item, "h") ?? (if note { 176.0 } else { 0.0 })
+        text: pj_get_str(item, "text") ?? ""
+        rev: pj_get_u64(item, "rev") ?? 0
+    }
+}
+
+priv fn native_read(ws: Workspace, item_id: str) -> PlanningDoc needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let item = get_item(ws, item_id)?
+    let read = planning_read(ws, item_id, item)?
+    let canvas: Vec<CanvasItem> = []
+    for entry in (pj_array_items(planning_effective_canvas_items(read.book)) ?? []) {
+        canvas.push(native_canvas_item(entry))
+    }
+    PlanningDoc {
+        rev: planning_book_revision(read.book)
+        cuts: native_cuts(read.book)
+        canvas
+        read_owner: native_owner(ws, item_id, item)
+        read_token: read.token
+    }
+}
+
+/// Native editing works on the visible draft, not the immutable result it came from.
+pub fn load_planning(ws: Workspace, item_id: str) -> PlanningDoc needs { std.sys.Fs } {
+    if !film_item_ok(item_id) { return PlanningDoc {} }
+    native_read(ws, item_id) ?? PlanningDoc {}
+}
+
+/// Patch only fields the native client can actually edit. In particular a note
+/// without explicit dimensions must not acquire them on a cut-only save.
+priv fn native_write_canvas(book: std.json.Value, canvas: Vec<CanvasItem>) -> std.json.Value fails { PlanningError } {
+    let old_canvas = cv_canvas_of(book)
+    let old_items = pj_get(old_canvas, "items") ?? pj_empty_list()
+    let items: Vec<std.json.Value> = []
+    for entry in canvas {
+        if !entry.x.is_finite() || !entry.y.is_finite() || !entry.w.is_finite() || !entry.h.is_finite() {
+            fail .Conflict { message: "Canvas coordinates must be finite." }
+        }
+        let old = pj_list_find(old_items, "id", entry.id)
+        if old is .Some(saved) {
+            let prior = native_canvas_item(saved)
+            if prior.kind != entry.kind { fail .Conflict { message: PLAN_CONFLICT } }
+            let changed = saved.clone()
+            if prior.x != entry.x { changed = pj_set(changed, "x", pj_f64(entry.x)) }
+            if prior.y != entry.y { changed = pj_set(changed, "y", pj_f64(entry.y)) }
+            if prior.w != entry.w { changed = pj_set(changed, "w", pj_f64(entry.w)) }
+            if prior.h != entry.h { changed = pj_set(changed, "h", pj_f64(entry.h)) }
+            if prior.text != entry.text { changed = pj_set(changed, "text", pj_str(entry.text)) }
+            items.push(changed)
+        } else {
+            let added = std.json.Value.parse(std.json.encode(entry)) ?? .Null
+            items.push(pj_remove(added, "rev"))
+        }
+    }
+    let next = pj_list(items)
+    if !pj_has(book, "canvas") && cvj_deep_eq(old_items, next) { return book.clone() }
+    pj_set(book, "canvas", pj_set(old_canvas, "items", next))
+}
+
+priv fn native_shots(cuts: Vec<StoryCut>, old: std.json.Value, first: bool) -> std.json.Value fails { PlanningError } {
+    let shots: Vec<std.json.Value> = []
+    for cut in cuts {
+        if !cut.seconds.is_finite() { fail .Conflict { message: "Shot seconds must be finite." } }
+        let shot = pj_list_find(old, "id", cut.id) ?? pj_null()
+        if !pj_has(shot, "sketch") { shot = pj_set(shot, "sketch", pj_str("")) }
+        if !pj_has(shot, "purpose") { shot = pj_set(shot, "purpose", pj_str("")) }
+        shot = pj_set(shot, "id", pj_str(cut.id))
+        shot = pj_set(shot, "seconds", pj_f64(cut.seconds))
+        shot = pj_set(shot, "line", pj_str(cut.line))
+        let visual = if first && cut.visual.trim().is_empty() {
+            if cut.line.trim().is_empty() { cut.id.clone() } else { cut.line.clone() }
+        } else {
+            cut.visual.clone()
+        }
+        shots.push(pj_set(shot, "visual", pj_str(visual)))
+    }
+    pj_list(shots)
+}
+
+priv fn native_write_cuts(book: std.json.Value, item: ItemDoc, cuts: Vec<StoryCut>) -> std.json.Value fails { PlanningError } {
+    if cuts.is_empty() { fail .Conflict { message: "A storyboard needs at least one cut." } }
+    let base = planning_shown_board_id(book)
+    if base.is_empty() {
+        let id = fresh_key(book, "studio:${item.created}:${planning_book_revision(book)}")
+        let title = if item.title.trim().is_empty() { "Storyboard" } else { item.title.clone() }
+        let header = pj_obj2("title", pj_str(title), "why", pj_str("Manual storyboard"))
+        let old = pj_get(book, "cuts") ?? pj_empty_list()
+        let shots = native_shots(cuts, old, true)?
+        let plan = planning_identify_shots(pj_set(header, "shots", shots), id, .None)
+        let version = std.json.object()
+        version.push("id", pj_str(id))
+        version.push("feedbackId", pj_str("studio"))
+        version.push("manual", pj_bool(true))
+        version.push("origin", pj_str("edit"))
+        version.push("index", pj_u64(0))
+        version.push("at", pj_str(item.created))
+        version.push("value", pj_obj2("kind", pj_str("board"), "plan", plan))
+        let versions = pj_get(book, "versions") ?? pj_empty_list()
+        let next = pj_set(book, "versions", pj_list_append(versions, version.finish()))
+        return pj_set(next, "current", pj_str(id))
+    }
+    let .Some(value) = planning_board_value(book, base) else { fail .Conflict { message: PLAN_CONFLICT } }
+    let .Some(plan) = pj_get(value, "plan") else { fail .Conflict { message: PLAN_CONFLICT } }
+    let old = pj_get(plan, "shots") ?? pj_empty_list()
+    let shots = native_shots(cuts, native_numbered_shots(old), false)?
+    let expected = if find_draft(book, base) is .Some(draft) {
+        pj_get(draft, "token") ?? pj_null()
+    } else { pj_null() }
+    let change = std.json.object()
+    change.push("kind", pj_str("draft"))
+    change.push("base", pj_str(base))
+    change.push("expected", expected)
+    change.push("value", pj_set(value, "plan", pj_set(plan, "shots", shots)))
+    planning_apply_change(book, change.finish(), item.created, planning_book_revision(book))?
+}
+
+priv fn native_save_locked(ws: Workspace, item_id: str, doc: PlanningDoc) -> u64
+    needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let item = get_item(ws, item_id)?
+    let read = planning_read(ws, item_id, item)?
+    let legacy_create = doc.read_owner.is_empty() && doc.read_token.is_empty() &&
+        !read.exists && sj_book_versions(read.book).is_empty()
+    if !legacy_create && (doc.read_owner != native_owner(ws, item_id, item) || doc.read_token != read.token) {
+        fail .Conflict { message: PLAN_CONFLICT }
+    }
+    // A legacy import can seed an absent file with its existing native revision.
+    // Once loaded, only the stored revision can advance, irrespective of doc.rev.
+    let stamp = planning_next_revision(planning_book_revision(read.book))?
+    if legacy_create && doc.rev > stamp {
+        if doc.rev >= PLANNING_REVISION_MAX { fail .Conflict { message: "Invalid planning revision." } }
+        stamp = doc.rev
+    }
+    let next = native_write_canvas(read.book, doc.canvas)?
+    if legacy_create && !pj_has(next, "canvas") {
+        // An explicit empty legacy canvas must stay empty, not gain a synthetic row.
+        next = pj_set(next, "canvas", pj_obj1("items", pj_empty_list()))
+    }
+    if doc.cuts != native_cuts(read.book) {
+        next = native_write_cuts(next, item, doc.cuts)?
+    }
+    if !pj_has(next, "cuts") { next = pj_set(next, "cuts", pj_empty_list()) }
+    let saved = planning_prepare_write(read.book, next, stamp, item.created)?
+    ws.write_text(planning_file_rel(ws, item_id), std.json.encode(saved))?
+    stamp
+}
+
+/// Compare the exact original read and publish a single validated book under the edit lock.
+pub fn save_planning(ws: Workspace, item_id: str, doc: PlanningDoc) -> u64
+    needs { std.sys.Fs } fails { WorkspaceError } {
+    if !film_item_ok(item_id) { fail .PathEscape { path: item_id.clone() } }
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    try {
+        native_save_locked(ws, item_id, doc)?
+    } catch {
+        PlanningError.Conflict { message } => fail .InvalidConfig { message }
+        PlanningError.CanvasFull { limit } => fail .InvalidConfig { message: "A canvas holds at most $limit items." }
+        PlanningError.ItemNotFound { id } => fail .InvalidConfig { message: "Canvas item not found: $id" }
+        PlanningError.OutOfSelection { id } => fail .InvalidConfig { message: "Canvas item is outside the selection: $id" }
+        PlanningError.CannotRemoveRow { id } => fail .InvalidConfig { message: "Cannot remove storyboard row: $id" }
+        _ => ?
+    }
+}

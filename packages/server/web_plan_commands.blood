@@ -1,0 +1,450 @@
+namespace cutfac.server
+
+// Revision-checked storyboard, draft and canvas changes.
+
+priv const WP_MAX_NOTE_CHARS: u64 = 4000
+
+priv fn wp_plan_apply(ws: cutfac.core.Workspace, id: str, request: str) -> u16 needs { std.sys.Fs } {
+    try {
+        let _ = cutfac.core.planning_json(ws, id, request)?
+        0
+    } catch {
+        cutfac.core.PlanningError.Conflict { .. } => 409
+        cutfac.core.PlanningError.ItemNotFound { .. } |
+        cutfac.core.WorkspaceError.NotFound { .. } => 404
+        cutfac.core.WorkspaceError.Io { .. } => 500
+        cutfac.core.PlanningError.CanvasFull { .. } |
+        cutfac.core.PlanningError.OutOfSelection { .. } |
+        cutfac.core.PlanningError.CannotRemoveRow { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => 400
+    }
+}
+
+priv fn wp_save_plan(
+    ws: cutfac.core.Workspace,
+    id: str,
+    tab: str,
+    ko: bool,
+    request: str,
+) -> HttpReply needs { std.sys.Fs, WebAdmission } {
+    if web_admit(ws, id, ko) is .Some(err) { return err }
+    let code = wp_plan_apply(ws, id, request)
+    if code != 0 { return wp_plan_error(ko, code) }
+    web_redirect(wp_tab_url(id, tab, ko))
+}
+
+priv fn wp_next_note_y(book: WpBook) -> f64 {
+    let bottom: f64 = 0.0
+    let found = false
+    let i: u64 = 0
+    while i < book.nodes.len() {
+        let n = book.nodes[i]
+        let y = wp_coord(n.y) + wp_node_h(n)
+        if !found || y > bottom {
+            bottom = y
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        return 0.0
+    }
+    let next = bottom + 40.0
+    if next > 50000.0 {
+        50000.0
+    } else {
+        next
+    }
+}
+
+priv fn wp_next_note_id(book: WpBook) -> str {
+    let n: u64 = 1
+    let candidate = "note-1"
+    while true {
+        let taken = false
+        let i: u64 = 0
+        while i < book.nodes.len() {
+            if book.nodes[i].id == candidate {
+                taken = true
+                break
+            }
+            i += 1
+        }
+        if !taken {
+            return candidate
+        }
+        n += 1
+        candidate = "note-$n"
+    }
+    "note-1"
+}
+
+priv fn wp_plan_note_request(revision: str, note_id: str, text: str, y: f64) -> str {
+    let item = std.json.object()
+    item.push("id", wp_sv(note_id))
+    item.push("kind", wp_sv("note"))
+    item.push("x", wp_uv(0))
+    item.push("y", wp_fv(y))
+    item.push("w", wp_uv(240))
+    item.push("h", wp_uv(176))
+    item.push("text", wp_sv(text))
+    let op = std.json.object()
+    op.push("op", wp_sv("add"))
+    op.push("item", item.finish())
+    let change = std.json.object()
+    change.push("kind", wp_sv("canvas"))
+    change.push("ops", wp_list([op.finish()]))
+    let req = std.json.object()
+    req.push("revision", wp_sv(revision))
+    req.push("change", change.finish())
+    std.json.encode(req.finish())
+}
+
+priv fn wp_story_shot_id(shot_id: str, index: u64, used: Vec<str>) -> str {
+    if !shot_id.is_empty() && shot_id.len() <= 256 && !wp_list_has(used, shot_id) {
+        return shot_id.clone()
+    }
+    let candidate = "shot-${index + 1}"
+    let n: u64 = 2
+    while wp_list_has(used, candidate) {
+        candidate = "shot-${index + 1}-$n"
+        n += 1
+    }
+    candidate
+}
+
+priv fn wp_story_shot_value(id: str, seconds: f64, visual: str, line: str, purpose: str) -> std.json.Value {
+    let secs = seconds
+    if secs <= 0.0 {
+        secs = 1.0
+    } else if secs > 3600.0 {
+        secs = 3600.0
+    }
+    let vis = visual.trim().clone()
+    if vis.is_empty() {
+        vis = line.trim().clone()
+    }
+    if vis.is_empty() {
+        vis = "Shot"
+    }
+    let shot = std.json.object()
+    shot.push("id", wp_sv(id))
+    shot.push("seconds", wp_fv(secs))
+    shot.push("sketch", wp_sv(""))
+    shot.push("drawing", wp_sv(""))
+    shot.push("visual", wp_sv(vis))
+    shot.push("line", wp_sv(line))
+    shot.push("purpose", wp_sv(purpose))
+    shot.finish()
+}
+
+priv fn wp_unique_version_id(versions: Vec<std.json.Value>) -> str {
+    let n: u64 = 1
+    let candidate = "v1"
+    while true {
+        let used = false
+        let i: u64 = 0
+        while i < versions.len() {
+            if wp_jstr(versions[i], "id") == candidate {
+                used = true
+                break
+            }
+            i += 1
+        }
+        if !used {
+            return candidate
+        }
+        n += 1
+        candidate = "v$n"
+    }
+    "v1"
+}
+
+priv fn wp_legacy_cut_value(raw: std.json.Value, index: u64) -> std.json.Value {
+    let shot = raw.clone()
+    if raw.get_view("id") is .None {
+        shot = cutfac.core.fm_set(shot, "id", wp_sv("cut-${index + 1}"))
+    }
+    if raw.get_view("seconds") is .None {
+        shot = cutfac.core.fm_set(shot, "seconds", wp_fv(wp_jf64(raw, "duration")))
+    }
+    let raw_visual = wp_jstr(raw, "visual")
+    if raw_visual.trim().is_empty() {
+        let raw_line = wp_jstr(raw, "line")
+        let vis = if raw_line.trim().is_empty() {
+            "Shot"
+        } else {
+            raw_line
+        }
+        shot = cutfac.core.fm_set(shot, "visual", wp_sv(vis))
+    }
+    shot
+}
+
+priv struct WpFirstCut {
+    title: str
+    why: str
+    visual: str
+    line: str
+    purpose: str
+    seconds: f64
+}
+
+priv fn wp_plan_first_request(
+    revision: str,
+    existing_book: Option<std.json.Value>,
+    legacy_raw: Vec<std.json.Value>,
+    first: WpFirstCut,
+    at_iso: str,
+) -> Result<str, HttpReply> {
+    let book = match existing_book {
+        .Some(b) => if b.is_object() { b } else { wp_empty_obj() },
+        .None => wp_empty_obj(),
+    }
+    let existing_versions: Vec<std.json.Value> = []
+    if book.get_view("versions") is .Some(vlist) {
+        existing_versions = wp_list_items_copy(vlist)
+    }
+    let version_id = wp_unique_version_id(existing_versions)
+    let used: Vec<str> = []
+    let shot_values: Vec<std.json.Value> = []
+    let li: u64 = 0
+    while li < legacy_raw.len() {
+        if !legacy_raw[li].is_object() {
+            return .Err(web_error(false, 409, "Existing saved cuts cannot be represented as a storyboard.", "기존에 저장된 컷을 스토리보드로 바꿀 수 없습니다."))
+        }
+        let legacy_shot = wp_legacy_cut_value(legacy_raw[li], li)
+        used.push(wp_jstr(legacy_shot, "id"))
+        shot_values.push(legacy_shot)
+        li += 1
+    }
+    let new_index = legacy_raw.len()
+    let suggested = "s${new_index + 1}"
+    let new_id = wp_story_shot_id(suggested, new_index, used)
+    shot_values.push(wp_story_shot_value(new_id, first.seconds, first.visual, first.line, first.purpose))
+    let plan = std.json.object()
+    plan.push("title", wp_sv(first.title))
+    plan.push("why", wp_sv(first.why))
+    plan.push("shots", wp_list(shot_values))
+    let value = std.json.object()
+    value.push("kind", wp_sv("board"))
+    value.push("plan", plan.finish())
+    let version = std.json.object()
+    version.push("id", wp_sv(version_id))
+    version.push("feedbackId", wp_sv("manual"))
+    version.push("index", wp_uv(0))
+    version.push("at", wp_sv(at_iso))
+    version.push("manual", wp_bv(true))
+    version.push("origin", wp_sv("edit"))
+    version.push("value", value.finish())
+    existing_versions.push(version.finish())
+    let next_book = cutfac.core.fm_set(book, "version", wp_uv(1))
+    next_book = cutfac.core.fm_set(next_book, "current", wp_sv(version_id))
+    next_book = cutfac.core.fm_set(next_book, "versions", wp_list(existing_versions))
+    if book.get_view("drafts") is .None {
+        next_book = cutfac.core.fm_set(next_book, "drafts", wp_list([]))
+    }
+    let req = std.json.object()
+    req.push("revision", wp_sv(revision))
+    req.push("planning", next_book)
+    .Ok(std.json.encode(req.finish()))
+}
+
+priv fn wp_post_plan(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let tab = match wp_tab_value(p, "plan") {
+        .Some(t) => t
+        .None => return web_error(ko, 400, "Invalid tab.", "잘못된 탭입니다."),
+    }
+    let id = web_get(p, "id")
+    let op = web_get(p, "op").trim().clone()
+    let revision = web_get(p, "revision")
+    if !wp_token_ok(revision, 512) {
+        return wp_missing_revision(ko)
+    }
+    let .Some(root) = wp_plan_read(ws, id) else {
+        return web_error(ko, 400, "The plan could not be read, so nothing was changed.", "기획을 읽지 못해 아무것도 바꾸지 않았습니다.")
+    }
+    let live_rev = wp_jstr(root, "revision")
+    if live_rev.is_empty() || revision != live_rev {
+        return wp_stale_plan_error(ko)
+    }
+    let book = wp_book_from(root)
+
+    if op == "first" {
+        let allowed: Vec<str> = [
+            "action", "id", "lang", "tab", "op", "revision", "title", "why", "visual", "line", "purpose", "seconds",
+        ]
+        if !wp_only_keys(p, allowed) {
+            return wp_unexpected_field(ko)
+        }
+        if wp_has_board_version(book) {
+            return web_error(ko, 409, "The plan already has a storyboard version. Reload before adding another.", "기획에 이미 스토리보드 버전이 있습니다. 새로 추가하려면 먼저 다시 불러오세요.")
+        }
+        let title = wp_clean_line(web_get(p, "title"), 200) ?? ""
+        if title.is_empty() {
+            return web_error(ko, 400, "Enter a title for the storyboard.", "스토리보드 제목을 입력하세요.")
+        }
+        let visual = wp_clean_line(web_get(p, "visual"), 500) ?? ""
+        if visual.is_empty() {
+            return web_error(ko, 400, "Describe what the first shot shows.", "첫 컷에 보이는 장면을 설명하세요.")
+        }
+        let why = wp_clean_line(web_get(p, "why"), 2000) ?? ""
+        if why.is_empty() {
+            why = title.clone()
+        }
+        let line = match wp_clean_multiline(web_get(p, "line"), 1000) {
+            .Some(v) => v
+            .None => return web_error(ko, 400, "The line is too long or has characters that are not allowed. Use up to 1,000 characters.", "대사가 너무 길거나 허용되지 않는 문자가 있습니다. 1,000자 이내로 입력하세요."),
+        }
+        let purpose = match wp_clean_line(web_get(p, "purpose"), 500) {
+            .Some(v) => v
+            .None => return web_error(ko, 400, "The purpose is too long or has characters that are not allowed.", "역할이 너무 길거나 허용되지 않는 문자가 있습니다."),
+        }
+        let .Some(seconds) = wp_parse_f64(web_get(p, "seconds")) else {
+            return web_error(ko, 400, "Enter the shot length in seconds.", "컷 길이를 초 단위 숫자로 입력하세요.")
+        }
+        if seconds < 0.01 || seconds > 3600.0 {
+            return web_error(ko, 400, "The shot length must be between 0.01 and 3,600 seconds.", "컷 길이는 0.01초에서 3,600초 사이여야 합니다.")
+        }
+        let legacy_raw = book.legacy_cut_values
+        if book.legacy_cuts_present && legacy_raw.is_empty() {
+            return web_error(ko, 409, "Existing saved cuts cannot be represented as a storyboard, so nothing was changed.", "기존에 저장된 컷을 스토리보드로 바꿀 수 없어 아무것도 바꾸지 않았습니다.")
+        }
+        if legacy_raw.len() + 1 > cutfac.core.ADOPT_MAX_SHOTS {
+            return web_error(ko, 400, "This plan already has too many cuts to add another storyboard stop. Use the chat to trim the plan first.", "이 기획에는 이미 컷이 너무 많아 새 스토리보드 컷을 더할 수 없습니다. 먼저 채팅에서 기획을 줄이세요.")
+        }
+        let legacy_ids: Vec<str> = []
+        let li: u64 = 0
+        while li < legacy_raw.len() {
+            let cut = legacy_raw[li]
+            let cut_id = if cut.get_view("id").is_some() { wp_jstr(cut, "id") } else { "cut-${li + 1}" }
+            let invalid_id = cut_id.is_empty() || cut_id.len() > 256 || wp_list_has(legacy_ids, cut_id)
+            let duration = if cut.get_view("seconds").is_some() { wp_jf64(cut, "seconds") } else { wp_jf64(cut, "duration") }
+            if !cut.is_object() || invalid_id || duration <= 0.0 || duration > 3600.0 {
+                return web_error(ko, 409, "Existing saved cuts cannot be represented as a storyboard, so nothing was changed.", "기존에 저장된 컷을 스토리보드로 바꿀 수 없어 아무것도 바꾸지 않았습니다.")
+            }
+            legacy_ids.push(cut_id)
+            li += 1
+        }
+        let at_iso = cutfac.core.persistence_now_iso()
+        let existing_book = wp_jval(root, "planning")
+        let first = WpFirstCut { title, why, visual, line, purpose, seconds }
+        let request = match wp_plan_first_request(revision, existing_book, legacy_raw, first, at_iso) {
+            .Ok(v) => v
+            .Err(reply) => return reply,
+        }
+        return wp_save_plan(ws, id, tab, ko, request)
+    }
+
+    if wp_fail_closed_legacy_cuts(book, ko) {
+        return web_error(ko, 409, "This plan has saved cuts but no storyboard version. Create the first storyboard version first so those cuts are kept before changing the plan.", "이 기획에는 저장된 컷이 있지만 스토리보드 버전이 없습니다. 컷을 보존하도록 먼저 첫 스토리보드 버전을 만든 뒤 기획을 바꾸세요.")
+    }
+
+    if op == "note" {
+        let allowed: Vec<str> = ["action", "id", "lang", "tab", "op", "revision", "text"]
+        if !wp_only_keys(p, allowed) {
+            return wp_unexpected_field(ko)
+        }
+        if !web_has(p, "text") {
+            return web_error(ko, 400, "Enter a note before adding it.", "메모를 입력한 뒤 추가하세요.")
+        }
+        let .Some(cleaned) = wp_clean_text(web_get(p, "text"), true) else {
+            return web_error(ko, 400, "The note contains characters that are not allowed.", "메모에 허용되지 않는 문자가 있습니다.")
+        }
+        let text = cleaned.trim().clone()
+        if text.is_empty() {
+            return web_error(ko, 400, "Enter a note before adding it.", "메모를 입력한 뒤 추가하세요.")
+        }
+        if wp_char_count(text) > WP_MAX_NOTE_CHARS {
+            return web_error(ko, 400, "A note can hold up to 4,000 characters.", "메모는 최대 4,000자까지 입력할 수 있습니다.")
+        }
+        let y = wp_next_note_y(book)
+        let note_id = wp_next_note_id(book)
+        let req = wp_plan_note_request(revision, note_id, text, y)
+        return wp_save_plan(ws, id, tab, ko, req)
+    }
+
+    if op == "select" {
+        let allowed: Vec<str> = ["action", "id", "lang", "tab", "op", "revision", "base", "expected"]
+        if !wp_only_keys(p, allowed) {
+            return wp_unexpected_field(ko)
+        }
+        if !web_has(p, "base") || !web_has(p, "expected") {
+            return web_error(ko, 400, "The version form is incomplete. Reload the plan and try again.", "버전 양식이 완전하지 않습니다. 기획을 다시 불러온 뒤 시도하세요.")
+        }
+        let base = web_get(p, "base")
+        let expected = web_get(p, "expected")
+        if !wp_token_ok(base, 256) {
+            return web_error(ko, 400, "Choose a version from the list.", "목록에서 버전을 선택하세요.")
+        }
+        if !expected.is_empty() && !wp_token_ok(expected, 256) {
+            return web_error(ko, 400, "The version form is invalid. Reload the plan and try again.", "버전 양식이 올바르지 않습니다. 기획을 다시 불러온 뒤 시도하세요.")
+        }
+        if wp_find_version(book, base) is .None {
+            return web_error(ko, 400, "That version is no longer available. Reload the plan.", "그 버전은 이제 사용할 수 없습니다. 기획을 다시 불러오세요.")
+        }
+        if expected != book.current {
+            return wp_stale_plan_error(ko)
+        }
+        if base == book.current {
+            return web_redirect(wp_tab_url(id, tab, ko))
+        }
+        let expected_val = if book.current.is_empty() {
+            std.json.Value.Null
+        } else {
+            wp_sv(book.current)
+        }
+        let change = std.json.object()
+        change.push("kind", wp_sv("select"))
+        change.push("base", wp_sv(base))
+        change.push("expected", expected_val)
+        let req = std.json.object()
+        req.push("revision", wp_sv(revision))
+        req.push("change", change.finish())
+        return wp_save_plan(ws, id, tab, ko, std.json.encode(req.finish()))
+    }
+
+    if op == "checkpoint" || op == "discard" {
+        let is_discard = op == "discard"
+        let allowed: Vec<str> = ["action", "id", "lang", "tab", "op", "revision", "base", "expected"]
+        if is_discard {
+            allowed.push("confirm")
+        }
+        if !wp_only_keys(p, allowed) {
+            return wp_unexpected_field(ko)
+        }
+        if is_discard {
+            if !web_has(p, "confirm") || web_get(p, "confirm").is_empty() {
+                return web_error(ko, 403, "Check the confirmation box before discarding the draft. Nothing was removed.", "초안을 버리기 전에 확인란을 체크해 주세요. 아무것도 지우지 않았습니다.")
+            }
+            if web_get(p, "confirm") != "discard" {
+                return web_error(ko, 400, "Invalid discard confirmation.", "잘못된 초안 버리기 확인 값입니다.")
+            }
+        }
+        if !web_has(p, "base") || !web_has(p, "expected") {
+            return web_error(ko, 400, "The draft form is incomplete. Reload the plan and try again.", "초안 양식이 완전하지 않습니다. 기획을 다시 불러온 뒤 시도하세요.")
+        }
+        let base = web_get(p, "base")
+        let expected = web_get(p, "expected")
+        if !wp_token_ok(base, 256) || !wp_token_ok(expected, 512) {
+            return web_error(ko, 400, "The draft form is invalid. Reload the plan and try again.", "초안 양식이 올바르지 않습니다. 기획을 다시 불러온 뒤 시도하세요.")
+        }
+        let .Some(draft) = wp_draft_for(book, base) else {
+            return wp_stale_plan_error(ko)
+        }
+        if draft.token != expected {
+            return wp_stale_plan_error(ko)
+        }
+        let change = std.json.object()
+        change.push("kind", wp_sv(op))
+        change.push("base", wp_sv(base))
+        change.push("expected", wp_sv(expected))
+        let req = std.json.object()
+        req.push("revision", wp_sv(revision))
+        req.push("change", change.finish())
+        return wp_save_plan(ws, id, tab, ko, std.json.encode(req.finish()))
+    }
+
+    web_error(ko, 400, "Unknown plan operation. Reload the plan and try again.", "알 수 없는 기획 작업입니다. 기획을 다시 불러온 뒤 시도하세요.")
+}

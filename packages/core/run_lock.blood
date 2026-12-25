@@ -1,0 +1,256 @@
+namespace cutfac.core
+
+pub const RUN_LOCK_FILE: str = ".cutfac/runs.lock"
+pub const RUN_STORE_FILE: str = ".cutfac/runs.json"
+pub const RUN_STORE_VERSION: u64 = 1
+
+/// Open and exclusively lock the run-registry sidecar lock file. This lock is distinct from the
+/// workspace edit lock (`Workspace.lock_edit`) and serializes every run-store mutation, claim,
+/// terminal transition and write fence. Release with `unlock_edit(move lock)`.
+pub fn run_lock_acquire(ws: Workspace) -> std.os.Fd from {} needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.mkdir(STATE_DIR)?
+    let full = ws.checked_path(RUN_LOCK_FILE)?
+    let fd = try {
+        std.sys.Fs.open(full.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => fail .PathEscape { path: RUN_LOCK_FILE.clone() }
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Io { message: "Could not inspect the run store lock" }
+        }
+    }
+    if st.kind != .File || st.nlink > 1 {
+        std.sys.Fs.close_quiet(move fd)
+        fail .PathEscape { path: RUN_LOCK_FILE.clone() }
+    }
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Io { message: "Run registry busy; retry" }
+        }
+    }
+    fd
+}
+
+/// Validate the run owner for a write. Empty `run_id` means a standalone write, which is refused
+/// while any active run owns the subject. Non-empty ids must name the active, non-canceled,
+/// writable run on that subject and (when provided) the run's feedback id.
+pub fn run_check_owner(
+    ws: Workspace,
+    store: RunStore,
+    item: str,
+    run_id: str,
+    feedback_id: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    run_check_owner_mode(false, ws, store, item, run_id, feedback_id)?
+}
+
+priv fn run_check_owner_mode(
+    snapshot: bool,
+    ws: Workspace,
+    store: RunStore,
+    item: str,
+    run_id: str,
+    feedback_id: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let ii = run_find_item(store, item)
+    if run_id.is_empty() {
+        if ii is .Some(idx) {
+            let st = store.items[idx]
+            if !st.active.is_empty() {
+                fail .InvalidConfig { message: "An agent run owns this item; standalone writes are excluded" }
+            }
+            if !feedback_id.is_empty() {
+                let k: u64 = 0
+                while k < st.runs.len() {
+                    let rec = st.runs[k]
+                    let owns_feedback = rec.input.feedback == feedback_id ||
+                        rec.run.feedback == feedback_id
+                    if owns_feedback && (rec.run.status == "queued" ||
+                        rec.run.status == "running" || rec.run.status == "waiting") {
+                        fail .InvalidConfig { message: "A queued agent request owns this feedback" }
+                    }
+                    k += 1
+                }
+            }
+        }
+        return ()
+    }
+    let .Some(ix) = ii else {
+        fail .InvalidConfig { message: "Run does not own this item: $run_id" }
+    }
+    let .Some(ri) = run_find_run(store.items[ix], run_id) else {
+        fail .InvalidConfig { message: "Unknown run: $run_id" }
+    }
+    let item_state = store.items[ix]
+    let rec = item_state.runs[ri]
+    if item_state.active != run_id {
+        fail .InvalidConfig { message: "Run is stale or not the active owner: $run_id" }
+    }
+    if rec.draining && !snapshot {
+        fail .InvalidConfig { message: "Run is draining" }
+    }
+    if rec.canceled {
+        fail .InvalidConfig { message: "Run was canceled: $run_id" }
+    }
+    if rec.run.status != "running" && rec.run.status != "waiting" {
+        fail .InvalidConfig { message: "Run is not active: $run_id" }
+    }
+    if rec.input.read_only {
+        fail .InvalidConfig { message: "Read-only run cannot be modified: $run_id" }
+    }
+    if !feedback_id.is_empty() && rec.run.feedback != feedback_id {
+        fail .InvalidConfig { message: "Run does not own this feedback request" }
+    }
+    if !run_authorized(ws, rec)? {
+        fail .InvalidConfig { message: "Run is not authorized for writes: $run_id" }
+    }
+    if !run_host_live_for_guard(ws, rec.host)? {
+        fail .InvalidConfig { message: "Run host is no longer live: $run_id" }
+    }
+    ()
+}
+
+/// Lock the run registry, validate the owner (releasing the lock on failure), and return the held
+/// lock. The caller may then briefly take the separate workspace edit lock and must release the
+/// returned lock with `unlock_edit(move fence)`. Never nest two run locks or call this while
+/// holding the workspace edit lock.
+pub fn lock_run_write(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+    feedback_id: str,
+) -> std.os.Fd from {} needs { std.sys.Fs } fails { WorkspaceError } {
+    run_lock_checked(ws, item, run_id, feedback_id, false)?
+}
+
+pub fn lock_run_snapshot(ws: Workspace, item: str, run_id: str, feedback_id: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { WorkspaceError } {
+    if run_id.is_empty() {
+        fail .InvalidConfig { message: "Snapshot requires an active run" }
+    }
+    run_lock_checked(ws, item, run_id, feedback_id, true)?
+}
+
+priv fn run_lock_checked(ws: Workspace, item: str, run_id: str, feedback_id: str, snapshot: bool) -> std.os.Fd from {} needs { std.sys.Fs } fails { WorkspaceError } {
+    let fence = run_lock_acquire(ws)?
+    let failure: Option<WorkspaceError> = try {
+        let store = run_load(ws)?
+        if snapshot {
+            run_check_owner_mode(true, ws, store, item, run_id, feedback_id)?
+        } else {
+            run_check_owner(ws, store, item, run_id, feedback_id)?
+        }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if failure is .Some(err) {
+        unlock_edit(move fence)
+        fail err
+    }
+    fence
+}
+
+/// Guard any mutation on `item` for `run_id` (empty for standalone writes).
+pub fn guard_run_write(ws: Workspace, item: str, run_id: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let fence = lock_run_write(ws, item, run_id, "")?
+    unlock_edit(move fence)
+    ()
+}
+
+pub const RUN_HOST_DIR: str = ".cutfac/runs-hosts"
+
+priv fn run_host_lease_rel(pid: u64) -> str {
+    "$RUN_HOST_DIR/host-$pid.lock"
+}
+
+/// Take (or confirm) the current process's advisory host lease for this workspace. The holder
+/// deliberately leaks the locked descriptor so it stays held until this process exits; the OS
+/// releases it on death, making the lock file a native pid-liveness witness usable from Fs-only
+/// guards without spawning any helper or needing the process service.
+pub fn run_host_lease_acquire(ws: Workspace) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let pid = std.os.current_pid().to_u64()
+    let rel = run_host_lease_rel(pid)
+    ws.mkdir(RUN_HOST_DIR)?
+    let full = ws.checked_path(rel.clone())?
+    let fd = try {
+        std.sys.Fs.open(full.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => fail .PathEscape { path: rel.clone() }
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Io { message: "Could not inspect the run host lease" }
+        }
+    }
+    if st.kind != .File || st.nlink > 1 {
+        std.sys.Fs.close_quiet(move fd)
+        fail .PathEscape { path: rel.clone() }
+    }
+    let held = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if held {
+        // Leak the locked descriptor intentionally: into_raw consumes the linear handle without
+        // closing it, so the OS keeps the lease until this process exits.
+        let _raw = std.os.into_raw(move fd)
+        let _ = _raw
+    } else {
+        // Already held for this pid (this process claimed earlier).
+        std.sys.Fs.close_quiet(move fd)
+    }
+    ()
+}
+
+/// Fs-only guard liveness check: same pid as current process is live; otherwise the host lease
+/// lock must be held by its owner. A free lease lock (or missing lease) means the host exited or
+/// the record came from a copied workspace.
+pub fn run_host_live_for_guard(ws: Workspace, pid: u64) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if pid == 0 || pid > std.sys.PID_MAX {
+        return false
+    }
+    if pid == std.os.current_pid().to_u64() {
+        return true
+    }
+    let full = ws.checked_path(run_host_lease_rel(pid))?
+    let fd = try {
+        std.sys.Fs.open(full.clone(), std.sys.OpenHow.ReadWriteNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        // We got the lock: the recorded host is not holding its lease.
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind == std.sys.IoKind.WouldBlock
+    }
+}
+
+/// Whether the recorded host pid still names a live process. Invalid pids (0 or above PID_MAX)
+/// are dead without a syscall; `kill(pid, 0)` treats EPERM (another user's live process) as alive
+/// and only ESRCH as dead.
+pub fn run_host_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 || pid > std.sys.PID_MAX {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { code, .. } => code != std.os.ESRCH
+    }
+}

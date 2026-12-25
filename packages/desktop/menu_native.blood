@@ -1,0 +1,140 @@
+namespace cutfac.desktop
+
+@derive(Copy)
+@repr(transparent)
+priv struct MenuObject { priv raw: u64 }
+
+pub extern service MenuKit {
+    fn push() -> u64 = "objc_autoreleasePoolPush"
+    fn pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn selector(name: MenuObject) -> u64 = "NSSelectorFromString"
+    fn queue_key(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn get(obj: MenuObject, key: u64) -> MenuObject = "objc_getAssociatedObject"
+    fn set(obj: MenuObject, key: u64, value: MenuObject, policy: u64) = "objc_setAssociatedObject"
+    @objc_class("NSApplication") fn application() -> MenuObject
+    @objc_class("NSMutableArray") fn array() -> MenuObject
+    @objc_class("NSMenu") fn menu() -> MenuObject
+    @objc_class("NSMenuItem") fn item() -> MenuObject
+    @objc_class("NSString") fn string() -> MenuObject
+    @objc_class("NSAlert") fn alert() -> MenuObject
+    @objc("sharedApplication") fn shared(cls: MenuObject) -> MenuObject
+    @objc("new") fn create(cls: MenuObject) -> MenuObject
+    @objc("alloc") fn alloc(cls: MenuObject) -> MenuObject
+    @objc("autorelease") fn later(obj: MenuObject) -> MenuObject
+    @objc("initWithBytes:length:encoding:") fn text(obj: MenuObject, @ptr bytes: [u8], length: u64, encoding: u64) -> MenuObject
+    @objc("UTF8String") fn utf8(obj: MenuObject) -> Option<std.ffi.CStr>
+    @objc("initWithTitle:") fn titled(obj: MenuObject, title: MenuObject) -> MenuObject
+    @objc("setMainMenu:") fn main_menu(app: MenuObject, menu: MenuObject)
+    @objc("setWindowsMenu:") fn windows(app: MenuObject, menu: MenuObject)
+    @objc("setServicesMenu:") fn services(app: MenuObject, menu: MenuObject)
+    @objc("addItemWithTitle:action:keyEquivalent:") fn add(menu: MenuObject, title: MenuObject, action: u64, key: MenuObject) -> MenuObject
+    @objc("setSubmenu:") fn submenu(item: MenuObject, menu: MenuObject)
+    @objc("addItem:") fn append(menu: MenuObject, item: MenuObject)
+    @objc("separatorItem") fn separator(cls: MenuObject) -> MenuObject
+    @objc("setKeyEquivalentModifierMask:") fn modifiers(item: MenuObject, mask: u64)
+    @objc("setTarget:") fn target(item: MenuObject, queue: MenuObject)
+    @objc("setRepresentedObject:") fn represent(item: MenuObject, value: MenuObject)
+    @objc("representedObject") fn represented(item: MenuObject) -> MenuObject
+    @objc("firstObject") fn first(queue: MenuObject) -> MenuObject
+    @objc("removeObjectAtIndex:") fn remove(queue: MenuObject, index: u64)
+    @objc("setMessageText:") fn message(alert: MenuObject, title: MenuObject)
+    @objc("setInformativeText:") fn detail(alert: MenuObject, text: MenuObject)
+    @objc("addButtonWithTitle:") fn button(alert: MenuObject, title: MenuObject) -> MenuObject
+    @objc("setKeyEquivalent:") fn shortcut(button: MenuObject, key: MenuObject)
+    @objc("setHasDestructiveAction:") fn destructive(button: MenuObject, value: bool)
+    @objc("window") fn window(alert: MenuObject) -> MenuObject
+    @objc("cell") fn cell(button: MenuObject) -> MenuObject
+    @objc("setDefaultButtonCell:") fn default_button(window: MenuObject, cell: MenuObject)
+    @objc("runModal") fn run(alert: MenuObject) -> i64
+}
+
+priv fn menu_text(text: str) -> MenuObject needs { MenuKit } {
+    MenuKit.later(MenuKit.text(MenuKit.alloc(MenuKit.string()), text, text.len(), 4))
+}
+
+priv fn menu_child(parent: MenuObject, title: str) -> MenuObject needs { MenuKit } {
+    let label = menu_text(title)
+    let item = MenuKit.add(parent, label, 0, menu_text(""))
+    let menu = MenuKit.later(MenuKit.titled(MenuKit.alloc(MenuKit.menu()), label))
+    MenuKit.submenu(item, menu)
+    menu
+}
+
+// NSMenuItem.target is weak. Retain the FIFO on the app, not on a particular
+// menu, so switching languages doesn't discard already dispatched actions.
+priv fn menu_key() -> u64 needs { MenuKit } {
+    MenuKit.queue_key(c"cutfacDesktopMenuQueue")
+}
+
+/// Main thread only, after the window host installs its default menu.
+pub fn install_menu(locale: str) needs { MenuKit, HostNative } {
+    let pool = MenuKit.push()
+    defer MenuKit.pop(pool)
+    let app = MenuKit.shared(MenuKit.application())
+    let queue = MenuKit.get(app, menu_key())
+    if queue.raw == 0 {
+        queue = MenuKit.later(MenuKit.create(MenuKit.array()))
+        MenuKit.set(app, menu_key(), queue, 1)
+    }
+    let bar = MenuKit.later(MenuKit.create(MenuKit.menu()))
+    let enqueue = MenuKit.selector(menu_text("addObject:"))
+    for section in menu_sections(locale, is_release()) {
+        let menu = menu_child(bar, section.title)
+        for entry in section.items {
+            if entry.command == "" {
+                MenuKit.append(menu, MenuKit.separator(MenuKit.item()))
+            } else if entry.command == "services" {
+                MenuKit.services(app, menu_child(menu, entry.title))
+            } else {
+                let native = entry.command.ends_with(":")
+                let action = if native { MenuKit.selector(menu_text(entry.command)) } else { enqueue }
+                let item = MenuKit.add(menu, menu_text(entry.title), action, menu_text(entry.key))
+                if !native {
+                    MenuKit.represent(item, menu_text(entry.command))
+                    MenuKit.target(item, queue)
+                }
+                if entry.key != "" { MenuKit.modifiers(item, MENU_COMMAND | entry.modifiers) }
+                if entry.command == "arrangeInFront:" { MenuKit.windows(app, menu) }
+            }
+        }
+    }
+    MenuKit.main_menu(app, bar)
+}
+
+/// The UI consumes one action per tick on the same thread as AppKit.
+pub fn take_menu_action() -> str needs { MenuKit } {
+    let pool = MenuKit.push()
+    defer MenuKit.pop(pool)
+    let queue = MenuKit.get(MenuKit.shared(MenuKit.application()), menu_key())
+    if queue.raw == 0 { return "" }
+    let item = MenuKit.first(queue)
+    if item.raw == 0 { return "" }
+    // UTF8String is borrowed. CStr.to_str copies it into an owned Blood str
+    // before removing the sender or draining the autorelease pool.
+    let text = MenuKit.utf8(MenuKit.represented(item))
+    let action = match text {
+        .Some(s) => s.to_str() ?? "",
+        .None => "",
+    }
+    MenuKit.remove(queue, 0)
+    action
+}
+
+/// Return, Escape, cancellation and unexpected responses all preserve work.
+pub fn confirm_quit(locale: str, busy: u64) -> bool needs { MenuKit } {
+    if busy == 0 { return true }
+    let pool = MenuKit.push()
+    defer MenuKit.pop(pool)
+    let question = menu_question(locale, busy)
+    let alert = MenuKit.later(MenuKit.create(MenuKit.alert()))
+    MenuKit.message(alert, menu_text(question.title))
+    MenuKit.detail(alert, menu_text(question.detail))
+    let keep = MenuKit.button(alert, menu_text(question.keep))
+    let stop = MenuKit.button(alert, menu_text(question.stop))
+    if keep.raw == 0 || stop.raw == 0 { return false }
+    MenuKit.destructive(stop, true)
+    MenuKit.shortcut(stop, menu_text(""))
+    MenuKit.shortcut(keep, menu_text("\x1b"))
+    MenuKit.default_button(MenuKit.window(alert), MenuKit.cell(keep))
+    MenuKit.run(alert) == 1001
+}

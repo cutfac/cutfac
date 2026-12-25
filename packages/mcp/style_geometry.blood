@@ -1,0 +1,1834 @@
+namespace cutfac.mcp
+
+// Pure style-frame comparison geometry over the live film JSON model.
+// Ported from the original styleFrameCheck/styleFrameLayers oracle so representative
+// frame selection and layer verdicts are real, deterministic evidence rather than stubs.
+
+@derive(Copy)
+pub struct SfBox {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub struct SfClip {
+    pub id: str
+    pub from: f64
+    pub until: f64
+}
+
+pub struct SfLayer {
+    pub id: str
+    pub kind: str
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub to_x: Option<f64>
+    pub to_y: Option<f64>
+    pub easing: str
+    pub from: f64
+    pub until: f64
+    pub opacity: f64
+    pub origin_id: Option<str>
+    pub src: Option<str>
+    pub text: str
+    pub size: f64
+    pub motion_from: Option<f64>
+    pub motion_until: Option<f64>
+}
+
+pub struct SfScene {
+    pub id: str
+    pub frames: f64
+    pub clip: Option<SfClip>
+    pub layers: Vec<SfLayer>
+}
+
+pub struct SfFilm {
+    pub width: f64
+    pub height: f64
+    pub fps_num: f64
+    pub fps_den: f64
+    pub scenes: Vec<SfScene>
+}
+
+@derive(Copy)
+pub struct SfRange {
+    pub from: f64
+    pub until: f64
+}
+
+@derive(Copy)
+pub struct SfTimelineShot {
+    pub scene_idx: u64
+    pub from: f64
+    pub until: f64
+}
+
+@derive(Copy)
+pub struct SfPlacement {
+    pub scene_idx: u64
+    pub local: f64
+    pub timeline: f64
+    pub seconds: f64
+}
+
+pub struct SfStyleLayer {
+    pub id: str
+    pub src: str
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub struct SfStyleFrame {
+    pub width: f64
+    pub height: f64
+    pub background: str
+    pub layers: Vec<SfStyleLayer>
+}
+
+pub struct SfFramedShot {
+    pub id: str
+    pub number: u64
+    pub seconds: f64
+    pub style: SfStyleFrame
+}
+
+@derive(Copy)
+pub struct SfSpan {
+    pub origin: f64
+    pub from: f64
+    pub until: f64
+    pub dx: f64
+    pub dy: f64
+    pub steps: f64
+}
+
+pub struct SfStyleLayerCtx {
+    pub index: u64
+    pub layer: SfStyleLayer
+    pub planned: SfBox
+    pub artwork: str
+    pub unique_artwork: bool
+    pub full_canvas: bool
+}
+
+pub struct SfStyleCtx {
+    pub layers: Vec<SfStyleLayerCtx>
+}
+
+pub struct SfSceneLayerCtx {
+    pub layer: SfLayer
+    pub artwork: Option<str>
+    pub moving: bool
+    pub span: SfSpan
+    pub from: f64
+    pub until: f64
+    pub visible: bool
+}
+
+pub struct SfBucketCount {
+    pub key: str
+    pub count: u64
+}
+
+pub struct SfBucket {
+    pub key: str
+    pub items: Vec<SfSceneLayerCtx>
+}
+
+pub struct SfSceneCtx {
+    pub frames: f64
+    pub by_name: Vec<SfBucket>
+    pub by_artwork: Vec<SfBucket>
+}
+
+pub struct SfShotCtx {
+    pub style: SfStyleCtx
+    pub scenes: Vec<SfSceneCtx>
+}
+
+pub struct SfVisibleInstance {
+    pub actual: SfBox
+    pub approved: bool
+    pub moving: bool
+}
+
+pub struct SfResolvedLayer {
+    pub planned: SfBox
+    pub matched: bool
+    pub instances: Vec<SfVisibleInstance>
+}
+
+pub struct SfLayerVerdict {
+    pub issues: Vec<str>
+    pub actual: Option<SfBox>
+}
+
+@derive(Copy)
+pub struct SfApartFinding {
+    pub a: u64
+    pub b: u64
+    pub scene_idx: u64
+    pub local: f64
+    pub timeline: f64
+    pub frame: f64
+    pub time: f64
+}
+
+@derive(Copy)
+pub struct SfApartAt {
+    pub frame: f64
+    pub time: f64
+}
+
+pub struct SfLayerCheck {
+    pub layer: str
+    pub planned: SfBox
+    pub actual: Option<SfBox>
+    pub issues: Vec<str>
+    pub apart_from: Option<Vec<str>>
+    pub apart_at: Option<SfApartAt>
+}
+
+pub struct SfShotCheck {
+    pub shot: str
+    pub number: u64
+    pub frame: f64
+    pub by: str
+    pub time: Option<f64>
+    pub state: str
+    pub layers: Vec<SfLayerCheck>
+    pub pair: Option<str>
+    pub note: Option<str>
+}
+
+pub struct SfEvaluatedShot {
+    pub check: SfShotCheck
+    pub break_opt: Option<SfApartFinding>
+}
+
+@derive(Copy)
+pub struct SfFrameScore {
+    pub absent: u64
+    pub hidden: u64
+    pub geometry: f64
+}
+
+pub struct SfScanPair {
+    pub a: u64
+    pub b: u64
+    pub run: Option<SfApartRun>
+}
+
+@derive(Copy)
+pub struct SfApartRun {
+    pub start_frame: f64
+    pub start_time: f64
+    pub start_timeline: f64
+    pub start_scene_idx: u64
+    pub start_local: f64
+    pub last_timeline: f64
+    pub length: u64
+}
+
+@derive(Copy)
+pub struct SfRunBest {
+    pub start: u64
+    pub end: u64
+    pub span: i64
+}
+
+pub fn sfg_num_json(x: f64) -> str {
+    std.json.Value.encode(cutfac.core.cvj_num(x))
+}
+
+priv fn sfg_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn sfg_clamp(value: f64, minimum: f64, maximum: f64) -> f64 {
+    std.f64.min(maximum, std.f64.max(minimum, value))
+}
+
+pub fn sfg_is_int(x: f64) -> bool {
+    std.f64.is_finite(x) && std.f64.floor(x) == x
+}
+
+pub fn sfg_vec_contains(items: Vec<str>, value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn sfg_u64_contains(items: Vec<u64>, value: u64) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn sfg_parse_layer(v: std.json.Value, scene_frames: f64) -> Option<SfLayer> {
+    if !v.is_object() {
+        return .None
+    }
+    let id = cutfac.core.pj_get_str(v.clone(), "id") ?? ""
+    let kind = cutfac.core.pj_get_str(v.clone(), "kind") ?? ""
+    let x = cutfac.core.pj_get_f64(v.clone(), "x") ?? 0.0
+    let y = cutfac.core.pj_get_f64(v.clone(), "y") ?? 0.0
+    let width = cutfac.core.pj_get_f64(v.clone(), "width") ?? 0.0
+    let height = cutfac.core.pj_get_f64(v.clone(), "height") ?? 0.0
+    let to_x = cutfac.core.pj_get_f64(v.clone(), "toX")
+    let to_y = cutfac.core.pj_get_f64(v.clone(), "toY")
+    let easing = cutfac.core.pj_get_str(v.clone(), "easing") ?? "linear"
+    let from = cutfac.core.pj_get_f64(v.clone(), "from") ?? 0.0
+    let until = cutfac.core.pj_get_f64(v.clone(), "until") ?? scene_frames
+    let opacity = cutfac.core.pj_get_f64(v.clone(), "opacity") ?? 1.0
+    let origin_id = cutfac.core.pj_get_str(v.clone(), "originId")
+    let src = cutfac.core.pj_get_str(v.clone(), "src")
+    let text = cutfac.core.pj_get_str(v.clone(), "text") ?? ""
+    let size = cutfac.core.pj_get_f64(v.clone(), "size") ?? 0.0
+    let motion_from: Option<f64> = .None
+    let motion_until: Option<f64> = .None
+    match cutfac.core.pj_get(v.clone(), "motion") {
+        .Some(mv) => {
+            if mv.is_object() {
+                motion_from = cutfac.core.pj_get_f64(mv.clone(), "from")
+                motion_until = cutfac.core.pj_get_f64(mv.clone(), "until")
+            }
+        }
+        .None => {}
+    }
+    .Some(SfLayer {
+        id,
+        kind,
+        x,
+        y,
+        width,
+        height,
+        to_x,
+        to_y,
+        easing,
+        from,
+        until,
+        opacity,
+        origin_id,
+        src,
+        text,
+        size,
+        motion_from,
+        motion_until,
+    })
+}
+
+fn sfg_parse_scene(v: std.json.Value) -> Option<SfScene> {
+    if !v.is_object() {
+        return .None
+    }
+    let id = cutfac.core.pj_get_str(v.clone(), "id") ?? ""
+    let frames = cutfac.core.pj_get_f64(v.clone(), "frames") ?? 0.0
+    let clip_opt: Option<SfClip> = match cutfac.core.pj_get(v.clone(), "clip") {
+        .Some(cv) => {
+            if cv.is_object() {
+                let cid = cutfac.core.pj_get_str(cv.clone(), "id") ?? id.clone()
+                let cfrom = cutfac.core.pj_get_f64(cv.clone(), "from") ?? 0.0
+                let cuntil = cutfac.core.pj_get_f64(cv.clone(), "until") ?? frames
+                .Some(SfClip { id: cid, from: cfrom, until: cuntil })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let layers: Vec<SfLayer> = []
+    match cutfac.core.pj_get(v.clone(), "layers") {
+        .Some(lv) => {
+            let list = cutfac.core.pj_array_items(lv) ?? []
+            let i: u64 = 0
+            while i < list.len() {
+                match sfg_parse_layer(list[i].clone(), frames) {
+                    .Some(layer) => layers.push(layer)
+                    .None => return .None
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    .Some(SfScene { id, frames, clip: clip_opt, layers })
+}
+
+pub fn sfg_film_parse(v: std.json.Value) -> Option<SfFilm> {
+    if !v.is_object() {
+        return .None
+    }
+    let width = cutfac.core.pj_get_f64(v.clone(), "width") ?? 0.0
+    let height = cutfac.core.pj_get_f64(v.clone(), "height") ?? 0.0
+    let fps_num: f64 = 30.0
+    let fps_den: f64 = 1.0
+    match cutfac.core.pj_get(v.clone(), "fps") {
+        .Some(fps) => {
+            if fps.is_object() {
+                let n = cutfac.core.pj_get_f64(fps.clone(), "num") ?? 30.0
+                let d = cutfac.core.pj_get_f64(fps.clone(), "den") ?? 1.0
+                if n > 0.0 && d > 0.0 {
+                    fps_num = n
+                    fps_den = d
+                }
+            }
+        }
+        .None => {}
+    }
+    let scenes: Vec<SfScene> = []
+    match cutfac.core.pj_get(v.clone(), "scenes") {
+        .Some(sv) => {
+            let list = cutfac.core.pj_array_items(sv) ?? []
+            let i: u64 = 0
+            while i < list.len() {
+                match sfg_parse_scene(list[i].clone()) {
+                    .Some(scene) => scenes.push(scene)
+                    .None => return .None
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    .Some(SfFilm { width, height, fps_num, fps_den, scenes })
+}
+
+pub fn sfg_blank_film(width: f64, height: f64) -> SfFilm {
+    SfFilm {
+        width,
+        height,
+        fps_num: 30.0,
+        fps_den: 1.0,
+        scenes: [],
+    }
+}
+
+pub fn sfg_by_scene_film(film: SfFilm, adopted: bool) -> SfFilm {
+    let scenes: Vec<SfScene> = []
+    let i: u64 = 0
+    while i < film.scenes.len() {
+        let src = film.scenes[i].clone()
+        if adopted {
+            scenes.push(SfScene {
+                id: src.id,
+                frames: src.frames,
+                clip: .None,
+                layers: src.layers,
+            })
+        } else {
+            scenes.push(src)
+        }
+        i += 1
+    }
+    SfFilm { width: film.width, height: film.height, fps_num: film.fps_num, fps_den: film.fps_den, scenes }
+}
+
+pub fn sfg_parse_style_frame(v: std.json.Value) -> Option<SfStyleFrame> {
+    if !v.is_object() {
+        return .None
+    }
+    let width = cutfac.core.pj_get_f64(v.clone(), "width") ?? 0.0
+    let height = cutfac.core.pj_get_f64(v.clone(), "height") ?? 0.0
+    if width <= 0.0 || height <= 0.0 {
+        return .None
+    }
+    let background = cutfac.core.pj_get_str(v.clone(), "background") ?? "#000000"
+    let layers: Vec<SfStyleLayer> = []
+    match cutfac.core.pj_get(v.clone(), "layers") {
+        .Some(lv) => {
+            let list = cutfac.core.pj_array_items(lv) ?? []
+            let i: u64 = 0
+            while i < list.len() {
+                let l = list[i].clone()
+                if !l.is_object() {
+                    return .None
+                }
+                let id = cutfac.core.pj_get_str(l.clone(), "id") ?? ""
+                let src = cutfac.core.pj_get_str(l.clone(), "src") ?? ""
+                let x = cutfac.core.pj_get_f64(l.clone(), "x") ?? (width / 2.0)
+                let y = cutfac.core.pj_get_f64(l.clone(), "y") ?? (height / 2.0)
+                let w = cutfac.core.pj_get_f64(l.clone(), "width") ?? width
+                let h = cutfac.core.pj_get_f64(l.clone(), "height") ?? height
+                layers.push(SfStyleLayer { id, src, x, y, width: w, height: h })
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    .Some(SfStyleFrame { width, height, background, layers })
+}
+
+pub fn sfg_framed_shots(plan: std.json.Value) -> Vec<SfFramedShot> {
+    let shots = cutfac.core.sj_plan_shots(plan)
+    let out: Vec<SfFramedShot> = []
+    let i: u64 = 0
+    while i < shots.len() {
+        let shot = shots[i].clone()
+        let id_opt = cutfac.core.sj_get_str(shot.clone(), "id")
+        let frame_opt = cutfac.core.sj_get(shot.clone(), "frame")
+        let id_ok = match id_opt {
+            .Some(id) => !id.is_empty()
+            .None => false
+        }
+        if id_ok {
+            match frame_opt {
+                .Some(fv) => {
+                    if !fv.is_null() {
+                        match sfg_parse_style_frame(fv.clone()) {
+                            .Some(style) => {
+                                let seconds = cutfac.core.pj_get_f64(shot.clone(), "seconds") ?? 0.0
+                                let id = cutfac.core.sj_get_str(shot, "id") ?? ""
+                                out.push(SfFramedShot { id, number: i + 1, seconds, style })
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn sfg_artwork_identity(src: str) -> str {
+    let prefix = "history/compositions/assets/"
+    if !src.starts_with(prefix) {
+        return src.clone()
+    }
+    let leaf = src[prefix.len()..].clone()
+    if leaf.len() < 65 {
+        return src.clone()
+    }
+    let i: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(64)
+    while i < 64 {
+        let b = leaf.byte(i)
+        let lower: u8 = if b >= 65 && b <= 70 { b + 32 } else { b }
+        let hex = (lower >= 48 && lower <= 57) || (lower >= 97 && lower <= 102)
+        if !hex {
+            return src.clone()
+        }
+        out.push_byte(lower)
+        i += 1
+    }
+    if leaf.byte(64) != 46 {
+        return src.clone()
+    }
+    let ext_len = leaf.len() - 65
+    if ext_len == 0 {
+        return src.clone()
+    }
+    let j: u64 = 65
+    while j < leaf.len() {
+        let b = leaf.byte(j)
+        let lower: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+        let ok = (lower >= 48 && lower <= 57) || (lower >= 97 && lower <= 122)
+        if !ok {
+            return src.clone()
+        }
+        j += 1
+    }
+    out.to_str() ?? src.clone()
+}
+
+pub fn sfg_moved_from(planned: SfBox, actual: SfBox, film_w: f64, film_h: f64) -> bool {
+    std.f64.abs(actual.x - planned.x) > film_w * 0.02 ||
+        std.f64.abs(actual.y - planned.y) > film_h * 0.02
+}
+
+pub fn sfg_resized_from(planned: SfBox, actual: SfBox) -> bool {
+    std.f64.abs(actual.width - planned.width) > planned.width * 0.03 ||
+        std.f64.abs(actual.height - planned.height) > planned.height * 0.03
+}
+
+fn sfg_covers_frame(film_w: f64, film_h: f64, planned: SfBox) -> bool {
+    let full = SfBox { x: film_w / 2.0, y: film_h / 2.0, width: film_w, height: film_h }
+    !sfg_moved_from(planned, full, film_w, film_h) && !sfg_resized_from(planned, full)
+}
+
+fn sfg_coincide_planned(a: SfBox, b: SfBox) -> bool {
+    std.f64.abs(a.x - b.x) <= 1.0 &&
+        std.f64.abs(a.y - b.y) <= 1.0 &&
+        std.f64.abs(a.width - b.width) <= 1.0 &&
+        std.f64.abs(a.height - b.height) <= 1.0
+}
+
+pub fn sfg_scaled_planned(
+    film_w: f64,
+    film_h: f64,
+    style: SfStyleFrame,
+    layer: SfStyleLayer,
+) -> SfBox {
+    let sx = if style.width != 0.0 { film_w / style.width } else { 1.0 }
+    let sy = if style.height != 0.0 { film_h / style.height } else { 1.0 }
+    SfBox { x: layer.x * sx, y: layer.y * sy, width: layer.width * sx, height: layer.height * sy }
+}
+
+pub fn sfg_prepare_style(film_w: f64, film_h: f64, style: SfStyleFrame) -> SfStyleCtx {
+    let identities: Vec<str> = []
+    let counts: Vec<SfBucketCount> = []
+    let i: u64 = 0
+    while i < style.layers.len() {
+        let identity = sfg_artwork_identity(style.layers[i].src.clone())
+        identities.push(identity.clone())
+        let found = false
+        let k: u64 = 0
+        while k < counts.len() {
+            if counts[k].key == identity {
+                counts[k].count += 1
+                found = true
+                break
+            }
+            k += 1
+        }
+        if !found {
+            counts.push(SfBucketCount { key: identity, count: 1 })
+        }
+        i += 1
+    }
+    let layers: Vec<SfStyleLayerCtx> = []
+    let j: u64 = 0
+    while j < style.layers.len() {
+        let layer = style.layers[j].clone()
+        let artwork = identities[j].clone()
+        let mut_count: u64 = 0
+        let c: u64 = 0
+        while c < counts.len() {
+            if counts[c].key == artwork {
+                mut_count = counts[c].count
+            }
+            c += 1
+        }
+        let planned = sfg_scaled_planned(film_w, film_h, style.clone(), layer.clone())
+        let full_canvas = sfg_covers_frame(film_w, film_h, planned.clone())
+        layers.push(SfStyleLayerCtx {
+            index: j,
+            layer,
+            planned,
+            artwork,
+            unique_artwork: mut_count == 1,
+            full_canvas,
+        })
+        j += 1
+    }
+    SfStyleCtx { layers }
+}
+
+pub fn sfg_coinciding_pairs(style: SfStyleCtx) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < style.layers.len() {
+        let a = style.layers[i].clone()
+        if !a.full_canvas {
+            let j = i + 1
+            while j < style.layers.len() {
+                let b = style.layers[j].clone()
+                if !b.full_canvas && sfg_coincide_planned(a.planned.clone(), b.planned.clone()) {
+                    pairs.push((i, j))
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    pairs
+}
+
+fn sfg_bucket_push(mut buckets: Vec<SfBucket>, key: str, item: SfSceneLayerCtx) {
+    let i: u64 = 0
+    while i < buckets.len() {
+        if buckets[i].key == key {
+            buckets[i].items.push(item.clone())
+            return
+        }
+        i += 1
+    }
+    buckets.push(SfBucket { key: key.clone(), items: [item.clone()] })
+}
+
+fn sfg_bucket_get(buckets: Vec<SfBucket>, key: str) -> Vec<SfSceneLayerCtx> {
+    let i: u64 = 0
+    while i < buckets.len() {
+        if buckets[i].key == key {
+            return buckets[i].items.clone()
+        }
+        i += 1
+    }
+    []
+}
+
+fn sfg_has_motion(layer: SfLayer) -> bool {
+    let tx = layer.to_x ?? layer.x
+    let ty = layer.to_y ?? layer.y
+    tx != layer.x || ty != layer.y
+}
+
+fn sfg_placement_of(layer: SfLayer, frames: f64) -> SfSpan {
+    let from = layer.from
+    let until = std.f64.min(layer.until, frames)
+    let origin = layer.motion_from ?? from
+    let motion_until = layer.motion_until ?? until
+    let steps = std.f64.max(1.0, motion_until - origin - 1.0)
+    SfSpan {
+        origin,
+        from,
+        until,
+        dx: (layer.to_x ?? layer.x) - layer.x,
+        dy: (layer.to_y ?? layer.y) - layer.y,
+        steps,
+    }
+}
+
+fn sfg_prepare_scene(scene: SfScene) -> SfSceneCtx {
+    let by_name: Vec<SfBucket> = []
+    let by_artwork: Vec<SfBucket> = []
+    let i: u64 = 0
+    while i < scene.layers.len() {
+        let layer = scene.layers[i].clone()
+        let artwork: Option<str> = if layer.kind == "image" {
+            match layer.src.clone() {
+                .Some(src) => .Some(sfg_artwork_identity(src))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let ctx = SfSceneLayerCtx {
+            layer: layer.clone(),
+            artwork: artwork.clone(),
+            moving: sfg_has_motion(layer.clone()),
+            span: sfg_placement_of(layer.clone(), scene.frames),
+            from: layer.from,
+            until: layer.until,
+            visible: layer.opacity != 0.0,
+        }
+        sfg_bucket_push(mut by_name, layer.id.clone(), ctx.clone())
+        let origin_id = layer.origin_id.clone()
+        match origin_id {
+            .Some(origin) => {
+                if origin != layer.id {
+                    sfg_bucket_push(mut by_name, origin, ctx.clone())
+                }
+            }
+            .None => {}
+        }
+        match artwork {
+            .Some(art) => {
+                sfg_bucket_push(mut by_artwork, art, ctx)
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    SfSceneCtx { frames: scene.frames, by_name, by_artwork }
+}
+
+pub fn sfg_prepare_shot(film: SfFilm, style_frame: SfStyleFrame) -> SfShotCtx {
+    let style = sfg_prepare_style(film.width, film.height, style_frame)
+    let scenes: Vec<SfSceneCtx> = []
+    let i: u64 = 0
+    while i < film.scenes.len() {
+        scenes.push(sfg_prepare_scene(film.scenes[i].clone()))
+        i += 1
+    }
+    SfShotCtx { style, scenes }
+}
+
+fn sfg_text_height(layer: SfLayer) -> f64 {
+    let lines: u64 = 1
+    let i: u64 = 0
+    while i < layer.text.len() {
+        if layer.text.byte(i) == 10 {
+            lines += 1
+        }
+        i += 1
+    }
+    let raw = ((lines.to_f64() * 1.25 + 0.5) * layer.size) / 2.0
+    std.f64.ceil(raw) * 2.0
+}
+
+pub fn sfg_progress_at(layer: SfLayer, span: SfSpan, index: f64) -> f64 {
+    let raw = (index - span.origin) / span.steps
+    let t = std.f64.min(1.0, std.f64.max(0.0, raw))
+    match layer.easing.clone() {
+        "easeIn" => t * t
+        "easeOut" => t * (2.0 - t)
+        "easeInOut" => t * t * (3.0 - 2.0 * t)
+        "spring" => {
+            if t == 0.0 || t == 1.0 {
+                t
+            } else {
+                1.0 - std.f64.exp(-7.0 * t) * (std.f64.cos(9.0 * t) + (7.0 / 9.0) * std.f64.sin(9.0 * t))
+            }
+        }
+        _ => t
+    }
+}
+
+pub fn sfg_layer_bounds(layer: SfLayer, span: SfSpan, index: f64, canvas_width: f64) -> SfBox {
+    let width = if layer.kind == "text" { canvas_width } else { layer.width }
+    let height = if layer.kind == "text" { sfg_text_height(layer.clone()) } else { layer.height }
+    let t = sfg_progress_at(layer.clone(), span.clone(), index)
+    let x = sfg_round(layer.x - width / 2.0 + span.dx * t)
+    let y = sfg_round(layer.y - height / 2.0 + span.dy * t)
+    SfBox { x, y, width, height }
+}
+
+fn sfg_is_visible(ctx: SfSceneLayerCtx, local: f64) -> bool {
+    ctx.visible && ctx.from <= local && local < ctx.until
+}
+
+pub fn sfg_resolve_layer(
+    film_w: f64,
+    film_h: f64,
+    style: SfStyleCtx,
+    scene: SfSceneCtx,
+    index: u64,
+    local: f64,
+) -> SfResolvedLayer {
+    if index >= style.layers.len() {
+        return SfResolvedLayer {
+            planned: SfBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            matched: false,
+            instances: [],
+        }
+    }
+    let prepared = style.layers[index].clone()
+    let named = sfg_bucket_get(scene.by_name.clone(), prepared.layer.id.clone())
+    let matched0 = named.len() > 0
+    let visible_named: Vec<SfSceneLayerCtx> = []
+    let i: u64 = 0
+    while i < named.len() {
+        if sfg_is_visible(named[i].clone(), local) {
+            visible_named.push(named[i].clone())
+        }
+        i += 1
+    }
+    let mut_matched = matched0
+    let chosen: Vec<SfSceneLayerCtx> = if visible_named.len() > 0 {
+        visible_named
+    } else if prepared.unique_artwork {
+        let artwork = sfg_bucket_get(scene.by_artwork.clone(), prepared.artwork.clone())
+        if artwork.len() > 0 {
+            mut_matched = true
+        }
+        let visible: Vec<SfSceneLayerCtx> = []
+        let k: u64 = 0
+        while k < artwork.len() {
+            if sfg_is_visible(artwork[k].clone(), local) {
+                visible.push(artwork[k].clone())
+            }
+            k += 1
+        }
+        visible
+    } else {
+        []
+    }
+    let instances: Vec<SfVisibleInstance> = []
+    let j: u64 = 0
+    while j < chosen.len() {
+        let layer_ctx = chosen[j].clone()
+        let bounds = sfg_layer_bounds(layer_ctx.layer.clone(), layer_ctx.span.clone(), local, film_w)
+        let approved = match layer_ctx.artwork.clone() {
+            .Some(art) => art == prepared.artwork,
+            .None => false,
+        }
+        instances.push(SfVisibleInstance {
+            actual: SfBox {
+                x: bounds.x + bounds.width / 2.0,
+                y: bounds.y + bounds.height / 2.0,
+                width: bounds.width,
+                height: bounds.height,
+            },
+            approved,
+            moving: layer_ctx.moving,
+        })
+        j += 1
+    }
+    SfResolvedLayer { planned: prepared.planned, matched: mut_matched, instances }
+}
+
+pub fn sfg_layer_verdict(film_w: f64, film_h: f64, resolved: SfResolvedLayer) -> SfLayerVerdict {
+    if resolved.instances.len() == 0 {
+        let issue = if resolved.matched { "hidden" } else { "missing" }
+        return SfLayerVerdict { issues: [issue], actual: .None }
+    }
+    let issues: Vec<str> = []
+    let actual_opt: Option<SfBox> = .None
+    let offending = false
+    let i: u64 = 0
+    while i < resolved.instances.len() {
+        let instance = resolved.instances[i].clone()
+        let own: Vec<str> = []
+        if !instance.approved {
+            own.push("replaced")
+        }
+        if sfg_moved_from(resolved.planned.clone(), instance.actual.clone(), film_w, film_h) {
+            own.push("moved")
+        }
+        if sfg_resized_from(resolved.planned.clone(), instance.actual.clone()) {
+            own.push("resized")
+        }
+        let j: u64 = 0
+        while j < own.len() {
+            if !sfg_vec_contains(issues.clone(), own[j].clone()) {
+                issues.push(own[j].clone())
+            }
+            j += 1
+        }
+        if !offending && own.len() > 0 {
+            actual_opt = .Some(instance.actual.clone())
+            offending = true
+        }
+        i += 1
+    }
+    let chosen: Option<SfBox> = if offending {
+        actual_opt
+    } else {
+        if resolved.instances.len() > 0 {
+            .Some(resolved.instances[0].actual.clone())
+        } else {
+            .None
+        }
+    }
+    SfLayerVerdict { issues, actual: chosen }
+}
+
+fn sfg_sizes_coincide(a: SfBox, b: SfBox) -> bool {
+    std.f64.abs(a.width - b.width) <= std.f64.max(a.width, b.width) * 0.03 &&
+        std.f64.abs(a.height - b.height) <= std.f64.max(a.height, b.height) * 0.03
+}
+
+fn sfg_positions_coincide(a: SfBox, b: SfBox, film_w: f64, film_h: f64) -> bool {
+    std.f64.abs(a.x - b.x) <= film_w * 0.02 &&
+        std.f64.abs(a.y - b.y) <= film_h * 0.02
+}
+
+fn sfg_instance_matches(film_w: f64, film_h: f64, first: SfVisibleInstance, second: SfVisibleInstance) -> bool {
+    sfg_sizes_coincide(first.actual.clone(), second.actual.clone()) &&
+        (first.moving != second.moving ||
+            sfg_positions_coincide(first.actual.clone(), second.actual.clone(), film_w, film_h))
+}
+
+fn sfg_instances_apart(film_w: f64, film_h: f64, a: SfResolvedLayer, b: SfResolvedLayer) -> bool {
+    if a.instances.len() == 0 || b.instances.len() == 0 {
+        return false
+    }
+    let mut_a_b = true
+    let i: u64 = 0
+    while i < a.instances.len() && mut_a_b {
+        let inst = a.instances[i].clone()
+        let found = false
+        let j: u64 = 0
+        while j < b.instances.len() && !found {
+            if sfg_instance_matches(film_w, film_h, inst.clone(), b.instances[j].clone()) {
+                found = true
+            }
+            j += 1
+        }
+        if !found {
+            mut_a_b = false
+        }
+        i += 1
+    }
+    let mut_b_a = true
+    let m: u64 = 0
+    while m < b.instances.len() && mut_b_a {
+        let inst = b.instances[m].clone()
+        let found = false
+        let n: u64 = 0
+        while n < a.instances.len() && !found {
+            if sfg_instance_matches(film_w, film_h, inst.clone(), a.instances[n].clone()) {
+                found = true
+            }
+            n += 1
+        }
+        if !found {
+            mut_b_a = false
+        }
+        m += 1
+    }
+    !mut_a_b || !mut_b_a
+}
+
+fn sfg_clip_of(scene: SfScene) -> SfClip {
+    match scene.clip.clone() {
+        .Some(clip) => clip.clone()
+        .None => SfClip { id: scene.id.clone(), from: 0.0, until: scene.frames }
+    }
+}
+
+pub fn sfg_timeline(film: SfFilm) -> Vec<SfTimelineShot> {
+    let out: Vec<SfTimelineShot> = []
+    let at: f64 = 0.0
+    let i: u64 = 0
+    while i < film.scenes.len() {
+        let frames = film.scenes[i].frames
+        out.push(SfTimelineShot { scene_idx: i, from: at, until: at + frames })
+        at += frames
+        i += 1
+    }
+    out
+}
+
+pub fn sfg_shot_frame_ranges(film: SfFilm, shot_id: str) -> Vec<SfRange> {
+    let out: Vec<SfRange> = []
+    let i: u64 = 0
+    while i < film.scenes.len() {
+        let scene = film.scenes[i].clone()
+        let clip = sfg_clip_of(scene)
+        if clip.id == shot_id && clip.until > clip.from {
+            // Insertion-sorted by from then until.
+            let r = SfRange { from: clip.from, until: clip.until }
+            let pos = out.len()
+            let pos_ref = pos
+            let k: u64 = 0
+            let insert_at = pos_ref
+            while k < out.len() {
+                if out[k].from > r.from || (out[k].from == r.from && out[k].until > r.until) {
+                    insert_at = k
+                    break
+                }
+                k += 1
+            }
+            let _ = try { out.insert(insert_at, r)?; true } catch { _ => false }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn sfg_plays_whole(film: SfFilm, shot_id: str) -> bool {
+    let matches: Vec<SfTimelineShot> = []
+    let tl = sfg_timeline(film.clone())
+    let i: u64 = 0
+    while i < tl.len() {
+        let entry = tl[i].clone()
+        let scene = film.scenes[entry.scene_idx].clone()
+        if sfg_clip_of(scene).id == shot_id {
+            matches.push(entry)
+        }
+        i += 1
+    }
+    if matches.len() == 0 {
+        return false
+    }
+    let j: u64 = 1
+    while j < matches.len() {
+        let prev = matches[j - 1].clone()
+        let cur = matches[j].clone()
+        let before = sfg_clip_of(film.scenes[prev.scene_idx].clone())
+        let after = sfg_clip_of(film.scenes[cur.scene_idx].clone())
+        if prev.until != cur.from || std.f64.abs(before.until - after.from) > 1e-6 {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+pub fn sfg_frame_in_film(film: SfFilm, shot_id: str, frame: f64) -> Option<SfPlacement> {
+    let tl = sfg_timeline(film.clone())
+    let i: u64 = 0
+    while i < tl.len() {
+        let entry = tl[i].clone()
+        let scene = film.scenes[entry.scene_idx].clone()
+        let clip = sfg_clip_of(scene.clone())
+        if clip.id == shot_id && clip.until > clip.from {
+            if frame >= clip.from && frame < clip.until {
+                let local = sfg_clamp(
+                    sfg_round(((frame - clip.from) * scene.frames) / (clip.until - clip.from)),
+                    0.0,
+                    std.f64.max(0.0, scene.frames - 1.0),
+                )
+                let at = entry.from + local
+                let seconds = at * film.fps_den / film.fps_num
+                return .Some(SfPlacement { scene_idx: entry.scene_idx, local, timeline: at, seconds })
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn sfg_nearest_present_frame(film: SfFilm, shot_id: str, frame: f64) -> Option<f64> {
+    let wanted = sfg_round(frame)
+    let ranges = sfg_shot_frame_ranges(film, shot_id)
+    let best_opt: Option<SfFrameBest> = .None
+    let i: u64 = 0
+    while i < ranges.len() {
+        let range = ranges[i].clone()
+        let lower = std.f64.ceil(range.from)
+        let upper = std.f64.ceil(range.until) - 1.0
+        if upper >= lower {
+            let candidate = sfg_clamp(wanted, lower, upper)
+            let distance = std.f64.abs(candidate - wanted)
+            let take = match best_opt.clone() {
+                .Some(best) => distance < best.distance
+                .None => true
+            }
+            if take {
+                best_opt = .Some(SfFrameBest { frame: candidate, distance })
+            }
+        }
+        i += 1
+    }
+    match best_opt {
+        .Some(best) => .Some(best.frame)
+        .None => .None
+    }
+}
+
+@derive(Copy)
+pub struct SfFrameBest {
+    pub frame: f64
+    pub distance: f64
+}
+
+fn sfg_unfilmed_checks(style: SfStyleFrame, film_w: f64, film_h: f64) -> Vec<SfLayerCheck> {
+    let checks: Vec<SfLayerCheck> = []
+    let i: u64 = 0
+    while i < style.layers.len() {
+        let layer = style.layers[i].clone()
+        checks.push(SfLayerCheck {
+            layer: layer.id.clone(),
+            planned: sfg_scaled_planned(film_w, film_h, style.clone(), layer),
+            actual: .None,
+            issues: ["missing"],
+            apart_from: .None,
+            apart_at: .None,
+        })
+        i += 1
+    }
+    checks
+}
+
+fn sfg_planned_frame_at(from: f64, until: f64, frames: f64, local: f64) -> f64 {
+    let minimum = std.f64.max(0.0, std.f64.ceil(from))
+    let maximum = std.f64.max(minimum, std.f64.ceil(until) - 1.0)
+    let raw = from + (local * (until - from)) / frames
+    sfg_clamp(sfg_round(raw), minimum, maximum)
+}
+
+pub fn sfg_scan_apart(
+    film: SfFilm,
+    context: SfShotCtx,
+    shot_id: str,
+    pairs: Vec<(u64, u64)>,
+) -> Vec<SfApartFinding> {
+    if pairs.len() == 0 {
+        return []
+    }
+    let remaining: Vec<SfScanPair> = []
+    let p: u64 = 0
+    while p < pairs.len() {
+        let pair = pairs[p]
+        remaining.push(SfScanPair { a: pair.0, b: pair.1, run: .None })
+        p += 1
+    }
+    let findings: Vec<SfApartFinding> = []
+    let minimum_frames = std.f64.max(2.0, std.f64.ceil((film.fps_num / film.fps_den) * 0.1))
+    let tl = sfg_timeline(film.clone())
+    let s: u64 = 0
+    while s < film.scenes.len() && remaining.len() > 0 {
+        let entry = tl[s].clone()
+        let scene = film.scenes[entry.scene_idx].clone()
+        let clip = sfg_clip_of(scene.clone())
+        if clip.id == shot_id && clip.until > clip.from && remaining.len() > 0 {
+            let scene_ctx = context.scenes[entry.scene_idx].clone()
+            let local_limit = scene.frames
+            let local: f64 = 0.0
+            while local < local_limit && remaining.len() > 0 {
+                let at_frame = entry.from + local
+                let mut_pos: u64 = 0
+                while mut_pos < remaining.len() {
+                    let pair = remaining[mut_pos].clone()
+                    let ra = sfg_resolve_layer(
+                        film.width,
+                        film.height,
+                        context.style.clone(),
+                        scene_ctx.clone(),
+                        pair.a,
+                        local,
+                    )
+                    let rb = sfg_resolve_layer(
+                        film.width,
+                        film.height,
+                        context.style.clone(),
+                        scene_ctx.clone(),
+                        pair.b,
+                        local,
+                    )
+                    if !sfg_instances_apart(film.width, film.height, ra, rb) {
+                        remaining[mut_pos].run = .None
+                        mut_pos += 1
+                        continue
+                    }
+                    let new_run: SfApartRun = match pair.run.clone() {
+                        .Some(prev) => {
+                            if prev.last_timeline == at_frame - 1.0 {
+                                SfApartRun {
+                                    start_frame: prev.start_frame,
+                                    start_time: prev.start_time,
+                                    start_timeline: prev.start_timeline,
+                                    start_scene_idx: prev.start_scene_idx,
+                                    start_local: prev.start_local,
+                                    last_timeline: at_frame,
+                                    length: prev.length + 1,
+                                }
+                            } else {
+                                SfApartRun {
+                                    start_frame: sfg_planned_frame_at(clip.from, clip.until, scene.frames, local),
+                                    start_time: at_frame * film.fps_den / film.fps_num,
+                                    start_timeline: at_frame,
+                                    start_scene_idx: entry.scene_idx,
+                                    start_local: local,
+                                    last_timeline: at_frame,
+                                    length: 1,
+                                }
+                            }
+                        }
+                        .None => SfApartRun {
+                            start_frame: sfg_planned_frame_at(clip.from, clip.until, scene.frames, local),
+                            start_time: at_frame * film.fps_den / film.fps_num,
+                            start_timeline: at_frame,
+                            start_scene_idx: entry.scene_idx,
+                            start_local: local,
+                            last_timeline: at_frame,
+                            length: 1,
+                        }
+                    }
+                    remaining[mut_pos].run = .Some(new_run.clone())
+                    if new_run.length.to_f64() >= minimum_frames {
+                        findings.push(SfApartFinding {
+                            a: pair.a,
+                            b: pair.b,
+                            scene_idx: new_run.start_scene_idx,
+                            local: new_run.start_local,
+                            timeline: new_run.start_timeline,
+                            frame: new_run.start_frame,
+                            time: new_run.start_time,
+                        })
+                        let _ = std.Vec.try_remove(mut remaining, mut_pos)
+                    } else {
+                        mut_pos += 1
+                    }
+                }
+                local += 1.0
+            }
+        }
+        s += 1
+    }
+    findings
+}
+
+pub fn sfg_evaluate_shot(
+    film: SfFilm,
+    shot: SfFramedShot,
+    number: u64,
+    frame: f64,
+    by: str,
+    context: SfShotCtx,
+    findings: Vec<SfApartFinding>,
+    exact: Option<SfPlacement>,
+) -> SfEvaluatedShot {
+    let present: Option<f64> = match exact.clone() {
+        .Some(_) => .Some(frame)
+        .None => sfg_nearest_present_frame(film.clone(), shot.id.clone(), frame)
+    }
+    let checked_frame: f64 = match present {
+        .None => {
+            let checks = sfg_unfilmed_checks(shot.style.clone(), film.width, film.height)
+            return SfEvaluatedShot {
+                check: SfShotCheck {
+                    shot: shot.id.clone(),
+                    number,
+                    frame,
+                    by: by.clone(),
+                    time: .None,
+                    state: "changed",
+                    layers: checks,
+                    pair: .None,
+                    note: .None,
+                },
+                break_opt: .None,
+            }
+        }
+        .Some(value) => value
+    }
+    let placed: Option<SfPlacement> = match exact {
+        .Some(pl) => .Some(pl)
+        .None => sfg_frame_in_film(film.clone(), shot.id.clone(), checked_frame)
+    }
+    let placement = match placed {
+        .None => {
+            let checks = sfg_unfilmed_checks(shot.style.clone(), film.width, film.height)
+            return SfEvaluatedShot {
+                check: SfShotCheck {
+                    shot: shot.id.clone(),
+                    number,
+                    frame: checked_frame,
+                    by: by.clone(),
+                    time: .None,
+                    state: "changed",
+                    layers: checks,
+                    pair: .None,
+                    note: .None,
+                },
+                break_opt: .None,
+            }
+        }
+        .Some(pl) => pl
+    }
+    let scene_ctx = context.scenes[placement.scene_idx].clone()
+    let resolved: Vec<SfResolvedLayer> = []
+    let r: u64 = 0
+    while r < context.style.layers.len() {
+        resolved.push(sfg_resolve_layer(
+            film.width,
+            film.height,
+            context.style.clone(),
+            scene_ctx.clone(),
+            r,
+            placement.local,
+        ))
+        r += 1
+    }
+    let verdicts: Vec<SfLayerVerdict> = []
+    let v: u64 = 0
+    while v < resolved.len() {
+        verdicts.push(sfg_layer_verdict(film.width, film.height, resolved[v].clone()))
+        v += 1
+    }
+    let issues: Vec<Vec<str>> = []
+    let layers_n = resolved.len()
+    let iv: u64 = 0
+    while iv < layers_n {
+        issues.push(verdicts[iv].issues.clone())
+        iv += 1
+    }
+    let partners: Vec<Vec<u64>> = []
+    let sites: Vec<Option<SfApartFinding>> = []
+    let z: u64 = 0
+    while z < layers_n {
+        partners.push([])
+        sites.push(.None)
+        z += 1
+    }
+    let first_break: Option<SfApartFinding> = .None
+    let f: u64 = 0
+    while f < findings.len() {
+        let finding = findings[f].clone()
+        let k: u64 = 0
+        while k < 2 {
+            let index = if k == 0 { finding.a } else { finding.b }
+            let other = if k == 0 { finding.b } else { finding.a }
+            if index < issues.len() {
+                if !sfg_vec_contains(issues[index].clone(), "apart") {
+                    issues[index].push("apart")
+                }
+                if !sfg_u64_contains(partners[index].clone(), other) {
+                    partners[index].push(other)
+                }
+                match sites[index].clone() {
+                    .None => sites[index] = .Some(finding.clone())
+                    .Some(current) => {
+                        if finding.timeline < current.timeline {
+                            sites[index] = .Some(finding.clone())
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+        match first_break.clone() {
+            .None => first_break = .Some(finding)
+            .Some(current) => {
+                if finding.timeline < current.timeline {
+                    first_break = .Some(finding)
+                }
+            }
+        }
+        f += 1
+    }
+    let layers: Vec<SfLayerCheck> = []
+    let i: u64 = 0
+    while i < context.style.layers.len() {
+        let layer = context.style.layers[i].clone()
+        let planned: SfBox = if i < resolved.len() {
+            resolved[i].planned.clone()
+        } else {
+            sfg_scaled_planned(film.width, film.height, shot.style.clone(), layer.layer.clone())
+        }
+        let actual: Option<SfBox> = if i < verdicts.len() {
+            verdicts[i].actual.clone()
+        } else {
+            .None
+        }
+        let issue_list: Vec<str> = if i < issues.len() {
+            issues[i].clone()
+        } else {
+            ["missing"]
+        }
+        let mut_partners: Vec<u64> = if i < partners.len() {
+            let raw = partners[i].clone()
+            // insertion sort ascending
+            let sorted: Vec<u64> = []
+            let a: u64 = 0
+            while a < raw.len() {
+                let val = raw[a]
+                let at = sorted.len()
+                let q: u64 = 0
+                let insert_at = at
+                while q < sorted.len() {
+                    if sorted[q] > val {
+                        insert_at = q
+                        break
+                    }
+                    q += 1
+                }
+                let _ = try { sorted.insert(insert_at, val)?; true } catch { _ => false }
+                a += 1
+            }
+            sorted
+        } else {
+            []
+        }
+        let partner_ids: Vec<str> = []
+        let pj: u64 = 0
+        while pj < mut_partners.len() {
+            let idx = mut_partners[pj]
+            if idx < context.style.layers.len() {
+                partner_ids.push(context.style.layers[idx].layer.id.clone())
+            }
+            pj += 1
+        }
+        let site_opt: Option<SfApartAt> = if i < sites.len() {
+            match sites[i].clone() {
+                .Some(finding) => .Some(SfApartAt { frame: finding.frame, time: finding.time })
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        layers.push(SfLayerCheck {
+            layer: layer.layer.id.clone(),
+            planned,
+            actual,
+            issues: issue_list,
+            apart_from: if partner_ids.len() > 0 { .Some(partner_ids) } else { .None },
+            apart_at: site_opt,
+        })
+        i += 1
+    }
+    let changed = !sfg_plays_whole(film.clone(), shot.id.clone())
+    let any_issue = {
+        let bad = false
+        let l: u64 = 0
+        while l < layers.len() {
+            if layers[l].issues.len() > 0 {
+                bad = true
+                break
+            }
+            l += 1
+        }
+        bad
+    }
+    let state = if changed {
+        "changed"
+    } else if any_issue {
+        "differs"
+    } else {
+        "matches"
+    }
+    SfEvaluatedShot {
+        check: SfShotCheck {
+            shot: shot.id.clone(),
+            number,
+            frame: checked_frame,
+            by: by.clone(),
+            time: .Some(placement.seconds),
+            state,
+            layers,
+            pair: .None,
+            note: .None,
+        },
+        break_opt: first_break,
+    }
+}
+
+pub fn sfg_check_shot(
+    film: SfFilm,
+    shot: SfFramedShot,
+    number: u64,
+    frame: f64,
+    by: str,
+) -> SfShotCheck {
+    let context = sfg_prepare_shot(film.clone(), shot.style.clone())
+    let pairs = sfg_coinciding_pairs(context.style.clone())
+    let findings = sfg_scan_apart(film.clone(), context.clone(), shot.id.clone(), pairs)
+    let first = sfg_evaluate_shot(
+        film.clone(),
+        shot.clone(),
+        number,
+        frame,
+        by.clone(),
+        context.clone(),
+        findings.clone(),
+        .None,
+    )
+    let at_opt = first.break_opt.clone()
+    if by != "auto" {
+        return first.check
+    }
+    let .Some(at) = at_opt else {
+        return first.check
+    }
+    let same_time = match first.check.time {
+        .Some(t) => t == at.time
+        .None => false
+    }
+    if at.frame == first.check.frame && same_time {
+        return first.check
+    }
+    let exact = SfPlacement {
+        scene_idx: at.scene_idx,
+        local: at.local,
+        timeline: at.timeline,
+        seconds: at.timeline * film.fps_den / film.fps_num,
+    }
+    let second = sfg_evaluate_shot(
+        film,
+        shot,
+        number,
+        at.frame,
+        by,
+        context,
+        findings,
+        .Some(exact),
+    )
+    second.check
+}
+
+fn sfg_continuous_spans(film: SfFilm, shot_id: str) -> Vec<SfRange> {
+    let ranges = sfg_shot_frame_ranges(film, shot_id)
+    let merged: Vec<SfRange> = []
+    let i: u64 = 0
+    while i < ranges.len() {
+        let span = ranges[i].clone()
+        if merged.len() > 0 {
+            let last = merged.len() - 1
+            if span.from <= merged[last].until {
+                merged[last].until = std.f64.max(merged[last].until, span.until)
+            } else {
+                merged.push(span)
+            }
+        } else {
+            merged.push(span)
+        }
+        i += 1
+    }
+    merged
+}
+
+fn sfg_unique_sorted(frames: Vec<f64>) -> Vec<f64> {
+    let unique: Vec<f64> = []
+    let i: u64 = 0
+    while i < frames.len() {
+        let val = frames[i]
+        let mut_found = false
+        let j: u64 = 0
+        while j < unique.len() {
+            if unique[j] == val {
+                mut_found = true
+                break
+            }
+            j += 1
+        }
+        if !mut_found {
+            // insertion sort ascending
+            let at = unique.len()
+            let k: u64 = 0
+            let insert_at = at
+            while k < unique.len() {
+                if unique[k] > val {
+                    insert_at = k
+                    break
+                }
+                k += 1
+            }
+            let _ = try { unique.insert(insert_at, val)?; true } catch { _ => false }
+        }
+        i += 1
+    }
+    unique
+}
+
+const SF_MAX_SCAN: u64 = 900
+
+fn sfg_planned_frames(film: SfFilm, shot_id: str) -> Vec<f64> {
+    let spans = sfg_shot_frame_ranges(film, shot_id)
+    let total: f64 = 0.0
+    let s: u64 = 0
+    while s < spans.len() {
+        let start = std.f64.ceil(spans[s].from)
+        let stop = std.f64.ceil(spans[s].until)
+        if stop > start {
+            total += stop - start
+        }
+        s += 1
+    }
+    if total <= 0.0 {
+        return []
+    }
+    if total <= SF_MAX_SCAN.to_f64() {
+        let frames: Vec<f64> = []
+        let i: u64 = 0
+        while i < spans.len() {
+            let span = spans[i].clone()
+            let frame = std.f64.ceil(span.from)
+            let stop = std.f64.ceil(span.until)
+            while frame < stop {
+                frames.push(frame)
+                frame += 1.0
+            }
+            i += 1
+        }
+        return sfg_unique_sorted(frames)
+    }
+    let sampled: Vec<f64> = []
+    let step: u64 = 0
+    let max_minus = SF_MAX_SCAN - 1
+    while step < SF_MAX_SCAN {
+        let offset_raw = std.f64.floor((step.to_f64() * (total - 1.0)) / max_minus.to_f64())
+        let offset = offset_raw
+        let i: u64 = 0
+        while i < spans.len() {
+            let span = spans[i].clone()
+            let start = std.f64.ceil(span.from)
+            let stop = std.f64.ceil(span.until)
+            let length = if stop > start { stop - start } else { 0.0 }
+            if offset < length {
+                sampled.push(start + offset)
+                break
+            }
+            offset -= length
+            i += 1
+        }
+        step += 1
+    }
+    sfg_unique_sorted(sampled)
+}
+
+fn sfg_score_at(
+    film: SfFilm,
+    context: SfShotCtx,
+    scene_idx: u64,
+    local: f64,
+) -> SfFrameScore {
+    let absent: u64 = 0
+    let hidden: u64 = 0
+    let geometry: f64 = 0.0
+    let scene_ctx = context.scenes[scene_idx].clone()
+    let i: u64 = 0
+    while i < context.style.layers.len() {
+        let layer_ctx = context.style.layers[i].clone()
+        let resolved = sfg_resolve_layer(
+            film.width,
+            film.height,
+            context.style.clone(),
+            scene_ctx.clone(),
+            layer_ctx.index,
+            local,
+        )
+        if resolved.instances.len() == 0 {
+            if resolved.matched {
+                hidden += 1
+            } else {
+                absent += 1
+            }
+            i += 1
+            continue
+        }
+        let any_bad = {
+            let bad = false
+            let j: u64 = 0
+            while j < resolved.instances.len() {
+                if !resolved.instances[j].approved {
+                    bad = true
+                    break
+                }
+                j += 1
+            }
+            bad
+        }
+        if any_bad {
+            absent += 1
+        }
+        let j: u64 = 0
+        while j < resolved.instances.len() {
+            let actual = resolved.instances[j].actual.clone()
+            let center = std.f64.hypot(
+                (actual.x - resolved.planned.x) / film.width,
+                (actual.y - resolved.planned.y) / film.height,
+            )
+            let sw = std.f64.max(1.0, resolved.planned.width)
+            let sh = std.f64.max(1.0, resolved.planned.height)
+            let size = std.f64.abs(actual.width - resolved.planned.width) / sw +
+                std.f64.abs(actual.height - resolved.planned.height) / sh
+            geometry += center + size
+            j += 1
+        }
+        i += 1
+    }
+    SfFrameScore { absent, hidden, geometry }
+}
+
+fn sfg_score_cmp(a: SfFrameScore, b: SfFrameScore) -> i64 {
+    if a.absent != b.absent {
+        if a.absent > b.absent { 1 } else { -1 }
+    } else if a.hidden != b.hidden {
+        if a.hidden > b.hidden { 1 } else { -1 }
+    } else if a.geometry > b.geometry {
+        1
+    } else if a.geometry < b.geometry {
+        -1
+    } else {
+        0
+    }
+}
+
+pub fn sfg_best_frame(film: SfFilm, shot_id: str, style_frame: SfStyleFrame) -> Option<f64> {
+    let context = sfg_prepare_shot(film.clone(), style_frame)
+    let frames = sfg_planned_frames(film.clone(), shot_id.clone())
+    let spans = sfg_continuous_spans(film.clone(), shot_id.clone())
+    let best_opt: Option<SfFrameScore> = .None
+    let run_opt: Option<SfRunBest> = .None
+    let i: u64 = 0
+    while i < frames.len() {
+        let frame = frames[i]
+        match sfg_frame_in_film(film.clone(), shot_id.clone(), frame) {
+            .Some(placed) => {
+                let score = sfg_score_at(film.clone(), context.clone(), placed.scene_idx, placed.local)
+                let comparison: i64 = match best_opt.clone() {
+                    .None => -1
+                    .Some(best) => sfg_score_cmp(score.clone(), best)
+                }
+                let span_idx: i64 = sfg_span_index(spans.clone(), frame)
+                if comparison < 0 {
+                    best_opt = .Some(score.clone())
+                    run_opt = .Some(SfRunBest { start: i, end: i, span: span_idx })
+                } else if comparison == 0 {
+                    match run_opt.clone() {
+                        .Some(run) => {
+                            if i == run.end + 1 && span_idx == run.span {
+                                run_opt = .Some(SfRunBest { start: run.start, end: i, span: run.span })
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    match run_opt {
+        .None => .None
+        .Some(run) => {
+            let mid = std.f64.floor((run.start + run.end).to_f64() / 2.0).to_u64()
+            if mid < frames.len() {
+                .Some(frames[mid])
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+fn sfg_span_index(spans: Vec<SfRange>, frame: f64) -> i64 {
+    let i: u64 = 0
+    while i < spans.len() {
+        if frame >= spans[i].from && frame < spans[i].until {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+fn sfg_format_ranges(ranges: Vec<SfRange>) -> str {
+    if ranges.len() == 0 {
+        return "none"
+    }
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < ranges.len() {
+        let range = ranges[i].clone()
+        if range.from == range.until - 1.0 {
+            parts.push(sfg_num_json(range.from))
+        } else {
+            parts.push("${sfg_num_json(range.from)}–${sfg_num_json(range.until - 1.0)}")
+        }
+        i += 1
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn sfg_check_frame(shot: SfFramedShot, frame: f64, film: Option<SfFilm>) -> Result<(), str> {
+    if !sfg_is_int(frame) || frame < 0.0 {
+        return .Err("Frame ${sfg_num_json(frame)} is outside shot ${shot.id}'s frames.")
+    }
+    match film {
+        .Some(f) => {
+            let ranges = sfg_shot_frame_ranges(f, shot.id.clone())
+            let present = {
+                let ok = false
+                let i: u64 = 0
+                while i < ranges.len() {
+                    if frame >= ranges[i].from && frame < ranges[i].until {
+                        ok = true
+                        break
+                    }
+                    i += 1
+                }
+                ok
+            }
+            if !present {
+                return .Err(
+                    "Frame ${sfg_num_json(frame)} is outside shot ${shot.id}'s frames in the film (${sfg_format_ranges(ranges)}).",
+                )
+            }
+            .Ok(())
+        }
+        .None => {
+            let total = shot.seconds * 30.0
+            if frame >= total {
+                let last = std.f64.max(0.0, std.f64.ceil(total) - 1.0)
+                return .Err(
+                    "Frame ${sfg_num_json(frame)} is outside shot ${shot.id}'s planned frames (0–${sfg_num_json(last)}).",
+                )
+            }
+            .Ok(())
+        }
+    }
+}

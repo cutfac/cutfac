@@ -1,0 +1,253 @@
+namespace cutfac.core
+
+priv const TR_ISO_ZERO: str = "1970-01-01T00:00:00.000Z"
+priv const TR_ISO_LATER: str = "2026-12-25T04:15:00.000Z"
+
+/// Synthetic trial access fixtures are generated at runtime, never embedded as literals.
+priv fn tr_access_a() -> str {
+    tr_repeat("a", 48)
+}
+
+priv fn tr_access_b() -> str {
+    tr_repeat("b", 48)
+}
+
+priv fn tr_hex_lower(nibble: u8) -> u8 {
+    if nibble < 10 { 48 + nibble } else { 87 + nibble }
+}
+
+/// Independent lowercase SHA-256 hex for expected folder names (does not call trial helpers).
+priv fn tr_sha_hex(text: str) -> str {
+    let digest = std.crypto.sha256(text)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < 32 {
+        out.push_byte(tr_hex_lower((digest[i] >> 4) & 15))
+        out.push_byte(tr_hex_lower(digest[i] & 15))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tr_test_order() -> TrialOrder {
+    TrialOrder {
+        product: "https://example.org",
+        audience: "초보 크리에이터",
+        notes: "메모 \"quoted\" \\ slash\nline2 😀",
+        style: "전후 비교",
+        channel: "Instagram",
+    }
+}
+
+priv fn tr_order_with_product(product: str) -> TrialOrder {
+    TrialOrder {
+        product: product.clone(),
+        audience: "",
+        notes: "",
+        style: "전후 비교",
+        channel: "Instagram",
+    }
+}
+
+priv fn tr_order_with_channel(channel: str) -> TrialOrder {
+    TrialOrder {
+        product: "https://example.org",
+        audience: "",
+        notes: "",
+        style: "전후 비교",
+        channel: channel.clone(),
+    }
+}
+
+priv fn tr_repeat(text: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * count)
+    let i: u64 = 0
+    while i < count {
+        out.push_str(text)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tr_status_err(ws: Workspace, access: str) -> Option<TrialError> needs { std.sys.Fs } {
+    let outcome: Option<TrialError> = try {
+        let _status = trial_status(ws, access)?
+        let out: Option<TrialError> = .None
+        out
+    } catch {
+        TrialError.Invalid => .Some(.Invalid)
+        TrialError.Missing => .Some(.Missing)
+        TrialError.Conflict => .Some(.Conflict)
+        TrialError.Storage => .Some(.Storage)
+    }
+    outcome
+}
+
+priv fn tr_submit_err(
+    ws: Workspace,
+    access: str,
+    order: TrialOrder,
+) -> Option<TrialError> needs { std.sys.Fs, std.sys.Clock } {
+    let outcome: Option<TrialError> = try {
+        let _ = trial_submit(ws, access, order)?
+        let out: Option<TrialError> = .None
+        out
+    } catch {
+        TrialError.Invalid => .Some(.Invalid)
+        TrialError.Missing => .Some(.Missing)
+        TrialError.Conflict => .Some(.Conflict)
+        TrialError.Storage => .Some(.Storage)
+    }
+    outcome
+}
+
+priv fn tr_revise_err(
+    ws: Workspace,
+    access: str,
+    revision: TrialRevision,
+) -> Option<TrialError> needs { std.sys.Fs, std.sys.Clock } {
+    let outcome: Option<TrialError> = try {
+        let _ = trial_revise(ws, access, revision)?
+        let out: Option<TrialError> = .None
+        out
+    } catch {
+        TrialError.Invalid => .Some(.Invalid)
+        TrialError.Missing => .Some(.Missing)
+        TrialError.Conflict => .Some(.Conflict)
+        TrialError.Storage => .Some(.Storage)
+    }
+    outcome
+}
+
+priv fn tr_file_try(
+    ws: Workspace,
+    access: str,
+    round: i64,
+    name: str,
+) -> (str, Option<TrialError>) needs { std.sys.Fs } {
+    let outcome: (str, Option<TrialError>) = try {
+        let path = trial_file(ws, access, round, name)?
+        (path, .None)
+    } catch {
+        TrialError.Invalid => ("", .Some(.Invalid))
+        TrialError.Missing => ("", .Some(.Missing))
+        TrialError.Conflict => ("", .Some(.Conflict))
+        TrialError.Storage => ("", .Some(.Storage))
+    }
+    outcome
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistence lifecycle in MemFs (core boundary, no HTTP)
+
+test "trial submit, delivery readiness, revision locks, and access isolation in MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let key_a = tr_access_a()
+        let key_b = tr_access_b()
+        let root_a = "orders/${tr_sha_hex(key_a)}"
+        let order = tr_test_order()
+
+        trial_submit(ws, key_a, order)?
+        let initial = trial_status(ws, key_a)?
+        assert initial.order == order
+        assert initial.created == TR_ISO_ZERO
+        assert initial.changes.is_empty()
+        assert initial.deliveries.is_empty()
+
+        // Same order is idempotent; a changed order conflicts; a different key is isolated.
+        trial_submit(ws, key_a, order)?
+        assert tr_submit_err(ws, key_a, tr_order_with_channel("TikTok")) == .Some(.Conflict)
+        assert tr_status_err(ws, key_b) == .Some(.Missing)
+        assert tr_status_err(ws, "not-a-key") == .Some(.Invalid)
+        assert tr_submit_err(ws, key_a, tr_order_with_product("http://example.org")) == .Some(.Invalid)
+        assert tr_submit_err(ws, "not-a-key", order) == .Some(.Invalid)
+
+        let v1 = "$root_a/v1"
+        assert tr_file_try(ws, key_a, 1, "final.jpg").1 == .Some(.Missing)
+        assert tr_file_try(ws, key_b, 1, "final.jpg").1 == .Some(.Missing)
+
+        // A manifest without its approved file, or with only an unlisted draft, is not delivered.
+        ws.mkdir(v1)?
+        ws.write_text("$v1/draft.jpg", "draft")?
+        ws.write_text("$v1/ready.yaml", "files: [final.jpg]\ncaption: Finished\n")?
+        assert trial_status(ws, key_a)?.deliveries.is_empty()
+        assert tr_file_try(ws, key_a, 1, "draft.jpg").1 == .Some(.Missing)
+        assert tr_file_try(ws, key_a, 1, "final.jpg").1 == .Some(.Missing)
+
+        ws.write_text("$v1/final.jpg", "approved")?
+        let ready = trial_status(ws, key_a)?
+        assert ready.deliveries.len() == 1
+        assert ready.deliveries[0].files.len() == 1
+        assert ready.deliveries[0].files[0] == "final.jpg"
+        assert ready.deliveries[0].caption == "Finished"
+        let served = tr_file_try(ws, key_a, 1, "final.jpg")
+        assert served.1 == .None
+        assert served.0 == "$root_a/v1/final.jpg"
+        assert tr_file_try(ws, key_a, 1, "draft.jpg").1 == .Some(.Missing)
+        assert tr_file_try(ws, key_b, 1, "final.jpg").1 == .Some(.Missing)
+        assert tr_file_try(ws, key_a, 2, "final.jpg").1 == .Some(.Missing)
+        assert tr_file_try(ws, key_a, 0, "final.jpg").1 == .Some(.Missing)
+        assert tr_file_try(ws, key_a, -1, "final.jpg").1 == .Some(.Missing)
+        assert tr_file_try(ws, key_a, 1, "../final.jpg").1 == .Some(.Invalid)
+        assert tr_file_try(ws, key_a, 1, "final.gif").1 == .Some(.Invalid)
+        assert tr_file_try(ws, "not-a-key", 1, "final.jpg").1 == .Some(.Invalid)
+
+        // Empty files are unready and ignored until nonempty.
+        ws.write_bytes("$v1/final.jpg", [])?
+        assert trial_status(ws, key_a)?.deliveries.is_empty()
+        assert tr_file_try(ws, key_a, 1, "final.jpg").1 == .Some(.Missing)
+        ws.write_text("$v1/final.jpg", "approved")?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+
+        // Round 1 can be revised once, and only after delivery; replaying it is a conflict.
+        let rev1 = TrialRevision { round: 1, message: "Change the ending" }
+        trial_revise(ws, key_a, rev1)?
+        let after_rev1 = trial_status(ws, key_a)?
+        assert after_rev1.changes.len() == 1
+        assert after_rev1.changes[0].round == 1
+        assert after_rev1.changes[0].message == "Change the ending"
+        assert after_rev1.changes[0].created == TR_ISO_ZERO
+        assert after_rev1.deliveries.len() == 1
+        assert tr_revise_err(ws, key_a, rev1) == .Some(.Conflict)
+        assert tr_revise_err(ws, key_b, rev1) == .Some(.Missing)
+        assert tr_revise_err(ws, key_a, TrialRevision { round: 1, message: "   " }) == .Some(.Invalid)
+        assert tr_revise_err(ws, key_a, TrialRevision { round: 1, message: tr_repeat("m", 601) }) == .Some(.Invalid)
+        trial_submit(ws, key_a, order)?
+        assert trial_status(ws, key_a)?.changes.len() == 1
+
+        // Round 2 waits for its own delivery before a second revision is allowed.
+        let v2 = "$root_a/v2"
+        ws.write_text("$v2/ready.yaml", "files:\n  - second.png\ncaption: \"Round two\"\n")?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+        ws.write_text("$v2/second.png", "second-bytes")?
+        let two = trial_status(ws, key_a)?
+        assert two.deliveries.len() == 2
+        assert two.deliveries[1].caption == "Round two"
+        let second = tr_file_try(ws, key_a, 2, "second.png")
+        assert second.1 == .None
+        assert second.0 == "$root_a/v2/second.png"
+
+        let rev2 = TrialRevision { round: 2, message: "한국어 메시지 \"인용\" \\ 줄바꿈\n다음\t😀" }
+        trial_revise(ws, key_a, rev2)?
+        let after_rev2 = trial_status(ws, key_a)?
+        assert after_rev2.changes.len() == 2
+        assert after_rev2.changes[1].message == rev2.message
+        assert after_rev2.changes[1].created == TR_ISO_ZERO
+        assert after_rev2.deliveries.len() == 2
+        assert tr_revise_err(ws, key_a, rev1) == .Some(.Conflict)
+        assert tr_revise_err(ws, key_a, TrialRevision { round: 0, message: "bad round" }) == .Some(.Conflict)
+        assert tr_revise_err(ws, key_a, TrialRevision { round: 4, message: "skip" }) == .Some(.Conflict)
+
+        // The next round directory exists after the second revision and can receive a delivery.
+        let v3 = "$root_a/v3"
+        ws.write_text("$v3/ready.yaml", "files: [third.webp]\ncaption: Third\n")?
+        ws.write_text("$v3/third.webp", "third")?
+        let three = trial_status(ws, key_a)?
+        assert three.deliveries.len() == 3
+        let third = tr_file_try(ws, key_a, 3, "third.webp")
+        assert third.1 == .None
+        assert third.0 == "$root_a/v3/third.webp"
+    }
+}

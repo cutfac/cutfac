@@ -1,0 +1,878 @@
+namespace cutfac.core
+
+// ACP session/update handling: visible answer text is buffered, tool progress is sanitized and
+// buffered until its details settle, and session metadata becomes small progress notices.
+
+pub fn acpx_flush_text(mut state: AcpState, mut signals: Vec<AgentSignal>) {
+    let text = state.text.trim().clone()
+    state.text = ""
+    if !text.is_empty() {
+        // Keep only the latest visible answer segment as the turn reply, so intermediate
+        // commentary before tools never becomes the final reply.
+        state.reply = text.clone()
+        acpx_push_signal(mut signals, "text", text, "")
+    }
+}
+
+priv fn acpx_find_tool(state: AcpState, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < state.tools.len() {
+        if state.tools[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn acpx_put_tool(mut state: AcpState, tool: AcpTool) {
+    match acpx_find_tool(state, tool.id.clone()) {
+        .Some(idx) => {
+            state.tools[idx] = tool.clone()
+        }
+        .None => {
+            state.tools.push(tool.clone())
+        }
+    }
+}
+
+priv fn acpx_remove_tool(mut state: AcpState, id: str) {
+    let kept: Vec<AcpTool> = []
+    let i: u64 = 0
+    while i < state.tools.len() {
+        if state.tools[i].id != id {
+            kept.push(state.tools[i].clone())
+        }
+        i += 1
+    }
+    state.tools = kept
+}
+
+pub fn acpx_drain_tools(p: AgentProtocol, mut state: AcpState, mut signals: Vec<AgentSignal>) {
+    let has_dispatcher = p.input.agent is .Antigravity
+    let title = acpx_agent_title(p)
+    let i: u64 = 0
+    while i < state.tools.len() {
+        let tool = state.tools[i].clone()
+        let label_ok = !tool.label.is_empty() && !acpx_text_has_secret(tool.label) &&
+            !acpx_sensitive(tool.label)
+        let detail_ok = !tool.detail.is_empty() &&
+            !acpx_text_has_secret(tool.detail) && !acpx_sensitive(tool.detail)
+        let emit = label_ok || (tool.dispatcher == "u" && has_dispatcher)
+        if emit {
+            if !label_ok {
+                if !detail_ok {
+                    acpx_push_signal(mut signals, "progress", title, "")
+                } else {
+                    acpx_push_signal(mut signals, "progress", "$title: ${tool.detail}", "")
+                }
+            } else if !detail_ok {
+                acpx_push_signal(mut signals, "progress", tool.label, "")
+            } else {
+                acpx_push_signal(
+                    mut signals,
+                    "progress",
+                    "${tool.label}: ${tool.detail}",
+                    "",
+                )
+            }
+        }
+        i += 1
+    }
+    state.tools = []
+}
+
+priv fn acpx_decode_locations(v: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_null() {
+        return out
+    }
+    if !v.is_array() {
+        return out
+    }
+    let i: u64 = 0
+    while i < v.len() {
+        let valid_item = false
+        if v.at_view(i) is .Some(item) {
+            if item.is_object() {
+                if item.get_view("path") is .Some(pv) {
+                    if pv.as_str() is .Some(s) {
+                        let line_ok = true
+                        if item.get_view("line") is .Some(lv) {
+                            if lv.is_null() {
+                                // nullable finite
+                            } else if lv.as_f64() is .Some(_) {
+                                // finite number
+                            } else {
+                                line_ok = false
+                            }
+                        }
+                        if line_ok {
+                            out.push(s.clone())
+                            valid_item = true
+                        }
+                    }
+                }
+            }
+        }
+        if !valid_item {
+            return []
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn acpx_safe_tool_field(text: str, root: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    if acpx_text_has_secret(text.clone()) || acpx_sensitive(text.clone()) {
+        return ""
+    }
+    let shown = acpx_shown_text(text.clone(), root)
+    if acpx_text_has_secret(shown.clone()) || acpx_sensitive(shown.clone()) {
+        return ""
+    }
+    acpx_clamp(shown, ACP_MAX_DETAIL)
+}
+
+priv fn acpx_tool_detail(raw: view std.json.Value, root: str) -> Option<str> {
+    if !raw.is_object() {
+        return .None
+    }
+    if acpx_opt_str(raw, "description") is .Some(desc) {
+        if !desc.trim().is_empty() && !acpx_sensitive(desc) &&
+            !acpx_has_control(desc) && !acpx_has_url_like(desc)
+        {
+            return .Some(acpx_clamp(desc, ACP_MAX_DETAIL))
+        }
+    }
+    let keys: Vec<str> = ["command", "file_path", "filePath", "path", "pattern", "url"]
+    let i: u64 = 0
+    while i < keys.len() {
+        if raw.get_view(keys[i].clone()) is .Some(val) {
+            let key_name = keys[i].clone()
+            if key_name == "command" {
+                if acpx_arg_items(val) is .Some(parts) {
+                    let arg_parts: Vec<str> = if raw.get_view("args") is .Some(av) {
+                        match acpx_arg_items(av) {
+                            .Some(items) => items,
+                            .None => [],
+                        }
+                    } else {
+                        []
+                    }
+                    let inspected = acpx_inspect_dispatcher_command(parts, arg_parts)
+                    if inspected.command_ok && !inspected.command.trim().is_empty() {
+                        return .Some(acpx_clamp(acpx_shown_text(inspected.command.clone(), root), ACP_MAX_DETAIL))
+                    }
+                    return .None
+                }
+                return .None
+            }
+            if key_name == "url" {
+                if val.as_str() is .Some(raw_url) {
+                    if acpx_safe_address(raw_url.clone()) is .Some(address) {
+                        return .Some(acpx_clamp(address, ACP_MAX_DETAIL))
+                    }
+                    return .None
+                }
+                if acpx_arg_items(val) is .Some(items) && !items.is_empty() {
+                    if acpx_safe_address(items[0].clone()) is .Some(address) {
+                        return .Some(acpx_clamp(address, ACP_MAX_DETAIL))
+                    }
+                }
+                return .None
+            }
+            if val.as_str() is .Some(s) {
+                if acpx_text_has_secret(s.clone()) || acpx_sensitive(s.clone()) {
+                    return .None
+                }
+                return .Some(acpx_clamp(acpx_shown_text(s.clone(), root), ACP_MAX_DETAIL))
+            }
+            if val.is_array() {
+                let parts: Vec<str> = []
+                let vk = true
+                let j: u64 = 0
+                while j < val.len() {
+                    if val.at_view(j) is .Some(e) {
+                        if e.as_str() is .Some(s) {
+                            parts.push(s.clone())
+                        } else {
+                            vk = false
+                        }
+                    } else {
+                        vk = false
+                    }
+                    j += 1
+                }
+                if vk && !parts.is_empty() {
+                    let joined = std.text.join(parts, " ")
+                    if acpx_text_has_secret(joined.clone()) || acpx_sensitive(joined.clone()) {
+                        return .None
+                    }
+                    return .Some(acpx_clamp(acpx_shown_text(joined, root), ACP_MAX_DETAIL))
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn acpx_inspection_evidence(
+    raw: view std.json.Value,
+    location_addresses: Vec<str>,
+    root: str,
+) -> Option<str> {
+    let inspection = acpx_inspect_mcp_input(raw)
+    let shown_lines: Vec<str> = []
+    let evidence = acpx_mcp_evidence_lines(inspection.clone())
+    let i: u64 = 0
+    while i < evidence.len() {
+        let line = evidence[i].clone()
+        if acpx_contains_str(inspection.commands, line.clone()) {
+            shown_lines.push(acpx_clamp(acpx_shown_text(line, root), ACP_MAX_DETAIL))
+        } else {
+            shown_lines.push(acpx_clamp(line, ACP_MAX_DETAIL))
+        }
+        i += 1
+    }
+    let ai: u64 = 0
+    while ai < location_addresses.len() {
+        shown_lines.push(acpx_clamp(location_addresses[ai].clone(), ACP_MAX_DETAIL))
+        ai += 1
+    }
+    let detail = acpx_tool_lines(shown_lines)
+    if detail.is_empty() {
+        return .None
+    }
+    .Some(detail)
+}
+
+priv fn acpx_restricted_locations(locations: Vec<str>, root: str) -> Option<(Vec<str>, Option<str>)> {
+    let addresses: Vec<str> = []
+    let fallback: Option<str> = .None
+    let i: u64 = 0
+    while i < locations.len() {
+        let loc = acpx_safe_dispatcher_location(locations[i].clone(), root)
+        if loc.kind == "address" {
+            addresses.push(loc.value)
+        } else if loc.kind == "path" && fallback is .None {
+            if !acpx_text_has_secret(loc.value.clone()) && !acpx_sensitive(loc.value.clone()) {
+                fallback = .Some(acpx_clamp(loc.value, ACP_MAX_DETAIL))
+            }
+        }
+        i += 1
+    }
+    .Some((addresses, fallback))
+}
+
+priv fn acpx_handle_tool(
+    p: AgentProtocol,
+    update: view std.json.Value,
+    mut state: AcpState,
+    mut signals: Vec<AgentSignal>,
+) {
+    let initial = acpx_str_or(update, "sessionUpdate", "") == "tool_call"
+    let id_opt = acpx_opt_str(update, "toolCallId")
+    let id = id_opt ?? ""
+    if !id.is_empty() && acpx_contains_str(state.emitted, id.clone()) {
+        return
+    }
+    let existing: Option<AcpTool> = if id.is_empty() {
+        .None
+    } else {
+        match acpx_find_tool(state, id.clone()) {
+            .Some(idx) => .Some(state.tools[idx].clone()),
+            .None => .None,
+        }
+    }
+
+    let name_field = acpx_opt_str(update, "name")
+    let structured = if name_field is .Some(nf) {
+        if nf.trim().is_empty() {
+            ""
+        } else {
+            nf.trim().clone()
+        }
+    } else {
+        ""
+    }
+    let has_structured = !structured.is_empty()
+    let mcp_dispatcher = if p.input.agent is .Antigravity { "call_mcp_tool" } else { "" }
+    let has_dispatcher = !mcp_dispatcher.is_empty()
+    let prior_dispatcher = match existing {
+        .Some(t) => t.dispatcher.clone(),
+        .None => "u",
+    }
+    let dispatcher = if !has_dispatcher {
+        "f"
+    } else if has_structured {
+        if structured == mcp_dispatcher { "t" } else { "f" }
+    } else {
+        prior_dispatcher
+    }
+    let pending_identity = has_dispatcher && dispatcher == "u"
+    let raw_present = acpx_opt_obj(update, "rawInput")
+    let raw = match raw_present {
+        .Some(r) => r,
+        .None => std.json.Value.Null,
+    }
+    let title_opt = acpx_opt_str(update, "title")
+    let kind_opt = acpx_opt_str(update, "kind")
+    let has_title = title_opt is .Some(_)
+    let has_kind = kind_opt is .Some(_)
+    let has_raw_name = false
+    let raw_name = ""
+    if dispatcher == "t" {
+        raw_name = mcp_dispatcher.clone()
+        has_raw_name = true
+    } else if pending_identity {
+        // unresolved suspected dispatcher: keep the label open
+    } else if dispatcher == "f" && !has_dispatcher {
+        if name_field is .Some(nf) {
+            raw_name = nf.clone()
+            has_raw_name = true
+        } else if title_opt is .Some(t) {
+            raw_name = t.clone()
+            has_raw_name = true
+        }
+    } else {
+        if has_structured {
+            raw_name = structured.clone()
+            has_raw_name = true
+        } else if title_opt is .Some(t) {
+            raw_name = t.clone()
+            has_raw_name = true
+        }
+    }
+    let kind_val = kind_opt ?? ""
+    let locations = if update.get_view("locations") is .Some(lv) {
+        acpx_decode_locations(lv)
+    } else {
+        []
+    }
+    let first_path: Option<str> = if locations.is_empty() {
+        .None
+    } else {
+        .Some(locations[0].clone())
+    }
+    let location_detail: Option<str> = match first_path {
+        .Some(path) => {
+            let shown = acpx_shown_text(path.clone(), p.root)
+            if acpx_text_has_secret(shown.clone()) || acpx_sensitive(shown.clone()) {
+                Option.None
+            } else {
+                Option.Some(acpx_clamp(shown, ACP_MAX_DETAIL))
+            }
+        }
+        .None => Option.None,
+    }
+
+    let mut_target = ""
+    if dispatcher != "f" {
+        let inspected = acpx_inspect_target(raw)
+        if inspected.status == "missing" {
+            match existing {
+                .Some(t) => mut_target = t.target.clone(),
+                .None => mut_target = "",
+            }
+        } else if inspected.status == "valid" {
+            mut_target = inspected.label.clone()
+        } else {
+            mut_target = ""
+        }
+    }
+    let restricted = dispatcher == "t" || pending_identity
+    let safe_locs = acpx_restricted_locations(locations.clone(), p.root)
+    let location_addresses: Vec<str> = []
+    let fallback_path: Option<str> = .None
+    match safe_locs {
+        .Some((a, f)) => {
+            location_addresses = a
+            fallback_path = f
+        }
+        .None => {}
+    }
+    let own_detail: Option<str> = if restricted {
+        acpx_inspection_evidence(raw, location_addresses, p.root)
+    } else {
+        acpx_tool_detail(raw, p.root)
+    }
+    let ordinary_own: Option<str> = if restricted {
+        acpx_tool_detail(raw, p.root)
+    } else {
+        own_detail.clone()
+    }
+    let evidence: Option<str> = if restricted {
+        let lines: Vec<str> = []
+        match existing {
+            .Some(t) => {
+                if !t.detail.is_empty() {
+                    lines.push(t.detail.clone())
+                }
+            }
+            .None => {}
+        }
+        match own_detail {
+            .Some(d) => lines.push(d),
+            .None => {}
+        }
+        let merged = acpx_tool_lines(lines)
+        if !merged.is_empty() {
+            .Some(acpx_clamp(merged, ACP_MAX_DETAIL))
+        } else {
+            let prior: Option<str> = match existing {
+                .Some(t) => {
+                    if !t.detail.is_empty() {
+                        Option.Some(t.detail.clone())
+                    } else {
+                        Option.None
+                    }
+                }
+                .None => Option.None,
+            }
+            match prior {
+                .Some(pd) => .Some(pd),
+                .None => {
+                    if dispatcher == "t" {
+                        fallback_path
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+    } else {
+        match own_detail {
+            .Some(d) => .Some(d),
+            .None => match location_detail {
+                .Some(ld) => Option.Some(ld.clone()),
+                .None => match existing {
+                    .Some(t) => {
+                        if !t.ordinary.is_empty() {
+                            .Some(t.ordinary.clone())
+                        } else if !t.detail.is_empty() {
+                            .Some(t.detail.clone())
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                },
+            },
+        }
+    }
+    let detail: Option<str> = if dispatcher == "t" && !mut_target.is_empty() {
+        let lines: Vec<str> = [mut_target.clone()]
+        match evidence {
+            .Some(e) => {
+                if !e.is_empty() {
+                    lines.push(e.clone())
+                }
+            }
+            .None => {}
+        }
+        let merged = acpx_tool_lines(lines)
+        if merged.is_empty() {
+            .None
+        } else {
+            .Some(acpx_clamp(merged, ACP_MAX_DETAIL))
+        }
+    } else {
+        evidence
+    }
+
+    let status = acpx_opt_str(update, "status") ?? ""
+    let finished = status == "completed" || status == "failed"
+    let prior_name: Option<str> = if pending_identity {
+        .None
+    } else {
+        match existing {
+            .Some(t) => {
+                if t.label.is_empty() {
+                    .None
+                } else {
+                    .Some(t.label.clone())
+                }
+            }
+            .None => .None,
+        }
+    }
+    let label_opt: Option<str> = if has_raw_name {
+        .Some(raw_name.clone())
+    } else if has_kind {
+        .Some(kind_val.clone())
+    } else {
+        .None
+    }
+    let has_pending_signal = existing is .Some(_) || has_title || has_kind ||
+        (raw.is_object() && !acpx_obj_keys(raw).is_empty()) || !locations.is_empty()
+    let ready = if pending_identity && finished {
+        has_pending_signal
+    } else if initial && !finished {
+        id.is_empty()
+    } else if finished {
+        label_opt is .Some(_) || prior_name is .Some(_)
+    } else {
+        false
+    }
+    let hold = (pending_identity || (dispatcher == "t" && mut_target.is_empty())) &&
+        !id.is_empty() && !finished
+
+    if hold || (detail is .None && !ready) {
+        if !id.is_empty() &&
+            (initial || label_opt is .Some(_) || existing is .Some(_) ||
+                (pending_identity && (!finished || has_pending_signal)))
+        {
+            let existing_label = match existing {
+                .Some(t) => t.label.clone(),
+                .None => "",
+            }
+            let existing_detail = match existing {
+                .Some(t) => t.detail.clone(),
+                .None => "",
+            }
+            let existing_ordinary = match existing {
+                .Some(t) => t.ordinary.clone(),
+                .None => "",
+            }
+            let buffered_label = if pending_identity {
+                ""
+            } else if label_opt is .Some(lv) {
+                acpx_safe_tool_field(lv, p.root)
+            } else if existing is .Some(_) {
+                acpx_safe_tool_field(existing_label, p.root)
+            } else {
+                ""
+            }
+            let buffered_detail_raw = if restricted {
+                match evidence {
+                    .Some(e) => e,
+                    .None => existing_detail.clone(),
+                }
+            } else {
+                match detail {
+                    .Some(d) => d,
+                    .None => existing_detail.clone(),
+                }
+            }
+            let buffered_detail = if acpx_text_has_secret(buffered_detail_raw.clone()) ||
+                acpx_sensitive(buffered_detail_raw.clone())
+            {
+                ""
+            } else {
+                buffered_detail_raw
+            }
+            let buffered_ordinary = if pending_identity {
+                match ordinary_own {
+                    .Some(o) => o,
+                    .None => match location_detail {
+                        .Some(ld) => ld,
+                        .None => existing_ordinary.clone(),
+                    },
+                }
+            } else {
+                existing_ordinary.clone()
+            }
+            acpx_put_tool(
+                mut state,
+                AcpTool {
+                    id: id.clone(),
+                    label: buffered_label,
+                    dispatcher: dispatcher.clone(),
+                    target: mut_target.clone(),
+                    detail: buffered_detail,
+                    ordinary: buffered_ordinary,
+                },
+            )
+        }
+        return
+    }
+
+    let name_source = if pending_identity {
+        acpx_agent_title(p)
+    } else if has_raw_name {
+        raw_name.clone()
+    } else if initial {
+        acpx_agent_title(p)
+    } else if prior_name is .Some(_) {
+        (prior_name ?? "").clone()
+    } else if has_kind {
+        kind_val.clone()
+    } else {
+        acpx_agent_title(p)
+    }
+    let safe_source = if acpx_sensitive(name_source.clone()) {
+        acpx_agent_title(p)
+    } else {
+        name_source.clone()
+    }
+    let name = acpx_clamp(acpx_shown_text(safe_source, p.root), ACP_MAX_DETAIL)
+    if !id.is_empty() {
+        acpx_remove_tool(mut state, id.clone())
+        state.emitted.push(id.clone())
+    }
+    if initial {
+        acpx_flush_text(mut state, mut signals)
+    }
+    let detail_safe = if detail is .Some(d) &&
+        (acpx_text_has_secret(d.clone()) || acpx_sensitive(d.clone()))
+    {
+        ""
+    } else {
+        match detail {
+            .Some(d) => d,
+            .None => "",
+        }
+    }
+    let progress = if detail_safe.is_empty() {
+        name.clone()
+    } else {
+        "$name: $detail_safe"
+    }
+    if !name.is_empty() {
+        acpx_push_signal(mut signals, "progress", progress, "")
+    }
+}
+
+pub fn acpx_receive_update(
+    mut p: AgentProtocol,
+    update: view std.json.Value,
+    mut state: AcpState,
+) -> Vec<AgentSignal> fails { WorkspaceError } {
+    let signals: Vec<AgentSignal> = []
+    if !update.is_object() {
+        return signals
+    }
+    let kind = acpx_str_or(update, "sessionUpdate", "")
+    if kind == "agent_message_chunk" {
+        if acpx_opt_obj(update, "content") is .Some(content) {
+            if acpx_str_or(content, "type", "") == "text" {
+                if acpx_opt_str(content, "text") is .Some(chunk) {
+                    state.text.push(chunk)
+                }
+            }
+        }
+        return signals
+    }
+    if kind == "tool_call" || kind == "tool_call_update" {
+        acpx_handle_tool(p, update, mut state, mut signals)
+        return signals
+    }
+    if kind == "current_mode_update" {
+        let current = acpx_opt_str(update, "currentModeId") ?? ""
+        if !current.is_empty() && acpx_safe_name(current.clone()) &&
+            !acpx_sensitive(current.clone())
+        {
+            acpx_push_signal(mut signals, "progress", "mode $current", "")
+        }
+        return signals
+    }
+    if kind == "config_option_update" {
+        // During a live prompt this is metadata only; malformed updates are ignored and a
+        // mode shown is just progress, never a reason to fail the turn.
+        if update.get_view("configOptions") is .Some(cv) {
+            if cv.is_array() {
+                let ok = true
+                let i: u64 = 0
+                while i < cv.len() {
+                    if cv.at_view(i) is .Some(e) {
+                        if !e.is_object() {
+                            ok = false
+                        }
+                    }
+                    i += 1
+                }
+                if ok {
+                    let tmp = AcpState { menu_raw: acpx_encode_view(cv) }
+                    let mode = acpx_choice(tmp, "mode")
+                    if mode.found && mode.has_current && acpx_safe_name(mode.current.clone()) &&
+                        !acpx_sensitive(mode.current.clone())
+                    {
+                        acpx_push_signal(mut signals, "progress", "mode ${mode.current}", "")
+                    }
+                }
+            }
+        }
+        return signals
+    }
+    if kind == "plan" {
+        if update.get_view("entries") is .Some(ev) {
+            if ev.is_array() {
+                let total = ev.len()
+                let completed: u64 = 0
+                let ok = true
+                let i: u64 = 0
+                while i < total {
+                    if ev.at_view(i) is .Some(entry) {
+                        if entry.is_object() {
+                            let status = acpx_opt_str(entry, "status") ?? ""
+                            if status == "completed" {
+                                completed += 1
+                            } else if status != "pending" && status != "in_progress" {
+                                ok = false
+                            }
+                        } else {
+                            ok = false
+                        }
+                    } else {
+                        ok = false
+                    }
+                    i += 1
+                }
+                if ok {
+                    acpx_push_signal(mut signals, "progress", "plan $completed/$total", "")
+                }
+            }
+        }
+        return signals
+    }
+    if kind == "usage_update" {
+        if update.get_view("used") is .Some(u) && update.get_view("size") is .Some(s) {
+            if u.as_u64() is .Some(used) && s.as_u64() is .Some(size) {
+                acpx_push_signal(mut signals, "progress", "usage $used/$size", "")
+            }
+        }
+        return signals
+    }
+    if kind == "available_commands_update" {
+        if update.get_view("availableCommands") is .Some(av) {
+            if av.is_array() {
+                let names: Vec<str> = []
+                let ok = true
+                let i: u64 = 0
+                while i < av.len() {
+                    if av.at_view(i) is .Some(cmd) {
+                        if cmd.is_object() {
+                            if acpx_opt_str(cmd, "name") is .Some(name) {
+                                if names.len() < 64 && acpx_safe_name(name.clone()) &&
+                                    !acpx_sensitive(name.clone()) &&
+                                    !acpx_contains_str(names, name.clone())
+                                {
+                                    names.push(name)
+                                }
+                            } else {
+                                ok = false
+                            }
+                        } else {
+                            ok = false
+                        }
+                    } else {
+                        ok = false
+                    }
+                    i += 1
+                }
+                if ok {
+                    if names.is_empty() {
+                        acpx_push_signal(mut signals, "progress", "commands", "")
+                    } else {
+                        acpx_push_signal(
+                            mut signals,
+                            "progress",
+                            "commands ${std.text.join(names, ",")}",
+                            "",
+                        )
+                    }
+                }
+            }
+        }
+        return signals
+    }
+    if kind == "session_info_update" {
+        if acpx_opt_obj(update, "_meta") is .Some(meta) {
+            if acpx_opt_obj(meta, "opencode/compaction") is .Some(comp) {
+                let status = acpx_str_or(comp, "status", "")
+                if status == "started" {
+                    acpx_push_signal(mut signals, "progress", "compaction: running", "")
+                } else if status == "completed" {
+                    acpx_push_signal(mut signals, "progress", "compaction: done", "")
+                } else if status == "failed" {
+                    acpx_push_signal(mut signals, "progress", "compaction: failed", "")
+                }
+            }
+        }
+        return signals
+    }
+    signals
+}
+
+pub fn acpx_receive_config_update(
+    mut p: AgentProtocol,
+    update: view std.json.Value,
+    mut state: AcpState,
+) -> Vec<AgentSignal> fails { WorkspaceError } {
+    let signals: Vec<AgentSignal> = []
+    if !update.is_object() {
+        return signals
+    }
+    let kind = acpx_str_or(update, "sessionUpdate", "")
+    let title = acpx_agent_title(p)
+    if kind == "current_mode_update" {
+        let current = acpx_opt_str(update, "currentModeId") ?? ""
+        if !state.selected_mode.is_empty() && current != state.selected_mode {
+            p.stage = "failed"
+            let msg = acpx_step_error_message(acpx_changed_setting(p, "mode"))
+            acpx_push_signal(mut signals, "failed", msg, "")
+            return signals
+        }
+        if !current.is_empty() && acpx_safe_name(current.clone()) &&
+            !acpx_sensitive(current.clone())
+        {
+            acpx_push_signal(mut signals, "progress", "mode $current", "")
+        }
+        return signals
+    }
+    if kind == "config_option_update" {
+        let valid = if update.get_view("configOptions") is .Some(cv) {
+            if cv.is_array() {
+                let i: u64 = 0
+                let ok = true
+                while i < cv.len() {
+                    if cv.at_view(i) is .Some(e) {
+                        if !e.is_object() {
+                            ok = false
+                        }
+                    }
+                    i += 1
+                }
+                ok
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !valid {
+            p.stage = "failed"
+            acpx_push_signal(
+                mut signals,
+                "failed",
+                "$title returned invalid configuration options.",
+                "",
+            )
+            return signals
+        }
+        let info = AcpResultInfo {}
+        info.has_config = true
+        if update.get_view("configOptions") is .Some(cv) {
+            info.config_raw = acpx_encode_view(cv)
+        }
+        let mismatch = acpx_refresh(mut state, info)
+        if !mismatch.is_empty() {
+            p.stage = "failed"
+            let msg = acpx_step_error_message(acpx_changed_setting(p, mismatch))
+            acpx_push_signal(mut signals, "failed", msg, "")
+            return signals
+        }
+        let mode = acpx_choice(state, "mode")
+        if mode.found && mode.has_current && acpx_safe_name(mode.current) &&
+            !acpx_sensitive(mode.current) {
+            acpx_push_signal(mut signals, "progress", "mode ${mode.current}", "")
+        }
+        return signals
+    }
+    signals
+}

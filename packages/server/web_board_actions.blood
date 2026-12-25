@@ -1,0 +1,330 @@
+namespace cutfac.server
+
+// ---------------------------------------------------------------------------
+// POST handlers
+// ---------------------------------------------------------------------------
+
+priv enum WbCheck {
+    WbOk { value: str }
+    WbBad { en: str, kr: str }
+}
+
+priv fn wb_validate_title(raw: str) -> WbCheck {
+    let .Some(cleaned) = wb_clean_text(raw, false) else {
+        return .WbBad {
+            en: "Title contains characters that are not allowed.",
+            kr: "제목에 허용되지 않는 문자가 있습니다.",
+        }
+    }
+    let title = cleaned.trim().clone()
+    if title.is_empty() {
+        return .WbBad { en: "Enter a title.", kr: "제목을 입력하세요." }
+    }
+    if wb_char_count(title) > 200 {
+        return .WbBad {
+            en: "Title is too long. Use 200 characters or fewer.",
+            kr: "제목이 너무 깁니다. 200자 이하로 입력하세요.",
+        }
+    }
+    .WbOk { value: title }
+}
+
+priv fn wb_validate_hook(raw: str) -> WbCheck {
+    let .Some(cleaned) = wb_clean_text(raw, true) else {
+        return .WbBad {
+            en: "Hook contains characters that are not allowed.",
+            kr: "훅에 허용되지 않는 문자가 있습니다.",
+        }
+    }
+    let hook = cleaned.trim().clone()
+    if wb_char_count(hook) > 300 {
+        return .WbBad {
+            en: "Hook is too long. Use 300 characters or fewer.",
+            kr: "훅이 너무 깁니다. 300자 이하로 입력하세요.",
+        }
+    }
+    .WbOk { value: hook }
+}
+
+priv fn wb_validate_notes(raw: str) -> WbCheck {
+    let .Some(cleaned) = wb_clean_text(raw, true) else {
+        return .WbBad {
+            en: "Notes contain characters that are not allowed.",
+            kr: "메모에 허용되지 않는 문자가 있습니다.",
+        }
+    }
+    if wb_char_count(cleaned) > 20000 {
+        return .WbBad {
+            en: "Notes are too long. Use 20,000 characters or fewer.",
+            kr: "메모가 너무 깁니다. 20,000자 이하로 입력하세요.",
+        }
+    }
+    .WbOk { value: cleaned }
+}
+
+priv enum WbMetadata {
+    Fields { title: str, status: str, hook: str, notes: str, fmt: str }
+    Invalid { en: str, kr: str }
+}
+
+// Creation has no status field; updates must supply one. Keep field error order
+// independent of the template and revision checks made by each action.
+priv fn wb_metadata(p: Vec<(str, str)>, editing: bool) -> WbMetadata {
+    let title = match wb_validate_title(web_get(p, "title")) {
+        .WbOk { value } => value
+        .WbBad { en, kr } => return .Invalid { en, kr }
+    }
+    let status = web_get(p, "status")
+    if editing && !wb_status_known(status) {
+        return .Invalid { en: "Choose a valid status: drafting, review, done, or archived.", kr: "올바른 상태를 선택하세요: 작성 중, 검토 중, 완료, 보관됨." }
+    }
+    let hook = match wb_validate_hook(web_get(p, "hook")) {
+        .WbOk { value } => value
+        .WbBad { en, kr } => return .Invalid { en, kr }
+    }
+    let notes = match wb_validate_notes(web_get(p, "notes")) {
+        .WbOk { value } => value
+        .WbBad { en, kr } => return .Invalid { en, kr }
+    }
+    let .Some(fmt_clean) = wb_clean_text(web_get(p, "format"), false) else {
+        return .Invalid { en: "Template contains characters that are not allowed.", kr: "템플릿에 허용되지 않는 문자가 있습니다." }
+    }
+    .Fields { title, status, hook, notes, fmt: fmt_clean.trim().clone() }
+}
+
+priv fn wb_stale_error(ko: bool) -> HttpReply {
+    web_error(
+        ko,
+        409,
+        "This video changed since the form was opened, so nothing was saved. Reload the details and try again.",
+        "양식을 연 뒤 이 영상이 변경되어 저장하지 않았습니다. 상세를 다시 불러온 뒤 시도하세요.",
+    )
+}
+
+priv fn wb_create_key_ok(key: str, allowed: Vec<str>) -> bool {
+    if key.starts_with("input_") {
+        return key.len() > 6 && key.len() <= 140
+    }
+    let i: u64 = 0
+    while i < allowed.len() {
+        if allowed[i] == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wb_post_create(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+) -> HttpReply needs { std.sys.Fs, WebAdmission } {
+    let allowed: Vec<str> = ["action", "id", "lang", "title", "hook", "notes", "format"]
+    let pi: u64 = 0
+    while pi < p.len() {
+        if !wb_create_key_ok(p[pi].0.clone(), allowed) {
+            return web_error(ko, 400, "Unexpected form field. Reload the page and try again.", "알 수 없는 양식 필드입니다. 페이지를 새로고침한 뒤 다시 시도하세요.")
+        }
+        pi += 1
+    }
+    if !wb_lang_field_ok(p) {
+        return web_error(ko, 400, "Unsupported language selection.", "지원하지 않는 언어 설정입니다.")
+    }
+    if !web_get(p, "id").is_empty() {
+        return web_error(ko, 400, "Unexpected video id for a new video.", "새 영상 요청에 예상치 못한 영상 ID가 있습니다.")
+    }
+    let (title, hook, notes, fmt) = match wb_metadata(p, false) {
+        .Fields { title, hook, notes, fmt, .. } => (title, hook, notes, fmt)
+        .Invalid { en, kr } => return web_error(ko, 400, en, kr)
+    }
+    if !fmt.is_empty() {
+        let formats = wb_load_formats(ws)
+        if !wb_format_exists(formats, fmt) {
+            return web_error(ko, 400, "Choose a template from the list, or leave it empty.", "목록에 있는 템플릿을 선택하거나 비워 두세요.")
+        }
+    }
+
+    // Resolve the template's inputs from the same format the item will use.
+    let fmt_inputs = if fmt.is_empty() {
+        wb_no_inputs()
+    } else {
+        wb_format_inputs(ws, fmt)
+    }
+    if fmt_inputs.state == "unreadable" {
+        return web_error(ko, 400, "This template's inputs could not be read, so the video was not created. Fix its format.yaml or choose another template.", "이 템플릿의 입력값을 읽을 수 없어 영상을 만들지 않았습니다. format.yaml을 고치거나 다른 템플릿을 선택하세요.")
+    }
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    let missing: Vec<str> = []
+    let ii: u64 = 0
+    while ii < fmt_inputs.items.len() {
+        let inp = fmt_inputs.items[ii]
+        let raw_val = web_get(p, "input_${inp.id}")
+        let .Some(val_clean) = wb_clean_text(raw_val, false) else {
+            return web_error(ko, 400, "A template input contains characters that are not allowed.", "템플릿 입력값에 허용되지 않는 문자가 있습니다.")
+        }
+        let val = val_clean.trim().clone()
+        if wb_char_count(val) > 1000 {
+            return web_error(ko, 400, "A template input is too long. Use 1,000 characters or fewer.", "템플릿 입력값이 너무 깁니다. 1,000자 이하로 입력하세요.")
+        }
+        if !inp.choices.is_empty() && !val.is_empty() && !wb_has_choice(inp.choices, val) {
+            return web_error(ko, 400, "Choose one of the listed options for ${inp.title}.", "${inp.title}의 선택지 중 하나를 고르세요.")
+        }
+        if inp.required && val.is_empty() && (!inp.has_default || inp.default_value.is_empty()) {
+            missing.push(inp.title.clone())
+        }
+        writer.field_str(inp.id, val)
+        ii += 1
+    }
+    writer.end_object()
+    // Every submitted input_* key must belong to the selected template.
+    let pi2: u64 = 0
+    while pi2 < p.len() {
+        let key = p[pi2].0.clone()
+        if key.starts_with("input_") {
+            if !wb_has_input(fmt_inputs.items, key[6..key.len()]) {
+                return web_error(ko, 400, "Unexpected template input. Reload the page and try again.", "알 수 없는 템플릿 입력값입니다. 페이지를 새로고침한 뒤 다시 시도하세요.")
+            }
+        }
+        pi2 += 1
+    }
+    if !missing.is_empty() {
+        let names = std.text.join(missing, ", ")
+        return web_error(
+            ko,
+            400,
+            "This template needs these inputs: $names. Open the template under Templates and choose New video with this template to fill them.",
+            "이 템플릿에는 다음 입력값이 필요합니다: $names. 템플릿에서 '이 템플릿으로 새 영상'을 눌러 입력하세요.",
+        )
+    }
+    let inputs_json = writer.finish()
+
+    let created = try {
+        WebAdmission.create(ws, title, fmt, hook, notes, inputs_json)?
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            let lower = wb_ascii_lower(message.clone())
+            if lower.contains("free version") || lower.contains("pricing") || lower.contains("license") || lower.contains("limit") || lower.contains("new video") {
+                return web_error(ko, 402, "The free version limit has been reached. Enter a license key in Cutfac or keep editing existing videos.", "무료 버전 한도에 도달했습니다. Cutfac에서 라이선스 키를 입력하거나 기존 영상을 계속 편집하세요.")
+            }
+            return web_error(ko, 400, "This template's inputs could not be applied. Review the template inputs and try again.", "이 템플릿의 입력값을 적용하지 못했습니다. 템플릿 입력값을 확인한 뒤 다시 시도하세요.")
+        }
+        cutfac.core.WorkspaceError.PathEscape { .. } => {
+            return web_error(ko, 400, "The video could not be created with that id or template.", "해당 ID 또는 템플릿으로 영상을 만들 수 없습니다.")
+        }
+        cutfac.core.WorkspaceError.NotFound { .. } => {
+            return web_error(ko, 400, "The video could not be created because a workspace folder is missing.", "워크스페이스 폴더가 없어 영상을 만들지 못했습니다.")
+        }
+        cutfac.core.WorkspaceError.Io { .. } => {
+            return web_error(ko, 500, "Could not create this video. Check the workspace and try again.", "영상을 만들지 못했습니다. 워크스페이스를 확인한 뒤 다시 시도하세요.")
+        }
+    }
+    let (new_id, _doc) = created
+    web_redirect(web_url("/item", new_id, ko))
+}
+
+priv fn wb_post_update(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let allowed: Vec<str> = ["action", "id", "lang", "title", "status", "hook", "notes", "format", "revision"]
+    if !wb_only_keys(p, allowed) {
+        return web_error(ko, 400, "Unexpected form field. Reload the page and try again.", "알 수 없는 양식 필드입니다. 페이지를 새로고침한 뒤 다시 시도하세요.")
+    }
+    if !wb_lang_field_ok(p) {
+        return web_error(ko, 400, "Unsupported language selection.", "지원하지 않는 언어 설정입니다.")
+    }
+    let id = web_get(p, "id")
+    if !wb_valid_id(id) {
+        return web_error(ko, 400, "Invalid video id.", "잘못된 영상 ID입니다.")
+    }
+    let revision = web_get(p, "revision")
+    if revision.is_empty() || revision.len() > 256 {
+        return web_error(ko, 400, "Reload the details before saving.", "저장하기 전에 상세를 다시 불러오세요.")
+    }
+    // Confirm the item exists (404) and its file is readable before trusting any fields.
+    let .Some(raw) = wb_read_raw(ws, id) else {
+        return web_error(ko, 404, "Video not found.", "영상을 찾을 수 없습니다.")
+    }
+    let original = try {
+        cutfac.core.parse_item_yaml(raw)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return web_error(ko, 400, "This video's file is malformed, so nothing was saved.", "이 영상의 파일이 올바르지 않아 저장하지 않았습니다.")
+    }
+    if !web_has(p, "title") || !web_has(p, "status") || !web_has(p, "hook") ||
+        !web_has(p, "notes") || !web_has(p, "format") {
+        return web_error(ko, 400, "The form is incomplete. Reload the details and try again.", "양식이 완전하지 않습니다. 상세를 다시 불러온 뒤 시도하세요.")
+    }
+    let (title, status, hook, notes, fmt) = match wb_metadata(p, true) {
+        .Fields { title, status, hook, notes, fmt } => (title, status, hook, notes, fmt)
+        .Invalid { en, kr } => return web_error(ko, 400, en, kr)
+    }
+    let current_rev = cutfac.core.text_revision(raw)
+    if revision != current_rev {
+        return wb_stale_error(ko)
+    }
+    if !fmt.is_empty() && fmt != original.format {
+        let formats = wb_load_formats(ws)
+        if !wb_format_exists(formats, fmt) {
+            return web_error(ko, 400, "Choose a template from the list, or leave it empty.", "목록에 있는 템플릿을 선택하거나 비워 두세요.")
+        }
+    }
+
+    // Counted-work admission, after validation and before any mutation.
+    if web_admit(ws, id, ko) is .Some(err) {
+        return err
+    }
+
+    // Core owns the lock, stale re-check, unknown-field preservation and details history.
+    let saved = try {
+        cutfac.core.patch_item_checked(
+            ws,
+            id,
+            .Some(title),
+            .Some(status),
+            .Some(hook),
+            .Some(notes),
+            .Some(fmt),
+            .None,
+            revision,
+        )?
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            if message.starts_with("STALE_REVISION") {
+                return wb_stale_error(ko)
+            }
+            return web_error(ko, 400, "This video could not be updated. Reload the details and try again.", "이 영상을 수정하지 못했습니다. 상세를 다시 불러온 뒤 시도하세요.")
+        }
+        cutfac.core.WorkspaceError.NotFound { .. } => {
+            return web_error(ko, 404, "Video not found.", "영상을 찾을 수 없습니다.")
+        }
+        cutfac.core.WorkspaceError.PathEscape { .. } => {
+            return web_error(ko, 400, "Invalid video id.", "잘못된 영상 ID입니다.")
+        }
+        cutfac.core.WorkspaceError.Io { .. } => {
+            return web_error(ko, 500, "Could not save changes. Check the workspace and try again.", "변경 사항을 저장하지 못했습니다. 워크스페이스를 확인한 뒤 다시 시도하세요.")
+        }
+    }
+    let _saved_doc = saved
+    web_redirect(web_url("/item", id, ko))
+}
+
+pub fn web_board_post(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let action = web_get(p, "action")
+    if action == "create" {
+        return wb_post_create(ws, p, ko)
+    }
+    if action == "update" {
+        return wb_post_update(ws, p, ko)
+    }
+    web_error(ko, 400, "This action is not supported by the board.", "보드에서 지원하지 않는 작업입니다.")
+}

@@ -1,0 +1,2545 @@
+namespace cutfac.core
+
+// Apply a feedback planning result to the lossless planning book (`planning.json`).
+// The caller (`planning_json`) holds the edit lock and owns revision increments and writes.
+// This module validates the result against the actual feedback snapshot in `item.yaml`,
+// probes/pins requested style-frame artwork through the guarded style helpers, inserts
+// versions idempotently with stable shot and feedback identifiers, and maintains the current
+// version, pending drafts and canvas rows. No recursive calls to planning_json/compose_json.
+
+const CPR_CONFLICT: str = "The plan changed elsewhere. Open the latest version or save your edits separately."
+const CPR_MISMATCH: str = "The result does not match this planning request. Only change the requested shots."
+const CPR_CLOSED: str = "This request is already resolved. Ask for more in a new request."
+const CPR_NOT_PLANNING: str = "This request is not a planning request."
+
+struct CprEdit {
+    pub has: bool = false
+    pub plan: std.json.Value = .Null
+    pub selected: Vec<u64> = []
+    pub has_variants: bool = false
+    pub variants: u64 = 0
+    pub style_frames: bool = false
+    pub base: Option<str> = .None
+    pub parent: Option<str> = .None
+    pub figures_selected: bool = false
+    pub region_present: bool = false
+}
+
+struct CprCreative {
+    pub has: bool = false
+    pub kind: str = ""
+    pub conversation: bool = false
+    pub base: Option<str> = .None
+    pub parent: Option<str> = .None
+    pub plan: Option<std.json.Value> = .None
+}
+
+@derive(Copy)
+struct CprSize {
+    pub bx: f64 = 0.0
+    pub by: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub ox: f64 = 0.0
+    pub oy: f64 = 0.0
+}
+
+struct CprRowRef {
+    pub id: str = ""
+    pub version: str = ""
+}
+
+struct CprNewImage {
+    pub src: str
+    pub info: ProdImageInfo
+}
+
+struct CprOwnedPin {
+    pub path: str
+    pub identity: std.sys.FileId
+}
+
+priv fn cpr_fail(message: str) -> () fails { PlanningError } {
+    fail .Conflict { message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// JSON value helpers
+
+priv fn cpr_f64_val(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(n) {
+        if std.f64.is_finite(n) {
+            return .Some(n)
+        }
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    .None
+}
+
+priv fn cpr_u64_val(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_i64() is .Some(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    if v.as_f64() is .Some(n) {
+        if std.f64.is_finite(n) && n >= 0.0 && n <= 9007199254740992.0 &&
+            std.f64.floor(n) == n {
+            return .Some(n.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn cpr_val_f64(v: std.json.Value, what: str) -> f64 fails { PlanningError } {
+    if cpr_f64_val(v.clone()) is .Some(n) {
+        return n
+    }
+    cpr_fail("$what must be a number.")?
+    0.0
+}
+
+priv fn cpr_val_int(v: std.json.Value, lo: f64, hi: f64, what: str) -> f64 fails { PlanningError } {
+    if cpr_f64_val(v.clone()) is .Some(n) {
+        if std.f64.floor(n) == n && n >= lo && n <= hi {
+            return n
+        }
+    }
+    cpr_fail("$what must be a whole number between $lo and $hi.")?
+    0.0
+}
+
+priv fn cpr_val_u64(v: std.json.Value, what: str) -> u64 fails { PlanningError } {
+    if cpr_u64_val(v.clone()) is .Some(n) {
+        return n
+    }
+    cpr_fail("$what must be a non-negative whole number.")?
+    0
+}
+
+priv fn cpr_req_field(v: std.json.Value, key: str, what: str) -> std.json.Value fails { PlanningError } {
+    if pj_get(v, key) is .Some(found) {
+        if !found.is_null() {
+            return found
+        }
+    }
+    cpr_fail("$what needs $key.")?
+    .Null
+}
+
+priv fn cpr_req_text(v: std.json.Value, key: str, what: str) -> str fails { PlanningError } {
+    if pj_get(v, key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            return s.clone()
+        }
+    }
+    cpr_fail("$what needs string $key.")?
+    ""
+}
+
+priv fn cpr_req_nonempty(v: std.json.Value, key: str, what: str) -> str fails { PlanningError } {
+    let s = cpr_req_text(v, key.clone(), what.clone())?
+    if s.trim().is_empty() {
+        cpr_fail("$what needs a non-empty $key.")?
+    }
+    s
+}
+
+priv fn cpr_opt_text(v: std.json.Value, key: str, what: str) -> Option<str> fails { PlanningError } {
+    if pj_get(v, key) is .Some(found) {
+        if found.is_null() {
+            return .None
+        }
+        if found.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+        cpr_fail("$what $key must be a string.")?
+    }
+    .None
+}
+
+priv fn cpr_opt_nonempty(v: std.json.Value, key: str, what: str) -> Option<str> fails { PlanningError } {
+    let found = cpr_opt_text(v, key.clone(), what.clone())?
+    if found is .Some(s) {
+        if s.trim().is_empty() {
+            cpr_fail("$what needs a non-empty $key.")?
+        }
+    }
+    found
+}
+
+priv fn cpr_opt_bool(v: std.json.Value, key: str, what: str) -> Option<bool> fails { PlanningError } {
+    if pj_get(v, key) is .Some(found) {
+        if found.is_null() {
+            return .None
+        }
+        if found.as_bool() is .Some(b) {
+            return .Some(b)
+        }
+        cpr_fail("$what $key must be true or false.")?
+    }
+    .None
+}
+
+priv fn cpr_req_array(v: std.json.Value, key: str, what: str) -> Vec<std.json.Value> fails { PlanningError } {
+    if pj_get(v, key) is .Some(found) {
+        if found.is_array() {
+            if pj_array_items(found) is .Some(items) {
+                return items
+            }
+        }
+    }
+    cpr_fail("$what needs array $key.")?
+    []
+}
+
+priv fn cpr_opt_array(v: std.json.Value, key: str, what: str) -> Option<Vec<std.json.Value>> fails { PlanningError } {
+    if pj_get(v, key) is .Some(found) {
+        if found.is_null() {
+            return .None
+        }
+        if found.is_array() {
+            return pj_array_items(found)
+        }
+        cpr_fail("$what $key must be an array.")?
+    }
+    .None
+}
+
+priv fn cpr_image_extension_ok(ext: str) -> bool {
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp"
+}
+
+// ---------------------------------------------------------------------------
+// Request snapshot parsing and result validation
+
+priv fn cpr_planning_body(body: str) -> bool {
+    body == "/storyboard" || body.starts_with("/storyboard ") || body.starts_with("/storyboard\n")
+}
+
+priv fn cpr_validate_pitch(v: std.json.Value, what: str) -> () fails { PlanningError } {
+    if !v.is_object() {
+        cpr_fail("$what must be an object.")?
+        return
+    }
+    let _ = cpr_req_nonempty(v.clone(), "title", what.clone())?
+    let _ = cpr_req_nonempty(v.clone(), "hook", what.clone())?
+    let _ = cpr_req_nonempty(v.clone(), "premise", what.clone())?
+    let _ = cpr_req_nonempty(v.clone(), "why", what.clone())?
+    let _ = cpr_opt_text(v.clone(), "basis", what.clone())?
+    let _ = cpr_opt_nonempty(v.clone(), "approach", what.clone())?
+    let seconds = cpr_req_field(v.clone(), "seconds", what.clone())?
+    let n = cpr_val_f64(seconds, "$what seconds")?
+    if !(n > 0.0) {
+        cpr_fail("$what seconds must be positive.")?
+    }
+    let _ = cpr_opt_text(v.clone(), "sketch", what.clone())?
+    if cpr_opt_array(v.clone(), "sources", what.clone())? is .Some(sources) {
+        let i: u64 = 0
+        while i < sources.len() {
+            let src = sources[i].clone()
+            if !src.is_object() {
+                cpr_fail("$what source must be an object.")?
+            }
+            let _ = cpr_req_nonempty(src.clone(), "label", "$what source")?
+            let _ = cpr_req_text(src, "url", "$what source")?
+            i += 1
+        }
+    }
+}
+
+priv fn cpr_validate_outline(v: std.json.Value, what: str) -> () fails { PlanningError } {
+    if !v.is_object() {
+        cpr_fail("$what must be an outline object.")?
+        return
+    }
+    let fields: Vec<str> = ["title", "hook", "cast", "story", "look", "script"]
+    let i: u64 = 0
+    while i < fields.len() {
+        let _ = cpr_req_nonempty(v, fields[i], what)?
+        i += 1
+    }
+    let _ = cpr_opt_text(v.clone(), "sound", what.clone())?
+    let _ = cpr_opt_text(v.clone(), "drawing", what.clone())?
+}
+
+priv fn cpr_validate_still(v: std.json.Value, what: str) -> () fails { PlanningError } {
+    if !v.is_object() {
+        cpr_fail("$what still must be an object.")?
+        return
+    }
+    let src = cpr_req_text(v.clone(), "src", "$what still")?
+    if !sj_style_asset_src_ok(src) {
+        cpr_fail("$what still src must be pinned artwork.")?
+    }
+    let w = cpr_val_u64(cpr_req_field(v.clone(), "width", "$what still")?, "$what still width")?
+    let h = cpr_val_u64(cpr_req_field(v.clone(), "height", "$what still")?, "$what still height")?
+    if w == 0 || h == 0 {
+        cpr_fail("$what still needs positive width and height.")?
+    }
+    let _ = cpr_req_nonempty(v.clone(), "scene", "$what still")?
+    let _ = cpr_req_nonempty(v.clone(), "revision", "$what still")?
+    let digest = cpr_req_text(v.clone(), "digest", "$what still")?
+    if digest.len() != 64 {
+        cpr_fail("$what still digest must be 64 lowercase hex characters.")?
+    }
+    let k: u64 = 0
+    while k < 64 {
+        let b = digest.byte(k)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            cpr_fail("$what still digest must be 64 lowercase hex characters.")?
+        }
+        k += 1
+    }
+    let t = cpr_val_f64(cpr_req_field(v.clone(), "time", "$what still")?, "$what still time")?
+    if t < 0.0 {
+        cpr_fail("$what still time must be non-negative.")?
+    }
+}
+
+priv fn cpr_validate_style_frame(v: std.json.Value, what: str) -> () fails { PlanningError } {
+    if !v.is_object() {
+        cpr_fail("$what must be a style frame object.")?
+        return
+    }
+    let width = cpr_val_u64(cpr_req_field(v.clone(), "width", what.clone())?, "$what width")?
+    let height = cpr_val_u64(cpr_req_field(v.clone(), "height", what.clone())?, "$what height")?
+    if width < 16 || height < 16 || width > 4096 || height > 4096 || width % 2 != 0 ||
+        height % 2 != 0 {
+        cpr_fail("$what width and height must be even numbers between 16 and 4096.")?
+    }
+    if width * height > 4096 * 2160 {
+        cpr_fail("$what exceeds the 4096 × 2160 canvas limit.")?
+    }
+    let bg = cpr_req_text(v.clone(), "background", what.clone())?
+    if !sj_valid_color(bg) {
+        cpr_fail("$what needs a #rrggbb background.")?
+    }
+    let layers = cpr_req_array(v.clone(), "layers", what.clone())?
+    if layers.len() == 0 {
+        cpr_fail("$what needs at least one image layer.")?
+    }
+    if layers.len() > 48 {
+        cpr_fail("$what uses more than 48 layers.")?
+    }
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < layers.len() {
+        let layer = layers[i].clone()
+        if !layer.is_object() {
+            cpr_fail("$what layer must be an object.")?
+        }
+        let kind = cpr_req_text(layer.clone(), "kind", "$what layer")?
+        if kind != "image" {
+            cpr_fail("$what layers must be image layers.")?
+        }
+        let id = cpr_req_text(layer.clone(), "id", "$what layer")?
+        if !fv_name_ok(id.clone()) {
+            cpr_fail("$what layer id is invalid: $id.")?
+        }
+        if seen.contains(id.clone()) {
+            cpr_fail("$what repeats layer id $id.")?
+        }
+        seen.insert(id.clone())
+        let src = cpr_req_text(layer.clone(), "src", "$what layer")?
+        if !sj_style_asset_src_ok(src) {
+            cpr_fail("$what layer $id must use pinned artwork history/compositions/assets/<sha256>.<png|jpg|jpeg|webp>.")?
+        }
+        let x = cpr_val_int(cpr_req_field(layer.clone(), "x", "$what layer")?, -16384.0, 16384.0, "$what layer $id x")?
+        let y = cpr_val_int(cpr_req_field(layer.clone(), "y", "$what layer")?, -16384.0, 16384.0, "$what layer $id y")?
+        let w = cpr_val_int(cpr_req_field(layer.clone(), "width", "$what layer")?, 1.0, 4096.0, "$what layer $id width")?
+        let h = cpr_val_int(cpr_req_field(layer.clone(), "height", "$what layer")?, 1.0, 4096.0, "$what layer $id height")?
+        if x + w / 2.0 <= 0.0 || x - w / 2.0 >= width.to_f64() || y + h / 2.0 <= 0.0 ||
+            y - h / 2.0 >= height.to_f64() {
+            cpr_fail("$what layer $id must sit inside the frame.")?
+        }
+        i += 1
+    }
+}
+
+priv fn cpr_validate_frame_proposal(v: std.json.Value, what: str) -> () fails { PlanningError } {
+    if !v.is_object() {
+        cpr_fail("$what must be an object.")?
+        return
+    }
+    let width = cpr_val_u64(cpr_req_field(v.clone(), "width", what.clone())?, "$what width")?
+    let height = cpr_val_u64(cpr_req_field(v.clone(), "height", what.clone())?, "$what height")?
+    if width < 16 || height < 16 || width > 4096 || height > 4096 || width % 2 != 0 ||
+        height % 2 != 0 {
+        cpr_fail("$what width and height must be even numbers between 16 and 4096.")?
+    }
+    if width * height > 4096 * 2160 {
+        cpr_fail("$what exceeds the 4096 × 2160 canvas limit.")?
+    }
+    let bg = cpr_req_text(v.clone(), "background", what.clone())?
+    if !sj_valid_color(bg) {
+        cpr_fail("$what needs a #rrggbb background.")?
+    }
+    let num = cpr_val_u64(cpr_req_field(v.clone(), "number", what.clone())?, "$what number")?
+    if num == 0 {
+        cpr_fail("$what needs a positive shot number.")?
+    }
+    if pj_get(v.clone(), "visual") is .Some(vis) {
+        if !vis.is_null() {
+            if vis.as_str() is .Some(s) {
+                if s.trim().is_empty() {
+                    cpr_fail("$what visual must not be blank.")?
+                }
+            } else {
+                cpr_fail("$what visual must be a string.")?
+            }
+        }
+    }
+    let layers = cpr_req_array(v.clone(), "layers", what.clone())?
+    if layers.len() == 0 {
+        cpr_fail("$what needs at least one image layer.")?
+    }
+    if layers.len() > 48 {
+        cpr_fail("$what uses more than 48 layers.")?
+    }
+    let i: u64 = 0
+    while i < layers.len() {
+        let layer = layers[i].clone()
+        if !layer.is_object() {
+            cpr_fail("$what layer must be an object.")?
+        }
+        let id = cpr_req_text(layer.clone(), "id", "$what layer")?
+        if !fv_name_ok(id.clone()) {
+            cpr_fail("$what layer id is invalid: $id.")?
+        }
+        let src = cpr_req_text(layer.clone(), "src", "$what layer")?
+        if !sj_local_file_ok(src.clone()) || !cpr_image_extension_ok(sj_extension(src.clone())) {
+            cpr_fail("$what layer src must be an item-relative PNG, JPEG or WebP image: $src.")?
+        }
+        if pj_get(layer.clone(), "x") is .Some(xv) {
+            if !xv.is_null() {
+                let _ = cpr_val_int(xv, -16384.0, 16384.0, "$what layer $id x")?
+            }
+        }
+        if pj_get(layer.clone(), "y") is .Some(yv) {
+            if !yv.is_null() {
+                let _ = cpr_val_int(yv, -16384.0, 16384.0, "$what layer $id y")?
+            }
+        }
+        if pj_get(layer.clone(), "width") is .Some(wv) {
+            if !wv.is_null() {
+                let _ = cpr_val_int(wv, 1.0, 4096.0, "$what layer $id width")?
+            }
+        }
+        if pj_get(layer.clone(), "height") is .Some(hv) {
+            if !hv.is_null() {
+                let _ = cpr_val_int(hv, 1.0, 4096.0, "$what layer $id height")?
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn cpr_validate_figure(v: std.json.Value, what: str) -> () fails { PlanningError } {
+    if !v.is_object() {
+        cpr_fail("$what must be an object.")?
+        return
+    }
+    let id = cpr_req_nonempty(v.clone(), "id", what.clone())?
+    if cvj_char_len(id) > 64 {
+        cpr_fail("$what id is too long.")?
+    }
+    let kind = cpr_req_text(v.clone(), "kind", what.clone())?
+    if kind != "rect" && kind != "ellipse" && kind != "text" && kind != "arrow" && kind != "line" {
+        cpr_fail("$what has an invalid kind.")?
+    }
+    if pj_get(v.clone(), "color") is .Some(cv) {
+        if !cv.is_null() {
+            let c = cv.as_str() ?? ""
+            if c != "ink" && c != "grey" && c != "red" && c != "orange" && c != "yellow" &&
+                c != "green" && c != "blue" && c != "violet" {
+                cpr_fail("$what has an invalid color.")?
+            }
+        }
+    }
+    if pj_get(v.clone(), "size") is .Some(sv) {
+        if !sv.is_null() {
+            let s = sv.as_str() ?? ""
+            if s != "s" && s != "m" && s != "l" && s != "xl" {
+                cpr_fail("$what has an invalid size.")?
+            }
+        }
+    }
+    if kind == "rect" || kind == "ellipse" {
+        let x = cpr_req_field(v.clone(), "x", what.clone())?
+        let xv = cpr_val_f64(x, "$what x")?
+        if xv < -0.5 || xv > 1.5 {
+            cpr_fail("$what x is out of range.")?
+        }
+        let y = cpr_req_field(v.clone(), "y", what.clone())?
+        let yv = cpr_val_f64(y, "$what y")?
+        if yv < -0.5 || yv > 1.5 {
+            cpr_fail("$what y is out of range.")?
+        }
+        let wv = cpr_val_f64(cpr_req_field(v.clone(), "w", what.clone())?, "$what w")?
+        let hv = cpr_val_f64(cpr_req_field(v.clone(), "h", what.clone())?, "$what h")?
+        if wv < 0.005 || wv > 2.0 || hv < 0.005 || hv > 2.0 {
+            cpr_fail("$what extent is out of range.")?
+        }
+        if pj_get(v.clone(), "fill") is .Some(fv) {
+            if !fv.is_null() {
+                let f = fv.as_str() ?? ""
+                if f != "none" && f != "semi" && f != "solid" {
+                    cpr_fail("$what fill is invalid.")?
+                }
+            }
+        }
+        if cpr_opt_text(v.clone(), "text", what.clone())? is .Some(t) {
+            if cvj_char_len(t) > 2000 {
+                cpr_fail("$what text is too long.")?
+            }
+        }
+    } else if kind == "text" {
+        let x = cpr_req_field(v.clone(), "x", what.clone())?
+        let xv = cpr_val_f64(x, "$what x")?
+        if xv < -0.5 || xv > 1.5 {
+            cpr_fail("$what x is out of range.")?
+        }
+        let y = cpr_req_field(v.clone(), "y", what.clone())?
+        let yv = cpr_val_f64(y, "$what y")?
+        if yv < -0.5 || yv > 1.5 {
+            cpr_fail("$what y is out of range.")?
+        }
+        let text = cpr_req_nonempty(v.clone(), "text", what.clone())?
+        if cvj_char_len(text) > 2000 {
+            cpr_fail("$what text is too long.")?
+        }
+        if pj_get(v.clone(), "w") is .Some(wv) {
+            if !wv.is_null() {
+                let n = cpr_val_f64(wv, "$what w")?
+                if n < 0.005 || n > 2.0 {
+                    cpr_fail("$what w is out of range.")?
+                }
+            }
+        }
+    } else if kind == "arrow" {
+        if pj_get(v.clone(), "motion") is .Some(mv) {
+            if !mv.is_null() {
+                let m = mv.as_str() ?? ""
+                if m != "camera" && m != "subject" && m != "entrance" {
+                    cpr_fail("$what motion is invalid.")?
+                }
+            }
+        }
+        let ends: Vec<str> = ["start", "end"]
+        let ei: u64 = 0
+        while ei < ends.len() {
+            let term = cpr_req_field(v, ends[ei], what)?
+            if !term.is_object() {
+                cpr_fail("$what ${ends[ei]} must be an object.")?
+            }
+            let tx = cpr_val_f64(cpr_req_field(term.clone(), "x", "$what terminal")?, "$what terminal x")?
+            let ty = cpr_val_f64(cpr_req_field(term.clone(), "y", "$what terminal")?, "$what terminal y")?
+            if tx < -0.5 || tx > 1.5 || ty < -0.5 || ty > 1.5 {
+                cpr_fail("$what terminal is out of range.")?
+            }
+            if pj_get(term.clone(), "to") is .Some(tv) {
+                if !tv.is_null() {
+                    let target = cpr_req_nonempty(term.clone(), "to", "$what terminal")?
+                    if cvj_char_len(target) > 64 {
+                        cpr_fail("$what terminal target is too long.")?
+                    }
+                }
+            }
+            if pj_get(term.clone(), "at") is .Some(at) {
+                if !at.is_null() {
+                    if !at.is_object() {
+                        cpr_fail("$what terminal anchor is invalid.")?
+                    }
+                    let ax = cpr_val_f64(cpr_req_field(at.clone(), "x", "$what anchor")?, "$what anchor x")?
+                    let ay = cpr_val_f64(cpr_req_field(at.clone(), "y", "$what anchor")?, "$what anchor y")?
+                    if ax < 0.0 || ax > 1.0 || ay < 0.0 || ay > 1.0 {
+                        cpr_fail("$what anchor is out of range.")?
+                    }
+                }
+            }
+            if pj_get(term.clone(), "exact") is .Some(ex) {
+                if !ex.is_null() {
+                    if ex.as_bool() != .Some(true) {
+                        cpr_fail("$what terminal exact must be true.")?
+                    }
+                }
+            }
+            ei += 1
+        }
+        if pj_get(v.clone(), "bend") is .Some(bv) {
+            if !bv.is_null() {
+                let b = cpr_val_f64(bv, "$what bend")?
+                if b < -2.0 || b > 2.0 {
+                    cpr_fail("$what bend is out of range.")?
+                }
+            }
+        }
+        if cpr_opt_text(v.clone(), "text", what.clone())? is .Some(t) {
+            if cvj_char_len(t) > 2000 {
+                cpr_fail("$what text is too long.")?
+            }
+        }
+    } else {
+        // line
+        let ends: Vec<str> = ["start", "end"]
+        let ei: u64 = 0
+        while ei < ends.len() {
+            let term = cpr_req_field(v, ends[ei], what)?
+            if !term.is_object() {
+                cpr_fail("$what ${ends[ei]} must be an object.")?
+            }
+            let tx = cpr_val_f64(cpr_req_field(term.clone(), "x", "$what line")?, "$what line x")?
+            let ty = cpr_val_f64(cpr_req_field(term.clone(), "y", "$what line")?, "$what line y")?
+            if tx < -0.5 || tx > 1.5 || ty < -0.5 || ty > 1.5 {
+                cpr_fail("$what line end is out of range.")?
+            }
+            ei += 1
+        }
+        if pj_get(v.clone(), "bend") is .Some(bv) {
+            if !bv.is_null() {
+                let b = cpr_val_f64(bv, "$what bend")?
+                if b < -2.0 || b > 2.0 {
+                    cpr_fail("$what bend is out of range.")?
+                }
+            }
+        }
+    }
+}
+
+priv fn cpr_validate_figures(v: std.json.Value, what: str) -> () fails { PlanningError } {
+    if !v.is_array() {
+        cpr_fail("$what figures must be an array.")?
+        return
+    }
+    let items = pj_array_items(v.clone()) ?? []
+    if items.len() > 64 {
+        cpr_fail("$what has too many figures.")?
+    }
+    let ids: Vec<str> = []
+    let targets: Vec<str> = []
+    let arrows: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let fig = items[i].clone()
+        cpr_validate_figure(fig.clone(), "$what figure ${i + 1}")?
+        let id = pj_get_str(fig.clone(), "id") ?? ""
+        if pj_contains_str(ids.clone(), id.clone()) {
+            cpr_fail("$what repeats figure id $id.")?
+        }
+        ids.push(id.clone())
+        let kind = pj_get_str(fig.clone(), "kind") ?? ""
+        if kind == "arrow" {
+            arrows.push(fig.clone())
+        }
+        if kind != "arrow" && kind != "line" {
+            targets.push(id.clone())
+        }
+        i += 1
+    }
+    let ai: u64 = 0
+    while ai < arrows.len() {
+        let arrow = arrows[ai].clone()
+        let ends: Vec<str> = ["start", "end"]
+        let ei: u64 = 0
+        while ei < ends.len() {
+            if pj_get(arrow, ends[ei]) is .Some(term) {
+                if pj_get(term.clone(), "to") is .Some(to) {
+                    if !to.is_null() {
+                        let target = to.as_str() ?? ""
+                        if !pj_contains_str(targets, target) {
+                            cpr_fail("$what arrow must point to a rect, ellipse or text in this cut; invalid target: $target.")?
+                        }
+                    }
+                }
+            }
+            ei += 1
+        }
+        ai += 1
+    }
+}
+
+priv fn cpr_validate_sketch_shot(v: std.json.Value, what: str, media: str) -> () fails { PlanningError } {
+    if !v.is_object() {
+        cpr_fail("$what must be a shot object.")?
+        return
+    }
+    if pj_get(v.clone(), "id") is .Some(idv) {
+        if !idv.is_null() {
+            if idv.as_str() is .Some(s) {
+                if s.is_empty() {
+                    cpr_fail("$what has an empty shot id.")?
+                }
+            } else {
+                cpr_fail("$what shot id must be a string.")?
+            }
+        } else {
+            cpr_fail("$what shot id must be a string.")?
+        }
+    }
+    let seconds = cpr_val_f64(cpr_req_field(v.clone(), "seconds", what.clone())?, "$what seconds")?
+    if seconds < 0.01 || seconds > 3600.0 {
+        cpr_fail("$what seconds must be between 0.01 and 3600.")?
+    }
+    let _ = cpr_req_text(v.clone(), "sketch", what.clone())?
+    let _ = cpr_opt_text(v.clone(), "drawing", what.clone())?
+    let _ = cpr_req_nonempty(v.clone(), "visual", what.clone())?
+    let _ = cpr_req_text(v.clone(), "line", what.clone())?
+    let _ = cpr_req_text(v.clone(), "purpose", what.clone())?
+    if pj_get(v.clone(), "figures") is .Some(figs) {
+        if !figs.is_null() {
+            cpr_validate_figures(figs, what.clone())?
+        } else {
+            cpr_fail("$what figures must be an array.")?
+        }
+    }
+    if media == "snapshot" {
+        if pj_get(v.clone(), "frame") is .Some(frame) {
+            if frame.is_null() {
+                cpr_fail("$what frame must be a style frame.")?
+            } else {
+                cpr_validate_style_frame(frame, "$what frame")?
+            }
+        }
+        if pj_get(v.clone(), "still") is .Some(still) {
+            if still.is_null() {
+                cpr_fail("$what still must be a film still.")?
+            } else {
+                cpr_validate_still(still, what.clone())?
+            }
+        }
+    } else if media == "sketch" {
+        if pj_has(v.clone(), "frame") || pj_has(v.clone(), "still") {
+            cpr_fail("$what must be a sketch shot without frame or still.")?
+        }
+    }
+}
+
+priv fn cpr_validate_concept(v: std.json.Value, what: str, media: str) -> () fails { PlanningError } {
+    if !v.is_object() {
+        cpr_fail("$what must be a plan object.")?
+        return
+    }
+    let _ = cpr_req_nonempty(v.clone(), "title", what.clone())?
+    let _ = cpr_req_nonempty(v.clone(), "why", what.clone())?
+    let shots = cpr_req_array(v.clone(), "shots", what.clone())?
+    if shots.len() == 0 {
+        cpr_fail("$what needs at least one shot.")?
+    }
+    let i: u64 = 0
+    while i < shots.len() {
+        cpr_validate_sketch_shot(shots[i], "$what shot ${i + 1}", media)?
+        i += 1
+    }
+}
+
+priv fn cpr_validate_shot_change(v: std.json.Value, what: str) -> () fails { PlanningError } {
+    cpr_validate_sketch_shot(v.clone(), what.clone(), "change")?
+    let _ = cpr_val_u64(cpr_req_field(v.clone(), "number", what.clone())?, "$what number")?
+}
+
+priv fn cpr_parse_storyboard(v: std.json.Value) -> CprEdit fails { PlanningError } {
+    let out = CprEdit { has: true }
+    if !v.is_object() {
+        cpr_fail("A storyboard request must be an object.")?
+        return out
+    }
+    let plan = cpr_req_field(v.clone(), "plan", "Storyboard request")?
+    cpr_validate_concept(plan.clone(), "Storyboard plan", "snapshot")?
+    out.plan = plan.clone()
+
+    if pj_get(v.clone(), "base") is .Some(bv) {
+        if bv.is_null() {
+            cpr_fail("Storyboard base must be a non-empty string.")?
+        }
+        if bv.as_str() is .Some(b) {
+            if b.trim().is_empty() {
+                cpr_fail("Storyboard base must be a non-empty string.")?
+            }
+            out.base = .Some(b.clone())
+        } else {
+            cpr_fail("Storyboard base must be a non-empty string.")?
+        }
+    }
+    if pj_get(v.clone(), "parent") is .Some(pv) {
+        if pv.is_null() {
+            cpr_fail("Storyboard parent must be a string.")?
+        }
+        if pv.as_str() is .Some(p) {
+            out.parent = .Some(p.clone())
+        } else {
+            cpr_fail("Storyboard parent must be a string.")?
+        }
+    }
+    if pj_get(v.clone(), "variants") is .Some(vv) {
+        if vv.is_null() {
+            cpr_fail("Storyboard variants must be between 2 and 4.")?
+        }
+        let n = cpr_val_u64(vv, "Storyboard variants")?
+        if n < 2 || n > 4 {
+            cpr_fail("Storyboard variants must be between 2 and 4.")?
+        }
+        out.has_variants = true
+        out.variants = n
+    }
+    if pj_get(v.clone(), "styleFrames") is .Some(sfv) {
+        if sfv.as_bool() != .Some(true) {
+            cpr_fail("Storyboard styleFrames must be true.")?
+        }
+        out.style_frames = true
+    }
+
+    let shots = cpr_req_array(plan.clone(), "shots", "Storyboard plan")?
+    let sel_items = cpr_req_array(v.clone(), "selected", "Storyboard request")?
+    if sel_items.len() == 0 {
+        cpr_fail("Select distinct shots in order, or a region on one shot")?
+    }
+    let selected: Vec<u64> = []
+    let prev: u64 = 0
+    let si: u64 = 0
+    while si < sel_items.len() {
+        let n = cpr_val_u64(sel_items[si].clone(), "Selected shot number")?
+        if n == 0 || n <= prev || n > shots.len() {
+            cpr_fail("Select distinct shots in order, or a region on one shot")?
+        }
+        selected.push(n)
+        prev = n
+        si += 1
+    }
+    out.selected = selected.clone()
+
+    if pj_get(v.clone(), "shotIds") is .Some(siv) {
+        if siv.is_null() {
+            cpr_fail("Select distinct shots in order, or a region on one shot")?
+        }
+        if !siv.is_array() {
+            cpr_fail("Storyboard shotIds must be an array.")?
+        }
+        let shot_ids = pj_array_items(siv) ?? []
+        if shot_ids.len() != selected.len() {
+            cpr_fail("Select distinct shots in order, or a region on one shot")?
+        }
+        let oi: u64 = 0
+        while oi < shot_ids.len() {
+            if shot_ids[oi].as_str() is .Some(sid) {
+                if sid.is_empty() {
+                    cpr_fail("Storyboard shotIds must contain non-empty strings.")?
+                }
+                let shot = shots[selected[oi] - 1].clone()
+                let actual = pj_get_str(shot, "id") ?? ""
+                if actual.is_empty() || actual != sid {
+                    cpr_fail("Select distinct shots in order, or a region on one shot")?
+                }
+            } else {
+                cpr_fail("Storyboard shotIds must contain non-empty strings.")?
+            }
+            oi += 1
+        }
+    }
+
+    if pj_get(v.clone(), "region") is .Some(rv) {
+        if rv.is_null() {
+            cpr_fail("Select distinct shots in order, or a region on one shot")?
+        }
+        if !rv.is_object() {
+            cpr_fail("Storyboard region must be an object.")?
+        }
+        let rx = cpr_val_f64(cpr_req_field(rv.clone(), "x", "Storyboard region")?, "Storyboard region x")?
+        let ry = cpr_val_f64(cpr_req_field(rv.clone(), "y", "Storyboard region")?, "Storyboard region y")?
+        let rw = cpr_val_f64(cpr_req_field(rv.clone(), "w", "Storyboard region")?, "Storyboard region w")?
+        let rh = cpr_val_f64(cpr_req_field(rv.clone(), "h", "Storyboard region")?, "Storyboard region h")?
+        if rx < 0.0 || rx > 1.0 || ry < 0.0 || ry > 1.0 || rw <= 0.0 || rw > 1.0 ||
+            rh <= 0.0 || rh > 1.0 || rx + rw > 1.0001 || ry + rh > 1.0001 {
+            cpr_fail("Storyboard region leaves the frame.")?
+        }
+        out.region_present = true
+        if selected.len() != 1 {
+            cpr_fail("Select distinct shots in order, or a region on one shot")?
+        }
+    }
+    if pj_get(v.clone(), "subjects") is .Some(sv) {
+        if !sv.is_null() && sv.as_str().is_none() {
+            cpr_fail("Storyboard subjects must be a string.")?
+        }
+        if !out.region_present {
+            cpr_fail("Select distinct shots in order, or a region on one shot")?
+        }
+    }
+    if pj_get(v.clone(), "figures") is .Some(fv) {
+        if fv.is_null() || !fv.is_array() {
+            cpr_fail("Storyboard figures must be a non-empty array of figure ids.")?
+        }
+        let fig_items = pj_array_items(fv) ?? []
+        if fig_items.len() == 0 {
+            cpr_fail("Select figures in exactly one cut")?
+        }
+        let fi: u64 = 0
+        while fi < fig_items.len() {
+            if fig_items[fi].as_str() is .Some(fid) {
+                if fid.is_empty() || cvj_char_len(fid.clone()) > 64 {
+                    cpr_fail("Storyboard figures must be non-empty figure ids.")?
+                }
+            } else {
+                cpr_fail("Storyboard figures must be non-empty figure ids.")?
+            }
+            fi += 1
+        }
+        out.figures_selected = true
+        if selected.len() != 1 {
+            cpr_fail("Select figures in exactly one cut")?
+        }
+    }
+    if out.has_variants && (out.style_frames || out.figures_selected) {
+        cpr_fail("Request alternatives separately from style frames or figure edits")?
+    }
+    out
+}
+
+priv fn cpr_parse_creative(v: std.json.Value) -> CprCreative fails { PlanningError } {
+    let out = CprCreative { has: true }
+    if !v.is_object() {
+        cpr_fail("A planning request creative must be an object.")?
+        return out
+    }
+    let kind = cpr_req_nonempty(v.clone(), "kind", "Planning request")?
+    if kind != "auto" && kind != "ideas" && kind != "outline" && kind != "board" &&
+        kind != "produce" {
+        cpr_fail("Planning request has an invalid kind.")?
+    }
+    out.kind = kind
+    if pj_get(v.clone(), "base") is .Some(bv) {
+        if bv.is_null() {
+            cpr_fail("Planning request base must be a non-empty string.")?
+        }
+        if bv.as_str() is .Some(b) {
+            if b.trim().is_empty() {
+                cpr_fail("Planning request base must be a non-empty string.")?
+            }
+            out.base = .Some(b.clone())
+        } else {
+            cpr_fail("Planning request base must be a non-empty string.")?
+        }
+    }
+    if pj_get(v.clone(), "parent") is .Some(pv) {
+        if pv.is_null() {
+            cpr_fail("Planning request parent must be a string.")?
+        }
+        if pv.as_str() is .Some(p) {
+            out.parent = .Some(p.clone())
+        } else {
+            cpr_fail("Planning request parent must be a string.")?
+        }
+    }
+    let _ = cpr_opt_nonempty(v.clone(), "row", "Planning request")?
+    let _ = cpr_opt_nonempty(v.clone(), "placeholder", "Planning request")?
+    if cpr_opt_bool(v.clone(), "conversation", "Planning request")? is .Some(b) {
+        out.conversation = b
+    }
+    let _ = cpr_opt_text(v.clone(), "seed", "Planning request")?
+    if cpr_opt_array(v.clone(), "avoid", "Planning request")? is .Some(avoid) {
+        let ai: u64 = 0
+        while ai < avoid.len() {
+            if avoid[ai].as_str().is_none() {
+                cpr_fail("Planning request avoid must contain strings.")?
+            }
+            ai += 1
+        }
+    }
+    if cpr_opt_array(v.clone(), "options", "Planning request")? is .Some(options) {
+        let oi: u64 = 0
+        while oi < options.len() {
+            cpr_validate_pitch(options[oi].clone(), "Planning option ${oi + 1}")?
+            oi += 1
+        }
+    }
+    if cpr_opt_array(v.clone(), "ideas", "Planning request")? is .Some(ideas) {
+        let ii: u64 = 0
+        while ii < ideas.len() {
+            cpr_validate_pitch(ideas[ii].clone(), "Planning idea ${ii + 1}")?
+            ii += 1
+        }
+    }
+    if pj_get(v.clone(), "outline") is .Some(ov) {
+        if ov.is_null() {
+            cpr_fail("Planning request outline must be an object.")?
+        }
+        cpr_validate_outline(ov, "Planning request outline")?
+    }
+    if pj_get(v.clone(), "plan") is .Some(pv) {
+        if pv.is_null() {
+            cpr_fail("Planning request plan must be an object.")?
+        }
+        cpr_validate_concept(pv.clone(), "Planning request plan", "snapshot")?
+        out.plan = .Some(pv.clone())
+    }
+    out
+}
+
+priv fn cpr_result_kind(res: std.json.Value) -> str fails { PlanningError } {
+    if !res.is_object() {
+        cpr_fail("Invalid planning result.")?
+        return ""
+    }
+    let kinds: Vec<str> = ["ideas", "outline", "concepts", "frames", "changes", "alternatives"]
+    let found: Vec<str> = []
+    let i: u64 = 0
+    while i < kinds.len() {
+        if pj_has(res, kinds[i]) {
+            found.push(kinds[i].clone())
+        }
+        i += 1
+    }
+    if found.len() == 0 {
+        cpr_fail(CPR_MISMATCH.clone())?
+        return ""
+    }
+    if found.len() > 1 {
+        cpr_fail("Choose one planning result shape.")?
+        return ""
+    }
+    found[0].clone()
+}
+
+priv fn cpr_parse_changes(v: std.json.Value, what: str) -> Vec<std.json.Value> fails { PlanningError } {
+    let items = cpr_req_array(v.clone(), "changes", what.clone())?
+    if items.len() == 0 {
+        cpr_fail("$what needs at least one shot change.")?
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        cpr_validate_shot_change(items[i].clone(), "$what change ${i + 1}")?
+        i += 1
+    }
+    items
+}
+
+priv fn cpr_ideas_value(res: std.json.Value) -> std.json.Value fails { PlanningError } {
+    let items = cpr_req_array(res.clone(), "ideas", "Planning result")?
+    if items.len() == 0 {
+        cpr_fail("A planning result needs at least one idea.")?
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        cpr_validate_pitch(items[i].clone(), "Idea ${i + 1}")?
+        i += 1
+    }
+    let o = std.json.object()
+    o.push("kind", pj_str("ideas"))
+    o.push("ideas", pj_list(items.clone()))
+    if pj_get(res.clone(), "recommendation") is .Some(rec) {
+        if rec.is_null() {
+            cpr_fail("Recommendation must be an object.")?
+        }
+        if !rec.is_object() {
+            cpr_fail("Recommendation must be an object.")?
+        }
+        let number = cpr_val_u64(cpr_req_field(rec.clone(), "number", "Recommendation")?, "Recommendation number")?
+        if number == 0 {
+            cpr_fail("Recommendation number must be positive.")?
+        }
+        let _ = cpr_req_nonempty(rec.clone(), "reason", "Recommendation")?
+        if number <= items.len() {
+            o.push("recommendation", rec)
+        }
+    }
+    o.finish()
+}
+
+priv fn cpr_outline_value(res: std.json.Value) -> std.json.Value fails { PlanningError } {
+    let outline = cpr_req_field(res.clone(), "outline", "Planning result")?
+    cpr_validate_outline(outline.clone(), "Outline")?
+    let o = std.json.object()
+    o.push("kind", pj_str("outline"))
+    o.push("outline", outline)
+    o.finish()
+}
+
+priv fn cpr_concepts_values(res: std.json.Value) -> Vec<std.json.Value> fails { PlanningError } {
+    let items = cpr_req_array(res.clone(), "concepts", "Planning result")?
+    if items.len() == 0 {
+        cpr_fail("A planning result needs at least one concept.")?
+    }
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < items.len() {
+        cpr_validate_concept(items[i].clone(), "Concept ${i + 1}", "sketch")?
+        let o = std.json.object()
+        o.push("kind", pj_str("board"))
+        o.push("plan", items[i].clone())
+        out.push(o.finish())
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Storyboard revision and version construction
+
+priv fn cpr_opt_field_eq(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    let ao = pj_get(a, key.clone())
+    let bo = pj_get(b, key.clone())
+    if ao is .None && bo is .None {
+        return true
+    }
+    if ao is .Some(av) && bo is .Some(bv) {
+        return cvj_deep_eq(av, bv)
+    }
+    false
+}
+
+/// Replay a storyboard edits changes over `plan` without looking at the saved book.
+/// Returns None when the selection subset or shot IDs do not match exactly.
+priv fn cpr_revise(
+    plan: std.json.Value,
+    selected: Vec<u64>,
+    changes: Vec<std.json.Value>,
+    alternative: bool,
+) -> Option<std.json.Value> {
+    if changes.len() != selected.len() {
+        return .None
+    }
+    let shots = sj_plan_shots(plan)
+    let nums: Vec<u64> = []
+    let i: u64 = 0
+    while i < changes.len() {
+        let n = pj_get_u64(changes[i], "number") ?? 0
+        if n == 0 || n > shots.len() || cpr_contains_u64(nums.clone(), n) {
+            return .None
+        }
+        nums.push(n)
+        i += 1
+    }
+    let si: u64 = 0
+    while si < selected.len() {
+        if !cpr_contains_u64(nums.clone(), selected[si]) {
+            return .None
+        }
+        si += 1
+    }
+    let ci: u64 = 0
+    while ci < changes.len() {
+        let change = changes[ci].clone()
+        let number = pj_get_u64(change.clone(), "number") ?? 0
+        if pj_get_str(change.clone(), "id") is .Some(cid) {
+            let before = shots[number - 1].clone()
+            let bid = pj_get_str(before, "id") ?? ""
+            if bid.is_empty() || cid != bid {
+                return .None
+            }
+        }
+        ci += 1
+    }
+
+    let out_shots: Vec<std.json.Value> = []
+    let j: u64 = 0
+    while j < shots.len() {
+        let before = shots[j].clone()
+        let found: Option<std.json.Value> = cpr_find_change(changes, j + 1)
+        if found is .None {
+            out_shots.push(before)
+        } else {
+            let next = cpr_unwrap_value(found)
+            let figures: Option<std.json.Value> = if pj_get(next.clone(), "figures") is .Some(fg) {
+                .Some(fg)
+            } else if pj_get(before.clone(), "figures") is .Some(fg) {
+                if fg.is_null() { .None } else { .Some(fg) }
+            } else {
+                .None
+            }
+            let redrawn = alternative &&
+                (!cpr_opt_field_eq(next.clone(), before.clone(), "visual") ||
+                    !cpr_opt_field_eq(next.clone(), before.clone(), "sketch") ||
+                    !cpr_opt_field_eq(next.clone(), before.clone(), "drawing"))
+            let mut_shot = pj_remove(next.clone(), "number")
+            mut_shot = pj_remove(mut_shot, "id")
+            mut_shot = pj_remove(mut_shot, "figures")
+            mut_shot = pj_remove(mut_shot, "frame")
+            mut_shot = pj_remove(mut_shot, "still")
+            if pj_get(before.clone(), "id") is .Some(idv) {
+                if !idv.is_null() {
+                    mut_shot = pj_set(mut_shot, "id", idv)
+                }
+            }
+            if figures is .Some(fg) {
+                mut_shot = pj_set(mut_shot, "figures", fg)
+            }
+            if !redrawn {
+                if pj_get(before.clone(), "frame") is .Some(frame) {
+                    if !frame.is_null() {
+                        mut_shot = pj_set(mut_shot, "frame", frame)
+                    }
+                }
+            }
+            out_shots.push(mut_shot)
+        }
+        j += 1
+    }
+    let out = pj_set(plan.clone(), "shots", pj_list(out_shots))
+    .Some(out)
+}
+
+priv fn cpr_contains_u64(items: Vec<u64>, needle: u64) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn cpr_find_change(changes: Vec<std.json.Value>, number: u64) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < changes.len() {
+        if pj_get_u64(changes[i], "number") == .Some(number) {
+            return .Some(changes[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn cpr_unwrap_value(v: Option<std.json.Value>) -> std.json.Value {
+    if v is .Some(found) {
+        return found.clone()
+    }
+    .Null
+}
+
+// ---------------------------------------------------------------------------
+// Style frames: validation, guarded probing/pinning and frame construction
+
+priv fn cpr_plan_images(plan: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let shots = sj_plan_shots(plan)
+    let i: u64 = 0
+    while i < shots.len() {
+        if pj_get(shots[i], "frame") is .Some(frame) {
+            if !frame.is_null() {
+                if pj_get(frame, "layers") is .Some(layers) {
+                    let list = pj_array_items(layers) ?? []
+                    let j: u64 = 0
+                    while j < list.len() {
+                        if pj_get_str(list[j], "src") is .Some(src) {
+                            if !pj_contains_str(out.clone(), src.clone()) {
+                                out.push(src)
+                            }
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn cpr_resolve_frame_sources(
+    ws: Workspace,
+    item_id: str,
+    feedback_id: str,
+    edit_plan: std.json.Value,
+    frames: Vec<std.json.Value>,
+) -> (Vec<std.json.Value>, Vec<CprNewImage>) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let allowed = cpr_plan_images(edit_plan.clone())
+    let folder = "artwork/${file_key(feedback_id)}/"
+    let sources: Vec<str> = []
+    let fi: u64 = 0
+    while fi < frames.len() {
+        let layers = cpr_req_array(frames[fi].clone(), "layers", "Style frame")?
+        let li: u64 = 0
+        while li < layers.len() {
+            let src = cpr_req_text(layers[li].clone(), "src", "Style frame layer")?
+            if !pj_contains_str(sources.clone(), src.clone()) {
+                sources.push(src)
+            }
+            li += 1
+        }
+        fi += 1
+    }
+    if sources.len() > 128 {
+        cpr_fail("Share artwork between shots. A film accepts at most 128 assets.")?
+    }
+
+    let mapped_src: Vec<str> = []
+    let mapped_to: Vec<str> = []
+    let new_images: Vec<CprNewImage> = []
+    let si: u64 = 0
+    while si < sources.len() {
+        let src = sources[si].clone()
+        if pj_contains_str(allowed, src) {
+            style_check_asset(ws, item_id, src)?
+            mapped_src.push(src.clone())
+            mapped_to.push(src)
+        } else {
+            if !src.starts_with(folder) {
+                cpr_fail("Put new artwork in $folder and use item-relative paths.")?
+            }
+            let (info, _) = style_load_new_image(ws, item_id, src)?
+            mapped_src.push(src.clone())
+            mapped_to.push(info.painted_src.clone())
+            new_images.push(CprNewImage { src: src.clone(), info })
+        }
+        si += 1
+    }
+
+    let out_frames: Vec<std.json.Value> = []
+    let j: u64 = 0
+    while j < frames.len() {
+        let proposal = frames[j].clone()
+        let width = cpr_val_u64(cpr_req_field(proposal.clone(), "width", "Style frame")?, "Style frame width")?
+        let height = cpr_val_u64(cpr_req_field(proposal.clone(), "height", "Style frame")?, "Style frame height")?
+        let layers = cpr_req_array(proposal.clone(), "layers", "Style frame")?
+        let norm_layers: Vec<std.json.Value> = []
+        let li: u64 = 0
+        while li < layers.len() {
+            let layer = layers[li].clone()
+            let id = cpr_req_text(layer.clone(), "id", "Style frame layer")?
+            let src = cpr_req_text(layer.clone(), "src", "Style frame layer")?
+            let mut_to = src.clone()
+            let mi: u64 = 0
+            while mi < mapped_src.len() {
+                if mapped_src[mi] == src {
+                    mut_to = mapped_to[mi].clone()
+                    break
+                }
+                mi += 1
+            }
+            let lx: f64 = if pj_get_f64(layer.clone(), "x") is .Some(v) { v } else { width.to_f64() / 2.0 }
+            let ly: f64 = if pj_get_f64(layer.clone(), "y") is .Some(v) { v } else { height.to_f64() / 2.0 }
+            let lw: f64 = if pj_get_f64(layer.clone(), "width") is .Some(v) { v } else { width.to_f64() }
+            let lh: f64 = if pj_get_f64(layer.clone(), "height") is .Some(v) { v } else { height.to_f64() }
+            let clean_layer = std.json.object()
+            clean_layer.push("kind", pj_str("image"))
+            clean_layer.push("id", pj_str(id))
+            clean_layer.push("src", pj_str(mut_to))
+            clean_layer.push("x", cvj_num(lx))
+            clean_layer.push("y", cvj_num(ly))
+            clean_layer.push("width", cvj_num(lw))
+            clean_layer.push("height", cvj_num(lh))
+            norm_layers.push(clean_layer.finish())
+            li += 1
+        }
+        let bg = cpr_req_text(proposal.clone(), "background", "Style frame")?
+        let clean_frame = std.json.object()
+        clean_frame.push("width", pj_u64(width))
+        clean_frame.push("height", pj_u64(height))
+        clean_frame.push("background", pj_str(bg))
+        clean_frame.push("layers", pj_list(norm_layers))
+        let mut_frame = clean_frame.finish()
+        cpr_validate_style_frame(mut_frame.clone(), "Style frame")?
+        out_frames.push(mut_frame)
+        j += 1
+    }
+    (out_frames, new_images)
+}
+
+priv fn cpr_apply_style_frames(
+    ws: Workspace,
+    item_id: str,
+    feedback_id: str,
+    edit: CprEdit,
+    frames: Vec<std.json.Value>,
+) -> (std.json.Value, Vec<CprNewImage>) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let plan = edit.plan.clone()
+    if pj_get(plan.clone(), "shots") is .None {
+        cpr_fail("Style frame request needs plan shots.")?
+        return (.Null, [])
+    }
+    let shots_val = pj_get(plan.clone(), "shots") ?? pj_empty_list()
+    let shots = pj_array_items(shots_val) ?? []
+    if !edit.style_frames {
+        cpr_fail("Supply one style frame for each selected shot, with its original number.")?
+    }
+    if frames.len() != edit.selected.len() {
+        cpr_fail("Supply one style frame for each selected shot, with its original number.")?
+    }
+    let fi: u64 = 0
+    while fi < frames.len() {
+        let num = cpr_val_u64(cpr_req_field(frames[fi].clone(), "number", "Style frame")?, "Style frame number")?
+        if !cpr_contains_u64(edit.selected, num) {
+            cpr_fail("Supply one style frame for each selected shot, with its original number.")?
+        }
+        if num == 0 || num > shots.len() {
+            cpr_fail("Supply one style frame for each selected shot, with its original number.")?
+        }
+        fi += 1
+    }
+    let si: u64 = 0
+    while si < edit.selected.len() {
+        if !cpr_contains_frame_number(frames, edit.selected[si]) {
+            cpr_fail("Supply one style frame for each selected shot, with its original number.")?
+        }
+        si += 1
+    }
+    let (norm_frames, new_images) =
+        cpr_resolve_frame_sources(ws, item_id.clone(), feedback_id.clone(), plan.clone(), frames.clone())?
+    if norm_frames.len() == 0 {
+        cpr_fail("Supply one style frame for each selected shot, with its original number.")?
+    }
+    let first_w = cpr_val_u64(cpr_req_field(norm_frames[0].clone(), "width", "Style frame")?, "Style frame width")?
+    let first_h = cpr_val_u64(cpr_req_field(norm_frames[0].clone(), "height", "Style frame")?, "Style frame height")?
+
+    let out_shots: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < shots.len() {
+        let before = shots[i].clone()
+        let found = cpr_find_frame(norm_frames, frames, edit.selected, i + 1)
+        if found is .None {
+            out_shots.push(before)
+        } else {
+            let (frame, visual) = cpr_unwrap_frame_pair(found)
+            let mut_shot = pj_remove(before.clone(), "still")
+            mut_shot = pj_set(mut_shot, "frame", frame)
+            if visual is .Some(v) {
+                mut_shot = pj_set(mut_shot, "visual", pj_str(v))
+            }
+            out_shots.push(mut_shot)
+        }
+        i += 1
+    }
+    let new_plan = pj_set(plan.clone(), "shots", pj_list(out_shots))
+    // Every frame in the result shares the first proposed canvas size.
+    let shots_after = sj_plan_shots(new_plan.clone())
+    let k: u64 = 0
+    while k < shots_after.len() {
+        if pj_get(shots_after[k].clone(), "frame") is .Some(frame) {
+            if !frame.is_null() {
+                let fw = cpr_val_u64(cpr_req_field(frame.clone(), "width", "Style frame")?, "Style frame width")?
+                let fh = cpr_val_u64(cpr_req_field(frame.clone(), "height", "Style frame")?, "Style frame height")?
+                if fw != first_w || fh != first_h {
+                    cpr_fail("Use one canvas size across all storyboard images.")?
+                }
+            }
+        }
+        k += 1
+    }
+    if cpr_plan_images(new_plan.clone()).len() > 128 {
+        cpr_fail("Share artwork between shots. A film accepts at most 128 assets.")?
+    }
+    cpr_validate_concept(new_plan.clone(), "Storyboard plan", "snapshot")?
+    let o = std.json.object()
+    o.push("kind", pj_str("board"))
+    o.push("plan", new_plan)
+    (o.finish(), new_images)
+}
+
+priv fn cpr_contains_frame_number(frames: Vec<std.json.Value>, number: u64) -> bool {
+    let i: u64 = 0
+    while i < frames.len() {
+        if pj_get_u64(frames[i].clone(), "number") == .Some(number) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Returns (normalized frame, visual Option<str>) for a shot number, when selected.
+priv fn cpr_find_frame(
+    norm_frames: Vec<std.json.Value>,
+    raw_frames: Vec<std.json.Value>,
+    selected: Vec<u64>,
+    number: u64,
+) -> Option<(std.json.Value, Option<str>)> {
+    if !cpr_contains_u64(selected, number) {
+        return .None
+    }
+    let i: u64 = 0
+    while i < raw_frames.len() {
+        if pj_get_u64(raw_frames[i].clone(), "number") == .Some(number) {
+            let visual: Option<str> = if pj_get(raw_frames[i].clone(), "visual") is .Some(v) {
+                if v.is_null() { .None } else { v.as_str() }
+            } else {
+                .None
+            }
+            return .Some((norm_frames[i].clone(), visual))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn cpr_unwrap_frame_pair(v: Option<(std.json.Value, Option<str>)>) -> (std.json.Value, Option<str>) {
+    if v is .Some(found) {
+        let (a, b) = found
+        return (a.clone(), b.clone())
+    }
+    (.Null, .None)
+}
+
+priv fn cpr_rollback_pins(ws: Workspace, pins: Vec<CprOwnedPin>) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let first_error: Option<WorkspaceError> = .None
+    let i: u64 = 0
+    while i < pins.len() {
+        let cleanup = try {
+            let pin = pins[i].clone()
+            if ws.stat(pin.path)?.file_id() == .Some(pin.identity) {
+                ws.remove_file(pin.path)?
+            }
+        }
+        if cleanup is .Err(err) {
+            if first_error.is_none() { first_error = .Some(err) }
+        }
+        i += 1
+    }
+    if first_error is .Some(err) { fail err }
+}
+
+// A probe followed by an ordinary write cannot establish ownership: another
+// publisher may have won the name in between. Never replace an existing pin.
+priv fn cpr_publish_pin(ws: Workspace, path: str, bytes: Vec<u8>, digest: str, mut created: Vec<CprOwnedPin>) -> () needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let full = ws.checked_path(path)?
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(full, std.sys.OpenHow.ReadWriteCreateNew)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .Exists {
+                fail .Io { message: "Could not create $path" }
+            }
+            .None
+        }
+    }
+    let .Some(fd) = opened else {
+        let existing = ws.read_bytes(path)?
+        if style_sha256_hex(existing.view_of()) != digest {
+            cpr_fail("Storyboard image changed. Restore the approved image or make a new style frame.")?
+        }
+        return
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let .Some(identity) = std.sys.Fs.stat_fd(fd)?.file_id() else {
+            fail WorkspaceError.Io { message: "Cannot verify ownership of $path" }
+        }
+        created.push(CprOwnedPin { path: path.clone(), identity })
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail WorkspaceError.Io { message: "Could not write $path" }
+        _ => ?
+    }
+}
+
+priv fn cpr_store_images(ws: Workspace, item_id: str, images: Vec<CprNewImage>) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    if images.len() == 0 {
+        return
+    }
+    let base = item_dir(ws, item_id)?
+    // Recheck every original source and every existing target before writing anything.
+    let i: u64 = 0
+    while i < images.len() {
+        let img = images[i].clone()
+        let (fresh, _) = style_load_new_image(ws, item_id, img.src)?
+        if fresh.digest != img.info.digest {
+            cpr_fail("Storyboard image changed. Restore the approved image or make a new style frame.")?
+        }
+        let target = "$base/${fresh.painted_src}"
+        if ws.exists(target.clone())? {
+            let existing = ws.read_bytes(target)?
+            if style_sha256_hex(existing.view_of()) != fresh.digest {
+                cpr_fail("Storyboard image changed. Restore the approved image or make a new style frame.")?
+            }
+        }
+        i += 1
+    }
+    ws.mkdir("$base/history/compositions/assets")?
+    let created: Vec<CprOwnedPin> = []
+    try {
+        let j: u64 = 0
+        while j < images.len() {
+            let img = images[j].clone()
+            let (again, bytes) = style_load_new_image(ws, item_id, img.src)?
+            if again.digest != img.info.digest {
+                cpr_fail("Storyboard image changed. Restore the approved image or make a new style frame.")?
+            }
+            cpr_publish_pin(ws, "$base/${img.info.painted_src}", bytes, img.info.digest, mut created)?
+            j += 1
+        }
+    } catch {
+        e => {
+            cpr_rollback_pins(ws, created)?
+            fail e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Version identifiers and planning book canvas placement
+
+priv fn cpr_latest_version_id(book: std.json.Value, feedback_id: str) -> Option<str> {
+    let versions = sj_book_versions(book)
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i < versions.len() {
+        let v = versions[i].clone()
+        if pj_get_str(v.clone(), "feedbackId") == .Some(feedback_id.clone()) &&
+            pj_get_u64(v.clone(), "index") == .Some(0) &&
+            pj_get_bool(v.clone(), "manual") != .Some(true) {
+            if pj_get_str(v, "id") is .Some(id) {
+                found = .Some(id)
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn cpr_as_version(
+    feedback_id: str,
+    index: u64,
+    at: str,
+    base: Option<str>,
+    value: std.json.Value,
+    prior: Option<std.json.Value>,
+) -> std.json.Value {
+    let key = "$feedback_id/$index/result"
+    let plan =
+        if pj_get_str(value.clone(), "kind") == .Some("board") {
+            if pj_get(value.clone(), "plan") is .Some(inner) {
+                let identified = planning_identify_shots(inner.clone(), key.clone(), prior)
+                pj_set(value.clone(), "plan", identified)
+            } else {
+                value
+            }
+        } else {
+            value
+        }
+    let o = std.json.object()
+    o.push("id", pj_str(key))
+    o.push("feedbackId", pj_str(feedback_id))
+    o.push("index", pj_u64(index))
+    o.push("at", pj_str(at))
+    if base is .Some(parent) {
+        o.push("parent", pj_str(parent))
+    }
+    o.push("value", plan)
+    o.finish()
+}
+
+priv fn cpr_working_row(book: std.json.Value) -> Option<str> {
+    if pj_get_str(book.clone(), "current") is .None {
+        return .None
+    }
+    let mut_next = pj_get_str(book.clone(), "current") ?? ""
+    let seen: Vec<str> = []
+    while !mut_next.is_empty() && !pj_contains_str(seen.clone(), mut_next.clone()) {
+        seen.push(mut_next.clone())
+        let version = sj_find_version(book, mut_next)
+        if version is .None {
+            return .None
+        }
+        let v = cpr_unwrap_value(version)
+        let kind = sj_version_kind(v.clone())
+        if kind == "board" {
+            return .Some(mut_next)
+        }
+        if pj_get_str(v, "parent") is .Some(p) {
+            mut_next = p
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn cpr_has_canvas(book: std.json.Value) -> bool {
+    if pj_get(book.clone(), "canvas") is .Some(cv) {
+        return cv.is_object()
+    }
+    false
+}
+
+priv fn cpr_advance_rows(canvas: std.json.Value, from: str, to: str) -> std.json.Value {
+    if pj_get(canvas.clone(), "items") is .None {
+        return canvas.clone()
+    }
+    let .Some(items_val) = pj_get(canvas.clone(), "items") else {
+        return canvas.clone()
+    }
+    let items = pj_array_items(items_val) ?? []
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        if pj_get_str(item.clone(), "kind") == .Some("row") &&
+            pj_get_str(item.clone(), "version") == .Some(from.clone()) {
+            out.push(pj_set(item, "version", pj_str(to)))
+            changed = true
+        } else {
+            out.push(item)
+        }
+        i += 1
+    }
+    if !changed {
+        return canvas.clone()
+    }
+    pj_set(canvas.clone(), "items", pj_list(out))
+}
+
+priv fn cpr_shot_count(book: std.json.Value, new_versions: Vec<std.json.Value>, version_id: str) -> u64 {
+    let i: u64 = 0
+    while i < new_versions.len() {
+        if pj_get_str(new_versions[i].clone(), "id") == .Some(version_id.clone()) {
+            if pj_get(new_versions[i].clone(), "value") is .Some(value) {
+                if pj_get_str(value.clone(), "kind") == .Some("board") {
+                    if pj_get(value, "plan") is .Some(plan) {
+                        return sj_plan_shots(plan).len()
+                    }
+                }
+            }
+            return 0
+        }
+        i += 1
+    }
+    if sj_find_version(book.clone(), version_id) is .Some(version) {
+        if pj_get(version.clone(), "value") is .Some(value) {
+            if pj_get_str(value.clone(), "kind") == .Some("board") {
+                if pj_get(value, "plan") is .Some(plan) {
+                    return sj_plan_shots(plan).len()
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn cpr_row_size(shots: u64) -> (f64, f64) {
+    let slots = if shots < 1 { 1 } else { shots }
+    let width = CV_ROW_PAD * 2.0 + slots.to_f64() * CV_CUT_WIDTH +
+        (if slots > 1 { (slots - 1).to_f64() * CV_CUT_GAP } else { 0.0 })
+    let height = CV_ROW_HEADER + CV_CUT_HEIGHT + CV_ROW_PAD
+    (width, height)
+}
+
+priv fn cpr_derived_rows(mut_canvas: std.json.Value, versions: Vec<std.json.Value>) -> Vec<CprRowRef> {
+    let taken: Vec<str> = []
+    (if pj_get(mut_canvas.clone(), "items") is .Some(items_val) {
+        let items = pj_array_items(items_val) ?? []
+        let i: u64 = 0
+        while i < items.len() {
+            if pj_get_str(items[i].clone(), "id") is .Some(id) {
+                taken.push(id)
+            }
+            i += 1
+        }
+        ()
+    } else { () })
+    let out: Vec<CprRowRef> = []
+    let i: u64 = 0
+    while i < versions.len() {
+        let vid = pj_get_str(versions[i].clone(), "id") ?? ""
+        let base = "row-${slugify(vid.clone())}"
+        let chosen = base.clone()
+        let mut_n: u64 = 2
+        while pj_contains_str(taken, chosen) {
+            chosen = "$base-$mut_n"
+            mut_n += 1
+        }
+        taken.push(chosen.clone())
+        out.push(CprRowRef { id: chosen, version: vid })
+        i += 1
+    }
+    out
+}
+
+priv fn cpr_place_rows(canvas: std.json.Value, rows: Vec<CprRowRef>, stamp: u64) -> std.json.Value {
+    let items = if pj_get(canvas.clone(), "items") is .Some(v) {
+        pj_array_items(v) ?? []
+    } else {
+        []
+    }
+    let shown: Vec<str> = []
+    let taken: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if pj_get_str(items[i].clone(), "id") is .Some(id) {
+            taken.push(id)
+        }
+        if pj_get_str(items[i].clone(), "kind") == .Some("row") {
+            if pj_get_str(items[i].clone(), "version") is .Some(ver) {
+                shown.push(ver)
+            }
+        }
+        i += 1
+    }
+    let room = if items.len() >= MAX_CANVAS_ITEMS { 0 } else { MAX_CANVAS_ITEMS - items.len() }
+    let fresh: Vec<CprRowRef> = []
+    let j: u64 = 0
+    while j < rows.len() {
+        if fresh.len() >= room {
+            break
+        }
+        let row = rows[j].clone()
+        if !pj_contains_str(shown.clone(), row.version.clone()) &&
+            !pj_contains_str(taken.clone(), row.id.clone()) {
+            shown.push(row.version.clone())
+            taken.push(row.id.clone())
+            fresh.push(row)
+        }
+        j += 1
+    }
+    if fresh.len() == 0 {
+        return canvas.clone()
+    }
+    let mut_lowest: f64 = 0.0
+    let k: u64 = 0
+    while k < items.len() {
+        let y = pj_get_f64(items[k].clone(), "y") ?? 0.0
+        let candidate = y + CV_ROW_STEP
+        if candidate > mut_lowest {
+            mut_lowest = candidate
+        }
+        k += 1
+    }
+    let out_items = items.clone()
+    let fi: u64 = 0
+    while fi < fresh.len() {
+        let row = fresh[fi].clone()
+        let row_obj = std.json.object()
+        row_obj.push("id", pj_str(row.id))
+        row_obj.push("kind", pj_str("row"))
+        row_obj.push("x", cvj_num(0.0))
+        row_obj.push("y", cvj_num(mut_lowest + fi.to_f64() * CV_ROW_STEP))
+        row_obj.push("version", pj_str(row.version))
+        row_obj.push("rev", pj_u64(stamp))
+        out_items.push(row_obj.finish())
+        fi += 1
+    }
+    pj_set(canvas.clone(), "items", pj_list(out_items))
+}
+
+priv fn cpr_is_figure_kind(kind: str) -> bool {
+    kind == "rect" || kind == "ellipse" || kind == "text" || kind == "arrow" || kind == "line"
+}
+
+priv fn cpr_sized_item(
+    item: std.json.Value,
+    items: Vec<std.json.Value>,
+    book: std.json.Value,
+    new_versions: Vec<std.json.Value>,
+) -> CprSize {
+    let ox = pj_get_f64(item.clone(), "x") ?? 0.0
+    let oy = pj_get_f64(item.clone(), "y") ?? 0.0
+    let kind = pj_get_str(item.clone(), "kind") ?? ""
+    if kind == "row" {
+        let vid = pj_get_str(item.clone(), "version") ?? ""
+        let (w, h) = cpr_row_size(cpr_shot_count(book.clone(), new_versions, vid))
+        return CprSize { bx: ox, by: oy, w, h, ox, oy }
+    }
+    if kind == "note" {
+        let w = pj_get_f64(item.clone(), "w") ?? 240.0
+        let h = pj_get_f64(item.clone(), "h") ?? 176.0
+        return CprSize { bx: ox, by: oy, w, h, ox, oy }
+    }
+    if kind == "reference" {
+        return CprSize { bx: ox, by: oy, w: 220.0, h: 176.0, ox, oy }
+    }
+    if kind == "cut" {
+        return CprSize { bx: ox, by: oy, w: CV_CUT_WIDTH, h: CV_CUT_HEIGHT, ox, oy }
+    }
+    if cpr_is_figure_kind(kind.clone()) {
+        if kind == "text" {
+            let geom = cv_item_to_geom(item.clone())
+            let rect = cv_figure_bounds(geom, items, book)
+            return CprSize { bx: rect.x, by: rect.y, w: rect.w, h: rect.h, ox, oy }
+        }
+        if kind == "arrow" || kind == "line" {
+            let start = pj_get(item.clone(), "start") ?? .Null
+            let end = pj_get(item.clone(), "end") ?? .Null
+            let sx = pj_get_f64(start.clone(), "x") ?? 0.0
+            let sy = pj_get_f64(start.clone(), "y") ?? 0.0
+            let ex = pj_get_f64(end.clone(), "x") ?? 0.0
+            let ey = pj_get_f64(end.clone(), "y") ?? 0.0
+            let minx = if sx < ex { sx } else { ex }
+            let miny = if sy < ey { sy } else { ey }
+            let mut_w = if ex >= sx { ex - sx } else { sx - ex }
+            let mut_h = if ey >= sy { ey - sy } else { sy - ey }
+            if mut_w < 1.0 { mut_w = 1.0 }
+            if mut_h < 1.0 { mut_h = 1.0 }
+            return CprSize { bx: ox + minx, by: oy + miny, w: mut_w, h: mut_h, ox, oy }
+        }
+        let w = pj_get_f64(item.clone(), "w") ?? 0.0
+        let h = pj_get_f64(item.clone(), "h") ?? 0.0
+        return CprSize { bx: ox, by: oy, w, h, ox, oy }
+    }
+    CprSize { bx: ox, by: oy, w: 0.0, h: 0.0, ox, oy }
+}
+
+priv fn cpr_place_alternatives(
+    canvas: std.json.Value,
+    source_version: str,
+    rows: Vec<CprRowRef>,
+    book: std.json.Value,
+    new_versions: Vec<std.json.Value>,
+    stamp: u64,
+) -> std.json.Value {
+    let items = if pj_get(canvas.clone(), "items") is .Some(v) {
+        pj_array_items(v) ?? []
+    } else {
+        []
+    }
+    let shown: Vec<str> = []
+    let taken: Vec<str> = []
+    let source_item: Option<std.json.Value> = .None
+    let i: u64 = 0
+    while i < items.len() {
+        if pj_get_str(items[i].clone(), "id") is .Some(id) {
+            taken.push(id)
+        }
+        if pj_get_str(items[i].clone(), "kind") == .Some("row") {
+            if pj_get_str(items[i].clone(), "version") is .Some(ver) {
+                shown.push(ver.clone())
+                if ver == source_version && source_item is .None {
+                    source_item = .Some(items[i].clone())
+                }
+            }
+        }
+        i += 1
+    }
+    let room = if items.len() >= MAX_CANVAS_ITEMS { 0 } else { MAX_CANVAS_ITEMS - items.len() }
+    let fresh: Vec<CprRowRef> = []
+    let j: u64 = 0
+    while j < rows.len() {
+        if fresh.len() >= room {
+            break
+        }
+        let row = rows[j].clone()
+        if row.version != source_version &&
+            !pj_contains_str(shown.clone(), row.version.clone()) &&
+            !pj_contains_str(taken.clone(), row.id.clone()) {
+            shown.push(row.version.clone())
+            taken.push(row.id.clone())
+            fresh.push(row)
+        }
+        j += 1
+    }
+    if fresh.len() == 0 {
+        return canvas.clone()
+    }
+
+    let sized: Vec<CprSize> = []
+    let si: u64 = 0
+    while si < items.len() {
+        sized.push(cpr_sized_item(items[si], items, book, new_versions))
+        si += 1
+    }
+    let mut_origin: Option<CprSize> = .None
+    let mut_source_id = ""
+    if source_item is .Some(src) {
+        let src_id = pj_get_str(src, "id") ?? ""
+        mut_source_id = src_id.clone()
+        let k: u64 = 0
+        while k < items.len() {
+            if pj_get_str(items[k].clone(), "id") == .Some(src_id.clone()) {
+                mut_origin = .Some(sized[k].clone())
+                break
+            }
+            k += 1
+        }
+    }
+    if mut_origin is .None {
+        // temporary row above everything
+        let mut_top: f64 = 0.0
+        let ti: u64 = 0
+        while ti < items.len() {
+            let item = items[ti].clone()
+            let kind = pj_get_str(item.clone(), "kind") ?? ""
+            let y = if cpr_is_figure_kind(kind) {
+                cpr_sized_item(item, items, book, new_versions).by
+            } else {
+                pj_get_f64(item, "y") ?? 0.0
+            }
+            if y < mut_top {
+                mut_top = y
+            }
+            ti += 1
+        }
+        let (rw, rh) = cpr_row_size(cpr_shot_count(book.clone(), new_versions.clone(), source_version.clone()))
+        let ty = mut_top - CV_ROW_STEP
+        mut_origin = .Some(CprSize { bx: 0.0, by: ty, w: rw, h: rh, ox: 0.0, oy: ty })
+    }
+    let origin = cpr_unwrap_size(mut_origin)
+
+    let gap = CV_ROW_STEP - cpr_row_size(1).1
+    let mut_next = origin.by + origin.h + gap
+    let places: Vec<(f64, f64)> = []
+    let fi: u64 = 0
+    while fi < fresh.len() {
+        let row = fresh[fi].clone()
+        let (w, h) = cpr_row_size(cpr_shot_count(book, new_versions, row.version))
+        let _ = w
+        places.push((origin.bx, mut_next))
+        mut_next += h + gap
+        fi += 1
+    }
+    let first_y = if places.len() > 0 { places[0].1 } else { 0.0 }
+    let shift = mut_next - first_y
+    let mut_moves: Vec<(str, f64)> = []
+    let mi: u64 = 0
+    while mi < sized.len() {
+        let s = sized[mi].clone()
+        let item_id = pj_get_str(items[mi], "id") ?? ""
+        if item_id != mut_source_id {
+            let mut_in_band = false
+            let bi: u64 = 0
+            while bi < fresh.len() {
+                let row = fresh[bi].clone()
+                let (sw, _sh) = cpr_row_size(cpr_shot_count(book, new_versions, row.version))
+                if s.bx < origin.ox + sw && s.bx + s.w > origin.ox {
+                    mut_in_band = true
+                    break
+                }
+                bi += 1
+            }
+            if mut_in_band && s.by + s.h > first_y {
+                let cand = mut_next - s.by
+                let move_y = if shift > cand { shift } else { cand }
+                mut_moves.push((item_id, s.oy + move_y))
+            }
+        }
+        mi += 1
+    }
+
+    let out_items: Vec<std.json.Value> = []
+    let ii: u64 = 0
+    while ii < items.len() {
+        let item = items[ii].clone()
+        let id = pj_get_str(item.clone(), "id") ?? ""
+        let moved = cpr_find_move(mut_moves.clone(), id)
+        if moved is .Some(ny) {
+            out_items.push(pj_set(item, "y", cvj_num(ny)))
+        } else {
+            out_items.push(item)
+        }
+        ii += 1
+    }
+    let ri: u64 = 0
+    while ri < fresh.len() {
+        let row = fresh[ri].clone()
+        let (px, py) = places[ri]
+        let row_obj = std.json.object()
+        row_obj.push("id", pj_str(row.id))
+        row_obj.push("kind", pj_str("row"))
+        row_obj.push("x", cvj_num(px))
+        row_obj.push("y", cvj_num(py))
+        row_obj.push("version", pj_str(row.version))
+        row_obj.push("rev", pj_u64(stamp))
+        out_items.push(row_obj.finish())
+        ri += 1
+    }
+    pj_set(canvas.clone(), "items", pj_list(out_items))
+}
+
+priv fn cpr_unwrap_size(v: Option<CprSize>) -> CprSize {
+    if v is .Some(found) {
+        return found.clone()
+    }
+    CprSize {}
+}
+
+priv fn cpr_find_move(moves: Vec<(str, f64)>, id: str) -> Option<f64> {
+    let i: u64 = 0
+    while i < moves.len() {
+        if moves[i].0 == id {
+            return .Some(moves[i].1)
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Result dispatch and public entry
+
+priv fn cpr_feedback_at(raw: std.json.Value, fb: Feedback) -> str {
+    if raw.is_object() {
+        if pj_get(raw.clone(), "run") is .Some(run) {
+            if run.is_object() {
+                if pj_get_str(run, "finishedAt") is .Some(finished) {
+                    if !finished.is_empty() {
+                        return finished
+                    }
+                }
+            }
+        }
+        if pj_get_str(raw.clone(), "resolvedAt") is .Some(resolved) {
+            if !resolved.is_empty() {
+                return resolved
+            }
+        }
+        if pj_get_str(raw.clone(), "at") is .Some(at) {
+            if !at.is_empty() {
+                return at
+            }
+        }
+    }
+    if !fb.resolved_at.is_empty() {
+        return fb.resolved_at.clone()
+    }
+    fb.at.clone()
+}
+
+priv fn cpr_parse_feedback_raw(fb: Feedback) -> std.json.Value {
+    if fb.raw_json.trim().is_empty() {
+        return .Null
+    }
+    let parsed = std.json.Value.parse(fb.raw_json) ?? .Null
+    if parsed.is_object() { parsed } else { .Null }
+}
+
+priv fn cpr_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    let a2 = a.clone()
+    let b2 = b.clone()
+    if a2 is .None {
+        return b2 is .None
+    }
+    if b2 is .None {
+        return false
+    }
+    let av = if a2 is .Some(x) { x.clone() } else { "" }
+    let bv = if b2 is .Some(y) { y.clone() } else { "" }
+    av == bv
+}
+
+priv fn cpr_parse_optional_object(raw: std.json.Value, key: str) -> Option<std.json.Value> fails { PlanningError } {
+    if raw.is_object() {
+        if pj_get(raw, key.clone()) is .Some(found) {
+            if found.is_null() {
+                return .None
+            }
+            if found.is_object() {
+                return .Some(found)
+            }
+            cpr_fail("Planning request $key must be an object.")?
+        }
+    }
+    .None
+}
+
+pub fn apply_plan_result(
+    ws: Workspace,
+    item_id: str,
+    book: std.json.Value,
+    request: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    if !book.is_object() {
+        cpr_fail("Planning book must be an object.")?
+    }
+    if !request.is_object() {
+        cpr_fail("Invalid planning result.")?
+    }
+    let feedback_id = pj_get_str(request.clone(), "feedbackId") ?? ""
+    if feedback_id.trim().is_empty() {
+        cpr_fail("A planning result needs a feedbackId.")?
+    }
+    let res = cpr_req_field(request.clone(), "result", "Planning request")?
+    if !res.is_object() {
+        cpr_fail("Invalid planning result.")?
+    }
+
+    let item = get_item(ws, item_id.clone())?
+    let fi: Option<u64> = .None
+    let i: u64 = 0
+    while i < item.feedback.len() {
+        if item.feedback[i].id == feedback_id {
+            fi = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(found_i) = fi else {
+        cpr_fail("Feedback $feedback_id not found on item $item_id.")?
+        return book.clone()
+    }
+    let fb = item.feedback[found_i].clone()
+    let raw = cpr_parse_feedback_raw(fb.clone())
+    if raw.is_object() {
+        if pj_get_str(raw.clone(), "id") is .Some(raw_id) {
+            if !raw_id.is_empty() && raw_id != feedback_id {
+                cpr_fail("Feedback $feedback_id not found on item $item_id.")?
+                return book.clone()
+            }
+        }
+    }
+    let status = if raw.is_object() {
+        pj_get_str(raw.clone(), "status") ?? fb.status.clone()
+    } else {
+        fb.status.clone()
+    }
+    let at = cpr_feedback_at(raw.clone(), fb.clone())
+    let body = if raw.is_object() {
+        pj_get_str(raw.clone(), "body") ?? fb.body.clone()
+    } else {
+        fb.body.clone()
+    }
+
+    let storyboard_opt = cpr_parse_optional_object(raw.clone(), "storyboard")?
+    let creative_opt = cpr_parse_optional_object(raw.clone(), "creative")?
+    let has_storyboard = storyboard_opt is .Some(_)
+    let has_creative = creative_opt is .Some(_)
+    let mut_kind = ""
+    if creative_opt is .Some(cv) {
+        if pj_get_str(cv, "kind") is .Some(k) {
+            mut_kind = k
+        }
+    }
+    let planning_body = cpr_planning_body(body.clone())
+    let planning_only = has_creative && mut_kind != "auto" && mut_kind != "produce"
+    let is_planning = has_storyboard || planning_body || planning_only
+    let creative_auto = has_creative && mut_kind == "auto"
+    if !is_planning && !creative_auto {
+        cpr_fail(CPR_NOT_PLANNING.clone())?
+    }
+
+    let mut_edit = CprEdit {}
+    if storyboard_opt is .Some(sb) {
+        mut_edit = cpr_parse_storyboard(sb)?
+    }
+    let mut_creative = CprCreative {}
+    if creative_opt is .Some(cv) {
+        mut_creative = cpr_parse_creative(cv)?
+    }
+
+    // Resolve base/parent from the saved feedback snapshot (storyboard takes precedence).
+    let mut_parent: Option<str> = .None
+    let mut_base: Option<str> = .None
+    if has_storyboard {
+        mut_base = mut_edit.base.clone()
+        mut_parent = mut_edit.parent.clone()
+    }
+    if mut_base is .None && mut_creative.base is .Some(_) {
+        mut_base = mut_creative.base.clone()
+    }
+    if mut_parent is .None && mut_creative.parent is .Some(_) {
+        mut_parent = mut_creative.parent.clone()
+    }
+
+    // Explicit bases must still exist in this book; rejecting stale base snapshots early.
+    let mut_base_id: Option<str> = .None
+    if mut_base is .Some(b) {
+        if b.is_empty() {
+            cpr_fail(CPR_CONFLICT.clone())?
+        }
+        if sj_find_version(book.clone(), b.clone()) is .None {
+            cpr_fail(CPR_CONFLICT.clone())?
+        }
+        if has_storyboard {
+            let v = cpr_unwrap_value(sj_find_version(book.clone(), b.clone()))
+            if sj_version_kind(v) != "board" {
+                cpr_fail(CPR_CONFLICT.clone())?
+            }
+        }
+        mut_base_id = .Some(b)
+    } else if mut_parent is .Some(p) {
+        if !p.is_empty() {
+            if cpr_latest_version_id(book.clone(), p) is .Some(found) {
+                mut_base_id = .Some(found)
+            }
+        }
+    }
+    let base_opt = mut_base_id.clone()
+
+    let prior_opt: Option<std.json.Value> = if has_storyboard {
+        .Some(mut_edit.plan.clone())
+    } else if mut_creative.plan is .Some(p) {
+        .Some(p)
+    } else {
+        .None
+    }
+
+    let res_kind = cpr_result_kind(res.clone())?
+    let mut_works: Vec<std.json.Value> = []
+    let mut_new_images: Vec<CprNewImage> = []
+    let mut_alt_count: u64 = 0
+
+    if has_storyboard {
+        if mut_edit.style_frames {
+            if res_kind == "frames" {
+                let frames = cpr_req_array(res.clone(), "frames", "Planning result")?
+                if frames.len() == 0 {
+                    cpr_fail("A planning result needs at least one style frame.")?
+                }
+                let j: u64 = 0
+                while j < frames.len() {
+                    cpr_validate_frame_proposal(frames[j].clone(), "Style frame ${j + 1}")?
+                    j += 1
+                }
+                if frames.len() != mut_edit.selected.len() {
+                    cpr_fail("Supply one style frame for each selected shot, with its original number.")?
+                }
+                let (work, images) = cpr_apply_style_frames(ws, item_id.clone(), feedback_id.clone(), mut_edit.clone(), frames)?
+                mut_works.push(work)
+                mut_new_images = images
+            }
+        } else if res_kind == "frames" {
+            // styleFrames is not requested; plansFrom yields no work.
+            mut_works = []
+        } else if res_kind == "alternatives" {
+            let alts = cpr_req_array(res.clone(), "alternatives", "Planning result")?
+            mut_alt_count = alts.len()
+            if alts.len() < 2 || alts.len() > 4 {
+                cpr_fail("Return between 2 and 4 alternatives matching the selected shots.")?
+            }
+            // Validate every option completely before checking the requested count.
+            let titles: Vec<Option<str>> = []
+            let all_changes: Vec<Vec<std.json.Value>> = []
+            let ai: u64 = 0
+            while ai < alts.len() {
+                let alt = alts[ai].clone()
+                if !alt.is_object() {
+                    cpr_fail("Each alternative must be an object.")?
+                }
+                let title = cpr_opt_nonempty(alt.clone(), "title", "Alternative")?
+                let changes = cpr_parse_changes(alt.clone(), "Alternative")?
+                titles.push(title)
+                all_changes.push(changes)
+                ai += 1
+            }
+            let mut_variant_mismatch = false
+            if mut_edit.has_variants && mut_alt_count != mut_edit.variants {
+                mut_variant_mismatch = true
+            }
+            if mut_variant_mismatch {
+                cpr_fail("Return alternatives with exactly ${mut_edit.variants} distinct takes matching the selected shots.")?
+            } else {
+                let used_variant: Vec<std.json.Value> = []
+                let oi: u64 = 0
+                while oi < all_changes.len() {
+                    let revised = cpr_revise(mut_edit.plan.clone(), mut_edit.selected.clone(), all_changes[oi].clone(), true)
+                    if revised is .Some(rep) {
+                        let mut_plan = cpr_unwrap_value(revised)
+                        let title = if titles[oi] is .Some(t) {
+                            t
+                        } else {
+                            "${pj_get_str(mut_edit.plan.clone(), "title") ?? ""} · ${oi + 1}"
+                        }
+                        mut_plan = pj_set(mut_plan, "title", pj_str(title))
+                        let o = std.json.object()
+                        o.push("kind", pj_str("board"))
+                        o.push("plan", mut_plan)
+                        used_variant.push(o.finish())
+                    }
+                    oi += 1
+                }
+                if used_variant.len() == all_changes.len() {
+                    mut_works = used_variant
+                } else {
+                    mut_works = []
+                }
+            }
+        } else if res_kind == "changes" {
+            let changes = cpr_parse_changes(res.clone(), "Planning result")?
+            if mut_edit.has_variants {
+                cpr_fail("Return alternatives with exactly ${mut_edit.variants} distinct takes matching the selected shots.")?
+            } else {
+                let revised = cpr_revise(mut_edit.plan.clone(), mut_edit.selected.clone(), changes, false)
+                if revised is .Some(rep) {
+                    let o = std.json.object()
+                    o.push("kind", pj_str("board"))
+                    o.push("plan", cpr_unwrap_value(revised))
+                    mut_works.push(o.finish())
+                }
+            }
+        }
+    } else if planning_body {
+        if res_kind == "concepts" {
+            mut_works = cpr_concepts_values(res.clone())?
+        }
+    } else if has_creative {
+        let flexible = mut_creative.kind == "auto" || mut_creative.conversation
+        if res_kind == "ideas" && (flexible || mut_creative.kind == "ideas") {
+            mut_works.push(cpr_ideas_value(res.clone())?)
+        } else if res_kind == "outline" && (flexible || mut_creative.kind == "outline") {
+            mut_works.push(cpr_outline_value(res.clone())?)
+        } else if res_kind == "concepts" && (flexible || mut_creative.kind == "board") {
+            mut_works = cpr_concepts_values(res.clone())?
+        }
+    }
+
+    if mut_works.len() == 0 {
+        if has_storyboard && mut_edit.has_variants &&
+            (res_kind != "alternatives" || mut_alt_count != mut_edit.variants) {
+            cpr_fail("Return alternatives with exactly ${mut_edit.variants} distinct takes matching the selected shots.")?
+        }
+        cpr_fail(CPR_MISMATCH.clone())?
+    }
+
+    let mut_new_versions: Vec<std.json.Value> = []
+    let wi: u64 = 0
+    while wi < mut_works.len() {
+        let version = cpr_as_version(
+            feedback_id,
+            wi,
+            at,
+            base_opt,
+            mut_works[wi],
+            prior_opt,
+        )
+        mut_new_versions.push(version)
+        wi += 1
+    }
+
+    // Validate every book version first (preserves existing order and unknown members).
+    let old_versions = pj_get(book.clone(), "versions") ?? pj_empty_list()
+    let old_list = pj_array_items(old_versions.clone()) ?? []
+    let existing: Vec<std.json.Value> = []
+    let ei: u64 = 0
+    while ei < old_list.len() {
+        let v = old_list[ei].clone()
+        if pj_get_str(v.clone(), "feedbackId") == .Some(feedback_id.clone()) &&
+            pj_get_bool(v, "manual") != .Some(true) {
+            existing.push(old_list[ei].clone())
+        }
+        ei += 1
+    }
+    if existing.len() > 0 {
+        let mut_same = existing.len() == mut_new_versions.len()
+        if mut_same {
+            let ci: u64 = 0
+            while ci < existing.len() {
+                let old_val = pj_get(existing[ci].clone(), "value") ?? .Null
+                let new_val = pj_get(mut_new_versions[ci].clone(), "value") ?? .Null
+                if !cvj_deep_eq(old_val, new_val) {
+                    mut_same = false
+                    break
+                }
+                ci += 1
+            }
+        }
+        if !mut_same {
+            cpr_fail(CPR_CONFLICT.clone())?
+        }
+        // A replay owns no new files and cannot advance the planning revision.
+        return book.clone()
+    }
+
+    if status != "open" {
+        cpr_fail(CPR_CLOSED.clone())?
+    }
+
+    let n_works = mut_new_versions.len()
+    let mut_boards = n_works > 0
+    let mut_i: u64 = 0
+    while mut_i < mut_new_versions.len() {
+        let value = pj_get(mut_new_versions[mut_i].clone(), "value") ?? .Null
+        if pj_get_str(value, "kind") != .Some("board") {
+            mut_boards = false
+            break
+        }
+        mut_i += 1
+    }
+    let multi = n_works > 1 && mut_boards
+    let base = if base_opt is .Some(b) { b } else { "" }
+    let mut_pending = false
+    if !base.is_empty() {
+        let drafts = pj_get(book.clone(), "drafts") ?? pj_empty_list()
+        let draft_list = pj_array_items(drafts) ?? []
+        let di: u64 = 0
+        while di < draft_list.len() {
+            let d = draft_list[di].clone()
+            if pj_get_str(d.clone(), "base") == .Some(base.clone()) {
+                if pj_get(d.clone(), "value") is .Some(dv) {
+                    if pj_get_str(dv, "kind") != .Some("ideas") {
+                        mut_pending = true
+                    }
+                } else {
+                    mut_pending = true
+                }
+            }
+            di += 1
+        }
+    }
+    let current_opt = pj_get_str(book.clone(), "current")
+    let working_opt = cpr_working_row(book.clone())
+    let mut_advance = current_opt is .None
+    if current_opt is .Some(_) {
+        let matches = cpr_opt_str_eq(current_opt.clone(), base_opt.clone()) ||
+            cpr_opt_str_eq(working_opt.clone(), base_opt.clone())
+        if matches && !mut_pending {
+            mut_advance = true
+        }
+    }
+    let has_canvas = cpr_has_canvas(book.clone())
+    let old_canvas = pj_get(book.clone(), "canvas") ?? pj_null()
+    let first_new_id = pj_get_str(mut_new_versions[0].clone(), "id") ?? ""
+    let mut_advanced: Option<std.json.Value> = .None
+    if has_canvas {
+        if mut_boards && !base.is_empty() && !mut_pending && !multi {
+            mut_advanced = .Some(cpr_advance_rows(old_canvas.clone(), base.clone(), first_new_id.clone()))
+        } else {
+            mut_advanced = .Some(old_canvas.clone())
+        }
+    }
+    let base_version: Option<std.json.Value> = if base.is_empty() {
+        .None
+    } else {
+        sj_find_version(book.clone(), base.clone())
+    }
+    let mut_new_boards = multi
+    if mut_boards && !mut_new_boards {
+        if base.is_empty() {
+            mut_new_boards = true
+        } else if base_version is .None {
+            mut_new_boards = true
+        } else {
+            let bv = cpr_unwrap_value(base_version)
+            if sj_version_kind(bv) != "board" {
+                mut_new_boards = true
+            }
+        }
+    }
+
+    let placed = if mut_advanced is .Some(adv) {
+        cpr_unwrap_value(mut_advanced.clone())
+    } else {
+        cv_canvas_of(book.clone())
+    }
+    let stamp = planning_next_revision(planning_book_revision(book))?
+    let derived = cpr_derived_rows(placed.clone(), mut_new_versions.clone())
+    let mut_canvas_result: Option<std.json.Value> = .None
+    if has_storyboard && multi && !base.is_empty() {
+        mut_canvas_result = .Some(cpr_place_alternatives(
+            placed.clone(),
+            base.clone(),
+            derived.clone(),
+            book.clone(),
+            mut_new_versions.clone(),
+            stamp,
+        ))
+    } else if mut_new_boards && (has_canvas || multi) {
+        mut_canvas_result = .Some(cpr_place_rows(placed.clone(), derived.clone(), stamp))
+    } else {
+        mut_canvas_result = mut_advanced.clone()
+    }
+
+    let all_versions: Vec<std.json.Value> = old_list.clone()
+    let vi: u64 = 0
+    while vi < mut_new_versions.len() {
+        all_versions.push(mut_new_versions[vi].clone())
+        vi += 1
+    }
+    let mut_next = pj_set(book.clone(), "versions", pj_list(all_versions))
+    if mut_advance {
+        mut_next = pj_set(mut_next, "current", pj_str(first_new_id))
+    }
+    if mut_canvas_result is .Some(cv) {
+        mut_next = pj_set(mut_next, "canvas", cpr_unwrap_value(mut_canvas_result))
+    }
+    // Mirror the caller's binding and revision pass without advancing the
+    // returned book: planning_json owns the single persisted revision.
+    let _ = planning_prepare_write(book, mut_next, stamp, item.created)?
+    cpr_store_images(ws, item_id, mut_new_images)?
+    mut_next
+}

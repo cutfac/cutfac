@@ -1,0 +1,248 @@
+namespace cutfac.core
+
+// `planning_json`: read and change `items/<id>/planning.json` as a lossless JSON tree.
+// Canvas writes are delegated to the canvas module (`canvas_change_json`); this file owns
+// the book revision increment on changed writes, revision/owner guards, locking and responses.
+
+const PJ_PLAN_CONFLICT: str = "The plan changed elsewhere. Open the latest version or save your edits separately."
+
+priv fn planning_json_response(book: std.json.Value, token: str) -> str {
+    let shown = planning_project_response(book)
+    std.json.encode(pj_obj2("planning", shown, "revision", pj_str(token)))
+}
+
+priv fn planning_check_revision(req: std.json.Value, token: str) -> () fails { PlanningError } {
+    if pj_get(req, "revision") is .Some(rev) {
+        if rev.is_null() {
+            return
+        }
+        if rev.as_str() is .Some(expected) {
+            if expected != token {
+                fail .Conflict { message: PJ_PLAN_CONFLICT }
+            }
+            return
+        }
+        fail .Conflict { message: PJ_PLAN_CONFLICT }
+    }
+}
+
+priv fn planning_require_revision(req: std.json.Value, token: str) -> () fails { PlanningError } {
+    if pj_get(req, "revision") is .Some(rev) {
+        if rev.as_str() is .Some(expected) {
+            if expected == token {
+                return
+            }
+        }
+    }
+    fail .Conflict { message: PJ_PLAN_CONFLICT }
+}
+
+priv fn planning_check_owner(req: std.json.Value, item_created: str) -> () fails { PlanningError } {
+    if pj_get(req, "owner") is .Some(owner) {
+        if owner.is_null() {
+            return
+        }
+        if owner.as_str() is .Some(who) {
+            if who == item_created {
+                return
+            }
+        }
+        fail .Conflict { message: PJ_PLAN_CONFLICT }
+    }
+}
+
+/// Retain extensions omitted by an older full-book client, but never synthesize
+/// required fields or bring back a removed optional property or array entry.
+priv fn planning_keep_extra(old: std.json.Value, given: std.json.Value, known: Vec<str>) -> std.json.Value {
+    let out = given.clone()
+    match old {
+        .Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.view_of(keys)[i]
+                if !known.contains(key) && !pj_has(given, key) {
+                    out = pj_set(out, key, std.buf.view_of(values)[i])
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn planning_replace_book(old: std.json.Value, given: std.json.Value) -> std.json.Value {
+    let out = planning_keep_extra(old, given, [
+        "version", "created", "revision", "versions", "drafts", "current", "canvas", "canvasChanges"
+    ])
+    let .Some(canvas) = pj_get(given, "canvas") else { return out }
+    let prior = cv_canvas_of(old)
+    let old_items = pj_get(prior, "items") ?? pj_empty_list()
+    let items: Vec<std.json.Value> = []
+    for entry in cv_items_of(canvas) {
+        let id = pj_get_str(entry, "id") ?? ""
+        let item = pj_remove(entry, "rev")
+        if pj_list_find(old_items, "id", id) is .Some(previous) {
+            if pj_get_str(previous, "kind") == pj_get_str(item, "kind") {
+                item = planning_keep_extra(previous, item, [
+                    "id", "kind", "x", "y", "w", "h", "rev", "text", "path", "shot", "version",
+                    "color", "size", "fill", "start", "end", "bend", "motion"
+                ])
+            }
+            if pj_get(previous, "rev") is .Some(rev) { item = pj_set(item, "rev", rev) }
+        }
+        items.push(item)
+    }
+    let merged = planning_keep_extra(prior, canvas, ["items"])
+    pj_set(out, "canvas", pj_set(merged, "items", pj_list(items)))
+}
+
+/// Item revisions are receipts from the writer. Compare the whole stored item
+/// (including x/y), not the agent's content-only fingerprint or submitted rev.
+priv fn planning_stamp_items(old: std.json.Value, next: std.json.Value, stamp: u64) -> std.json.Value {
+    let .Some(canvas) = pj_get(next, "canvas") else { return next.clone() }
+    let prior = planning_effective_canvas_items(old)
+    let items: Vec<std.json.Value> = []
+    for item in cv_items_of(canvas) {
+        let id = pj_get_str(item, "id") ?? ""
+        if pj_list_find(prior, "id", id) is .Some(before) && cv_item_eq_no_rev(before, item) {
+            items.push(before)
+        } else {
+            items.push(pj_set(item, "rev", pj_u64(stamp)))
+        }
+    }
+    pj_set(next, "canvas", pj_set(canvas, "items", pj_list(items)))
+}
+
+priv fn planning_finalize(old: std.json.Value, next: std.json.Value, stamp: u64) -> std.json.Value {
+    let synced = cv_sync_row_bindings(old, next)
+    let stamped = planning_stamp_items(old, synced, stamp)
+    planning_set_revision(planning_sync_cuts_projection(stamped), stamp)
+}
+
+fn planning_prepare_write(old: std.json.Value, next: std.json.Value, stamp: u64, created: str)
+    -> std.json.Value fails { PlanningError } {
+    let saved = planning_finalize(old, next, stamp)
+    planning_validate_book(saved, created)?
+    saved
+}
+
+priv fn planning_json_do(
+    ws: Workspace,
+    item_id: str,
+    req: std.json.Value,
+) -> str needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let item = get_item(ws, item_id)?
+    planning_check_owner(req, item.created)?
+    let read = planning_read(ws, item_id, item)?
+    let book = read.book
+    let token = read.token
+    let replace = pj_has(req, "planning")
+    let agent = pj_has(req, "ops") || pj_has(req, "result")
+    if !replace && !agent && !pj_has(req, "change") {
+        return planning_json_response(book, token)
+    }
+    if read.exists && !agent {
+        planning_require_revision(req, token)?
+    } else {
+        planning_check_revision(req, token)?
+    }
+    // Reserve the transaction stamp before canvas arithmetic or publishing approval pins.
+    let stamp = planning_next_revision(planning_book_revision(book))?
+    let next = if pj_get(req, "planning") is .Some(given) {
+        planning_validate_book(given, item.created)?
+        planning_replace_book(book, given)
+    } else if pj_get(req, "change") is .Some(change) {
+        let kind = pj_get_str(change, "kind") ?? ""
+        if kind == "canvas" || kind == "canvas-undo" {
+            canvas_change_json(book, req)?
+        } else {
+            planning_apply_change(book, change, item.created, stamp)?
+        }
+    } else if pj_has(req, "ops") {
+        let bound = canvas_bind_request(item, book, req)?
+        canvas_change_json(book, bound)?
+    } else {
+        book.clone()
+    }
+    let saved = if pj_has(req, "result") {
+        // apply_plan_result checks the bound prospective book before pinning.
+        // Validate the canvas portion first too, including the replay-only case.
+        planning_validate_book(planning_set_revision(next, stamp), item.created)?
+        let result = apply_plan_result(ws, item_id, next, req)?
+        if !planning_book_changed(book, result) { return planning_json_response(book, token) }
+        planning_finalize(next, result, stamp)
+    } else {
+        if !replace && !planning_book_changed(book, next) { return planning_json_response(book, token) }
+        planning_prepare_write(book, next, stamp, item.created)?
+    }
+    let encoded = std.json.encode(saved)
+    ws.write_text(planning_file_rel(ws, item_id), encoded)?
+    planning_json_response(saved, text_revision(encoded))
+}
+
+/// Read, change, or replace the planning book for one item.
+pub fn planning_json(
+    ws: Workspace,
+    item_id: str,
+    request: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    if !film_item_ok(item_id) {
+        fail WorkspaceError.PathEscape { path: item_id.clone() }
+    }
+    let req = try {
+        std.json.Value.parse(request)?
+    } catch {
+        std.json.Bad { .. } => fail .Conflict { message: "Invalid planning request." }
+    }
+    if !req.is_object() {
+        fail .Conflict { message: "Invalid planning request." }
+    }
+
+    let has_planning = pj_has(req, "planning")
+    let has_change = pj_has(req, "change")
+    let has_ops = pj_has(req, "ops")
+    let has_result = pj_has(req, "result")
+    // The only multi-key transaction allowed is a feedback result with its canvas ops.
+    let exclusive: u64 = (if has_planning { 1 } else { 0 }) +
+        (if has_change { 1 } else { 0 }) +
+        (if has_result { 1 } else { 0 })
+    if exclusive > 1 || (exclusive == 1 && has_ops && !has_result) ||
+        (has_planning && has_ops) || (has_change && has_ops) {
+        fail .Conflict { message: "Ambiguous planning request." }
+    }
+    if has_ops {
+        let .Some(ops_val) = pj_get(req, "ops") else {
+            fail .Conflict { message: "Invalid planning ops." }
+        }
+        if !ops_val.is_array() {
+            fail .Conflict { message: "Invalid planning ops." }
+        }
+    }
+    if has_change {
+        let .Some(change) = pj_get(req, "change") else {
+            fail .Conflict { message: "Invalid planning change." }
+        }
+        if !change.is_object() {
+            fail .Conflict { message: "Invalid planning change." }
+        }
+    }
+    if has_result {
+        let feedback = pj_get_str(req, "feedbackId") ?? ""
+        if feedback.is_empty() {
+            fail .Conflict { message: "A planning result needs a feedbackId." }
+        }
+        let .Some(result) = pj_get(req, "result") else {
+            fail .Conflict { message: "Invalid planning result." }
+        }
+        if !result.is_object() {
+            fail .Conflict { message: "Invalid planning result." }
+        }
+    }
+
+    let is_write = has_planning || has_change || has_ops || has_result
+    if is_write {
+        let lock = ws.lock_edit()?
+        defer unlock_edit(move lock)
+        return planning_json_do(ws, item_id, req)?
+    }
+    planning_json_do(ws, item_id, req)?
+}

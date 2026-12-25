@@ -1,0 +1,130 @@
+namespace cutfac.desktop
+
+// App records are deliberately outside any workspace. Only the directory may
+// contain separators. Never turn malformed metadata or a denied read into ENOENT.
+priv fn store_validate_dir(dir: str) fails { cutfac.core.WorkspaceError } {
+    if !dir.starts_with("/") || dir.len() < 2 || dir.contains("\0") || dir.contains("/../") || dir.ends_with("/..") {
+        fail .PathEscape { path: dir.clone() }
+    }
+}
+
+priv fn store_path(dir: str, name: str) -> str fails { cutfac.core.WorkspaceError } {
+    store_validate_dir(dir)?
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\0") || name == ".cutfac.lock" {
+        fail .PathEscape { path: name.clone() }
+    }
+    "$dir/$name"
+}
+
+priv fn store_folder(dir: str, create: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = dir.split("/")
+    let path = ""
+    let i = 0u64
+    while i < parts.len() {
+        let part = parts[i].clone()
+        i += 1
+        if part.is_empty() || part == "." { continue }
+        path = "$path/$part"
+        let stat = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                if !create { fail std.sys.IoError { path: path.clone(), kind: .NotFound } }
+                try {
+                    std.sys.Fs.create_dir_mode(path, 448)?
+                    std.sys.Fs.lstat(path)?
+                } catch {
+                    std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.lstat(path)?
+                    other => fail other
+                }
+            }
+            other => fail other
+        }
+        if !(stat.kind is .Dir) { fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+    }
+    if path.is_empty() { fail std.sys.IoError { path: dir.clone(), kind: .Invalid } }
+}
+
+priv fn store_regular(stat: std.sys.Stat) -> bool {
+    // Virtual filesystems can report mode/nlink zero. New files and locks
+    // on disk must always be singly linked, owner-only and non-executable.
+    if !(stat.kind is .File) { return false }
+    if stat.mode == 0 { return stat.nlink <= 1 }
+    stat.nlink == 1 && (stat.mode & 0o7777) == 0o600
+}
+
+priv fn store_existing(stat: std.sys.Stat, name: str) -> bool {
+    if store_regular(stat) { return true }
+    // Electron created these records with the account's umask. Allow extra
+    // read bits only for migration; never mutate the old inode in place.
+    if name != "settings.json" && name != "settings.dev-backup.json" &&
+        name != "videos.log" && name != "telemetry.json" { return false }
+    stat.kind is .File && stat.nlink == 1 && (stat.mode & 0o7133) == 0 && (stat.mode & 0o400) != 0
+}
+
+pub fn read_record(dir: str, name: str, limit: u64) -> str needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let path = store_path(dir, name)?
+    let result: Option<str> = try {
+        store_folder(dir, false)?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if !store_existing(std.sys.Fs.stat_fd(fd)?, name) { fail .Io { message: "Unsafe record" } }
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit)?
+        .Some(bytes.into_str()?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { .. } => fail .Io { message: "Could not read record" }
+        std.Malformed { .. } => fail .InvalidConfig { message: "Record is not UTF-8" }
+        other => fail other
+    }
+    result ?? ""
+}
+
+pub fn write_record(dir: str, name: str, data: str) needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let path = store_path(dir, name)?
+    try {
+        store_folder(dir, true)?
+        let safe = try { store_existing(std.sys.Fs.lstat(path)?, name) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true
+            other => fail other
+        }
+        if !safe { fail .Io { message: "Unsafe record" } }
+        let (pid, seed) = std.sys.Fs.temp_seed(name)
+        let temp = "$dir/.cutfac-$pid-$seed.tmp"
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384)?
+            errdefer { let _ = std.sys.Fs.remove(temp) ?? () }
+            {
+                defer std.sys.Fs.close(move fd)?
+                if !store_regular(std.sys.Fs.stat_fd(fd)?) { fail .Io { message: "Unsafe temporary record" } }
+                std.sys.Fs.write_all(fd, data)?
+                std.sys.Fs.sync(fd, .Ordered)?
+            }
+            std.sys.Fs.rename(temp, path)?
+        }
+        // The name is already published. Report durability failures without
+        // attempting cleanup at the now-vacant temporary path.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not replace record" }
+        other => fail other
+    }
+}
+
+pub fn lock_records(dir: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    store_validate_dir(dir)?
+    try {
+        store_folder(dir, true)?
+        let path = std.path.OsPath.from_str("$dir/.cutfac.lock")
+        let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 384)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        if !store_regular(std.sys.Fs.stat_fd(fd)?) { fail .Io { message: "Unsafe lock file" } }
+        std.sys.Fs.lock(fd, .Exclusive)?
+        move fd
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not lock records" }
+        other => fail other
+    }
+}
+
+pub fn unlock_records(move lock: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move lock)
+}

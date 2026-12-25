@@ -1,0 +1,2069 @@
+namespace cutfac.mcp
+
+// Items and feedback tools owned by this file:
+// list_items, get_item, create_item, update_item, add_video_reference,
+// list_open_feedback, resolve_feedback, save_variant.
+
+const IT_READ_FIRST: str = "Pass the item's revision: call get_item and send its revisions.item as revision, then retry."
+const IT_NEVER_COMPOSED: str = "Call compose with the item id first, make the take, then save it."
+const IT_NEXT_ACTION: str = "The video changed after your compose. Call compose with the item id, make this take again on the latest revision, then save it."
+const IT_DOC_PREVIEW_CHARS: u64 = 8000
+const IT_CANVAS_UNITS: str = "Canvas units. x grows right, y grows down; x/y are the visible box's top-left corner. Keep items at least 24 units apart. Arrow and line ends are absolute; figures inside cuts use frame fractions."
+
+pub fn items_defs() -> Vec<ToolDef> {
+    [
+        ToolDef {
+            name: "list_items",
+            description: "Every item in the workspace as a summary: title, status, format, media file count, and open feedback. An item is one video and its folder. Call it to find an item's id or to see which items need work; get_item gives one item in full, and workspace_overview gives only the counts. Returns every match at once, with no paging.",
+            input_schema_json: r#"{"type":"object","properties":{"status":{"type":"string","enum":["drafting","review","done","archived"],"description":"only items in this status: drafting (still being made), review (handed to the user), done or archived (the user decided)"},"format":{"type":"string","description":"only items made in this format, by id from list_formats"}},"additionalProperties":false}"#,
+            readonly: true,
+        },
+        ToolDef {
+            name: "get_item",
+            description: r#"One item in full: item.yaml fields with its feedback, media files, the user's reference files, absolute folder path, and any markdown docs. Call it before working on an item; list_items finds the id. revisions.item is the exact item.yaml token that update_item requires. planning is the saved plan without canvas fields; canvas lays out the canvas items when planning is readable."#,
+            input_schema_json: r#"{"type":"object","properties":{"id":{"type":"string","description":"item id, such as hooks/first-try"}},"required":["id"],"additionalProperties":false}"#,
+            readonly: true,
+        },
+        ToolDef {
+            name: "create_item",
+            description: "Create a content item folder with item.yaml, or bring in a folder that already holds content by passing its `id`. Returns its id and absolute folder for writing media.",
+            input_schema_json: r#"{"type":"object","properties":{"title":{"type":"string"},"format":{"type":"string"},"hook":{"type":"string"},"notes":{"type":"string"},"inputs":{"type":"object","additionalProperties":{"type":"string"},"description":"values for the format's inputs by input id (see get_format); defaults fill the rest"},"id":{"type":"string","description":"explicit folder id; defaults to <format>/<slug>. An existing folder without item.yaml becomes the item as is"}},"required":["title"],"additionalProperties":false}"#,
+        },
+        ToolDef {
+            name: "update_item",
+            description: "Change fields of an item's item.yaml. Fields left out stay as they are. Send `revision` as get_item gave it in revisions.item, so a change the user made since is never overwritten. `sources` replaces the item's list of folders, files, and web pages. Use add_video_reference to download a video link and resolve_feedback to close a request.",
+            input_schema_json: r#"{"type":"object","properties":{"id":{"type":"string","description":"item id, such as hooks/first-try"},"revision":{"type":"string","description":"required: revisions.item from get_item; if it changed since, nothing is saved: call get_item again and retry"},"title":{"type":"string","description":"the name the board shows"},"status":{"type":"string","enum":["drafting","review","done","archived"],"description":"drafting while an agent works on it, review to hand it to the user; done and archived are the user's to set"},"format":{"type":"string","description":"the id of the format it is made in"},"sources":{"type":"array","description":"replaces the item's whole list","items":{"anyOf":[{"type":"object","properties":{"path":{"type":"string","description":"absolute, or relative to the workspace"}},"required":["path"]},{"type":"object","properties":{"url":{"type":"string","description":"an http or https page"}},"required":["url"]}]}},"hook":{"type":"string","description":"what the first seconds of the video say or show"},"notes":{"type":"string","description":"post copy, caption, CTA, and where music, footage, and fonts came from"}},"required":["id"],"additionalProperties":false}"#,
+            overwrites: true,
+            idempotent: true,
+        },
+        ToolDef {
+            name: "add_video_reference",
+            description: "Download a video link into this item's references/ folder for viewing, analysis or comparison. Returns the item-relative path. The board lists it separately and keeps the current edit in place. For a download alone, report the saved reference without creating an item, replacing the preview or rendering.",
+            input_schema_json: r#"{"type":"object","properties":{"id":{"type":"string","description":"item id, such as hooks/first-try"},"url":{"type":"string","minLength":1}},"required":["id","url"],"additionalProperties":false}"#,
+            network: true,
+        },
+        ToolDef {
+            name: "list_open_feedback",
+            description: "All unresolved edit requests the user left on the board, across items. Each can target a time range and a region (x, y, w, h as fractions of the frame at `at` seconds). pointerDetails describes videos attached to this request by message id. For a planning request, return the structured result in resolve_feedback.planning. A request with canvas includes a canvas view of its selection; get_item.canvas has the full layout.",
+            input_schema_json: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            readonly: true,
+        },
+        ToolDef {
+            name: "resolve_feedback",
+            description: "Mark a request as complete and describe what you delivered, including text-only answers, edits and reference downloads. When you need the user's answer, ask in your reply and leave the request open. A request the user already closed keeps their resolution. Save all requested versions under distinct labels before resolving.",
+            input_schema_json: r#"{"type":"object","properties":{"item":{"type":"string","description":"item id, such as hooks/first-try"},"feedbackId":{"type":"string"},"resolution":{"type":"string"},"planning":{"type":"object"},"suggestion":{"type":"string"},"canvas":{"type":"object","description":"For a canvas request, send ops in one step before planning."}},"required":["item","feedbackId","resolution"],"additionalProperties":false}"#,
+        },
+        ToolDef {
+            name: "save_variant",
+            description: "Save the media file as it is now as one version of an edit request, for the user to compare side by side and pick from on the board. For a live composition save each take with compose first, and skip the MP4. revision is optional: without it, Cutfac uses the revision your last compose returned for this item and fails only if someone else edited the film in between; call compose again and remake the take then. Saving under a label already used replaces that version. Call resolve_feedback once, after the last.",
+            input_schema_json: r#"{"type":"object","properties":{"item":{"type":"string","description":"item id, such as hooks/first-try"},"feedbackId":{"type":"string"},"label":{"type":"string","description":"how this version differs, in a few words, such as 'big bold captions'"},"media":{"type":"string","description":"the media file name; defaults to the request's file, or the item's only one"},"revision":{"type":"string","description":"for a live composition, optional: the revision to save; defaults to the revision your last compose returned for this item"}},"required":["item","feedbackId","label"],"additionalProperties":false}"#,
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Shared argument and error helpers
+
+priv fn it_status_literal(raw: str) -> Option<str> {
+    match raw.trim() {
+        "drafting" | "review" | "done" | "archived" => .Some(raw.trim().clone())
+        _ => .None
+    }
+}
+
+priv fn it_stale_message() -> str {
+    "This video's details changed since they were read. Read them again and retry."
+}
+
+priv fn it_ws_msg(err: cutfac.core.WorkspaceError) -> str {
+    match err {
+        .NotFound { message } => message.clone()
+        .PathEscape { path } => "Path escapes workspace root: $path"
+        .InvalidConfig { message } => message.clone()
+        .Io { message } => message.clone()
+    }
+}
+
+priv fn it_arg_object(args: str) -> Option<std.json.Cursor> {
+    let trimmed = args.trim()
+    if trimmed.is_empty() {
+        return .Some(std.json.Cursor.new("{}"))
+    }
+    let c = std.json.Cursor.new(args)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Object {
+        return .None
+    }
+    .Some(c)
+}
+
+/// Outer None: field present with the wrong type or malformed. Some(None): absent or null.
+/// Some(Some(s)): string value.
+priv fn it_str_field(c: std.json.Cursor, key: str) -> Option<Option<str>> {
+    let f = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(fc) = f else { return .Some(.None) }
+    let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k == .Null {
+        return .None
+    }
+    if k != .Str {
+        return .None
+    }
+    let s = try { fc.as_str()? } catch { std.json.Bad { .. } => return .None }
+    .Some(.Some(s))
+}
+
+/// Outer None: field present but not an object or malformed. Some(None): absent or null.
+/// Some(Some(raw)): raw JSON text of an object.
+priv fn it_object_field(c: std.json.Cursor, key: str) -> Option<Option<str>> {
+    let f = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(fc) = f else { return .Some(.None) }
+    let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k == .Null {
+        return .None
+    }
+    if k != .Object {
+        return .None
+    }
+    let raw_bytes = try { fc.raw()? } catch { std.json.Bad { .. } => return .None }
+    let raw = try { std.text.from_utf8_slice(raw_bytes)? } catch { std.Malformed { .. } => return .None }
+    .Some(.Some(raw))
+}
+
+/// Outer None: field present but not an array or malformed. Some(None): absent or null.
+/// Some(Some(raw)): raw JSON text of an array.
+priv fn it_array_field(c: std.json.Cursor, key: str) -> Option<Option<str>> {
+    let f = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(fc) = f else { return .Some(.None) }
+    let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k == .Null {
+        return .None
+    }
+    if k != .Array {
+        return .None
+    }
+    let raw_bytes = try { fc.raw()? } catch { std.json.Bad { .. } => return .None }
+    let raw = try { std.text.from_utf8_slice(raw_bytes)? } catch { std.Malformed { .. } => return .None }
+    .Some(.Some(raw))
+}
+
+priv fn it_key_allowed(key: str, allowed: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < allowed.len() {
+        if allowed[i] == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Returns the first key not in `allowed`, or "<malformed>" when the object cannot be scanned.
+priv fn it_unknown_key(c: std.json.Cursor, allowed: Vec<str>) -> Option<str> {
+    let scan = c
+    let seen: Vec<str> = []
+    loop {
+        let next = try { scan.next_field()? } catch {
+            std.json.Bad { .. } => return .Some("<malformed>")
+        }
+        let .Some(f) = next else { return .None }
+        let key = try { f.key_str()? } catch {
+            std.json.Bad { .. } => return .Some("<malformed>")
+        }
+        if !it_key_allowed(key.clone(), allowed.clone()) {
+            return .Some(key.clone())
+        }
+        if it_key_allowed(key.clone(), seen) {
+            return .Some("<malformed>")
+        }
+        seen.push(key.clone())
+    }
+    .None
+}
+
+priv fn it_w_raw(mut w: std.json.Writer, raw: str) {
+    let _ = try { w.raw(raw)?; true } catch { std.json.Bad { .. } => false }
+}
+
+priv fn it_w_field_raw(mut w: std.json.Writer, key: str, raw: str) {
+    let _ = try { w.field_raw(key, raw)?; true } catch { std.json.Bad { .. } => false }
+}
+
+priv fn it_json_array(items: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let i: u64 = 0
+    while i < items.len() {
+        it_w_raw(mut w, items[i].clone())
+        i += 1
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn it_json_str_array(items: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let i: u64 = 0
+    while i < items.len() {
+        w.str(items[i].clone())
+        i += 1
+    }
+    w.end_array()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Workspace item helpers
+
+priv fn it_truncate_chars(text: str, max_chars: u64) -> str {
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if (b & 0xC0) != 0x80 {
+            if chars >= max_chars {
+                return text[0..i].clone()
+            }
+            chars += 1
+        }
+        i += 1
+    }
+    text.clone()
+}
+
+priv fn it_is_media_name(name: str) -> bool {
+    name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
+    name.ends_with(".m4v") || name.ends_with(".mkv") || name.ends_with(".avi") ||
+    name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") ||
+    name.ends_with(".webp") || name.ends_with(".gif") || name.ends_with(".bmp")
+}
+
+priv fn it_media_kind(name: str) -> str {
+    if name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
+        name.ends_with(".m4v") || name.ends_with(".mkv") || name.ends_with(".avi") {
+        "video"
+    } else if name.ends_with(".jpg") || name.ends_with(".jpeg") ||
+        name.ends_with(".png") || name.ends_with(".webp") ||
+        name.ends_with(".gif") || name.ends_with(".bmp") {
+        "image"
+    } else {
+        ""
+    }
+}
+
+priv fn it_stat_size_mtime(ws: cutfac.core.Workspace, rel: str) -> (u64, u64) needs { std.sys.Fs } {
+    let full = try {
+        ws.checked_path(rel)?
+    } catch {
+        _ => return (0, 0)
+    }
+    let st = try {
+        std.sys.Fs.lstat(full)?
+    } catch {
+        std.sys.IoError { .. } => return (0, 0)
+    }
+    let ns = st.modified.ns
+    let ms: u64 = if ns <= 0 { 0 } else { (ns / 1000000).to_u64() }
+    (st.len, ms)
+}
+
+priv fn it_count_files(ws: cutfac.core.Workspace, rel: str) -> u64 needs { std.sys.Fs } {
+    let entries = try {
+        ws.list_dir(rel)?
+    } catch {
+        _ => return 0
+    }
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let child = "${rel}/${entries[i].name}"
+        if entries[i].kind == .Dir {
+            count += it_count_files(ws, child)
+        } else if entries[i].kind == .File {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn it_read_text_opt(ws: cutfac.core.Workspace, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = try { ws.exists(rel)? } catch { _ => return .None }
+    if !exists {
+        return .None
+    }
+    try { .Some(ws.read_text(rel)?) } catch { _ => .None }
+}
+
+// ---------------------------------------------------------------------------
+// Planning and evidence helpers
+
+priv fn it_value_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        x.as_str() ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn it_value_u64(v: view std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) {
+            return n
+        }
+        if x.as_f64() is .Some(f) {
+            if f >= 0.0 {
+                return f.to_u64()
+            }
+        }
+        if x.as_str() is .Some(s) {
+            return std.num.parse_u64(s.trim()) ?? fallback
+        }
+    }
+    fallback
+}
+
+priv fn it_value_f64(v: view std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(f) {
+            return f
+        }
+        if x.as_u64() is .Some(n) {
+            return n.to_f64()
+        }
+    }
+    fallback
+}
+
+priv fn it_value_array(v: view std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let .Some(arr) = v.get_view(key) else { return .None }
+    if !arr.is_array() {
+        return .None
+    }
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(elem) {
+            out.push(elem.to_owned())
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Extract a JSON object member's raw text from a JSON string.
+priv fn it_raw_member(raw: str, key: str) -> Option<str> {
+    let c = std.json.Cursor.new(raw)
+    let field = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(fc) = field else { return .None }
+    let bytes = try { fc.raw()? } catch { std.json.Bad { .. } => return .None }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Source-aware live film revision and its output name, as compose_json reports them.
+priv fn it_film_info(ws: cutfac.core.Workspace, item_id: str) -> (Option<str>, str) needs { std.sys.Fs } {
+    let raw = try {
+        cutfac.core.compose_json(ws, item_id, "{}")?
+    } catch {
+        _ => return (.None, "")
+    }
+    let c = std.json.Cursor.new(raw)
+    let comp = try { c.opt_field("composition")? } catch { std.json.Bad { .. } => return (.None, "") }
+    let .Some(cc) = comp else { return (.None, "") }
+    let kind = try { cc.kind()? } catch { std.json.Bad { .. } => return (.None, "") }
+    if kind != .Object {
+        return (.None, "")
+    }
+    let rev = try { cc.opt_str("revision")? } catch { std.json.Bad { .. } => .None }
+    let out_name = ""
+    let film = try { cc.opt_field("film")? } catch { std.json.Bad { .. } => .None }
+    if film is .Some(fc) {
+        let r = try { fc.opt_str("output")? } catch { std.json.Bad { .. } => .None }
+        if r is .Some(s) {
+            out_name = s.clone()
+        }
+    }
+    if rev is .Some(rv) {
+        if !rv.is_empty() {
+            return (.Some(rv.clone()), out_name)
+        }
+    }
+    (.None, out_name)
+}
+
+priv fn it_plan_raw(ws: cutfac.core.Workspace, item_id: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(cutfac.core.planning_json(ws, item_id, "{}")?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn it_evidence_json(
+    ws: cutfac.core.Workspace,
+    pointer: view std.json.Value,
+    observed: Vec<(str, str)>,
+) -> str needs { std.sys.Fs } {
+    let id = ""
+    let created = ""
+    let obs_title = ""
+    if pointer.get_view("item") is .Some(iv) {
+        id = it_value_str(iv, "id")
+        created = it_value_str(iv, "created")
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        if observed[j].0 == id && obs_title.is_empty() {
+            obs_title = observed[j].1.clone()
+        }
+        j += 1
+    }
+    if id.is_empty() {
+        id = it_value_str(pointer, "id")
+    }
+
+    let state = "missing"
+    let title = obs_title.clone()
+    let status = ""
+    let abs_dir = ""
+    let read: Vec<str> = []
+    let loaded = try {
+        Option.Some(cutfac.core.get_item(ws, id.clone())?)
+    } catch {
+        _ => .None
+    }
+    if loaded is .Some(doc) {
+        let doc_created = doc.created.clone()
+        if !created.is_empty() && !doc_created.is_empty() && created != doc_created {
+            state = "replaced"
+        } else {
+            state = "available"
+            title = doc.title.clone()
+            status = doc.status.clone()
+            let dir = try { cutfac.core.item_dir(ws, id.clone())? } catch {
+                _ => ""
+            }
+            if !dir.is_empty() {
+                abs_dir = try { ws.checked_path(dir)? } catch {
+                    _ => ""
+                }
+            }
+            read.push("get_item({id:${std.json.encode(id.clone())}})")
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("state", state)
+    w.field_str("id", id.clone())
+    if !title.is_empty() {
+        w.field_str("title", title)
+    }
+    if state == "available" {
+        w.field_str("status", status)
+        if !abs_dir.is_empty() {
+            w.field_str("absDir", abs_dir)
+        }
+        it_w_field_raw(mut w, "read", it_json_str_array(read))
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn it_pointer_row(
+    ws: cutfac.core.Workspace,
+    message: view std.json.Value,
+    message_id: str,
+) -> str needs { std.sys.Fs } {
+    let observed: Vec<(str, str)> = []
+    if it_value_array(message, "pointerObservations") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            let oid = it_value_str(list[i], "id")
+            let ot = it_value_str(list[i], "title")
+            if !oid.is_empty() {
+                observed.push((oid, ot))
+            }
+            i += 1
+        }
+    }
+    let rows: Vec<str> = []
+    if it_value_array(message, "pointers") is .Some(ptrs) {
+        let i: u64 = 0
+        while i < ptrs.len() {
+            rows.push(it_evidence_json(ws, ptrs[i], observed.clone()))
+            i += 1
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("messageId", message_id)
+    let w_elem = it_json_array(rows)
+    it_w_field_raw(mut w, "pointers", w_elem)
+    w.end_object()
+    w.finish()
+}
+
+/// pointerDetails rows for one feedback entry and its follow-ups.
+priv fn it_pointer_rows_for(ws: cutfac.core.Workspace, fb: cutfac.core.Feedback) -> Vec<str> needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    if fb.raw_json.trim().is_empty() {
+        return rows
+    }
+    let root = try {
+        std.json.Value.parse(fb.raw_json)?
+    } catch {
+        std.json.Bad { .. } => return rows
+    }
+    if !root.is_object() {
+        return rows
+    }
+    if it_value_array(root, "pointers") is .Some(list) {
+        if !list.is_empty() {
+            rows.push(it_pointer_row(ws, root, it_value_str(root, "id")))
+        }
+    }
+    if it_value_array(root, "followUps") is .Some(follows) {
+        let i: u64 = 0
+        while i < follows.len() {
+            let follow = follows[i]
+            let has = match it_value_array(follow, "pointers") {
+                .Some(list) => !list.is_empty()
+                .None => false
+            }
+            if has {
+                rows.push(it_pointer_row(ws, follow, it_value_str(follow, "id")))
+            }
+            i += 1
+        }
+    }
+    rows
+}
+
+priv fn it_pointer_details_entries(ws: cutfac.core.Workspace, fbs: Vec<cutfac.core.Feedback>) -> str needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    let i: u64 = 0
+    while i < fbs.len() {
+        let part = it_pointer_rows_for(ws, fbs[i].clone())
+        let j: u64 = 0
+        while j < part.len() {
+            rows.push(part[j].clone())
+            j += 1
+        }
+        i += 1
+    }
+    if rows.is_empty() {
+        return ""
+    }
+    it_json_array(rows)
+}
+
+priv fn it_kept_evidence(ws: cutfac.core.Workspace, entries: Vec<cutfac.core.KeptEntry>) -> str needs { std.sys.Fs } {
+    if entries.is_empty() {
+        return ""
+    }
+    let rows: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i].clone()
+        let target = entry.pointer.item.id.clone()
+        let created = entry.pointer.item.created.clone()
+        let state = "missing"
+        let title = entry.title.clone()
+        let status = ""
+        let abs_dir = ""
+        let read: Vec<str> = []
+        let loaded = try {
+            Option.Some(cutfac.core.get_item(ws, target.clone())?)
+        } catch {
+            _ => .None
+        }
+        if loaded is .Some(doc) {
+            if !created.is_empty() && !doc.created.is_empty() && created != doc.created {
+                state = "replaced"
+            } else {
+                state = "available"
+                if !doc.title.is_empty() {
+                    title = doc.title.clone()
+                }
+                status = doc.status.clone()
+                let dir = try { cutfac.core.item_dir(ws, target.clone())? } catch {
+                    _ => ""
+                }
+                if !dir.is_empty() {
+                    abs_dir = try { ws.checked_path(dir)? } catch {
+                        _ => ""
+                    }
+                }
+                read.push("get_item({id:${std.json.encode(target.clone())}})")
+            }
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("state", state)
+        w.field_str("id", target)
+        if !title.is_empty() {
+            w.field_str("title", title)
+        }
+        if state == "available" {
+            w.field_str("status", status)
+            if !abs_dir.is_empty() {
+                w.field_str("absDir", abs_dir)
+            }
+            it_w_field_raw(mut w, "read", it_json_str_array(read))
+        }
+        w.end_object()
+        rows.push(w.finish())
+        i += 1
+    }
+    it_json_array(rows)
+}
+
+/// CanvasLayout (units, bounds, items) from a planning book's canvas items.
+priv fn it_canvas_layout(planning: view std.json.Value) -> str {
+    let items: Vec<str> = []
+    if planning.get_view("canvas") is .Some(cv) {
+        if cv.is_object() {
+            if it_value_array(cv, "items") is .Some(list) {
+                let i: u64 = 0
+                while i < list.len() {
+                    items.push(std.json.Value.encode(list[i].clone()))
+                    i += 1
+                }
+            }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("units", IT_CANVAS_UNITS)
+    w.field_null("bounds")
+    it_w_field_raw(mut w, "items", it_json_array(items))
+    w.end_object()
+    w.finish()
+}
+
+priv fn it_canvas_item_find(items: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < items.len() {
+        if it_value_str(items[i], "id") == id {
+            return .Some(items[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// CanvasSelectionView for one canvas request feedback.
+priv fn it_canvas_selection(ws: cutfac.core.Workspace, item_id: str, fb: cutfac.core.Feedback) -> Option<str> needs { std.sys.Fs } {
+    if fb.raw_json.trim().is_empty() {
+        return .None
+    }
+    let root = try {
+        std.json.Value.parse(fb.raw_json)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(req) = root.get_view("canvas") else { return .None }
+    if !req.is_object() {
+        return .None
+    }
+    let selected_ids: Vec<str> = []
+    if it_value_array(req, "selected") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list[i].as_str() is .Some(s) {
+                selected_ids.push(s.clone())
+            }
+            i += 1
+        }
+    }
+    let req_rev = it_value_u64(req, "revision", 0)
+
+    let book: Option<std.json.Value> = .None
+    let envelope_raw = it_plan_raw(ws, item_id)
+    if envelope_raw is .Some(raw) {
+        let env = try {
+            std.json.Value.parse(raw)?
+        } catch {
+            std.json.Bad { .. } => std.json.Value.Null
+        }
+        if env.get_view("planning") is .Some(b) {
+            book = .Some(b.to_owned())
+        } else {
+            book = .Some(env)
+        }
+    }
+
+    let items: Vec<std.json.Value> = []
+    let rev: u64 = 0
+    if book is .Some(b) {
+        rev = it_value_u64(b, "revision", 0)
+        if b.get_view("canvas") is .Some(cv) {
+            if it_value_array(cv, "items") is .Some(list) {
+                let i: u64 = 0
+                while i < list.len() {
+                    items.push(list[i].clone())
+                    i += 1
+                }
+            }
+        }
+    }
+
+    let selected: Vec<str> = []
+    let missing: Vec<str> = []
+    let changed: Vec<str> = []
+    let i: u64 = 0
+    while i < selected_ids.len() {
+        let sid = selected_ids[i].clone()
+        match it_canvas_item_find(items.clone(), sid.clone()) {
+            .Some(found) => {
+                selected.push(std.json.Value.encode(found.clone()))
+                let item_rev = it_value_u64(found, "rev", 0)
+                if req_rev > 0 && item_rev > req_rev {
+                    changed.push(sid)
+                }
+            }
+            .None => missing.push(sid)
+        }
+        i += 1
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("revision", rev)
+    w.field_bool("whole", selected_ids.is_empty())
+    it_w_field_raw(mut w, "selected", it_json_array(selected))
+    it_w_field_raw(mut w, "missing", it_json_str_array(missing))
+    it_w_field_raw(mut w, "changedSinceRequest", it_json_str_array(changed))
+    w.end_object()
+    .Some(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Tool implementations
+
+priv fn it_list_items(ws: cutfac.core.Workspace, args: std.json.Cursor) -> ToolCallOutcome needs { std.sys.Fs } {
+    let allowed: Vec<str> = ["status", "format"]
+    if it_unknown_key(args, allowed) is .Some(key) {
+        if key == "<malformed>" {
+            return .InvalidArgs { message: "list_items arguments are malformed" }
+        }
+        return .InvalidArgs { message: "Unknown list_items argument: $key" }
+    }
+    let status_opt: Option<str> = .None
+    match it_str_field(args, "status") {
+        .None => return .InvalidArgs { message: "list_items 'status' must be a string" }
+        .Some(.None) => {}
+        .Some(.Some(raw)) => {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                match it_status_literal(trimmed) {
+                    .Some(st) => status_opt = .Some(st)
+                    .None => return .InvalidArgs { message: "Invalid status: $trimmed" }
+                }
+            }
+        }
+    }
+    let format_opt: Option<str> = .None
+    match it_str_field(args, "format") {
+        .None => return .InvalidArgs { message: "list_items 'format' must be a string" }
+        .Some(.None) => {}
+        .Some(.Some(raw)) => {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                format_opt = .Some(trimmed.clone())
+            }
+        }
+    }
+
+    let all = try {
+        cutfac.core.list_items(ws)?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    let i: u64 = 0
+    while i < all.len() {
+        let item = all[i].clone()
+        let status_ok = match status_opt {
+            .Some(want) => item.status == want
+            .None => true
+        }
+        let format_ok = match format_opt {
+            .Some(want) => item.format == want
+            .None => true
+        }
+        if status_ok && format_ok {
+            w.begin_object()
+            w.field_str("id", item.id.clone())
+            w.field_str("title", item.title.clone())
+            w.field_str("status", item.status.clone())
+            if !item.format.is_empty() {
+                w.field_str("format", item.format.clone())
+            }
+            w.field_u64("media", item.media_count)
+            w.field_u64("openFeedback", item.open_feedback)
+            w.field_u64("awaitingDecision", item.awaiting_decision)
+            w.end_object()
+        }
+        i += 1
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+priv fn it_get_item(ws: cutfac.core.Workspace, args: std.json.Cursor) -> ToolCallOutcome needs { std.sys.Fs } {
+    if it_unknown_key(args, ["id"]) is .Some(key) {
+        if key == "<malformed>" {
+            return .InvalidArgs { message: "get_item arguments are malformed" }
+        }
+        return .InvalidArgs { message: "Unknown get_item argument: $key" }
+    }
+    let id = match it_str_field(args, "id") {
+        .Some(.Some(s)) => s.trim().clone()
+        _ => return .InvalidArgs { message: "get_item requires a non-empty string 'id'" }
+    }
+    if id.is_empty() {
+        return .InvalidArgs { message: "get_item requires a non-empty string 'id'" }
+    }
+
+    let doc = try {
+        cutfac.core.get_item(ws, id.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    let raw = if !doc.raw_yaml.is_empty() {
+        doc.raw_yaml.clone()
+    } else {
+        try { cutfac.core.read_item_raw(ws, id.clone())? } catch {
+            err => return .ToolError { message: it_ws_msg(err) }
+        }
+    }
+    let item_rel = try {
+        cutfac.core.item_dir(ws, id.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    let abs_dir = try {
+        ws.checked_path(item_rel.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    let entries = try {
+        ws.list_dir(item_rel.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+
+    let media_rows: Vec<str> = []
+    let doc_names: Vec<str> = []
+    let doc_values: Vec<str> = []
+    let updated_at: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        if kind != .Dir {
+            let (size, mtime) = it_stat_size_mtime(ws, "${item_rel}/${name}")
+            if mtime > updated_at {
+                updated_at = mtime
+            }
+            let mk = it_media_kind(name.clone())
+            if !mk.is_empty() {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("name", name.clone())
+                w.field_str("kind", mk)
+                w.field_u64("size", size)
+                w.field_u64("mtime", mtime)
+                w.end_object()
+                media_rows.push(w.finish())
+            }
+            if name.ends_with(".md") {
+                let preview = match it_read_text_opt(ws, "${item_rel}/${name}") {
+                    .Some(text) => it_truncate_chars(text, IT_DOC_PREVIEW_CHARS)
+                    .None => ""
+                }
+                doc_names.push(name.clone())
+                doc_values.push(preview)
+            }
+        } else {
+            let (_, mtime) = it_stat_size_mtime(ws, "${item_rel}/${name}")
+            if mtime > updated_at {
+                updated_at = mtime
+            }
+        }
+        i += 1
+    }
+
+    let refs = try {
+        cutfac.core.list_references(ws, id.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    let ref_rows: Vec<str> = []
+    let r: u64 = 0
+    while r < refs.len() {
+        let ref = refs[r].clone()
+        let (_, mtime) = it_stat_size_mtime(ws, "${item_rel}/${ref.path}")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("path", ref.path.clone())
+        w.field_str("name", ref.name.clone())
+        w.field_bool("dir", ref.dir)
+        if ref.dir {
+            w.field_u64("files", it_count_files(ws, "${item_rel}/${ref.path}"))
+        }
+        w.field_u64("size", ref.size)
+        w.field_u64("mtime", mtime)
+        if !ref.kind.is_empty() {
+            w.field_str("kind", ref.kind.clone())
+        }
+        w.end_object()
+        ref_rows.push(w.finish())
+        r += 1
+    }
+
+    let history_rev = match it_read_text_opt(ws, "${item_rel}/history/history.yaml") {
+        .Some(text) => cutfac.core.text_revision(text)
+        .None => match it_read_text_opt(ws, "${item_rel}/history/history.json") {
+            .Some(text) => cutfac.core.text_revision(text)
+            .None => "none"
+        }
+    }
+    let kept_load = try {
+        cutfac.core.load_kept(ws, id.clone())?
+    } catch {
+        _ => cutfac.core.KeptLoad {
+            kept: cutfac.core.KeptPointers {},
+            revision: "none",
+        }
+    }
+    let kept_rev = kept_load.revision.clone()
+    let kept_json = it_kept_evidence(ws, kept_load.kept.kept.clone())
+    let (film_rev_opt, _) = it_film_info(ws, id.clone())
+    let film_rev = match film_rev_opt {
+        .Some(rev) => rev
+        .None => "none"
+    }
+    let pointer_json = it_pointer_details_entries(ws, doc.feedback.clone())
+    let item_rev = cutfac.core.text_revision(raw.clone())
+    let plan_file_raw = it_read_text_opt(ws, "${item_rel}/planning.json")
+    let plan_rev = match plan_file_raw {
+        .Some(text) => cutfac.core.text_revision(text)
+        .None => "derived:$item_rev"
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id.clone())
+    w.field_str("dir", item_rel.clone())
+    it_w_field_raw(mut w, "doc", cutfac.core.item_json(doc.clone()))
+    it_w_field_raw(mut w, "media", it_json_array(media_rows))
+    w.field_u64("updatedAt", updated_at)
+
+    // Planning and canvas layout. Invalid planning.json is reported without being overwritten.
+    let plan_raw: Option<str> = .None
+    let plan_error = ""
+    try {
+        plan_raw = .Some(cutfac.core.planning_json(ws, id.clone(), "{}")?)
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { message } => plan_error = message.clone()
+        cutfac.core.WorkspaceError.PathEscape { path } => plan_error = "Path escapes workspace root: $path"
+        cutfac.core.WorkspaceError.InvalidConfig { message } => plan_error = message.clone()
+        cutfac.core.WorkspaceError.Io { message } => plan_error = message.clone()
+        cutfac.core.PlanningError.CanvasFull { limit } => plan_error = "Canvas is full (limit $limit)"
+        cutfac.core.PlanningError.ItemNotFound { id: missing } => plan_error = "Item not found: $missing"
+        cutfac.core.PlanningError.OutOfSelection { id: bad } => plan_error = "Item is outside the selection: $bad"
+        cutfac.core.PlanningError.CannotRemoveRow { id: row } => plan_error = "Cannot remove row: $row"
+        cutfac.core.PlanningError.Conflict { message } => plan_error = message.clone()
+    }
+    if plan_raw is .Some(raw_plan) {
+        let env = try {
+            std.json.Value.parse(raw_plan)?
+        } catch {
+            std.json.Bad { .. } => std.json.Value.Null
+        }
+        if env.get_view("planning") is .Some(book) {
+            let clean = cutfac.core.cvj_remove(cutfac.core.cvj_remove(book.to_owned(), "canvas"), "canvasChanges")
+            it_w_field_raw(mut w, "planning", std.json.encode(clean))
+            it_w_field_raw(mut w, "canvas", it_canvas_layout(book))
+        } else {
+            let clean = cutfac.core.cvj_remove(cutfac.core.cvj_remove(env.clone(), "canvas"), "canvasChanges")
+            it_w_field_raw(mut w, "planning", std.json.encode(clean))
+            it_w_field_raw(mut w, "canvas", it_canvas_layout(env))
+        }
+    } else {
+        w.field_str("planningError", plan_error)
+    }
+
+    if !pointer_json.is_empty() {
+        it_w_field_raw(mut w, "pointerDetails", pointer_json)
+    }
+    if !kept_json.is_empty() {
+        it_w_field_raw(mut w, "kept", kept_json)
+    }
+    w.field_str("absDir", abs_dir)
+    it_w_field_raw(mut w, "references", it_json_array(ref_rows))
+    let dw = std.json.Writer.new()
+    dw.begin_object()
+    let d: u64 = 0
+    while d < doc_names.len() {
+        dw.field_str(doc_names[d].clone(), doc_values[d].clone())
+        d += 1
+    }
+    dw.end_object()
+    it_w_field_raw(mut w, "docs", dw.finish())
+
+    w.key("revisions")
+    w.begin_object()
+    w.field_str("item", cutfac.core.text_revision(raw.clone()))
+    w.field_str("planning", plan_rev)
+    w.field_str("history", history_rev)
+    w.field_str("kept", kept_rev)
+    w.field_str("film", film_rev)
+    w.end_object()
+
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+priv fn it_create_item(ws: cutfac.core.Workspace, args: std.json.Cursor) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let allowed: Vec<str> = ["title", "format", "hook", "notes", "inputs", "id"]
+    if it_unknown_key(args, allowed) is .Some(key) {
+        if key == "<malformed>" {
+            return .InvalidArgs { message: "create_item arguments are malformed" }
+        }
+        return .InvalidArgs { message: "Unknown create_item argument: $key" }
+    }
+    let title = match it_str_field(args, "title") {
+        .Some(.Some(s)) => s
+        _ => return .InvalidArgs { message: "create_item requires a non-empty string 'title'" }
+    }
+    if title.trim().is_empty() {
+        return .ToolError { message: "An item needs a title" }
+    }
+    let format = match it_str_field(args, "format") {
+        .Some(v) => v ?? "",
+        .None => return .InvalidArgs { message: "create_item 'format' must be a string" }
+    }
+    let hook = match it_str_field(args, "hook") {
+        .Some(v) => v ?? "",
+        .None => return .InvalidArgs { message: "create_item 'hook' must be a string" }
+    }
+    let notes = match it_str_field(args, "notes") {
+        .Some(v) => v ?? "",
+        .None => return .InvalidArgs { message: "create_item 'notes' must be a string" }
+    }
+    let explicit_id = match it_str_field(args, "id") {
+        .Some(v) => v ?? "",
+        .None => return .InvalidArgs { message: "create_item 'id' must be a string" }
+    }
+    let inputs_raw = match it_object_field(args, "inputs") {
+        .Some(v) => v ?? "",
+        .None => return .InvalidArgs { message: "create_item 'inputs' must be a JSON object" }
+    }
+    let created: (str, cutfac.core.ItemDoc) = try {
+        cutfac.desktop.create_counted_item_full(
+            ws, title.trim().clone(), format, hook, notes, explicit_id.trim().clone(), inputs_raw, false,
+        )?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    let (id, _doc) = created
+    let abs_dir = try {
+        let rel = cutfac.core.item_dir(ws, id.clone())?
+        ws.checked_path(rel)?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id.clone())
+    w.field_str("absDir", abs_dir)
+    // Free-version notice is only present for an app-counted free plan.
+    let plan = cutfac.desktop.plan_status()
+    if plan.edition != "open-source" && !plan.paid {
+        let used = plan.used
+        let limit = plan.limit
+        let note = if used >= limit {
+            "Cutfac free version: $used of $limit videos used on this Mac. New videos need a license. Videos you made in Cutfac stay editable."
+        } else if used + 1 == limit {
+            "Cutfac free version: $used of $limit videos used on this Mac. One free video is left. After that, new videos need a license."
+        } else {
+            "Cutfac free version: $used of $limit videos used on this Mac."
+        }
+        w.field_str("freeVersion", note)
+    }
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+priv fn it_update_item(ws: cutfac.core.Workspace, args: std.json.Cursor) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let allowed: Vec<str> = ["id", "revision", "title", "status", "format", "sources", "hook", "notes"]
+    if it_unknown_key(args, allowed) is .Some(key) {
+        if key == "<malformed>" {
+            return .InvalidArgs { message: "update_item arguments are malformed" }
+        }
+        return .InvalidArgs { message: "Unknown update_item argument: $key" }
+    }
+    let id = match it_str_field(args, "id") {
+        .Some(.Some(s)) => s.trim().clone()
+        _ => return .InvalidArgs { message: "update_item requires a non-empty string 'id'" }
+    }
+    if id.is_empty() {
+        return .InvalidArgs { message: "update_item requires a non-empty string 'id'" }
+    }
+    let revision = match it_str_field(args, "revision") {
+        .Some(.Some(s)) => s,
+        .Some(.None) => return .ToolError { message: IT_READ_FIRST.clone() },
+        .None => return .InvalidArgs { message: "update_item 'revision' must be a string" }
+    }
+    if revision.trim().is_empty() {
+        return .ToolError { message: IT_READ_FIRST.clone() }
+    }
+
+    let title: Option<str> = .None
+    match it_str_field(args, "title") {
+        .None => return .InvalidArgs { message: "update_item 'title' must be a string" }
+        .Some(v) => title = v
+    }
+    let status: Option<str> = .None
+    match it_str_field(args, "status") {
+        .None => return .InvalidArgs { message: "update_item 'status' must be a string" }
+        .Some(.Some(s)) => {
+            match it_status_literal(s.trim()) {
+                .Some(st) => status = .Some(st)
+                .None => return .InvalidArgs { message: "Invalid status: ${s.trim()}" }
+            }
+        }
+        .Some(.None) => {}
+    }
+    let format: Option<str> = .None
+    match it_str_field(args, "format") {
+        .None => return .InvalidArgs { message: "update_item 'format' must be a string" }
+        .Some(v) => format = v
+    }
+    let hook: Option<str> = .None
+    match it_str_field(args, "hook") {
+        .None => return .InvalidArgs { message: "update_item 'hook' must be a string" }
+        .Some(v) => hook = v
+    }
+    let notes: Option<str> = .None
+    match it_str_field(args, "notes") {
+        .None => return .InvalidArgs { message: "update_item 'notes' must be a string" }
+        .Some(v) => notes = v
+    }
+    let sources: Option<str> = .None
+    match it_array_field(args, "sources") {
+        .None => return .InvalidArgs { message: "update_item 'sources' must be an array" }
+        .Some(v) => sources = v
+    }
+
+    // Count/check item access before changing it, like the other edit tools.
+    try {
+        // Avoid charging a request already known to be stale. The checked
+        // patch below repeats this comparison under the workspace lock.
+        if cutfac.core.text_revision(cutfac.core.read_item_raw(ws, id.clone())?) != revision {
+            return .ToolError { message: it_stale_message() }
+        }
+        cutfac.desktop.work_on(ws, id.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+
+    try {
+        let updated = cutfac.core.patch_item_checked(
+            ws,
+            id.clone(),
+            title,
+            status,
+            hook,
+            notes,
+            format,
+            sources,
+            revision,
+        )?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("status", updated.status.clone())
+        if !updated.updated.is_empty() {
+            w.field_str("updated", updated.updated.clone())
+        }
+        w.end_object()
+        .Ok { text: w.finish() }
+    } catch {
+        err => {
+            let msg = it_ws_msg(err)
+            if msg.starts_with("STALE_REVISION:") {
+                return .ToolError { message: it_stale_message() }
+            }
+            .ToolError { message: msg }
+        }
+    }
+}
+
+priv fn it_add_video_reference(ws: cutfac.core.Workspace, args: std.json.Cursor) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    if it_unknown_key(args, ["id", "url"]) is .Some(key) {
+        if key == "<malformed>" {
+            return .InvalidArgs { message: "add_video_reference arguments are malformed" }
+        }
+        return .InvalidArgs { message: "Unknown add_video_reference argument: $key" }
+    }
+    let id = match it_str_field(args, "id") {
+        .Some(.Some(s)) => s.trim().clone()
+        _ => return .InvalidArgs { message: "add_video_reference requires a non-empty string 'id'" }
+    }
+    let url = match it_str_field(args, "url") {
+        .Some(.Some(s)) => s.trim().clone()
+        _ => return .InvalidArgs { message: "add_video_reference requires a non-empty string 'url'" }
+    }
+    if id.is_empty() {
+        return .InvalidArgs { message: "add_video_reference requires a non-empty string 'id'" }
+    }
+    if url.is_empty() {
+        return .InvalidArgs { message: "add_video_reference requires a non-empty string 'url'" }
+    }
+
+    try {
+        cutfac.desktop.work_on(ws, id.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    try {
+        let reference = cutfac.core.add_linked_video(ws, id, url)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("path", reference.path.clone())
+        w.end_object()
+        .Ok { text: w.finish() }
+    } catch {
+        err => .ToolError { message: it_ws_msg(err) }
+    }
+}
+
+priv fn it_list_open_feedback(ws: cutfac.core.Workspace, args: std.json.Cursor) -> ToolCallOutcome needs { std.sys.Fs } {
+    if it_unknown_key(args, []) is .Some(key) {
+        if key == "<malformed>" {
+            return .InvalidArgs { message: "list_open_feedback arguments are malformed" }
+        }
+        return .InvalidArgs { message: "Unknown list_open_feedback argument: $key" }
+    }
+    let open = try {
+        cutfac.core.open_feedback(ws)?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("feedback")
+    w.begin_array()
+    let i: u64 = 0
+    while i < open.len() {
+        let entry = open[i].clone()
+        let pdetails = it_pointer_details_entries(ws, [entry.feedback.clone()])
+        let canvas = it_canvas_selection(ws, entry.item_id.clone(), entry.feedback.clone())
+        w.begin_object()
+        w.field_str("item", entry.item_id.clone())
+        w.field_str("title", entry.title.clone())
+        w.field_str("absDir", entry.abs_dir.clone())
+        if !pdetails.is_empty() {
+            it_w_field_raw(mut w, "pointerDetails", pdetails)
+        }
+        if canvas is .Some(raw) {
+            it_w_field_raw(mut w, "canvas", raw)
+        }
+        it_w_field_raw(mut w, "feedback", cutfac.core.feedback_json(entry.feedback.clone()))
+        w.end_object()
+        i += 1
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+priv fn it_find_feedback(doc: cutfac.core.ItemDoc, feedback_id: str) -> Option<cutfac.core.Feedback> {
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if doc.feedback[i].id == feedback_id {
+            return .Some(doc.feedback[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn it_canvas_ops_request(canvas_raw: str) -> Option<str> {
+    let root = try {
+        std.json.Value.parse(canvas_raw)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let ops_raw = match it_raw_member(canvas_raw.clone(), "ops") {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let parsed = try {
+        std.json.Value.parse(ops_raw.clone())?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !parsed.is_array() || parsed.len() == 0 {
+        return .None
+    }
+    .Some(ops_raw)
+}
+
+/// The persisted canvas change record for a feedback request, if any.
+priv fn it_canvas_record_for(book: view std.json.Value, feedback_id: str) -> Option<std.json.Value> {
+    if it_value_array(book, "canvasChanges") is .Some(records) {
+        let found: Option<std.json.Value> = .None
+        let i: u64 = 0
+        while i < records.len() {
+            if it_value_str(records[i], "feedback") == feedback_id {
+                found = .Some(records[i].clone())
+            }
+            i += 1
+        }
+        return found
+    }
+    .None
+}
+
+priv fn it_ops_equal(a: view std.json.Value, b_raw: str) -> bool {
+    let b = try {
+        std.json.Value.parse(b_raw)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    std.json.encode(a.to_owned()) == std.json.encode(b)
+}
+
+/// Applied summary from the persisted canvas change record (changed/added/removed ids,
+/// persisted skipped entries, and whether the same change was already applied).
+priv fn it_canvas_applied(book: view std.json.Value, feedback_id: str, replay: bool) -> Option<str> {
+    let .Some(rec) = it_canvas_record_for(book, feedback_id.clone()) else {
+        return .None
+    }
+    let changed: Vec<str> = []
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    if it_value_array(rec, "entries") is .Some(entries) {
+        let i: u64 = 0
+        while i < entries.len() {
+            let id = it_value_str(entries[i], "id")
+            let change = it_value_str(entries[i], "change")
+            if change == "added" {
+                added.push(id)
+            } else if change == "removed" {
+                removed.push(id)
+            } else if change == "changed" {
+                changed.push(id)
+            }
+            i += 1
+        }
+    }
+    let skipped_raw = if rec.get_view("skipped") is .Some(s) {
+        if s.is_array() {
+            std.json.encode(s.to_owned())
+        } else {
+            "[]"
+        }
+    } else {
+        "[]"
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    it_w_field_raw(mut w, "changed", it_json_str_array(changed))
+    it_w_field_raw(mut w, "added", it_json_str_array(added))
+    it_w_field_raw(mut w, "removed", it_json_str_array(removed))
+    it_w_field_raw(mut w, "skipped", skipped_raw)
+    w.field_bool("replay", replay)
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn it_fb_value(fb: cutfac.core.Feedback) -> Option<std.json.Value> {
+    if fb.raw_json.trim().is_empty() {
+        return .None
+    }
+    let parsed = try {
+        std.json.Value.parse(fb.raw_json)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if parsed.is_object() {
+        .Some(parsed)
+    } else {
+        .None
+    }
+}
+
+priv fn it_is_planning_body(body: str) -> bool {
+    body == "/storyboard" || body.starts_with("/storyboard ") || body.starts_with("/storyboard\n")
+}
+
+priv fn it_fb_is_planning(fb: cutfac.core.Feedback) -> bool {
+    if it_is_planning_body(fb.body.clone()) {
+        return true
+    }
+    let .Some(root) = it_fb_value(fb) else { return false }
+    if root.get_view("storyboard") is .Some(sb) {
+        if !sb.is_null() {
+            return true
+        }
+    }
+    if root.get_view("creative") is .Some(cr) {
+        if cr.is_object() {
+            let kind = it_value_str(cr, "kind")
+            if kind != "auto" && kind != "produce" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn it_fb_canvas_only(fb: cutfac.core.Feedback) -> bool {
+    let .Some(root) = it_fb_value(fb.clone()) else { return false }
+    let canvas_view: Option<std.json.Value> = match root.get_view("canvas") {
+        .Some(cv) => .Some(cv.to_owned())
+        .None => .None
+    }
+    let .Some(cv) = canvas_view else { return false }
+    if cv.is_null() || !cv.is_object() {
+        return false
+    }
+    let storyboard_view: Option<std.json.Value> = match root.get_view("storyboard") {
+        .Some(sb) => .Some(sb.to_owned())
+        .None => .None
+    }
+    let mut_storyboard = false
+    if storyboard_view is .Some(sb) {
+        if !sb.is_null() {
+            mut_storyboard = true
+            let has_variants = sb.is_object() && {
+                match sb.get_view("variants") {
+                    .Some(v) => !v.is_null()
+                    .None => false
+                }
+            }
+            if has_variants {
+                return false
+            }
+        }
+    }
+    if mut_storyboard {
+        return true
+    }
+    if it_is_planning_body(fb.body.clone()) {
+        return false
+    }
+    if root.get_view("creative") is .Some(cr) {
+        if !cr.is_null() {
+            if cr.is_object() {
+                match cr.get_view("conversation") {
+                    .Some(v) => {
+                        if v.as_bool() != .Some(true) {
+                            return false
+                        }
+                    }
+                    .None => return false
+                }
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Build a planning_json request for a feedback result and/or canvas ops from the original
+/// feedback snapshot, matching the current planning token.
+priv fn it_resolve_planning_request(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+    fb: cutfac.core.Feedback,
+    feedback_id: str,
+    planning_raw: Option<str>,
+    canvas_ops: Option<str>,
+) -> (bool, str, str, bool) needs { std.sys.Fs } {
+    // Returns (ok, error, request_json, replay).
+    let .Some(plan_env_raw) = it_plan_raw(ws, item_id) else {
+        return (false, "Cannot read planning.json for this item", "", false)
+    }
+    let env = try {
+        std.json.Value.parse(plan_env_raw)?
+    } catch {
+        std.json.Bad { .. } => return (false, "Cannot read planning.json for this item", "", false)
+    }
+    let token = if env.get_view("revision") is .Some(rv) {
+        rv.as_str() ?? ""
+    } else {
+        ""
+    }
+    let book = if env.get_view("planning") is .Some(b) {
+        b.to_owned()
+    } else {
+        env.clone()
+    }
+
+    let replay = false
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("feedbackId", feedback_id.clone())
+    if planning_raw is .Some(praw) {
+        it_w_field_raw(mut w, "result", praw.clone())
+    }
+    if canvas_ops is .Some(ops_raw) {
+        let .Some(fbv) = it_fb_value(fb.clone()) else {
+            return (false, "This request is not about the canvas; leave out canvas.", "", false)
+        }
+        let .Some(cq) = fbv.get_view("canvas") else {
+            return (false, "This request is not about the canvas; leave out canvas.", "", false)
+        }
+        if !cq.is_object() || cq.is_null() {
+            return (false, "This request is not about the canvas; leave out canvas.", "", false)
+        }
+        // Carry the request's original selection/revision/fingerprints snapshot.
+        it_w_field_raw(mut w, "canvas", std.json.encode(cq.to_owned()))
+        it_w_field_raw(mut w, "ops", ops_raw.clone())
+        if it_canvas_record_for(book.clone(), feedback_id.clone()) is .Some(rec) {
+            if rec.get_view("ops") is .Some(old_ops) {
+                replay = it_ops_equal(old_ops, ops_raw.clone())
+            }
+        }
+    }
+    if !token.is_empty() {
+        w.field_str("revision", token.clone())
+    }
+    if !fb.at.is_empty() {
+        w.field_str("at", fb.at.clone())
+    }
+    w.end_object()
+    (true, "", w.finish(), replay)
+}
+
+// The caller holds the edit lock across both documents. Use the same core
+// transformations as planning_json, without recursively taking its write lock.
+priv fn it_plan_change(
+    ws: cutfac.core.Workspace, item: str, doc: cutfac.core.ItemDoc, prior: Option<str>, request: str,
+) -> (Option<str>, std.json.Value) needs { std.sys.Fs } fails { cutfac.core.WorkspaceError, cutfac.core.PlanningError } {
+    let req = try { std.json.Value.parse(request)? } catch {
+        std.json.Bad { .. } => fail .Conflict { message: "Invalid planning request." }
+    }
+    let before = cutfac.core.planning_prior_planning(doc.clone())
+    let token = "derived:${cutfac.core.text_revision(doc.raw_yaml)}"
+    if prior is .Some(raw) {
+        before = try { std.json.Value.parse(raw)? } catch {
+            std.json.Bad { .. } => fail .Conflict { message: "Cannot read planning.json" }
+        }
+        token = cutfac.core.text_revision(raw)
+    }
+    if it_value_str(req, "revision") != token {
+        fail .Conflict { message: "The plan changed. Read it again and retry." }
+    }
+    let rev = cutfac.core.planning_next_revision(cutfac.core.planning_book_revision(before))?
+    let next = before.clone()
+    if req.get_view("ops") is .Some(_) {
+        let bound = cutfac.core.canvas_bind_request(doc.clone(), before.clone(), req.clone())?
+        next = cutfac.core.canvas_change_json(before.clone(), bound)?
+    }
+    if req.get_view("result") is .Some(_) {
+        cutfac.core.planning_validate_book(cutfac.core.planning_set_revision(next, rev), doc.created)?
+        let applied = cutfac.core.apply_plan_result(ws, item, next, req)?
+        next = cutfac.core.cv_sync_row_bindings(next, applied)
+    } else {
+        next = cutfac.core.cv_sync_row_bindings(before, next)
+    }
+    if !cutfac.core.planning_book_changed(before, next) {
+        return (.None, before)
+    }
+    let revised = cutfac.core.planning_set_revision(next, rev)
+    cutfac.core.planning_validate_book(revised, doc.created)?
+    let synced = cutfac.core.planning_sync_cuts_projection(revised)
+    (.Some(std.json.encode(synced)), synced)
+}
+
+priv fn it_resolve_feedback(ws: cutfac.core.Workspace, args: std.json.Cursor) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let allowed: Vec<str> = ["item", "feedbackId", "resolution", "planning", "suggestion", "canvas"]
+    if it_unknown_key(args, allowed) is .Some(key) {
+        if key == "<malformed>" {
+            return .InvalidArgs { message: "resolve_feedback arguments are malformed" }
+        }
+        return .InvalidArgs { message: "Unknown resolve_feedback argument: $key" }
+    }
+    let item = match it_str_field(args, "item") {
+        .Some(.Some(s)) => s.trim().clone()
+        _ => return .InvalidArgs { message: "resolve_feedback requires a non-empty string 'item'" }
+    }
+    if item.is_empty() {
+        return .InvalidArgs { message: "resolve_feedback requires a non-empty string 'item'" }
+    }
+    let feedback_id = match it_str_field(args, "feedbackId") {
+        .Some(.Some(s)) => s.trim().clone()
+        _ => return .InvalidArgs { message: "resolve_feedback requires a non-empty string 'feedbackId'" }
+    }
+    if feedback_id.is_empty() {
+        return .InvalidArgs { message: "resolve_feedback requires a non-empty string 'feedbackId'" }
+    }
+    let resolution = match it_str_field(args, "resolution") {
+        .Some(.Some(s)) => s,
+        _ => return .InvalidArgs { message: "resolve_feedback requires string 'resolution'" }
+    }
+    let planning_raw = match it_object_field(args, "planning") {
+        .Some(v) => v,
+        .None => return .InvalidArgs { message: "resolve_feedback 'planning' must be a JSON object" }
+    }
+    let suggestion = match it_str_field(args, "suggestion") {
+        .Some(v) => v,
+        .None => return .InvalidArgs { message: "resolve_feedback 'suggestion' must be a string" }
+    }
+    let canvas_raw = match it_object_field(args, "canvas") {
+        .Some(v) => v,
+        .None => return .InvalidArgs { message: "resolve_feedback 'canvas' must be a JSON object" }
+    }
+    if resolution.trim().is_empty() {
+        return .InvalidArgs { message: "Describe what was delivered before resolving feedback." }
+    }
+    let lock = try { ws.lock_edit()? } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    defer cutfac.core.unlock_edit(move lock)
+
+    let doc = try {
+        cutfac.core.get_item(ws, item.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    let fb = match it_find_feedback(doc.clone(), feedback_id.clone()) {
+        .Some(f) => f,
+        .None => return .ToolError { message: "Feedback $feedback_id not found on item $item" }
+    }
+
+    let style_problem = style_resolve_problem(ws, item.clone(), feedback_id.clone())
+    if style_problem is .Some(problem) {
+        return .ToolError { message: problem.clone() }
+    }
+
+    let has_planning = planning_raw is .Some(_)
+    let has_canvas = canvas_raw is .Some(_)
+    let is_open = fb.status == "open" && fb.decision.is_empty()
+    if !is_open && (has_planning || has_canvas) {
+        return .ToolError { message: "This request is already resolved; its result cannot be changed." }
+    }
+    let planning_fb = it_fb_is_planning(fb.clone())
+    let canvas_only = it_fb_canvas_only(fb.clone())
+    if is_open && !planning_fb && !canvas_only && fb.variants_wanted > 1 && fb.variants_saved.len() < fb.variants_wanted {
+        return .ToolError { message: "Save all requested versions under distinct labels before resolving feedback." }
+    }
+
+    if is_open && canvas_only && !has_canvas {
+        return .ToolError { message: "Include the requested canvas changes in resolve_feedback.canvas.ops." }
+    }
+    if is_open && planning_fb && !canvas_only && !has_planning {
+        return .ToolError {
+            message: "Include the planning result in resolve_feedback.planning. Use ideas, outline, concepts, changes, or frames as requested.",
+        }
+    }
+
+    let canvas_ops: Option<str> = .None
+    if has_canvas {
+        let .Some(craw) = canvas_raw.clone() else { return .InvalidArgs { message: "resolve_feedback 'canvas' must be a JSON object" } }
+        let .Some(ops_raw) = it_canvas_ops_request(craw) else {
+            return .InvalidArgs { message: "resolve_feedback 'canvas' must contain an ops array" }
+        }
+        canvas_ops = .Some(ops_raw)
+    }
+
+    let planning_needed = has_planning || has_canvas
+    let plan_rel = cutfac.core.planning_file_rel(ws, item.clone())
+    let prior: Option<str> = .None
+    let pending: Option<str> = .None
+    let summary: Option<str> = .None
+    if planning_needed {
+        let (ok, err, req_json, was_replay) = it_resolve_planning_request(
+            ws,
+            item.clone(),
+            fb.clone(),
+            feedback_id.clone(),
+            planning_raw.clone(),
+            canvas_ops.clone(),
+        )
+        if !ok {
+            return .ToolError { message: err }
+        }
+        let (change, book) = try {
+            if ws.exists(plan_rel)? {
+                prior = .Some(ws.read_text(plan_rel)?)
+            }
+            it_plan_change(ws, item.clone(), doc.clone(), prior.clone(), req_json)?
+        } catch {
+            cutfac.core.WorkspaceError.NotFound { message } => return .ToolError { message: message.clone() }
+            cutfac.core.WorkspaceError.PathEscape { path } => return .ToolError { message: "Path escapes workspace root: $path" }
+            cutfac.core.WorkspaceError.InvalidConfig { message } => return .ToolError { message: message.clone() }
+            cutfac.core.WorkspaceError.Io { message } => return .ToolError { message: message.clone() }
+            cutfac.core.PlanningError.CanvasFull { limit } => return .ToolError { message: "Canvas is full (limit $limit)" }
+            cutfac.core.PlanningError.ItemNotFound { id: missing } => return .ToolError { message: "Item not found: $missing" }
+            cutfac.core.PlanningError.OutOfSelection { id: bad } => return .ToolError { message: "Item is outside the selection: $bad" }
+            cutfac.core.PlanningError.CannotRemoveRow { id: row } => return .ToolError { message: "Cannot remove row: $row" }
+            cutfac.core.PlanningError.Conflict { message } => return .ToolError { message: message.clone() }
+        }
+        if has_canvas {
+            summary = it_canvas_applied(book, feedback_id.clone(), was_replay)
+            if summary.is_none() {
+                return .ToolError { message: "No canvas change was recorded for this request." }
+            }
+        }
+        pending = change
+    }
+
+    let changed = is_open
+    if suggestion is .Some(prompt) {
+        if !prompt.trim().is_empty() && it_fb_value(fb.clone()) is .Some(raw) {
+            if raw.get_view("run") is .Some(run) {
+                if it_value_str(run, "status") == "running" {
+                    let updated = cutfac.core.pj_set(run.to_owned(), "suggestion", cutfac.core.pj_str(prompt.trim().clone()))
+                    fb.raw_json = std.json.encode(cutfac.core.pj_set(raw, "run", updated))
+                    changed = true
+                }
+            }
+        }
+    }
+    if changed {
+        doc.updated = cutfac.core.persistence_now_iso()
+        if is_open {
+            fb.status = "resolved"
+            fb.resolution = resolution
+            fb.resolved_at = doc.updated.clone()
+            if it_fb_value(fb.clone()) is .Some(raw) {
+                let extra = cutfac.core.pj_remove(cutfac.core.pj_remove(raw, "waiting"), "model")
+                fb.raw_json = std.json.encode(cutfac.core.pj_remove(extra, "effort"))
+            }
+        }
+        let i: u64 = 0
+        while i < doc.feedback.len() {
+            if doc.feedback[i].id == feedback_id {
+                doc.feedback[i] = fb.clone()
+                break
+            }
+            i += 1
+        }
+        let current = try { cutfac.core.read_item_raw(ws, item.clone())? } catch {
+            err => return .ToolError { message: it_ws_msg(err) }
+        }
+        if current != doc.raw_yaml {
+            return .ToolError { message: it_stale_message() }
+        }
+        if pending is .Some(text) {
+            try { ws.write_text(plan_rel, text)? } catch {
+                err => return .ToolError { message: it_ws_msg(err) }
+            }
+        }
+        try { cutfac.core.save_item_unlocked(ws, item.clone(), doc)? } catch {
+            err => {
+                if pending.is_some() {
+                    try {
+                        match prior {
+                            .Some(raw) => ws.write_text(plan_rel, raw)?
+                            .None => ws.remove_file(plan_rel)?
+                        }
+                    } catch {
+                        _ => return .ToolError { message: "Feedback was not saved and planning rollback failed. Check planning.json before retrying." }
+                    }
+                }
+                return .ToolError { message: it_ws_msg(err) }
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    if summary is .Some(applied) {
+        it_w_field_raw(mut w, "canvas", applied)
+    }
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+priv fn it_save_variant(ws: cutfac.core.Workspace, args: std.json.Cursor, mut session: McpSession) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let allowed: Vec<str> = ["item", "feedbackId", "label", "media", "revision"]
+    if it_unknown_key(args, allowed) is .Some(key) {
+        if key == "<malformed>" {
+            return .InvalidArgs { message: "save_variant arguments are malformed" }
+        }
+        return .InvalidArgs { message: "Unknown save_variant argument: $key" }
+    }
+    let item = match it_str_field(args, "item") {
+        .Some(.Some(s)) => s.trim().clone()
+        _ => return .InvalidArgs { message: "save_variant requires a non-empty string 'item'" }
+    }
+    if item.is_empty() {
+        return .InvalidArgs { message: "save_variant requires a non-empty string 'item'" }
+    }
+    let feedback_id = match it_str_field(args, "feedbackId") {
+        .Some(.Some(s)) => s.trim().clone()
+        _ => return .InvalidArgs { message: "save_variant requires a non-empty string 'feedbackId'" }
+    }
+    if feedback_id.is_empty() {
+        return .InvalidArgs { message: "save_variant requires a non-empty string 'feedbackId'" }
+    }
+    let label = match it_str_field(args, "label") {
+        .Some(.Some(s)) => s,
+        _ => return .InvalidArgs { message: "save_variant requires string 'label'" }
+    }
+    let media = match it_str_field(args, "media") {
+        .Some(v) => v ?? "",
+        .None => return .InvalidArgs { message: "save_variant 'media' must be a string" }
+    }
+    let given_rev = match it_str_field(args, "revision") {
+        .Some(v) => v,
+        .None => return .InvalidArgs { message: "save_variant 'revision' must be a string" }
+    }
+
+    let doc = try {
+        cutfac.core.get_item(ws, item.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    let fb = match it_find_feedback(doc.clone(), feedback_id.clone()) {
+        .Some(f) => f,
+        .None => return .ToolError { message: "Feedback $feedback_id not found on item $item" }
+    }
+
+    if it_fb_is_planning(fb.clone()) || it_fb_canvas_only(fb.clone()) {
+        return .ToolError { message: "This is a planning request. Return the result in resolve_feedback instead of saving media versions." }
+    }
+    if fb.status != "open" || !fb.decision.is_empty() || label.trim().is_empty() {
+        return .ToolError { message: "A version needs a label and an open feedback request." }
+    }
+    if it_fb_value(fb.clone()) is .Some(raw) {
+        if raw.get_view("waiting") is .Some(waiting) {
+            if !waiting.is_null() {
+                return .ToolError { message: "This request is waiting and cannot accept versions." }
+            }
+        }
+    }
+    let (live_rev_opt, live_output) = it_film_info(ws, item.clone())
+    if live_rev_opt.is_none() {
+        let exists = try { ws.exists(cutfac.core.film_rev_live_rel(ws, item.clone()))? } catch {
+            err => return .ToolError { message: it_ws_msg(err) }
+        }
+        if exists {
+            return .ToolError { message: "Cannot read the live composition. Check it with compose before saving a version." }
+        }
+    }
+
+    let media_name = if !media.trim().is_empty() {
+        media.trim().clone()
+    } else if !fb.variants_media.is_empty() {
+        fb.variants_media.clone()
+    } else if !fb.media.is_empty() {
+        fb.media.clone()
+    } else if !live_output.is_empty() {
+        live_output.clone()
+    } else {
+        // Fall back to the item's only media file when it has exactly one.
+        let mut_name = ""
+        let item_rel = try {
+            cutfac.core.item_dir(ws, item.clone())?
+        } catch {
+            _ => ""
+        }
+        let entries = if item_rel.is_empty() {
+            []
+        } else {
+            try { ws.list_dir(item_rel)? } catch { _ => [] }
+        }
+        let media_names: Vec<str> = []
+        let i: u64 = 0
+        while i < entries.len() {
+            if entries[i].kind != .Dir && it_is_media_name(entries[i].name.clone()) {
+                media_names.push(entries[i].name.clone())
+            }
+            i += 1
+        }
+        if media_names.len() == 1 {
+            mut_name = media_names[0].clone()
+        }
+        mut_name
+    }
+
+    let is_live_variant = live_rev_opt.is_some() && !live_output.is_empty() &&
+        media_name == live_output
+    let safe_media = !media_name.is_empty() && !media_name.contains("/") &&
+        !media_name.contains("\\") && media_name != "." && media_name != ".." &&
+        !media_name.starts_with(".")
+    if !safe_media || !it_is_media_name(media_name.clone()) {
+        return .ToolError { message: "Name the media file this is a version of" }
+    }
+
+    let revision_to_save = if is_live_variant {
+        let expected_opt: Option<str> = match given_rev {
+            .Some(rev) => .Some(rev.clone())
+            .None => session.last_revision(item.clone())
+        }
+        let actual = match live_rev_opt.clone() {
+            .Some(r) => r
+            .None => ""
+        }
+        match expected_opt {
+            .None => return .ToolError { message: IT_NEVER_COMPOSED.clone() },
+            .Some(expected) => {
+                if expected != actual {
+                    return .ToolError { message: IT_NEXT_ACTION.clone() }
+                }
+                expected
+            }
+        }
+    } else {
+        // Never silently reinterpret a missing or renamed film as a file take.
+        if given_rev.is_some() || (live_rev_opt.is_none() && session.last_revision(item.clone()).is_some()) {
+            return .ToolError { message: IT_NEXT_ACTION.clone() }
+        }
+        ""
+    }
+
+    let saved_variant = try {
+        cutfac.desktop.work_on(ws, item.clone())?
+        cutfac.core.save_variant(
+            ws,
+            item.clone(),
+            feedback_id.clone(),
+            label.clone(),
+            media_name.clone(),
+            revision_to_save.clone(),
+        )?
+    } catch {
+        err => {
+            let msg = it_ws_msg(err)
+            if msg.starts_with("STALE_REVISION:film:") || msg.contains("The video changed after your compose") {
+                return .ToolError { message: IT_NEXT_ACTION.clone() }
+            }
+            return .ToolError { message: msg }
+        }
+    }
+
+    let after_doc = try {
+        cutfac.core.get_item(ws, item.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    let .Some(after_fb) = it_find_feedback(after_doc.clone(), feedback_id.clone()) else {
+        return .ToolError { message: "The feedback changed. Read the item again before retrying." }
+    }
+    let saved_count = after_fb.variants_saved.len()
+    let wanted = after_fb.variants_wanted
+    let item_rel_dir = try {
+        cutfac.core.item_dir(ws, item.clone())?
+    } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    let saved_file = if !item_rel_dir.is_empty() &&
+        saved_variant.file.starts_with("$item_rel_dir/") {
+        saved_variant.file[item_rel_dir.len() + 1..].clone()
+    } else {
+        saved_variant.file.clone()
+    }
+    let recorded = false
+    let i: u64 = 0
+    while i < saved_count {
+        let entry = after_fb.variants_saved[i].clone()
+        if entry.id == saved_variant.id && entry.file == saved_file && entry.label == label.trim() &&
+            entry.revision == revision_to_save {
+            recorded = true
+        }
+        i += 1
+    }
+    if !recorded || after_doc.created != doc.created || after_fb.at != fb.at ||
+        saved_variant.id.is_empty() || saved_file.is_empty() || saved_variant.revision != revision_to_save {
+        return .ToolError { message: "Could not verify the saved version. Read the item again before retrying." }
+    }
+    let file_rel = "$item_rel_dir/$saved_file"
+    let stat = try { ws.stat(file_rel)? } catch {
+        err => return .ToolError { message: it_ws_msg(err) }
+    }
+    if stat.kind != .File || stat.len == 0 {
+        return .ToolError { message: "The saved version file is missing or empty." }
+    }
+    if is_live_variant {
+        if cutfac.core.film_hist_open_snapshot(ws, item.clone(), revision_to_save.clone()).is_none() {
+            return .ToolError { message: "The saved composition revision could not be verified." }
+        }
+        if !saved_file.ends_with(".json") {
+            let .Some(mark) = cutfac.core.film_rev_read_published_for_file(ws, item.clone(), media_name.clone()) else {
+                return .ToolError { message: IT_NEXT_ACTION.clone() }
+            }
+            let bytes = try { ws.read_bytes(file_rel)? } catch {
+                err => return .ToolError { message: it_ws_msg(err) }
+            }
+            if mark.revision != revision_to_save || mark.file != media_name ||
+                mark.digest != cutfac.core.film_rev_sha256_vec(bytes) {
+                return .ToolError { message: IT_NEXT_ACTION.clone() }
+            }
+        }
+    }
+
+    let vw = std.json.Writer.new()
+    vw.begin_object()
+    if !saved_variant.id.is_empty() {
+        vw.field_str("id", saved_variant.id.clone())
+    }
+    vw.field_str("label", saved_variant.label.clone())
+    vw.field_str("file", saved_file)
+    if !saved_variant.revision.is_empty() {
+        vw.field_str("revision", saved_variant.revision.clone())
+    }
+    if !saved_variant.base.is_empty() {
+        vw.field_str("base", saved_variant.base.clone())
+    }
+    if !saved_variant.saved_at.is_empty() {
+        vw.field_str("at", saved_variant.saved_at.clone())
+    }
+    vw.end_object()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    it_w_field_raw(mut w, "variant", vw.finish())
+    w.field_u64("saved", saved_count)
+    if wanted > 1 {
+        w.field_u64("wanted", wanted)
+    }
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+pub fn items_call(
+    ws: cutfac.core.Workspace,
+    name: str,
+    args: str,
+    mut session: McpSession,
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let .Some(c) = it_arg_object(args) else {
+        return .InvalidArgs { message: "Tool arguments must be a JSON object" }
+    }
+    match name {
+        "list_items" => it_list_items(ws, c),
+        "get_item" => it_get_item(ws, c),
+        "create_item" => it_create_item(ws, c),
+        "update_item" => it_update_item(ws, c),
+        "add_video_reference" => it_add_video_reference(ws, c),
+        "list_open_feedback" => it_list_open_feedback(ws, c),
+        "resolve_feedback" => it_resolve_feedback(ws, c),
+        "save_variant" => it_save_variant(ws, c, mut session),
+        _ => .UnknownTool { name: name.clone() },
+    }
+}

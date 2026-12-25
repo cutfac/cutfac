@@ -1,0 +1,1066 @@
+namespace cutfac.ui
+
+/// State of the pre-workspace onboarding window (steps 1-5 of the desktop contract).
+struct PlatformSetupState {
+    profile: cutfac.desktop.Profile = cutfac.desktop.Profile {}
+    error_text: str = ""
+    source_input: str = ""
+    sharing_available: bool = false
+    sharing_loaded: bool = false
+    permission_screen: str = ""
+    permission_accessibility: str = ""
+    practice: PracticePicker = PracticePicker {}
+    done: bool = false
+    workspace_root: str = ""
+}
+
+enum PlatformSetupMsg {
+    GetStarted
+    Back
+    Next
+    Skip
+    SetLocale(str)
+    PickAgent(str)
+    PickPurpose(str)
+    TogglePlatform(str)
+    ToggleBriefSkipped
+    BodyChanged(str)
+    SourceChanged(str)
+    AddSource
+    ClearSources
+    ChooseFolder
+    TurnOnScreen
+    TurnOnAccessibility
+    CheckScreen
+    CheckAccessibility
+    RefreshPermissions
+    ShareErrors(bool)
+    ShareStats(bool)
+    Practice(PracticeMsg)
+    PracticeTick
+    StartMaking
+    Quit
+}
+
+struct PlatformSetupOutcome {
+    done: bool = false
+    open_failed: bool = false
+    profile: cutfac.desktop.Profile = cutfac.desktop.Profile {}
+    workspace_root: str = ""
+}
+
+struct PlatformSetupErrorState {
+    message: str = ""
+    ko: bool = false
+}
+
+@derive(Copy)
+enum PlatformSetupErrorMsg {
+    Quit
+}
+
+priv fn platform_setup_toggle(items: Vec<str>, move value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = items.contains(value)
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] != value {
+            out.push(items[i].clone())
+        }
+        i += 1u64
+    }
+    if !found {
+        out.push(value)
+    }
+    out
+}
+
+priv fn platform_setup_add_source(mut s: PlatformSetupState, raw: str) {
+    let src = raw.trim().clone()
+    if src.is_empty() {
+        s.error_text = tr(s.profile.locale == "ko", "Enter a website or folder first.", "먼저 웹사이트나 폴더를 입력하세요.")
+        return
+    }
+    if !s.profile.draft.sources.contains(src) {
+        s.profile.draft.sources.push(src)
+    }
+    s.error_text = ""
+}
+
+priv fn platform_setup_persist(mut s: PlatformSetupState) needs { std.sys.Fs } {
+    if platform_save_profile(s.profile) {
+        s.error_text = ""
+    } else {
+        let ko = platform_setup_ko(s)
+        s.error_text = tr(ko, "Could not save setup progress.", "설정 진행 상황을 저장하지 못했습니다.")
+    }
+}
+
+priv fn platform_setup_ko(s: PlatformSetupState) -> bool {
+    s.profile.locale == "ko"
+}
+
+priv fn platform_setup_step(s: PlatformSetupState) -> str {
+    let step = s.profile.step.clone()
+    if step == "welcome" || step == "agent" || step == "make" {
+        return step
+    }
+    if step == "access" || step == "folder" || step == "empty" {
+        return step
+    }
+    "welcome"
+}
+
+priv fn platform_setup_err_text(s: PlatformSetupState, detail: str) -> str {
+    tr(
+        platform_setup_ko(s),
+        "Setup could not continue: $detail",
+        "설정을 계속할 수 없습니다: $detail",
+    )
+}
+
+priv fn platform_setup_load_sharing(mut s: PlatformSetupState) needs { cutfac.desktop.DesktopHost } {
+    // Only explicit answers in this setup draft are eligible for submission.
+    s.sharing_available = cutfac.desktop.privacy_available()
+    s.sharing_loaded = true
+}
+
+priv fn platform_save_setup_sharing(p: cutfac.desktop.Profile)
+    needs { std.sys.Fs, cutfac.desktop.DesktopHost } fails { cutfac.core.WorkspaceError } {
+    if p.draft.share_errors.is_some() || p.draft.share_usage.is_some() {
+        cutfac.desktop.save_sharing(p, p.draft.share_errors, p.draft.share_usage, false)?
+    }
+}
+
+priv fn platform_setup_permission_label(ko: bool, status: str) -> str {
+    match status {
+        "authorized" => tr(ko, "On", "켜짐")
+        "denied" => tr(ko, "Denied", "거부됨")
+        "undetermined" => tr(ko, "Not decided yet", "아직 결정되지 않음")
+        "restricted" => tr(ko, "Restricted", "제한됨")
+        "unavailable" => tr(ko, "Unavailable", "사용할 수 없음")
+        "" => tr(ko, "Not checked", "확인 안 함")
+        _ => status.clone()
+    }
+}
+
+priv fn platform_setup_check_permission(mut s: PlatformSetupState, kind: str) needs { cutfac.desktop.DesktopHost } {
+    let status = cutfac.desktop.permission_status(kind)
+    if kind == "screen" {
+        s.permission_screen = status
+    } else {
+        s.permission_accessibility = status
+    }
+    s.error_text = ""
+}
+
+priv fn platform_setup_request_permission(mut s: PlatformSetupState, kind: str) needs { cutfac.desktop.DesktopHost } {
+    let _ = cutfac.desktop.request_permission(kind)
+    // request_permission's false can mean pending or denied; always read the real status back.
+    platform_setup_check_permission(mut s, kind)
+    let status = if kind == "screen" { s.permission_screen.clone() } else { s.permission_accessibility.clone() }
+    if status == "unavailable" {
+        let ko = platform_setup_ko(s)
+        s.error_text = tr(ko, "macOS did not offer that permission. You can grant it later in System Settings.", "macOS에서 이 권한을 요청할 수 없습니다. 나중에 시스템 설정에서 허용할 수 있습니다.")
+    } else if status != "authorized" {
+        let ko = platform_setup_ko(s)
+        s.error_text = tr(ko, "Not granted yet. Finish the macOS prompt, then press Check again.", "아직 허용되지 않았습니다. macOS 안내를 마친 뒤 다시 확인을 누르세요.")
+    }
+}
+
+priv fn platform_setup_refresh_permissions(mut s: PlatformSetupState) needs { cutfac.desktop.DesktopHost } {
+    if s.profile.step != "access" { return }
+    // Never turn a background refresh into a request, or query unvisited permissions.
+    if !s.permission_screen.is_empty() && s.permission_screen != "authorized" &&
+        cutfac.desktop.permission_granted("screen") {
+        s.permission_screen = "authorized"
+        s.error_text = ""
+    }
+    if !s.permission_accessibility.is_empty() && s.permission_accessibility != "authorized" &&
+        cutfac.desktop.permission_granted("accessibility") {
+        s.permission_accessibility = "authorized"
+        s.error_text = ""
+    }
+}
+
+priv fn platform_setup_next(mut s: PlatformSetupState) needs { std.sys.Fs, std.sys.Clock, cutfac.desktop.DesktopHost } {
+    let step = platform_setup_step(s)
+    if step == "make" {
+        // Completing the make step records answers and creates the workspace.
+        let prepared: Option<cutfac.core.Workspace> = try {
+            .Some(cutfac.desktop.prepare_setup(mut s.profile)?)
+        } catch {
+            err => {
+                let detail = describe_workspace_error(err)
+                s.error_text = platform_setup_err_text(s, detail)
+                .None
+            }
+        }
+        match prepared {
+            .Some(w) => {
+                s.error_text = ""
+                s.workspace_root = w.root.clone()
+                s.profile.step = "access"
+                platform_setup_persist(mut s)
+            }
+            .None => ()
+        }
+        return
+    }
+    let next = match step {
+        "welcome" => "agent"
+        "agent" => "make"
+        "access" => "folder"
+        _ => ""
+    }
+    if next.is_empty() {
+        return
+    }
+    s.error_text = ""
+    s.profile.step = next.clone()
+    if next == "folder" {
+        platform_setup_load_sharing(mut s)
+    }
+    platform_setup_persist(mut s)
+}
+
+priv fn platform_setup_finish(mut s: PlatformSetupState, skip: bool) -> Option<cutfac.core.Workspace>
+    needs { std.sys.Fs, std.sys.Clock, cutfac.desktop.DesktopHost } {
+    // finish_setup commits the profile and clears its draft. A failed sharing write must
+    // leave both the on-disk setup and its current answers available for a retry.
+    if !skip {
+        if !s.sharing_loaded {
+            platform_setup_load_sharing(mut s)
+        }
+        if s.sharing_available {
+            try {
+                platform_save_setup_sharing(s.profile)?
+            } catch {
+                err => {
+                    let detail = describe_workspace_error(err)
+                    s.error_text = tr(
+                        platform_setup_ko(s),
+                        "Could not save your sharing choices. Check the profile folder and try again. $detail",
+                        "공유 설정을 저장하지 못했습니다. 프로필 폴더를 확인한 뒤 다시 시도하세요. $detail",
+                    )
+                    return .None
+                }
+            }
+        }
+    }
+    let w = try {
+        cutfac.desktop.finish_setup(mut s.profile, skip)?
+    } catch {
+        err => {
+            let detail = describe_workspace_error(err)
+            s.error_text = platform_setup_err_text(s, detail)
+            return .None
+        }
+    }
+    s.workspace_root = w.root.clone()
+    s.error_text = ""
+    .Some(w)
+}
+
+priv fn platform_setup_open(mut s: PlatformSetupState, skip: bool, mut cmds: ui.Cmds<PlatformSetupMsg>)
+    needs { std.sys.Fs, std.sys.Clock, cutfac.desktop.DesktopHost } {
+    if (s.profile.step == "empty" && !s.workspace_root.is_empty() && s.workspace_root == s.profile.workspace) ||
+        platform_setup_finish(mut s, skip) is .Some(_) {
+        s.done = true
+        cmds.quit()
+    }
+}
+
+priv fn on_setup(
+    mut s: PlatformSetupState,
+    move msg: PlatformSetupMsg,
+    mut cmds: ui.Cmds<PlatformSetupMsg>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if s.done { return }
+    if s.practice.open && !(msg is .Practice(_)) && !(msg is .PracticeTick) &&
+        !(msg is .SetLocale(_)) && !(msg is .Quit) {
+        return
+    }
+    match move msg {
+        .Quit => {
+            cmds.quit()
+        }
+        .Practice(action) => {
+            let step = platform_setup_step(s)
+            if step == "welcome" || step == "folder" {
+                let ko = platform_setup_ko(s)
+                s.error_text = ""
+                on_practice(mut s.practice, ko, move action)
+            }
+        }
+        .PracticeTick => practice_setup_copy(mut s, mut cmds)
+        .Skip => platform_setup_open(mut s, true, mut cmds)
+        .GetStarted => {
+            s.error_text = ""
+            s.profile.step = "agent"
+            platform_setup_persist(mut s)
+        }
+        .Next => platform_setup_next(mut s)
+        .Back => {
+            s.error_text = ""
+            let step = platform_setup_step(s)
+            let prev = match step {
+                "agent" => "welcome"
+                "make" => "agent"
+                "access" => "make"
+                "folder" => "access"
+                "empty" => "welcome"
+                _ => ""
+            }
+            if !prev.is_empty() {
+                s.profile.step = prev.clone()
+                platform_setup_persist(mut s)
+            }
+        }
+        .StartMaking => platform_setup_open(mut s, false, mut cmds)
+        .SetLocale(v) => {
+            if v == "ko" || v == "en" {
+                s.profile.locale = v
+                let now_ko = s.profile.locale == "ko"
+                if s.practice.open { practice_browse(mut s.practice, now_ko) }
+                if platform_save_profile(s.profile) {
+                    s.error_text = ""
+                } else {
+                    s.error_text = tr(now_ko, "Could not save the language choice.", "언어 선택을 저장하지 못했습니다.")
+                }
+            }
+        }
+        .PickAgent(v) => {
+            if v == "claude" || v == "codex" || v == "opencode" || v == "antigravity" {
+                s.profile.draft.agent = v
+                platform_setup_persist(mut s)
+            }
+        }
+        .PickPurpose(v) => {
+            if v == "promote" || v == "tips" || v == "brand" || v == "own" {
+                s.profile.draft.purpose = v
+                platform_setup_persist(mut s)
+            }
+        }
+        .TogglePlatform(v) => {
+            if v == "tiktok" || v == "shorts" || v == "reels" || v == "other" {
+                let next = platform_setup_toggle(s.profile.draft.platforms.clone(), v)
+                s.profile.draft.platforms = move next
+                platform_setup_persist(mut s)
+            }
+        }
+        .ToggleBriefSkipped => {
+            s.profile.draft.brief_skipped = !s.profile.draft.brief_skipped
+            platform_setup_persist(mut s)
+        }
+        .BodyChanged(v) => {
+            s.profile.draft.body = v
+            platform_setup_persist(mut s)
+        }
+        .SourceChanged(v) => {
+            s.source_input = v
+        }
+        .AddSource => {
+            let raw = s.source_input.clone()
+            platform_setup_add_source(mut s, raw)
+            s.source_input = ""
+            if s.error_text.is_empty() {
+                platform_setup_persist(mut s)
+            }
+        }
+        .ClearSources => {
+            s.profile.draft.sources = []
+            platform_setup_persist(mut s)
+        }
+        .ChooseFolder => {
+            let folder = cutfac.desktop.choose_folder()
+            if !folder.is_empty() {
+                if !s.profile.draft.sources.contains(folder) {
+                    s.profile.draft.sources.push(folder)
+                }
+                platform_setup_persist(mut s)
+            }
+        }
+        .TurnOnScreen => platform_setup_request_permission(mut s, "screen")
+        .TurnOnAccessibility => platform_setup_request_permission(mut s, "accessibility")
+        .CheckScreen => platform_setup_check_permission(mut s, "screen")
+        .CheckAccessibility => platform_setup_check_permission(mut s, "accessibility")
+        .RefreshPermissions => platform_setup_refresh_permissions(mut s)
+        .ShareErrors(share) => {
+            if s.sharing_available {
+                s.profile.draft.share_errors = .Some(share)
+                platform_setup_persist(mut s)
+            }
+        }
+        .ShareStats(share) => {
+            if s.sharing_available {
+                s.profile.draft.share_usage = .Some(share)
+                platform_setup_persist(mut s)
+            }
+        }
+    }
+}
+
+// ---- Drawing (dark neutrals + single gold action, 90x35pt window safe area) ----
+
+priv fn platform_setup_text_style(mut v: ui.View<PlatformSetupMsg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(size, face)
+        color: .Some(color)
+    })
+}
+
+priv fn platform_setup_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    move msg: Msg,
+    primary: bool,
+) {
+    let id = v.scope_id().child(key)
+    let gold = studio_gold()
+    let ink = ui.Color.from_rgb(0x111113u32, 1.0)
+    let text = studio_ink()
+    let st = if primary {
+        v.style(ui.Style {
+            font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
+            bg: .Some(gold)
+            hover_bg: .Some(ui.Color.over_srgb(gold, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.14))
+            pressed_bg: .Some(ui.Color.over_srgb(gold, ui.Color.from_rgb(0x000000u32, 1.0), 0.12))
+            color: .Some(ink)
+            hover_color: .Some(ink)
+            pressed_color: .Some(ink)
+            radius: 8.0
+            pad: ui.Insets.xy(14.0, 8.0)
+            focus_for: id
+        })
+    } else {
+        v.style(ui.Style {
+            font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.07))
+            pressed_bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.12))
+            color: .Some(text)
+            hover_color: .Some(text)
+            pressed_color: .Some(text)
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            hover_border: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.10))
+            pressed_border: .Some(gold)
+            radius: 8.0
+            pad: ui.Insets.xy(14.0, 8.0)
+            focus_for: id
+        })
+    }
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn platform_setup_field_spec(mut v: ui.View<PlatformSetupMsg>) -> ui.FieldSpec {
+    let surface = studio_surface()
+    let gold = studio_gold()
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        bg: .Some(surface)
+        hover_bg: .Some(surface)
+        pressed_bg: .Some(surface)
+        color: .Some(studio_ink())
+        hover_color: .Some(studio_ink())
+        pressed_color: .Some(studio_ink())
+        border_w: 1.0
+        border: .Some(studio_border())
+        hover_border: .Some(studio_subtle())
+        pressed_border: .Some(gold)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 34.0 }
+        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
+        style: st
+    }
+}
+
+priv fn platform_setup_marked(selected: bool, label: str) -> str {
+    if selected { "• $label" } else { label.clone() }
+}
+
+priv fn draw_setup_welcome(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
+    let ko = platform_setup_ko(s)
+    platform_setup_heading(mut v, "setup-welcome-title", tr(ko, "Welcome to Cutfac", "Cutfac에 오신 것을 환영합니다"))
+    platform_setup_para(
+        mut v,
+        "setup-welcome-body",
+        tr(
+            ko,
+            "Set up your first workspace or try editing a sample video. No agent starts during setup.",
+            "첫 작업공간을 설정하거나 샘플 영상을 편집해 보세요. 설정 중에는 에이전트가 실행되지 않습니다.",
+        ),
+    )
+    v.row("setup-welcome-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        platform_setup_button(
+            mut v,
+            "setup-get-started",
+            tr(ko, "Get started", "시작하기"),
+            PlatformSetupMsg.GetStarted,
+            true,
+        )
+        draw_practice(s.practice, ko, true, mut v, |move action| PlatformSetupMsg.Practice(move action))
+        platform_setup_button(
+            mut v,
+            "setup-skip-welcome",
+            tr(ko, "Skip to the editor", "편집기로 건너뛰기"),
+            PlatformSetupMsg.Skip,
+            false,
+        )
+    }
+}
+
+priv fn draw_setup_agent(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
+    let ko = platform_setup_ko(s)
+    platform_setup_heading(mut v, "setup-agent-title", tr(ko, "Which agent will you use?", "어떤 에이전트를 사용할까요?"))
+    platform_setup_para(
+        mut v,
+        "setup-agent-body",
+        tr(
+            ko,
+            "Pick the agent you plan to use. You can change this later. Cutfac does not install or sign in to an agent from this window.",
+            "사용할 에이전트를 고르세요. 나중에 바꿀 수 있습니다. 이 창에서 에이전트를 설치하거나 로그인하지 않습니다.",
+        ),
+    )
+    let options = ["claude", "codex", "opencode", "antigravity"]
+    let labels = ["Claude Code", "Codex", "OpenCode", "Antigravity"]
+    let i: u64 = 0
+    while i < 4u64 {
+        let id = options[i]
+        let selected = s.profile.draft.agent == id
+        let marked = platform_setup_marked(selected, labels[i])
+        let key = "setup-agent-${i}"
+        let msg = PlatformSetupMsg.PickAgent(id.clone())
+        platform_setup_button(mut v, key, marked, msg, false)
+        i += 1u64
+    }
+}
+
+priv fn draw_setup_make(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
+    let ko = platform_setup_ko(s)
+    platform_setup_heading(mut v, "setup-make-title", tr(ko, "What do you want to make?", "무엇을 만들고 싶으세요?"))
+    platform_setup_para(
+        mut v,
+        "setup-make-body",
+        tr(
+            ko,
+            "Answers become brief.md and the material in about.md. You can skip any question.",
+            "답변은 brief.md와 about.md의 자료가 됩니다. 어떤 질문이든 건너뛸 수 있습니다.",
+        ),
+    )
+    platform_setup_caption(mut v, "setup-purpose-cap", tr(ko, "Purpose", "목적"))
+    let pids = ["promote", "tips", "brand", "own"]
+    let plabels = [
+        tr(ko, "Promote my product or service", "내 제품이나 서비스 홍보"),
+        tr(ko, "Information and tips", "정보와 팁"),
+        tr(ko, "A personal brand", "개인 브랜드"),
+        tr(ko, "In my own words", "직접 설명"),
+    ]
+    let i: u64 = 0
+    while i < 4u64 {
+        let id = pids[i]
+        let selected = s.profile.draft.purpose == id
+        let label = platform_setup_marked(selected, plabels[i])
+        let key = "setup-purpose-${i}"
+        let msg = PlatformSetupMsg.PickPurpose(id.clone())
+        platform_setup_button(mut v, key, label, msg, false)
+        i += 1u64
+    }
+
+    platform_setup_caption(mut v, "setup-platforms-cap", tr(ko, "Platforms", "플랫폼"))
+    let fids = ["tiktok", "shorts", "reels", "other"]
+    let flabels = ["TikTok", "YouTube Shorts", "Instagram Reels", tr(ko, "Other", "기타")]
+    let j: u64 = 0
+    while j < 4u64 {
+        let id = fids[j]
+        let selected = s.profile.draft.platforms.contains(id)
+        let label = platform_setup_marked(selected, flabels[j])
+        let key = "setup-platform-${j}"
+        let msg = PlatformSetupMsg.TogglePlatform(id.clone())
+        platform_setup_button(mut v, key, label, msg, false)
+        j += 1u64
+    }
+
+    platform_setup_caption(mut v, "setup-body-cap", tr(ko, "Anything else", "그 밖의 내용"))
+    let body_spec = platform_setup_field_spec(mut v)
+    v.field(
+        "setup-body",
+        tr(ko, "Anything else", "그 밖의 내용"),
+        s.profile.draft.body.clone(),
+        body_spec,
+        |move value| PlatformSetupMsg.BodyChanged(value),
+    )
+
+    platform_setup_caption(mut v, "setup-sources-cap", tr(ko, "Your material (optional)", "자료 (선택)"))
+    platform_setup_para_small(
+        mut v,
+        "setup-sources-body",
+        tr(
+            ko,
+            "A website or a local folder helps Cutfac learn your material. Folders are read where they are, not copied.",
+            "웹사이트나 로컬 폴더는 Cutfac이 자료를 배우는 데 도움이 됩니다. 폴더는 복사하지 않고 원래 위치에서 읽습니다.",
+        ),
+    )
+    let src_spec = platform_setup_field_spec(mut v)
+    v.field(
+        "setup-source-input",
+        tr(ko, "Website or folder", "웹사이트 또는 폴더"),
+        s.source_input.clone(),
+        src_spec,
+        |move value| PlatformSetupMsg.SourceChanged(value),
+    )
+    v.row("setup-source-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        platform_setup_button(
+            mut v,
+            "setup-source-add",
+            tr(ko, "Add source", "자료 추가"),
+            PlatformSetupMsg.AddSource,
+            false,
+        )
+        platform_setup_button(
+            mut v,
+            "setup-source-folder",
+            tr(ko, "Choose folder…", "폴더 선택…"),
+            PlatformSetupMsg.ChooseFolder,
+            false,
+        )
+        if !s.profile.draft.sources.is_empty() {
+            platform_setup_button(
+                mut v,
+                "setup-source-clear",
+                tr(ko, "Clear sources", "자료 비우기"),
+                PlatformSetupMsg.ClearSources,
+                false,
+            )
+        }
+    }
+    if !s.profile.draft.sources.is_empty() {
+        let joined = std.text.join(s.profile.draft.sources, "\n")
+        platform_setup_para_small(mut v, "setup-sources-list", joined)
+    }
+
+    let skipped = s.profile.draft.brief_skipped
+    let skip_label = platform_setup_marked(skipped, tr(ko, "Skip brief details", "브리프 내용 건너뛰기"))
+    platform_setup_button(
+        mut v,
+        "setup-brief-skip",
+        skip_label,
+        PlatformSetupMsg.ToggleBriefSkipped,
+        false,
+    )
+}
+
+priv fn draw_setup_access(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
+    let ko = platform_setup_ko(s)
+    platform_setup_heading(mut v, "setup-access-title", tr(ko, "Permissions", "권한"))
+    platform_setup_para(
+        mut v,
+        "setup-access-body",
+        tr(
+            ko,
+            "Agents can record your screen and click or type in other apps when you ask them to. Nothing is requested until you press Turn on. You can skip this and turn them on later in System Settings.",
+            "에이전트는 요청할 때 화면을 녹화하고 다른 앱을 클릭하거나 입력할 수 있습니다. 켜기를 누르기 전에는 아무것도 요청하지 않습니다. 이 단계를 건너뛰고 나중에 시스템 설정에서 켤 수도 있습니다.",
+        ),
+    )
+    let screen_state = platform_setup_permission_label(ko, s.permission_screen)
+    v.row("setup-access-screen", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        platform_setup_caption(mut v, "setup-screen-cap", tr(ko, "Screen Recording", "화면 기록"))
+        platform_setup_caption(mut v, "setup-screen-state", screen_state)
+        platform_setup_button(
+            mut v,
+            "setup-screen-turn-on",
+            tr(ko, "Turn on", "켜기"),
+            PlatformSetupMsg.TurnOnScreen,
+            false,
+        )
+        platform_setup_button(
+            mut v,
+            "setup-screen-check",
+            tr(ko, "Check again", "다시 확인"),
+            PlatformSetupMsg.CheckScreen,
+            false,
+        )
+    }
+    let access_state = platform_setup_permission_label(ko, s.permission_accessibility)
+    v.row("setup-access-accessibility", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        platform_setup_caption(mut v, "setup-access-cap", tr(ko, "Accessibility", "손쉬운 사용"))
+        platform_setup_caption(mut v, "setup-access-state", access_state)
+        platform_setup_button(
+            mut v,
+            "setup-access-turn-on",
+            tr(ko, "Turn on", "켜기"),
+            PlatformSetupMsg.TurnOnAccessibility,
+            false,
+        )
+        platform_setup_button(
+            mut v,
+            "setup-access-check",
+            tr(ko, "Check again", "다시 확인"),
+            PlatformSetupMsg.CheckAccessibility,
+            false,
+        )
+    }
+}
+
+priv fn draw_setup_share_choice(
+    s: PlatformSetupState,
+    mut v: ui.View<PlatformSetupMsg>,
+    key: str,
+    label: str,
+    choice: Option<bool>,
+    move accept: PlatformSetupMsg,
+    move decline: PlatformSetupMsg,
+) {
+    let ko = platform_setup_ko(s)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        platform_setup_caption(mut v, "label", label)
+        let yes = platform_setup_marked(choice is .Some(true), tr(ko, "Share", "공유"))
+        let no = platform_setup_marked(choice is .Some(false), tr(ko, "Don't share", "공유 안 함"))
+        platform_setup_button(mut v, "share", yes, move accept, false)
+        platform_setup_button(mut v, "decline", no, move decline, false)
+    }
+}
+
+priv fn draw_setup_ready(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
+    let ko = platform_setup_ko(s)
+    platform_setup_heading(mut v, "setup-ready-title", tr(ko, "Ready to make your first video", "첫 영상을 만들 준비가 되었습니다"))
+    let ws = if !s.workspace_root.is_empty() {
+        s.workspace_root.clone()
+    } else {
+        s.profile.prepared.clone()
+    }
+    let location = if ws.is_empty() {
+        tr(ko, "The workspace will be created when you start.", "시작할 때 작업공간을 만듭니다.")
+    } else {
+        tr(ko, "Workspace: $ws", "작업공간: $ws")
+    }
+    platform_setup_para_small(mut v, "setup-ready-workspace", location)
+    if s.profile.step == "empty" { return }
+    draw_practice(s.practice, ko, false, mut v, |move action| PlatformSetupMsg.Practice(move action))
+    if s.sharing_available {
+        platform_setup_caption(mut v, "setup-sharing-cap", tr(ko, "Sharing (optional)", "공유 (선택)"))
+        platform_setup_para_small(
+            mut v,
+            "setup-sharing-body",
+            tr(
+                ko,
+                "Choose what to share. You can change your choices later under Desktop → Privacy.",
+                "공유할 항목을 선택하세요. 나중에 데스크톱 → 개인정보에서 변경할 수 있습니다.",
+            ),
+        )
+        draw_setup_share_choice(
+            s,
+            mut v,
+            "setup-share-errors",
+            tr(ko, "Error reports", "오류 보고서"),
+            s.profile.draft.share_errors,
+            PlatformSetupMsg.ShareErrors(true),
+            PlatformSetupMsg.ShareErrors(false),
+        )
+        draw_setup_share_choice(
+            s,
+            mut v,
+            "setup-share-stats",
+            tr(ko, "Usage statistics", "사용 통계"),
+            s.profile.draft.share_usage,
+            PlatformSetupMsg.ShareStats(true),
+            PlatformSetupMsg.ShareStats(false),
+        )
+    }
+}
+
+priv fn platform_setup_heading(mut v: ui.View<PlatformSetupMsg>, key: str, text: str) {
+    let st = platform_setup_text_style(mut v, studio_ink(), 19.0, ui.FACE_SEMIBOLD)
+    v.text(key, text, st)
+}
+
+priv fn platform_setup_caption(mut v: ui.View<PlatformSetupMsg>, key: str, text: str) {
+    let st = platform_setup_text_style(mut v, studio_muted(), 12.0, ui.FACE_MEDIUM)
+    v.text(key, text, st)
+}
+
+priv fn platform_setup_para(mut v: ui.View<PlatformSetupMsg>, key: str, text: str) {
+    let st = platform_setup_text_style(mut v, studio_ink(), 13.5, ui.FACE_REGULAR)
+    v.text(key, text, st)
+}
+
+priv fn platform_setup_para_small(mut v: ui.View<PlatformSetupMsg>, key: str, text: str) {
+    let st = platform_setup_text_style(mut v, studio_muted(), 12.5, ui.FACE_REGULAR)
+    v.text(key, text, st)
+}
+
+priv fn draw_setup(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
+    let ko = platform_setup_ko(s)
+    let root_st = v.style(ui.Style { bg: .Some(studio_bg()) })
+    let content_st = v.style(ui.Style { pad: ui.Insets.xy(24.0, 12.0) })
+    let step = platform_setup_step(s)
+
+    v.col("setup-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Reserve the top-left 90x35pt window safe area (traffic lights): keep the strip empty.
+        v.col("setup-safe-top", ui.Box { w: .Fill, h: .Fixed { pt: 35.0 } }, |mut v| { v.decorative() })
+        v.col("setup-content", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: content_st }) { mut v =>
+            v.row("setup-header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                platform_setup_caption(mut v, "setup-brand", "Cutfac Studio")
+                v.row("setup-header-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let en = platform_setup_marked(!ko, "English")
+                    platform_setup_button(
+                        mut v,
+                        "setup-lang-en",
+                        en,
+                        PlatformSetupMsg.SetLocale("en"),
+                        false,
+                    )
+                    let kr = platform_setup_marked(ko, "한국어")
+                    platform_setup_button(
+                        mut v,
+                        "setup-lang-ko",
+                        kr,
+                        PlatformSetupMsg.SetLocale("ko"),
+                        false,
+                    )
+                    if !s.practice.open && step != "welcome" && step != "empty" {
+                        platform_setup_button(
+                            mut v,
+                            "setup-skip-top",
+                            tr(ko, "Skip setup", "설정 건너뛰기"),
+                            PlatformSetupMsg.Skip,
+                            false,
+                        )
+                    }
+                }
+            }
+            if !s.error_text.is_empty() {
+                let err_st = platform_setup_text_style(mut v, studio_danger(), 12.5, ui.FACE_MEDIUM)
+                v.text("setup-error", s.error_text.clone(), err_st)
+            }
+            let body_key = if s.practice.open { "setup-practice" } else { "setup-body-$step" }
+            v.scroll(body_key, ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                if s.practice.open {
+                    v.key(.Escape, ui.Mods {}, PlatformSetupMsg.Practice(.Back))
+                    draw_practice(s.practice, ko, step == "welcome", mut v, |move action| PlatformSetupMsg.Practice(move action))
+                    return
+                }
+                match step {
+                    "welcome" => draw_setup_welcome(s, mut v)
+                    "agent" => draw_setup_agent(s, mut v)
+                    "make" => draw_setup_make(s, mut v)
+                    "access" => draw_setup_access(s, mut v)
+                    "folder" => draw_setup_ready(s, mut v)
+                    "empty" => draw_setup_ready(s, mut v)
+                    _ => draw_setup_welcome(s, mut v)
+                }
+            }
+            if step == "empty" {
+                platform_setup_button(mut v, "setup-open", tr(ko, "Open workspace", "작업공간 열기"), PlatformSetupMsg.StartMaking, true)
+            } else if !s.practice.open && step != "welcome" {
+                v.row("setup-footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    platform_setup_button(
+                        mut v,
+                        "setup-back",
+                        tr(ko, "Back", "이전"),
+                        PlatformSetupMsg.Back,
+                        false,
+                    )
+                    if step == "folder" {
+                        platform_setup_button(
+                            mut v,
+                            "setup-start",
+                            tr(ko, "Start making", "만들기 시작"),
+                            PlatformSetupMsg.StartMaking,
+                            true,
+                        )
+                    } else {
+                        platform_setup_button(
+                            mut v,
+                            "setup-next",
+                            tr(ko, "Next", "다음"),
+                            PlatformSetupMsg.Next,
+                            true,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_setup_error(s: PlatformSetupErrorState, mut v: ui.View<PlatformSetupErrorMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(studio_bg()), pad: ui.Insets.all(24.0) })
+    let msg_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(studio_ink())
+    })
+    v.col("setup-error-root", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: root_st }) { mut v =>
+        v.col("setup-error-safe", ui.Box { w: .Fill, h: .Fixed { pt: 35.0 } }, |mut v| { v.decorative() })
+        v.scroll("setup-error-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.text("setup-error-msg", s.message, msg_st)
+        }
+        platform_setup_button(mut v, "setup-error-quit", tr(s.ko, "Quit", "종료"), PlatformSetupErrorMsg.Quit, true)
+    }
+}
+
+priv fn on_setup_error(mut s: PlatformSetupErrorState, move msg: PlatformSetupErrorMsg, mut cmds: ui.Cmds<PlatformSetupErrorMsg>) {
+    let _ = s
+    match move msg {
+        .Quit => cmds.quit()
+    }
+}
+
+priv fn platform_run_error(ko: bool, message: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let code = ui.app.run(
+        "Cutfac Studio",
+        580.0,
+        240.0,
+        PlatformSetupErrorState { message: message.clone(), ko }
+        draw_setup_error,
+        on_setup_error,
+    )
+    if code != 0 { std.sys.Stdio.eprintln("Cutfac: $message") }
+    2u8
+}
+
+priv fn platform_setup_shell(s: PlatformSetupState, mut sh: ui.app.Shell<ui.app.Main, PlatformSetupMsg>) {
+    sh.window_with(ui.app.MAIN, app_title(), ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(780.0, 640.0)
+            min: .Some(ui.app.Size.new(620.0, 420.0))
+        }
+    })
+    sh.on_close(PlatformSetupMsg.Quit)
+    sh.on_quit(PlatformSetupMsg.Quit)
+    if s.practice.pending {
+        // Let the loading state paint before verifying the local sample payload.
+        sh.every("practice", std.time.millis(32), PlatformSetupMsg.PracticeTick)
+    }
+    if s.profile.step == "access" &&
+        ((!s.permission_screen.is_empty() && s.permission_screen != "authorized") ||
+        (!s.permission_accessibility.is_empty() && s.permission_accessibility != "authorized")) {
+        sh.every("access", std.time.millis(1500), PlatformSetupMsg.RefreshPermissions)
+    }
+}
+
+/// Hold a separate lease only until onboarding closes. The main studio owns its
+/// own lease across workspace switches.
+priv fn platform_run_setup(
+    move p: cutfac.desktop.Profile,
+) -> PlatformSetupOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost, cutfac.desktop.DesktopHost } {
+    let lock = try { cutfac.desktop.claim_instance(p)? } catch {
+        err => {
+            let detail = describe_workspace_error(err)
+            let ko = p.locale == "ko"
+            let _ = platform_run_error(ko, tr(ko,
+                "Could not open setup. Close any other Cutfac window and check the data folder. $detail",
+                "설정을 열지 못했습니다. 다른 Cutfac 창을 닫고 데이터 폴더를 확인하세요. $detail",
+            ))
+            return PlatformSetupOutcome { open_failed: true }
+        }
+    }
+    defer cutfac.desktop.release_instance(move lock)
+    let r = ui.app.Runner.open<ui.app.Main, PlatformSetupMsg>()
+    defer r.close()
+    r.set_idle_wait_ms(120)
+    let state = PlatformSetupState { profile: p }
+    if !state.profile.workspace.is_empty() {
+        // The saved folder exists but its configuration could not be opened.
+        state.profile.workspace = ""
+        state.profile.step = "folder"
+        state.error_text = tr(platform_setup_ko(state),
+            "Could not open your previous workspace. Check cutfac.yaml, or skip setup to open the default workspace.",
+            "이전 작업공간을 열 수 없습니다. cutfac.yaml을 확인하거나 설정을 건너뛰고 기본 작업공간을 여세요.",
+        )
+    }
+    let initial_step = platform_setup_step(state)
+    if initial_step == "folder" || initial_step == "empty" {
+        platform_setup_load_sharing(mut state)
+    }
+    loop {
+        let alive = r.next(
+            mut state,
+            platform_setup_shell,
+            |_win, st, mut v| draw_setup(st, mut v),
+            |mut st, move msg, mut cmds| on_setup(mut st, move msg, mut cmds),
+        )
+        if r.open_error_count() > 0 {
+            std.sys.Stdio.eprintln("Cutfac: could not open the setup window.")
+            return PlatformSetupOutcome { open_failed: true }
+        }
+        if !alive { break }
+    }
+    PlatformSetupOutcome {
+        done: state.done
+        profile: state.profile
+        workspace_root: state.workspace_root
+    }
+}
+
+priv fn platform_text_try_open(root: str) -> Option<cutfac.core.Workspace> needs { std.sys.Fs } {
+    if root.is_empty() || !root.starts_with("/") {
+        return .None
+    }
+    let opened = try cutfac.core.open_workspace(root)
+    opened.ok()
+}
+
+/// Native entry for bare `studio`, the app bundle and `--user-data-dir ABS`. Loads the explicit
+/// profile, reopens its workspace when valid, otherwise runs setup before any workspace window,
+/// then hands off to `launch_profile_studio` after setup finishes (explicit Finish or Skip).
+pub fn launch_desktop(
+    profile_dir: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative } {
+    // GURL events can arrive during first launch, before setup has a workspace.
+    // The studio consumes pending prompts; onboarding never submits them.
+    cutfac.desktop.install_app_links()
+    let profile = try {
+        cutfac.desktop.load_profile(profile_dir)?
+    } catch {
+        err => {
+            let detail = describe_workspace_error(err)
+            let ko = cutfac.desktop.preferred_locale() == "ko"
+            return platform_run_error(ko, tr(ko,
+                "Could not load the desktop profile. Check the data folder and reopen Cutfac. $detail",
+                "데스크톱 프로필을 불러오지 못했습니다. 데이터 폴더를 확인한 뒤 Cutfac을 다시 여세요. $detail",
+            ))
+        }
+    }
+    match platform_text_try_open(profile.workspace) {
+        .Some(ws) => return launch_profile_studio(ws, profile)
+        .None => ()
+    }
+
+    let outcome = platform_run_setup(profile)
+    if outcome.open_failed { return 2u8 }
+    if !outcome.done {
+        return 0u8
+    }
+
+    // Reload the profile after setup so the studio starts from persisted answers.
+    let ko = outcome.profile.locale == "ko"
+    let fresh = try { cutfac.desktop.load_profile(profile_dir)? } catch {
+        err => return platform_run_error(ko, tr(ko,
+            "Could not reload your profile. Check the data folder and reopen Cutfac. ${describe_workspace_error(err)}",
+            "프로필을 다시 불러오지 못했습니다. 데이터 폴더를 확인한 뒤 Cutfac을 다시 여세요. ${describe_workspace_error(err)}",
+        ))
+    }
+    let root = outcome.workspace_root
+    if fresh.workspace != root {
+        return platform_run_error(ko, tr(ko,
+            "The workspace changed during startup. Reopen Cutfac to load the current profile.",
+            "시작하는 동안 작업공간이 바뀌었습니다. Cutfac을 다시 열어 현재 프로필을 불러오세요.",
+        ))
+    }
+    // finish_setup saved #/new before the optional copy existed. Forward its
+    // exact returned ID to the studio's item-page resolver, never a guessed slug.
+    fresh.page = outcome.profile.page
+    match platform_text_try_open(root) {
+        .Some(ws) => launch_profile_studio(ws, fresh)
+        .None => {
+            platform_run_error(ko, tr(ko, "Could not open $root. Check the folder and reopen Cutfac.", "$root 작업공간을 열 수 없습니다. 폴더를 확인한 뒤 Cutfac을 다시 여세요."))
+        }
+    }
+}

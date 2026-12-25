@@ -1,0 +1,348 @@
+namespace cutfac.server
+
+priv const TAPI_MAX_BODY: u64 = 16384
+
+priv fn tapi_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tapi_api_path(path: str) -> str {
+    if path.len() > 1 && path.ends_with("/") {
+        return path[0..(path.len() - 1)].clone()
+    }
+    path.clone()
+}
+
+priv fn tapi_query_single(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let pairs = query.split("&")
+    let count: u64 = 0
+    let value = ""
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs[i].clone()
+        if !pair.is_empty() {
+            match query_value(pair, key) {
+                .Some(found) => {
+                    count += 1
+                    value = found
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    if count != 1 { return .None }
+    .Some(value)
+}
+
+priv fn tapi_integral_round(value: f64) -> Option<i64> {
+    if value < -9007199254740991.0 || value > 9007199254740991.0 { return .None }
+    if std.f64.trunc(value) != value { return .None }
+    .Some(value.to_i64())
+}
+
+priv fn tapi_empty(status: u16) -> HttpReply {
+    HttpReply {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        body: "",
+    }
+}
+
+priv fn tapi_json_reply(status: u16, body: str) -> HttpReply {
+    HttpReply {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: body.clone(),
+    }
+}
+
+priv fn tapi_status_for(err: cutfac.core.TrialError) -> u16 {
+    match err {
+        cutfac.core.TrialError.Invalid => 400
+        cutfac.core.TrialError.Missing => 404
+        cutfac.core.TrialError.Conflict => 409
+        cutfac.core.TrialError.Storage => 500
+    }
+}
+
+priv fn tapi_error_reply(err: cutfac.core.TrialError) -> HttpReply {
+    tapi_empty(tapi_status_for(err))
+}
+
+priv fn tapi_is_html(content_type: str) -> bool {
+    let lower = tapi_ascii_lower(content_type.trim())
+    let semi = std.text.find(lower, ";") ?? lower.len()
+    let media = lower[0..semi].trim()
+    media == "text/html"
+}
+
+priv fn tapi_decorate(reply: HttpReply) -> HttpReply {
+    let html = tapi_is_html(reply.content_type)
+    let existing = reply.extra_headers.clone()
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < existing.len() {
+        let (k, v) = existing[i].clone()
+        let name = tapi_ascii_lower(k.trim())
+        let managed = name == "cache-control" || name == "x-content-type-options" ||
+            name == "referrer-policy" || name == "content-security-policy"
+        if !managed {
+            out.push((move k, move v))
+        }
+        i += 1
+    }
+    out.push(("Cache-Control", "no-store"))
+    out.push(("X-Content-Type-Options", "nosniff"))
+    if html {
+        out.push(("Referrer-Policy", "same-origin"))
+    } else {
+        out.push(("Referrer-Policy", "no-referrer"))
+    }
+    if html {
+        out.push((
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; media-src data:; img-src data:",
+        ))
+    } else {
+        out.push((
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        ))
+    }
+    HttpReply {
+        status: reply.status,
+        content_type: reply.content_type.clone(),
+        body: reply.body.clone(),
+        body_bytes: reply.body_bytes.clone(),
+        extra_headers: out,
+        file_rel: reply.file_rel.clone(),
+        file_name: reply.file_name.clone(),
+    }
+}
+
+priv fn tapi_api_key(headers: Vec<(str, str)>) -> Option<str> {
+    let count: u64 = 0
+    let value = ""
+    let i: u64 = 0
+    while i < headers.len() {
+        let (k, v) = headers[i].clone()
+        if tapi_ascii_lower(k.trim()) == "x-request-key" {
+            count += 1
+            value = v
+        }
+        i += 1
+    }
+    if count != 1 { return .None }
+    if !cutfac.core.valid_trial_access(value) { return .None }
+    .Some(value)
+}
+
+priv fn tapi_parse_order(body: str) -> Option<cutfac.core.TrialOrder> {
+    try {
+        .Some(std.json.decode<cutfac.core.TrialOrder>(body)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn tapi_safe_round(value: view std.json.Value) -> Option<i64> {
+    if value.as_i64() is .Some(int_val) {
+        if int_val < -9007199254740991 || int_val > 9007199254740991 { return .None }
+        return .Some(int_val)
+    }
+    if value.as_f64() is .Some(float_val) {
+        if !std.f64.is_finite(float_val) { return .None }
+        if std.f64.trunc(float_val) != float_val { return .None }
+        if float_val < -9007199254740991.0 || float_val > 9007199254740991.0 { return .None }
+        return .Some(float_val.to_i64())
+    }
+    .None
+}
+
+priv fn tapi_parse_revision(body: str) -> Option<cutfac.core.TrialRevision> {
+    let root = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !root.is_object() { return .None }
+    let .Some(round_value) = root.get_view("round") else { return .None }
+    let .Some(round) = tapi_safe_round(round_value) else { return .None }
+    let .Some(message_value) = root.get_view("message") else { return .None }
+    let .Some(message) = message_value.as_str() else { return .None }
+    .Some(cutfac.core.TrialRevision { round, message })
+}
+
+priv fn tapi_handle_request(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(access) = tapi_api_key(headers) else {
+        return tapi_empty(400)
+    }
+    let .Some(order) = tapi_parse_order(body) else {
+        return tapi_empty(400)
+    }
+    try {
+        cutfac.core.trial_submit(ws, access, order)?
+    } catch {
+        err => return tapi_error_reply(err)
+    }
+    tapi_empty(204)
+}
+
+priv fn tapi_handle_status(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+) -> HttpReply needs { std.sys.Fs } {
+    let .Some(access) = tapi_api_key(headers) else {
+        return tapi_empty(400)
+    }
+    let status = try {
+        cutfac.core.trial_status(ws, access)?
+    } catch {
+        err => return tapi_error_reply(err)
+    }
+    tapi_json_reply(200, std.json.encode(status))
+}
+
+priv fn tapi_handle_revision(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(access) = tapi_api_key(headers) else {
+        return tapi_empty(400)
+    }
+    let .Some(revision) = tapi_parse_revision(body) else {
+        return tapi_empty(400)
+    }
+    try {
+        cutfac.core.trial_revise(ws, access, revision)?
+    } catch {
+        err => return tapi_error_reply(err)
+    }
+    tapi_empty(204)
+}
+
+priv fn tapi_handle_download(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+    query: str,
+) -> HttpReply needs { std.sys.Fs } {
+    let .Some(access) = tapi_api_key(headers) else {
+        return tapi_empty(400)
+    }
+    let .Some(round_raw) = tapi_query_single(query, "round") else {
+        return tapi_empty(400)
+    }
+    let .Some(name) = tapi_query_single(query, "name") else {
+        return tapi_empty(400)
+    }
+    if !cutfac.core.valid_trial_asset(name) {
+        return tapi_empty(400)
+    }
+    let round_value = try {
+        std.num.parse_f64(round_raw)?
+    } catch {
+        std.Malformed { .. } => return tapi_empty(400)
+    }
+    if !std.f64.is_finite(round_value) {
+        return tapi_empty(400)
+    }
+    let .Some(round) = tapi_integral_round(round_value) else {
+        return tapi_empty(404)
+    }
+    trial_download_reply(ws, access, round, name)
+}
+
+pub fn trial_download_reply(
+    ws: cutfac.core.Workspace,
+    access: str,
+    round: i64,
+    name: str,
+) -> HttpReply needs { std.sys.Fs } {
+    if !cutfac.core.valid_trial_access(access) || !cutfac.core.valid_trial_asset(name) {
+        return tapi_empty(400)
+    }
+    let rel = try {
+        cutfac.core.trial_file(ws, access, round, name)?
+    } catch {
+        err => return tapi_error_reply(err)
+    }
+    let checked = try {
+        ws.checked_path(rel)?
+    } catch {
+        cutfac.core.WorkspaceError.PathEscape { .. } => return tapi_empty(400)
+        cutfac.core.WorkspaceError.NotFound { .. } => return tapi_empty(404)
+        cutfac.core.WorkspaceError.Io { .. } => return tapi_empty(500)
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => return tapi_empty(500)
+    }
+    let _ = checked
+    let disposition = "attachment; filename=\"$name\""
+    HttpReply {
+        status: 200,
+        content_type: "application/octet-stream",
+        body: "",
+        file_rel: rel,
+        extra_headers: [("Content-Disposition", disposition)],
+    }
+}
+
+priv fn tapi_route_inner(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    if body.len() > TAPI_MAX_BODY {
+        return tapi_empty(413)
+    }
+    let (path, query) = split_target(target)
+    if method == "GET" && (path == "/" || path == "/try.html") {
+        return trial_browser(ws, method, path, headers, body)
+    }
+    if method == "POST" && path.starts_with("/try/") {
+        return trial_browser(ws, method, path, headers, body)
+    }
+    let api_path = tapi_api_path(path)
+    if method == "POST" && api_path == "/request" {
+        return tapi_handle_request(ws, headers, body)
+    }
+    if method == "GET" && api_path == "/status" {
+        return tapi_handle_status(ws, headers)
+    }
+    if method == "POST" && api_path == "/revision" {
+        return tapi_handle_revision(ws, headers, body)
+    }
+    if method == "GET" && api_path == "/download" {
+        return tapi_handle_download(ws, headers, query)
+    }
+    tapi_empty(404)
+}
+
+pub fn trial_route(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let reply = tapi_route_inner(ws, method, target, headers, body)
+    tapi_decorate(reply)
+}

@@ -1,0 +1,177 @@
+namespace cutfac.desktop
+
+/// Practice copies must go through the verified installer, never the regular
+/// item creator (which intentionally supports adopting existing folders).
+pub fn create_practice_item(
+    ws: cutfac.core.Workspace,
+    title: str,
+    id: str,
+    prepared: cutfac.core.PreparedSample,
+) -> (str, cutfac.core.ItemDoc)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, LicenseKit, QuotaKit }
+    fails { cutfac.core.WorkspaceError } {
+    practice_validate(title, id, prepared)?
+    let dir = desktop_data()
+    if dir.is_empty() {
+        let (item_id, doc, _) = practice_create_locked(ws, title, id, prepared, "", false, .None)?
+        return (item_id, doc)
+    }
+    let records = lock_records(dir)?
+    defer unlock_records(move records)
+    let settings = settings_text(dir)?
+    let paid = quota_paid_decision(settings, quota_now_ms(), released_at(), is_app_bundle())
+    let kept = quota_keychain_read()
+    let (item_id, doc, backup) = practice_create_locked(ws, title, id, prepared, dir, paid, kept)?
+    // Reconciliation is part of this update, never a write before installation.
+    if backup is .Some(lines) {
+        quota_keychain_write(lines)
+    }
+    (item_id, doc)
+}
+
+priv fn practice_validate(
+    title: str,
+    id: str,
+    prepared: cutfac.core.PreparedSample,
+) fails { cutfac.core.WorkspaceError } {
+    if (id != "bold" && id != "calm" && id != "playful") ||
+        !cutfac.core.prepared_sample_matches(prepared, id) {
+        fail .InvalidConfig { message: "Invalid practice sample" }
+    }
+    quota_validate_create(title, "", "sample-$id")?
+    for c in title.trim().chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029 {
+            fail .InvalidConfig { message: "Invalid practice title" }
+        }
+    }
+}
+
+priv struct PracticeItem {
+    id: str
+    dir: str
+    prefix: str
+    folder: std.sys.FileId
+}
+
+priv fn practice_claim(
+    ws: cutfac.core.Workspace,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+    count: QuotaCount,
+) -> PracticeItem needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let n = 1u64
+    while n <= 100000 {
+        let item_id = if n == 1 { "sample-$id" } else { "sample-$id-$n" }
+        n += 1
+        // The ledger spans all workspaces. A repeated wall-clock value must
+        // not silently coalesce two new videos under one id@created key.
+        if quota_counted(count, quota_item_key(item_id, doc.created)?) { continue }
+        let dir = cutfac.core.item_dir(ws, item_id)?
+        if !ws.claim_folder(dir)? { continue }
+        let .Some(folder) = ws.stat(dir)?.file_id() else {
+            fail .Io { message: "Could not identify the new practice folder" }
+        }
+        ws.mkdir("$dir/references")?
+        let prefix = ws.checked_path(dir)?
+        return PracticeItem { id: item_id, dir, prefix, folder }
+    }
+    fail .Io { message: "Could not reserve a practice item" }
+}
+
+priv fn practice_install(
+    ws: cutfac.core.Workspace,
+    item: PracticeItem,
+    raw: str,
+    prepared: cutfac.core.PreparedSample,
+    move lock: std.os.Fd,
+    journal: view std.sync.Mutex<Vec<PracticeFile>>,
+) needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    provide { PracticePublish(ws, item.dir, item.prefix, journal) } {
+        {
+            defer cutfac.core.unlock_edit(move lock)
+            if !ws.publish_new_text("${item.dir}/item.yaml", raw)? {
+                fail .Io { message: "The practice item already exists" }
+            }
+        }
+        // The installer takes its own edit lock. Never enter it under ours.
+        cutfac.core.install_sample_checked(ws, item.id, prepared, raw)?
+    }
+}
+
+/// The records lock is the reservation. No pending line is needed: the lock
+/// spans admission, installation and commit, and a failed installation must
+/// leave even a full ledger byte-for-byte unchanged. Source builds have no
+/// records directory and follow exactly the same workspace path.
+priv fn practice_create_locked(
+    ws: cutfac.core.Workspace,
+    title: str,
+    id: str,
+    prepared: cutfac.core.PreparedSample,
+    dir: str,
+    paid: bool,
+    kept: Option<Vec<str>>,
+) -> (str, cutfac.core.ItemDoc, Option<Vec<str>>)
+    needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    // Also guard the locked entry point, as with quota_create_locked. The
+    // public preflight rejects bad inputs before profile or keychain access.
+    practice_validate(title, id, prepared)?
+    let before = if dir.is_empty() { "" } else {
+        read_record(dir, QUOTA_VIDEOS_FILE, QUOTA_VIDEOS_BYTES)?
+    }
+    let merged = quota_merge_lines(before, kept)
+    let count = quota_parse(merged.lines)
+    let first = count.samples.len() == 0
+    if !dir.is_empty() {
+        if !first && !paid && quota_used(count) >= FREE_VIDEOS {
+            fail .InvalidConfig { message: QUOTA_LIMIT_MESSAGE }
+        }
+        if !quota_line_fits(before, QUOTA_MAX_LINE_BYTES) {
+            fail .Io { message: "Video count record is full" }
+        }
+    }
+    let now = cutfac.core.persistence_now_iso()
+    let raw = cutfac.core.format_item_yaml(cutfac.core.ItemDoc {
+        title: title.trim().clone(),
+        notes: cutfac.core.sample_notes(id),
+        created: now.clone(),
+        updated: now,
+    })
+    let doc = cutfac.core.parse_item_yaml(raw)?
+    let (item, lock) = {
+        let lock = ws.lock_edit()?
+        errdefer cutfac.core.unlock_edit(move lock)
+        let item = practice_claim(ws, id, doc, count)?
+        (item, move lock)
+    }
+    let journal = std.sync.Mutex.new<Vec<PracticeFile>>([])
+    let installed = try practice_install(ws, item, doc.raw_yaml, prepared, move lock, journal)
+    let files = std.sync.Mutex.into_inner(move journal)
+    let lock = ws.lock_edit()?
+    defer cutfac.core.unlock_edit(move lock)
+    errdefer practice_cleanup(ws, item, files)
+    if installed is .Err(error) { fail error }
+    if files.len() < 2 || files[0].rel != "${item.dir}/item.yaml" {
+        fail .Io { message: "Could not verify the installed practice files" }
+    }
+    for file in files {
+        if !practice_owns(ws, item, file)? {
+            fail .Io { message: "The practice item changed during installation" }
+        }
+    }
+    if dir.is_empty() { return (item.id, doc, .None) }
+    let key = quota_item_key(item.id, doc.created)?
+    let line = quota_line(quota_now_ms(), if first { "sample" } else { "made" }, key)
+    let after = quota_with_line(before, line)?
+    try {
+        write_record(dir, QUOTA_VIDEOS_FILE, after)?
+    } catch {
+        error => {
+            // write_record can report a directory flush failure *after*
+            // publishing the new name. Do not orphan a committed charge.
+            if read_record(dir, QUOTA_VIDEOS_FILE, QUOTA_VIDEOS_BYTES)? != after {
+                fail error
+            }
+        }
+    }
+    (item.id, doc, quota_next_copy(merged, line))
+}

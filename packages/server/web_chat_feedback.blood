@@ -1,0 +1,488 @@
+namespace cutfac.server
+
+priv fn chatx_feedback_index(doc: cutfac.core.ItemDoc, fid: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if doc.feedback[i].id == fid {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn chatx_variant_index(fb: cutfac.core.Feedback, label: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < fb.variants_saved.len() {
+        if fb.variants_saved[i].label == label { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn chatx_media_kind(path: str) -> str {
+    let lower = cutfac.core.fp_ascii_lower(path)
+    if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".webm") || lower.ends_with(".m4v") {
+        return "video"
+    }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp") || lower.ends_with(".gif") {
+        return "image"
+    }
+    if lower.ends_with(".wav") || lower.ends_with(".mp3") || lower.ends_with(".m4a") || lower.ends_with(".ogg") {
+        return "audio"
+    }
+    "other"
+}
+
+/// True only when a saved before snapshot exists for this request, so Restore is offered only
+/// when the core rollback can actually run.
+priv fn chatx_restore_available(
+    ws: cutfac.core.Workspace,
+    id: str,
+    fb: cutfac.core.Feedback,
+) -> bool needs { std.sys.Fs } {
+    if !chatx_segment_ok(fb.id) { return false }
+    let media = if !fb.variants_media.is_empty() { fb.variants_media.clone() } else { fb.media.clone() }
+    if media.is_empty() { return false }
+    let .Ok(idir) = try cutfac.core.item_dir(ws, id) else { return false }
+    let ext = cutfac.core.fp_ext_lower(media)
+    let before_rel = "$idir/edits/${fb.id}/before.$ext"
+    if ws.exists(before_rel) ?? false { return true }
+    let .Ok(root) = try std.json.Value.parse(fb.raw_json) else { return false }
+    let .Some(ctx) = root.get_view("context") else { return false }
+    let .Some(before) = ctx.get_view("before") else { return false }
+    let .Some(path) = before.as_str() else { return false }
+    if !chatx_item_rel_ok(path) { return false }
+    let candidate = if path.starts_with("$idir/") { path.clone() } else { "$idir/$path" }
+    ws.exists(candidate) ?? false
+}
+
+/// Workspace-relative preview/download URL for a saved variant, or "" when the path is
+/// outside the item folder, missing, or not something the file route allows. Saved variants
+/// store item-relative paths (`edits/<feedback>/variants/...`); older records may be
+/// workspace-relative (`<item dir>/history/variants/...`). Both are contained to the item.
+priv fn chatx_variant_url(ws: cutfac.core.Workspace, id: str, file: str) -> str needs { std.sys.Fs } {
+    if !chatx_item_rel_ok(file) { return "" }
+    let .Ok(idir) = try cutfac.core.item_dir(ws, id) else { return "" }
+    let rel = if file.starts_with("$idir/") { file.clone() } else { "$idir/$file" }
+    let exists = ws.exists(rel) ?? false
+    if !exists { return "" }
+    web_file(rel)
+}
+
+priv fn chatx_push_variant(
+    mut out: std.bytes.Bytes,
+    ws: cutfac.core.Workspace,
+    id: str,
+    ko: bool,
+    item_rev: str,
+    cur_media: str,
+    fb: cutfac.core.Feedback,
+    v: cutfac.core.Variant,
+) needs { std.sys.Fs } {
+    let url = chatx_variant_url(ws, id, v.file)
+    let kind = chatx_media_kind(v.file)
+    let picked = !fb.variants_picked.is_empty() && fb.variants_picked == v.label
+    out.push_str("<figure class=\"chatx-variant panel\"><div class=\"chatx-variant-media\">")
+    if url.is_empty() {
+        out.push_str("<span class=\"chatx-mut chatx-small\">")
+        out.push_str(web_h(web_t(ko, "Preview unavailable", "미리보기를 불러올 수 없음")))
+        out.push_str("</span>")
+    } else if kind == "video" {
+        out.push_str("<video controls preload=\"metadata\" playsinline src=\"")
+        out.push_str(web_h(url))
+        out.push_str("\"></video>")
+    } else if kind == "image" {
+        out.push_str("<img src=\"")
+        out.push_str(web_h(url))
+        out.push_str("\" alt=\"")
+        out.push_str(web_h(v.label))
+        out.push_str("\" loading=\"lazy\">")
+    } else if kind == "audio" {
+        out.push_str("<audio controls preload=\"metadata\" src=\"")
+        out.push_str(web_h(url))
+        out.push_str("\"></audio>")
+    } else {
+        out.push_str("<a class=\"button\" href=\"")
+        out.push_str(web_h(url))
+        out.push_str("\">")
+        out.push_str(web_h(web_t(ko, "Open file", "파일 열기")))
+        out.push_str("</a>")
+    }
+    out.push_str("</div><figcaption class=\"chatx-variant-cap chatx-stack\">")
+    out.push_str("<div class=\"chatx-meta\"><span class=\"chatx-variant-label\">")
+    out.push_str(web_h(v.label))
+    out.push_str("</span>")
+    if picked {
+        chatx_push_pill(mut out, "ok", web_t(ko, "Picked", "선택됨"))
+    }
+    out.push_str("</div>")
+    let meta = ""
+    if !v.saved_at.is_empty() {
+        let sl = web_t(ko, "Saved", "저장")
+        meta = "$sl ${v.saved_at}"
+    }
+    if !v.revision.is_empty() {
+        let rl = web_t(ko, "Revision", "리비전")
+        let short = chatx_clip(v.revision, 12)
+        if meta.is_empty() {
+            meta = "$rl $short"
+        } else {
+            meta = "$meta · $rl $short"
+        }
+    }
+    if !meta.is_empty() {
+        out.push_str("<span class=\"chatx-mut chatx-small\">")
+        out.push_str(web_h(meta))
+        out.push_str("</span>")
+    }
+    if !url.is_empty() && chatx_segment_ok(v.id) {
+        out.push_str(web_form("pick", id, ko))
+        out.push_str(web_hidden("feedback", fb.id))
+        out.push_str(web_hidden("label", v.label))
+        out.push_str(web_hidden("file", v.file))
+        out.push_str(web_hidden("variant_revision", v.revision))
+        out.push_str(web_hidden("revision", item_rev))
+        out.push_str(web_hidden("media", cur_media))
+        out.push_str("<button class=\"button\" type=\"submit\">")
+        out.push_str(web_h(web_t(ko, "Pick this version", "이 버전 선택")))
+        out.push_str("</button></form>")
+    }
+    out.push_str("</figcaption></figure>")
+}
+
+priv fn chatx_push_feedback(
+    mut out: std.bytes.Bytes,
+    ws: cutfac.core.Workspace,
+    id: str,
+    ko: bool,
+    item_rev: str,
+    cur_media: str,
+    fb: cutfac.core.Feedback,
+    idx: u64,
+) needs { std.sys.Fs } {
+    let num = idx + 1
+    out.push_str("<article class=\"chatx-fb chatx-stack\" aria-labelledby=\"chatx-fb-${idx}-num\">")
+    out.push_str("<div class=\"chatx-meta\"><div class=\"chatx-row\">")
+    out.push_str("<h4 class=\"chatx-num\" id=\"chatx-fb-${idx}-num\">#${num}</h4>")
+    if fb.is_open() {
+        chatx_push_pill(mut out, "gold", web_t(ko, "Open", "진행 중"))
+    } else {
+        chatx_push_pill(mut out, "ok", web_t(ko, "Resolved", "해결됨"))
+    }
+    if fb.decision == "approved" {
+        chatx_push_pill(mut out, "ok", web_t(ko, "Decision: keep", "결정: 유지"))
+    } else if fb.decision == "restored" {
+        chatx_push_pill(mut out, "mut", web_t(ko, "Decision: restore", "결정: 원본 복원"))
+    } else if !fb.decision.is_empty() {
+        chatx_push_pill(mut out, "mut", fb.decision)
+    }
+    if fb.variants_wanted > 1 {
+        chatx_push_pill(mut out, "mut", web_t(ko, "${fb.variants_wanted} versions requested", "${fb.variants_wanted}개 버전 요청"))
+    }
+    out.push_str("</div>")
+    if !fb.at.is_empty() {
+        out.push_str("<span class=\"chatx-when\">")
+        out.push_str(web_h(fb.at))
+        out.push_str("</span>")
+    }
+    out.push_str("</div>")
+
+    let any_chip = !fb.media.is_empty() || fb.timecode >= 0.0
+    match fb.r#region {
+        .Some(_) => { any_chip = true }
+        .None => {}
+    }
+    if any_chip {
+        out.push_str("<div class=\"chatx-row chatx-chips\">")
+        if !fb.media.is_empty() {
+            chatx_push_pill(mut out, "mut", fb.media)
+        }
+        if fb.timecode >= 0.0 {
+            let tlabel = ""
+            if fb.end > fb.timecode {
+                tlabel = web_t(ko, "${fb.timecode}s–${fb.end}s", "${fb.timecode}초–${fb.end}초")
+            } else {
+                tlabel = web_t(ko, "at ${fb.timecode}s", "${fb.timecode}초")
+            }
+            chatx_push_pill(mut out, "mut", tlabel)
+        }
+        match fb.r#region {
+            .Some(r) => {
+                let rlabel = web_t(ko, "box ${r.x},${r.y} ${r.w}×${r.h} at ${r.at}s", "영역 ${r.x},${r.y} ${r.w}×${r.h} @ ${r.at}초")
+                chatx_push_pill(mut out, "mut", rlabel)
+            }
+            .None => {}
+        }
+        out.push_str("</div>")
+    }
+
+    out.push_str("<div class=\"bubble chatx-msg\">")
+    out.push_str(web_h(fb.body))
+    out.push_str("</div>")
+
+    if !fb.resolution.is_empty() {
+        out.push_str("<p class=\"chatx-small\"><span class=\"chatx-mut\">")
+        out.push_str(web_h(web_t(ko, "Resolution", "해결 내용")))
+        out.push_str("</span> ")
+        out.push_str(web_h(chatx_clip(chatx_redact(fb.resolution), 1000)))
+        out.push_str("</p>")
+    }
+
+    if !fb.variants_saved.is_empty() {
+        out.push_str("<div class=\"chatx-stack\"><p class=\"chatx-sub\">")
+        out.push_str(web_h(web_t(ko, "Saved versions to compare", "비교할 저장 버전")))
+        out.push_str("</p><div class=\"cards chatx-cards\">")
+        let j: u64 = 0
+        while j < fb.variants_saved.len() {
+            let v = fb.variants_saved[j].clone()
+            chatx_push_variant(mut out, ws, id, ko, item_rev, cur_media, fb, v)
+            j += 1
+        }
+        out.push_str("</div></div>")
+    }
+
+    if fb.awaits_decision() {
+        let can_restore = chatx_restore_available(ws, id, fb)
+        let pending_variants = !fb.variants_saved.is_empty() && fb.variants_picked.is_empty()
+        out.push_str("<div class=\"chatx-stack\"><p class=\"chatx-sub\">")
+        out.push_str(web_h(web_t(ko, "Decision", "결정")))
+        out.push_str("</p>")
+        if pending_variants {
+            out.push_str("<p class=\"chatx-mut chatx-small\">")
+            out.push_str(web_h(web_t(ko, "Pick one of the saved versions before keeping the result.", "결과를 유지하려면 먼저 저장된 버전 중 하나를 선택하세요.")))
+            out.push_str("</p>")
+        } else {
+            out.push_str("<div class=\"chatx-row\">")
+            out.push_str(web_form("decide", id, ko))
+            out.push_str(web_hidden("feedback", fb.id))
+            out.push_str(web_hidden("decision", "approved"))
+            out.push_str(web_hidden("revision", item_rev))
+            out.push_str(web_hidden("media", cur_media))
+            out.push_str("<button class=\"button\" type=\"submit\">")
+            out.push_str(web_h(web_t(ko, "Keep result", "결과 유지")))
+            out.push_str("</button></form></div>")
+        }
+        if can_restore {
+            out.push_str(web_form("decide", id, ko))
+            out.push_str(web_hidden("feedback", fb.id))
+            out.push_str(web_hidden("decision", "restored"))
+            out.push_str(web_hidden("revision", item_rev))
+            out.push_str(web_hidden("media", cur_media))
+            out.push_str("<div class=\"chatx-row chatx-resolve\">")
+            chatx_checkbox(
+                mut out,
+                "chatx-restore-${idx}",
+                "restore",
+                web_t(ko, "I confirm rolling the clip back to this request's saved before version.", "이 요청에 저장된 이전 버전으로 클립을 되돌리는 데 동의합니다."),
+            )
+            out.push_str("<button class=\"danger\" type=\"submit\">")
+            out.push_str(web_h(web_t(ko, "Restore before", "이전 버전으로 복원")))
+            out.push_str("</button></div></form>")
+        }
+        let dec_note = ""
+        if can_restore {
+            dec_note = web_t(ko, "Picking a version is separate. Restore replaces the clip with the saved before version and needs the confirmation box.", "버전 선택은 별도입니다. 복원은 저장된 이전 버전으로 클립을 바꾸며 확인란이 필요합니다.")
+        } else {
+            dec_note = web_t(ko, "Picking a version is separate. No saved before version exists to restore for this request.", "버전 선택은 별도입니다. 이 요청에는 되돌릴 저장 이전 버전이 없습니다.")
+        }
+        out.push_str("<p class=\"chatx-mut chatx-small\">")
+        out.push_str(web_h(dec_note))
+        out.push_str("</p></div>")
+    }
+
+    if fb.is_open() {
+        out.push_str(web_form("resolve", id, ko))
+        out.push_str(web_hidden("feedback", fb.id))
+        out.push_str(web_hidden("revision", item_rev))
+        out.push_str(web_hidden("media", cur_media))
+        out.push_str("<div class=\"chatx-row chatx-resolve\">")
+        let rid = "chatx-resolution-${idx}"
+        out.push_str("<div class=\"chatx-field chatx-grow\"><label for=\"$rid\">")
+        out.push_str(web_h(web_t(ko, "Resolution note (optional)", "해결 메모(선택)")))
+        out.push_str("</label><input id=\"$rid\" name=\"resolution\" type=\"text\" maxlength=\"1000\" placeholder=\"")
+        out.push_str(web_h(web_t(ko, "Resolved in the web UI", "웹 UI에서 해결됨")))
+        out.push_str("\"></div><button class=\"button\" type=\"submit\">")
+        out.push_str(web_h(web_t(ko, "Mark resolved", "해결로 표시")))
+        out.push_str("</button></div></form>")
+    }
+    out.push_str("</article>")
+}
+
+priv fn chatx_post_resolve(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let fid = web_get(p, "feedback").trim().clone()
+    if !chatx_token_ok(fid) {
+        return web_error(ko, 400, "Choose a request first.", "먼저 요청을 선택하세요.")
+    }
+    let .Some(idx) = chatx_feedback_index(doc, fid) else {
+        return web_error(ko, 404, "That request was not found on this item.", "이 항목에서 요청을 찾을 수 없습니다.")
+    }
+    if !doc.feedback[idx].is_open() {
+        return web_error(ko, 409, "That request is already resolved. Reload to see its current state.", "이미 해결된 요청입니다. 새로고침해 현재 상태를 확인하세요.")
+    }
+    let rv = chatx_check_revision(doc, p)
+    if rv == 1 {
+        return web_error(ko, 400, "Reload the page before resolving: the item revision is missing.", "해결하기 전에 페이지를 새로 불러오세요. 항목 리비전이 없습니다.")
+    }
+    if rv != 0 {
+        return web_error(ko, 409, "This item changed since you loaded it. Reload and try again.", "항목이 변경되었습니다. 새로고침한 뒤 다시 시도하세요.")
+    }
+    let raw_res = web_get(p, "resolution").trim().clone()
+    let resolution = if raw_res.is_empty() { web_t(ko, "Resolved in the web UI", "웹 UI에서 해결됨") } else { raw_res.clone() }
+    if chatx_too_long(resolution, 1000) {
+        return web_error(ko, 400, "The resolution note is too long. Keep it under 1000 characters.", "해결 메모가 너무 깁니다. 1000자 이내로 입력하세요.")
+    }
+    let ok = try {
+        cutfac.core.resolve_feedback_checked(
+            ws, id, fid, resolution, .None, .None,
+            .Some(doc.created.clone()), .Some(web_get(p, "revision")),
+        )?
+    } catch {
+        err => return chatx_workspace_error(ko, err, "The request could not be resolved. Reload and try again.", "요청을 해결로 표시하지 못했습니다. 새로고침 후 다시 시도하세요.")
+    }
+    if !ok {
+        return web_error(ko, 404, "That request was not found on this item.", "이 항목에서 요청을 찾을 수 없습니다.")
+    }
+    chatx_redirect(ws, id, ko, p)
+}
+
+priv fn chatx_post_decide(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let fid = web_get(p, "feedback").trim().clone()
+    if !chatx_token_ok(fid) {
+        return web_error(ko, 400, "Choose a request first.", "먼저 요청을 선택하세요.")
+    }
+    let .Some(idx) = chatx_feedback_index(doc, fid) else {
+        return web_error(ko, 404, "That request was not found on this item.", "이 항목에서 요청을 찾을 수 없습니다.")
+    }
+    let fb = doc.feedback[idx].clone()
+    let decision = web_get(p, "decision").trim().clone()
+    if decision != "approved" && decision != "restored" {
+        return web_error(ko, 400, "Choose Keep result or Restore before.", "결과 유지 또는 이전 버전으로 복원 중에서 선택하세요.")
+    }
+    if !fb.awaits_decision() {
+        return web_error(ko, 409, "No result is awaiting a decision. Reload and check this request.", "결정을 기다리는 결과가 없습니다. 새로고침 후 요청을 확인하세요.")
+    }
+    let restoring = decision == "restored"
+    if !restoring && !fb.variants_saved.is_empty() && fb.variants_picked.is_empty() {
+        return web_error(ko, 409, "Pick one of the saved versions before keeping the result. Nothing was changed.", "결과를 유지하려면 먼저 저장된 버전 중 하나를 선택하세요. 변경된 내용은 없습니다.")
+    }
+    if restoring {
+        let confirm = web_get(p, "confirm")
+        if confirm.is_empty() {
+            return web_error(ko, 403, "Tick the restore confirmation before rolling the clip back.", "클립을 되돌리려면 복원 확인란을 선택하세요.")
+        }
+        if confirm != "restore" {
+            return web_error(ko, 400, "Confirm restore with confirm=restore.", "복원을 확인하려면 confirm=restore 값을 보내세요.")
+        }
+        if !chatx_restore_available(ws, id, fb) {
+            return web_error(ko, 409, "This request has no saved before version to restore. Nothing was changed.", "이 요청에는 되돌릴 저장 이전 버전이 없어 아무것도 변경되지 않았습니다.")
+        }
+    }
+    let rv = chatx_check_revision(doc, p)
+    if rv == 1 {
+        return web_error(ko, 400, "Reload the page before choosing a decision: the item revision is missing.", "결정을 선택하기 전에 페이지를 새로 불러오세요. 항목 리비전이 없습니다.")
+    }
+    if rv != 0 {
+        return web_error(ko, 409, "This item changed since you loaded it. Reload and try again.", "항목이 변경되었습니다. 새로고침한 뒤 다시 시도하세요.")
+    }
+    if web_admit(ws, id, ko) is .Some(err) { return err }
+    let ok = try {
+        cutfac.core.decide_feedback(ws, id, fid, decision)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => {
+            if restoring {
+                return web_error(ko, 409, "This request has no saved before version to restore. The clip was not changed.", "이 요청에는 되돌릴 저장 이전 버전이 없어 클립을 변경하지 않았습니다.")
+            }
+            return web_error(ko, 409, "The decision could not be saved. Reload and try again.", "결정을 저장하지 못했습니다. 새로고침 후 다시 시도하세요.")
+        }
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            if message.starts_with("STALE_REVISION") {
+                return web_error(ko, 409, "This item changed since you loaded it. Reload and try again.", "항목이 변경되었습니다. 새로고침한 뒤 다시 시도하세요.")
+            }
+            if restoring && (message.contains("no media version to roll back") || message.contains("no saved before version")) {
+                return web_error(ko, 409, "This request has no saved before version to restore. The clip was not changed.", "이 요청에는 되돌릴 저장 이전 버전이 없어 클립을 변경하지 않았습니다.")
+            }
+            if restoring {
+                return web_error(ko, 409, "The restore could not be completed. Nothing was changed. Reload and try again.", "복원을 완료하지 못했습니다. 아무것도 변경되지 않았습니다. 새로고침 후 다시 시도하세요.")
+            }
+            return web_error(ko, 409, "The decision could not be saved. Reload and try again.", "결정을 저장하지 못했습니다. 새로고침 후 다시 시도하세요.")
+        }
+        cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(ko, 400, "That path is not allowed.", "허용되지 않는 경로입니다."),
+        cutfac.core.WorkspaceError.Io { .. } => return web_error(ko, 409, "The decision could not be saved. Reload and try again.", "결정을 저장하지 못했습니다. 새로고침 후 다시 시도하세요."),
+    }
+    if !ok {
+        return web_error(ko, 409, "The decision could not be saved. Reload and try again.", "결정을 저장하지 못했습니다. 새로고침 후 다시 시도하세요.")
+    }
+    chatx_redirect(ws, id, ko, p)
+}
+
+priv fn chatx_post_pick(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let fid = web_get(p, "feedback").trim().clone()
+    let label = web_get(p, "label")
+    let file = web_get(p, "file")
+    if !chatx_token_ok(fid) || label.is_empty() || label.len() > 200 || file.is_empty() || file.len() > 400 {
+        return web_error(ko, 400, "Choose a saved version to keep.", "유지할 저장 버전을 선택하세요.")
+    }
+    let stale_item_en = "This item changed since you loaded it. Reload and compare the versions again."
+    let stale_item_kr = "항목이 변경되었습니다. 새로고침 후 버전을 다시 비교하세요."
+    let stale_var_en = "This version changed since you loaded it. Reload and compare the versions again."
+    let stale_var_kr = "버전이 변경되었습니다. 새로고침 후 버전을 다시 비교하세요."
+    let reload_en = "Reload the page before choosing a version."
+    let reload_kr = "버전을 선택하기 전에 페이지를 새로고침하세요."
+    let rv = chatx_check_revision(doc, p)
+    if rv == 1 || !web_has(p, "variant_revision") {
+        return web_error(ko, 400, reload_en, reload_kr)
+    }
+    if rv != 0 {
+        return web_error(ko, 409, stale_item_en, stale_item_kr)
+    }
+    let .Some(fidx) = chatx_feedback_index(doc, fid) else {
+        return web_error(ko, 409, stale_var_en, stale_var_kr)
+    }
+    let .Some(vidx) = chatx_variant_index(doc.feedback[fidx], label) else {
+        return web_error(ko, 409, stale_var_en, stale_var_kr)
+    }
+    let variant = doc.feedback[fidx].variants_saved[vidx].clone()
+    if !chatx_segment_ok(variant.id) || variant.file != file || web_get(p, "variant_revision") != variant.revision {
+        return web_error(ko, 409, stale_var_en, stale_var_kr)
+    }
+    if web_admit(ws, id, ko) is .Some(err) { return err }
+    // The rendered revision, label and file identify this saved take. Pass its
+    // immutable id into the locked lookup: re-saving a label creates a new id.
+    let _ = try {
+        cutfac.core.pick_variant(ws, id, fid, variant.id)?
+    } catch {
+        err => match err {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => {
+                if message.starts_with("STALE_REVISION") {
+                    return web_error(ko, 409, stale_item_en, stale_item_kr)
+                }
+                return web_error(ko, 409, "This version could not be kept. Reload and compare the versions again.", "이 버전을 유지하지 못했습니다. 새로고침 후 다시 비교하세요.")
+            }
+            cutfac.core.WorkspaceError.NotFound { .. } => return web_error(ko, 409, stale_var_en, stale_var_kr),
+            cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(ko, 400, "That path is not allowed.", "허용되지 않는 경로입니다."),
+            cutfac.core.WorkspaceError.Io { .. } => return web_error(ko, 409, "This version could not be kept. Reload and compare the versions again.", "이 버전을 유지하지 못했습니다. 새로고침 후 다시 비교하세요."),
+        }
+    }
+    chatx_redirect(ws, id, ko, p)
+}

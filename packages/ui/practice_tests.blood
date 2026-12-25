@@ -1,0 +1,140 @@
+namespace cutfac.ui
+
+// Drive real native controls through the headless scene. No launch, playback,
+// permission, account, or networking APIs run here.
+priv fn practice_activate(
+    mut scene: ui.Scene<PlatformSetupMsg>, mut window: ui.Window, mut s: PlatformSetupState, key: ui.Id,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_setup)
+    let .Some(r) = scene.rect_of(key) else { assert false; return }
+    assert r.w > 0.0 && r.h > 0.0
+    assert r.x >= 0.0 && r.x + r.w <= 620.0 && r.y >= 35.0 && r.y + r.h <= 420.0
+    let sent: Option<PlatformSetupMsg> = .None
+    scene.input_with(mut sent, ui.Input.Activate { id: key }, |_, mut v| draw_setup(s, mut v), |mut out, move msg, move cmds| {
+        assert out.is_none()
+        out = .Some(move msg)
+        move cmds
+    })
+    if move sent is .Some(msg) {
+        let cmds = ui.Cmds.new<PlatformSetupMsg>()
+        on_setup(mut s, move msg, mut cmds)
+    } else { assert false }
+}
+
+test "onboarding practice opens the chosen localized copy only after confirmation" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.Process.Test } {
+            // A native test executable must never enter the account-backed plan path.
+            assert !cutfac.desktop.is_app_bundle() && cutfac.desktop.desktop_data().is_empty()
+            let base = std.path.join(std.sys.Fs.resolve(".")?, "target")
+            std.sys.Fs.make_dir_all(base)?
+            let temp = std.test.TempDir.new_in(base, "cutfac-native-practice-")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let root = std.test.TempDir.path(temp)
+            let s = PlatformSetupState {
+                profile: cutfac.desktop.Profile { dir: "$root/profile", library: "$root/library", locale: "en" }
+            }
+            let scene = ui.Scene.open<PlatformSetupMsg>(256, 620.0, 420.0)
+            defer scene.close()
+            let window = ui.Window.headless(.Dark)
+            let content = ui.key("setup-root").child("setup-content")
+            let welcome = content.child("setup-body-welcome").child("setup-welcome-actions")
+            let picker = content.child("setup-practice")
+            practice_activate(mut scene, mut window, mut s, welcome.child("practice-browse"))
+            assert s.practice.error_text == ""
+            practice_activate(mut scene, mut window, mut s, picker.child("practice-playful"))
+            let lang = content.child("setup-header").child("setup-header-actions")
+            practice_activate(mut scene, mut window, mut s, lang.child("setup-lang-ko"))
+            let cmds = ui.Cmds.new<PlatformSetupMsg>()
+            // An old English control must not authorize a Korean copy after reloading.
+            on_setup(mut s, .Practice(.Create("playful", "en")), mut cmds)
+            on_setup(mut s, .PracticeTick, mut cmds)
+            assert !s.done && cutfac.desktop.list_workspaces(s.profile).is_empty()
+            practice_activate(mut scene, mut window, mut s, picker.child("practice-playful"))
+            practice_activate(mut scene, mut window, mut s, picker.child("practice-create"))
+            assert cutfac.desktop.list_workspaces(s.profile).is_empty()
+            on_setup(mut s, .PracticeTick, mut cmds)
+            on_setup(mut s, .PracticeTick, mut cmds)
+            assert s.done && s.error_text.is_empty()
+            let saved = cutfac.desktop.load_profile("$root/profile")?
+            let ws = cutfac.core.open_workspace(saved.workspace)?
+            let items = cutfac.core.list_items(ws)?
+            assert items.len() == 1 && items[0].title == "꾸준"
+            let id = items[0].id.clone()
+            assert s.profile.page == "#/item/$id"
+            let dir = cutfac.core.item_dir(ws, id)?
+            assert ws.read_text("$dir/src/copy.json")?.contains("홈 화면 위젯")
+            assert ws.stat("$dir/[9x16] playful.mp4")?.len > 0
+            assert cutfac.core.run_load(ws)?.items.is_empty()
+        }
+    }
+}
+
+test "onboarding without installed samples can cancel and continue without creating a workspace" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let s = PlatformSetupState {
+                profile: cutfac.desktop.Profile { dir: "/profile", library: "/library", locale: "ko" }
+            }
+            let cmds = ui.Cmds.new<PlatformSetupMsg>()
+            on_setup(mut s, .Practice(.Browse), mut cmds)
+            assert !s.practice.error_text.is_empty()
+            on_setup(mut s, .Practice(.Pick("bold", "ko")), mut cmds)
+            on_setup(mut s, .Practice(.Create("bold", "ko")), mut cmds)
+            on_setup(mut s, .PracticeTick, mut cmds)
+            assert !s.done && cutfac.desktop.list_workspaces(s.profile).is_empty()
+            on_setup(mut s, .Practice(.Back), mut cmds)
+            on_setup(mut s, .GetStarted, mut cmds)
+            assert cutfac.desktop.load_profile("/profile")?.step == "agent"
+        }
+    }
+}
+
+test "desktop practice selects the newly reserved copy without starting an existing queue" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.Process.Test } {
+            assert !cutfac.desktop.is_app_bundle() && cutfac.desktop.desktop_data().is_empty()
+            let base = std.path.join(std.sys.Fs.resolve(".")?, "target")
+            std.sys.Fs.make_dir_all(base)?
+            let temp = std.test.TempDir.new_in(base, "cutfac-panel-practice-")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let root = std.test.TempDir.path(temp)
+            let _ = cutfac.core.init_workspace("$root/studio", "Studio", "queue")?
+            let ws = cutfac.core.open_workspace("$root/studio")?
+            let (old, _) = cutfac.core.create_item_full(ws, "My video", "", "", "", "sample-calm", "")?
+            // Use the durable queue format without granting authority to run anything.
+            let jobs = cutfac.core.RunStore {
+                version: cutfac.core.RUN_STORE_VERSION, next_id: 1, next_order: 1,
+                items: [cutfac.core.RunItemState {
+                    item: old.clone(), runs: [cutfac.core.RunRecord {
+                        order: 1,
+                        input: cutfac.core.RunRequest { item: old.clone(), agent: .Codex, prompt: "Later" },
+                        run: cutfac.core.AgentRun {
+                            id: "waiting-copy", item: old.clone(), feedback: "", agent: "codex", status: "queued",
+                            session: "", reply: "", error: "", started_at: 0, ended_at: 0,
+                            pending_id: "", pending_kind: "", pending_text: "",
+                        },
+                    }],
+                }],
+            }
+            cutfac.core.run_save(ws, jobs)?
+            let s = build_initial_state(ws)
+            s.platform.profile = cutfac.desktop.Profile {
+                dir: "$root/profile", library: "$root/library", workspace: ws.root.clone(), step: "empty",
+            }
+            load_platform(ws, mut s)
+            on_platform(ws, mut s, .Open)
+            on_platform(ws, mut s, .Section(1u8))
+            on_platform(ws, mut s, .Practice(.Browse))
+            assert s.platform.practice.error_text == ""
+            on_platform(ws, mut s, .Practice(.Pick("calm", "en")))
+            on_platform(ws, mut s, .Practice(.Create("calm", "en")))
+            assert pump_platform(ws, mut s)
+            assert !s.platform.open && s.active_tab == .Editor
+            assert s.selected_id() == "sample-calm-2" && s.media == "[9x16] calm.mp4"
+            assert !s.playing && !s.chat.active && s.chat.authorized_runs.is_empty()
+            assert cutfac.core.run_load(ws)? == jobs
+        }
+    }
+}

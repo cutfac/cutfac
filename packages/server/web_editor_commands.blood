@@ -1,0 +1,378 @@
+namespace cutfac.server
+
+// Keep the submitted expectations separate from any later reads. The router
+// already holds the run fence, and each core mutation takes its own edit lock.
+priv struct EdtHistoryForm {
+    id: str
+    dir: str
+    media: str
+    owner: str
+    revision: str
+    film: str
+}
+
+/// Handle editor POST actions: snapshot, restore, undo, redo.
+pub fn web_editor_post(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let action = web_get(p, "action")
+    let id = web_get(p, "id")
+    if id.is_empty() {
+        return web_error(ko, 400, "Missing item id.", "항목 ID가 없습니다.")
+    }
+    let .Some(dir) = edt_item_dir(ws, id) else {
+        return web_error(ko, 400, "Invalid item id.", "잘못된 항목 ID입니다.")
+    }
+    let .Some(doc) = edt_get_item(ws, id) else {
+        return web_error(ko, 404, "Item not found. It may have been removed.", "항목을 찾을 수 없습니다. 삭제되었을 수 있습니다.")
+    }
+    let travel = action == "undo" || action == "redo"
+    let media = web_get(p, "media")
+    if action == "snapshot" {
+        if media.is_empty() || !web_media(ws, id).contains(media) {
+            return web_error(ko, 400, "Choose a media file from this item.", "이 항목의 미디어 파일을 선택하세요.")
+        }
+        let label = web_get(p, "label").trim()
+        if label.is_empty() {
+            return web_error(ko, 400, "Enter a snapshot label.", "스냅샷 이름을 입력하세요.")
+        }
+        if !edt_single_line(label) || edt_chars(label) > 200 {
+            return web_error(ko, 400, "Snapshot label must be one line of 200 characters or fewer.", "스냅샷 이름은 한 줄에 200자 이하여야 합니다.")
+        }
+    } else if action == "restore" {
+        if !edt_version_input_ok(web_get(p, "version")) {
+            return web_error(ko, 400, "Choose a version to restore.", "복원할 버전을 선택하세요.")
+        }
+        let confirm = web_get(p, "confirm")
+        if confirm.is_empty() {
+            return web_error(ko, 403, "Confirm that you want to restore this version.", "이 버전으로 복원하려면 확인에 체크하세요.")
+        }
+        if confirm != "restore" {
+            return web_error(ko, 400, "Invalid restore confirmation.", "잘못된 복원 확인 값입니다.")
+        }
+    } else if !travel {
+        return web_error(ko, 400, "Unknown editor action.", "알 수 없는 편집 작업입니다.")
+    }
+    if edt_token_missing(ko, p, travel) is .Some(err) { return err }
+    let form = EdtHistoryForm {
+        id, dir, media,
+        owner: web_get(p, "owner"),
+        revision: web_get(p, "revision"),
+        film: web_get(p, "film"),
+    }
+    if edt_token_error(ws, ko, form, doc.created) is .Some(err) { return err }
+    let .Some(hist) = edt_load_history(ws, form.id) else {
+        return web_error(ko, 409, "History changed or could not be read. Reload the item and try again.", "기록이 바뀌었거나 읽을 수 없습니다. 항목을 다시 불러온 뒤 시도하세요.")
+    }
+    if action == "snapshot" {
+        return edt_post_snapshot(ws, ko, form, hist, web_get(p, "label").trim())
+    }
+    if action == "restore" {
+        return edt_post_restore(ws, ko, form, hist, web_get(p, "version"))
+    }
+    edt_post_travel(ws, ko, form, hist, web_get(p, "entry"), action == "undo")
+}
+
+priv fn edt_ws_fail(ko: bool, err: cutfac.core.WorkspaceError, en: str, kr: str) -> HttpReply {
+    match err {
+        cutfac.core.WorkspaceError.NotFound { .. } => web_error(ko, 404, "Item or media not found.", "항목 또는 미디어를 찾을 수 없습니다."),
+        cutfac.core.WorkspaceError.PathEscape { .. } => web_error(ko, 400, "Invalid path.", "잘못된 경로입니다."),
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            if message.starts_with("STALE_REVISION:") {
+                return web_error(ko, 409, "This item changed during the edit. Reload the item and try again.", "편집 중 항목이 바뀌었습니다. 항목을 다시 불러온 뒤 시도하세요.")
+            }
+            web_error(ko, 409, en, kr)
+        }
+        cutfac.core.WorkspaceError.Io { .. } => web_error(ko, 500, en, kr),
+    }
+}
+
+// A restore can capture outside edits before checking its landing snapshot.
+// Only travel needs a byte comparison: core otherwise saves the outside edit
+// before refusing the stale step, which would mutate history on rejection.
+priv fn edt_snapshot_ready(ws: cutfac.core.Workspace, dir: str, v: cutfac.core.HistoryVersion, require_match: bool) -> bool needs { std.sys.Fs } {
+    try {
+        let rel = "${dir}/${v.media}"
+        if require_match && ws.stat(rel)?.len != ws.stat(v.snapshot_path)?.len { return false }
+        let saved = ws.read_bytes(v.snapshot_path)?
+        let i: u64 = 0
+        while i < saved.len() {
+            let b = saved[i]
+            if b == 123 || b == 91 { return false }
+            if b != 32 && b != 9 && b != 10 && b != 13 { break }
+            i += 1
+        }
+        if !require_match { return true }
+        ws.read_bytes(rel)? == saved
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn edt_head_ok(ws: cutfac.core.Workspace, dir: str, v: cutfac.core.HistoryVersion, travel: bool) -> bool needs { std.sys.Fs } {
+    if !edt_media_path_ok(ws, dir, v.media) || !edt_snapshot_admissible(dir, v) || edt_snapshot_missing(ws, v) {
+        return false
+    }
+    // During restore, core checks every extant head inside its edit lock. It
+    // skips missing live files, so check their saved copies here as well.
+    if !travel && edt_regular(ws, "${dir}/${v.media}") { return true }
+    edt_snapshot_ready(ws, dir, v, travel)
+}
+
+// Core may capture outside edits on *any* head before it selects the undo/redo entry.
+// Refuse travel if that would change the requested entry. Restore explicitly permits edits.
+priv fn edt_heads_ok(ws: cutfac.core.Workspace, dir: str, hist: cutfac.core.HistoryDoc, travel: bool) -> bool needs { std.sys.Fs } {
+    if hist.legacy && hist.entries.is_empty() {
+        let seen = Set.new<str>()
+        let i = hist.cursor
+        while i > 0 {
+            i -= 1
+            let v = hist.versions[i].clone()
+            if !seen.contains(v.media) {
+                let _ = seen.insert(v.media.clone())
+                if !edt_head_ok(ws, dir, v, travel) { return false }
+            }
+        }
+        return true
+    }
+    let keys = hist.heads.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let media = keys[i].clone()
+        let .Some(v) = edt_find_version(hist, edt_head_version(hist, media)) else { return false }
+        if v.media != media || !edt_head_ok(ws, dir, v, travel) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn edt_token_error(
+    ws: cutfac.core.Workspace,
+    ko: bool,
+    form: EdtHistoryForm,
+    owner: str,
+) -> Option<HttpReply> needs { std.sys.Fs } {
+    if form.owner != owner {
+        return .Some(web_error(ko, 409, "This video changed since the form was loaded. Reload the item and try again.", "양식을 불러온 뒤 영상이 바뀌었습니다. 항목을 다시 불러온 뒤 시도하세요."))
+    }
+    if form.revision != edt_history_rev(ws, form.id) {
+        return .Some(web_error(ko, 409, "History changed since this page was loaded. Reload the item and try again.", "페이지를 불러온 뒤 기록이 바뀌었습니다. 항목을 다시 불러온 뒤 시도하세요."))
+    }
+    if form.film.is_empty() || form.film != edt_film_token(ws, form.id) {
+        return .Some(web_error(ko, 409, "The film changed since this form was loaded. Reload the item and try again.", "양식을 불러온 뒤 필름이 바뀌었습니다. 항목을 다시 불러온 뒤 시도하세요."))
+    }
+    .None
+}
+
+priv fn edt_token_missing(ko: bool, p: Vec<(str, str)>, need_entry: bool) -> Option<HttpReply> {
+    if !web_has(p, "owner") {
+        return .Some(web_error(ko, 400, "This form is missing its video owner token. Reload the item and try again.", "양식에 영상 소유자 토큰이 없습니다. 항목을 다시 불러온 뒤 시도하세요."))
+    }
+    if !web_has(p, "film") {
+        return .Some(web_error(ko, 400, "This form is missing its film token. Reload the item and try again.", "양식에 필름 토큰이 없습니다. 항목을 다시 불러온 뒤 시도하세요."))
+    }
+    if web_get(p, "revision").is_empty() {
+        return .Some(web_error(ko, 400, "Missing history revision. Reload the item and try again.", "기록 리비전이 없습니다. 항목을 다시 불러온 뒤 시도하세요."))
+    }
+    if need_entry && !web_has(p, "entry") {
+        return .Some(web_error(ko, 400, "This form is missing its expected history entry. Reload the item and try again.", "양식에 예상 기록 항목이 없습니다. 항목을 다시 불러온 뒤 시도하세요."))
+    }
+    .None
+}
+
+priv fn edt_entry_problem(
+    ws: cutfac.core.Workspace,
+    dir: str,
+    hist: cutfac.core.HistoryDoc,
+    e: cutfac.core.HistoryEntry,
+    undo: bool,
+) -> Option<(u16, str, str)> needs { std.sys.Fs } {
+    if e.kind == "details" {
+        return .None
+    }
+    if e.kind != "media" {
+        return .Some((409, "This history change cannot be undone here. Use the Plan or Film tab for composition changes.", "이 기록 변경은 여기서 실행 취소할 수 없습니다. 구성 변경은 기획 또는 필름 탭에서 처리하세요."))
+    }
+    if !edt_media_path_ok(ws, dir, e.media) {
+        return .Some((400, "This history change does not name an allowed media file.", "이 기록 변경은 허용된 미디어 파일을 가리키지 않습니다."))
+    }
+    let landing_id = if undo { e.from.clone() } else { e.to.clone() }
+    let source_id = if undo { e.to.clone() } else { e.from.clone() }
+    let .Some(source) = edt_find_version(hist, source_id) else {
+        return .Some((409, "The source version is missing.", "원본 버전을 찾을 수 없습니다."))
+    }
+    if source.media != e.media || edt_head_version(hist, e.media) != source_id ||
+        !edt_snapshot_admissible(dir, source) || edt_snapshot_missing(ws, source) {
+        return .Some((409, "The recorded media no longer matches this change. Reload history.", "기록된 미디어가 이 변경과 일치하지 않습니다. 기록을 다시 불러오세요."))
+    }
+    if landing_id.is_empty() {
+        return .Some((409, "This history change has no saved landing version.", "이 기록 변경에는 저장된 도착 버전이 없습니다."))
+    }
+    let .Some(landing) = edt_find_version(hist, landing_id) else {
+        return .Some((404, "The version for this history change is missing. Reload the item.", "이 기록 변경의 버전을 찾을 수 없습니다. 항목을 다시 불러오세요."))
+    }
+    if !landing.revision.is_empty() {
+        return .Some((409, "This change belongs to a composition revision. Use the Film tab instead.", "이 변경은 구성 리비전에 속합니다. 대신 필름 탭을 사용하세요."))
+    }
+    if landing.media != e.media {
+        return .Some((400, "This history change points at a different media file.", "이 기록 변경은 다른 미디어 파일을 가리킵니다."))
+    }
+    if !edt_snapshot_admissible(dir, landing) {
+        return .Some((400, "This history change points at a snapshot this editor cannot use.", "이 기록 변경은 이 편집기에서 사용할 수 없는 스냅샷을 가리킵니다."))
+    }
+    if edt_snapshot_missing(ws, landing) {
+        return .Some((404, "The saved snapshot for this change is missing.", "이 변경의 저장된 스냅샷을 찾을 수 없습니다."))
+    }
+    .None
+}
+
+priv fn edt_preflight(
+    ws: cutfac.core.Workspace, ko: bool, form: EdtHistoryForm, hist: cutfac.core.HistoryDoc, travel: bool,
+) -> Option<HttpReply> needs { std.sys.Fs, WebAdmission } {
+    if !edt_heads_ok(ws, form.dir, hist, travel) {
+        return .Some(web_error(ko, 409, "Media or snapshots changed. Check the files and save outside edits before trying again.", "미디어 또는 스냅샷이 바뀌었습니다. 파일을 확인하고 외부 변경 사항을 저장한 뒤 다시 시도하세요."))
+    }
+    web_admit(ws, form.id, ko)
+}
+
+priv fn edt_post_snapshot(
+    ws: cutfac.core.Workspace, ko: bool, form: EdtHistoryForm, hist: cutfac.core.HistoryDoc, label: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    // Recording compares only the selected main-history head. It is allowed
+    // to differ from the live media, and does not capture other outside edits.
+    if !hist.legacy && hist.heads.lookup(form.media) is .Some(head) {
+        let .Some(v) = edt_find_version(hist, head.version) else {
+            return web_error(ko, 409, "The source version is missing.", "원본 버전을 찾을 수 없습니다.")
+        }
+        if v.media != form.media || !edt_snapshot_admissible(form.dir, v) || edt_snapshot_missing(ws, v) ||
+            !edt_snapshot_ready(ws, form.dir, v, false) {
+            return web_error(ko, 409, "Check the recorded snapshot and try again.", "기록된 스냅샷을 확인한 뒤 다시 시도하세요.")
+        }
+    }
+    if web_admit(ws, form.id, ko) is .Some(err) { return err }
+    // The legacy-preserving snapshot API owns the edit lock but does not take
+    // expectations. Recheck after admission, immediately before handing off.
+    let .Some(current) = edt_get_item(ws, form.id) else {
+        return web_error(ko, 404, "Item not found.", "항목을 찾을 수 없습니다.")
+    }
+    if !edt_regular(ws, "${form.dir}/${form.media}") {
+        return web_error(ko, 409, "The selected media is no longer available. Reload the item.", "선택한 미디어를 더 이상 사용할 수 없습니다. 항목을 다시 불러오세요.")
+    }
+    if edt_token_error(ws, ko, form, current.created) is .Some(err) { return err }
+    let _ = try {
+        cutfac.core.record_media_snapshot(ws, form.id, form.media, label, "")?
+    } catch {
+        err => return edt_ws_fail(ko, err, "Could not save the snapshot. Check the workspace and try again.", "스냅샷을 저장하지 못했습니다. 작업 공간을 확인한 뒤 다시 시도하세요.")
+    }
+    web_redirect(edt_url(form.id, ko, "history", form.media, EdtRange {}))
+}
+
+priv fn edt_post_restore(
+    ws: cutfac.core.Workspace, ko: bool, form: EdtHistoryForm, hist: cutfac.core.HistoryDoc, version: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let .Some(picked) = edt_find_version(hist, version) else {
+        return web_error(ko, 404, "That version is no longer in the history. Reload the item.", "해당 버전이 기록에 더 이상 없습니다. 항목을 다시 불러오세요.")
+    }
+    if !picked.revision.is_empty() {
+        return web_error(ko, 409, "This version belongs to a composition revision. Restore it from the Film tab.", "이 버전은 구성 리비전에 속합니다. 필름 탭에서 복원하세요.")
+    }
+    if !edt_snapshot_admissible(form.dir, picked) || !edt_media_path_ok(ws, form.dir, picked.media) {
+        return web_error(ko, 400, "That saved version is not an allowed media snapshot for this item.", "해당 저장 버전은 이 항목의 허용된 미디어 스냅샷이 아닙니다.")
+    }
+    if edt_snapshot_missing(ws, picked) || !edt_snapshot_ready(ws, form.dir, picked, false) {
+        return web_error(ko, 404, "The saved snapshot file for that version is missing.", "해당 버전의 저장된 스냅샷 파일이 없습니다.")
+    }
+    if edt_preflight(ws, ko, form, hist, false) is .Some(err) { return err }
+    let restored = try {
+        cutfac.core.restore_version_checked(ws, form.id, version,
+            .Some(form.owner.clone()), .Some(form.revision.clone()), .Some(form.film.clone()))?
+    } catch {
+        err => return edt_ws_fail(ko, err, "Could not restore this version. Check the workspace and try again.", "이 버전을 복원하지 못했습니다. 작업 공간을 확인한 뒤 다시 시도하세요.")
+    }
+    // Restoring an already-current head is a core no-op, including when the
+    // live file has gone missing. Don't report that case as a successful copy.
+    if !edt_regular(ws, "${form.dir}/${picked.media}") {
+        return web_error(ko, 409, "The media was not restored. Download the snapshot to recover the file.", "미디어가 복원되지 않았습니다. 스냅샷을 다운로드해 파일을 복구하세요.")
+    }
+    let media = edt_redirect_media(web_media(ws, form.id), restored.media, form.media)
+    web_redirect(edt_url(form.id, ko, "history", media, EdtRange {}))
+}
+
+priv fn edt_post_travel(
+    ws: cutfac.core.Workspace, ko: bool, form: EdtHistoryForm, hist: cutfac.core.HistoryDoc, entry: str, undo: bool,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let (expected, index) = edt_step(hist, undo)
+    if expected.is_empty() || entry != expected {
+        return web_error(ko, 409, "History changed since this page was loaded. Reload the item and try again.", "페이지를 불러온 뒤 기록이 바뀌었습니다. 항목을 다시 불러온 뒤 시도하세요.")
+    }
+    if hist.legacy {
+        let target = hist.versions[index].clone()
+        if !target.revision.is_empty() {
+            return web_error(ko, 409, "This change belongs to a composition revision. Use the Film tab instead.", "이 변경은 구성 리비전에 속합니다. 대신 필름 탭을 사용하세요.")
+        }
+        if !edt_snapshot_admissible(form.dir, target) || !edt_media_path_ok(ws, form.dir, target.media) {
+            return web_error(ko, 400, "This saved version is not an allowed media snapshot for this item.", "이 저장 버전은 이 항목의 허용된 미디어 스냅샷이 아닙니다.")
+        }
+        if edt_snapshot_missing(ws, target) {
+            return web_error(ko, 404, "The saved snapshot for this change is missing.", "이 변경의 저장된 스냅샷을 찾을 수 없습니다.")
+        }
+    } else if edt_entry_problem(ws, form.dir, hist, hist.entries[index], undo) is .Some(prob) {
+        let (status, en, kr) = prob
+        return web_error(ko, status, en, kr)
+    }
+    if edt_preflight(ws, ko, form, hist, true) is .Some(err) { return err }
+    let picked_version: Option<cutfac.core.HistoryVersion> = try {
+        let owner: Option<str> = .Some(form.owner.clone())
+        let history: Option<str> = .Some(form.revision.clone())
+        let film: Option<str> = .Some(form.film.clone())
+        let step: Option<str> = .Some(entry.clone())
+        if undo {
+            cutfac.core.undo_media_checked(ws, form.id, owner, history, film, step)?
+        } else {
+            cutfac.core.redo_media_checked(ws, form.id, owner, history, film, step)?
+        }
+    } catch {
+        err => return edt_ws_fail(ko, err, "Could not update the item history. Check the workspace and try again.", "항목 기록을 변경하지 못했습니다. 작업 공간을 확인한 뒤 다시 시도하세요.")
+    }
+    let .Some(version) = picked_version else {
+        if undo {
+            return web_error(ko, 409, "Nothing to undo.", "실행 취소할 내용이 없습니다.")
+        }
+        return web_error(ko, 409, "Nothing to redo.", "다시 실행할 내용이 없습니다.")
+    }
+    let media = edt_redirect_media(web_media(ws, form.id), version.media, form.media)
+    web_redirect(edt_url(form.id, ko, "history", media, EdtRange {}))
+}
+
+priv fn edt_redirect_media(medias: Vec<str>, primary: str, fallback: str) -> str {
+    if !primary.is_empty() && medias.contains(primary) {
+        return primary.clone()
+    }
+    if !fallback.is_empty() && medias.contains(fallback) {
+        return fallback.clone()
+    }
+    ""
+}
+
+priv fn edt_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn edt_single_line(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}

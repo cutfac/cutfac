@@ -1,0 +1,775 @@
+namespace cutfac.server
+
+priv fn apit_synth_access(seed: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(48)
+    let i: u64 = 0
+    while i < 48 {
+        let idx = (i * 7 + seed * 11 + (i / 3)) % 16
+        out.push_byte(digits.byte(idx))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn apit_order_body(product: str, style: str, channel: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("product", product)
+    w.field_str("audience", "Small shops")
+    w.field_str("notes", "Keep it short")
+    w.field_str("style", style)
+    w.field_str("channel", channel)
+    w.end_object()
+    w.finish()
+}
+
+priv fn apit_revision_body(round: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("round", round)
+    w.field_str("message", message)
+    w.end_object()
+    w.finish()
+}
+
+priv fn apit_setup(root: str) -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    cutfac.core.init_workspace(root, "Trial API", "claude")?
+    cutfac.core.open_workspace(root)?
+}
+
+priv fn apit_headers(key: str) -> Vec<(str, str)> {
+    [("Host", "127.0.0.1:5188"), ("X-Request-Key", key.clone())]
+}
+
+priv fn apit_post(ws: cutfac.core.Workspace, target: str, key: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    trial_route(ws, "POST", target, apit_headers(key), body)
+}
+
+priv fn apit_get(ws: cutfac.core.Workspace, target: str, key: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    trial_route(ws, "GET", target, apit_headers(key), "")
+}
+
+priv fn apit_order_names(ws: cutfac.core.Workspace) -> Vec<str> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let entries = ws.list_dir("orders")?
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        names.push(entries[i].name.clone())
+        i += 1
+    }
+    names
+}
+
+priv fn apit_header_count(reply: HttpReply, name: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < reply.extra_headers.len() {
+        let pair = reply.extra_headers[i].clone()
+        if pair.0 == name {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn apit_assert_security(reply: HttpReply) {
+    assert apit_header_count(reply, "Cache-Control") == 1
+    assert apit_header_count(reply, "X-Content-Type-Options") == 1
+    assert apit_header_count(reply, "Referrer-Policy") == 1
+    assert apit_header_count(reply, "Content-Security-Policy") == 1
+    assert reply.extra_headers.contains(("Cache-Control", "no-store"))
+    assert reply.extra_headers.contains(("X-Content-Type-Options", "nosniff"))
+    assert reply.extra_headers.contains(("Referrer-Policy", "no-referrer"))
+    assert reply.extra_headers.contains(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"))
+}
+
+priv fn apit_assert_security_html(reply: HttpReply) {
+    assert apit_header_count(reply, "Cache-Control") == 1
+    assert apit_header_count(reply, "X-Content-Type-Options") == 1
+    assert apit_header_count(reply, "Referrer-Policy") == 1
+    assert apit_header_count(reply, "Content-Security-Policy") == 1
+    assert reply.extra_headers.contains(("Cache-Control", "no-store"))
+    assert reply.extra_headers.contains(("X-Content-Type-Options", "nosniff"))
+    assert reply.extra_headers.contains(("Referrer-Policy", "same-origin"))
+    assert !reply.extra_headers.contains(("Referrer-Policy", "no-referrer"))
+    assert reply.extra_headers.contains(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; media-src data:; img-src data:"))
+}
+
+priv fn apit_assert_empty_error(reply: HttpReply, status: u16) {
+    assert reply.status == status
+    assert reply.body.is_empty()
+    assert reply.body_bytes.is_empty()
+    assert reply.file_rel.is_empty()
+    apit_assert_security(reply)
+}
+
+priv fn apit_assert_no_secret(reply: HttpReply, secret: str) {
+    let body_clean = !reply.body.contains(secret)
+    assert body_clean
+    let file_clean = !reply.file_rel.contains(secret)
+    assert file_clean
+    let i: u64 = 0
+    while i < reply.extra_headers.len() {
+        let (k, v) = reply.extra_headers[i].clone()
+        let key_clean = !k.contains(secret)
+        assert key_clean
+        let value_clean = !v.contains(secret)
+        assert value_clean
+        i += 1
+    }
+}
+
+test "trial API submit, retry conflict, status shape and per-access isolation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = apit_setup("/trial-api-submit")?
+        let key1 = apit_synth_access(1)
+        let key2 = apit_synth_access(2)
+        let keys_distinct = key1 != key2
+        assert keys_distinct
+        assert key1.len() == 48
+        let product1 = "https://example.org/shop-one"
+        let product2 = "https://example.org/shop-two"
+        let order1 = apit_order_body(product1, "전후 비교", "Instagram")
+        let order2 = apit_order_body(product2, "3초 퀴즈", "TikTok")
+
+        let missing = apit_get(ws, "/status", key2)
+        apit_assert_empty_error(missing, 404)
+        apit_assert_no_secret(missing, key2)
+
+        let submit1 = apit_post(ws, "/request", key1, order1)
+        assert submit1.status == 204
+        assert submit1.body.is_empty()
+        assert submit1.body_bytes.is_empty()
+        apit_assert_security(submit1)
+        apit_assert_no_secret(submit1, key1)
+        apit_assert_no_secret(submit1, key2)
+
+        let retry = apit_post(ws, "/request", key1, order1)
+        assert retry.status == 204
+        assert retry.body.is_empty()
+        apit_assert_security(retry)
+
+        let changed_order = apit_order_body(product1, "도구 추천", "YouTube Shorts")
+        let conflict = apit_post(ws, "/request", key1, changed_order)
+        apit_assert_empty_error(conflict, 409)
+        apit_assert_no_secret(conflict, key1)
+
+        let submit2 = apit_post(ws, "/request", key2, order2)
+        assert submit2.status == 204
+        apit_assert_security(submit2)
+
+        let st1 = apit_get(ws, "/status", key1)
+        assert st1.status == 200
+        assert st1.content_type == "application/json; charset=utf-8"
+        apit_assert_security(st1)
+        apit_assert_no_secret(st1, key1)
+        apit_assert_no_secret(st1, key2)
+        assert !st1.body.contains(product2)
+        let status1 = std.json.decode<cutfac.core.TrialStatus>(st1.body)?
+        assert status1.order.product == product1
+        assert status1.order.channel == "Instagram"
+        assert status1.order.style == "전후 비교"
+        assert status1.order.audience == "Small shops"
+        assert status1.order.notes == "Keep it short"
+        assert !status1.created.is_empty()
+        assert status1.changes.is_empty()
+        assert status1.deliveries.is_empty()
+
+        let st2 = apit_get(ws, "/status", key2)
+        assert st2.status == 200
+        apit_assert_security(st2)
+        apit_assert_no_secret(st2, key1)
+        assert !st2.body.contains(product1)
+        let status2 = std.json.decode<cutfac.core.TrialStatus>(st2.body)?
+        assert status2.order.product == product2
+        assert status2.order.channel == "TikTok"
+        assert status2.changes.is_empty()
+        assert status2.deliveries.is_empty()
+
+        let order_dirs = apit_order_names(ws)?
+        assert order_dirs.len() == 2
+        let td: u64 = 0
+        while td < order_dirs.len() {
+            let dir_name = order_dirs[td].clone()
+            let dir_clean = !dir_name.contains(key1) && !dir_name.contains(key2)
+            assert dir_clean
+            let raw_ticket = ws.read_text("orders/$dir_name/request.yaml")?
+            let ticket_clean = !raw_ticket.contains(key1) && !raw_ticket.contains(key2)
+            assert ticket_clean
+            td += 1
+        }
+    }
+}
+
+test "trial API delivery gate, manifest-only downloads, revision conflicts and round isolation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = apit_setup("/trial-api-delivery")?
+        let key1 = apit_synth_access(5)
+        let key2 = apit_synth_access(6)
+        let order1 = apit_order_body("https://example.org/delivery-one", "전후 비교", "Instagram")
+        let order2 = apit_order_body("https://example.org/delivery-two", "도구 추천", "YouTube Shorts")
+
+        assert apit_post(ws, "/request", key1, order1).status == 204
+        let names1 = apit_order_names(ws)?
+        assert names1.len() == 1
+        let dir1 = names1[0].clone()
+        assert apit_post(ws, "/request", key2, order2).status == 204
+        let names2 = apit_order_names(ws)?
+        assert names2.len() == 2
+        let dir2 = if names2[0] != dir1 { names2[0].clone() } else { names2[1].clone() }
+        let order_dirs_differ = dir2 != dir1
+        assert order_dirs_differ
+
+        let early_rev = apit_post(ws, "/revision", key1, apit_revision_body(1, "Before delivery"))
+        apit_assert_empty_error(early_rev, 409)
+        apit_assert_no_secret(early_rev, key1)
+        let st_early = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key1).body)?
+        assert st_early.changes.is_empty()
+        assert st_early.deliveries.is_empty()
+
+        let round1 = "orders/$dir1/v1"
+        let round1_exists = ws.exists(round1)?
+        assert round1_exists
+        ws.write_text("$round1/draft.jpg", "draft")?
+        let status_draft = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key1).body)?
+        assert status_draft.deliveries.is_empty()
+        let draft_dl = apit_get(ws, "/download?round=1&name=draft.jpg", key1)
+        apit_assert_empty_error(draft_dl, 404)
+        apit_assert_no_secret(draft_dl, key1)
+
+        ws.write_text("$round1/ready.yaml", "files: [final.jpg]\ncaption: Finished")?
+        let status_incomplete = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key1).body)?
+        assert status_incomplete.deliveries.is_empty()
+        let premature = apit_get(ws, "/download?round=1&name=final.jpg", key1)
+        apit_assert_empty_error(premature, 404)
+        apit_assert_no_secret(premature, key1)
+
+        ws.write_text("$round1/final.jpg", "approved-bytes")?
+        ws.write_text("$round1/internal.jpg", "operator-only")?
+
+        let status_ready_reply = apit_get(ws, "/status", key1)
+        assert status_ready_reply.status == 200
+        apit_assert_security(status_ready_reply)
+        apit_assert_no_secret(status_ready_reply, key1)
+        apit_assert_no_secret(status_ready_reply, key2)
+        let status_ready = std.json.decode<cutfac.core.TrialStatus>(status_ready_reply.body)?
+        assert status_ready.deliveries.len() == 1
+        assert status_ready.deliveries[0].files.len() == 1
+        assert status_ready.deliveries[0].files[0] == "final.jpg"
+        assert status_ready.deliveries[0].caption == "Finished"
+
+        let nonmanifest = apit_get(ws, "/download?round=1&name=internal.jpg", key1)
+        apit_assert_empty_error(nonmanifest, 404)
+        apit_assert_no_secret(nonmanifest, key1)
+
+        let other_key_dl = apit_get(ws, "/download?round=1&name=final.jpg", key2)
+        apit_assert_empty_error(other_key_dl, 404)
+        apit_assert_no_secret(other_key_dl, key2)
+
+        let missing_round = apit_get(ws, "/download?round=2&name=final.jpg", key1)
+        apit_assert_empty_error(missing_round, 404)
+
+        let dl = apit_get(ws, "/download?round=1&name=final.jpg", key1)
+        assert dl.status == 200
+        assert dl.body.is_empty()
+        assert dl.body_bytes.is_empty()
+        assert dl.content_type == "application/octet-stream"
+        assert dl.file_rel == "orders/$dir1/v1/final.jpg"
+        assert !dl.file_rel.starts_with("/")
+        assert !dl.file_rel.contains("/trial-api-delivery")
+        assert dl.extra_headers.contains(("Content-Disposition", "attachment; filename=\"final.jpg\""))
+        apit_assert_security(dl)
+        apit_assert_no_secret(dl, key1)
+        apit_assert_no_secret(dl, key2)
+
+        let dl_trailing = apit_get(ws, "/download/?round=1&name=final.jpg", key1)
+        assert dl_trailing.status == 200
+        assert dl_trailing.file_rel == "orders/$dir1/v1/final.jpg"
+        apit_assert_security(dl_trailing)
+
+        let dl_one = apit_get(ws, "/download?round=1.0&name=final.jpg", key1)
+        assert dl_one.status == 200
+        assert dl_one.file_rel == "orders/$dir1/v1/final.jpg"
+        apit_assert_security(dl_one)
+
+        let numeric_missing_rounds: Vec<str> = [
+            "1.5",
+            "1.9",
+            "0.5",
+            "2.0",
+            "-1.0",
+            "9007199254740992.0",
+        ]
+        let mr: u64 = 0
+        while mr < numeric_missing_rounds.len() {
+            let raw_round = numeric_missing_rounds[mr].clone()
+            let reply = apit_get(ws, "/download?round=$raw_round&name=final.jpg", key1)
+            apit_assert_empty_error(reply, 404)
+            apit_assert_no_secret(reply, key1)
+            mr += 1
+        }
+        let missing_name_fractional = apit_get(ws, "/download?round=1.5", key1)
+        apit_assert_empty_error(missing_name_fractional, 400)
+        let invalid_name_fractional = apit_get(ws, "/download?round=1.5&name=final.txt", key1)
+        apit_assert_empty_error(invalid_name_fractional, 400)
+        let duplicate_name_fractional = apit_get(ws, "/download?round=1.5&name=final.jpg&name=internal.jpg", key1)
+        apit_assert_empty_error(duplicate_name_fractional, 400)
+
+        let duplicate_downloads: Vec<str> = [
+            "/download?round=1&round=1&name=final.jpg",
+            "/download?round=1&round=2&name=final.jpg",
+            "/download?round=1&%72ound=1&name=final.jpg",
+            "/download?round=1&name=final.jpg&name=final.jpg",
+            "/download?round=1&name=final.jpg&name=internal.jpg",
+            "/download?round=1&name=%66inal.jpg&name=final.jpg",
+            "/download?round=1&%6eame=final.jpg&name=final.jpg",
+        ]
+        let q: u64 = 0
+        while q < duplicate_downloads.len() {
+            let reply = apit_get(ws, duplicate_downloads[q].clone(), key1)
+            apit_assert_empty_error(reply, 400)
+            apit_assert_no_secret(reply, key1)
+            q += 1
+        }
+        let after_duplicates = apit_get(ws, "/download?round=1&name=final.jpg", key1)
+        assert after_duplicates.status == 200
+        assert after_duplicates.file_rel == "orders/$dir1/v1/final.jpg"
+
+        let via_files = trial_route(ws, "GET", "/files/orders/$dir1/v1/final.jpg", [], "")
+        apit_assert_empty_error(via_files, 404)
+        assert !via_files.body.contains("approved-bytes")
+
+        let rev_body = apit_revision_body(1, "Change the ending")
+        let rev1 = apit_post(ws, "/revision", key1, rev_body)
+        assert rev1.status == 204
+        assert rev1.body.is_empty()
+        apit_assert_security(rev1)
+        apit_assert_no_secret(rev1, key1)
+        let ticket_after_rev = ws.read_text("orders/$dir1/request.yaml")?
+        let ticket_after_rev_clean = !ticket_after_rev.contains(key1) && !ticket_after_rev.contains(key2)
+        assert ticket_after_rev_clean
+
+        let retry_rev = apit_post(ws, "/revision", key1, rev_body)
+        apit_assert_empty_error(retry_rev, 409)
+        apit_assert_no_secret(retry_rev, key1)
+        let stale_rev = apit_post(ws, "/revision", key1, apit_revision_body(99, "Too late"))
+        apit_assert_empty_error(stale_rev, 409)
+
+        let st_changed = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key1).body)?
+        assert st_changed.changes.len() == 1
+        assert st_changed.changes[0].round == 1
+        assert st_changed.changes[0].message == "Change the ending"
+        assert !st_changed.changes[0].created.is_empty()
+        assert st_changed.deliveries.len() == 1
+        let st_other = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key2).body)?
+        assert st_other.changes.is_empty()
+        assert st_other.deliveries.is_empty()
+
+        let still_round1 = apit_get(ws, "/download?round=1&name=final.jpg", key1)
+        assert still_round1.status == 200
+        assert still_round1.file_rel == "orders/$dir1/v1/final.jpg"
+
+        let round2 = "orders/$dir1/v2"
+        let round2_exists = ws.exists(round2)?
+        assert round2_exists
+        ws.write_text("$round2/ready.yaml", "files: [second.mp4]\ncaption: Second cut")?
+        let incomplete2 = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key1).body)?
+        assert incomplete2.deliveries.len() == 1
+        ws.write_text("$round2/second.mp4", "second-bytes")?
+        let st_round2 = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key1).body)?
+        assert st_round2.deliveries.len() == 2
+        assert st_round2.deliveries[1].files[0] == "second.mp4"
+        assert st_round2.deliveries[1].caption == "Second cut"
+        let dl2 = apit_get(ws, "/download?round=2&name=second.mp4", key1)
+        assert dl2.status == 200
+        assert dl2.file_rel == "orders/$dir1/v2/second.mp4"
+        apit_assert_security(dl2)
+        let dl2_other = apit_get(ws, "/download?round=2&name=second.mp4", key2)
+        apit_assert_empty_error(dl2_other, 404)
+        let rev2 = apit_post(ws, "/revision", key1, apit_revision_body(2, "Tighten the hook"))
+        assert rev2.status == 204
+        let round3_exists = ws.exists("orders/$dir1/v3")?
+        assert round3_exists
+        let st_after = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key1).body)?
+        assert st_after.changes.len() == 2
+        assert st_after.changes[1].round == 2
+        let resubmit_same = apit_post(ws, "/request", key1, order1)
+        assert resubmit_same.status == 204
+        let resubmit_changed = apit_post(ws, "/request", key1, order2)
+        apit_assert_empty_error(resubmit_changed, 409)
+    }
+}
+
+test "trial API independently gates staged future ready rounds until revision succeeds" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = apit_setup("/trial-api-future-gate")?
+        let key = apit_synth_access(11)
+        let other = apit_synth_access(12)
+        let order = apit_order_body("https://example.org/future-gate", "도구 추천", "YouTube Shorts")
+        assert apit_post(ws, "/request", key, order).status == 204
+        let names = apit_order_names(ws)?
+        assert names.len() == 1
+        let dir = names[0].clone()
+        let round1 = "orders/$dir/v1"
+        let round1_exists = ws.exists(round1)?
+        assert round1_exists
+        ws.write_text("$round1/ready.yaml", "files: [first.jpg]\ncaption: First")?
+        ws.write_text("$round1/first.jpg", "first-bytes")?
+        let st1 = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key).body)?
+        assert st1.deliveries.len() == 1
+        assert st1.changes.is_empty()
+
+        // Stage a complete round 2 before any revision: it must stay hidden until a revision succeeds.
+        let round2 = "orders/$dir/v2"
+        ws.write_text("$round2/ready.yaml", "files: [later.mp4]\ncaption: Later")?
+        ws.write_text("$round2/later.mp4", "later-bytes")?
+        let staged_reply = apit_get(ws, "/status", key)
+        assert staged_reply.status == 200
+        apit_assert_security(staged_reply)
+        let staged = std.json.decode<cutfac.core.TrialStatus>(staged_reply.body)?
+        assert staged.deliveries.len() == 1
+        assert staged.changes.is_empty()
+        let staged_dl = apit_get(ws, "/download?round=2&name=later.mp4", key)
+        apit_assert_empty_error(staged_dl, 404)
+        apit_assert_no_secret(staged_dl, key)
+        let skip_revision = apit_post(ws, "/revision", key, apit_revision_body(2, "Skip ahead"))
+        apit_assert_empty_error(skip_revision, 409)
+        let st_still_staged = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key).body)?
+        assert st_still_staged.changes.is_empty()
+        assert st_still_staged.deliveries.len() == 1
+
+        let rev1 = apit_post(ws, "/revision", key, apit_revision_body(1, "Next round"))
+        assert rev1.status == 204
+        let unlocked_reply = apit_get(ws, "/status", key)
+        assert unlocked_reply.status == 200
+        apit_assert_security(unlocked_reply)
+        let unlocked = std.json.decode<cutfac.core.TrialStatus>(unlocked_reply.body)?
+        assert unlocked.changes.len() == 1
+        assert unlocked.deliveries.len() == 2
+        let unlocked_dl = apit_get(ws, "/download/?round=2&name=later.mp4", key)
+        assert unlocked_dl.status == 200
+        assert unlocked_dl.file_rel == "orders/$dir/v2/later.mp4"
+
+        // An unready earlier round must also hide the now-staged later round without mutating the ticket.
+        ws.write_text("$round1/first.jpg", "")?
+        let hidden_reply = apit_get(ws, "/status", key)
+        assert hidden_reply.status == 200
+        apit_assert_security(hidden_reply)
+        let hidden = std.json.decode<cutfac.core.TrialStatus>(hidden_reply.body)?
+        assert hidden.deliveries.is_empty()
+        assert hidden.changes.len() == 1
+        let hidden_dl = apit_get(ws, "/download?round=2&name=later.mp4", key)
+        apit_assert_empty_error(hidden_dl, 404)
+        apit_assert_no_secret(hidden_dl, key)
+        let first_hidden_dl = apit_get(ws, "/download?round=1&name=first.jpg", key)
+        apit_assert_empty_error(first_hidden_dl, 404)
+        let blocked_rev = apit_post(ws, "/revision", key, apit_revision_body(2, "Must not apply"))
+        apit_assert_empty_error(blocked_rev, 409)
+        apit_assert_no_secret(blocked_rev, key)
+        let st_unchanged = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key).body)?
+        assert st_unchanged.changes.len() == 1
+        assert st_unchanged.changes[0].message == "Next round"
+        assert st_unchanged.deliveries.is_empty()
+
+        ws.write_text("$round1/first.jpg", "first-restored")?
+        let restored = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key).body)?
+        assert restored.deliveries.len() == 2
+        let restored_dl = apit_get(ws, "/download/?round=2&name=later.mp4", key)
+        assert restored_dl.status == 200
+        assert restored_dl.file_rel == "orders/$dir/v2/later.mp4"
+        let rev2 = apit_post(ws, "/revision", key, apit_revision_body(2, "Now it applies"))
+        assert rev2.status == 204
+        let st_final = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key).body)?
+        assert st_final.changes.len() == 2
+        assert st_final.changes[1].round == 2
+        assert st_final.changes[1].message == "Now it applies"
+        let other_dl = apit_get(ws, "/download?round=1&name=first.jpg", other)
+        apit_assert_empty_error(other_dl, 404)
+    }
+}
+
+test "trial API maps malformed operator files to empty 500 responses" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = apit_setup("/trial-api-storage")?
+        let key = apit_synth_access(9)
+        let other = apit_synth_access(10)
+        let order = apit_order_body("https://example.org/storage-check", "3초 퀴즈", "Instagram")
+        assert apit_post(ws, "/request", key, order).status == 204
+        let names = apit_order_names(ws)?
+        assert names.len() == 1
+        let dir = names[0].clone()
+
+        ws.write_text("orders/$dir/v1/ready.yaml", "files: [final.jpg\ncaption: broken")?
+        let bad_manifest_status = apit_get(ws, "/status", key)
+        apit_assert_empty_error(bad_manifest_status, 500)
+        apit_assert_no_secret(bad_manifest_status, key)
+        let bad_manifest_dl = apit_get(ws, "/download?round=1&name=final.jpg", key)
+        apit_assert_empty_error(bad_manifest_dl, 500)
+        apit_assert_no_secret(bad_manifest_dl, key)
+        let bad_manifest_other = apit_get(ws, "/download?round=1&name=final.jpg", other)
+        apit_assert_empty_error(bad_manifest_other, 404)
+
+        ws.write_text("orders/$dir/v1/ready.yaml", "files: [final.jpg]\ncaption: Fine")?
+        ws.write_text("orders/$dir/v1/final.jpg", "approved")?
+        assert apit_get(ws, "/status", key).status == 200
+        ws.write_text("orders/$dir/request.yaml", "order: [broken")?
+        let bad_ticket_status = apit_get(ws, "/status", key)
+        apit_assert_empty_error(bad_ticket_status, 500)
+        apit_assert_no_secret(bad_ticket_status, key)
+        let bad_ticket_dl = apit_get(ws, "/download?round=1&name=final.jpg", key)
+        apit_assert_empty_error(bad_ticket_dl, 500)
+    }
+}
+
+test "trial API enforces single key header, strict query and body, size limit and route isolation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = apit_setup("/trial-api-boundary")?
+        let key1 = apit_synth_access(7)
+        let key2 = apit_synth_access(8)
+        let order1 = apit_order_body("https://example.org/boundary-one", "전후 비교", "Instagram")
+        let order2 = apit_order_body("https://example.org/boundary-two", "3초 퀴즈", "YouTube Shorts")
+        let host = "127.0.0.1:5188"
+
+        let submit = trial_route(ws, "POST", "/request", [("Host", host.clone()), ("x-ReQuEsT-kEy", key1.clone())], order1)
+        assert submit.status == 204
+        apit_assert_security(submit)
+
+        let status_plain = apit_get(ws, "/status", key1)
+        assert status_plain.status == 200
+        apit_assert_security(status_plain)
+        let status_with_extras = trial_route(
+            ws,
+            "GET",
+            "/status?debug=1",
+            [("Host", host.clone()), ("X-Request-Key", key1.clone()), ("Cookie", "session=public")],
+            "",
+        )
+        assert status_with_extras.status == 200
+        apit_assert_no_secret(status_with_extras, key1)
+
+        let trailing_status = apit_get(ws, "/status/", key1)
+        assert trailing_status.status == 200
+        apit_assert_security(trailing_status)
+        apit_assert_no_secret(trailing_status, key1)
+        let trailing_unauth = trial_route(ws, "GET", "/status/", [("Host", host.clone())], "")
+        apit_assert_empty_error(trailing_unauth, 400)
+        let trailing_request = trial_route(ws, "POST", "/request/", apit_headers(key1), order1)
+        assert trailing_request.status == 204
+        apit_assert_security(trailing_request)
+        let trailing_revision_unauth = trial_route(ws, "POST", "/revision/", [("Host", host.clone())], apit_revision_body(1, "Hi"))
+        apit_assert_empty_error(trailing_revision_unauth, 400)
+        let trailing_download_unauth = trial_route(ws, "GET", "/download/?round=1&name=final.jpg", [("Host", host.clone())], "")
+        apit_assert_empty_error(trailing_download_unauth, 400)
+
+        let no_key = trial_route(ws, "GET", "/status", [("Host", host.clone())], "")
+        apit_assert_empty_error(no_key, 400)
+        let cookie_only = trial_route(ws, "GET", "/status", [("Host", host.clone()), ("Cookie", "x-request-key=$key1")], "")
+        apit_assert_empty_error(cookie_only, 400)
+        apit_assert_no_secret(cookie_only, key1)
+        let query_only = trial_route(ws, "GET", "/status?x-request-key=$key1", [("Host", host.clone())], "")
+        apit_assert_empty_error(query_only, 400)
+        apit_assert_no_secret(query_only, key1)
+        let wrong_header = trial_route(ws, "GET", "/status", [("Host", host.clone()), ("X-Request-Token", key1.clone())], "")
+        apit_assert_empty_error(wrong_header, 400)
+        let invalid_key = trial_route(ws, "GET", "/status", [("Host", host.clone()), ("X-Request-Key", "not-a-valid-key")], "")
+        apit_assert_empty_error(invalid_key, 400)
+        let dup_same = trial_route(
+            ws,
+            "GET",
+            "/status",
+            [("Host", host.clone()), ("X-Request-Key", key1.clone()), ("x-request-key", key1.clone())],
+            "",
+        )
+        apit_assert_empty_error(dup_same, 400)
+        apit_assert_no_secret(dup_same, key1)
+
+        let unauth_request = trial_route(ws, "POST", "/request", [("Host", host.clone())], order2)
+        apit_assert_empty_error(unauth_request, 400)
+        let dup_request = trial_route(
+            ws,
+            "POST",
+            "/request",
+            [("Host", host.clone()), ("X-Request-Key", key2.clone()), ("X-REQUEST-KEY", key2.clone())],
+            order2,
+        )
+        apit_assert_empty_error(dup_request, 400)
+        apit_assert_no_secret(dup_request, key2)
+        let unauth_revision = trial_route(ws, "POST", "/revision", [("Host", host.clone())], apit_revision_body(1, "Hi"))
+        apit_assert_empty_error(unauth_revision, 400)
+        let dup_revision = trial_route(
+            ws,
+            "POST",
+            "/revision",
+            [("Host", host.clone()), ("X-Request-Key", key1.clone()), ("x-request-key", key1.clone())],
+            apit_revision_body(1, "Hi"),
+        )
+        apit_assert_empty_error(dup_revision, 400)
+        let unauth_download = trial_route(ws, "GET", "/download?round=1&name=final.jpg", [("Host", host.clone())], "")
+        apit_assert_empty_error(unauth_download, 400)
+        let cookie_download = trial_route(
+            ws,
+            "GET",
+            "/download?round=1&name=final.jpg",
+            [("Host", host.clone()), ("Cookie", "x-request-key=$key1")],
+            "",
+        )
+        apit_assert_empty_error(cookie_download, 400)
+        let query_download = trial_route(
+            ws,
+            "GET",
+            "/download?round=1&name=final.jpg&x-request-key=$key1",
+            [("Host", host.clone())],
+            "",
+        )
+        apit_assert_empty_error(query_download, 400)
+        let dup_download = trial_route(
+            ws,
+            "GET",
+            "/download?round=1&name=final.jpg",
+            [("Host", host.clone()), ("x-request-key", key1.clone()), ("X-Request-Key", key2.clone())],
+            "",
+        )
+        apit_assert_empty_error(dup_download, 400)
+
+        let empty_status2 = apit_get(ws, "/status", key2)
+        apit_assert_empty_error(empty_status2, 404)
+
+        let bad_bodies: Vec<str> = [
+            "",
+            "not-json",
+            "[]",
+            "{}",
+            "{\"product\":\"https://example.org/x\"}",
+            "{\"product\":\"https://example.org/x\",\"audience\":12,\"notes\":\"n\",\"style\":\"전후 비교\",\"channel\":\"Instagram\"}",
+            "{\"product\":\"http://example.org/x\",\"audience\":\"a\",\"notes\":\"n\",\"style\":\"전후 비교\",\"channel\":\"Instagram\"}",
+            "{\"product\":\"https://example.org/x\",\"audience\":\"a\",\"notes\":\"n\",\"style\":\"other\",\"channel\":\"Instagram\"}",
+            "{\"product\":\"https://example.org/x\",\"audience\":\"a\",\"notes\":\"n\",\"style\":\"전후 비교\",\"channel\":\"Fax\"}",
+            "{\"product\":\"https://example.org/x\",\"audience\":\"a\",\"notes\":\"n\",\"style\":\"전후 비교\",\"channel\":\"Instagram\"}trailing",
+        ]
+        let b: u64 = 0
+        while b < bad_bodies.len() {
+            let reply = apit_post(ws, "/request", key2, bad_bodies[b].clone())
+            apit_assert_empty_error(reply, 400)
+            apit_assert_no_secret(reply, key2)
+            b += 1
+        }
+        let still_missing2 = apit_get(ws, "/status", key2)
+        apit_assert_empty_error(still_missing2, 404)
+
+        let big = std.bytes.Bytes.with_capacity(16385)
+        let n: u64 = 0
+        while n < 16385 {
+            big.push_byte(97)
+            n += 1
+        }
+        let big_body = big.to_str() ?? ""
+        assert big_body.len() == 16385
+        let too_large = apit_post(ws, "/request", key2, big_body)
+        apit_assert_empty_error(too_large, 413)
+        let still_missing_after_big = apit_get(ws, "/status", key2)
+        apit_assert_empty_error(still_missing_after_big, 404)
+        let too_large_browser = trial_route(ws, "POST", "/try/submit", [("Host", host.clone())], big_body)
+        apit_assert_empty_error(too_large_browser, 413)
+
+        let bad_revisions: Vec<str> = [
+            "",
+            "{}",
+            "{\"round\":1}",
+            "{\"message\":\"Change\"}",
+            "{\"round\":\"1\",\"message\":\"Change\"}",
+            "{\"round\":1.5,\"message\":\"Change\"}",
+            "{\"round\":9007199254740992,\"message\":\"Change\"}",
+            "{\"round\":-9007199254740992,\"message\":\"Change\"}",
+            "{\"round\":1,\"message\":\"   \"}",
+            "{\"round\":1,\"message\":\"Change\"}junk",
+        ]
+        let r: u64 = 0
+        while r < bad_revisions.len() {
+            let reply = apit_post(ws, "/revision", key1, bad_revisions[r].clone())
+            apit_assert_empty_error(reply, 400)
+            r += 1
+        }
+        let safe_float_revision = apit_post(ws, "/revision", key1, "{\"round\":1.0,\"message\":\"Safe integer\"}")
+        apit_assert_empty_error(safe_float_revision, 409)
+        apit_assert_no_secret(safe_float_revision, key1)
+        let safe_max_revision = apit_post(ws, "/revision", key1, "{\"round\":9007199254740991,\"message\":\"Safe max\"}")
+        apit_assert_empty_error(safe_max_revision, 409)
+        apit_assert_no_secret(safe_max_revision, key1)
+        let no_changes = std.json.decode<cutfac.core.TrialStatus>(apit_get(ws, "/status", key1).body)?
+        assert no_changes.changes.is_empty()
+
+        let bad_downloads: Vec<str> = [
+            "/download",
+            "/download?round=1",
+            "/download?name=final.jpg",
+            "/download?round=&name=final.jpg",
+            "/download?round=abc&name=final.jpg",
+            "/download?round=NaN&name=final.jpg",
+            "/download?round=Infinity&name=final.jpg",
+            "/download?round=-Infinity&name=final.jpg",
+            "/download?round=1e999&name=final.jpg",
+            "/download?round=1.5",
+            "/download?round=1.5&name=final.txt",
+            "/download?round=1.5&name=final.jpg&name=internal.jpg",
+            "/download?round=1&name=",
+            "/download?round=1&name=final.txt",
+            "/download?round=1&name=..%2Frequest.yaml",
+            "/download?round=1&name=request.yaml",
+            "/download?round=1&name=final.jpg%0d%0aX-Evil%3A1",
+            "/download?round=1&name=..",
+        ]
+        let d: u64 = 0
+        while d < bad_downloads.len() {
+            let reply = apit_get(ws, bad_downloads[d].clone(), key1)
+            apit_assert_empty_error(reply, 400)
+            apit_assert_no_secret(reply, key1)
+            d += 1
+        }
+        let absent_delivery = apit_get(ws, "/download?round=1&name=final.jpg", key1)
+        apit_assert_empty_error(absent_delivery, 404)
+        let fractional_absent = apit_get(ws, "/download?round=1.5&name=final.jpg", key1)
+        apit_assert_empty_error(fractional_absent, 404)
+
+        let missing_paths: Vec<(str, str)> = [
+            ("GET", "/api/health"),
+            ("GET", "/api"),
+            ("GET", "/files/orders"),
+            ("GET", "/files/orders/request.yaml"),
+            ("GET", "/request"),
+            ("POST", "/status"),
+            ("POST", "/download"),
+            ("GET", "/try/submit"),
+            ("POST", "/try.html"),
+            ("GET", "/unknown"),
+        ]
+        let p: u64 = 0
+        while p < missing_paths.len() {
+            let reply = trial_route(ws, missing_paths[p].0.clone(), missing_paths[p].1.clone(), apit_headers(key1), "")
+            apit_assert_empty_error(reply, 404)
+            p += 1
+        }
+    }
+}
+
+test "trial API applies HTML-only referrer and media CSP without duplicating headers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = apit_setup("/trial-api-html")?
+        let html = trial_route(ws, "GET", "/", [("Host", "127.0.0.1:5188")], "")
+        let is_html = std.text.contains(html.content_type, "text/html")
+        assert is_html
+        apit_assert_security_html(html)
+
+        let key = apit_synth_access(13)
+        let order = apit_order_body("https://example.org/html-check", "전후 비교", "Instagram")
+        assert apit_post(ws, "/request", key, order).status == 204
+        let status = apit_get(ws, "/status/", key)
+        assert status.status == 200
+        apit_assert_security(status)
+        let not_html_csp = !status.extra_headers.contains(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; media-src data:; img-src data:"))
+        assert not_html_csp
+        let not_html_referrer = !status.extra_headers.contains(("Referrer-Policy", "same-origin"))
+        assert not_html_referrer
+    }
+}

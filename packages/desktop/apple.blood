@@ -1,0 +1,216 @@
+namespace cutfac.desktop
+
+pub bundle AppleKit = { Apple, objc.BlockSys, objc.DarwinBlockRuntime }
+
+@derive(Copy)
+@repr(transparent)
+priv struct AppleRef { priv raw: u64 = 0 }
+
+pub extern service Apple {
+    fn sel_register(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName"
+    fn push() -> AppleRef = "objc_autoreleasePoolPush"
+    fn pop(pool: AppleRef) = "objc_autoreleasePoolPop"
+    fn get(owner: AppleRef, key: objc.ObjcSel) -> Option<AppleRef> = "objc_getAssociatedObject"
+    fn set(owner: AppleRef, key: objc.ObjcSel, value: AppleRef, policy: u64) = "objc_setAssociatedObject"
+    fn clear(owner: AppleRef, key: objc.ObjcSel, value: u64, policy: u64) = "objc_setAssociatedObject"
+    @objc_class("NSString") fn strings() -> AppleRef
+    @objc("stringWithUTF8String:") fn string(cls: AppleRef, s: std.ffi.CStr) -> AppleRef
+    @objc("UTF8String") fn utf8(s: AppleRef) -> Option<str>
+    @objc("lengthOfBytesUsingEncoding:") fn bytes(s: AppleRef, enc: u64) -> u64
+    @objc("length") fn length(s: AppleRef) -> u64
+    @objc("alloc") fn alloc(cls: AppleRef) -> AppleRef
+    @objc("initWithBytes:length:encoding:") fn init_text(obj: AppleRef, @ptr bytes: [u8], size: u64, enc: u64) -> AppleRef
+    @objc("release") fn release(obj: AppleRef)
+    @objc_class("NSOpenPanel") fn panels() -> AppleRef
+    @objc("openPanel") fn panel(cls: AppleRef) -> AppleRef
+    @objc("setCanChooseFiles:") fn files(panel: AppleRef, enabled: bool)
+    @objc("setCanChooseDirectories:") fn folders(panel: AppleRef, enabled: bool)
+    @objc("setCanCreateDirectories:") fn create_folders(panel: AppleRef, enabled: bool)
+    @objc("setAllowsMultipleSelection:") fn multiple(panel: AppleRef, enabled: bool)
+    @objc("runModal") fn run(panel: AppleRef) -> i64
+    @objc("URL") fn url(panel: AppleRef) -> Option<AppleRef>
+    @objc("isFileURL") fn local(url: AppleRef) -> bool
+    @objc("path") fn path(url: AppleRef) -> Option<AppleRef>
+    @objc_class("NSApplication") fn applications() -> AppleRef
+    @objc("sharedApplication") fn app(cls: AppleRef) -> AppleRef
+    @objc("activateIgnoringOtherApps:") fn activate(app: AppleRef, flag: bool)
+    @objc("mainWindow") fn main_window(app: AppleRef) -> Option<AppleRef>
+    @objc("windows") fn windows(app: AppleRef) -> AppleRef
+    @objc("count") fn count(array: AppleRef) -> u64
+    @objc("objectAtIndex:") fn at(array: AppleRef, index: u64) -> AppleRef
+    @objc_class("NSPanel") fn panel_class() -> AppleRef
+    @objc("isKindOfClass:") fn kind(obj: AppleRef, cls: AppleRef) -> bool
+    @objc("canBecomeMainWindow") fn primary(window: AppleRef) -> bool
+    @objc("isMiniaturized") fn minimized(window: AppleRef) -> bool
+    @objc("deminiaturize:") fn restore(window: AppleRef, sender: AppleRef)
+    @objc("makeKeyAndOrderFront:") fn front(window: AppleRef, sender: AppleRef)
+
+    @objc_class("NSAppleEventManager") fn managers() -> AppleRef
+    @objc("sharedAppleEventManager") fn manager(cls: AppleRef) -> AppleRef
+    @objc("setEventHandler:andSelector:forEventClass:andEventID:")
+    fn listen(manager: AppleRef, handler: AppleRef, selector: objc.ObjcSel, kind: u32, id: u32)
+    @objc("paramDescriptorForKeyword:") fn parameter(event: AppleRef, key: u32) -> Option<AppleRef>
+    @objc("stringValue") fn text(descriptor: AppleRef) -> Option<AppleRef>
+    @objc_class("NSObject") fn objects() -> AppleRef
+    @objc("new") fn create(cls: AppleRef) -> AppleRef
+    fn try_subclass(base: AppleRef, name: std.ffi.CStr, extra: u64) -> Option<AppleRef> = "objc_allocateClassPair"
+    fn register(cls: AppleRef) = "objc_registerClassPair"
+    fn dispose(cls: AppleRef) = "objc_disposeClassPair"
+    fn add(cls: AppleRef, sel: objc.ObjcSel, imp: AppleRef, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @objc_block("repeatable")
+    fn event(f: (AppleRef, AppleRef, u64) -> ()) -> objc.ObjcBlock<fn(AppleRef, AppleRef, u64) -> ()>
+    fn implementation(block: objc.ObjcBlock<fn(AppleRef, AppleRef, u64) -> ()>) -> Option<AppleRef> = "imp_implementationWithBlock"
+    fn remove(imp: AppleRef) -> bool = "imp_removeBlock"
+
+    fn screen() -> bool = "CGPreflightScreenCaptureAccess"
+    fn ask_screen() -> bool = "CGRequestScreenCaptureAccess"
+    fn trusted() -> bool = "AXIsProcessTrusted"
+    fn ask_access(options: AppleRef) -> bool = "AXIsProcessTrustedWithOptions"
+    @c_symbol("kAXTrustedCheckOptionPrompt") fn prompt_key() -> std.ffi.Ptr<AppleRef>
+    fn load(mut out: u64, src: std.ffi.Ptr<AppleRef>, size: u64) -> u64 = "memcpy"
+    @objc_class("NSDictionary") fn dictionaries() -> AppleRef
+    @objc("dictionaryWithObject:forKey:") fn dictionary(cls: AppleRef, value: AppleRef, key: AppleRef) -> AppleRef
+    @objc_class("NSNumber") fn numbers() -> AppleRef
+    @objc("numberWithBool:") fn boolean(cls: AppleRef, value: bool) -> AppleRef
+    @objc("numberWithInteger:") fn number(cls: AppleRef, value: i64) -> AppleRef
+    @objc("integerValue") fn integer(value: AppleRef) -> i64
+    @objc_class("NSWorkspace") fn workspaces() -> AppleRef
+    @objc("sharedWorkspace") fn workspace(cls: AppleRef) -> AppleRef
+    @objc_class("NSURL") fn urls() -> AppleRef
+    @objc("URLWithString:") fn make_url(cls: AppleRef, value: AppleRef) -> AppleRef
+    @objc("openURL:") fn open(workspace: AppleRef, url: AppleRef) -> bool
+    @objc_class("NSTimer") fn timers() -> AppleRef
+    @objc("scheduledTimerWithTimeInterval:repeats:block:")
+    fn schedule(cls: AppleRef, seconds: f64, repeats: bool, callback: objc.ObjcBlock<fn(AppleRef) -> ()>) -> AppleRef
+    @objc("invalidate") fn invalidate(timer: AppleRef)
+    fn now(clock: i32) -> u64 = "clock_gettime_nsec_np"
+    @objc_class("NSBundle") fn bundles() -> AppleRef
+    @objc("mainBundle") fn bundle(cls: AppleRef) -> AppleRef
+    @objc("objectForInfoDictionaryKey:") fn info(bundle: AppleRef, key: AppleRef) -> Option<AppleRef>
+    @objc_class("AVCaptureDevice") fn devices() -> AppleRef
+    @objc("authorizationStatusForMediaType:") fn audio_status(cls: AppleRef, media: AppleRef) -> i64
+    @objc("requestAccessForMediaType:completionHandler:")
+    fn ask_audio(cls: AppleRef, media: AppleRef, callback: objc.ObjcBlock<fn(bool) -> ()>)
+    @objc_class("SFSpeechRecognizer") fn recognizers() -> AppleRef
+    @objc("authorizationStatus") fn status(obj: AppleRef) -> i64
+    @objc("requestAuthorization:") fn ask_speech(cls: AppleRef, callback: objc.ObjcBlock<fn(i64) -> ()>)
+    @objc_class("UNUserNotificationCenter") fn centers() -> AppleRef
+    @objc("currentNotificationCenter") fn center(cls: AppleRef) -> AppleRef
+    @objc("getNotificationSettingsWithCompletionHandler:")
+    fn settings(center: AppleRef, callback: objc.ObjcBlock<fn(AppleRef) -> ()>)
+    @objc("requestAuthorizationWithOptions:completionHandler:")
+    fn ask_notices(center: AppleRef, options: u64, callback: objc.ObjcBlock<fn(bool, u64) -> ()>)
+    @objc_class("NSOperationQueue") fn queues() -> AppleRef
+    @objc("mainQueue") fn main_queue(cls: AppleRef) -> AppleRef
+    @objc("addOperationWithBlock:") fn post(queue: AppleRef, block: objc.ObjcBlock<fn() -> ()>)
+    @objc_block("repeatable") fn operation(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
+    @objc_block("repeatable") fn object_block(f: AppleRef -> ()) -> objc.ObjcBlock<fn(AppleRef) -> ()>
+    @objc_block("repeatable") fn audio_block(f: bool -> ()) -> objc.ObjcBlock<fn(bool) -> ()>
+    @objc_block("repeatable") fn speech_block(f: i64 -> ()) -> objc.ObjcBlock<fn(i64) -> ()>
+    @objc_block("repeatable") fn notice_block(f: (bool, u64) -> ()) -> objc.ObjcBlock<fn(bool, u64) -> ()>
+}
+
+priv fn apple_read(s: AppleRef) -> str needs { Apple } {
+    let .Some(value) = Apple.utf8(s) else { return "" }
+    if value.len() != Apple.bytes(s, 4) { return "" }
+    value
+}
+
+priv fn apple_primary(app: AppleRef) -> Option<AppleRef> needs { Apple } {
+    if Apple.main_window(app) is .Some(main) {
+        if !Apple.kind(main, Apple.panel_class()) { return .Some(main) }
+    }
+    // AppKit clears mainWindow on minimization. Never promote a transient panel.
+    let windows = Apple.windows(app)
+    for i in 0..Apple.count(windows) {
+        let window = Apple.at(windows, i)
+        if Apple.primary(window) && !Apple.kind(window, Apple.panel_class()) {
+            return .Some(window)
+        }
+    }
+    .None
+}
+
+priv fn apple_focus() needs { Apple } {
+    let app = Apple.app(Apple.applications())
+    if apple_primary(app) is .Some(window) {
+        if Apple.minimized(window) { Apple.restore(window, app) }
+        Apple.front(window, app)
+    }
+    Apple.activate(app, true)
+}
+
+pub fn choose_folder() -> str needs { Apple } {
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    let panel = Apple.panel(Apple.panels())
+    Apple.files(panel, false)
+    Apple.folders(panel, true)
+    Apple.create_folders(panel, true)
+    Apple.multiple(panel, false)
+    if Apple.run(panel) != 1 { return "" }
+    let .Some(url) = Apple.url(panel) else { return "" }
+    if !Apple.local(url) { return "" }
+    let .Some(path) = Apple.path(url) else { return "" }
+    apple_read(path)
+}
+
+// AppKit dispatches GURL on the main thread. The latest valid prompt waits
+// across startup and setup until the board explicitly consumes it.
+priv fn apple_enqueue(event: AppleRef) -> bool needs { Apple } {
+    let .Some(param) = Apple.parameter(event, 0x2d2d2d2d) else { return false } // keyDirectObject
+    let .Some(text) = Apple.text(param) else { return false }
+    if Apple.length(text) > 16384 { return false }
+    let prompt = apple_prompt(apple_read(text))
+    if prompt.is_empty() { return false }
+    let value = Apple.init_text(Apple.alloc(Apple.strings()), prompt, prompt.len(), 4)
+    if value.raw == 0 { return false }
+    defer Apple.release(value)
+    Apple.set(Apple.managers(), Apple.sel_register(c"cutfacPendingPrompt"), value, 1)
+    true
+}
+
+priv fn apple_receive(event: AppleRef) needs { Apple } {
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    if apple_enqueue(event) { apple_focus() }
+}
+
+pub fn install_app_links() needs { AppleKit } {
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    let _ = Apple.app(Apple.applications())
+    let .Some(cls) = Apple.try_subclass(Apple.objects(), c"CutfacOpenURLHandler", 0) else { return }
+    let selector = Apple.sel_register(c"cutfacOpenURL:reply:")
+    // imp_implementationWithBlock passes self and the two descriptors, not _cmd.
+    let callback = Apple.event() { _receiver, event, _reply => apple_receive(event) }
+    defer objc.block_release(move callback)
+    let .Some(imp) = Apple.implementation(callback) else {
+        Apple.dispose(cls)
+        return
+    }
+    if !Apple.add(cls, selector, imp, c"v@:@@") {
+        let _ = Apple.remove(imp)
+        Apple.dispose(cls)
+        return
+    }
+    Apple.register(cls)
+    let handler = Apple.create(cls)
+    defer Apple.release(handler)
+    Apple.set(Apple.managers(), selector, handler, 1)
+    Apple.listen(Apple.manager(Apple.managers()), handler, selector, 0x4755524c, 0x4755524c)
+}
+
+pub fn app_link_waiting() -> bool needs { Apple } {
+    Apple.get(Apple.managers(), Apple.sel_register(c"cutfacPendingPrompt")).is_some()
+}
+
+pub fn take_app_link() -> str needs { Apple } {
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    let key = Apple.sel_register(c"cutfacPendingPrompt")
+    let .Some(value) = Apple.get(Apple.managers(), key) else { return "" }
+    let prompt = apple_read(value)
+    Apple.clear(Apple.managers(), key, 0, 1)
+    prompt
+}

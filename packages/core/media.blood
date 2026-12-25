@@ -16,6 +16,41 @@ pub struct MediaProbe {
     pub has_audio: bool = false
     pub video_codec: str = ""
     pub size_bytes: u64 = 0
+    pub color_transfer: str = ""
+    pub color_primaries: str = ""
+    pub color_space: str = ""
+    pub color_range: str = ""
+    pub frame_count: u64 = 0
+    pub fps_num: u64 = 0
+    pub fps_den: u64 = 0
+    pub pix_fmt: str = ""
+    pub video_time_base: str = ""
+    pub video_duration_seconds: f64 = 0.0
+    pub video_start_time: f64 = 0.0
+    pub audio_codec: str = ""
+    pub audio_channels: u64 = 0
+    pub audio_sample_rate: u64 = 0
+    pub audio_time_base: str = ""
+    pub audio_duration_seconds: f64 = 0.0
+    pub audio_start_time: f64 = 0.0
+    pub format_start_time: f64 = 0.0
+    pub video_duration_ts: u64 = 0
+    pub audio_duration_ts: u64 = 0
+    pub stream_count: u64 = 0
+    pub video_start_known: bool = false
+    pub audio_start_known: bool = false
+    pub comment: str = ""
+}
+
+pub struct RenderGraph {
+    pub args: Vec<str> = []
+    pub filters: Vec<str> = []
+    pub inputs: u64 = 0
+    pub temps: Vec<str> = []
+    pub temp_prefix: str = ""
+    pub item_id: str = ""
+    pub scene_from: u64 = 0
+    pub scene_until: u64 = 0
 }
 
 @derive(Eq, Show, std.Json)
@@ -49,16 +84,16 @@ priv fn parse_frame_rate(raw: str) -> Option<f64> {
 
 priv fn json_f64_field(obj: view std.json.Value, key: str) -> Option<f64> {
     let .Some(val) = obj.get_view(key) else { return .None }
-    if val.as_f64() is .Some(n) {
-        return .Some(n)
-    }
-    if val.as_str() is .Some(s) {
-        let parsed = std.num.parse_f64(s.trim()) ?? -1.0
-        if parsed >= 0.0 {
-            return .Some(parsed)
+    let n = if val.as_str() is .Some(s) {
+        try {
+            std.num.parse_f64(s.trim())?
+        } catch {
+            std.Malformed { .. } => return .None
         }
+    } else {
+        val.as_f64()?
     }
-    .None
+    if n.is_finite() { .Some(n) } else { .None }
 }
 
 priv fn json_u64_field(obj: view std.json.Value, key: str) -> Option<u64> {
@@ -81,6 +116,48 @@ priv fn json_str_field(obj: view std.json.Value, key: str) -> str {
     val.as_str() ?? ""
 }
 
+
+priv fn parse_rate_rational(raw: str) -> Option<(u64, u64)> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parts = trimmed.split("/")
+    if parts.len() == 2 {
+        let num = std.num.parse_u64(parts[0].trim()) ?? 0
+        let den = std.num.parse_u64(parts[1].trim()) ?? 0
+        if num > 0 && den > 0 {
+            return .Some((num, den))
+        }
+        return .None
+    }
+    let num = std.num.parse_u64(trimmed) ?? 0
+    if num > 0 {
+        return .Some((num, 1))
+    }
+    .None
+}
+
+priv const SAFE_INPUT_FORMATS: str = "mov,matroska,webm,wav,mp3,flac,aac,image2,png_pipe,jpeg_pipe,webp_pipe"
+
+priv fn media_path_safe(path: str) -> () fails { MediaError } {
+    if path.is_empty() || path.starts_with("-") || path.len() > 4096 {
+        fail MediaError.ParseFailed { message: "Unsafe media path" }
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == 58 {
+            fail MediaError.ParseFailed { message: "Unsafe media path" }
+        }
+        i += 1
+    }
+    if path.contains("://") {
+        fail MediaError.ParseFailed { message: "Unsafe media path" }
+    }
+    ()
+}
+
 /// Parse `ffprobe -print_format json -show_format -show_streams` output into a `MediaProbe`.
 pub fn parse_ffprobe_json(raw: str) -> MediaProbe fails { MediaError } {
     let root = try {
@@ -101,9 +178,33 @@ pub fn parse_ffprobe_json(raw: str) -> MediaProbe fails { MediaError } {
     let video_codec = ""
     let stream_duration: f64 = 0.0
     let seen_video = false
+    let color_transfer = ""
+    let color_primaries = ""
+    let color_space = ""
+    let color_range = ""
+    let frame_count: u64 = 0
+    let fps_num: u64 = 0
+    let fps_den: u64 = 0
+    let pix_fmt = ""
+    let video_time_base = ""
+    let video_duration_seconds: f64 = 0.0
+    let video_start_time: f64 = 0.0
+    let audio_codec = ""
+    let audio_channels: u64 = 0
+    let audio_sample_rate: u64 = 0
+    let audio_time_base = ""
+    let audio_duration_seconds: f64 = 0.0
+    let audio_start_time: f64 = 0.0
+    let seen_audio = false
+    let video_duration_ts: u64 = 0
+    let audio_duration_ts: u64 = 0
+    let stream_count: u64 = 0
+    let video_start_known = false
+    let audio_start_known = false
 
     if root.get_view("streams") is .Some(streams) {
         if streams.is_array() {
+            stream_count = streams.len()
             let i: u64 = 0
             while i < streams.len() {
                 if streams.at_view(i) is .Some(st) {
@@ -113,18 +214,52 @@ pub fn parse_ffprobe_json(raw: str) -> MediaProbe fails { MediaError } {
                         width = json_u64_field(st, "width") ?? 0
                         height = json_u64_field(st, "height") ?? 0
                         video_codec = json_str_field(st, "codec_name")
+                        color_transfer = json_str_field(st, "color_transfer")
+                        color_primaries = json_str_field(st, "color_primaries")
+                        color_space = json_str_field(st, "color_space")
+                        color_range = json_str_field(st, "color_range")
+                        frame_count = json_u64_field(st, "nb_frames") ?? 0
+                        pix_fmt = json_str_field(st, "pix_fmt")
+                        video_time_base = json_str_field(st, "time_base")
+                        video_duration_ts = json_u64_field(st, "duration_ts") ?? 0
+                        video_duration_seconds = json_f64_field(st, "duration") ?? 0.0
+                        if json_f64_field(st, "start_time") is .Some(start) {
+                            video_start_time = start
+                            video_start_known = true
+                        }
                         let avg_fr = json_str_field(st, "avg_frame_rate")
                         let r_fr = json_str_field(st, "r_frame_rate")
-                        if parse_frame_rate(avg_fr) is .Some(rate) {
+                        if parse_rate_rational(avg_fr) is .Some((n, d)) {
+                            fps_num = n
+                            fps_den = d
+                            fps = n.to_f64() / d.to_f64()
+                        } else if parse_rate_rational(r_fr) is .Some((n, d)) {
+                            fps_num = n
+                            fps_den = d
+                            fps = n.to_f64() / d.to_f64()
+                        } else if parse_frame_rate(avg_fr) is .Some(rate) {
                             fps = rate
                         } else if parse_frame_rate(r_fr) is .Some(rate) {
                             fps = rate
                         }
-                        if json_f64_field(st, "duration") is .Some(d) {
-                            stream_duration = d
+                        if video_duration_seconds > 0.0 {
+                            stream_duration = video_duration_seconds
                         }
                     } else if codec_type == "audio" {
                         has_audio = true
+                        if !seen_audio {
+                            seen_audio = true
+                            audio_codec = json_str_field(st, "codec_name")
+                            audio_channels = json_u64_field(st, "channels") ?? 0
+                            audio_sample_rate = json_u64_field(st, "sample_rate") ?? 0
+                            audio_time_base = json_str_field(st, "time_base")
+                            audio_duration_ts = json_u64_field(st, "duration_ts") ?? 0
+                            audio_duration_seconds = json_f64_field(st, "duration") ?? 0.0
+                            if json_f64_field(st, "start_time") is .Some(start) {
+                                audio_start_time = start
+                                audio_start_known = true
+                            }
+                        }
                     }
                 }
                 i += 1
@@ -134,7 +269,13 @@ pub fn parse_ffprobe_json(raw: str) -> MediaProbe fails { MediaError } {
 
     let duration_seconds = stream_duration
     let size_bytes: u64 = 0
+    let format_start_time = 0.0
+    let comment = ""
     if root.get_view("format") is .Some(fmt) {
+        format_start_time = json_f64_field(fmt, "start_time") ?? 0.0
+        if fmt.get_view("tags") is .Some(tags) {
+            comment = json_str_field(tags, "comment")
+        }
         if json_f64_field(fmt, "duration") is .Some(d) {
             if d > 0.0 {
                 duration_seconds = d
@@ -153,6 +294,30 @@ pub fn parse_ffprobe_json(raw: str) -> MediaProbe fails { MediaError } {
         has_audio,
         video_codec,
         size_bytes,
+        color_transfer,
+        color_primaries,
+        color_space,
+        color_range,
+        frame_count,
+        fps_num,
+        fps_den,
+        pix_fmt,
+        video_time_base,
+        video_duration_seconds,
+        video_start_time,
+        audio_codec,
+        audio_channels,
+        audio_sample_rate,
+        audio_time_base,
+        audio_duration_seconds,
+        audio_start_time,
+        format_start_time,
+        video_duration_ts,
+        audio_duration_ts,
+        stream_count,
+        video_start_known,
+        audio_start_known,
+        comment,
     }
 }
 
@@ -169,7 +334,7 @@ pub fn build_contact_sheet_filter(cols: u64, rows: u64, thumb_w: u64) -> str {
     "fps=1,scale=$w:-1,tile=${c}x$r"
 }
 
-priv fn run_tool(tool: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { MediaError } {
+pub fn run_tool(tool: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { MediaError } {
     let cmd = std.sys.command(tool)
     let i: u64 = 0
     while i < args.len() {
@@ -205,9 +370,14 @@ priv fn run_tool(tool: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Pr
 
 /// Probe media dimensions, duration, fps, codec, audio presence, and size via `ffprobe`.
 pub fn probe_media(path: str) -> MediaProbe needs { std.sys.Process } fails { MediaError } {
+    media_path_safe(path)?
     let args: Vec<str> = [
         "-v",
         "quiet",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        SAFE_INPUT_FORMATS.clone(),
         "-print_format",
         "json",
         "-show_format",
@@ -225,14 +395,20 @@ pub fn extract_clip(
     start_sec: f64,
     end_sec: f64,
 ) -> () needs { std.sys.Process } fails { MediaError } {
-    if end_sec <= start_sec {
+    if end_sec <= start_sec || !end_sec.is_finite() || !start_sec.is_finite() {
         fail MediaError.CommandFailed {
             tool: "ffmpeg",
             message: "end_sec must be greater than start_sec",
         }
     }
+    media_path_safe(input_path)?
+    media_path_safe(output_path)?
     let args: Vec<str> = [
-        "-y",
+        "-n",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        SAFE_INPUT_FORMATS.clone(),
         "-ss",
         "$start_sec",
         "-to",
@@ -254,8 +430,17 @@ pub fn extract_frame(
     at_sec: f64,
     reg: Option<Region>,
 ) -> () needs { std.sys.Process } fails { MediaError } {
+    if !at_sec.is_finite() || at_sec < 0.0 {
+        fail MediaError.CommandFailed { tool: "ffmpeg", message: "Invalid frame time" }
+    }
+    media_path_safe(input_path)?
+    media_path_safe(output_path)?
     let args: Vec<str> = [
-        "-y",
+        "-n",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        SAFE_INPUT_FORMATS.clone(),
         "-ss",
         "$at_sec",
         "-i",
@@ -279,9 +464,15 @@ pub fn build_contact_sheet(
     cols: u64,
     rows: u64,
 ) -> () needs { std.sys.Process } fails { MediaError } {
+    media_path_safe(input_path)?
+    media_path_safe(output_path)?
     let filter = build_contact_sheet_filter(cols, rows, 320)
     let args: Vec<str> = [
-        "-y",
+        "-n",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        SAFE_INPUT_FORMATS.clone(),
         "-i",
         input_path.clone(),
         "-vf",
@@ -294,51 +485,6 @@ pub fn build_contact_sheet(
     ()
 }
 
-/// Validate `comp` and render a real H.264/MP4 matching its resolution, fps, and duration.
-/// Returns the workspace-resolved output path.
-pub fn render_composition_mp4(
-    ws: Workspace,
-    item_id: str,
-    comp: Composition,
-    output_name: str,
-) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
-    validate_composition(comp)?
-
-    let items_dir = ws.config.paths.items
-    let item_dir = "$items_dir/$item_id"
-    ws.mkdir(item_dir)?
-
-    let fname = if output_name.trim().is_empty() {
-        "render.mp4"
-    } else {
-        output_name.trim().clone()
-    }
-    let out_path = ws.resolve("$item_dir/$fname")?
-
-    let w = if comp.width == 0 { 1080 } else { comp.width }
-    let h = if comp.height == 0 { 1920 } else { comp.height }
-    let fps = comp.fps
-    let raw_dur = comp.duration_seconds()
-    let dur = if raw_dur <= 0.0 { 1.0 } else { raw_dur }
-
-    let args: Vec<str> = [
-        "-y",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=black:s=${w}x$h:r=$fps:d=$dur",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        out_path.clone(),
-    ]
-    let _ = run_tool("ffmpeg", args)?
-    out_path
-}
-
 priv fn has_media_ext(name: str) -> bool {
     name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
     name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") || name.ends_with(".webp")
@@ -346,6 +492,9 @@ priv fn has_media_ext(name: str) -> bool {
 
 /// Verify an item's `item.yaml`, media files, optional `composition.json`, and open feedback.
 pub fn verify_item_media(ws: Workspace, item_id: str) -> VerifyItemReport needs { std.sys.Fs } fails { WorkspaceError } {
+    if !film_item_ok(item_id) {
+        fail WorkspaceError.PathEscape { path: item_id.clone() }
+    }
     let items_dir = ws.config.paths.items
     let item_dir = "$items_dir/$item_id"
     let _ = ws.resolve(item_dir)?

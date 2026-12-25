@@ -1,642 +1,709 @@
 namespace cutfac.ui
 
-priv fn status_tone(status: str) -> ui.kit.BadgeTone {
+// Dark neutral shell palette with a single gold accent (#F3BD55, per docs/ui.md).
+pub fn studio_gold() -> ui.Color { ui.Color.from_rgb(0xF3BD55u32, 1.0) }
+pub fn studio_danger() -> ui.Color { ui.Color.from_rgb(0xFB9890u32, 1.0) }
+pub fn studio_bg() -> ui.Color { ui.Color.from_rgb(0x111113u32, 1.0) }
+pub fn studio_surface() -> ui.Color { ui.Color.from_rgb(0x18181Bu32, 1.0) }
+pub fn studio_surface_alt() -> ui.Color { ui.Color.from_rgb(0x141417u32, 1.0) }
+pub fn studio_border() -> ui.Color { ui.Color.from_rgb(0x27272Au32, 1.0) }
+pub fn studio_ink() -> ui.Color { ui.Color.from_rgb(0xF4F4F5u32, 1.0) }
+pub fn studio_muted() -> ui.Color { ui.Color.from_rgb(0xA1A1AAu32, 1.0) }
+pub fn studio_subtle() -> ui.Color { ui.Color.from_rgb(0x71717Au32, 1.0) }
+
+priv fn white_alpha(a: f32) -> ui.Color {
+    ui.Color.from_rgb(0xFFFFFFu32, a)
+}
+
+pub fn studio_button(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    move msg: StudioMsg,
+    primary: bool,
+) {
+    let id = v.scope_id().child(key)
+    let gold = studio_gold()
+    let ink = ui.Color.from_rgb(0x111113u32, 1.0)
+    let text = studio_ink()
+    let st = if primary {
+        v.style(ui.Style {
+            font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
+            bg: .Some(gold)
+            hover_bg: .Some(ui.Color.over_srgb(gold, white_alpha(1.0), 0.14))
+            pressed_bg: .Some(ui.Color.over_srgb(gold, ui.Color.from_rgb(0x000000u32, 1.0), 0.12))
+            color: .Some(ink)
+            border_w: 0.0
+            border: .None
+            radius: 8.0
+            pad: ui.Insets.xy(12.0, 6.0)
+            focus_for: id
+        })
+    } else {
+        v.style(ui.Style {
+            font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(white_alpha(0.07))
+            pressed_bg: .Some(white_alpha(0.12))
+            color: .Some(text)
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            radius: 8.0
+            pad: ui.Insets.xy(12.0, 6.0)
+            focus_for: id
+        })
+    }
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn studio_text(mut v: ui.View<StudioMsg>, key: str, text: str, muted: bool) {
+    let color = if muted { studio_muted() } else { studio_ink() }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(color)
+    })
+    v.text(key, text, st)
+}
+
+pub fn studio_heading(mut v: ui.View<StudioMsg>, key: str, text: str) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        color: .Some(studio_ink())
+    })
+    v.text(key, text, st)
+}
+
+pub fn studio_field_style(mut v: ui.View<StudioMsg>) -> ui.FieldSpec {
+    let surface = studio_surface()
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        bg: .Some(surface)
+        hover_bg: .Some(surface)
+        pressed_bg: .Some(surface)
+        color: .Some(studio_ink())
+        border_w: 1.0
+        border: .Some(studio_border())
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 32.0 }
+        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
+        style: st
+    }
+}
+
+priv fn truncate_label(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let end = text.floor_char_boundary(max_bytes)
+    let cut = text[0..end].clone()
+    "$cut…"
+}
+
+priv fn status_label(status: str, ko: bool) -> str {
     match status {
-        "drafting" => .Neutral
-        "review" => .Warn
-        "done" => .Ok
-        "archived" => .Link
-        _ => .Neutral
+        "drafting" => tr(ko, "Drafting", "작성 중")
+        "review" => tr(ko, "In review", "검토 중")
+        "done" => tr(ko, "Done", "완료")
+        "archived" => tr(ko, "Archived", "보관됨")
+        _ => status.clone()
     }
 }
 
-priv fn decision_tone(decision: str) -> ui.kit.BadgeTone {
-    match decision {
-        "approved" => .Ok
-        "restored" => .Warn
-        _ => .Neutral
+priv fn error_tone(text: str) -> bool {
+    text.contains("failed") || text.contains("Failed") || text.contains("Could not") ||
+    text.contains("blocked") || text.contains("실패") || text.contains("오류") ||
+    text.contains("Error") || text.contains("missing") || text.contains("없는")
+}
+
+priv fn sidebar_width(s: StudioState, vw: f32) -> f32 {
+    if (vw >= 960.0) == s.sidebar_hidden { return 0.0 }
+    if vw >= 1180.0 { 260.0 } else if vw >= 960.0 { 212.0 } else { 176.0 }
+}
+
+priv fn visible_item_indices(s: StudioState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        if s.board.show_archived || s.items[i].status != "archived" {
+            out.push(i)
+        }
+        i += 1u64
     }
+    out
 }
 
-priv fn format_tenths(val: f64) -> str {
-    let tenths = (val * 10.0 + 0.5).to_u64()
-    let whole = tenths / 10
-    let frac = tenths % 10
-    "$whole.$frac"
+priv fn selected_visible_pos(vis: Vec<u64>, selected: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < vis.len() {
+        if vis[i] == selected {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
 }
 
-priv fn format_hundredths(val: f64) -> str {
-    let hundredths = (val * 100.0 + 0.5).to_u64()
-    let whole = hundredths / 100
-    let frac = hundredths % 100
-    if frac < 10 {
-        "$whole.0$frac"
+priv fn chat_width(vw: f32) -> f32 {
+    let desired = if vw >= 1180.0 {
+        380.0
+    } else if vw >= 900.0 {
+        336.0
+    } else if vw >= 700.0 {
+        288.0
+    } else if vw >= 520.0 {
+        232.0
     } else {
-        "$whole.$frac"
+        vw * 0.42
     }
+    let max_chat = if vw >= 480.0 { vw - 281.0 } else { vw * 0.40 }
+    if desired > max_chat { max_chat } else { desired }
 }
 
-priv fn frame_delta_text(before: u64, after: u64) -> str {
-    if after >= before {
-        let diff = after - before
-        "+$diff frames"
-    } else {
-        let diff = before - after
-        "-$diff frames"
-    }
-}
+priv fn draw_header(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, height: f32) {
+    let bg = studio_surface()
+    let gold = studio_gold()
+    let ink = ui.Color.from_rgb(0x111113u32, 1.0)
+    let text = studio_ink()
+    let muted = studio_muted()
 
-priv fn draw_top_bar(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let bar_st = v.style(ui.Style {
-        bg: .Some(t.surface)
-        pad: ui.Insets.xy(16.0, 10.0)
+    let header_st = v.style(ui.Style {
+        bg: .Some(bg)
+        clip_children: true
+    })
+    let logo_st = v.style(ui.Style {
+        bg: .Some(gold)
+        radius: 5.0
+    })
+    let logo_text_st = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(ink)
     })
     let title_st = v.style(ui.Style {
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
-        color: .Some(t.text)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        color: .Some(text)
     })
     let ws_st = v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
+        color: .Some(muted)
     })
 
-    v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
-        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("title", "Cutfac Studio", title_st)
-            v.text("workspace", s.workspace_name, ws_st)
+    // Native traffic lights occupy the first 90 × 35 points. Keep this reserve
+    // on the containing row, including at the minimum supported window size.
+    v.row("header", ui.Box {
+        w: .Fill, h: .Fixed { pt: height }, gap: 8.0, align: .Center,
+        justify: .SpaceBetween, style: header_st, pad: ui.Insets { left: 96.0, right: 12.0 }
+    }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.col("logo", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: logo_st }) { mut v =>
+                v.decorative()
+                v.text("logo-glyph", "C", logo_text_st)
+            }
+            v.col("brand-copy", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }, |mut v| {
+                v.text("app-title", if vw >= 640.0 { app_title() } else { "Cutfac" }, title_st)
+                if vw >= 720.0 {
+                    let ws_max: u64 = if vw >= 1100.0 { 42 } else { 24 }
+                    let ws_name = truncate_label(s.workspace_name, ws_max)
+                    v.text("ws-name", ws_name, ws_st)
+                }
+            })
         }
 
-        let labels = ["Board", "Editor", "Storyboard", "Timeline", "Formats", "Brief"]
-        ui.kit.tabs(mut v, "tabs", labels, s.active_tab.index(), .Pill, .Dark, |ix: u64| {
-            StudioMsg.SetTab(ix.to_u8())
+        v.row("header-actions", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            if vw >= 700.0 {
+                if s.active_tab == .Settings {
+                    studio_button(mut v, "trust", tr(s.ko, "Agent trust", "에이전트 신뢰"), .ReviewTrust, false)
+                } else {
+                    studio_button(mut v, "sidebar-toggle", tr(s.ko, "Sidebar", "사이드바"), .Menu("sidebar"), false)
+                }
+                studio_button(mut v, "refresh", tr(s.ko, "Refresh", "새로고침"), StudioMsg.Refresh, false)
+            }
+            if s.platform.open {
+                studio_button(
+                    mut v,
+                    "library-toggle",
+                    tr(s.ko, "Close Library", "라이브러리 닫기"),
+                    StudioMsg.Platform(PlatformMsg.Close),
+                    false,
+                )
+            } else {
+                studio_button(
+                    mut v,
+                    "library-toggle",
+                    tr(s.ko, "Library", "라이브러리"),
+                    StudioMsg.Platform(PlatformMsg.Open),
+                    false,
+                )
+            }
+            studio_button(mut v, "commands", tr(s.ko, "Commands", "명령"), .Menu("palette"), false)
+        })
+    }
+}
+
+priv fn nav_tab_style(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    selected: bool,
+) -> ui.StyleId {
+    let id = v.scope_id().child(key)
+    let gold = studio_gold()
+    let muted = studio_muted()
+    if selected {
+        v.style(ui.Style {
+            font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+            bg: .Some(gold.with_alpha(0.14))
+            hover_bg: .Some(gold.with_alpha(0.20))
+            pressed_bg: .Some(gold.with_alpha(0.26))
+            color: .Some(gold)
+            border_w: 1.0
+            border: .Some(gold.with_alpha(0.35))
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 5.0)
+            focus_for: id
+        })
+    } else {
+        v.style(ui.Style {
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(white_alpha(0.06))
+            pressed_bg: .Some(white_alpha(0.11))
+            color: .Some(muted)
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 5.0)
+            focus_for: id
+        })
+    }
+}
+
+priv fn draw_nav(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, height: f32) {
+    if vw < 640.0 {
+        let grid_st = v.style(ui.Style {
+            bg: .Some(studio_bg())
+            pad: ui.Insets.xy(10.0, 10.0)
+        })
+        let cols = [
+            ui.GridTrack.Fr { n: 1.0 },
+            ui.GridTrack.Fr { n: 1.0 },
+            ui.GridTrack.Fr { n: 1.0 },
+            ui.GridTrack.Fr { n: 1.0 },
+        ]
+        v.grid("nav-grid", ui.Box { w: .Fill, h: .Fixed { pt: 80.0 }, gap: 4.0, style: grid_st }, cols, |mut v| {
+            let i: u64 = 0u64
+            while i < 8u64 {
+                let tab = StudioTab.from_index(i.to_u8())
+                let selected = !s.platform.open && s.active_tab == tab
+                let key = "nav-tab-$i"
+                let st = nav_tab_style(mut v, key, selected)
+                v.button_box(key, tab.label(s.ko), .Fill, .Fixed { pt: 28.0 }, st, StudioMsg.SetTab(i.to_u8()))
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                i += 1u64
+            }
+        })
+    } else {
+        let nav_row_st = v.style(ui.Style {
+            bg: .Some(studio_bg())
+            pad: ui.Insets.xy(14.0, 0.0)
+        })
+        v.row("nav", ui.Box { w: .Fill, h: .Fixed { pt: height }, gap: 4.0, align: .Center, style: nav_row_st }, |mut v| {
+            let i: u64 = 0u64
+            while i < 8u64 {
+                let tab = StudioTab.from_index(i.to_u8())
+                let selected = !s.platform.open && s.active_tab == tab
+                let key = "nav-tab-$i"
+                let st = nav_tab_style(mut v, key, selected)
+                v.button_styled(key, tab.label(s.ko), st, StudioMsg.SetTab(i.to_u8()))
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                i += 1u64
+            }
+        })
+    }
+}
+
+priv fn item_tab_style(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    selected: bool,
+) -> ui.StyleId {
+    let id = v.scope_id().child(key)
+    let gold = studio_gold()
+    let text = studio_ink()
+    let muted = studio_muted()
+    let surface = ui.Color.from_rgb(0x202024u32, 1.0)
+    if selected {
+        v.style(ui.Style {
+            font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)
+            bg: .Some(gold.with_alpha(0.13))
+            hover_bg: .Some(gold.with_alpha(0.18))
+            pressed_bg: .Some(gold.with_alpha(0.24))
+            color: .Some(text)
+            border_w: 1.0
+            border: .Some(gold.with_alpha(0.50))
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 4.0)
+            focus_for: id
+        })
+    } else {
+        v.style(ui.Style {
+            font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+            bg: .Some(surface)
+            hover_bg: .Some(ui.Color.from_rgb(0x2A2A2Fu32, 1.0))
+            pressed_bg: .Some(ui.Color.from_rgb(0x323238u32, 1.0))
+            color: .Some(muted)
+            border_w: 1.0
+            border: .Some(white_alpha(0.06))
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 4.0)
+            focus_for: id
+        })
+    }
+}
+
+priv fn draw_open_tabs(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, height: f32) {
+    let tabs_st = v.style(ui.Style {
+        bg: .Some(studio_surface())
+        pad: ui.Insets.xy(16.0, 0.0)
+    })
+    let label_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(studio_muted())
+    })
+    let empty_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(studio_subtle())
+    })
+    let more_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(studio_subtle())
+    })
+
+    v.row("open-tabs", ui.Box { w: .Fill, h: .Fixed { pt: height }, gap: 6.0, align: .Center, style: tabs_st }, |mut v| {
+        if vw >= 820.0 {
+            v.text("open-label", tr(s.ko, "Videos", "영상"), label_st)
+        }
+        let vis = visible_item_indices(s)
+        if vis.is_empty() {
+            v.text("open-empty", tr(s.ko, "No active items yet — create one in Board", "아직 활성 항목이 없습니다 — 보드에서 만드세요"), empty_st)
+            return
+        }
+        let count = vis.len()
+        let sel_pos = match selected_visible_pos(vis, s.selected_index) {
+            .Some(p) => p
+            .None => 0u64
+        }
+        let label_reserve: f32 = if vw >= 820.0 { 92.0 } else { 0.0 }
+        let tab_w: f32 = if vw >= 820.0 { 148.0 } else if vw >= 640.0 { 124.0 } else { 104.0 }
+        let available = vw - 32.0 - label_reserve - 36.0
+        let fit = if available <= tab_w { 1u64 } else { (available / (tab_w + 6.0)).to_u64() }
+        let keep_tabs = if fit < 1u64 {
+            1u64
+        } else if fit > count {
+            count
+        } else {
+            fit
+        }
+        let start = if sel_pos >= keep_tabs { sel_pos - keep_tabs + 1u64 } else { 0u64 }
+        let end = if start + keep_tabs > count { count } else { start + keep_tabs }
+        if start > 0u64 {
+            v.button_box("more-left", "‹", .Fixed { pt: 18.0 }, .Fixed { pt: 28.0 }, more_st, .SelectItem(vis[start - 1]))
+        }
+        let i = start
+        while i < end {
+            let orig = vis[i]
+            let item = s.items[orig].clone()
+            let selected = orig == s.selected_index
+            let key = "item-tab-$orig"
+            let st = item_tab_style(mut v, key, selected)
+            let max_bytes: u64 = if tab_w >= 140.0 { 17 } else if tab_w >= 120.0 { 14 } else { 11 }
+            let title = truncate_label(item.title, max_bytes)
+            v.button_box(key, title, .Fixed { pt: tab_w }, .Fixed { pt: 28.0 }, st, StudioMsg.SelectItem(orig))
+            v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, item.title)
+            i += 1u64
+        }
+        if end < count {
+            v.button_box("more-right", "›", .Fixed { pt: 18.0 }, .Fixed { pt: 28.0 }, more_st, .SelectItem(vis[end]))
+        }
+    })
+}
+
+priv fn draw_sidebar(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    let side_st = v.style(ui.Style {
+        bg: .Some(studio_surface_alt())
+        pad: ui.Insets.xy(10.0, 10.0)
+    })
+    let gold = studio_gold()
+    let text = studio_ink()
+    let muted = studio_muted()
+    let subtle = studio_subtle()
+
+    let heading_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(muted)
+    })
+    let count_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(muted)
+    })
+    let empty_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(muted)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(text)
+    })
+    let title_sel_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        color: .Some(text)
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(muted)
+    })
+    let fb_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(gold)
+    })
+    let illus_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(subtle)
+    })
+
+    let vis = visible_item_indices(s)
+    v.col("sidebar", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 8.0, style: side_st }, |mut v| {
+        v.row("sidebar-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("items-heading", tr(s.ko, "Workspace", "작업공간"), heading_st)
+            let count = vis.len()
+            v.text("items-count", "$count", count_st)
         })
 
-        v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            let item_count = s.items.len()
-            let fmt_count = s.formats.len()
-            let open_fb = s.open_feedback_count()
-            let fb_tone: ui.kit.BadgeTone = if open_fb > 0 { .Warn } else { .Ok }
-            ui.kit.badge(mut v, "items-count", "$item_count items", .Neutral, .Dark)
-            ui.kit.badge(mut v, "open-fb", "$open_fb fb", fb_tone, .Dark)
-            ui.kit.badge(mut v, "formats-count", "$fmt_count formats", .Link, .Dark)
-            ui.kit.button(
-                mut v,
-                "quit",
-                "Quit",
-                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
-                .Dark,
-                StudioMsg.Quit,
-            )
-        }
-    }
-}
-
-priv fn draw_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let side_st = v.style(ui.Style {
-        bg: .Some(t.surface)
-        pad: ui.Insets.all(12.0)
-    })
-    let item_title_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
-        color: .Some(t.text)
-    })
-    let muted_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
-    })
-
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fill, gap: 8.0, style: side_st }) { mut v =>
-        ui.kit.section_heading(mut v, "items-heading", "WORKSPACE ITEMS", .Dark)
-        if s.items.is_empty() {
-            v.text("empty-items", "No items in workspace yet.", muted_st)
+        if vis.is_empty() {
+            v.col("sidebar-empty", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+                v.text("empty-title", tr(s.ko, "No active items", "활성 항목 없음"), empty_st)
+                v.text(
+                    "empty-hint",
+                    tr(s.ko, "Use Board to create your first item.", "보드에서 첫 항목을 만들어 보세요."),
+                    illus_st,
+                )
+            })
         } else {
-            v.scroll("items-scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-                let i: u64 = 0
-                while i < s.items.len() {
-                    let item = s.items[i].clone()
-                    let is_selected = i == s.selected_index
-                    let bg = if is_selected { t.accent.with_alpha(0.16) } else { t.bg.with_alpha(0.45) }
-                    let border = if is_selected { t.accent.with_alpha(0.55) } else { t.subtle.with_alpha(0.18) }
+            v.scroll("items-scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+                let i: u64 = 0u64
+                while i < vis.len() {
+                    let orig = vis[i]
+                    let item = s.items[orig].clone()
+                    let is_selected = orig == s.selected_index
+                    let bg = if is_selected { gold.with_alpha(0.13) } else { ui.Color.clear() }
+                    let hover_bg = if is_selected { gold.with_alpha(0.18) } else { white_alpha(0.06) }
+                    let pressed_bg = if is_selected { gold.with_alpha(0.24) } else { white_alpha(0.11) }
+                    let border = if is_selected { gold.with_alpha(0.48) } else { ui.Color.clear() }
                     let row_st = v.style(ui.Style {
                         bg: .Some(bg)
-                        hover_bg: .Some(t.accent.with_alpha(0.10))
-                        border: .Some(border)
+                        hover_bg: .Some(hover_bg)
+                        pressed_bg: .Some(pressed_bg)
                         border_w: 1.0
-                        radius: 6.0
-                        pad: ui.Insets.xy(10.0, 8.0)
+                        border: .Some(border)
+                        radius: 10.0
+                        pad: ui.Insets.xy(9.0, 8.0)
                     })
-                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st }) { mut v =>
-                        v.on_click(StudioMsg.SelectItem(i))
-                        v.text("title", item.title, item_title_st)
-                        v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                            ui.kit.badge(mut v, "status", item.status, status_tone(item.status), .Dark)
-                            if item.open_feedback > 0 {
-                                let fb_count = item.open_feedback
-                                ui.kit.badge(mut v, "fb", "$fb_count fb", .Warn, .Dark)
+                    v.col_ix(orig, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st }) { mut v =>
+                        v.on_click(StudioMsg.SelectItem(orig))
+                        v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                        let title = truncate_label(item.title, if width < 170.0 { 42u64 } else { 66u64 })
+                        v.text("title", title, if is_selected { title_sel_st } else { title_st })
+                        v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                            v.text("status", status_label(item.status, s.ko), meta_st)
+                            if width >= 186.0 {
+                                v.row("counts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                    if item.media_count > 0u64 {
+                                        v.text("media-count", "${item.media_count} ${tr(s.ko, "media", "미디어")}", meta_st)
+                                    }
+                                    if item.open_feedback > 0u64 {
+                                        v.text("fb-count", "${item.open_feedback} ${tr(s.ko, "open", "대기")}", fb_st)
+                                    }
+                                })
                             }
-                        }
+                        })
                     }
-                    i += 1
+                    i += 1u64
                 }
-            }
+            })
         }
-    }
+    })
 }
 
-priv fn draw_board_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let metric_st = v.style(ui.Style {
-        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
-        color: .Some(t.text)
+priv fn draw_footer(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, height: f32) {
+    let footer_st = v.style(ui.Style {
+        bg: .Some(studio_surface_alt())
+        pad: ui.Insets.xy(16.0, 0.0)
+        clip_children: true
     })
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
-    })
-
-    let drafting: u64 = 0
-    let review: u64 = 0
-    let done: u64 = 0
-    let i: u64 = 0
-    while i < s.items.len() {
-        match s.items[i].status {
-            "drafting" => drafting += 1
-            "review" => review += 1
-            "done" => done += 1
-            _ => {}
-        }
-        i += 1
-    }
-
-    v.col("board-stage", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-        ui.kit.section_heading(mut v, "board-heading", "PRODUCTION BOARD", .Dark)
-        v.row("summary-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
-            ui.kit.card_titled(mut v, "card-drafting", "Drafting", "Active drafts", .Default, .Dark) { mut v =>
-                v.text("count", "$drafting", metric_st)
-            }
-            ui.kit.card_titled(mut v, "card-review", "In Review", "Needs feedback", .Default, .Dark) { mut v =>
-                v.text("count", "$review", metric_st)
-            }
-            ui.kit.card_titled(mut v, "card-done", "Done", "Ready to publish", .Default, .Dark) { mut v =>
-                v.text("count", "$done", metric_st)
-            }
-        }
-
-        ui.kit.card_titled(mut v, "workspace-card", s.workspace_name, s.workspace_root, .Subtle, .Dark) { mut v =>
-            let total = s.items.len()
-            let cuts_n = s.cuts.len()
-            let fmt_n = s.formats.len()
-            let learned_n = s.learned.len()
-            v.text("stats", "$total items · $cuts_n cuts · $fmt_n formats · $learned_n learned sources", body_st)
-        }
-    }
-}
-
-priv fn draw_editor_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-        color: .Some(t.text)
-    })
-    let muted_st = v.style(ui.Style {
+    let has_error = error_tone(s.status_banner)
+    let banner_color = if has_error { studio_danger() } else { studio_muted() }
+    let banner_st = v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
+        color: .Some(banner_color)
     })
+    let count_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(studio_subtle())
+    })
+    let max_status: u64 = if vw < 640.0 { 48 } else if vw < 960.0 { 84 } else { 120 }
+    let status_text = truncate_label(s.status_banner, max_status)
 
-    v.scroll("editor-stage", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-        ui.kit.section_heading(mut v, "editor-heading", "VIDEO EDITOR", .Dark)
-        let .Some(doc) = s.selected_doc.clone() else {
-            ui.kit.card_toned(mut v, "no-selection", .Outlined, .Dark) { mut v =>
-                v.text("empty", "Select an item from the sidebar to inspect its hook, history, and feedback.", muted_st)
-            }
-            return
-        }
+    v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: height }, gap: 12.0, align: .Center, justify: .SpaceBetween, style: footer_st }, |mut v| {
+        v.text_box("status-banner", status_text, .Fill, .Fixed { pt: 17.0 }, banner_st)
+        v.describe(0, s.status_banner)
+        let n = visible_item_indices(s).len()
+        v.text("footer-meta", "${n} ${tr(s.ko, "items", "개 항목")}", count_st)
+    })
+}
 
-        ui.kit.card_titled(mut v, "item-detail", doc.title, doc.format, .Default, .Dark) { mut v =>
-            v.row("status-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "item-status", doc.status, status_tone(doc.status), .Dark)
-                ui.kit.button(
-                    mut v,
-                    "cycle-status",
-                    "Cycle Status",
-                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
-                    .Dark,
-                    StudioMsg.CycleStatus,
-                )
-            }
-            let hook_text = if doc.hook.is_empty() { "No hook written yet." } else { doc.hook }
-            v.text("hook-label", "Hook: $hook_text", body_st)
-            if !doc.notes.is_empty() {
-                v.text("notes-label", doc.notes, muted_st)
-            }
-        }
+priv fn draw_video_workspace(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    if w <= 1.0 || h <= 1.0 {
+        return
+    }
+    let cw = chat_width(w)
+    let main_w = if w - cw - 1.0 > 1.0 { w - cw - 1.0 } else { 1.0 }
+    let div_st = v.style(ui.Style { bg: .Some(studio_border()) })
+    v.row("video-workspace", ui.Box { w: .Fill, h: .Fill, align: .Start }, |mut v| {
+        v.col("edit-pane", ui.Box { w: .Fixed { pt: main_w }, h: .Fill }, |mut v| {
+            cutfac.ui.draw_edit(s, mut v, main_w, h)
+        })
+        v.col("split-divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st }, |mut v| {
+            v.decorative()
+        })
+        v.col("chat-pane", ui.Box { w: .Fixed { pt: cw }, h: .Fill }, |mut v| {
+            cutfac.ui.draw_chat(s, mut v, cw, h)
+        })
+    })
+}
 
-        let ver_total = s.selected_history.versions.len()
-        let ver_cursor = s.selected_history.cursor
-        let hist_sub = if ver_total == 0 {
-            "No snapshots recorded yet"
-        } else {
-            "Version $ver_cursor of $ver_total"
+priv fn draw_story_workspace(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    if w <= 1.0 || h <= 1.0 {
+        return
+    }
+    let cw = chat_width(w)
+    let main_w = if w - cw - 1.0 > 1.0 { w - cw - 1.0 } else { 1.0 }
+    let div_st = v.style(ui.Style { bg: .Some(studio_border()) })
+    v.row("story-workspace", ui.Box { w: .Fill, h: .Fill, align: .Start }, |mut v| {
+        v.col("story-pane", ui.Box { w: .Fixed { pt: main_w }, h: .Fill }, |mut v| {
+            cutfac.ui.draw_story(s, mut v, main_w, h)
+        })
+        v.col("split-divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st }, |mut v| {
+            v.decorative()
+        })
+        v.col("chat-pane", ui.Box { w: .Fixed { pt: cw }, h: .Fill }, |mut v| {
+            cutfac.ui.draw_chat(s, mut v, cw, h)
+        })
+    })
+}
+
+priv fn draw_studio_panel(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let st = v.style(ui.Style { bg: .Some(studio_surface()), pad: ui.Insets.all(18.0) })
+    v.scroll("studio-panel", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st }) { mut v =>
+        v.row("panel-header", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            let title = if s.reviewing_trust { tr(s.ko, "Agent trust", "에이전트 신뢰") } else { tr(s.ko, "Commands", "명령") }
+            studio_heading(mut v, "panel-title", title)
+            studio_button(mut v, "close", tr(s.ko, "Close", "닫기"), .ClosePanel, false)
         }
-        ui.kit.card_titled(mut v, "history-card", "Version History", hist_sub, .Default, .Dark) { mut v =>
-            v.row("history-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                let current_label = if ver_cursor > 0 && ver_cursor <= ver_total {
-                    let cur = s.selected_history.versions[ver_cursor - 1].clone()
-                    let cid = cur.id
-                    let clabel = cur.label
-                    "$cid · $clabel"
+        if s.reviewing_trust {
+            studio_text(mut v, "workspace", s.workspace_root, true)
+            if s.trust is .Some(status) {
+                if status.needed {
+                    studio_text(mut v, "risk", tr(s.ko,
+                        "Claude Code can run commands from this workspace. Review these files before trusting their settings.",
+                        "Claude Code는 이 작업공간의 명령을 실행할 수 있습니다. 설정을 신뢰하기 전에 다음 파일을 확인하세요."), false)
+                    for i in 0..status.items.len() {
+                        studio_text(mut v, "risk-$i", status.items[i], true)
+                    }
+                    studio_button(mut v, "grant", tr(s.ko, "Trust these settings", "이 설정 신뢰"), .TrustSettings(status.fingerprint.clone()), true)
                 } else {
-                    "Current workspace media"
+                    studio_text(mut v, "clear", tr(s.ko, "No settings need approval.", "승인이 필요한 설정이 없습니다."), false)
                 }
-                v.text("history-current", current_label, body_st)
-                v.row("undo-redo", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    ui.kit.button(
-                        mut v,
-                        "undo-btn",
-                        "Undo",
-                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !s.can_undo() },
-                        .Dark,
-                        StudioMsg.StepUndo,
-                    )
-                    ui.kit.button(
-                        mut v,
-                        "redo-btn",
-                        "Redo",
-                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !s.can_redo() },
-                        .Dark,
-                        StudioMsg.StepRedo,
-                    )
-                }
-            }
-        }
-
-        ui.kit.card_titled(mut v, "feedback-card", "Feedback", "Point-and-change notes", .Default, .Dark) { mut v =>
-            let has_open = false
-            let has_any = !doc.feedback.is_empty()
-            let k: u64 = 0
-            while k < doc.feedback.len() {
-                if doc.feedback[k].is_open() {
-                    has_open = true
-                    break
-                }
-                k += 1
-            }
-
-            if !has_any {
-                v.text("no-fb", "No feedback notes on this item.", muted_st)
             } else {
-                v.col("fb-list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                    let j: u64 = 0
-                    while j < doc.feedback.len() {
-                        let fb = doc.feedback[j].clone()
-                        v.row_ix(j, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                            v.text("body", fb.body, body_st)
-                            v.row("fb-badges", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                let tone: ui.kit.BadgeTone = if fb.is_open() { .Warn } else { .Ok }
-                                ui.kit.badge(mut v, "fb-status", fb.status, tone, .Dark)
-                                if !fb.decision.is_empty() {
-                                    ui.kit.badge(mut v, "fb-decision", fb.decision, decision_tone(fb.decision), .Dark)
-                                }
-                            }
-                        }
-                        j += 1
-                    }
-                }
+                studio_text(mut v, "error", s.status_banner, false)
             }
-
-            v.row("fb-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.button(
-                    mut v,
-                    "resolve-fb",
-                    "Resolve",
-                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !has_open },
-                    .Dark,
-                    StudioMsg.ResolveFirstFeedback,
-                )
-                ui.kit.button(
-                    mut v,
-                    "approve-fb",
-                    "Approve",
-                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: !has_any },
-                    .Dark,
-                    StudioMsg.ApproveFirstFeedback,
-                )
-                ui.kit.button(
-                    mut v,
-                    "restore-fb",
-                    "Restore",
-                    ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: !has_any },
-                    .Dark,
-                    StudioMsg.RestoreFirstFeedback,
-                )
-            }
-        }
-    }
-}
-
-priv fn draw_storyboard_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let line_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
-        color: .Some(t.text)
-    })
-    let visual_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
-    })
-
-    v.col("storyboard-stage", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-        v.row("sb-header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-            ui.kit.section_heading(mut v, "sb-heading", "STORYBOARD CUTS", .Dark)
-            v.row("sb-actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.button(
-                    mut v,
-                    "preview-adopt",
-                    "Preview Adopt",
-                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
-                    .Dark,
-                    StudioMsg.PreviewAdopt,
-                )
-                ui.kit.button(
-                    mut v,
-                    "add-cut",
-                    "+ Add Cut",
-                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
-                    .Dark,
-                    StudioMsg.AddQuickCut,
-                )
-            }
-        }
-
-        if s.adopt_preview is .Some(preview) {
-            let repl_n = preview.replaceable_scenes.len()
-            let miss_n = preview.missing_cuts.len()
-            let shift_n = preview.shifted_scenes.len()
-            let before_f = preview.total_frames_before
-            let after_f = preview.total_frames_after
-            let delta = frame_delta_text(before_f, after_f)
-            let repl_list = if repl_n == 0 { "none" } else { std.text.join(preview.replaceable_scenes, ", ") }
-            let miss_list = if miss_n == 0 { "none" } else { std.text.join(preview.missing_cuts, ", ") }
-            ui.kit.card_titled(mut v, "adopt-preview-card", "Adopt Preview", "Frames: $before_f -> $after_f ($delta)", .Subtle, .Dark) { mut v =>
-                v.row("adopt-badges", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    ui.kit.badge(mut v, "repl-badge", "$repl_n replaceable", .Ok, .Dark)
-                    ui.kit.badge(mut v, "miss-badge", "$miss_n missing cuts", .Warn, .Dark)
-                    ui.kit.badge(mut v, "shift-badge", "$shift_n shifted", .Neutral, .Dark)
-                }
-                v.text("adopt-repl", "Replaceable scenes: $repl_list", visual_st)
-                v.text("adopt-miss", "Missing cuts: $miss_list", visual_st)
-            }
-        }
-
-        v.scroll("cuts-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-            let i: u64 = 0
-            while i < s.cuts.len() {
-                let cut = s.cuts[i].clone()
-                let overrun = cutfac.core.line_overrun(cut.line, cut.seconds)
-                let rate = cutfac.core.voice_rate(cut.line, cut.seconds)
-                let rate_str = format_hundredths(rate)
-                let rate_tone: ui.kit.BadgeTone = if rate > 1.25 { .Warn } else { .Neutral }
-                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    ui.kit.card_toned(mut v, "cut-card", .Default, .Dark) { mut v =>
-                        v.row("cut-top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                            let sec = format_tenths(cut.seconds)
-                            let cut_id = cut.id
-                            v.text("cut-id", "$cut_id · ${sec}s", visual_st)
-                            v.row("cut-badges", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                ui.kit.badge(mut v, "rate", "${rate_str}x voice", rate_tone, .Dark)
-                                match overrun {
-                                    .Some(needed) => {
-                                        let need_s = format_tenths(needed)
-                                        ui.kit.badge(mut v, "timing", "Overrun · needs ${need_s}s", .Danger, .Dark)
-                                    }
-                                    .None => ui.kit.badge(mut v, "timing", "Timing OK", .Ok, .Dark)
-                                }
-                            }
-                        }
-                        v.text("cut-line", cut.line, line_st)
-                        if !cut.visual.is_empty() {
-                            v.text("cut-visual", cut.visual, visual_st)
-                        }
-                    }
-                }
-                i += 1
-            }
-        }
-    }
-}
-
-priv fn draw_timeline_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
-        color: .Some(t.text)
-    })
-    let muted_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
-    })
-
-    v.col("timeline-stage", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-        v.row("tl-header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-            ui.kit.section_heading(mut v, "tl-heading", "COMPOSITION TIMELINE", .Dark)
-            ui.kit.button(
-                mut v,
-                "add-scene",
-                "+ Add Scene",
-                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
-                .Dark,
-                StudioMsg.AddSampleScene,
-            )
-        }
-
-        let .Some(comp) = s.selected_composition.clone() else {
-            ui.kit.card_toned(mut v, "no-comp", .Outlined, .Dark) { mut v =>
-                v.text("empty-comp", "No composition.json loaded for this item. Click '+ Add Scene' to start a 1080x1920 timeline.", muted_st)
-            }
-            return
-        }
-
-        let w = comp.width
-        let h = comp.height
-        let fps = comp.fps
-        let total_frames = comp.total_frames()
-        let dur_str = format_tenths(comp.duration_seconds())
-        let rev = comp.revision_digest()
-
-        ui.kit.card_titled(mut v, "comp-summary", "${w}x${h} · ${fps} fps", "Duration: ${dur_str}s ($total_frames frames) · rev $rev", .Subtle, .Dark) { mut v =>
-            let sc_count = comp.scenes.len()
-            v.text("comp-scenes-count", "$sc_count scenes in timeline", muted_st)
-        }
-
-        v.scroll("scenes-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-            if comp.scenes.is_empty() {
-                v.text("no-scenes", "Composition has no scenes yet.", muted_st)
-            } else {
-                let i: u64 = 0
-                while i < comp.scenes.len() {
-                    let sc = comp.scenes[i].clone()
-                    let range_text = match comp.scene_range(sc.id) {
-                        .Some((start_f, end_f)) => "frames $start_f..$end_f (${sc.frames}f)"
-                        .None => "${sc.frames}f"
-                    }
-                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        ui.kit.card_toned(mut v, "scene-card", .Default, .Dark) { mut v =>
-                            v.row("scene-top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                let sid = sc.id
-                                let src = if sc.source.is_empty() { "generated" } else { sc.source }
-                                v.text("scene-id", "$sid · $src", body_st)
-                                ui.kit.badge(mut v, "scene-range", range_text, .Link, .Dark)
-                            }
-                            if sc.captions.is_empty() {
-                                v.text("no-cap", "No captions", muted_st)
-                            } else {
-                                v.col("scene-caps", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                                    let j: u64 = 0
-                                    while j < sc.captions.len() {
-                                        let cap = sc.captions[j].clone()
-                                        let ctext = cap.text
-                                        let csize = cap.font_size
-                                        v.row_ix(j, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                            v.text("cap-text", "Caption (${csize}px): $ctext", muted_st)
-                                        }
-                                        j += 1
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    i += 1
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_formats_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-        color: .Some(t.text)
-    })
-    let muted_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
-    })
-
-    v.scroll("formats-stage", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-        ui.kit.section_heading(mut v, "formats-heading", "WORKSPACE FORMATS", .Dark)
-        if s.formats.is_empty() {
-            ui.kit.card_toned(mut v, "no-formats", .Outlined, .Dark) { mut v =>
-                v.text("empty-fmt", "No format templates found under formats/.", muted_st)
-            }
+            studio_button(mut v, "check", tr(s.ko, "Check again", "다시 확인"), .ReviewTrust, false)
         } else {
-            v.col("formats-list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                let i: u64 = 0
-                while i < s.formats.len() {
-                    let fmt = s.formats[i].clone()
-                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        ui.kit.card_titled(mut v, "fmt-card", fmt.title, fmt.id, .Default, .Dark) { mut v =>
-                            let desc = if fmt.description.is_empty() {
-                                "Reusable video format template."
-                            } else {
-                                fmt.description
-                            }
-                            v.text("fmt-desc", desc, body_st)
-                        }
-                    }
-                    i += 1
-                }
+            studio_button(mut v, "new", tr(s.ko, "New video", "새 영상"), .Menu("new"), true)
+            studio_button(mut v, "library", tr(s.ko, "Open workspace", "작업공간 열기"), .Menu("open"), false)
+            studio_button(mut v, "settings", tr(s.ko, "Settings", "설정"), .Menu("settings"), false)
+            studio_button(mut v, "trust", tr(s.ko, "Review agent trust", "에이전트 신뢰 확인"), .ReviewTrust, false)
+            studio_button(mut v, "feedback", tr(s.ko, "Send feedback", "의견 보내기"), .Menu("feedback"), false)
+            if platform_attached(s) && s.selected_doc.is_some() {
+                studio_button(mut v, "dictate", tr(s.ko, "Start dictation", "받아쓰기 시작"), .Menu("dictate"), false)
             }
-        }
-
-        ui.kit.section_heading(mut v, "learned-heading", "LEARNED SOURCES", .Dark)
-        if s.learned.is_empty() {
-            ui.kit.card_toned(mut v, "no-learned", .Outlined, .Dark) { mut v =>
-                v.text("empty-learned", "No learned references recorded under learned/.", muted_st)
-            }
-        } else {
-            v.col("learned-list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                let j: u64 = 0
-                while j < s.learned.len() {
-                    let item = s.learned[j].clone()
-                    v.col_ix(j, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        ui.kit.card_titled(mut v, "learned-card", item.title, item.abs_dir, .Default, .Dark) { mut v =>
-                            v.row("learned-meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                ui.kit.badge(mut v, "learned-kind", item.kind, .Link, .Dark)
-                                let read_label = if item.unread { "Unread" } else { "Read" }
-                                let read_tone: ui.kit.BadgeTone = if item.unread { .Warn } else { .Ok }
-                                ui.kit.badge(mut v, "learned-unread", read_label, read_tone, .Dark)
-                            }
-                        }
-                    }
-                    j += 1
-                }
-            }
+            studio_button(mut v, "sidebar", tr(s.ko, "Toggle sidebar", "사이드바 전환"), .Menu("sidebar"), false)
+            studio_button(mut v, "refresh", tr(s.ko, "Refresh workspace", "작업공간 새로고침"), .Refresh, false)
+            studio_button(mut v, "quit", tr(s.ko, "Quit Cutfac", "Cutfac 종료"), .Quit, false)
         }
     }
 }
 
-priv fn draw_brief_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-        color: .Some(t.text)
-    })
-
-    v.col("brief-stage", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-        ui.kit.section_heading(mut v, "brief-heading", "WORKSPACE BRIEF", .Dark)
-        ui.kit.card_titled(mut v, "brief-card", "brief.md", s.workspace_root, .Default, .Dark) { mut v =>
-            let content = if s.brief.is_empty() {
-                "No brief.md content yet. Add a workspace brief to guide agents."
-            } else {
-                s.brief
-            }
-            v.text("brief-body", content, body_st)
-        }
+priv fn draw_stage(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    if s.commands_open || s.reviewing_trust {
+        draw_studio_panel(s, mut v)
+        return
+    }
+    if s.platform.open {
+        cutfac.ui.draw_platform(s, mut v, w, h)
+        return
+    }
+    match s.active_tab {
+        .Board => cutfac.ui.draw_board(s, mut v, w, h)
+        .Editor => draw_video_workspace(s, mut v, w, h)
+        .Storyboard => draw_story_workspace(s, mut v, w, h)
+        .Timeline => draw_video_workspace(s, mut v, w, h)
+        .Formats => cutfac.ui.draw_board(s, mut v, w, h)
+        .Brief => cutfac.ui.draw_board(s, mut v, w, h)
+        .Learn => cutfac.ui.draw_board(s, mut v, w, h)
+        .Settings => cutfac.ui.draw_board(s, mut v, w, h)
     }
 }
 
 pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let root_st = v.style(ui.Style {
-        bg: .Some(t.bg)
-    })
-    let stage_st = v.style(ui.Style {
-        pad: ui.Insets.all(16.0)
-    })
-    let footer_st = v.style(ui.Style {
-        bg: .Some(t.surface)
-        pad: ui.Insets.xy(16.0, 6.0)
-    })
-    let banner_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-        color: .Some(t.muted)
-    })
+    let vw = v.width()
+    let vh = v.height()
+    let root_st = v.style(ui.Style { bg: .Some(studio_bg()) })
+    let div_st = v.style(ui.Style { bg: .Some(studio_border()) })
 
+    let compact = vh < 650.0
+    let header_h: f32 = if compact { 44.0 } else { 52.0 }
+    let nav_h: f32 = if vw < 640.0 { 80.0 } else if compact { 36.0 } else { 46.0 }
+    let tab_h: f32 = if compact { 34.0 } else { 40.0 }
+    let footer_h: f32 = if compact { 26.0 } else { 32.0 }
+    let fixed_h = header_h + nav_h + tab_h + footer_h + 4.0
+    let content_h_raw = vh - fixed_h
+    let content_h: f32 = if content_h_raw > 0.0 { content_h_raw } else { 0.0 }
+    let side_w = sidebar_width(s, vw)
+    let content_w_raw = if side_w > 0.0 { vw - side_w - 1.0 } else { vw }
+    let content_w: f32 = if content_w_raw > 0.0 { content_w_raw } else { 0.0 }
+
+    if s.commands_open || s.reviewing_trust || s.platform.open {
+        v.key(.Escape, ui.Mods {}, .ClosePanel)
+    }
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        draw_top_bar(s, mut v)
-        ui.kit.divider_h(mut v, "top-div", .Dark)
-
-        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            draw_sidebar(s, mut v)
-            ui.kit.divider_v(mut v, "side-div", .Dark)
-            v.col("stage", ui.Box { w: .Fill, h: .Fill, style: stage_st }) { mut v =>
-                match s.active_tab {
-                    .Board => draw_board_stage(s, mut v)
-                    .Editor => draw_editor_stage(s, mut v)
-                    .Storyboard => draw_storyboard_stage(s, mut v)
-                    .Timeline => draw_timeline_stage(s, mut v)
-                    .Formats => draw_formats_stage(s, mut v)
-                    .Brief => draw_brief_stage(s, mut v)
-                }
+        draw_header(s, mut v, vw, header_h)
+        v.col("div-header", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st }, |mut v| { v.decorative() })
+        draw_nav(s, mut v, vw, nav_h)
+        v.col("div-nav", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st }, |mut v| { v.decorative() })
+        draw_open_tabs(s, mut v, vw, tab_h)
+        v.col("div-tabs", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st }, |mut v| { v.decorative() })
+        v.row("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            if side_w > 0.0 {
+                draw_sidebar(s, mut v, side_w)
+                v.col("side-divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st }, |mut v| { v.decorative() })
             }
-        }
-
-        ui.kit.divider_h(mut v, "bot-div", .Dark)
-        v.row("footer", ui.Box { w: .Fill, h: .Hug, style: footer_st }) { mut v =>
-            v.text("status-banner", s.status_banner, banner_st)
-        }
+            v.col("stage", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                draw_stage(s, mut v, content_w, content_h)
+            })
+        })
+        v.col("div-footer", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st }, |mut v| { v.decorative() })
+        draw_footer(s, mut v, vw, footer_h)
     }
 }

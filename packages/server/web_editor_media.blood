@@ -1,0 +1,532 @@
+namespace cutfac.server
+
+/// Safe direct-child media file names for an item (no paths, no symlinks, no dotfiles).
+pub fn web_media(ws: cutfac.core.Workspace, id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(dir) = edt_item_dir(ws, id) else {
+        return out
+    }
+    let entries: Vec<std.sys.DirEntry> = ws.list_dir(dir) ?? []
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries[i].kind {
+            .File => {
+                let name = entries[i].name.clone()
+                let rel = "${dir}/${name}"
+                if edt_media_name_ok(name) && file_allowed(rel) && edt_regular(ws, rel) {
+                    out.push(name)
+                }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+priv fn edt_regular(ws: cutfac.core.Workspace, rel: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try ws.stat(rel) else { return false }
+    st.kind == .File
+}
+
+priv fn edt_pick_media(medias: Vec<str>, requested: str) -> str {
+    if !requested.is_empty() && medias.contains(requested) {
+        return requested.clone()
+    }
+    let i: u64 = 0
+    while i < medias.len() {
+        if edt_is_video(medias[i]) {
+            return medias[i].clone()
+        }
+        i += 1
+    }
+    if medias.len() > 0 {
+        return medias[0].clone()
+    }
+    ""
+}
+
+priv fn edt_upload_url(kind: str, id: str, ko: bool) -> str {
+    let lang = if ko { "ko" } else { "en" }
+    "/api/item/${kind}?id=${web_u(id)}&board=1&lang=${lang}"
+}
+
+priv fn edt_media_panel(
+    ws: cutfac.core.Workspace,
+    id: str,
+    dir: str,
+    doc: cutfac.core.ItemDoc,
+    ko: bool,
+    tab: str,
+    medias: Vec<str>,
+    selected: str,
+    range: EdtRange,
+) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(6144)
+    let rel = "${dir}/${selected}"
+    let file_url = if selected.is_empty() { "" } else { web_file(rel) }
+    let is_video = edt_is_video(selected)
+
+    out.push_str("<section class=\"stack\" aria-label=\"")
+    out.push_str(web_h(web_t(ko, "Media", "미디어")))
+    out.push_str("\">")
+
+    out.push_str("<div class=\"stage\">")
+    if selected.is_empty() || file_url.is_empty() {
+        out.push_str("<p class=\"muted\">")
+        if selected.is_empty() {
+            out.push_str(web_h(web_t(ko, "No media files yet. Upload a video or image below.", "아직 미디어 파일이 없습니다. 아래에서 동영상이나 이미지를 업로드하세요.")))
+        } else {
+            out.push_str(web_h(web_t(ko, "This media file is unavailable.", "이 미디어 파일을 사용할 수 없습니다.")))
+        }
+        out.push_str("</p>")
+    } else if is_video {
+        let src = edt_fragment_url(file_url, range.start, range.end)
+        out.push_str("<video controls preload=\"metadata\" playsinline aria-label=\"")
+        out.push_str(web_h(doc.title))
+        out.push_str("\" src=\"")
+        out.push_str(web_h(src))
+        out.push_str("\"></video>")
+    } else {
+        out.push_str("<img src=\"")
+        out.push_str(web_h(file_url))
+        out.push_str("\" alt=\"")
+        out.push_str(web_h(doc.title))
+        out.push_str("\">")
+    }
+    out.push_str("</div>")
+
+    if is_video && !file_url.is_empty() && !range.start.is_empty() {
+        out.push_str("<div class=\"row\"><span class=\"pill\" data-tone=\"gold\">")
+        out.push_str(web_h(edt_range_text(ko, range.start, range.end)))
+        out.push_str("</span></div>")
+    }
+
+    if is_video && !file_url.is_empty() {
+        if range.invalid {
+            out.push_str("<p class=\"muted\" role=\"status\">")
+            out.push_str(web_h(web_t(ko, "Enter a start and an optional later end in seconds, for example 1.5.", "시작과 선택적 끝을 초 단위로 입력하세요. 끝은 시작보다 커야 합니다.")))
+            out.push_str("</p>")
+        }
+        out.push_str("<form method=\"get\" action=\"/item\" class=\"edt-range\">")
+        out.push_str(web_hidden("id", id))
+        out.push_str(web_hidden("lang", if ko { "ko" } else { "en" }))
+        out.push_str(web_hidden("tab", tab))
+        out.push_str(web_hidden("media", selected))
+        out.push_str("<label for=\"edt-tc\">")
+        out.push_str(web_h(web_t(ko, "Start (s)", "시작(초)")))
+        out.push_str("<input id=\"edt-tc\" name=\"timecode\" type=\"number\" inputmode=\"decimal\" min=\"0\" step=\"any\" value=\"")
+        out.push_str(web_h(range.start))
+        out.push_str("\"></label><label for=\"edt-end\">")
+        out.push_str(web_h(web_t(ko, "End (s)", "끝(초)")))
+        out.push_str("<input id=\"edt-end\" name=\"end\" type=\"number\" inputmode=\"decimal\" min=\"0\" step=\"any\" value=\"")
+        out.push_str(web_h(range.end))
+        out.push_str("\"></label><button class=\"button\" type=\"submit\">")
+        out.push_str(web_h(web_t(ko, "Apply range", "구간 적용")))
+        out.push_str("</button>")
+        if !range.start.is_empty() {
+            out.push_str("<a class=\"button\" href=\"")
+            out.push_str(web_h(edt_url(id, ko, tab, selected, EdtRange {})))
+            out.push_str("\">")
+            out.push_str(web_h(web_t(ko, "Clear range", "구간 지우기")))
+            out.push_str("</a>")
+        }
+        out.push_str("</form>")
+    }
+
+    if !selected.is_empty() && !file_url.is_empty() {
+        out.push_str("<div class=\"row\"><a class=\"button\" href=\"")
+        out.push_str(web_h(file_url))
+        out.push_str("\" download=\"")
+        out.push_str(web_h(selected))
+        out.push_str("\">")
+        out.push_str(web_h(web_t(ko, "Download", "다운로드")))
+        out.push_str("</a></div>")
+    }
+
+    if medias.len() > 0 {
+        out.push_str("<nav class=\"stack\" aria-label=\"")
+        out.push_str(web_h(web_t(ko, "Media files", "미디어 파일")))
+        out.push_str("\"><div class=\"edt-chips\">")
+        let i: u64 = 0
+        while i < medias.len() {
+            let name = medias[i]
+            let href = web_h(edt_url(id, ko, tab, name, EdtRange {}))
+            if name == selected {
+                out.push_str("<a class=\"pill\" href=\"${href}\" aria-current=\"page\">")
+            } else {
+                out.push_str("<a class=\"pill\" href=\"${href}\">")
+            }
+            out.push_str(web_h(name))
+            out.push_str("</a>")
+            i += 1
+        }
+        out.push_str("</div></nav>")
+    }
+
+    out.push_str("<details><summary>")
+    out.push_str(web_h(web_t(ko, "Add media", "미디어 추가")))
+    out.push_str("</summary><form method=\"post\" action=\"")
+    out.push_str(web_h(edt_upload_url("media", id, ko)))
+    out.push_str("\" enctype=\"multipart/form-data\" class=\"stack\">")
+    out.push_str(web_hidden("owner", doc.created))
+    out.push_str("<label for=\"edt-media-file\">")
+    out.push_str(web_h(web_t(ko, "Video or image file", "동영상 또는 이미지 파일")))
+    out.push_str("</label><input id=\"edt-media-file\" type=\"file\" name=\"file\" accept=\".mp4,.m4v,.mov,.webm,.jpg,.jpeg,.png,.webp,.gif\" required><p class=\"muted\">")
+    out.push_str(web_h(web_t(ko, "Choose an MP4, M4V, MOV, WebM, JPEG, PNG, WebP or GIF file.", "MP4, M4V, MOV, WebM, JPEG, PNG, WebP 또는 GIF 파일을 선택하세요.")))
+    out.push_str("</p><button class=\"button\" type=\"submit\">")
+    out.push_str(web_h(web_t(ko, "Upload", "업로드")))
+    out.push_str("</button></form></details>")
+
+    let refs = edt_refs(ws, dir)
+    out.push_str("<div class=\"panel stack\"><div class=\"spread\"><h2>")
+    out.push_str(web_h(web_t(ko, "References", "참고 파일")))
+    out.push_str("</h2><span class=\"pill\">")
+    out.push_str("${refs.len()}")
+    out.push_str("</span></div>")
+    if refs.len() == 0 {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "No reference files yet.", "아직 참고 파일이 없습니다.")))
+        out.push_str("</p>")
+    } else {
+        out.push_str("<ul class=\"edt-plain\">")
+        let j: u64 = 0
+        while j < refs.len() {
+            let name = refs[j]
+            let ref_rel = "${dir}/references/${name}"
+            let ref_url = web_file(ref_rel)
+            out.push_str("<li>")
+            if !ref_url.is_empty() {
+                out.push_str("<a href=\"")
+                out.push_str(web_h(ref_url))
+                out.push_str("\">")
+                out.push_str(web_h(name))
+                out.push_str("</a>")
+            } else {
+                out.push_str("<span class=\"muted\">")
+                out.push_str(web_h(name))
+                out.push_str("</span>")
+            }
+            out.push_str("</li>")
+            j += 1
+        }
+        out.push_str("</ul>")
+    }
+    out.push_str("<details><summary>")
+    out.push_str(web_h(web_t(ko, "Add references", "참고 파일 추가")))
+    out.push_str("</summary><form method=\"post\" action=\"")
+    out.push_str(web_h(edt_upload_url("references", id, ko)))
+    out.push_str("\" enctype=\"multipart/form-data\" class=\"stack\">")
+    out.push_str(web_hidden("owner", doc.created))
+    out.push_str("<label for=\"edt-ref-files\">")
+    out.push_str(web_h(web_t(ko, "Reference files", "참고 파일")))
+    out.push_str("</label><input id=\"edt-ref-files\" type=\"file\" name=\"files\" multiple required><p class=\"muted\">")
+    out.push_str(web_h(web_t(ko, "Choose one or more files to add as references.", "참고 파일로 추가할 파일을 하나 이상 선택하세요.")))
+    out.push_str("</p><button class=\"button\" type=\"submit\">")
+    out.push_str(web_h(web_t(ko, "Upload", "업로드")))
+    out.push_str("</button></form></details></div>")
+
+    out.push_str("</section>")
+    out.to_str() ?? ""
+}
+
+priv fn edt_checks_tab(
+    ws: cutfac.core.Workspace,
+    id: str,
+    dir: str,
+    ko: bool,
+    medias: Vec<str>,
+    selected: str,
+    range: EdtRange,
+) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("<div class=\"spread\"><h2>")
+    out.push_str(web_h(web_t(ko, "Media checks", "미디어 검사")))
+    out.push_str("</h2><a class=\"button\" href=\"")
+    out.push_str(web_h(edt_url(id, ko, "checks", selected, range)))
+    out.push_str("\">")
+    out.push_str(web_h(web_t(ko, "Run checks again", "다시 검사")))
+    out.push_str("</a></div>")
+
+    let report = try cutfac.core.verify_item_media(ws, id)
+    let report_ok = report is .Ok(_)
+    let issues: Vec<str> = []
+    match report {
+        .Err(_) => {
+            out.push_str("<p class=\"muted\">")
+            out.push_str(web_h(web_t(ko, "Checks could not be read. The item files may be unreadable.", "검사 결과를 읽을 수 없습니다. 항목 파일을 읽지 못했을 수 있습니다.")))
+            out.push_str("</p>")
+        }
+        .Ok(rep) => {
+            let j: u64 = 0
+            while j < rep.issues.len() {
+                let original = rep.issues[j].clone()
+                if original != "No media files found in item directory" {
+                    issues.push(edt_local_issue(ko, original))
+                }
+                j += 1
+            }
+        }
+    }
+    if medias.len() == 0 {
+        issues.push(web_t(ko, "No media files found in this item.", "이 항목에서 미디어 파일을 찾을 수 없습니다."))
+    }
+    if report_ok {
+        out.push_str("<p>")
+        if issues.len() == 0 {
+            out.push_str("<span class=\"pill\" data-tone=\"ok\">")
+            out.push_str(web_h(web_t(ko, "All checks passed", "모든 검사 통과")))
+            out.push_str("</span></p><p class=\"muted\">")
+            out.push_str(web_h(web_t(ko, "No problems were found in the checked item files and media.", "검사한 항목 파일과 미디어에서 문제가 발견되지 않았습니다.")))
+            out.push_str("</p>")
+        } else {
+            out.push_str("<span class=\"pill\" data-tone=\"warn\">")
+            out.push_str(web_h(web_t(ko, "Needs attention", "확인 필요")))
+            out.push_str("</span></p>")
+        }
+    }
+    if issues.len() > 0 {
+        out.push_str("<h3>")
+        out.push_str(web_h(web_t(ko, "Issues", "문제")))
+        out.push_str("</h3><ul class=\"edt-plain\">")
+        let j: u64 = 0
+        while j < issues.len() {
+            out.push_str("<li>")
+            out.push_str(web_h(issues[j]))
+            out.push_str("</li>")
+            j += 1
+        }
+        out.push_str("</ul>")
+    }
+
+    out.push_str("<h3>")
+    out.push_str(web_h(web_t(ko, "Media files", "미디어 파일")))
+    out.push_str("</h3>")
+    if medias.len() == 0 {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "No media files in this item.", "이 항목에 미디어 파일이 없습니다.")))
+        out.push_str("</p>")
+    } else {
+        out.push_str("<ul class=\"edt-plain\">")
+        let i: u64 = 0
+        while i < medias.len() {
+            let name = medias[i]
+            let rel = "${dir}/${name}"
+            let file_url = web_file(rel)
+            out.push_str("<li class=\"spread row\"><a href=\"")
+            out.push_str(web_h(edt_url(id, ko, "checks", name, range)))
+            out.push_str("\">")
+            out.push_str(web_h(name))
+            out.push_str("</a>")
+            if !file_url.is_empty() {
+                out.push_str("<a class=\"button\" href=\"")
+                out.push_str(web_h(file_url))
+                out.push_str("\" download=\"")
+                out.push_str(web_h(name))
+                out.push_str("\">")
+                out.push_str(web_h(web_t(ko, "Download", "다운로드")))
+                out.push_str("</a>")
+            }
+            out.push_str("</li>")
+            i += 1
+        }
+        out.push_str("</ul>")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn edt_refs(ws: cutfac.core.Workspace, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = ws.list_dir("${dir}/references") ?? []
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries[i].kind {
+            .File => {
+                let name = entries[i].name.clone()
+                if edt_safe_child_name(name) && edt_regular(ws, "${dir}/references/${name}") {
+                    out.push(name)
+                }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+priv fn edt_fragment_url(base: str, tc: str, end: str) -> str {
+    if tc.is_empty() {
+        return base.clone()
+    }
+    if end.is_empty() {
+        "${base}#t=${tc}"
+    } else {
+        "${base}#t=${tc},${end}"
+    }
+}
+
+priv fn edt_range_text(ko: bool, tc: str, end: str) -> str {
+    let from_c = edt_clock(tc)
+    if end.is_empty() {
+        if ko {
+            "구간 ${from_c}부터"
+        } else {
+            "Range from ${from_c}"
+        }
+    } else {
+        let to_c = edt_clock(end)
+        if ko {
+            "구간 ${from_c} – ${to_c}"
+        } else {
+            "Range ${from_c} – ${to_c}"
+        }
+    }
+}
+
+priv fn edt_clock(raw: str) -> str {
+    let t = raw.trim()
+    let parts = t.split(".")
+    if parts.is_empty() {
+        return t.clone()
+    }
+    let whole = try {
+        std.num.parse_u64(parts[0])?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return t.clone()
+    }
+    let mins = whole / 60
+    let secs = whole % 60
+    let frac = "0"
+    if parts.len() >= 2 {
+        let f = parts[1]
+        if f.len() >= 1 {
+            frac = f[0..1].clone()
+        }
+    }
+    let sec_txt = if secs < 10 { "0${secs}" } else { "${secs}" }
+    "${mins}:${sec_txt}.${frac}"
+}
+
+priv fn edt_seconds(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 10 {
+        return .None
+    }
+    let dot = false
+    let before_dot: u64 = 0
+    let after_dot: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 48 && b <= 57 {
+            if dot {
+                after_dot += 1
+            } else {
+                before_dot += 1
+            }
+        } else if b == 46 {
+            if dot || before_dot == 0 {
+                return .None
+            }
+            dot = true
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if before_dot == 0 || before_dot > 6 || after_dot > 3 {
+        return .None
+    }
+    if dot && after_dot == 0 {
+        return .None
+    }
+    .Some(t.clone())
+}
+
+priv fn edt_seconds_gt(a: str, b: str) -> bool {
+    let av = std.num.parse_f64(a) ?? -1.0
+    let bv = std.num.parse_f64(b) ?? -1.0
+    av > bv
+}
+
+priv fn edt_safe_child_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.starts_with(".") {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == 47 || b == 92 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn edt_media_ext_ok(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".mp4") || lower.ends_with(".m4v") || lower.ends_with(".mov") ||
+    lower.ends_with(".webm") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") ||
+    lower.ends_with(".png") || lower.ends_with(".webp") || lower.ends_with(".gif")
+}
+
+priv fn edt_media_name_ok(name: str) -> bool {
+    edt_safe_child_name(name) && edt_media_ext_ok(name)
+}
+
+priv fn edt_is_video(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".mp4") || lower.ends_with(".m4v") ||
+    lower.ends_with(".mov") || lower.ends_with(".webm")
+}
+
+priv fn edt_local_issue(ko: bool, issue: str) -> str {
+    match issue {
+        "item.yaml is missing" => web_t(ko, "item.yaml is missing.", "item.yaml 파일이 없습니다."),
+        "item.yaml is invalid or unreadable" => web_t(ko, "item.yaml is invalid or unreadable.", "item.yaml 파일이 잘못되었거나 읽을 수 없습니다."),
+        "composition.json is malformed JSON" => web_t(ko, "composition.json is malformed JSON.", "composition.json이 올바른 JSON이 아닙니다."),
+        "composition.json has no scenes" => web_t(ko, "composition.json has no scenes.", "composition.json에 장면이 없습니다."),
+        _ => edt_local_dynamic_issue(ko, issue)
+    }
+}
+
+priv fn edt_local_dynamic_issue(ko: bool, issue: str) -> str {
+    let suffix = " open feedback item(s) remain unresolved"
+    if issue.ends_with(suffix) {
+        let count_len = issue.len() - suffix.len()
+        if count_len > 0 {
+            let num_txt = issue[0..count_len].clone()
+            let n_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(num_txt)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None
+            }
+            if n_opt is .Some(n) {
+                if ko {
+                    return "해결되지 않은 열린 피드백이 ${n}개 남아 있습니다."
+                }
+                if n == 1 {
+                    return "1 open feedback item remains unresolved."
+                }
+                return "${n} open feedback items remain unresolved."
+            }
+        }
+    }
+    let fps_prefix = "composition.json failed validation (invalid fps="
+    if issue.starts_with(fps_prefix) {
+        let tail = issue[fps_prefix.len()..issue.len()].clone()
+        let close = try {
+            std.text.find(tail, ")")?
+        } catch {
+            NotFound { .. } => tail.len()
+        }
+        let fps = tail[0..close].clone()
+        if !fps.is_empty() {
+            return web_t(ko, "composition.json failed validation (invalid fps=${fps}).", "composition.json 검사에 실패했습니다 (잘못된 fps=${fps}).")
+        }
+    }
+    issue.clone()
+}

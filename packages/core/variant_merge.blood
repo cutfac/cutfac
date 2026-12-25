@@ -1,0 +1,200 @@
+namespace cutfac.core
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VariantMergeRange {
+    pub from: u64
+    pub until: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VariantMergeItem {
+    pub id: str
+    pub kind: str
+    pub part: str
+    pub scene: str
+    pub mine_from: u64 = 0
+    pub mine_until: u64 = 0
+    pub theirs_from: u64 = 0
+    pub theirs_until: u64 = 0
+    pub mine_text: str = ""
+    pub theirs_text: str = ""
+    pub layer_id: str = ""
+    pub layer_kind: str = ""
+    pub choice: str = "mine"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VariantMergeResult {
+    pub status: str
+    pub reason: str = ""
+    pub message: str = ""
+    pub revision: str = ""
+    pub base: str = ""
+    pub base_from: str = ""
+    pub range: VariantMergeRange = VariantMergeRange { from: 0, until: 0 }
+    pub range_from: str = ""
+    pub items: Vec<VariantMergeItem> = []
+    pub taken: u64 = 0
+    pub outside: u64 = 0
+    pub changes: Vec<VariantMergeRange> = []
+    pub cuts: Vec<u64> = []
+    pub film: Composition = Composition {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VariantMergeChoice {
+    pub id: str
+    pub side: str
+}
+
+priv fn vm_unavailable(reason: str, message: str) -> VariantMergeResult {
+    VariantMergeResult { status: "unavailable", reason: reason.clone(), message: message.clone() }
+}
+
+priv fn vm_scenes(film: std.json.Value) -> Vec<std.json.Value> {
+    let scenes = fm_get(film, "scenes") ?? .Null
+    fm_array_items(scenes) ?? []
+}
+
+/// The default merge leaves ambiguous parts on the current side without cutting.
+pub fn merge_variant(
+    base: Composition, current: Composition, variant: Composition, from: u64, until: u64,
+) -> VariantMergeResult {
+    merge_variant_options(base, current, variant, from, until, [], false)
+}
+
+priv fn vm_selection(fb: Feedback, current: Composition, revision: str) -> Option<VariantMergeRange> {
+    let (root, followups) = fsel_parse_feedback(fb)
+    let msg = root.clone()
+    for follow in followups {
+        if follow.timecode_present || follow.reg_present { msg = follow.clone() }
+    }
+    if !msg.valid || (msg.media_present && msg.media != film_rev_dom_output(current.film)) { return .None }
+    if !msg.timecode_present && !msg.reg_present {
+        return .Some(VariantMergeRange { from: 0, until: current.total_frames() })
+    }
+    let film = fsel_parse_film(current.film)
+    let anchor = if msg.anchor_present { msg.anchor.clone() } else {
+        if msg.context_rev_present && msg.context_rev != .Some(revision.clone()) { return .None }
+        fsel_anchor_selection(film, msg.timecode, msg.end, msg.reg)
+    }
+    let .Some(held) = anchor else { return .None }
+    let .Some(range) = fsel_resolve_anchor(film, held) else { return .None }
+    .Some(VariantMergeRange { from: fsel_frame_u64(range.range_from), until: fsel_frame_u64(range.range_until) })
+}
+
+priv fn vm_preview(
+    ws: Workspace, item: str, fb: Feedback, take: Variant, given: Option<VariantMergeRange>,
+    choices: Vec<VariantMergeChoice>, split: bool,
+) -> VariantMergeResult needs { std.sys.Fs } fails { WorkspaceError } {
+    if take.revision.is_empty() { return vm_unavailable("file", "Only the whole file can be picked.") }
+    let target = var_target(ws, item, fb, "")?
+    let _ = var_source(ws, target, fb, take)?
+    let base = if take.base.is_empty() { target.before_rev.clone() } else { take.base.clone() }
+    if base.is_empty() { return vm_unavailable("base", "This take has no saved base film.") }
+    let original = var_film(ws, item, target.media, base)?
+    let variant = var_film(ws, item, target.media, take.revision)?
+    var_require_current(ws, item, fb, target)?
+    let .Some(current) = load_composition(ws, item) else {
+        return vm_unavailable("media", "The film is no longer live.")
+    }
+    let mine = current.clone()
+    let selection_rev = target.live.clone()
+    // A pending request compares takes to the selected film, not the last
+    // agent take still in the editor. Resolving text is not a user verdict.
+    if fb.decision.is_empty() && !target.before_rev.is_empty() {
+        mine = var_film(ws, item, target.media, target.before_rev)?
+        selection_rev = target.before_rev.clone()
+    }
+    let requested = match given {
+        .Some(range) => range,
+        .None => {
+            let .Some(range) = vm_selection(fb, mine, selection_rev) else {
+                return vm_unavailable("range", "Select the range again.")
+            }
+            range
+        }
+    }
+    let result = merge_variant_options(original, mine, variant, requested.from, requested.until, choices, split)
+    if result.status == "ready" {
+        for choice in choices {
+            let matched = for option in result.items {
+                if option.id == choice.id && option.choice == choice.side { break true }
+            } else { false }
+            if !matched {
+                fail .InvalidConfig { message: "Check the preview again: ${choice.id} is no longer a choice." }
+            }
+        }
+        result.base = base
+        result.base_from = if !take.base.is_empty() { "variant" }
+            else if meta_has(var_context(fb), "beforeRevision") { "before" } else { "request" }
+        result.range = requested
+        result.range_from = if given.is_some() { "given" } else { "request" }
+        result.revision = target.live.clone()
+    }
+    result
+}
+
+pub fn preview_variant_merge_options(
+    ws: Workspace, item_id: str, feedback_id: str, label_or_id: str, range: Option<VariantMergeRange>,
+    choices: Vec<VariantMergeChoice>, split: bool,
+) -> VariantMergeResult needs { std.sys.Fs } fails { WorkspaceError } {
+    let doc = get_item(ws, item_id)?
+    let .Some(i) = var_find_feedback(doc, feedback_id) else { fail .NotFound { message: "No feedback $feedback_id" } }
+    let fb = doc.feedback[i].clone()
+    vm_preview(ws, item_id, fb, var_take(fb, label_or_id)?, range, choices, split)?
+}
+
+pub fn preview_variant_merge(
+    ws: Workspace, item_id: str, feedback_id: str, label_or_id: str,
+) -> VariantMergeResult needs { std.sys.Fs } fails { WorkspaceError } {
+    preview_variant_merge_options(ws, item_id, feedback_id, label_or_id, .None, [], false)?
+}
+
+pub fn preview_variant_merge_range(
+    ws: Workspace, item_id: str, feedback_id: str, label_or_id: str, from: u64, until: u64,
+) -> VariantMergeResult needs { std.sys.Fs } fails { WorkspaceError } {
+    preview_variant_merge_options(ws, item_id, feedback_id, label_or_id, .Some(VariantMergeRange { from, until }), [], false)?
+}
+
+pub fn apply_variant_merge_options(
+    ws: Workspace, item_id: str, feedback_id: str, label_or_id: str, expected_revision: str,
+    range: Option<VariantMergeRange>, choices: Vec<VariantMergeChoice>, split: bool,
+) -> VariantApplyOutcome needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let doc = get_item(ws, item_id)?
+    let .Some(i) = var_find_feedback(doc, feedback_id) else { fail .NotFound { message: "No feedback $feedback_id" } }
+    let fb = doc.feedback[i].clone()
+    let take = var_take(fb, label_or_id)?
+    let preview = vm_preview(ws, item_id, fb, take, range, choices, split)?
+    if preview.status != "ready" { fail .InvalidConfig { message: preview.message } }
+    let target = var_target(ws, item_id, fb, "")?
+    if expected_revision != preview.revision || target.live != expected_revision {
+        fail .InvalidConfig { message: "STALE_REVISION:film:${target.live} Check the preview again." }
+    }
+    take.file = var_source(ws, target, fb, take)?
+    if preview.taken == 0 {
+        return VariantApplyOutcome { variant: take, applied: false, taken: 0, revision: "" }
+    }
+    let landing = VarLanding {
+        label: take.label.clone(), film: .Some(preview.film.clone()),
+        result_revision: var_revision(ws, item_id, preview.film)?,
+        start: seconds_at(preview.film, preview.range.from), end: seconds_at(preview.film, preview.range.until),
+    }
+    let revision = var_commit(ws, item_id, doc, i, target, landing)?
+    VariantApplyOutcome { variant: take, applied: true, taken: preview.taken, revision }
+}
+
+pub fn apply_variant_merge(
+    ws: Workspace, item_id: str, feedback_id: str, label_or_id: str, expected_revision: str,
+) -> VariantApplyOutcome needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    apply_variant_merge_options(ws, item_id, feedback_id, label_or_id, expected_revision, .None, [], false)?
+}
+
+pub fn apply_variant_merge_range(
+    ws: Workspace, item_id: str, feedback_id: str, label_or_id: str, expected_revision: str, from: u64, until: u64,
+) -> VariantApplyOutcome needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    apply_variant_merge_options(ws, item_id, feedback_id, label_or_id, expected_revision,
+        .Some(VariantMergeRange { from, until }), [], false)?
+}

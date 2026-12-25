@@ -1,0 +1,102 @@
+namespace cutfac.core
+
+/// A request to run an agent on one item (or an import subject such as `import-<8hex>`).
+@derive(Eq, Show, std.Json)
+pub struct RunRequest {
+    pub item: str
+    pub prompt: str
+    pub agent: AgentName
+    pub feedback: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub session: str = ""
+    pub request_key: str = ""
+    pub read_only: bool = false
+    pub import_link: str = ""
+}
+
+/// The durable public state of one agent run.
+@derive(Eq, Show, std.Json)
+pub struct AgentRun {
+    pub id: str
+    pub item: str
+    pub feedback: str
+    pub agent: str
+    pub status: str
+    pub session: str
+    pub reply: str
+    pub error: str
+    pub started_at: u64
+    pub ended_at: u64
+    pub pending_id: str
+    pub pending_kind: str
+    pub pending_text: str
+}
+
+/// One persisted progress/control event for an item's run history.
+@derive(Eq, Show, std.Json)
+pub struct RunEvent {
+    pub seq: u64
+    pub run_id: str
+    pub item: str
+    pub kind: str
+    pub text: str
+    pub request_id: str
+    pub at: u64
+}
+
+/// A control handed to the process pump exactly once.
+@derive(Eq, Show, std.Json)
+pub struct RunAction {
+    pub kind: str
+    pub text: str
+    pub request_id: str
+    pub allow: bool
+}
+
+/// A claimed run together with the request that started it.
+@derive(Eq, Show, std.Json)
+pub struct RunJob {
+    pub run: AgentRun
+    pub input: RunRequest
+}
+
+/// Internal queued control; `fresh` becomes false when the pump takes it.
+@derive(Eq, Show, std.Json)
+pub struct RunQueuedAction {
+    pub action: RunAction
+    pub fresh: bool = true
+}
+
+/// Internal durable run record. `run` and `input` are the public records.
+@derive(Eq, Show, std.Json)
+pub struct RunRecord {
+    pub run: AgentRun
+    pub input: RunRequest
+    pub order: u64 = 0
+    pub host: u64 = 0
+    pub canceled: bool = false
+    pub draining: bool = false
+    pub actions: Vec<RunQueuedAction> = []
+    pub answered: Vec<str> = []
+}
+
+/// Internal durable per-subject state: queued/running history, pause flag, events.
+@derive(Eq, Show, std.Json)
+pub struct RunItemState {
+    pub item: str = ""
+    pub event_seq: u64 = 0
+    pub active: str = ""
+    pub paused: bool = false
+    pub runs: Vec<RunRecord> = []
+    pub events: Vec<RunEvent> = []
+}
+
+/// Internal durable store, published atomically as `.cutfac/runs.json`.
+@derive(Eq, Show, std.Json)
+pub struct RunStore {
+    pub version: u64 = 0
+    pub next_id: u64 = 0
+    pub next_order: u64 = 0
+    pub items: Vec<RunItemState> = []
+}

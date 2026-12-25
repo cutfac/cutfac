@@ -1,0 +1,663 @@
+namespace cutfac.core
+
+// End-to-end agent run integration tests: real queue_run/pump_runs over locally spawned
+// synthetic fake executables in TempDir. No installed provider CLI is ever invoked.
+
+priv fn agent_it_read(path: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not read $path" }
+        std.Malformed { .. } => fail .Io { message: "Invalid UTF-8 in $path" }
+    }
+}
+
+priv fn agent_it_resolve(path: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not resolve test path" }
+    }
+}
+
+priv fn agent_it_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn agent_it_touch(path: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        std.sys.write_text(path, "")?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not create $path" }
+    }
+}
+
+priv fn agent_it_write_script(dir: str, name: str, content: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let path = "$dir/$name"
+    try {
+        std.sys.write_text(path.clone(), content)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not write $name" }
+    }
+    let fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWrite)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not open $name" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, 448)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not mark $name executable" }
+    }
+    path
+}
+
+priv fn agent_it_find_run(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+) -> Option<AgentRun> needs { std.sys.Fs } fails { WorkspaceError } {
+    let hist = run_history(ws, item)?
+    let i: u64 = 0
+    while i < hist.len() {
+        if hist[i].id == run_id {
+            return .Some(hist[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn agent_it_setup(base: str, agent: AgentName, mode: str) -> (Workspace, Workspace) needs { std.sys.Fs } fails { WorkspaceError } {
+    let studio = "$base/studio"
+    let app_settings = "$base/settings"
+    let _ = init_workspace(studio.clone(), "Agent IT Studio", agent.as_str())?
+    let ws = open_workspace(studio)?
+    let _ = init_workspace(app_settings.clone(), "App Settings", agent.as_str())?
+    let settings = open_workspace(app_settings)?
+    set_agent_permission(settings, agent, mode)?
+    (ws, settings)
+}
+
+test "codex run spawns fake app-server, completes scoped handshake, approval answer, split stream, and done" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-codex")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = agent_it_resolve(tmp.path())?
+        let (ws, settings) = agent_it_setup(base.clone(), .Codex, "edit")?
+
+        let (item, _) = create_item(ws, "Launch Clip", "", "Hook", "")?
+        let fb = add_feedback(ws, item, "Tighten the hook", "", -1.0, -1.0, 1)?
+
+        let args_log = "$base/codex-args.log"
+        let preflight_log = "$base/codex-preflight.log"
+        let receipt_log = "$base/codex-receipt.log"
+        let acks_log = "$base/codex-acks.log"
+        let split_ready = "$base/codex-split-ready"
+        let split_go = "$base/codex-split-go"
+        let template = r#"#!/bin/sh
+if [ "$1" = "mcp" ] && [ "$2" = "list" ]; then
+  printf '%s\n' "$@" > '__PREFLIGHT__'
+  printf '[{"name":"external-fixture","enabled":true,"transport":{"type":"stdio"}}]\n'
+  exit 0
+fi
+printf '%s\n' "$@" > '__ARGS__'
+: > '__RECEIPT__'
+: > '__ACKS__'
+getid() {
+  r=${1#*\"id\":}
+  case "$r" in
+    [0-9]*) id=${r%%[!0-9]*}; printf '%s' "$id" ;;
+  esac
+}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '__RECEIPT__'
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(getid "$line")
+      printf '{"id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"initialized"'*)
+      printf 'initialized-ok\n' >> '__ACKS__'
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(getid "$line")
+      printf '{"id":%s,"result":{"thread":{"id":"thread-1"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(getid "$line")
+      printf '{"id":%s,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}\n' "$id"
+      printf '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"m1","text":"Draft reply."}}}\n'
+      printf '{"id":77,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"cmd-1","command":"/bin/zsh -lc \u0027ffmpeg -i clip.mp4 out.mp4\u0027","reason":"renders media"}}\n'
+      ;;
+    *'"id":77'*)
+      printf 'answer-line-seen\n' >> '__ACKS__'
+      ( printf '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"m2","text":"Appro' )
+      : > '__SPLIT_READY__'
+      while [ ! -f '__SPLIT_GO__' ]; do :; done
+      ( printf 'ved edit."}}}\n' )
+      printf '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}\n'
+      ;;
+  esac
+done
+exit 0
+"#
+        let script = template.replace("__ARGS__", args_log.clone()).replace("__PREFLIGHT__", preflight_log.clone()).replace("__RECEIPT__", receipt_log.clone()).replace("__ACKS__", acks_log.clone()).replace("__SPLIT_READY__", split_ready.clone()).replace("__SPLIT_GO__", split_go.clone())
+        let fake = agent_it_write_script(base.clone(), "fake-codex.sh", script)?
+
+        let r = agent_runner("/opt/cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake.clone())
+        set_runner_program(mut r, .Codex, fake.clone())
+        set_runner_program(mut r, .OpenCode, fake.clone())
+        set_runner_program(mut r, .Antigravity, fake.clone())
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Make the opening punchier.",
+                agent: .Codex,
+                feedback: fb.id.clone(),
+                model: "gpt-5.2",
+                effort: "high",
+                request_key: "codex-it-1",
+            },
+        )?
+
+        let answered = false
+        let split_acked = false
+        let stopped = false
+        let deadline = std.sys.Clock.now() + 6_000_000_000
+        while !stopped && proc_test_poll(deadline) {
+            let _ = pump_runs(ws, mut r)?
+            if !split_acked && agent_it_exists(split_ready) {
+                agent_it_touch(split_go)?
+                split_acked = true
+            }
+            match agent_it_find_run(ws, item, run.id)? {
+                .Some(current) => {
+                    if !answered && current.pending_id == "77" {
+                        answer_run(ws, item, run.id, "77", "allow", true)?
+                        answered = true
+                    }
+                    if current.status == "done" || current.status == "failed" || current.status == "stopped" {
+                        stopped = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        assert stopped
+        assert answered
+        assert split_acked
+
+        let .Some(done) = agent_it_find_run(ws, item.clone(), run.id.clone())? else {
+            assert false
+            return
+        }
+        assert done.status == "done"
+        assert done.reply == "Approved edit."
+        assert done.session == "thread-1"
+        assert done.pending_id.is_empty()
+        assert done.pending_kind.is_empty()
+        assert done.pending_text.is_empty()
+        assert done.started_at > 0
+        assert done.ended_at >= done.started_at
+
+        let events = run_events(ws, item.clone(), 0)?
+        let kinds: Vec<str> = []
+        let i: u64 = 0
+        while i < events.len() {
+            kinds.push(events[i].kind.clone())
+            if events[i].kind == "session" {
+                assert events[i].text == "thread-1"
+            }
+            if events[i].kind == "approval" {
+                assert events[i].request_id == "77"
+            }
+            if events[i].kind == "answered" {
+                assert events[i].request_id == "77"
+            }
+            i += 1
+        }
+        assert kinds.contains("started")
+        assert kinds.contains("session")
+        assert kinds.contains("text")
+        assert kinds.contains("approval")
+        assert kinds.contains("answered")
+        assert kinds.contains("done")
+        assert kinds.contains("stopped") == false
+
+        let preflight = agent_it_read(preflight_log)?
+        assert preflight.contains("mcp")
+        assert preflight.contains("list")
+        assert preflight.contains("--json")
+        assert preflight.contains("features.apps=false")
+
+        let args_text = agent_it_read(args_log)?
+        assert args_text.contains("app-server")
+        assert args_text.contains("-c")
+        assert args_text.contains("mcp_servers.external-fixture.enabled=false")
+        assert args_text.contains("mcp_servers.external-fixture.command=\"false\"")
+        assert args_text.contains("mcp_servers.cutfac-run-")
+        assert args_text.contains("--workspace")
+        assert args_text.contains(ws.root)
+        assert args_text.contains("--run")
+        assert args_text.contains("--no-feedback")
+        assert args_text.contains(item)
+        assert args_text.contains(fb.id)
+        assert args_text.contains(run.id)
+        assert args_text.contains("features.default_mode_request_user_input=true")
+        assert args_text.contains(".command=\"/opt/cutfac\"")
+
+        let acks = agent_it_read(acks_log)?
+        assert acks.contains("initialized-ok")
+        assert acks.contains("answer-line-seen")
+
+        let receipt = agent_it_read(receipt_log)?
+        assert receipt.contains("\"method\":\"initialize\"")
+        assert receipt.contains("\"method\":\"initialized\"")
+        assert receipt.contains("\"method\":\"thread/start\"")
+        assert receipt.contains("\"method\":\"turn/start\"")
+        assert receipt.contains("\"sandbox\":\"workspace-write\"")
+        assert receipt.contains("\"approvalPolicy\":\"on-request\"")
+        assert receipt.contains("\"approvalsReviewer\":\"user\"")
+        assert receipt.contains("\"model\":\"gpt-5.2\"")
+        assert receipt.contains("\"effort\":\"high\"")
+        assert receipt.contains("Make the opening punchier.")
+        assert receipt.contains("\"decision\":\"accept\"")
+    }
+}
+
+test "opencode ACP run spawns fake, scopes MCP args, answers permission, and persists done" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-opencode")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = agent_it_resolve(tmp.path())?
+        let (ws, settings) = agent_it_setup(base.clone(), .OpenCode, "edit")?
+
+        let (item, _) = create_item(ws, "OpenCode Clip", "", "Hook", "")?
+        let fb = add_feedback(ws, item, "Add captions", "", -1.0, -1.0, 1)?
+
+        let args_log = "$base/oc-args.log"
+        let env_log = "$base/oc-env.log"
+        let receipt_log = "$base/oc-receipt.log"
+        let acks_log = "$base/oc-acks.log"
+        let template = r#"#!/bin/sh
+printf '%s\n' "$@" > '__ARGS__'
+printf 'cfg:%s\nproj:%s\ndisable:%s\n' "$OPENCODE_CONFIG_CONTENT" "$OPENCODE_CONFIG_PROJECT_DISABLE" "$OPENCODE_DISABLE_AUTOUPDATE" > '__ENV__'
+: > '__RECEIPT__'
+: > '__ACKS__'
+getid() {
+  r=${1#*\"id\":}
+  case "$r" in
+    [0-9]*) id=${r%%[!0-9]*}; printf '%s' "$id" ;;
+  esac
+}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '__RECEIPT__'
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(getid "$line")
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(getid "$line")
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"oc-session"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt_id=$(getid "$line")
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"oc-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OpenCode says hi."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"oc-session","toolCall":{"toolCallId":"tc-1","title":"Run shell","kind":"execute","rawInput":{"command":"echo safe"}},"options":[{"optionId":"allow-once","kind":"allow_once"},{"optionId":"allow-always","kind":"allow_always"},{"optionId":"reject-once","kind":"reject_once"}]}}\n'
+      ;;
+    *'"id":"perm-1"'*)
+      case "$line" in
+        *'"outcome":"selected"'*'"optionId":"allow-once"'*) printf 'permission-allow-once\n' >> '__ACKS__' ;;
+        *) printf 'permission-other\n' >> '__ACKS__' ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt_id"
+      ;;
+  esac
+done
+exit 0
+"#
+        let script = template.replace("__ARGS__", args_log.clone()).replace("__ENV__", env_log.clone()).replace("__RECEIPT__", receipt_log.clone()).replace("__ACKS__", acks_log.clone())
+        let fake = agent_it_write_script(base.clone(), "fake-opencode.sh", script)?
+
+        let r = agent_runner("/opt/cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake.clone())
+        set_runner_program(mut r, .Codex, fake.clone())
+        set_runner_program(mut r, .OpenCode, fake.clone())
+        set_runner_program(mut r, .Antigravity, fake.clone())
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Caption the cut.",
+                agent: .OpenCode,
+                feedback: fb.id.clone(),
+                request_key: "opencode-it-1",
+            },
+        )?
+
+        let answered = false
+        let stopped = false
+        let deadline = std.sys.Clock.now() + 6_000_000_000
+        while !stopped && proc_test_poll(deadline) {
+            let _ = pump_runs(ws, mut r)?
+            match agent_it_find_run(ws, item, run.id)? {
+                .Some(current) => {
+                    if !answered && !current.pending_id.is_empty() {
+                        answer_run(ws, item, run.id, current.pending_id, "allow", true)?
+                        answered = true
+                    }
+                    if current.status == "done" || current.status == "failed" || current.status == "stopped" {
+                        stopped = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        assert stopped
+        assert answered
+
+        let .Some(done) = agent_it_find_run(ws, item.clone(), run.id.clone())? else {
+            assert false
+            return
+        }
+        assert done.status == "done"
+        assert done.agent == "opencode"
+        assert done.session == "oc-session"
+        assert done.reply == "OpenCode says hi."
+        assert done.pending_id.is_empty()
+        assert done.error.is_empty()
+
+        let events = run_events(ws, item.clone(), 0)?
+        let kinds: Vec<str> = []
+        let i: u64 = 0
+        while i < events.len() {
+            kinds.push(events[i].kind.clone())
+            if events[i].kind == "approval" {
+                assert events[i].request_id.contains("s:perm-1")
+            }
+            if events[i].kind == "answered" {
+                assert events[i].request_id.contains("s:perm-1")
+            }
+            i += 1
+        }
+        assert kinds.contains("started")
+        assert kinds.contains("session")
+        assert kinds.contains("approval")
+        assert kinds.contains("answered")
+        assert kinds.contains("text")
+        assert kinds.contains("done")
+
+        let args_text = agent_it_read(args_log)?
+        assert args_text.trim() == "acp"
+
+        let env_text = agent_it_read(env_log)?
+        assert env_text.contains("cfg:{")
+        assert env_text.contains("\"permissions\"")
+        assert env_text.contains("cutfac_send_feedback_to_cutfac")
+        assert env_text.contains("proj:1")
+        assert env_text.contains("disable:1")
+
+        let receipt = agent_it_read(receipt_log)?
+        assert receipt.contains("\"method\":\"initialize\"")
+        assert receipt.contains("\"method\":\"session/new\"")
+        assert receipt.contains("\"method\":\"session/prompt\"")
+        assert receipt.contains("\"cwd\":\"${ws.root}\"")
+        assert receipt.contains("\"name\":\"cutfac\"")
+        assert receipt.contains("\"command\":\"/opt/cutfac\"")
+        assert receipt.contains("\"--workspace\",\"${ws.root}\"")
+        assert receipt.contains("\"--run\"")
+        assert receipt.contains(item)
+        assert receipt.contains(fb.id)
+        assert receipt.contains(run.id)
+        assert receipt.contains("\"--no-feedback\"")
+        assert receipt.contains("\"optionId\":\"allow-once\"")
+
+        let acks = agent_it_read(acks_log)?
+        assert acks.contains("permission-allow-once")
+        assert acks.contains("permission-other") == false
+    }
+}
+
+test "antigravity ACP run spawns fake with board env, scoped MCP args, and persists done" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-agy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = agent_it_resolve(tmp.path())?
+        let (ws, settings) = agent_it_setup(base.clone(), .Antigravity, "follow")?
+
+        let (item, _) = create_item(ws, "Antigravity Clip", "", "Hook", "")?
+        let fb = add_feedback(ws, item, "Grade the clip", "", -1.0, -1.0, 1)?
+
+        let args_log = "$base/agy-args.log"
+        let env_log = "$base/agy-env.log"
+        let receipt_log = "$base/agy-receipt.log"
+        let template = r#"#!/bin/sh
+printf '%s\n' "$@" > '__ARGS__'
+printf 'board:%s\n' "$CUTFAC_ACP_BOARD" > '__ENV__'
+: > '__RECEIPT__'
+getid() {
+  r=${1#*\"id\":}
+  case "$r" in
+    [0-9]*) id=${r%%[!0-9]*}; printf '%s' "$id" ;;
+  esac
+}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '__RECEIPT__'
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(getid "$line")
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(getid "$line")
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-session"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt_id=$(getid "$line")
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Antigravity preview."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt_id"
+      ;;
+  esac
+done
+exit 0
+"#
+        let script = template.replace("__ARGS__", args_log.clone()).replace("__ENV__", env_log.clone()).replace("__RECEIPT__", receipt_log.clone())
+        let fake = agent_it_write_script(base.clone(), "fake-agy.sh", script)?
+
+        let r = agent_runner("/opt/cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake.clone())
+        set_runner_program(mut r, .Codex, fake.clone())
+        set_runner_program(mut r, .OpenCode, fake.clone())
+        set_runner_program(mut r, .Antigravity, fake.clone())
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Preview color.",
+                agent: .Antigravity,
+                feedback: fb.id.clone(),
+                request_key: "agy-it-1",
+            },
+        )?
+
+        let done = proc_test_wait_terminal(ws, mut r, item, run.id)?
+        assert done.status == "done"
+        assert done.agent == "antigravity"
+        assert done.session == "agy-session"
+        assert done.reply == "Antigravity preview."
+        assert done.error.is_empty()
+
+        let events = run_events(ws, item.clone(), 0)?
+        let kinds: Vec<str> = []
+        let i: u64 = 0
+        while i < events.len() {
+            kinds.push(events[i].kind.clone())
+            i += 1
+        }
+        assert kinds.contains("started")
+        assert kinds.contains("session")
+        assert kinds.contains("text")
+        assert kinds.contains("done")
+
+        let args_text = agent_it_read(args_log)?
+        assert args_text.trim() == "acp"
+        let env_text = agent_it_read(env_log)?
+        assert env_text.trim() == "board:1"
+
+        let receipt = agent_it_read(receipt_log)?
+        assert receipt.contains("\"method\":\"initialize\"")
+        assert receipt.contains("\"method\":\"session/new\"")
+        assert receipt.contains("\"method\":\"session/prompt\"")
+        assert receipt.contains("\"cwd\":\"${ws.root}\"")
+        assert receipt.contains("\"name\":\"cutfac\"")
+        assert receipt.contains("\"command\":\"/opt/cutfac\"")
+        assert receipt.contains("\"--workspace\",\"${ws.root}\"")
+        assert receipt.contains("\"--run\"")
+        assert receipt.contains(item)
+        assert receipt.contains(fb.id)
+        assert receipt.contains(run.id)
+        assert receipt.contains("\"--no-feedback\"")
+        assert receipt.contains("Preview color.")
+    }
+}
+
+test "opencode cancellation settles stopped, revokes write guard, and delivers session/cancel to child" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-cancel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = agent_it_resolve(tmp.path())?
+        let (ws, settings) = agent_it_setup(base.clone(), .OpenCode, "edit")?
+
+        let (item, _) = create_item(ws, "Cancel Clip", "", "Hook", "")?
+        let args_log = "$base/cancel-args.log"
+        let receipt_log = "$base/cancel-receipt.log"
+        let acks_log = "$base/cancel-acks.log"
+        let template = r#"#!/bin/sh
+printf '%s\n' "$@" > '__ARGS__'
+: > '__RECEIPT__'
+: > '__ACKS__'
+getid() {
+  r=${1#*\"id\":}
+  case "$r" in
+    [0-9]*) id=${r%%[!0-9]*}; printf '%s' "$id" ;;
+  esac
+}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '__RECEIPT__'
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(getid "$line")
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(getid "$line")
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"oc-cancel"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf 'prompt-started\n' >> '__ACKS__'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"oc-cancel","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial"}}}}\n'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf 'cancel-seen\n' >> '__ACKS__'
+      exit 0
+      ;;
+  esac
+done
+exit 0
+"#
+        let script = template.replace("__ARGS__", args_log.clone()).replace("__RECEIPT__", receipt_log.clone()).replace("__ACKS__", acks_log.clone())
+        let fake = agent_it_write_script(base.clone(), "fake-opencode-cancel.sh", script)?
+        // The fake may not have started yet on the first pump; markers are pre-created so an
+        // early poll reads empty instead of failing on a missing file.
+        agent_it_touch(args_log.clone())?
+        agent_it_touch(receipt_log.clone())?
+        agent_it_touch(acks_log.clone())?
+
+        let r = agent_runner("/opt/cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake.clone())
+        set_runner_program(mut r, .Codex, fake.clone())
+        set_runner_program(mut r, .OpenCode, fake.clone())
+        set_runner_program(mut r, .Antigravity, fake.clone())
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Take your time.",
+                agent: .OpenCode,
+                request_key: "opencode-cancel-it-1",
+            },
+        )?
+
+        let started = false
+        let deadline = std.sys.Clock.now() + 6_000_000_000
+        while !started && proc_test_poll(deadline) {
+            let _ = pump_runs(ws, mut r)?
+            if agent_it_read(acks_log)?.contains("prompt-started") {
+                started = true
+            } else {
+                if agent_it_find_run(ws, item, run.id)? is .Some(current) {
+                    assert current.status != "failed"
+                }
+            }
+        }
+        assert started
+
+        cancel_run(ws, item.clone(), run.id.clone())?
+        let .Some(after_cancel) = agent_it_find_run(ws, item.clone(), run.id.clone())? else {
+            assert false
+            return
+        }
+        assert after_cancel.status == "stopped"
+        assert after_cancel.pending_id.is_empty()
+        let guard_failed = try {
+            guard_run_write(ws, item.clone(), run.id.clone())?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            e => fail e
+        }
+        assert guard_failed
+
+        assert proc_test_wait_idle(ws, mut r)?
+        assert agent_it_read(acks_log)?.contains("cancel-seen")
+
+        let events = run_events(ws, item.clone(), 0)?
+        assert events.len() > 0
+        assert events[events.len() - 1].kind == "stopped"
+        let kinds: Vec<str> = []
+        let i: u64 = 0
+        while i < events.len() {
+            kinds.push(events[i].kind.clone())
+            i += 1
+        }
+        assert kinds.contains("started")
+        assert kinds.contains("stopped")
+        assert kinds.contains("failed") == false
+        assert kinds.contains("done") == false
+
+        let receipt = agent_it_read(receipt_log)?
+        assert receipt.contains("\"method\":\"session/cancel\"")
+        assert receipt.contains("\"sessionId\":\"oc-cancel\"")
+    }
+}

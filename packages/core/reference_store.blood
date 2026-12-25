@@ -1,0 +1,547 @@
+namespace cutfac.core
+
+@derive(Eq, Show, std.Json)
+pub struct Reference {
+    pub path: str
+    pub name: str
+    pub size: u64
+    pub kind: str
+    pub dir: bool
+}
+
+/// What a top-level reference looked like when listed, so a removal can refuse a replacement
+/// put under the same name since.
+@derive(Eq, Show, std.Json)
+pub struct ReferenceStamp {
+    pub path: str = ""
+    pub size: u64 = 0
+    pub mtime_ns: i64 = 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Safe names and collision-free allocation
+
+priv fn ref_fold_latin(cp: u32) -> u32 {
+    if cp >= 65 && cp <= 90 {
+        return cp + 32
+    }
+    // Latin-1 letters folded to their ASCII base for collision detection. Over-colliding is
+    // safe: the new file gets a numeric suffix instead of replacing the first.
+    if (cp >= 0xC0 && cp <= 0xC5) || (cp >= 0xE0 && cp <= 0xE5) { return 97 }
+    if cp == 0xC7 || cp == 0xE7 { return 99 }
+    if (cp >= 0xC8 && cp <= 0xCB) || (cp >= 0xE8 && cp <= 0xEB) { return 101 }
+    if (cp >= 0xCC && cp <= 0xCF) || (cp >= 0xEC && cp <= 0xEF) { return 105 }
+    if cp == 0xD1 || cp == 0xF1 { return 110 }
+    if (cp >= 0xD2 && cp <= 0xD6) || (cp >= 0xF2 && cp <= 0xF6) ||
+        cp == 0xD8 || cp == 0xF8 { return 111 }
+    if (cp >= 0xD9 && cp <= 0xDC) || (cp >= 0xF9 && cp <= 0xFC) { return 117 }
+    if cp == 0xDD || cp == 0xFD || cp == 0xFF { return 121 }
+    cp
+}
+
+priv fn ref_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Case-insensitive, NFC-composed name key so two spellings of the same name never collide.
+priv fn ref_name_key(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let pending_l: u32 = 0
+    let last_syllable: i64 = -1
+
+    for raw in name.chars() {
+        let cp: u32 = raw
+        if last_syllable >= 0 && cp >= 0x11A8 && cp <= 0x11C2 {
+            let base = last_syllable
+            let t = (base - 0xAC00) % 28
+            if t == 0 {
+                last_syllable = base + (cp - 0x11A7).to_i64()
+                continue
+            }
+        }
+        if last_syllable >= 0 {
+            ref_push_utf8(mut out, last_syllable.to_u32())
+            last_syllable = -1
+        }
+        if pending_l != 0 {
+            if cp >= 0x1161 && cp <= 0x1175 {
+                let lindex = (pending_l - 0x1100).to_i64()
+                let vindex = (cp - 0x1161).to_i64()
+                last_syllable = 0xAC00i64 + (lindex * 21 + vindex) * 28
+                pending_l = 0
+                continue
+            }
+            ref_push_utf8(mut out, pending_l)
+            pending_l = 0
+        }
+        if cp >= 0x1100 && cp <= 0x1112 {
+            pending_l = cp
+            continue
+        }
+        if cp >= 0x0300 && cp <= 0x036F {
+            continue
+        }
+        ref_push_utf8(mut out, ref_fold_latin(cp))
+    }
+    if last_syllable >= 0 {
+        ref_push_utf8(mut out, last_syllable.to_u32())
+    }
+    if pending_l != 0 {
+        ref_push_utf8(mut out, pending_l)
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn ref_split_name(name: str) -> (str, str) {
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 46 {
+            last = .Some(i)
+        }
+        i += 1
+    }
+    match last {
+        .Some(dot) => {
+            if dot > 0 && dot + 1 < name.len() {
+                (name[0..dot].clone(), name[dot..name.len()].clone())
+            } else {
+                (name.clone(), "")
+            }
+        }
+        .None => (name.clone(), ""),
+    }
+}
+
+priv fn ref_fit_name(name: str) -> str {
+    if name.len() <= 200 {
+        return name.clone()
+    }
+    let (stem, tail) = ref_split_name(name)
+    if tail.len() >= 200 {
+        return truncate_bytes(name, 200)
+    }
+    let room = 200 - tail.len()
+    let fitted = truncate_bytes(stem, room)
+    "$fitted$tail"
+}
+
+/// Clean a relative name into path segments. Dotfiles and escapes are refused.
+priv fn ref_clean_name(raw: str) -> Option<Vec<str>> {
+    if raw.is_empty() || raw.starts_with("/") || raw.contains("\\") {
+        return .None
+    }
+    let parts = raw.split("/")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg == ".." {
+            return .None
+        }
+        if !seg.is_empty() && seg != "." {
+            if seg.starts_with(".") {
+                return .None
+            }
+            out.push(ref_fit_name(seg))
+        }
+        i += 1
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn ref_entries(ws: Workspace, rel: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { WorkspaceError } {
+    if !(ws.exists(rel.clone())?) {
+        return []
+    }
+    ws.list_dir(rel)?
+}
+
+/// A child name not yet taken in `entries`. An existing folder with the same key is reused for
+/// directories, so nested drops share their folder; files and other kinds get `-2`, `-3`...
+priv fn ref_pick_free(entries: Vec<std.sys.DirEntry>, desired: str, want_dir: bool) -> str {
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let key = ref_name_key(name.clone())
+        // Reuse an existing directory spelled differently (for example NFC vs NFD).
+        if want_dir && entries[i].kind == .Dir && key == ref_name_key(desired) {
+            return name
+        }
+        keys.push(key)
+        i += 1
+    }
+
+    let desired_key = ref_name_key(desired.clone())
+    if !keys.contains(desired_key.clone()) {
+        return desired.clone()
+    }
+
+    let (stem, tail) = ref_split_name(desired.clone())
+    let attempt: u64 = 2
+    loop {
+        let candidate = if want_dir {
+            "$desired-$attempt"
+        } else {
+            "$stem-$attempt$tail"
+        }
+        let key = ref_name_key(candidate.clone())
+        if !keys.contains(key.clone()) {
+            return candidate
+        }
+        attempt += 1
+    }
+    desired
+}
+
+priv fn ref_kind(name: str) -> str {
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 46 {
+            last = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(dot) = last else {
+        return ""
+    }
+    if dot + 1 >= name.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() - dot - 1)
+    let j = dot + 1
+    while j < name.len() {
+        let b = name.byte(j)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        j += 1
+    }
+    let ext = out.to_str() ?? ""
+    if ext == "mp4" || ext == "mov" || ext == "webm" || ext == "m4v" {
+        return "video"
+    }
+    if ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "gif" {
+        return "image"
+    }
+    ""
+}
+
+priv fn ref_file_size(ws: Workspace, rel: str) -> u64 needs { std.sys.Fs } {
+    let info = try ws.stat(rel)
+    match info {
+        .Ok(st) => st.len,
+        .Err(_) => 0,
+    }
+}
+
+priv fn ref_dir_size(ws: Workspace, rel: str) -> u64 needs { std.sys.Fs } fails { WorkspaceError } {
+    let entries = ws.list_dir(rel.clone())?
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        if kind == .File {
+            total += ref_file_size(ws, "$rel/$name")
+        } else if kind == .Dir {
+            total += ref_dir_size(ws, "$rel/$name")?
+        }
+        i += 1
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public reference operations
+
+priv fn ref_rel_name(path: str) -> Option<str> {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") {
+        return .None
+    }
+    let parts = path.split("/")
+    let clean: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg == ".." {
+            return .None
+        }
+        if !seg.is_empty() && seg != "." {
+            clean.push(seg)
+        }
+        i += 1
+    }
+    if clean.len() != 2 || clean[0] != "references" {
+        return .None
+    }
+    let name = clean[1].clone()
+    if name.starts_with(".") {
+        return .None
+    }
+    .Some(name)
+}
+
+/// Exclusive create-and-write so a reference never replaces an existing file, even outside the
+/// edit lock. Returns false when the name already exists.
+priv fn ref_write_new(
+    ws: Workspace,
+    rel: str,
+    bytes: Vec<u8>,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    let fd = try {
+        std.sys.Fs.open(full.clone(), std.sys.OpenHow.ReadWriteCreateNew)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Exists {
+                return false
+            }
+            fail .Io { message: "Could not create $rel" }
+        }
+    }
+    let ok = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        let _ = try {
+            std.sys.Fs.remove(full)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        fail .Io { message: "Could not write $rel" }
+    }
+    true
+}
+
+/// List an item's references: top-level files and folders, sorted by path. A folder counts all
+/// bytes below it; symlinks are never followed or reported.
+pub fn list_references(ws: Workspace, item: str) -> Vec<Reference> needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item.clone())?
+    let _ = get_item(ws, item.clone())?
+    let root = "$dir/references"
+    if !(ws.exists(root.clone())?) {
+        return []
+    }
+    let entries = ws.list_dir(root.clone())?
+    let out: Vec<Reference> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let entry_kind = entries[i].kind
+        if !name.starts_with(".") {
+            let rel = "$root/$name"
+            if entry_kind == .File {
+                let size = ref_file_size(ws, rel)
+                let kind = ref_kind(name.clone())
+                out.push(Reference {
+                    path: "references/$name",
+                    name,
+                    size,
+                    kind,
+                    dir: false,
+                })
+            } else if entry_kind == .Dir {
+                let size = ref_dir_size(ws, rel)?
+                out.push(Reference {
+                    path: "references/$name",
+                    name,
+                    size,
+                    kind: "",
+                    dir: true,
+                })
+            }
+        }
+        i += 1
+    }
+    out.sort_by(|a: Reference, b: Reference| -> std.Ordering {
+        std.text.cmp(a.path, b.path)
+    })
+    out
+}
+
+/// Add bytes as a reference file. Safe relative names may contain folders. Name allocation and
+/// the exclusive publish/removal serialize under the workspace edit lock; a taken name gets a
+/// numeric suffix and an existing file is never overwritten.
+pub fn add_reference(
+    ws: Workspace,
+    item: str,
+    name: str,
+    bytes: Vec<u8>,
+) -> Reference needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item.clone())?
+    let _ = get_item(ws, item.clone())?
+    let .Some(segments) = ref_clean_name(name.clone()) else {
+        fail .InvalidConfig { message: "Not a safe reference name: $name" }
+    }
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    let root = "$dir/references"
+    ws.mkdir(root.clone())?
+
+    let parent_rel = root.clone()
+    let parent_path = "references"
+    let s: u64 = 0
+    while s + 1 < segments.len() {
+        let raw_seg = segments[s].clone()
+        let entries = ref_entries(ws, parent_rel.clone())?
+        let actual = ref_pick_free(entries, raw_seg, true)
+        let child_rel = "$parent_rel/$actual"
+        // A file already standing at the desired folder name was skipped by ref_pick_free.
+        ws.mkdir(child_rel.clone())?
+        parent_rel = child_rel
+        parent_path = "$parent_path/$actual"
+        s += 1
+    }
+
+    let leaf_raw = segments[segments.len() - 1].clone()
+    let size = bytes.len()
+    let leaf_name = ref_pick_free(ref_entries(ws, parent_rel.clone())?, leaf_raw.clone(), false)
+    loop (attempts: u64 = 0) {
+        let target_rel = "$parent_rel/$leaf_name"
+        if ref_write_new(ws, target_rel, bytes)? {
+            let kind = ref_kind(leaf_name.clone())
+            return Reference {
+                path: "$parent_path/$leaf_name",
+                name: leaf_name.clone(),
+                size,
+                kind,
+                dir: false,
+            }
+        }
+        if attempts >= 64 {
+            fail .Io { message: "Could not reserve a reference name for $name" }
+        }
+        let entries = ref_entries(ws, parent_rel.clone())?
+        leaf_name = ref_pick_free(entries, leaf_raw, false)
+        continue(attempts + 1)
+    }
+    Reference {
+        path: "references",
+        name: "",
+        size,
+        kind: "",
+        dir: true,
+    }
+}
+
+priv fn ref_stamp_at(
+    ws: Workspace,
+    dir: str,
+    name: str,
+) -> Option<ReferenceStamp> needs { std.sys.Fs } fails { WorkspaceError } {
+    let rel = "$dir/references/$name"
+    let abs = ws.checked_path(rel.clone())?
+    let maybe: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(abs)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(info) = maybe else {
+        return .None
+    }
+    let size = if info.kind == .Dir {
+        ref_dir_size(ws, rel)?
+    } else {
+        info.len
+    }
+    .Some(ReferenceStamp {
+        path: "references/$name",
+        size,
+        mtime_ns: info.modified.ns,
+    })
+}
+
+/// The current size and modification stamp of one top-level reference, or None when it is gone.
+pub fn reference_stamp(
+    ws: Workspace,
+    item: str,
+    path: str,
+) -> Option<ReferenceStamp> needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item.clone())?
+    let _ = get_item(ws, item.clone())?
+    let .Some(name) = ref_rel_name(path.clone()) else {
+        fail .InvalidConfig { message: "Not a reference of the item: $path" }
+    }
+    ref_stamp_at(ws, dir, name)?
+}
+
+priv fn ref_remove_locked(
+    ws: Workspace,
+    dir: str,
+    path: str,
+    expect: Option<ReferenceStamp>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(name) = ref_rel_name(path.clone()) else {
+        fail .InvalidConfig { message: "Not a reference of the item: $path" }
+    }
+    let current_opt = ref_stamp_at(ws, dir.clone(), name.clone())?
+    let .Some(current) = current_opt else {
+        return
+    }
+    if expect.clone() is .Some(seen) {
+        if !seen.path.is_empty() && seen.path != current.path {
+            fail .InvalidConfig { message: "The reference stamp does not describe $path" }
+        }
+        if current.size != seen.size || current.mtime_ns != seen.mtime_ns {
+            fail .InvalidConfig {
+                message: "$path was replaced since it was listed, so it stays. Look at it again.",
+            }
+        }
+    }
+    let abs = ws.checked_path("$dir/references/$name")?
+    try {
+        std.sys.Fs.remove_tree(abs)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not remove $path" }
+    }
+    ()
+}
+
+/// Remove one top-level reference file or folder. Nested paths and paths outside `references/`
+/// are refused; a reference already gone is left so.
+pub fn remove_reference(ws: Workspace, item: str, path: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item.clone())?
+    let _ = get_item(ws, item.clone())?
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    ref_remove_locked(ws, dir, path, .None)?
+}
+
+/// Remove a top-level reference only while it is still the file the caller saw (`expected`).
+/// A replacement under the same name stays and fails with InvalidConfig.
+pub fn remove_reference_checked(
+    ws: Workspace,
+    item: str,
+    path: str,
+    expected: ReferenceStamp,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item.clone())?
+    let _ = get_item(ws, item.clone())?
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    ref_remove_locked(ws, dir, path, .Some(expected.clone()))?
+}

@@ -1,0 +1,335 @@
+namespace cutfac.core
+
+// Layer positions are scene-local, including on a partial export. Only the
+// intersection needs samples; neither the layer origin nor its easing is reset.
+priv const LR_DEG: f64 = 0.017_453_292_519_943_295
+
+priv struct LrLayer {
+    w: u64
+    h: u64
+    x: f64
+    y: f64
+    dx: f64
+    dy: f64
+    ax: f64
+    ay: f64
+    sx: f64
+    sy: f64
+    end_sx: f64
+    end_sy: f64
+    angle: f64
+    end_angle: f64
+    opacity: f64
+    first: u64
+    end: u64
+    clock: S3dTiming
+}
+
+@derive(Copy)
+priv struct LrPad {
+    left: u64 = 0
+    top: u64 = 0
+    right: u64 = 0
+    bottom: u64 = 0
+}
+
+priv fn lr_bad(message: str) -> MediaError {
+    MediaError.ParseFailed { message: message.clone() }
+}
+
+@derive(Copy)
+priv struct LrMark {
+    inputs: u64
+    args: u64
+    filters: u64
+    temps: u64
+}
+
+priv fn lr_mark(graph: RenderGraph) -> LrMark {
+    LrMark {
+        inputs: graph.inputs, args: graph.args.len(),
+        filters: graph.filters.len(), temps: graph.temps.len(),
+    }
+}
+
+// A panel can fail after emitting several frames, and a later layer can
+// fail after earlier layers have been appended. Never touch prior inputs.
+priv fn lr_rollback(ws: Workspace, mut graph: RenderGraph, mark: LrMark) needs { std.sys.Fs } {
+    while graph.temps.len() > mark.temps {
+        let rel = graph.temps.pop() ?? ""
+        if !rel.is_empty() { let _ = film_rev_remove_quiet(ws, rel) }
+    }
+    while graph.filters.len() > mark.filters { let _ = graph.filters.pop() ?? "" }
+    while graph.args.len() > mark.args { let _ = graph.args.pop() ?? "" }
+    graph.inputs = mark.inputs
+}
+
+priv fn lr_num(x: f64) -> str {
+    if std.f64.floor(x) == x { return "${x.to_i64()}" }
+    std.text.fmt_f64_fixed(x, 12)
+}
+
+priv fn lr_layer(
+    layer: view std.json.Value, kind: str, canvas_w: u64, frames: u64, graph: RenderGraph,
+) -> LrLayer fails { MediaError, WorkspaceError } {
+    // The film schema enforces motion containment at compose time. Like
+    // encodePart, this lower-level API also handles samples before/after the
+    // motion window. Check the window independently of the visual fields.
+    if kind == "scene3d" {
+        validate_spatial_panel(std.json.Value.encode(layer))?
+        if !fv_name_ok(fm_get_str(layer, "id") ?? "") ||
+            layer.get_view("x") is .None || layer.get_view("y") is .None {
+            fail lr_bad("A scene3d layer requires an id and placement")
+        }
+    } else {
+        try {
+            if layer.get_view("motion") is .Some(_) {
+                fv_validate_layer(fm_remove(layer.to_owned(), "motion"), frames, false, canvas_w)?
+            } else {
+                fv_validate_layer(layer, frames, false, canvas_w)?
+            }
+        } catch {
+            _ => fail lr_bad("Invalid '$kind' layer")
+        }
+    }
+    let clock = s3d_parse_timing(layer, frames)?
+    let start = fm_get_u64(layer, "from") ?? 0
+    let stop = fm_get_u64(layer, "until") ?? frames
+    let first = s3d_max_u64(start, graph.scene_from)
+    let end = if graph.scene_until == 0 { stop } else { s3d_min_u64(stop, graph.scene_until) }
+    let w = fm_get_u64(layer, "width") ?? 0
+    let h = fm_get_u64(layer, "height") ?? 0
+    if kind == "text" {
+        w = canvas_w
+        let size = fm_get_u64(layer, "size") ?? 0
+        let text = fm_get_str(layer, "text") ?? ""
+        h = (((5 * text.split("\n").len() + 2) * size + 7) / 8) * 2
+    }
+    let x = fm_get_f64(layer, "x") ?? 0.0
+    let y = fm_get_f64(layer, "y") ?? 0.0
+    let sx = fm_get_f64(layer, "scaleX") ?? 1.0
+    let sy = fm_get_f64(layer, "scaleY") ?? 1.0
+    let angle = fm_get_f64(layer, "rotation") ?? 0.0
+    LrLayer {
+        w, h, first, end, clock, sx, sy, angle,
+        x: x - w.to_f64() * 0.5,
+        y: y - h.to_f64() * 0.5,
+        dx: (fm_get_f64(layer, "toX") ?? x) - x,
+        dy: (fm_get_f64(layer, "toY") ?? y) - y,
+        ax: w.to_f64() * (fm_get_f64(layer, "anchorX") ?? 0.5),
+        ay: h.to_f64() * (fm_get_f64(layer, "anchorY") ?? 0.5),
+        end_sx: fm_get_f64(layer, "toScaleX") ?? sx,
+        end_sy: fm_get_f64(layer, "toScaleY") ?? sy,
+        end_angle: fm_get_f64(layer, "toRotation") ?? angle,
+        opacity: fm_get_f64(layer, "opacity") ?? 1.0,
+    }
+}
+
+// Each FFmpeg coordinate expression has its own register bank. Bind the
+// normalized clock once, keeping graph size independent of the frame count.
+priv fn lr_progress(clock: S3dTiming, frame: str) -> str {
+    let t = "clip((($frame)-(${lr_num(clock.origin)}))/${lr_num(clock.steps)},0,1)"
+    let eased = match clock.easing {
+        .Linear => "ld(0)"
+        .EaseIn => "ld(0)*ld(0)"
+        .EaseOut => "ld(0)*(2-ld(0))"
+        .EaseInOut => "ld(0)*ld(0)*(3-2*ld(0))"
+        .Spring => "if(eq(ld(0),1),1,1-exp(-7*ld(0))*(cos(9*ld(0))+(7/9)*sin(9*ld(0))))"
+    }
+    "st(0,$t);st(1,$eased);"
+}
+
+priv fn lr_location(base: f64, delta: f64, offset: i64, progress: str) -> str {
+    // JS Math.round uses the more positive integer at a tie, including for
+    // partially clipped layers with a negative half-integer left or top.
+    if delta == 0.0 {
+        return "${std.f64.floor(base + 0.5).to_i64() + offset}"
+    }
+    "${progress}floor(${lr_num(base)}+(${lr_num(delta)})*ld(1)+0.5)+($offset)"
+}
+
+priv fn lr_mix(a: f64, b: f64) -> str {
+    if a == b { return lr_num(a) }
+    "(${lr_num(a)}+(${lr_num(b - a)})*ld(1))"
+}
+
+// A shared affine pass for every layer kind. Keep translation in overlay:
+// a sprite travelling across a wide canvas should not require a canvas-sized
+// temporary. Bound the transformed raster to the requested, visible footprint.
+priv fn lr_affine(
+    s: LrLayer, pad: LrPad, canvas_w: u64, canvas_h: u64,
+) -> (str, i64, i64) fails { MediaError } {
+    let w = s.w + pad.left + pad.right
+    let h = s.h + pad.top + pad.bottom
+    let pivot_x = s.ax + pad.left.to_f64()
+    let pivot_y = s.ay + pad.top.to_f64()
+    let min_x = 1.0e9
+    let min_y = 1.0e9
+    let max_x = -1.0e9
+    let max_y = -1.0e9
+    let dynamic = s.sx != s.end_sx || s.sy != s.end_sy || s.angle != s.end_angle
+    let frame = s.first
+    while frame < s.end {
+        let t = s3d_progress_at(s.clock, frame)
+        let sx = std.f64.max(0.01, s.sx + (s.end_sx - s.sx) * t)
+        let sy = std.f64.max(0.01, s.sy + (s.end_sy - s.sy) * t)
+        let rad = (s.angle + (s.end_angle - s.angle) * t) * LR_DEG
+        let cs = std.f64.cos(rad)
+        let sn = std.f64.sin(rad)
+        let half_w = 0.5 * w.to_f64() * sx
+        let half_h = 0.5 * h.to_f64() * sy
+        let cx = s.ax + cs * (half_w - sx * pivot_x) - sn * (half_h - sy * pivot_y)
+        let cy = s.ay + sn * (half_w - sx * pivot_x) + cs * (half_h - sy * pivot_y)
+        let rx = std.f64.abs(cs) * half_w + std.f64.abs(sn) * half_h
+        let ry = std.f64.abs(sn) * half_w + std.f64.abs(cs) * half_h
+        let x = std.f64.floor(s.x + s.dx * t + 0.5)
+        let y = std.f64.floor(s.y + s.dy * t + 0.5)
+        let left = std.f64.max(cx - rx, -x)
+        let top = std.f64.max(cy - ry, -y)
+        let right = std.f64.min(cx + rx, canvas_w.to_f64() - x)
+        let bottom = std.f64.min(cy + ry, canvas_h.to_f64() - y)
+        if left < right && top < bottom {
+            min_x = std.f64.min(min_x, left)
+            min_y = std.f64.min(min_y, top)
+            max_x = std.f64.max(max_x, right)
+            max_y = std.f64.max(max_y, bottom)
+        }
+        if !dynamic && s.dx == 0.0 && s.dy == 0.0 { break }
+        frame += 1
+    }
+    if min_x > max_x { return ("", 0, 0) }
+    let vx = std.f64.floor(min_x).to_i64() - 1
+    let vy = std.f64.floor(min_y).to_i64() - 1
+    let cw = s3d_max_u64(w + 2, (std.f64.ceil(max_x).to_i64() + 1 - vx).to_u64())
+    let ch = s3d_max_u64(h + 2, (std.f64.ceil(max_y).to_i64() + 1 - vy).to_u64())
+    if cw > 16_384 || ch > 16_384 || cw * ch > 24 * 1024 * 1024 {
+        fail lr_bad("Transformed layer exceeds the raster budget")
+    }
+    // perspective operates on pixel centres at integer coordinates, numbers
+    // its first output frame 1, and extends edge samples. Surround the padded
+    // input with transparent texels and resample premultiplied colors.
+    let p = if dynamic { lr_progress(s.clock, "on-1+${s.first}") } else { "" }
+    let init = "${p}st(2,${lr_mix(s.angle, s.end_angle)}*PI/180);"
+    let sx = "max(0.01,${lr_mix(s.sx, s.end_sx)})"
+    let sy = "max(0.01,${lr_mix(s.sy, s.end_sy)})"
+    let ox = lr_num(s.ax - vx.to_f64() - 0.5)
+    let oy = lr_num(s.ay - vy.to_f64() - 0.5)
+    let chain = ",pad=$cw:$ch:1:1:color=black@0,format=gbrap,premultiply=inplace=1,perspective="
+    let i: u64 = 0
+    while i < 4 {
+        let x = if i % 2 == 0 { 0.0 } else { cw.to_f64() }
+        let y = if i < 2 { 0.0 } else { ch.to_f64() }
+        let u = "(${lr_num(x - pivot_x - 0.5)})*$sx"
+        let v = "(${lr_num(y - pivot_y - 0.5)})*$sy"
+        chain.push("x$i='${init}${ox}+cos(ld(2))*$u-sin(ld(2))*$v':")
+        chain.push("y$i='${init}${oy}+sin(ld(2))*$u+cos(ld(2))*$v':")
+        i += 1
+    }
+    let eval_mode = if dynamic { "frame" } else { "init" }
+    chain.push("sense=destination:interpolation=linear:eval=$eval_mode,unpremultiply=inplace=1,format=rgba")
+    (chain, vx, vy)
+}
+
+priv fn lr_input(mut graph: RenderGraph, file: str, codec: str, rate: str) -> str {
+    let idx = graph.inputs
+    let args: [str] = [
+        "-protocol_whitelist", "file", "-format_whitelist", "image2", "-f", "image2",
+        "-pattern_type", "none", "-framerate", rate.clone(), "-threads", "1",
+        "-vcodec", codec.clone(), "-i", file.clone(),
+    ]
+    for arg in args { graph.args.push(arg.clone()) }
+    graph.inputs += 1
+    "$idx:v"
+}
+
+priv fn lr_place(
+    ws: Workspace, item_dir: str, layer: view std.json.Value, kind: str, s: LrLayer,
+    frames: u64, canvas_w: u64, canvas_h: u64, rate: str, cur: str, mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    if s.first >= s.end || s.opacity == 0.0 { return cur.clone() }
+    let pad = if kind == "box" { lr_box_pad(layer) } else { LrPad {} }
+    let affine = s.sx != 1.0 || s.end_sx != 1.0 || s.sy != 1.0 || s.end_sy != 1.0 ||
+        s.angle != 0.0 || s.end_angle != 0.0
+    let shift_x = -pad.left.to_i64()
+    let shift_y = -pad.top.to_i64()
+    let transform = ""
+    if affine {
+        let (chain, vx, vy) = lr_affine(s, pad, canvas_w, canvas_h)?
+        if chain.is_empty() { return cur.clone() }
+        transform = chain
+        shift_x = vx
+        shift_y = vy
+    }
+    let panel = kind == "scene3d"
+    let label = if panel {
+        render_scene_panel(ws, layer.to_owned(), frames, rate, mut graph)?
+    } else {
+        let (file, codec) = lr_sprite(ws, item_dir, layer, kind, s, pad, mut graph)?
+        lr_input(mut graph, file, codec, rate)
+    }
+    let id = graph.inputs
+    let filters = "[$label]format=rgba"
+    if panel && s3d_layer_animated(layer) {
+        // The bridge supplies scene-relative timestamps, including any tpad.
+        filters.push(",trim=start_frame=${s.first}:end_frame=${s.end}")
+    } else {
+        // Decode a still exactly once, not on every frame in the scene.
+        if panel { filters.push(",trim=end_frame=1") }
+        if affine && (s.sx != s.end_sx || s.sy != s.end_sy || s.angle != s.end_angle) {
+            filters.push(",tpad=stop_mode=clone:stop=${s.end - s.first - 1},setpts=PTS+${s.first}")
+        }
+    }
+    filters.push(transform)
+    if s.opacity != 1.0 {
+        filters.push(",colorchannelmixer=aa=${lr_num(s.opacity)}")
+    }
+    // Keep full chroma resolution through overlay: 4:2:0 rounds odd x/y
+    // placements down to even coordinates. The scene converts to 4:2:0 last.
+    filters.push(",scale=in_range=pc:out_range=tv:out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuva444p[lrs$id]")
+    graph.filters.push(filters)
+    let progress = lr_progress(s.clock, "floor(t*($rate)+0.5)")
+    let x = lr_location(s.x, s.dx, shift_x, progress)
+    let y = lr_location(s.y, s.dy, shift_y, progress)
+    let out = "lro$id"
+    graph.filters.push("[$cur][lrs$id]overlay=x='$x':y='$y':enable='gte(n,${s.first})*lt(n,${s.end})':format=yuv444:alpha=straight:eof_action=repeat[$out]")
+    out
+}
+
+/// Compose a scene's ordered layer stack on the unbracketed base label.
+pub fn render_layers(
+    ws: Workspace,
+    item_dir: str,
+    film: std.json.Value,
+    scene_index: u64,
+    base: str,
+    mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let width = fm_get_u64(film, "width") ?? 0
+    let height = fm_get_u64(film, "height") ?? 0
+    if width < 1 || width > 4096 || height < 1 || height > 4096 {
+        fail lr_bad("Film canvas dimensions are out of range")
+    }
+    let (num, den) = try {
+        fv_validate_fps(film)?
+    } catch {
+        _ => fail lr_bad("Film fps is out of range")
+    }
+    let .Some(scenes) = film.get_view("scenes") else { fail lr_bad("Missing scenes") }
+    let .Some(scene) = scenes.at_view(scene_index) else { fail lr_bad("Invalid scene index") }
+    let frames = fm_get_u64(scene, "frames") ?? 0
+    if frames == 0 || frames > 432_000 { fail lr_bad("Invalid scene length") }
+    let .Some(layers) = scene.get_view("layers") else { return base.clone() }
+    if !layers.is_array() || layers.len() > 48 { fail lr_bad("Invalid scene layer list") }
+    let mark = lr_mark(graph)
+    errdefer lr_rollback(ws, mut graph, mark)
+    let cur = base.clone()
+    let i: u64 = 0
+    while i < layers.len() {
+        let .Some(layer) = layers.at_view(i) else { fail lr_bad("Unreadable layer") }
+        let kind = fm_get_str(layer, "kind") ?? ""
+        let spec = lr_layer(layer, kind, width, frames, graph)?
+        cur = lr_place(ws, item_dir, layer, kind, spec, frames, width, height, "$num/$den", cur, mut graph)?
+        i += 1
+    }
+    cur
+}

@@ -1,0 +1,588 @@
+namespace cutfac.core
+
+test "variant file takes keep stable identities and reject stale switches and restores" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Takes", "", "", "")?
+        let file = "items/$id/clip.mp4"
+        ws.write_text(file, "original")?
+        let fb = request_edit(ws, id, EditRequest { body: "Two versions", media: "clip.mp4", variants_wanted: 2 })?
+        ws.write_text(file, "one")?
+        let first = save_variant(ws, id, fb.id, " A ", "clip.mp4", "")?
+        ws.write_text(file, "two")?
+        let second = save_variant(ws, id, fb.id, "A", "clip.mp4", "")?
+        let third = save_variant(ws, id, fb.id, "A", "clip.mp4", "")?
+        assert first.id != third.id && second.id != third.id
+        assert get_item(ws, id)?.feedback[0].variants_saved.len() == 1
+        let removed = try { let _ = pick_variant(ws, id, fb.id, first.id)?; false } catch {
+            WorkspaceError.NotFound { .. } => true
+            err => fail err
+        }
+        assert removed
+        ws.write_text(file, "other")?
+        let other = save_variant(ws, id, fb.id, "B", "clip.mp4", "")?
+        let _ = save_variant(ws, id, fb.id, "C", "clip.mp4", "")?
+        let _ = save_variant(ws, id, fb.id, "D", "clip.mp4", "")?
+        let full = try { let _ = save_variant(ws, id, fb.id, "E", "clip.mp4", "")?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert full
+        let _ = save_variant(ws, id, fb.id, "D", "clip.mp4", "")?
+        assert get_item(ws, id)?.feedback[0].variants_saved.len() == 4
+        ws.write_text(file, "outside edit")?
+        let stale = try { let _ = pick_variant(ws, id, fb.id, third.id)?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert stale
+        assert ws.read_text(file)? == "outside edit"
+        assert get_item(ws, id)?.feedback[0].decision.is_empty()
+        ws.write_text(file, "other")?
+        let _ = pick_variant(ws, id, fb.id, third.id)?
+        let kept = get_item(ws, id)?.feedback[0]
+        let after = std.json.Cursor.new(kept.raw_json).field("context")?.field("after")?.as_str()?
+        assert ws.read_text("items/$id/$after")? == "two"
+        let history = load_history_checked(ws, id)?
+        ws.write_text(file, "external change")?
+        let _ = pick_variant(ws, id, fb.id, "A")?
+        let blocked = try { let _ = pick_variant(ws, id, fb.id, other.id)?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert blocked
+        let rollback = try { restore_before(ws, id, fb.id)? } catch {
+            WorkspaceError.InvalidConfig { .. } => false
+            err => fail err
+        }
+        assert !rollback
+        assert ws.read_text(file)? == "external change"
+        assert load_history_checked(ws, id)? == history
+        assert get_item(ws, id)?.feedback[0].decision == "approved"
+        ws.write_text(file, "two")?
+        let _ = undo_media(ws, id)?
+        assert ws.read_text(file)? == "original"
+    }
+}
+
+test "variant draft picks and restores use the requested film, not the latest saved bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Draft", "", "", "")?
+        let earlier = save_composition(ws, id, Composition { scenes: [Scene { id: "a", frames: 10 }] }, .None)?
+        let base = save_composition(ws, id, Composition { scenes: [Scene { id: "a", frames: 30 }] }, .Some(earlier))?
+        let fb = request_edit(ws, id, EditRequest { body: "Faster", media: "render.mp4", variants_wanted: 2 })?
+        let a = save_composition(ws, id, Composition { scenes: [Scene { id: "a", frames: 17 }] }, .Some(base.clone()))?
+        let stale = try { let _ = save_variant(ws, id, fb.id, "stale", "render.mp4", base)?; false } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:film:$a ")
+            err => fail err
+        }
+        assert stale
+        let take = save_variant(ws, id, fb.id, "A", "render.mp4", a)?
+        assert take.file.ends_with(".json") && ws.exists(take.file)?
+        let b = save_composition(ws, id, Composition { scenes: [Scene { id: "a", frames: 22 }] }, .Some(a.clone()))?
+        let _ = save_variant(ws, id, fb.id, "B", "render.mp4", b)?
+        let _ = pick_variant(ws, id, fb.id, take.id)?
+        assert !(ws.exists("items/$id/render.mp4")?)
+        let .Some(landed) = load_composition(ws, id) else { assert false; return }
+        assert landed.scenes[0].frames == 17
+        let hist = load_history_checked(ws, id)?
+        let result = hist.versions[hist.versions.len() - 1]
+        assert result.revision == a && result.feedback_id == fb.id && result.variant == "A"
+        assert restore_before(ws, id, fb.id)?
+        let .Some(restored) = load_composition(ws, id) else { assert false; return }
+        assert restored.scenes[0].frames == 30
+        let _ = pick_variant(ws, id, fb.id, "B")?
+        let changed = save_composition(ws, id, Composition { scenes: [Scene { id: "a", frames: 8 }] }, .Some(b))?
+        let _ = pick_variant(ws, id, fb.id, "B")?
+        let refused = try { let _ = restore_before(ws, id, fb.id)?; false } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:film:$changed ")
+            err => fail err
+        }
+        assert refused
+        let .Some(latest) = load_composition(ws, id) else { assert false; return }
+        assert film_live_revision(ws, id, latest)? == changed
+    }
+}
+
+test "variant remembers the observed source-only draft and reopens both pinned generations" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Generations", "", "", "")?
+        let src = "items/$id/references/asset.png"
+        ws.write_text(src, "first artwork")?
+        let comp = Composition { scenes: [Scene { id: "a", source: "references/asset.png", frames: 30 }] }
+        let base = save_composition(ws, id, comp, .None)?
+        let fb = request_edit(ws, id, EditRequest { body: "Change artwork", media: "render.mp4" })?
+        ws.write_text(src, "second artwork")?
+        let response = compose_json(ws, id, "{}")?
+        let observed = std.json.Cursor.new(response).field("composition")?.field("revision")?.as_str()?
+        assert observed != base
+        let take = save_variant(ws, id, fb.id, "Second", "render.mp4", observed)?
+        assert restore_before(ws, id, fb.id)?
+        let .Some(original) = load_composition(ws, id) else { assert false; return }
+        let initial_src = film_sources(original.film)[0].clone()
+        assert ws.read_text("items/$id/$initial_src")? == "first artwork"
+        ws.write_text(src, "third artwork")?
+        let _ = pick_variant(ws, id, fb.id, take.id)?
+        let .Some(selected) = load_composition(ws, id) else { assert false; return }
+        let chosen_src = film_sources(selected.film)[0].clone()
+        assert ws.read_text("items/$id/$chosen_src")? == "second artwork"
+        assert ws.read_text(src)? == "third artwork"
+        let actual = film_live_revision(ws, id, selected)?
+        assert actual != observed
+        let feedback = get_item(ws, id)?.feedback[0]
+        assert std.json.Cursor.new(feedback.raw_json).field("context")?.field("afterRevision")?.as_str()? == actual
+    }
+}
+
+test "variant unrelated file stays independent from the film and a missing revision never becomes a byte pick" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Film plus files", "", "", "")?
+        let base = save_composition(ws, id, Composition { scenes: [Scene { id: "x", frames: 30 }] }, .None)?
+        ws.write_text("items/$id/video.mp4", "file before")?
+        let fb = request_edit(ws, id, EditRequest { body: "Trim file", media: "video.mp4" })?
+        ws.write_text("items/$id/video.mp4", "file after")?
+        let file_take = save_variant(ws, id, fb.id, "File", "video.mp4", "")?
+        assert file_take.revision.is_empty()
+        let _ = pick_variant(ws, id, fb.id, file_take.id)?
+        assert restore_before(ws, id, fb.id)?
+        assert ws.read_text("items/$id/video.mp4")? == "file before"
+        let req = request_edit(ws, id, EditRequest { body: "Trim film", media: "render.mp4" })?
+        let revision = save_composition(ws, id, Composition { scenes: [Scene { id: "x", frames: 19 }] }, .Some(base.clone()))?
+        ws.write_text("items/$id/render.mp4", "verified export")?
+        film_mark_published(ws, id, revision, "render.mp4")?
+        let published = save_variant(ws, id, req.id, "Film", "render.mp4", revision)?
+        assert ws.read_text(published.file)? == "verified export"
+        let _ = save_composition(ws, id, Composition { scenes: [Scene { id: "x", frames: 30 }] }, .Some(revision.clone()))?
+        ws.write_text("items/$id/render.mp4", "another export")?
+        film_mark_published(ws, id, base, "render.mp4")?
+        let path = "items/$id/history/compositions/$revision.json"
+        let snapshot = ws.read_text(path)?
+        ws.remove_file(path)?
+        let failure = try { let _ = pick_variant(ws, id, req.id, published.id)?; false } catch {
+            WorkspaceError.NotFound { .. } => true
+            err => fail err
+        }
+        assert failure
+        assert get_item(ws, id)?.feedback[1].decision.is_empty()
+        assert ws.read_text("items/$id/render.mp4")? == "another export"
+        ws.write_text(path, snapshot)?
+        // An unrelated film can have published after the request even though
+        // the editor has since returned to the expected draft.
+        let outside = save_composition(ws, id, Composition { scenes: [Scene { id: "x", frames: 11 }] }, .Some(base.clone()))?
+        ws.write_text("items/$id/render.mp4", "newer unrelated master")?
+        film_mark_published(ws, id, outside, "render.mp4")?
+        let _ = save_composition(ws, id, Composition { scenes: [Scene { id: "x", frames: 30 }] }, .Some(outside.clone()))?
+        let stale_export = try { let _ = pick_variant(ws, id, req.id, published.id)?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert stale_export
+        assert ws.read_text("items/$id/render.mp4")? == "newer unrelated master"
+        assert film_rev_is_published(ws, id, outside, "render.mp4")
+        ws.write_text("items/$id/render.mp4", "base master")?
+        film_mark_published(ws, id, base, "render.mp4")?
+        let _ = pick_variant(ws, id, req.id, published.id)?
+        assert ws.read_text("items/$id/render.mp4")? == "verified export"
+        assert film_rev_is_published(ws, id, revision, "render.mp4")
+    }
+}
+
+test "variant merge applies the previewed range, full scene artwork and pinned bytes, with revision history" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Artwork", "", "", "")?
+        let base_film = decode_composition(r##"{"version":1,"output":"render.mp4","fps":{"num":30,"den":1},"width":320,"height":180,"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[]},{"id":"b","frames":30,"background":"#112233","layers":[]}]}"##)?
+        let take_film = decode_composition(r##"{"version":1,"output":"render.mp4","fps":{"num":30,"den":1},"width":320,"height":180,"scenes":[{"id":"a","frames":30,"background":"#222222","layers":[]},{"id":"b","frames":30,"background":"#abcdef","layers":[{"kind":"image","id":"photo","src":"references/photo.png","x":160,"y":90,"width":100,"height":80}]}]}"##)?
+        let base = save_composition(ws, id, base_film, .None)?
+        let fb = request_edit(ws, id, EditRequest { body: "Color options", media: "render.mp4", timecode: 0.0, end: 1.0 })?
+        let original_doc = get_item(ws, id)?
+        let original_extra = meta_parse_object(original_doc.feedback[0].raw_json)
+        original_doc.feedback[0].raw_json = std.json.Value.encode(fm_set(original_extra, "editorNote", fm_val_str("retain me")))
+        save_item_unlocked(ws, id, original_doc)?
+        ws.write_text("items/$id/references/photo.png", "original artwork")?
+        let revision = save_composition(ws, id, take_film, .Some(base.clone()))?
+        let take = save_variant(ws, id, fb.id, "Art", "render.mp4", revision)?
+        let _ = save_composition(ws, id, base_film, .Some(revision.clone()))?
+        ws.write_text("items/$id/references/photo.png", "replacement artwork")?
+        let preview = preview_variant_merge_range(ws, id, fb.id, take.id, 30, 60)?
+        // The second shot contributes both its look and a newly added image.
+        assert preview.status == "ready" && preview.taken == 2 && preview.outside == 1
+        // Another editor commits after preview. Applying must compare against the
+        // preview's token, not the fresh token it happens to read under the lock.
+        let outside = base_film.clone()
+        outside.scenes[0].frames = 33
+        let changed = save_composition(ws, id, outside, .Some(base.clone()))?
+        let previous_item = read_item_raw(ws, id)?
+        let previous_manifest = ws.read_text("items/$id/history/compositions/manifest.json")?
+        let stale = try { let _ = apply_variant_merge_range(ws, id, fb.id, take.id, preview.revision, 30, 60)?; false } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:film:$changed ")
+            err => fail err
+        }
+        assert stale
+        let .Some(unmodified) = load_composition(ws, id) else { assert false; return }
+        assert unmodified.scenes[0].frames == 33
+        assert read_item_raw(ws, id)? == previous_item
+        assert ws.read_text("items/$id/history/compositions/manifest.json")? == previous_manifest
+        let _ = save_composition(ws, id, base_film, .Some(changed))?
+        let sources = film_sources(preview.film.film)
+        assert sources.len() == 1 && sources[0].starts_with("history/compositions/assets/")
+        let stored_asset = "items/$id/${sources[0]}"
+        ws.write_text(stored_asset, "damaged")?
+        let bad_pin = try {
+            let _ = apply_variant_merge_range(ws, id, fb.id, take.id, preview.revision, 30, 60)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert bad_pin
+        assert read_item_raw(ws, id)? == previous_item
+        assert load_history_checked(ws, id)?.versions.is_empty()
+        ws.write_text(stored_asset, "original artwork")?
+        let applied = apply_variant_merge_range(ws, id, fb.id, take.id, preview.revision, 30, 60)?
+        assert applied.applied && applied.taken == 2 && applied.revision != revision && applied.revision != base
+        let .Some(result) = load_composition(ws, id) else { assert false; return }
+        assert result == preview.film
+        assert film_live_revision(ws, id, result)? == applied.revision
+        let scenes = fm_get(result.film, "scenes") ?? .Null
+        let .Some(first) = scenes.at_view(0) else { assert false; return }
+        assert fm_get_str(first, "background") == .Some("#000000")
+        let .Some(last) = scenes.at_view(1) else { assert false; return }
+        assert fm_get_str(last, "background") == .Some("#abcdef")
+        let layers = fm_get(last, "layers") ?? .Null
+        let .Some(art) = layers.at_view(0) else { assert false; return }
+        let pin = fm_get_str(art, "src") ?? ""
+        assert pin.starts_with("history/compositions/assets/")
+        assert ws.read_text("items/$id/$pin")? == "original artwork"
+        assert ws.read_text("items/$id/references/photo.png")? == "replacement artwork"
+        let entry = get_item(ws, id)?.feedback[0]
+        let raw = std.json.Cursor.new(entry.raw_json)
+        assert raw.field("editorNote")?.as_str()? == "retain me"
+        assert raw.field("context")?.field("afterRevision")?.as_str()? == applied.revision
+        let file = raw.field("context")?.field("after")?.as_str()?
+        assert ws.exists("items/$id/$file")?
+        let part = raw.field("variants")?.field("part")?
+        assert part.field("start")?.as_f64()? == 1.0 && part.field("end")?.as_f64()? == 2.0
+        assert entry.variants_combined == applied.revision && entry.variants_picked == "Art"
+        let hist = load_history_checked(ws, id)?
+        let version = hist.versions[hist.versions.len() - 1]
+        assert version.revision == applied.revision && version.variant == "Art"
+        assert version.part is .Some(span) && span.start == 1.0 && span.end == 2.0
+        let _ = pick_variant(ws, id, fb.id, take.id)?
+        let whole = get_item(ws, id)?.feedback[0]
+        assert whole.variants_combined.is_empty()
+        assert std.json.Cursor.new(whole.raw_json).field("variants")?.get_field("part")?.is_none()
+        let .Some(complete) = load_composition(ws, id) else { assert false; return }
+        assert std.json.Cursor.new(whole.raw_json).field("context")?.field("afterRevision")?.as_str()? == film_live_revision(ws, id, complete)?
+    }
+}
+
+test "variant merge preserves adjacent insertion order and never removes partly selected shots" {
+    let a = Scene { id: "a", frames: 10 }
+    let b = Scene { id: "b", frames: 10 }
+    let x = Scene { id: "x", frames: 10 }
+    let y = Scene { id: "y", frames: 10 }
+    let base = Composition { scenes: [a.clone(), b.clone()] }
+    let insertion = merge_variant(base, base, Composition { scenes: [a.clone(), x, y, b.clone()] }, 0, 20)
+    assert insertion.taken == 2 && insertion.film.scenes.len() == 4
+    assert insertion.film.scenes[1].id == "x" && insertion.film.scenes[2].id == "y"
+    let deletion = merge_variant(base, base, Composition { scenes: [b.clone()] }, 5, 20)
+    assert deletion.taken == 0 && deletion.film.scenes == base.scenes
+    assert deletion.items.len() == 1 && deletion.items[0].kind == "edge"
+    let reordered = merge_variant(base, base, Composition { scenes: [b, a] }, 0, 20)
+    assert reordered.status == "unavailable"
+    // A new split fragment must not be interpreted as a second copy to insert.
+    let cmd = std.json.Value.parse(r#"{"command":{"kind":"split","at":15}}"#)?
+    let split = edit_film(film_normalized(base)?, cmd)?
+    let fragmented = decode_composition(std.json.Value.encode(split))?
+    let unsupported = merge_variant(base, base, fragmented, 15, 20)
+    assert unsupported.status == "unavailable" || unsupported.film.total_frames() == 20
+}
+
+test "variant request range combines a second take with the already kept ending" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Combine", "", "", "")?
+        let baseline = Composition { scenes: [Scene { id: "a", frames: 30 }, Scene { id: "b", frames: 30 }] }
+        let base = save_composition(ws, id, baseline, .None)?
+        let fb = request_edit(ws, id, EditRequest {
+            body: "Shorten the first shot", media: "render.mp4", timecode: 0.0, end: 1.0, variants_wanted: 2,
+        })?
+        let ending = baseline.clone()
+        ending.scenes[1].frames = 50
+        let end_rev = save_composition(ws, id, ending, .Some(base))?
+        let first = save_variant(ws, id, fb.id, "Keep ending", "render.mp4", end_rev)?
+        let intro = baseline.clone()
+        intro.scenes[0].frames = 15
+        let intro_rev = save_composition(ws, id, intro, .Some(end_rev))?
+        let other = save_variant(ws, id, fb.id, "Short intro", "render.mp4", intro_rev)?
+        let _ = pick_variant(ws, id, fb.id, first.id)?
+        let preview = preview_variant_merge(ws, id, fb.id, other.id)?
+        assert preview.status == "ready" && preview.taken == 1
+        assert preview.range.from == 0 && preview.range.until == 30
+        let applied = apply_variant_merge(ws, id, fb.id, other.id, preview.revision)?
+        assert applied.applied
+        let .Some(combined) = load_composition(ws, id) else { assert false; return }
+        assert combined.scenes[0].frames == 15 && combined.scenes[1].frames == 50
+        let prior = read_item_raw(ws, id)?
+        let unchanged = apply_variant_merge_range(ws, id, fb.id, other.id, applied.revision, 0, 15)?
+        assert !unchanged.applied && unchanged.taken == 0
+        assert read_item_raw(ws, id)? == prior
+        assert restore_before(ws, id, fb.id)?
+        let .Some(original) = load_composition(ws, id) else { assert false; return }
+        assert original.scenes[0].frames == 30 && original.scenes[1].frames == 30
+    }
+}
+
+test "variant merge choices are rechecked and committed on the same conflict as the preview" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Compare color", "", "", "")?
+        let source = r##"{"version":1,"output":"render.mp4","fps":{"num":30,"den":1},"width":320,"height":180,"scenes":[{"id":"hook","frames":30,"background":"#000000","layers":[]}]}"##
+        let base = save_composition(ws, id, decode_composition(source)?, .None)?
+        let fb = request_edit(ws, id, EditRequest { body: "Pick a color", media: "render.mp4", variants_wanted: 2 })?
+        let warm = decode_composition(std.text.replace(source, "#000000", "#ff6600"))?
+        let cool = decode_composition(std.text.replace(source, "#000000", "#0066ff"))?
+        let a = save_composition(ws, id, warm, .Some(base))?
+        let first = save_variant(ws, id, fb.id, "Warm", "render.mp4", a)?
+        let b = save_composition(ws, id, cool, .Some(a))?
+        let second = save_variant(ws, id, fb.id, "Cool", "render.mp4", b)?
+        let _ = pick_variant(ws, id, fb.id, first.id)?
+        let pending = preview_variant_merge(ws, id, fb.id, second.id)?
+        assert pending.status == "ready" && pending.items.len() == 1 && pending.taken == 0
+        let decisions: Vec<VariantMergeChoice> = [VariantMergeChoice { id: pending.items[0].id.clone(), side: "theirs" }]
+        let chosen = preview_variant_merge_options(ws, id, fb.id, second.id, .None, decisions, false)?
+        assert chosen.status == "ready" && chosen.taken == 1
+        let result = apply_variant_merge_options(ws, id, fb.id, second.id, chosen.revision, .None, decisions, false)?
+        assert result.applied
+        let .Some(live) = load_composition(ws, id) else { assert false; return }
+        assert live == chosen.film
+        let scenes = fm_get(live.film, "scenes") ?? .Null
+        let .Some(scene) = scenes.at_view(0) else { assert false; return }
+        assert fm_get_str(scene, "background") == .Some("#0066ff")
+        let prior = read_item_raw(ws, id)?
+        let stale = try {
+            let _ = apply_variant_merge_options(ws, id, fb.id, second.id, result.revision, .None, decisions, false)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert stale
+        assert read_item_raw(ws, id)? == prior
+    }
+}
+
+test "variant option split commits just the selected frames and records their exact duration" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Only the middle", "", "", "")?
+        let source = r##"{"version":1,"output":"render.mp4","fps":{"num":30,"den":1},"width":320,"height":180,"scenes":[{"id":"hook","frames":30,"background":"#000000","layers":[]}]}"##
+        let base = save_composition(ws, id, decode_composition(source)?, .None)?
+        let fb = request_edit(ws, id, EditRequest { body: "Color", media: "render.mp4" })?
+        let take_film = decode_composition(std.text.replace(source, "#000000", "#ff6600"))?
+        let rev = save_composition(ws, id, take_film, .Some(base))?
+        let take = save_variant(ws, id, fb.id, "Warm", "render.mp4", rev)?
+        let range: Option<VariantMergeRange> = .Some(VariantMergeRange { from: 10, until: 20 })
+        let preview = preview_variant_merge_options(ws, id, fb.id, take.id, range, [], true)?
+        assert preview.status == "ready" && preview.taken == 1
+        let applied = apply_variant_merge_options(ws, id, fb.id, take.id, preview.revision, range, [], true)?
+        assert applied.applied && applied.revision != rev
+        let .Some(film) = load_composition(ws, id) else { assert false; return }
+        assert film == preview.film
+        let scenes = fm_get(film.film, "scenes") ?? .Null
+        assert scenes.len() == 3
+        let colors = ["#000000", "#ff6600", "#000000"]
+        let i: u64 = 0
+        while i < 3 {
+            let .Some(scene) = scenes.at_view(i) else { assert false; return }
+            assert fm_get_u64(scene, "frames") == .Some(10)
+            assert fm_get_str(scene, "background") == .Some(colors[i].clone())
+            i += 1
+        }
+        let hist = load_history_checked(ws, id)?
+        let .Some(part) = hist.versions[hist.versions.len() - 1].part else { assert false; return }
+        assert part.start == 10.0 / 30.0 && part.end == 20.0 / 30.0
+    }
+}
+
+test "variant decisions require real owned evidence, not lookalike paths or the first edit as a baseline" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Evidence", "", "", "")?
+        let dir = "items/$id"
+        let no_media = add_feedback(ws, id, "Only a comment", "", -1.0, -1.0, 1)?
+        assert !(decide_feedback(ws, id, no_media.id, "approved")?)
+        assert !(restore_before(ws, id, no_media.id)?)
+        let no_before = add_feedback(ws, id, "Missing before", "video.mp4", -1.0, -1.0, 2)?
+        ws.write_text("$dir/video.mp4", "first edit")?
+        let failed = try { let _ = save_variant(ws, id, no_before.id, "A", "video.mp4", "")?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert failed
+        assert !(ws.exists("$dir/edits/${no_before.id}/before.mp4")?)
+        let fb = request_edit(ws, id, EditRequest { body: "Two takes", media: "video.mp4" })?
+        assert !(decide_feedback(ws, id, fb.id, "approved")?)
+        ws.write_text("$dir/video.mp4", "new edit")?
+        let take = save_variant(ws, id, fb.id, "A", "video.mp4", "")?
+        assert !(decide_feedback(ws, id, fb.id, "approved")?)
+        ws.write_text("$dir/video.mp4", "first edit")?
+        let saved = get_item(ws, id)?
+        for path in [
+            "edits/${no_before.id}/variants/${take.id}.mp4",
+            "edits/${fb.id}/variants/other.mp4",
+            "edits/${fb.id}/variants/${take.id}.jpg",
+            "edits/${fb.id}/variants/sub/${take.id}.mp4",
+        ] {
+            ws.write_text("$dir/$path", "not the chosen take")?
+            let forged = saved.clone()
+            forged.feedback[2].variants_saved[0].file = path.clone()
+            save_item_unlocked(ws, id, forged)?
+            let blocked = try { let _ = pick_variant(ws, id, fb.id, take.id)?; false } catch {
+                WorkspaceError.PathEscape { .. } => true
+                err => fail err
+            }
+            assert blocked
+        }
+        save_item_unlocked(ws, id, saved)?
+        ws.write_text(take.file, " {\"film\":{}}")?
+        let invalid = try { let _ = pick_variant(ws, id, fb.id, "A")?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert invalid
+        assert ws.read_text("$dir/video.mp4")? == "first edit"
+        assert get_item(ws, id)?.feedback[2].decision.is_empty()
+    }
+}
+
+test "variant picks a validated main draft and never copies its JSON over the movie" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Older film", "", "", "")?
+        let base = save_composition(ws, id, Composition { scenes: [Scene { id: "original", frames: 50 }] }, .None)?
+        let fb = request_edit(ws, id, EditRequest { body: "Legacy take", media: "render.mp4" })?
+        let revision = LEGACY_FILM_T_OLD_REV0.clone()
+        legacy_film_t_write_rev(ws, id, revision, LEGACY_FILM_T_DRAFT0)?
+        ws.write_text("items/$id/render.mp4", "existing movie")?
+        let doc = get_item(ws, id)?
+        doc.feedback[0].variants_media = "render.mp4"
+        doc.feedback[0].variants_saved = [Variant {
+            id: "legacy", label: "Main", saved_at: "2025-01-01T00:00:00Z",
+            file: "history/compositions/revisions/$revision.json", revision, base,
+        }]
+        save_item_unlocked(ws, id, doc)?
+        let _ = pick_variant(ws, id, fb.id, "legacy")?
+        assert ws.read_text("items/$id/render.mp4")? == "existing movie"
+        let .Some(film) = load_composition(ws, id) else { assert false; return }
+        assert film.width == 160 && film.scenes[0].id == "a"
+        let raw = get_item(ws, id)?.feedback[0].raw_json
+        assert std.json.Cursor.new(raw).field("context")?.field("afterRevision")?.as_str()? == LEGACY_FILM_T_NEW_REV0
+    }
+}
+
+test "variant failed publication rolls back the prior film, master, history and manifest together" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Publish", "", "", "")?
+        let dir = "items/$id"
+        let original = Composition { scenes: [Scene { id: "intro", frames: 30 }] }
+        let base = save_composition(ws, id, original, .None)?
+        ws.write_text("$dir/render.mp4", "base master")?
+        film_mark_published(ws, id, base, "render.mp4")?
+        let fb = request_edit(ws, id, EditRequest { body: "Try another", media: "render.mp4" })?
+        let edit = Composition { scenes: [Scene { id: "intro", frames: 20 }] }
+        let rev = save_composition(ws, id, edit, .Some(base.clone()))?
+        ws.write_text("$dir/render.mp4", "take master")?
+        film_mark_published(ws, id, rev, "render.mp4")?
+        let saved = save_variant(ws, id, fb.id, "Short", "render.mp4", rev)?
+        let _ = save_composition(ws, id, original, .Some(rev))?
+        ws.write_text("$dir/render.mp4", "base master")?
+        film_mark_published(ws, id, base, "render.mp4")?
+        let _ = record_media_snapshot(ws, id, "render.mp4", "Prior history", "")?
+        let old = read_item_raw(ws, id)?
+        let live = ws.read_text("$dir/composition.json")?
+        let history = ws.read_text("$dir/history/history.yaml")?
+        let manifest = ws.read_text("$dir/history/compositions/manifest.json")?
+        let review = ws.read_text("$dir/history/compositions/review.json")?
+        // The per-file publication receipt still validates the live master.
+        // The canonical marker cannot be replaced after landing the film.
+        ws.remove_file("$dir/history/compositions/published.json")?
+        ws.mkdir("$dir/history/compositions/published.json")?
+        assert film_rev_is_published(ws, id, base, "render.mp4")
+        let blocked = try { let _ = pick_variant(ws, id, fb.id, saved.id)?; false } catch {
+            WorkspaceError.Io { message } => message.contains("published.json")
+            err => fail err
+        }
+        assert blocked
+        assert ws.read_text("$dir/render.mp4")? == "base master"
+        assert ws.read_text("$dir/composition.json")? == live
+        assert ws.read_text("$dir/history/history.yaml")? == history
+        assert ws.read_text("$dir/history/history.json")? == history
+        assert ws.read_text("$dir/history/compositions/manifest.json")? == manifest
+        assert ws.read_text("$dir/history/compositions/review.json")? == review
+        assert read_item_raw(ws, id)? == old
+    }
+}
+
+test "variant landing refuses a source changed after selection or a replaced item owner" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Race", "", "", "")?
+        let dir = "items/$id"
+        let original = Composition { scenes: [Scene { id: "a", frames: 30 }] }
+        let base = save_composition(ws, id, original, .None)?
+        let fb = request_edit(ws, id, EditRequest { body: "Art", media: "render.mp4" })?
+        ws.write_text("$dir/asset.png", "previewed")?
+        let edit = Composition { scenes: [Scene { id: "a", frames: 30, source: "asset.png" }] }
+        let rev = save_composition(ws, id, edit, .Some(base))?
+        let take = save_variant(ws, id, fb.id, "Art", "render.mp4", rev)?
+        let _ = save_composition(ws, id, original, .Some(rev.clone()))?
+        let item = get_item(ws, id)?
+        let manifest = ws.read_text("$dir/history/compositions/manifest.json")?
+        // Interrupt the real landing between its validated read and its guarded
+        // write. Only the selected take references the racing source.
+        let lock = ws.lock_edit()?
+        defer unlock_edit(move lock)
+        let target = var_target(ws, id, item.feedback[0], "")?
+        let film = var_film(ws, id, target.media, take.revision)?
+        let landing = VarLanding { label: take.label.clone(), film: .Some(film), result_revision: rev }
+        ws.write_text("$dir/asset.png", "new work")?
+        let raced = try { let _ = var_commit(ws, id, item, 0, target, landing)?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert raced
+        assert ws.read_text("$dir/asset.png")? == "new work"
+        assert read_item_raw(ws, id)? == item.raw_yaml
+        ws.write_text("$dir/asset.png", "previewed")?
+        let replacement = "title: Replacement\ncreated: replacement\nstatus: drafting\n"
+        ws.write_text("$dir/item.yaml", replacement)?
+        let replaced = try { let _ = var_commit(ws, id, item, 0, target, landing)?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert replaced
+        assert read_item_raw(ws, id)? == replacement
+        assert ws.read_text("$dir/history/compositions/manifest.json")? == manifest
+        assert !ws.exists("$dir/history/history.yaml")?
+        let .Some(live) = load_composition(ws, id) else { assert false; return }
+        assert live == original
+    }
+}

@@ -1,394 +1,365 @@
 namespace cutfac
 
-pub const VERSION: str = "2.0.0-blood"
+pub const VERSION: str = "2.0.0"
 
 pub fn help_text() -> str {
-    "Cutfac $VERSION — Local-first short-form video studio (native Blood)\n\nUsage:\n  cutfac init [dir] [--name NAME] [--agent AGENT] [--no-connect]\n  cutfac studio [--workspace DIR]\n  cutfac serve [--workspace DIR] [--host HOST] [--port PORT]\n  cutfac mcp [--workspace DIR]\n  cutfac overview [--workspace DIR]\n  cutfac items [--workspace DIR]\n  cutfac formats [--workspace DIR]\n  cutfac learned [--workspace DIR]\n  cutfac verify <item_id> [--workspace DIR]\n  cutfac render <item_id> [--workspace DIR] [--output FILE]\n  cutfac review <item_id> <file> [--workspace DIR]\n  cutfac undo <item_id> [--workspace DIR]\n  cutfac redo <item_id> [--workspace DIR]\n  cutfac bench\n  cutfac --version | --help\n"
+    "Cutfac $VERSION — Local-first short-form video studio (native Blood)\n\nUsage:\n  cutfac init [dir] [--name NAME] [--items DIR] [--agent AGENT] [--no-connect]\n  cutfac agent-setup [--workspace DIR] [--connect]\n  cutfac studio [--workspace DIR] [--user-data-dir DIR]\n  cutfac trial --workspace DIR [--host HOST] [--port PORT]\n  cutfac serve [--workspace DIR] [--host HOST] [--port PORT] [--web-dir DIR]\n  cutfac mcp [--workspace DIR] [--run JSON] [--no-feedback]\n  cutfac learn <source> [--workspace DIR]\n  cutfac overview [--workspace DIR]\n  cutfac items [--workspace DIR]\n  cutfac formats [--workspace DIR]\n  cutfac learned [--workspace DIR]\n  cutfac verify <item_id> [--workspace DIR]\n  cutfac render <item_id> [--workspace DIR] [--output FILE]\n  cutfac review <item_id> <file> [--workspace DIR]\n  cutfac undo <item_id> [--workspace DIR]\n  cutfac redo <item_id> [--workspace DIR]\n  cutfac codex-cleanup [--apply]\n  cutfac agents [--json]\n  cutfac bench\n  cutfac --version | --help\n\nEnvironment:\n  CUTFAC_ACP_BOARD=1  Require --run on `cutfac mcp` when launched by a board\n"
 }
 
-priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
-    let i: u64 = 0
-    while i + 1 < args.len() {
-        if args[i] == flag {
-            return args[i + 1].clone()
-        }
-        i += 1
+pub fn command_usage(cmd: str) -> str {
+    match cmd {
+        "init" => "Usage: cutfac init [dir] [--name NAME] [--items DIR] [--agent AGENT] [--connect | --no-connect]"
+        "agent-setup" => "Usage: cutfac agent-setup [--workspace DIR] [--connect]"
+        "studio" => "Usage: cutfac studio [--workspace DIR] [--user-data-dir DIR]"
+        "trial" => "Usage: cutfac trial --workspace DIR [--host HOST] [--port PORT]"
+        "serve" => "Usage: cutfac serve [--workspace DIR] [--host HOST] [--port PORT] [--web-dir DIR]"
+        "mcp" => "Usage: cutfac mcp [--workspace DIR] [--run JSON] [--no-feedback]"
+        "learn" => "Usage: cutfac learn <source> [--workspace DIR]"
+        "overview" => "Usage: cutfac overview [--workspace DIR]"
+        "items" => "Usage: cutfac items [--workspace DIR]"
+        "formats" => "Usage: cutfac formats [--workspace DIR]"
+        "learned" => "Usage: cutfac learned [--workspace DIR]"
+        "verify" => "Usage: cutfac verify <item_id> [--workspace DIR]"
+        "render" => "Usage: cutfac render <item_id> [--workspace DIR] [--output FILE]"
+        "review" => "Usage: cutfac review <item_id> <file> [--workspace DIR]"
+        "undo" => "Usage: cutfac undo <item_id> [--workspace DIR]"
+        "redo" => "Usage: cutfac redo <item_id> [--workspace DIR]"
+        "codex-cleanup" => "Usage: cutfac codex-cleanup [--apply]"
+        "agents" => "Usage: cutfac agents [--json]"
+        "bench" => "Usage: cutfac bench"
+        _ => "Usage: cutfac [command] [options]"
     }
-    fallback.clone()
 }
 
-priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+@derive(Eq, Show)
+pub enum Invocation {
+    Help
+    Version
+    Desktop { profile_dir: str }
+    Command { name: str, args: Vec<str> }
+    Usage { message: str }
+}
+
+/// Decide what a raw argv invocation means. Pure so Finder/bundle routing and flag placement can
+/// be tested without a window or process; `app_bundle` comes from the native bundle check and
+/// `-psn_*` Finder arguments are stripped only for a real app bundle.
+pub fn resolve_invocation(args: Vec<str>, app_bundle: bool) -> Invocation {
+    let clean: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
-        if args[i] == flag {
-            return true
+        let tok = args[i].clone()
+        i += 1
+        if app_bundle && tok.starts_with("-psn_") {
+            continue
+        }
+        clean.push(move tok)
+    }
+    if clean.len() == 0 {
+        if app_bundle {
+            return Invocation.Desktop { profile_dir: "" }
+        }
+        return Invocation.Help
+    }
+    let first = clean[0].clone()
+    if first == "--help" || first == "-h" || first == "help" {
+        return Invocation.Help
+    }
+    if first == "--version" || first == "-V" || first == "version" {
+        return Invocation.Version
+    }
+    if first.starts_with("-") {
+        if !app_bundle {
+            return Invocation.Usage { message: "unknown option" }
+        }
+        // A bundled launch may pass desktop flags without a command. Explicit --workspace keeps
+        // the regular studio path; otherwise this is the desktop flow with an optional profile dir.
+        let profile_dir = ""
+        let explicit_ws: Option<str> = .None
+        let j: u64 = 0
+        while j < clean.len() {
+            let tok = clean[j].clone()
+            let eq = cli_find_eq_public(tok.clone())
+            let flag_name = match eq {
+                .Some(pos) => tok[0..pos].clone()
+                .None => tok.clone()
+            }
+            let attached: Option<str> = match eq {
+                .Some(pos) => .Some(tok[pos + 1..tok.len()].clone())
+                .None => .None
+            }
+            if flag_name == "--user-data-dir" {
+                match attached {
+                    .Some(v) => {
+                        let cleaned = v.trim().clone()
+                        if cleaned.is_empty() {
+                            return Invocation.Usage {
+                                message: "option --user-data-dir requires a value",
+                            }
+                        }
+                        if !cleaned.starts_with("/") {
+                            return Invocation.Usage {
+                                message: "option --user-data-dir requires an absolute directory path",
+                            }
+                        }
+                        profile_dir = cleaned
+                        j += 1
+                    }
+                    .None => {
+                        if j + 1 >= clean.len() || clean[j + 1].starts_with("-") ||
+                            clean[j + 1].is_empty() {
+                            return Invocation.Usage {
+                                message: "option --user-data-dir requires a value",
+                            }
+                        }
+                        let cleaned = clean[j + 1].trim().clone()
+                        if !cleaned.starts_with("/") {
+                            return Invocation.Usage {
+                                message: "option --user-data-dir requires an absolute directory path",
+                            }
+                        }
+                        profile_dir = cleaned
+                        j += 2
+                    }
+                }
+                continue
+            }
+            if flag_name == "--workspace" {
+                match attached {
+                    .Some(v) => {
+                        if v.is_empty() {
+                            return Invocation.Usage {
+                                message: "option --workspace requires a value",
+                            }
+                        }
+                        explicit_ws = .Some(v)
+                        j += 1
+                    }
+                    .None => {
+                        if j + 1 >= clean.len() || clean[j + 1].starts_with("-") ||
+                            clean[j + 1].is_empty() {
+                            return Invocation.Usage {
+                                message: "option --workspace requires a value",
+                            }
+                        }
+                        explicit_ws = .Some(clean[j + 1].clone())
+                        j += 2
+                    }
+                }
+                continue
+            }
+            return Invocation.Usage { message: "unknown option" }
+        }
+        match explicit_ws {
+            .Some(ws) => {
+                if !profile_dir.is_empty() {
+                    return Invocation.Usage {
+                        message: "option --user-data-dir cannot be combined with --workspace",
+                    }
+                }
+                let studio_args: Vec<str> = ["--workspace", ws]
+                return Invocation.Command { name: "studio", args: studio_args }
+            }
+            .None => return Invocation.Desktop { profile_dir }
+        }
+    }
+    let rest: Vec<str> = []
+    let k: u64 = 1
+    while k < clean.len() {
+        rest.push(clean[k].clone())
+        k += 1
+    }
+    Invocation.Command { name: first, args: rest }
+}
+
+/// Bare `--flag=value` splitter used by bundle routing.
+pub fn cli_find_eq_public(tok: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < tok.len() {
+        if tok.byte(i) == 61 {
+            return .Some(i)
         }
         i += 1
     }
-    false
+    .None
 }
 
-priv fn print_out(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let bytes = std.bytes.of_str(s)
-    std.sys.Stdio.write_out(bytes.view_of())?
+@derive(Eq, Show)
+pub enum StudioPlan {
+    Workspace { workspace: str }
+    Desktop { profile_dir: str }
+    Usage { message: str }
 }
 
-priv fn report_ws_error(prefix: str, err: cutfac.core.WorkspaceError) -> u8 needs { std.sys.Stdio } {
-    match err {
-        cutfac.core.WorkspaceError.NotFound { message }
-        | cutfac.core.WorkspaceError.InvalidConfig { message }
-        | cutfac.core.WorkspaceError.Io { message } => {
-            std.sys.Stdio.eprintln("$prefix: $message")
-            1
+/// `studio --workspace DIR` opens that workspace directly; without it the desktop profile flow
+/// runs (never CWD inference). `--user-data-dir` is only meaningful for the desktop flow.
+pub fn plan_studio(args: Vec<str>) -> StudioPlan {
+    let spec = OptSpec {
+        value_flags: ["--workspace", "--user-data-dir"],
+        bool_flags: [],
+    }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return StudioPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 0 {
+        return StudioPlan.Usage { message: "unexpected argument" }
+    }
+    let ws_opt: Option<str> = .None
+    if parsed.value("--workspace") is .Some(raw) {
+        let clean = raw.trim().clone()
+        if clean.is_empty() {
+            return StudioPlan.Usage {
+                message: "option --workspace requires a non-empty value",
+            }
         }
-        cutfac.core.WorkspaceError.PathEscape { path } => {
-            std.sys.Stdio.eprintln("$prefix: path escape blocked ($path)")
-            1
+        ws_opt = .Some(clean)
+    }
+    let profile_opt: Option<str> = .None
+    if parsed.value("--user-data-dir") is .Some(raw) {
+        let clean = raw.trim().clone()
+        if clean.is_empty() {
+            return StudioPlan.Usage {
+                message: "option --user-data-dir requires a non-empty value",
+            }
         }
-    }
-}
-
-priv fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
-    let dir = if args.len() >= 2 && !args[1].starts_with("-") { args[1].clone() } else { "." }
-    let name = flag_value(args, "--name", "cutfac")
-    let agent = flag_value(args, "--agent", "claude")
-    let created = cutfac.core.init_workspace(dir, name, agent)?
-    if created {
-        print_out("Initialized Cutfac workspace at $dir\n")?
-    } else {
-        print_out("Workspace already exists at $dir\n")?
-    }
-    let ws = cutfac.core.open_workspace(dir)?
-    if has_flag(args, "--no-connect") {
-        print_out("Connect your agent with: cutfac mcp --workspace $dir\n")?
-    } else {
-        let connections = cutfac.core.connect_workspace_agents(ws, "cutfac")?
-        let i: u64 = 0
-        while i < connections.len() {
-            let c = connections[i].clone()
-            let mark = if c.ok { "+" } else { "-" }
-            let ag = c.agent
-            let detail = c.detail
-            print_out("  [$mark] $ag: $detail\n")?
-            i += 1
+        if !clean.starts_with("/") {
+            return StudioPlan.Usage {
+                message: "option --user-data-dir requires an absolute directory path",
+            }
         }
+        profile_opt = .Some(clean)
     }
-    0
-}
-
-priv fn cmd_overview(ws_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
-    let ws = cutfac.core.open_workspace(ws_dir)?
-    let ov = cutfac.core.workspace_overview(ws)?
-    let encoded = std.json.encode(ov)
-    print_out("$encoded\n")?
-    0
-}
-
-priv fn cmd_items(ws_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
-    let ws = cutfac.core.open_workspace(ws_dir)?
-    let items = cutfac.core.list_items(ws)?
-    let encoded = std.json.encode(items)
-    print_out("$encoded\n")?
-    0
-}
-
-priv fn cmd_formats(ws_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
-    let ws = cutfac.core.open_workspace(ws_dir)?
-    let formats = cutfac.core.list_formats(ws)?
-    let encoded = std.json.encode(formats)
-    print_out("$encoded\n")?
-    0
-}
-
-priv fn cmd_learned(ws_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
-    let ws = cutfac.core.open_workspace(ws_dir)?
-    let learned = cutfac.core.list_learned(ws)?
-    let encoded = std.json.encode(learned)
-    print_out("$encoded\n")?
-    0
-}
-
-priv fn cmd_verify(ws_dir: str, item_id: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
-    let ws = cutfac.core.open_workspace(ws_dir)?
-    let report = cutfac.core.verify_item_media(ws, item_id)?
-    let encoded = std.json.encode(report)
-    print_out("$encoded\n")?
-    if report.ok { 0 } else { 1 }
-}
-
-priv fn cmd_render(ws_dir: str, item_id: str, output_name: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError, cutfac.core.CompositionError, cutfac.core.MediaError } {
-    let ws = cutfac.core.open_workspace(ws_dir)?
-    let .Some(comp) = cutfac.core.load_composition(ws, item_id) else {
-        std.sys.Stdio.eprintln("cutfac render: no composition.json found for item '$item_id'")
-        return 1
-    }
-    let out_path = cutfac.core.render_composition_mp4(ws, item_id, comp, output_name)?
-    print_out("Rendered $out_path\n")?
-    0
-}
-
-priv fn cmd_review(ws_dir: str, item_id: str, file_name: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError, cutfac.core.MediaError } {
-    let ws = cutfac.core.open_workspace(ws_dir)?
-    let items_dir = ws.config.paths.items
-    let input_path = ws.resolve("$items_dir/$item_id/$file_name")?
-    ws.mkdir("$items_dir/$item_id/review")?
-    let out_path = ws.resolve("$items_dir/$item_id/review/contact.jpg")?
-    cutfac.core.build_contact_sheet(input_path, out_path, 4, 4)?
-    print_out("Contact sheet written to $out_path\n")?
-    0
-}
-
-priv fn cmd_undo(ws_dir: str, item_id: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
-    let ws = cutfac.core.open_workspace(ws_dir)?
-    match cutfac.core.undo_media(ws, item_id)? {
-        .Some(v) => {
-            let encoded = std.json.encode(v)
-            print_out("$encoded\n")?
-            0
+    match ws_opt {
+        .Some(workspace) => {
+            if profile_opt.is_some() {
+                return StudioPlan.Usage {
+                    message: "option --user-data-dir cannot be combined with --workspace",
+                }
+            }
+            StudioPlan.Workspace { workspace }
         }
         .None => {
-            print_out("Nothing to undo\n")?
-            0
+            match profile_opt {
+                .Some(profile_dir) => StudioPlan.Desktop { profile_dir }
+                .None => StudioPlan.Desktop { profile_dir: "" }
+            }
         }
     }
 }
 
-priv fn cmd_redo(ws_dir: str, item_id: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
-    let ws = cutfac.core.open_workspace(ws_dir)?
-    match cutfac.core.redo_media(ws, item_id)? {
-        .Some(v) => {
-            let encoded = std.json.encode(v)
-            print_out("$encoded\n")?
-            0
+pub fn cmd_studio(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Random, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("studio"))
+        return 0
+    }
+    match plan_studio(args) {
+        .Usage { message } => usage_error("studio", message)
+        .Workspace { workspace } => {
+            let ws = try {
+                cutfac.core.open_workspace(workspace)?
+            } catch {
+                e => return report_ws_error("cutfac studio", e)
+            }
+            cutfac.ui.launch_studio(ws)
         }
-        .None => {
-            print_out("Nothing to redo\n")?
-            0
+        .Desktop { profile_dir } => cutfac.ui.launch_desktop(profile_dir),
+    }
+}
+
+fn cli_bin_from_process() -> str needs { std.sys.Process } {
+    let path = std.sys.Process.self_path() ?? "cutfac"
+    if path.is_empty() {
+        return "cutfac"
+    }
+    path
+}
+
+pub fn dispatch_command(name: str, args: Vec<str>, cli_bin: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Env, std.sys.Random, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative } {
+    if wants_help(args) {
+        let usage = command_usage(name)
+        if usage != command_usage("") {
+            return if print_line(usage) { 0 } else { 1 }
+        }
+    }
+    match name {
+        "init" => cmd_init(args, cli_bin)
+        "agent-setup" => cmd_agent_setup(args, cli_bin)
+        "studio" => cmd_studio(args)
+        "trial" => cmd_trial(args)
+        "serve" => cmd_serve(args)
+        "mcp" => cmd_mcp(args)
+        "learn" => cmd_learn(args)
+        "overview" => cmd_overview(args)
+        "items" => cmd_items(args)
+        "formats" => cmd_formats(args)
+        "learned" => cmd_learned(args)
+        "verify" => cmd_verify(args)
+        "render" => cmd_render(args)
+        "review" => cmd_review(args)
+        "undo" => cmd_undo(args)
+        "redo" => cmd_redo(args)
+        "codex-cleanup" => cmd_codex_cleanup(args)
+        "agents" => cmd_agents(args)
+        "bench" => cmd_bench(args)
+        _ => {
+            std.sys.Stdio.eprintln("Unknown command.\nRun `cutfac --help` for usage.")
+            2
         }
     }
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost } {
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-        return try {
-            print_out(help_text())?
-            0
-        } catch {
-            std.sys.IoError { .. } => 1
-        }
+/// CLI entry. `std.sys.Env` and `cutfac.desktop.DesktopHost` are explicit needs because Blood
+/// only lets entry/test roots provide layers and extern service bundles.
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Env, std.sys.Random, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative } {
+    // Named commands do not need native bundle discovery. Only Finder launches and
+    // the implicit desktop flags depend on it; help must never touch DesktopHost.
+    let finder = args.is_empty() || args[0].starts_with("-psn_") ||
+        args[0] == "--workspace" || args[0].starts_with("--workspace=") ||
+        args[0] == "--user-data-dir" || args[0].starts_with("--user-data-dir=")
+    if finder && wants_help(args) {
+        return if print_stdout(help_text()) { 0 } else { 1 }
     }
-    if args[0] == "--version" || args[0] == "-V" || args[0] == "version" {
-        return try {
-            print_out("cutfac $VERSION\n")?
-            0
-        } catch {
-            std.sys.IoError { .. } => 1
+    let app_bundle = finder && cutfac.desktop.is_app_bundle()
+    match resolve_invocation(args, app_bundle) {
+        .Help => {
+            if print_stdout(help_text()) { 0 } else { 1 }
         }
-    }
-
-    let cmd = args[0].clone()
-    let ws_dir = flag_value(args, "--workspace", ".")
-
-    if cmd == "init" {
-        return try { cmd_init(args)? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac init I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac init", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac init", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac init", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac init", cutfac.core.WorkspaceError.PathEscape { path })
+        .Version => {
+            if print_line("cutfac $VERSION") { 0 } else { 1 }
         }
-    }
-    if cmd == "overview" {
-        return try { cmd_overview(ws_dir)? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac overview I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac overview", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac overview", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac overview", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac overview", cutfac.core.WorkspaceError.PathEscape { path })
+        .Usage { message } => {
+            std.sys.Stdio.eprintln("cutfac: $message")
+            2
         }
-    }
-    if cmd == "items" {
-        return try { cmd_items(ws_dir)? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac items I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac items", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac items", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac items", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac items", cutfac.core.WorkspaceError.PathEscape { path })
-        }
-    }
-    if cmd == "formats" {
-        return try { cmd_formats(ws_dir)? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac formats I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac formats", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac formats", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac formats", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac formats", cutfac.core.WorkspaceError.PathEscape { path })
-        }
-    }
-    if cmd == "learned" {
-        return try { cmd_learned(ws_dir)? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac learned I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac learned", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac learned", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac learned", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac learned", cutfac.core.WorkspaceError.PathEscape { path })
-        }
-    }
-    if cmd == "verify" {
-        if args.len() < 2 {
-            std.sys.Stdio.eprintln("Usage: cutfac verify <item_id> [--workspace DIR]")
-            return 2
-        }
-        return try { cmd_verify(ws_dir, args[1])? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac verify I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac verify", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac verify", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac verify", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac verify", cutfac.core.WorkspaceError.PathEscape { path })
-        }
-    }
-    if cmd == "render" {
-        if args.len() < 2 {
-            std.sys.Stdio.eprintln("Usage: cutfac render <item_id> [--workspace DIR] [--output FILE]")
-            return 2
-        }
-        let output_name = flag_value(args, "--output", "[9x16] video.mp4")
-        return try { cmd_render(ws_dir, args[1], output_name)? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac render I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac render", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac render", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac render", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac render", cutfac.core.WorkspaceError.PathEscape { path })
-            cutfac.core.CompositionError.InvalidFps { .. }
-            | cutfac.core.CompositionError.InvalidRange { .. }
-            | cutfac.core.CompositionError.SceneNotFound { .. }
-            | cutfac.core.CompositionError.StaleRevision { .. } => {
-                std.sys.Stdio.eprintln("cutfac render: invalid composition")
-                1
+        .Desktop { profile_dir } => cutfac.ui.launch_desktop(profile_dir),
+        .Command { name, args } => {
+            // Only setup commands need an executable path. Validate before asking the
+            // process for it; help is dispatched with no process access at all.
+            if wants_help(args) {
+                return dispatch_command(name, args, "")
             }
-            cutfac.core.MediaError.ToolUnavailable { tool } => {
-                std.sys.Stdio.eprintln("cutfac render: missing tool $tool")
-                1
+            let cli_bin = ""
+            if name == "init" {
+                match plan_init(args) {
+                    .Usage { message } => return usage_error(name, message)
+                    .Run { .. } => ()
+                }
+                cli_bin = cli_bin_from_process()
+            } else if name == "agent-setup" {
+                match plan_agent_setup(args) {
+                    .Usage { message } => return usage_error(name, message)
+                    .Run { .. } => ()
+                }
+                cli_bin = cli_bin_from_process()
             }
-            cutfac.core.MediaError.CommandFailed { tool, message } => {
-                std.sys.Stdio.eprintln("cutfac render: $tool failed: $message")
-                1
-            }
-            cutfac.core.MediaError.ParseFailed { message } => {
-                std.sys.Stdio.eprintln("cutfac render: parse error: $message")
-                1
-            }
+            dispatch_command(name, args, cli_bin)
         }
     }
-    if cmd == "review" {
-        if args.len() < 3 {
-            std.sys.Stdio.eprintln("Usage: cutfac review <item_id> <file> [--workspace DIR]")
-            return 2
-        }
-        return try { cmd_review(ws_dir, args[1], args[2])? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac review I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac review", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac review", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac review", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac review", cutfac.core.WorkspaceError.PathEscape { path })
-            cutfac.core.MediaError.ToolUnavailable { tool } => {
-                std.sys.Stdio.eprintln("cutfac review: missing tool $tool")
-                1
-            }
-            cutfac.core.MediaError.CommandFailed { tool, message } => {
-                std.sys.Stdio.eprintln("cutfac review: $tool failed: $message")
-                1
-            }
-            cutfac.core.MediaError.ParseFailed { message } => {
-                std.sys.Stdio.eprintln("cutfac review: parse error: $message")
-                1
-            }
-        }
-    }
-    if cmd == "undo" {
-        if args.len() < 2 {
-            std.sys.Stdio.eprintln("Usage: cutfac undo <item_id> [--workspace DIR]")
-            return 2
-        }
-        return try { cmd_undo(ws_dir, args[1])? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac undo I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac undo", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac undo", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac undo", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac undo", cutfac.core.WorkspaceError.PathEscape { path })
-        }
-    }
-    if cmd == "redo" {
-        if args.len() < 2 {
-            std.sys.Stdio.eprintln("Usage: cutfac redo <item_id> [--workspace DIR]")
-            return 2
-        }
-        return try { cmd_redo(ws_dir, args[1])? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac redo I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac redo", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac redo", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac redo", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac redo", cutfac.core.WorkspaceError.PathEscape { path })
-        }
-    }
-    if cmd == "bench" {
-        return try {
-            run_benchmarks()?
-            0
-        } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac bench I/O error"); 1 }
-            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac bench", cutfac.core.WorkspaceError.NotFound { message })
-            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac bench", cutfac.core.WorkspaceError.InvalidConfig { message })
-            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac bench", cutfac.core.WorkspaceError.Io { message })
-            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac bench", cutfac.core.WorkspaceError.PathEscape { path })
-        }
-    }
-    if cmd == "mcp" {
-        let ws = try { cutfac.core.open_workspace(ws_dir)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("cutfac mcp error: $e")
-                return 1
-            }
-        }
-        return try {
-            cutfac.mcp.serve_stdio(ws)?
-            0
-        } catch {
-            e => {
-                std.sys.Stdio.eprintln("cutfac mcp stdio error: $e")
-                1
-            }
-        }
-    }
-    if cmd == "serve" {
-        let ws = try { cutfac.core.open_workspace(ws_dir)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("cutfac serve error: $e")
-                return 1
-            }
-        }
-        let host = flag_value(args, "--host", cutfac.server.default_host())
-        let port_str = flag_value(args, "--port", "4317")
-        let port = (std.num.parse_u64(port_str) ?? 4317).to_u16()
-        return cutfac.server.serve_http(ws, host, port)
-    }
-    if cmd == "studio" {
-        let ws = try { cutfac.core.open_workspace(ws_dir)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("cutfac studio error: $e")
-                return 1
-            }
-        }
-        return cutfac.ui.launch_studio(ws)
-    }
-
-    std.sys.Stdio.eprintln("Unknown command: $cmd\nRun `cutfac --help` for usage.")
-    2
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
-        let args = std.os.args()
-        run_cli(args)
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative } {
+        let argv = std.os.args()
+        run_cli(argv)
     }
 }

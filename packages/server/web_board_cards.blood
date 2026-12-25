@@ -1,0 +1,337 @@
+namespace cutfac.server
+
+priv struct WbBoardCard {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub format_id: str
+    pub format_title: str
+    pub excerpt: str
+    pub media_count: u64
+    pub open_feedback: u64
+    pub awaiting_feedback: u64
+    pub awaiting_versions: u64
+    pub poster_kind: str
+    pub poster_url: str
+    pub updated: str
+}
+
+// ---------------------------------------------------------------------------
+// Card model
+// ---------------------------------------------------------------------------
+
+priv fn wb_poster_kind(name: str) -> str {
+    let lower = wb_ascii_lower(name)
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") ||
+        lower.ends_with(".webp") || lower.ends_with(".gif") {
+        return "image"
+    }
+    if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".webm") {
+        return "video"
+    }
+    ""
+}
+
+priv fn wb_poster_for(ws: cutfac.core.Workspace, id: str) -> (str, str) needs { std.sys.Fs } {
+    let dir = ""
+    try {
+        dir = cutfac.core.item_dir(ws, id)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return ("", "")
+    }
+    let media = web_media(ws, id)
+    let first_image = ""
+    let first_video = ""
+    let i: u64 = 0
+    while i < media.len() {
+        let name = media[i].clone()
+        let kind = wb_poster_kind(name)
+        if kind == "image" && first_image.is_empty() {
+            let url = web_file("$dir/$name")
+            if !url.is_empty() {
+                first_image = url
+            }
+        } else if kind == "video" && first_video.is_empty() {
+            let url = web_file("$dir/$name")
+            if !url.is_empty() {
+                first_video = url
+            }
+        }
+        i += 1
+    }
+    if !first_image.is_empty() {
+        return ("image", first_image)
+    }
+    if !first_video.is_empty() {
+        return ("video", first_video)
+    }
+    ("", "")
+}
+
+priv fn wb_make_card(
+    ws: cutfac.core.Workspace,
+    s: cutfac.core.ItemSummary,
+    formats: Vec<cutfac.core.FormatSummary>,
+) -> WbBoardCard needs { std.sys.Fs } {
+    let doc = match wb_load_item(ws, s.id) {
+        .Some(d) => d
+        .None => cutfac.core.ItemDoc { title: s.title.clone() }
+    }
+    let hook = doc.hook.trim().clone()
+    let notes = doc.notes.trim().clone()
+    let raw_excerpt = if !hook.is_empty() { hook } else { notes }
+    let (poster_kind, poster_url) = wb_poster_for(ws, s.id)
+    // Summary.awaiting_decision counts feedback entries; the poster badge shows versions to pick.
+    let awaiting_feedback: u64 = 0
+    let awaiting_versions: u64 = 0
+    let fi: u64 = 0
+    while fi < doc.feedback.len() {
+        let fb = doc.feedback[fi].clone()
+        if fb.awaits_decision() {
+            awaiting_feedback += 1
+            let saved = fb.variants_saved.len()
+            if saved > 0 {
+                awaiting_versions += saved
+            }
+        }
+        fi += 1
+    }
+    WbBoardCard {
+        id: s.id.clone(),
+        title: s.title.clone(),
+        status: s.status.clone(),
+        format_id: s.format.clone(),
+        format_title: wb_format_title(formats, s.format),
+        excerpt: wb_excerpt(raw_excerpt),
+        media_count: s.media_count,
+        open_feedback: s.open_feedback,
+        awaiting_feedback,
+        awaiting_versions,
+        poster_kind,
+        poster_url,
+        updated: doc.updated.clone(),
+    }
+}
+
+priv fn wb_collect_cards(
+    ws: cutfac.core.Workspace,
+    formats: Vec<cutfac.core.FormatSummary>,
+) -> Option<Vec<WbBoardCard>> needs { std.sys.Fs } {
+    let .Some(summaries) = wb_load_items(ws) else {
+        return .None
+    }
+    let cards: Vec<WbBoardCard> = []
+    let i: u64 = 0
+    while i < summaries.len() {
+        let card = wb_make_card(ws, summaries[i], formats)
+        cards.push(move card)
+        i += 1
+    }
+    // Newest-updated first (insertion sort on small workspaces).
+    let n = cards.len()
+    let k: u64 = 1
+    while k < n {
+        let cur = cards[k].clone()
+        let j = k
+        while j > 0 && cards[j - 1].updated < cur.updated {
+            cards[j] = cards[j - 1].clone()
+            j -= 1
+        }
+        cards[j] = cur
+        k += 1
+    }
+    .Some(cards)
+}
+
+priv fn wb_status_match(status: str, filter: str) -> bool {
+    if filter == "all" {
+        return true
+    }
+    if filter == "archived" {
+        return status == "archived"
+    }
+    if filter == "drafting" || filter == "review" || filter == "done" {
+        return status == filter
+    }
+    status != "archived"
+}
+
+priv fn wb_card_matches_q(c: WbBoardCard, q_lower: str) -> bool {
+    if q_lower.is_empty() {
+        return true
+    }
+    let hay = wb_ascii_lower("${c.title} ${c.format_id} ${c.format_title} ${c.excerpt}")
+    let pos = std.text.find(hay, q_lower) ?? hay.len()
+    pos < hay.len()
+}
+
+priv fn wb_attention_label(c: WbBoardCard, ko: bool) -> str {
+    if c.awaiting_versions > 0 {
+        let n = c.awaiting_versions
+        let en = if n == 1 { "Pick from 1 version" } else { "Pick from ${n} versions" }
+        return web_t(ko, en, "${n}개 버전 중 선택")
+    }
+    if c.awaiting_feedback > 0 {
+        let n = c.awaiting_feedback
+        let en = if n == 1 { "1 decision needed" } else { "${n} decisions needed" }
+        return web_t(ko, en, "결정 대기 ${n}개")
+    }
+    if c.open_feedback > 0 {
+        let n = c.open_feedback
+        let en = if n == 1 { "1 open feedback" } else { "${n} open feedback" }
+        return web_t(ko, en, "열린 피드백 ${n}개")
+    }
+    ""
+}
+
+priv fn wb_media_label(c: WbBoardCard, ko: bool) -> str {
+    let n = c.media_count
+    let en = if n == 1 { "1 media" } else { "${n} media" }
+    web_t(ko, en, "미디어 ${n}개")
+}
+
+// ---------------------------------------------------------------------------
+// Card rendering
+// ---------------------------------------------------------------------------
+
+priv fn wb_poster_media(c: WbBoardCard) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if c.poster_kind == "image" && !c.poster_url.is_empty() {
+        out.push_str("<img src=\"${web_h(c.poster_url)}\" alt=\"\" loading=\"lazy\" decoding=\"async\">")
+    } else if c.poster_kind == "video" && !c.poster_url.is_empty() {
+        out.push_str("<video src=\"${web_h(c.poster_url)}\" muted playsinline preload=\"metadata\" aria-hidden=\"true\"></video>")
+    } else {
+        out.push_str("<span class=\"wb-fallback\" aria-hidden=\"true\"></span>")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wb_status_html(status: str, ko: bool) -> str {
+    "<span class=\"wb-status\"><span class=\"wb-dot wb-d-${status}\" aria-hidden=\"true\"></span>${web_h(wb_status_label(status, ko))}</span>"
+}
+
+priv fn wb_gallery_card(c: WbBoardCard, workspace_name: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(1400)
+    let item_url = wb_item_url(c.id, ko)
+    let details_url = wb_details_url(c.id, ko)
+    let esc_item = web_h(item_url)
+    let esc_details = web_h(details_url)
+    let hue = cutfac.core.fnv1a_u64(c.id) % 360
+    let open_label = web_t(ko, "Open ${c.title}", "${c.title} 열기")
+    let attention = wb_attention_label(c, ko)
+    let eyebrow = if !c.format_title.is_empty() { c.format_title.clone() } else { wb_status_label(c.status, ko) }
+    let fmt_label = if !c.format_title.is_empty() { c.format_title.clone() } else { web_t(ko, "No template", "템플릿 없음") }
+
+    out.push_str("<li class=\"wb-card\"><article aria-labelledby=\"wb-card-h-${web_h(c.id)}\">")
+    out.push_str("<a class=\"poster wb-poster\" href=\"$esc_item\" tabindex=\"-1\" aria-label=\"${web_h(open_label)}\" style=\"--wb-hue:$hue\">")
+    out.push_str(wb_poster_media(c))
+    out.push_str("<span class=\"wb-shade\" aria-hidden=\"true\"></span>")
+    if !attention.is_empty() {
+        out.push_str("<span class=\"wb-pick\" aria-hidden=\"true\"><span class=\"wb-pick-dot\"></span>${web_h(attention)}</span>")
+    }
+    out.push_str("<span class=\"wb-eyebrow\" aria-hidden=\"true\">${web_h(eyebrow)}</span>")
+    out.push_str("<span class=\"wb-poster-title\" aria-hidden=\"true\">${web_h(c.title)}</span>")
+    out.push_str("<span class=\"wb-brand\" aria-hidden=\"true\"><span class=\"wb-brand-dot\"></span>${web_h(workspace_name)}</span>")
+    out.push_str("</a>")
+
+    out.push_str("<div class=\"wb-body\">")
+    out.push_str("<h3 class=\"wb-card-title\" id=\"wb-card-h-${web_h(c.id)}\"><a href=\"$esc_item\">${web_h(c.title)}</a></h3>")
+    out.push_str("<p class=\"wb-meta\">")
+    out.push_str(wb_status_html(c.status, ko))
+    out.push_str("<span class=\"wb-sep\" aria-hidden=\"true\">·</span>")
+    out.push_str("<span>${web_h(fmt_label)}</span>")
+    out.push_str("</p>")
+    if !c.excerpt.is_empty() {
+        out.push_str("<p class=\"wb-desc\">${web_h(c.excerpt)}</p>")
+    }
+    if !attention.is_empty() || !c.format_title.is_empty() || c.media_count > 0 {
+        out.push_str("<div class=\"wb-chips\">")
+        if !attention.is_empty() {
+            out.push_str("<span class=\"wb-chip wb-attn\"><span class=\"wb-pick-dot\" aria-hidden=\"true\"></span>${web_h(attention)}</span>")
+        }
+        if !c.format_title.is_empty() {
+            out.push_str("<span class=\"wb-chip\">${web_h(c.format_title)}</span>")
+        }
+        if c.media_count > 0 {
+            out.push_str("<span class=\"wb-chip wb-chip-soft\">${web_h(wb_media_label(c, ko))}</span>")
+        }
+        out.push_str("</div>")
+    }
+    out.push_str("<div class=\"wb-actions\">")
+    let open_text = if c.awaiting_versions > 0 { web_t(ko, "Compare →", "비교 →") } else { web_t(ko, "Open →", "열기 →") }
+    out.push_str("<a class=\"button wb-open\" href=\"$esc_item\">${web_h(open_text)}</a>")
+    out.push_str("<a class=\"button\" href=\"$esc_details\">${web_h(web_t(ko, "Edit details", "상세 편집"))}</a>")
+    out.push_str("</div>")
+    out.push_str("</div></article></li>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_kanban_card(c: WbBoardCard, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(1000)
+    let item_url = wb_item_url(c.id, ko)
+    let details_url = wb_details_url(c.id, ko)
+    let esc_item = web_h(item_url)
+    let esc_details = web_h(details_url)
+    let hue = cutfac.core.fnv1a_u64(c.id) % 360
+    let open_label = web_t(ko, "Open ${c.title}", "${c.title} 열기")
+    let attention = wb_attention_label(c, ko)
+    let fmt_label = if !c.format_title.is_empty() { c.format_title.clone() } else { web_t(ko, "No template", "템플릿 없음") }
+    out.push_str("<li class=\"wb-kcard\">")
+    out.push_str("<a class=\"wb-thumb\" href=\"$esc_item\" tabindex=\"-1\" aria-label=\"${web_h(open_label)}\" style=\"--wb-hue:$hue\">")
+    out.push_str(wb_poster_media(c))
+    out.push_str("</a>")
+    out.push_str("<div class=\"wb-kbody\">")
+    out.push_str("<h3 class=\"wb-ktitle\"><a href=\"$esc_item\">${web_h(c.title)}</a></h3>")
+    out.push_str("<p class=\"wb-meta\">")
+    out.push_str(wb_status_html(c.status, ko))
+    out.push_str("<span class=\"wb-sep\" aria-hidden=\"true\">·</span>")
+    out.push_str("<span>${web_h(fmt_label)}</span>")
+    out.push_str("</p>")
+    if !c.excerpt.is_empty() {
+        out.push_str("<p class=\"wb-desc\">${web_h(c.excerpt)}</p>")
+    }
+    if !attention.is_empty() {
+        out.push_str("<div class=\"wb-chips\"><span class=\"wb-chip wb-attn\"><span class=\"wb-pick-dot\" aria-hidden=\"true\"></span>${web_h(attention)}</span></div>")
+    }
+    out.push_str("<div class=\"wb-actions\">")
+    let open_text = if c.awaiting_versions > 0 { web_t(ko, "Compare →", "비교 →") } else { web_t(ko, "Open →", "열기 →") }
+    out.push_str("<a class=\"button wb-small\" href=\"$esc_item\">${web_h(open_text)}</a>")
+    out.push_str("<a class=\"button wb-small\" href=\"$esc_details\">${web_h(web_t(ko, "Edit", "편집"))}</a>")
+    out.push_str("</div></div></li>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_kanban_col(
+    status: str,
+    cards: Vec<WbBoardCard>,
+    workspace_name: str,
+    ko: bool,
+) -> str {
+    let list = std.bytes.Bytes.with_capacity(1024)
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < cards.len() {
+        if cards[i].status == status {
+            count += 1
+            list.push_str(wb_kanban_card(cards[i], ko))
+        }
+        i += 1
+    }
+    let label = wb_status_label(status, ko)
+    let out = std.bytes.Bytes.with_capacity(1400)
+    out.push_str("<section class=\"wb-col\" aria-labelledby=\"wb-col-${status}\">")
+    out.push_str("<h2 class=\"wb-col-head\" id=\"wb-col-${status}\"><span class=\"wb-status\"><span class=\"wb-dot wb-d-${status}\" aria-hidden=\"true\"></span>${web_h(label)}</span>")
+    out.push_str("<span class=\"wb-col-count\">$count</span></h2>")
+    if count == 0 {
+        out.push_str("<p class=\"wb-col-empty muted\">${web_h(web_t(ko, "Nothing here yet.", "아직 항목이 없습니다."))}</p>")
+    } else {
+        out.push_str("<ul class=\"wb-col-cards\">")
+        out.push_str(list.to_str() ?? "")
+        out.push_str("</ul>")
+    }
+    out.push_str("</section>")
+    out.to_str() ?? ""
+}

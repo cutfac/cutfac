@@ -1,0 +1,2632 @@
+// Independent black-box benchmark for the native Blood Cutfac binary and the
+// archived Bun/Bun-sidecar oracle.
+//
+// Run from the repository root with an isolated compiler store:
+//   blood run --release --db <private-db> tools/benchmarks/compare.blood -- \
+//       <absolute native binary> <absolute oracle tree> [samples]
+//
+// samples defaults to 21; 1 is a semantic smoke run with no statistics or ratios.
+// Every command is an argv array (no shell harness). Every workload subprocess
+// gets a fresh deterministic 50-item fixture workspace in a private TempDir,
+// created independently of the application under test. The old Bun source arm
+// is reported separately and is never used for ratios.
+
+const DEFAULT_SAMPLES: u64 = 21
+const ITEM_COUNT: u64 = 50
+const IO_TIMEOUT_NS: u64 = 20000000000
+const READY_TIMEOUT_NS: u64 = 30000000000
+const CHILD_TIMEOUT_NS: u64 = 60000000000
+const EXIT_TIMEOUT_NS: u64 = 10000000000
+const STOP_TIMEOUT_NS: u64 = 5000000000
+const WAIT_SLICE_NS: u64 = 100000000
+const DISCOVERY_SLEEP_MS: u64 = 20
+const MAX_HTTP_HEADER_BYTES: u64 = 65536
+const MAX_HTTP_BODY_BYTES: u64 = 8388608
+const MAX_HTTP_RESPONSE_BYTES: u64 = 8454144
+const MAX_MCP_LINE_BYTES: u64 = 8388608
+const MAX_MCP_DRAIN_BYTES: u64 = 8388608
+const FIXTURE_CREATED: str = "2026-12-25T10:00:00Z"
+const FIXTURE_FEEDBACK_AT: str = "2026-12-25T12:00:00Z"
+const FIXTURE_CONFIG: str = "name: Bench Workspace\npaths:\n  formats: formats\n  items: items\n  learned: learned\nagent:\n  default: claude\n"
+
+struct BenchError {
+    message: str
+    code: u8
+    retryable: bool = false
+}
+
+fn semantic_error(label: str, detail: str) -> BenchError {
+    BenchError { message: "$label: $detail", code: 3 }
+}
+
+fn runtime_error(message: str) -> BenchError {
+    BenchError { message: message.clone(), code: 1 }
+}
+
+fn retryable_connect_error(message: str) -> BenchError {
+    BenchError { message: message.clone(), code: 1, retryable: true }
+}
+
+struct ArmSpec {
+    id: u64
+    label: str
+    program: str
+    pre_args: Vec<str>
+    legacy_eof: bool
+}
+
+struct ExpectedItem {
+    id: str
+    title: str
+    status: str
+    format: str
+    created: str
+    mtime_ns: i64
+    feedback_id: str
+    feedback_at: str
+    feedback_body: str
+    yaml: str
+}
+
+struct Fixture {
+    ws: str
+    expected: Vec<ExpectedItem>
+    skill: str
+    config: str
+}
+
+struct RunDirs {
+    root: str
+    home: str
+    tmp: str
+    cwd: str
+    desktop_data: str
+}
+
+struct Observation {
+    help_ns: u64
+    serve_warm_ns: u64
+    mcp_init_ns: u64
+    mcp_list_ns: u64
+    help_rss: u64
+    serve_rss: u64
+    mcp_rss: u64
+    serve_exit: str
+    mcp_direct_exit: str
+    mcp_rss_exit: str
+}
+
+struct HttpResponse {
+    status: u64
+    body: str
+}
+
+struct ContentLength {
+    present: bool
+    valid: bool
+    value: u64
+}
+
+struct ScopeDiag {
+    name: str
+    status: str
+    detail: str
+    code: u8
+}
+
+struct PassResult {
+    diags: Vec<ScopeDiag>
+    obs: Observation
+}
+
+struct ServeDirectResult {
+    warm_ns: u64
+    shutdown_exit: str
+}
+
+struct ServeRssResult {
+    rss: u64
+    shutdown_exit: str
+}
+
+struct McpExchange {
+    init_ns: u64
+    list_ns: u64
+    leftover: std.bytes.Bytes
+}
+
+struct McpDirectResult {
+    init_ns: u64
+    list_ns: u64
+    eof_exit: str
+}
+
+struct McpRssResult {
+    rss: u64
+    eof_exit: str
+}
+
+fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+fn pad3(n: u64) -> str {
+    if n < 10 {
+        "00$n"
+    } else if n < 100 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+fn fmt_ms(ns: u64) -> str {
+    let micros = (ns + 500) / 1000
+    let whole = micros / 1000
+    let frac = micros % 1000
+    "$whole.${pad3(frac)}"
+}
+
+fn fmt_ratio(num: u64, den: u64) -> str {
+    if den == 0 {
+        "n/a".clone()
+    } else {
+        let r = num.to_f64() / den.to_f64()
+        let scaled = (r * 100.0 + 0.5).to_i64()
+        if scaled < 0 {
+            "n/a".clone()
+        } else {
+            let whole = scaled / 100
+            let frac = (scaled % 100).to_u64()
+            "$whole.${pad2(frac)}"
+        }
+    }
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    let _ = std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn fs_read_text(path: str) -> str needs { std.sys.Fs } fails { BenchError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail runtime_error("read $path failed: $msg")
+        }
+        std.Malformed { .. } => fail runtime_error("read $path: invalid UTF-8")
+    }
+}
+
+fn fs_write_text(path: str, text: str) needs { std.sys.Fs } fails { BenchError } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail runtime_error("write $path failed: $msg")
+        }
+    }
+}
+
+fn fs_mkdir(path: str) needs { std.sys.Fs } fails { BenchError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail runtime_error("create directory $path failed: $msg")
+        }
+    }
+}
+
+fn prepare_run_dirs(root: str) -> RunDirs needs { std.sys.Fs } fails { BenchError } {
+    let home = "$root/home"
+    let tmp = "$root/tmp"
+    let cwd = "$root/cwd"
+    let desktop_data = "$root/desktop-data"
+    fs_mkdir(home)?
+    fs_mkdir(tmp)?
+    fs_mkdir(cwd)?
+    fs_mkdir(desktop_data)?
+    RunDirs { root: root.clone(), home, tmp, cwd, desktop_data }
+}
+
+fn child_env(dirs: RunDirs) -> Vec<str> {
+    let env: Vec<str> = [
+        "HOME=${dirs.home}",
+        "TMPDIR=${dirs.tmp}",
+        "CUTFAC_DESKTOP_DATA=${dirs.desktop_data}",
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+        "LANG=en_US.UTF-8",
+        "LC_ALL=en_US.UTF-8",
+        "NO_COLOR=1",
+        "DO_NOT_TRACK=1",
+        "PWD=${dirs.cwd}",
+    ]
+    env
+}
+
+fn build_cmd(spec: ArmSpec, extra: Vec<str>, dirs: RunDirs) -> std.sys.Command {
+    let cmd = std.sys.command(spec.program)
+    for a in spec.pre_args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    for a in extra {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd.cwd = dirs.cwd.clone()
+    cmd.env = .Some(child_env(dirs))
+    cmd.timeout_ns = CHILD_TIMEOUT_NS
+    cmd
+}
+
+fn build_wrapped_cmd(
+    spec: ArmSpec,
+    extra: Vec<str>,
+    dirs: RunDirs,
+    report_path: str,
+) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/time")
+    std.sys.arg(mut cmd, "-l")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, report_path.clone())
+    std.sys.arg(mut cmd, spec.program.clone())
+    for a in spec.pre_args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    for a in extra {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd.cwd = dirs.cwd.clone()
+    cmd.env = .Some(child_env(dirs))
+    cmd.timeout_ns = CHILD_TIMEOUT_NS
+    cmd
+}
+
+fn pad_id(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+fn item_status(n: u64) -> str {
+    match n % 4 {
+        0 => "drafting".clone(),
+        1 => "review".clone(),
+        2 => "done".clone(),
+        _ => "archived".clone(),
+    }
+}
+
+fn item_format(n: u64) -> str {
+    match n % 4 {
+        0 => "reel".clone(),
+        1 => "tutorial".clone(),
+        2 => "teaser".clone(),
+        _ => "short".clone(),
+    }
+}
+
+fn setup_fixture(oracle: str, root: str) -> Fixture needs { std.sys.Fs } fails { BenchError } {
+    let ws = "$root/workspace"
+    fs_mkdir(ws)?
+    fs_mkdir("$ws/items")?
+    fs_mkdir("$ws/formats")?
+    fs_mkdir("$ws/learned")?
+    fs_mkdir("$ws/.agents/skills/cutfac")?
+    fs_mkdir("$ws/.claude/skills/cutfac")?
+
+    // Preseed both skill copies with the oracle's skill bytes. Every workload
+    // subprocess gets its own fresh workspace, so skill sync writes cannot
+    // contaminate another subprocess or arm.
+    let skill = fs_read_text("$oracle/skills/cutfac/SKILL.md")?
+    fs_write_text("$ws/.agents/skills/cutfac/SKILL.md", skill)?
+    fs_write_text("$ws/.claude/skills/cutfac/SKILL.md", skill)?
+
+    fs_write_text("$ws/cutfac.yaml", FIXTURE_CONFIG)?
+    fs_write_text("$ws/brief.md", "# Bench Brief\n\nDeterministic benchmark workspace.\n")?
+    fs_write_text("$ws/about.md", "# Bench About\n\nBlack-box comparison fixture.\n")?
+
+    let expected: Vec<ExpectedItem> = []
+    let n: u64 = 1
+    while n <= ITEM_COUNT {
+        let id = "item-${pad_id(n)}"
+        let title = "Bench Item ${pad_id(n)}"
+        let status = item_status(n)
+        let format = item_format(n)
+        let feedback_id = "fb-${pad_id(n)}"
+        let feedback_body = "Bench feedback ${pad_id(n)}"
+        fs_mkdir("$ws/items/$id")?
+        let yaml = "title: \"$title\"\nstatus: $status\nformat: \"$format\"\ncreated: \"$FIXTURE_CREATED\"\nupdated: \"$FIXTURE_FEEDBACK_AT\"\nfeedback:\n  - id: \"$feedback_id\"\n    at: \"$FIXTURE_FEEDBACK_AT\"\n    body: \"$feedback_body\"\n    status: open\n"
+        let path = "$ws/items/$id/item.yaml"
+        fs_write_text(path, yaml)?
+        // item.yaml is the only direct entry, hence the latest mtime.
+        let stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => fail runtime_error("could not stat $path")
+        }
+        expected.push(ExpectedItem {
+            id,
+            title,
+            status,
+            format,
+            created: FIXTURE_CREATED.clone(),
+            mtime_ns: stat.modified.ns,
+            feedback_id,
+            feedback_at: FIXTURE_FEEDBACK_AT.clone(),
+            feedback_body,
+            yaml,
+        })
+        n += 1
+    }
+    Fixture { ws, expected, skill, config: FIXTURE_CONFIG.clone() }
+}
+
+fn interrupt_if_requested(
+    sig: std.sys.SignalWatcher,
+    label: str,
+) -> () needs { std.sys.Signals } fails { BenchError } {
+    let got: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.try_recv(sig)
+    match got {
+        .Ok(.Some(s)) => fail BenchError {
+            message: "$label: interrupted by signal ${std.sys.Signal.number(s)}",
+            code: 130,
+        }
+        .Ok(.None) => {}
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("$label: signal check failed: $msg")
+        }
+    }
+}
+
+fn sleep_or_interrupt(
+    sig: std.sys.SignalWatcher,
+    ms: u64,
+    label: str,
+) -> () needs { std.sys.Signals } fails { BenchError } {
+    let wait_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(sig, .Some(ms * 1000000))
+    match wait_res {
+        .Ok(.Some(s)) => fail BenchError {
+            message: "$label: interrupted by signal ${std.sys.Signal.number(s)}",
+            code: 130,
+        }
+        .Ok(.None) => {}
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("$label: interrupted wait failed: $msg")
+        }
+    }
+}
+
+fn ensure_entire_json(text: str, label: str) -> () fails { BenchError } {
+    let scan = std.json.Cursor.new(text)
+    try {
+        scan.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail semantic_error(label, "invalid or truncated JSON document")
+    }
+    if !scan.at_end() {
+        fail semantic_error(label, "extra data after JSON document")
+    }
+}
+
+fn jkind(c: std.json.Cursor, label: str) -> std.json.Kind fails { BenchError } {
+    try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail semantic_error(label, "invalid JSON value")
+    }
+}
+
+fn jfield(c: std.json.Cursor, key: str, label: str) -> std.json.Cursor fails { BenchError } {
+    try {
+        c.field(key)?
+    } catch {
+        std.json.Bad { .. } => fail semantic_error(label, "missing JSON field '$key'")
+    }
+}
+
+fn jopt_field(c: std.json.Cursor, key: str, label: str) -> Option<std.json.Cursor> fails { BenchError } {
+    try {
+        c.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail semantic_error(label, "invalid JSON near field '$key'")
+    }
+}
+
+fn jstr(c: std.json.Cursor, label: str) -> str fails { BenchError } {
+    try {
+        c.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail semantic_error(label, "expected a JSON string")
+    }
+}
+
+fn ju64(c: std.json.Cursor, label: str) -> u64 fails { BenchError } {
+    try {
+        c.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail semantic_error(label, "expected a non-negative JSON integer")
+    }
+}
+
+fn jbool(c: std.json.Cursor, label: str) -> bool fails { BenchError } {
+    try {
+        c.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fail semantic_error(label, "expected a JSON boolean")
+    }
+}
+
+fn jnext_elem(mut c: std.json.Cursor, label: str) -> Option<std.json.Cursor> fails { BenchError } {
+    try {
+        c.next_elem()?
+    } catch {
+        std.json.Bad { .. } => fail semantic_error(label, "malformed JSON array")
+    }
+}
+
+fn jindex(c: std.json.Cursor, i: u64, label: str) -> std.json.Cursor fails { BenchError } {
+    try {
+        c.index(i)?
+    } catch {
+        std.json.Bad { .. } => fail semantic_error(label, "expected JSON array element $i")
+    }
+}
+
+fn jassert_empty_array(mut c: std.json.Cursor, label: str, what: str) -> () fails { BenchError } {
+    if jkind(c, label)? != .Array {
+        fail semantic_error(label, "$what must be a JSON array")
+    }
+    let next = jnext_elem(mut c, label)?
+    match next {
+        .Some(_) => fail semantic_error(label, "$what must be empty"),
+        .None => {}
+    }
+}
+
+fn find_expected(expected: Vec<ExpectedItem>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < expected.len() {
+        if expected[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn validate_open_feedback(elem: std.json.Cursor, id: str, label: str) -> () fails { BenchError } {
+    let legacy = ju64(jfield(elem, "openFeedback", label)?, label)?
+    if legacy != 1 {
+        fail semantic_error(label, "openFeedback mismatch for '$id': got $legacy, want 1")
+    }
+    if jopt_field(elem, "open_feedback", label)? is .Some(nc) {
+        let native = ju64(nc, label)?
+        if native != 1 {
+            fail semantic_error(label, "open_feedback contradicts openFeedback for '$id': got $native, want 1")
+        }
+    }
+}
+
+
+fn validate_request_entry(
+    entry: std.json.Cursor,
+    expected: Vec<ExpectedItem>,
+    idx: u64,
+    label: str,
+) -> () fails { BenchError } {
+    if jkind(entry, label)? != .Object {
+        fail semantic_error(label, "requests entry is not an object")
+    }
+    let id = jstr(jfield(entry, "id", label)?, label)?
+    if id != expected[idx].feedback_id {
+        fail semantic_error(label, "requests id mismatch: got '$id', want '${expected[idx].feedback_id}'")
+    }
+    let at = jstr(jfield(entry, "at", label)?, label)?
+    if at != expected[idx].feedback_at {
+        fail semantic_error(label, "requests at mismatch for '$id': got '$at'")
+    }
+    let body = jstr(jfield(entry, "body", label)?, label)?
+    if body != expected[idx].feedback_body {
+        fail semantic_error(label, "requests body mismatch for '$id': got '$body'")
+    }
+    let status = jstr(jfield(entry, "status", label)?, label)?
+    if status != "open" {
+        fail semantic_error(label, "requests status mismatch for '$id': got '$status'")
+    }
+}
+
+fn validate_http_items_cursor(
+    mut cur: std.json.Cursor,
+    expected: Vec<ExpectedItem>,
+    label: str,
+) -> () fails { BenchError } {
+    if jkind(cur, label)? != .Array {
+        fail semantic_error(label, "GET /api/items body must be a JSON array")
+    }
+    let seen = Set.new<str>()
+    let count: u64 = 0
+    loop {
+        let next = jnext_elem(mut cur, label)?
+        let elem = match next {
+            .Some(v) => v,
+            .None => break,
+        }
+        count += 1
+        if jkind(elem, label)? != .Object {
+            fail semantic_error(label, "item entry $count is not an object")
+        }
+        let id = jstr(jfield(elem, "id", label)?, label)?
+        let title = jstr(jfield(elem, "title", label)?, label)?
+        let status = jstr(jfield(elem, "status", label)?, label)?
+        let format = jstr(jfield(elem, "format", label)?, label)?
+        let created = jstr(jfield(elem, "created", label)?, label)?
+        let updated = ju64(jfield(elem, "updatedAt", label)?, label)?
+        if !seen.insert(id.clone()) {
+            fail semantic_error(label, "duplicate item id '$id'")
+        }
+        let idx = match find_expected(expected, id.clone()) {
+            .Some(v) => v,
+            .None => fail semantic_error(label, "unexpected item id '$id'"),
+        }
+        if title != expected[idx].title {
+            fail semantic_error(label, "title mismatch for '$id': got '$title'")
+        }
+        if status != expected[idx].status {
+            fail semantic_error(label, "status mismatch for '$id': got '$status'")
+        }
+        if format != expected[idx].format {
+            fail semantic_error(label, "format mismatch for '$id': got '$format', want '${expected[idx].format}'")
+        }
+        if created != expected[idx].created {
+            fail semantic_error(label, "created mismatch for '$id': got '$created'")
+        }
+        // Date.getTime() returns whole milliseconds; allow truncation or nearest-ms rounding.
+        let ns = expected[idx].mtime_ns.to_u64()
+        let ms = ns / 1_000_000
+        if updated != ms && updated != (ns + 500_000) / 1_000_000 {
+            fail semantic_error(label, "updatedAt mismatch for '$id': got $updated, item.yaml mtime $ms ms")
+        }
+        let media_cur = jfield(elem, "media", label)?
+        jassert_empty_array(mut media_cur, label, "HTTP media")?
+        validate_zero_optional_nullable(elem, id.clone(), label)?
+        validate_open_feedback(elem, id.clone(), label)?
+        if jopt_field(elem, "awaitingDecision", label)? is .Some(ac) {
+            let n = ju64(ac, label)?
+            if n != 0 {
+                fail semantic_error(label, "awaitingDecision contradiction for '$id': got $n")
+            }
+        }
+        if jopt_field(elem, "awaiting_decision", label)? is .Some(ac) {
+            let n = ju64(ac, label)?
+            if n != 0 {
+                fail semantic_error(label, "awaiting_decision contradiction for '$id': got $n")
+            }
+        }
+        let req_cur = jfield(elem, "requests", label)?
+        if jkind(req_cur, label)? != .Array {
+            fail semantic_error(label, "requests for '$id' must be a JSON array")
+        }
+        let reqs = req_cur
+        let first_opt = jnext_elem(mut reqs, label)?
+        let first = match first_opt {
+            .Some(v) => v,
+            .None => fail semantic_error(label, "requests missing for '$id'"),
+        }
+        validate_request_entry(first, expected.clone(), idx, label)?
+        let extra = jnext_elem(mut reqs, label)?
+        match extra {
+            .Some(_) => fail semantic_error(label, "requests has extra entries for '$id'"),
+            .None => {}
+        }
+    }
+    if count != expected.len() {
+        fail semantic_error(label, "expected ${expected.len()} items, got $count")
+    }
+}
+
+fn validate_zero_optional_nullable(elem: std.json.Cursor, id: str, label: str) -> () fails { BenchError } {
+    if jopt_field(elem, "media_count", label)? is .Some(mc) {
+        let n = ju64(mc, label)?
+        if n != 0 {
+            fail semantic_error(label, "media_count contradicts zero media for '$id': got $n")
+        }
+    }
+}
+
+fn validate_http_items_text(
+    text: str,
+    expected: Vec<ExpectedItem>,
+    label: str,
+) -> () fails { BenchError } {
+    ensure_entire_json(text, label)?
+    let cur = std.json.Cursor.new(text)
+    validate_http_items_cursor(mut cur, expected, label)?
+}
+
+fn validate_mcp_items_payload(
+    mut root: std.json.Cursor,
+    expected: Vec<ExpectedItem>,
+    label: str,
+) -> () fails { BenchError } {
+    if jkind(root, label)? != .Object {
+        fail semantic_error(label, "MCP list_items text must be wrapped {\"items\":[...]}")
+    }
+    let items_cur = jfield(root, "items", label)?
+    if jkind(items_cur, label)? != .Array {
+        fail semantic_error(label, "MCP items must be an array")
+    }
+    let items = items_cur
+    let seen = Set.new<str>()
+    let count: u64 = 0
+    loop {
+        let next = jnext_elem(mut items, label)?
+        let elem = match next {
+            .Some(v) => v,
+            .None => break,
+        }
+        count += 1
+        if jkind(elem, label)? != .Object {
+            fail semantic_error(label, "MCP item entry $count is not an object")
+        }
+        let id = jstr(jfield(elem, "id", label)?, label)?
+        let title = jstr(jfield(elem, "title", label)?, label)?
+        let status = jstr(jfield(elem, "status", label)?, label)?
+        let format = jstr(jfield(elem, "format", label)?, label)?
+        if !seen.insert(id.clone()) {
+            fail semantic_error(label, "duplicate MCP item id '$id'")
+        }
+        let idx = match find_expected(expected, id.clone()) {
+            .Some(v) => v,
+            .None => fail semantic_error(label, "unexpected MCP item id '$id'"),
+        }
+        if title != expected[idx].title {
+            fail semantic_error(label, "MCP title mismatch for '$id': got '$title'")
+        }
+        if status != expected[idx].status {
+            fail semantic_error(label, "MCP status mismatch for '$id': got '$status'")
+        }
+        if format != expected[idx].format {
+            fail semantic_error(label, "MCP format mismatch for '$id': got '$format'")
+        }
+        let media = ju64(jfield(elem, "media", label)?, label)?
+        if media != 0 {
+            fail semantic_error(label, "MCP media mismatch for '$id': got $media, want 0")
+        }
+        validate_zero_optional_nullable(elem, id.clone(), label)?
+        validate_open_feedback(elem, id.clone(), label)?
+        let awaiting = ju64(jfield(elem, "awaitingDecision", label)?, label)?
+        if awaiting != 0 {
+            fail semantic_error(label, "MCP awaitingDecision mismatch for '$id': got $awaiting")
+        }
+        if jopt_field(elem, "awaiting_decision", label)? is .Some(ac) {
+            let n = ju64(ac, label)?
+            if n != 0 {
+                fail semantic_error(label, "MCP awaiting_decision contradicts awaitingDecision for '$id': got $n")
+            }
+        }
+    }
+    if count != expected.len() {
+        fail semantic_error(label, "expected ${expected.len()} MCP items, got $count")
+    }
+}
+
+fn validate_mcp_items_text(
+    text: str,
+    expected: Vec<ExpectedItem>,
+    label: str,
+) -> () fails { BenchError } {
+    ensure_entire_json(text, label)?
+    let root = std.json.Cursor.new(text)
+    validate_mcp_items_payload(mut root, expected, label)?
+}
+
+fn validate_health(body: str, label: str) -> () fails { BenchError } {
+    ensure_entire_json(body, label)?
+    let root = std.json.Cursor.new(body)
+    if jkind(root, label)? != .Object {
+        fail semantic_error(label, "health response is not a JSON object")
+    }
+    let ok = jbool(jfield(root, "ok", label)?, label)?
+    if !ok {
+        fail semantic_error(label, "health ok is not true")
+    }
+}
+
+fn validate_workspace_root(body: str, expected_ws: str, label: str) -> () fails { BenchError } {
+    ensure_entire_json(body, label)?
+    let root = std.json.Cursor.new(body)
+    if jkind(root, label)? != .Object {
+        fail semantic_error(label, "workspace response is not a JSON object")
+    }
+    let ws_root = jstr(jfield(root, "root", label)?, label)?
+    if ws_root != expected_ws {
+        fail semantic_error(label, "endpoint ownership mismatch: workspace root '$ws_root', want '$expected_ws'")
+    }
+}
+
+fn parse_content_length(header_block: str) -> ContentLength {
+    let lines = header_block.split("\r\n")
+    let i: u64 = 1
+    let found: u64 = 0
+    let value: u64 = 0
+    let valid = true
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let colon = try {
+                std.text.find(line, ":")?
+            } catch {
+                NotFound { .. } => line.len(),
+            }
+            if colon < line.len() {
+                let name = ascii_lower(line[0..colon].trim())
+                let raw_val = line[(colon + 1)..line.len()].trim()
+                if name == "content-length" {
+                    found += 1
+                    if found > 1 {
+                        valid = false
+                    }
+                    let parsed = try {
+                        std.text.parse_u64(raw_val)?
+                    } catch {
+                        std.Malformed { .. } => 0
+                        std.Overflow {} => 0
+                    }
+                    if parsed == 0 && raw_val != "0" {
+                        valid = false
+                    }
+                    value = parsed
+                } else if name == "transfer-encoding" {
+                    valid = false
+                }
+            }
+        }
+        i += 1
+    }
+    ContentLength {
+        present: found > 0,
+        valid: valid && found == 1,
+        value: if valid { value } else { 0 },
+    }
+}
+
+fn parse_http_status(header_block: str) -> Option<u64> {
+    let lines = header_block.split("\r\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let first = lines[0].trim()
+    let sp = try {
+        std.text.find(first, " ")?
+    } catch {
+        NotFound { .. } => return .None
+    }
+    let rest = first[(sp + 1)..first.len()].trim()
+    let end = try {
+        std.text.find(rest, " ")?
+    } catch {
+        NotFound { .. } => rest.len()
+    }
+    let code_text = rest[0..end].trim()
+    let code = try {
+        std.text.parse_u64(code_text)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow {} => return .None
+    }
+    .Some(code)
+}
+
+fn is_conn_refused(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == 61 || code == 111,
+        _ => false,
+    }
+}
+
+fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try {
+        std.sys.Poll.close(mut p)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+fn wait_fd_readable(
+    mut poll: std.sys.Poller,
+    deadline_ns: u64,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> () needs { std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { BenchError } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        interrupt_if_requested(sig, label)?
+        let now = now_ns()
+        if now >= deadline_ns {
+            fail runtime_error("$label: timed out waiting for HTTP response data")
+        }
+        let remaining = deadline_ns - now
+        let slice = if remaining < WAIT_SLICE_NS { remaining } else { WAIT_SLICE_NS }
+        let wait_res: Result<u64, std.sys.IoError> = try {
+            std.sys.Poll.wait(mut poll, mut events, .Some(slice))?
+        }
+        match wait_res {
+            .Err(e) => {
+                let msg = e.kind.message()
+                fail runtime_error("$label: poll wait failed: $msg")
+            }
+            .Ok(n) => {
+                if n > 0 {
+                    return
+                }
+            }
+        }
+    }
+}
+
+fn recv_ready_bounded(
+    mut poll: std.sys.Poller,
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    deadline_ns: u64,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { BenchError } {
+    loop {
+        interrupt_if_requested(sig, label)?
+        wait_fd_readable(mut poll, deadline_ns, label, sig)?
+        let got: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.recv_upto(fd, mut into, 8192)?
+        }
+        match got {
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    continue
+                }
+                let msg = e.kind.message()
+                fail runtime_error("$label: socket read failed: $msg")
+            }
+            .Ok(n) => return n,
+        }
+    }
+}
+
+fn http_get(
+    port: u16,
+    path: str,
+    timeout_ns: u64,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> HttpResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals } fails { BenchError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let connect_timeout = std.os.Timespec { sec: 2, nsec: 0 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(connect_timeout))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            if is_conn_refused(kind) {
+                fail retryable_connect_error("$label: connect to 127.0.0.1:$port refused")
+            }
+            fail runtime_error("$label: connect to 127.0.0.1:$port failed: $msg")
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let deadline = now_ns() + timeout_ns
+    let tx = std.bytes.Bytes.with_capacity(256)
+    tx.push_str("GET ")
+    tx.push_str(path)
+    tx.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    tx.push_u64(port.to_u64())
+    tx.push_str("\r\nConnection: close\r\nAccept: application/json\r\n\r\n")
+    try {
+        std.sys.Net.send(fd, tx.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail runtime_error("$label: socket send failed: $msg")
+        }
+    }
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail runtime_error("$label: set_nonblocking failed: $msg")
+        }
+    }
+    let poll = match try_poll_open(label) {
+        .Ok(p) => p,
+        .Err(e) => fail BenchError { message: e.message.clone(), code: e.code },
+    }
+    defer close_poller_quiet(mut poll)
+    let token = std.sys.Token { raw: 1 }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    }
+    match reg_res {
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("$label: poll register failed: $msg")
+        }
+        .Ok(_) => {}
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(32768)
+    let headers_done = false
+    let header_end: u64 = 0
+    let content_len: u64 = 0
+    loop {
+        if headers_done {
+            if buf.len() >= header_end + 4 + content_len {
+                break
+            }
+        }
+        let n = recv_ready_bounded(mut poll, fd, mut buf, deadline, label, sig)?
+        if n == 0 {
+            if !headers_done {
+                fail semantic_error(label, "truncated HTTP response before headers completed")
+            }
+            fail semantic_error(label, "truncated HTTP body: got ${buf.len() - (header_end + 4)} of $content_len bytes")
+        }
+        if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+            fail semantic_error(label, "HTTP response exceeds byte cap")
+        }
+        if !headers_done {
+            let sep = std.bytes.of_str("\r\n\r\n")
+            let idx = std.bytes.find(buf.view_of(), 0, buf.len(), sep.view_of())
+            if idx < buf.len() {
+                if idx > MAX_HTTP_HEADER_BYTES {
+                    fail semantic_error(label, "HTTP headers exceed byte cap")
+                }
+                let header_text = try {
+                    buf.to_str_range(0, idx)?
+                } catch {
+                    std.Malformed { .. } => fail semantic_error(label, "HTTP headers are not valid UTF-8")
+                }
+                let cl = parse_content_length(header_text)
+                if !cl.present {
+                    fail semantic_error(label, "HTTP response missing Content-Length")
+                }
+                if !cl.valid {
+                    fail semantic_error(label, "malformed Content-Length or Transfer-Encoding header")
+                }
+                if cl.value > MAX_HTTP_BODY_BYTES {
+                    fail semantic_error(label, "HTTP Content-Length exceeds byte cap")
+                }
+                header_end = idx
+                content_len = cl.value
+                headers_done = true
+                continue
+            }
+            if buf.len() > MAX_HTTP_HEADER_BYTES {
+                fail semantic_error(label, "HTTP headers exceed byte cap before terminator")
+            }
+        }
+    }
+    let body_start = header_end + 4
+    let body_end = body_start + content_len
+    if buf.len() > body_end {
+        fail semantic_error(label, "extra bytes after HTTP Content-Length body")
+    }
+    let header_text = try {
+        buf.to_str_range(0, header_end)?
+    } catch {
+        std.Malformed { .. } => fail semantic_error(label, "HTTP headers are not valid UTF-8")
+    }
+    let status = match parse_http_status(header_text) {
+        .Some(s) => s,
+        .None => fail semantic_error(label, "could not parse HTTP status line"),
+    }
+    let body = try {
+        buf.to_str_range(body_start, body_end)?
+    } catch {
+        std.Malformed { .. } => fail semantic_error(label, "HTTP body is not valid UTF-8")
+    }
+    HttpResponse { status, body }
+}
+
+fn try_poll_open(label: str) -> Result<std.sys.Poller, BenchError> needs { std.sys.Poll } {
+    let res: Result<std.sys.Poller, std.sys.IoError> = try {
+        std.sys.Poll.open()?
+    }
+    match res {
+        .Ok(p) => .Ok(p),
+        .Err(e) => {
+            let msg = e.kind.message()
+            .Err(runtime_error("$label: poll open failed: $msg"))
+        }
+    }
+}
+
+fn reserve_port() -> u16 needs { std.sys.Net } fails { BenchError } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail runtime_error("could not allocate an ephemeral loopback port: $msg")
+        }
+    }
+    let port_res: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.local_port(listener)?
+    }
+    std.sys.Net.close_quiet(move listener)
+    match port_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("could not read the ephemeral loopback port: $msg")
+        }
+    }
+}
+
+fn spawn_cmd(cmd: std.sys.Command, label: str) -> std.sys.IoChild needs { std.sys.Process } fails { BenchError } {
+    try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail runtime_error("$label: spawn failed: $msg")
+        }
+    }
+}
+
+fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "code($code)",
+        .Signal { number } => "signal($number)",
+        .Unknown => "unknown".clone(),
+    }
+}
+
+fn exit_allowed(exit: std.sys.Exit, legacy_eof: bool) -> bool {
+    match exit {
+        .Code { code } => if code == 0 {
+            true
+        } else if legacy_eof && code == 130 {
+            true
+        } else {
+            false
+        },
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+fn serve_shutdown_allowed(exit: std.sys.Exit, legacy_eof: bool) -> bool {
+    match exit {
+        .Signal { number } => number == 15,
+        .Code { code } => if code == 0 || code == 143 {
+            true
+        } else if legacy_eof && code == 130 {
+            true
+        } else {
+            false
+        },
+        .Unknown => false,
+    }
+}
+
+fn parse_time_rss(report_path: str, label: str) -> u64 needs { std.sys.Fs } fails { BenchError } {
+    let text = fs_read_text(report_path)?
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.contains("maximum resident set size") {
+            let b = std.bytes.Bytes.with_capacity(32)
+            let j: u64 = 0
+            while j < line.len() {
+                let c = line.byte(j)
+                if c >= 48 && c <= 57 {
+                    b.push_byte(c)
+                } else if b.len() > 0 {
+                    break
+                }
+                j += 1
+            }
+            let digits = b.to_str() ?? ""
+            if digits.is_empty() {
+                fail runtime_error("$label: /usr/bin/time report had no RSS digits")
+            }
+            let value = try {
+                std.text.parse_u64(digits)?
+            } catch {
+                std.Malformed { .. } => fail runtime_error("$label: could not parse RSS")
+                std.Overflow {} => fail runtime_error("$label: RSS value overflowed")
+            }
+            if value == 0 {
+                fail runtime_error("$label: /usr/bin/time reported zero RSS")
+            }
+            return value
+        }
+        i += 1
+    }
+    fail runtime_error("$label: /usr/bin/time -l report omitted maximum resident set size")
+}
+
+fn sample_ps_rss(pid: u32, label: str) -> u64 needs { std.sys.Process } fails { BenchError } {
+    let cmd = std.sys.command("/bin/ps")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "rss=")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "$pid")
+    cmd.timeout_ns = 2000000000
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        std.sys.Process.run_status(cmd)?
+    }
+    let out = match res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("$label: /bin/ps failed: $msg")
+        }
+    }
+    match out.status {
+        .Code { code } => if code != 0 {
+            fail runtime_error("$label: /bin/ps exited with code $code")
+        },
+        _ => fail runtime_error("$label: /bin/ps did not exit cleanly"),
+    }
+    let trimmed = out.stdout.trim()
+    if trimmed.is_empty() {
+        fail runtime_error("$label: /bin/ps returned no RSS for own pid $pid")
+    }
+    let kib = try {
+        std.text.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail runtime_error("$label: /bin/ps RSS was not an integer")
+        std.Overflow {} => fail runtime_error("$label: /bin/ps RSS overflowed")
+    }
+    if kib == 0 {
+        fail runtime_error("$label: /bin/ps reported zero RSS")
+    }
+    kib * 1024
+}
+
+fn help_ok(text: str, label: str) -> () fails { BenchError } {
+    let lower = ascii_lower(text)
+    if lower.trim().is_empty() {
+        fail semantic_error(label, "help output was empty")
+    }
+    if !lower.contains("serve") {
+        fail semantic_error(label, "help output does not mention serve")
+    }
+    if !lower.contains("mcp") {
+        fail semantic_error(label, "help output does not mention mcp")
+    }
+    if !lower.contains("init") {
+        fail semantic_error(label, "help output does not mention init")
+    }
+}
+
+fn run_help_direct(
+    spec: ArmSpec,
+    dirs: RunDirs,
+    label: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BenchError } {
+    let extra: Vec<str> = ["--help"]
+    let cmd = build_cmd(spec, extra, dirs)
+    let t0 = now_ns()
+    let child = spawn_cmd(cmd, label)?
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try {
+        child.close()?
+    }
+    let elapsed = now_ns() - t0
+    let out = match out_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("$label: help process wait failed: $msg")
+        }
+    }
+    if out.timed_out {
+        fail runtime_error("$label: help process timed out")
+    }
+    match out.status {
+        .Code { code } => if code != 0 {
+            fail semantic_error(label, "help exit ${exit_text(out.status)}")
+        },
+        _ => fail semantic_error(label, "help exit ${exit_text(out.status)}"),
+    }
+    help_ok(out.stdout, label)?
+    elapsed
+}
+
+fn run_help_rss(
+    spec: ArmSpec,
+    dirs: RunDirs,
+    report_path: str,
+    label: str,
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { BenchError } {
+    let extra: Vec<str> = ["--help"]
+    let cmd = build_wrapped_cmd(spec, extra, dirs, report_path)
+    let child = spawn_cmd(cmd, label)?
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try {
+        child.close()?
+    }
+    let out = match out_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("$label: wrapped help process wait failed: $msg")
+        }
+    }
+    if out.timed_out {
+        fail runtime_error("$label: wrapped help process timed out")
+    }
+    match out.status {
+        .Code { code } => if code != 0 {
+            fail semantic_error(label, "wrapped help exit ${exit_text(out.status)}")
+        },
+        _ => fail semantic_error(label, "wrapped help exit ${exit_text(out.status)}"),
+    }
+    help_ok(out.stdout, label)?
+    parse_time_rss(report_path, label)?
+}
+
+fn serve_args(ws: str, port: u16) -> Vec<str> {
+    let extra: Vec<str> = [
+        "serve",
+        "--workspace",
+        ws.clone(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "$port",
+    ]
+    extra
+}
+
+fn wait_serve_ready_and_validate(
+    mut child: std.sys.IoChild,
+    port: u16,
+    fixture: Fixture,
+    label: str,
+    measure_warm: bool,
+    sig: std.sys.SignalWatcher,
+) -> u64 needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Signals } fails { BenchError } {
+    let deadline = now_ns() + READY_TIMEOUT_NS
+    let ready = false
+    while now_ns() < deadline {
+        interrupt_if_requested(sig, label)?
+        let exited: Option<std.sys.Exit> = try {
+            child.try_wait()?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let msg = kind.message()
+                fail runtime_error("$label: try_wait failed: $msg")
+            }
+        }
+        match exited {
+            .Some(e) => fail runtime_error("$label: server exited before ready (${exit_text(e)})"),
+            .None => {}
+        }
+        let probe: Result<HttpResponse, BenchError> = try {
+            http_get(port, "/api/health", IO_TIMEOUT_NS, "$label health", sig)?
+        }
+        match probe {
+            .Ok(resp) => {
+                if resp.status != 200 {
+                    fail semantic_error(label, "health returned HTTP ${resp.status}")
+                }
+                validate_health(resp.body, "$label health")?
+                ready = true
+                break
+            }
+            .Err(e) => {
+                if e.code == 1 && e.retryable {
+                    sleep_or_interrupt(sig, DISCOVERY_SLEEP_MS, label)?
+                } else {
+                    fail BenchError { message: e.message.clone(), code: e.code }
+                }
+            }
+        }
+    }
+    if !ready {
+        fail runtime_error("$label: server did not become ready within timeout")
+    }
+    // Endpoint ownership: the server on this ephemeral port must report our
+    // fresh private workspace root before any items read is trusted.
+    let ws_resp = http_get(port, "/api/workspace", IO_TIMEOUT_NS, "$label workspace", sig)?
+    if ws_resp.status != 200 {
+        fail semantic_error(label, "GET /api/workspace returned HTTP ${ws_resp.status}")
+    }
+    validate_workspace_root(ws_resp.body, fixture.ws, "$label workspace")?
+
+    // One validated list read (warmup for the measured warm read).
+    let warm_resp = http_get(port, "/api/items", IO_TIMEOUT_NS, "$label warmup items", sig)?
+    if warm_resp.status != 200 {
+        fail semantic_error(label, "GET /api/items warmup returned HTTP ${warm_resp.status}")
+    }
+    validate_http_items_text(warm_resp.body, fixture.expected.clone(), "$label warmup items")?
+    if !measure_warm {
+        return 0
+    }
+
+    let t0 = now_ns()
+    let resp = http_get(port, "/api/items", IO_TIMEOUT_NS, "$label warm items", sig)?
+    let warm_ns = now_ns() - t0
+    if resp.status != 200 {
+        fail semantic_error(label, "GET /api/items returned HTTP ${resp.status}")
+    }
+    validate_http_items_text(resp.body, fixture.expected, "$label items")?
+    warm_ns
+}
+
+fn stop_owned_child(
+    move child: std.sys.IoChild,
+    label: str,
+) -> std.sys.Exit needs { std.sys.Process } fails { BenchError } {
+    let pid = child.pid().to_u64()
+    let kill_res: Result<(), std.os.Errno> = try {
+        std.sys.Process.kill(pid, std.os.SIGTERM)?
+    }
+    match kill_res {
+        .Err(e) => {
+            child.abort()
+            let msg = e.message()
+            fail runtime_error("$label: SIGTERM failed: $msg")
+        }
+        .Ok(_) => {}
+    }
+    let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        child.wait_within(STOP_TIMEOUT_NS)?
+    }
+    match wait_res {
+        .Err(e) => {
+            child.abort()
+            let msg = e.kind.message()
+            fail runtime_error("$label: wait after stop failed: $msg")
+        }
+        .Ok(.None) => {
+            child.abort()
+            fail runtime_error("$label: server did not exit after SIGTERM")
+        }
+        .Ok(.Some(_)) => {
+            let close_res: Result<std.sys.Output, std.sys.IoError> = try {
+                child.close()?
+            }
+            match close_res {
+                .Ok(out) => out.status,
+                .Err(e) => {
+                    let msg = e.kind.message()
+                    fail runtime_error("$label: close after stop failed: $msg")
+                }
+            }
+        }
+    }
+}
+
+fn run_serve_direct(
+    spec: ArmSpec,
+    oracle: str,
+    dirs: RunDirs,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> ServeDirectResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { BenchError } {
+    let fixture = setup_fixture(oracle, "${dirs.root}/fixture")?
+    let port = reserve_port()?
+    let extra = serve_args(fixture.ws, port)
+    let cmd = build_cmd(spec, extra, dirs)
+    let child = spawn_cmd(cmd, label)?
+    let res: Result<u64, BenchError> = try {
+        wait_serve_ready_and_validate(mut child, port, fixture, label, true, sig)?
+    }
+    match res {
+        .Err(e) => {
+            child.abort()
+            fail BenchError { message: e.message.clone(), code: e.code }
+        }
+        .Ok(warm_ns) => {
+            let exit = stop_owned_child(child, label)?
+            if !serve_shutdown_allowed(exit, spec.legacy_eof) {
+                fail semantic_error(label, "unexpected serve shutdown status ${exit_text(exit)}")
+            }
+            ServeDirectResult { warm_ns, shutdown_exit: exit_text(exit) }
+        }
+    }
+}
+
+fn run_serve_rss(
+    spec: ArmSpec,
+    oracle: str,
+    dirs: RunDirs,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> ServeRssResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { BenchError } {
+    let fixture = setup_fixture(oracle, "${dirs.root}/fixture")?
+    let port = reserve_port()?
+    let extra = serve_args(fixture.ws, port)
+    let cmd = build_cmd(spec, extra, dirs)
+    let child = spawn_cmd(cmd, label)?
+    let res: Result<u64, BenchError> = try {
+        wait_serve_ready_and_validate(mut child, port, fixture, label, false, sig)?
+    }
+    match res {
+        .Err(e) => {
+            child.abort()
+            fail BenchError { message: e.message.clone(), code: e.code }
+        }
+        .Ok(_) => {
+            let rss_res: Result<u64, BenchError> = try {
+                sample_ps_rss(child.pid(), "$label post-list rss")?
+            }
+            match rss_res {
+                .Err(e) => {
+                    child.abort()
+                    fail BenchError { message: e.message.clone(), code: e.code }
+                }
+                .Ok(rss) => {
+                    let exit = stop_owned_child(child, label)?
+                    if !serve_shutdown_allowed(exit, spec.legacy_eof) {
+                        fail semantic_error(label, "unexpected serve shutdown status ${exit_text(exit)}")
+                    }
+                    ServeRssResult { rss, shutdown_exit: exit_text(exit) }
+                }
+            }
+        }
+    }
+}
+
+fn read_line_bounded(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { BenchError } {
+    loop {
+        interrupt_if_requested(sig, label)?
+        let nl = std.bytes.find_byte(buf.view_of(), 0, buf.len(), 10)
+        if nl < buf.len() {
+            let end = if nl > 0 && buf.byte(nl - 1) == 13 { nl - 1 } else { nl }
+            let line = try {
+                buf.to_str_range(0, end)?
+            } catch {
+                std.Malformed { .. } => fail semantic_error(label, "JSON-RPC line is not valid UTF-8")
+            }
+            buf.consume(nl + 1)
+            return line
+        }
+        if buf.len() > MAX_MCP_LINE_BYTES {
+            fail semantic_error(label, "JSON-RPC line exceeds byte cap before newline")
+        }
+        let now = now_ns()
+        if now >= deadline_ns {
+            fail runtime_error("$label: timed out waiting for JSON-RPC line")
+        }
+        let remaining = deadline_ns - now
+        let slice = if remaining < WAIT_SLICE_NS { remaining } else { WAIT_SLICE_NS }
+        let read_res: Result<u64, std.sys.IoError> = try {
+            child.read_stdout_within(mut buf, slice)?
+        }
+        match read_res {
+            .Err(e) => {
+                if e.kind == .TimedOut {
+                    continue
+                }
+                let msg = e.kind.message()
+                fail runtime_error("$label: reading JSON-RPC line failed: $msg")
+            }
+            .Ok(n) => {
+                if n == 0 {
+                    fail semantic_error(label, "JSON-RPC stream ended before a complete line")
+                }
+                if buf.len() > MAX_MCP_LINE_BYTES {
+                    fail semantic_error(label, "JSON-RPC line exceeds byte cap")
+                }
+            }
+        }
+    }
+}
+
+fn write_child_line(
+    mut child: std.sys.IoChild,
+    line: str,
+    label: str,
+) -> () needs { std.sys.Process } fails { BenchError } {
+    let b = std.bytes.of_str(line)
+    let res: Result<(), std.sys.IoError> = try {
+        child.write_all(b.view_of())?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("$label: writing JSON-RPC request failed: $msg")
+        }
+    }
+}
+
+fn is_notification_line(line: str) -> bool {
+    let c = std.json.Cursor.new(line)
+    let kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if kind != .Object {
+        return false
+    }
+    try {
+        c.get_field("id")?.is_none() &&
+        c.get_field("error")?.is_none() &&
+        c.get_field("result")?.is_none() &&
+        c.field("jsonrpc")?.as_str()? == "2.0" &&
+        !c.field("method")?.as_str()?.is_empty()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+fn read_response_line(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { BenchError } {
+    let skipped: u64 = 0
+    loop {
+        let line = read_line_bounded(mut child, mut buf, deadline_ns, label, sig)?
+        if line.trim().is_empty() {
+            continue
+        }
+        if is_notification_line(line) {
+            ensure_entire_json(line, label)?
+            skipped += 1
+            if skipped > 64 {
+                fail semantic_error(label, "too many JSON-RPC notifications before response")
+            }
+            continue
+        }
+        return line
+    }
+}
+
+fn validate_initialize_response(line: str, label: str) -> () fails { BenchError } {
+    ensure_entire_json(line, label)?
+    let root = std.json.Cursor.new(line)
+    if jkind(root, label)? != .Object {
+        fail semantic_error(label, "initialize response is not a JSON object")
+    }
+    let ver = jstr(jfield(root, "jsonrpc", label)?, label)?
+    if ver != "2.0" {
+        fail semantic_error(label, "initialize response jsonrpc is '$ver'")
+    }
+    let id = ju64(jfield(root, "id", label)?, label)?
+    if id != 1 {
+        fail semantic_error(label, "initialize response id is $id, want 1")
+    }
+    if jopt_field(root, "error", label)? is .Some(_) {
+        fail semantic_error(label, "initialize returned a JSON-RPC error")
+    }
+    let result = jfield(root, "result", label)?
+    if jkind(result, label)? != .Object {
+        fail semantic_error(label, "initialize result is not an object")
+    }
+    let caps = jfield(result, "capabilities", label)?
+    if jkind(caps, label)? != .Object {
+        fail semantic_error(label, "initialize capabilities is not an object")
+    }
+    let info = jfield(result, "serverInfo", label)?
+    if jkind(info, label)? != .Object {
+        fail semantic_error(label, "initialize serverInfo is not an object")
+    }
+    let name = jstr(jfield(info, "name", label)?, label)?
+    if name != "cutfac" {
+        fail semantic_error(label, "initialize serverInfo.name is '$name', want 'cutfac'")
+    }
+    let protocol = jstr(jfield(result, "protocolVersion", label)?, label)?
+    if protocol != "2025-06-18" {
+        fail semantic_error(label, "initialize protocolVersion is '$protocol', want '2025-06-18'")
+    }
+}
+
+fn extract_text_from_block(first: std.json.Cursor, label: str) -> str fails { BenchError } {
+    if jkind(first, label)? != .Object {
+        fail semantic_error(label, "list_items content[0] is not an object")
+    }
+    let block_type = jstr(jfield(first, "type", label)?, label)?
+    if block_type != "text" {
+        fail semantic_error(label, "list_items content[0].type is '$block_type', want 'text'")
+    }
+    jstr(jfield(first, "text", label)?, label)?
+}
+
+fn validate_list_items_response(
+    line: str,
+    expected: Vec<ExpectedItem>,
+    label: str,
+) -> () fails { BenchError } {
+    ensure_entire_json(line, label)?
+    let root = std.json.Cursor.new(line)
+    if jkind(root, label)? != .Object {
+        fail semantic_error(label, "list_items response is not a JSON object")
+    }
+    let ver = jstr(jfield(root, "jsonrpc", label)?, label)?
+    if ver != "2.0" {
+        fail semantic_error(label, "list_items response jsonrpc is '$ver'")
+    }
+    let id = ju64(jfield(root, "id", label)?, label)?
+    if id != 2 {
+        fail semantic_error(label, "list_items response id is $id, want 2")
+    }
+    if jopt_field(root, "error", label)? is .Some(_) {
+        fail semantic_error(label, "list_items returned a JSON-RPC error")
+    }
+    let result = jfield(root, "result", label)?
+    if jkind(result, label)? != .Object {
+        fail semantic_error(label, "list_items result is not an object")
+    }
+    let is_err = jbool(jfield(result, "isError", label)?, label)?
+    if is_err {
+        fail semantic_error(label, "list_items returned isError=true")
+    }
+    let content = jfield(result, "content", label)?
+    if jkind(content, label)? != .Array {
+        fail semantic_error(label, "list_items content is not an array")
+    }
+    let blocks = content
+    let first = match jnext_elem(mut blocks, label)? {
+        .Some(v) => v,
+        .None => fail semantic_error(label, "list_items content is empty"),
+    }
+    let text = extract_text_from_block(first, label)?
+    match jnext_elem(mut blocks, label)? {
+        .Some(_) => fail semantic_error(label, "list_items content has extra blocks"),
+        .None => {}
+    }
+    // Reconcile both representations by item ID against the same complete fixture.
+    validate_mcp_items_text(text, expected.clone(), "$label text")?
+    if jopt_field(result, "structuredContent", label)? is .Some(sc0) {
+        let sc = sc0
+        validate_mcp_items_payload(mut sc, expected, "$label structuredContent")?
+    }
+}
+
+fn mcp_exchange(
+    mut child: std.sys.IoChild,
+    expected: Vec<ExpectedItem>,
+    label: str,
+    t0: u64,
+    sig: std.sys.SignalWatcher,
+) -> McpExchange needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { BenchError } {
+    let deadline = now_ns() + READY_TIMEOUT_NS
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cutfac-bench\",\"version\":\"1.0\"}}}\n"
+    write_child_line(mut child, init_req, "$label initialize write")?
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let init_line = read_response_line(mut child, mut buf, deadline, "$label initialize", sig)?
+    let init_ns = now_ns() - t0
+    validate_initialize_response(init_line, "$label initialize")?
+
+    let initialized = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+    write_child_line(mut child, initialized, "$label initialized write")?
+
+    let call_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{}}}\n"
+    let t_warm0 = now_ns()
+    write_child_line(mut child, call_req, "$label list_items write")?
+    let call_line = read_response_line(mut child, mut buf, now_ns() + READY_TIMEOUT_NS, "$label list_items", sig)?
+    let list_ns = now_ns() - t_warm0
+    validate_list_items_response(call_line, expected, "$label list_items")?
+    McpExchange { init_ns, list_ns, leftover: buf }
+}
+
+fn validate_remaining_stdout(buf: std.bytes.Bytes, label: str) -> () fails { BenchError } {
+    let text = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail semantic_error(label, "remaining stdout is not valid UTF-8")
+    }
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            ensure_entire_json(trimmed, label)?
+            if !is_notification_line(trimmed) {
+                fail semantic_error(label, "unexpected extra protocol data after response")
+            }
+        }
+    }
+}
+
+fn finish_mcp(
+    move child: std.sys.IoChild,
+    mut leftover: std.bytes.Bytes,
+    legacy_eof: bool,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { BenchError } {
+    child.close_stdin()
+    let drain_res: Result<(), BenchError> = try {
+        let deadline = now_ns() + EXIT_TIMEOUT_NS
+        loop {
+            interrupt_if_requested(sig, label)?
+            if leftover.len() > MAX_MCP_DRAIN_BYTES {
+                fail semantic_error(label, "remaining stdout exceeds byte cap")
+            }
+            let now = now_ns()
+            if now >= deadline {
+                fail runtime_error("$label: timed out draining stdout after EOF")
+            }
+            let remaining = deadline - now
+            let slice = if remaining < WAIT_SLICE_NS { remaining } else { WAIT_SLICE_NS }
+            let read_res: Result<u64, std.sys.IoError> = try {
+                child.read_stdout_within(mut leftover, slice)?
+            }
+            match read_res {
+                .Err(e) => {
+                    if e.kind == .TimedOut {
+                        continue
+                    }
+                    let msg = e.kind.message()
+                    fail runtime_error("$label: draining stdout failed: $msg")
+                }
+                .Ok(n) => {
+                    if n == 0 {
+                        break
+                    }
+                }
+            }
+        }
+        validate_remaining_stdout(leftover, label)?
+    }
+    match drain_res {
+        .Err(e) => {
+            child.abort()
+            fail BenchError { message: e.message.clone(), code: e.code }
+        }
+        .Ok(_) => {}
+    }
+    let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        child.wait_within(EXIT_TIMEOUT_NS)?
+    }
+    match wait_res {
+        .Err(e) => {
+            child.abort()
+            let msg = e.kind.message()
+            fail runtime_error("$label: wait after MCP EOF failed: $msg")
+        }
+        .Ok(.None) => {
+            child.abort()
+            fail runtime_error("$label: MCP process did not exit after stdin EOF")
+        }
+        .Ok(.Some(_)) => {
+            let close_res: Result<std.sys.Output, std.sys.IoError> = try {
+                child.close()?
+            }
+            match close_res {
+                .Ok(out) => {
+                    if out.timed_out {
+                        fail runtime_error("$label: MCP process timed out")
+                    }
+                    if !exit_allowed(out.status, legacy_eof) {
+                        fail semantic_error(label, "MCP EOF exit ${exit_text(out.status)} is not allowed")
+                    }
+                    exit_text(out.status)
+                }
+                .Err(e) => {
+                    let msg = e.kind.message()
+                    fail runtime_error("$label: close after MCP EOF failed: $msg")
+                }
+            }
+        }
+    }
+}
+
+fn run_mcp_direct(
+    spec: ArmSpec,
+    oracle: str,
+    dirs: RunDirs,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> McpDirectResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { BenchError } {
+    let fixture = setup_fixture(oracle, "${dirs.root}/fixture")?
+    let extra: Vec<str> = ["mcp", "--workspace", fixture.ws.clone()]
+    let cmd = build_cmd(spec, extra, dirs)
+    let t0 = now_ns()
+    let child = spawn_cmd(cmd, label)?
+    let res: Result<McpExchange, BenchError> = try {
+        mcp_exchange(mut child, fixture.expected.clone(), label, t0, sig)?
+    }
+    match res {
+        .Err(e) => {
+            child.abort()
+            fail BenchError { message: e.message.clone(), code: e.code }
+        }
+        .Ok(ex) => {
+            let eof_exit = finish_mcp(child, mut ex.leftover, spec.legacy_eof, label, sig)?
+            McpDirectResult { init_ns: ex.init_ns, list_ns: ex.list_ns, eof_exit }
+        }
+    }
+}
+
+fn run_mcp_rss(
+    spec: ArmSpec,
+    oracle: str,
+    dirs: RunDirs,
+    report_path: str,
+    label: str,
+    sig: std.sys.SignalWatcher,
+) -> McpRssResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { BenchError } {
+    let fixture = setup_fixture(oracle, "${dirs.root}/fixture")?
+    let extra: Vec<str> = ["mcp", "--workspace", fixture.ws.clone()]
+    let cmd = build_wrapped_cmd(spec, extra, dirs, report_path)
+    let t0 = now_ns()
+    let child = spawn_cmd(cmd, label)?
+    let res: Result<McpExchange, BenchError> = try {
+        mcp_exchange(mut child, fixture.expected.clone(), label, t0, sig)?
+    }
+    match res {
+        .Err(e) => {
+            child.abort()
+            fail BenchError { message: e.message.clone(), code: e.code }
+        }
+        .Ok(ex) => {
+            let eof_exit = finish_mcp(child, mut ex.leftover, spec.legacy_eof, label, sig)?
+            let rss = parse_time_rss(report_path, label)?
+            McpRssResult { rss, eof_exit }
+        }
+    }
+}
+
+fn empty_obs() -> Observation {
+    Observation {
+        help_ns: 0,
+        serve_warm_ns: 0,
+        mcp_init_ns: 0,
+        mcp_list_ns: 0,
+        help_rss: 0,
+        serve_rss: 0,
+        mcp_rss: 0,
+        serve_exit: "skipped".clone(),
+        mcp_direct_exit: "skipped".clone(),
+        mcp_rss_exit: "skipped".clone(),
+    }
+}
+
+fn pass_diag(name: str) -> ScopeDiag {
+    ScopeDiag { name: name.clone(), status: "PASS".clone(), detail: "".clone(), code: 0 }
+}
+
+fn fail_diag(name: str, e: BenchError) -> ScopeDiag {
+    ScopeDiag {
+        name: name.clone(),
+        status: "FAIL".clone(),
+        detail: e.message.clone(),
+        code: e.code,
+    }
+}
+
+fn run_pass(
+    spec: ArmSpec,
+    oracle: str,
+    tmp_root: str,
+    tag: str,
+    sig: std.sys.SignalWatcher,
+) -> PassResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { BenchError } {
+    let diags: Vec<ScopeDiag> = []
+    let obs = empty_obs()
+    let base = "$tmp_root/runs/$tag"
+
+    interrupt_if_requested(sig, "$tag start")?
+
+    // 1. help direct wall (single run in smoke; sample in full mode)
+    let r_help: Result<u64, BenchError> = try {
+        let d = prepare_run_dirs("$base/help-direct")?
+        run_help_direct(spec, d, "${spec.label} help")?
+    }
+    match r_help {
+        .Ok(v) => {
+            obs.help_ns = v
+            diags.push(pass_diag("help direct"))
+        }
+        .Err(e) => {
+            diags.push(fail_diag("help direct", e))
+            if e.code == 130 {
+                fail BenchError { message: e.message.clone(), code: e.code }
+            }
+        }
+    }
+    interrupt_if_requested(sig, "$tag help rss")?
+
+    let r_hrss: Result<u64, BenchError> = try {
+        let d = prepare_run_dirs("$base/help-rss")?
+        run_help_rss(spec, d, "$base/help-rss/time.txt", "${spec.label} help rss")?
+    }
+    match r_hrss {
+        .Ok(v) => {
+            obs.help_rss = v
+            diags.push(pass_diag("help rss"))
+        }
+        .Err(e) => {
+            diags.push(fail_diag("help rss", e))
+            if e.code == 130 {
+                fail BenchError { message: e.message.clone(), code: e.code }
+            }
+        }
+    }
+    interrupt_if_requested(sig, "$tag serve direct")?
+
+    let r_serve: Result<ServeDirectResult, BenchError> = try {
+        let d = prepare_run_dirs("$base/serve-direct")?
+        run_serve_direct(spec, oracle, d, "${spec.label} serve", sig)?
+    }
+    match r_serve {
+        .Ok(v) => {
+            obs.serve_warm_ns = v.warm_ns
+            obs.serve_exit = v.shutdown_exit
+            diags.push(pass_diag("serve direct"))
+        }
+        .Err(e) => {
+            diags.push(fail_diag("serve direct", e))
+            if e.code == 130 {
+                fail BenchError { message: e.message.clone(), code: e.code }
+            }
+        }
+    }
+    interrupt_if_requested(sig, "$tag serve rss")?
+
+    let r_srss: Result<ServeRssResult, BenchError> = try {
+        let d = prepare_run_dirs("$base/serve-rss")?
+        run_serve_rss(spec, oracle, d, "${spec.label} serve rss", sig)?
+    }
+    match r_srss {
+        .Ok(v) => {
+            obs.serve_rss = v.rss
+            diags.push(pass_diag("serve rss"))
+        }
+        .Err(e) => {
+            diags.push(fail_diag("serve rss", e))
+            if e.code == 130 {
+                fail BenchError { message: e.message.clone(), code: e.code }
+            }
+        }
+    }
+    interrupt_if_requested(sig, "$tag mcp direct")?
+
+    let r_mcp: Result<McpDirectResult, BenchError> = try {
+        let d = prepare_run_dirs("$base/mcp-direct")?
+        run_mcp_direct(spec, oracle, d, "${spec.label} mcp", sig)?
+    }
+    match r_mcp {
+        .Ok(v) => {
+            obs.mcp_init_ns = v.init_ns
+            obs.mcp_list_ns = v.list_ns
+            obs.mcp_direct_exit = v.eof_exit
+            diags.push(pass_diag("mcp direct"))
+        }
+        .Err(e) => {
+            diags.push(fail_diag("mcp direct", e))
+            if e.code == 130 {
+                fail BenchError { message: e.message.clone(), code: e.code }
+            }
+        }
+    }
+    interrupt_if_requested(sig, "$tag mcp rss")?
+
+    let r_mrss: Result<McpRssResult, BenchError> = try {
+        let d = prepare_run_dirs("$base/mcp-rss")?
+        run_mcp_rss(spec, oracle, d, "$base/mcp-rss/time.txt", "${spec.label} mcp rss", sig)?
+    }
+    match r_mrss {
+        .Ok(v) => {
+            obs.mcp_rss = v.rss
+            obs.mcp_rss_exit = v.eof_exit
+            diags.push(pass_diag("mcp rss"))
+        }
+        .Err(e) => {
+            diags.push(fail_diag("mcp rss", e))
+            if e.code == 130 {
+                fail BenchError { message: e.message.clone(), code: e.code }
+            }
+        }
+    }
+    PassResult { diags, obs }
+}
+
+fn any_failed(diags: Vec<ScopeDiag>) -> bool {
+    let i: u64 = 0
+    while i < diags.len() {
+        if diags[i].status != "PASS" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn failure_code(diags: Vec<ScopeDiag>) -> u8 {
+    let code: u8 = 0
+    let i: u64 = 0
+    while i < diags.len() {
+        if diags[i].status != "PASS" {
+            if diags[i].code == 3 {
+                return 3
+            }
+            if diags[i].code != 0 && code == 0 {
+                code = diags[i].code
+            }
+        }
+        i += 1
+    }
+    if code == 0 { 1 } else { code }
+}
+
+fn scope_passed(diags: Vec<ScopeDiag>, name: str) -> bool {
+    let i: u64 = 0
+    while i < diags.len() {
+        if diags[i].name == name {
+            return diags[i].status == "PASS"
+        }
+        i += 1
+    }
+    false
+}
+
+fn print_diags(arm_label: str, diags: Vec<ScopeDiag>) needs { std.sys.Stdio } {
+    let i: u64 = 0
+    while i < diags.len() {
+        let d = diags[i]
+        if d.status == "PASS" {
+            print_line("  ${pad_right(arm_label, 13)} ${pad_right(d.name, 13)} PASS\n")
+        } else {
+            print_line("  ${pad_right(arm_label, 13)} ${pad_right(d.name, 13)} ${d.status}  ${d.detail}\n")
+        }
+        i += 1
+    }
+}
+
+fn print_all_diags(
+    blood: Vec<ScopeDiag>,
+    sidecar: Vec<ScopeDiag>,
+    source: Vec<ScopeDiag>,
+) needs { std.sys.Stdio } {
+    print_diags("blood", blood.clone())
+    print_diags("old-sidecar", sidecar.clone())
+    print_diags("bun-source", source.clone())
+}
+
+fn print_validation_matrix(
+    blood: Vec<ScopeDiag>,
+    sidecar: Vec<ScopeDiag>,
+    source: Vec<ScopeDiag>,
+) needs { std.sys.Stdio } {
+    print_line("\nVALIDATION MATRIX (attempted scopes; fresh fixture per subprocess)\n")
+    print_line("arm           scope         result  detail\n")
+    print_all_diags(blood, sidecar, source)
+}
+
+fn median_ns(values: Vec<u64>) -> u64 {
+    let sorted = values.clone()
+    sorted.sort()
+    let n = sorted.len()
+    if n == 0 {
+        0
+    } else if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[(n / 2) - 1] + sorted[n / 2]) / 2
+    }
+}
+
+fn nearest_rank_p95(values: Vec<u64>) -> u64 {
+    let sorted = values.clone()
+    sorted.sort()
+    let n = sorted.len()
+    if n == 0 {
+        0
+    } else {
+        let rank = (95 * n + 99) / 100
+        sorted[rank - 1]
+    }
+}
+
+fn max_value(values: Vec<u64>) -> u64 {
+    let sorted = values.clone()
+    sorted.sort()
+    let n = sorted.len()
+    if n == 0 { 0 } else { sorted[n - 1] }
+}
+
+fn extract_metric(obs: Vec<Observation>, field: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < obs.len() {
+        match field {
+            0 => out.push(obs[i].help_ns),
+            1 => out.push(obs[i].serve_warm_ns),
+            2 => out.push(obs[i].mcp_init_ns),
+            3 => out.push(obs[i].mcp_list_ns),
+            4 => out.push(obs[i].help_rss),
+            5 => out.push(obs[i].serve_rss),
+            _ => out.push(obs[i].mcp_rss),
+        }
+        i += 1
+    }
+    out
+}
+
+fn unique_exits(obs: Vec<Observation>, field: u64) -> str {
+    let seen = Set.new<str>()
+    let out = ""
+    let i: u64 = 0
+    while i < obs.len() {
+        let value = match field {
+            0 => obs[i].serve_exit.clone(),
+            1 => obs[i].mcp_direct_exit.clone(),
+            _ => obs[i].mcp_rss_exit.clone(),
+        }
+        if seen.insert(value.clone()) {
+            if !out.is_empty() {
+                out.push(", ")
+            }
+            out.push(value)
+        }
+        i += 1
+    }
+    if out.is_empty() { "n/a".clone() } else { out }
+}
+
+fn summarize(arm_obs: Vec<Observation>, field: u64) -> (u64, u64) {
+    let values = extract_metric(arm_obs, field)
+    (median_ns(values.clone()), nearest_rank_p95(values))
+}
+
+fn summarize_rss(arm_obs: Vec<Observation>, field: u64) -> (u64, u64) {
+    let values = extract_metric(arm_obs, field)
+    (median_ns(values.clone()), max_value(values))
+}
+
+fn print_wall_row(
+    scope: str,
+    blood: Vec<Observation>,
+    sidecar: Vec<Observation>,
+    field: u64,
+) needs { std.sys.Stdio } {
+    let (b_med, b_p95) = summarize(blood, field)
+    let (s_med, s_p95) = summarize(sidecar, field)
+    let line = "${pad_right(scope, 38)} ${pad_right(fmt_ms(b_med), 12)} ${pad_right(fmt_ms(b_p95), 12)} ${pad_right(fmt_ms(s_med), 12)} ${pad_right(fmt_ms(s_p95), 12)} ${pad_right(fmt_ratio(s_med, b_med), 10)} ${fmt_ratio(s_p95, b_p95)}\n"
+    print_line(line)
+}
+
+fn print_rss_row(
+    scope: str,
+    blood: Vec<Observation>,
+    sidecar: Vec<Observation>,
+    field: u64,
+) needs { std.sys.Stdio } {
+    let (b_med, b_max) = summarize_rss(blood, field)
+    let (s_med, s_max) = summarize_rss(sidecar, field)
+    let line = "${pad_right(scope, 38)} ${pad_right("$b_med", 12)} ${pad_right("$b_max", 12)} ${pad_right("$s_med", 12)} $s_max\n"
+    print_line(line)
+}
+
+fn print_source_wall(scope: str, source: Vec<Observation>, field: u64) needs { std.sys.Stdio } {
+    let (u_med, u_p95) = summarize(source, field)
+    print_line("  ${pad_right(scope, 38)} ${pad_right(fmt_ms(u_med), 12)} ${fmt_ms(u_p95)}\n")
+}
+
+fn print_source_rss(scope: str, source: Vec<Observation>, field: u64) needs { std.sys.Stdio } {
+    let (u_med, u_max) = summarize_rss(source, field)
+    print_line("  ${pad_right(scope, 38)} ${pad_right("$u_med", 12)} $u_max\n")
+}
+
+fn print_smoke_arm(
+    label: str,
+    pr: PassResult,
+) needs { std.sys.Stdio } {
+    let diags = pr.diags.clone()
+    let obs = pr.obs.clone()
+    print_line("\nSMOKE raw single observations — $label (single run; no statistics)\n")
+    if !any_failed(diags) {
+        print_line("  ${pad_right("help (spawn -> exit)", 38)} ${fmt_ms(obs.help_ns)} ms\n")
+        print_line("  ${pad_right("serve warm GET /api/items", 38)} ${fmt_ms(obs.serve_warm_ns)} ms (after validated warmup)\n")
+        print_line("  ${pad_right("mcp initialize (spawn -> response)", 38)} ${fmt_ms(obs.mcp_init_ns)} ms\n")
+        print_line("  ${pad_right("mcp first list_items after initialize", 38)} ${fmt_ms(obs.mcp_list_ns)} ms\n")
+        print_line("  ${pad_right("help max RSS (time -l)", 38)} ${obs.help_rss} bytes\n")
+        print_line("  ${pad_right("serve post-list RSS snapshot (ps)", 38)} ${obs.serve_rss} bytes (not peak)\n")
+        print_line("  ${pad_right("mcp session max RSS (time -l)", 38)} ${obs.mcp_rss} bytes\n")
+        print_line("  serve SIGTERM exit: ${obs.serve_exit}\n")
+        print_line("  mcp EOF exit: direct ${obs.mcp_direct_exit}; rss ${obs.mcp_rss_exit}\n")
+    } else {
+        if scope_passed(diags.clone(), "help direct") {
+            print_line("  ${pad_right("help (spawn -> exit)", 38)} ${fmt_ms(obs.help_ns)} ms\n")
+        }
+        if scope_passed(diags.clone(), "help rss") {
+            print_line("  ${pad_right("help max RSS (time -l)", 38)} ${obs.help_rss} bytes\n")
+        }
+        if scope_passed(diags.clone(), "serve direct") {
+            print_line("  ${pad_right("serve warm GET /api/items", 38)} ${fmt_ms(obs.serve_warm_ns)} ms\n")
+            print_line("  serve SIGTERM exit: ${obs.serve_exit}\n")
+        }
+        if scope_passed(diags.clone(), "serve rss") {
+            print_line("  ${pad_right("serve post-list RSS snapshot (ps)", 38)} ${obs.serve_rss} bytes (not peak)\n")
+        }
+        if scope_passed(diags.clone(), "mcp direct") {
+            print_line("  ${pad_right("mcp initialize (spawn -> response)", 38)} ${fmt_ms(obs.mcp_init_ns)} ms\n")
+            print_line("  ${pad_right("mcp first list_items after initialize", 38)} ${fmt_ms(obs.mcp_list_ns)} ms\n")
+            print_line("  mcp EOF exit (direct): ${obs.mcp_direct_exit}\n")
+        }
+        if scope_passed(diags.clone(), "mcp rss") {
+            print_line("  ${pad_right("mcp session max RSS (time -l)", 38)} ${obs.mcp_rss} bytes\n")
+            print_line("  mcp EOF exit (rss): ${obs.mcp_rss_exit}\n")
+        }
+        print_line("  failed scopes are reported in the validation matrix above.\n")
+    }
+}
+
+fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: compare.blood -- NATIVE ORACLE_DIR [SAMPLES]")
+    std.sys.Stdio.eprintln("  NATIVE      absolute path to the Blood cutfac binary")
+    std.sys.Stdio.eprintln("  ORACLE_DIR  absolute git-archive tree with dist/sidecar/cutfac and src/cli.ts")
+    std.sys.Stdio.eprintln("  SAMPLES     default 21; 1 is semantic smoke only")
+}
+
+fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try {
+        std.sys.Signals.close(w)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Signals } fails { BenchError } {
+    let args = std.os.args()
+    if args.len() < 2 || args.len() > 3 {
+        usage()
+        return 2
+    }
+    let native = args[0].clone()
+    let oracle = args[1].clone()
+    let samples: u64 = if args.len() == 3 {
+        let parsed = try {
+            std.text.parse_u64(args[2].trim())?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("cutfac benchmark: SAMPLES must be a positive integer")
+                return 2
+            }
+            std.Overflow {} => {
+                std.sys.Stdio.eprintln("cutfac benchmark: SAMPLES is too large")
+                return 2
+            }
+        }
+        if parsed == 0 {
+            std.sys.Stdio.eprintln("cutfac benchmark: SAMPLES must be at least 1")
+            return 2
+        }
+        parsed
+    } else {
+        DEFAULT_SAMPLES
+    }
+
+    if !native.starts_with("/") {
+        std.sys.Stdio.eprintln("cutfac benchmark: NATIVE must be an absolute path")
+        return 2
+    }
+    if !oracle.starts_with("/") {
+        std.sys.Stdio.eprintln("cutfac benchmark: ORACLE_DIR must be an absolute path")
+        return 2
+    }
+    if !fs_exists(native) {
+        std.sys.Stdio.eprintln("cutfac benchmark: NATIVE binary not found: $native")
+        return 2
+    }
+    let sidecar_path = "$oracle/dist/sidecar/cutfac"
+    let source_path = "$oracle/src/cli.ts"
+    let skill_path = "$oracle/skills/cutfac/SKILL.md"
+    if !fs_exists(sidecar_path) {
+        std.sys.Stdio.eprintln("cutfac benchmark: compiled oracle sidecar not found: $sidecar_path")
+        return 2
+    }
+    if !fs_exists(source_path) {
+        std.sys.Stdio.eprintln("cutfac benchmark: oracle source not found: $source_path")
+        return 2
+    }
+    if !fs_exists(skill_path) {
+        std.sys.Stdio.eprintln("cutfac benchmark: oracle skill not found: $skill_path")
+        return 2
+    }
+    let bun = match std.sys.which("bun", std.sys.WhichMode.BinaryOnly) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("cutfac benchmark: absolute bun was not found on PATH")
+            return 2
+        },
+    }
+    if !bun.starts_with("/") {
+        std.sys.Stdio.eprintln("cutfac benchmark: bun resolved to a non-absolute path: $bun")
+        return 2
+    }
+
+    let executables: Vec<str> = [native.clone(), sidecar_path.clone(), bun.clone()]
+    for exe in executables {
+        let resolved = try {
+            std.sys.Fs.resolve(exe.clone())?
+        } catch {
+            std.sys.IoError { .. } => fail runtime_error("could not resolve executable: $exe")
+        }
+        if ascii_lower(exe).contains(".app/contents/") || ascii_lower(resolved).contains(".app/contents/") {
+            std.sys.Stdio.eprintln("cutfac benchmark: refusing app bundle executable: $exe")
+            return 2
+        }
+    }
+
+    let signal_list: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+    let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        std.sys.Signals.open(signal_list)?
+    }
+    let sig = match watcher_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("could not open interrupt signal watcher: $msg")
+        }
+    }
+    defer close_signal_watcher_quiet(move sig)
+
+    let tmp_res: Result<std.r#test.TempDir, std.sys.IoError> = try {
+        std.r#test.TempDir.with_prefix("cutfac-bench")?
+    }
+    let tmp = match tmp_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("could not create private TempDir: $msg")
+        }
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let tmp_root = std.r#test.TempDir.path(tmp).clone()
+
+    let arms: Vec<ArmSpec> = [
+        ArmSpec {
+            id: 0,
+            label: "blood".clone(),
+            program: native.clone(),
+            pre_args: [],
+            legacy_eof: false,
+        },
+        ArmSpec {
+            id: 1,
+            label: "old-sidecar".clone(),
+            program: sidecar_path.clone(),
+            pre_args: [],
+            legacy_eof: true,
+        },
+        ArmSpec {
+            id: 2,
+            label: "bun-source".clone(),
+            program: bun.clone(),
+            pre_args: ["--no-install".clone(), "--no-env-file".clone(), source_path.clone()],
+            legacy_eof: true,
+        },
+    ]
+
+    print_line("cutfac independent black-box benchmark\n")
+    print_line("fixture: 50 deterministic valid items, fresh private workspace per subprocess, cleaned on exit\n")
+    print_line("native: $native\n")
+    print_line("oracle sidecar: $sidecar_path\n")
+    print_line("oracle source:  $bun --no-install --no-env-file $source_path (reported separately; no ratio)\n")
+    print_line("isolated env: HOME/TMPDIR/CUTFAC_DESKTOP_DATA per invocation; restricted PATH; old-source flags --no-install --no-env-file\n")
+
+    if samples == 1 {
+        print_line("mode: SMOKE ONLY (samples=1; no statistics or ratios)\n")
+        let b = run_pass(arm_at(arms, 0), oracle, tmp_root, "smoke-arm0", sig)?
+        let s = run_pass(arm_at(arms, 1), oracle, tmp_root, "smoke-arm1", sig)?
+        let u = run_pass(arm_at(arms, 2), oracle, tmp_root, "smoke-arm2", sig)?
+        let bd = b.diags.clone()
+        let sd = s.diags.clone()
+        let ud = u.diags.clone()
+        print_validation_matrix(bd.clone(), sd.clone(), ud.clone())
+        print_smoke_arm("blood", b)
+        print_smoke_arm("old-sidecar", s)
+        print_smoke_arm("bun-source", u)
+        let all_failed = any_failed(bd.clone()) || any_failed(sd.clone()) || any_failed(ud.clone())
+        if all_failed {
+            let code = if failure_code(bd.clone()) == 3 || failure_code(sd.clone()) == 3 || failure_code(ud.clone()) == 3 {
+                3
+            } else {
+                let c1 = failure_code(bd.clone())
+                let c2 = failure_code(sd.clone())
+                let c3 = failure_code(ud.clone())
+                if c1 != 0 { c1 } else if c2 != 0 { c2 } else { c3 }
+            }
+            let semantic = failure_code(bd) == 3 || failure_code(sd) == 3 || failure_code(ud) == 3
+            if semantic {
+                std.sys.Stdio.eprintln("cutfac benchmark: SEMANTIC MISMATCH — NOT COMPARABLE; ratios suppressed")
+            } else {
+                std.sys.Stdio.eprintln("cutfac benchmark: runtime failure — NOT COMPARABLE; ratios suppressed")
+            }
+            return code
+        }
+        print_line("\nSMOKE PASS: all arms and scopes satisfied the strict legacy contract.\n")
+        return 0
+    }
+
+    // Validation + warmup pass per arm. Every arm is attempted even when one fails,
+    // so diagnostic evidence for independent old arms is never hidden.
+    let vb = run_pass(arm_at(arms, 0), oracle, tmp_root, "validate-arm0", sig)?
+    let vs = run_pass(arm_at(arms, 1), oracle, tmp_root, "validate-arm1", sig)?
+    let vu = run_pass(arm_at(arms, 2), oracle, tmp_root, "validate-arm2", sig)?
+    let vbd = vb.diags.clone()
+    let vsd = vs.diags.clone()
+    let vud = vu.diags.clone()
+    if any_failed(vbd.clone()) || any_failed(vsd.clone()) || any_failed(vud.clone()) {
+        print_validation_matrix(vbd.clone(), vsd.clone(), vud.clone())
+        print_line("\nRECORDED TIMING SCOPES SKIPPED: validation+warmup failed; all wall/RSS sample scopes unattempted.\n")
+        let semantic = failure_code(vbd) == 3 || failure_code(vsd) == 3 || failure_code(vud) == 3
+        if semantic {
+            std.sys.Stdio.eprintln("cutfac benchmark: SEMANTIC MISMATCH — NOT COMPARABLE; ratios suppressed")
+            return 3
+        }
+        std.sys.Stdio.eprintln("cutfac benchmark: validation failed — NOT COMPARABLE; ratios suppressed")
+        return 1
+    }
+    print_line("\nWARMUP/VALIDATION: all 3 arms and all 6 scopes PASS (unrecorded pass used as warmup)\n")
+
+    let blood_obs: Vec<Observation> = []
+    let sidecar_obs: Vec<Observation> = []
+    let source_obs: Vec<Observation> = []
+
+    let r: u64 = 0
+    while r < samples {
+        let k: u64 = 0
+        while k < 3 {
+            let arm_id = (r + k) % 3
+            let pr = run_pass(arm_at(arms, arm_id), oracle, tmp_root, "run-${r}-arm${arm_id}", sig)?
+            let pd = pr.diags.clone()
+            if any_failed(pd.clone()) {
+                let failed = arm_at(arms, arm_id).label
+                print_line("\nRECORDED TIMING ABORTED at round ${r + 1} of $samples; attempted scopes for $failed:\n")
+                print_diags(failed, pd.clone())
+                let j: u64 = 0
+                while j < 3 {
+                    let name = arm_at(arms, (r + j) % 3).label
+                    if j < k {
+                        print_line("  $name: all scopes PASS this round\n")
+                    } else if j > k {
+                        print_line("  $name: all scopes SKIPPED this round\n")
+                    }
+                    j += 1
+                }
+                if r + 1 < samples {
+                    print_line("  All arms SKIPPED for ${samples - r - 1} subsequent rounds.\n")
+                }
+                let semantic = failure_code(pd) == 3
+                if semantic {
+                    std.sys.Stdio.eprintln("cutfac benchmark: SEMANTIC MISMATCH — NOT COMPARABLE; ratios suppressed")
+                    return 3
+                }
+                std.sys.Stdio.eprintln("cutfac benchmark: runtime failure — NOT COMPARABLE; ratios suppressed")
+                return 1
+            }
+            let obs = pr.obs.clone()
+            if arm_id == 0 {
+                blood_obs.push(obs)
+            } else if arm_id == 1 {
+                sidecar_obs.push(obs)
+            } else {
+                source_obs.push(obs)
+            }
+            k += 1
+        }
+        r += 1
+    }
+
+    print_line("\nVALIDATION: all arms PASS (strict legacy REST + MCP shapes, endpoint ownership, full JSON docs, stdout EOF drain)\n")
+    print_line("recorded samples: $samples per arm; validation pass = 1 unrecorded warmup; rotated arm order per round\n")
+    print_line("server-ready discovery polling (${DISCOVERY_SLEEP_MS} ms) is NOT a timed metric and is not reported.\n")
+    print_line("wall timing: monotonic clock around direct invocations (no /usr/bin/time wrapper), milliseconds; median and nearest-rank p95\n")
+    print_line("mcp list scale: first list_items tools/call after initialize (not a warmed repeat call)\n")
+    print_line("serve warm scale: one validated GET /api/items warmup, then one measured GET /api/items; JSON parsing/validation excluded from timer\n")
+    print_line("memory scopes: help/MCP = /usr/bin/time -l peak max RSS; serve = /bin/ps post-list live snapshot (KiB*1024, NOT peak)\n")
+
+    print_line("\nOBSERVED EXIT STATUSES\n")
+    print_line("  serve SIGTERM shutdown: blood ${unique_exits(blood_obs.clone(), 0)}; old-sidecar ${unique_exits(sidecar_obs.clone(), 0)}; bun-source ${unique_exits(source_obs.clone(), 0)}\n")
+    print_line("  MCP EOF direct:         blood ${unique_exits(blood_obs.clone(), 1)}; old-sidecar ${unique_exits(sidecar_obs.clone(), 1)}; bun-source ${unique_exits(source_obs.clone(), 1)}\n")
+    print_line("  MCP EOF rss:            blood ${unique_exits(blood_obs.clone(), 2)}; old-sidecar ${unique_exits(sidecar_obs.clone(), 2)}; bun-source ${unique_exits(source_obs.clone(), 2)}\n")
+    print_line("  MCP EOF: legacy arms allow only code(0|130) after complete valid responses; SIGINT signal(2) and all other signals are rejected. Native requires code(0).\n")
+    print_line("  serve SIGTERM shutdown: signal(15), code(0), code(143) accepted; legacy Bun arms additionally allow observed code(130); all other statuses/signals rejected.\n")
+
+    print_line("\nWALL TIME — old-sidecar / blood (compiled comparison)\n")
+    print_line("${pad_right("scope", 38)} ${pad_right("blood med", 12)} ${pad_right("blood p95", 12)} ${pad_right("sidecar med", 12)} ${pad_right("sidecar p95", 12)} ${pad_right("ratio med", 10)} ratio p95\n")
+    print_wall_row("help (spawn -> exit)", blood_obs.clone(), sidecar_obs.clone(), 0)
+    print_wall_row("serve warm GET /api/items", blood_obs.clone(), sidecar_obs.clone(), 1)
+    print_wall_row("mcp initialize (spawn -> response)", blood_obs.clone(), sidecar_obs.clone(), 2)
+    print_wall_row("mcp first list_items after initialize", blood_obs.clone(), sidecar_obs.clone(), 3)
+
+    print_line("\nRSS — bytes; per-scope metric named\n")
+    print_line("${pad_right("scope", 38)} ${pad_right("blood med", 12)} ${pad_right("blood max", 12)} ${pad_right("sidecar med", 12)} sidecar max\n")
+    print_rss_row("help (peak, time -l)", blood_obs.clone(), sidecar_obs.clone(), 4)
+    print_rss_row("serve post-list snapshot (ps rss)", blood_obs.clone(), sidecar_obs.clone(), 5)
+    print_rss_row("mcp session (peak, time -l)", blood_obs.clone(), sidecar_obs.clone(), 6)
+
+    print_line("\nBUN SOURCE — reference only, shown separately; NOT compared by ratio\n")
+    print_line("  wall, milliseconds, median / p95\n")
+    print_source_wall("help (spawn -> exit)", source_obs.clone(), 0)
+    print_source_wall("serve warm GET /api/items", source_obs.clone(), 1)
+    print_source_wall("mcp initialize (spawn -> response)", source_obs.clone(), 2)
+    print_source_wall("mcp first list_items after initialize", source_obs.clone(), 3)
+    print_line("  memory, bytes, median / max\n")
+    print_source_rss("help (peak, time -l)", source_obs.clone(), 4)
+    print_source_rss("serve post-list snapshot (ps rss)", source_obs.clone(), 5)
+    print_source_rss("mcp session (peak, time -l)", source_obs, 6)
+    0
+}
+
+fn arm_at(arms: Vec<ArmSpec>, index: u64) -> ArmSpec {
+    let a = arms[index]
+    ArmSpec {
+        id: a.id,
+        label: a.label.clone(),
+        program: a.program.clone(),
+        pre_args: a.pre_args.clone(),
+        legacy_eof: a.legacy_eof,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_main()?
+        } catch {
+            BenchError { message, code } => {
+                if code == 3 {
+                    std.sys.Stdio.eprintln("cutfac benchmark: SEMANTIC MISMATCH: $message")
+                    std.sys.Stdio.eprintln("cutfac benchmark: NOT COMPARABLE — ratios suppressed")
+                } else if code == 130 {
+                    std.sys.Stdio.eprintln("cutfac benchmark: interrupted: $message")
+                    std.sys.Stdio.eprintln("cutfac benchmark: owned children cleaned up; not comparable; no ratios reported")
+                } else if code == 2 {
+                    std.sys.Stdio.eprintln("cutfac benchmark: $message")
+                } else {
+                    std.sys.Stdio.eprintln("cutfac benchmark: error: $message")
+                    std.sys.Stdio.eprintln("cutfac benchmark: aborted — not comparable; no ratios reported")
+                }
+                code
+            }
+        }
+    }
+}

@@ -1,0 +1,568 @@
+namespace cutfac.core
+
+// Derivation of the planning book from resolved feedback replies when planning.json is absent
+// (the main priorPlanning behavior), using the feedback's raw_json request metadata.
+
+priv fn pd_is_planning_body(body: str) -> bool {
+    body == "/storyboard" || body.starts_with("/storyboard ") || body.starts_with("/storyboard\n")
+}
+
+priv fn pd_positive_int(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) {
+        if n > 0 {
+            return .Some(n)
+        }
+        return .None
+    }
+    if v.as_i64() is .Some(n) {
+        if n > 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn pd_valid_value(value: std.json.Value) -> bool {
+    try {
+        planning_validate_plan_value(value, false)?
+        true
+    } catch {
+        PlanningError.Conflict { .. } |
+        PlanningError.CanvasFull { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.CannotRemoveRow { .. } => false
+    }
+}
+
+priv fn pd_valid_plan_body(plan: std.json.Value) -> bool {
+    pd_valid_value(pj_obj2("kind", pj_str("board"), "plan", plan))
+}
+
+priv fn pd_trailing_result(text: str) -> Option<std.json.Value> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lines = trimmed.lines()
+    let n = lines.len()
+    let candidate = trimmed.clone()
+    if n >= 2 {
+        let last = lines[n - 1].trim()
+        if last == "```" {
+            // Find the opening fence for that trailing block.
+            let open_idx: i64 = -1
+            let i: u64 = 0
+            while i + 1 < n {
+                let line = lines[i].trim()
+                if line == "```creative" || line == "```json" || line == "```storyboard" {
+                    open_idx = i.to_i64()
+                }
+                i += 1
+            }
+            if open_idx >= 0 {
+                let open = open_idx.to_u64()
+                if open + 1 < n - 1 {
+                    let body_lines: Vec<str> = []
+                    let j: u64 = open + 1
+                    while j + 1 < n {
+                        body_lines.push(lines[j].clone())
+                        j += 1
+                    }
+                    candidate = std.text.join(body_lines, "\n")
+                } else {
+                    candidate = ""
+                }
+            }
+        }
+    }
+    if candidate.trim().is_empty() {
+        return .None
+    }
+    let parsed = try {
+        std.json.Value.parse(candidate)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if parsed.is_object() {
+        return .Some(parsed)
+    }
+    .None
+}
+
+priv fn pd_valid_change(change: std.json.Value) -> bool {
+    if !change.is_object() {
+        return false
+    }
+    if pd_positive_int(pj_get(change, "number") ?? pj_null()).is_none() {
+        return false
+    }
+    if pj_get(change, "id") is .Some(idv) {
+        if idv.as_str() is .Some(s) {
+            if s.is_empty() {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    if pj_get_f64(change, "seconds") is .Some(secs) {
+        if !(secs >= 0.01 && secs <= 3600.0) {
+            return false
+        }
+    } else {
+        return false
+    }
+    if pj_get_str(change, "sketch") is .None {
+        return false
+    }
+    if pj_get_str(change, "visual") is .None {
+        return false
+    }
+    if (pj_get_str(change, "visual") ?? "").trim().is_empty() {
+        return false
+    }
+    if pj_get_str(change, "line") is .None || pj_get_str(change, "purpose") is .None {
+        return false
+    }
+    if pj_get(change, "drawing") is .Some(d) && d.as_str().is_none() {
+        return false
+    }
+    if pj_get(change, "figures") is .Some(figs) && !figs.is_array() {
+        return false
+    }
+    true
+}
+
+priv fn pd_revise(sb: std.json.Value, changes: std.json.Value, alternative: bool) -> Option<std.json.Value> {
+    let .Some(plan) = pj_get(sb, "plan") else { return .None }
+    if !plan.is_object() {
+        return .None
+    }
+    let .Some(selected_val) = pj_get(sb, "selected") else { return .None }
+    if !selected_val.is_array() {
+        return .None
+    }
+    let selected: Vec<u64> = []
+    let prev: u64 = 0
+    let si: u64 = 0
+    while si < pj_list_len(selected_val) {
+        let .Some(item) = pj_list_at(selected_val, si) else { return .None }
+        let num = pd_positive_int(item) ?? 0
+        if num == 0 || num <= prev {
+            return .None
+        }
+        prev = num
+        selected.push(num)
+        si += 1
+    }
+    if selected.is_empty() {
+        return .None
+    }
+    let .Some(plan_shots) = pj_get(plan, "shots") else { return .None }
+    let shot_n = pj_list_len(plan_shots)
+    if shot_n == 0 {
+        return .None
+    }
+    let idx: u64 = 0
+    while idx < selected.len() {
+        if selected[idx] > shot_n {
+            return .None
+        }
+        idx += 1
+    }
+    if !changes.is_array() || pj_list_len(changes) != selected.len() {
+        return .None
+    }
+    let change_by_number: Vec<std.json.Value> = []
+    let ci: u64 = 0
+    while ci < pj_list_len(changes) {
+        let .Some(change) = pj_list_at(changes, ci) else { return .None }
+        if !pd_valid_change(change) {
+            return .None
+        }
+        let num = pd_positive_int(pj_get(change, "number") ?? pj_null()) ?? 0
+        let covered: u64 = 0
+        let si2: u64 = 0
+        while si2 < selected.len() {
+            if selected[si2] == num {
+                covered = 1
+            }
+            si2 += 1
+        }
+        if covered == 0 {
+            return .None
+        }
+        // Reject duplicate numbers.
+        let di: u64 = 0
+        while di < change_by_number.len() {
+            let old_num = pd_positive_int(pj_get(change_by_number[di], "number") ?? pj_null()) ?? 0
+            if old_num == num {
+                return .None
+            }
+            di += 1
+        }
+        // A supplied change id must match the original shot's id at that position.
+        if pj_get_str(change, "id") is .Some(cid) {
+            let .Some(orig_shot) = pj_list_at(plan_shots, num - 1) else { return .None }
+            let orig_id = pj_get_str(orig_shot, "id") ?? ""
+            if orig_id != cid {
+                return .None
+            }
+        }
+        change_by_number.push(change)
+        ci += 1
+    }
+    let out_shots: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < shot_n {
+        let .Some(before) = pj_list_at(plan_shots, i) else { return .None }
+        let number = i + 1
+        let found_idx: i64 = -1
+        let fi: u64 = 0
+        while fi < change_by_number.len() {
+            let cnum = pd_positive_int(pj_get(change_by_number[fi], "number") ?? pj_null()) ?? 0
+            if cnum == number {
+                found_idx = fi.to_i64()
+                break
+            }
+            fi += 1
+        }
+        if found_idx < 0 {
+            out_shots.push(before)
+            i += 1
+            continue
+        }
+        let change = change_by_number[found_idx.to_u64()].clone()
+        let mut_shot = pj_remove(change, "number")
+        mut_shot = pj_remove(mut_shot, "id")
+        mut_shot = pj_remove(mut_shot, "figures")
+        mut_shot = pj_remove(mut_shot, "frame")
+        mut_shot = pj_remove(mut_shot, "still")
+        if pj_get(before, "id") is .Some(idv) {
+            if !idv.is_null() {
+                mut_shot = pj_set(mut_shot, "id", idv)
+            }
+        }
+        let figures: Option<std.json.Value> = if pj_get(change, "figures") is .Some(fg) {
+            Option.Some(fg)
+        } else if pj_get(before, "figures") is .Some(fg) {
+            if fg.is_null() { Option.None } else { Option.Some(fg) }
+        } else {
+            Option.None
+        }
+        if figures is .Some(fg) {
+            mut_shot = pj_set(mut_shot, "figures", fg)
+        }
+        let redrawn = alternative && (
+            (pj_get_str(change, "visual") ?? "") != (pj_get_str(before, "visual") ?? "") ||
+            (pj_get_str(change, "sketch") ?? "") != (pj_get_str(before, "sketch") ?? "") ||
+            (pj_get_str(change, "drawing") ?? "") != (pj_get_str(before, "drawing") ?? "")
+        )
+        if !redrawn {
+            if pj_get(before, "frame") is .Some(frame) {
+                if !frame.is_null() {
+                    mut_shot = pj_set(mut_shot, "frame", frame)
+                }
+            }
+        }
+        out_shots.push(mut_shot)
+        i += 1
+    }
+    let new_plan = pj_set(plan, "shots", pj_list(out_shots))
+    .Some(new_plan)
+}
+
+priv fn pd_storyboard_values(sb: std.json.Value, result: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if pj_get_bool(sb, "styleFrames") == .Some(true) {
+        return out
+    }
+    let variants: Option<u64> = pj_get_u64(sb, "variants")
+    let has_alternatives = pj_get(result, "alternatives") is .Some(alt) && alt.is_array()
+    if has_alternatives {
+        let .Some(alts) = pj_get(result, "alternatives") else { return out }
+        let count = pj_list_len(alts)
+        if count < 2 || count > 4 {
+            return out
+        }
+        if variants is .Some(want) && want != count {
+            return out
+        }
+        let .Some(edit_plan) = pj_get(sb, "plan") else { return out }
+        let fallback_title = pj_get_str(edit_plan, "title") ?? ""
+        let i: u64 = 0
+        while i < count {
+            let .Some(option) = pj_list_at(alts, i) else { return [] }
+            if !option.is_object() {
+                return []
+            }
+            let title = if pj_get_str(option, "title") is .Some(t) && !t.trim().is_empty() {
+                t
+            } else {
+                "$fallback_title · ${i + 1}"
+            }
+            let .Some(changes) = pj_get(option, "changes") else { return [] }
+            let .Some(plan) = pd_revise(sb, changes, true) else { return [] }
+            let titled = pj_set(plan, "title", pj_str(title))
+            if !pd_valid_plan_body(titled) {
+                return []
+            }
+            out.push(pj_obj2("kind", pj_str("board"), "plan", titled))
+            i += 1
+        }
+        return out
+    }
+    if variants.is_some() { return out }
+    let .Some(changes) = pj_get(result, "changes") else { return out }
+    if !changes.is_array() {
+        return out
+    }
+    let .Some(plan) = pd_revise(sb, changes, false) else { return out }
+    if !pd_valid_plan_body(plan) {
+        return out
+    }
+    out.push(pj_obj2("kind", pj_str("board"), "plan", plan))
+    out
+}
+
+// Reply concepts are sketches, not saved boards. Media can only come from the
+// original selected shot or an approved style-frame/film path, never from prose.
+priv fn pd_concepts(result: std.json.Value) -> Vec<std.json.Value> {
+    let .Some(concepts) = pj_get(result, "concepts") else { return [] }
+    let out: Vec<std.json.Value> = []
+    for concept in (pj_array_items(concepts) ?? []) {
+        let .Some(title) = pj_get(concept, "title") else { return [] }
+        let .Some(why) = pj_get(concept, "why") else { return [] }
+        let shots: Vec<std.json.Value> = []
+        for shot in sj_plan_shots(concept) {
+            let sketch = std.json.object()
+            for key in ["id", "seconds", "sketch", "drawing", "figures", "visual", "line", "purpose"] {
+                if pj_get(shot, key) is .Some(field) {
+                    sketch.push(key, field)
+                }
+            }
+            shots.push(sketch.finish())
+        }
+        let plan = pj_set(pj_obj2("title", title, "why", why), "shots", pj_list(shots))
+        if !pd_valid_plan_body(plan) { return [] }
+        out.push(pj_obj2("kind", pj_str("board"), "plan", plan))
+    }
+    out
+}
+
+priv fn pd_values_from(fb: Feedback, raw_root: Option<std.json.Value>, result: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let creative: Option<std.json.Value> = if raw_root is .Some(root) {
+        if pj_get(root, "creative") is .Some(cr) && cr.is_object() {
+            Option.Some(cr)
+        } else {
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+    let storyboard: Option<std.json.Value> = if raw_root is .Some(root) {
+        if pj_get(root, "storyboard") is .Some(sb) && sb.is_object() {
+            .Some(sb)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if storyboard is .Some(sb) {
+        return pd_storyboard_values(sb, result)
+    }
+    if pd_is_planning_body(fb.body) {
+        return pd_concepts(result)
+    }
+    let .Some(cr) = creative else {
+        return out
+    }
+    let kind = pj_get_str(cr, "kind") ?? ""
+    if kind.is_empty() || kind == "produce" {
+        return out
+    }
+    let flexible = kind == "auto" || pj_get_bool(cr, "conversation") == .Some(true)
+    if pj_get(result, "ideas") is .Some(ideas) && (flexible || kind == "ideas") {
+        if !ideas.is_array() || pj_list_len(ideas) < 1 {
+            return out
+        }
+        let recommendation: Option<std.json.Value> = if pj_get(result, "recommendation") is .Some(rec) {
+            if rec.is_object() {
+                if pj_get_u64(rec, "number") is .Some(n) && n > 0 &&
+                    pj_get_str(rec, "reason") is .Some(reason) && !reason.trim().is_empty() &&
+                    n <= pj_list_len(ideas) {
+                    .Some(rec)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let value = pj_obj2("kind", pj_str("ideas"), "ideas", ideas)
+        if recommendation is .Some(rec) {
+            value = pj_set(value, "recommendation", rec)
+        }
+        if pd_valid_value(value) { out.push(value) }
+        return out
+    }
+    if pj_get(result, "outline") is .Some(outline) && (flexible || kind == "outline") {
+        let value = pj_obj2("kind", pj_str("outline"), "outline", outline)
+        if pd_valid_value(value) { out.push(value) }
+        return out
+    }
+    if flexible || kind == "board" {
+        return pd_concepts(result)
+    }
+    out
+}
+
+priv fn pd_raw_root(fb: Feedback) -> Option<std.json.Value> {
+    if fb.raw_json.trim().is_empty() {
+        return .None
+    }
+    let parsed = try {
+        std.json.Value.parse(fb.raw_json)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if parsed.is_object() {
+        return .Some(parsed)
+    }
+    .None
+}
+
+priv fn pd_meta_opt(root: Option<std.json.Value>, group: str, key: str) -> Option<str> {
+    let .Some(r) = root else { return .None }
+    let .Some(g) = pj_get(r, group) else { return .None }
+    if !g.is_object() {
+        return .None
+    }
+    pj_get_str(g, key)
+}
+
+priv fn pd_prior_plan(root: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(r) = root else { return .None }
+    if pj_get(r, "storyboard") is .Some(sb) && sb.is_object() {
+        if pj_get(sb, "plan") is .Some(plan) && plan.is_object() {
+            return .Some(plan)
+        }
+    }
+    if pj_get(r, "creative") is .Some(cr) && cr.is_object() {
+        if pj_get(cr, "plan") is .Some(plan) && plan.is_object() {
+            return .Some(plan)
+        }
+    }
+    .None
+}
+
+priv fn pd_base_for(
+    root: Option<std.json.Value>,
+    parent: Option<str>,
+    versions: Vec<std.json.Value>,
+) -> Option<str> {
+    if pd_meta_opt(root, "storyboard", "base") is .Some(b) {
+        return .Some(b)
+    }
+    if pd_meta_opt(root, "creative", "base") is .Some(b) {
+        return .Some(b)
+    }
+    if parent is .Some(p) {
+        let i = versions.len()
+        while i > 0 {
+            i -= 1
+            if pj_get_str(versions[i], "feedbackId") == .Some(p.clone()) {
+                return pj_get_str(versions[i], "id")
+            }
+        }
+    }
+    .None
+}
+
+/// Derive the main planning book from an item's resolved feedback replies.
+pub fn planning_prior_planning(item: ItemDoc) -> std.json.Value {
+    let versions: Vec<std.json.Value> = []
+    let fi: u64 = 0
+    while fi < item.feedback.len() {
+        let fb = item.feedback[fi].clone()
+        fi += 1
+        let root = pd_raw_root(fb)
+        let text = if pd_meta_opt(root, "run", "status") == .Some("done") {
+            pd_meta_opt(root, "run", "reply") ?? ""
+        } else if fb.status == "resolved" {
+            fb.resolution.clone()
+        } else {
+            continue
+        }
+        let .Some(result) = pd_trailing_result(text) else {
+            continue
+        }
+        let works = pd_values_from(fb, root, result)
+        if works.is_empty() {
+            continue
+        }
+        let parent: Option<str> = if pd_meta_opt(root, "storyboard", "parent") is .Some(p) {
+            Option.Some(p)
+        } else {
+            pd_meta_opt(root, "creative", "parent")
+        }
+        let base = pd_base_for(root, parent, versions)
+        let at = if pd_meta_opt(root, "run", "finishedAt") is .Some(finished) {
+            finished
+        } else if !fb.resolved_at.is_empty() {
+            fb.resolved_at.clone()
+        } else {
+            fb.at.clone()
+        }
+        let prior = pd_prior_plan(root)
+        let wi: u64 = 0
+        while wi < works.len() {
+            let value = works[wi].clone()
+            let key = "${fb.id}/${wi}/result"
+            let ready = if pj_get_str(value, "kind") == .Some("board") {
+                let .Some(plan) = pj_get(value, "plan") else { break }
+                pj_set(value, "plan", planning_identify_shots(plan, key, prior))
+            } else {
+                value
+            }
+            let vo = std.json.object()
+            vo.push("id", pj_str(key))
+            vo.push("feedbackId", pj_str(fb.id))
+            vo.push("index", pj_u64(wi))
+            vo.push("at", pj_str(at))
+            if base is .Some(b) && !b.is_empty() {
+                vo.push("parent", pj_str(b))
+            }
+            vo.push("value", ready)
+            versions.push(vo.finish())
+            wi += 1
+        }
+    }
+    let current = ""
+    if !versions.is_empty() {
+        let last_fb = pj_get_str(versions[versions.len() - 1], "feedbackId") ?? ""
+        let i: u64 = 0
+        while i < versions.len() {
+            if pj_get_str(versions[i], "feedbackId") == .Some(last_fb.clone()) {
+                current = pj_get_str(versions[i], "id") ?? ""
+                break
+            }
+            i += 1
+        }
+    }
+    let o = std.json.object()
+    o.push("version", pj_u64(1))
+    o.push("created", pj_str(item.created))
+    o.push("revision", pj_u64(1))
+    o.push("versions", pj_list(versions))
+    o.push("drafts", pj_empty_list())
+    if !current.is_empty() {
+        o.push("current", pj_str(current))
+    }
+    o.finish()
+}

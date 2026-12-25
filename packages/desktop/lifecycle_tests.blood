@@ -1,0 +1,98 @@
+namespace cutfac.desktop
+
+priv fn life_probe(p: Profile) -> bool needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let lock = claim_instance(p)?
+    defer release_instance(move lock)
+    true
+}
+
+priv fn life_contend(p: Profile) needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let lock = claim_instance(p)?
+    defer release_instance(move lock)
+    assert !(life_probe(p) ?? false)
+    assert life_probe(Profile { dir: "/isolated/other" })?
+}
+
+test "lifecycle profile lock excludes a second GUI until deferred close" {
+    provide { std.sys.MemFs } {
+        let p = Profile { dir: "/isolated/profile" }
+        life_contend(p)?
+        assert life_probe(p)?
+    }
+}
+
+test "lifecycle refuses a redirected lock even with a writable target" {
+    provide { std.sys.MemFs } {
+        let p = Profile { dir: "/isolated" }
+        std.sys.Fs.make_dir_all(p.dir)?
+        std.sys.write_text("/isolated/target", "untouched")?
+        std.sys.Fs.symlink("/isolated/target", "/isolated/.desktop.lock")?
+        let refused = try {
+            life_probe(p)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.Io { .. } => true
+            other => fail other
+        }
+        assert refused
+        assert std.sys.Fs.read_text("/isolated/target")? == "untouched"
+    }
+}
+
+test "lifecycle only notifies on new background questions or approvals" {
+    let a = Attention {}
+    let q = Ask { id: "item", title: "private", about: "question" }
+    let approval = Ask { id: "item", title: "private", about: "approval" }
+    assert life_changes(mut a, "one", [q.clone()], false).notify.is_empty()
+    assert life_changes(mut a, "one", [q], true).notify.is_empty()
+    let start = life_changes(mut a, "one", [approval.clone(), approval.clone()], true)
+    assert start.notify.len() == 1
+    a.inner.active[start.notify[0].index].token = "first"
+    let renamed = Ask { id: "item", title: "new", about: "approval" }
+    assert life_changes(mut a, "one", [renamed], true).notify.is_empty()
+    let done = life_changes(mut a, "one", [], true)
+    assert done.remove == ["first"]
+    assert life_route(mut a, "one", "first") == ""
+    assert life_changes(mut a, "one", [approval], true).notify.len() == 1
+}
+
+test "lifecycle previews use only the new item's cleaned title without id or workspace fallback" {
+    let a = Attention {}
+    let previous = Ask { id: "previous", title: "already shown", about: "question" }
+    let _ = life_changes(mut a, "/private", [previous.clone()], false)
+    let changes = life_changes(mut a, "/private", [
+        previous,
+        Ask { id: "secret-id", title: " \t첫 장면\n\0  🎬  ", about: "approval" },
+        Ask { id: "hidden", title: " \t\n ", about: "question" },
+        Ask { id: "sensitive", title: "BEARER synthetic-only", about: "question" },
+    ], true)
+    assert changes.notify.len() == 3
+    assert changes.notify[0].body == "첫 장면 🎬"
+    assert changes.notify[1].body.is_empty()
+    assert changes.notify[2].body.is_empty()
+}
+
+test "lifecycle previews bound long titles on a Unicode scalar boundary" {
+    let title = ""
+    for _ in 0..120 { title = "${title}🎬" }
+    let a = Attention {}
+    let ask = Ask { id: "clip", title: "${title}extra", about: "question" }
+    let changes = life_changes(mut a, "workspace", [ask], true)
+    assert changes.notify[0].body == title
+}
+
+test "lifecycle clicks are single use and scoped to the current workspace generation" {
+    let a = Attention {}
+    let q = Ask { id: "shared", title: "", about: "question" }
+    let old = life_changes(mut a, "one", [q.clone()], true)
+    a.inner.active[old.notify[0].index].token = "old"
+    assert life_route(mut a, "two", "old") == ""
+    let next = life_changes(mut a, "two", [q.clone()], true)
+    assert next.remove == ["old"]
+    a.inner.active[next.notify[0].index].token = "new"
+    assert life_route(mut a, "two", "old") == ""
+    assert life_route(mut a, "two", "shared") == ""
+    assert life_route(mut a, "two", "new") == "shared"
+    assert life_route(mut a, "two", "new") == ""
+    assert life_changes(mut a, "two", [q], true).notify.is_empty()
+}

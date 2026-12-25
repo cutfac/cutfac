@@ -1,6 +1,45 @@
 # Architecture
 
-## Principles
+Cutfac is being ported to Blood `0.0.22`. This overview describes the initial Blood tree at `009339e7d4`; check [`workspace.blood`](../workspace.blood) for current membership and [Quick start](../README.md#quick-start) for install/build/run steps. Until the port is proven, use fresh copies or disposable workspaces only.
+
+## Initial Blood implementation (009339e7d4)
+
+**Toolchain and packages.** `workspace.blood` at this commit pins `toolchain: "0.0.22"` and lists five members (`packages/core`, `packages/mcp`, `packages/server`, `packages/ui`, `packages/cli`) with grants for `Clock` via `http`/`schedule`, `Fs` via `http`/`tls`, and `Fs` + `Net` via `http`/`tls.io`. Package manifests define the boundaries:
+
+| Package | Path | Role and boundary |
+| --- | --- | --- |
+| `cutfac.core` | `packages/core/` | Domain layer; its manifest depends only on Blood `yaml`. Workspace configuration and path check, schemas, items/feedback/brief, planning/composition/history/format/learned helpers, media helpers, and agent config helpers (including MCP launch configuration in `agents.blood`). Intended separation: no HTTP/UI dependency and no MCP protocol or transport dependency. |
+| `cutfac.mcp` | `packages/mcp/` | JSON-RPC 2.0 over stdio, newline-delimited; depends only on `cutfac.core`. |
+| `cutfac.server` | `packages/server/` | HTTP/1.1 API (loopback bind by default), status page at `/`, and `/files/*` byte-range serving; depends on `cutfac.core` and Blood `http`. It is the local HTTP API, not the board or SPA. |
+| `cutfac.ui` | `packages/ui/` | Native GPU studio on Blood `ui` and `ui.app`; depends on `cutfac.core`, `ui` and `ui.app`. `cutfac studio` opens the native window with Board, Editor, Storyboard, Timeline, Formats and Brief tabs. |
+| `cutfac` | `packages/cli/` | Single native binary, entry `cutfac.main`; depends on `cutfac.core`, `cutfac.mcp`, `cutfac.server`, `cutfac.ui` and `ui`. `main` provides `std.sys.Host` and `ui.WindowHost`. |
+
+**CLI.** `packages/cli/main.blood` provides `init`, `studio`, `serve`, `mcp`, `overview`, `items`, `formats`, `learned`, `verify`, `render`, `review`, `undo`, `redo` and `bench`, plus `--help`/`--version`. `--workspace` defaults to `.`. `init` creates `cutfac.yaml`, `brief.md`, `about.md`, `items/`, `formats/` and `learned/`; without `--no-connect` it writes workspace MCP config files (`.mcp.json`, `opencode.json`, `.agents/mcp_config.json`) and prints a `codex mcp add` instruction without running Codex. `serve` defaults to `127.0.0.1:4317`. `render` defaults to output `[9x16] video.mp4`; `review` writes `items/<id>/review/contact.jpg`.
+
+**Studio, server and MCP.**
+
+- `cutfac studio` opens the native GPU window from `packages/ui`; it is not a web SPA.
+- `cutfac serve` (`packages/server/server.blood`, `api.blood`) runs the HTTP/1.1 API server (loopback by default). `GET /` is a status page listing the API, not a board. `/api/*` returns JSON (composition saves use optional `expectedRevision` and return `409` when stale); `/files/*` serves workspace files with byte ranges; `/api/events` returns one `text/event-stream` snapshot and closes, not a live watch feed.
+- `cutfac mcp` runs newline-delimited JSON-RPC 2.0 over stdin/stdout (server `cutfac` 2.0.0; protocol versions `2025-11-25` default through `2024-11-05`). It handles `initialize`, `notifications/initialized`, `ping`, `tools/list` and `tools/call`; notifications without an id get no response. Tools cover workspace overview, items, feedback, brief, formats, line timing, variants, composition, render, review, verify and learned sources.
+- `packages/core/media.blood` invokes `ffmpeg` and `ffprobe` from `PATH`; missing tools become `MediaError.ToolUnavailable` and non-zero exits `MediaError.CommandFailed`. In this initial tree `render_composition_mp4` validates only fps (`1..240`) and writes a black `lavfi` placeholder with libx264 using `ffmpeg -y`; it is not export parity and can overwrite an existing real video with black frames without an automatic undo snapshot.
+
+**Guards and limits.**
+
+- **Workspace path check is lexical only.** Workspace filesystem access is required to go through `Workspace` helpers and `Workspace.resolve(rel)` in `packages/core/workspace.blood`, and the core read/write/exists/mkdir/list helpers call it. It rejects a leading `/` and any `..` segment with `WorkspaceError.PathEscape`, ignores empty/`.` segments, and joins below the workspace root. It does not resolve symlinks and gives no real-path or symlink containment assurance. Error propagation is uneven: loaders such as `load_composition` and `load_planning` (`packages/core/composition_store.blood`) use `?? ""` and return missing/empty data, suppressing `PathEscape`; `/files/*` maps a raised `PathEscape` to `403`; JSON handlers that catch it use their workspace-error reply (not a uniform status contract); MCP handlers that catch `WorkspaceError` report `Path escapes workspace root: ...`.
+- **Filenames.** Ids/titles used as filenames go through `slugify` or `file_key` (`packages/core/filename.blood`), designed for UTF-8/Korean text and 255-byte filesystem limits (`file_key` caps keys at 200 bytes).
+- **Host filtering is not network or Origin security.** `serve` binds `127.0.0.1:4317` by default; keep the loopback bind unless network exposure is intended. `bind_socket_addr` accepts any IP `SocketAddr.parse_ip` accepts, including wildcard `0.0.0.0`/`::`, so it does not block wildcard binding. `is_allowed_host` (`packages/server/api.blood`) filters only the HTTP `Host` header: `localhost`, `127.0.0.1` and `[::1]` with an optional numeric port are accepted, as is the exact non-wildcard bind host; other Host headers get `403`. Localhost names are still admitted on a wildcard bind. There is no Origin/CSRF check or authentication. Requests are capped at 4 MiB (`MAX_REQUEST_BYTES`).
+- **MCP protocol limits.** JSON-RPC 2.0 framing and request shape are checked (parse `-32700`, invalid request `-32600`, unknown method `-32601`). Parameter validation is partial: `-32602` is returned only for arguments a handler explicitly rejects (including unknown tools), while malformed optional fields such as `expectedRevision` can be treated as absent by `opt_str_arg` (`packages/mcp/tools.blood`). Tool failures set `isError: true`.
+- **Blood effect declarations.** Functions declare `needs`/`fails`; tests provide `std.sys.MemFs` and `std.sys.Clock.Fixed`. `main` provides `std.sys.Host` and `ui.WindowHost`.
+
+**Main workspace paths (snapshot).** `cutfac.yaml` (legacy `factory.yaml` fallback), `brief.md`, `about.md`, `items/<id>/item.yaml`, `items/<id>/references/`, `items/<id>/planning.json`, `items/<id>/composition.json` with pinned `history/compositions/<rev>.json`, `items/<id>/history/history.json` with media snapshots and `variants/`, `items/<id>/review/contact.jpg`, `formats/<id>/`, and `learned/<id>/`.
+
+---
+
+## Pre-port reference contract (680c47787e)
+
+This section preserves the pre-port architecture from commit `680c47787e` as required behavior, protocols, constraints and privacy/legal commitments for the port, not as implemented state. Paths and commands named in this section are historical to `680c47787e`.
+
+### Principles
 
 1. **Agent-first, naturally.** The user's agent is the main user. What it needs (the skill, the
    state of the workspace, what is broken and how to fix it) reaches it through the tools it
@@ -39,18 +78,18 @@ or launch script is gone and the folder that held it is still there; a missing f
 that leads somewhere is gone. It keeps an entry on a `/Volumes` drive that isn't connected, one
 whose path runs through a link that leads nowhere or a missing folder, and any it can't check.
 
-## Components
+### Components
 
-| Path          | Role                                                                                                                                                                                          |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/core/`   | Schemas, `Workspace` (every filesystem access, root-escape guarded), items, learning, formats, verification                                                                                   |
-| `src/mcp/`    | MCP tools over the core. Transport-agnostic, stdio today                                                                                                                                      |
-| `src/server/` | HTTP API on Effect, `/files/*` with byte ranges, SSE change feed from `fs.watch` and agent run streams                                                                                        |
-| `web/`        | React SPA (board, item editor, templates, learn)                                                                                                                                              |
-| `electron/`   | Desktop shell: starts the server as a sidecar and opens the SPA in a window                                                                                                                   |
-| `skills/`     | Agent skill copied into each workspace and kept current on `init`, `serve` and MCP start. A copy the user edited is left alone, and `workspace_overview` tells the agent to offer the new one |
+| Pre-port path (at `680c47787e`) | Role                                                                                                                                                                                          |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/core/`                      | Schemas, `Workspace` (every filesystem access, root-escape guarded), items, learning, formats, verification                                                                                   |
+| `src/mcp/`                       | MCP tools over the core. Transport-agnostic, stdio today                                                                                                                                      |
+| `src/server/`                    | HTTP API on Effect, `/files/*` with byte ranges, SSE change feed from `fs.watch` and agent run streams                                                                                        |
+| `web/`                           | React SPA (board, item editor, templates, learn)                                                                                                                                              |
+| `electron/`                      | Desktop shell: starts the server as a sidecar and opens the SPA in a window                                                                                                                   |
+| `skills/`                        | Agent skill copied into each workspace and kept current on `init`, `serve` and MCP start. A copy the user edited is left alone, and `workspace_overview` tells the agent to offer the new one |
 
-## Workspace layout
+### Workspace layout
 
 ```
 cutfac.yaml             name, paths, default agent
@@ -68,17 +107,17 @@ items/<id>/history/     history.yaml: the undo stack and every saved version of 
 .cutfac/segments/       disposable H.264 segments and AAC mixes, keyed by content
 ```
 
-## Planning a video
+### Planning a video
 
 The user can go straight to production, bring a script, or start with a blank request for
 ideas. A planning session belongs to one item. Suggestions, scripts and storyboards are
 versions of that item's plan. Choosing another version keeps the alternatives available.
 
-| Owner | Responsibility |
+| Pre-port component | Responsibility |
 | --- | --- |
-| `src/core/planning.ts` and `planningStore.ts` | Keep the version tree, current choice, draft tokens and production snapshots. Serialize writes per item across board and MCP processes. |
-| `src/core/planningResult.ts` | Decode the agent's result, match it to the request, and apply a complete set of changes to the selected shots. |
-| `src/core/planningCanvas.ts` | Place canvas notes, loose cuts, references and storyboard rows, and advance rows when their version changes. |
+| Planning store | Keep the version tree, current choice, draft tokens and production snapshots. Serialize writes per item across board and MCP processes. |
+| Planning result decoder | Decode the agent's result, match it to the request, and apply a complete set of changes to the selected shots. |
+| Planning canvas | Place canvas notes, loose cuts, references and storyboard rows, and advance rows when their version changes. |
 | `RunRegistry` and feedback | Schedule agent work, stream progress and keep the request and its immutable input in `item.yaml`. |
 | `PlanningProvider` | Save any pending edits before dispatch. Send the same selection, references and version through the canvas or chat. Preserve the user's location when a reply arrives late. |
 | `storyMachine` and React Flow | XState owns selection, editing, playback and submission. React Flow draws the current version. The canvas mounts in the active window. Its controller and state machine stay in the main window so selection and prompts survive a window change. |
@@ -93,7 +132,7 @@ multi-concept storyboards are placed as rows below the canvas. A production requ
 as a layout in `get_item` → `canvas`: every item's box in canvas units (x right, y down, x/y the
 top-left corner, w/h), rows with their cuts' absolute boxes, and the bounds.
 
-`src/core/lineTiming.ts` shares the rhythm preview's temp voice pace: 6 characters per second for
+The line timing model shares the rhythm preview's temp voice pace: 6 characters per second for
 lines containing Hangul, kana or Han ideographs, 14 otherwise, counting punctuation and collapsing
 whitespace between words to one space. Counting spaces, 6 Korean characters per second is about
 4.7 syllables per second, close to the articulation rate measured in spontaneous Seoul Korean
@@ -104,7 +143,7 @@ rhythm views. Agents see the natural reading time in seconds as `lineNeeds` on t
 The warning never blocks an edit or production.
 
 The user can also change the canvas through the agent. A board selection of notes, references,
-loose cuts and rows (`src/core/canvasLayout.ts` owns the sizes the board and agents share) goes
+loose cuts and rows (the canvas layout owns the sizes the board and agents share) goes
 on the request as `canvas: { selected }`. The server stores it with the planning revision the user
 saw, and an empty selection means the whole canvas, as chat on the canvas page sends. Selected
 cuts of the active row still go as a `storyboard` revision of those cuts, so a mixed selection
@@ -115,12 +154,12 @@ row the user switches to another version. A row advancing on its own to a newer 
 keeps its `rev`. The agent answers with
 `resolve_feedback.canvas: { ops }`: `add` (a note), `move`, `resize` and `write` (notes), `cut`
 (a loose cut's text) and `remove` (notes, references and loose cuts, never rows).
-`src/core/canvasChange.ts` checks the whole edit first: ids exist, ops other than `add` stay inside
+The canvas change check validates the whole edit first: ids exist, ops other than `add` stay inside
 a non-empty selection, kinds fit, and the canvas keeps at most 400 items. Ops on items whose `rev`
 is newer than the request are skipped and reported, so a user who moves a selected item while the
-agent works keeps their move. `src/core/canvasEdit.ts` applies the rest in one write under the
+agent works keeps their move. The canvas edit applies the rest in one write under the
 planning lock, before any planning result, and returns `changed`, `added`, `removed` and
-`skipped`. The canvas prompt sets the default scope (`src/core/canvasPrompt.ts`): several selected
+`skipped`. The canvas prompt sets the default scope: several selected
 items mean arranging them without rewriting, removing or adding, one selected note or loose cut
 means rewriting its text in place, and the request's own words win. An `add` whose trimmed text
 matches a note already on the canvas, and not removed by the same edit, is skipped and reported,
@@ -175,8 +214,8 @@ the user attached or named in this request or an earlier request it builds on. `
 what's available, not what to use. The agent ignores other planning versions, ideas the user
 didn't pick and canvas notes not selected for this request. It keeps files it makes outside
 `references/`.
-`bun tools/production-provenance.ts --workspace <dir> --item <id> --feedback <id>` checks a
-finished production against this from the workspace files: the plan, picked ideas, frozen copy,
+A production-provenance check reads the workspace files and verifies a
+finished production against this: the plan, picked ideas, frozen copy,
 attachments, kept script lines or adopted cuts only, and leaks. The new feedback contains the
 chosen material, instructions and attachments, with a recovery copy in `history/planning/`. A
 full film saved through `compose` can name that production `feedbackId`. Its media history then
@@ -195,7 +234,7 @@ after a split or retime. The response identifies resized artwork for review. The
 uses the same canvas dimensions, center coordinates and layer order as the timeline.
 
 Once a video exists it is the truth, and its storyboard may drift. To explore again,
-`POST /api/item/film-row` (`src/core/filmRow.ts`) derives a throwaway board version from the live
+`POST /api/item/film-row` derives a throwaway board version from the live
 film: one cut per scene in film order, the scene id as the cut id, the scene's seconds, the
 production plan's text, and a `still`, a JPEG of the scene at a chosen frame pinned under
 `history/compositions/assets/` with the scene id, composition revision, scene digest and time it
@@ -216,11 +255,11 @@ leaves the rows on their storyboards.
 A storyboard revision may also return `alternatives`, two to four complete change sets for the
 selected cuts. Each may carry a `title` (fallback "<source title> · n"). Each becomes a version on
 its own row stacked below the source row, or below the temporary row when the source isn't on the
-canvas (`src/core/canvasPlace.ts`); the source row keeps its version, and items pushed out of the
+canvas; the source row keeps its version, and items pushed out of the
 way keep their `rev`.
 
-Applying picked cuts back is a production request with `creative.adopt: { shots, revision }`
-(`src/core/adoption.ts`). A cut stands for the film scene with the same id. It can't be placed
+Applying picked cuts back is a production request with `creative.adopt: { shots, revision }`.
+A cut stands for the film scene with the same id. It can't be placed
 when no scene has that id (`missing`), or when its scene shares a clip with another scene the row
 has no cut for, as with a row made before a split (`pieces`). `POST /api/item/adopt/preview`
 reads the row as the board has it (`plan`, unsaved edits included, else the `base` version) and
@@ -228,7 +267,7 @@ reports the scenes the cuts replace, the cuts that can't be placed, cuts whose s
 since its still was taken, and whether the film has music or scene audio. The dialog offers the
 cuts with checkboxes, all picked; picking another subset re-requests the preview after a short
 pause, keeping the old preview while loading, and a reply for an older pick is dropped by the
-store's sequence (`adopt-store.ts`). Timing is compared on
+store's sequence. Timing is compared on
 the frame grid (`round(seconds × fps)` against the scene's frames), so an unchanged cut moves
 nothing, and every later scene whose start changes is listed even when the total length stays
 the same.
@@ -250,7 +289,7 @@ board's agent; otherwise land when the film is its production's, drop when it fa
 was superseded, undone (`decision`, restore versions, or a version it made that left the film's
 lineage), or closed without its film, and wait only while an open request has no version in
 history yet or its film hasn't arrived. Waiting while the
-board is open or an edit is in progress (`use-adopt-landing.ts`). The apply in flight for a version
+board is open or an edit is in progress. The apply in flight for a version
 comes from the request record (`runningAdopt`, an `Option`: the newest `creative.kind: "produce"`
 request with that `creative.base` and `creative.adopt` whose run is `running`, or has no run and
 waits for the board's agent (`waiting` set) while open and undecided; a copy-paste request with
@@ -270,12 +309,11 @@ and match them by scene id.
 
 With `localStorage["cutfac.timing"] = "1"` the board adds performance measures
 `cutfac:planning:flush`, `cutfac:planning:intake` and `cutfac:planning:display` (per item and
-planning revision) and `cutfac:canvas:edit`. `bun tools/planning-timing.ts --port <server>
---cdp <port> --item <id>` joins them with the request's run times into intake, model wait and
-display per request. `bun tools/long-storyboard.ts --workspace <copy> --source <item>
---cuts 36` makes a long color storyboard in a workspace copy to measure with.
+planning revision) and `cutfac:canvas:edit`. A planning-timing analysis joins them with the
+request's run times into intake, model wait and display per request; a long 36-cut color
+storyboard in a workspace copy is the measurement fixture.
 
-## Opening a video
+### Opening a video
 
 For an [editable film](compositions.md), the board can play the composition before there is an
 MP4. Each editor session belongs to a workspace, an item and its creation date. Desktop
@@ -321,14 +359,14 @@ workspace-wide changes trigger a full refresh. A change to the active compositio
 also starts a short burst of metadata checks for saves between filesystem notifications.
 Other pages can listen for workspace changes at `/api/events`. The separate item run and render routes remain available.
 
-In Electron, the editor reads the item, its saved preview and the video's byte ranges through
+In the pre-port Electron desktop shell (`electron/` at `680c47787e`), the editor reads the item, its saved preview and the video's byte ranges through
 `cutfac-playback://`. A separate Electron session sends those reads to the same workspace server
 so they can start even when all the board's HTTP/1.1 connections are busy. The handler checks
 the initiating board origin and a new ID for each server lifetime. It returns the original
 streaming response so a seek or a change of video can cancel the previous read. The workspace
 server still checks every file path. Browsers use the regular HTTP routes.
 
-## Editing by chat
+### Editing by chat
 
 Users do not edit video themselves. The item editor only says where and what; agents do the editing
 with ffmpeg and the skill.
@@ -343,13 +381,13 @@ with ffmpeg and the skill.
    (the range, re-encoded frame-accurately), and `frame.png` (the frame with the box drawn) under
    the item's `edits/<feedback id>/`. The prompt names these files, the timecodes, and the original,
    and lists the item's `sources`: folders, files, and http(s) links the user wants read, stored
-   relative when inside the workspace and absolute outside it (`src/core/sources.ts`). Nothing is
+   relative when inside the workspace and absolute outside it. Nothing is
    read when they are saved; the agent says when one is gone.
-3. **Run.** `src/core/agentRun.ts` runs `claude -p`, `codex app-server`, `opencode acp` or
+3. **Run.** The agent runner runs `claude -p`, `codex app-server`, `opencode acp` or
    `agy acp` in the workspace and streams steps over the editor's SSE connection. Claude Code,
    OpenCode and Antigravity resume the item's session. A lost OpenCode or Antigravity session
    starts fresh with bounded history from that agent only. OpenCode and Antigravity share ACP v1
-   over stdio (`acp.ts`, `acpRequests.ts`): a stored session resumes or loads as advertised,
+   over stdio: a stored session resumes or loads as advertised,
    load replay is suppressed, and only Cutfac's MCP server is passed in ACP. ACP requests may
    choose advertised model, effort and mode; an unavailable choice fails. Permission requests
    and form questions go to the board; credential fields cancel their form, and always-allow is
@@ -363,14 +401,13 @@ with ffmpeg and the skill.
    Codex uses the user's usual settings and memories. Each run starts an ephemeral thread so it
    stays out of the Codex sidebar. The prompt carries recent Codex requests, follow-ups and
    replies from the item's feedback. Older Codex thread IDs are ignored. The command
-   lines are built in `agentCommand.ts`. Claude's stream-json output is read in `claudeStream.ts`;
-   Codex is spoken to over the app-server's stdio JSON-RPC (`codexAppServer.ts`, with the messages
-   in `codexProtocol.ts`): `initialize`, `thread/start`, then `turn/start`, until
-   `turn/completed`. `runRegistry.ts` keeps one run per item. A request may name the model and
+   lines are built for each agent. Claude's stream-json output is read;
+   Codex is spoken to over the app-server's stdio JSON-RPC: `initialize`, `thread/start`, then
+   `turn/start`, until `turn/completed`. The run registry keeps one run per item. A request may name the model and
    effort (`claude --model --effort`; the thread's `model` and the turn's `effort` for Codex); left
    out, each CLI uses its own default. The agents ask the board, as they would ask in a terminal,
-   before they use a tool the user's settings don't allow (`approval.ts`): Claude through its
-   permission prompt, Codex through the app-server's approval requests (`codexApprovals.ts`).
+   before they use a tool the user's settings don't allow: Claude through its
+   permission prompt, Codex through the app-server's approval requests.
    Always allow keeps the rule the agent offers, and the workspace stays trusted for it. Codex works in its own sandbox and searches the web when
    the item has source links. Without an agent the request stays queued; the chat offers
    "Copy prompt" so any agent can pick it up.
@@ -391,7 +428,7 @@ with ffmpeg and the skill.
    outside a request and becomes an entry of its own before the next undo. Undo and redo copy a
    saved version back and update the request's verdict; they wait until no agent is on the item.
 
-## Reviewing renders
+### Reviewing renders
 
 Agents judge a render by looking at it, not at the code that made it. Before rendering, the skill
 has the agent write the item's `brief.md` and `shotlist.md` and get the user's okay. After
@@ -426,7 +463,7 @@ be made). The item's Checks tab reads it to show the user what the agent last ju
 and says so when the video changed after the review. The same tab shows whether the item's template
 is ready and the checklist renders are held to.
 
-## Templates
+### Templates
 
 A template (a format in the core) is a folder with a `format.yaml` that declares what making an item
 with it takes: Agent Skills, programs on `PATH`, and inputs chosen per item. The
@@ -438,7 +475,7 @@ an agent can read works without code here. Installing skills or programs is the 
 the user's consent; the core never downloads or installs anything. Edit requests point the agent at
 the template's README, skills and the files of the item's chosen inputs.
 
-The board can run that agent for the user (`src/core/imports.ts`, `src/core/importRun.ts`). An
+The board can run that agent for the user. An
 import is a conversation stored in `.cutfac/imports/<id>.yaml`. Antigravity can't run template or
 onboarding learn imports. Claude Code, Codex or OpenCode can be selected automatically for
 imports; only when Antigravity is the default does the user pick a supported provider explicitly,
@@ -449,33 +486,33 @@ Codex its read-only sandbox, and the workspace's MCP write tools are off. After 
 may also edit the workspace and run commands that fetch and move files, inside its sandbox and
 without credentials in their environment, and Codex gets its workspace-write sandbox with network
 access. In both phases Claude Code is kept from reading outside the workspace, credentials and
-`.env` files (`claudeImportSettings`). Codex has no such limit: its sandboxes restrict writes and,
+`.env` files. Codex has no such limit: its sandboxes restrict writes and,
 after Allow, nothing stops its shell from running what it fetched. OpenCode denies shell and external directory
 access throughout import. Allow enables workspace edits and `save_format`. Imports that require
-shell commands need another agent. Imports load only the workspace's MCP server. When a run after Allow ends, `settleInstalls` copies each new skill to the
-skill folder it is missing from (`mirrorSkills`) and records the skills and formats the import added
+shell commands need another agent. Imports load only the workspace's MCP server. When a run after Allow ends, the skill sync copies each new skill to the
+skill folder it is missing from and records the skills and formats the import added
 since Allow.
 
-## Where the UI runs
+### Where the UI runs
 
 All options share one local process (API + MCP), because agents, ffmpeg, yt-dlp, and renderers
 need the machine. Only the origin that serves the SPA differs:
 
-- **Now: localhost.** `cutfac serve` serves the SPA and API on `localhost:4317`.
+- **Pre-port: localhost.** `cutfac serve` served the SPA and API on `localhost:4317`.
 - **Later: hosted UI + local daemon.** The same SPA served from a public origin talks to the local
   daemon (`?api=http://localhost:4317`). This needs CORS for that origin, a pairing token, and
   validation of Chrome's local network access prompt and Safari's localhost policy.
-- **Desktop shell.** `electron/` wraps the same server and SPA. The server runs as a sidecar
-  (`cutfac serve --host 127.0.0.1 --web-dir <bundled web>`), compiled with `bun build --compile`
-  for the packaged app, and the window loads it. The packaged app updates itself with
-  electron-updater from cutfac.com, which redirects to short-lived links into the private bucket
-  that `bun run release` uploads to (`latest-mac.yml` plus the signed zip). The free
-  version and paid plans get the same updates, so the app sends no license key with them.
+- **Desktop shell.** The pre-port `electron/` shell wraps the same server and SPA. The server
+  runs as a sidecar bound to `127.0.0.1` and serving the bundled web directory, and the window
+  loads it. The packaged app updates itself with electron-updater from cutfac.com, which
+  redirects to short-lived links into the private bucket where release artifacts are published
+  (`latest-mac.yml` plus the signed zip). The free version and paid plans get the same updates,
+  so the app sends no license key with them.
 
 A pure in-browser version (File System Access API, ffmpeg.wasm) is out of scope: agents cannot
 reach a browser tab, which breaks bring-your-own-agent.
 
-## Open source and paid add-ons
+### Open source and paid add-ons
 
 The core stays fully usable offline and for free. Paid features are services that need a server,
 so they cannot be bypassed and do not lock local data:
@@ -491,9 +528,9 @@ daemon to show upgrade prompts. Use a merchant of record (Polar or Lemon Squeezy
 For hosted execution, use per-job isolated runners (for example Firecracker microVMs) with the
 agent staying on the user's machine and connecting through remote MCP.
 
-## Licensing notes
+### Licensing notes
 
-- The core is under AGPL-3.0 (`LICENSE`, declared in `package.json`). Planned: skills and
+- The core is under AGPL-3.0 (`LICENSE`). Planned: skills and
   templates under MIT, with their own LICENSE files once this is confirmed.
 - Remotion needs a company license for some commercial uses and hosted rendering. Keep it an
   optional starter template, not a core dependency.

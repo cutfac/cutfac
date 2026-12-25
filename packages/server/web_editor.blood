@@ -1,0 +1,196 @@
+namespace cutfac.server
+
+priv struct EdtRange {
+    start: str = ""
+    end: str = ""
+    invalid: bool = false
+}
+
+priv fn edt_playback_range(p: Vec<(str, str)>) -> EdtRange {
+    let raw_start = web_get(p, "timecode")
+    let raw_end = web_get(p, "end")
+    let start = edt_seconds(raw_start) ?? ""
+    let end = match edt_seconds(raw_end) {
+        .Some(ev) => if !start.is_empty() && edt_seconds_gt(ev, start) { ev } else { "" }
+        .None => ""
+    }
+    let invalid = (!raw_start.trim().is_empty() && start.is_empty()) || (!raw_end.trim().is_empty() && end.is_empty())
+    EdtRange { start, end, invalid }
+}
+
+/// Editor fragment for /item with tabs, media stage, playback range, checks and history.
+pub fn web_editor_view(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> str needs { std.sys.Fs } {
+    let id = web_get(p, "id")
+    if id.is_empty() {
+        return edt_missing_page(ko)
+    }
+    let .Some(dir) = edt_item_dir(ws, id) else {
+        return edt_missing_page(ko)
+    }
+    let .Some(doc) = edt_get_item(ws, id) else {
+        return edt_missing_page(ko)
+    }
+
+    let tab = edt_tab_key(web_get(p, "tab"))
+    let medias = web_media(ws, id)
+    let selected = edt_pick_media(medias, web_get(p, "media"))
+    let range = edt_playback_range(p)
+
+    let out = std.bytes.Bytes.with_capacity(10240)
+    out.push_str(EDT_CSS)
+    out.push_str("<div class=\"stack\">")
+
+    out.push_str("<header class=\"spread\"><div class=\"stack\"><p class=\"muted\"><a href=\"")
+    out.push_str(web_h(web_url("/", "", ko)))
+    out.push_str("\">← ")
+    out.push_str(web_h(web_t(ko, "Videos", "영상")))
+    out.push_str("</a></p><h1>")
+    out.push_str(web_h(doc.title))
+    out.push_str("</h1><div class=\"row\"><span class=\"pill\" data-tone=\"gold\">")
+    out.push_str(web_h(edt_status_label(ko, doc.status)))
+    out.push_str("</span>")
+    if !doc.format.is_empty() {
+        out.push_str("<span class=\"pill\">")
+        out.push_str(web_h(doc.format))
+        out.push_str("</span>")
+    }
+    if !doc.updated.is_empty() {
+        out.push_str("<span class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "Updated", "수정됨")))
+        out.push_str(" ")
+        out.push_str(web_h(doc.updated))
+        out.push_str("</span>")
+    }
+    out.push_str("</div></div></header>")
+
+    out.push_str(edt_tabs_html(id, ko, tab, selected, range))
+
+    if tab == "plan" || tab == "film" {
+        out.push_str("<section class=\"stack\" aria-label=\"")
+        out.push_str(web_h(edt_tab_label(ko, tab)))
+        out.push_str("\">")
+        out.push_str(web_plan_view(ws, p, ko))
+        out.push_str("</section>")
+    } else {
+        let panel_html = edt_media_panel(ws, id, dir, doc, ko, tab, medias, selected, range)
+        let tab_html = if tab == "checks" {
+            edt_checks_tab(ws, id, dir, ko, medias, selected, range)
+        } else if tab == "history" {
+            edt_history_tab(ws, id, dir, ko, medias, selected, doc.created)
+        } else if tab == "details" {
+            web_details(ws, id, doc, ko)
+        } else {
+            web_chat_view(ws, p, ko, doc, selected)
+        }
+        out.push_str("<div class=\"editor\">")
+        out.push_str(panel_html)
+        out.push_str("<section class=\"panel stack\" aria-label=\"")
+        out.push_str(web_h(edt_tab_label(ko, tab)))
+        out.push_str("\">")
+        out.push_str(tab_html)
+        out.push_str("</section></div>")
+    }
+
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+priv const EDT_CSS: str = "<style>.edt-list{list-style:none;margin:0;padding:0;display:grid;gap:10px}.edt-plain{list-style:none;margin:0;padding:0;display:grid;gap:6px}.edt-version{display:grid;gap:8px;padding:12px;border:1px solid var(--line,#313131);border-radius:var(--r-sm,8px);background:rgba(255,255,255,.025);overflow-wrap:anywhere}.edt-version[data-current=true]{border-color:var(--gold-line,rgba(245,197,51,.5));background:var(--gold-soft,rgba(245,197,51,.08))}.edt-chips{display:flex;flex-wrap:wrap;gap:6px}.edt-chips a[aria-current=page]{border-color:var(--gold-line,rgba(245,197,51,.5));background:var(--gold-soft,rgba(245,197,51,.14));color:var(--gold-bright,#ffd84d)}.edt-range{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px}.edt-range label{display:grid;gap:4px;margin:0}.edt-range input{width:8rem}details.edt-restore{margin:0}details.edt-restore>summary{color:var(--muted,#a6a29b)}</style>"
+
+priv fn edt_item_dir(ws: cutfac.core.Workspace, id: str) -> Option<str> {
+    let .Ok(dir) = try cutfac.core.item_dir(ws, id) else { return .None }
+    .Some(dir)
+}
+
+priv fn edt_get_item(ws: cutfac.core.Workspace, id: str) -> Option<cutfac.core.ItemDoc> needs { std.sys.Fs } {
+    let .Ok(doc) = try cutfac.core.get_item(ws, id) else { return .None }
+    .Some(doc)
+}
+
+priv fn edt_tab_key(raw: str) -> str {
+    match raw {
+        "checks" => "checks"
+        "history" => "history"
+        "details" => "details"
+        "plan" => "plan"
+        "film" => "film"
+        _ => "chat"
+    }
+}
+
+priv fn edt_tab_label(ko: bool, tab: str) -> str {
+    match tab {
+        "checks" => web_t(ko, "Checks", "검사")
+        "history" => web_t(ko, "History", "기록")
+        "details" => web_t(ko, "Details", "상세")
+        "plan" => web_t(ko, "Plan", "기획")
+        "film" => web_t(ko, "Film", "필름")
+        _ => web_t(ko, "Chat", "채팅")
+    }
+}
+
+priv fn edt_status_label(ko: bool, status: str) -> str {
+    if status == "review" {
+        web_t(ko, "In review", "검토 중")
+    } else if status == "done" {
+        web_t(ko, "Done", "완료")
+    } else if status == "archived" {
+        web_t(ko, "Archived", "보관됨")
+    } else if status == "drafting" {
+        web_t(ko, "Drafting", "작성 중")
+    } else {
+        status.clone()
+    }
+}
+
+priv fn edt_tabs_html(id: str, ko: bool, active: str, media: str, range: EdtRange) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("<nav class=\"tabs\" aria-label=\"")
+    out.push_str(web_h(web_t(ko, "Editor sections", "편집 섹션")))
+    out.push_str("\">")
+    let tabs = ["chat", "checks", "history", "details", "plan", "film"]
+    for tab in tabs {
+        out.push_str(edt_tab_link(id, ko, active, tab, media, range))
+    }
+    out.push_str("</nav>")
+    out.to_str() ?? ""
+}
+
+priv fn edt_tab_link(id: str, ko: bool, active: str, key: str, media: str, range: EdtRange) -> str {
+    let href = web_h(edt_url(id, ko, key, media, range))
+    let label = web_h(edt_tab_label(ko, key))
+    if active == key {
+        "<a href=\"${href}\" aria-current=\"page\">${label}</a>"
+    } else {
+        "<a href=\"${href}\">${label}</a>"
+    }
+}
+
+priv fn edt_url(id: str, ko: bool, tab: str, media: str, range: EdtRange) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + media.len() * 3)
+    out.push_str(web_url("/item", id, ko))
+    if !tab.is_empty() {
+        out.push_str("&tab=")
+        out.push_str(web_u(tab))
+    }
+    if !media.is_empty() {
+        out.push_str("&media=")
+        out.push_str(web_u(media))
+    }
+    if !range.start.is_empty() {
+        out.push_str("&timecode=")
+        out.push_str(web_u(range.start))
+    }
+    if !range.end.is_empty() {
+        out.push_str("&end=")
+        out.push_str(web_u(range.end))
+    }
+    out.to_str() ?? "/item"
+}
+
+priv fn edt_missing_page(ko: bool) -> str {
+    let msg = web_h(web_t(ko, "This video could not be found. It may have been moved or removed.", "이 영상을 찾을 수 없습니다. 이동되었거나 삭제되었을 수 있습니다."))
+    let back = web_h(web_t(ko, "Back to videos", "영상 목록으로"))
+    let href = web_h(web_url("/", "", ko))
+    "<div class=\"narrow\"><div class=\"empty stack\"><p>${msg}</p><a class=\"button\" href=\"${href}\">${back}</a></div></div>"
+}

@@ -1,0 +1,275 @@
+namespace render_measure
+
+fn assets(c: Ctx) -> () needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let dir = "${c.root}/ws/items/film/assets"
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        _ => fail Problem { message: "Cannot create film assets" }
+    }
+    for color in ["red", "blue"] {
+        let xy = if color == "red" { "32:64" } else { "264:528" }
+        let _ = run(c, "ffmpeg", [
+            "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+            "color=$color:s=360x640:r=1:d=1,drawbox=$xy:64:48:white:fill",
+            "-frames:v", "1", "-threads", "1", "-update", "1", "$dir/$color.png",
+        ])?
+    }
+    let _ = run(c, "ffmpeg", [
+        "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+        "sine=frequency=440:sample_rate=48000:duration=4", "-c:a", "pcm_s16le", "$dir/tone.wav",
+    ])?
+}
+
+struct Evidence { cold: Film, edited: Film }
+struct Film { rgb: Vec<u8>, levels: Vec<f64> }
+
+// Check streams before frame PTS: duplicate tracks interleave their timestamps.
+priv fn encoding(rows: Vec<str>) fails { Problem } {
+    let streams = 0u64
+    let video = false
+    let audio = false
+    for line in rows {
+        if !line.starts_with("stream|") { continue }
+        streams += 1
+        let fields = line.split("|")
+        if fields.contains("codec_type=video") {
+            video = fields.contains("codec_name=h264") && fields.contains("pix_fmt=yuv420p") &&
+                fields.contains("color_range=tv") && fields.contains("color_space=bt709") &&
+                fields.contains("color_transfer=bt709") && fields.contains("color_primaries=bt709")
+        } else if fields.contains("codec_type=audio") {
+            audio = fields.contains("codec_name=aac") && fields.contains("sample_rate=48000") &&
+                fields.contains("channels=2") && fields.contains("channel_layout=stereo")
+        }
+    }
+    if streams != 2 || !video || !audio {
+        fail Problem { message: "Expected exactly one H.264 yuv420p limited BT.709 (matrix, transfer, primaries) and one AAC stereo 48kHz stream" }
+    }
+}
+
+priv fn timing(c: Ctx, path: str) needs { std.sys.Process } fails { Problem } {
+    let rows = run(c, "ffprobe", [
+        "-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-threads", "1",
+        "-read_intervals", "%+#320", "-of", "compact", "-show_entries",
+        "stream=codec_type,codec_name,pix_fmt,color_range,color_space,color_transfer,color_primaries,width,height,avg_frame_rate,start_time,duration,sample_rate,channels,channel_layout:format=duration:frame=media_type,pts_time,nb_samples",
+        path.clone(),
+    ])?
+    let lines = rows.lines()
+    encoding(lines)?
+    let video = 0u64
+    let samples = 0u64
+    let duration = false
+    for line in lines {
+        let fields = line.split("|")
+        let pts = -1.0
+        let len = -1.0
+        let n = 0u64
+        for field in fields {
+            if field.starts_with("pts_time=") { pts = std.num.parse_f64(field[9..field.len()]) ?? -1.0 }
+            if field.starts_with("duration=") { len = std.num.parse_f64(field[9..field.len()]) ?? -1.0 }
+            if field.starts_with("nb_samples=") { n = std.num.parse_u64(field[11..field.len()]) ?? 0 }
+        }
+        if line.starts_with("stream|") {
+            let v = fields.contains("codec_type=video") && fields.contains("width=360") &&
+                fields.contains("height=640") && fields.contains("avg_frame_rate=24/1") && len == 4.0
+            let a = fields.contains("codec_type=audio") && std.f64.abs(len - 4.0) <= 0.022
+            if !(v || a) || !fields.contains("start_time=0.000000") {
+                fail Problem { message: "Expected 360x640 @24 and stereo 48kHz from zero for 4s" }
+            }
+        } else if line.starts_with("format|") {
+            duration = std.f64.abs(len - 4.0) <= 0.022
+        } else if fields.contains("media_type=video") {
+            if !(std.f64.abs(pts - video.to_f64() / 24.0) <= 0.000002) {
+                fail Problem { message: "Incorrect video PTS at frame $video" }
+            }
+            video += 1
+        } else if fields.contains("media_type=audio") {
+            if n == 0 || n > 4096 || !(std.f64.abs(pts - samples.to_f64() / 48000.0) <= 0.000022) {
+                fail Problem { message: "Discontinuous audio at sample $samples" }
+            }
+            samples += n
+        }
+    }
+    if !duration || video != 96 || samples < 191000 || samples > 193024 {
+        fail Problem { message: "Wrong 4s timeline: $video frames, $samples samples" }
+    }
+}
+
+// Goertzel at 440 Hz (2 cos(2π·440/48000)); require >=90% of power in that
+// bin per channel per quarter second. Allow one AAC packet of end padding/trim.
+priv fn tone(pcm: Vec<u8>) -> Vec<f64> fails { Problem } {
+    if pcm.len() % 4 != 0 || pcm.len() < 191000 * 4 || pcm.len() > 193024 * 4 {
+        fail Problem { message: "Unexpected decoded stereo PCM duration" }
+    }
+    let levels: Vec<f64> = []
+    let k = 1.9966836332280566
+    for block in 0u64..32 {
+        let start = block / 2 * 12000
+        let count = std.num.min(12000u64, pcm.len() / 4 - start)
+        let power = 0.0
+        let p = 0.0
+        let q = 0.0
+        for i in start..start + count {
+            let off = i * 4 + block % 2 * 2
+            let s = pcm[off].to_i64() + 256 * pcm[off + 1].to_i64()
+            if s >= 32768 { s -= 65536 }
+            let x = s.to_f64() / 32768.0
+            power += x * x
+            let next = x + k * p - q
+            q = p
+            p = next
+        }
+        let rms = std.f64.sqrt(power / count.to_f64())
+        if rms < 0.02 || 2.0 * (p*p + q*q - k*p*q) < 0.9 * power * count.to_f64() {
+            fail Problem { message: "Missing or impure 440Hz tone in quarter ${block / 2}, channel ${block % 2}" }
+        }
+        levels.push(rms)
+    }
+    levels
+}
+
+// Area-average 2x2 cells, retaining every frame. All coordinates below use
+// this 180x320 grid, including the 32x24 white fiducial in opposite corners.
+priv const CELLS: u64 = 180 * 320
+
+priv fn white(rgb: Vec<u8>, i: u64) -> bool {
+    rgb[i] >= 170 && rgb[i + 1] >= 170 && rgb[i + 2] >= 170
+}
+
+priv fn inspect(rgb: Vec<u8>, frame: u64, edited: bool) -> (u64, u64) fails { Problem } {
+    let red = frame < 48
+    let left = 180u64
+    let right = 0u64
+    let top = 320u64
+    let bottom = 0u64
+    let ink = 0u64
+    let bad = 0u64
+    let missed = 0u64
+    for cell in 0u64..CELLS {
+        let x = cell % 180
+        let y = cell / 180
+        let i = (frame * CELLS + cell) * 3
+        let mark = if red { x >= 16 && x < 48 && y >= 32 && y < 56 }
+                   else { x >= 132 && x < 164 && y >= 264 && y < 288 }
+        if mark {
+            if !white(rgb, i) { missed += 1 }
+        } else if red && x >= 24 && x < 156 && y >= 128 && y < 192 && white(rgb, i) {
+            ink += 1
+            left = std.num.min(left, x)
+            right = std.num.max(right, x)
+            top = std.num.min(top, y)
+            bottom = std.num.max(bottom, y)
+        } else {
+            let primary = if red { i } else { i + 2 }
+            let other = if red { i + 2 } else { i }
+            if rgb[primary] < 195 || rgb[other] > 75 || rgb[i + 1] > 75 { bad += 1 }
+        }
+    }
+    if bad > 400 || missed > 60 {
+        fail Problem { message: "Plate/marker mismatch at frame $frame ($bad cells, $missed missing)" }
+    }
+    if !red { return (0, 0) }
+    if ink < 120 || left + right < 168 || left + right > 192 ||
+        top + bottom < 300 || top + bottom > 340 || bottom - top < 14 || bottom - top > 36 {
+        fail Problem { message: "Missing or displaced caption at frame $frame ($ink cells)" }
+    }
+    let width = right - left + 1
+    // A larger solid patch or outline is not a text edit: require separated
+    // glyphs. Allow tight kerning of the diagonal strokes in WAVE.
+    let runs = 0u64
+    let prev = false
+    for x in left..right + 1 {
+        let occupied = false
+        for y in top..bottom + 1 {
+            if white(rgb, (frame * CELLS + y * 180 + x) * 3) { occupied = true }
+        }
+        if occupied && !prev { runs += 1 }
+        prev = occupied
+    }
+    if (edited && (width < 60 || width > 120)) || (!edited && (width < 22 || width > 48)) ||
+        runs < 2 || runs > 4 || (!edited && runs != 2) || ink * 10 > 8 * width * (bottom - top + 1) {
+        fail Problem { message: "Unexpected caption mask at frame $frame: width=$width, cells=$ink" }
+    }
+    (width, ink)
+}
+
+priv fn decode(c: Ctx, path: str) -> Film needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    timing(c, path)?
+    let _ = run(c, "ffmpeg", [
+        "-nostdin", "-v", "error", "-xerror", "-y", "-protocol_whitelist", "file",
+        "-threads", "1", "-filter_threads", "1", "-f", "mov", "-i", path.clone(),
+        "-map", "0:v:0", "-fps_mode", "passthrough", "-frames:v", "97", "-threads", "1",
+        "-vf", "scale=180:320:flags=area", "-pix_fmt", "rgb24", "-f", "rawvideo", "${c.root}/frames.rgb",
+        "-map", "0:a:0", "-t", "4.1", "-f", "s16le", "${c.root}/audio.pcm",
+    ])?
+    let rgb = std.sys.Fs.read("${c.root}/frames.rgb") ?? []
+    if rgb.len() != 96 * CELLS * 3 { fail Problem { message: "Expected 96 decoded frames" } }
+    Film { rgb, levels: tone(std.sys.Fs.read("${c.root}/audio.pcm") ?? [])? }
+}
+
+// Per frame: mean channel error <=5, at most 100 cells changing by >40
+// in any channel. For a deliberate edit exclude only the caption rectangle;
+// across arms also require white caption mask intersection/union >= 70%.
+priv fn compare_media(a: Film, b: Film, stage: str, edit: bool) -> () fails { Problem } {
+    for j in 0u64..32 {
+        if std.f64.abs(a.levels[j] - b.levels[j]) > a.levels[j] * 0.12 {
+            fail Problem { message: "$stage: Audio level mismatch in quarter ${j / 2}" }
+        }
+    }
+    for f in 0u64..96 {
+        let sum = 0i64
+        let changed = 0u64
+        let both = 0u64
+        let either = 0u64
+        for cell in 0u64..CELLS {
+            let i = (f * CELLS + cell) * 3
+            if f < 48 && cell % 180 >= 24 && cell % 180 < 156 && cell / 180 >= 128 && cell / 180 < 192 {
+                let one = white(a.rgb, i)
+                let two = white(b.rgb, i)
+                if one && two { both += 1 }
+                if one || two { either += 1 }
+                if edit { continue }
+            }
+            let large = false
+            for j in i..i + 3 {
+                let d = a.rgb[j].to_i64() - b.rgb[j].to_i64()
+                if d < -40 || d > 40 { large = true }
+                sum += if d < 0 { -d } else { d }
+            }
+            if large { changed += 1 }
+        }
+        let cells = if edit && f < 48 { CELLS - 132 * 64 } else { CELLS }
+        if changed > 100 || sum > cells.to_i64() * 15 || (!edit && both * 10 < either * 7) {
+            fail Problem { message: "$stage: Frame $f mismatch: $changed changed cells, caption overlap $both/$either" }
+        }
+    }
+}
+
+fn verify(c: Ctx) -> Evidence needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let stage = "cold"
+    let evidence = try {
+        let cold = decode(c, "${c.root}/cold.mp4")?
+        stage = "edited"
+        let edited = decode(c, "${c.root}/ws/items/film/master.mp4")?
+        for f in 0u64..96 {
+            stage = "cold"
+            let (w, n) = inspect(cold.rgb, f, false)?
+            stage = "edited"
+            let (v, m) = inspect(edited.rgb, f, true)?
+            if f < 48 && (v < w + 24 || m * 2 < n * 3) {
+                stage = "locality"
+                fail Problem { message: "No material HI to WAVE edit at frame $f" }
+            }
+            if f == 0 { std.sys.Stdio.eprintln("Caption width (2px cells) $w -> $v, white cells $n -> $m") }
+        }
+        Evidence { cold, edited }
+    } catch {
+        Problem { message } => fail Problem { message: "$stage: $message" }
+    }
+    compare_media(evidence.cold, evidence.edited, "locality", true)?
+    std.sys.Stdio.eprintln("Both 360x640 @24, red 48 + blue 48 marked frames, stereo 440Hz/4s; first RMS ${evidence.cold.levels[0]} -> ${evidence.edited.levels[0]}")
+    evidence
+}
+
+fn parity(a: Evidence, b: Evidence) -> () fails { Problem } {
+    compare_media(a.cold, b.cold, "cold", false)?
+    compare_media(a.edited, b.edited, "edited", false)?
+}

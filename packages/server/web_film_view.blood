@@ -1,0 +1,374 @@
+namespace cutfac.server
+
+// Film creation, summary, timeline and editing forms.
+
+priv fn wp_create_form_html(book: WpBook, id: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let .Some(board) = wp_working_board(book) else {
+        let plan_url = web_h(wp_tab_url(id, "plan", ko))
+        out.push_str("<div class=\"empty stack\"><h2>")
+        out.push_str(web_h(web_t(ko, "No film yet", "아직 필름이 없어요")))
+        out.push_str("</h2><p>")
+        out.push_str(web_h(web_t(ko, "Create a storyboard version first. A film is built from its cuts.", "먼저 스토리보드 버전을 만드세요. 스토리보드 컷으로 필름을 만듭니다.")))
+        out.push_str("</p><a class=\"button\" href=\"")
+        out.push_str(plan_url)
+        out.push_str("\">")
+        out.push_str(web_h(web_t(ko, "Open Plan to start a storyboard", "기획에서 스토리보드 시작하기")))
+        out.push_str("</a></div>")
+        return out.to_str() ?? ""
+    }
+    out.push_str("<div class=\"panel stack\"><div class=\"spread\"><h2>")
+    out.push_str(web_h(web_t(ko, "Create the editable film", "편집 가능한 필름 만들기")))
+    out.push_str("</h2><span class=\"pill\">")
+    out.push_str(web_h(web_t(ko, "${WP_WIDTH}×${WP_HEIGHT} · ${WP_FPS} fps", "${WP_WIDTH}×${WP_HEIGHT} · ${WP_FPS} fps")))
+    out.push_str("</span></div><p class=\"muted\">")
+    out.push_str(web_h(web_t(ko, "Builds one scene per storyboard cut with the cut length in seconds. Each cut's line (or its visual description when there is no line) becomes a real text caption. The output file gets a free name so existing media is never overwritten. You can then split, trim, delete ranges, undo or redo, and render.", "스토리보드 컷마다 장면 하나를 만들고 컷 길이를 초 단위로 반영합니다. 각 컷의 대사(대사가 없으면 비주얼 설명)가 실제 텍스트 캡션이 됩니다. 출력 파일은 기존 미디어를 덮어쓰지 않도록 비어 있는 이름을 씁니다. 만든 뒤 나누기, 자르기, 구간 삭제, 실행 취소/다시 실행, 렌더링을 할 수 있어요.")))
+    out.push_str("</p>")
+    let list: Vec<u64> = []
+    let i: u64 = 0
+    while i < book.versions.len() {
+        if book.versions[i].kind == "board" && !book.versions[i].shots.is_empty() {
+            list.push(i)
+        }
+        i += 1
+    }
+    if list.is_empty() {
+        let plan_url = web_h(wp_tab_url(id, "plan", ko))
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "No storyboard with cuts is available yet.", "컷이 있는 스토리보드가 아직 없습니다.")))
+        out.push_str(" <a href=\"")
+        out.push_str(plan_url)
+        out.push_str("\">")
+        out.push_str(web_h(web_t(ko, "Open Plan", "기획 열기")))
+        out.push_str("</a></p></div>")
+        return out.to_str() ?? ""
+    }
+    wp_open_form(mut out, "wp-inline", "compose", "create", ko, id, book.revision)
+    out.push_str("<div class=\"field\"><label for=\"wp-create-base\">")
+    out.push_str(web_h(web_t(ko, "Storyboard version", "스토리보드 버전")))
+    out.push_str("</label><select id=\"wp-create-base\" name=\"base\">")
+    let b: u64 = 0
+    while b < list.len() {
+        let v = book.versions[list[b]]
+        out.push_str("<option value=\"")
+        out.push_str(web_h(v.id))
+        out.push_str("\"")
+        if v.active || v.id == book.current || (b == 0 && !book.current.is_empty() && v.id == board.id) {
+            out.push_str(" selected")
+        }
+        out.push_str(">")
+        if v.title.is_empty() {
+            out.push_str(web_h(v.id))
+        } else {
+            out.push_str(web_h("${v.title} (${v.id})"))
+        }
+        out.push_str(" · ${v.shots.len()} ")
+        out.push_str(web_h(web_t(ko, "cuts", "컷")))
+        out.push_str("</option>")
+        b += 1
+    }
+    out.push_str("</select></div><button class=\"primary\" type=\"submit\">")
+    out.push_str(web_h(web_t(ko, "Create film from storyboard", "스토리보드로 필름 만들기")))
+    out.push_str("</button></form></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wp_film_summary_html(film: WpFilm, dir: str, has_master: bool, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("<div class=\"panel stack\"><div class=\"spread\"><div class=\"row\"><h2 class=\"wp-nowrap\">")
+    if film.output.is_empty() {
+        out.push_str(web_h(web_t(ko, "Film", "필름")))
+    } else {
+        out.push_str(web_h(film.output))
+    }
+    out.push_str("</h2>")
+    if film.published {
+        out.push_str("<span class=\"pill ok\">")
+        out.push_str(web_h(web_t(ko, "Master rendered", "마스터 렌더됨")))
+        out.push_str("</span>")
+    } else {
+        out.push_str("<span class=\"pill warn\">")
+        out.push_str(web_h(web_t(ko, "Draft · not rendered yet", "초안 · 아직 렌더되지 않음")))
+        out.push_str("</span>")
+    }
+    out.push_str("</div></div><div class=\"row\"><span class=\"pill\">${film.width}×${film.height}</span><span class=\"pill\">")
+    out.push_str(web_h(wp_fps_text(film.fps_num, film.fps_den)))
+    out.push_str(" fps</span><span class=\"pill\">${film.total_frames} ")
+    out.push_str(web_h(web_t(ko, "frames", "프레임")))
+    out.push_str("</span><span class=\"pill\">")
+    out.push_str(web_h(wp_secs(film.total_frames.to_f64() / film.fps)))
+    out.push_str("s</span><span class=\"pill\">${film.scenes.len()} ")
+    out.push_str(web_h(web_t(ko, "shots", "컷")))
+    out.push_str("</span></div>")
+    if film.published && has_master && wp_plain_file_ok(film.output) && !dir.is_empty() {
+        let url = web_file("${dir}/${film.output}")
+        if !url.is_empty() {
+            out.push_str("<figure class=\"stage\"><video controls preload=\"metadata\" playsinline aria-label=\"")
+            out.push_str(web_h(web_t(ko, "Rendered film preview", "렌더된 필름 미리 보기")))
+            out.push_str("\" src=\"")
+            out.push_str(web_h(url))
+            out.push_str("\"></video><figcaption>")
+            out.push_str(web_h(film.output))
+            out.push_str("</figcaption></figure>")
+        }
+    }
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+priv fn wp_film_timeline_html(film: WpFilm, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("<section class=\"wp-sec\" aria-labelledby=\"wp-timeline-h\"><h2 id=\"wp-timeline-h\">")
+    out.push_str(web_h(web_t(ko, "Shots and timeline", "컷과 타임라인")))
+    out.push_str("</h2><div class=\"wp-track\" role=\"list\" aria-label=\"")
+    out.push_str(web_h(web_t(ko, "Film timeline", "필름 타임라인")))
+    out.push_str("\">")
+    let i: u64 = 0
+    while i < film.scenes.len() {
+        let sc = film.scenes[i]
+        let grow = if sc.frames < 1 { 1 } else { sc.frames }
+        let color = wp_valid_color(sc.background, "#3a3a3a")
+        out.push_str("<div class=\"wp-seg\" role=\"listitem\" style=\"flex:${grow} 1 0;border-left-color:${color}\">")
+        out.push_str("<span class=\"wp-seg-id\" title=\"")
+        out.push_str(web_h(sc.id))
+        out.push_str("\">#${i + 1} ")
+        out.push_str(web_h(sc.id))
+        out.push_str("</span><span class=\"wp-seg-meta\">${sc.frames} f · ")
+        out.push_str(web_h(wp_secs(sc.frames.to_f64() / film.fps)))
+        out.push_str("s</span>")
+        out.push_str("</div>")
+        i += 1
+    }
+    out.push_str("</div><ol class=\"wp-shots\">")
+    let j: u64 = 0
+    while j < film.scenes.len() {
+        let sc = film.scenes[j]
+        let color = wp_valid_color(sc.background, "#3a3a3a")
+        out.push_str("<li class=\"wp-shot\"><div class=\"wp-shot-head\"><strong>#${j + 1} ")
+        out.push_str(web_h(sc.id))
+        out.push_str("</strong><span class=\"pill\">${sc.frames} f</span></div>")
+        out.push_str("<p class=\"wp-shot-meta\">")
+        out.push_str(web_h(web_t(ko, "Film frames", "필름 프레임")))
+        out.push_str(" ${sc.start}–${sc.end} · ")
+        out.push_str(web_h(wp_secs(sc.start.to_f64() / film.fps)))
+        out.push_str("–")
+        out.push_str(web_h(wp_secs(sc.end.to_f64() / film.fps)))
+        out.push_str("s</p><div class=\"row\"><span class=\"pill\"><span aria-hidden=\"true\" style=\"display:inline-block;width:9px;height:9px;border-radius:50%;background:${color}\"></span>")
+        out.push_str(web_h(sc.background))
+        out.push_str("</span><span class=\"pill\">${sc.layers} ")
+        out.push_str(web_h(web_t(ko, "layers", "레이어")))
+        out.push_str("</span>")
+        if !sc.source.is_empty() {
+            out.push_str("<span class=\"pill wp-nowrap\" title=\"")
+            out.push_str(web_h(sc.source))
+            out.push_str("\">")
+            out.push_str(web_h(sc.source))
+            out.push_str("</span>")
+        }
+        out.push_str("</div></li>")
+        j += 1
+    }
+    out.push_str("</ol></section>")
+    out.to_str() ?? ""
+}
+
+priv fn wp_film_edit_html(film: WpFilm, id: str, p: Vec<(str, str)>, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(6144)
+    let total = film.total_frames
+    let prefill = wp_edit_prefill(film, p)
+    out.push_str("<section class=\"wp-sec\" aria-labelledby=\"wp-edit-h\"><h2 id=\"wp-edit-h\">")
+    out.push_str(web_h(web_t(ko, "Edit film", "필름 편집")))
+    out.push_str("</h2><div class=\"wp-edit-grid\">")
+
+    // Split form
+    out.push_str("<div class=\"wp-edit-card\"><h3>")
+    out.push_str(web_h(web_t(ko, "Split a shot", "컷 나누기")))
+    out.push_str("</h3>")
+    if total <= 1 {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "A film needs at least two frames to split.", "나누려면 필름에 프레임이 두 개 이상 있어야 합니다.")))
+        out.push_str("</p>")
+    } else {
+        let at_default = total / 2
+        if prefill.0 is .Some(pf) && pf >= 1 && pf < total {
+            at_default = pf
+        }
+        let frame_raw = web_get(p, "frame")
+        if wp_parse_u64(frame_raw.trim()) is .Some(fv) && fv >= 1 && fv < total {
+            at_default = fv
+        }
+        wp_open_form(mut out, "stack", "compose", "split", ko, id, film.revision)
+        out.push_str("<div class=\"field\"><label for=\"wp-split-at\">")
+        out.push_str(web_h(web_t(ko, "Split at frame", "나눌 프레임")))
+        out.push_str("</label><input id=\"wp-split-at\" name=\"at\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"${total - 1}\" step=\"1\" value=\"${at_default}\" required><span class=\"help\">")
+        out.push_str(web_h(web_t(ko, "A new shot starts at this frame; the current shot keeps the frames before it.", "이 프레임에서 새 컷이 시작되고, 앞부분은 원래 컷에 남습니다.")))
+        out.push_str("</span></div><div><button class=\"button\" type=\"submit\">")
+        out.push_str(web_h(web_t(ko, "Split", "나누기")))
+        out.push_str("</button></div></form>")
+    }
+    out.push_str("</div>")
+
+    // Range forms
+    out.push_str("<div class=\"wp-edit-card\"><h3>")
+    out.push_str(web_h(web_t(ko, "Edit a range", "구간 편집")))
+    out.push_str("</h3>")
+    if total <= 1 {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "A film needs at least two frames for a range edit.", "구간 편집에는 프레임이 두 개 이상 필요합니다.")))
+        out.push_str("</p>")
+    } else {
+        let from_default: u64 = 0
+        let until_default = total
+        let from_explicit = false
+        let until_explicit = false
+        let from_raw = web_get(p, "from")
+        let until_raw = web_get(p, "until")
+        if wp_parse_u64(from_raw.trim()) is .Some(fv) && fv < total {
+            from_default = fv
+            from_explicit = true
+        }
+        if wp_parse_u64(until_raw.trim()) is .Some(uv) && uv > 0 && uv <= total {
+            until_default = uv
+            until_explicit = true
+        }
+        if !from_explicit {
+            if prefill.0 is .Some(pf) && pf < total {
+                from_default = pf
+            }
+        }
+        if !until_explicit {
+            if prefill.1 is .Some(pu) && pu > from_default && pu <= total {
+                until_default = pu
+            }
+        }
+        if until_default <= from_default {
+            from_default = 0
+            until_default = total
+        }
+        wp_open_form(mut out, "stack", "compose", "", ko, id, film.revision)
+        out.push_str("<div class=\"wp-fields\"><div class=\"field\"><label for=\"wp-range-from\">")
+        out.push_str(web_h(web_t(ko, "From frame", "시작 프레임")))
+        out.push_str("</label><input id=\"wp-range-from\" name=\"from\" type=\"number\" inputmode=\"numeric\" min=\"0\" max=\"${total - 1}\" step=\"1\" value=\"${from_default}\" required></div>")
+        out.push_str("<div class=\"field\"><label for=\"wp-range-until\">")
+        out.push_str(web_h(web_t(ko, "Until frame (exclusive)", "끝 프레임(미포함)")))
+        out.push_str("</label><input id=\"wp-range-until\" name=\"until\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"${total}\" step=\"1\" value=\"${until_default}\" required></div></div>")
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "The range includes the first frame and excludes the last. It must leave at least one frame.", "구간은 시작 프레임을 포함하고 끝 프레임은 포함하지 않습니다. 최소 한 프레임은 남아야 합니다.")))
+        out.push_str("</p><div class=\"wp-inline\"><button class=\"button\" type=\"submit\" name=\"op\" value=\"trim\">")
+        out.push_str(web_h(web_t(ko, "Keep only this range", "이 구간만 남기기")))
+        out.push_str("</button><button class=\"button danger\" type=\"submit\" name=\"op\" value=\"delete\">")
+        out.push_str(web_h(web_t(ko, "Delete this range", "이 구간 삭제")))
+        out.push_str("</button></div></form>")
+    }
+    out.push_str("</div>")
+
+    // Undo / redo
+    out.push_str("<div class=\"wp-edit-card\"><h3>")
+    out.push_str(web_h(web_t(ko, "Undo and redo", "실행 취소와 다시 실행")))
+    out.push_str("</h3><p class=\"muted\">")
+    out.push_str(web_h(web_t(ko, "Undo and redo move through saved film versions without changing the media library.", "실행 취소와 다시 실행은 미디어 보관함을 바꾸지 않고 저장된 필름 버전 사이를 이동합니다.")))
+    out.push_str("</p><div class=\"wp-inline\">")
+    wp_open_form(mut out, "", "compose", "undo", ko, id, film.revision)
+    out.push_str("<button class=\"button\" type=\"submit\">")
+    out.push_str(web_h(web_t(ko, "Undo", "실행 취소")))
+    out.push_str("</button></form>")
+    wp_open_form(mut out, "", "compose", "redo", ko, id, film.revision)
+    out.push_str("<button class=\"button\" type=\"submit\">")
+    out.push_str(web_h(web_t(ko, "Redo", "다시 실행")))
+    out.push_str("</button></form></div></div>")
+
+    // Direct revision-checked caption text edits for existing text layers.
+    let cap_card = false
+    let cs: u64 = 0
+    while cs < film.scenes.len() {
+        let sc = film.scenes[cs]
+        if !sc.captions.is_empty() {
+            if !cap_card {
+                out.push_str("<div class=\"wp-edit-card\"><h3>")
+                out.push_str(web_h(web_t(ko, "Edit caption text", "캡션 내용 편집")))
+                out.push_str("</h3><p class=\"muted\">")
+                out.push_str(web_h(web_t(ko, "Updates the text of an existing caption layer. The film revision is checked before saving.", "기존 캡션 레이어의 텍스트를 바꿉니다. 저장 전에 필름 버전을 확인합니다.")))
+                out.push_str("</p>")
+                cap_card = true
+            }
+            let cc: u64 = 0
+            while cc < sc.captions.len() {
+                let cap = sc.captions[cc]
+                let field_id = "wp-cap-${cs}-${cc}"
+                wp_open_form(mut out, "stack", "compose", "caption", ko, id, film.revision)
+                out.push_str(web_hidden("scene", sc.id))
+                out.push_str(web_hidden("layer", cap.id))
+                out.push_str("<div class=\"field\"><label for=\"${field_id}\">")
+                let label = web_t(ko, "Scene #${cs + 1} · ${cap.id}", "${cs + 1}번 장면 · ${cap.id}")
+                out.push_str(web_h(label))
+                out.push_str("</label><textarea id=\"${field_id}\" name=\"text\" maxlength=\"600\" required>")
+                out.push_str(web_h(cap.text))
+                out.push_str("</textarea></div><div><button class=\"button\" type=\"submit\">")
+                out.push_str(web_h(web_t(ko, "Save caption", "캡션 저장")))
+                out.push_str("</button></div></form>")
+                cc += 1
+            }
+        }
+        cs += 1
+    }
+    if cap_card {
+        out.push_str("</div>")
+    }
+    out.push_str("</div></section>")
+    out.to_str() ?? ""
+}
+
+priv fn wp_film_tab(ws: cutfac.core.Workspace, id: str, p: Vec<(str, str)>, ko: bool) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(24576)
+    out.push_str(wp_style())
+    let .Some(root) = wp_comp_read(ws, id) else {
+        out.push_str("<div class=\"empty stack\"><h2>")
+        out.push_str(web_h(web_t(ko, "The film could not be read", "필름을 읽지 못했어요")))
+        out.push_str("</h2><p>")
+        out.push_str(web_h(web_t(ko, "Nothing was overwritten. Check composition.json or try again after the film is repaired.", "아무것도 덮어쓰지 않았어요. composition.json을 확인하거나 필름을 복구한 뒤 다시 시도하세요.")))
+        out.push_str("</p></div>")
+        return out.to_str() ?? ""
+    }
+    let film = wp_film_from(root)
+    if !film.exists {
+        let book = wp_read_book(ws, id)
+        match book {
+            .Some(b) => out.push_str(wp_create_form_html(b, id, ko)),
+            .None => {
+                out.push_str("<div class=\"empty stack\"><p>")
+                out.push_str(web_h(web_t(ko, "The plan could not be read, so no film can be created yet.", "기획을 읽지 못해 아직 필름을 만들 수 없습니다.")))
+                out.push_str("</p></div>")
+            }
+        }
+        return out.to_str() ?? ""
+    }
+    let dir = wp_item_dir(ws, id)
+
+    // Render completion notice: verified against the actual current revision artifact on disk.
+    let rendered = web_get(p, "rendered")
+    let verified = wp_rendered_ok(ws, id, dir, film, rendered)
+    if verified {
+        let url = web_file("${dir}/${rendered}")
+        if !url.is_empty() {
+            out.push_str("<div class=\"wp-notice ok\" role=\"status\">")
+            out.push_str(web_h(web_t(ko, "Render finished:", "렌더 완료:")))
+            out.push_str(" <a href=\"")
+            out.push_str(web_h(url))
+            out.push_str("\" download=\"")
+            out.push_str(web_h("rendered.mp4"))
+            out.push_str("\">")
+            out.push_str(web_h(rendered))
+            out.push_str("</a></div>")
+        }
+    }
+
+    let has_master = film.published && wp_plain_file_ok(film.output) && !film.revision.is_empty() &&
+        (if rendered == film.output { verified } else { cutfac.core.film_rev_is_published(ws, id, film.revision, film.output) })
+    out.push_str(wp_film_summary_html(film, dir, has_master, ko))
+    out.push_str(wp_film_timeline_html(film, ko))
+    out.push_str(wp_film_edit_html(film, id, p, ko))
+    let book = wp_read_book(ws, id)
+    out.push_str(wp_adoption_html(ws, book, film, id, p, ko))
+    out.push_str(wp_render_html(film, id, ko))
+    out.to_str() ?? ""
+}

@@ -1,0 +1,2392 @@
+namespace cutfac.acceptance.process
+
+// Standalone observable process-integration gate for Cutfac.
+// Usage: blood run tools/acceptance/process.blood -- /abs/path/to/cutfac
+//
+// It drives the supplied executable as a real child process over its CLI, stdio MCP, and
+// localhost HTTP API, using only isolated temp workspaces and a sanitized allowlist env.
+// It runs three suites against the supplied executable without flavor skipping:
+//   1. the 680c47787e legacy-v1 fixture contract through the API/MCP surfaces;
+//   2. the 680c47787e MCP tool/update-revision contract and stale-comment restart gate;
+//   3. CLI --help/init --no-connect isolation and HTTP host/path guard probes.
+// Only two flavor conventions differ: legacy MCP exits 130 on EOF (modern exits 0), and the
+// server announces readiness on stdout for the legacy sidecar vs stderr for modern builds.
+// Every child runs in an isolated TempDir with a sanitized env allowlist (including
+// CUTFAC_DESKTOP_DATA under the TempDir); no process is killed by bare PID.
+
+const PATH_ENV: str = "/usr/bin:/bin"
+const COMMAND_TIMEOUT_NS: u64 = 15_000_000_000u64
+const MCP_TIMEOUT_NS: u64 = 20_000_000_000u64
+const READY_TIMEOUT_NS: u64 = 20_000_000_000u64
+const HTTP_TIMEOUT_NS: u64 = 10_000_000_000u64
+const HTTP_MAX_RESPONSE_BYTES: u64 = 4_194_304u64
+const CLOSE_TIMEOUT_NS: u64 = 20_000_000_000u64
+
+const STUDIO_NAME: str = "Process Studio"
+const OLD_STUDIO_NAME: str = "Process Old Contract"
+const FIXTURE_STUDIO_NAME: str = "편집 검증 · Project A"
+const LAUNCH_ITEM_ID: str = "launch"
+const NESTED_ITEM_ID: str = "story/city"
+const LAUNCH_OWNER: str = "2026-12-01T12:00:00.000Z"
+const READ_FIRST_MSG: str = "Pass the item's revision: call get_item and send its revisions.item as revision, then retry."
+const STALE_ITEM_MSG: str = "This video's details changed since they were read. Read them again and retry."
+
+fn fixture_cutfac() -> str {
+    r##"name: "편집 검증 · Project A"
+paths:
+  items: items
+  formats: formats
+  learned: learned
+agent:
+  default: queue
+"##
+}
+
+fn fixture_launch_item() -> str {
+    r##"title: "한글 자막 데모"
+status: drafting
+format: scene
+inputs:
+  style: bold
+created: "2026-12-01T12:00:00.000Z"
+sources:
+  - path: references/red.mp4
+sessions:
+  claude: fixture-no-real-session
+notes: |
+  한글을 보존하고
+  Second line
+feedback:
+  - id: p01
+    at: "2026-12-01T12:00:00.000Z"
+    status: resolved
+    body: 두 장면 만들어줘
+    creative: {kind: board}
+    resolution: 완료
+  - id: change-01
+    at: "2026-12-01T12:00:10.000Z"
+    body: Please move this caption
+    status: open
+    requestKey: request-original
+    region: {x: 0.25, y: 0.25, w: 0.5, h: 0.25, at: 0.3}
+    timecode: 0
+    end: 1
+    attachments: [references/red.mp4]
+    variants: {wanted: 2, saved: []}
+"##
+}
+
+fn fixture_launch_composition() -> str {
+    r##"{
+  "version": 1,
+  "output": "[9x16] Render.mp4",
+  "width": 360,
+  "height": 640,
+  "fps": {
+    "num": 24,
+    "den": 1
+  },
+  "scenes": [
+    {
+      "id": "a",
+      "frames": 24,
+      "video": {
+        "src": "references/red.mp4"
+      },
+      "background": "#221122",
+      "layers": [
+        {
+          "id": "caption",
+          "kind": "text",
+          "size": 34,
+          "color": "#FFFFFF",
+          "x": 180,
+          "y": 280,
+          "text": "첫 장면"
+        }
+      ]
+    },
+    {
+      "id": "b",
+      "frames": 24,
+      "background": "#1739C0",
+      "layers": [
+        {
+          "kind": "box",
+          "id": "box",
+          "x": 60,
+          "y": 320,
+          "toX": 300,
+          "width": 56,
+          "height": 56,
+          "color": "#FFDD00"
+        }
+      ]
+    }
+  ]
+}"##
+}
+
+fn fixture_launch_planning() -> str {
+    r##"{
+  "version": 1,
+  "revision": 1,
+  "created": "2026-12-01T12:00:00.000Z",
+  "current": "v1",
+  "versions": [
+    {
+      "id": "v1",
+      "index": 0,
+      "feedbackId": "p01",
+      "at": "2026-12-01T12:00:00.000Z",
+      "value": {
+        "kind": "board",
+        "plan": {
+          "title": "두 장면",
+          "why": "색과 타이밍을 확인",
+          "shots": [
+            {
+              "id": "a",
+              "seconds": 1,
+              "sketch": "",
+              "visual": "Red screen",
+              "line": "첫 장면",
+              "purpose": "opening"
+            },
+            {
+              "id": "b",
+              "seconds": 1,
+              "sketch": "",
+              "visual": "Blue and gold",
+              "line": "다음 장면",
+              "purpose": "ending"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "drafts": [],
+  "canvas": {
+    "items": [
+      {
+        "kind": "row",
+        "version": "v1",
+        "id": "main",
+        "x": 32,
+        "y": 96,
+        "rev": 1
+      },
+      {
+        "kind": "note",
+        "id": "n1",
+        "x": 10,
+        "y": 700,
+        "text": "기획 메모: keep this note",
+        "rev": 1
+      }
+    ]
+  }
+}"##
+}
+
+fn fixture_city_item() -> str {
+    r##"title: "Night in Seoul"
+status: review
+format: scene
+inputs:
+  style: bold
+created: "2026-12-01T12:00:00.000Z"
+"##
+}
+
+fn old_contract_cutfac() -> str {
+    r##"name: "Process Old Contract"
+paths:
+  formats: formats
+  items: items
+  learned: learned
+agent:
+  default: queue
+"##
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small value/format helpers
+
+struct Paths {
+    base: str
+    home: str
+    tmp: str
+    exe: str
+    ws_legacy: str
+    ws_old: str
+    ws_new: str
+    desktop: str
+}
+
+fn with_desktop(p: Paths, desktop: str) -> Paths {
+    Paths {
+        base: p.base.clone(),
+        home: p.home.clone(),
+        tmp: p.tmp.clone(),
+        exe: p.exe.clone(),
+        ws_legacy: p.ws_legacy.clone(),
+        ws_old: p.ws_old.clone(),
+        ws_new: p.ws_new.clone(),
+        desktop: desktop.clone(),
+    }
+}
+
+struct Report {
+    checks: u64 = 0
+    failed: u64 = 0
+}
+
+fn clip(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max)
+    let part = s[0..end].clone()
+    "$part…"
+}
+
+fn show_ostr(o: Option<str>) -> str {
+    match o {
+        .Some(v) => "\"${clip(v, 160)}\"",
+        .None => "none".clone(),
+    }
+}
+
+fn show_ou64(o: Option<u64>) -> str {
+    match o {
+        .Some(v) => "$v",
+        .None => "none".clone(),
+    }
+}
+
+fn show_obool(o: Option<bool>) -> str {
+    match o {
+        .Some(v) => if v { "true".clone() } else { "false".clone() },
+        .None => "none".clone(),
+    }
+}
+
+fn show_f64(v: f64) -> str {
+    if v == 0.25 { "0.25".clone() } else if v == 0.3 { "0.3".clone() } else if v == 0.5 { "0.5".clone() } else if v == 0.0 { "0".clone() } else { "$v" }
+}
+
+fn check(mut r: Report, cond: bool, label: str) -> bool needs { std.sys.Stdio } {
+    r.checks += 1
+    if cond {
+        std.sys.Stdio.eprintln("ok   $label")
+        true
+    } else {
+        r.failed += 1
+        std.sys.Stdio.eprintln("FAIL $label")
+        false
+    }
+}
+
+fn check_detail(mut r: Report, cond: bool, label: str, detail: str) -> bool needs { std.sys.Stdio } {
+    r.checks += 1
+    if cond {
+        std.sys.Stdio.eprintln("ok   $label")
+        true
+    } else {
+        r.failed += 1
+        std.sys.Stdio.eprintln("FAIL $label :: ${clip(detail, 400)}")
+        false
+    }
+}
+
+fn note(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("-- $line")
+}
+
+fn path_join(base: str, rel: str) -> str {
+    if base.ends_with("/") {
+        "$base$rel"
+    } else {
+        "$base/$rel"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filesystem and hash helpers
+
+fn ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+fn exists_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn hex_of(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let hi = b >> 4
+        let lo = b & 15
+        out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+        out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn sha_of_bytes(bytes: std.Vec<u8>) -> str {
+    hex_of(std.crypto.sha256(bytes.view_of()))
+}
+
+fn sha_of_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(sha_of_bytes(bytes))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON value navigation helpers (owned dynamic values; safe for large MCP replies)
+
+fn jget(text: str, path: [str]) -> Option<std.json.Value> {
+    let cur = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        let next = try {
+            cur.get(path[i])?
+        } catch {
+            std.NotFound { .. } => return .None
+        }
+        cur = next
+        i += 1
+    }
+    .Some(cur)
+}
+
+fn jvalid(text: str) -> bool {
+    try {
+        let _ = std.json.Value.parse(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+fn jstr(text: str, path: [str]) -> Option<str> {
+    let v = jget(text, path)?
+    v.as_str()
+}
+
+fn ju64(text: str, path: [str]) -> Option<u64> {
+    let v = jget(text, path)?
+    v.as_u64()
+}
+
+fn jbool(text: str, path: [str]) -> Option<bool> {
+    let v = jget(text, path)?
+    v.as_bool()
+}
+
+fn jlen(text: str, path: [str]) -> Option<u64> {
+    let v = jget(text, path)?
+    if !v.is_array() && !v.is_object() {
+        return .None
+    }
+    .Some(v.len())
+}
+
+fn jidx(text: str, path: [str], idx: u64, tail: [str]) -> Option<std.json.Value> {
+    let base = jget(text, path)?
+    let cur = try {
+        base.at(idx)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let i: u64 = 0
+    while i < tail.len() {
+        let next = try {
+            cur.get(tail[i])?
+        } catch {
+            std.NotFound { .. } => return .None
+        }
+        cur = next
+        i += 1
+    }
+    .Some(cur)
+}
+
+fn jidx_str(text: str, path: [str], idx: u64, tail: [str]) -> Option<str> {
+    let v = jidx(text, path, idx, tail)?
+    v.as_str()
+}
+
+fn jidx_u64(text: str, path: [str], idx: u64, tail: [str]) -> Option<u64> {
+    let v = jidx(text, path, idx, tail)?
+    v.as_u64()
+}
+
+fn jidx_f64(text: str, path: [str], idx: u64, tail: [str]) -> Option<f64> {
+    let v = jidx(text, path, idx, tail)?
+    v.as_f64()
+}
+
+fn jfind(text: str, path: [str], field: str, expected: str) -> Option<std.json.Value> {
+    let arr = jget(text, path)?
+    if !arr.is_array() {
+        return .None
+    }
+    let n = arr.len()
+    let i: u64 = 0
+    while i < n {
+        let item = try {
+            arr.at(i)?
+        } catch {
+            std.NotFound { .. } => return .None
+        }
+        let have = try {
+            item.get(field)?
+        } catch {
+            std.NotFound { .. } => {
+                i += 1
+                continue
+            }
+        }
+        if have.as_str() is .Some(found) {
+            if found == expected {
+                return .Some(item)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn jfind_child_str(v: std.json.Value, key: str) -> Option<str> {
+    let child = try {
+        v.get(key)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    child.as_str()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Child environment and process helpers
+
+fn child_env(p: Paths) -> Vec<str> {
+    let home = p.home
+    let tmp = p.tmp
+    let desktop = p.desktop.clone()
+    [
+        "HOME=$home",
+        "TMPDIR=$tmp",
+        "PATH=$PATH_ENV",
+        "LANG=C",
+        "LC_ALL=C",
+        "NO_COLOR=1",
+        "CUTFAC_DESKTOP_DATA=$desktop",
+        "XDG_CONFIG_HOME=$home/.config",
+        "XDG_CACHE_HOME=$home/.cache",
+        "XDG_DATA_HOME=$home/.local/share",
+        "XDG_STATE_HOME=$home/.local/state",
+    ]
+}
+
+fn exit_code_of(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -number.to_i64(),
+        .Unknown => -999,
+    }
+}
+
+fn exit_show(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "code($code)".clone(),
+        .Signal { number } => "signal($number)".clone(),
+        .Unknown => "unknown".clone(),
+    }
+}
+
+fn run_cli(p: Paths, args: Vec<str>, cwd: str) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.Command {
+        program: p.exe.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .Some(child_env(p)),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: COMMAND_TIMEOUT_NS,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    close_bounded(child)
+}
+
+fn spawn_long(p: Paths, args: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: p.exe.clone(),
+        args: args.clone(),
+        cwd: p.base.clone(),
+        env: .Some(child_env(p)),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+    }
+    try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+fn free_port() -> Option<u16> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => 0u16
+    }
+    std.sys.Net.close_quiet(move listener)
+    if port == 0u16 {
+        .None
+    } else {
+        .Some(port)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Localhost HTTP server lifecycle and HTTP/1.1 client
+
+struct Server {
+    child: std.sys.IoChild
+    port: u16
+}
+
+struct HttpResp {
+    ok: bool = false
+    status: u16 = 0
+    body: str = ""
+    content_type: str = ""
+    detail: str = ""
+}
+
+priv enum RecvStep {
+    Got { n: u64 }
+    Again
+    Fail
+}
+
+fn find_sub(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn header_value(head: str, name: str) -> Option<str> {
+    let lines = head.split("\n")
+    let want = ascii_lower(name)
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let colon = std.text.find(line, ":") ?? line.len()
+            if colon < line.len() {
+                let key = ascii_lower(line[0..colon].trim())
+                if key == want {
+                    return .Some(line[(colon + 1)..line.len()].trim().clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn content_length_of(head: str) -> Option<u64> {
+    let raw = header_value(head, "content-length")?
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+fn recv_step(fd: std.os.Fd, mut chunk: std.bytes.Bytes) -> RecvStep needs { std.sys.Net } {
+    try {
+        .Got { n: std.sys.Net.recv_upto(fd, mut chunk, 8192u64)? }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.WouldBlock { .Again } else { .Fail }
+    }
+}
+
+fn http_request(
+    port: u16,
+    method: str,
+    target: str,
+    host_header: str,
+    body_text: str,
+) -> HttpResp needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    } catch {
+        std.sys.IoError { kind, .. } => return HttpResp { detail: "connect failed: ${kind.message()}" }
+    }
+    let req = std.bytes.Bytes.with_capacity(256 + body_text.len())
+    req.push_str("$method $target HTTP/1.1\r\n")
+    req.push_str("Host: $host_header\r\n")
+    req.push_str("Connection: close\r\n")
+    if body_text.len() > 0 {
+        req.push_str("Content-Type: application/json\r\n")
+        req.push_str("Content-Length: ${body_text.len()}\r\n")
+    }
+    req.push_str("\r\n")
+    if body_text.len() > 0 {
+        req.push_str(body_text)
+    }
+    let request_text = req.to_str() ?? ""
+    if request_text.is_empty() {
+        std.sys.Net.close_quiet(move fd)
+        return HttpResp { detail: "request encoding failed" }
+    }
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str(request_text))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return HttpResp { detail: "send failed: ${kind.message()}" }
+        }
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        return HttpResp { detail: "nonblocking failed" }
+    }
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return HttpResp { detail: "poll open failed" }
+        }
+    }
+    let registered = try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !registered {
+        let _ = try { std.sys.Poll.close(mut poll)? } catch { std.sys.IoError { .. } => () }
+        std.sys.Net.close_quiet(move fd)
+        return HttpResp { detail: "poll register failed" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let ready = Vec.with_capacity(1)
+    let deadline = std.sys.Clock.now() + HTTP_TIMEOUT_NS
+    let done = false
+    let failed = false
+    let fail_reason = ""
+    while !done && !failed {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            failed = true
+            fail_reason = "response timeout"
+            break
+        }
+        let nready = try {
+            std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now))?
+        } catch {
+            std.sys.IoError { .. } => {
+                failed = true
+                fail_reason = "poll wait failed"
+                break
+            }
+        }
+        if nready == 0 {
+            continue
+        }
+        let more = true
+        while more && !done && !failed {
+            if std.sys.Clock.now() >= deadline {
+                failed = true
+                fail_reason = "response timeout"
+                break
+            }
+            let chunk = std.bytes.Bytes.with_capacity(8192)
+            match recv_step(fd, mut chunk) {
+                .Got { n } => {
+                    if n == 0 {
+                        done = true
+                        more = false
+                    } else if buf.len() + chunk.len() > HTTP_MAX_RESPONSE_BYTES {
+                        failed = true
+                        fail_reason = "response exceeds byte limit"
+                    } else {
+                        buf.push_bytes(chunk.view_of())
+                        let text = buf.to_str() ?? ""
+                        if find_sub(text, "\r\n\r\n") is .Some(he) {
+                            let head = text[0..he].clone()
+                            if content_length_of(head) is .Some(want) {
+                                let have = text.len() - (he + 4)
+                                if have >= want {
+                                    done = true
+                                    more = false
+                                }
+                            }
+                        }
+                    }
+                }
+                .Again => {
+                    more = false
+                }
+                .Fail => {
+                    failed = true
+                    fail_reason = "recv failed"
+                    more = false
+                }
+            }
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poll)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Net.close_quiet(move fd)
+    if failed {
+        return HttpResp { detail: fail_reason }
+    }
+    let text = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => return HttpResp { detail: "response not UTF-8" }
+    }
+    let .Some(he) = find_sub(text, "\r\n\r\n") else {
+        return HttpResp { detail: "response missing header separator" }
+    }
+    let head = text[0..he].clone()
+    let body = text[(he + 4)..text.len()].clone()
+    let first_nl = std.text.find(head, "\n") ?? head.len()
+    let status_line = head[0..first_nl].trim()
+    let parts = status_line.split(" ")
+    if parts.len() < 2 || parts[0] != "HTTP/1.1" {
+        return HttpResp { detail: "bad status line: ${clip(status_line, 120)}" }
+    }
+    let status_num = try {
+        std.num.parse_u64(parts[1])?
+    } catch {
+        std.Malformed { .. } => return HttpResp { detail: "bad status number" }
+        std.Overflow { .. } => return HttpResp { detail: "bad status number" }
+    }
+    if status_num > 65535u64 {
+        return HttpResp { detail: "bad status number" }
+    }
+    let .Some(cl) = content_length_of(head) else {
+        return HttpResp { detail: "missing Content-Length" }
+    }
+    if body.len() != cl {
+        return HttpResp { detail: "Content-Length $cl != body bytes ${body.len()}" }
+    }
+    let ctype = header_value(head, "content-type") ?? ""
+    HttpResp {
+        ok: true,
+        status: status_num.to_u16(),
+        body: body,
+        content_type: ctype,
+        detail: "ok".clone(),
+    }
+}
+
+fn start_server(p: Paths, ws: str, legacy: bool, mut r: Report) -> Option<Server> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let .Some(port) = free_port() else {
+        let _ = check_detail(mut r, false, "server acquires a random loopback port", "free_port returned none")
+        return .None
+    }
+    let args: Vec<str> = ["serve", "--workspace", ws.clone(), "--host", "127.0.0.1", "--port", "$port"]
+    let child = match spawn_long(p, args) {
+        .Some(c) => c,
+        .None => {
+            let _ = check_detail(mut r, false, "server process spawns on isolated env", "spawn failed")
+            return .None
+        }
+    }
+    let deadline = std.sys.Clock.now() + READY_TIMEOUT_NS
+    let seen = std.bytes.Bytes.with_capacity(4096)
+    let ready = false
+    let expected = "127.0.0.1:$port"
+    while !ready {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break
+        }
+        let n = if legacy {
+            try {
+                std.sys.IoChild.read_stdout_within(mut child, mut seen, deadline - now)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+        } else {
+            try {
+                std.sys.IoChild.read_stderr_within(mut child, mut seen, deadline - now)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+        }
+        if n == 0 {
+            break
+        }
+        let text = seen.to_str() ?? ""
+        if std.text.contains(text, expected) && (std.text.contains(text, "Listening on") || std.text.contains(text, "listening on")) {
+            ready = true
+        }
+    }
+    if !ready {
+        let text = seen.to_str() ?? ""
+        let _ = check_detail(mut r, false, "server announces readiness on random port $port", "stdout/stderr=${clip(text, 200)}")
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    let _ = check(mut r, true, "server announces readiness on random port $port")
+    // Readiness must be backed by a bounded actual response; parse health JSON semantics.
+    let health = http_request(port, "GET", "/api/health", "127.0.0.1:$port", "")
+    let ok_value = match jbool(health.body, ["ok"]) {
+        .Some(v) => v,
+        .None => false,
+    }
+    let health_ok = health.ok && health.status == 200u16 && std.text.contains(ascii_lower(health.content_type), "application/json") && jvalid(health.body) && ok_value
+    if !health_ok {
+        let _ = check_detail(mut r, false, "server /api/health returns 200 JSON with ok=true", "ok=${health.ok} status=${health.status} type=${health.content_type} body=${clip(health.body, 120)} detail=${health.detail}")
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    let _ = check(mut r, true, "server /api/health returns 200 JSON with ok=true after readiness")
+    .Some(Server { child, port })
+}
+
+fn stop_server(move s: Server) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move s.child)
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON-RPC over stdio helpers (serial requests matched by id; notifications ignored/unsolicited lines skipped)
+
+fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
+    let i: u64 = 0
+    while i < buf.len() {
+        if buf.byte(i) == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn mcp_read_line(
+    mut child: std.sys.IoChild,
+    mut rx: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    loop {
+        if find_newline(rx) is .Some(nl) {
+            let end = if nl > 0 && rx.byte(nl - 1) == 13 { nl - 1 } else { nl }
+            let line = rx.to_str_range(0, end) ?? ""
+            rx.consume(nl + 1)
+            let trimmed = line.trim()
+            if trimmed.is_empty() {
+                continue
+            }
+            return .Some(trimmed.clone())
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .None
+        }
+        let n = try {
+            std.sys.IoChild.read_stdout_within(mut child, mut rx, deadline_ns - now)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 {
+            return .None
+        }
+    }
+}
+
+fn mcp_wait_id(
+    mut child: std.sys.IoChild,
+    mut rx: std.bytes.Bytes,
+    id: u64,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let .Some(line) = mcp_read_line(mut child, mut rx, deadline) else {
+            return .None
+        }
+        let c = std.json.Cursor.new(line)
+        let rid = try {
+            c.opt_u64("id")?
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if rid is .Some(v) && v == id {
+            return .Some(line)
+        }
+        // Notifications or unrelated responses: keep waiting for the matching JSON-RPC id.
+    }
+}
+
+fn mcp_send_line(mut child: std.sys.IoChild, text: str) -> bool needs { std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1)
+    buf.push_str(text)
+    buf.push_byte(10)
+    try {
+        std.sys.IoChild.write_all(mut child, buf.to_str() ?? "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn mcp_notify(mut child: std.sys.IoChild, method: str, params: Option<str>) -> bool needs { std.sys.Process } {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"")
+    out.push_str(method)
+    out.push_str("\"")
+    if params is .Some(p) {
+        out.push_str(",\"params\":")
+        out.push_str(p)
+    }
+    out.push_str("}")
+    mcp_send_line(mut child, out.to_str() ?? "")
+}
+
+fn mcp_rpc(
+    mut child: std.sys.IoChild,
+    mut rx: std.bytes.Bytes,
+    id: u64,
+    method: str,
+    params: Option<str>,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"")
+    out.push_str(method)
+    out.push_str("\"")
+    if params is .Some(p) {
+        out.push_str(",\"params\":")
+        out.push_str(p)
+    }
+    out.push_str("}")
+    if !mcp_send_line(mut child, out.to_str() ?? "") {
+        return .None
+    }
+    mcp_wait_id(mut child, mut rx, id, timeout_ns)
+}
+
+fn mcp_tool_call(
+    mut child: std.sys.IoChild,
+    mut rx: std.bytes.Bytes,
+    id: u64,
+    name: str,
+    args_json: str,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let params = std.bytes.Bytes.with_capacity(name.len() + args_json.len() + 32)
+    params.push_str("{\"name\":\"")
+    params.push_str(name)
+    params.push_str("\",\"arguments\":")
+    params.push_str(args_json)
+    params.push_str("}")
+    mcp_rpc(mut child, mut rx, id, "tools/call", .Some(params.to_str() ?? ""), timeout_ns)
+}
+
+fn close_bounded(move child: std.sys.IoChild) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Clock } {
+    std.sys.IoChild.close_stdin(mut child)
+    let waited = try {
+        std.sys.IoChild.wait_within(mut child, CLOSE_TIMEOUT_NS)?
+    } catch {
+        std.sys.IoError { .. } => std.Option.None<std.sys.Exit>
+    }
+    match waited {
+        .Some(_) => {
+            try {
+                .Some(std.sys.IoChild.close(move child)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+        }
+        .None => {
+            std.sys.IoChild.abort(move child)
+            .None
+        }
+    }
+}
+
+fn tool_text_of(line: str) -> Option<str> {
+    let c = std.json.Cursor.new(line)
+    try {
+        if c.field("jsonrpc")?.as_str()? != "2.0" {
+            return .None
+        }
+        let res = c.field("result")?
+        let is_err = try {
+            res.opt_bool("isError")?
+        } catch {
+            std.json.Bad { .. } => return .None
+        }
+        if is_err is .Some(true) {
+            return .None
+        }
+        let content = res.field("content")?
+        let first = content.index(0)?
+        if first.field("type")?.as_str()? != "text" {
+            return .None
+        }
+        let text = first.field("text")?.as_str()?
+        if !jvalid(text) {
+            return .None
+        }
+        let sc_field = try {
+            res.opt_field("structuredContent")?
+        } catch {
+            std.json.Bad { .. } => return .None
+        }
+        if sc_field is .Some(sc) {
+            let kind = sc.kind()?
+            if kind != .Null {
+                let raw = sc.raw()?
+                let sc_text = try {
+                    std.text.from_utf8_slice(raw)?
+                } catch {
+                    std.Malformed { .. } => return .None
+                }
+                if !jvalid(sc_text) {
+                    return .None
+                }
+                // Prefer validated structuredContent when the server provides it.
+                return .Some(sc_text)
+            }
+        }
+        .Some(text)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+fn tool_error_of(line: str) -> Option<str> {
+    let c = std.json.Cursor.new(line)
+    try {
+        if c.field("jsonrpc")?.as_str()? != "2.0" {
+            return .None
+        }
+        let res = c.field("result")?
+        let is_err = try {
+            res.opt_bool("isError")?
+        } catch {
+            std.json.Bad { .. } => return .None
+        }
+        if !(is_err is .Some(true)) {
+            return .None
+        }
+        let content = res.field("content")?
+        let first = content.index(0)?
+        if first.field("type")?.as_str()? != "text" {
+            return .None
+        }
+        .Some(first.field("text")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Generic JSON assertion helpers (parse twice so diagnostics stay simple)
+
+fn check_jstr_opt(mut r: Report, text: str, label: str, path: [str], expected: Option<str>) -> bool needs { std.sys.Stdio } {
+    let ok = match jstr(text, path) {
+        .Some(v) => expected is .Some(w) && v == w,
+        .None => expected is .None,
+    }
+    let detail = "got=${show_ostr(jstr(text, path))} want=${show_ostr(expected)}"
+    check_detail(mut r, ok, label, detail)
+}
+
+fn check_jstr(mut r: Report, text: str, label: str, path: [str], expected: str) -> bool needs { std.sys.Stdio } {
+    let ok = match jstr(text, path) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+    let detail = "got=${show_ostr(jstr(text, path))} want=${show_ostr(.Some(expected.clone()))} raw=${clip(text, 220)}"
+    check_detail(mut r, ok, label, detail)
+}
+
+fn check_ju64(mut r: Report, text: str, label: str, path: [str], expected: u64) -> bool needs { std.sys.Stdio } {
+    let ok = match ju64(text, path) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+    let detail = "got=${show_ou64(ju64(text, path))} want=$expected"
+    check_detail(mut r, ok, label, detail)
+}
+
+fn check_jbool(mut r: Report, text: str, label: str, path: [str], expected: bool) -> bool needs { std.sys.Stdio } {
+    let ok = match jbool(text, path) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+    let detail = "got=${show_obool(jbool(text, path))} want=$expected"
+    check_detail(mut r, ok, label, detail)
+}
+
+fn check_jlen(mut r: Report, text: str, label: str, path: [str], expected: u64) -> bool needs { std.sys.Stdio } {
+    let ok = match jlen(text, path) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+    let detail = "got=${show_ou64(jlen(text, path))} want=$expected"
+    check_detail(mut r, ok, label, detail)
+}
+
+fn check_jidxstr(mut r: Report, text: str, label: str, path: [str], idx: u64, tail: [str], expected: str) -> bool needs { std.sys.Stdio } {
+    let ok = match jidx_str(text, path, idx, tail) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+    let detail = "got=${show_ostr(jidx_str(text, path, idx, tail))} want=${show_ostr(.Some(expected.clone()))} raw=${clip(text, 220)}"
+    check_detail(mut r, ok, label, detail)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workspace fixture setup
+
+fn write_legacy_fixture(ws: str) -> bool needs { std.sys.Fs } {
+    let ok = true
+    if !ensure_dir(path_join(ws, "items/launch")) { ok = false }
+    if !ensure_dir(path_join(ws, "items/story/city")) { ok = false }
+    if !write_text(path_join(ws, "cutfac.yaml"), fixture_cutfac()) { ok = false }
+    if !write_text(path_join(ws, "items/launch/item.yaml"), fixture_launch_item()) { ok = false }
+    if !write_text(path_join(ws, "items/launch/composition.json"), fixture_launch_composition()) { ok = false }
+    if !write_text(path_join(ws, "items/launch/planning.json"), fixture_launch_planning()) { ok = false }
+    if !write_text(path_join(ws, "items/story/city/item.yaml"), fixture_city_item()) { ok = false }
+    ok
+}
+
+fn write_old_contract_ws(ws: str) -> bool needs { std.sys.Fs } {
+    let ok = true
+    if !ensure_dir(path_join(ws, "items")) { ok = false }
+    if !ensure_dir(path_join(ws, "formats")) { ok = false }
+    if !ensure_dir(path_join(ws, "learned")) { ok = false }
+    if !write_text(path_join(ws, "cutfac.yaml"), old_contract_cutfac()) { ok = false }
+    ok
+}
+
+fn mcp_initialize(
+    mut r: Report,
+    mut child: std.sys.IoChild,
+    mut rx: std.bytes.Bytes,
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let params = "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"process-gate\",\"version\":\"1\"}}"
+    let line_opt = mcp_rpc(mut child, mut rx, 1u64, "initialize", .Some(params), MCP_TIMEOUT_NS)
+    let line = match line_opt {
+        .Some(l) => l,
+        .None => "",
+    }
+    let ok_line = line.len() > 0
+    let ready = check_detail(mut r, ok_line, "MCP initialize responds to id 1", "no response (raw=${clip(line, 200)})")
+    if !ok_line {
+        return false
+    }
+    let res = check_jstr(mut r, line, "MCP initialize result.protocolVersion negotiates 2025-03-26", ["result", "protocolVersion"], "2025-03-26")
+    let sinfo = check_jstr(mut r, line, "MCP initialize result.serverInfo.name is cutfac", ["result", "serverInfo", "name"], "cutfac")
+    let _ = mcp_notify(mut child, "notifications/initialized", .None)
+    res && sinfo && ready
+}
+
+fn close_and_check_mcp(
+    mut r: Report,
+    move child: std.sys.IoChild,
+    legacy: bool,
+    label_prefix: str,
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let out_opt = close_bounded(move child)
+    let .Some(out) = out_opt else {
+        let _ = check_detail(mut r, false, "$label_prefix MCP closes cleanly on EOF", "close failed")
+        return false
+    }
+    let code = exit_code_of(out.status)
+    let want = if legacy { 130i64 } else { 0i64 }
+    check_detail(mut r, code == want, "$label_prefix MCP EOF exit is $want (legacy 130 / modern 0)", "got=${exit_show(out.status)} stderr=${clip(out.stderr, 200)}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entrypoint
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 1 || args.len() > 2 {
+        std.sys.Stdio.eprintln("usage: blood run tools/acceptance/process.blood -- ABSOLUTE_CUTFAC_BINARY [--oracle]")
+        return 2u8
+    }
+    let exe = args[0].clone()
+    let oracle = args.len() == 2
+    if oracle && args[1] != "--oracle" {
+        std.sys.Stdio.eprintln("unknown second argument \"${args[1]}\"; only optional --oracle is accepted")
+        return 2u8
+    }
+    if !exe.starts_with("/") {
+        std.sys.Stdio.eprintln("process gate requires an absolute executable path, got: $exe")
+        return 2u8
+    }
+    if !exists_path(exe) {
+        std.sys.Stdio.eprintln("process gate executable not found: $exe")
+        return 2u8
+    }
+    let resolved_exe = try {
+        std.sys.Fs.resolve(exe.clone())?
+    } catch {
+        std.sys.IoError { .. } => exe.clone()
+    }
+    if std.text.contains(ascii_lower(exe.clone()), ".app/contents") || std.text.contains(ascii_lower(resolved_exe), ".app/contents") {
+        std.sys.Stdio.eprintln("process gate refuses .app/Contents bundle executables: $exe")
+        return 2u8
+    }
+    let td_opt = try {
+        std.Option.Some(std.r#test.TempDir.with_prefix("cutfac-process-")?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("could not create isolated TempDir: ${kind.message()}")
+            std.Option.None<std.r#test.TempDir>
+        }
+    }
+    let .Some(td) = td_opt else {
+        return 1u8
+    }
+    defer std.r#test.TempDir.close_quiet(move td)
+    let base = td.path().clone()
+    let p = Paths {
+        base: base.clone(),
+        home: path_join(base.clone(), "home"),
+        tmp: path_join(base.clone(), "tmp"),
+        exe: exe.clone(),
+        ws_legacy: path_join(td.path().clone(), "ws-legacy"),
+        ws_old: path_join(td.path().clone(), "ws-old"),
+        ws_new: path_join(td.path().clone(), "ws-new"),
+        desktop: path_join(base.clone(), "desktop-guard"),
+    }
+    let desktop_legacy = path_join(base.clone(), "desktop-legacy")
+    let desktop_old = path_join(base.clone(), "desktop-old")
+    let desktop_guard = path_join(base.clone(), "desktop-guard")
+    if !ensure_dir(p.home) || !ensure_dir(p.tmp) || !ensure_dir(desktop_legacy) || !ensure_dir(desktop_old) || !ensure_dir(desktop_guard) {
+        std.sys.Stdio.eprintln("could not create isolated HOME/TMP/per-suite desktop-data dirs")
+        return 1u8
+    }
+    let p_legacy = with_desktop(p, desktop_legacy)
+    let p_old = with_desktop(p, desktop_old)
+    let p_guard = with_desktop(p, desktop_guard)
+    let r = Report {}
+    let ver_opt = run_cli(p_guard, ["--version"], p.base.clone())
+    let ver_text = match ver_opt {
+        .Some(out) => {
+            let _ = check_detail(mut r, exit_code_of(out.status) == 0i64, "binary --version exits 0", "got=${exit_show(out.status)} stderr=${clip(out.stderr, 120)}")
+            let _ = check_detail(mut r, out.stdout.trim().len() > 0u64, "binary --version prints a version", "stdout=${clip(out.stdout, 120)}")
+            out.stdout.clone()
+        }
+        .None => {
+            let _ = check_detail(mut r, false, "binary --version executes", "spawn failed")
+            "".clone()
+        }
+    }
+    let mode = if oracle { "oracle-sidecar" } else { "native-default" }
+    note("executable=$exe")
+    note("mode=$mode binary_version=${ver_text.trim()}")
+    note("isolated base=$base")
+    note("desktop data per suite: $desktop_legacy | $desktop_old | $desktop_guard")
+    note("child env allowlist: HOME TMPDIR PATH LANG LC_ALL NO_COLOR CUTFAC_DESKTOP_DATA XDG_*")
+    run_legacy_fixture_suite(mut r, p_legacy, oracle)
+    run_old_contract_suite(mut r, p_old, oracle)
+    run_cli_and_guard_suite(mut r, p_guard, oracle)
+
+    note("summary checks=${r.checks} failed=${r.failed}")
+    if r.failed > 0 {
+        std.sys.Stdio.eprintln("PROCESS GATE FAILED: ${r.failed} of ${r.checks} checks failed")
+        1u8
+    } else {
+        std.sys.Stdio.eprintln("PROCESS GATE PASSED: ${r.checks} checks")
+        0u8
+    }
+}
+
+fn run_legacy_fixture_suite(mut r: Report, p: Paths, legacy: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    note("=== suite 1: 680c47787e legacy-v1 fixture contract ===")
+    let ok_setup = write_legacy_fixture(p.ws_legacy.clone())
+    let _ = check_detail(mut r, ok_setup, "legacy v1 fixture written inside isolated TempDir", "ws=${p.ws_legacy}")
+    if !ok_setup {
+        return
+    }
+    let launch_path = path_join(p.ws_legacy.clone(), "items/launch/item.yaml")
+    let plan_path = path_join(p.ws_legacy.clone(), "items/launch/planning.json")
+    let comp_path = path_join(p.ws_legacy.clone(), "items/launch/composition.json")
+    let city_path = path_join(p.ws_legacy.clone(), "items/story/city/item.yaml")
+    let launch_sha = sha_of_file(launch_path) ?? ""
+    let plan_sha = sha_of_file(plan_path) ?? ""
+    let comp_sha = sha_of_file(comp_path) ?? ""
+    let city_sha = sha_of_file(city_path) ?? ""
+    let shas_ok = launch_sha.len() == 64u64 && plan_sha.len() == 64u64 && comp_sha.len() == 64u64 && city_sha.len() == 64u64
+    let _ = check_detail(mut r, shas_ok, "legacy fixture files are readable with sha256 tokens", "launch=${launch_sha.len()} plan=${plan_sha.len()} comp=${comp_sha.len()} city=${city_sha.len()}")
+
+    let api_film_rev = legacy_api_read_fixture(mut r, p, legacy, launch_sha.clone(), plan_sha.clone(), comp_sha.clone(), city_sha.clone())
+    let mcp_film_rev = legacy_mcp_read_fixture(mut r, p, legacy, launch_sha.clone(), plan_sha.clone(), comp_sha.clone(), city_sha.clone(), api_film_rev.clone())
+    let film_expected = if api_film_rev.len() == 64u64 { api_film_rev.clone() } else { mcp_film_rev.clone() }
+
+    let update = legacy_mcp_update_fixture(mut r, p, legacy, launch_sha.clone(), plan_sha.clone(), comp_sha.clone())
+    let final_sha = legacy_api_restart_comment(mut r, p, legacy, update.r0.clone(), film_expected.clone(), plan_sha.clone(), comp_sha.clone(), launch_sha.clone())
+    legacy_mcp_final_read(mut r, p, legacy, plan_sha.clone(), film_expected.clone(), final_sha.clone())
+}
+
+
+
+fn help_mentions_command(help: str, command: str) -> bool {
+    let lines = help.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let tokens = lines[i].trim().split(" ")
+        if tokens.len() > 0 {
+            let first = tokens[0].clone()
+            if first == command {
+                return true
+            }
+            if first == "cutfac" && tokens.len() > 1 && tokens[1] == command {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn run_cli_and_guard_suite(mut r: Report, p: Paths, legacy: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    note("=== suite 3: CLI, init --no-connect isolation, and HTTP host/path guards (both flavors) ===")
+    let ws = p.ws_new.clone()
+
+    // CLI --help semantics without asserting a flavor-specific help layout.
+    let help_opt = run_cli(p, ["--help"], p.base.clone())
+    match help_opt {
+        .Some(out) => {
+            let help_text = out.stdout.clone()
+            let _ = check_detail(mut r, exit_code_of(out.status) == 0i64 && help_text.trim().len() > 0u64, "CLI --help exits 0 with non-empty output", "status=${exit_show(out.status)} stdout=${clip(help_text, 220)}")
+            let commands: Vec<str> = ["init", "serve", "mcp"]
+            let ci: u64 = 0
+            while ci < commands.len() {
+                let command = commands[ci].clone()
+                let _ = check_detail(mut r, help_mentions_command(help_text, command), "CLI --help lists command $command", "stdout=${clip(help_text, 400)}")
+                ci += 1
+            }
+        }
+        .None => {
+            let _ = check_detail(mut r, false, "CLI --help executes", "spawn failed")
+        }
+    }
+
+    // CLI init --no-connect in an isolated workspace and sanitized environment.
+    let init_opt = run_cli(p, ["init", ws.clone(), "--name", STUDIO_NAME, "--agent", "opencode", "--no-connect"], p.base.clone())
+    match init_opt {
+        .Some(out) => {
+            let _ = check_detail(mut r, exit_code_of(out.status) == 0i64, "CLI init --no-connect exits 0 in isolated workspace", "status=${exit_show(out.status)} stdout=${clip(out.stdout, 200)} stderr=${clip(out.stderr, 200)}")
+        }
+        .None => {
+            let _ = check_detail(mut r, false, "CLI init --no-connect executes", "spawn failed")
+        }
+    }
+    let cfg_path = path_join(ws.clone(), "cutfac.yaml")
+    let cfg_text = read_text(cfg_path.clone()) ?? ""
+    let _ = check_detail(mut r, ws.starts_with(p.base.clone()) && exists_path(cfg_path.clone()) && std.text.contains(cfg_text, STUDIO_NAME) && std.text.contains(cfg_text, "opencode"), "CLI init --no-connect writes cutfac.yaml with requested name/agent inside isolated TempDir", "ws=$ws cfg=${clip(cfg_text, 220)}")
+    let _ = check_detail(mut r, exists_path(path_join(ws.clone(), "items")) && exists_path(path_join(ws.clone(), "formats")), "CLI init --no-connect scaffolds items and formats dirs", "ws=$ws")
+    let ws_no_connect = !exists_path(path_join(ws.clone(), ".mcp.json")) && !exists_path(path_join(ws.clone(), "opencode.json")) && !exists_path(path_join(ws.clone(), ".agents/mcp_config.json"))
+    let _ = check_detail(mut r, ws_no_connect, "CLI init --no-connect writes no agent connection manifests in workspace", "ws=$ws")
+    let home_no_connect = !exists_path(path_join(p.home.clone(), ".mcp.json")) && !exists_path(path_join(p.home.clone(), "opencode.json")) && !exists_path(path_join(p.home.clone(), ".codex/config.toml"))
+    let _ = check_detail(mut r, home_no_connect, "CLI init --no-connect writes no agent connection manifests in sanitized HOME", "home=${p.home}")
+    let xdg = path_join(p.home.clone(), ".config/opencode")
+    let xdg_no_connect = !exists_path(path_join(xdg.clone(), "opencode.json")) && !exists_path(path_join(xdg.clone(), "opencode.jsonc")) && !exists_path(path_join(xdg.clone(), "config.json"))
+    let _ = check_detail(mut r, xdg_no_connect, "CLI init --no-connect writes no OpenCode config in sanitized XDG_CONFIG_HOME", "dir=$xdg")
+
+    // Canary files for path-escape probes (all inside the isolated TempDir).
+    let inside = path_join(ws.clone(), "guard-secret")
+    let outside = path_join(p.base.clone(), "guard-secret")
+    let canaries = ensure_dir(inside.clone()) && ensure_dir(outside.clone())
+        && write_text(path_join(inside.clone(), "item.yaml"), "title: LEAK_CANARY\nstatus: drafting\ncreated: \"2026-12-01T12:00:00.000Z\"\n")
+        && write_text(path_join(inside.clone(), "secret.png"), "PUBLIC_CONTROL\n")
+        && write_text(path_join(outside.clone(), "secret.png"), "LEAK_CANARY\n")
+    let _ = check_detail(mut r, canaries, "path guard canaries and in-workspace control written", "inside=$inside outside=$outside")
+
+    let srv_opt = start_server(p, ws.clone(), legacy, mut r)
+    let .Some(srv) = srv_opt else {
+        let _ = check_detail(mut r, false, "guard-check HTTP server starts", "no server handle")
+        return
+    }
+    let port = srv.port
+    let host = "127.0.0.1:$port"
+
+    let bad_host = http_req_checked(mut r, port, "GET", "/api/health", "evil.example".clone(), "", 403u16, "foreign Host header is rejected with 403 JSON")
+    let host_err = jstr(bad_host.body, ["error"]) ?? ""
+    let host_err_lower = ascii_lower(host_err)
+    let _ = check_detail(mut r, host_err.len() > 0u64 && std.text.contains(host_err_lower, "host") && !std.text.contains(bad_host.body, "\"ok\":true"), "foreign Host error names host and denies health", "error=\"${clip(host_err, 160)}\" body=${clip(bad_host.body, 180)}")
+
+    let wrong_item = http_req_checked(mut r, port, "GET", "/api/item?id=..%2Fguard-secret", host.clone(), "", 400u16, "wrong-path item id is rejected with 400 JSON")
+    let item_err = jstr(wrong_item.body, ["error"]) ?? ""
+    let _ = check_detail(mut r, item_err.len() > 0u64 && !std.text.contains(wrong_item.body, "LEAK_CANARY"), "wrong-path item guard denies canary item", "error=\"${clip(item_err, 160)}\" body=${clip(wrong_item.body, 180)}")
+
+    let control = http_request(port, "GET", "/files/guard-secret%2Fsecret.png", host.clone(), "")
+    let _ = check_detail(mut r, control.ok && control.status == 200u16 && control.body == "PUBLIC_CONTROL\n", "files serves matching in-workspace PNG control", "status=${control.status} detail=${control.detail} body=${clip(control.body, 160)}")
+    let wrong_file = http_request(port, "GET", "/files/..%2Fguard-secret%2Fsecret.png", host.clone(), "")
+    let _ = check_detail(mut r, wrong_file.ok && wrong_file.status == 403u16 && !std.text.contains(wrong_file.body, "LEAK_CANARY"), "wrong-path file traversal is rejected with 403 without canary", "ok=${wrong_file.ok} status=${wrong_file.status} detail=${wrong_file.detail} body=${clip(wrong_file.body, 160)}")
+
+    stop_server(move srv)
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP check helpers and legacy fixture suite
+
+fn http_req_checked(
+    mut r: Report,
+    port: u16,
+    method: str,
+    target: str,
+    host: str,
+    body: str,
+    want_status: u16,
+    label: str,
+) -> HttpResp needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let resp = http_request(port, method, target, host, body)
+    let json_ok = jvalid(resp.body)
+    check_detail(
+        mut r,
+        resp.ok && resp.status == want_status && json_ok,
+        label,
+        "ok=${resp.ok} status=${resp.status} want=$want_status json=$json_ok detail=${resp.detail} body=${clip(resp.body, 260)}",
+    )
+    resp
+}
+
+fn legacy_api_read_fixture(
+    mut r: Report,
+    p: Paths,
+    legacy: bool,
+    launch_sha: str,
+    plan_sha: str,
+    comp_sha: str,
+    city_sha: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    note("legacy v1 fixture: old API read surface")
+    let ws = p.ws_legacy.clone()
+    let srv_opt = start_server(p, ws.clone(), legacy, mut r)
+    let .Some(srv) = srv_opt else {
+        let _ = check_detail(mut r, false, "legacy fixture API server starts", "no server handle")
+        return ""
+    }
+    let port = srv.port
+    let host = "127.0.0.1:$port"
+    let health = http_req_checked(mut r, port, "GET", "/api/health", host.clone(), "", 200u16, "legacy API /api/health is 200 JSON")
+    let _ = check_jbool(mut r, health.body, "legacy API health ok=true", ["ok"], true)
+
+    let items_resp = http_req_checked(mut r, port, "GET", "/api/items", host.clone(), "", 200u16, "legacy API GET /api/items is 200 JSON")
+    let items_text = items_resp.body.clone()
+    let _ = check_jlen(mut r, items_text, "legacy API /api/items lists both fixture items", [], 2u64)
+    let _ = check_detail(mut r, jfind(items_text, [], "id", "launch").is_some(), "legacy API /api/items includes launch", "body=${clip(items_text, 320)}")
+    let _ = check_detail(mut r, jfind(items_text, [], "id", "story/city").is_some(), "legacy API /api/items includes nested story/city", "body=${clip(items_text, 420)}")
+    let _ = check_jidxstr(mut r, items_text, "legacy API launch summary title", [], 0u64, ["title"], "한글 자막 데모")
+    let _ = check_jidxstr(mut r, items_text, "legacy API launch summary revision is sha256(item.yaml)", [], 0u64, ["revision"], launch_sha)
+    let _ = check_jidxstr(mut r, items_text, "legacy API nested summary title", [], 1u64, ["title"], "Night in Seoul")
+    let _ = check_jidxstr(mut r, items_text, "legacy API nested summary status review", [], 1u64, ["status"], "review")
+    let _ = check_jidxstr(mut r, items_text, "legacy API nested summary revision is sha256(item.yaml)", [], 1u64, ["revision"], city_sha)
+
+    let item_resp = http_req_checked(mut r, port, "GET", "/api/item?id=launch", host.clone(), "", 200u16, "legacy API GET /api/item?id=launch is 200 JSON")
+    let item_text = item_resp.body.clone()
+    let _ = check_jstr(mut r, item_text, "legacy API item id", ["id"], "launch")
+    let _ = check_jstr(mut r, item_text, "legacy API item dir is independently constructed items/launch", ["dir"], "items/launch")
+    let _ = check_jstr(mut r, item_text, "legacy API item has root doc.title", ["doc", "title"], "한글 자막 데모")
+    let _ = check_jstr(mut r, item_text, "legacy API item doc.status drafting", ["doc", "status"], "drafting")
+    let _ = check_jstr(mut r, item_text, "legacy API item doc.format scene", ["doc", "format"], "scene")
+    let _ = check_jstr_opt(mut r, item_text, "legacy API item doc.hook absent", ["doc", "hook"], .None)
+    let _ = check_jstr(mut r, item_text, "legacy API item preserves doc.inputs.style", ["doc", "inputs", "style"], "bold")
+    let _ = check_jidxstr(mut r, item_text, "legacy API item preserves doc.sources[0].path", ["doc", "sources"], 0u64, ["path"], "references/red.mp4")
+    let _ = check_jstr(mut r, item_text, "legacy API item preserves doc.sessions.claude", ["doc", "sessions", "claude"], "fixture-no-real-session")
+    let _ = check_jstr(mut r, item_text, "legacy API item preserves multiline doc.notes", ["doc", "notes"], "한글을 보존하고\nSecond line\n")
+    let _ = check_jstr(mut r, item_text, "legacy API item preserves doc.created owner", ["doc", "created"], LAUNCH_OWNER)
+    check_v1_feedback_preserved(mut r, item_text, "legacy API fixture", 2u64)
+
+    let _ = check_jstr(mut r, item_text, "legacy API item planning.current is v1", ["planning", "current"], "v1")
+    let _ = check_jlen(mut r, item_text, "legacy API item planning has one version", ["planning", "versions"], 1u64)
+    let _ = check_jidxstr(mut r, item_text, "legacy API planning version id v1", ["planning", "versions"], 0u64, ["id"], "v1")
+    let _ = check_jidxstr(mut r, item_text, "legacy API planning version feedbackId p01", ["planning", "versions"], 0u64, ["feedbackId"], "p01")
+    let _ = check_jidxstr(mut r, item_text, "legacy API planning version kind board", ["planning", "versions"], 0u64, ["value", "kind"], "board")
+    let _ = check_jidxstr(mut r, item_text, "legacy API planning plan title", ["planning", "versions"], 0u64, ["value", "plan", "title"], "두 장면")
+    let _ = check_jidx_len(mut r, item_text, "legacy API planning plan has two shots", ["planning", "versions"], 0u64, ["value", "plan", "shots"], 2u64)
+    let _ = check_jdeep_str(mut r, item_text, "legacy API planning shot a line", ["planning", "versions"], 0u64, ["value", "plan", "shots"], 0u64, ["line"], "첫 장면")
+    let _ = check_jdeep_str(mut r, item_text, "legacy API planning shot b line", ["planning", "versions"], 0u64, ["value", "plan", "shots"], 1u64, ["line"], "다음 장면")
+    let note_opt = jfind(item_text, ["planning", "canvas", "items"], "id", "n1")
+    let note_ok = match note_opt {
+        .Some(v) => match jfind_child_str(v, "text") {
+            .Some(t) => t == "기획 메모: keep this note",
+            .None => false,
+        },
+        .None => false,
+    }
+    let _ = check_detail(mut r, note_ok, "legacy API planning canvas note n1 text readable", "canvas=${jvalue_preview(item_text, ["planning", "canvas"])}")
+    let _ = check_jstr(mut r, item_text, "legacy API revisions.item equals sha256(item.yaml)", ["revisions", "item"], launch_sha)
+    let _ = check_jstr(mut r, item_text, "legacy API revisions.planning equals sha256(planning.json)", ["revisions", "planning"], plan_sha)
+
+    let nested_resp = http_req_checked(mut r, port, "GET", "/api/item?id=story%2Fcity", host.clone(), "", 200u16, "legacy API GET /api/item?id=story%2Fcity is 200 JSON")
+    let nested_text = nested_resp.body.clone()
+    let _ = check_jstr(mut r, nested_text, "legacy API nested id", ["id"], "story/city")
+    let _ = check_jstr(mut r, nested_text, "legacy API nested dir is independently constructed items/story/city", ["dir"], "items/story/city")
+    let _ = check_jstr(mut r, nested_text, "legacy API nested doc.title", ["doc", "title"], "Night in Seoul")
+    let _ = check_jstr(mut r, nested_text, "legacy API nested doc.status", ["doc", "status"], "review")
+    let _ = check_jstr(mut r, nested_text, "legacy API nested doc.inputs.style", ["doc", "inputs", "style"], "bold")
+    let _ = check_jstr(mut r, nested_text, "legacy API nested revisions.item sha256", ["revisions", "item"], city_sha)
+    let _ = check_jbool(mut r, nested_text, "legacy API nested hasComposition false", ["hasComposition"], false)
+
+    let comp_resp = http_req_checked(mut r, port, "GET", "/api/item/composition?id=launch", host.clone(), "", 200u16, "legacy API GET /api/item/composition?id=launch is 200 JSON")
+    let comp_text = comp_resp.body.clone()
+    let comp_after_read = sha_of_file(path_join(ws.clone(), "items/launch/composition.json")) ?? ""
+    let _ = check_detail(mut r, comp_after_read == comp_sha, "legacy API read surface left composition.json bytes untouched", "before=\"$comp_sha\" after=\"$comp_after_read\"")
+    let film_rev = jstr(comp_text, ["revision"]) ?? ""
+    let _ = check_jlen(mut r, comp_text, "legacy API composition exposes v1 film.fps object", ["film", "fps"], 2u64)
+    let _ = check_ju64(mut r, comp_text, "legacy API v1 film.fps.num 24", ["film", "fps", "num"], 24u64)
+    let _ = check_ju64(mut r, comp_text, "legacy API v1 film.fps.den 1", ["film", "fps", "den"], 1u64)
+    let _ = check_jlen(mut r, comp_text, "legacy API v1 film has two scenes", ["film", "scenes"], 2u64)
+    let _ = check_jstr(mut r, comp_text, "legacy API v1 film.output", ["film", "output"], "[9x16] Render.mp4")
+    let _ = check_jidxstr(mut r, comp_text, "legacy API v1 scene a id", ["film", "scenes"], 0u64, ["id"], "a")
+    let _ = check_jidx_u64(mut r, comp_text, "legacy API v1 scene a frames", ["film", "scenes"], 0u64, ["frames"], 24u64)
+    let _ = check_jidxstr(mut r, comp_text, "legacy API v1 scene a video.src", ["film", "scenes"], 0u64, ["video", "src"], "references/red.mp4")
+    let _ = check_jdeep_str(mut r, comp_text, "legacy API v1 scene a layer id", ["film", "scenes"], 0u64, ["layers"], 0u64, ["id"], "caption")
+    let _ = check_jdeep_str(mut r, comp_text, "legacy API v1 scene a layer kind text", ["film", "scenes"], 0u64, ["layers"], 0u64, ["kind"], "text")
+    let _ = check_jdeep_str(mut r, comp_text, "legacy API v1 scene a layer text", ["film", "scenes"], 0u64, ["layers"], 0u64, ["text"], "첫 장면")
+    let _ = check_jdeep_str(mut r, comp_text, "legacy API v1 scene b layer kind box", ["film", "scenes"], 1u64, ["layers"], 0u64, ["kind"], "box")
+    let _ = check_jdeep_str(mut r, comp_text, "legacy API v1 scene b layer color", ["film", "scenes"], 1u64, ["layers"], 0u64, ["color"], "#FFDD00")
+    let _ = check_detail(mut r, film_rev.len() == 64u64, "legacy API composition revision is a 64-hex token", "revision=\"$film_rev\"")
+    let fixture_files_before_guard = item_files_digest(ws.clone(), "launch")
+    let film_raw = match jraw_value(comp_text.clone(), ["film"]) {
+        .Some(v) => v,
+        .None => "null".clone(),
+    }
+    let stale_film_body = "{\"revision\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"film\":$film_raw,\"ifMatch\":{\"owner\":\"$LAUNCH_OWNER\",\"film\":\"$film_rev\"}}"
+    let stale_film = http_req_checked(mut r, port, "POST", "/api/item/composition?id=launch", host.clone(), stale_film_body, 409u16, "legacy v1 stale film edit revision returns 409 JSON")
+    let _ = check_jstr(mut r, stale_film.body, "legacy v1 stale film error message", ["error"], "The composition changed. Read it again before saving.")
+    let _ = check_jstr(mut r, stale_film.body, "legacy v1 stale film stale.part is film", ["stale", "part"], "film")
+    let _ = check_jstr(mut r, stale_film.body, "legacy v1 stale film stale.current is current film revision", ["stale", "current"], film_rev)
+    let files_after_stale_film = item_files_digest(ws.clone(), "launch")
+    check_files_unchanged(mut r, fixture_files_before_guard, files_after_stale_film, "legacy v1 stale film edit left full item files digest map unchanged")
+
+    let stale_plan_body = "{\"change\":{\"kind\":\"select\",\"base\":\"v1\",\"expected\":null},\"ifMatch\":{\"owner\":\"$LAUNCH_OWNER\",\"planning\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}"
+    let stale_plan = http_req_checked(mut r, port, "POST", "/api/item/planning?id=launch", host.clone(), stale_plan_body, 409u16, "legacy v1 stale planning edit revision returns 409 JSON")
+    let _ = check_jstr(mut r, stale_plan.body, "legacy v1 stale planning error message", ["error"], "The plan changed since it was read. Read it again and retry.")
+    let _ = check_jstr(mut r, stale_plan.body, "legacy v1 stale planning stale.part is planning", ["stale", "part"], "planning")
+    let _ = check_jstr(mut r, stale_plan.body, "legacy v1 stale planning stale.current is current planning revision", ["stale", "current"], plan_sha)
+    let files_after_stale_plan = item_files_digest(ws.clone(), "launch")
+    check_files_unchanged(mut r, fixture_files_before_guard, files_after_stale_plan, "legacy v1 stale planning edit left full item files digest map unchanged")
+
+    let comp_after_stale = http_req_checked(mut r, port, "GET", "/api/item/composition?id=launch", host.clone(), "", 200u16, "legacy v1 composition remains readable after stale edit controls")
+    let _ = check_jstr(mut r, comp_after_stale.body, "legacy v1 composition revision unchanged after stale edit controls", ["revision"], film_rev)
+    stop_server(move srv)
+    film_rev
+}
+
+fn check_jidx_f64(mut r: Report, text: str, label: str, path: [str], idx: u64, tail: [str], expected: f64) -> bool needs { std.sys.Stdio } {
+    let ok = match jidx_f64(text, path, idx, tail) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+    let got = match jidx_f64(text, path, idx, tail) {
+        .Some(v) => show_f64(v),
+        .None => "none".clone(),
+    }
+    let detail = "got=$got want=${show_f64(expected)}"
+    check_detail(mut r, ok, label, detail)
+}
+
+fn check_jidx_u64(mut r: Report, text: str, label: str, path: [str], idx: u64, tail: [str], expected: u64) -> bool needs { std.sys.Stdio } {
+    let ok = match jidx_u64(text, path, idx, tail) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+    let detail = "got=${show_ou64(jidx_u64(text, path, idx, tail))} want=$expected"
+    check_detail(mut r, ok, label, detail)
+}
+
+fn jidx_len(text: str, path: [str], idx: u64, tail: [str]) -> Option<u64> {
+    let v = jidx(text, path, idx, tail)?
+    if !v.is_array() && !v.is_object() {
+        return .None
+    }
+    .Some(v.len())
+}
+
+fn check_jidx_len(mut r: Report, text: str, label: str, path: [str], idx: u64, tail: [str], expected: u64) -> bool needs { std.sys.Stdio } {
+    let ok = match jidx_len(text, path, idx, tail) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+    let detail = "got=${show_ou64(jidx_len(text, path, idx, tail))} want=$expected"
+    check_detail(mut r, ok, label, detail)
+}
+
+fn jdeep_str(
+    text: str,
+    path: [str],
+    idx: u64,
+    tail: [str],
+    inner_idx: u64,
+    inner_tail: [str],
+) -> Option<str> {
+    let arr = jidx(text, path, idx, tail)?
+    if !arr.is_array() {
+        return .None
+    }
+    let cur = try {
+        arr.at(inner_idx)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let i: u64 = 0
+    let value = cur
+    while i < inner_tail.len() {
+        let next = try {
+            value.get(inner_tail[i])?
+        } catch {
+            std.NotFound { .. } => return .None
+        }
+        value = next
+        i += 1
+    }
+    value.as_str()
+}
+
+fn check_jdeep_str(
+    mut r: Report,
+    text: str,
+    label: str,
+    path: [str],
+    idx: u64,
+    tail: [str],
+    inner_idx: u64,
+    inner_tail: [str],
+    expected: str,
+) -> bool needs { std.sys.Stdio } {
+    let ok = match jdeep_str(text, path, idx, tail, inner_idx, inner_tail) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+    let detail = "got=${show_ostr(jdeep_str(text, path, idx, tail, inner_idx, inner_tail))} want=${show_ostr(.Some(expected.clone()))}"
+    check_detail(mut r, ok, label, detail)
+}
+
+fn jraw_value(text: str, path: [str]) -> Option<str> {
+    let v = jget(text, path)?
+    .Some(v.encode())
+}
+
+fn jvalue_preview(text: str, path: [str]) -> str {
+    match jget(text, path) {
+        .Some(v) => clip(v.encode(), 260),
+        .None => "missing".clone(),
+    }
+}
+
+fn spawn_mcp(p: Paths, ws: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    spawn_long(p, ["mcp", "--workspace", ws.clone()])
+}
+
+fn tool_text_from_call(
+    mut r: Report,
+    mut child: std.sys.IoChild,
+    mut rx: std.bytes.Bytes,
+    id: u64,
+    tool: str,
+    args_json: str,
+    label: str,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let line = match mcp_tool_call(mut child, mut rx, id, tool, args_json, MCP_TIMEOUT_NS) {
+        .Some(l) => l,
+        .None => "",
+    }
+    if line.is_empty() {
+        let _ = check_detail(mut r, false, label, "no MCP response for id $id")
+        return ""
+    }
+    let text = match tool_text_of(line) {
+        .Some(t) => t,
+        .None => "",
+    }
+    if text.is_empty() {
+        let err = match tool_error_of(line) {
+            .Some(e) => e,
+            .None => "not a tool success/error envelope".clone(),
+        }
+        let _ = check_detail(mut r, false, label, "raw=${clip(line, 260)} parsed=${clip(err, 180)}")
+        return ""
+    }
+    text
+}
+
+fn legacy_mcp_read_fixture(
+    mut r: Report,
+    p: Paths,
+    legacy: bool,
+    launch_sha: str,
+    plan_sha: str,
+    comp_sha: str,
+    city_sha: str,
+    api_film_rev: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let _ = legacy
+    note("legacy v1 fixture: old MCP read surface")
+    let ws = p.ws_legacy.clone()
+    let child_opt = spawn_mcp(p, ws.clone())
+    let .Some(child) = child_opt else {
+        let _ = check_detail(mut r, false, "legacy fixture MCP process spawns", "spawn failed")
+        return ""
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    if !mcp_initialize(mut r, mut child, mut rx) {
+        let _ = close_and_check_mcp(mut r, move child, legacy, "legacy fixture MCP")
+        return ""
+    }
+
+    let launch_text = tool_text_from_call(mut r, mut child, mut rx, 2u64, "get_item", "{\"id\":\"launch\"}", "legacy MCP get_item launch returns text")
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch dir", ["dir"], "items/launch")
+    let expected_launch_abs = canonical_abs(path_join(ws.clone(), "items/launch"))
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch absDir is canonical absolute item path", ["absDir"], expected_launch_abs)
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch doc.title", ["doc", "title"], "한글 자막 데모")
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch doc.status", ["doc", "status"], "drafting")
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch doc.format", ["doc", "format"], "scene")
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch preserves doc.inputs.style", ["doc", "inputs", "style"], "bold")
+    let _ = check_jidxstr(mut r, launch_text, "MCP get_item launch preserves doc.sources[0].path", ["doc", "sources"], 0u64, ["path"], "references/red.mp4")
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch preserves doc.sessions.claude", ["doc", "sessions", "claude"], "fixture-no-real-session")
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch preserves multiline notes", ["doc", "notes"], "한글을 보존하고\nSecond line\n")
+    check_v1_feedback_preserved(mut r, launch_text, "MCP get_item launch", 2u64)
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch planning.current v1", ["planning", "current"], "v1")
+    let _ = check_jlen(mut r, launch_text, "MCP get_item launch planning versions length", ["planning", "versions"], 1u64)
+    let _ = check_jidxstr(mut r, launch_text, "MCP get_item launch planning version id", ["planning", "versions"], 0u64, ["id"], "v1")
+    let _ = check_jidxstr(mut r, launch_text, "MCP get_item launch planning version feedbackId", ["planning", "versions"], 0u64, ["feedbackId"], "p01")
+    let _ = check_jidxstr(mut r, launch_text, "MCP get_item launch planning version kind", ["planning", "versions"], 0u64, ["value", "kind"], "board")
+    let _ = check_jidxstr(mut r, launch_text, "MCP get_item launch planning plan title", ["planning", "versions"], 0u64, ["value", "plan", "title"], "두 장면")
+    let _ = check_jidx_len(mut r, launch_text, "MCP get_item launch planning plan has two shots", ["planning", "versions"], 0u64, ["value", "plan", "shots"], 2u64)
+    let _ = check_jdeep_str(mut r, launch_text, "MCP get_item launch planning shot a line", ["planning", "versions"], 0u64, ["value", "plan", "shots"], 0u64, ["line"], "첫 장면")
+    let _ = check_jdeep_str(mut r, launch_text, "MCP get_item launch planning shot b line", ["planning", "versions"], 0u64, ["value", "plan", "shots"], 1u64, ["line"], "다음 장면")
+    let canvas_note = jfind(launch_text, ["canvas", "items"], "id", "n1")
+    let canvas_note_ok = match canvas_note {
+        .Some(v) => match jfind_child_str(v, "text") {
+            .Some(t) => t == "기획 메모: keep this note",
+            .None => false,
+        },
+        .None => false,
+    }
+    let _ = check_detail(mut r, canvas_note_ok, "MCP get_item launch canvas note n1 readable", "canvas=${jvalue_preview(launch_text, ["canvas"])}")
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch revisions.item equals sha256(item.yaml)", ["revisions", "item"], launch_sha)
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch revisions.planning equals sha256(planning.json)", ["revisions", "planning"], plan_sha)
+    let _ = check_jstr(mut r, launch_text, "MCP get_item launch revisions.film equals composition revision", ["revisions", "film"], api_film_rev)
+
+    let compose_text = tool_text_from_call(mut r, mut child, mut rx, 3u64, "compose", "{\"id\":\"launch\"}", "legacy MCP compose launch returns text")
+    let mcp_film_rev = jstr(compose_text, ["composition", "revision"]) ?? ""
+    let _ = check_ju64(mut r, compose_text, "MCP compose launch v1 film.fps.num 24", ["composition", "film", "fps", "num"], 24u64)
+    let _ = check_ju64(mut r, compose_text, "MCP compose launch v1 film.fps.den 1", ["composition", "film", "fps", "den"], 1u64)
+    let _ = check_jlen(mut r, compose_text, "MCP compose launch v1 film has two scenes", ["composition", "film", "scenes"], 2u64)
+    let _ = check_jidxstr(mut r, compose_text, "MCP compose launch scene a video.src", ["composition", "film", "scenes"], 0u64, ["video", "src"], "references/red.mp4")
+    let _ = check_jdeep_str(mut r, compose_text, "MCP compose launch scene a layer text", ["composition", "film", "scenes"], 0u64, ["layers"], 0u64, ["text"], "첫 장면")
+    let _ = check_jdeep_str(mut r, compose_text, "MCP compose launch scene b layer kind box", ["composition", "film", "scenes"], 1u64, ["layers"], 0u64, ["kind"], "box")
+    let _ = check_detail(mut r, mcp_film_rev == api_film_rev && mcp_film_rev.len() == 64u64, "MCP compose film revision matches old API revision", "mcp=\"$mcp_film_rev\" api=\"$api_film_rev\"")
+
+    let city_text = tool_text_from_call(mut r, mut child, mut rx, 4u64, "get_item", "{\"id\":\"story/city\"}", "legacy MCP get_item story/city returns text")
+    let _ = check_jstr(mut r, city_text, "MCP get_item nested story/city title", ["doc", "title"], "Night in Seoul")
+    let _ = check_jstr(mut r, city_text, "MCP get_item nested story/city status", ["doc", "status"], "review")
+    let _ = check_jstr(mut r, city_text, "MCP get_item nested story/city inputs.style", ["doc", "inputs", "style"], "bold")
+    let _ = check_jstr(mut r, city_text, "MCP get_item nested story/city revisions.item sha256", ["revisions", "item"], city_sha)
+
+    let list_text = tool_text_from_call(mut r, mut child, mut rx, 5u64, "list_items", "{}", "legacy MCP list_items returns text")
+    let _ = check_detail(mut r, jget(list_text, ["items"]).is_some(), "MCP list_items uses old {items:[...]} shape", "raw=${clip(list_text, 320)}")
+    let _ = check_jlen(mut r, list_text, "MCP list_items lists both fixture items", ["items"], 2u64)
+    let _ = check_detail(mut r, jfind(list_text, ["items"], "id", "launch").is_some(), "MCP list_items includes launch", "raw=${clip(list_text, 320)}")
+    let _ = check_detail(mut r, jfind(list_text, ["items"], "id", "story/city").is_some(), "MCP list_items includes nested story/city", "raw=${clip(list_text, 420)}")
+    let _ = check_detail(mut r, jfind(list_text, ["items"], "title", "Night in Seoul").is_some(), "MCP list_items includes nested title", "raw=${clip(list_text, 420)}")
+
+    let _ = check_detail(mut r, (sha_of_file(path_join(p.ws_legacy.clone(), "items/launch/item.yaml")) ?? "") == launch_sha, "legacy MCP read surface left item.yaml bytes untouched", "path=items/launch/item.yaml")
+    let _ = check_detail(mut r, (sha_of_file(path_join(p.ws_legacy.clone(), "items/launch/planning.json")) ?? "") == plan_sha, "legacy MCP read surface left planning.json bytes untouched", "path=items/launch/planning.json")
+    let _ = check_detail(mut r, (sha_of_file(path_join(p.ws_legacy.clone(), "items/launch/composition.json")) ?? "") == comp_sha, "legacy MCP read surface left composition.json bytes untouched", "path=items/launch/composition.json")
+
+    let _ = close_and_check_mcp(mut r, move child, legacy, "legacy fixture MCP")
+    mcp_film_rev
+}
+
+struct LegUpdate {
+    r0: str = ""
+    r_after: str = ""
+}
+
+fn legacy_mcp_update_fixture(
+    mut r: Report,
+    p: Paths,
+    legacy: bool,
+    launch_sha_before: str,
+    plan_sha: str,
+    comp_sha: str,
+) -> LegUpdate needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    note("legacy v1 fixture: MCP revision-checked nonlossy update")
+    let ws = p.ws_legacy.clone()
+    let child_opt = spawn_mcp(p, ws.clone())
+    let .Some(child) = child_opt else {
+        let _ = check_detail(mut r, false, "legacy fixture update MCP spawns", "spawn failed")
+        return LegUpdate {}
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    if !mcp_initialize(mut r, mut child, mut rx) {
+        let _ = close_and_check_mcp(mut r, move child, legacy, "legacy fixture update MCP")
+        return LegUpdate {}
+    }
+    let before_text = tool_text_from_call(mut r, mut child, mut rx, 2u64, "get_item", "{\"id\":\"launch\"}", "legacy MCP get_item launch before update")
+    let r0_opt = jstr(before_text, ["revisions", "item"])
+    let r0 = match r0_opt {
+        .Some(v) => v,
+        .None => "0000000000000000000000000000000000000000000000000000000000000000".clone(),
+    }
+    let _ = check_detail(mut r, r0 == launch_sha_before && launch_sha_before.len() == 64u64, "legacy MCP launch revisions.item matches sha256(item.yaml)", "got=\"$r0\" want=\"$launch_sha_before\"")
+    let update_args = "{\"id\":\"launch\",\"revision\":\"$r0\",\"hook\":\"Fixture hook updated\"}"
+    let update_text = tool_text_from_call(mut r, mut child, mut rx, 3u64, "update_item", update_args, "legacy MCP update_item launch with current revision succeeds")
+    let _ = check_jstr(mut r, update_text, "legacy MCP update_item response reports status drafting", ["status"], "drafting")
+    let _ = close_and_check_mcp(mut r, move child, legacy, "legacy fixture update MCP")
+
+    let launch_after = sha_of_file(path_join(ws.clone(), "items/launch/item.yaml")) ?? ""
+    let plan_after = sha_of_file(path_join(ws.clone(), "items/launch/planning.json")) ?? ""
+    let comp_after = sha_of_file(path_join(ws.clone(), "items/launch/composition.json")) ?? ""
+    let _ = check_detail(mut r, launch_after.len() == 64u64 && launch_after != launch_sha_before, "revision-checked update changed item.yaml bytes", "before=\"$launch_sha_before\" after=\"$launch_after\"")
+    let _ = check_detail(mut r, plan_after == plan_sha, "legacy MCP update_item left planning.json bytes untouched", "before=\"$plan_sha\" after=\"$plan_after\"")
+    let _ = check_detail(mut r, comp_after == comp_sha, "legacy MCP update_item left composition.json bytes untouched", "before=\"$comp_sha\" after=\"$comp_after\"")
+    LegUpdate { r0, r_after: launch_after }
+}
+
+fn legacy_api_restart_comment(
+    mut r: Report,
+    p: Paths,
+    legacy: bool,
+    r0: str,
+    film_rev_expected: str,
+    plan_sha: str,
+    comp_sha: str,
+    initial_launch_sha: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    note("legacy v1 fixture: fresh API restart, stale comment 409, fresh comment")
+    let stale_old_rev = if r0.len() == 64u64 && r0 != "0000000000000000000000000000000000000000000000000000000000000000" {
+        r0.clone()
+    } else {
+        initial_launch_sha.clone()
+    }
+    let ws = p.ws_legacy.clone()
+    let item_path = path_join(ws.clone(), "items/launch/item.yaml")
+    let plan_path = path_join(ws.clone(), "items/launch/planning.json")
+    let comp_path = path_join(ws.clone(), "items/launch/composition.json")
+    let sha_before = sha_of_file(item_path.clone()) ?? ""
+    let _ = check_detail(mut r, sha_before.len() == 64u64, "item.yaml has a sha256 token after MCP update", "sha=\"$sha_before\"")
+    let _ = check_detail(mut r, sha_before != initial_launch_sha, "MCP update persisted item.yaml bytes before restart", "initial=\"$initial_launch_sha\" now=\"$sha_before\"")
+    let srv_opt = start_server(p, ws.clone(), legacy, mut r)
+    let .Some(srv) = srv_opt else {
+        let _ = check_detail(mut r, false, "legacy fixture restart API server starts", "no server handle")
+        return sha_before
+    }
+    let port = srv.port
+    let host = "127.0.0.1:$port"
+
+    let item_resp = http_req_checked(mut r, port, "GET", "/api/item?id=launch", host.clone(), "", 200u16, "fresh legacy API GET /api/item after restart is 200 JSON")
+    let item_text = item_resp.body.clone()
+    let _ = check_jstr(mut r, item_text, "restart API sees updated hook", ["doc", "hook"], "Fixture hook updated")
+    let _ = check_jstr(mut r, item_text, "restart API preserves title", ["doc", "title"], "한글 자막 데모")
+    let _ = check_jstr(mut r, item_text, "restart API preserves status", ["doc", "status"], "drafting")
+    let _ = check_jstr(mut r, item_text, "restart API preserves format", ["doc", "format"], "scene")
+    let _ = check_jstr(mut r, item_text, "restart API preserves multiline notes", ["doc", "notes"], "한글을 보존하고\nSecond line\n")
+    let _ = check_jstr(mut r, item_text, "restart API preserves doc.inputs.style", ["doc", "inputs", "style"], "bold")
+    let _ = check_jidxstr(mut r, item_text, "restart API preserves doc.sources[0].path", ["doc", "sources"], 0u64, ["path"], "references/red.mp4")
+    let _ = check_jstr(mut r, item_text, "restart API preserves doc.sessions.claude", ["doc", "sessions", "claude"], "fixture-no-real-session")
+    let _ = check_jstr(mut r, item_text, "restart API preserves doc.created owner", ["doc", "created"], LAUNCH_OWNER)
+    check_v1_feedback_preserved(mut r, item_text, "restart API", 2u64)
+    let _ = check_jstr(mut r, item_text, "restart API preserves planning.current v1", ["planning", "current"], "v1")
+    let _ = check_jlen(mut r, item_text, "restart API preserves planning versions", ["planning", "versions"], 1u64)
+    let _ = check_jidx_len(mut r, item_text, "restart API preserves planning shot count", ["planning", "versions"], 0u64, ["value", "plan", "shots"], 2u64)
+    let _ = check_jdeep_str(mut r, item_text, "restart API preserves planning shot a line", ["planning", "versions"], 0u64, ["value", "plan", "shots"], 0u64, ["line"], "첫 장면")
+    let note_opt = jfind(item_text, ["planning", "canvas", "items"], "id", "n1")
+    let note_ok = match note_opt {
+        .Some(v) => match jfind_child_str(v, "text") {
+            .Some(t) => t == "기획 메모: keep this note",
+            .None => false,
+        },
+        .None => false,
+    }
+    let _ = check_detail(mut r, note_ok, "restart API preserves planning canvas note n1", "canvas=${jvalue_preview(item_text, ["planning", "canvas"])}")
+    let _ = check_jstr(mut r, item_text, "restart API revisions.item matches sha256(item.yaml)", ["revisions", "item"], sha_before)
+    let _ = check_jstr(mut r, item_text, "restart API revisions.planning matches sha256(planning.json)", ["revisions", "planning"], plan_sha)
+
+    let comp_resp = http_req_checked(mut r, port, "GET", "/api/item/composition?id=launch", host.clone(), "", 200u16, "fresh legacy API GET composition after restart is 200 JSON")
+    let comp_text = comp_resp.body.clone()
+    let _ = check_jstr(mut r, comp_text, "restart API film revision preserved", ["revision"], film_rev_expected)
+    let _ = check_ju64(mut r, comp_text, "restart API v1 film.fps.num preserved", ["film", "fps", "num"], 24u64)
+    let _ = check_ju64(mut r, comp_text, "restart API v1 film.fps.den preserved", ["film", "fps", "den"], 1u64)
+    let _ = check_jlen(mut r, comp_text, "restart API v1 film scenes preserved", ["film", "scenes"], 2u64)
+    let _ = check_jidxstr(mut r, comp_text, "restart API v1 scene a video.src preserved", ["film", "scenes"], 0u64, ["video", "src"], "references/red.mp4")
+    let _ = check_jdeep_str(mut r, comp_text, "restart API v1 scene a caption text preserved", ["film", "scenes"], 0u64, ["layers"], 0u64, ["text"], "첫 장면")
+    let _ = check_jdeep_str(mut r, comp_text, "restart API v1 scene b box layer preserved", ["film", "scenes"], 1u64, ["layers"], 0u64, ["kind"], "box")
+
+    let items_resp = http_req_checked(mut r, port, "GET", "/api/items", host.clone(), "", 200u16, "restart legacy API GET /api/items is 200 JSON")
+    let items_text = items_resp.body.clone()
+    let _ = check_jlen(mut r, items_text, "restart API /api/items still lists both items", [], 2u64)
+    let launch_row = jfind(items_text, [], "id", "launch")
+    let launch_row_sha = match launch_row {
+        .Some(v) => jfind_child_str(v, "revision"),
+        .None => std.Option.None<str>,
+    }
+    let _ = check_detail(mut r, launch_row_sha is .Some(s) && s == sha_before, "restart API /api/items launch revision matches updated item.yaml", "got=${show_ostr(launch_row_sha)} want=\"$sha_before\"")
+    let _ = check_detail(mut r, jfind(items_text, [], "id", "story/city").is_some(), "restart API /api/items still includes nested story/city", "raw=${clip(items_text, 320)}")
+
+    // Stale comment: an old board read ifMatch {owner, item: old revision}; the item is now at sha_before.
+    let stale_files_before = item_files_digest(ws.clone(), "launch")
+    let stale_body = "{\"body\":\"Stale comment must not persist\",\"ifMatch\":{\"owner\":\"$LAUNCH_OWNER\",\"item\":\"$stale_old_rev\"}}"
+    let stale = http_req_checked(mut r, port, "POST", "/api/item/feedback?id=launch", host.clone(), stale_body, 409u16, "HTTP stale comment with old item revision returns 409 JSON")
+    let _ = check_jstr(mut r, stale.body, "HTTP stale comment error message present", ["error"], "This video's details changed since they were read. Read them again and retry.")
+    let _ = check_jstr(mut r, stale.body, "HTTP stale comment stale.part is item", ["stale", "part"], "item")
+    let _ = check_jstr(mut r, stale.body, "HTTP stale comment stale.current is current item revision", ["stale", "current"], sha_before)
+    let stale_files_after = item_files_digest(ws.clone(), "launch")
+    check_files_unchanged(mut r, stale_files_before, stale_files_after, "HTTP stale comment left full item files digest map unchanged")
+    let stale_item_after = read_text(item_path.clone()) ?? ""
+    let _ = check_detail(mut r, !std.text.contains(stale_item_after, "Stale comment must not persist"), "HTTP stale comment text absent from item.yaml", "bytes=${clip(stale_item_after, 260)}")
+
+    let fresh_body = "{\"body\":\"Fresh legacy comment survives restart\",\"ifMatch\":{\"owner\":\"$LAUNCH_OWNER\",\"item\":\"$sha_before\"}}"
+    let fresh = http_req_checked(mut r, port, "POST", "/api/item/feedback?id=launch", host.clone(), fresh_body, 200u16, "HTTP comment with fresh ifMatch current revision returns 200 JSON")
+    let fresh_text = fresh.body.clone()
+    let _ = check_detail(mut r, jfind(fresh_text, ["doc", "feedback"], "body", "Fresh legacy comment survives restart").is_some(), "HTTP fresh comment response includes persisted comment", "doc=${clip(fresh_text, 400)}")
+    let _ = check_jstr(mut r, fresh_text, "HTTP fresh comment preserves hook", ["doc", "hook"], "Fixture hook updated")
+    let _ = check_jstr(mut r, fresh_text, "HTTP fresh comment preserves doc.inputs.style", ["doc", "inputs", "style"], "bold")
+    check_v1_feedback_preserved(mut r, fresh_text, "HTTP fresh comment", 3u64)
+    let bytes_after_fresh = read_text(item_path.clone()) ?? ""
+    let sha_after_fresh = sha_of_file(item_path.clone()) ?? ""
+    let _ = check_detail(mut r, sha_after_fresh.len() == 64u64 && sha_after_fresh != sha_before, "HTTP fresh comment changed item.yaml revision", "before=\"$sha_before\" after=\"$sha_after_fresh\"")
+    let _ = check_detail(mut r, std.text.contains(bytes_after_fresh, "Fresh legacy comment survives restart"), "HTTP fresh comment body persisted on disk", "tail=${clip(bytes_after_fresh, 300)}")
+    let _ = check_jstr(mut r, fresh_text, "HTTP fresh comment response revisions.item matches disk", ["revisions", "item"], sha_after_fresh)
+    let plan_after_comment = sha_of_file(plan_path) ?? ""
+    let _ = check_detail(mut r, plan_after_comment == plan_sha, "HTTP comment left planning.json bytes untouched", "plan_sha=\"$plan_sha\" after=\"$plan_after_comment\"")
+    let comp_after_comment = sha_of_file(comp_path) ?? ""
+    let _ = check_detail(mut r, comp_after_comment == comp_sha, "HTTP comment left composition.json bytes untouched", "comp_sha=\"$comp_sha\" after=\"$comp_after_comment\"")
+    stop_server(move srv)
+    sha_after_fresh
+}
+
+fn legacy_mcp_final_read(
+    mut r: Report,
+    p: Paths,
+    legacy: bool,
+    plan_sha: str,
+    film_rev_expected: str,
+    final_item_sha: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    note("legacy v1 fixture: fresh MCP restart reads final state")
+    let ws = p.ws_legacy.clone()
+    let child_opt = spawn_mcp(p, ws.clone())
+    let .Some(child) = child_opt else {
+        let _ = check_detail(mut r, false, "final legacy fixture MCP process spawns", "spawn failed")
+        return
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    if !mcp_initialize(mut r, mut child, mut rx) {
+        let _ = close_and_check_mcp(mut r, move child, legacy, "final legacy fixture MCP")
+        return
+    }
+    let item_text = tool_text_from_call(mut r, mut child, mut rx, 2u64, "get_item", "{\"id\":\"launch\"}", "final MCP get_item launch returns text")
+    let _ = check_jstr(mut r, item_text, "final MCP get_item sees updated hook after restart", ["doc", "hook"], "Fixture hook updated")
+    let _ = check_jstr(mut r, item_text, "final MCP get_item preserves title", ["doc", "title"], "한글 자막 데모")
+    let _ = check_jstr(mut r, item_text, "final MCP get_item preserves notes", ["doc", "notes"], "한글을 보존하고\nSecond line\n")
+    let _ = check_jstr(mut r, item_text, "final MCP get_item preserves inputs.style", ["doc", "inputs", "style"], "bold")
+    let _ = check_jidxstr(mut r, item_text, "final MCP get_item preserves sources[0].path", ["doc", "sources"], 0u64, ["path"], "references/red.mp4")
+    let _ = check_jstr(mut r, item_text, "final MCP get_item preserves sessions.claude", ["doc", "sessions", "claude"], "fixture-no-real-session")
+    let _ = check_detail(mut r, jfind(item_text, ["doc", "feedback"], "body", "Fresh legacy comment survives restart").is_some(), "final MCP get_item includes fresh persisted comment", "doc=${clip(item_text, 420)}")
+    check_v1_feedback_preserved(mut r, item_text, "final MCP get_item", 3u64)
+    let _ = check_jstr(mut r, item_text, "final MCP get_item planning.current v1", ["planning", "current"], "v1")
+    let _ = check_jlen(mut r, item_text, "final MCP get_item planning versions", ["planning", "versions"], 1u64)
+    let _ = check_jidx_len(mut r, item_text, "final MCP get_item planning shots", ["planning", "versions"], 0u64, ["value", "plan", "shots"], 2u64)
+    let note_opt = jfind(item_text, ["canvas", "items"], "id", "n1")
+    let note_ok = match note_opt {
+        .Some(v) => match jfind_child_str(v, "text") {
+            .Some(t) => t == "기획 메모: keep this note",
+            .None => false,
+        },
+        .None => false,
+    }
+    let _ = check_detail(mut r, note_ok, "final MCP get_item canvas note n1 readable", "canvas=${jvalue_preview(item_text, ["canvas"])}")
+    let _ = check_jstr(mut r, item_text, "final MCP get_item revisions.item equals final sha256", ["revisions", "item"], final_item_sha)
+    let _ = check_jstr(mut r, item_text, "final MCP get_item revisions.planning equals sha256(planning.json)", ["revisions", "planning"], plan_sha)
+    let _ = check_jstr(mut r, item_text, "final MCP get_item revisions.film preserved", ["revisions", "film"], film_rev_expected)
+
+    let compose_text = tool_text_from_call(mut r, mut child, mut rx, 3u64, "compose", "{\"id\":\"launch\"}", "final MCP compose launch returns text")
+    let _ = check_jstr(mut r, compose_text, "final MCP compose film revision preserved", ["composition", "revision"], film_rev_expected)
+    let _ = check_ju64(mut r, compose_text, "final MCP compose film.fps.num preserved", ["composition", "film", "fps", "num"], 24u64)
+    let _ = check_ju64(mut r, compose_text, "final MCP compose film.fps.den preserved", ["composition", "film", "fps", "den"], 1u64)
+    let _ = check_jlen(mut r, compose_text, "final MCP compose film scenes preserved", ["composition", "film", "scenes"], 2u64)
+    let _ = check_jdeep_str(mut r, compose_text, "final MCP compose scene a caption preserved", ["composition", "film", "scenes"], 0u64, ["layers"], 0u64, ["text"], "첫 장면")
+    let _ = close_and_check_mcp(mut r, move child, legacy, "final legacy fixture MCP")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Suite 2: 680c47787e old MCP/API contract workspace
+
+fn old_tools_list_check(mut r: Report, line: str, label: str) -> () needs { std.sys.Stdio } {
+    let _ = check_detail(mut r, jvalid(line) && jget(line, ["result", "tools"]).is_some(), "$label returns JSON-RPC result.tools", "line=${clip(line, 260)}")
+    let required: Vec<str> = ["create_item", "update_item", "workspace_overview", "check_format", "get_skill", "review_media", "send_feedback_to_cutfac", "update_brief", "render"]
+    let i: u64 = 0
+    while i < required.len() {
+        let name = required[i].clone()
+        let _ = check_detail(mut r, jfind(line, ["result", "tools"], "name", name) is .Some(_), "$label advertises old tool $name", "tools=${clip(jvalue_preview(line, ["result", "tools"]), 300)}")
+        i += 1
+    }
+    let update = match jfind(line, ["result", "tools"], "name", "update_item") {
+        .Some(v) => v.encode(),
+        .None => "{}".clone(),
+    }
+    let _ = check_jstr(mut r, update, "$label advertises update_item revision as a string", ["inputSchema", "properties", "revision", "type"], "string")
+    let _ = check_detail(mut r, jfind(line, ["result", "tools"], "name", "set_schedule") is .None, "$label does not advertise retired set_schedule", "tools=${clip(jvalue_preview(line, ["result", "tools"]), 220)}")
+}
+
+fn old_update_reject_check(
+    mut r: Report,
+    mut child: std.sys.IoChild,
+    mut rx: std.bytes.Bytes,
+    id: u64,
+    args_json: str,
+    expected_msg: str,
+    ws: str,
+    item_id: str,
+    before_files: [str],
+    label: str,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let line = match mcp_tool_call(mut child, mut rx, id, "update_item", args_json, MCP_TIMEOUT_NS) {
+        .Some(l) => l,
+        .None => "",
+    }
+    let err = match tool_error_of(line) {
+        .Some(e) => e,
+        .None => "",
+    }
+    let _ = check_detail(mut r, err == expected_msg, label, "isErrorText=\"${clip(err, 220)}\" raw=${clip(line, 260)}")
+    let after_files = item_files_digest(ws, item_id)
+    let _ = check_files_unchanged(mut r, before_files, after_files, "$label left full item files digest map unchanged")
+}
+
+fn second_process_edit_harbor(
+    mut r: Report,
+    p: Paths,
+    ws: str,
+    legacy: bool,
+    expected_rev: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    note("old contract: independent second MCP process saves intervening Harbor notes")
+    let child_opt = spawn_mcp(p, ws.clone())
+    let .Some(child) = child_opt else {
+        let _ = check_detail(mut r, false, "second process MCP spawns", "spawn failed")
+        return false
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    if !mcp_initialize(mut r, mut child, mut rx) {
+        let _ = close_and_check_mcp(mut r, move child, legacy, "second edit MCP")
+        return false
+    }
+    let get_text = tool_text_from_call(mut r, mut child, mut rx, 2u64, "get_item", "{\"id\":\"harbor\"}", "second process MCP get_item Harbor returns text")
+    let second_rev = jstr(get_text, ["revisions", "item"]) ?? ""
+    let _ = check_detail(mut r, second_rev.len() == 64u64 && second_rev == expected_rev, "second process reads same Harbor item revision before edit", "second=\"$second_rev\" expected=\"$expected_rev\"")
+    let update_args = "{\"id\":\"harbor\",\"revision\":\"$second_rev\",\"notes\":\"The user's words\"}"
+    let update_text = tool_text_from_call(mut r, mut child, mut rx, 3u64, "update_item", update_args, "second process MCP update_item Harbor saves actual newer notes")
+    let _ = check_jstr(mut r, update_text, "second process update response reports status drafting", ["status"], "drafting")
+    let _ = close_and_check_mcp(mut r, move child, legacy, "second edit MCP")
+    second_rev.len() == 64u64 && second_rev == expected_rev
+}
+
+fn run_old_contract_suite(mut r: Report, p: Paths, legacy: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    note("=== suite 2: 680c47787e MCP tools/revision contract ===")
+    let ws = p.ws_old.clone()
+    let ok_setup = write_old_contract_ws(ws.clone())
+    let _ = check_detail(mut r, ok_setup, "old contract workspace written inside isolated TempDir", "ws=$ws")
+    if !ok_setup {
+        return
+    }
+    let child_opt = spawn_mcp(p, ws.clone())
+    let .Some(child) = child_opt else {
+        let _ = check_detail(mut r, false, "old contract MCP process spawns", "spawn failed")
+        return
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    if !mcp_initialize(mut r, mut child, mut rx) {
+        let _ = close_and_check_mcp(mut r, move child, legacy, "old contract MCP")
+        return
+    }
+
+    let tools_line = match mcp_rpc(mut child, mut rx, 2u64, "tools/list", .None, MCP_TIMEOUT_NS) {
+        .Some(l) => l,
+        .None => "",
+    }
+    old_tools_list_check(mut r, tools_line.clone(), "old contract MCP tools/list")
+
+    let created_text = tool_text_from_call(mut r, mut child, mut rx, 3u64, "create_item", "{\"title\":\"First post\",\"format\":\"demo\"}", "old contract MCP create_item demo/first-post returns text")
+    let _ = check_jstr(mut r, created_text, "old contract create_item id is format/slug demo/first-post", ["id"], "demo/first-post")
+    let first_id = "demo/first-post".clone()
+
+    let first_get = tool_text_from_call(mut r, mut child, mut rx, 4u64, "get_item", "{\"id\":\"$first_id\"}", "old contract MCP get_item demo/first-post returns text")
+    let r_item = jstr(first_get, ["revisions", "item"]) ?? ""
+    let _ = check_detail(mut r, r_item.len() == 64u64, "old contract get_item exposes revisions.item sha256", "got=\"$r_item\" raw=${clip(first_get, 260)}")
+    let _ = check_jstr(mut r, first_get, "old contract get_item revisions.film is none without film", ["revisions", "film"], "none")
+
+    let first_update_args = "{\"id\":\"$first_id\",\"revision\":\"$r_item\",\"status\":\"review\",\"hook\":\"One move wins\"}"
+    let first_update = tool_text_from_call(mut r, mut child, mut rx, 5u64, "update_item", first_update_args, "old contract MCP update_item with revisions.item hands item to review")
+    let _ = check_jstr(mut r, first_update, "old contract update_item response status review", ["status"], "review")
+
+    let overview = tool_text_from_call(mut r, mut child, mut rx, 6u64, "workspace_overview", "{}", "old contract MCP workspace_overview returns text")
+    let _ = check_jstr(mut r, overview, "old contract workspace_overview config.name", ["config", "name"], OLD_STUDIO_NAME)
+    let _ = check_ju64(mut r, overview, "old contract workspace_overview counts only the review item", ["items", "review"], 1u64)
+    let _ = check_jlen(mut r, overview, "old contract workspace_overview items equals {review:1}", ["items"], 1u64)
+
+    let harbor_text = tool_text_from_call(mut r, mut child, mut rx, 7u64, "create_item", "{\"title\":\"Harbor\"}", "old contract MCP create_item Harbor returns text")
+    let harbor_id = "harbor".clone()
+    let _ = check_jstr(mut r, harbor_text, "old contract Harbor create_item returns real id harbor", ["id"], harbor_id)
+    let harbor_item_path = path_join(ws.clone(), "items/harbor/item.yaml")
+    let _ = check_detail(mut r, exists_path(harbor_item_path.clone()), "old contract Harbor fixture path exists at items/harbor/item.yaml", "path=$harbor_item_path raw=${clip(harbor_text, 220)}")
+
+    let harbor_get = tool_text_from_call(mut r, mut child, mut rx, 8u64, "get_item", "{\"id\":\"harbor\"}", "old contract MCP get_item Harbor returns text")
+    let _ = check_jstr(mut r, harbor_get, "old contract Harbor get_item dir is items/harbor", ["dir"], "items/harbor")
+    let expected_harbor_abs = canonical_abs(path_join(ws.clone(), "items/harbor"))
+    let _ = check_jstr(mut r, harbor_get, "old contract Harbor get_item absDir is canonical absolute path", ["absDir"], expected_harbor_abs)
+    let h_r1 = jstr(harbor_get, ["revisions", "item"]) ?? ""
+    let h_sha0 = sha_of_file(harbor_item_path.clone()) ?? ""
+    let h_files0 = item_files_digest(ws.clone(), "harbor")
+    let _ = check_detail(mut r, h_r1.len() == 64u64, "old contract Harbor get_item exposes revisions.item", "got=\"$h_r1\" raw=${clip(harbor_get, 220)}")
+    let _ = check_detail(mut r, h_r1 == h_sha0 && h_sha0.len() == 64u64, "old contract Harbor revisions.item equals sha256(item.yaml)", "token=\"$h_r1\" sha=\"$h_sha0\" path=$harbor_item_path")
+    let _ = check_detail(mut r, h_files0.len() > 0u64 && h_sha0.len() == 64u64, "old contract Harbor item files digest map is independently readable", "files=${summarize_files(h_files0)}")
+
+    let args_missing = "{\"id\":\"harbor\",\"notes\":\"Mine\"}"
+    old_update_reject_check(mut r, mut child, mut rx, 9u64, args_missing, READ_FIRST_MSG, ws.clone(), "harbor", h_files0, "old contract update_item without revision rejects with exact READ_FIRST")
+    let args_blank = "{\"id\":\"harbor\",\"notes\":\"Mine\",\"revision\":\"\"}"
+    old_update_reject_check(mut r, mut child, mut rx, 10u64, args_blank, READ_FIRST_MSG, ws.clone(), "harbor", h_files0, "old contract update_item with blank revision rejects with exact READ_FIRST")
+    let args_spaces = "{\"id\":\"harbor\",\"notes\":\"Mine\",\"revision\":\"   \"}"
+    old_update_reject_check(mut r, mut child, mut rx, 11u64, args_spaces, READ_FIRST_MSG, ws.clone(), "harbor", h_files0, "old contract update_item with whitespace revision rejects with exact READ_FIRST")
+
+    // First MCP session remains open and stale: a separate second process performs the intervening write.
+    let _ = second_process_edit_harbor(mut r, p, ws.clone(), legacy, h_r1.clone())
+    let h_files1 = item_files_digest(ws.clone(), "harbor")
+    let h_sha1 = sha_of_file(harbor_item_path.clone()) ?? ""
+    let h_text1 = read_text(harbor_item_path.clone()) ?? ""
+    let _ = check_detail(mut r, h_sha1.len() == 64u64 && h_sha1 != h_sha0 && !same_str_vec(h_files0, h_files1), "second process intervening edit changed Harbor item files", "before_sha=\"$h_sha0\" after_sha=\"$h_sha1\" before=[${summarize_files(h_files0)}] after=[${summarize_files(h_files1)}]")
+    let _ = check_detail(mut r, std.text.contains(h_text1, "The user's words"), "Harbor on-disk notes show actual newer text from second process", "item.yaml=${clip(h_text1, 280)}")
+
+    // Submit the ORIGINAL stale revision from the first client without refreshing it.
+    let stale_args = "{\"id\":\"harbor\",\"revision\":\"$h_r1\",\"notes\":\"Mine\"}"
+    old_update_reject_check(mut r, mut child, mut rx, 12u64, stale_args, STALE_ITEM_MSG, ws.clone(), "harbor", h_files1, "old contract stale update_item from original revision after intervening edit rejects with exact stale message")
+    let h_text_after_stale = read_text(harbor_item_path.clone()) ?? ""
+    let _ = check_detail(mut r, std.text.contains(h_text_after_stale, "The user's words"), "Harbor notes stay at actual newer text after stale rejection", "item.yaml=${clip(h_text_after_stale, 280)}")
+
+    // Refresh only after the stale write was rejected; then a current revision succeeds.
+    let harbor_get2 = tool_text_from_call(mut r, mut child, mut rx, 13u64, "get_item", "{\"id\":\"harbor\"}", "old contract MCP get_item Harbor after intervening edit returns text")
+    let h_r2 = jstr(harbor_get2, ["revisions", "item"]) ?? ""
+    let _ = check_detail(mut r, h_r2 == h_sha1 && h_sha1.len() == 64u64, "old contract refreshed Harbor revisions.item matches changed item.yaml", "token=\"$h_r2\" sha=\"$h_sha1\"")
+    let _ = check_jstr(mut r, harbor_get2, "old contract refreshed get_item shows actual newer notes", ["doc", "notes"], "The user's words")
+
+    let fresh_args = "{\"id\":\"harbor\",\"revision\":\"$h_r2\",\"notes\":\"Final notes\"}"
+    let fresh_update = tool_text_from_call(mut r, mut child, mut rx, 14u64, "update_item", fresh_args, "old contract update_item with fresh current revision succeeds")
+    let _ = check_jstr(mut r, fresh_update, "old contract fresh update response status drafting", ["status"], "drafting")
+    let h_files2 = item_files_digest(ws.clone(), "harbor")
+    let h_sha2 = sha_of_file(harbor_item_path.clone()) ?? ""
+    let _ = check_detail(mut r, h_sha2.len() == 64u64 && h_sha2 != h_sha1 && !same_str_vec(h_files1, h_files2), "old contract fresh update changed Harbor item files", "before_sha=\"$h_sha1\" after_sha=\"$h_sha2\"")
+    let harbor_get3 = tool_text_from_call(mut r, mut child, mut rx, 15u64, "get_item", "{\"id\":\"harbor\"}", "old contract MCP get_item Harbor after fresh update returns text")
+    let h_r3 = jstr(harbor_get3, ["revisions", "item"]) ?? ""
+    let _ = check_detail(mut r, h_r3 == h_sha2 && h_sha2.len() == 64u64, "old contract fresh get_item revisions.item matches disk", "token=\"$h_r3\" sha=\"$h_sha2\"")
+    let _ = check_jstr(mut r, harbor_get3, "old contract fresh update persisted notes", ["doc", "notes"], "Final notes")
+
+    let missing_line = match mcp_tool_call(mut child, mut rx, 17u64, "get_item", "{\"id\":\"missing/item\"}", MCP_TIMEOUT_NS) {
+        .Some(l) => l,
+        .None => "",
+    }
+    let missing_err = match tool_error_of(missing_line.clone()) {
+        .Some(e) => e,
+        .None => "",
+    }
+    let _ = check_detail(mut r, std.text.contains(missing_err, "missing/item"), "old contract get_item missing/item returns tool error", "err=${clip(missing_err, 200)} raw=${clip(missing_line, 220)}")
+    let after_error_overview = tool_text_from_call(mut r, mut child, mut rx, 18u64, "workspace_overview", "{}", "old contract workspace_overview still works after tool error")
+    let _ = check_jstr(mut r, after_error_overview, "old contract workspace_overview config.name after error", ["config", "name"], OLD_STUDIO_NAME)
+
+    let _ = close_and_check_mcp(mut r, move child, legacy, "old contract MCP")
+
+    // A same-client read could reflect a cache rather than the persisted notes.
+    let .Some(reader) = spawn_mcp(p, ws.clone()) else {
+        let _ = check_detail(mut r, false, "Harbor MCP restart after EOF", "spawn failed")
+        return
+    }
+    let fresh_rx = std.bytes.Bytes.with_capacity(8192)
+    if mcp_initialize(mut r, mut reader, mut fresh_rx) {
+        let persisted = tool_text_from_call(mut r, mut reader, mut fresh_rx, 2u64, "get_item", "{\"id\":\"harbor\"}", "restarted MCP reads Harbor after EOF")
+        let _ = check_jstr(mut r, persisted, "Harbor notes survive first client EOF", ["doc", "notes"], "Final notes")
+    }
+    let _ = close_and_check_mcp(mut r, move reader, legacy, "restarted Harbor MCP")
+}
+
+fn canonical_abs(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => path.clone()
+    }
+}
+
+fn collect_item_files(dir: str, rel: str, mut out: Vec<str>) -> () needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        let child_abs = path_join(dir.clone(), name)
+        if entries[i].kind is std.sys.FileKind.Dir {
+            out.push("$child_rel/=<dir>")
+            collect_item_files(child_abs, child_rel, mut out)
+        } else if entries[i].kind is std.sys.FileKind.File {
+            let digest = sha_of_file(child_abs) ?? "<unreadable>"
+            out.push("$child_rel=$digest")
+        } else {
+            out.push("$child_rel=<other>")
+        }
+        i += 1
+    }
+    out.sort()
+}
+
+fn item_files_digest(ws: str, item_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let root = path_join(ws, "items/$item_id")
+    collect_item_files(root, "", mut out)
+    out.sort()
+    out
+}
+
+fn same_str_vec(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn summarize_files(files: [str]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < files.len() {
+        out.push(files[i].clone())
+        out.push("; ")
+        i += 1
+    }
+    clip(out, 320)
+}
+
+fn check_files_unchanged(mut r: Report, before: [str], after: [str], label: str) -> () needs { std.sys.Stdio } {
+    let same = before.len() > 0u64 && same_str_vec(before, after)
+    let detail = "before=[${summarize_files(before)}] after=[${summarize_files(after)}]"
+    let _ = check_detail(mut r, same, label, detail)
+}
+
+fn check_v1_feedback_preserved(mut r: Report, text: str, prefix: str, expected_count: u64) needs { std.sys.Stdio } {
+    let p: [str] = ["doc", "feedback"]
+    let _ = check_jlen(mut r, text, "$prefix feedback entry count $expected_count", p, expected_count)
+    let _ = check_jidxstr(mut r, text, "$prefix p01 id preserved", p, 0u64, ["id"], "p01")
+    let _ = check_jidxstr(mut r, text, "$prefix p01 status resolved preserved", p, 0u64, ["status"], "resolved")
+    let _ = check_jidxstr(mut r, text, "$prefix p01 resolution preserved", p, 0u64, ["resolution"], "완료")
+    let _ = check_jidxstr(mut r, text, "$prefix p01 creative linkage preserved", p, 0u64, ["creative", "kind"], "board")
+    let _ = check_jidxstr(mut r, text, "$prefix change-01 id preserved", p, 1u64, ["id"], "change-01")
+    let _ = check_jidxstr(mut r, text, "$prefix change-01 body preserved", p, 1u64, ["body"], "Please move this caption")
+    let _ = check_jidxstr(mut r, text, "$prefix change-01 requestKey preserved", p, 1u64, ["requestKey"], "request-original")
+    let _ = check_jidxstr(mut r, text, "$prefix change-01 status open preserved", p, 1u64, ["status"], "open")
+    let _ = check_jidx_f64(mut r, text, "$prefix change-01 timecode preserved", p, 1u64, ["timecode"], 0.0)
+    let _ = check_jidx_f64(mut r, text, "$prefix change-01 end preserved", p, 1u64, ["end"], 1.0)
+    let _ = check_jidx_f64(mut r, text, "$prefix change-01 region.x preserved", p, 1u64, ["region", "x"], 0.25)
+    let _ = check_jidx_f64(mut r, text, "$prefix change-01 region.y preserved", p, 1u64, ["region", "y"], 0.25)
+    let _ = check_jidx_f64(mut r, text, "$prefix change-01 region.w preserved", p, 1u64, ["region", "w"], 0.5)
+    let _ = check_jidx_f64(mut r, text, "$prefix change-01 region.h preserved", p, 1u64, ["region", "h"], 0.25)
+    let _ = check_jidx_f64(mut r, text, "$prefix change-01 region.at preserved", p, 1u64, ["region", "at"], 0.3)
+    let _ = check_jidx_u64(mut r, text, "$prefix change-01 variants.wanted preserved", p, 1u64, ["variants", "wanted"], 2u64)
+    let _ = check_jidx_len(mut r, text, "$prefix change-01 variants.saved empty preserved", p, 1u64, ["variants", "saved"], 0u64)
+    let _ = check_jidx_len(mut r, text, "$prefix change-01 attachments length preserved", p, 1u64, ["attachments"], 1u64)
+    let _ = check_jdeep_str(mut r, text, "$prefix change-01 attachment[0] preserved", p, 1u64, ["attachments"], 0u64, [], "references/red.mp4")
+}

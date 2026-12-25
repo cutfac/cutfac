@@ -1,0 +1,264 @@
+namespace cutfac.mcp
+
+priv fn mt_test_setup() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Media Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+
+
+
+test "media_defs exposes the five production media tools with matching annotations" {
+    let defs = media_defs()
+    assert defs.len() == 5
+    assert defs[0].name == "compose"
+    assert defs[0].overwrites
+    assert !defs[0].readonly
+    assert defs[0].input_schema_json.contains("\"required\":[\"id\"]")
+    assert defs[0].input_schema_json.contains("\"feedbackId\"")
+    assert defs[1].name == "render"
+    assert defs[1].input_schema_json.contains("\"publish\"")
+    assert defs[1].input_schema_json.contains("\"range\"")
+    assert defs[1].input_schema_json.contains("\"scenes\"")
+    assert defs[2].name == "verify_item"
+    assert defs[2].readonly
+    assert defs[2].input_schema_json.contains("\"id\"")
+    assert defs[3].name == "review_media"
+    assert defs[3].overwrites
+    assert defs[3].idempotent
+    assert defs[3].input_schema_json.contains("\"safeZones\"")
+    assert defs[4].name == "check_style_frames"
+    assert defs[4].overwrites
+    assert defs[4].idempotent
+    assert defs[4].input_schema_json.contains("\"feedbackId\"")
+    assert defs[4].input_schema_json.contains("\"frames\"")
+}
+
+test "media_call validates arguments and rejects unavailable inputs without side effects" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = mt_test_setup()?
+            let session = McpSession.new("", true)
+
+            match media_call(ws, "compose", "[]", mut session) {
+                .InvalidArgs { message } => assert message.contains("JSON object")
+                _ => assert false
+            }
+            match media_call(ws, "not_a_tool", "{}", mut session) {
+                .UnknownTool { name } => assert name == "not_a_tool"
+                _ => assert false
+            }
+            match media_call(ws, "compose", "{\"id\":\"x\",\"feedbackId\":\"f\"}", mut session) {
+                .InvalidArgs { message } => assert message.contains("only with film")
+                _ => assert false
+            }
+            match media_call(ws, "compose", "{\"id\":\"x\",\"patch\":{}}", mut session) {
+                .InvalidArgs { message } => assert message.contains("latest revision")
+                _ => assert false
+            }
+            match media_call(ws, "compose", "{\"id\":\"x\",\"revision\":\"r\",\"patch\":{},\"command\":{}}", mut session) {
+                .InvalidArgs { message } => assert message.contains("one command or patch")
+                _ => assert false
+            }
+            match media_call(ws, "render", "{\"id\":\"x\",\"composition\":\"r\",\"command\":\"true\"}", mut session) {
+                .InvalidArgs { message } => assert message.contains("Omit command, scenes, cwd and output")
+                _ => assert false
+            }
+            match media_call(ws, "render", "{\"id\":\"x\",\"composition\":\"r\",\"publish\":true,\"range\":{\"from\":0,\"until\":1}}", mut session) {
+                .InvalidArgs { message } => assert message.contains("Omit publish")
+                _ => assert false
+            }
+            match media_call(ws, "render", "{\"id\":\"x\",\"composition\":\"r\",\"publish\":false}", mut session) {
+                .InvalidArgs { message } => assert message.contains("Full renders publish")
+                _ => assert false
+            }
+            match media_call(ws, "render", "{\"id\":\"x\",\"composition\":\"r\",\"range\":{\"from\":0,\"until\":1},\"publish\":false}", mut session) {
+                .InvalidArgs { message } => assert message.contains("Omit publish")
+                _ => assert false
+            }
+            match media_call(ws, "render", "{\"id\":\"x\",\"range\":{\"from\":0,\"until\":1}}", mut session) {
+                .InvalidArgs { message } => assert message.contains("Pass a composition revision")
+                _ => assert false
+            }
+            match media_call(ws, "render", "{\"id\":\"x\",\"output\":\"out.mp4\"}", mut session) {
+                .InvalidArgs { message } => assert message.contains("pass only the item id")
+                _ => assert false
+            }
+            match media_call(ws, "render", "{\"id\":\"x\"}", mut session) {
+                .ToolError { message } => assert message.contains("no pending render")
+                _ => assert false
+            }
+            match media_call(ws, "verify_item", "{}", mut session) {
+                .InvalidArgs { message } => assert message.contains("verify_item requires")
+                _ => assert false
+            }
+            match media_call(ws, "review_media", "{\"id\":\"x\"}", mut session) {
+                .InvalidArgs { message } => assert message.contains("review_media requires")
+                _ => assert false
+            }
+            let (id, _) = cutfac.core.create_item(ws, "Missing Review", "", "", "")?
+            match media_call(ws, "review_media", "{\"id\":\"$id\",\"file\":\"missing.mp4\"}", mut session) {
+                .ToolError { message } => assert message.contains("not found on item")
+                _ => assert false
+            }
+            match media_call(ws, "verify_item", "{\"id\":\"$id\"}", mut session) {
+                .Ok { text } => {
+                    let c = std.json.Cursor.new(text)
+                    assert !(c.field("ok")?.as_bool()?)
+                    assert c.field("media")?.index(0)?.field("file")?.as_str()? == "(none)"
+                }
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "compose reads, saves a film, and hands revisions through session memory" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = mt_test_setup()?
+            let (id, _) = cutfac.core.create_item(ws, "Compose Film", "", "", "")?
+            let session = McpSession.new("", true)
+
+            let read0 = media_call(ws, "compose", "{\"id\":\"$id\"}", mut session)
+            let .Ok { text: read0_text } = read0 else { assert false; return }
+            let rc0 = std.json.Cursor.new(read0_text)
+            assert rc0.field("selections")?.kind()? == .Array
+
+            let film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":64,\"height\":64,\"scenes\":[{\"id\":\"a\",\"frames\":6,\"background\":\"#112233\",\"layers\":[]}]}"
+            let save_req = "{\"id\":\"$id\",\"film\":$film}"
+            let saved = media_call(ws, "compose", save_req, mut session)
+            let .Ok { text: saved_text } = saved else { assert false; return }
+            let sc = std.json.Cursor.new(saved_text)
+            let rev = sc.field("updated")?.field("revision")?.as_str()?
+            assert !rev.is_empty()
+            assert sc.field("composition")?.field("revision")?.as_str()? == rev
+            assert session.revisions.lookup(id) == .Some(rev.clone())
+
+            let read1 = media_call(ws, "compose", "{\"id\":\"$id\"}", mut session)
+            let .Ok { text: read1_text } = read1 else { assert false; return }
+            let rc1 = std.json.Cursor.new(read1_text)
+            assert rc1.field("composition")?.field("revision")?.as_str()? == rev
+            assert rc1.field("composition")?.field("film")?.field("scenes")?.index(0)?.field("id")?.as_str()? == "a"
+        }
+    }
+}
+
+test "render validates exact revision and reports real failed command output truthfully" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = mt_test_setup()?
+            let (id, _) = cutfac.core.create_item(ws, "Render Truth", "", "", "")?
+            let session = McpSession.new("", true)
+
+            match media_call(ws, "render", "{\"id\":\"$id\",\"command\":\"touch /tmp/cutfac-should-not-exist\"}", mut session) {
+                .ToolError { message } => assert message.contains("Command renderers are disabled")
+                _ => assert false
+            }
+            assert !(ws.exists(".cutfac/renders/${cutfac.core.file_key(id)}.json")?)
+            let bad = media_call(ws, "render", "{\"id\":\"$id\",\"composition\":\"not-a-revision\"}", mut session)
+            match bad {
+                .ToolError { message } => assert !message.is_empty()
+                .Ok { text } => {
+                    let c = std.json.Cursor.new(text)
+                    assert c.field("status")?.as_str()? == "failed"
+                }
+                _ => assert false
+            }
+            // The failed attempt must not leave a pending running job to poll.
+            let state = ws.exists(".cutfac/renders/${cutfac.core.file_key(id)}.json")?
+            if state {
+                let sc = std.json.Cursor.new(ws.read_text(".cutfac/renders/${cutfac.core.file_key(id)}.json")?)
+                assert sc.field("status")?.as_str()? != "running"
+            }
+            let poll = media_call(ws, "render", "{\"id\":\"$id\"}", mut session)
+            match poll {
+                .ToolError { message } => assert message.contains("no pending render")
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "compose rejects lossy legacy footage and unknown production requests before writing" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = mt_test_setup()?
+            let (id, _) = cutfac.core.create_item(ws, "Safety Film", "", "", "")?
+            let session = McpSession.new("", true)
+            let legacy = "{\"item\":\"$id\",\"composition\":{\"fps\":30,\"width\":320,\"height\":240,\"scenes\":[{\"id\":\"s\",\"frames\":10,\"source\":\"references/clip.mp4\",\"captions\":[]}]}}"
+            match media_call(ws, "compose", legacy, mut session) {
+                .ToolError { message } => assert message.contains("cannot be converted without loss")
+                _ => assert false
+            }
+            assert !(ws.exists("items/$id/composition.json")?)
+            let film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":24,\"den\":1},\"width\":64,\"height\":64,\"scenes\":[{\"id\":\"a\",\"frames\":4,\"background\":\"#000000\",\"layers\":[]}]}"
+            let prod_req = "{\"id\":\"$id\",\"feedbackId\":\"missing-production\",\"film\":$film}"
+            match media_call(ws, "compose", prod_req, mut session) {
+                .ToolError { message } => assert message.contains("Unknown production request")
+                _ => assert false
+            }
+            let comp_exists = try { ws.exists("items/$id/composition.json")? } catch { _ => false }
+            if comp_exists {
+                // Compose read must still show no live film: a rejected production must not save.
+                let read = media_call(ws, "compose", "{\"id\":\"$id\"}", mut session)
+                let .Ok { text } = read else { assert false; return }
+                let rc = std.json.Cursor.new(text)
+                assert rc.get_field("composition")?.is_none()
+            }
+        }
+    }
+}
+
+test "compose, render, verify and review produce real evidence on disk" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-media-tools-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = cutfac.core.init_workspace(root, "Media Evidence", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let (id, _) = cutfac.core.create_item(ws, "Evidence Film", "", "Hook", "")?
+        let session = McpSession.new("", true)
+
+        let film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":24,\"den\":1},\"width\":64,\"height\":64,\"scenes\":[{\"id\":\"a\",\"frames\":6,\"background\":\"#224466\",\"layers\":[]}]}"
+        let saved = media_call(ws, "compose", "{\"id\":\"$id\",\"film\":$film}", mut session)
+        let .Ok { text: saved_text } = saved else { assert false; return }
+        let sc = std.json.Cursor.new(saved_text)
+        let rev = sc.field("updated")?.field("revision")?.as_str()?
+        assert session.revisions.lookup(id) == .Some(rev.clone())
+
+        let rendered = media_call(ws, "render", "{\"id\":\"$id\",\"composition\":\"$rev\"}", mut session)
+        let .Ok { text: rtext } = rendered else { assert false; return }
+        let rc = std.json.Cursor.new(rtext)
+        assert rc.field("status")?.as_str()? == "done"
+        assert rc.field("output")?.as_str()? == "film.mp4"
+        assert rc.field("revision")?.as_str()? == rev
+        assert ws.exists("items/$id/film.mp4")?
+        let state_rel = ".cutfac/renders/${cutfac.core.file_key(id)}.json"
+        assert ws.exists(state_rel)?
+        let state_text = ws.read_text(state_rel)?
+        assert std.json.Cursor.new(state_text).field("status")?.as_str()? == "done"
+
+        let verified = media_call(ws, "verify_item", "{\"id\":\"$id\"}", mut session)
+        let .Ok { text: vtext } = verified else { assert false; return }
+        let vc = std.json.Cursor.new(vtext)
+        assert vc.field("ok")?.as_bool()?
+        assert vc.field("media")?.index(0)?.field("file")?.as_str()? == "film.mp4"
+        assert vc.field("media")?.index(0)?.field("checks")?.index(0)?.field("name")?.as_str()? == "codec"
+
+        let reviewed = media_call(ws, "review_media", "{\"id\":\"$id\",\"file\":\"film.mp4\",\"times\":[0],\"transitions\":[]}", mut session)
+        let .Ok { text: qtext } = reviewed else { assert false; return }
+        let qc = std.json.Cursor.new(qtext)
+        assert qc.field("absDir")?.as_str()?.starts_with("/")
+        assert qc.field("sheet")?.as_str()? == "sheet.jpg"
+        assert qc.field("frames")?.index(0)?.field("t")?.as_f64()? == 0.0
+        assert qc.field("frames")?.index(0)?.field("file")?.as_str()?.starts_with("frames/t")
+        assert qc.field("strips")?.kind()? == .Array
+        assert qc.field("checklist")?.kind()? == .Array
+        let frame_file = qc.field("frames")?.index(0)?.field("file")?.as_str()?
+        assert ws.exists("items/$id/review/film/$frame_file")?
+        let abs_dir = qc.field("absDir")?.as_str()?
+        assert std.sys.Fs.exists("$abs_dir/sheet.jpg")?
+        assert std.sys.Fs.exists("$abs_dir/review.yaml")?
+    }
+}

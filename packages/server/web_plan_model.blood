@@ -1,0 +1,413 @@
+namespace cutfac.server
+
+// Planning read model: versions, drafts, canvas items and legacy cuts.
+
+priv struct WpShot {
+    pub id: str
+    pub seconds: f64
+    pub line: str
+    pub visual: str
+    pub purpose: str
+}
+
+priv struct WpVersion {
+    pub id: str
+    pub kind: str
+    pub title: str
+    pub origin: str
+    pub parent: str
+    pub manual: bool
+    pub active: bool
+    pub shots: Vec<WpShot>
+    pub lines: Vec<str>
+}
+
+priv struct WpDraft {
+    pub base: str
+    pub token: str
+    pub kind: str
+    pub title: str
+}
+
+priv struct WpNode {
+    pub id: str
+    pub kind: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub text: str
+    pub version: str
+    pub title: str
+    pub path: str
+    pub cuts: Vec<WpShot>
+}
+
+priv struct WpBook {
+    pub revision: str
+    pub revision_num: u64
+    pub current: str
+    pub versions: Vec<WpVersion>
+    pub drafts: Vec<WpDraft>
+    pub nodes: Vec<WpNode>
+    pub legacy_cuts: Vec<WpShot>
+    pub legacy_cut_values: Vec<std.json.Value>
+    pub legacy_cuts_present: bool
+}
+
+priv fn wp_shot_from(v: view std.json.Value, index: u64) -> WpShot {
+    let sid = wp_jstr(v, "id")
+    if sid.is_empty() {
+        sid = "cut-${index + 1}"
+    }
+    let seconds = wp_jf64(v, "seconds")
+    if seconds <= 0.0 {
+        seconds = wp_jf64(v, "duration")
+    }
+    if seconds < 0.0 {
+        seconds = 0.0
+    }
+    WpShot {
+        id: sid,
+        seconds,
+        line: wp_jstr(v, "line"),
+        visual: wp_jstr(v, "visual"),
+        purpose: wp_jstr(v, "purpose"),
+    }
+}
+
+priv fn wp_parse_shots_list(list: view std.json.Value) -> Vec<WpShot> {
+    let out: Vec<WpShot> = []
+    if !list.is_array() {
+        return out
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            out.push(wp_shot_from(item, i))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn wp_shots_for_value(value: view std.json.Value) -> Vec<WpShot> {
+    let kind = wp_jstr(value, "kind")
+    if kind == "board" {
+        if value.get_view("plan") is .Some(plan) {
+            if plan.get_view("shots") is .Some(list) {
+                return wp_parse_shots_list(list)
+            }
+        }
+        return []
+    }
+    if value.get_view("cuts") is .Some(list) {
+        return wp_parse_shots_list(list)
+    }
+    []
+}
+
+priv fn wp_value_title(value: view std.json.Value) -> str {
+    let kind = wp_jstr(value, "kind")
+    if kind == "board" {
+        if value.get_view("plan") is .Some(plan) {
+            return wp_jstr(plan, "title")
+        }
+        return ""
+    }
+    if kind == "outline" {
+        if value.get_view("outline") is .Some(outline) {
+            return wp_jstr(outline, "title")
+        }
+        return ""
+    }
+    if kind == "ideas" {
+        if value.get_view("ideas") is .Some(ideas) {
+            if ideas.is_array() {
+                let i: u64 = 0
+                while i < ideas.len() {
+                    if ideas.at_view(i) is .Some(idea) {
+                        let t = wp_jstr(idea, "title")
+                        if !t.is_empty() {
+                            return t
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        return ""
+    }
+    wp_jstr(value, "title")
+}
+
+priv fn wp_value_lines(value: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let kind = wp_jstr(value, "kind")
+    if kind == "ideas" {
+        if value.get_view("ideas") is .Some(ideas) {
+            if ideas.is_array() {
+                let i: u64 = 0
+                while i < ideas.len() {
+                    if ideas.at_view(i) is .Some(idea) {
+                        let line = wp_jstr(idea, "title")
+                        let hook = wp_jstr(idea, "hook")
+                        if !hook.is_empty() {
+                            if line.is_empty() {
+                                line = hook
+                            } else {
+                                line = "$line — $hook"
+                            }
+                        }
+                        if line.is_empty() {
+                            line = wp_jstr(idea, "why")
+                        }
+                        if line.is_empty() {
+                            line = wp_jstr(idea, "approach")
+                        }
+                        if !line.is_empty() {
+                            out.push(line)
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    } else if kind == "outline" {
+        if value.get_view("outline") is .Some(outline) {
+            let hook = wp_jstr(outline, "hook")
+            if !hook.is_empty() {
+                out.push(hook)
+            }
+            let story = wp_jstr(outline, "story")
+            if !story.is_empty() {
+                out.push(story)
+            }
+            let script = wp_jstr(outline, "script")
+            if !script.is_empty() {
+                out.push(script)
+            }
+        }
+    }
+    out
+}
+
+priv fn wp_version_from(entry: view std.json.Value, value: view std.json.Value, current: str) -> WpVersion {
+    let id = wp_jstr(entry, "id")
+    let active = !current.is_empty() && id == current
+    WpVersion {
+        id,
+        kind: wp_jstr(value, "kind"),
+        title: wp_value_title(value),
+        origin: wp_jstr(entry, "origin"),
+        parent: wp_jstr(entry, "parent"),
+        manual: wp_jbool(entry, "manual"),
+        active,
+        shots: wp_shots_for_value(value),
+        lines: wp_value_lines(value),
+    }
+}
+
+priv fn wp_parse_versions(book: view std.json.Value, current: str) -> Vec<WpVersion> {
+    let out: Vec<WpVersion> = []
+    let .Some(versions) = book.get_view("versions") else { return out }
+    if !versions.is_array() { return out }
+    for i in 0..versions.len() {
+        let .Some(entry) = versions.at_view(i) else { continue }
+        if entry.get_view("value") is .Some(value) {
+            out.push(wp_version_from(entry, value, current))
+        } else {
+            out.push(wp_version_from(entry, entry, current))
+        }
+    }
+    out
+}
+
+priv fn wp_parse_drafts(book: view std.json.Value) -> Vec<WpDraft> {
+    let out: Vec<WpDraft> = []
+    let .Some(drafts) = book.get_view("drafts") else { return out }
+    if !drafts.is_array() { return out }
+    for i in 0..drafts.len() {
+        let .Some(entry) = drafts.at_view(i) else { continue }
+        let (kind, title) = if entry.get_view("value") is .Some(value) {
+            (wp_jstr(value, "kind"), wp_value_title(value))
+        } else {
+            (wp_jstr(entry, "kind"), wp_value_title(entry))
+        }
+        out.push(WpDraft {
+            base: wp_jstr(entry, "base"),
+            token: wp_jstr(entry, "token"),
+            kind,
+            title,
+        })
+    }
+    out
+}
+
+priv fn wp_parse_nodes(book: view std.json.Value) -> Vec<WpNode> {
+    let out: Vec<WpNode> = []
+    let .Some(canvas_doc) = book.get_view("canvas") else { return out }
+    let .Some(items_doc) = canvas_doc.get_view("items") else { return out }
+    if !items_doc.is_array() {
+        return out
+    }
+    let i: u64 = 0
+    while i < items_doc.len() {
+        if items_doc.at_view(i) is .Some(item) {
+            let id = wp_jstr(item, "id")
+            let kind = wp_jstr(item, "kind")
+            let cuts: Vec<WpShot> = []
+            if kind == "cut" {
+                if item.get_view("shot") is .Some(shot_ref) {
+                    cuts.push(wp_shot_from(shot_ref, 0))
+                }
+            }
+            out.push(WpNode {
+                id,
+                kind,
+                x: wp_jf64(item, "x"),
+                y: wp_jf64(item, "y"),
+                w: wp_jf64(item, "w"),
+                h: wp_jf64(item, "h"),
+                text: wp_jstr(item, "text"),
+                version: wp_jstr(item, "version"),
+                title: wp_jstr(item, "title"),
+                path: wp_jstr(item, "path"),
+                cuts,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn wp_book_from(root: view std.json.Value) -> WpBook {
+    let revision = wp_jstr(root, "revision")
+    if root.get_view("planning") is .Some(book) {
+        wp_book_contents(book, revision)
+    } else {
+        wp_book_contents(root, revision)
+    }
+}
+
+priv fn wp_book_contents(book: view std.json.Value, revision: str) -> WpBook {
+    let current = wp_jstr(book, "current")
+    let revision_num = wp_ju64(book, "revision")
+    let versions = wp_parse_versions(book, current)
+    let drafts = wp_parse_drafts(book)
+    let nodes = wp_parse_nodes(book)
+    // Reject nothing here; the view renders only what exists. Canvas rows resolve their cuts
+    // from the referenced board version, never from inline copies that may be stale.
+    let ri: u64 = 0
+    while ri < nodes.len() {
+        if nodes[ri].kind == "row" {
+            let want = nodes[ri].version.clone()
+            let vi: u64 = 0
+            while vi < versions.len() {
+                if versions[vi].id == want {
+                    nodes[ri].cuts = versions[vi].shots.clone()
+                    if nodes[ri].title.is_empty() {
+                        nodes[ri].title = versions[vi].title.clone()
+                    }
+                    break
+                }
+                vi += 1
+            }
+        }
+        ri += 1
+    }
+    let legacy_cuts: Vec<WpShot> = []
+    let legacy_cut_values: Vec<std.json.Value> = []
+    let legacy_cuts_present = false
+    if book.get_view("cuts") is .Some(cuts_doc) {
+        if !cuts_doc.is_null() {
+            if cuts_doc.is_array() {
+                if cuts_doc.len() > 0 {
+                    legacy_cuts_present = true
+                }
+                legacy_cuts = wp_parse_shots_list(cuts_doc)
+                legacy_cut_values = wp_list_items_copy(cuts_doc)
+            } else {
+                legacy_cuts_present = true
+            }
+        }
+    }
+    WpBook {
+        revision: revision.clone(),
+        revision_num,
+        current,
+        versions,
+        drafts,
+        nodes,
+        legacy_cuts,
+        legacy_cut_values,
+        legacy_cuts_present,
+    }
+}
+
+priv fn wp_has_board_version(book: WpBook) -> bool {
+    let i: u64 = 0
+    while i < book.versions.len() {
+        if book.versions[i].kind == "board" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wp_fail_closed_legacy_cuts(book: WpBook, ko: bool) -> bool {
+    let _ = ko
+    book.legacy_cuts_present && !wp_has_board_version(book)
+}
+
+priv fn wp_plan_read(ws: cutfac.core.Workspace, id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let raw = cutfac.core.planning_json(ws, id, "{}") ?? return .None
+    wp_json_parse(raw)
+}
+
+priv fn wp_read_book(ws: cutfac.core.Workspace, id: str) -> Option<WpBook> needs { std.sys.Fs } {
+    let .Some(root) = wp_plan_read(ws, id) else {
+        return .None
+    }
+    .Some(wp_book_from(root))
+}
+
+priv fn wp_plan_matches(ws: cutfac.core.Workspace, id: str, revision: str) -> bool needs { std.sys.Fs } {
+    let .Some(root) = wp_plan_read(ws, id) else { return false }
+    !revision.is_empty() && wp_jstr(root, "revision") == revision
+}
+
+priv fn wp_find_version(book: WpBook, vid: str) -> Option<WpVersion> {
+    let i: u64 = 0
+    while i < book.versions.len() {
+        if book.versions[i].id == vid {
+            return .Some(book.versions[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn wp_working_board(book: WpBook) -> Option<WpVersion> {
+    // Follow the core's displayed board: current board, otherwise the last board.
+    let picked: Option<u64> = .None
+    for i in 0..book.versions.len() {
+        if book.versions[i].kind != "board" { continue }
+        picked = .Some(i)
+        if book.versions[i].active { break }
+    }
+    let .Some(index) = picked else { return .None }
+    .Some(book.versions[index].clone())
+}
+
+priv fn wp_draft_for(book: WpBook, base: str) -> Option<WpDraft> {
+    let i: u64 = 0
+    while i < book.drafts.len() {
+        if book.drafts[i].base == base {
+            return .Some(book.drafts[i].clone())
+        }
+        i += 1
+    }
+    .None
+}

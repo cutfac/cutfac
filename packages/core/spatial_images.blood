@@ -1,0 +1,474 @@
+namespace cutfac.core
+
+// The loader validates the container and buffer ranges first.
+// Probe every image (including unused ones) before
+// launching a decoder. MIME tags follow spb_mime_kind.
+const SPIMG_PNG: u64 = 0
+const SPIMG_JPEG: u64 = 1
+const SPIMG_WEBP: u64 = 2
+const SPIMG_WRAP_CLAMP: u64 = 33071
+const SPIMG_WRAP_MIRROR: u64 = 33648
+const SPIMG_WRAP_REPEAT: u64 = 10497
+const SPIMG_MAX_SIDE: u64 = 8192
+const SPIMG_MAX_PIXELS: u64 = 33_554_432
+const SPIMG_TIMEOUT_NS: u64 = 30_000_000_000
+
+struct SpimgSource {
+    kind: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    inline_bytes: Vec<u8> = []
+    view_index: Option<u64> = .None
+    referenced: bool = false
+}
+
+// All offsets are relative to the image slice, not the enclosing GLB. Each
+// caller checks the enclosing marker/chunk length before reading its fields.
+fn spimg_be16(b: [u8], p: u64) -> u64 {
+    (b[p].to_u64() << 8) | b[p + 1].to_u64()
+}
+
+fn spimg_be32(b: [u8], p: u64) -> u64 {
+    (spimg_be16(b, p) << 16) | spimg_be16(b, p + 2)
+}
+
+fn spimg_png_dims(b: [u8]) -> (u64, u64) {
+    if b.len() < 33 || spimg_be32(b, 0) != 0x89504e47 || spimg_be32(b, 4) != 0x0d0a1a0a ||
+        spimg_be32(b, 8) != 13 || spimg_be32(b, 12) != 0x49484452 {
+        return (0, 0)
+    }
+    let pos: u64 = 33
+    let count: u64 = 0
+    let found_data = false
+    while pos + 12 <= b.len() {
+        if !found_data && count >= 512 {
+            return (0, 0)
+        }
+        let tag = spimg_be32(b, pos + 4)
+        let size = spimg_be32(b, pos)
+        pos += 12 + size
+        if pos > b.len() || tag == 0x49484452 || tag == 0x6163544c ||
+            tag == 0x6663544c || tag == 0x66644154 { // duplicate IHDR or APNG
+            return (0, 0)
+        }
+        if tag == 0x49444154 { // IDAT
+            found_data = true
+        }
+        if tag == 0x49454e44 { // IEND
+            if !found_data || size != 0 || pos != b.len() {
+                return (0, 0)
+            }
+            return (spimg_be32(b, 16), spimg_be32(b, 20))
+        }
+        count += 1
+    }
+    (0, 0)
+}
+
+fn spimg_jpeg_dims(b: [u8]) -> (u64, u64) {
+    if b.len() < 4 || spimg_be16(b, 0) != 0xffd8 || spimg_be16(b, b.len() - 2) != 0xffd9 {
+        return (0, 0)
+    }
+    let pos: u64 = 2
+    let count: u64 = 0
+    let w: u64 = 0
+    let h: u64 = 0
+    let scan = false
+    while pos + 2 <= b.len() {
+        // Entropy-coded data escapes FF as FF00, except restart markers
+        // and the marker that ends a scan. Progressive JPEG can have many
+        // scans but must still have only one frame and a final EOI.
+        if scan {
+            pos = std.bytes.find_byte(b, pos, b.len(), 0xff)
+            if pos + 2 > b.len() {
+                return (0, 0)
+            }
+        }
+        if b[pos] != 0xff {
+            return (0, 0)
+        }
+        if w == 0 {
+            count += 1
+            if count > 1024 {
+                return (0, 0)
+            }
+        }
+        let marker = b[pos + 1]
+        if marker == 0xff {
+            pos += 1
+            continue
+        }
+        if scan && (marker == 0 || (marker >= 0xd0 && marker <= 0xd7)) {
+            pos += 2
+            continue
+        }
+        if marker == 0xd9 && pos + 2 == b.len() && scan {
+            return (w, h)
+        }
+        if pos + 4 > b.len() || marker == 0xd8 || marker == 0xd9 {
+            return (0, 0)
+        }
+        let size = spimg_be16(b, pos + 2)
+        if size < 2 || pos + 2 + size > b.len() {
+            return (0, 0)
+        }
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xcc {
+            if marker > 0xc2 || size < 8 || w != 0 {
+                return (0, 0)
+            }
+            w = spimg_be16(b, pos + 7)
+            h = spimg_be16(b, pos + 5)
+            if w == 0 || h == 0 {
+                return (0, 0)
+            }
+        }
+        scan = marker == 0xda
+        if scan && w == 0 {
+            return (0, 0)
+        }
+        pos += size + 2
+    }
+    (0, 0)
+}
+
+fn spimg_webp_dims(b: [u8]) -> (u64, u64) {
+    if b.len() < 20 || spimg_be32(b, 0) != 0x52494646 || spb_u32_le(b, 4) + 8 != b.len() ||
+        spimg_be32(b, 8) != 0x57454250 {
+        return (0, 0)
+    }
+    let pos: u64 = 12
+    let canvas_w: u64 = 0
+    let canvas_h: u64 = 0
+    let w: u64 = 0
+    let h: u64 = 0
+    let count: u64 = 0
+    while count < 64 && pos + 8 <= b.len() {
+        let tag = spimg_be32(b, pos)
+        let size = spb_u32_le(b, pos + 4)
+        pos += 8
+        if pos + size > b.len() {
+            return (0, 0)
+        }
+        if w != 0 && (tag == 0x5650384c || tag == 0x56503820) {
+            return (0, 0)
+        }
+        if tag == 0x56503858 { // VP8X
+            if count != 0 || size != 10 || (b[pos] & 2) != 0 {
+                return (0, 0)
+            }
+            canvas_w = 1 + (spb_u32_le(b, pos + 3) >> 8)
+            canvas_h = 1 + (spb_u32_le(b, pos + 6) >> 8)
+        } else if tag == 0x5650384c { // VP8L
+            if size < 5 || b[pos] != 0x2f {
+                return (0, 0)
+            }
+            let bits = spb_u32_le(b, pos + 1)
+            w = (bits & 16383) + 1
+            h = ((bits >> 14) & 16383) + 1
+        } else if tag == 0x56503820 { // VP8 keyframe, then two little-endian sides
+            if size < 10 || (spimg_be32(b, pos + 2) & 0xffffff) != 0x9d012a {
+                return (0, 0)
+            }
+            let bits = spb_u32_le(b, pos + 6)
+            w = bits & 16383
+            h = (bits >> 16) & 16383
+        } else if canvas_w == 0 || tag == 0x414e494d || tag == 0x414e4d46 {
+            return (0, 0)
+        }
+        if tag == 0x5650384c || tag == 0x56503820 {
+            if w == 0 || h == 0 || (canvas_w != 0 && (canvas_w != w || canvas_h != h)) {
+                return (0, 0)
+            }
+        }
+        pos += size + (size & 1)
+        count += 1
+    }
+    if pos != b.len() {
+        return (0, 0)
+    }
+    (w, h)
+}
+
+fn spimg_probe(kind: u64, bytes: [u8], label: str) -> (u64, u64) fails { WorkspaceError } {
+    let (w, h) = if kind == SPIMG_PNG {
+        spimg_png_dims(bytes)
+    } else if kind == SPIMG_JPEG {
+        spimg_jpeg_dims(bytes)
+    } else if kind == SPIMG_WEBP {
+        spimg_webp_dims(bytes)
+    } else {
+        (0u64, 0u64)
+    }
+    if w == 0 || h == 0 || w > SPIMG_MAX_SIDE || h > SPIMG_MAX_SIDE {
+        fail spa_err("$label must be a static PNG, JPEG or WebP up to 8192 pixels per side")
+    }
+    (w, h)
+}
+
+fn spimg_source(doc: SpDocument, img: view std.json.Value, label: str) -> SpimgSource fails { WorkspaceError } {
+    spa_fields(img, ["name", "uri", "mimeType", "bufferView", "extensions", "extras"], label)?
+    let index = spa_opt_u64(img, "bufferView", label)?
+    if img.get_view("uri") is .Some(value) {
+        let .Some(uri) = value.as_str_view() else {
+            fail spa_err("$label.uri must be a string")
+        }
+        // sp_embedded validates the MIME and canonical base64. Keep just the
+        // compressed bytes for the decode pass rather than decoding twice.
+        let kind = spb_embedded_info(uri, true)?.mime
+        if index.is_some() {
+            fail spa_err("$label cannot specify both uri and bufferView")
+        }
+        if img.get_view("mimeType") is .Some(declared) {
+            let .Some(mime) = declared.as_str_view() else {
+                fail spa_err("$label.mimeType must be a string")
+            }
+            if spb_mime_kind(mime, true) != kind {
+                fail spa_err("$label.mimeType does not match its data URI")
+            }
+        }
+        let bytes = sp_embedded(uri, true)?
+        let (w, h) = spimg_probe(kind, bytes.view_of(), label)?
+        return SpimgSource { kind, width: w, height: h, inline_bytes: bytes }
+    }
+    let .Some(idx) = index else {
+        fail spa_err("$label requires an embedded image")
+    }
+    let .Some(value) = img.get_view("mimeType") else {
+        fail spa_err("$label requires mimeType")
+    }
+    let .Some(mime) = value.as_str_view() else {
+        fail spa_err("$label.mimeType must be a string")
+    }
+    let kind = spb_mime_kind(mime, true)
+    if idx >= doc.views.len() {
+        fail spa_err("$label.bufferView is out of range")
+    }
+    let v = doc.views[idx]
+    if v.has_extensions || v.buffer >= doc.buffers.len() {
+        fail spa_err("$label.bufferView is not a plain embedded buffer view")
+    }
+    let bytes = doc.buffers[v.buffer].view_of()
+    if v.offset > bytes.len() || v.length > bytes.len() - v.offset {
+        fail spa_err("$label.bufferView is out of bounds")
+    }
+    let (w, h) = spimg_probe(kind, bytes[v.offset..v.offset + v.length], label)?
+    SpimgSource { kind, width: w, height: h, view_index: index }
+}
+
+fn spimg_wrap(item: view std.json.Value, key: str, label: str) -> u64 fails { WorkspaceError } {
+    let mode = spa_opt_u64(item, key, label)? ?? SPIMG_WRAP_REPEAT
+    if mode != SPIMG_WRAP_REPEAT && mode != SPIMG_WRAP_CLAMP && mode != SPIMG_WRAP_MIRROR {
+        fail spa_err("$label.$key is not a supported wrap mode")
+    }
+    mode
+}
+
+fn spimg_sampler(item: view std.json.Value, label: str) -> SpSampler fails { WorkspaceError } {
+    spa_fields(item, ["name", "wrapS", "wrapT", "magFilter", "minFilter", "extensions", "extras"], label)?
+    let mag = spa_opt_u64(item, "magFilter", label)? ?? 9729
+    let min = spa_opt_u64(item, "minFilter", label)? ?? 9729
+    if (mag != 9728 && mag != 9729) || (min != 9728 && min != 9729 && (min < 9984 || min > 9987)) {
+        fail spa_err("$label has an unsupported texture filter")
+    }
+    // The CPU sampler has a single base level. Approximate mip filters
+    // by their within-level filter, favoring nearest for mixed requests.
+    SpSampler {
+        wrap_s: spimg_wrap(item, "wrapS", label)?
+        wrap_t: spimg_wrap(item, "wrapT", label)?
+        nearest: mag == 9728 || min == 9728 || min == 9984 || min == 9986
+    }
+}
+
+fn spimg_check_samplers(doc: SpDocument) fails { WorkspaceError } {
+    if doc.root.get_view("samplers") is .Some(list) {
+        if !list.is_array() {
+            fail spa_err("glTF samplers must be an array")
+        }
+        let i: u64 = 0
+        while i < list.len() {
+            let .Some(item) = list.at_view(i) else {
+                fail spa_err("glTF sampler $i is malformed")
+            }
+            let _ = spimg_sampler(item, "sampler $i")?
+            i += 1
+        }
+    }
+}
+
+fn spimg_ffmpeg_cmd(src: SpimgSource) -> std.sys.Command {
+    let codec = if src.kind == SPIMG_PNG { "png" } else if src.kind == SPIMG_JPEG { "mjpeg" } else { "webp" }
+    // FFmpeg checks aligned frame dimensions (even a 1x1 PNG needs 16x1).
+    let aligned = ((src.width + 63) / 64) * 64 * (((src.height + 63) / 64) * 64)
+    let limit = if aligned > SPIMG_MAX_PIXELS { SPIMG_MAX_PIXELS } else { aligned }
+    let cmd = std.sys.command("ffmpeg")
+    let args: [str] = [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-noautorotate",
+        "-max_alloc", "268435456", "-filter_threads", "1",
+        "-protocol_whitelist", "pipe", "-f", "image2pipe", "-vcodec", codec,
+        "-threads", "1", "-max_pixels", "$limit", "-err_detect", "explode", "-i", "pipe:0",
+        "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn",
+        "-f", "rawvideo", "-protocol_whitelist", "pipe", "-pix_fmt", "rgba",
+        "-vcodec", "rawvideo", "-threads", "1", "pipe:1",
+    ]
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, SPIMG_TIMEOUT_NS)
+    cmd
+}
+
+fn spimg_decode(payload: [u8], src: SpimgSource, label: str) -> Vec<u8> needs { std.sys.Process } fails { WorkspaceError } {
+    let expected = src.width * src.height * 4
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let cmd = spimg_ffmpeg_cmd(src)
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        e => fail spa_err("$label decoder could not start: ${e.kind.message()}")
+    }
+    // Blood 0.0.22 IoChild.write_all pumps captured stdout when stdin
+    // backpressures. Reads flush those buffered bytes first. The command
+    // deadline covers writes, reads and wait, unlike a per-read timeout.
+    let write = try child.write_all(payload)
+    if write is .Err(e) {
+        std.sys.IoChild.abort(move child)
+        fail spa_err("$label decoder input failed: ${e.kind.message()}")
+    }
+    child.close_stdin()
+    let out = std.bytes.Bytes.with_capacity(expected)
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        chunk.clear()
+        let read = try child.read_stdout_some(mut chunk)
+        let n = match read {
+            .Ok(count) => count,
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                fail spa_err("$label decoder output failed: ${e.kind.message()}")
+            },
+        }
+        if n == 0 {
+            break
+        }
+        if n > expected - out.len() {
+            std.sys.IoChild.abort(move child)
+            fail spa_err("$label decoder returned more pixels than declared")
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    let status = try std.sys.IoChild.wait(move child)
+    match status {
+        .Ok(.Code { code: 0 }) => (),
+        .Ok(_) => fail spa_err("$label image decoder failed"),
+        .Err(e) => fail spa_err("$label decoder failed: ${e.kind.message()}"),
+    }
+    if out.len() != expected {
+        fail spa_err("$label decoder produced ${out.len()} RGBA bytes, expected $expected")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn sp_images(doc: SpDocument, mut asset: SpAsset, remaining: u64) -> () needs { std.sys.Process } fails { WorkspaceError } {
+    spimg_check_samplers(doc)?
+    let sources = Vec.new<SpimgSource>()
+    let pixels: u64 = 0
+    if doc.root.get_view("images") is .Some(images) {
+        if !images.is_array() || images.len() > 256 {
+            fail spa_err("glTF requires an array of at most 256 images")
+        }
+        let i: u64 = 0
+        while i < images.len() {
+            let .Some(img) = images.at_view(i) else {
+                fail spa_err("glTF image $i is malformed")
+            }
+            let src = spimg_source(doc, img, "image $i")?
+            let area = src.width * src.height
+            if area > SPIMG_MAX_PIXELS - pixels {
+                fail spa_err("glTF total image pixels exceed $SPIMG_MAX_PIXELS")
+            }
+            pixels += area
+            sources.push(move src)
+            i += 1
+        }
+    }
+    if doc.root.get_view("textures") is .Some(textures) {
+        if !textures.is_array() || textures.len() > 256 {
+            fail spa_err("glTF requires an array of at most 256 textures")
+        }
+        let i: u64 = 0
+        while i < textures.len() {
+            let .Some(tex) = textures.at_view(i) else {
+                fail spa_err("glTF texture $i is malformed")
+            }
+            let label = "texture $i"
+            spj_check_keys(tex, ["name", "sampler", "source", "extensions", "extras"], label)?
+            let base = spa_opt_u64(tex, "source", label)?
+            let webp: Option<u64> = .None
+            if tex.get_view("extensions") is .Some(ext) {
+                spj_check_keys(ext, ["EXT_texture_webp"], "$label.extensions")?
+                if ext.get_view("EXT_texture_webp") is .Some(item) {
+                    spa_fields(item, ["source", "extras", "extensions"], "$label.EXT_texture_webp")?
+                    webp = spa_opt_u64(item, "source", label)?
+                    let .Some(idx) = webp else {
+                        fail spa_err("$label EXT_texture_webp requires a source")
+                    }
+                    if idx >= sources.len() || sources[idx].kind != SPIMG_WEBP {
+                        fail spa_err("$label EXT_texture_webp requires a WebP image")
+                    }
+                }
+            }
+            // Both the preferred and fallback sources count. A repeated
+            // reference may require another mip chain, even for one image.
+            let refs: [Option<u64>] = [webp, base]
+            for entry in refs {
+                if entry is .Some(idx) {
+                    if idx >= sources.len() {
+                        fail spa_err("$label references a missing image")
+                    }
+                    if sources[idx].referenced {
+                        pixels += sources[idx].width * sources[idx].height
+                    }
+                    sources[idx].referenced = true
+                }
+            }
+            let image = webp ?? (base ?? sources.len())
+            if image >= sources.len() {
+                fail spa_err("$label requires an image source")
+            }
+            let sampler = SpSampler {}
+            if spa_opt_u64(tex, "sampler", label)? is .Some(idx) {
+                let .Some(list) = doc.root.get_view("samplers") else {
+                    fail spa_err("$label references a missing sampler")
+                }
+                let .Some(item) = list.at_view(idx) else {
+                    fail spa_err("$label.sampler is out of range")
+                }
+                sampler = spimg_sampler(item, "sampler $idx")?
+            }
+            sampler.image = image
+            asset.samplers.push(sampler)
+            i += 1
+        }
+    }
+
+    // RGBA bitmap + aligned mipmapped copy. With at most 512 references
+    // and 32 Mi image pixels, the multiplication is bounded well below u64.
+    sp_charge(mut asset, pixels * 12, remaining)?
+    let i: u64 = 0
+    while i < sources.len() {
+        let pixels_rgba = if sources[i].view_index is .Some(idx) {
+            let v = doc.views[idx]
+            let bytes = doc.buffers[v.buffer].view_of()
+            spimg_decode(bytes[v.offset..v.offset + v.length], sources[i], "image $i")?
+        } else {
+            spimg_decode(sources[i].inline_bytes.view_of(), sources[i], "image $i")?
+        }
+        asset.images.push(SpTexture {
+            width: sources[i].width
+            height: sources[i].height
+            pixels: pixels_rgba
+        })
+        i += 1
+    }
+}

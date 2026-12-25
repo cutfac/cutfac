@@ -1,0 +1,343 @@
+namespace cutfac.core
+
+// Self-contained glTF 2.0 resource container parsing and buffer metadata.
+//
+// The model bytes are either a JSON glTF document or a GLB container with one
+// JSON chunk and an optional BIN chunk. External resources are never opened:
+// buffer and image URIs must be strict base64 `data:` URIs with the documented
+// media types. Budgets are checked before the decoded buffers are allocated.
+
+const SPB_MAX_MODEL_BYTES: u64 = 134_217_728
+const SPB_GLB_MAGIC: u64 = 0x4654_6c67
+const SPB_CHUNK_JSON: u64 = 0x4e4f_534a
+const SPB_CHUNK_BIN: u64 = 0x004e_4942
+
+@derive(Copy)
+struct SpLayout {
+    json_start: u64 = 0
+    json_len: u64 = 0
+    bin_start: u64 = 0
+    bin_len: u64 = 0
+    file_size: u64 = 0
+}
+
+@derive(Copy)
+struct SpBufEmbeddedInfo {
+    len: u64 = 0
+    mime: u64 = 0
+}
+
+@derive(Copy)
+struct SpBufferView {
+    buffer: u64 = 0
+    offset: u64 = 0
+    length: u64 = 0
+    stride: u64 = 0
+    has_extensions: bool = false
+}
+
+fn spb_u32_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() |
+    (bytes[at + 1].to_u64() << 8) |
+    (bytes[at + 2].to_u64() << 16) |
+    (bytes[at + 3].to_u64() << 24)
+}
+
+/// Validate GLB framing (or plain JSON glTF) and return byte ranges into `bytes`.
+/// Mirrors the web `footprint` oracle: one JSON chunk, at most one padded BIN
+/// chunk, exact total length, 4-byte chunk alignment, and the 128 MiB file cap.
+fn spb_layout(bytes: [u8]) -> SpLayout fails { WorkspaceError } {
+    let total = bytes.len()
+    if total < 4 || total > SPB_MAX_MODEL_BYTES {
+        fail spa_err("glTF model must be between 4 bytes and 128 MiB")
+    }
+    if spb_u32_le(bytes, 0) != SPB_GLB_MAGIC {
+        return SpLayout {
+            json_start: 0
+            json_len: total
+            bin_start: 0
+            bin_len: 0
+            file_size: total
+        }
+    }
+    if total < 20 {
+        fail spa_err("GLB header is truncated")
+    }
+    if spb_u32_le(bytes, 4) != 2 {
+        fail spa_err("GLB version must be 2")
+    }
+    if spb_u32_le(bytes, 8) != total {
+        fail spa_err("GLB length does not match the file size")
+    }
+    let json_len = spb_u32_le(bytes, 12)
+    if json_len % 4 != 0 {
+        fail spa_err("GLB JSON chunk length must be a multiple of 4")
+    }
+    if spb_u32_le(bytes, 16) != SPB_CHUNK_JSON {
+        fail spa_err("GLB first chunk must be JSON")
+    }
+    if json_len > total - 20 {
+        fail spa_err("GLB JSON chunk extends past the end of the file")
+    }
+    let json_end = 20 + json_len
+    if json_end == total {
+        return SpLayout {
+            json_start: 20
+            json_len: json_len
+            bin_start: 0
+            bin_len: 0
+            file_size: total
+        }
+    }
+    // A second chunk must be one non-empty, aligned BIN chunk ending the file.
+    if total - json_end <= 8 {
+        fail spa_err("GLB binary chunk is truncated")
+    }
+    let bin_len = spb_u32_le(bytes, json_end)
+    if bin_len % 4 != 0 {
+        fail spa_err("GLB binary chunk length must be a multiple of 4")
+    }
+    if spb_u32_le(bytes, json_end + 4) != SPB_CHUNK_BIN {
+        fail spa_err("GLB second chunk must be BIN")
+    }
+    if bin_len > total - json_end - 8 || json_end + 8 + bin_len != total {
+        fail spa_err("GLB binary chunk length does not match the file size")
+    }
+    SpLayout {
+        json_start: 20
+        json_len: json_len
+        bin_start: json_end + 8
+        bin_len: bin_len
+        file_size: total
+    }
+}
+
+fn spb_mime_kind(raw: str, image: bool) -> u64 {
+    if raw.len() > 64 { return 99 }
+    let lower = fp_ascii_lower(raw)
+    if image {
+        if lower == "image/png" {
+            return 0
+        }
+        if lower == "image/jpeg" {
+            return 1
+        }
+        if lower == "image/webp" {
+            return 2
+        }
+        return 99
+    }
+    if lower == "application/octet-stream" {
+        return 3
+    }
+    if lower == "application/gltf-buffer" {
+        return 4
+    }
+    99
+}
+
+fn spb_comma_pos(uri: str) -> u64 {
+    let i: u64 = 0
+    while i < uri.len() && i <= 64 {
+        if uri.byte(i) == 44 {
+            return i
+        }
+        i += 1
+    }
+    0xFFFF_FFFF_FFFF_FFFF
+}
+
+/// Validate the data URI header and measure its payload without decoding.
+/// `image=true` accepts PNG/JPEG/WebP; `image=false` accepts octet-stream or
+/// gltf-buffer. Base64 must be canonical standard base64 with `=` padding.
+fn spb_embedded_info(uri: str, image: bool) -> SpBufEmbeddedInfo fails { WorkspaceError } {
+    if uri.len() < 16 || !uri.starts_with("data:") {
+        fail spa_err("glTF embedded resource must be a data URI")
+    }
+    let comma = spb_comma_pos(uri)
+    if comma == 0xFFFF_FFFF_FFFF_FFFF {
+        fail spa_err("glTF data URI is missing a comma")
+    }
+    if comma > 64 || comma <= 5 {
+        fail spa_err("glTF data URI header is invalid or too long")
+    }
+    let header = uri[5..comma]
+    if !header.ends_with(";base64") || header.len() <= 7 {
+        fail spa_err("glTF data URI must use base64 encoding")
+    }
+    let mime_raw = header[0..header.len() - 7]
+    let mime = spb_mime_kind(mime_raw, image)
+    if mime > 4 || (image && mime > 2) || (!image && mime < 3) {
+        fail spa_err("glTF data URI has an unsupported media type")
+    }
+    let payload = uri[(comma + 1)..uri.len()]
+    let plen = payload.len()
+    if plen == 0 || plen % 4 != 0 {
+        fail spa_err("glTF data URI base64 payload must be non-empty and a multiple of 4")
+    }
+    let pad: u64 = if payload.byte(plen - 1) == 61 {
+        if plen >= 2 && payload.byte(plen - 2) == 61 { 2 } else { 1 }
+    } else {
+        0
+    }
+    // Strict decoding below checks every digit, placement of padding and
+    // unused low bits. Compute the allocation size before decoding.
+    SpBufEmbeddedInfo {
+        len: (plen / 4) * 3 - pad
+        mime: mime
+    }
+}
+
+// Validate digits before allocating any resource, even if a later resource
+// is malformed. The header/length was checked by spb_embedded_info.
+fn spb_check_payload(uri: str) fails { WorkspaceError } {
+    let comma = spb_comma_pos(uri)
+    if comma >= uri.len() || uri.len() - comma < 5 {
+        fail spa_err("glTF: missing base64 payload")
+    }
+    let i = comma + 1
+    let end = uri.len()
+    while end > uri.len() - 2 && uri.byte(end - 1) == 61 { end -= 1 }
+    let value: u8 = 0
+    while i < end {
+        let c = uri.byte(i)
+        value = if c >= 65 && c <= 90 { c - 65 }
+            else if c >= 97 && c <= 122 { c - 97 + 26 }
+            else if c >= 48 && c <= 57 { c - 48 + 52 }
+            else if c == 43 { 62 }
+            else if c == 47 { 63 }
+            else { fail spa_err("glTF: invalid base64 digit") }
+        i += 1
+    }
+    let pad = uri.len() - end
+    if (pad == 2 && value % 16 != 0) || (pad == 1 && value % 4 != 0) {
+        fail spa_err("glTF: noncanonical base64 padding")
+    }
+}
+
+/// Decode an embedded glTF data URI strictly. Remote/external URIs and loose
+/// base64 are rejected. Callers must charge their budget before using the
+/// returned buffer.
+fn sp_embedded(uri: str, image: bool) -> Vec<u8> fails { WorkspaceError } {
+    let info = spb_embedded_info(uri, image)?
+    let comma = spb_comma_pos(uri)
+    let payload = uri[(comma + 1)..uri.len()]
+    let bytes = try {
+        std.enc.base64_decode_vec_with(payload, .Standard, .Strict)?
+    } catch {
+        std.Malformed { .. } => fail spa_err("glTF data URI base64 payload is malformed")
+    }
+    if bytes.len() != info.len {
+        fail spa_err("glTF data URI base64 payload length is invalid")
+    }
+    bytes
+}
+
+// ---- Buffer and buffer-view metadata ---------------------------------------
+
+// Buffer lengths form a bounded index for validating views. Never allocate
+// a declared buffer until its length has been verified against the file.
+fn spb_validate_buffers(root: view std.json.Value, binary_len: u64) -> Vec<u64> fails { WorkspaceError } {
+    let lengths: Vec<u64> = []
+    let .Some(buffers) = root.get_view("buffers") else {
+        if binary_len > 0 { fail spa_err("GLB: missing binary buffer") }
+        return lengths
+    }
+    if !buffers.is_array() || (binary_len > 0 && buffers.len() == 0) {
+        fail spa_err("glTF: invalid buffers array")
+    }
+    let i: u64 = 0
+    while i < buffers.len() {
+        let .Some(item) = buffers.at_view(i) else {
+            fail spa_err("glTF: buffer $i is malformed")
+        }
+        let label = "glTF: buffer $i"
+        spa_fields(item, ["name", "extensions", "extras", "uri", "byteLength"], label)?
+        let declared = spa_req_u64(item, "byteLength", label)?
+        if declared == 0 || declared > SPB_MAX_MODEL_BYTES {
+            fail spa_err("$label.byteLength is out of range")
+        }
+        if item.get_view("uri") is .Some(uv) {
+            let .Some(uri) = uv.as_str_view() else {
+                fail spa_err("$label.uri must be a string")
+            }
+            if i == 0 && binary_len > 0 {
+                fail spa_err("GLB: binary chunk requires buffer 0 without a uri")
+            }
+            let info = spb_embedded_info(uri, false)?
+            if info.len != declared {
+                fail spa_err("$label.byteLength does not match the embedded data URI length")
+            }
+        } else if i != 0 || binary_len < declared || binary_len - declared >= 4 {
+            fail spa_err("$label does not match an embedded GLB binary chunk")
+        }
+        lengths.push(declared)
+        i += 1
+    }
+    lengths
+}
+
+/// Parse and validate one bufferView object (bounds against its buffer and
+/// stride/target rules). `has_extensions` records key presence for image views.
+fn spb_parse_view(lengths: Vec<u64>, raw: view std.json.Value, label: str) -> SpBufferView fails { WorkspaceError } {
+    spa_fields(raw, [
+        "name", "extensions", "extras", "buffer", "byteOffset", "byteLength", "byteStride", "target",
+    ], label)?
+    let view = SpBufferView {}
+    let buffer = spa_req_u64(raw, "buffer", label)?
+    if buffer >= lengths.len() { fail spa_err("$label.buffer is out of range") }
+    let blocks = lengths[buffer]
+    let length = spa_req_u64(raw, "byteLength", label)?
+    if length == 0 || length > blocks {
+        fail spa_err("$label.byteLength is out of range")
+    }
+    let offset = spa_opt_u64(raw, "byteOffset", label)? ?? 0
+    if offset > blocks || length > blocks - offset {
+        fail spa_err("$label exceeds buffer $buffer")
+    }
+    let stride = spa_opt_u64(raw, "byteStride", label)? ?? 0
+    if raw.get_view("byteStride") is .Some(_) && (stride < 4 || stride > 252 || stride % 4 != 0) {
+        fail spa_err("$label.byteStride must be a multiple of 4 between 4 and 252")
+    }
+    if raw.get_view("target") is .Some(tv) {
+        let target = spa_u64_value(tv, "$label.target")?
+        if target != 34962 && target != 34963 {
+            fail spa_err("$label.target is not ARRAY_BUFFER or ELEMENT_ARRAY_BUFFER")
+        }
+        if target == 34963 && stride != 0 {
+            fail spa_err("$label.byteStride is not allowed on index buffer views")
+        }
+    }
+    view.buffer = buffer
+    view.offset = offset
+    view.length = length
+    view.stride = stride
+    view.has_extensions = raw.get_view("extensions").is_some()
+    view
+}
+
+fn spb_build_views(
+    root: view std.json.Value,
+    lengths: Vec<u64>,
+    mut asset: SpAsset,
+    remaining: u64,
+) -> Vec<SpBufferView> fails { WorkspaceError } {
+    let out: Vec<SpBufferView> = []
+    let .Some(views) = root.get_view("bufferViews") else {
+        return out
+    }
+    if !views.is_array() {
+        fail spa_err("glTF: bufferViews must be an array")
+    }
+    let i: u64 = 0
+    while i < views.len() {
+        let .Some(raw) = views.at_view(i) else {
+            fail spa_err("glTF: bufferView $i is malformed")
+        }
+        let view = spb_parse_view(lengths, raw, "glTF: bufferView $i")?
+        sp_charge(mut asset, view.length, remaining)?
+        out.push(view)
+        i += 1
+    }
+    out
+}

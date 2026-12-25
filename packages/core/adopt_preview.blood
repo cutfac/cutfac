@@ -1,0 +1,398 @@
+namespace cutfac.core
+
+// Adoption preview: what applying picked cuts of a storyboard row would change in the live film.
+// Pure over the normalized main-film JSON plus the planning book JSON.
+
+@derive(Eq, Show)
+pub struct ProdCut {
+    pub shot: str
+    pub number: u64
+    pub scene: u64
+    pub start: f64
+    pub end: f64
+    pub seconds: f64
+}
+
+@derive(Eq, Show)
+pub struct ProdBlock {
+    pub shot: str
+    pub number: u64
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct ProdPlaced {
+    pub shot: str
+    pub number: u64
+    pub seconds: f64
+    pub scene_index: u64
+    pub from: u64
+    pub until: u64
+    pub change: i64
+}
+
+@derive(Eq, Show)
+pub struct ProdPreview {
+    pub revision: str
+    pub cuts: Vec<ProdCut>
+    pub blocked: Vec<ProdBlock>
+    pub shift: f64
+    pub moved: Vec<u64>
+    pub touched: Vec<str>
+    pub sound: bool
+}
+
+/// Decode a raw film JSON value through the model and return its normalized JSON.
+pub fn prod_normalize_film(raw: std.json.Value) -> std.json.Value fails { CompositionError } {
+    let encoded = std.json.Value.encode(raw)
+    let comp = decode_composition(encoded)?
+    film_normalized(comp)?
+}
+
+/// SHA-256 hex of a normalized scene's canonical JSON text (object keys sorted recursively).
+pub fn prod_scene_digest(scene: std.json.Value) -> str {
+    let canonical = sj_canonical_value(scene.clone())
+    style_sha256_hex(std.bytes.of_str(std.json.Value.encode(canonical)))
+}
+
+fn pr_scene_digest_for(film_norm: std.json.Value, shot: str) -> Option<str> {
+    let scenes = sj_scenes(film_norm)
+    let i: u64 = 0
+    while i < scenes.len() {
+        if sj_scene_id(scenes[i]) == shot {
+            return .Some(prod_scene_digest(scenes[i].clone()))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Place requested shots against the live film without needing a plan for unlisted numbers.
+pub fn adopt_place_cuts(
+    film: std.json.Value,
+    plan: std.json.Value,
+    shots: Vec<str>,
+) -> (Vec<ProdPlaced>, Vec<ProdBlock>) fails { CompositionError } {
+    let (fps_num, fps_den) = sj_fps(film)?
+    let fps = (fps_num, fps_den)
+    let scenes = sj_scenes(film)
+    let starts = sj_scene_starts(scenes)
+    let (plan_ids, plan_numbers, plan_seconds) = sj_shot_numbers(plan)
+
+    let placed: Vec<ProdPlaced> = []
+    let blocked: Vec<ProdBlock> = []
+
+    let s: u64 = 0
+    while s < shots.len() {
+        let shot = shots[s].clone()
+        let wanted_number = match sj_index_of(plan_ids, shot) {
+            .Some(idx) => plan_numbers[idx]
+            .None => s + 1
+        }
+        let wanted_seconds = match sj_index_of(plan_ids, shot) {
+            .Some(idx) => plan_seconds[idx]
+            .None => 0.0
+        }
+        match sj_find_scene(scenes, shot) {
+            .None => blocked.push(ProdBlock { shot, number: wanted_number, reason: "missing" })
+            .Some(index) => {
+                let scene = scenes[index].clone()
+                let clip = sj_scene_clip_id(scene)
+                let shared = {
+                    let found = false
+                    let j: u64 = 0
+                    while j < scenes.len() {
+                        let other = scenes[j].clone()
+                        if sj_scene_id(other) != shot && sj_scene_clip_id(other) == clip && !sj_contains(plan_ids, sj_scene_id(other)) {
+                            found = true
+                            break
+                        }
+                        j += 1
+                    }
+                    found
+                }
+                if shared {
+                    blocked.push(ProdBlock { shot, number: wanted_number, reason: "pieces" })
+                } else {
+                    let from = starts[index]
+                    let frames = sj_scene_frames(scene)
+                    let until = from + frames
+                    let wanted_frames = sj_frames_at(fps, wanted_seconds)
+                    let change = wanted_frames.to_i64() - frames.to_i64()
+                    placed.push(ProdPlaced {
+                        shot,
+                        number: wanted_number,
+                        seconds: wanted_seconds,
+                        scene_index: index,
+                        from,
+                        until,
+                        change,
+                    })
+                }
+            }
+        }
+        s += 1
+    }
+    (placed, blocked)
+}
+
+fn pr_shots_id_set(placed: Vec<ProdPlaced>) -> Vec<str> {
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while i < placed.len() {
+        ids.push(placed[i].shot.clone())
+        i += 1
+    }
+    ids
+}
+
+fn pr_build_preview(
+    book: std.json.Value,
+    film: std.json.Value,
+    film_norm: std.json.Value,
+    revision: str,
+    base: str,
+    shots: Vec<str>,
+    active: Option<std.json.Value>,
+) -> ProdPreview fails { PlanningError, CompositionError } {
+    let (fps_num, fps_den) = sj_fps(film)?
+    let fps = (fps_num, fps_den)
+    let .Some(base_version) = sj_find_version(book, base) else {
+        fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+    }
+    if sj_version_kind(base_version) != "board" {
+        fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+    }
+    let plan: std.json.Value = .Null
+    let active_opt = active.clone()
+    if active_opt is .Some(p) {
+        plan = p.clone()
+    } else if sj_version_plan(base_version) is .Some(p) {
+        plan = p
+    } else {
+        fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+    }
+    sj_validate_plan(plan, "Storyboard plan")?
+
+    let (plan_ids, _, _) = sj_shot_numbers(plan)
+    let unknown: Vec<str> = []
+    let u: u64 = 0
+    while u < shots.len() {
+        if !sj_contains(plan_ids, shots[u]) {
+            unknown.push(shots[u].clone())
+        }
+        u += 1
+    }
+    if !unknown.is_empty() {
+        let names = std.text.join(unknown, ", ")
+        fail .Conflict { message: "This storyboard has no cuts $names." }
+    }
+
+    let (placed, blocked) = adopt_place_cuts(film, plan, shots)?
+    let scenes = sj_scenes(film)
+    let adopted = pr_shots_id_set(placed)
+
+    let changes: Vec<Option<i64>> = []
+    let c: u64 = 0
+    while c < scenes.len() {
+        changes.push(.None)
+        c += 1
+    }
+    let shift_frames: i64 = 0
+    let p: u64 = 0
+    while p < placed.len() {
+        changes[placed[p].scene_index] = .Some(placed[p].change)
+        shift_frames += placed[p].change
+        p += 1
+    }
+
+    let shift = shift_frames.to_f64() * fps_den.to_f64() / fps_num.to_f64()
+
+    let moved: Vec<u64> = []
+    let mut_cumulative: i64 = 0
+    let m: u64 = 0
+    while m < scenes.len() {
+        let scene_id = sj_scene_id(scenes[m])
+        if !sj_contains(adopted, scene_id) && mut_cumulative != 0 {
+            moved.push(m + 1)
+        }
+        match changes[m] {
+            .Some(change) => { mut_cumulative += change }
+            .None => {}
+        }
+        m += 1
+    }
+
+    let plans = sj_chain_plans(book, base, active)
+    let touched: Vec<str> = []
+    let t: u64 = 0
+    while t < placed.len() {
+        let shot = placed[t].shot.clone()
+        if sj_still_digest(plans, shot) is .Some(recorded) {
+            match pr_scene_digest_for(film_norm, shot) {
+                .None => touched.push(shot)
+                .Some(actual) => {
+                    if actual != recorded {
+                        touched.push(shot)
+                    }
+                }
+            }
+        }
+        t += 1
+    }
+
+    let sound = sj_has_music(film) || {
+        let found = false
+        let k: u64 = 0
+        while k < scenes.len() {
+            let scene_id = sj_scene_id(scenes[k])
+            if !sj_contains(adopted, scene_id) && sj_scene_has_track(scenes[k]) {
+                found = true
+                break
+            }
+            k += 1
+        }
+        found
+    }
+
+    let cuts: Vec<ProdCut> = []
+    let q: u64 = 0
+    while q < placed.len() {
+        cuts.push(ProdCut {
+            shot: placed[q].shot.clone(),
+            number: placed[q].number,
+            scene: placed[q].scene_index + 1,
+            start: sj_seconds_at(fps, placed[q].from),
+            end: sj_seconds_at(fps, placed[q].until),
+            seconds: placed[q].seconds,
+        })
+        q += 1
+    }
+
+    ProdPreview {
+        revision: revision.clone(),
+        cuts,
+        blocked,
+        shift,
+        moved,
+        touched,
+        sound,
+    }
+}
+
+/// Preview adopting `shots` of `base` (or the request's draft `plan`) into `film`.
+pub fn adopt_preview_of(
+    book: std.json.Value,
+    film: std.json.Value,
+    film_norm: std.json.Value,
+    revision: str,
+    base: str,
+    shots: Vec<str>,
+    active_plan: Option<std.json.Value>,
+) -> ProdPreview fails { PlanningError, CompositionError } {
+    pr_build_preview(book, film, film_norm, revision, base, shots, active_plan)?
+}
+
+pub fn adopt_preview_json(p: ProdPreview) -> std.json.Value {
+    let cuts: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < p.cuts.len() {
+        let c = p.cuts[i].clone()
+        let o = std.json.object()
+        o.push("shot", sj_str_value(c.shot))
+        o.push("number", sj_u64_value(c.number))
+        o.push("scene", sj_u64_value(c.scene))
+        o.push("start", sj_f64_value(c.start))
+        o.push("end", sj_f64_value(c.end))
+        o.push("seconds", sj_f64_value(c.seconds))
+        cuts.push(o.finish())
+        i += 1
+    }
+    let blocked: Vec<std.json.Value> = []
+    let j: u64 = 0
+    while j < p.blocked.len() {
+        let b = p.blocked[j].clone()
+        let o = std.json.object()
+        o.push("shot", sj_str_value(b.shot))
+        o.push("number", sj_u64_value(b.number))
+        o.push("reason", sj_str_value(b.reason))
+        blocked.push(o.finish())
+        j += 1
+    }
+    let moved: Vec<std.json.Value> = []
+    let k: u64 = 0
+    while k < p.moved.len() {
+        moved.push(sj_u64_value(p.moved[k]))
+        k += 1
+    }
+    let touched: Vec<std.json.Value> = []
+    let l: u64 = 0
+    while l < p.touched.len() {
+        touched.push(sj_str_value(p.touched[l]))
+        l += 1
+    }
+    let o = std.json.object()
+    o.push("revision", sj_str_value(p.revision))
+    o.push("cuts", pj_list(cuts))
+    o.push("blocked", pj_list(blocked))
+    o.push("shift", sj_f64_value(p.shift))
+    o.push("moved", pj_list(moved))
+    o.push("touched", pj_list(touched))
+    o.push("sound", sj_bool_value(p.sound))
+    o.finish()
+}
+
+/// The live film and its revision via compose_json; none when the item has no film.
+pub fn prod_live_film(ws: Workspace, item_id: str) -> Option<(std.json.Value, str)> needs { std.sys.Fs } fails { WorkspaceError, CompositionError, PlanningError } {
+    let raw = compose_json(ws, item_id, "{}")?
+    let reply = sj_parse_object(raw, "Compose response")?
+    let .Some(comp) = sj_get(reply, "composition") else {
+        return .None
+    }
+    if comp.is_null() {
+        return .None
+    }
+    let .Some(film) = sj_get(comp, "film") else {
+        fail .Conflict { message: "The composition response has no film." }
+    }
+    let revision = sj_get_str(comp, "revision") ?? ""
+    .Some((film, revision))
+}
+
+fn pr_live_norm(film: std.json.Value) -> std.json.Value fails { CompositionError } {
+    let norm = prod_normalize_film(film)?
+    norm
+}
+
+/// Load planning book and live film through the JSON contracts.
+pub fn prod_load_book(ws: Workspace, item_id: str) -> (std.json.Value, std.json.Value, str) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let raw = planning_json(ws, item_id, "{}")?
+    let root = sj_parse_object(raw, "Planning response")?
+    let book = if sj_get(root, "planning") is .Some(found) { found.clone() } else { root.clone() }
+    let revision = sj_get_str(root, "revision") ?? ""
+    (book, root, revision)
+}
+
+/// Handle kind "adoption-preview".
+pub fn adoption_preview_request(ws: Workspace, item_id: str, request: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError, PlanningError, CompositionError } {
+    let base = sj_required_str(request, "base", "Adoption preview")?
+    let .Some(shots_val) = sj_get(request, "shots") else {
+        fail .Conflict { message: "Pick at least one cut to adopt." }
+    }
+    let shots = sj_validate_shots(shots_val, "Adoption preview shots")?
+    let active: Option<std.json.Value> = if sj_present(request, "plan") {
+        sj_get(request, "plan")
+    } else {
+        .None
+    }
+    let (book, _, _) = prod_load_book(ws, item_id)?
+    let live = prod_live_film(ws, item_id)?
+    let .Some((film, revision)) = live else {
+        fail .Conflict { message: "This item has no video to apply cuts to." }
+    }
+    let revision = revision.clone()
+    let film = film.clone()
+    let norm = pr_live_norm(film.clone())?
+    let preview = adopt_preview_of(book, film, norm, revision, base, shots, active)?
+    adopt_preview_json(preview)
+}

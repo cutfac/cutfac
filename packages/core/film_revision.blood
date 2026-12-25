@@ -1,0 +1,554 @@
+namespace cutfac.core
+
+// Shared film store helpers, revision fingerprints, asset pins and publication marks.
+
+pub const FILM_LIVE_FILE: str = "composition.json"
+pub const FILM_HISTORY_DIR: str = "history/compositions"
+pub const FILM_HISTORY_REVISIONS_DIR: str = "history/compositions/revisions"
+pub const FILM_HISTORY_ASSETS_DIR: str = "history/compositions/assets"
+pub const FILM_MANIFEST_FILE: str = "history/compositions/manifest.json"
+pub const FILM_REVIEW_FILE: str = "history/compositions/review.json"
+pub const FILM_PUBLISHED_FILE: str = "history/compositions/published.json"
+pub const FILM_MAX_BYTES: u64 = 512 * 1024
+
+@derive(Eq, Show, std.Json)
+pub struct FilmAsset {
+    pub src: str
+    pub digest: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FilmSnapshotMeta {
+    pub revision: str
+    pub assets: Vec<FilmAsset> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FilmManifest {
+    pub cursor: u64 = 0
+    pub revisions: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json, Copy)
+pub struct FilmChange {
+    pub from: u64
+    pub until: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FilmReview {
+    pub revision: str
+    pub changes: Vec<FilmChange> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FilmPublished {
+    pub revision: str
+    pub file: str
+    pub digest: str
+}
+
+pub struct FilmSnapshotDoc {
+    pub comp: Composition
+    pub film: std.json.Value
+    pub assets: Vec<FilmAsset>
+}
+
+pub fn film_rev_item_dir(ws: Workspace, item_id: str) -> str {
+    let items_dir = ws.config.paths.items
+    "$items_dir/$item_id"
+}
+
+pub fn film_rev_live_rel(ws: Workspace, item_id: str) -> str {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    "$item_dir/$FILM_LIVE_FILE"
+}
+
+pub fn film_rev_history_rel(ws: Workspace, item_id: str) -> str {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    "$item_dir/$FILM_HISTORY_DIR"
+}
+
+pub fn film_rev_revisions_rel(ws: Workspace, item_id: str) -> str {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    "$item_dir/$FILM_HISTORY_REVISIONS_DIR"
+}
+
+pub fn film_rev_assets_rel(ws: Workspace, item_id: str) -> str {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    "$item_dir/$FILM_HISTORY_ASSETS_DIR"
+}
+
+pub fn film_rev_manifest_rel(ws: Workspace, item_id: str) -> str {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    "$item_dir/$FILM_MANIFEST_FILE"
+}
+
+pub fn film_rev_review_rel(ws: Workspace, item_id: str) -> str {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    "$item_dir/$FILM_REVIEW_FILE"
+}
+
+pub fn film_rev_published_rel(ws: Workspace, item_id: str) -> str {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    "$item_dir/$FILM_PUBLISHED_FILE"
+}
+
+pub fn film_rev_published_file_rel(ws: Workspace, item_id: str, file: str) -> str {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let key = file_key(file)
+    "$item_dir/$FILM_HISTORY_DIR/published/$key.json"
+}
+
+pub fn film_rev_snapshot_rel(ws: Workspace, item_id: str, revision: str) -> str {
+    let history = film_rev_history_rel(ws, item_id)
+    "$history/$revision.json"
+}
+
+pub fn film_rev_meta_rel(ws: Workspace, item_id: str, revision: str) -> str {
+    let dir = film_rev_revisions_rel(ws, item_id)
+    "$dir/${file_key(revision)}.json"
+}
+
+/// True when a revision string can safely be a file name (hex or simple key characters).
+pub fn film_rev_id_ok(revision: str) -> bool {
+    if revision.is_empty() || revision.len() > 128 {
+        return false
+    }
+    let i: u64 = 0
+    while i < revision.len() {
+        let b = revision.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 45 || b == 95
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn film_rev_last_segment(rel: str) -> str {
+    let parts = rel.split("/")
+    if parts.is_empty() {
+        return rel.clone()
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn film_rev_split_ext(name: str) -> (str, str) {
+    let dot: Option<u64> = .None
+    let i: u64 = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == 46 {
+            if i > 0 && i + 1 < name.len() {
+                dot = .Some(i)
+            }
+            break
+        }
+    }
+    match dot {
+        .Some(at) => (name[0..at].clone(), name[at + 1..].clone())
+        .None => (name.clone(), "")
+    }
+}
+
+pub fn film_rev_ext(src: str) -> str {
+    let (_, raw_ext) = film_rev_split_ext(film_rev_last_segment(src))
+    if raw_ext.is_empty() {
+        return "bin"
+    }
+    let ext = slugify(raw_ext)
+    if ext.is_empty() {
+        "bin"
+    } else {
+        ext
+    }
+}
+
+/// Item-relative immutable pin path used when relinking a restored film source.
+pub fn film_rev_pin_item_rel(digest: str, src: str) -> str {
+    let dir = FILM_HISTORY_ASSETS_DIR
+    let ext = film_rev_ext(src)
+    "$dir/$digest.$ext"
+}
+
+/// Workspace-relative pin path used to read/write the pinned asset bytes.
+pub fn film_rev_pin_rel(ws: Workspace, item_id: str, digest: str, src: str) -> str {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let item_rel = film_rev_pin_item_rel(digest, src)
+    "$item_dir/$item_rel"
+}
+
+pub fn film_rev_sha256_slice(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn film_rev_sha256_vec(bytes: Vec<u8>) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+pub fn film_rev_sha256_text(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+pub fn film_rev_parse_json(text: str) -> Option<std.json.Value> {
+    if text.trim().is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn film_rev_read_bytes(ws: Workspace, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        film_rev_read_source_opt(ws, rel)?
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => .None
+    }
+}
+
+/// A model (including a historical pin) must fit before we read or hash it.
+/// Missing and oversized models are replaceable draft sources, never valid saves.
+pub fn film_rev_read_source_opt(ws: Workspace, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        if fp_is_model_path(rel) {
+            let st = ws.stat(rel)?
+            if st.kind != .File || st.len == 0 || st.len > CA_MAX_MODEL_BYTES {
+                return .None
+            }
+            let bytes = ws.read_bytes(rel)?
+            if bytes.is_empty() || bytes.len() > CA_MAX_MODEL_BYTES {
+                return .None
+            }
+            return .Some(bytes)
+        }
+        .Some(ws.read_bytes(rel)?)
+    } catch {
+        WorkspaceError.NotFound { .. } => .None
+        WorkspaceError.PathEscape { path } => fail .PathEscape { path }
+        WorkspaceError.InvalidConfig { message } => fail .InvalidConfig { message }
+        WorkspaceError.Io { message } => fail .Io { message }
+    }
+}
+
+pub fn film_rev_file_exists(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } {
+    let found = try {
+        ws.exists(rel)?
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+    found
+}
+
+pub fn film_rev_read_text(ws: Workspace, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(bytes) = film_rev_read_bytes(ws, rel) else { return .None }
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+fn film_rev_read_document(ws: Workspace, rel: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(st) = try { ws.stat(rel)? } else { return .None }
+    if st.kind != .File || st.len > limit {
+        return .None
+    }
+    let .Some(text) = film_rev_read_text(ws, rel) else { return .None }
+    if text.len() > limit { return .None }
+    .Some(text)
+}
+
+/// Write through Workspace.write_bytes (atomic on disk), so readers never see half a file.
+pub fn film_rev_write_atomic(ws: Workspace, rel: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.write_bytes(rel, bytes)?
+    ()
+}
+
+pub fn film_rev_write_text(ws: Workspace, rel: str, text: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let bytes = std.bytes.of_str(text)
+    film_rev_write_atomic(ws, rel, bytes)?
+    ()
+}
+
+pub fn film_rev_remove_quiet(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } {
+    try {
+        if ws.exists(rel)? {
+            ws.remove_file(rel)?
+        }
+        true
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+pub fn film_rev_restore_file(ws: Workspace, rel: str, had: bool, bytes: Vec<u8>) -> () needs { std.sys.Fs } {
+    if had {
+        let _ = try {
+            film_rev_write_atomic(ws, rel, bytes)?
+            true
+        } catch {
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+    } else {
+        let _ = film_rev_remove_quiet(ws, rel)
+    }
+    ()
+}
+
+pub fn film_rev_dom_output(film: std.json.Value) -> str {
+    let .Some(v) = film.get_view("output") else { return "" }
+    v.as_str() ?? ""
+}
+
+pub fn film_rev_dom_field_value(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    fm_get(obj, key)
+}
+
+/// Public film tokens are SHA-256 over the canonical film followed by its ordered
+/// source stamps. With no sources this is simply SHA-256 of the film JSON.
+pub fn film_rev_compute(comp: Composition, film: std.json.Value, stamps: Vec<str>) -> str {
+    let _ = comp
+    let sources = film_sources(film)
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(std.json.Value.encode(film))
+    let i: u64 = 0
+    while i < sources.len() {
+        payload.push_byte(10)
+        payload.push_str(sources[i].clone())
+        payload.push_byte(58)
+        if i < stamps.len() {
+            payload.push_str(stamps[i].clone())
+        } else {
+            payload.push_str("missing")
+        }
+        i += 1
+    }
+    std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+}
+
+pub fn film_rev_stamps(assets: Vec<FilmAsset>) -> Vec<str> {
+    let stamps: Vec<str> = []
+    let i: u64 = 0
+    while i < assets.len() {
+        stamps.push(assets[i].digest.clone())
+        i += 1
+    }
+    stamps
+}
+
+pub fn film_rev_asset_digest(assets: Vec<FilmAsset>, src: str) -> Option<str> {
+    let i: u64 = 0
+    while i < assets.len() {
+        if assets[i].src == src {
+            return .Some(assets[i].digest.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Current revision of a composition using the source bytes on disk, for render validation.
+/// Missing referenced media makes the draft not renderable.
+pub fn film_live_revision(
+    ws: Workspace,
+    item_id: str,
+    comp: Composition,
+) -> str needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    if !film_item_ok(item_id) {
+        fail WorkspaceError.PathEscape { path: item_id.clone() }
+    }
+    let film = film_normalized(comp)?
+    let sources = film_sources(film)
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let stamps: Vec<str> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        if !film_path_ok(src) {
+            fail CompositionError.SceneNotFound { id: src.clone() }
+        }
+        let rel = "$item_dir/$src"
+        let .Some(bytes) = film_rev_read_bytes(ws, rel) else {
+            fail CompositionError.SceneNotFound { id: src.clone() }
+        }
+        stamps.push(film_rev_sha256_vec(bytes))
+        i += 1
+    }
+    film_rev_compute(comp, film, stamps)
+}
+
+priv fn film_rev_valid_mark(mark: FilmPublished) -> Option<FilmPublished> {
+    if !film_rev_id_ok(mark.revision) || !film_hist_digest_hex64_ok(mark.digest) {
+        return .None
+    }
+    if mark.file.is_empty() || !film_path_ok(mark.file) ||
+        mark.file == FILM_LIVE_FILE || mark.file.starts_with("history/") {
+        return .None
+    }
+    .Some(mark.clone())
+}
+
+pub fn film_rev_read_published(ws: Workspace, item_id: str) -> Option<FilmPublished> needs { std.sys.Fs } {
+    let rel = film_rev_published_rel(ws, item_id)
+    if !film_rev_file_exists(ws, rel) {
+        let .Some(legacy) = legacy_film_published(ws, item_id) else { return .None }
+        return film_rev_valid_mark(legacy)
+    }
+    let .Some(text) = film_rev_read_text(ws, rel) else { return .None }
+    let mark = try {
+        std.json.decode<FilmPublished>(text)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    film_rev_valid_mark(mark)
+}
+
+/// Marker for one output filename, keeping alternate published files separate.
+pub fn film_rev_read_published_for_file(
+    ws: Workspace,
+    item_id: str,
+    file: str,
+) -> Option<FilmPublished> needs { std.sys.Fs } {
+    let rel = film_rev_published_file_rel(ws, item_id, file)
+    if film_rev_file_exists(ws, rel) {
+        let .Some(text) = film_rev_read_text(ws, rel) else { return .None }
+        let mark = try {
+            std.json.decode<FilmPublished>(text)?
+        } catch {
+            std.json.Bad { .. } => return .None
+        }
+        let .Some(valid) = film_rev_valid_mark(mark) else { return .None }
+        if valid.file != file {
+            return .None
+        }
+        return .Some(valid)
+    }
+    if film_rev_read_published(ws, item_id) is .Some(mark) && mark.file == file {
+        return .Some(mark)
+    }
+    // Older builds also wrote alternate outputs to the global marker.
+    if film_rev_file_exists(ws, film_rev_published_rel(ws, item_id)) {
+        if legacy_film_published(ws, item_id) is .Some(legacy) && legacy.file == file {
+            return .Some(legacy)
+        }
+    }
+    .None
+}
+
+pub fn film_rev_output_allowed(ws: Workspace, item_id: str, output: str) -> bool needs { std.sys.Fs } {
+    if !film_item_ok(item_id) || !film_path_ok(output) { return false }
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let output_rel = "$item_dir/$output"
+    let st = try { ws.stat(output_rel)? } catch {
+        WorkspaceError.NotFound { .. } => return true
+        WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => return false
+    }
+    if st.kind != .File { return false }
+    let .Some(mark) = film_rev_read_published_for_file(ws, item_id, output) else { return false }
+    let .Some(bytes) = film_rev_read_bytes(ws, output_rel) else { return false }
+    film_rev_sha256_vec(bytes) == mark.digest
+}
+
+pub fn film_rev_is_published(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+    output: str,
+) -> bool needs { std.sys.Fs } {
+    let .Some(mark) = film_rev_read_published_for_file(ws, item_id, output) else { return false }
+    if mark.revision != revision || mark.file != output {
+        return false
+    }
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let .Some(bytes) = film_rev_read_bytes(ws, "$item_dir/$output") else { return false }
+    film_rev_sha256_vec(bytes) == mark.digest
+}
+
+/// Record a verified full export marker. The caller holds the workspace lock.
+pub fn film_mark_published_locked(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+    file: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if !film_item_ok(item_id) {
+        fail WorkspaceError.PathEscape { path: item_id.clone() }
+    }
+    if !film_rev_id_ok(revision) || !film_output_ok(file) {
+        fail WorkspaceError.PathEscape { path: file.clone() }
+    }
+    let item_dir = film_rev_item_dir(ws, item_id)
+    if !film_rev_file_exists(ws, "$item_dir/item.yaml") {
+        fail WorkspaceError.NotFound { message: "Item $item_id not found" }
+    }
+    let .Some(comp) = load_composition(ws, item_id) else {
+        fail WorkspaceError.NotFound { message: "No live composition for $item_id" }
+    }
+    let film = try { film_normalized(comp)? } catch {
+        _ => fail WorkspaceError.InvalidConfig { message: "Invalid film" }
+    }
+    for src in film_sources(film) {
+        if fp_same_path_ci(src, file) {
+            fail WorkspaceError.InvalidConfig { message: "The export is a film source" }
+        }
+    }
+    let bytes = ws.read_bytes("$item_dir/$file")?
+    let digest = film_rev_sha256_vec(bytes)
+    let current = try { film_live_revision(ws, item_id, comp)? } catch {
+        _ => fail WorkspaceError.InvalidConfig { message: "The film is no longer renderable" }
+    }
+    if current != revision {
+        fail WorkspaceError.InvalidConfig { message: "The composition changed during export" }
+    }
+    let marker = FilmPublished {
+        revision: revision.clone(),
+        file: file.clone(),
+        digest,
+    }
+    let encoded = std.json.encode(marker)
+    let per_file_rel = film_rev_published_file_rel(ws, item_id, file)
+    let canonical = file == film_rev_dom_output(film)
+    let previous = film_rev_read_bytes(ws, per_file_rel)
+    film_rev_write_text(ws, per_file_rel, encoded)?
+    if canonical {
+        errdefer film_store_rollback_file(ws, per_file_rel, previous)
+        film_rev_write_text(ws, film_rev_published_rel(ws, item_id), encoded)?
+    }
+    ()
+}
+
+/// Record that `file` (item-relative) is the verified full export of `revision`.
+pub fn film_mark_published(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+    file: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if !film_item_ok(item_id) {
+        fail WorkspaceError.PathEscape { path: item_id.clone() }
+    }
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    film_mark_published_locked(ws, item_id, revision, file)?
+    ()
+}

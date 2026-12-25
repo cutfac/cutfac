@@ -1,0 +1,600 @@
+namespace cutfac
+
+@derive(Eq, Show)
+pub enum InitPlan {
+    Run {
+        dir: str
+        name_opt: Option<str>
+        items_opt: Option<str>
+        agent: str
+        connect: bool
+    }
+    Usage { message: str }
+}
+
+/// Validate `init` arguments. Pure so the option surface is testable without touching disk.
+/// Diagnostics are fixed strings and never echo raw argument values.
+pub fn plan_init(args: Vec<str>) -> InitPlan {
+    let explicit = false
+    parse_init(args, mut explicit)
+}
+
+priv fn parse_init(args: Vec<str>, mut explicit: bool) -> InitPlan {
+    let spec = OptSpec {
+        value_flags: ["--name", "--items", "--agent"],
+        bool_flags: ["--connect", "--no-connect"],
+    }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return InitPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 1 {
+        return InitPlan.Usage { message: "unexpected argument" }
+    }
+    let dir = "."
+    if parsed.positionals.len() == 1 {
+        dir = parsed.positionals[0].clone()
+        if dir.is_empty() {
+            return InitPlan.Usage { message: "workspace directory cannot be empty" }
+        }
+    }
+    let name_opt: Option<str> = .None
+    if parsed.value("--name") is .Some(raw_name) {
+        let clean = raw_name.trim().clone()
+        if clean.is_empty() {
+            return InitPlan.Usage { message: "option --name requires a non-empty value" }
+        }
+        name_opt = .Some(clean)
+    }
+    let items_opt: Option<str> = .None
+    if parsed.value("--items") is .Some(raw_items) {
+        let .Some(clean) = valid_relative_folder(raw_items) else {
+            return InitPlan.Usage {
+                message: "invalid --items folder (must be a relative path inside the workspace)",
+            }
+        }
+        items_opt = .Some(clean)
+    }
+    let agent = "claude"
+    if parsed.value("--agent") is .Some(raw_agent) {
+        explicit = true
+        let .Some(parsed_agent) = cutfac.core.parse_agent_name(raw_agent.trim()) else {
+            return InitPlan.Usage {
+                message: "invalid agent (expected claude, codex, opencode, or antigravity)",
+            }
+        }
+        agent = parsed_agent.as_str()
+    }
+    let connect = parsed.toggle("--connect", "--no-connect", true)
+    InitPlan.Run {
+        dir,
+        name_opt,
+        items_opt,
+        agent,
+        connect,
+    }
+}
+
+@derive(Eq, Show)
+pub enum SetupCommandPlan {
+    Run { workspace: str, connect: bool }
+    Usage { message: str }
+}
+
+pub fn plan_agent_setup(args: Vec<str>) -> SetupCommandPlan {
+    let spec = OptSpec {
+        value_flags: ["--workspace"],
+        bool_flags: ["--connect"],
+    }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return SetupCommandPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 0 {
+        return SetupCommandPlan.Usage { message: "unexpected argument" }
+    }
+    let workspace = "."
+    if parsed.value("--workspace") is .Some(raw) {
+        let clean = raw.trim().clone()
+        if clean.is_empty() {
+            return SetupCommandPlan.Usage {
+                message: "option --workspace requires a non-empty value",
+            }
+        }
+        workspace = clean
+    }
+    SetupCommandPlan.Run {
+        workspace,
+        connect: parsed.has("--connect"),
+    }
+}
+
+/// Print the per-agent connection results shared by `init` and `agent-setup --connect`.
+pub fn print_connect_results(connections: Vec<cutfac.core.AgentConnectResult>) -> () needs { std.sys.Stdio } {
+    let i: u64 = 0
+    while i < connections.len() {
+        let c = connections[i].clone()
+        let mark = if c.ok { "✓" } else { "–" }
+        let _ = print_line("  $mark ${pad_end(c.agent, 7)} ${c.detail}")
+        i += 1
+    }
+}
+
+@derive(Eq, Show)
+pub enum AntigravitySetup {
+    Ok { json: str }
+    Err { message: str }
+}
+
+fn cl_setup_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn reserved_items_name(seg: str) -> bool {
+    let low = cl_setup_lower(seg)
+    low == "cutfac.yaml" || low == "factory.yaml" || low == "brief.md" ||
+    low == "about.md" || low == ".cutfac" || low == "formats" || low == "learned" ||
+    low == "items" || low == ".factory" || low == ".agents" || low == ".claude" ||
+    low == ".codex" || low == ".opencode" || low == ".mcp.json" ||
+    low == "opencode.json" || low == "opencode.jsonc" || low == ".git"
+}
+
+/// Reject a custom `--items` folder before a workspace is created when it collides with a
+/// workspace file, reserved default folder, non-directory or symlink. Existing directories with
+/// user files are valid and never cleared.
+pub fn validate_custom_items(root: str, items_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let parts = items_dir.split("/")
+    if parts.len() == 0 {
+        return .Some("invalid --items folder (must be a relative path inside the workspace)")
+    }
+    if reserved_items_name(parts[0].clone()) {
+        return .Some("invalid --items folder: collides with a workspace file or default folder")
+    }
+    let acc = root.clone()
+    while acc.len() > 1 && acc.byte(acc.len() - 1) == 47 {
+        acc = acc[0..acc.len() - 1].clone()
+    }
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Some("invalid --items folder (must be a relative path inside the workspace)")
+        }
+        acc = "$acc/$seg"
+        let stat_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(acc.clone())?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound {
+                    break
+                }
+                return .Some("could not inspect the --items folder")
+            }
+        }
+        let .Some(st) = stat_opt else { break }
+        match st.kind {
+            std.sys.FileKind.Symlink => {
+                return .Some("invalid --items folder: path may not be or contain a symlink")
+            }
+            std.sys.FileKind.Dir => ()
+            _ => return .Some("invalid --items folder: path collides with a file")
+        }
+        i += 1
+    }
+    .None
+}
+
+priv enum SetupText {
+    Ok { value: str }
+    Err { message: str }
+}
+
+fn read_optional_json_names(ws: cutfac.core.Workspace, rel: str, label: str) -> SetupText needs { std.sys.Fs } {
+    let raw = try {
+        ws.read_text(rel)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => return .Ok { value: "" }
+        _ => return .Err { message: "cannot safely read $label" }
+    }
+    let trimmed = raw.trim().clone()
+    if !trimmed.is_empty() && !trimmed.starts_with("{") {
+        return .Err { message: "cannot safely read $label" }
+    }
+    .Ok { value: raw }
+}
+
+fn read_global_antigravity_names() -> SetupText needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        return .Ok { value: "" }
+    }
+    if home.is_empty() {
+        return .Ok { value: "" }
+    }
+    let path = "$home/.gemini/config/mcp_config.json"
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                return .Ok { value: "" }
+            }
+            return .Err { message: "cannot safely read the global Antigravity MCP settings" }
+        }
+        std.Malformed { .. } => {
+            return .Err { message: "cannot safely read the global Antigravity MCP settings" }
+        }
+    }
+    let trimmed = raw.trim().clone()
+    if !trimmed.is_empty() && !trimmed.starts_with("{") {
+        return .Err { message: "cannot safely read the global Antigravity MCP settings" }
+    }
+    .Ok { value: raw }
+}
+
+priv fn setup_server_names(raw: str) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    if raw.is_empty() { return .Some(names) }
+    let doc = std.json.Doc.parse(raw) ?? std.json.Doc.new()
+    if doc.is_empty() { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let fields = root.fields()
+    let found = false
+    while fields.next(root) is .Some(field) {
+        if field.key_str() != "mcpServers" { continue }
+        if found || !field.value.is_object() { return .None }
+        found = true
+        let servers = field.value.fields()
+        while servers.next(field.value) is .Some(server) {
+            names.push(server.key_str().clone())
+        }
+    }
+    .Some(names)
+}
+
+fn available_antigravity_name(ws: cutfac.core.Workspace, base: str) -> SetupText needs { std.sys.Fs, std.sys.Env } {
+    let local = match read_optional_json_names(ws, ".agents/mcp_config.json", "the workspace Antigravity MCP settings") {
+        .Err { message } => return .Err { message }
+        .Ok { value } => value
+    }
+    let global = match read_global_antigravity_names() {
+        .Err { message } => return .Err { message }
+        .Ok { value } => value
+    }
+    let .Some(local_names) = setup_server_names(local) else {
+        return .Err { message: "cannot safely read the workspace Antigravity MCP settings" }
+    }
+    let .Some(global_names) = setup_server_names(global) else {
+        return .Err { message: "cannot safely read the global Antigravity MCP settings" }
+    }
+    let suffix: u64 = 1
+    while suffix <= local_names.len() + global_names.len() + 1 {
+        let candidate = if suffix == 1 { base.clone() } else { "$base-$suffix" }
+        if !local_names.contains(candidate) && !global_names.contains(candidate) {
+            return .Ok { value: candidate }
+        }
+        suffix += 1
+    }
+    .Err { message: "no available Antigravity server name" }
+}
+
+/// Antigravity's workspace-local manual setup JSON: an available name (base, then -2, -3, ... when
+/// the name is taken locally or globally) and the required `--no-feedback` flag (Antigravity
+/// cannot enforce per-call consent).
+pub fn antigravity_setup_json(ws: cutfac.core.Workspace, cli_bin: str) -> AntigravitySetup needs { std.sys.Fs, std.sys.Env } {
+    let root = std.sys.Fs.resolve(ws.root.clone()) ?? ""
+    if !root.starts_with("/") {
+        return .Err { message: "could not resolve workspace directory" }
+    }
+    let spec = cutfac.core.mcp_launch_spec(cli_bin, root.clone())
+    let base = cutfac.core.codex_server_name(ws.config.name.clone(), root)
+    let name = match available_antigravity_name(ws, base) {
+        .Err { message } => return AntigravitySetup.Err { message }
+        .Ok { value } => value
+    }
+    let args_json = std.bytes.Bytes.with_capacity(128)
+    args_json.push_byte(91)
+    let i: u64 = 0
+    while i < spec.args.len() {
+        if i > 0 {
+            args_json.push_str(", ")
+        }
+        args_json.push_str(json_quote(spec.args[i].clone()))
+        i += 1
+    }
+    if spec.args.len() > 0 {
+        args_json.push_str(", ")
+    }
+    args_json.push_str(json_quote("--no-feedback"))
+    args_json.push_byte(93)
+    let name_json = json_quote(name)
+    let command_json = json_quote(spec.command)
+    let args_value = args_json.to_str() ?? "[]"
+    let json = "{\"mcpServers\":{$name_json:{\"command\":$command_json,\"args\":$args_value}}}"
+    AntigravitySetup.Ok { json }
+}
+
+/// Copy-paste setup for Claude Code, OpenCode, Antigravity and Codex. Used by `init --no-connect`
+/// and `agent-setup` without `--connect`. Returns an error message when an existing Antigravity
+/// registration is unsafe, before printing anything.
+pub fn print_agent_setup(ws: cutfac.core.Workspace, cli_bin: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let root = std.sys.Fs.resolve(ws.root.clone()) ?? ""
+    if !root.starts_with("/") { return .Some("could not resolve workspace directory") }
+    let spec = cutfac.core.mcp_launch_spec(cli_bin.clone(), root.clone())
+    let codex_name = cutfac.core.codex_server_name(ws.config.name.clone(), root.clone())
+    let antigravity = match antigravity_setup_json(ws.clone(), cli_bin.clone()) {
+        .Err { message } => return .Some(message)
+        .Ok { json } => json
+    }
+    let cmd = std.bytes.Bytes.with_capacity(256)
+    cmd.push_str(shell_arg(spec.command.clone()))
+    let i: u64 = 0
+    while i < spec.args.len() {
+        cmd.push_byte(32)
+        cmd.push_str(shell_arg(spec.args[i].clone()))
+        i += 1
+    }
+    let command = cmd.to_str() ?? shell_arg(spec.command.clone())
+
+    let args_toml = std.bytes.Bytes.with_capacity(128)
+    let j: u64 = 0
+    while j < spec.args.len() {
+        if j > 0 {
+            args_toml.push_str(", ")
+        }
+        args_toml.push_str(toml_string(spec.args[j].clone()))
+        j += 1
+    }
+    let toml_args = args_toml.to_str() ?? ""
+    let quoted_command = toml_string(spec.command.clone())
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("\nConnect your agent (run inside ${shell_arg(root)}):\n\n")
+    out.push_str("  Claude Code:\n")
+    out.push_str("    claude mcp add --scope project cutfac -- $command\n\n")
+    out.push_str("  OpenCode (project):\n")
+    out.push_str("    opencode mcp add cutfac -- $command\n\n")
+    out.push_str("  Antigravity (merge into .agents/mcp_config.json in this workspace, not your global config):\n")
+    out.push_str("    $antigravity\n\n")
+    out.push_str("  Codex (~/.codex/config.toml):\n")
+    out.push_str("    [mcp_servers.$codex_name]\n")
+    out.push_str("    command = $quoted_command\n")
+    out.push_str("    args = [$toml_args]\n\n")
+    out.push_str("Then open the board:  ${shell_arg(cli_bin)} serve --workspace ${shell_arg(root)}\n")
+    let _ = print_stdout(out.to_str() ?? "")
+    .None
+}
+
+/// Bring the workspace skill copies up to date. Returns each line to print; failures propagate.
+pub fn sync_workspace_skills(ws: cutfac.core.Workspace, force: bool) -> Vec<str> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let lines = cutfac.mcp.sync_skills(ws, force)?
+    lines
+}
+
+/// `cutfac init [dir] [--name NAME] [--items DIR] [--agent AGENT] [--[no-]connect]`.
+pub fn cmd_init(args: Vec<str>, cli_bin: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("init"))
+        return 0
+    }
+    let explicit = false
+    match parse_init(args, mut explicit) {
+        .Usage { message } => usage_error("init", message)
+        .Run { dir, name_opt, items_opt, agent, connect } => {
+            init_run(dir, name_opt, items_opt, agent, explicit, connect, cli_bin)
+        }
+    }
+}
+
+// Core's default initializer publishes its own config. For --items publish only the final
+// config, using the workspace's exclusive publisher so a concurrent creator always wins.
+priv fn init_custom_workspace(
+    root: str, name: str, agent: str, items: str,
+) -> bool needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let cfg = cutfac.core.WorkspaceConfig {
+        name: if name.is_empty() { "cutfac" } else { name.clone() },
+        paths: cutfac.core.WorkspacePaths { items: items.clone() },
+        default_agent: agent.clone(),
+    }
+    let raw = cutfac.core.format_workspace_config(cfg)
+    let config = cutfac.core.parse_workspace_config(raw.clone())?
+    let ws = cutfac.core.Workspace { root: root.clone(), config }
+    // checked_path validates every existing ancestor before reporting a missing root.
+    try {
+        let _ = ws.checked_path("")?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => {
+            try {
+                std.sys.Fs.make_dir_all(root.clone())?
+            } catch {
+                std.sys.IoError { .. } => fail .Io { message: "Could not create workspace directory" }
+            }
+        }
+        e => fail e
+    }
+    let _ = ws.checked_path(cutfac.core.CONFIG_FILE)?
+    let _ = ws.checked_path(cutfac.core.LEGACY_CONFIG_FILE)?
+    if cutfac.core.is_workspace_root(root) { return false }
+    ws.mkdir(items)?
+    ws.mkdir("items")?
+    ws.mkdir("formats")?
+    ws.mkdir("learned")?
+    let _ = ws.sample_write_new(cutfac.core.CONFIG_FILE, std.bytes.of_str(raw))?
+    true
+}
+
+fn init_run(
+    dir_in: str,
+    name_opt: Option<str>,
+    items_opt: Option<str>,
+    agent: str,
+    explicit: bool,
+    connect: bool,
+    cli_bin: str,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let root = try {
+        std.sys.Fs.resolve(dir_in.clone())?
+    } catch {
+        std.sys.IoError { .. } => dir_in.clone()
+    }
+    if root.is_empty() {
+        root = dir_in.clone()
+    }
+    // Validate a custom items folder before writing the workspace config; collisions and
+    // symlinks fail without creating a broken workspace.
+    let custom_items = ""
+    let has_custom_items = false
+    match items_opt {
+        .Some(items_dir) => {
+            if items_dir != "items" {
+                has_custom_items = true
+                custom_items = items_dir.clone()
+                if !cutfac.core.is_workspace_root(root.clone()) &&
+                    validate_custom_items(root.clone(), items_dir) is .Some(reason) {
+                    return runtime_error("init", reason)
+                }
+            }
+        }
+        .None => ()
+    }
+    let name = match name_opt {
+        .Some(n) => n.clone()
+        .None => path_basename(root.clone())
+    }
+    let created = try {
+        if has_custom_items {
+            init_custom_workspace(root.clone(), name, agent.clone(), custom_items)?
+        } else {
+            cutfac.core.init_workspace(root.clone(), name, agent.clone())?
+        }
+    } catch {
+        e => return report_ws_error("cutfac init", e)
+    }
+
+    if created {
+        if !print_line("Created ${root}/${cutfac.core.CONFIG_FILE}") {
+            return 1
+        }
+    } else {
+        if !print_line("${root} is already a workspace") {
+            return 1
+        }
+    }
+
+    let ws2 = try {
+        cutfac.core.open_workspace(root.clone())?
+    } catch {
+        e => return report_ws_error("cutfac init", e)
+    }
+    let formats_dir = ws2.config.paths.formats.clone()
+    let items_dir = ws2.config.paths.items.clone()
+    let made_formats = try {
+        ws2.mkdir(formats_dir)?
+        true
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. }
+        | cutfac.core.WorkspaceError.PathEscape { .. }
+        | cutfac.core.WorkspaceError.InvalidConfig { .. }
+        | cutfac.core.WorkspaceError.Io { .. } => false
+    }
+    if !made_formats {
+        return runtime_error("init", "could not create the formats folder")
+    }
+    let made_items = try {
+        ws2.mkdir(items_dir)?
+        true
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. }
+        | cutfac.core.WorkspaceError.PathEscape { .. }
+        | cutfac.core.WorkspaceError.InvalidConfig { .. }
+        | cutfac.core.WorkspaceError.Io { .. } => false
+    }
+    if !made_items {
+        return runtime_error("init", "could not create the items folder")
+    }
+
+    let skill_lines = try {
+        sync_workspace_skills(ws2.clone(), false)?
+    } catch {
+        e => return report_ws_error("cutfac init", e)
+    }
+    let i: u64 = 0
+    while i < skill_lines.len() {
+        let line = skill_lines[i].clone()
+        if !line.trim().is_empty() {
+            let _ = print_line(sanitize_text(line, 300))
+        }
+        i += 1
+    }
+
+    if connect {
+        let _ = print_line("")
+        let _ = print_line("Connecting agents:")
+        let connections: Vec<cutfac.core.AgentConnectResult> = try {
+            if explicit {
+                let .Some(selected) = cutfac.core.parse_agent_name(agent) else {
+                    return runtime_error("init", "unknown agent")
+                }
+                [cutfac.core.connect_workspace_agent(ws2.clone(), cli_bin.clone(), selected)?]
+            } else {
+                cutfac.core.connect_workspace_agents(ws2.clone(), cli_bin.clone())?
+            }
+        } catch {
+            e => return report_ws_error("cutfac init", e)
+        }
+        print_connect_results(connections)
+        let _ = print_line("")
+        let _ = print_line("Open the board:  ${shell_arg(cli_bin)} serve --workspace ${shell_arg(ws2.root)}")
+    } else {
+        match print_agent_setup(ws2, cli_bin) {
+            .Some(message) => return runtime_error("init", message)
+            .None => ()
+        }
+    }
+    0
+}
+
+/// `cutfac agent-setup [--workspace DIR] [--connect]`.
+pub fn cmd_agent_setup(args: Vec<str>, cli_bin: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("agent-setup"))
+        return 0
+    }
+    match plan_agent_setup(args) {
+        .Usage { message } => usage_error("agent-setup", message)
+        .Run { workspace, connect } => {
+            let ws = try {
+                cutfac.core.open_workspace(workspace)?
+            } catch {
+                e => return report_open_ws_error("cutfac agent-setup", e)
+            }
+            if connect {
+                let _ = print_line("")
+                let _ = print_line("Connecting agents:")
+                let connections = try {
+                    cutfac.core.connect_workspace_agents(ws, cli_bin)?
+                } catch {
+                    e => return report_ws_error("cutfac agent-setup", e)
+                }
+                print_connect_results(connections)
+            } else {
+                match print_agent_setup(ws, cli_bin) {
+                    .Some(message) => return runtime_error("agent-setup", message)
+                    .None => ()
+                }
+            }
+            0
+        }
+    }
+}

@@ -1,12 +1,63 @@
 namespace cutfac
 
-priv fn bench_filename_10k() -> (u64, u64) needs { std.sys.Clock } {
+// Expected deterministic outputs of the 10k native microbench loops below.
+// These validate that the loops actually ran and exercised the current core
+// functions; they are not an oracle-equivalence claim.
+const EXPECTED_FILENAME_ACC: u64 = 1755000
+const EXPECTED_LINE_SUM: f64 = 54444.444444447814
+const EXPECTED_LINE_SUM_EPSILON: f64 = 0.000001
+const EXPECTED_ITEM_COUNT: u64 = 50
+const WARM_RUNS: u64 = 10
+
+priv fn bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn filename_samples() -> Vec<str> {
     let samples: Vec<str> = [
         "Hello, World! 2026",
         "숏폼 테스트 영상 — 제품 런칭 하이라이트 #1",
         "Café résumé naïve über",
         "formats/2026-12-25-very-long-korean-slug-테스트-비디오-프로젝트-이름이-아주-긴-경우-해시-충돌-방지",
     ]
+    samples
+}
+
+// Explicit golden outputs for all four samples. These fixtures are independent
+// of the timed loop's length-only accumulator so constant/wrong implementations
+// cannot preserve the checksum.
+priv fn verify_filename_outputs() -> bool {
+    let samples = filename_samples()
+    let expected_slugs: Vec<str> = [
+        "hello-world-2026",
+        "숏폼-테스트-영상-제품-런칭-하이라이트-1",
+        "cafe-resume-naive-uber",
+        "formats-2026-12-25-very-long-korean-slug-테스트-비디오-프로젝트-이름이-아주",
+    ]
+    let expected_keys: Vec<str> = [
+        "Hello%2C%20World!%202026",
+        "%EC%88%8F%ED%8F%BC%20%ED%85%8C%EC%8A%A4%ED%8A%B8%20%EC%98%81%EC%83%81%20%E2%80%94%20%EC%A0%9C%ED%92%88%20%EB%9F%B0%EC%B9%AD%20%ED%95%98%EC%9D%B4%EB%9D%BC%EC%9D%B4%ED%8A%B8%20%231",
+        "Caf%C3%A9%20r%C3%A9sum%C3%A9%20na%C3%AFve%20%C3%BCber",
+        "formats%2F2026-12-25-very-long-korean-slug-%ED%85%8C%EC%8A%A4%ED%8A%B8-%EB%B9%84%EB%94%94%EC%98%A4-%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8-%EC%9D%B4%EB%A6%84%EC%9D%B4-%EC%95%84%EC%A3%BC--d3d6666935427d7b",
+    ]
+    let expected_hashes: Vec<str> = [
+        "ca54bbb72a069f46",
+        "06a1180a2103094a",
+        "afcde5176bd78d60",
+        "d3d6666935427d7b",
+    ]
+    let i: u64 = 0
+    while i < samples.len() {
+        if cutfac.core.slugify(samples[i]) != expected_slugs[i] { return false }
+        if cutfac.core.file_key(samples[i]) != expected_keys[i] { return false }
+        if cutfac.core.fnv1a(samples[i]) != expected_hashes[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn bench_filename_10k() -> (u64, u64) needs { std.sys.Clock } {
+    let samples = filename_samples()
     let t0 = std.sys.Clock.now()
     let acc: u64 = 0
     let i: u64 = 0
@@ -42,7 +93,7 @@ priv fn seed_50_items(ws_dir: str) -> cutfac.core.Workspace needs { std.sys.Fs }
     let _ = cutfac.core.init_workspace(ws_dir, "Bench Studio", "claude")?
     let ws = cutfac.core.open_workspace(ws_dir)?
     let i: u64 = 0
-    while i < 50 {
+    while i < EXPECTED_ITEM_COUNT {
         let id = "2026-12-25-video-$i"
         ws.mkdir("items/$id")?
         let yaml_body = "title: \"숏폼 테스트 영상 #$i — Product Launch\"\nstatus: drafting\ncreated: \"2026-12-25T10:00:00Z\"\nupdated: \"2026-12-25T12:00:00Z\"\nfeedback:\n  - id: fb-$i-1\n    at: \"2026-12-25T12:00:00Z\"\n    body: \"첫 3초 자막을 더 임팩트 있게 바꿔줘\"\n    status: open\n"
@@ -52,35 +103,100 @@ priv fn seed_50_items(ws_dir: str) -> cutfac.core.Workspace needs { std.sys.Fs }
     ws
 }
 
-pub fn run_benchmarks() -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
-    let (fn_ns, fn_acc) = bench_filename_10k()
-    let (lt_ns, lt_sum) = bench_line_timing_10k()
+priv fn validate_scan_items(items: Vec<cutfac.core.ItemSummary>) -> bool {
+    if items.len() != EXPECTED_ITEM_COUNT {
+        return false
+    }
+    let i: u64 = 0
+    while i < EXPECTED_ITEM_COUNT {
+        let expected_id = "2026-12-25-video-$i"
+        let expected_title = "숏폼 테스트 영상 #$i — Product Launch"
+        let matches: u64 = 0
+        let j: u64 = 0
+        while j < items.len() {
+            if items[j].id == expected_id {
+                matches += 1
+                if items[j].title != expected_title { return false }
+                if items[j].status != "drafting" { return false }
+                if items[j].media_count != 0 { return false }
+                if items[j].open_feedback != 1 { return false }
+                if items[j].awaiting_decision != 0 { return false }
+            }
+            j += 1
+        }
+        if matches != 1 { return false }
+        i += 1
+    }
+    true
+}
 
-    let now = std.sys.Clock.now()
-    let bench_dir = "/tmp/cutfac-blood-bench-$now"
-    let ws = seed_50_items(bench_dir)?
+priv fn bench_memory_scan_50() -> (u64, u64, u64, bool, bool) needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    let ws = seed_50_items("/cutfac-bench-memfs")?
 
     let t_cold0 = std.sys.Clock.now()
     let cold_items = cutfac.core.list_items(ws)?
     let cold_ns = std.sys.Clock.now() - t_cold0
+    let cold_count = cold_items.len()
+    let cold_ok = validate_scan_items(cold_items)
 
+    let warm_ok = true
     let warm_total_ns: u64 = 0
     let r: u64 = 0
-    while r < 10 {
+    while r < WARM_RUNS {
         let tw0 = std.sys.Clock.now()
-        let _ = cutfac.core.list_items(ws)?
+        let items = cutfac.core.list_items(ws)?
         warm_total_ns += std.sys.Clock.now() - tw0
+        if !validate_scan_items(items) {
+            warm_ok = false
+        }
         r += 1
     }
-    let warm_avg_ns = warm_total_ns / 10
+    let warm_avg_ns = warm_total_ns / WARM_RUNS
+    (cold_ns, warm_avg_ns, cold_count, cold_ok, warm_ok)
+}
+
+pub fn run_benchmarks() -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
+    let (fn_ns, fn_acc) = bench_filename_10k()
+    let (lt_ns, lt_sum) = bench_line_timing_10k()
+
+    let fn_ok = fn_acc == EXPECTED_FILENAME_ACC
+    let fn_outputs_ok = verify_filename_outputs()
+    let lt_delta = lt_sum - EXPECTED_LINE_SUM
+    let lt_ok = lt_delta <= EXPECTED_LINE_SUM_EPSILON && lt_delta >= -EXPECTED_LINE_SUM_EPSILON
+    let micro_ok = fn_ok && fn_outputs_ok && lt_ok
+
+    // Fresh in-memory MemFs instance: isolated, deterministic root, no disk or /tmp writes.
+    let (cold_ns, warm_avg_ns, count, cold_ok, warm_ok) = provide { std.sys.MemFs } {
+        let result = bench_memory_scan_50()?
+        result
+    }
+    let count_ok = count == EXPECTED_ITEM_COUNT
+    let scan_ok = cold_ok && warm_ok && count_ok
+    let all_ok = micro_ok && scan_ok
 
     let fn_ms = fn_ns.to_f64() / 1000000.0
     let lt_ms = lt_ns.to_f64() / 1000000.0
     let cold_ms = cold_ns.to_f64() / 1000000.0
     let warm_ms = warm_avg_ns.to_f64() / 1000000.0
-    let count = cold_items.len()
 
-    let out = "{\"micro_filename_10k_ms\":$fn_ms,\"micro_filename_acc\":$fn_acc,\"micro_line_timing_10k_ms\":$lt_ms,\"micro_line_timing_sum\":$lt_sum,\"workspace_scan_50_items_count\":$count,\"workspace_scan_50_items_cold_ms\":$cold_ms,\"workspace_scan_50_items_warm_avg_ms\":$warm_ms}\n"
+    let fn_ok_s = bool_str(fn_ok)
+    let outputs_ok_s = bool_str(fn_outputs_ok)
+    let lt_ok_s = bool_str(lt_ok)
+    let micro_ok_s = bool_str(micro_ok)
+    let cold_ok_s = bool_str(cold_ok)
+    let warm_ok_s = bool_str(warm_ok)
+    let count_ok_s = bool_str(count_ok)
+    let scan_ok_s = bool_str(scan_ok)
+    let all_ok_s = bool_str(all_ok)
+
+    let out = "{\"benchmark_scope\":\"native_diagnostic_only\",\"microbench_scope\":\"native_diagnostic_only\",\"microbench_oracle_equivalent\":false,\"workspace_scan_backend\":\"memory_memfs\",\"workspace_scan_disk\":false,\"micro_filename_10k_ms\":$fn_ms,\"micro_filename_acc\":$fn_acc,\"micro_filename_acc_expected\":$EXPECTED_FILENAME_ACC,\"micro_filename_acc_ok\":$fn_ok_s,\"micro_filename_outputs_ok\":$outputs_ok_s,\"micro_line_timing_10k_ms\":$lt_ms,\"micro_line_timing_sum\":$lt_sum,\"micro_line_timing_sum_expected\":$EXPECTED_LINE_SUM,\"micro_line_timing_sum_ok\":$lt_ok_s,\"micro_checksums_ok\":$micro_ok_s,\"workspace_scan_50_items_count\":$count,\"workspace_scan_50_items_expected_count\":$EXPECTED_ITEM_COUNT,\"workspace_scan_50_items_count_ok\":$count_ok_s,\"workspace_scan_50_items_cold_ok\":$cold_ok_s,\"workspace_scan_50_items_warm_ok\":$warm_ok_s,\"workspace_scan_50_items_ok\":$scan_ok_s,\"workspace_scan_50_items_warm_runs\":$WARM_RUNS,\"workspace_scan_50_items_cold_ms\":$cold_ms,\"workspace_scan_50_items_warm_avg_ms\":$warm_ms,\"benchmark_checks_ok\":$all_ok_s}\n"
     let out_bytes = std.bytes.of_str(out)
     std.sys.Stdio.write_out(out_bytes.view_of())?
+
+    if !all_ok {
+        let micro_s = bool_str(micro_ok)
+        let scan_s = bool_str(scan_ok)
+        std.sys.Stdio.eprintln("cutfac bench: validation failed (micro_checksums_ok=$micro_s, workspace_scan_50_items_ok=$scan_s)")
+        fail cutfac.core.WorkspaceError.InvalidConfig { message: "benchmark validation failed (micro_checksums_ok=$micro_s, workspace_scan_50_items_ok=$scan_s)" }
+    }
 }

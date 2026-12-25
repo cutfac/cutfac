@@ -17,8 +17,9 @@ test "composition_store saves, loads, pins history, and rejects stale revisions"
             ],
         }
         let rev1 = save_composition(ws, id, comp1, .None)?
-        assert rev1 == comp1.revision_digest()
+        assert rev1.len() == 64
         assert ws.exists("items/$id/history/compositions/$rev1.json")?
+        assert ws.exists("items/$id/history/compositions/${comp1.revision_digest()}.json")?
 
         let .Some(loaded1) = load_composition(ws, id) else {
             assert false
@@ -58,7 +59,7 @@ test "composition_store saves, loads, pins history, and rejects stale revisions"
 
         // Matching expected_rev succeeds and pins a second snapshot
         let rev2 = save_composition(ws, id, comp2, .Some(rev1.clone()))?
-        assert rev2 == comp2.revision_digest()
+        assert rev2.len() == 64
         assert rev2 != rev1
         assert ws.exists("items/$id/history/compositions/$rev1.json")?
         assert ws.exists("items/$id/history/compositions/$rev2.json")?

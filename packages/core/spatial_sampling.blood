@@ -1,0 +1,132 @@
+namespace cutfac.core
+
+@derive(Copy)
+enum SplChannels { Color, Data, Alpha }
+
+@derive(Copy)
+struct SplTexel {
+    rgb: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    alpha: f64 = 1.0
+}
+
+@derive(Copy)
+struct SplAxis {
+    first: u64
+    next: u64
+    weight: f64
+}
+
+// Reduce to one tile before converting to integers, including for negative
+// and very large UVs. Mirroring duplicates the edge texel across each seam.
+fn spl_axis(uv: f64, size: u64, wrap: u64, nearest: bool) -> SplAxis {
+    let t = if std.f64.is_finite(uv) { uv } else { 0.0 }
+    if wrap == SPIMG_WRAP_CLAMP {
+        t = sp_clamp(t, 0.0, 1.0)
+    } else if wrap == SPIMG_WRAP_MIRROR {
+        t -= 2.0 * std.f64.floor(t * 0.5)
+        if t > 1.0 {
+            t = 2.0 - t
+        }
+    } else {
+        t -= std.f64.floor(t)
+    }
+    let x = t * size.to_f64()
+    if nearest {
+        let i = if x >= size.to_f64() { size - 1 } else { x.to_u64() }
+        return SplAxis { first: i, next: i, weight: 0.0 }
+    }
+    x -= 0.5
+    let base = std.f64.floor(x)
+    let first: u64 = 0
+    let next: u64 = 0
+    if base < 0.0 {
+        if wrap == SPIMG_WRAP_REPEAT {
+            first = size - 1
+        }
+    } else {
+        first = base.to_u64()
+        next = first + 1
+        if next == size {
+            next = if wrap == SPIMG_WRAP_REPEAT { 0 } else { first }
+        }
+    }
+    SplAxis { first, next, weight: x - base }
+}
+
+fn spl_fetch(img: SpTexture, x: u64, y: u64, channels: SplChannels) -> SplTexel {
+    let i = (y * img.width + x) * 4
+    let alpha = img.pixels[i + 3].to_f64() / 255.0
+    if channels is .Alpha {
+        return SplTexel { alpha }
+    }
+    let rgb = sp_v(
+        img.pixels[i].to_f64() / 255.0,
+        img.pixels[i + 1].to_f64() / 255.0,
+        img.pixels[i + 2].to_f64() / 255.0,
+    )
+    // Hardware sRGB samplers decode before filtering, never after it.
+    if channels is .Color {
+        rgb = spj_linear_from_srgb(rgb)
+    }
+    SplTexel { rgb, alpha }
+}
+
+fn spl_mix(a: SplTexel, b: SplTexel, t: f64) -> SplTexel {
+    SplTexel { rgb: sp_lerp(a.rgb, b.rgb, t), alpha: a.alpha + t * (b.alpha - a.alpha) }
+}
+
+fn spl_sample_image(
+    img: SpTexture, sampler: SpSampler, u: f64, v: f64, channels: SplChannels,
+) -> SplTexel {
+    if img.width == 0 || img.height == 0 || img.width > SPIMG_MAX_SIDE ||
+        img.height > SPIMG_MAX_SIDE || img.pixels.len() < img.width * img.height * 4 {
+        return SplTexel {}
+    }
+    let x = spl_axis(u, img.width, sampler.wrap_s, sampler.nearest)
+    let y = spl_axis(v, img.height, sampler.wrap_t, sampler.nearest)
+    let a = spl_fetch(img, x.first, y.first, channels)
+    if x.first != x.next {
+        a = spl_mix(a, spl_fetch(img, x.next, y.first, channels), x.weight)
+    }
+    if y.first == y.next {
+        return a
+    }
+    let b = spl_fetch(img, x.first, y.next, channels)
+    if x.first != x.next {
+        b = spl_mix(b, spl_fetch(img, x.next, y.next, channels), x.weight)
+    }
+    spl_mix(a, b, y.weight)
+}
+
+fn spl_sample(asset: SpAsset, id: u64, u: f64, v: f64, channels: SplChannels) -> SplTexel {
+    if id == 0 || id > asset.samplers.len() {
+        return SplTexel {}
+    }
+    let sampler = asset.samplers[id - 1]
+    if sampler.image >= asset.images.len() {
+        return SplTexel {}
+    }
+    spl_sample_image(asset.images[sampler.image], sampler, u, v, channels)
+}
+
+fn spl_alpha(mat: SpMaterial, vertex_alpha: f64, texture_alpha: f64) -> f64 {
+    if mat.alpha_mode == 0 {
+        return 1.0
+    }
+    let alpha = mat.opacity * vertex_alpha * texture_alpha
+    if !std.f64.is_finite(alpha) {
+        return 0.0
+    }
+    if mat.alpha_mode == 1 {
+        return if alpha >= mat.cutoff { 1.0 } else { 0.0 }
+    }
+    sp_clamp(alpha, 0.0, 1.0)
+}
+
+fn sp_surface_alpha(asset: SpAsset, mat: SpMaterial, u: f64, v: f64, vertex_alpha: f64) -> f64 {
+    if mat.alpha_mode == 0 {
+        return 1.0
+    }
+    let tex = spl_sample(asset, mat.base_tex, u, v, .Alpha)
+    spl_alpha(mat, vertex_alpha, tex.alpha)
+}

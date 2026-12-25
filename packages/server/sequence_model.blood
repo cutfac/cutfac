@@ -1,0 +1,1027 @@
+namespace cutfac.server
+
+// Scene sequence storage: paths, YAML sequence model, guarded reads/writes and the small
+// history/render-state helpers the scene and film-row routes share. Everything goes through
+// cutfac.core.Workspace guarded helpers.
+
+pub const SEQ_SCENE_FILE: str = "clip.mp4"
+pub const SEQ_SCENE_ROOT: str = "edits/scenes"
+pub const SEQ_RENDERS_DIR: str = ".cutfac/renders"
+pub const SEQ_MAX_CANVAS_ITEMS: u64 = 400
+
+@derive(Copy)
+pub struct SeqStat {
+    pub size: f64
+    pub mtime: f64
+}
+
+pub struct SeqClip {
+    pub size: f64
+    pub mtime: f64
+    pub duration: f64
+    pub saved: str = ""
+}
+
+pub struct SeqShot {
+    pub title: str
+    pub duration: f64
+}
+
+pub struct SeqAssembly {
+    pub key: str
+    pub clips: Vec<SeqClip>
+}
+
+pub struct SeqPlan {
+    pub batch: str
+    pub output: str
+    pub shots: Vec<SeqShot>
+    pub clips: Vec<SeqClip>
+    // Revision of the exact source YAML, before projecting any saved assembly.
+    pub source_revision: str
+    pub format: str = ""
+    pub master: Option<SeqStat> = .None
+    pub joined: bool = false
+    pub assemblies: Vec<SeqAssembly> = []
+}
+
+pub struct SeqSceneInfo {
+    pub duration: f64
+    pub format: str
+    pub fps: f64
+    pub audio: bool
+    pub timescale: str
+    pub pixel_format: str
+}
+
+pub struct SeqToolRun {
+    pub spawned: bool
+    pub ok: bool
+    pub timed_out: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small pure helpers
+
+priv fn seq_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn seq_lower_hex(b: u8) -> bool {
+    seq_digit(b) || (b >= 97 && b <= 102)
+}
+
+pub fn seq_valid_batch(batch: str) -> bool {
+    if batch.len() != 8 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 8 {
+        if !seq_lower_hex(batch.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn seq_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The sequence schema's output pattern: a single MP4 file name in the item folder.
+pub fn seq_valid_output(name: str) -> bool {
+    if name.len() < 5 || name.len() > 512 {
+        return false
+    }
+    let first = name.byte(0)
+    if first == 46 || first == 47 || first == 92 || first == 10 || first == 13 {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == 47 || b == 92 || b == 10 || b == 13 || b == 0 {
+            return false
+        }
+        i += 1
+    }
+    seq_ascii_lower(name).ends_with(".mp4")
+}
+
+priv fn seq_find_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let found = try std.text.find_from(hay, needle, from)
+    found.ok()
+}
+
+priv fn seq_last_find(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return .None
+    }
+    let from: u64 = 0
+    let last: Option<u64> = .None
+    let searching = true
+    while searching {
+        match seq_find_from(hay.clone(), needle.clone(), from) {
+            .Some(at) => {
+                last = .Some(at)
+                from = at + 1
+            }
+            .None => searching = false
+        }
+    }
+    last
+}
+
+/// A scene item id is `<parent>/edits/scenes/<8 lowercase hex>/<1..99>`.
+pub fn seq_scene_address(id: str) -> Option<(str, str, u64)> {
+    let marker = "/edits/scenes/"
+    let at = match seq_last_find(id.clone(), marker.clone()) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if at == 0 {
+        return .None
+    }
+    let parent = id[0..at].clone()
+    let rest = id[(at + marker.len())..id.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() != 2 {
+        return .None
+    }
+    let batch = parts[0].clone()
+    let number_raw = parts[1].clone()
+    if !seq_valid_batch(batch.clone()) {
+        return .None
+    }
+    if number_raw.len() == 0 || number_raw.len() > 2 {
+        return .None
+    }
+    let first = number_raw.byte(0)
+    if first < 49 || first > 57 {
+        return .None
+    }
+    let number: u64 = 0
+    let j: u64 = 0
+    while j < number_raw.len() {
+        let b = number_raw.byte(j)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        number = number * 10 + (b - 48).to_u64()
+        j += 1
+    }
+    if number < 1 || number > 99 {
+        return .None
+    }
+    .Some((parent, batch, number))
+}
+
+pub fn seq_video_id(id: str) -> str {
+    match seq_scene_address(id.clone()) {
+        .Some((parent, _, _)) => parent
+        .None => id
+    }
+}
+
+pub fn seq_scene_id(parent: str, batch: str, number: u64) -> str {
+    "$parent/$SEQ_SCENE_ROOT/$batch/$number"
+}
+
+pub fn seq_scene_dir(parent_dir: str, batch: str) -> str {
+    "$parent_dir/$SEQ_SCENE_ROOT/$batch"
+}
+
+pub fn seq_scene_file(parent_dir: str, batch: str, number: u64) -> str {
+    "$parent_dir/$SEQ_SCENE_ROOT/$batch/$number/$SEQ_SCENE_FILE"
+}
+
+pub fn seq_original_file(parent_dir: str, batch: str, number: u64) -> str {
+    "$parent_dir/$SEQ_SCENE_ROOT/$batch/$number/history/original.mp4"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Media stats, history and render state
+
+pub fn seq_stat(ws: cutfac.core.Workspace, rel: str) -> Option<SeqStat> needs { std.sys.Fs } {
+    let st = try { ws.stat(rel)? } catch { _ => return .None }
+    if st.kind != .File {
+        return .None
+    }
+    let ns = st.modified.ns
+    .Some(SeqStat {
+        size: st.len.to_f64(),
+        mtime: (ns / 1_000_000).to_f64(),
+    })
+}
+
+pub fn seq_same_file(a: Option<SeqStat>, b: Option<SeqStat>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x.mtime == y.mtime && x.size == y.size
+            .None => false
+        }
+        .None => match b {
+            .Some(_) => false
+            .None => true
+        }
+    }
+}
+
+pub fn seq_clip_matches_stat(clip: SeqClip, st: Option<SeqStat>) -> bool {
+    match st {
+        .Some(s) => clip.mtime == s.mtime && clip.size == s.size
+        .None => false
+    }
+}
+
+priv fn seq_find_history_version(versions: Vec<cutfac.core.HistoryVersion>, id: str) -> Option<cutfac.core.HistoryVersion> {
+    let i: u64 = 0
+    while i < versions.len() {
+        if versions[i].id == id {
+            return .Some(versions[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn seq_history_root(versions: Vec<cutfac.core.HistoryVersion>, version: cutfac.core.HistoryVersion) -> cutfac.core.HistoryVersion {
+    let cur = version.clone()
+    let steps: u64 = 0
+    while steps < 512 {
+        if cur.source.is_empty() {
+            return cur
+        }
+        match seq_find_history_version(versions.clone(), cur.source.clone()) {
+            .Some(source) => {
+                cur = source
+                steps += 1
+            }
+            .None => return cur
+        }
+    }
+    cur
+}
+
+/// The first saved version id with the same content as the head holding `stat`, or None.
+pub fn seq_saved_version(ws: cutfac.core.Workspace, item_id: str, media: str, st: SeqStat) -> Option<str> needs { std.sys.Fs } {
+    let history = try { cutfac.core.load_history_checked(ws, item_id.clone())? } catch { _ => return .None }
+    let .Some(head) = history.heads.lookup(media.clone()) else { return .None }
+    if head.size.to_f64() != st.size {
+        return .None
+    }
+    if head.mtime != 0.0 && head.mtime != st.mtime {
+        return .None
+    }
+    let .Some(version) = seq_find_history_version(history.versions.clone(), head.version.clone()) else {
+        return .None
+    }
+    let root = seq_history_root(history.versions.clone(), version.clone())
+    let i: u64 = 0
+    while i < history.versions.len() {
+        let candidate = history.versions[i].clone()
+        if candidate.media == media {
+            let cand_root = seq_history_root(history.versions.clone(), candidate.clone())
+            if cand_root.file == root.file {
+                return .Some(candidate.id.clone())
+            }
+        }
+        i += 1
+    }
+    .Some(version.id.clone())
+}
+
+pub fn seq_read_render_state(ws: cutfac.core.Workspace, id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let rel = "$SEQ_RENDERS_DIR/${cutfac.core.file_key(id)}.json"
+    let raw = try { ws.read_text(rel)? } catch { _ => return .None }
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let value = try { std.json.Value.parse(raw)? } catch { _ => return .None }
+    if !value.is_object() {
+        return .None
+    }
+    .Some(value)
+}
+
+pub fn seq_render_running(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
+    let .Some(state) = seq_read_render_state(ws, id) else { return false }
+    (cutfac.core.pj_get_str(state, "status") ?? "") == "running"
+}
+
+pub fn seq_render_scene_batch(ws: cutfac.core.Workspace, id: str) -> str needs { std.sys.Fs } {
+    let .Some(state) = seq_read_render_state(ws, id) else { return "" }
+    let .Some(scene) = cutfac.core.pj_get(state, "scene") else { return "" }
+    if !scene.is_object() {
+        return ""
+    }
+    cutfac.core.pj_get_str(scene, "batch") ?? ""
+}
+
+/// Any persisted run that has not reported its end yet.
+pub fn seq_run_active(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
+    let runs = try { cutfac.core.run_history(ws, id.clone())? } catch { _ => return true }
+    let i: u64 = 0
+    while i < runs.len() {
+        let st = runs[i].status.clone()
+        if st == "running" || st == "waiting" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether the item has a run waiting on the board for an approval or answer.
+pub fn seq_run_pending(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
+    let runs = try { cutfac.core.run_history(ws, id.clone())? } catch { _ => return true }
+    let i: u64 = 0
+    while i < runs.len() {
+        if runs[i].status == "waiting" && (!runs[i].pending_id.is_empty() || !runs[i].pending_kind.is_empty()) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sequence YAML read/write
+
+pub fn seq_json_num(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    .None
+}
+
+priv fn seq_clip_from_json(v: std.json.Value) -> Option<SeqClip> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(size_v) = cutfac.core.pj_get(v.clone(), "size") else { return .None }
+    let .Some(mtime_v) = cutfac.core.pj_get(v.clone(), "mtime") else { return .None }
+    let .Some(dur_v) = cutfac.core.pj_get(v.clone(), "duration") else { return .None }
+    let .Some(size) = seq_json_num(size_v) else { return .None }
+    let .Some(mtime) = seq_json_num(mtime_v) else { return .None }
+    let .Some(duration) = seq_json_num(dur_v) else { return .None }
+    if !size.is_finite() || !mtime.is_finite() || !duration.is_finite() {
+        return .None
+    }
+    let saved = cutfac.core.pj_get_str(v, "saved") ?? ""
+    .Some(SeqClip { size, mtime, duration, saved })
+}
+
+priv fn seq_clips_from_json(list: std.json.Value) -> Option<Vec<SeqClip>> {
+    if !list.is_array() {
+        return .None
+    }
+    let out: Vec<SeqClip> = []
+    let i: u64 = 0
+    while i < list.len() {
+        let .Some(item) = cutfac.core.pj_list_at(list.clone(), i) else { return .None }
+        match seq_clip_from_json(item) {
+            .Some(clip) => out.push(clip)
+            .None => return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Parse a sequence.yaml produced by the original YAML writer or this build.
+priv fn seq_parse_plan(raw: str) -> Option<SeqPlan> {
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let json_text = try { cutfac.core.yaml_to_json(raw)? } catch { _ => return .None }
+    let root = try { std.json.Value.parse(json_text)? } catch { _ => return .None }
+    if !root.is_object() {
+        return .None
+    }
+    let batch = cutfac.core.pj_get_str(root.clone(), "batch") ?? ""
+    let output = cutfac.core.pj_get_str(root.clone(), "output") ?? ""
+    let .Some(shots_v) = cutfac.core.pj_get(root.clone(), "shots") else { return .None }
+    if !shots_v.is_array() {
+        return .None
+    }
+    let shots: Vec<SeqShot> = []
+    let si: u64 = 0
+    while si < shots_v.len() {
+        let .Some(shot_v) = cutfac.core.pj_list_at(shots_v.clone(), si) else { return .None }
+        let .Some(title) = cutfac.core.pj_get_str(shot_v.clone(), "title") else { return .None }
+        let .Some(dur_v) = cutfac.core.pj_get(shot_v, "duration") else { return .None }
+        let .Some(duration) = seq_json_num(dur_v) else { return .None }
+        if title.trim().is_empty() || !(duration > 0.0) || !duration.is_finite() {
+            return .None
+        }
+        shots.push(SeqShot { title, duration })
+        si += 1
+    }
+    let clips: Vec<SeqClip> = match cutfac.core.pj_get(root.clone(), "clips") {
+        .Some(clips_v) => match seq_clips_from_json(clips_v) {
+            .Some(v) => v
+            .None => return .None
+        }
+        .None => return .None
+    }
+    if clips.len() > shots.len() {
+        return .None
+    }
+    let format = cutfac.core.pj_get_str(root.clone(), "format") ?? ""
+    let master: Option<SeqStat> = match cutfac.core.pj_get(root.clone(), "master") {
+        .Some(mv) => {
+            if !mv.is_object() {
+                return .None
+            }
+            let .Some(sv) = cutfac.core.pj_get(mv.clone(), "size") else { return .None }
+            let .Some(mv2) = cutfac.core.pj_get(mv, "mtime") else { return .None }
+            let .Some(size_n) = seq_json_num(sv) else { return .None }
+            let .Some(mtime_n) = seq_json_num(mv2) else { return .None }
+            .Some(SeqStat { size: size_n, mtime: mtime_n })
+        }
+        .None => .None
+    }
+    let joined = match cutfac.core.pj_get(root.clone(), "joined") {
+        .Some(jv) => match jv.as_bool() {
+            .Some(b) => b
+            .None => return .None
+        }
+        .None => return .None
+    }
+    let assemblies: Vec<SeqAssembly> = []
+    let .Some(asm_v) = cutfac.core.pj_get(root, "assemblies") else { return .None }
+    match asm_v {
+        .Object { keys, values } => {
+            let k: u64 = 0
+            while k < std.buf.len(keys) {
+                let key = std.buf.view_of(keys)[k].clone()
+                let val = std.buf.view_of(values)[k].clone()
+                match seq_clips_from_json(val) {
+                    .Some(list) => assemblies.push(SeqAssembly { key, clips: list })
+                    .None => return .None
+                }
+                k += 1
+            }
+        }
+        _ => return .None
+    }
+    .Some(SeqPlan {
+        source_revision: cutfac.core.text_revision(raw),
+        batch,
+        output,
+        shots,
+        clips,
+        format,
+        master,
+        joined,
+        assemblies,
+    })
+}
+
+priv fn seq_yaml_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s.clone()))
+}
+
+priv fn seq_yaml_num(mut out: std.bytes.Bytes, n: f64) {
+    if std.f64.is_finite(n) && std.f64.floor(n) == n && n >= -9_007_199_254_740_992.0 && n <= 9_007_199_254_740_992.0 {
+        out.push_str("${n.to_i64()}")
+    } else {
+        out.push_str("${n}")
+    }
+}
+
+priv fn seq_yaml_clip(mut out: std.bytes.Bytes, clip: SeqClip, indent: str) {
+    out.push_str("size: ")
+    seq_yaml_num(mut out, clip.size)
+    out.push_str("\n")
+    out.push_str(indent.clone())
+    out.push_str("mtime: ")
+    seq_yaml_num(mut out, clip.mtime)
+    out.push_str("\n")
+    out.push_str(indent.clone())
+    out.push_str("duration: ")
+    seq_yaml_num(mut out, clip.duration)
+    if !clip.saved.is_empty() {
+        out.push_str("\n")
+        out.push_str(indent.clone())
+        out.push_str("saved: ")
+        seq_yaml_str(mut out, clip.saved.clone())
+    }
+}
+
+priv fn seq_render_plan(plan: SeqPlan) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("batch: ")
+    seq_yaml_str(mut out, plan.batch.clone())
+    out.push_str("\noutput: ")
+    seq_yaml_str(mut out, plan.output.clone())
+    out.push_str("\nshots:\n")
+    let i: u64 = 0
+    while i < plan.shots.len() {
+        let shot = plan.shots[i].clone()
+        out.push_str("  - title: ")
+        seq_yaml_str(mut out, shot.title.clone())
+        out.push_str("\n    duration: ")
+        seq_yaml_num(mut out, shot.duration)
+        out.push_str("\n")
+        i += 1
+    }
+    if plan.clips.is_empty() {
+        out.push_str("clips: []\n")
+    } else {
+        out.push_str("clips:\n")
+        let ci: u64 = 0
+        while ci < plan.clips.len() {
+            out.push_str("  - ")
+            seq_yaml_clip(mut out, plan.clips[ci].clone(), "    ")
+            out.push_str("\n")
+            ci += 1
+        }
+    }
+    if !plan.format.is_empty() {
+        out.push_str("format: ")
+        seq_yaml_str(mut out, plan.format.clone())
+        out.push_str("\n")
+    }
+    match plan.master {
+        .Some(master) => {
+            out.push_str("master:\n  size: ")
+            seq_yaml_num(mut out, master.size)
+            out.push_str("\n  mtime: ")
+            seq_yaml_num(mut out, master.mtime)
+            out.push_str("\n")
+        }
+        .None => {}
+    }
+    out.push_str("joined: ")
+    out.push_str(if plan.joined { "true\n" } else { "false\n" })
+    if plan.assemblies.is_empty() {
+        out.push_str("assemblies: {}\n")
+    } else {
+        out.push_str("assemblies:\n")
+        let ai: u64 = 0
+        while ai < plan.assemblies.len() {
+            let asm = plan.assemblies[ai].clone()
+            out.push_str("  ")
+            seq_yaml_str(mut out, asm.key.clone())
+            out.push_str(":\n")
+            let bi: u64 = 0
+            while bi < asm.clips.len() {
+                out.push_str("    - ")
+                seq_yaml_clip(mut out, asm.clips[bi].clone(), "      ")
+                out.push_str("\n")
+                bi += 1
+            }
+            ai += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn seq_sequence_rel(parent_dir: str, batch: str) -> str {
+    "${seq_scene_dir(parent_dir.clone(), batch.clone())}/sequence.yaml"
+}
+
+pub fn seq_current_rel(parent_dir: str) -> str {
+    "$parent_dir/$SEQ_SCENE_ROOT/current.yaml"
+}
+
+priv fn seq_read_plan_raw(ws: cutfac.core.Workspace, parent_dir: str, batch: str) -> Result<SeqPlan, str> needs { std.sys.Fs } {
+    let raw = try {
+        ws.read_text(seq_sequence_rel(parent_dir.clone(), batch.clone()))?
+    } catch {
+        _ => return .Err("Sequence file is unavailable")
+    }
+    match seq_parse_plan(raw) {
+        .Some(plan) => .Ok(plan)
+        .None => .Err("Invalid scene sequence")
+    }
+}
+
+pub fn seq_plan_unchanged(ws: cutfac.core.Workspace, rel: str, expected: str) -> bool needs { std.sys.Fs } {
+    let raw = try { ws.read_text(rel)? } catch { _ => return false }
+    cutfac.core.text_revision(raw) == expected
+}
+
+// The atomic sequence write is the final publication step. Never restore old YAML on failure.
+pub fn seq_write_plan(ws: cutfac.core.Workspace, parent_dir: str, plan: SeqPlan) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    let rel = seq_sequence_rel(parent_dir, plan.batch.clone())
+    let expected = plan.source_revision.clone()
+    let text = seq_render_plan(plan)
+    if !seq_plan_unchanged(ws, rel.clone(), expected) {
+        return .Err(error_reply(409, "The scene sequence changed. Check it before applying."))
+    }
+    try {
+        ws.write_text(rel, text)?
+    } catch {
+        _ => return .Err(error_reply(500, "Could not save the scene sequence"))
+    }
+    .Ok(())
+}
+
+pub fn seq_active_batch(ws: cutfac.core.Workspace, parent_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let rel = seq_current_rel(parent_dir)
+    let exists = try { ws.exists(rel.clone())? } catch { _ => return .None }
+    if !exists {
+        return .None
+    }
+    let raw = try { ws.read_text(rel)? } catch { _ => return .None }
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let json_text = try { cutfac.core.yaml_to_json(raw)? } catch { _ => return .None }
+    let root = try { std.json.Value.parse(json_text)? } catch { _ => return .None }
+    let batch = root.as_str() ?? ""
+    if seq_valid_batch(batch.clone()) {
+        return .Some(batch)
+    }
+    .None
+}
+
+pub fn seq_parent_media_stat(ws: cutfac.core.Workspace, parent_dir: str, name: str) -> Option<SeqStat> needs { std.sys.Fs } {
+    if name.is_empty() || name.contains("/") || name.contains("\\") {
+        return .None
+    }
+    seq_stat(ws, "$parent_dir/$name")
+}
+
+/// Read a sequence for a parent, applying the saved-assembly projection when the full video
+/// was replaced by a saved history version.
+pub fn seq_read_plan(ws: cutfac.core.Workspace, parent_id: str, parent_dir: str, batch: str) -> Result<SeqPlan, HttpReply> needs { std.sys.Fs } {
+    if !seq_valid_batch(batch.clone()) {
+        return .Err(error_reply(400, "Invalid scene batch"))
+    }
+    let plan = match seq_read_plan_raw(ws, parent_dir.clone(), batch.clone()) {
+        .Ok(v) => v
+        .Err(message) => return .Err(error_reply(400, message))
+    }
+    if plan.batch != batch || plan.clips.len() > plan.shots.len() || !seq_valid_output(plan.output.clone()) || plan.shots.len() < 2 || plan.shots.len() > 32 {
+        return .Err(error_reply(400, "Invalid scene sequence"))
+    }
+    let master = seq_parent_media_stat(ws, parent_dir.clone(), plan.output.clone())
+    if plan.joined && master.is_some() && !seq_same_file(plan.master, master) {
+        match master {
+            .Some(master_stat) => {
+                match seq_saved_version(ws, parent_id.clone(), plan.output.clone(), master_stat.clone()) {
+                    .Some(version) => {
+                        let ai: u64 = 0
+                        while ai < plan.assemblies.len() {
+                            if plan.assemblies[ai].key == version {
+                                if plan.assemblies[ai].clips.len() == plan.shots.len() {
+                                    return .Ok(SeqPlan {
+                                        source_revision: plan.source_revision,
+                                        batch: plan.batch,
+                                        output: plan.output,
+                                        shots: plan.shots,
+                                        clips: plan.assemblies[ai].clips.clone(),
+                                        format: plan.format,
+                                        master: .Some(master_stat),
+                                        joined: plan.joined,
+                                        assemblies: plan.assemblies,
+                                    })
+                                }
+                            }
+                            ai += 1
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    .Ok(plan)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scene media probing and process helpers
+
+pub fn seq_run_tool(program: str, args: Vec<str>, timeout_ns: u64) -> SeqToolRun needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i += 1
+    }
+    if timeout_ns > 0 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    let outcome = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return SeqToolRun { spawned: false, ok: false, timed_out: false, stdout: "", stderr: "" }
+        }
+    }
+    let code: i64 = match outcome.status {
+        std.sys.Exit.Code { code } => code.to_i64()
+        std.sys.Exit.Signal { number } => -(number.to_i64())
+        std.sys.Exit.Unknown => -1
+    }
+    SeqToolRun {
+        spawned: true,
+        ok: code == 0 && !outcome.timed_out,
+        timed_out: outcome.timed_out,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+    }
+}
+
+pub fn seq_parse_rate(raw: str) -> f64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return 0.0
+    }
+    let parts = trimmed.split("/")
+    if parts.len() == 2 {
+        let n = std.num.parse_f64(parts[0].trim()) ?? 0.0
+        let d = std.num.parse_f64(parts[1].trim()) ?? 0.0
+        if !n.is_finite() || !d.is_finite() || n == 0.0 || d == 0.0 {
+            return 0.0
+        }
+        return std.f64.round((n / d) * 100.0) / 100.0
+    }
+    let direct = std.num.parse_f64(trimmed) ?? 0.0
+    if direct.is_finite() && direct > 0.0 {
+        return std.f64.round(direct * 100.0) / 100.0
+    }
+    0.0
+}
+
+priv fn seq_ffprobe_json(abs: str) -> Result<std.json.Value, HttpReply> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        abs.clone(),
+    ]
+    let run = seq_run_tool("ffprobe", args, 60_000_000_000)
+    if !run.spawned {
+        return .Err(error_reply(500, "Media tool unavailable: ffprobe"))
+    }
+    if run.timed_out {
+        return .Err(error_reply(500, "ffprobe timed out"))
+    }
+    if !run.ok {
+        let detail = run.stderr.trim()
+        return .Err(error_reply(500, if detail.is_empty() { "ffprobe failed" } else { detail.clone() }))
+    }
+    let value = try { std.json.Value.parse(run.stdout)? } catch {
+        _ => return .Err(error_reply(500, "ffprobe printed unexpected JSON"))
+    }
+    .Ok(value)
+}
+
+/// Inspect a scene MP4 with ffprobe and return its duration, format signature and timing.
+/// Mirrors the oracle's inspectScene: H.264 video, optional AAC audio, positive frame rate.
+pub fn seq_inspect_scene(ws: cutfac.core.Workspace, file_rel: str) -> Result<SeqSceneInfo, HttpReply> needs { std.sys.Fs, std.sys.Process } {
+    let abs = try { ws.checked_path(file_rel.clone())? } catch {
+        err => return .Err(seq_ws_error(err, "Scene media unavailable"))
+    }
+    let root = match seq_ffprobe_json(abs) {
+        .Ok(v) => v
+        .Err(r) => return .Err(r)
+    }
+    let .Some(streams_v) = cutfac.core.pj_get(root.clone(), "streams") else {
+        return .Err(error_reply(500, "Scenes need playable H.264 MP4 video and optional AAC audio."))
+    }
+    if !streams_v.is_array() {
+        return .Err(error_reply(500, "Scenes need playable H.264 MP4 video and optional AAC audio."))
+    }
+    let video: Option<std.json.Value> = .None
+    let audio_codec = ""
+    let has_audio = false
+    let si: u64 = 0
+    while si < streams_v.len() {
+        let .Some(st) = cutfac.core.pj_list_at(streams_v.clone(), si) else {
+            si += 1
+            continue
+        }
+        if st.is_object() {
+            let ctype = cutfac.core.pj_get_str(st.clone(), "codec_type") ?? ""
+            if ctype == "video" && video.is_none() {
+                video = .Some(st.clone())
+            } else if ctype == "audio" && !has_audio {
+                has_audio = true
+                audio_codec = cutfac.core.pj_get_str(st.clone(), "codec_name") ?? ""
+            }
+        }
+        si += 1
+    }
+    let .Some(video_v) = video else {
+        return .Err(error_reply(500, "Scenes need playable H.264 MP4 video and optional AAC audio."))
+    }
+    let video_codec = cutfac.core.pj_get_str(video_v.clone(), "codec_name") ?? ""
+    let width = cutfac.core.pj_get_u64(video_v.clone(), "width") ?? 0
+    let height = cutfac.core.pj_get_u64(video_v.clone(), "height") ?? 0
+    let avg_fr = cutfac.core.pj_get_str(video_v.clone(), "avg_frame_rate") ?? ""
+    let r_fr = cutfac.core.pj_get_str(video_v.clone(), "r_frame_rate") ?? ""
+    let fps = if !avg_fr.is_empty() { seq_parse_rate(avg_fr.clone()) } else { seq_parse_rate(r_fr.clone()) }
+    if fps <= 0.0 {
+        let parsed_r = seq_parse_rate(r_fr)
+        if parsed_r > 0.0 {
+            fps = parsed_r
+        }
+    }
+    let format_duration: f64 = match cutfac.core.pj_get(root.clone(), "format") {
+        .Some(fmt) => {
+            let d = cutfac.core.pj_get_str(fmt, "duration") ?? ""
+            let n = std.num.parse_f64(d.trim()) ?? 0.0
+            if n.is_finite() { n } else { 0.0 }
+        }
+        .None => 0.0
+    }
+    let duration: f64 = match cutfac.core.pj_get_str(video_v.clone(), "duration") {
+        .Some(raw) => {
+            let n = std.num.parse_f64(raw.trim()) ?? 0.0
+            if n.is_finite() { n } else { 0.0 }
+        }
+        .None => format_duration
+    }
+    let time_base = cutfac.core.pj_get_str(video_v.clone(), "time_base") ?? ""
+    let pix_fmt = cutfac.core.pj_get_str(video_v.clone(), "pix_fmt") ?? ""
+    let timescale = if time_base.is_empty() {
+        ""
+    } else {
+        let parts = time_base.split("/")
+        if parts.len() >= 2 { parts[1].clone() } else { "" }
+    }
+    if video_codec != "h264" || fps <= 0.0 || !duration.is_finite() || duration <= 0.0 ||
+        width == 0 || height == 0 || (has_audio && audio_codec != "aac") {
+        return .Err(error_reply(500, "Scenes need playable H.264 MP4 video and optional AAC audio."))
+    }
+    let format = "$width/$height/$fps/$time_base/$pix_fmt/$has_audio"
+    .Ok(SeqSceneInfo {
+        duration,
+        format,
+        fps,
+        audio: has_audio,
+        timescale,
+        pixel_format: pix_fmt,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// http helpers shared by this module's routes
+
+pub fn seq_ws_error(err: cutfac.core.WorkspaceError, fallback: str) -> HttpReply {
+    match err {
+        cutfac.core.WorkspaceError.PathEscape { path } => error_reply(400, "Invalid path: $path")
+        cutfac.core.WorkspaceError.NotFound { message } => error_reply(404, message)
+        cutfac.core.WorkspaceError.Io { .. } => error_reply(500, fallback)
+        cutfac.core.WorkspaceError.InvalidConfig { message } => error_reply(400, message)
+    }
+}
+
+pub fn seq_media_error(err: cutfac.core.MediaError) -> HttpReply {
+    match err {
+        cutfac.core.MediaError.ToolUnavailable { tool } => error_reply(500, "Media tool unavailable: $tool")
+        cutfac.core.MediaError.CommandFailed { tool, message } => {
+            let detail = message.trim()
+            error_reply(500, if detail.is_empty() { "$tool failed" } else { detail.clone() })
+        }
+        cutfac.core.MediaError.ParseFailed { message } => error_reply(500, message)
+    }
+}
+
+pub fn seq_ok_reply() -> HttpReply {
+    json_reply(200, "{\"ok\":true}")
+}
+
+/// Acquire the run-registry write fence for a standalone board mutation. Fails closed when the
+/// run store cannot be read or an active run owns the item.
+pub fn seq_acquire_fence(ws: cutfac.core.Workspace, item_id: str) -> Result<std.os.Fd, HttpReply> needs { std.sys.Fs } {
+    let fence = try {
+        cutfac.core.lock_run_write(ws, item_id.clone(), "", "")?
+    } catch {
+        err => return .Err(seq_fence_error(err))
+    }
+    .Ok(fence)
+}
+
+pub fn seq_fence_error(err: cutfac.core.WorkspaceError) -> HttpReply {
+    match err {
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            let lower = seq_ascii_lower(message.clone())
+            if lower.contains("owns this item") || lower.contains("agent run") ||
+                lower.contains("standalone writes") || lower.contains("owns this feedback") {
+                error_reply(409, "An agent is working on this item; wait for it or stop it first")
+            } else {
+                error_reply(409, message)
+            }
+        }
+        cutfac.core.WorkspaceError.NotFound { message } => error_reply(404, message)
+        cutfac.core.WorkspaceError.PathEscape { path } => error_reply(400, "Invalid path: $path")
+        cutfac.core.WorkspaceError.Io { .. } => error_reply(500, "Could not check the item's run ownership")
+    }
+}
+
+pub fn seq_media_exists(ws: cutfac.core.Workspace, item_id: str, media: str) -> bool needs { std.sys.Fs } {
+    let item_dir = try { cutfac.core.item_dir(ws, item_id.clone())? } catch { _ => return false }
+    let st = try { ws.stat("$item_dir/$media")? } catch { _ => return false }
+    st.kind == .File
+}
+
+/// Snapshot a workspace text file's presence and bytes, for rollback on a failed publication.
+priv fn seq_snapshot_text(ws: cutfac.core.Workspace, rel: str) -> Option<str> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = ws.checked_path(rel.clone())?
+    let exists = ws.exists(rel.clone())?
+    if !exists { return .None }
+    .Some(ws.read_text(rel)?)
+}
+
+pub fn seq_restore_text(ws: cutfac.core.Workspace, rel: str, prior: Option<str>) needs { std.sys.Fs } {
+    match prior {
+        .Some(text) => {
+            let _ = try { ws.write_text(rel.clone(), text)?; true } catch { _ => false }
+        }
+        .None => {
+            let _ = try { ws.remove_file(rel.clone())?; true } catch { _ => false }
+        }
+    }
+}
+
+pub struct SeqRollback {
+    pub item_dir: str
+    pub history_yaml: Option<str> = .None
+    pub history_json: Option<str> = .None
+}
+
+pub fn seq_rollback_capture(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+) -> SeqRollback needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let item_dir = cutfac.core.item_dir(ws, item_id)?
+    SeqRollback {
+        item_dir: item_dir.clone(),
+        history_yaml: seq_snapshot_text(ws, "$item_dir/history/history.yaml")?,
+        history_json: seq_snapshot_text(ws, "$item_dir/history/history.json")?,
+    }
+}
+
+pub fn seq_rollback_restore_text(ws: cutfac.core.Workspace, snap: SeqRollback) needs { std.sys.Fs } {
+    seq_restore_text(ws, "${snap.item_dir}/history/history.yaml", snap.history_yaml)
+    seq_restore_text(ws, "${snap.item_dir}/history/history.json", snap.history_json)
+}
+
+pub fn seq_rollback_restore(
+    ws: cutfac.core.Workspace,
+    snap: SeqRollback,
+    media_rel: str,
+    media_bytes: Vec<u8>,
+) needs { std.sys.Fs } {
+    let _ = try { ws.write_bytes(media_rel, media_bytes)?; true } catch { _ => false }
+    seq_rollback_restore_text(ws, snap)
+}
+
+/// Count work on the video before changing it, using the desktop quota provider when bundled.
+pub fn seq_work_on(ws: cutfac.core.Workspace, id: str) -> Result<(), HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    try {
+        cutfac.desktop.work_on(ws, id)?
+    } catch {
+        err => return .Err(seq_work_error_reply(err))
+    }
+    .Ok(())
+}
+
+priv fn seq_work_error_reply(err: cutfac.core.WorkspaceError) -> HttpReply {
+    match err {
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            let lower = seq_ascii_lower(message.clone())
+            if lower.contains("pricing") || lower.contains("free version") ||
+                lower.contains("license") || lower.contains("new video") ||
+                lower.contains("limit") {
+                error_reply(402, message)
+            } else {
+                error_reply(400, message)
+            }
+        }
+        cutfac.core.WorkspaceError.PathEscape { path } => error_reply(400, "Invalid path: $path")
+        cutfac.core.WorkspaceError.NotFound { message } => error_reply(404, message)
+        cutfac.core.WorkspaceError.Io { .. } => error_reply(500, "Could not count work on this video")
+    }
+}

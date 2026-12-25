@@ -1,0 +1,386 @@
+namespace cutfac.core
+
+// glTF 2.0 PBR material decoding for `sp_meshes`.
+//
+// Supported material features:
+//  - pbrMetallicRoughness: baseColorFactor, baseColorTexture,
+//    metallicFactor, roughnessFactor, metallicRoughnessTexture
+//  - emissiveFactor, emissiveTexture
+//  - normalTexture (+ scale), occlusionTexture (+ strength)
+//  - alphaMode OPAQUE / MASK / BLEND, alphaCutoff
+//  - doubleSided
+//  - KHR_materials_unlit
+//
+// Only TEXCOORD_0 texture maps are supported; `texCoord` other than 0 and all
+// other material/texture-info extensions are rejected explicitly.
+
+const SPM_MATERIAL_DEFAULT_CUTOFF: f64 = 0.5
+
+/// Rejection helper: every malformed or unsupported material is reported as a
+/// workspace configuration error rather than silently substituted.
+fn spm_err(message: str) -> WorkspaceError {
+    WorkspaceError.InvalidConfig { message: message.clone() }
+}
+
+// ---- JSON scalar/field helpers (shared with spatial_meshes) ---------------
+
+fn spm_opt_u64(v: view std.json.Value, key: str, what: str) -> Option<u64> fails { WorkspaceError } {
+    if v.get_view(key) is .Some(found) {
+        if found.is_number() {
+            if found.as_u64() is .Some(n) {
+                return .Some(n)
+            }
+            // JSON Schema integers may be written with a zero fraction (for example 3.0).
+            if found.as_f64() is .Some(x) {
+                if std.f64.is_finite(x) && x >= 0.0 &&
+                    x <= 9_007_199_254_740_991.0 && std.f64.floor(x) == x {
+                    return .Some(x.to_u64())
+                }
+            }
+        }
+        fail spm_err("$what: $key must be a non-negative integer")
+    }
+    .None
+}
+
+fn spm_req_u64(v: view std.json.Value, key: str, what: str) -> u64 fails { WorkspaceError } {
+    if spm_opt_u64(v, key, what)? is .Some(n) {
+        return n
+    }
+    fail spm_err("$what: missing $key")
+}
+
+fn spm_opt_f64(v: view std.json.Value, key: str, what: str) -> Option<f64> fails { WorkspaceError } {
+    if v.get_view(key) is .Some(found) {
+        if found.is_number() {
+            if found.as_f64() is .Some(n) {
+                if std.f64.is_finite(n) {
+                    return .Some(n)
+                }
+            }
+        }
+        fail spm_err("$what: $key must be a finite number")
+    }
+    .None
+}
+
+fn spm_opt_str(v: view std.json.Value, key: str, what: str) -> Option<str> fails { WorkspaceError } {
+    if v.get_view(key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            return .Some(s)
+        }
+        fail spm_err("$what: $key must be a string")
+    }
+    .None
+}
+
+fn spm_opt_bool(v: view std.json.Value, key: str, what: str) -> Option<bool> fails { WorkspaceError } {
+    if v.get_view(key) is .Some(found) {
+        if found.as_bool() is .Some(b) {
+            return .Some(b)
+        }
+        fail spm_err("$what: $key must be a boolean")
+    }
+    .None
+}
+
+fn spm_f64_value(v: view std.json.Value, what: str) -> f64 fails { WorkspaceError } {
+    if v.is_number() {
+        if v.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) {
+                return n
+            }
+        }
+    }
+    fail spm_err("$what must be a finite number")
+}
+
+fn spm_f64_in(v: view std.json.Value, what: str, lo: f64, hi: f64) -> f64 fails { WorkspaceError } {
+    let n = spm_f64_value(v, what)?
+    if n < lo || n > hi {
+        fail spm_err("$what must be between $lo and $hi")
+    }
+    n
+}
+
+@derive(Copy)
+struct SpmRgba {
+    rgb: SpV = SpV {}
+    alpha: f64 = 1.0
+}
+
+fn spm_color4(v: view std.json.Value, what: str) -> SpmRgba fails { WorkspaceError } {
+    if !v.is_array() {
+        fail spm_err("$what must be an array of 4 numbers")
+    }
+    if v.len() != 4 {
+        fail spm_err("$what must have exactly 4 components")
+    }
+    let .Some(rv) = v.at_view(0) else {
+        fail spm_err("$what is malformed")
+    }
+    let .Some(gv) = v.at_view(1) else {
+        fail spm_err("$what is malformed")
+    }
+    let .Some(bv) = v.at_view(2) else {
+        fail spm_err("$what is malformed")
+    }
+    let .Some(av) = v.at_view(3) else {
+        fail spm_err("$what is malformed")
+    }
+    let r = spm_f64_in(rv, "$what red", 0.0, 1.0)?
+    let g = spm_f64_in(gv, "$what green", 0.0, 1.0)?
+    let b = spm_f64_in(bv, "$what blue", 0.0, 1.0)?
+    let a = spm_f64_in(av, "$what alpha", 0.0, 1.0)?
+    SpmRgba { rgb: sp_v(r, g, b), alpha: a }
+}
+
+fn spm_color3(v: view std.json.Value, what: str) -> SpV fails { WorkspaceError } {
+    if !v.is_array() {
+        fail spm_err("$what must be an array of 3 numbers")
+    }
+    if v.len() != 3 {
+        fail spm_err("$what must have exactly 3 components")
+    }
+    let .Some(rv) = v.at_view(0) else {
+        fail spm_err("$what is malformed")
+    }
+    let .Some(gv) = v.at_view(1) else {
+        fail spm_err("$what is malformed")
+    }
+    let .Some(bv) = v.at_view(2) else {
+        fail spm_err("$what is malformed")
+    }
+    let r = spm_f64_in(rv, "$what red", 0.0, 1.0)?
+    let g = spm_f64_in(gv, "$what green", 0.0, 1.0)?
+    let b = spm_f64_in(bv, "$what blue", 0.0, 1.0)?
+    sp_v(r, g, b)
+}
+
+// ---- glTF material decoding ----------------------------------------------
+
+fn spmat_default_gltf() -> SpMaterial {
+    // glTF defaults differ from SpMaterial's primitive defaults only in
+    // metallicFactor and roughnessFactor, both 1.0 for glTF.
+    SpMaterial { metal: 1.0, rough: 1.0 }
+}
+
+fn spmat_texture_count(doc: SpDocument) -> u64 fails { WorkspaceError } {
+    if doc.root.get_view("textures") is .Some(textures) {
+        if !textures.is_array() {
+            fail spm_err("glTF: textures must be an array")
+        }
+        return textures.len()
+    }
+    0
+}
+
+/// Decode a textureInfo object (`index`, optional `texCoord` 0 only) and return
+/// the ONE-based sampler index used by SpMaterial. Zero means no texture.
+fn spmat_texture_info(
+    doc: SpDocument,
+    info: view std.json.Value,
+    texture_count: u64,
+    what: str
+) -> u64 fails { WorkspaceError } {
+    if !info.is_object() {
+        fail spm_err("$what must be an object")
+    }
+    let index = spm_req_u64(info, "index", what)?
+    if index >= texture_count {
+        fail spm_err("$what: texture index $index is out of range (textures: $texture_count)")
+    }
+    if doc.root.get_view("textures") is .Some(textures) {
+        let .Some(texture) = textures.at_view(index) else {
+            fail spm_err("$what: texture $index is malformed")
+        }
+        if !texture.is_object() {
+            fail spm_err("$what: texture $index must be an object")
+        }
+    }
+    if spm_opt_u64(info, "texCoord", what)? is .Some(coord) {
+        if coord != 0 {
+            fail spm_err("$what: only UV0 (TEXCOORD_0) textures are supported")
+        }
+    }
+    if info.get_view("extensions") is .Some(ext) {
+        if !ext.is_object() {
+            fail spm_err("$what.extensions must be an object")
+        }
+        if ext.len() > 0 {
+            fail spm_err("$what: texture extensions (such as KHR_texture_transform) are not supported")
+        }
+    }
+    index + 1
+}
+
+fn spmat_unlit_extension(mat: view std.json.Value, label: str) -> bool fails { WorkspaceError } {
+    let unlit = false
+    if mat.get_view("extensions") is .Some(ext) {
+        if !ext.is_object() {
+            fail spm_err("$label.extensions must be an object")
+        }
+        match ext {
+            .Object { keys, values } => {
+                let n = std.buf.len(keys)
+                let i: u64 = 0
+                while i < n {
+                    let key = std.buf.view_of(keys)[i]
+                    if key != "KHR_materials_unlit" {
+                        fail spm_err("$label: material extension $key is not supported")
+                    }
+                    let value = std.buf.view_of(values)[i]
+                    if !value.is_object() {
+                        fail spm_err("$label: KHR_materials_unlit must be an object")
+                    }
+                    unlit = true
+                    i += 1
+                }
+            }
+            _ => {
+                fail spm_err("$label.extensions must be an object")
+            }
+        }
+    }
+    unlit
+}
+
+fn spmat_parse(
+    doc: SpDocument,
+    mat: view std.json.Value,
+    label: str,
+    texture_count: u64
+) -> SpMaterial fails { WorkspaceError } {
+    if !mat.is_object() {
+        fail spm_err("$label must be an object")
+    }
+
+    let base = sp_v(1.0, 1.0, 1.0)
+    let emission = sp_v(0.0, 0.0, 0.0)
+    let opacity: f64 = 1.0
+    let metal: f64 = 1.0
+    let rough: f64 = 1.0
+    let alpha_mode: u64 = 0
+    let cutoff: f64 = SPM_MATERIAL_DEFAULT_CUTOFF
+    let double_sided = false
+    let unlit = false
+    let base_tex: u64 = 0
+    let mr_tex: u64 = 0
+    let emission_tex: u64 = 0
+    let normal_tex: u64 = 0
+    let occlusion_tex: u64 = 0
+    let normal_scale: f64 = 1.0
+    let occlusion_strength: f64 = 1.0
+
+    if mat.get_view("pbrMetallicRoughness") is .Some(pbr) {
+        if !pbr.is_object() {
+            fail spm_err("$label.pbrMetallicRoughness must be an object")
+        }
+        if pbr.get_view("extensions") is .Some(ext) {
+            if !ext.is_object() {
+                fail spm_err("$label.pbrMetallicRoughness.extensions must be an object")
+            }
+            if ext.len() > 0 {
+                fail spm_err("$label: pbrMetallicRoughness extensions are not supported")
+            }
+        }
+        if pbr.get_view("baseColorFactor") is .Some(factor) {
+            let rgba = spm_color4(factor, "$label.baseColorFactor")?
+            base = rgba.rgb
+            opacity = rgba.alpha
+        }
+        if pbr.get_view("metallicFactor") is .Some(factor) {
+            metal = spm_f64_in(factor, "$label.metallicFactor", 0.0, 1.0)?
+        }
+        if pbr.get_view("roughnessFactor") is .Some(factor) {
+            rough = spm_f64_in(factor, "$label.roughnessFactor", 0.0, 1.0)?
+        }
+        if pbr.get_view("baseColorTexture") is .Some(info) {
+            base_tex = spmat_texture_info(doc, info, texture_count, "$label.baseColorTexture")?
+        }
+        if pbr.get_view("metallicRoughnessTexture") is .Some(info) {
+            mr_tex = spmat_texture_info(doc, info, texture_count, "$label.metallicRoughnessTexture")?
+        }
+    }
+
+    if mat.get_view("emissiveFactor") is .Some(factor) {
+        emission = spm_color3(factor, "$label.emissiveFactor")?
+    }
+    if mat.get_view("emissiveTexture") is .Some(info) {
+        emission_tex = spmat_texture_info(doc, info, texture_count, "$label.emissiveTexture")?
+    }
+    if mat.get_view("normalTexture") is .Some(info) {
+        normal_tex = spmat_texture_info(doc, info, texture_count, "$label.normalTexture")?
+        if spm_opt_f64(info, "scale", "$label.normalTexture")? is .Some(s) {
+            normal_scale = s
+        }
+    }
+    if mat.get_view("occlusionTexture") is .Some(info) {
+        occlusion_tex = spmat_texture_info(doc, info, texture_count, "$label.occlusionTexture")?
+        if info.get_view("strength") is .Some(strength) {
+            occlusion_strength = spm_f64_in(strength, "$label.occlusionTexture.strength", 0.0, 1.0)?
+        }
+    }
+
+    if spm_opt_str(mat, "alphaMode", label)? is .Some(mode_name) {
+        if mode_name == "OPAQUE" {
+            alpha_mode = 0
+        } else if mode_name == "MASK" {
+            alpha_mode = 1
+        } else if mode_name == "BLEND" {
+            alpha_mode = 2
+        } else {
+            fail spm_err("$label.alphaMode $mode_name is not supported")
+        }
+    }
+    if mat.get_view("alphaCutoff") is .Some(value) {
+        let n = spm_f64_value(value, "$label.alphaCutoff")?
+        if n < 0.0 {
+            fail spm_err("$label.alphaCutoff must not be negative")
+        }
+        cutoff = n
+    }
+    if spm_opt_bool(mat, "doubleSided", label)? is .Some(flag) {
+        double_sided = flag
+    }
+    unlit = spmat_unlit_extension(mat, label)?
+
+    SpMaterial {
+        base,
+        emission,
+        metal,
+        rough,
+        opacity,
+        wire: false,
+        double_sided,
+        unlit,
+        alpha_mode,
+        cutoff,
+        base_tex,
+        mr_tex,
+        emission_tex,
+        normal_tex,
+        occlusion_tex,
+        normal_scale,
+        occlusion_strength,
+    }
+}
+
+/// Decode material `index` from the glTF materials array. The caller has
+/// already checked that `index` is in range.
+fn spmat_gltf_material(doc: SpDocument, index: u64) -> SpMaterial fails { WorkspaceError } {
+    let .Some(materials) = doc.root.get_view("materials") else {
+        fail spm_err("glTF: material index $index but no materials array")
+    }
+    if !materials.is_array() {
+        fail spm_err("glTF: materials must be an array")
+    }
+    if index >= materials.len() {
+        fail spm_err("glTF: material index $index is out of range (materials: ${materials.len()})")
+    }
+    let .Some(mat) = materials.at_view(index) else {
+        fail spm_err("glTF: material $index is missing")
+    }
+    let texture_count = spmat_texture_count(doc)?
+    spmat_parse(doc, mat, "material $index", texture_count)?
+}

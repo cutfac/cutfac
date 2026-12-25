@@ -1,0 +1,289 @@
+namespace cutfac.core
+
+priv fn fb_num(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "0"
+    }
+    let negative = v < 0.0
+    let value = if negative { -v } else { v }
+    let scaled = std.f64.round(value * 1000.0).to_u64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    if frac == 0 {
+        if negative {
+            return "-$whole"
+        }
+        return "$whole"
+    }
+    let digits = if frac < 10 {
+        "00$frac"
+    } else if frac < 100 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    let end = digits.len()
+    while end > 0 && digits.byte(end - 1) == 48 {
+        end -= 1
+    }
+    let trimmed = digits[0..end].clone()
+    if negative {
+        "-$whole.$trimmed"
+    } else {
+        "$whole.$trimmed"
+    }
+}
+
+/// `75.25` -> `1:15.3`.
+priv fn fb_format_timecode(seconds: f64) -> str {
+    let tenths = std.f64.round(seconds * 10.0).to_u64()
+    let minutes = tenths / 600
+    let rest = tenths % 600
+    let secs = rest / 10
+    let frac = rest % 10
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64(minutes)
+    out.push_byte(58)
+    if secs < 10 {
+        out.push_byte(48)
+    }
+    out.push_u64(secs)
+    out.push_byte(46)
+    out.push_byte(48 + frac.to_u8())
+    out.to_str() ?? "0:00.0"
+}
+
+priv fn fb_percent(v: f64) -> str {
+    let p = std.f64.round(v * 100.0).to_u64()
+    "$p%"
+}
+
+/// Human description of what a request points at, shared by prompt lines.
+priv fn fb_describe_target(meta: FbRequestMeta) -> str {
+    let parts: Vec<str> = []
+    if meta.timecode >= 0.0 {
+        if meta.end >= 0.0 {
+            parts.push(
+                "${fb_format_timecode(meta.timecode)}–${fb_format_timecode(meta.end)} (${fb_num(meta.timecode)}s to ${fb_num(meta.end)}s)",
+            )
+        } else {
+            parts.push("at ${fb_format_timecode(meta.timecode)} (${fb_num(meta.timecode)}s)")
+        }
+    }
+    if meta.r#region is .Some(reg) {
+        parts.push(
+            "region x ${fb_percent(reg.x)}, y ${fb_percent(reg.y)}, ${fb_percent(reg.w)} wide, ${fb_percent(reg.h)} tall of the frame at ${fb_num(reg.at)}s",
+        )
+    }
+    if parts.is_empty() {
+        return "the whole file"
+    }
+    std.text.join(parts, "; ")
+}
+
+priv fn fb_safe_exists(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        ws.exists(rel)?
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+    }
+    ok
+}
+
+priv fn fb_guarded_abs(
+    ws: Workspace,
+    rel: str,
+    want_file: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let maybe_abs: Option<str> = try {
+        .Some(ws.checked_path(rel)?)
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => .None
+    }
+    let .Some(abs) = maybe_abs else {
+        return .None
+    }
+    let maybe_stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(abs.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(info) = maybe_stat else {
+        return .None
+    }
+    if want_file {
+        if info.kind == .File {
+            return .Some(abs)
+        }
+        return .None
+    }
+    if info.kind == .File || info.kind == .Dir {
+        return .Some(abs)
+    }
+    .None
+}
+
+/// The message an agent receives for one stored request. Built only from the request snapshot
+/// and the item brief, plus guarded material files that the material worker has produced.
+pub fn edit_prompt(
+    ws: Workspace,
+    item: str,
+    feedback_id: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item.clone())?
+    let doc = get_item(ws, item.clone())?
+    let .Some(fb) = fb_find_id(doc.feedback.clone(), feedback_id.clone()) else {
+        fail .NotFound { message: "Feedback $feedback_id not found on $item" }
+    }
+    let meta = fb_meta_from_feedback(fb.clone())
+    let body = if meta.body.trim().is_empty() { fb.body.clone() } else { meta.body.clone() }
+
+    let lines: Vec<str> = []
+    lines.push(
+        "Request $feedback_id on content item \"$item\" (${doc.title}) in the Cutfac workspace at ${ws.root}.",
+    )
+    lines.push("")
+    lines.push("Request: $body")
+    lines.push("")
+
+    let brief: Vec<str> = []
+    if !doc.format.is_empty() {
+        let fmt = doc.format.clone()
+        let formats_dir = ws.config.paths.formats
+        let fmt_dir = "$formats_dir/$fmt"
+        let yaml_rel = "$fmt_dir/format.yaml"
+        let readme_rel = "$fmt_dir/README.md"
+        if fb_safe_exists(ws, yaml_rel.clone()) {
+            if fb_guarded_abs(ws, yaml_rel.clone(), true) is .Some(yaml_abs) {
+                if fb_safe_exists(ws, readme_rel.clone()) {
+                    if fb_guarded_abs(ws, readme_rel.clone(), true) is .Some(readme_abs) {
+                        brief.push("- Format: $fmt. Read $yaml_abs and $readme_abs first.")
+                    } else {
+                        brief.push("- Format: $fmt. Read $yaml_abs first.")
+                    }
+                } else {
+                    brief.push("- Format: $fmt. Read $yaml_abs first.")
+                }
+            } else {
+                brief.push("- Format: $fmt")
+            }
+        } else {
+            brief.push("- Format: $fmt")
+        }
+    }
+    if !doc.hook.is_empty() {
+        brief.push("- Hook: ${doc.hook}")
+    }
+    if !doc.notes.is_empty() {
+        brief.push("- Notes: ${doc.notes}")
+    }
+    if !brief.is_empty() {
+        lines.push("Item brief:")
+        let i: u64 = 0
+        while i < brief.len() {
+            lines.push(brief[i].clone())
+            i += 1
+        }
+        lines.push("")
+    }
+
+    let att_lines: Vec<str> = []
+    let a: u64 = 0
+    while a < meta.attachments.len() {
+        let att = meta.attachments[a].clone()
+        let rel = "$dir/$att"
+        if fb_guarded_abs(ws, rel, false) is .Some(abs) {
+            att_lines.push("- $abs")
+        }
+        a += 1
+    }
+    if !att_lines.is_empty() {
+        lines.push("Files the user attached to this request. Open them; never change them:")
+        let i: u64 = 0
+        while i < att_lines.len() {
+            lines.push(att_lines[i].clone())
+            i += 1
+        }
+        lines.push("")
+    }
+
+    lines.push("Current context:")
+    if !meta.media.is_empty() {
+        let media_rel = "$dir/${meta.media}"
+        if !meta.context_revision.is_empty() {
+            lines.push("- Media: live edit ${meta.context_revision} for ${meta.media}")
+            if meta.has_anchor {
+                lines.push("- Selection anchor: pinned to revision ${meta.context_revision}")
+            }
+        } else if fb_guarded_abs(ws, media_rel.clone(), true) is .Some(media_abs) {
+            lines.push("- Media: $media_abs")
+        } else {
+            lines.push("- Media: ${meta.media} (missing or not a regular file)")
+        }
+        lines.push("- Where: ${fb_describe_target(meta.clone())}")
+    } else {
+        lines.push("- The item as a whole. Its media:")
+        let media_count: u64 = 0
+        let entries = ws.list_dir(dir.clone())?
+        let e: u64 = 0
+        while e < entries.len() {
+            let name = entries[e].name.clone()
+            let kind = entries[e].kind
+            if kind == .File && fb_is_media_name(name.clone()) {
+                let rel = "$dir/$name"
+                if fb_guarded_abs(ws, rel, true) is .Some(abs) {
+                    lines.push("  - $abs")
+                    media_count += 1
+                }
+            }
+            e += 1
+        }
+        if media_count == 0 {
+            lines.push("  - (none yet)")
+            lines.push("The item has no video yet.")
+        }
+    }
+
+    // Preparation may have happened before another export replaced the master.
+    // Do not offer leftover thumbnails or clips as evidence of the pinned film.
+    let evidence_ok = meta.context_revision.is_empty() ||
+        film_rev_is_published(ws, item, meta.context_revision, meta.media)
+    if evidence_ok && fb_safe_component(feedback_id.clone()) {
+        let clip_rel = "$dir/edits/$feedback_id/clip.mp4"
+        let frame_rel = "$dir/edits/$feedback_id/frame.png"
+        if fb_guarded_abs(ws, clip_rel, true) is .Some(clip_abs) {
+            lines.push("- Clip of the range: $clip_abs")
+        }
+        if fb_guarded_abs(ws, frame_rel, true) is .Some(frame_abs) {
+            if meta.r#region is .Some(_) {
+                lines.push("- Frame (the red box marks the area): $frame_abs — open it")
+            } else {
+                lines.push("- Frame: $frame_abs — open it")
+            }
+        }
+    }
+
+    let wanted = meta.variants_wanted
+    if wanted > 1 {
+        lines.push("")
+        lines.push(
+            "The user asked for $wanted versions to compare side by side and pick from. Make $wanted clearly different takes on the request, not small tweaks of one.",
+        )
+        lines.push(
+            "Start every take from the same original. Before the next edit call save_variant with this feedback id and a few words on how it differs.",
+        )
+        lines.push(
+            "Call resolve_feedback once, after the last version. The board then puts the media back as it was until the user picks one.",
+        )
+    }
+
+    lines.push("")
+    lines.push("For an edit, change only what the user asked for and keep the media file name.")
+    lines.push(
+        "When the request is complete, call resolve_feedback with this feedback id and one line on what changed.",
+    )
+
+    std.text.join(lines, "\n")
+}

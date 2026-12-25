@@ -1,0 +1,248 @@
+namespace cutfac.core
+
+@derive(Copy, Eq, Show)
+pub enum TrialError {
+    Invalid
+    Missing
+    Conflict
+    Storage
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrialOrder {
+    pub product: str
+    pub audience: str
+    pub notes: str
+    pub style: str
+    pub channel: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrialRevision {
+    pub round: i64
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrialChange {
+    pub round: i64
+    pub message: str
+    pub created: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrialDelivery {
+    pub files: Vec<str>
+    pub caption: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrialStatus {
+    pub order: TrialOrder
+    pub created: str
+    pub changes: Vec<TrialChange>
+    pub deliveries: Vec<TrialDelivery>
+}
+
+@derive(Eq, Show)
+priv struct TrialTicket {
+    order: TrialOrder
+    created: str
+    changes: Vec<TrialChange>
+    has_extra: bool = false
+}
+
+// Writes use an ISO-8601 UTC timestamp; reads accept the operator's legacy string timestamps
+// the reference schema allowed instead of restricting them to RFC 3339.
+
+// ---------------------------------------------------------------------------------------------
+// Storage names and time
+
+priv fn tr_folder(access: str) -> str {
+    "orders/${file_key(text_revision(access))}"
+}
+
+priv fn tr_version(root: str, round: i64) -> str {
+    "$root/v${file_key("$round")}"
+}
+
+priv fn tr_push_padded(mut out: std.bytes.Bytes, v: i64, width: u64) {
+    let text = "$v"
+    let pad = if width > text.len() { width - text.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte(48)
+        i += 1
+    }
+    out.push_str(text)
+}
+
+priv fn tr_now_iso() -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+    let dt = std.time.utc(ts)
+    let out = std.bytes.Bytes.with_capacity(24)
+    tr_push_padded(mut out, dt.date.year.to_i64(), 4)
+    out.push_byte(45)
+    tr_push_padded(mut out, dt.date.month.to_i64(), 2)
+    out.push_byte(45)
+    tr_push_padded(mut out, dt.date.day.to_i64(), 2)
+    out.push_byte(84)
+    tr_push_padded(mut out, dt.time.hour.to_i64(), 2)
+    out.push_byte(58)
+    tr_push_padded(mut out, dt.time.minute.to_i64(), 2)
+    out.push_byte(58)
+    tr_push_padded(mut out, dt.time.second.to_i64(), 2)
+    out.push_byte(46)
+    tr_push_padded(mut out, (dt.time.nano / 1000000).to_i64(), 3)
+    out.push_byte(90)
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Status, submit, revise, file
+
+priv fn tr_entry_kind(entries: Vec<std.sys.DirEntry>, name: str) -> Option<std.sys.FileKind> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == name { return .Some(entries[i].kind) }
+        i += 1
+    }
+    .None
+}
+
+priv fn tr_read_status(ws: Workspace, root: str) -> (TrialStatus, bool) needs { std.sys.Fs } fails { TrialError } {
+    let request_path = "$root/request.yaml"
+    let .Some(raw) = tr_read_optional(ws, request_path)? else { fail .Missing }
+    let ticket = tr_parse_ticket(raw)?
+    let ticket_has_extra = ticket.has_extra
+    let deliveries: Vec<TrialDelivery> = []
+    let limit = ticket.changes.len().to_i64() + 1
+    let round: i64 = 1
+    while round <= limit {
+        let dir = tr_version(root, round)
+        let manifest = "$dir/ready.yaml"
+        let .Some(mraw) = tr_read_optional(ws, manifest)? else { break }
+        let delivery = tr_parse_delivery(mraw)?
+        let entries = tr_list_dir(ws, dir)?
+        let ready = true
+        let j: u64 = 0
+        while j < delivery.files.len() {
+            let kind_opt = tr_entry_kind(entries, delivery.files[j])
+            match kind_opt {
+                .None => {
+                    ready = false
+                }
+                .Some(kind) => {
+                    if kind == .Symlink { fail .Storage }
+                    if kind != .File {
+                        ready = false
+                    } else if tr_asset_state(ws, "$dir/${delivery.files[j]}")? == 0 {
+                        ready = false
+                    }
+                }
+            }
+            if !ready { break }
+            j += 1
+        }
+        if !ready { break }
+        deliveries.push(delivery)
+        round += 1
+    }
+    let status = TrialStatus {
+        order: ticket.order.clone(),
+        created: ticket.created.clone(),
+        changes: ticket.changes.clone(),
+        deliveries,
+    }
+    (status, ticket_has_extra)
+}
+
+pub fn trial_status(ws: Workspace, access: str) -> TrialStatus needs { std.sys.Fs } fails { TrialError } {
+    if !valid_trial_access(access) { fail .Invalid }
+    let (status, _ticket_extra) = tr_read_status(ws, tr_folder(access))?
+    status
+}
+
+pub fn trial_submit(
+    ws: Workspace,
+    access: str,
+    order: TrialOrder,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { TrialError } {
+    if !valid_trial_access(access) { fail .Invalid }
+    if !valid_trial_order(order) { fail .Invalid }
+    let lock = tr_lock_edit(ws)?
+    defer unlock_edit(move lock)
+    let root = tr_folder(access)
+    let path = "$root/request.yaml"
+    let existing = tr_read_optional(ws, path)?
+    if existing is .Some(raw) {
+        let ticket = tr_parse_ticket(raw)?
+        if ticket.order != order { fail .Conflict }
+        return
+    }
+    let ticket = TrialTicket { order: order.clone(), created: tr_now_iso(), changes: [] }
+    let raw = tr_encode_ticket(ticket)?
+    tr_mkdir(ws, tr_version(root, 1))?
+    tr_write_text(ws, path, raw)?
+    ()
+}
+
+pub fn trial_revise(
+    ws: Workspace,
+    access: str,
+    revision: TrialRevision,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { TrialError } {
+    if !valid_trial_access(access) { fail .Invalid }
+    if !tr_valid_post(revision.message) { fail .Invalid }
+    let lock = tr_lock_edit(ws)?
+    defer unlock_edit(move lock)
+    let root = tr_folder(access)
+    let (status, ticket_has_extra) = tr_read_status(ws, root)?
+    let expected = status.changes.len().to_i64() + 1
+    if revision.round != expected || revision.round != status.deliveries.len().to_i64() {
+        fail .Conflict
+    }
+    // Extra operator metadata in request.yaml cannot be safely re-emitted by this writer; fail
+    // closed before creating the next round directory or replacing the readable ticket.
+    if ticket_has_extra { fail .Storage }
+    let next_changes: Vec<TrialChange> = []
+    let i: u64 = 0
+    while i < status.changes.len() {
+        next_changes.push(status.changes[i].clone())
+        i += 1
+    }
+    next_changes.push(TrialChange {
+        round: revision.round,
+        message: revision.message.clone(),
+        created: tr_now_iso(),
+    })
+    let ticket = TrialTicket {
+        order: status.order.clone(),
+        created: status.created.clone(),
+        changes: next_changes,
+    }
+    let raw = tr_encode_ticket(ticket)?
+    tr_mkdir(ws, tr_version(root, revision.round + 1))?
+    tr_write_text(ws, "$root/request.yaml", raw)?
+    ()
+}
+
+pub fn trial_file(
+    ws: Workspace,
+    access: str,
+    round: i64,
+    name: str,
+) -> str needs { std.sys.Fs } fails { TrialError } {
+    if !valid_trial_access(access) { fail .Invalid }
+    if !valid_trial_asset(name) { fail .Invalid }
+    let root = tr_folder(access)
+    let (status, _ticket_extra) = tr_read_status(ws, root)?
+    if round < 1 { fail .Missing }
+    let idx = round.to_u64()
+    if idx > status.deliveries.len() { fail .Missing }
+    let delivery = status.deliveries[idx - 1].clone()
+    if !delivery.files.contains(name) { fail .Missing }
+    let candidate = "${tr_version(root, round)}/$name"
+    if tr_asset_state(ws, candidate)? == 0 { fail .Missing }
+    candidate
+}

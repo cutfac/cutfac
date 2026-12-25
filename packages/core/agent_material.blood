@@ -1,0 +1,775 @@
+namespace cutfac.core
+
+/// The real media prepared for one saved edit request, with item-relative paths.
+/// Empty paths mean that part was not made (unsupported material or a warning).
+@derive(Eq, Show, std.Json)
+pub struct EditMaterial {
+    pub clip: str
+    pub frame: str
+    pub warnings: Vec<str>
+}
+
+/// Clip length when a request names a point in a video instead of a range.
+const AM_POINT_CLIP_SECONDS: f64 = 3.0
+
+/// Input formats ffmpeg may open for a request's media (matches media.blood).
+const AM_SAFE_INPUT_FORMATS: str = "mov,matroska,webm,wav,mp3,flac,aac,image2,png_pipe,jpeg_pipe,webp_pipe"
+
+priv fn am_safe_feedback_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 {
+        return false
+    }
+    if id == "." || id == ".." || id.starts_with(".") {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A clean relative path inside the item folder, with no URL scheme, traversal or control bytes.
+priv fn am_safe_media(media: str) -> bool {
+    if media.is_empty() || media.starts_with("/") || media.starts_with("-") {
+        return false
+    }
+    if media.contains(":") || media.contains("\\") {
+        return false
+    }
+    let parts = media.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        let j: u64 = 0
+        while j < seg.len() {
+            let b = seg.byte(j)
+            if b < 32 || b == 127 {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn am_extension(name: str) -> str {
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 46 {
+            last = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(dot) = last else {
+        return ""
+    }
+    if dot + 1 >= name.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() - dot - 1)
+    let j = dot + 1
+    while j < name.len() {
+        let b = name.byte(j)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        j += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn am_media_kind(name: str) -> str {
+    let ext = am_extension(name)
+    if ext == "mp4" || ext == "mov" || ext == "webm" || ext == "m4v" {
+        return "video"
+    }
+    if ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "gif" {
+        return "image"
+    }
+    ""
+}
+
+/// Seconds as a plain decimal with 3 fractional digits, never scientific notation.
+priv fn am_dec3(v: f64) -> str {
+    if !std.f64.is_finite(v) || v < 0.0 {
+        return "0.000"
+    }
+    let scaled = (v * 1000.0 + 0.5).floor().to_u64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let f = if frac < 10 {
+        "00$frac"
+    } else if frac < 100 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    "$whole.$f"
+}
+
+/// Normalized coordinates as plain decimals with 4 fractional digits for ffmpeg drawbox.
+priv fn am_dec4(v: f64) -> str {
+    if !std.f64.is_finite(v) || v < 0.0 {
+        return "0.0000"
+    }
+    let scaled = (v * 10000.0 + 0.5).floor().to_u64()
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    let f = if frac < 10 {
+        "000$frac"
+    } else if frac < 100 {
+        "00$frac"
+    } else if frac < 1000 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    "$whole.$f"
+}
+
+priv fn am_drawbox(reg: Region) -> str {
+    "drawbox=x=iw*${am_dec4(reg.x)}:y=ih*${am_dec4(reg.y)}:w=iw*${am_dec4(reg.w)}:h=ih*${am_dec4(reg.h)}:color=red@0.9:t=8"
+}
+
+priv fn am_short_message(raw: str) -> str {
+    let one = raw.replace("\n", " ").replace("\r", " ").trim().clone()
+    if one.len() > 200 {
+        return truncate_bytes(one, 200)
+    }
+    one
+}
+
+/// Run ffmpeg with explicit argv (never a shell). None on success, otherwise a readable reason.
+priv fn am_run_ffmpeg(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .Some("ffmpeg is not installed or not on PATH")
+            } else {
+                .Some("could not run ffmpeg: ${kind.message()}")
+            }
+        }
+        std.sys.Nonzero { output } => {
+            let trimmed = output.stderr.trim()
+            if trimmed.is_empty() {
+                .Some("ffmpeg exited with a non-zero status")
+            } else {
+                .Some(am_short_message(trimmed.clone()))
+            }
+        }
+    }
+}
+
+priv fn am_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail .Io { message: "Could not inspect a request file" }
+            }
+        }
+    }
+}
+
+/// Resolve a source through the symlink guard and accept only an existing regular file.
+/// Returns None for missing files, symlinks (leaf or ancestor) and non-files.
+priv fn am_source_file(ws: Workspace, rel: str) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let full: str = try {
+        ws.checked_path(rel.clone())?
+    } catch {
+        WorkspaceError.NotFound { .. } => return .None
+        WorkspaceError.PathEscape { .. } => return .None
+        WorkspaceError.InvalidConfig { .. } => return .None
+        WorkspaceError.Io { .. } => return .None
+    }
+    match am_lstat(full.clone())? {
+        .None => .None
+        .Some(st) => {
+            if st.kind == .File {
+                .Some(full)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn am_regular_nonempty(ws: Workspace, path: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    match am_lstat(path)? {
+        .Some(st) => st.kind == .File && st.len > 0,
+        .None => false
+    }
+}
+
+priv fn am_find_feedback(doc: ItemDoc, feedback_id: str) -> Option<Feedback> {
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if doc.feedback[i].id == feedback_id {
+            return .Some(doc.feedback[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn am_clip_args(src: str, dst: str, start: f64, duration: f64) -> Vec<str> {
+    let args: Vec<str> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-n",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        AM_SAFE_INPUT_FORMATS.clone(),
+    ]
+    args.push("-ss")
+    args.push(am_dec3(start))
+    args.push("-i")
+    args.push(src.clone())
+    args.push("-t")
+    args.push(am_dec3(duration))
+    args.push("-c:v")
+    args.push("libx264")
+    args.push("-preset")
+    args.push("veryfast")
+    args.push("-crf")
+    args.push("23")
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    args.push("-c:a")
+    args.push("aac")
+    args.push("-movflags")
+    args.push("+faststart")
+    args.push(dst.clone())
+    args
+}
+
+priv fn am_frame_args(
+    src: str,
+    dst: str,
+    seek: f64,
+    use_seek: bool,
+    box_region: Option<Region>,
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-n",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        AM_SAFE_INPUT_FORMATS.clone(),
+    ]
+    if use_seek {
+        args.push("-ss")
+        args.push(am_dec3(seek))
+    }
+    args.push("-i")
+    args.push(src.clone())
+    args.push("-frames:v")
+    args.push("1")
+    if box_region is .Some(reg) {
+        args.push("-vf")
+        args.push(am_drawbox(reg))
+    }
+    args.push(dst.clone())
+    args
+}
+
+priv struct AmSlot {
+    out_rel: str
+    ws_out_rel: str
+    out_full: str
+    tmp_rel: str
+    tmp_full: str
+    blocked: str
+}
+
+priv fn am_free_tmp_leaf(
+    ws: Workspace,
+    dir_full: str,
+    stem: str,
+    ext: str,
+    stamp: u64,
+) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let n: u64 = 0
+    while n < 32 {
+        let leaf = ".$stem-$stamp-$n.tmp.$ext"
+        let tmp_full = std.path.join(dir_full, leaf.clone())
+        let existing = am_lstat(tmp_full)?
+        if existing is .None {
+            return .Some(leaf)
+        }
+        n += 1
+    }
+    .None
+}
+
+/// Decide where one output may go. Existing symlinks, folders and anything aliasing the source
+/// media are never followed or replaced; a previous regular material file at that exact output
+/// name may be refreshed.
+priv fn am_prepare_slot(
+    ws: Workspace,
+    ws_dir_rel: str,
+    item_rel_dir: str,
+    dir_full: str,
+    src_full: str,
+    leaf: str,
+    stem: str,
+    ext: str,
+    stamp: u64,
+) -> AmSlot needs { std.sys.Fs } fails { WorkspaceError } {
+    let out_rel = "$item_rel_dir/$leaf"
+    let ws_out_rel = "$ws_dir_rel/$leaf"
+    let out_full = std.path.join(dir_full.clone(), leaf.clone())
+    let blocked = ""
+    if out_full == src_full {
+        blocked = "refusing to overwrite the request's media at $out_rel"
+    }
+    let src_id: Option<std.sys.FileId> = match am_lstat(src_full.clone())? {
+        .Some(src_st) => src_st.file_id(),
+        .None => .None
+    }
+    if blocked.is_empty() {
+        match am_lstat(out_full.clone())? {
+            .None => {}
+            .Some(st) => {
+                if st.kind == .Symlink {
+                    blocked = "refusing to replace a symbolic link at $out_rel"
+                } else if st.kind == .Dir {
+                    blocked = "refusing to replace a folder at $out_rel"
+                } else if src_id is .Some(sid) {
+                    if st.file_id() is .Some(oid) {
+                        if sid == oid {
+                            blocked = "refusing to replace a file linked to the request's media at $out_rel"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !blocked.is_empty() {
+        return AmSlot {
+            out_rel,
+            ws_out_rel,
+            out_full,
+            tmp_rel: "",
+            tmp_full: "",
+            blocked,
+        }
+    }
+    let tmp_leaf = ""
+    let tmp_found = am_free_tmp_leaf(ws, dir_full.clone(), stem.clone(), ext.clone(), stamp)?
+    if tmp_found is .Some(found) {
+        tmp_leaf = found
+    } else {
+        return AmSlot {
+            out_rel,
+            ws_out_rel,
+            out_full,
+            tmp_rel: "",
+            tmp_full: "",
+            blocked: "could not find a free temporary file name",
+        }
+    }
+    let tmp_rel = "$ws_dir_rel/$tmp_leaf"
+    let tmp_full = ws.checked_path(tmp_rel.clone())?
+    AmSlot {
+        out_rel,
+        ws_out_rel,
+        out_full,
+        tmp_rel,
+        tmp_full,
+        blocked: "",
+    }
+}
+
+priv fn am_publish(ws: Workspace, tmp_rel: str, out_rel: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        ws.rename_file(tmp_rel, out_rel)?
+        true
+    } catch {
+        WorkspaceError.NotFound { .. } => false
+        WorkspaceError.PathEscape { .. } => false
+        WorkspaceError.InvalidConfig { .. } => false
+        WorkspaceError.Io { .. } => false
+    }
+    ok
+}
+
+/// Remove a temporary material file after a failure. True when a file was removed.
+priv fn am_cleanup_tmp(ws: Workspace, tmp_rel: str) -> bool needs { std.sys.Fs } {
+    if tmp_rel.is_empty() {
+        return false
+    }
+    let removed = try {
+        ws.remove_file(tmp_rel)?
+        true
+    } catch {
+        WorkspaceError.NotFound { .. } => false
+        WorkspaceError.PathEscape { .. } => false
+        WorkspaceError.InvalidConfig { .. } => false
+        WorkspaceError.Io { .. } => false
+    }
+    removed
+}
+
+/// The pinned live composition revision recorded on the request, or "" for a plain media request.
+priv fn am_context_revision(raw_json: str) -> str {
+    if raw_json.trim().is_empty() {
+        return ""
+    }
+    let root = try {
+        std.json.Value.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return ""
+    }
+    let .Some(context) = root.get_view("context") else { return "" }
+    let .Some(rev) = context.get_view("revision") else { return "" }
+    rev.as_str() ?? ""
+}
+
+priv fn am_lstat_quiet(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Remove one prepared material file (`clip.mp4` / `frame.png`) from the request's edits folder
+/// only when it is a regular file that neither is nor is hard-linked to the source media.
+/// Symlinks, folders and every other file are never touched.
+priv fn am_clear_one(
+    ws: Workspace,
+    ws_dir_rel: str,
+    leaf: str,
+    src_full: str,
+) -> bool needs { std.sys.Fs } {
+    let dir_full: str = try {
+        ws.checked_path(ws_dir_rel.clone())?
+    } catch {
+        WorkspaceError.NotFound { .. } => return false
+        WorkspaceError.PathEscape { .. } => return false
+        WorkspaceError.InvalidConfig { .. } => return false
+        WorkspaceError.Io { .. } => return false
+    }
+    if am_lstat_quiet(dir_full.clone()) is .None {
+        return false
+    }
+    let out_full = std.path.join(dir_full, leaf.clone())
+    if !src_full.is_empty() && out_full == src_full {
+        return false
+    }
+    let out_st = am_lstat_quiet(out_full)
+    let .Some(st) = out_st else { return false }
+    if st.kind != .File {
+        return false
+    }
+    if !src_full.is_empty() {
+        if am_lstat_quiet(src_full.clone()) is .Some(src_st) {
+            if src_st.kind == .File && src_st.file_id() is .Some(sid) &&
+                st.file_id() is .Some(oid) && sid == oid {
+                return false
+            }
+        }
+    }
+    let removed = try {
+        ws.remove_file("$ws_dir_rel/$leaf")?
+        true
+    } catch {
+        WorkspaceError.NotFound { .. } => false
+        WorkspaceError.PathEscape { .. } => false
+        WorkspaceError.InvalidConfig { .. } => false
+        WorkspaceError.Io { .. } => false
+    }
+    removed
+}
+
+/// Remove stale prepared material for this request so a prompt never points at wrong evidence.
+/// Only the two exact material names in `edits/<feedback_id>/` are candidates, guarded exactly
+/// like `am_clear_one`; unrelated user files are never deleted.
+priv fn am_suppress_material(
+    ws: Workspace,
+    dir_rel: str,
+    feedback_id: str,
+    src_full: str,
+) -> () needs { std.sys.Fs } {
+    let ws_dir_rel = "$dir_rel/edits/$feedback_id"
+    let _ = am_clear_one(ws, ws_dir_rel.clone(), "clip.mp4", src_full.clone())
+    let _ = am_clear_one(ws, ws_dir_rel, "frame.png", src_full)
+    ()
+}
+
+priv fn am_source_guess(ws: Workspace, dir_rel: str, media: str) -> str {
+    if !am_safe_media(media.clone()) {
+        return ""
+    }
+    let full: str = try {
+        ws.resolve("$dir_rel/$media")?
+    } catch {
+        WorkspaceError.NotFound { .. } => return ""
+        WorkspaceError.PathEscape { .. } => return ""
+        WorkspaceError.InvalidConfig { .. } => return ""
+        WorkspaceError.Io { .. } => return ""
+    }
+    full
+}
+
+/// Make real FFmpeg material for an already saved request: the range as `edits/<feedback_id>/clip.mp4`
+/// and the frame (with the saved region drawn as a red box) as `edits/<feedback_id>/frame.png`.
+/// Paths returned are item-relative and empty when not made. Unsupported material and tool failures
+/// become warnings instead of failures. A request pinned to a live composition revision
+/// (raw_json context.revision) only uses the exported master when `film_rev_is_published` proves
+/// the file is that revision's verified export; otherwise it refuses and clears stale material.
+/// Existing files outside these two material names are never touched, inputs are only read after
+/// the symlink guard, and outputs are written to a hidden temp file in the request folder before
+/// being renamed into place.
+pub fn prepare_edit_material(
+    ws: Workspace,
+    item: str,
+    feedback_id: str,
+) -> EditMaterial needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let warnings: Vec<str> = []
+    if !am_safe_feedback_id(feedback_id.clone()) {
+        fail .PathEscape { path: feedback_id.clone() }
+    }
+    let doc = get_item(ws, item.clone())?
+    let .Some(fb) = am_find_feedback(doc, feedback_id.clone()) else {
+        fail .NotFound { message: "Feedback $feedback_id not found on item $item" }
+    }
+    let dir_rel = item_dir(ws, item.clone())?
+    // The stored request is the effective request snapshot: targeting fields are committed
+    // atomically with the feedback entry (never re-read from another mutable source).
+    let media = fb.media.clone()
+    let timecode = fb.timecode
+    let end = fb.end
+    let saved_region = fb.r#region
+    let expected_rev = am_context_revision(fb.raw_json.clone())
+
+    let box_region: Option<Region> = .None
+    if saved_region is .Some(reg) {
+        if reg.is_valid() && std.f64.is_finite(reg.x) && std.f64.is_finite(reg.y) &&
+            std.f64.is_finite(reg.w) && std.f64.is_finite(reg.h) && std.f64.is_finite(reg.at) {
+            box_region = .Some(reg)
+        } else {
+            warnings.push("The saved region is out of bounds and was ignored.")
+        }
+    }
+
+    if media.is_empty() {
+        am_suppress_material(ws, dir_rel.clone(), feedback_id.clone(), "")
+        warnings.push("The request has no media to take a frame or clip from.")
+        return EditMaterial { clip: "", frame: "", warnings }
+    }
+    if !am_safe_media(media.clone()) {
+        am_suppress_material(ws, dir_rel.clone(), feedback_id.clone(), "")
+        warnings.push("The request's media is not a safe item-relative path: $media")
+        return EditMaterial { clip: "", frame: "", warnings }
+    }
+    let source_rel = "$dir_rel/$media"
+    let source_guess = am_source_guess(ws, dir_rel.clone(), media.clone())
+    let kind = am_media_kind(media.clone())
+    if kind.is_empty() {
+        am_suppress_material(ws, dir_rel.clone(), feedback_id.clone(), source_guess)
+        warnings.push("$media is not a supported video or image, so no clip or frame was made.")
+        return EditMaterial { clip: "", frame: "", warnings }
+    }
+    let src_full = match am_source_file(ws, source_rel)? {
+        .Some(full) => full,
+        .None => {
+            am_suppress_material(ws, dir_rel.clone(), feedback_id.clone(), source_guess)
+            warnings.push("$media is missing or not a regular file on $item")
+            return EditMaterial { clip: "", frame: "", warnings }
+        }
+    }
+
+    // A request made on a live composition pins the composition revision. The exported file is
+    // only usable as evidence when the publication marker proves it is that exact revision's
+    // export; a stale, unmarked or overwritten master is refused and its old material cleared.
+    if !expected_rev.is_empty() {
+        if !film_rev_is_published(ws, item.clone(), expected_rev.clone(), media.clone()) {
+            am_suppress_material(ws, dir_rel.clone(), feedback_id.clone(), src_full.clone())
+            warnings.push(
+                "The exported $media is not the verified export of pinned revision $expected_rev; no clip or frame was made.",
+            )
+            return EditMaterial { clip: "", frame: "", warnings }
+        }
+    }
+
+    // A range (or a single point, as a 3 second clip from it) becomes clip.mp4 for videos.
+    let want_clip = kind == "video" && timecode >= 0.0
+    let duration = AM_POINT_CLIP_SECONDS
+    if want_clip {
+        if !std.f64.is_finite(timecode) {
+            want_clip = false
+            warnings.push("clip: the saved start time is not a finite number.")
+        } else if end >= 0.0 {
+            if !std.f64.is_finite(end) || !(end > timecode) {
+                want_clip = false
+                warnings.push("clip: the saved range end must come after its start.")
+            } else {
+                duration = end - timecode
+            }
+        }
+    }
+
+    // The frame is taken at region.at when a region was saved, otherwise at the timecode.
+    let marked = timecode
+    if box_region is .Some(reg) {
+        marked = reg.at
+    }
+    let want_frame = kind == "image" || marked >= 0.0
+    let use_seek = kind == "video"
+    if want_frame && use_seek && !(std.f64.is_finite(marked) && marked >= 0.0) {
+        want_frame = false
+        warnings.push("frame: the saved time is not a finite number.")
+    }
+
+    if !want_clip && !want_frame {
+        am_suppress_material(ws, dir_rel.clone(), feedback_id.clone(), src_full.clone())
+        return EditMaterial { clip: "", frame: "", warnings }
+    }
+
+    let item_rel_dir = "edits/$feedback_id"
+    let ws_dir_rel = "$dir_rel/$item_rel_dir"
+    let dir_full = ws.checked_path(ws_dir_rel.clone())?
+    match am_lstat(dir_full.clone())? {
+        .None => {}
+        .Some(st) => {
+            if st.kind == .Symlink {
+                fail .PathEscape { path: ws_dir_rel.clone() }
+            }
+            if st.kind != .Dir {
+                fail .Io { message: "$item_rel_dir is not a folder" }
+            }
+        }
+    }
+    ws.mkdir(ws_dir_rel.clone())?
+    let stamp = std.sys.Clock.now()
+
+    let clip_out = ""
+    if want_clip {
+        let slot = am_prepare_slot(
+            ws,
+            ws_dir_rel.clone(),
+            item_rel_dir.clone(),
+            dir_full.clone(),
+            src_full.clone(),
+            "clip.mp4",
+            "clip",
+            "mp4",
+            stamp,
+        )?
+        if !slot.blocked.is_empty() {
+            warnings.push("clip: ${slot.blocked}")
+        } else {
+            // Drop any earlier clip for this request first so a failure cannot leave stale material.
+            let _ = am_clear_one(ws, ws_dir_rel.clone(), "clip.mp4", src_full.clone())
+            let args = am_clip_args(src_full.clone(), slot.tmp_full.clone(), timecode, duration)
+            match am_run_ffmpeg(args) {
+                .Some(msg) => {
+                    warnings.push("clip: $msg")
+                    let _ = am_cleanup_tmp(ws, slot.tmp_rel.clone())
+                }
+                .None => {
+                    if am_regular_nonempty(ws, slot.tmp_full.clone())? {
+                        if am_publish(ws, slot.tmp_rel.clone(), slot.ws_out_rel.clone()) {
+                            clip_out = slot.out_rel.clone()
+                        } else {
+                            warnings.push("clip: could not move the clip into ${slot.out_rel}")
+                            let _ = am_cleanup_tmp(ws, slot.tmp_rel.clone())
+                        }
+                    } else {
+                        warnings.push("clip: ffmpeg did not write a clip")
+                        let _ = am_cleanup_tmp(ws, slot.tmp_rel.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    if !want_clip {
+        let _ = am_clear_one(ws, ws_dir_rel.clone(), "clip.mp4", src_full.clone())
+    }
+
+    let frame_out = ""
+    if want_frame {
+        let slot = am_prepare_slot(
+            ws,
+            ws_dir_rel.clone(),
+            item_rel_dir.clone(),
+            dir_full.clone(),
+            src_full.clone(),
+            "frame.png",
+            "frame",
+            "png",
+            stamp,
+        )?
+        if !slot.blocked.is_empty() {
+            warnings.push("frame: ${slot.blocked}")
+        } else {
+            // Drop any earlier frame for this request first so a failure cannot leave stale material.
+            let _ = am_clear_one(ws, ws_dir_rel.clone(), "frame.png", src_full.clone())
+            let args = am_frame_args(src_full.clone(), slot.tmp_full.clone(), marked, use_seek, box_region)
+            match am_run_ffmpeg(args) {
+                .Some(msg) => {
+                    warnings.push("frame: $msg")
+                    let _ = am_cleanup_tmp(ws, slot.tmp_rel.clone())
+                }
+                .None => {
+                    if am_regular_nonempty(ws, slot.tmp_full.clone())? {
+                        if am_publish(ws, slot.tmp_rel.clone(), slot.ws_out_rel.clone()) {
+                            frame_out = slot.out_rel.clone()
+                        } else {
+                            warnings.push("frame: could not move the frame into ${slot.out_rel}")
+                            let _ = am_cleanup_tmp(ws, slot.tmp_rel.clone())
+                        }
+                    } else {
+                        warnings.push("frame: ffmpeg did not write a frame")
+                        let _ = am_cleanup_tmp(ws, slot.tmp_rel.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    if !want_frame {
+        let _ = am_clear_one(ws, ws_dir_rel.clone(), "frame.png", src_full.clone())
+    }
+
+    // Rendering is deliberately outside the edit lock. A new export can win
+    // while FFmpeg is reading the source; do not return that mixed evidence.
+    if !expected_rev.is_empty() && !film_rev_is_published(ws, item, expected_rev, media) {
+        am_suppress_material(ws, dir_rel, feedback_id, src_full)
+        warnings.push("The exported film changed during preparation. Rebuild the request material.")
+        return EditMaterial { clip: "", frame: "", warnings }
+    }
+    EditMaterial { clip: clip_out, frame: frame_out, warnings }
+}

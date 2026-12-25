@@ -1,0 +1,81 @@
+namespace cutfac.desktop
+
+// In-memory Foundation descriptors only. No target, send, or app instance.
+priv extern service AppleLinkFixture {
+    @objc_class("NSAppleEventDescriptor") fn descriptors() -> AppleRef
+    @objc("appleEventWithEventClass:eventID:targetDescriptor:returnID:transactionID:")
+    fn event(cls: AppleRef, kind: u32, id: u32, target: u64, reply: i16, transaction: i32) -> AppleRef
+    @objc("descriptorWithString:") fn string(cls: AppleRef, text: AppleRef) -> AppleRef
+    @objc("descriptorWithInt32:") fn integer(cls: AppleRef, number: i32) -> AppleRef
+    @objc("setParamDescriptor:forKeyword:") fn set(event: AppleRef, param: AppleRef, key: u32)
+}
+
+test "apple links keep the latest valid launch draft until consumed once" {
+    provide { Apple, AppleLinkFixture } {
+        let pool = Apple.push()
+        defer Apple.pop(pool)
+        let cls = AppleLinkFixture.descriptors()
+        let event = AppleLinkFixture.event(cls, 0x4755524c, 0x4755524c, 0, -1, 0)
+        let key = 0x2d2d2d2du32
+        assert !apple_enqueue(event)
+        assert !app_link_waiting()
+        for url in [c"cutfac://new?prompt=first", c"cutfac://new?prompt=다음+draft"] {
+            AppleLinkFixture.set(event, AppleLinkFixture.string(cls, apple_string(url)), key)
+            assert apple_enqueue(event)
+        }
+        AppleLinkFixture.set(event, AppleLinkFixture.integer(cls, 42), key)
+        assert !apple_enqueue(event)
+        let invalid = "cutfac://new?prompt=prefix\u{0}suffix"
+        let text = Apple.init_text(Apple.alloc(Apple.strings()), invalid, invalid.len(), 4)
+        defer Apple.release(text)
+        AppleLinkFixture.set(event, AppleLinkFixture.string(cls, text), key)
+        assert !apple_enqueue(event)
+        assert app_link_waiting()
+        assert take_app_link() == "다음 draft"
+        assert !app_link_waiting()
+        assert take_app_link() == ""
+    }
+}
+
+test "apple links accept only the first draft prompt and strip controls" {
+    assert apple_prompt("cutfac://new/?source=page&pr%6fmpt=+%EC%98%A4%ED%94%88+%2B%26%3D%0D%0A%00%09Hi%7F+&prompt=ignored#tail") == "오픈 +&=\n\tHi"
+    assert apple_prompt("CUTFAC://new?prompt=　한글　") == "한글"
+    for url in [
+        "cutfac://new?prompt=%09%01+&prompt=second",
+        "cutfac://app/#/welcome?prompt=Hi",
+        "cutfac://new/item?prompt=Hi",
+        "cutfac://new@other?prompt=Hi",
+        "https://new?prompt=Hi",
+        "cutfac://new?source=Hi",
+        "cutfac://new?prompt=%ff",
+    ] {
+        assert apple_prompt(url) == ""
+    }
+}
+
+test "apple permission codes distinguish speech denial from audio restriction" {
+    assert apple_status("speech", 0) == "undetermined"
+    assert apple_status("speech", 1) == "denied"
+    assert apple_status("microphone", 1) == "restricted"
+    assert apple_status("speech", 2) == "restricted"
+    assert apple_status("speech", 3) == "authorized"
+    assert apple_status("microphone", 2) == "denied"
+    assert apple_status("notifications", 0) == "undetermined"
+    assert apple_status("notifications", 1) == "denied"
+    assert apple_status("notifications", 2) == "authorized"
+    assert apple_status("notifications", 99) == "unavailable"
+}
+
+test "apple links reject oversized prompts and envelopes without truncating" {
+    let chars = std.bytes.Bytes.with_capacity(16000)
+    let padding = std.bytes.Bytes.with_capacity(16000)
+    for _ in 0..4000 {
+        chars.push_str("🎬")
+        padding.push_str("abcd")
+    }
+    let full = chars.to_str() ?? ""
+    let pad = padding.to_str() ?? ""
+    assert apple_prompt("cutfac://new?prompt=$full") == full
+    assert apple_prompt("cutfac://new?prompt=${full}a") == ""
+    assert apple_prompt("cutfac://new?prompt=ok&pad=$pad$pad") == ""
+}

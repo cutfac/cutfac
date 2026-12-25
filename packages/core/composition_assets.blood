@@ -1,0 +1,283 @@
+namespace cutfac.core
+
+// Validation hooks for editable-film assets before any mutation:
+//
+// 1. `film_validate_replacement` checks a `replace` clip command's item-local
+//    video source (container metadata, duration at the rational film fps and
+//    optional content SHA-256 stamp).
+// 2. `film_validate_model_assets` checks every `.glb`/`.gltf` source selected
+//    by `film_sources(film)` for a self-contained model payload.
+
+priv struct CaReplaceReq {
+    src: str
+    from: u64
+    until: u64
+    offset: u64
+    stamp: Option<str> = .None
+}
+
+priv fn ca_replace_need_str(
+    cmd: view std.json.Value,
+    key: str,
+) -> str fails { CompositionError } {
+    let .Some(v) = cmd.get_view(key) else {
+        fail CompositionError.SceneNotFound { id: key.clone() }
+    }
+    let .Some(s) = v.as_str() else {
+        fail CompositionError.SceneNotFound { id: key.clone() }
+    }
+    s
+}
+
+priv fn ca_replace_u64(
+    cmd: view std.json.Value,
+    key: str,
+) -> u64 fails { CompositionError } {
+    let .Some(v) = cmd.get_view(key) else {
+        fail CompositionError.SceneNotFound { id: key.clone() }
+    }
+    let .Some(n) = v.as_u64() else {
+        fail CompositionError.SceneNotFound { id: key.clone() }
+    }
+    n
+}
+
+priv fn ca_replace_opt_u64(
+    cmd: view std.json.Value,
+    key: str,
+) -> Option<u64> fails { CompositionError } {
+    let .Some(v) = cmd.get_view(key) else { return .None }
+    let .Some(n) = v.as_u64() else {
+        fail CompositionError.SceneNotFound { id: key.clone() }
+    }
+    .Some(n)
+}
+
+priv fn ca_parse_replace(cmd: view std.json.Value) -> CaReplaceReq fails { CompositionError } {
+    if !cmd.is_object() {
+        fail CompositionError.SceneNotFound { id: "command" }
+    }
+    let src = ca_replace_need_str(cmd, "src")?
+    if src.is_empty() || !film_path_ok(src) || !fp_is_footage_path(src) {
+        fail CompositionError.SceneNotFound { id: src }
+    }
+    let .Some(range) = cmd.get_view("range") else {
+        fail CompositionError.SceneNotFound { id: "range" }
+    }
+    if !range.is_object() {
+        fail CompositionError.SceneNotFound { id: "range" }
+    }
+    let from = ca_replace_u64(range, "from")?
+    let until = ca_replace_u64(range, "until")?
+    let max_frame: u64 = 10_368_000
+    if from > max_frame || until > max_frame || from >= until {
+        fail CompositionError.InvalidRange { from, until }
+    }
+    let offset = ca_replace_opt_u64(cmd, "offset")? ?? 0
+    if offset > max_frame {
+        fail CompositionError.SceneNotFound { id: "offset" }
+    }
+    let stamp: Option<str> = .None
+    if cmd.get_view("stamp") is .Some(sv) {
+        let .Some(s) = sv.as_str() else {
+            fail CompositionError.SceneNotFound { id: "stamp" }
+        }
+        if s.is_empty() {
+            fail CompositionError.SceneNotFound { id: "stamp" }
+        }
+        stamp = .Some(s)
+    }
+    CaReplaceReq { src, from, until, offset, stamp }
+}
+
+priv fn ca_film_fps(film: view std.json.Value) -> (u64, u64) fails { CompositionError } {
+    if !film.is_object() {
+        fail CompositionError.InvalidFps { fps: 0 }
+    }
+    let .Some(fps) = film.get_view("fps") else {
+        fail CompositionError.InvalidFps { fps: 0 }
+    }
+    if !fps.is_object() {
+        fail CompositionError.InvalidFps { fps: 0 }
+    }
+    let .Some(num_v) = fps.get_view("num") else {
+        fail CompositionError.InvalidFps { fps: 0 }
+    }
+    let .Some(num) = num_v.as_u64() else {
+        fail CompositionError.InvalidFps { fps: 0 }
+    }
+    let .Some(den_v) = fps.get_view("den") else {
+        fail CompositionError.InvalidFps { fps: num }
+    }
+    let .Some(den) = den_v.as_u64() else {
+        fail CompositionError.InvalidFps { fps: num }
+    }
+    if num < 1 || num > 120_000 || den < 1 || den > 1001 || num < den || num > 120 * den {
+        fail CompositionError.InvalidFps { fps: num }
+    }
+    (num, den)
+}
+
+priv fn ca_stamp_content_ok(stamp: str, digest: str) -> bool {
+    let low = fp_ascii_lower(stamp)
+    if low == digest {
+        return true
+    }
+    if low.len() == 71 && low.starts_with("sha256-") {
+        return low[7..71] == digest
+    }
+    if low.len() == 71 && low.starts_with("sha256:") {
+        return low[7..71] == digest
+    }
+    false
+}
+
+priv fn ca_wide_cmp(a: std.u64.Wide, b: std.u64.Wide) -> i64 {
+    if a.hi < b.hi {
+        return -1
+    }
+    if a.hi > b.hi {
+        return 1
+    }
+    if a.lo < b.lo {
+        return -1
+    }
+    if a.lo > b.lo {
+        return 1
+    }
+    0
+}
+
+priv fn ca_validate_replacement(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    req: CaReplaceReq,
+    capture: Option<str>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let base = item_dir(ws, item_id)?
+    let rel = "$base/${req.src}"
+    let bytes = ws.read_bytes(rel)?
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if capture is .Some(pin) {
+        if pin != digest {
+            fail CompositionError.StaleRevision { expected: pin.clone(), actual: digest }
+        }
+    }
+    if req.stamp is .Some(stamp) {
+        if !ca_stamp_content_ok(stamp, digest) {
+            fail CompositionError.StaleRevision { expected: stamp.clone(), actual: digest }
+        }
+    }
+    let probe = ca_video_probe(bytes.view_of())
+    if !probe.ok {
+        fail CompositionError.SceneNotFound { id: req.src.clone() }
+    }
+    let (fps_num, fps_den) = ca_film_fps(film)?
+    let last_frame = req.offset + (req.until - req.from) - 1
+    // duration (probe.num / probe.den) > last_frame * fps_den / fps_num
+    let left = std.u64.mul_wide(probe.num, fps_num)
+    let right_factor = last_frame * fps_den
+    let right = std.u64.mul_wide(right_factor, probe.den)
+    if ca_wide_cmp(left, right) <= 0 {
+        fail CompositionError.InvalidRange { from: req.from, until: req.until }
+    }
+    ()
+}
+
+/// Validate a `replace` command's source before the film is mutated.
+/// Non-replace requests and requests without a replace command are a no-op.
+pub fn film_validate_replacement(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    request: std.json.Value,
+) -> () needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let .Some(req) = ca_replacement_request(request)? else { return () }
+    ca_validate_replacement(ws, item_id, film, req, .None)?
+}
+
+/// Recheck the bytes against the publication plan, even without a client stamp.
+pub fn film_validate_replacement_capture(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    request: std.json.Value,
+    assets: Vec<FilmAsset>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let .Some(req) = ca_replacement_request(request)? else { return () }
+    let .Some(pin) = film_rev_asset_digest(assets, req.src) else {
+        fail CompositionError.SceneNotFound { id: req.src.clone() }
+    }
+    ca_validate_replacement(ws, item_id, film, req, .Some(pin))?
+}
+
+priv fn ca_replacement_request(request: view std.json.Value) -> Option<CaReplaceReq> fails { CompositionError } {
+    if request.get_view("command") is .Some(cmd) {
+        return ca_replacement_command(cmd)?
+    }
+    ca_replacement_command(request)?
+}
+
+priv fn ca_replacement_command(request: view std.json.Value) -> Option<CaReplaceReq> fails { CompositionError } {
+    let .Some(kv) = request.get_view("kind") else { return .None }
+    let .Some(kind) = kv.as_str() else { return .None }
+    if kind != "replace" {
+        return .None
+    }
+    .Some(ca_parse_replace(request)?)
+}
+
+/// Validate every `.glb`/`.gltf` source selected by `film_sources(film)`.
+/// Geometry decoding stays in the spatial pipeline; this only rejects missing,
+/// oversized or non-self-contained model payloads before mutation.
+pub fn film_validate_model_assets(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+) -> () needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let sources = film_sources(film)
+    let base = ""
+    let has_base = false
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        if fp_is_model_path(src.clone()) {
+            if !film_path_ok(src.clone()) {
+                fail CompositionError.SceneNotFound { id: src }
+            }
+            if !has_base {
+                base = item_dir(ws, item_id)?
+                has_base = true
+            }
+            let rel = "$base/$src"
+            let st = try {
+                ws.stat(rel.clone())?
+            } catch {
+                WorkspaceError.NotFound { .. } => {
+                    fail CompositionError.SceneNotFound { id: src.clone() }
+                }
+                WorkspaceError.PathEscape { path } => fail WorkspaceError.PathEscape { path }
+                WorkspaceError.InvalidConfig { message } => {
+                    fail WorkspaceError.InvalidConfig { message }
+                }
+                WorkspaceError.Io { message } => fail WorkspaceError.Io { message }
+            }
+            if st.kind != .File {
+                fail CompositionError.SceneNotFound { id: src.clone() }
+            }
+            if st.len == 0 || st.len > 134_217_728 {
+                fail CompositionError.SceneNotFound { id: src.clone() }
+            }
+            let bytes = ws.read_bytes(rel)?
+            if bytes.len() == 0 || bytes.len() > 134_217_728 {
+                fail CompositionError.SceneNotFound { id: src.clone() }
+            }
+            if !ca_model_self_contained(bytes.view_of()) {
+                fail CompositionError.SceneNotFound { id: src }
+            }
+        }
+        i += 1
+    }
+    ()
+}

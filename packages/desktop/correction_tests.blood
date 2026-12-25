@@ -1,0 +1,346 @@
+namespace cutfac.desktop
+
+priv fn corr_test_run(code: u8, stdout: str, stderr: str) -> CorrRun {
+    CorrRun {
+        status: .Code { code },
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+    }
+}
+
+priv fn corr_test_home_files() -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/Users/synthetic/.local/bin")?
+    std.sys.write_text("/Users/synthetic/.local/bin/claude", "")?
+    std.sys.write_text("/Users/synthetic/.local/bin/codex", "")?
+}
+
+test "safe correction keeps self corrections quoted captions and negatives" {
+    let raw = "어 앞에 3초 아니 2초만 잘라 줘 ‘어 그’는 지우지 마"
+    let cleaned = "앞에 3초, 아니 2초만 잘라 줘. ‘어 그’는 지우지 마."
+    assert safe_correction(raw, "{\"text\":\"$cleaned\"}") == .Some(cleaned)
+    for bad in [
+        "앞에 2초만 잘라 줘. ‘어 그’는 지우지 마.",
+        "앞에 3초, 아니 2분만 잘라 줘. ‘어 그’는 지우지 마.",
+        "앞에 3초, 아니 2초만 잘라 줘. ‘응’는 지우지 마.",
+        "앞에 3초, 아니 2초만 잘라 줘. ‘어그’는 지우지 마.",
+        "앞에 3초, 아니 2초만 잘라 줘. ‘어 그’는 지워 줘.",
+        "/feedback 앞에 3초, 아니 2초만 잘라 줘. ‘어 그’는 지우지 마.",
+    ] {
+        assert safe_correction(raw, "{\"text\":\"$bad\"}") == .None
+    }
+}
+
+test "safe correction rejects replies and changed directions or signs" {
+    let raw = "Move it left and set audio to -3dB"
+    assert safe_correction(raw, "I moved it.") == .None
+    for bad in [
+        "Move it right and set audio to -3dB",
+        "Move it left and set audio to 3dB",
+    ] {
+        assert safe_correction(raw, "{\"text\":\"$bad\"}") == .None
+    }
+    assert safe_correction("자막만 조금 올려 줘", "{\"text\":\"자막만 조금 내려 줘\"}") == .None
+    assert safe_correction("Keep “Cutfac”", "{\"text\":\"Keep “CUTFAC”\"}") == .None
+    assert safe_correction("Um leave the music the music alone", "{\"text\":\"Leave the music alone.\"}") == .Some("Leave the music alone.")
+    assert safe_correction(raw, "{\"text\":\"Move it left and set audio to -3dB.\"}") == .Some("Move it left and set audio to -3dB.")
+}
+
+test "safe correction preserves units negatives and word directions" {
+    assert safe_correction("Trim 2.5 seconds and -3 dB", "{\"text\":\"Trim 2.5 seconds and -3 dB.\"}") == .Some("Trim 2.5 seconds and -3 dB.")
+    assert safe_correction("Trim 2.5 seconds", "{\"text\":\"Trim 2.5 second.\"}") == .None
+    assert safe_correction("Trim 2.5 seconds", "{\"text\":\"Trim 2 minutes.\"}") == .None
+    assert safe_correction("Do not cut it", "{\"text\":\"Don't cut it.\"}") == .None
+    assert safe_correction("Don't cut it", "{\"text\":\"Don't cut it.\"}") == .Some("Don't cut it.")
+    assert safe_correction("Say \"Cutfac\" now", "{\"text\":\"Say \\\"CUTFAC\\\" now.\"}") == .None
+    assert safe_correction("Say \"Cutfac\" now", "{\"text\":\"Say \\\"Cutfac\\\" now.\"}") == .Some("Say \"Cutfac\" now.")
+    assert safe_correction("안 잘라 줘", "{\"text\":\"안잘라 줘.\"}") == .None
+    assert safe_correction("안 잘라 줘", "{\"text\":\"안 잘라 줘.\"}") == .Some("안 잘라 줘.")
+    assert safe_correction("3분만 남겨", "{\"text\":\"3분만 남겨.\"}") == .Some("3분만 남겨.")
+    assert safe_correction("3분만 남겨", "{\"text\":\"3초만 남겨.\"}") == .None
+}
+
+test "single quote captions ignore contraction apostrophes" {
+    assert safe_correction("‘Intro’는 유지", "{\"text\":\"‘Outro’는 유지\"}") == .None
+    assert safe_correction("‘Intro’는 유지", "{\"text\":\"‘Intro’는 유지.\"}") == .Some("‘Intro’는 유지.")
+    assert safe_correction("Don't change 'Intro'", "{\"text\":\"Don't change 'Outro'\"}") == .None
+    assert safe_correction("Don't change 'Intro'", "{\"text\":\"Don't change 'Intro'.\"}") == .Some("Don't change 'Intro'.")
+    assert safe_correction("‘Don’t stop’", "{\"text\":\"‘Don’t go’\"}") == .None
+    assert safe_correction("‘Don’t stop’", "{\"text\":\"‘Don’t stop’.\"}") == .Some("‘Don’t stop’.")
+    assert safe_correction("‘Beyoncé’s intro’", "{\"text\":\"‘Beyoncé’s outro’\"}") == .None
+    assert safe_correction("‘Beyoncé’s intro’", "{\"text\":\"‘Beyoncé’s intro’.\"}") == .Some("‘Beyoncé’s intro’.")
+    assert safe_correction("'Beyoncé's intro'", "{\"text\":\"'Beyoncé's outro'\"}") == .None
+    assert safe_correction("'Beyoncé's intro'", "{\"text\":\"'Beyoncé's intro'.\"}") == .Some("'Beyoncé's intro'.")
+}
+
+test "codex login status validates stdout and stderr independently" {
+    assert corr_login_ok("codex", corr_test_run(0, "Logged in using ChatGPT\n", ""))
+    assert corr_login_ok("codex", corr_test_run(0, "", "Logged in using ChatGPT\n"))
+    assert !corr_login_ok("codex", corr_test_run(0, "Logged in using Chat", "GPT\n"))
+    assert !corr_login_ok("codex", corr_test_run(0, "Logged in using Chat", "GPT"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = corr_test_home_files()?
+        let p = Profile { auto_correct: true }
+        let split = corr_execute_with_runner(p, "codex", "Um leave the music the music alone", "/Users/synthetic", { _cmd, limits =>
+            assert !limits.write_input
+            .Some(corr_test_run(0, "Logged in using Chat", "GPT\n"))
+        })
+        assert split == .None
+    }
+}
+
+test "safe correction uses UTF-16 code unit length bounds" {
+    assert corr_utf16_len("😀") == 2
+    assert corr_utf16_len("어") == 1
+    assert corr_utf16_len("BGM") == 3
+    assert safe_correction("어 음 BGM", "{\"text\":\"BGM.\"}") == .Some("BGM.")
+    assert safe_correction("어 음 BGM", "{\"text\":\"BGM\"}") == .None
+    let p = Profile { auto_correct: true }
+    let astral2049 = std.text.repeat("😀", 2049)
+    let astral2048 = std.text.repeat("😀", 2048)
+    assert corr_utf16_len(astral2049) == 4098
+    assert !corr_allowed(p, "claude", astral2049)
+    assert corr_allowed(p, "claude", astral2048)
+    assert corr_allowed(p, "claude", "어 음 BGM")
+}
+
+test "safe correction requires a non-empty json text suggestion within raw response bytes" {
+    let raw = "Leave the music alone"
+    for bad in [
+        "Leave the music alone.",
+        "{}",
+        "{\"text\":\"\"}",
+        "{\"text\":\"   \"}",
+        "{\"text\":123}",
+        "[\"Leave the music alone\"]",
+        "{\"text\":\"Leave the music alone\"} trailing",
+        "{\"text\":\"/feedback leave the music alone\"}",
+        "{\"text\":\"Leave the music the music the music the music the music the music the music alone\"}",
+        "{\"text\":\"Leave\"}",
+    ] {
+        assert safe_correction(raw, bad) == .None
+    }
+    assert safe_correction(raw, "{\"text\":\"Leave the music alone.\"}") == .Some("Leave the music alone.")
+    let huge = std.text.repeat(" ", CORR_MAX_RESPONSE_BYTES + 1)
+    huge.push("{\"text\":\"Leave the music alone.\"}")
+    assert safe_correction(raw, huge) == .None
+    let padded = std.text.repeat(" ", 32)
+    padded.push("{\"text\":\"Leave the music alone.\"}")
+    assert safe_correction(raw, padded) == .Some("Leave the music alone.")
+}
+
+test "bounded response collection rejects overflow without overgrowing" {
+    let acc = std.bytes.Bytes.new()
+    let ten = std.bytes.of_str("0123456789")
+    let two = std.bytes.of_str("01")
+    assert corr_append_bounded(mut acc, ten.view_of(), 12)
+    assert corr_append_bounded(mut acc, two.view_of(), 12)
+    assert acc.len() == 12
+    assert !corr_append_bounded(mut acc, ten.view_of(), 12)
+    assert acc.len() == 12
+}
+
+test "account checks accept only signed-in claude.ai and ChatGPT" {
+    assert corr_claude_account_ok("{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}")
+    assert !corr_claude_account_ok("{\"loggedIn\":true,\"authMethod\":\"api_key\"}")
+    assert !corr_claude_account_ok("{\"loggedIn\":false,\"authMethod\":\"claude.ai\"}")
+    assert !corr_claude_account_ok("not json")
+    assert corr_claude_account_ok("{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"extra\":1}")
+    assert corr_codex_account_ok("Logged in using ChatGPT\n")
+    assert corr_codex_account_ok("banner\nlogged in using chatgpt\n")
+    assert corr_codex_account_ok("Logged in using ChatGPT.")
+    assert !corr_codex_account_ok("Logged in using ChatGPTX")
+    assert !corr_codex_account_ok("Not logged in using ChatGPT")
+    assert !corr_codex_account_ok("Logged in using API key")
+}
+
+test "runtime paths trust only a validated synthetic home and fixed bins" {
+    let home = "/Users/synthetic"
+    let candidates = corr_program_candidates("claude", home)
+    assert candidates.contains("/Users/synthetic/.local/bin/claude")
+    assert candidates.contains("/opt/homebrew/bin/claude")
+    assert candidates.contains("/usr/local/bin/claude")
+    assert candidates.contains("/usr/bin/claude")
+    for path in candidates {
+        assert path.starts_with("/") && !path.contains("..") && !path.contains("/./")
+    }
+    assert corr_program_candidates("codex", home).contains("/Users/synthetic/.local/bin/codex")
+    assert corr_program_candidates("agy", home).is_empty()
+    assert corr_program_candidates("opencode", home).is_empty()
+    for bad in ["", "/", "relative", "/Users/../etc", "/Users/a:b", "/Users/a\nb", "/Users/a\0b", "/Users/a/"] {
+        assert corr_program_candidates("claude", bad).is_empty()
+        assert corr_child_env(bad).is_empty()
+    }
+    let cmd_env = corr_child_env(home)
+    assert cmd_env.len() == 2
+    assert cmd_env.contains("HOME=$home")
+    assert cmd_env.contains("PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/synthetic/.local/bin")
+    for entry in cmd_env {
+        assert !entry.starts_with("CODEX_HOME=") && !entry.starts_with("CLAUDE_CONFIG_DIR=")
+        assert !entry.starts_with("USER=") && !entry.starts_with("TMPDIR=")
+    }
+}
+
+test "runtime resolver accepts only existing trusted absolute binaries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/synthetic/.local/bin")?
+        std.sys.write_text("/Users/synthetic/.local/bin/claude", "")?
+        assert corr_resolve_program("claude", "/Users/synthetic") == .Some("/Users/synthetic/.local/bin/claude")
+        assert corr_resolve_program("codex", "/Users/synthetic") == .None
+        assert corr_resolve_program("claude", "relative") == .None
+        assert corr_resolve_program("agy", "/Users/synthetic") == .None
+    }
+}
+
+test "correction command is isolated and transcript is json on stdin" {
+    let env = corr_child_env("/Users/synthetic")
+    let cmd = corr_correction_command("/Users/synthetic/.local/bin/claude", ["a"], env, 1234)
+    assert cmd.cwd == "/"
+    assert cmd.timeout_ns == 1234
+    assert cmd.program == "/Users/synthetic/.local/bin/claude"
+    let .Some(entries) = cmd.env else { assert false; return }
+    assert entries.len() == 2
+    assert entries.contains("HOME=/Users/synthetic")
+    assert corr_transcript_json("어 \"x\"\n") == "{\"text\":\"어 \\\"x\\\"\\n\"}"
+    let claude = corr_correction_claude_args()
+    assert claude.contains("--strict-mcp-config")
+    assert claude.contains("--no-session-persistence")
+    assert claude.contains("--setting-sources") && claude.contains("--tools")
+    assert claude.contains("--output-format")
+    let codex = corr_correction_codex_args()
+    assert codex.contains("--ignore-user-config")
+    assert codex.contains("--ephemeral")
+    assert codex.contains("read-only")
+    assert codex.contains("shell_tool") && codex.contains("apps")
+    let claude_login = corr_login_args("claude")
+    assert claude_login.contains("--setting-sources") && claude_login.contains("")
+    assert claude_login.contains("auth") && claude_login.contains("status") && claude_login.contains("--json")
+    let codex_login = corr_login_args("codex")
+    assert codex_login.contains("--ignore-user-config")
+    assert codex_login.contains("login") && codex_login.contains("status")
+    assert corr_login_args("agy").is_empty()
+}
+
+test "correction executes positive isolated claude and codex flows through fake runner" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = corr_test_home_files()?
+        let p = Profile { auto_correct: true }
+        let home = "/Users/synthetic"
+        let path = "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/synthetic/.local/bin"
+        let claude_result = corr_execute_with_runner(p, "claude", "어 여기만 잘라 줘", home, { cmd, limits =>
+            assert cmd.program == "/Users/synthetic/.local/bin/claude"
+            assert cmd.cwd == "/"
+            assert cmd.timeout_ns > 0 && cmd.timeout_ns <= 8000000000
+            let .Some(entries) = cmd.env.clone() else { assert false; return .None }
+            assert entries.len() == 2 && entries.contains("HOME=$home") && entries.contains(path)
+            if limits.write_input {
+                assert limits.max_stdout == CORR_MAX_RESPONSE_BYTES && !limits.capture_stderr
+                assert limits.capture_stderr == false
+                assert limits.input == "{\"text\":\"어 여기만 잘라 줘\"}"
+                assert cmd.args.contains("--strict-mcp-config")
+                assert cmd.args.contains("--no-session-persistence")
+                assert cmd.args.contains("--tools") && cmd.args.contains("--setting-sources")
+                .Some(corr_test_run(0, "{\"text\":\"여기만 잘라 줘.\"}", ""))
+            } else {
+                assert limits.max_stdout == CORR_MAX_LOGIN_BYTES && limits.max_stderr == CORR_MAX_LOGIN_BYTES
+                assert limits.capture_stderr
+                assert cmd.args.contains("--setting-sources")
+                assert cmd.args.contains("auth") && cmd.args.contains("status") && cmd.args.contains("--json")
+                .Some(corr_test_run(0, "{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}", ""))
+            }
+        })
+        assert claude_result == .Some("여기만 잘라 줘.")
+        let codex_result = corr_execute_with_runner(p, "codex", "Um leave the music the music alone", home, { cmd, limits =>
+            assert cmd.program == "/Users/synthetic/.local/bin/codex"
+            if limits.write_input {
+                assert limits.input == "{\"text\":\"Um leave the music the music alone\"}"
+                assert cmd.args.contains("--ignore-user-config") && cmd.args.contains("--ephemeral")
+                assert cmd.args.contains("read-only") && cmd.args.contains("shell_tool") && cmd.args.contains("apps")
+                .Some(corr_test_run(0, "{\"text\":\"Leave the music alone.\"}", ""))
+            } else {
+                assert cmd.args.contains("--ignore-user-config") && cmd.args.contains("login") && cmd.args.contains("status")
+                .Some(corr_test_run(0, "", "Logged in using ChatGPT\n"))
+            }
+        })
+        assert codex_result == .Some("Leave the music alone.")
+    }
+}
+
+test "unsupported login flags and oversized login or correction output fail closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = corr_test_home_files()?
+        let p = Profile { auto_correct: true }
+        let home = "/Users/synthetic"
+        let failed_login = corr_execute_with_runner(p, "claude", "어 여기만 잘라 줘", home, { cmd, limits =>
+            assert !limits.write_input
+            assert cmd.args.contains("--setting-sources")
+            .Some(corr_test_run(1, "{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}", ""))
+        })
+        assert failed_login == .None
+        let failed_codex = corr_execute_with_runner(p, "codex", "Um leave the music the music alone", home, { cmd, limits =>
+            assert !limits.write_input
+            assert cmd.args.contains("--ignore-user-config")
+            .Some(corr_test_run(1, "", "Logged in using ChatGPT\n"))
+        })
+        assert failed_codex == .None
+        let huge_login = corr_execute_with_runner(p, "claude", "어 여기만 잘라 줘", home, { _cmd, limits =>
+            assert !limits.write_input
+            let huge = std.text.repeat(" ", CORR_MAX_LOGIN_BYTES + 1)
+            huge.push("{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}")
+            .Some(corr_test_run(0, huge, ""))
+        })
+        assert huge_login == .None
+        let huge_response = corr_execute_with_runner(p, "claude", "어 여기만 잘라 줘", home, { _cmd, limits =>
+            if limits.write_input {
+                let huge = std.text.repeat(" ", CORR_MAX_RESPONSE_BYTES + 1)
+                huge.push("{\"text\":\"여기만 잘라 줘.\"}")
+                .Some(corr_test_run(0, huge, ""))
+            } else {
+                .Some(corr_test_run(0, "{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}", ""))
+            }
+        })
+        assert huge_response == .None
+    }
+}
+
+test "rejected inputs never invoke the runner" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = corr_test_home_files()?
+        let home = "/Users/synthetic"
+        let muted = Profile { auto_correct: false }
+        let p = Profile { auto_correct: true }
+        let astral = std.text.repeat("😀", 2049)
+        assert corr_execute_with_runner(muted, "claude", "어 여기만 잘라 줘", home, { _cmd, _limits =>
+            assert false
+            .None
+        }) == .None
+        assert corr_execute_with_runner(p, "opencode", "어 여기만 잘라 줘", home, { _cmd, _limits =>
+            assert false
+            .None
+        }) == .None
+        assert corr_execute_with_runner(p, "antigravity", "어 여기만 잘라 줘", home, { _cmd, _limits =>
+            assert false
+            .None
+        }) == .None
+        assert corr_execute_with_runner(p, "agy", "어 여기만 잘라 줘", home, { _cmd, _limits =>
+            assert false
+            .None
+        }) == .None
+        assert corr_execute_with_runner(p, "Claude", "어 여기만 잘라 줘", home, { _cmd, _limits =>
+            assert false
+            .None
+        }) == .None
+        assert corr_execute_with_runner(p, "claude", "", home, { _cmd, _limits =>
+            assert false
+            .None
+        }) == .None
+        assert corr_execute_with_runner(p, "claude", astral, home, { _cmd, _limits =>
+            assert false
+            .None
+        }) == .None
+        // Missing binary also fails before the runner.
+        assert corr_execute_with_runner(p, "codex", "Um leave the music alone", "/Users/empty", { _cmd, _limits =>
+            assert false
+            .None
+        }) == .None
+    }
+}

@@ -1,0 +1,445 @@
+namespace cutfac.core
+
+// Read-only compatibility for true pre-Blood main composition snapshots and export markers.
+// The legacy revision is SHA-256 over the 2-space pretty main film JSON plus each ordered
+// `src:stamp` pair joined by a newline. Current revisions and pins use source content digests.
+
+priv const LEGACY_FILM_MAX_BYTES: u64 = FILM_MAX_BYTES * 2
+
+priv struct LegacyFilmDecoded {
+    comp: Composition
+    film: std.json.Value
+    sources: Vec<str>
+    output: str
+}
+
+priv struct LegacyFilmParsedSnapshot {
+    old_revision: str
+    new_revision: str
+    doc: FilmSnapshotDoc
+}
+
+struct LegacyFilmExport {
+    mark: FilmPublished
+    snapshot: FilmSnapshotDoc
+    changes: Vec<FilmChange>
+}
+
+priv fn legacy_film_read_json(ws: Workspace, rel: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(text) = film_rev_read_document(ws, rel, LEGACY_FILM_MAX_BYTES) else { return .None }
+    let .Some(value) = film_rev_parse_json(text) else { return .None }
+    if !value.is_object() {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn legacy_film_list_dir(ws: Workspace, rel: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        ws.list_dir(rel)?
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => []
+    }
+}
+
+priv fn legacy_film_str_map(value: std.json.Value) -> Option<Vec<(str, str)>> {
+    let .Object { keys, values } = value.clone() else { return .None }
+    let out: Vec<(str, str)> = []
+    let n = std.buf.len(keys)
+    let i: u64 = 0
+    while i < n {
+        let key = std.buf.view_of(keys)[i].clone()
+        let field = std.buf.view_of(values)[i]
+        let .Some(text) = field.as_str() else { return .None }
+        out.push((key, text))
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn legacy_film_content_map(value: std.json.Value) -> Option<Vec<(str, str)>> {
+    let .Some(entries) = legacy_film_str_map(value) else { return .None }
+    let i: u64 = 0
+    while i < entries.len() {
+        if !film_hist_digest_hex64_ok(entries[i].1) {
+            return .None
+        }
+        i += 1
+    }
+    .Some(entries)
+}
+
+priv fn legacy_film_map_lookup(entries: Vec<(str, str)>, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].0 == key {
+            return .Some(entries[i].1.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn legacy_film_decode_main(raw: std.json.Value) -> Option<LegacyFilmDecoded> {
+    if !raw.is_object() || raw.get_view("version").is_none() {
+        return .None
+    }
+    let text = std.json.Value.encode(raw)
+    let .Ok(comp) = try { decode_composition(text)? } else { return .None }
+    let .Ok(film) = try { film_normalized(comp)? } else { return .None }
+    let sources = film_sources(film)
+    let output = film_rev_dom_output(film)
+    if !film_output_ok(output) {
+        return .None
+    }
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        if !film_path_ok(src) || fp_same_path_ci(src, output) {
+            return .None
+        }
+        i += 1
+    }
+    .Some(LegacyFilmDecoded { comp, film, sources, output })
+}
+
+priv fn legacy_film_old_revision(
+    film: std.json.Value,
+    sources: Vec<str>,
+    assets: Vec<(str, str)>,
+) -> Option<str> {
+    let compact = std.json.Value.encode(film)
+    let text = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(text)
+    let i: u64 = 0
+    while i < sources.len() {
+        if i > 0 {
+            payload.push_byte(10)
+        }
+        let src = sources[i].clone()
+        let .Some(stamp) = legacy_film_map_lookup(assets, src) else {
+            return .None
+        }
+        payload.push_str(src)
+        payload.push_byte(58)
+        payload.push_str(stamp)
+        i += 1
+    }
+    .Some(std.enc.hex_32(std.crypto.sha256(payload.view_of())))
+}
+
+priv fn legacy_film_identity_digest(stamp: str) -> Option<str> {
+    if stamp.len() != 71 || !stamp.starts_with("sha256-") {
+        return .None
+    }
+    let digest = stamp[7..stamp.len()].clone()
+    if !film_hist_digest_hex64_ok(digest) {
+        return .None
+    }
+    .Some(digest)
+}
+
+priv fn legacy_film_trusted_assets(
+    ws: Workspace,
+    item_id: str,
+    sources: Vec<str>,
+    assets_entries: Vec<(str, str)>,
+    content_opt: Option<Vec<(str, str)>>,
+) -> Option<Vec<FilmAsset>> needs { std.sys.Fs } {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let assets: Vec<FilmAsset> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        let .Some(stamp) = legacy_film_map_lookup(assets_entries, src) else {
+            return .None
+        }
+        let content_digest: Option<str> = match content_opt {
+            .Some(entries) => legacy_film_map_lookup(entries, src)
+            .None => .None
+        }
+        let identity_digest: Option<str> = .None
+        if stamp.starts_with("sha256-") {
+            let .Some(identity) = legacy_film_identity_digest(stamp) else {
+                return .None
+            }
+            identity_digest = .Some(identity)
+        }
+        let digest = match identity_digest {
+            .Some(identity) => match content_digest {
+                .Some(content) => {
+                    if content != identity {
+                        return .None
+                    }
+                    identity
+                }
+                .None => identity
+            }
+            .None => match content_digest {
+                .Some(content) => content
+                .None => return .None
+            }
+        }
+        if !film_hist_digest_hex64_ok(digest) {
+            return .None
+        }
+        if !film_hist_source_matches(ws, "$item_dir/$src", digest) &&
+            !film_hist_source_matches(ws, film_rev_pin_rel(ws, item_id, digest, src), digest) {
+            return .None
+        }
+        assets.push(FilmAsset { src, digest })
+        i += 1
+    }
+    .Some(assets)
+}
+
+priv fn legacy_film_parse_snapshot_at(
+    ws: Workspace,
+    item_id: str,
+    rel: str,
+    expected_old_revision: str,
+) -> Option<LegacyFilmParsedSnapshot> needs { std.sys.Fs } {
+    let .Some(root) = legacy_film_read_json(ws, rel) else { return .None }
+    let .Some(film_raw) = fm_get(root.clone(), "film") else { return .None }
+    let .Some(decoded) = legacy_film_decode_main(film_raw) else { return .None }
+    let .Some(assets_value) = fm_get(root.clone(), "assets") else { return .None }
+    let .Some(assets_entries) = legacy_film_str_map(assets_value) else { return .None }
+    let .Some(old_revision) = legacy_film_old_revision(
+        decoded.film.clone(),
+        decoded.sources.clone(),
+        assets_entries.clone(),
+    ) else {
+        return .None
+    }
+    if old_revision != expected_old_revision {
+        return .None
+    }
+    let content_opt: Option<Vec<(str, str)>> = match fm_get(root, "content") {
+        .Some(content_value) => {
+            let .Some(parsed) = legacy_film_content_map(content_value) else { return .None }
+            .Some(parsed)
+        }
+        .None => .None
+    }
+    let .Some(assets) = legacy_film_trusted_assets(
+        ws,
+        item_id,
+        decoded.sources.clone(),
+        assets_entries,
+        content_opt,
+    ) else {
+        return .None
+    }
+    let stamps = film_rev_stamps(assets.clone())
+    let new_revision = film_rev_compute(decoded.comp.clone(), decoded.film.clone(), stamps)
+    .Some(LegacyFilmParsedSnapshot {
+        old_revision,
+        new_revision,
+        doc: FilmSnapshotDoc {
+            comp: decoded.comp,
+            film: decoded.film,
+            assets,
+        },
+    })
+}
+
+/// Read a legacy main revision snapshot if it validates against its old revision and trusted
+/// source content. The requested revision may be either the pre-Blood revision or the matching
+/// current live revision for equivalent film/content.
+pub fn legacy_film_snapshot(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+) -> Option<FilmSnapshotDoc> needs { std.sys.Fs } {
+    if !film_item_ok(item_id.clone()) || !film_rev_id_ok(revision.clone()) {
+        return .None
+    }
+    let revisions_dir = film_rev_revisions_rel(ws, item_id.clone())
+    let direct_rel = film_rev_meta_rel(ws, item_id.clone(), revision.clone())
+    if film_rev_file_exists(ws, direct_rel.clone()) {
+        let .Some(parsed) = legacy_film_parse_snapshot_at(
+            ws,
+            item_id,
+            direct_rel,
+            revision,
+        ) else {
+            return .None
+        }
+        return .Some(parsed.doc)
+    }
+    let entries = legacy_film_list_dir(ws, revisions_dir.clone())
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if entries[i].kind == .File && name.ends_with(".json") && name.len() > 5 {
+            let stem = name[0..name.len() - 5].clone()
+            if film_rev_id_ok(stem.clone()) {
+                let rel = "$revisions_dir/$name"
+                if legacy_film_parse_snapshot_at(
+                    ws,
+                    item_id,
+                    rel,
+                    stem.clone(),
+                ) is .Some(parsed) {
+                    if parsed.new_revision == revision ||
+                        (revision.len() == 16 && parsed.doc.assets.is_empty() && parsed.doc.comp.revision_digest() == revision) {
+                        return .Some(parsed.doc)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn legacy_film_master_size(root: std.json.Value) -> Option<u64> {
+    let .Some(master) = fm_get(root, "master") else { return .None }
+    if !master.is_object() {
+        return .None
+    }
+    let .Some(size_field) = master.get_view("size") else { return .None }
+    let .Some(size) = size_field.as_u64() else { return .None }
+    let .Some(mtime_field) = master.get_view("mtime") else { return .None }
+    let .Some(mtime) = mtime_field.as_f64() else { return .None }
+    if !std.f64.is_finite(mtime) {
+        return .None
+    }
+    .Some(size)
+}
+
+priv fn legacy_film_optional_fields_ok(root: std.json.Value, total_frames: u64) -> bool {
+    match fm_get(root.clone(), "plan") {
+        .Some(plan_value) => {
+            if plan_value.as_str().is_none() {
+                return false
+            }
+        }
+        .None => {}
+    }
+    match fm_get(root, "changes") {
+        .Some(changes_value) => {
+            if !changes_value.is_array() {
+                return false
+            }
+            let prev_until: u64 = 0
+            let has_prev = false
+            let i: u64 = 0
+            while i < changes_value.len() {
+                let .Some(item) = changes_value.at_view(i) else { return false }
+                if !item.is_object() {
+                    return false
+                }
+                let .Some(from_field) = item.get_view("from") else { return false }
+                let .Some(until_field) = item.get_view("until") else { return false }
+                let .Some(from) = from_field.as_u64() else { return false }
+                let .Some(until) = until_field.as_u64() else { return false }
+                if from >= until || until > total_frames {
+                    return false
+                }
+                if has_prev && from < prev_until {
+                    return false
+                }
+                prev_until = until
+                has_prev = true
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    true
+}
+
+/// Read the pre-Blood `history/compositions/latest.json` export marker. It is accepted only when
+/// its old revision, source content/pins, master size, and actual output byte digest all verify.
+/// The returned revision is the current live revision for the equivalent film/content.
+fn legacy_film_export(ws: Workspace, item_id: str) -> Option<LegacyFilmExport> needs { std.sys.Fs } {
+    if !film_item_ok(item_id.clone()) {
+        return .None
+    }
+    let rel = "${film_rev_history_rel(ws, item_id.clone())}/latest.json"
+    let .Some(root) = legacy_film_read_json(ws, rel) else { return .None }
+    let .Some(film_raw) = fm_get(root.clone(), "film") else { return .None }
+    let .Some(decoded) = legacy_film_decode_main(film_raw) else { return .None }
+    let .Some(revision_raw) = fm_get(root.clone(), "revision") else { return .None }
+    let .Some(revision) = revision_raw.as_str() else { return .None }
+    if !film_hist_digest_hex64_ok(revision) {
+        return .None
+    }
+    let .Some(assets_value) = fm_get(root.clone(), "assets") else { return .None }
+    let .Some(assets_entries) = legacy_film_str_map(assets_value) else { return .None }
+    let .Some(old_revision) = legacy_film_old_revision(
+        decoded.film.clone(),
+        decoded.sources.clone(),
+        assets_entries.clone(),
+    ) else {
+        return .None
+    }
+    if old_revision != revision {
+        return .None
+    }
+    if !legacy_film_optional_fields_ok(root.clone(), decoded.comp.total_frames()) {
+        return .None
+    }
+    let .Some(master_size) = legacy_film_master_size(root.clone()) else { return .None }
+    let .Some(digest_raw) = fm_get(root.clone(), "digest") else { return .None }
+    let .Some(digest) = digest_raw.as_str() else { return .None }
+    if !film_hist_digest_hex64_ok(digest) {
+        return .None
+    }
+    let content_opt: Option<Vec<(str, str)>> = match fm_get(root, "content") {
+        .Some(content_value) => {
+            let .Some(parsed) = legacy_film_content_map(content_value) else { return .None }
+            .Some(parsed)
+        }
+        .None => .None
+    }
+    let .Some(assets) = legacy_film_trusted_assets(
+        ws,
+        item_id.clone(),
+        decoded.sources.clone(),
+        assets_entries,
+        content_opt,
+    ) else {
+        return .None
+    }
+    let stamps = film_rev_stamps(assets)
+    let new_revision = film_rev_compute(decoded.comp.clone(), decoded.film.clone(), stamps)
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let .Some(out_bytes) = film_rev_read_bytes(ws, "$item_dir/${decoded.output}") else {
+        return .None
+    }
+    if out_bytes.len() != master_size {
+        return .None
+    }
+    let actual_digest = film_rev_sha256_vec(out_bytes)
+    if actual_digest != digest {
+        return .None
+    }
+    let changes = match fm_get(root, "changes") {
+        .Some(saved) => film_hist_parse_changes(saved)
+        .None => []
+    }
+    .Some(LegacyFilmExport {
+        mark: FilmPublished {
+            revision: new_revision,
+            file: decoded.output,
+            digest: actual_digest,
+        },
+        snapshot: FilmSnapshotDoc { comp: decoded.comp, film: decoded.film, assets },
+        changes,
+    })
+}
+
+pub fn legacy_film_published(ws: Workspace, item_id: str) -> Option<FilmPublished> needs { std.sys.Fs } {
+    let .Some(saved) = legacy_film_export(ws, item_id) else { return .None }
+    .Some(saved.mark)
+}

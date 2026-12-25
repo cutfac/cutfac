@@ -1,0 +1,283 @@
+namespace cutfac.core
+
+// OpenCode/Antigravity launch policy and ACP request builders. No provider CLI is ever invoked
+// here: only wire lines and environment overrides are produced for the process worker.
+
+@derive(Eq, Show, std.Json, Copy)
+pub struct AcpPlan {
+    pub importing: bool = false
+    pub writing: bool = false
+    pub full: bool = false
+}
+
+priv fn acpx_rule(mut w: std.json.Writer, action: str, effect: str, resource: str) {
+    w.begin_object()
+    w.field_str("action", action)
+    w.field_str("effect", effect)
+    w.field_str("resource", resource)
+    w.end_object()
+}
+
+priv fn acpx_read_tools() -> Vec<str> {
+    [
+        "workspace_overview",
+        "list_items",
+        "get_item",
+        "verify_item",
+        "list_open_feedback",
+        "list_formats",
+        "get_format",
+        "check_format",
+        "get_skill",
+    ]
+}
+
+priv fn acpx_write_tools() -> Vec<str> {
+    [
+        "learn",
+        "update_brief",
+        "create_item",
+        "update_item",
+        "add_video_reference",
+        "review_media",
+        "check_style_frames",
+        "compose",
+        "render",
+        "resolve_feedback",
+        "save_variant",
+        "save_format",
+        "send_feedback_to_cutfac",
+    ]
+}
+
+priv fn acpx_user_tools() -> Vec<str> {
+    ["send_feedback_to_cutfac"]
+}
+
+// Validate the run and derive the effective OpenCode policy flags. Antigravity has no read-only
+// mode, so read-only and import runs are rejected before any spawn or wire output.
+pub fn acpx_plan(p: AgentProtocol) -> AcpPlan fails { WorkspaceError } {
+    let mode = acpx_effective_mode(p)
+    if !acpx_mode_allowed(mode) {
+        fail .InvalidConfig { message: "Unsupported agent permission mode" }
+    }
+    let read_only = p.input.read_only || mode == "read_only"
+    let item_import = agent_is_import(p.input)
+    let importing = read_only || item_import
+
+    if p.input.agent is .Antigravity {
+        if importing {
+            fail .InvalidConfig {
+                message: "Antigravity does not support read-only or import tasks",
+            }
+        }
+        return AcpPlan {
+            importing: false,
+            writing: true,
+            full: mode == "full",
+        }
+    }
+
+    AcpPlan {
+        importing: importing,
+        writing: !read_only,
+        full: !importing && mode == "full",
+    }
+}
+
+// `OPENCODE_CONFIG_CONTENT` permissions policy, matching the oracle's OpenCode ACP policy.
+pub fn acpx_policy(p: AgentProtocol, plan: AcpPlan) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("permissions")
+    w.begin_array()
+
+    let wildcard = if plan.importing { "deny" } else if plan.full { "allow" } else { "ask" }
+    acpx_rule(mut w, "*", wildcard, "*")
+
+    let allows: Vec<str> = ["read", "glob", "grep", "skill", "question", "todowrite"]
+    let i: u64 = 0
+    while i < allows.len() {
+        acpx_rule(mut w, allows[i], "allow", "*")
+        i += 1
+    }
+
+    acpx_rule(mut w, "edit", if plan.writing { "allow" } else { "deny" }, "*")
+    let shell = if plan.importing { "deny" } else if plan.full { "allow" } else { "ask" }
+    acpx_rule(mut w, "shell", shell, "*")
+    acpx_rule(mut w, "execute", "deny", "*")
+    let external = if plan.importing { "deny" } else if plan.full { "allow" } else { "ask" }
+    acpx_rule(mut w, "external_directory", external, "*")
+
+    if plan.importing {
+        acpx_rule(mut w, "webfetch", "allow", "https://*")
+        acpx_rule(mut w, "websearch", "allow", "*")
+        acpx_rule(mut w, "read", "deny", ".env*")
+        acpx_rule(mut w, "read", "deny", "*/.env*")
+    }
+
+    let tools: Vec<str> = []
+    let reads = acpx_read_tools()
+    let j: u64 = 0
+    while j < reads.len() {
+        tools.push(reads[j].clone())
+        j += 1
+    }
+    if plan.importing {
+        if plan.writing {
+            tools.push("save_format")
+        }
+    } else {
+        let writes = acpx_write_tools()
+        let k: u64 = 0
+        while k < writes.len() {
+            tools.push(writes[k].clone())
+            k += 1
+        }
+    }
+    let t: u64 = 0
+    while t < tools.len() {
+        acpx_rule(mut w, "cutfac_${tools[t]}", "allow", "*")
+        t += 1
+    }
+    let users = acpx_user_tools()
+    let u: u64 = 0
+    while u < users.len() {
+        acpx_rule(mut w, "cutfac_${users[u]}", if plan.importing { "deny" } else { "ask" }, "*")
+        u += 1
+    }
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn acpx_env(p: AgentProtocol, plan: AcpPlan) -> Vec<str> {
+    let env: Vec<str> = []
+    if p.input.agent is .OpenCode {
+        let policy = acpx_policy(p, plan)
+        env.push("OPENCODE_CONFIG_CONTENT=$policy")
+        env.push("OPENCODE_CONFIG_PROJECT_DISABLE=1")
+        env.push("OPENCODE_DISABLE_AUTOUPDATE=1")
+    } else {
+        env.push("CUTFAC_ACP_BOARD=1")
+    }
+    env
+}
+
+pub fn acpx_initialize_line() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", ACP_INIT_ID)
+    w.field_str("method", "initialize")
+    w.key("params")
+    w.begin_object()
+    w.field_u64("protocolVersion", ACP_PROTOCOL_VERSION)
+    w.key("clientInfo")
+    w.begin_object()
+    w.field_str("name", ACP_CLIENT_NAME)
+    w.field_str("version", ACP_CLIENT_VERSION)
+    w.end_object()
+    w.key("clientCapabilities")
+    w.begin_object()
+    w.key("elicitation")
+    w.begin_object()
+    w.key("form")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    acpx_wire_line(move w)
+}
+
+pub fn acpx_session_line(p: AgentProtocol, state: AcpState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", ACP_SESSION_ID)
+    w.field_str("method", state.start_method)
+    w.key("params")
+    w.begin_object()
+    w.field_str("cwd", p.root)
+    if !p.session.is_empty() {
+        w.field_str("sessionId", p.session)
+    }
+    w.key("mcpServers")
+    w.begin_array()
+    if agent_mcp_mountable(p) {
+        w.begin_object()
+        w.field_str("name", ACP_SERVER_NAME)
+        let command = if p.cli_bin.trim().is_empty() { "cutfac" } else { p.cli_bin.clone() }
+        w.field_str("command", command)
+        let mcp_args = agent_mcp_args(p)
+        w.key("args")
+        w.begin_array()
+        for arg in mcp_args {
+            w.str(arg)
+        }
+        w.end_array()
+        w.key("env")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    acpx_wire_line(move w)
+}
+
+pub fn acpx_prompt_line(p: AgentProtocol, session_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", ACP_PROMPT_ID)
+    w.field_str("method", "session/prompt")
+    w.key("params")
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.key("prompt")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", p.input.prompt)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    acpx_wire_line(move w)
+}
+
+pub fn acpx_cancel_line(session_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "session/cancel")
+    w.key("params")
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.end_object()
+    w.end_object()
+    acpx_wire_line(move w)
+}
+
+pub fn acpx_run_restricted(p: AgentProtocol) -> bool {
+    p.input.read_only || agent_is_import(p.input) || acpx_effective_mode(p) == "read_only"
+}
+
+pub fn acpx_authenticate_line(method_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", ACP_AUTH_ID)
+    w.field_str("method", "authenticate")
+    w.key("params")
+    w.begin_object()
+    w.field_str("methodId", method_id)
+    w.end_object()
+    w.end_object()
+    acpx_wire_line(move w)
+}

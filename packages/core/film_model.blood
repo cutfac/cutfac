@@ -1,0 +1,1087 @@
+namespace cutfac.core
+
+// Lossless main film JSON model, simplified native projection, and shared film helpers.
+
+pub const FM_MAX_BYTES: u64 = 512 * 1024
+
+pub fn fm_val_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn fm_val_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn fm_val_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn fm_val_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn fm_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut b, items[i].clone())
+        i += 1
+    }
+    std.json.Value.List { items: b }
+}
+
+pub fn fm_get(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+pub fn fm_get_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn fm_get_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_u64() is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn fm_get_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_i64() is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn fm_get_f64(v: view std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_f64() is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn fm_array_items(v: view std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !v.is_array() {
+        return .None
+    }
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Return a copy of object `v` with `key` set to `val`, preserving member order and other keys.
+pub fn fm_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let copy = v.clone()
+    match move copy {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let found: u64 = n
+            let i: u64 = 0
+            while i < n {
+                if std.buf.view_of(keys)[i] == key {
+                    found = i
+                    break
+                }
+                i += 1
+            }
+            if found < n {
+                std.buf.set(mut values, found, val.clone())
+            } else {
+                std.buf.push(mut keys, key.clone())
+                std.buf.push(mut values, val.clone())
+            }
+            .Object { keys, values }
+        }
+        _ => {
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            std.buf.push(mut keys, key.clone())
+            std.buf.push(mut values, val.clone())
+            .Object { keys, values }
+        }
+    }
+}
+
+/// Return a copy of object `v` without `key`, preserving member order.
+pub fn fm_remove(v: std.json.Value, key: str) -> std.json.Value {
+    let copy = v.clone()
+    match move copy {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i]
+                if k != key {
+                    std.buf.push(mut nk, k.clone())
+                    std.buf.push(mut nv, std.buf.view_of(values)[i].clone())
+                }
+                i += 1
+            }
+            .Object { keys: nk, values: nv }
+        }
+        other => other,
+    }
+}
+
+fn fm_push_distinct(mut out: Vec<str>, src: str) {
+    if src.is_empty() {
+        return ()
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i] == src {
+            return ()
+        }
+        i += 1
+    }
+    out.push(src.clone())
+}
+
+fn fm_track_src(track: view std.json.Value) -> str {
+    if !track.is_object() {
+        return ""
+    }
+    if track.get_view("src") is .Some(src) {
+        return src.as_str() ?? ""
+    }
+    ""
+}
+
+/// Distinct item-relative media sources in traversal order, including GLB models.
+pub fn film_sources(film: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !film.is_object() {
+        return out
+    }
+    if film.get_view("music") is .Some(music) {
+        fm_push_distinct(mut out, fm_track_src(music))
+    }
+    let .Some(scenes) = film.get_view("scenes") else { return out }
+    if !scenes.is_array() {
+        return out
+    }
+    let i: u64 = 0
+    while i < scenes.len() {
+        if scenes.at_view(i) is .Some(scene) {
+            if scene.is_object() {
+                if scene.get_view("video") is .Some(track) {
+                    fm_push_distinct(mut out, fm_track_src(track))
+                }
+                if scene.get_view("audio") is .Some(track) {
+                    fm_push_distinct(mut out, fm_track_src(track))
+                }
+                if scene.get_view("clipAudio") is .Some(track) {
+                    fm_push_distinct(mut out, fm_track_src(track))
+                }
+                if scene.get_view("layers") is .Some(layers) {
+                    if layers.is_array() {
+                        let j: u64 = 0
+                        while j < layers.len() {
+                            if layers.at_view(j) is .Some(layer) {
+                                if layer.is_object() {
+                                    let kind = fm_get_str(layer, "kind") ?? ""
+                                    if kind == "image" {
+                                        fm_push_distinct(mut out, fm_get_str(layer, "src") ?? "")
+                                    } else if kind == "scene3d" {
+                                        if layer.get_view("objects") is .Some(objects) {
+                                            if objects.is_array() {
+                                                let k: u64 = 0
+                                                while k < objects.len() {
+                                                    if objects.at_view(k) is .Some(obj) {
+                                                        if fm_get_str(obj, "kind") == .Some("glb") {
+                                                            fm_push_distinct(mut out, fm_get_str(obj, "src") ?? "")
+                                                        }
+                                                    }
+                                                    k += 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn fm_round_i64(value: f64) -> i64 {
+    if value >= 0.0 {
+        (value + 0.5).floor().to_i64()
+    } else {
+        (value - 0.5).ceil().to_i64()
+    }
+}
+
+fn fm_fps_obj(fps: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("num", fm_val_u64(fps))
+    o.push("den", fm_val_u64(1))
+    o.finish()
+}
+
+fn fm_caption_id_used(caps: Vec<CaptionLayer>, id: str) -> bool {
+    let i: u64 = 0
+    while i < caps.len() {
+        if caps[i].id == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn fm_layer_id_used(layers: Vec<std.json.Value>, id: str) -> bool {
+    let i: u64 = 0
+    while i < layers.len() {
+        if fm_get_str(layers[i], "id") is .Some(s) {
+            if s == id {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn fm_make_text_layer(cap: CaptionLayer, width: u64, height: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", fm_val_str("text"))
+    o.push("id", fm_val_str(cap.id))
+    o.push("text", fm_val_str(cap.text))
+    o.push("size", fm_val_u64(cap.font_size))
+    o.push("color", fm_val_str(cap.color))
+    let px = fm_round_i64(cap.x * width.to_f64())
+    let py = fm_round_i64(cap.y * height.to_f64())
+    o.push("x", fm_val_i64(px))
+    o.push("y", fm_val_i64(py))
+    o.finish()
+}
+
+fn fm_make_image_layer(id: str, src: str, width: u64, height: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", fm_val_str("image"))
+    o.push("id", fm_val_str(id))
+    o.push("src", fm_val_str(src))
+    o.push("x", fm_val_i64((width / 2).to_i64()))
+    o.push("y", fm_val_i64((height / 2).to_i64()))
+    o.push("width", fm_val_u64(width))
+    o.push("height", fm_val_u64(height))
+    o.finish()
+}
+
+fn fm_scene_from_simplified(sc: Scene, width: u64, height: u64) -> std.json.Value fails { CompositionError } {
+    if !fv_name_ok(sc.id) || sc.frames < 1 || sc.frames > 432_000 {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let sb = std.json.object()
+    sb.push("id", fm_val_str(sc.id))
+    sb.push("frames", fm_val_u64(sc.frames))
+    sb.push("background", fm_val_str("#000000"))
+
+    let layers: Vec<std.json.Value> = []
+    if !sc.source.is_empty() {
+        if !film_path_ok(sc.source) {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        if fp_is_image_path(sc.source) {
+            let mut_id = "source"
+            let suffix: u64 = 2
+            while fm_caption_id_used(sc.captions, mut_id) {
+                mut_id = "source-$suffix"
+                suffix += 1
+            }
+            layers.push(fm_make_image_layer(mut_id, sc.source, width, height))
+        } else if fp_is_footage_path(sc.source) {
+            let vo = std.json.object()
+            vo.push("src", fm_val_str(sc.source))
+            sb.push("video", vo.finish())
+        } else {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+    }
+
+    let c: u64 = 0
+    while c < sc.captions.len() {
+        let cap = sc.captions[c].clone()
+        if !fv_name_ok(cap.id) || !fv_text_ok(cap.text) || !fv_color_ok(cap.color) ||
+            cap.font_size < 4 || cap.font_size > 512 ||
+            !std.f64.is_finite(cap.x) || cap.x < 0.0 || cap.x > 1.0 ||
+            !std.f64.is_finite(cap.y) || cap.y < 0.0 || cap.y > 1.0 {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        layers.push(fm_make_text_layer(cap, width, height))
+        c += 1
+    }
+    sb.push("layers", fm_list(layers))
+    sb.finish()
+}
+
+fn fm_from_simplified(comp: Composition) -> std.json.Value fails { CompositionError } {
+    fv_validate_simplified(comp, false)?
+    let scenes: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < comp.scenes.len() {
+        scenes.push(fm_scene_from_simplified(comp.scenes[i].clone(), comp.width, comp.height)?)
+        i += 1
+    }
+
+    let root = std.json.object()
+    root.push("version", fm_val_u64(1))
+    root.push("output", fm_val_str("render.mp4"))
+    root.push("width", fm_val_u64(comp.width))
+    root.push("height", fm_val_u64(comp.height))
+    root.push("fps", fm_fps_obj(comp.fps))
+    root.push("scenes", fm_list(scenes))
+    let out = root.finish()
+    fv_validate_main(out)?
+    out
+}
+
+fn fm_projected_source(scene: view std.json.Value) -> str {
+    if scene.get_view("video") is .Some(video) {
+        if video.is_object() {
+            if fm_get_str(video, "src") is .Some(src) {
+                if !src.is_empty() {
+                    return src
+                }
+            }
+        }
+    }
+    let count: u64 = 0
+    let only = ""
+    if scene.get_view("layers") is .Some(layers) {
+        if layers.is_array() {
+            let i: u64 = 0
+            while i < layers.len() {
+                if layers.at_view(i) is .Some(layer) {
+                    if fm_get_str(layer, "kind") == .Some("image") {
+                        count += 1
+                        if count == 1 {
+                            only = fm_get_str(layer, "src") ?? ""
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    if count == 1 {
+        only
+    } else {
+        ""
+    }
+}
+
+fn fm_project_main_comp(root: std.json.Value) -> Composition {
+    let width = fm_get_u64(root, "width") ?? 1080
+    let height = fm_get_u64(root, "height") ?? 1920
+    let num: u64 = 30
+    let den: u64 = 1
+    if root.get_view("fps") is .Some(fps) {
+        num = fm_get_u64(fps, "num") ?? num
+        den = fm_get_u64(fps, "den") ?? den
+    }
+    let proj_fps = if den == 0 { num } else { (num * 2 + den) / (2 * den) }
+    let scenes: Vec<Scene> = []
+    if root.get_view("scenes") is .Some(scenes_v) {
+        if scenes_v.is_array() {
+            let i: u64 = 0
+            while i < scenes_v.len() {
+                if scenes_v.at_view(i) is .Some(scene) {
+                    if scene.is_object() {
+                        let sid = fm_get_str(scene, "id") ?? ""
+                        let frames = fm_get_u64(scene, "frames") ?? 0
+                        let source = fm_projected_source(scene)
+                        let captions: Vec<CaptionLayer> = []
+                        if scene.get_view("layers") is .Some(layers) {
+                            if layers.is_array() {
+                                let j: u64 = 0
+                                while j < layers.len() {
+                                    if layers.at_view(j) is .Some(layer) {
+                                        if fm_get_str(layer, "kind") == .Some("text") {
+                                            let lx = fm_get_i64(layer, "x") ?? 0
+                                            let ly = fm_get_i64(layer, "y") ?? 0
+                                            captions.push(CaptionLayer {
+                                                id: fm_get_str(layer, "id") ?? "",
+                                                text: fm_get_str(layer, "text") ?? "",
+                                                x: lx.to_f64() / width.to_f64(),
+                                                y: ly.to_f64() / height.to_f64(),
+                                                font_size: fm_get_u64(layer, "size") ?? 48,
+                                                color: fm_get_str(layer, "color") ?? "#FFFFFF",
+                                            })
+                                        }
+                                    }
+                                    j += 1
+                                }
+                            }
+                        }
+                        scenes.push(Scene {
+                            id: sid,
+                            frames,
+                            source,
+                            captions,
+                        })
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    Composition {
+        fps: proj_fps,
+        width,
+        height,
+        scenes,
+        film: .Null,
+    }
+}
+
+fn fm_find_caption(caps: view Vec<CaptionLayer>, id: str) -> Option<CaptionLayer> {
+    let i: u64 = 0
+    while i < caps.len() {
+        if caps[i].id == id {
+            return .Some(caps[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn fm_find_image_layer(layers: Vec<std.json.Value>, src: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < layers.len() {
+        if fm_get_str(layers[i], "kind") == .Some("image") {
+            if fm_get_str(layers[i], "src") == .Some(src.clone()) {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn fm_layers_without(layers: Vec<std.json.Value>, drop: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < layers.len() {
+        if i != drop {
+            out.push(layers[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn fm_set_layer_src(layers: Vec<std.json.Value>, index: u64, src: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < layers.len() {
+        if i == index {
+            out.push(fm_set(layers[i].clone(), "src", fm_val_str(src)))
+        } else {
+            out.push(layers[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn fm_apply_source_edit(
+    scene: std.json.Value,
+    old_src: str,
+    new_src: str,
+    width: u64,
+    height: u64,
+) -> std.json.Value fails { CompositionError } {
+    if new_src == old_src {
+        return scene.clone()
+    }
+    if !new_src.is_empty() {
+        if !film_path_ok(new_src) {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        if !fp_is_footage_path(new_src) && !fp_is_image_path(new_src) {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+    }
+
+    let has_video = scene.get_view("video").is_some()
+    let .Some(layers_view) = scene.get_view("layers") else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let .Some(layers) = fm_array_items(layers_view) else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+
+    if new_src.is_empty() {
+        if has_video {
+            return fm_remove(scene, "video")
+        }
+        let .Some(idx) = fm_find_image_layer(layers, old_src) else {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        return fm_set(scene, "layers", fm_list(fm_layers_without(layers, idx)))
+    }
+
+    if fp_is_footage_path(new_src) {
+        if has_video {
+            let .Some(video_view) = scene.get_view("video") else {
+                fail .InvalidRange { from: 0, until: 0 }
+            }
+            if !video_view.is_object() {
+                fail .InvalidRange { from: 0, until: 0 }
+            }
+            let updated = fm_set(video_view.to_owned(), "src", fm_val_str(new_src))
+            return fm_set(scene, "video", updated)
+        }
+        if !old_src.is_empty() {
+            // Switching a still image source to footage would discard the image layer properties.
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        let vo = std.json.object()
+        vo.push("src", fm_val_str(new_src))
+        return fm_set(scene, "video", vo.finish())
+    }
+
+    // new_src is an image path
+    if has_video {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    if !old_src.is_empty() {
+        let .Some(idx) = fm_find_image_layer(layers, old_src) else {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        let updated_layers = fm_set_layer_src(layers, idx, new_src)
+        return fm_set(scene, "layers", fm_list(updated_layers))
+    }
+    let mut_id = "source"
+    let suffix: u64 = 2
+    while fm_layer_id_used(layers, mut_id) {
+        mut_id = "source-$suffix"
+        suffix += 1
+    }
+    let reordered: Vec<std.json.Value> = []
+    reordered.push(fm_make_image_layer(mut_id, new_src, width, height))
+    let j: u64 = 0
+    while j < layers.len() {
+        reordered.push(layers[j].clone())
+        j += 1
+    }
+    fm_set(scene, "layers", fm_list(reordered))
+}
+
+fn fm_ids_contain(ids: view Vec<str>, id: str) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn fm_apply_caption_edits(
+    scene: std.json.Value,
+    old_caps: Vec<CaptionLayer>,
+    new_caps: Vec<CaptionLayer>,
+    old_width: u64,
+    old_height: u64,
+    width: u64,
+    height: u64,
+) -> std.json.Value fails { CompositionError } {
+    // Reject duplicate new caption ids early.
+    let seen: Vec<str> = []
+    let n: u64 = 0
+    while n < new_caps.len() {
+        if fm_ids_contain(seen, new_caps[n].id) {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        seen.push(new_caps[n].id.clone())
+        n += 1
+    }
+
+    let .Some(layers_view) = scene.get_view("layers") else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let .Some(layers) = fm_array_items(layers_view) else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+
+    // Preserve surviving captions at their original layer slots by stable ID.
+    // Fresh IDs are appended only after existing slots, never inheriting timing/linkage.
+    let out_layers: Vec<std.json.Value> = []
+    let handled_new: Vec<str> = []
+    let i: u64 = 0
+    while i < layers.len() {
+        let layer = layers[i].clone()
+        if fm_get_str(layer, "kind") != .Some("text") {
+            out_layers.push(layer)
+        } else {
+            let layer_id = fm_get_str(layer, "id") ?? ""
+            match fm_find_caption(new_caps, layer_id) {
+                .Some(new_cap) => {
+                    let old_cap_opt = fm_find_caption(old_caps, layer_id)
+                    let updated = fm_patch_text_layer(
+                        layer,
+                        old_cap_opt,
+                        new_cap,
+                        old_width,
+                        old_height,
+                        width,
+                        height,
+                    )
+                    out_layers.push(updated)
+                    handled_new.push(layer_id)
+                }
+                .None => {
+                    // Removed caption: drop its text layer and leave other slots untouched.
+                    ()
+                }
+            }
+        }
+        i += 1
+    }
+
+    let c: u64 = 0
+    while c < new_caps.len() {
+        let cap = new_caps[c].clone()
+        if !fm_ids_contain(handled_new, cap.id) {
+            out_layers.push(fm_make_text_layer(cap, width, height))
+        }
+        c += 1
+    }
+    fm_set(scene, "layers", fm_list(out_layers))
+}
+
+fn fm_patch_text_layer(
+    layer: std.json.Value,
+    old_cap_opt: Option<CaptionLayer>,
+    new_cap: CaptionLayer,
+    old_width: u64,
+    old_height: u64,
+    width: u64,
+    height: u64,
+) -> std.json.Value {
+    let out = layer.clone()
+    match old_cap_opt {
+        .Some(old_cap) => {
+            if old_cap.text != new_cap.text {
+                out = fm_set(out, "text", fm_val_str(new_cap.text))
+            }
+            if old_cap.font_size != new_cap.font_size {
+                out = fm_set(out, "size", fm_val_u64(new_cap.font_size))
+            }
+            if old_cap.color != new_cap.color {
+                out = fm_set(out, "color", fm_val_str(new_cap.color))
+            }
+            if old_cap.x != new_cap.x || width != old_width {
+                let px = fm_round_i64(new_cap.x * width.to_f64())
+                out = fm_set(out, "x", fm_val_i64(px))
+            }
+            if old_cap.y != new_cap.y || height != old_height {
+                let py = fm_round_i64(new_cap.y * height.to_f64())
+                out = fm_set(out, "y", fm_val_i64(py))
+            }
+        }
+        .None => {
+            out = fm_set(out, "text", fm_val_str(new_cap.text))
+            out = fm_set(out, "size", fm_val_u64(new_cap.font_size))
+            out = fm_set(out, "color", fm_val_str(new_cap.color))
+            let px = fm_round_i64(new_cap.x * width.to_f64())
+            let py = fm_round_i64(new_cap.y * height.to_f64())
+            out = fm_set(out, "x", fm_val_i64(px))
+            out = fm_set(out, "y", fm_val_i64(py))
+        }
+    }
+    out
+}
+
+fn fm_apply_main_edits(
+    original: std.json.Value,
+    prev: Composition,
+    curr: Composition,
+) -> std.json.Value fails { CompositionError } {
+    let root = original.clone()
+    if curr.width != prev.width {
+        root = fm_set(root, "width", fm_val_u64(curr.width))
+    }
+    if curr.height != prev.height {
+        root = fm_set(root, "height", fm_val_u64(curr.height))
+    }
+    if curr.fps != prev.fps {
+        // Preserve extensions on the validated rate object, just as on tracks and layers.
+        let .Some(rate) = fm_get(original, "fps") else {
+            fail .InvalidFps { fps: curr.fps }
+        }
+        let updated = fm_set(rate, "num", fm_val_u64(curr.fps))
+        root = fm_set(root, "fps", fm_set(updated, "den", fm_val_u64(1)))
+    }
+
+    let .Some(orig_scenes_view) = original.get_view("scenes") else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let .Some(orig_scenes) = fm_array_items(orig_scenes_view) else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    // Reject a simultaneous scene rename/replacement so main-only scene data is never
+    // silently discarded; pure reorders, additions and deletions remain supported.
+    let removed_any = false
+    let p0: u64 = 0
+    while p0 < prev.scenes.len() {
+        let old_id = prev.scenes[p0].id.clone()
+        let still = false
+        let c0: u64 = 0
+        while c0 < curr.scenes.len() {
+            if curr.scenes[c0].id == old_id {
+                still = true
+            }
+            c0 += 1
+        }
+        if !still {
+            removed_any = true
+        }
+        p0 += 1
+    }
+    let added_any = false
+    let c1: u64 = 0
+    while c1 < curr.scenes.len() {
+        let new_id = curr.scenes[c1].id.clone()
+        let existed = false
+        let p1: u64 = 0
+        while p1 < prev.scenes.len() {
+            if prev.scenes[p1].id == new_id {
+                existed = true
+            }
+            p1 += 1
+        }
+        if !existed {
+            added_any = true
+        }
+        c1 += 1
+    }
+    if removed_any && added_any {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+
+    let out_scenes: Vec<std.json.Value> = []
+    let seen_scene_ids: Vec<str> = []
+    let i: u64 = 0
+    while i < curr.scenes.len() {
+        let cs = curr.scenes[i].clone()
+        if fm_ids_contain(seen_scene_ids, cs.id) {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        seen_scene_ids.push(cs.id.clone())
+        let found: Option<u64> = .None
+        let p: u64 = 0
+        while p < prev.scenes.len() {
+            if prev.scenes[p].id == cs.id {
+                found = .Some(p)
+            }
+            p += 1
+        }
+        match found {
+            .Some(idx) => {
+                if idx >= orig_scenes.len() {
+                    fail .InvalidRange { from: 0, until: 0 }
+                }
+                let ps = prev.scenes[idx].clone()
+                let sc = orig_scenes[idx].clone()
+                if fm_get_str(sc, "id") != .Some(cs.id.clone()) {
+                    fail .InvalidRange { from: 0, until: 0 }
+                }
+                let updated = if cs.frames != ps.frames {
+                    fm_set(sc, "frames", fm_val_u64(cs.frames))
+                } else {
+                    sc
+                }
+                let updated = if cs.source != ps.source {
+                    fm_apply_source_edit(updated, ps.source, cs.source, curr.width, curr.height)?
+                } else {
+                    updated
+                }
+                let updated = if cs.captions != ps.captions || curr.width != prev.width ||
+                    curr.height != prev.height {
+                    fm_apply_caption_edits(
+                        updated,
+                        ps.captions,
+                        cs.captions,
+                        prev.width,
+                        prev.height,
+                        curr.width,
+                        curr.height,
+                    )?
+                } else {
+                    updated
+                }
+                out_scenes.push(updated)
+            }
+            .None => {
+                // New scene IDs come from the simplified projection as canonical new scenes.
+                out_scenes.push(fm_scene_from_simplified(cs, curr.width, curr.height)?)
+            }
+        }
+        i += 1
+    }
+    root = fm_set(root, "scenes", fm_list(out_scenes))
+    fv_validate_main(root)?
+    root
+}
+
+/// Return the validated standard main film DOM for a composition.
+/// Simplified compositions convert to a canonical main film; main-backed compositions
+/// preserve their original DOM and apply supported native edits without discarding fields.
+pub fn film_normalized(comp: Composition) -> std.json.Value fails { CompositionError } {
+    let held = comp.film.clone()
+    let out: std.json.Value = match held {
+        .Null => fm_from_simplified(comp)?,
+        .Object { .. } => {
+            fv_validate_main(held)?
+            let prev = fm_project_main_comp(held)
+            fm_apply_main_edits(held, prev, comp)?
+        }
+        _ => fail .InvalidRange { from: 0, until: 0 },
+    }
+    if std.json.Value.encode(out).len() > FM_MAX_BYTES {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    out
+}
+
+fn fm_decode_opt_str(obj: view std.json.Value, key: str, fallback: str) -> str fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else { return fallback.clone() }
+    let .Some(s) = field.as_str() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    s
+}
+
+fn fm_decode_req_str(obj: view std.json.Value, key: str) -> str fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let .Some(s) = field.as_str() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    s
+}
+
+fn fm_decode_opt_u64(obj: view std.json.Value, key: str, fallback: u64) -> u64 fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else { return fallback }
+    let .Some(n) = field.as_u64() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    n
+}
+
+fn fm_decode_req_u64(obj: view std.json.Value, key: str) -> u64 fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let .Some(n) = field.as_u64() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    n
+}
+
+fn fm_decode_opt_f64(obj: view std.json.Value, key: str, fallback: f64) -> f64 fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else { return fallback }
+    let .Some(n) = field.as_f64() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    if !std.f64.is_finite(n) {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    n
+}
+
+fn fm_decode_scene_has_main_marker(scene: view std.json.Value) -> bool {
+    if !scene.is_object() {
+        return false
+    }
+    let keys: Vec<str> = [
+        "background",
+        "layers",
+        "video",
+        "audio",
+        "clipAudio",
+        "grade",
+        "blur",
+        "clip",
+        "fadeIn",
+        "fadeOut",
+        "fadeInOffset",
+        "fadeOutOffset",
+    ]
+    let i: u64 = 0
+    while i < keys.len() {
+        if scene.get_view(keys[i]).is_some() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn fm_decode_looks_like_main(root: view std.json.Value) -> bool {
+    if root.get_view("film") is .Some(embedded) {
+        if !embedded.is_null() {
+            return true
+        }
+    }
+    if root.get_view("output").is_some() || root.get_view("music").is_some() {
+        return true
+    }
+    if root.get_view("fps") is .Some(fps) {
+        if fps.as_u64().is_none() {
+            return true
+        }
+    }
+    if root.get_view("scenes") is .Some(scenes) {
+        if scenes.is_array() {
+            let i: u64 = 0
+            while i < scenes.len() {
+                if scenes.at_view(i) is .Some(scene) {
+                    if fm_decode_scene_has_main_marker(scene) {
+                        return true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+fn fm_decode_simplified(raw: str) -> Composition fails { CompositionError } {
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidRange { from: 0, until: 0 }
+    }
+    if !root.is_object() {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    if fm_decode_looks_like_main(root) {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let fps = fm_decode_opt_u64(root, "fps", 30)?
+    let width = fm_decode_opt_u64(root, "width", 1080)?
+    let height = fm_decode_opt_u64(root, "height", 1920)?
+    let scenes: Vec<Scene> = []
+    if root.get_view("scenes") is .Some(scenes_v) {
+        if !scenes_v.is_array() {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        let i: u64 = 0
+        while i < scenes_v.len() {
+            let .Some(scene) = scenes_v.at_view(i) else {
+                fail .InvalidRange { from: 0, until: 0 }
+            }
+            if !scene.is_object() {
+                fail .InvalidRange { from: 0, until: 0 }
+            }
+            let sid = fm_decode_req_str(scene, "id")?
+            let frames = fm_decode_req_u64(scene, "frames")?
+            let source = fm_decode_opt_str(scene, "source", "")?
+            let captions: Vec<CaptionLayer> = []
+            if scene.get_view("captions") is .Some(caps_v) {
+                if !caps_v.is_array() {
+                    fail .InvalidRange { from: 0, until: 0 }
+                }
+                let j: u64 = 0
+                while j < caps_v.len() {
+                    let .Some(cap) = caps_v.at_view(j) else {
+                        fail .InvalidRange { from: 0, until: 0 }
+                    }
+                    if !cap.is_object() {
+                        fail .InvalidRange { from: 0, until: 0 }
+                    }
+                    let cid = fm_decode_req_str(cap, "id")?
+                    let text = fm_decode_req_str(cap, "text")?
+                    let x = fm_decode_opt_f64(cap, "x", 0.5)?
+                    let y = fm_decode_opt_f64(cap, "y", 0.8)?
+                    let font_size = fm_decode_opt_u64(cap, "font_size", 48)?
+                    let color = fm_decode_opt_str(cap, "color", "#FFFFFF")?
+                    captions.push(CaptionLayer { id: cid, text, x, y, font_size, color })
+                    j += 1
+                }
+            }
+            scenes.push(Scene {
+                id: sid,
+                frames,
+                source,
+                captions,
+            })
+            i += 1
+        }
+    }
+    let comp = Composition {
+        fps,
+        width,
+        height,
+        scenes,
+        film: .Null,
+    }
+    fv_validate_simplified(comp, true)?
+    comp
+}
+
+pub fn decode_composition(raw: str) -> Composition fails { CompositionError } {
+    if raw.len() > FM_MAX_BYTES {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidRange { from: 0, until: 0 }
+    }
+    if !root.is_object() {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    if root.get_view("version").is_some() {
+        fv_validate_main(root)?
+        if std.json.Value.encode(root).len() > FM_MAX_BYTES {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        let mut_comp = fm_project_main_comp(root)
+        mut_comp.film = root
+        return mut_comp
+    }
+    let comp = fm_decode_simplified(raw)?
+    comp
+}
+
+/// Invalid films have no encoding. Call film_normalized for the validation error.
+pub fn encode_composition(comp: Composition) -> str {
+    let .Ok(film) = try { film_normalized(comp)? } else { return "" }
+    std.json.Value.encode(film)
+}

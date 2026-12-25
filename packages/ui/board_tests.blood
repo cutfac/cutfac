@@ -1,0 +1,496 @@
+namespace cutfac.ui
+
+priv fn board_test_ws() -> cutfac.core.Workspace needs { std.sys.Fs, cutfac.desktop.DesktopHost } fails { cutfac.core.WorkspaceError } {
+    assert !cutfac.desktop.is_app_bundle() && cutfac.desktop.desktop_data().is_empty()
+    let _ = cutfac.core.init_workspace("/board-ws", "Board Lane", "queue")?
+    cutfac.core.open_workspace("/board-ws")?
+}
+
+// Exercise a constrained content pane, including room for navigation and a sidebar.
+priv fn board_test_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
+    draw_board(s, mut v, 575.0, 346.0)
+}
+
+priv fn board_input(ws: cutfac.core.Workspace, mut scene: ui.Scene<StudioMsg>, mut s: StudioState, event: ui.Input)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let sent: Option<BoardMsg> = .None
+    scene.input_with(mut sent, event, |_, mut v| { board_test_draw(s, mut v) }, |mut out, move msg, move cmds| {
+        assert out.is_none()
+        match move msg {
+            .Board(action) => out = .Some(move action)
+            _ => { assert false }
+        }
+        move cmds
+    })
+    if move sent is .Some(action) {
+        on_board(ws, mut s, move action)
+    }
+}
+
+priv fn board_click(ws: cutfac.core.Workspace, mut scene: ui.Scene<StudioMsg>, mut s: StudioState, id: ui.Id)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let r = scene.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.right() <= 575.0 && r.bottom() <= 346.0
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    board_input(ws, mut scene, mut s, .Move { x, y })
+    board_input(ws, mut scene, mut s, .Down { x, y })
+    board_input(ws, mut scene, mut s, .Up { x, y })
+}
+
+test "board create, search filter, edit and stale edit stay honest to disk" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let s = build_initial_state(ws)
+            assert s.board.layout == "gallery"
+            assert s.items.len() == 0
+
+            on_board(ws, mut s, .ToggleCreateForm)
+            on_board(ws, mut s, .NewTitle("Launch Teaser"))
+            let scene = ui.Scene.open<StudioMsg>(1024, 575.0, 346.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_test_draw)
+            let form = ui.key("board-root").child("video-form").child("create-card")
+            board_click(ws, mut scene, mut s, form.child("create-hook"))
+            board_input(ws, mut scene, mut s, .Commit { text: "한 줄 훅" })
+            on_board(ws, mut s, .Refresh)
+            assert s.board.hook == "한 줄 훅"
+            on_board(ws, mut s, .Create)
+            let created = cutfac.core.list_items(ws)?
+            assert created.len() == 1
+            let id = created[0].id.clone()
+            assert created[0].title == "Launch Teaser"
+            assert cutfac.core.get_item(ws, id)?.hook == "한 줄 훅"
+            assert s.board.title == ""
+            assert s.selected_id() == id
+            assert s.status_banner.contains("Launch Teaser")
+
+            // Search narrows the board without changing workspace files.
+            on_board(ws, mut s, .Search("zzzz"))
+            assert board_filtered_indices(s).len() == 0
+            on_board(ws, mut s, .Search("launch"))
+            assert board_filtered_indices(s).len() == 1
+            on_board(ws, mut s, .ClearFilters)
+            assert board_filtered_indices(s).len() == 1
+
+            // Inline edit writes through checked revision and refreshes the board.
+            on_board(ws, mut s, .BeginEdit(id.clone()))
+            assert s.board.editing_id == id
+            on_board(ws, mut s, .EditTitle("Shipped Cut"))
+            on_board(ws, mut s, .EditHook("Sharper hook"))
+            on_board(ws, mut s, .SaveEdit)
+            let saved = cutfac.core.get_item(ws, id)?
+            assert saved.title == "Shipped Cut"
+            assert saved.hook == "Sharper hook"
+            assert s.board.editing_id == ""
+            let .Some(doc) = s.selected_doc.clone() else { assert false; return }
+            assert doc.title == "Shipped Cut"
+
+            // Another writer changes the file while the user edits: save must not overwrite it.
+            on_board(ws, mut s, .BeginEdit(id.clone()))
+            on_board(ws, mut s, .EditTitle("Stale Title"))
+            let raw = cutfac.core.read_item_raw(ws, id)?
+            let _ = cutfac.core.update_item_checked(
+                ws,
+                id,
+                .None,
+                .None,
+                .Some("External hook"),
+                .None,
+                cutfac.core.text_revision(raw),
+            )?
+            on_board(ws, mut s, .Refresh)
+            assert s.board.edit_title == "Stale Title"
+            on_board(ws, mut s, .SaveEdit)
+            let after = cutfac.core.get_item(ws, id)?
+            assert after.title == "Shipped Cut"
+            assert after.hook == "External hook"
+            assert s.board.editing_id == id
+            assert !s.board.error.is_empty()
+            on_board(ws, mut s, .CancelEdit)
+            assert s.board.editing_id == ""
+            assert s.board.error == ""
+
+            // Even a disappearance on automatic refresh cannot discard in-progress text.
+            on_board(ws, mut s, .BeginEdit(id.clone()))
+            on_board(ws, mut s, .EditHook("Keep this draft"))
+            ws.remove_file("items/$id/item.yaml")?
+            on_board(ws, mut s, .Refresh)
+            assert s.items.is_empty()
+            on_board(ws, mut s, .SaveEdit)
+            assert s.board.editing_id == id && s.board.edit_hook == "Keep this draft"
+            assert !s.board.error.is_empty() && !ws.exists("items/$id/item.yaml")?
+        }
+    }
+}
+
+test "board inline save reopens a nested legacy item without erasing unedited YAML" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        let base = std.path.join(std.sys.Fs.resolve(".")?, "target")
+        std.sys.Fs.make_dir_all(base)?
+        let temp = std.test.TempDir.new_in(base, "cutfac-board-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.join(std.test.TempDir.path(temp), "studio")
+        let _ = cutfac.core.init_workspace(root, "보드", "queue")?
+        let ws = cutfac.core.open_workspace(root)?
+        let original = r##"title: "도시 여행"
+status: review
+format: story
+created: "2026-12-01T12:00:00.000Z"
+hook: 첫 장면
+notes: |
+  Use the night shot
+  한강 다리
+production:
+  cuts:
+    - {name: 야경, takes: [2, 4]}
+"##
+        ws.write_text("items/story/city/item.yaml", original)?
+        let state = build_initial_state(ws)
+        on_board(ws, mut state, .BeginEdit("story/city"))
+        assert state.board.edit_hook == "첫 장면"
+        on_board(ws, mut state, .EditTitle("서울의 밤"))
+        on_board(ws, mut state, .EditHook("마지막 열차"))
+        on_board(ws, mut state, .SaveEdit)
+        assert state.board.error.is_empty()
+
+        let reopened = cutfac.core.open_workspace(root)?
+        let fresh = build_initial_state(reopened)
+        assert fresh.selected_id() == "story/city"
+        let .Some(doc) = fresh.selected_doc else { assert false; return }
+        assert doc.title == "서울의 밤" && doc.hook == "마지막 열차"
+        assert doc.status == "review" && doc.format == "story"
+        assert doc.notes.contains("Use the night shot\n한강 다리")
+        let parsed = std.json.Value.parse(cutfac.core.yaml_to_json(doc.raw_yaml)?)?
+        let cut = parsed.get("production")?.get("cuts")?.at(0)?
+        assert (cut.get("name")?.as_str() ?? "") == "야경"
+        assert (cut.get("takes")?.at(1)?.as_u64() ?? 0) == 4
+    }
+}
+
+test "board status moves, archived filter and drag drop write through disk" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let s = build_initial_state(ws)
+            s.board.title = "Status Video"
+            on_board(ws, mut s, .Create)
+            let id = s.selected_id()
+            assert !id.is_empty()
+
+            on_board(ws, mut s, .SetStatus(id.clone(), "review"))
+            assert cutfac.core.get_item(ws, id)?.status == "review"
+            assert s.board.status_menu_id == ""
+
+            on_board(ws, mut s, .SetStatus(id.clone(), "archived"))
+            assert cutfac.core.get_item(ws, id)?.status == "archived"
+            assert board_filtered_indices(s).len() == 0
+            on_board(ws, mut s, .ToggleArchived)
+            assert board_filtered_indices(s).len() == 1
+
+            on_board(ws, mut s, .DragStart(id.clone()))
+            assert s.board.drag_id == id
+            on_board(ws, mut s, .DragOver(id.clone(), "done"))
+            assert s.board.drag_target == "done"
+            on_board(ws, mut s, .DragDrop(id.clone(), "done"))
+            assert cutfac.core.get_item(ws, id)?.status == "done"
+            assert s.board.drag_id == ""
+            assert s.board.drag_target == ""
+
+            // An invalid drag target never reaches the file.
+            on_board(ws, mut s, .DragStart(id.clone()))
+            on_board(ws, mut s, .DragDrop(id.clone(), "nonsense"))
+            assert cutfac.core.get_item(ws, id)?.status == "done"
+            assert !s.board.error.is_empty()
+
+            // Simulate a writer between the shell listing the card and load_board.
+            let raw = cutfac.core.read_item_raw(ws, id)?
+            let _ = cutfac.core.update_item_checked(
+                ws,
+                id,
+                .None,
+                .None,
+                .Some("External hook before move"),
+                .None,
+                cutfac.core.text_revision(raw),
+            )?
+            load_board(ws, mut s, false)
+            on_board(ws, mut s, .BeginEdit(id.clone()))
+            assert s.board.editing_id.is_empty() && !s.board.error.is_empty()
+            on_board(ws, mut s, .SetStatus(id.clone(), "review"))
+            assert cutfac.core.get_item(ws, id)?.status == "done"
+            assert !s.board.error.is_empty()
+
+            // A displayed status menu stays bound even across a full reload.
+            on_board(ws, mut s, .Refresh)
+            on_board(ws, mut s, .ToggleStatusMenu(id.clone()))
+            let _ = cutfac.core.update_item(ws, id, .Some("Renamed"), .None, .None, .None)?
+            on_board(ws, mut s, .Refresh)
+            on_board(ws, mut s, .SetStatus(id.clone(), "review"))
+            let conflict = cutfac.core.get_item(ws, id)?
+            assert conflict.status == "done" && conflict.title == "Renamed"
+            assert conflict.hook == "External hook before move"
+            assert !s.board.error.is_empty()
+        }
+    }
+}
+
+test "brief line editor saves lines, keeps unsaved draft across reload and reverts" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let _ = cutfac.core.update_brief(ws, "# Studio Brief\nFirst line")?
+            let s = build_initial_state(ws)
+            assert s.board.brief == "# Studio Brief\nFirst line"
+            assert s.board.brief_lines.len() == 2
+
+            on_board(ws, mut s, .BriefLine(1, "Sharper second line"))
+            on_board(ws, mut s, .BriefAddLine)
+            on_board(ws, mut s, .BriefLine(2, "Third line"))
+            assert s.board.brief_dirty
+            assert s.board.brief == "# Studio Brief\nSharper second line\nThird line"
+
+            // A periodic refresh must not clobber the user's unsaved lines.
+            on_board(ws, mut s, .Refresh)
+            assert s.board.brief_lines.len() == 3
+            assert s.board.brief_lines[1] == "Sharper second line"
+
+            on_board(ws, mut s, .SaveBrief)
+            assert !s.board.brief_dirty
+            assert cutfac.core.read_brief(ws) == "# Studio Brief\nSharper second line\nThird line"
+
+            // An external edit while the draft is dirty is reported, not overwritten.
+            on_board(ws, mut s, .BriefLine(0, "My local title"))
+            let _ = cutfac.core.update_brief(ws, "# External brief")?
+            on_board(ws, mut s, .Refresh)
+            on_board(ws, mut s, .SaveBrief)
+            assert cutfac.core.read_brief(ws) == "# External brief"
+            assert s.board.brief_lines[0] == "My local title"
+            assert !s.board.brief_errors.is_empty()
+            on_board(ws, mut s, .BriefRevert)
+            assert s.board.brief == "# External brief"
+            assert !s.board.brief_dirty
+
+            on_board(ws, mut s, .BriefRemoveLine(0))
+            assert s.board.brief == ""
+            on_board(ws, mut s, .BriefRevert)
+            assert s.board.brief == "# External brief"
+            assert !s.board.brief_dirty
+        }
+    }
+}
+
+test "templates create, check, browse detail and use on a real item" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let s = build_initial_state(ws)
+            assert s.formats.len() == 0
+            assert s.board.selected_format == ""
+
+            // Empty title is rejected without writing a template.
+            on_board(ws, mut s, .CreateFormat)
+            assert !s.board.error.is_empty()
+            assert s.formats.len() == 0
+
+            on_board(ws, mut s, .NewFormatId("demo-reel"))
+            on_board(ws, mut s, .NewFormatTitle("Demo Reel"))
+            on_board(ws, mut s, .NewFormatSummary("Fast vertical demo"))
+            on_board(ws, mut s, .NewFormatReadme("Show the hook in the first second."))
+            on_board(ws, mut s, .Refresh)
+            on_board(ws, mut s, .CreateFormat)
+            assert s.board.error == ""
+            let detail = cutfac.core.get_format(ws, "demo-reel")?
+            assert detail.title == "Demo Reel"
+            assert detail.has_readme
+            assert s.formats.len() == 1
+            assert s.board.selected_format == "demo-reel"
+            let .Some(check) = s.board.format_check.clone() else { assert false; return }
+            assert check.ready
+            let .Some(formatted) = s.board.format_detail.clone() else { assert false; return }
+            assert formatted.description == "Fast vertical demo"
+            assert s.board.format_readme == "Show the hook in the first second."
+
+            // Creating over an existing id or a title slug that collides must not overwrite it.
+            on_board(ws, mut s, .NewFormatId("demo-reel"))
+            on_board(ws, mut s, .NewFormatTitle("Changed Title"))
+            on_board(ws, mut s, .NewFormatReadme("Pending text"))
+            on_board(ws, mut s, .CreateFormat)
+            assert !s.board.error.is_empty()
+            assert s.board.new_format_readme == "Pending text"
+            assert ws.read_text("formats/demo-reel/README.md")? == "Show the hook in the first second."
+            assert cutfac.core.get_format(ws, "demo-reel")?.title == "Demo Reel"
+            on_board(ws, mut s, .NewFormatId(""))
+            on_board(ws, mut s, .NewFormatTitle("Demo Reel"))
+            on_board(ws, mut s, .CreateFormat)
+            assert !s.board.error.is_empty()
+            assert cutfac.core.get_format(ws, "demo-reel")?.title == "Demo Reel"
+            assert s.formats.len() == 1
+
+            // A folder created outside Studio after the listing cannot be adopted.
+            ws.write_text("formats/occupied/README.md", "Other writer")?
+            on_board(ws, mut s, .NewFormatId("occupied"))
+            on_board(ws, mut s, .CreateFormat)
+            assert !s.board.error.is_empty()
+            assert !ws.exists("formats/occupied/format.yaml")?
+            assert ws.read_text("formats/occupied/README.md")? == "Other writer"
+
+            on_board(ws, mut s, .UseTitle("Template Video"))
+            on_board(ws, mut s, .UseFormat)
+            let items = cutfac.core.list_items(ws)?
+            assert items.len() == 1
+            assert items[0].title == "Template Video"
+            assert items[0].format == "demo-reel"
+            assert s.selected_id() == items[0].id
+            assert s.board.new_format_readme == "Pending text"
+
+            // The explicit recheck observes an external change to an incomplete legacy format.
+            ws.write_text("formats/demo-reel/format.yaml", "title: Demo Reel\ndescription: Legacy\n")?
+            on_board(ws, mut s, .CheckFormat)
+            let .Some(rechecked) = s.board.format_check.clone() else { assert false; return }
+            assert !rechecked.ready && !rechecked.issues.is_empty()
+
+            // Missing title is rejected without making a second item.
+            on_board(ws, mut s, .UseTitle(""))
+            on_board(ws, mut s, .UseFormat)
+            assert !s.board.error.is_empty()
+            assert cutfac.core.list_items(ws)?.len() == 1
+
+            // Missing template selection is rejected before making anything.
+            s.board.selected_format = ""
+            on_board(ws, mut s, .UseTitle("Another"))
+            on_board(ws, mut s, .UseFormat)
+            assert !s.board.error.is_empty()
+            assert cutfac.core.list_items(ws)?.len() == 1
+        }
+    }
+}
+
+test "learning library loads notes and forgets a source, rejecting empty input" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let s = build_initial_state(ws)
+            on_board(ws, mut s, .AddLearnSource)
+            assert !s.board.error.is_empty()
+            assert s.learned.len() == 0
+            on_board(ws, mut s, .LearnSource("https://example.com/hook"))
+            assert s.board.learn_source == "https://example.com/hook"
+
+            let _ = cutfac.core.create_learned(ws, cutfac.core.CreateLearnedInput {
+                id: "hook-study"
+                kind: "video"
+                title: "Hook Study"
+                source_url: "https://example.com/hook"
+            })?
+            let keep = s.selected_id()
+            refresh_studio(ws, mut s, keep)
+            assert s.learned.len() == 1
+            assert s.learned[0].title == "Hook Study"
+
+            on_board(ws, mut s, .ToggleNotes("hook-study"))
+            assert s.board.learn_notes_id == "hook-study"
+            assert s.board.learn_notes.contains("Hook Study")
+            on_board(ws, mut s, .ToggleNotes("hook-study"))
+            assert s.board.learn_notes_id == ""
+
+            on_board(ws, mut s, .AskForget("hook-study"))
+            assert s.board.forget_id == "hook-study"
+            on_board(ws, mut s, .CancelForget)
+            assert s.board.forget_id == ""
+            on_board(ws, mut s, .AskForget("hook-study"))
+            on_board(ws, mut s, .ConfirmForget("hook-study"))
+            assert s.board.forget_id == ""
+            assert s.learned.len() == 0
+            assert !(ws.exists("learned/hook-study/learned.yaml") ?? true)
+        }
+    }
+}
+
+test "language preference persists workspace-local across a reload" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let s = build_initial_state(ws)
+            assert !s.ko
+            on_board(ws, mut s, .SetLocale(true))
+            assert s.ko
+            let prefs = ws.read_text(".cutfac/preferences.yaml")?
+            assert prefs.contains("locale: ko")
+            assert prefs.contains("layout: gallery")
+
+            let reloaded = build_initial_state(ws)
+            assert reloaded.ko
+            let again = reloaded
+            on_board(ws, mut again, .SetLocale(false))
+            assert !again.ko
+            let prefs2 = ws.read_text(".cutfac/preferences.yaml")?
+            assert prefs2.contains("locale: en")
+
+            on_board(ws, mut again, .SetLayout("board"))
+            assert again.board.layout == "board"
+            let prefs3 = ws.read_text(".cutfac/preferences.yaml")?
+            assert prefs3.contains("layout: board")
+            let third = build_initial_state(ws)
+            assert third.board.layout == "board"
+        }
+    }
+}
+
+test "board gallery pages keep a reachable 9:16 cover and route nested status clicks to the last item" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let i: u64 = 0
+            while i < 25 {
+                let _ = cutfac.core.create_item(ws, "영상 모음 $i", "", "", "")?
+                i += 1
+            }
+            let s = build_initial_state(ws)
+            assert s.board.layout == "gallery"
+            assert s.board.gallery_page == 0
+            assert board_matching_indices(s).len() == 25
+            assert board_filtered_indices(s).len() == 24
+            let last_id = s.items[24].id.clone()
+            let first_id = s.items[0].id.clone()
+            on_board(ws, mut s, .SetLocale(true))
+            let scene = ui.Scene.open<StudioMsg>(2048, 575.0, 346.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_test_draw)
+            let root = ui.key("board-root")
+            let pager = root.child("gallery-pager").child("pager-btns")
+            board_click(ws, mut scene, mut s, pager.child("gallery-next"))
+            assert s.board.gallery_page == 1
+            assert board_filtered_indices(s).len() == 1
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_test_draw)
+            let gallery = root.child("gallery-scroll")
+            let card = gallery.child("grow-0").child("gcell-0").child("card-$last_id")
+            let cover = scene.rect_of(card.child("cover")) ?? ui.Rect.zero()
+            let viewport = scene.rect_of(gallery) ?? ui.Rect.zero()
+            assert cover.w >= 80.0 && cover.y >= viewport.y && cover.bottom() <= viewport.bottom()
+            assert cover.h / cover.w > 1.74 && cover.h / cover.w < 1.81
+            board_click(ws, mut scene, mut s, card.child("card-actions").child("move-btn"))
+            assert s.active_tab == .Board && s.board.status_menu_id == last_id
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_test_draw)
+            board_click(ws, mut scene, mut s, card.child("cover").child("status-menu").child("move-to-review"))
+            assert s.active_tab == .Board
+            assert cutfac.core.get_item(ws, last_id)?.status == "review"
+            assert cutfac.core.get_item(ws, first_id)?.status == "drafting"
+
+            // Moving past the last page is a no-op.
+            on_board(ws, mut s, .GalleryNext)
+            assert s.board.gallery_page == 1
+            on_board(ws, mut s, .GalleryPrev)
+            assert s.board.gallery_page == 0
+            on_board(ws, mut s, .GalleryPrev)
+            assert s.board.gallery_page == 0
+        }
+    }
+}

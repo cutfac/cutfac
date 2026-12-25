@@ -1,0 +1,1059 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// brief.md: front matter (purpose, platforms) kept beside the user's own words.
+
+/// What the videos are for. `own` leaves it to the body, in the user's words.
+pub fn brief_purposes() -> Vec<str> {
+    ["promote", "tips", "brand", "own"]
+}
+
+/// Where the videos go. Each sets the aspect ratios and lengths that fit.
+pub fn brief_platforms() -> Vec<str> {
+    ["tiktok", "shorts", "reels", "other"]
+}
+
+pub fn is_brief_purpose(value: str) -> bool {
+    value == "promote" || value == "tips" || value == "brand" || value == "own"
+}
+
+pub fn is_brief_platform(value: str) -> bool {
+    value == "tiktok" || value == "shorts" || value == "reels" || value == "other"
+}
+
+@derive(Eq, Show)
+pub struct Brief {
+    pub purpose: Option<str> = .None
+    pub platforms: Vec<str> = []
+    pub body: str = ""
+}
+
+/// A change to the brief: what it names is replaced, the rest kept. `None` leaves a field as it is.
+@derive(Eq, Show)
+pub struct BriefPatch {
+    pub purpose: Option<str> = .None
+    pub platforms: Option<Vec<str>> = .None
+    pub body: Option<str> = .None
+}
+
+/// The brief as the board edits it, with where it lives.
+@derive(Eq, Show, std.Json)
+pub struct BriefView {
+    pub path: str
+    pub exists: bool
+    pub purpose: Option<str> = .None
+    pub platforms: Vec<str> = []
+    pub body: str = ""
+}
+
+priv struct BriefFrontScan {
+    pub found: bool
+    pub yaml_text: str
+    pub rest: str
+}
+
+priv struct BriefYaml {
+    pub ok: bool
+    pub doc: yaml.Doc
+    pub root: Option<yaml.NodeId>
+}
+
+priv fn brief_is_fence_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 11 || b == 12
+}
+
+/// Match the closing fence as a line of its own: `---` plus optional trailing horizontal whitespace.
+priv fn brief_scan_front(text: str) -> BriefFrontScan {
+    let len = text.len()
+    if len < 4 || text.byte(0) != '-' || text.byte(1) != '-' || text.byte(2) != '-' {
+        return BriefFrontScan { found: false, yaml_text: "", rest: text.clone() }
+    }
+    let p: u64 = 3
+    if p < len && text.byte(p) == '\r' {
+        p += 1
+    }
+    if p >= len || text.byte(p) != '\n' {
+        return BriefFrontScan { found: false, yaml_text: "", rest: text.clone() }
+    }
+    p += 1
+    let content_start = p
+    let line_start = p
+    while line_start <= len {
+        let line_end = line_start
+        while line_end < len && text.byte(line_end) != '\n' {
+            line_end += 1
+        }
+        let trimmed_end = line_end
+        while trimmed_end > line_start && brief_is_fence_space(text.byte(trimmed_end - 1)) {
+            trimmed_end -= 1
+        }
+        let is_fence = trimmed_end - line_start == 3 &&
+            text.byte(line_start) == '-' &&
+            text.byte(line_start + 1) == '-' &&
+            text.byte(line_start + 2) == '-'
+        if is_fence {
+            let next = if line_end < len { line_end + 1 } else { line_end }
+            return BriefFrontScan {
+                found: true,
+                yaml_text: text[content_start..line_start].clone(),
+                rest: text[next..len].clone(),
+            }
+        }
+        if line_end >= len {
+            break
+        }
+        line_start = line_end + 1
+    }
+    BriefFrontScan { found: false, yaml_text: "", rest: text.clone() }
+}
+
+priv fn brief_parse_yaml(yaml_text: str) -> BriefYaml {
+    let doc = try {
+        yaml.Doc.parse_with(yaml_text, yaml.Options { allow_duplicate_keys: false, validate_aliases: true })?
+    } catch {
+        yaml.Error { .. } => return BriefYaml { ok: false, doc: yaml.Doc.new(), root: .None }
+    }
+    if doc.doc_count() > 1 {
+        return BriefYaml { ok: false, doc, root: .None }
+    }
+    let .Some(raw_root) = doc.doc_root(0) else {
+        return BriefYaml { ok: true, doc, root: .None }
+    }
+    let .Some(root) = doc.resolve(raw_root) else {
+        return BriefYaml { ok: false, doc: yaml.Doc.new(), root: .None }
+    }
+    match doc.kind(root) {
+        .Map => BriefYaml { ok: true, doc, root: .Some(root) }
+        .Scalar => {
+            if doc.is_null(root) && doc.tag(root).is_none() && doc.anchor(root).is_none() {
+                BriefYaml { ok: true, doc, root: .None }
+            } else {
+                BriefYaml { ok: false, doc: yaml.Doc.new(), root: .None }
+            }
+        }
+        _ => BriefYaml { ok: false, doc: yaml.Doc.new(), root: .None }
+    }
+}
+
+priv fn brief_front_broken(text: str) -> bool {
+    let scan = brief_scan_front(text)
+    if !scan.found {
+        return false
+    }
+    !brief_parse_yaml(scan.yaml_text).ok
+}
+
+priv fn brief_yaml_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            out.push_str("\\x")
+            out.push_byte(if hi < 10 { 48 + hi } else { 65 + (hi - 10) })
+            out.push_byte(if lo < 10 { 48 + lo } else { 65 + (lo - 10) })
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn brief_plain_safe(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    let b0 = raw.byte(0)
+    if b0 == ' ' || b0 == '\t' || b0 == 10 || b0 == 13 {
+        return false
+    }
+    if b0 == '-' || b0 == '?' || b0 == ':' || b0 == ',' || b0 == '[' || b0 == ']' ||
+        b0 == '{' || b0 == '}' || b0 == '#' || b0 == '&' || b0 == '*' || b0 == '!' ||
+        b0 == '|' || b0 == '>' || b0 == '\'' || b0 == '"' || b0 == '%' || b0 == '@' ||
+        b0 == '`' {
+        return false
+    }
+    if raw == "---" || raw == "..." {
+        return false
+    }
+    if raw.ends_with(":") {
+        return false
+    }
+    if raw.contains(": ") || raw.contains(" #") {
+        return false
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    let last = raw.byte(raw.len() - 1)
+    if last == ' ' || last == '\t' {
+        return false
+    }
+    true
+}
+
+priv fn brief_bytes_text(bs: [u8]) -> str {
+    std.text.from_utf8_lossy(bs)
+}
+
+priv fn brief_yaml_tag(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    match doc.tag(id) {
+        .Some(t) => .Some(brief_bytes_text(t))
+        .None => .None
+    }
+}
+
+priv fn brief_yaml_anchor(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    match doc.anchor(id) {
+        .Some(a) => .Some(brief_bytes_text(a))
+        .None => .None
+    }
+}
+
+priv fn brief_yaml_alias(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    match doc.alias_name(id) {
+        .Some(a) => .Some(brief_bytes_text(a))
+        .None => .None
+    }
+}
+
+priv fn brief_yaml_props(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    if brief_yaml_anchor(doc, id) is .Some(a) {
+        out.push_byte('&')
+        out.push_str(a)
+    }
+    if brief_yaml_tag(doc, id) is .Some(t) {
+        if !out.is_empty() {
+            out.push_byte(' ')
+        }
+        if t.starts_with("tag:yaml.org,2002:") {
+            out.push_str("!!")
+            out.push_str(t[18..t.len()].clone())
+        } else if t.starts_with("!") {
+            out.push_str(t)
+        } else {
+            out.push_str("!<")
+            out.push_str(t)
+            out.push_byte('>')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn brief_yaml_scalar_text(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let raw = doc.as_str(id) ?? ""
+    let style = doc.scalar_style(id)
+    let tag = brief_yaml_tag(doc, id)
+    if style == .Plain {
+        if tag is .Some(t) {
+            if t == "tag:yaml.org,2002:str" || raw.is_empty() || !brief_plain_safe(raw) {
+                return brief_yaml_quote(raw)
+            }
+            return raw.clone()
+        }
+        if doc.is_null(id) {
+            if raw.is_empty() {
+                return "null"
+            }
+            return raw.clone()
+        }
+        let typed = doc.as_bool(id) is .Some(_) || doc.as_i64(id) is .Some(_) ||
+            doc.as_u64(id) is .Some(_) || doc.as_f64(id) is .Some(_)
+        if typed || brief_plain_safe(raw) {
+            return raw.clone()
+        }
+        return brief_yaml_quote(raw)
+    }
+    brief_yaml_quote(raw)
+}
+
+priv fn brief_yaml_inline(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    match doc.kind(id) {
+        .Alias => {
+            let name = brief_yaml_alias(doc, id) ?? ""
+            "*$name"
+        }
+        .Scalar => {
+            let props = brief_yaml_props(doc, id)
+            let text = brief_yaml_scalar_text(doc, id)
+            if props.is_empty() { text } else { "$props $text" }
+        }
+        .Map => {
+            let props = brief_yaml_props(doc, id)
+            if doc.pair_count(id) == 0 {
+                if props.is_empty() { "{}" } else { "$props {}" }
+            } else {
+                props
+            }
+        }
+        .Seq => {
+            let props = brief_yaml_props(doc, id)
+            if doc.child_count(id) == 0 {
+                if props.is_empty() { "[]" } else { "$props []" }
+            } else {
+                props
+            }
+        }
+        _ => "null",
+    }
+}
+
+priv fn brief_yaml_push_indent(mut out: std.bytes.Bytes, indent: u64) {
+    let i: u64 = 0
+    while i < indent {
+        out.push_byte(' ')
+        i += 1
+    }
+}
+
+priv fn brief_yaml_write_value(
+    mut out: std.bytes.Bytes,
+    doc: yaml.Doc,
+    val_raw: yaml.NodeId,
+    indent: u64,
+) {
+    match doc.kind(val_raw) {
+        .Alias | .Scalar => {
+            out.push_byte(' ')
+            out.push_str(brief_yaml_inline(doc, val_raw))
+            out.push_byte('\n')
+        }
+        .Map => {
+            let props = brief_yaml_props(doc, val_raw)
+            if doc.pair_count(val_raw) == 0 {
+                out.push_byte(' ')
+                if !props.is_empty() {
+                    out.push_str(props)
+                    out.push_byte(' ')
+                }
+                out.push_str("{}\n")
+            } else {
+                if !props.is_empty() {
+                    out.push_byte(' ')
+                    out.push_str(props)
+                }
+                out.push_byte('\n')
+                brief_yaml_write_map_children(mut out, doc, val_raw, indent + 2)
+            }
+        }
+        .Seq => {
+            let props = brief_yaml_props(doc, val_raw)
+            if doc.child_count(val_raw) == 0 {
+                out.push_byte(' ')
+                if !props.is_empty() {
+                    out.push_str(props)
+                    out.push_byte(' ')
+                }
+                out.push_str("[]\n")
+            } else {
+                if !props.is_empty() {
+                    out.push_byte(' ')
+                    out.push_str(props)
+                }
+                out.push_byte('\n')
+                brief_yaml_write_seq_children(mut out, doc, val_raw, indent + 2)
+            }
+        }
+        _ => {
+            out.push_str(" null\n")
+        }
+    }
+}
+
+priv fn brief_yaml_write_pair(
+    mut out: std.bytes.Bytes,
+    doc: yaml.Doc,
+    key_raw: yaml.NodeId,
+    val_raw: yaml.NodeId,
+    indent: u64,
+) {
+    let key_kind = doc.kind(key_raw)
+    let simple_key = key_kind == .Scalar || key_kind == .Alias
+    if simple_key {
+        brief_yaml_push_indent(mut out, indent)
+        out.push_str(brief_yaml_inline(doc, key_raw))
+        if key_kind == .Alias {
+            out.push_byte(' ')
+        }
+        out.push_byte(':')
+        brief_yaml_write_value(mut out, doc, val_raw, indent)
+    } else {
+        brief_yaml_push_indent(mut out, indent)
+        out.push_byte('?')
+        let props = brief_yaml_props(doc, key_raw)
+        match key_kind {
+            .Map => {
+                if doc.pair_count(key_raw) == 0 {
+                    out.push_byte(' ')
+                    if !props.is_empty() {
+                        out.push_str(props)
+                        out.push_byte(' ')
+                    }
+                    out.push_str("{}\n")
+                } else {
+                    if !props.is_empty() {
+                        out.push_byte(' ')
+                        out.push_str(props)
+                    }
+                    out.push_byte('\n')
+                    brief_yaml_write_map_children(mut out, doc, key_raw, indent + 2)
+                }
+            }
+            .Seq => {
+                if doc.child_count(key_raw) == 0 {
+                    out.push_byte(' ')
+                    if !props.is_empty() {
+                        out.push_str(props)
+                        out.push_byte(' ')
+                    }
+                    out.push_str("[]\n")
+                } else {
+                    if !props.is_empty() {
+                        out.push_byte(' ')
+                        out.push_str(props)
+                    }
+                    out.push_byte('\n')
+                    brief_yaml_write_seq_children(mut out, doc, key_raw, indent + 2)
+                }
+            }
+            _ => {
+                out.push_str(" null\n")
+            }
+        }
+        brief_yaml_push_indent(mut out, indent)
+        out.push_byte(':')
+        brief_yaml_write_value(mut out, doc, val_raw, indent)
+    }
+}
+
+priv fn brief_yaml_write_map_children(
+    mut out: std.bytes.Bytes,
+    doc: yaml.Doc,
+    map_id: yaml.NodeId,
+    indent: u64,
+) {
+    let count = doc.pair_count(map_id)
+    let i: u64 = 0
+    while i < count {
+        let .Some(k) = doc.at(map_id, i * 2) else {
+            i += 1
+            continue
+        }
+        let .Some(v) = doc.at(map_id, i * 2 + 1) else {
+            brief_yaml_push_indent(mut out, indent)
+            out.push_str(brief_yaml_inline(doc, k))
+            out.push_str(": null\n")
+            i += 1
+            continue
+        }
+        brief_yaml_write_pair(mut out, doc, k, v, indent)
+        i += 1
+    }
+}
+
+priv fn brief_yaml_write_seq_children(
+    mut out: std.bytes.Bytes,
+    doc: yaml.Doc,
+    seq_id: yaml.NodeId,
+    indent: u64,
+) {
+    let count = doc.child_count(seq_id)
+    let i: u64 = 0
+    while i < count {
+        let .Some(item) = doc.at(seq_id, i) else {
+            i += 1
+            continue
+        }
+        let kind = doc.kind(item)
+        if kind == .Alias || kind == .Scalar {
+            brief_yaml_push_indent(mut out, indent)
+            out.push_str("- ")
+            out.push_str(brief_yaml_inline(doc, item))
+            out.push_byte('\n')
+        } else {
+            brief_yaml_push_indent(mut out, indent)
+            out.push_byte('-')
+            let props = brief_yaml_props(doc, item)
+            if kind == .Map {
+                if doc.pair_count(item) == 0 {
+                    out.push_byte(' ')
+                    if !props.is_empty() {
+                        out.push_str(props)
+                        out.push_byte(' ')
+                    }
+                    out.push_str("{}\n")
+                } else {
+                    if !props.is_empty() {
+                        out.push_byte(' ')
+                        out.push_str(props)
+                    }
+                    out.push_byte('\n')
+                    brief_yaml_write_map_children(mut out, doc, item, indent + 2)
+                }
+            } else if kind == .Seq {
+                if doc.child_count(item) == 0 {
+                    out.push_byte(' ')
+                    if !props.is_empty() {
+                        out.push_str(props)
+                        out.push_byte(' ')
+                    }
+                    out.push_str("[]\n")
+                } else {
+                    if !props.is_empty() {
+                        out.push_byte(' ')
+                        out.push_str(props)
+                    }
+                    out.push_byte('\n')
+                    brief_yaml_write_seq_children(mut out, doc, item, indent + 2)
+                }
+            } else {
+                out.push_str(" null\n")
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn brief_key_is_known(doc: yaml.Doc, key_raw: yaml.NodeId) -> bool {
+    let .Some(resolved) = doc.resolve(key_raw) else {
+        return false
+    }
+    if doc.kind(resolved) != .Scalar {
+        return false
+    }
+    let key = doc.as_str(resolved) ?? ""
+    key == "purpose" || key == "platforms"
+}
+
+// Removing an anchor can silently rebind a later alias to an earlier anchor of
+// the same name. Check the entire discarded subtree, not just its top node.
+priv fn brief_has_anchor(doc: yaml.Doc, node: yaml.NodeId) -> bool {
+    if doc.anchor(node).is_some() { return true }
+    let i: u64 = 0
+    while i < doc.child_count(node) {
+        let .Some(child) = doc.at(node, i) else { return true }
+        if brief_has_anchor(doc, child) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn brief_opt_str_same(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y
+            .None => false
+        }
+        .None => match b {
+            .Some(_) => false
+            .None => true
+        }
+    }
+}
+
+priv fn brief_yaml_nodes_equal(
+    a_doc: yaml.Doc,
+    a_id: yaml.NodeId,
+    b_doc: yaml.Doc,
+    b_id: yaml.NodeId,
+) -> bool {
+    let ka = a_doc.kind(a_id)
+    let kb = b_doc.kind(b_id)
+    if ka != kb {
+        return false
+    }
+    match ka {
+        .Alias => {
+            return brief_opt_str_same(brief_yaml_alias(a_doc, a_id), brief_yaml_alias(b_doc, b_id))
+        }
+        .Scalar => {
+            if !brief_opt_str_same(brief_yaml_tag(a_doc, a_id), brief_yaml_tag(b_doc, b_id)) {
+                return false
+            }
+            if !brief_opt_str_same(brief_yaml_anchor(a_doc, a_id), brief_yaml_anchor(b_doc, b_id)) {
+                return false
+            }
+            let tag = brief_yaml_tag(a_doc, a_id)
+            if tag is .Some(_) {
+                return (a_doc.as_str(a_id) ?? "") == (b_doc.as_str(b_id) ?? "")
+            }
+            if a_doc.is_null(a_id) != b_doc.is_null(b_id) {
+                return false
+            }
+            if a_doc.is_null(a_id) {
+                return true
+            }
+            if !brief_opt_str_same(
+                match a_doc.as_bool(a_id) { .Some(v) => .Some("$v".clone()), .None => .None },
+                match b_doc.as_bool(b_id) { .Some(v) => .Some("$v".clone()), .None => .None },
+            ) {
+                return false
+            }
+            let ai = a_doc.as_i64(a_id)
+            let bi = b_doc.as_i64(b_id)
+            match ai {
+                .Some(x) => match bi {
+                    .Some(y) => if x != y { return false }
+                    .None => return false
+                }
+                .None => if bi is .Some(_) { return false }
+            }
+            let au = a_doc.as_u64(a_id)
+            let bu = b_doc.as_u64(b_id)
+            match au {
+                .Some(x) => match bu {
+                    .Some(y) => if x != y { return false }
+                    .None => return false
+                }
+                .None => if bu is .Some(_) { return false }
+            }
+            let af = a_doc.as_f64(a_id)
+            let bf = b_doc.as_f64(b_id)
+            match af {
+                .Some(x) => match bf {
+                    .Some(y) => if x.to_bits() != y.to_bits() { return false }
+                    .None => return false
+                }
+                .None => if bf is .Some(_) { return false }
+            }
+            if ai.is_none() && au.is_none() && af.is_none() {
+                return (a_doc.as_str(a_id) ?? "") == (b_doc.as_str(b_id) ?? "")
+            }
+            true
+        }
+        .Map => {
+            if !brief_opt_str_same(brief_yaml_tag(a_doc, a_id), brief_yaml_tag(b_doc, b_id)) {
+                return false
+            }
+            if !brief_opt_str_same(brief_yaml_anchor(a_doc, a_id), brief_yaml_anchor(b_doc, b_id)) {
+                return false
+            }
+            let count = a_doc.pair_count(a_id)
+            if count != b_doc.pair_count(b_id) {
+                return false
+            }
+            let i: u64 = 0
+            while i < count {
+                let .Some(ak) = a_doc.at(a_id, i * 2) else { return false }
+                let .Some(av) = a_doc.at(a_id, i * 2 + 1) else { return false }
+                let .Some(bk) = b_doc.at(b_id, i * 2) else { return false }
+                let .Some(bv) = b_doc.at(b_id, i * 2 + 1) else { return false }
+                if !brief_yaml_nodes_equal(a_doc, ak, b_doc, bk) ||
+                    !brief_yaml_nodes_equal(a_doc, av, b_doc, bv) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        .Seq => {
+            if !brief_opt_str_same(brief_yaml_tag(a_doc, a_id), brief_yaml_tag(b_doc, b_id)) {
+                return false
+            }
+            if !brief_opt_str_same(brief_yaml_anchor(a_doc, a_id), brief_yaml_anchor(b_doc, b_id)) {
+                return false
+            }
+            let count = a_doc.child_count(a_id)
+            if count != b_doc.child_count(b_id) {
+                return false
+            }
+            let i: u64 = 0
+            while i < count {
+                let .Some(ai) = a_doc.at(a_id, i) else { return false }
+                let .Some(bi) = b_doc.at(b_id, i) else { return false }
+                if !brief_yaml_nodes_equal(a_doc, ai, b_doc, bi) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Compare the unknown front matter entries of `previous` and `formatted` semantically.
+priv fn brief_unknown_preserved(previous: str, formatted: str) -> bool {
+    let old_scan = brief_scan_front(previous)
+    if !old_scan.found {
+        return true
+    }
+    let old_y = brief_parse_yaml(old_scan.yaml_text)
+    if !old_y.ok {
+        return false
+    }
+    let .Some(old_root) = old_y.root else {
+        return true
+    }
+    if old_y.doc.tag(old_root).is_some() || old_y.doc.anchor(old_root).is_some() {
+        return false
+    }
+    let new_scan = brief_scan_front(formatted)
+    if !new_scan.found {
+        return false
+    }
+    let new_y = brief_parse_yaml(new_scan.yaml_text)
+    if !new_y.ok {
+        return false
+    }
+    let .Some(new_root) = new_y.root else {
+        return false
+    }
+    let old_pairs = old_y.doc.pair_count(old_root)
+    let new_pairs = new_y.doc.pair_count(new_root)
+    let old_i: u64 = 0
+    let new_i: u64 = 0
+    while old_i < old_pairs || new_i < new_pairs {
+        if old_i < old_pairs {
+            let .Some(ok) = old_y.doc.at(old_root, old_i * 2) else { return false }
+            if brief_key_is_known(old_y.doc, ok) {
+                let .Some(ov) = old_y.doc.at(old_root, old_i * 2 + 1) else { return false }
+                if old_y.doc.kind(ok) != .Scalar || old_y.doc.tag(ok).is_some() ||
+                    old_y.doc.anchor(ok).is_some() || brief_has_anchor(old_y.doc, ov) {
+                    return false
+                }
+                old_i += 1
+                continue
+            }
+        }
+        if new_i < new_pairs {
+            let .Some(nk) = new_y.doc.at(new_root, new_i * 2) else { return false }
+            if brief_key_is_known(new_y.doc, nk) {
+                new_i += 1
+                continue
+            }
+        }
+        if old_i >= old_pairs || new_i >= new_pairs {
+            return false
+        }
+        let .Some(ok) = old_y.doc.at(old_root, old_i * 2) else { return false }
+        let .Some(ov) = old_y.doc.at(old_root, old_i * 2 + 1) else { return false }
+        let .Some(nk) = new_y.doc.at(new_root, new_i * 2) else { return false }
+        let .Some(nv) = new_y.doc.at(new_root, new_i * 2 + 1) else { return false }
+        if !brief_yaml_nodes_equal(old_y.doc, ok, new_y.doc, nk) ||
+            !brief_yaml_nodes_equal(old_y.doc, ov, new_y.doc, nv) {
+            return false
+        }
+        old_i += 1
+        new_i += 1
+    }
+    true
+}
+
+/// Read brief.md's front matter leniently: unknown purpose or platform values are left out
+/// instead of failing the whole file.
+pub fn parse_brief(text: str) -> Brief {
+    let scan = brief_scan_front(text)
+    let purpose: Option<str> = .None
+    let platforms: Vec<str> = []
+    if scan.found {
+        let y = brief_parse_yaml(scan.yaml_text)
+        if y.ok {
+            if y.root is .Some(root) {
+                if y.doc.get(root, "purpose") is .Some(pnode) {
+                    if y.doc.resolve(pnode) is .Some(pr) {
+                        if y.doc.kind(pr) == .Scalar {
+                            if y.doc.as_str(pr) is .Some(pv) {
+                                if is_brief_purpose(pv) {
+                                    purpose = .Some(pv.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+                if y.doc.get(root, "platforms") is .Some(pnode) {
+                    if y.doc.resolve(pnode) is .Some(pr) {
+                        if y.doc.kind(pr) == .Seq {
+                            let count = y.doc.child_count(pr)
+                            let i: u64 = 0
+                            while i < count {
+                                if y.doc.at(pr, i) is .Some(el) {
+                                    if y.doc.resolve(el) is .Some(er) {
+                                        if y.doc.kind(er) == .Scalar {
+                                            if y.doc.as_str(er) is .Some(ev) {
+                                                if is_brief_platform(ev) && !platforms.contains(ev) {
+                                                    platforms.push(ev.clone())
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                i += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Brief {
+        purpose,
+        platforms,
+        body: scan.rest.trim().clone(),
+    }
+}
+
+/// Leave the original intact if a rewrite would lose YAML metadata.
+pub fn format_brief(brief: Brief, previous: str) -> str {
+    let text = brief_render(brief, previous)
+    if brief_unknown_preserved(previous, text) { text } else { previous.clone() }
+}
+
+priv fn brief_render(brief: Brief, previous: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("---\n")
+    if brief.purpose is .Some(p) {
+        out.push_str("purpose: ")
+        out.push_str(p)
+        out.push_byte('\n')
+    }
+    out.push_str("platforms:")
+    if brief.platforms.is_empty() {
+        out.push_str(" []\n")
+    } else {
+        out.push_byte('\n')
+        let i: u64 = 0
+        while i < brief.platforms.len() {
+            out.push_str("  - ")
+            out.push_str(brief.platforms[i].clone())
+            out.push_byte('\n')
+            i += 1
+        }
+    }
+    let scan = brief_scan_front(previous)
+    if scan.found {
+        let y = brief_parse_yaml(scan.yaml_text)
+        if y.ok {
+            if y.root is .Some(root) {
+                let count = y.doc.pair_count(root)
+                let i: u64 = 0
+                while i < count {
+                    let key_node = y.doc.at(root, i * 2)
+                    let val_node = y.doc.at(root, i * 2 + 1)
+                    if key_node is .Some(k) {
+                        if !brief_key_is_known(y.doc, k) {
+                            if val_node is .Some(v) {
+                                brief_yaml_write_pair(mut out, y.doc, k, v, 0)
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    out.push_str("---\n")
+    let body = brief.body.trim()
+    if !body.is_empty() {
+        out.push_byte('\n')
+        out.push_str(body)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Old plain-content signature, retained for the board/MCP compatibility routes.
+pub fn read_brief(ws: Workspace) -> str needs { std.sys.Fs } {
+    ws.read_text(BRIEF_FILE) ?? ""
+}
+
+/// Old plain-content signature: write body as given and answer the absolute path.
+pub fn update_brief(ws: Workspace, body: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    ws.write_text(BRIEF_FILE, body)?
+    ws.resolve(BRIEF_FILE)?
+}
+
+/// The structured brief, or none before anyone wrote one.
+pub fn read_brief_doc(ws: Workspace) -> Option<Brief> needs { std.sys.Fs } fails { WorkspaceError } {
+    if !(ws.exists(BRIEF_FILE)?) {
+        return .None
+    }
+    let text = ws.read_text(BRIEF_FILE)?
+    .Some(parse_brief(text))
+}
+
+/// The board view of the brief: path, existence, purpose, platforms and body.
+pub fn read_brief_view(ws: Workspace) -> BriefView needs { std.sys.Fs } fails { WorkspaceError } {
+    let path = ws.resolve(BRIEF_FILE)?
+    if !(ws.exists(BRIEF_FILE)?) {
+        return BriefView { path, exists: false, purpose: .None, platforms: [], body: "" }
+    }
+    let text = ws.read_text(BRIEF_FILE)?
+    let brief = parse_brief(text)
+    BriefView {
+        path,
+        exists: true,
+        purpose: brief.purpose,
+        platforms: brief.platforms,
+        body: brief.body,
+    }
+}
+
+/// The revision token of the brief's current bytes, or SHA-256 of empty text when absent.
+pub fn brief_revision(ws: Workspace) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let raw = if ws.exists(BRIEF_FILE)? { ws.read_text(BRIEF_FILE)? } else { "" }
+    text_revision(raw)
+}
+
+/// Checked plain-body write: the brief must still have the revision the caller read.
+pub fn update_brief_checked(
+    ws: Workspace,
+    body: str,
+    expected_rev: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let previous = if ws.exists(BRIEF_FILE)? { ws.read_text(BRIEF_FILE)? } else { "" }
+    let actual = text_revision(previous.clone())
+    if expected_rev != actual {
+        fail .InvalidConfig {
+            message: "STALE_REVISION:brief:$actual The brief changed since it was read. Read it again and retry.",
+        }
+    }
+    ws.write_text(BRIEF_FILE, body)?
+    ws.resolve(BRIEF_FILE)?
+}
+
+priv fn brief_apply_patch(
+    ws: Workspace,
+    patch: BriefPatch,
+    expected: Option<str>,
+) -> Brief needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let previous = if ws.exists(BRIEF_FILE)? { ws.read_text(BRIEF_FILE)? } else { "" }
+    if expected is .Some(exp) {
+        let actual = text_revision(previous.clone())
+        if exp != actual {
+            fail .InvalidConfig {
+                message: "STALE_REVISION:brief:$actual The brief changed since it was read. Read it again and retry.",
+            }
+        }
+    }
+    if brief_front_broken(previous.clone()) {
+        fail .InvalidConfig {
+            message: "brief.md has front matter that isn't YAML. Fix it, then update the brief again.",
+        }
+    }
+    let current = parse_brief(previous.clone())
+    let next_purpose: Option<str> = if patch.purpose is .Some(p) {
+        if !is_brief_purpose(p) {
+            fail .InvalidConfig { message: "Unknown brief purpose: $p" }
+        }
+        .Some(p.clone())
+    } else {
+        current.purpose
+    }
+    let next_platforms: Vec<str> = if patch.platforms is .Some(raw_platforms) {
+        let cleaned: Vec<str> = []
+        let i: u64 = 0
+        while i < raw_platforms.len() {
+            let value = raw_platforms[i].clone()
+            if !is_brief_platform(value) {
+                fail .InvalidConfig { message: "Unknown brief platform: $value" }
+            }
+            if !cleaned.contains(value) {
+                cleaned.push(value)
+            }
+            i += 1
+        }
+        cleaned
+    } else {
+        current.platforms
+    }
+    let next_body = if patch.body is .Some(b) { b.clone() } else { current.body }
+    let next = Brief {
+        purpose: next_purpose,
+        platforms: next_platforms,
+        body: next_body,
+    }
+    let text = brief_render(next.clone(), previous.clone())
+    if !brief_unknown_preserved(previous, text.clone()) {
+        fail .InvalidConfig {
+            message: "brief.md front matter contains YAML metadata that can't be preserved safely; edit the file directly instead.",
+        }
+    }
+    ws.write_text(BRIEF_FILE, text)?
+    next
+}
+
+/// Change only what the patch names, preserving unknown front matter keys.
+pub fn patch_brief(ws: Workspace, patch: BriefPatch) -> Brief needs { std.sys.Fs } fails { WorkspaceError } {
+    brief_apply_patch(ws, patch, .None)?
+}
+
+/// Checked patch: fails without writing when the brief bytes changed since `expected_rev`.
+pub fn patch_brief_checked(
+    ws: Workspace,
+    patch: BriefPatch,
+    expected_rev: str,
+) -> Brief needs { std.sys.Fs } fails { WorkspaceError } {
+    brief_apply_patch(ws, patch, .Some(expected_rev.clone()))?
+}
+
+/// The brief as an agent reads it in a prompt: one line each for purpose and platforms.
+pub fn brief_lines(brief: Brief) -> Vec<str> {
+    let lines: Vec<str> = []
+    if brief.purpose is .Some(p) {
+        match p {
+            "promote" => lines.push("The videos promote the user's own product or service.")
+            "tips" => lines.push("The videos share information and tips.")
+            "brand" => lines.push("The videos build the user's personal brand.")
+            "own" => lines.push("The user says what the videos are for in their own words.")
+            _ => {}
+        }
+    }
+    if !brief.platforms.is_empty() {
+        let names: Vec<str> = []
+        let i: u64 = 0
+        while i < brief.platforms.len() {
+            let platform = brief.platforms[i].clone()
+            match platform {
+                "tiktok" => names.push("TikTok")
+                "shorts" => names.push("YouTube Shorts")
+                "reels" => names.push("Instagram Reels")
+                "other" => names.push("elsewhere, as the user's own words say")
+                _ => {}
+            }
+            i += 1
+        }
+        if !names.is_empty() {
+            let joined = std.text.join(names, ", ")
+            lines.push("They go on $joined.")
+        }
+    }
+    lines
+}
+
+/// What an agent should know when the brief is missing: work doesn't block, but ask when it matters.
+pub fn brief_notices(brief: Option<Brief>, path: str) -> Vec<str> {
+    if brief is .Some(_) {
+        return []
+    }
+    [
+        "$path doesn't exist yet, so nothing says what this workspace's videos are for or where they go. When a task depends on that, ask the user, save the answer with update_brief, and go on.".clone(),
+    ]
+}

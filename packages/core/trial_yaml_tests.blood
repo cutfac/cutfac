@@ -1,0 +1,191 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// Operator-written YAML is validated and never collapsed into success or a fresh ticket
+
+test "trial rejects malformed manifests and tampered tickets as storage errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let key_a = tr_access_a()
+        let key_b = tr_access_b()
+        let root_a = "orders/${tr_sha_hex(key_a)}"
+        let root_b = "orders/${tr_sha_hex(key_b)}"
+        let order = tr_test_order()
+        trial_submit(ws, key_a, order)?
+        let request_path = "$root_a/request.yaml"
+        let original = ws.read_text(request_path)?
+        let v1 = "$root_a/v1"
+        ws.mkdir(v1)?
+        ws.write_text("$v1/final.jpg", "ok")?
+
+        let bad_manifests: Vec<str> = [
+            "files: [final.jpg\ncaption: Finished\n",
+            "files: [final.jpg]\n",
+            "files: [../secret.jpg]\ncaption: x\n",
+            "files: [final]\ncaption: x\n",
+            "files: []\ncaption: x\n",
+            "files: [final.jpg]\ncaption: \"\"\n",
+            "files: [final.jpg]\ncaption: 123\n",
+            "files: [final.jpg]\ncaption: 0xFFFFFFFFFFFFFFFF\n",
+            "files: [final.jpg]\ncaption: 18446744073709551616\n",
+            "files: [final.jpg]\ncaption: .inf\n",
+            "files: [final.jpg]\ncaption: 1e999\n",
+            "files: [final.jpg]\ncaption: !!int \"999999999999999999999999\"\n",
+            "files: [final.jpg]\ncaption: !!int \"123\"\n",
+            "files: [final.jpg]\ncaption: !!bool \"true\"\n",
+            "files: final.jpg\ncaption: x\n",
+            "files: [final.jpg]\nfiles: [final.jpg]\ncaption: x\n",
+            "files: [1]\ncaption: x\n",
+            "files: [final.jpg]\ncaption: [x]\n",
+            "files: [final.jpg]\ncaption: null\n",
+            "- not\n- a\n- map\n",
+        ]
+        let mi: u64 = 0
+        while mi < bad_manifests.len() {
+            ws.write_text("$v1/ready.yaml", bad_manifests[mi].clone())?
+            assert tr_status_err(ws, key_a) == .Some(.Storage)
+            mi += 1
+        }
+
+        let thirteen = std.bytes.Bytes.with_capacity(160)
+        thirteen.push_str("files: [")
+        let fi: u64 = 0
+        while fi < 13 {
+            if fi > 0 { thirteen.push_str(", ") }
+            thirteen.push_str("file$fi.jpg")
+            fi += 1
+        }
+        thirteen.push_str("]\ncaption: x\n")
+        ws.write_text("$v1/ready.yaml", thirteen.to_str() ?? "")?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+
+        let too_long = std.bytes.Bytes.with_capacity(5100)
+        too_long.push_str("files: [final.jpg]\ncaption: \"")
+        too_long.push_str(tr_repeat("c", 5001))
+        too_long.push_str("\"\n")
+        ws.write_text("$v1/ready.yaml", too_long.to_str() ?? "")?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+
+        // UTF-16 caption bound: 2500 emoji are 5000 code units (valid), 2501 overflow.
+        let cap_ok = "files: [final.jpg]\ncaption: \"${tr_repeat("😀", 2500)}\"\n"
+        ws.write_text("$v1/ready.yaml", cap_ok)?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+        let cap_bad = "files: [final.jpg]\ncaption: \"${tr_repeat("😀", 2501)}\"\n"
+        ws.write_text("$v1/ready.yaml", cap_bad)?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+
+        // Extra delivery metadata is readable, and quoted numeric strings stay strings.
+        ws.write_text("$v1/ready.yaml", "files: [final.jpg]\ncaption: Finished\noperator: \"me\"\n")?
+        let extra_manifest = trial_status(ws, key_a)?
+        assert extra_manifest.deliveries.len() == 1
+        assert extra_manifest.deliveries[0].caption == "Finished"
+        ws.write_text("$v1/ready.yaml", "files: [final.jpg]\ncaption: \"123\"\n")?
+        assert trial_status(ws, key_a)?.deliveries[0].caption == "123"
+        ws.write_text("$v1/ready.yaml", "files: [final.jpg]\ncaption: \"0xFFFFFFFFFFFFFFFF\"\n")?
+        assert trial_status(ws, key_a)?.deliveries[0].caption == "0xFFFFFFFFFFFFFFFF"
+        ws.write_text("$v1/ready.yaml", "files: [final.jpg]\ncaption: !!str 123\n")?
+        assert trial_status(ws, key_a)?.deliveries[0].caption == "123"
+        ws.write_text("$v1/ready.yaml", "files: [final.jpg]\ncaption: !!str 0xFFFFFFFFFFFFFFFF\n")?
+        assert trial_status(ws, key_a)?.deliveries[0].caption == "0xFFFFFFFFFFFFFFFF"
+        ws.write_text("$v1/ready.yaml", "files: [final.jpg]\ncaption: Finished\n")?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+
+        // A tampered request.yaml fails closed for status, submit, and file lookup.
+        let bad_tickets: Vec<str> = [
+            "order: [unterminated\n",
+            "- not\n- a\n- map\n",
+            "created: \"$TR_ISO_LATER\"\nchanges: []\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\ncreated: \"$TR_ISO_LATER\"\nchanges: []\n",
+            "order:\n  product: \"http://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges: []\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"Teaser\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges: []\n",
+            "order:\n  product: \"https://example.org\"\n  audience: 123\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges: []\n",
+            "order:\n  product: \"https://example.org\"\n  audience: 0xFFFFFFFFFFFFFFFF\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges: []\n",
+            "order:\n  product: \"https://example.org\"\n  audience: !!int \"999999999999999999999999\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges: []\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: !!bool \"true\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges: []\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: 18446744073709551616\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges: []\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: 123\nchanges: []\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges: []\ncreated: \"$TR_ISO_LATER\"\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges: x\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges:\n  - round: 2\n    message: \"x\"\n    created: \"$TR_ISO_LATER\"\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges:\n  - round: 0\n    message: \"x\"\n    created: \"$TR_ISO_LATER\"\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges:\n  - round: 1\n    message: \"   \"\n    created: \"$TR_ISO_LATER\"\n",
+            "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"$TR_ISO_LATER\"\nchanges:\n  - round: 1\n    message: \"x\"\n    created: 123\n",
+        ]
+        let bi: u64 = 0
+        while bi < bad_tickets.len() {
+            ws.write_text(request_path, bad_tickets[bi])?
+            assert tr_status_err(ws, key_a) == .Some(.Storage)
+            assert tr_file_try(ws, key_a, 1, "final.jpg").1 == .Some(.Storage)
+            assert tr_submit_err(ws, key_a, order) == .Some(.Storage)
+            assert tr_revise_err(ws, key_a, TrialRevision { round: 1, message: "retry" }) == .Some(.Storage)
+            bi += 1
+        }
+
+        // Restoring the original ticket restores service; an unquoted ISO date is a valid string.
+        ws.write_text(request_path, original)?
+        assert trial_status(ws, key_a)?.deliveries.len() == 1
+        let unquoted = "order:\n  product: https://example.org\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: Instagram\ncreated: 2026-12-25T04:15:00Z\nchanges: []\n"
+        ws.write_text(request_path, unquoted)?
+        let restored = trial_status(ws, key_a)?
+        assert restored.created == "2026-12-25T04:15:00Z"
+        assert restored.deliveries.len() == 1
+
+        // Legacy string timestamps and quoted numeric strings remain readable; revision keeps them.
+        let legacy = "order:\n  product: https://example.org\n  audience: !!str 123\n  notes: !!str 0xFFFFFFFFFFFFFFFF\n  style: \"전후 비교\"\n  channel: Instagram\ncreated: yesterday\nchanges:\n  - round: 1\n    message: legacy note\n    created: soon\n"
+        ws.write_text(request_path, legacy)?
+        let legacy_status = trial_status(ws, key_a)?
+        assert legacy_status.created == "yesterday"
+        assert legacy_status.order.audience == "123"
+        assert legacy_status.order.notes == "0xFFFFFFFFFFFFFFFF"
+        assert legacy_status.changes.len() == 1
+        assert legacy_status.changes[0].created == "soon"
+        assert legacy_status.deliveries.len() == 1
+        ws.write_text("$root_a/v2/ready.yaml", "files: [second.jpg]\ncaption: Second\n")?
+        ws.write_text("$root_a/v2/second.jpg", "second")?
+        assert trial_status(ws, key_a)?.deliveries.len() == 2
+        trial_revise(ws, key_a, TrialRevision { round: 2, message: "continue" })?
+        let legacy_revised = trial_status(ws, key_a)?
+        assert legacy_revised.created == "yesterday"
+        assert legacy_revised.changes.len() == 2
+        assert legacy_revised.changes[0].created == "soon"
+        assert legacy_revised.changes[1].created == TR_ISO_ZERO
+        assert legacy_revised.deliveries.len() == 2
+
+        // Extra operator metadata is readable and idempotent, but a rewrite fails closed without
+        // discarding it or precreating the next round directory.
+        let extra_order = tr_order_with_product("https://example.org")
+        trial_submit(ws, key_b, extra_order)?
+        let path_b = "$root_b/request.yaml"
+        let extra_order_ticket = "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\n  priority: 3\ncreated: \"legacy timestamp\"\nchanges: []\noperator: keep-me\n"
+        ws.write_text(path_b, extra_order_ticket)?
+        ws.write_text("$root_b/v1/final.jpg", "ok")?
+        ws.write_text("$root_b/v1/ready.yaml", "files: [final.jpg]\ncaption: Finished\n")?
+        let extra_status = trial_status(ws, key_b)?
+        assert extra_status.order.channel == "Instagram"
+        assert extra_status.created == "legacy timestamp"
+        assert extra_status.deliveries.len() == 1
+        let before_extra = ws.read_text(path_b)?
+        trial_submit(ws, key_b, extra_order)?
+        assert ws.read_text(path_b)? == before_extra
+        assert tr_revise_err(ws, key_b, TrialRevision { round: 1, message: "rewrite" }) == .Some(.Storage)
+        assert ws.read_text(path_b)? == before_extra
+        assert !ws.exists("$root_b/v2")?
+
+        let extra_change_ticket = "order:\n  product: \"https://example.org\"\n  audience: \"\"\n  notes: \"\"\n  style: \"전후 비교\"\n  channel: \"Instagram\"\ncreated: \"legacy timestamp\"\nchanges:\n  - round: 1\n    message: old\n    created: soon\n    reviewer: kim\n"
+        ws.write_text("$root_b/v2/ready.yaml", "files: [second.jpg]\ncaption: Second\n")?
+        ws.write_text("$root_b/v2/second.jpg", "second")?
+        ws.write_text(path_b, extra_change_ticket)?
+        assert trial_status(ws, key_b)?.deliveries.len() == 2
+        let before_change_extra = ws.read_text(path_b)?
+        assert tr_revise_err(ws, key_b, TrialRevision { round: 2, message: "rewrite" }) == .Some(.Storage)
+        assert ws.read_text(path_b)? == before_change_extra
+        assert !ws.exists("$root_b/v3")?
+
+        ws.write_text(request_path, original)?
+        ws.remove_file(request_path)?
+        ws.mkdir(request_path)?
+        assert tr_status_err(ws, key_a) == .Some(.Storage)
+        assert tr_submit_err(ws, key_a, order) == .Some(.Storage)
+    }
+}

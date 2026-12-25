@@ -1,0 +1,770 @@
+namespace cutfac.mcp
+
+/// The board run this MCP server acts for: { item, request, run }.
+@derive(Eq, Show)
+pub struct RunToken {
+    pub item: str
+    pub request: str
+    pub run: str
+}
+
+priv fn guard_has_nul(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn guard_item_id_safe(item: str) -> bool {
+    if item.trim().is_empty() {
+        return false
+    }
+    if item.starts_with("/") || item.ends_with("/") {
+        return false
+    }
+    if item.contains("\\") || guard_has_nul(item) {
+        return false
+    }
+    let parts = item.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg == ".." {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Canonical import subject: `import-` followed by exactly eight lowercase hex digits.
+priv fn guard_is_import_subject(item: str) -> bool {
+    if item.len() != 15 || !item.starts_with("import-") {
+        return false
+    }
+    let i: u64 = 0
+    while i < 8 {
+        let b = item.byte(7 + i)
+        let hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !hex {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parse and validate a board run token JSON string. Only a well-formed token whose ids are
+/// canonical (no leading/trailing whitespace) and stay inside the workspace is accepted; trailing
+/// JSON and duplicate keys are rejected. Canonical import subjects (`import-<8 lowercase hex>`)
+/// carry an empty request; every other subject needs a non-empty request.
+pub fn parse_run_token(raw: str) -> Option<RunToken> {
+    let check = std.json.Cursor.new(raw)
+    try { check.skip_value()? } catch { std.json.Bad { .. } => return .None }
+    if !check.at_end() {
+        return .None
+    }
+    let dup_scan = std.json.Cursor.new(raw)
+    if guard_cursor_duplicate_keys(dup_scan) {
+        return .None
+    }
+    let c = std.json.Cursor.new(raw)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Object {
+        return .None
+    }
+    let item_opt = try { c.opt_str("item")? } catch { std.json.Bad { .. } => return .None }
+    let request_opt = try { c.opt_str("request")? } catch { std.json.Bad { .. } => return .None }
+    let run_opt = try { c.opt_str("run")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(item) = item_opt else { return .None }
+    let .Some(request) = request_opt else { return .None }
+    let .Some(run) = run_opt else { return .None }
+    if !guard_item_id_safe(item) || run.trim().is_empty() {
+        return .None
+    }
+    if item != item.trim() || request != request.trim() || run != run.trim() {
+        return .None
+    }
+    let import_subject = guard_is_import_subject(item)
+    if import_subject {
+        if !request.is_empty() {
+            return .None
+        }
+    } else if request.is_empty() {
+        return .None
+    }
+    .Some(RunToken { item, request, run })
+}
+
+pub fn valid_run_json(raw: str) -> bool {
+    parse_run_token(raw).is_some()
+}
+
+priv fn guard_ws_message(err: cutfac.core.WorkspaceError) -> str {
+    match err {
+        .NotFound { message } => message.clone()
+        .PathEscape { path } => "Path escapes workspace root: $path"
+        .InvalidConfig { message } => message.clone()
+        .Io { message } => message.clone()
+    }
+}
+
+priv fn guard_args_object(args_json: str) -> Option<std.json.Cursor> {
+    let c = std.json.Cursor.new(args_json)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Object {
+        return .None
+    }
+    .Some(c)
+}
+
+/// True when the object has duplicate keys or cannot be scanned. Duplicate keys could make the
+/// guard and a handler read different ids/feedbackIds from the same JSON object.
+priv fn guard_cursor_duplicate_keys(c: std.json.Cursor) -> bool {
+    let it = c
+    let seen: Vec<str> = []
+    loop {
+        let f_opt = try { it.next_field()? } catch {
+            std.json.Bad { .. } => return true
+        }
+        let .Some(f) = f_opt else { break }
+        let key = try { f.key_str()? } catch {
+            std.json.Bad { .. } => return true
+        }
+        if seen.contains(key.clone()) {
+            return true
+        }
+        seen.push(key.clone())
+    }
+    false
+}
+
+priv fn guard_nested_object_raw(c: std.json.Cursor, key: str) -> Option<str> {
+    let f = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(fc) = f else { return .None }
+    let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k != .Object {
+        return .None
+    }
+    let bytes = try { fc.raw()? } catch { std.json.Bad { .. } => return .None }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn guard_arg_str(c: std.json.Cursor, key: str) -> str {
+    let f = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return "" }
+    let .Some(fc) = f else { return "" }
+    let k = try { fc.kind()? } catch { std.json.Bad { .. } => return "" }
+    if k != .Str {
+        return ""
+    }
+    let raw = try { fc.as_str()? } catch { std.json.Bad { .. } => "" }
+    raw.trim().clone()
+}
+
+priv fn guard_raw_arg_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let f = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(fc) = f else { return .None }
+    let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k != .Str {
+        return .None
+    }
+    try { .Some(fc.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn guard_has_noncanonical_id_ws(c: std.json.Cursor) -> bool {
+    if guard_raw_arg_str(c, "id") is .Some(v) {
+        if v != v.trim() {
+            return true
+        }
+    }
+    if guard_raw_arg_str(c, "item") is .Some(v) {
+        if v != v.trim() {
+            return true
+        }
+    }
+    if guard_raw_arg_str(c, "feedbackId") is .Some(v) {
+        if v != v.trim() {
+            return true
+        }
+    }
+    if guard_raw_arg_str(c, "feedback_id") is .Some(v) {
+        if v != v.trim() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn guard_object_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let f = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(fc) = f else { return .None }
+    let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k != .Object {
+        return .None
+    }
+    .Some(fc)
+}
+
+priv fn guard_field_nonnull(c: std.json.Cursor, key: str) -> bool {
+    let f = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return false }
+    let .Some(fc) = f else { return false }
+    let k = try { fc.kind()? } catch { std.json.Bad { .. } => return false }
+    k != .Null
+}
+
+pub fn guard_item_from_args(args_json: str) -> str {
+    let .Some(c) = guard_args_object(args_json) else { return "" }
+    let id = guard_arg_str(c, "id")
+    if !id.is_empty() {
+        return id
+    }
+    guard_arg_str(c, "item")
+}
+
+/// Item id for a tool. save_format's `id` names a format, not an item.
+pub fn guard_item_for_tool(name: str, args_json: str) -> str {
+    if name == "save_format" {
+        return ""
+    }
+    guard_item_from_args(args_json)
+}
+
+priv fn guard_cursor_feedback_values(c: std.json.Cursor, mut out: Vec<str>) {
+    let top = guard_arg_str(c, "feedbackId")
+    if !top.is_empty() && !out.contains(top.clone()) {
+        out.push(top)
+    }
+    let top2 = guard_arg_str(c, "feedback_id")
+    if !top2.is_empty() && !out.contains(top2.clone()) {
+        out.push(top2)
+    }
+    if guard_object_field(c, "command") is .Some(cmd) {
+        let cf = guard_arg_str(cmd, "feedbackId")
+        if !cf.is_empty() && !out.contains(cf.clone()) {
+            out.push(cf)
+        }
+        let cf2 = guard_arg_str(cmd, "feedback_id")
+        if !cf2.is_empty() && !out.contains(cf2.clone()) {
+            out.push(cf2)
+        }
+    }
+    if guard_object_field(c, "patch") is .Some(patch) {
+        let pf = guard_arg_str(patch, "feedbackId")
+        if !pf.is_empty() && !out.contains(pf.clone()) {
+            out.push(pf)
+        }
+        let pf2 = guard_arg_str(patch, "feedback_id")
+        if !pf2.is_empty() && !out.contains(pf2.clone()) {
+            out.push(pf2)
+        }
+    }
+}
+
+pub fn guard_feedback_from_args(args_json: str) -> str {
+    let .Some(c) = guard_args_object(args_json) else { return "" }
+    let vals: Vec<str> = []
+    guard_cursor_feedback_values(c, mut vals)
+    if vals.len() > 0 {
+        return vals[0].clone()
+    }
+    ""
+}
+
+/// Refuse ambiguous requests where two item ids or two feedback ids disagree, or where duplicate
+/// keys could desynchronize the guard from the handler.
+pub fn guard_conflict_error(args_json: str) -> Option<str> {
+    let .Some(c) = guard_args_object(args_json) else { return .None }
+    if guard_cursor_duplicate_keys(std.json.Cursor.new(args_json)) {
+        return .Some("Duplicate keys in tool arguments; refusing this change.")
+    }
+    if guard_nested_object_raw(c, "command") is .Some(cmd_raw) {
+        if guard_cursor_duplicate_keys(std.json.Cursor.new(cmd_raw.clone())) {
+            return .Some("Duplicate keys in tool arguments; refusing this change.")
+        }
+        if guard_has_noncanonical_id_ws(std.json.Cursor.new(cmd_raw)) {
+            return .Some("Item and feedback ids must not have leading or trailing whitespace; refusing this change.")
+        }
+    }
+    if guard_nested_object_raw(c, "patch") is .Some(patch_raw) {
+        if guard_cursor_duplicate_keys(std.json.Cursor.new(patch_raw.clone())) {
+            return .Some("Duplicate keys in tool arguments; refusing this change.")
+        }
+        if guard_has_noncanonical_id_ws(std.json.Cursor.new(patch_raw)) {
+            return .Some("Item and feedback ids must not have leading or trailing whitespace; refusing this change.")
+        }
+    }
+    if guard_has_noncanonical_id_ws(c) {
+        return .Some("Item and feedback ids must not have leading or trailing whitespace; refusing this change.")
+    }
+    let id = guard_arg_str(c, "id")
+    let item = guard_arg_str(c, "item")
+    if !id.is_empty() && !item.is_empty() && id != item {
+        return .Some("Conflicting item ids in arguments; refusing this change.")
+    }
+    let vals: Vec<str> = []
+    guard_cursor_feedback_values(c, mut vals)
+    let i: u64 = 1
+    while i < vals.len() {
+        if vals[i] != vals[0] {
+            return .Some("Conflicting feedback ids in arguments; refusing this change.")
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether this call can change workspace state and therefore needs the run/consent guard.
+/// Read-only tools are filtered by ToolDef.readonly before this is consulted; compose with only
+/// `id`, and send_feedback_to_cutfac, do not write local workspace state.
+pub fn guard_is_mutation(name: str, args_json: str) -> bool {
+    if name == "compose" {
+        let .Some(c) = guard_args_object(args_json) else { return false }
+        return guard_field_nonnull(c, "film") || guard_field_nonnull(c, "patch") ||
+            guard_field_nonnull(c, "command") || guard_field_nonnull(c, "composition")
+    }
+    if name == FEEDBACK_TOOL_NAME {
+        return false
+    }
+    true
+}
+
+pub fn guard_error_message(err: cutfac.core.WorkspaceError) -> str {
+    let message = guard_ws_message(err)
+    if message.is_empty() {
+        "This change was refused by the board run guard."
+    } else {
+        message
+    }
+}
+
+pub fn guard_token_error(run_json: str) -> Option<str> {
+    if run_json.is_empty() {
+        return .None
+    }
+    match parse_run_token(run_json) {
+        .Some(_) => .None
+        .None => .Some("Invalid run token; this change was not saved."),
+    }
+}
+
+/// Short mutations that can hold the run-registry fence across the domain write: no spawning,
+/// rendering, network or nested run API calls happen inside them. Long operations only preflight.
+pub fn guard_needs_fence(name: str, args_json: str) -> bool {
+    match name {
+        "update_item" | "create_item" | "resolve_feedback" | "save_variant" | "update_brief" |
+        "save_format" | "compose" => guard_is_mutation(name, args_json),
+        _ => false,
+    }
+}
+
+pub fn guard_target_item(name: str, run_json: str, args_json: str) -> str {
+    let item = guard_item_for_tool(name, args_json)
+    if !item.is_empty() {
+        return item
+    }
+    if !run_json.is_empty() {
+        if parse_run_token(run_json) is .Some(token) {
+            return token.item
+        }
+    }
+    ""
+}
+
+pub fn guard_target_run_id(run_json: str) -> str {
+    if run_json.is_empty() {
+        return ""
+    }
+    match parse_run_token(run_json) {
+        .Some(token) => token.run
+        .None => "",
+    }
+}
+
+pub fn guard_token_request(run_json: str) -> str {
+    if run_json.is_empty() {
+        return ""
+    }
+    match parse_run_token(run_json) {
+        .Some(token) => token.request
+        .None => "",
+    }
+}
+
+/// Stale or wrong-owner run tokens get the original board-run-ended message without leaking run
+/// or request ids. Standalone (tokenless) failures keep the core ownership message.
+pub fn guard_token_failure_message(err: cutfac.core.WorkspaceError, has_token: bool) -> str {
+    if !has_token {
+        return guard_error_message(err)
+    }
+    let message = guard_ws_message(err)
+    if message.contains("Read-only run") {
+        return "This run is read-only, so Cutfac did not save this change. End your reply without retrying."
+    }
+    ENDED_RUN_MESSAGE.clone()
+}
+
+/// Verify a parsed run token against a raw RunStore snapshot (read with run_load under the caller's
+/// coordination; this function never acquires a run lock). Checks the whole tuple, strict running
+/// status, active ownership, canonical import provenance via agent_is_import(stored.input), and
+/// persisted ordinary-feedback consent (missing feedback fails closed).
+priv fn guard_verify_token_record(
+    ws: cutfac.core.Workspace,
+    store: cutfac.core.RunStore,
+    token: RunToken,
+) -> Option<str> needs { std.sys.Fs } {
+    let .Some(ii) = cutfac.core.run_find_item(store.clone(), token.item.clone()) else {
+        return .Some(ENDED_RUN_MESSAGE.clone())
+    }
+    let item_state = store.items[ii].clone()
+    let .Some(ri) = cutfac.core.run_find_run(item_state.clone(), token.run.clone()) else {
+        return .Some(ENDED_RUN_MESSAGE.clone())
+    }
+    let rec = item_state.runs[ri].clone()
+    let stored_run = rec.run.clone()
+    let stored_input = rec.input.clone()
+    if stored_run.id != token.run || stored_run.item != token.item ||
+        stored_input.item != token.item {
+        return .Some(ENDED_RUN_MESSAGE.clone())
+    }
+    if stored_run.feedback != token.request || stored_input.feedback != token.request {
+        return .Some(ENDED_RUN_MESSAGE.clone())
+    }
+    if stored_run.status != "running" {
+        return .Some(ENDED_RUN_MESSAGE.clone())
+    }
+    if rec.canceled || item_state.active != token.run {
+        return .Some(ENDED_RUN_MESSAGE.clone())
+    }
+    if guard_is_import_subject(token.item) {
+        if !cutfac.core.agent_is_import(stored_input.clone()) {
+            return .Some(ENDED_RUN_MESSAGE.clone())
+        }
+    }
+    if !token.request.is_empty() {
+        let doc = try {
+            cutfac.core.get_item(ws, token.item.clone())?
+        } catch {
+            e => return .Some("Could not verify run ownership: ${guard_ws_message(e)}")
+        }
+        let json = cutfac.core.item_json(doc)
+        let root = try {
+            std.json.Value.parse(json)?
+        } catch {
+            std.json.Bad { .. } => return .Some("Could not verify run ownership: item data is not valid JSON")
+        }
+        let .Some(feedback_list) = root.get_view("feedback") else {
+            return .Some(ENDED_RUN_MESSAGE.clone())
+        }
+        if !feedback_list.is_array() {
+            return .Some(ENDED_RUN_MESSAGE.clone())
+        }
+        let j: u64 = 0
+        while j < feedback_list.len() {
+            if feedback_list.at_view(j) is .Some(entry) {
+                if guard_json_str(entry, "id") == token.request {
+                    if entry.get_view("waiting") is .Some(waiting) {
+                        if !waiting.is_null() {
+                            return .Some(ENDED_RUN_MESSAGE.clone())
+                        }
+                    }
+                    if entry.get_view("run") is .Some(run_val) {
+                        if run_val.is_object() {
+                            let persisted_id = guard_json_str(run_val, "id")
+                            if !persisted_id.is_empty() && persisted_id != token.run {
+                                return .Some(ENDED_RUN_MESSAGE.clone())
+                            }
+                            let persisted_status = guard_json_str(run_val, "status")
+                            if !persisted_status.is_empty() && persisted_status != "running" {
+                                return .Some(ENDED_RUN_MESSAGE.clone())
+                            }
+                            if run_val.get_view("owned") is .Some(owned_val) {
+                                if !(owned_val.as_bool() ?? false) {
+                                    return .Some(ENDED_RUN_MESSAGE.clone())
+                                }
+                            }
+                        }
+                    }
+                    return .None
+                }
+            }
+            j += 1
+        }
+        return .Some(ENDED_RUN_MESSAGE.clone())
+    }
+    .None
+}
+
+/// Bind the whole run tuple (item, request, run) to the native run store before trusting a token.
+/// Uses the raw run reader; no run lock is acquired. Unreadable or inconsistent state fails closed.
+pub fn guard_token_binding(ws: cutfac.core.Workspace, run_json: str) -> Option<str> needs { std.sys.Fs } {
+    if run_json.is_empty() {
+        return .None
+    }
+    let .Some(token) = parse_run_token(run_json) else {
+        return guard_token_error(run_json)
+    }
+    let store = try {
+        cutfac.core.run_load(ws)?
+    } catch {
+        e => return .Some("Could not verify run ownership: ${guard_ws_message(e)}")
+    }
+    guard_verify_token_record(ws, store, token)
+}
+
+/// Refuse writes to a waiting/owned request unless this session's live run owns that request.
+/// Run-store and item reads happen before any fence is acquired; under a fence use
+/// `guard_fence_verify`.
+pub fn guard_consent_check(
+    name: str,
+    ws: cutfac.core.Workspace,
+    run_json: str,
+    args_json: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let item = guard_item_for_tool(name, args_json)
+    let feedback_id = guard_feedback_from_args(args_json)
+    if item.is_empty() || feedback_id.is_empty() {
+        return .None
+    }
+    if !run_json.is_empty() {
+        match parse_run_token(run_json) {
+            .Some(token) => {
+                if token.item == item && token.request == feedback_id {
+                    return .None
+                }
+            }
+            .None => return guard_token_error(run_json),
+        }
+    }
+    guard_consent_refusal(ws, item, feedback_id)
+}
+
+/// Refuse writes to a request whose board run is queued (waiting for the board's agent) or live
+/// (owned by another run), using a raw RunStore snapshot and persisted feedback metadata.
+/// Missing persisted owned feedback never authorizes a stopped or invalid run; unreadable state
+/// fails closed.
+priv fn guard_consent_from_store(
+    ws: cutfac.core.Workspace,
+    store: cutfac.core.RunStore,
+    item: str,
+    feedback_id: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if item.is_empty() || feedback_id.is_empty() {
+        return .None
+    }
+    if cutfac.core.run_find_item(store.clone(), item.clone()) is .Some(ii) {
+        let item_state = store.items[ii].clone()
+        let i: u64 = 0
+        while i < item_state.runs.len() {
+            let rec = item_state.runs[i].clone()
+            if rec.run.feedback == feedback_id {
+                let status = rec.run.status.clone()
+                if status == "queued" {
+                    return .Some(WAITING_REQUEST_MESSAGE.clone())
+                }
+                if status == "running" || status == "waiting" {
+                    return .Some(WORKING_REQUEST_MESSAGE.clone())
+                }
+            }
+            i += 1
+        }
+    }
+
+    let doc = try {
+        cutfac.core.get_item(ws, item.clone())?
+    } catch {
+        e => return .Some("Could not verify request ownership: ${guard_ws_message(e)}")
+    }
+    let json = cutfac.core.item_json(doc)
+    let root = try {
+        std.json.Value.parse(json)?
+    } catch {
+        std.json.Bad { .. } => return .Some("Could not verify request ownership: item data is not valid JSON")
+    }
+    let .Some(feedback_list) = root.get_view("feedback") else { return .None }
+    if !feedback_list.is_array() {
+        return .None
+    }
+    let j: u64 = 0
+    while j < feedback_list.len() {
+        if feedback_list.at_view(j) is .Some(entry) {
+            if guard_json_str(entry, "id") == feedback_id {
+                let status = guard_json_str(entry, "status")
+                let open = status.is_empty() || status == "open"
+                if open && entry.get_view("waiting") is .Some(waiting) {
+                    if !waiting.is_null() {
+                        return .Some(WAITING_REQUEST_MESSAGE.clone())
+                    }
+                }
+                if entry.get_view("run") is .Some(run) {
+                    if run.is_object() {
+                        let run_status = guard_json_str(run, "status")
+                        let owned = guard_json_bool(run, "owned")
+                        if owned && run_status == "running" {
+                            return .Some(WORKING_REQUEST_MESSAGE.clone())
+                        }
+                    }
+                }
+                return .None
+            }
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn guard_consent_refusal(
+    ws: cutfac.core.Workspace,
+    item: str,
+    feedback_id: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if item.is_empty() || feedback_id.is_empty() {
+        return .None
+    }
+    let store = try {
+        cutfac.core.run_load(ws)?
+    } catch {
+        e => return .Some("Could not verify request ownership: ${guard_ws_message(e)}")
+    }
+    guard_consent_from_store(ws, store, item, feedback_id)
+}
+
+/// Re-verify the token tuple, import provenance, strict running status, and persisted consent
+/// while the caller holds the run-registry fence. Uses only raw readers (run_load + run_find_*)
+/// and never calls a function that acquires a run lock.
+pub fn guard_fence_verify(
+    ws: cutfac.core.Workspace,
+    run_json: str,
+    name: str,
+    args_json: str,
+) -> Option<ToolCallOutcome> needs { std.sys.Fs } {
+    let has_token = !run_json.is_empty()
+    let store = try {
+        cutfac.core.run_load(ws)?
+    } catch {
+        e => {
+            let message = if has_token {
+                ENDED_RUN_MESSAGE.clone()
+            } else {
+                "Could not verify request ownership: ${guard_ws_message(e)}".clone()
+            }
+            return .Some(.ToolError { message })
+        }
+    }
+    let token_opt: Option<RunToken> = if has_token {
+        match parse_run_token(run_json) {
+            .Some(t) => .Some(t)
+            .None => return .Some(.ToolError { message: "Invalid run token; this change was not saved." })
+        }
+    } else {
+        .None
+    }
+    match token_opt.clone() {
+        .Some(token) => {
+            let token_err = guard_verify_token_record(ws, store.clone(), token)
+            if token_err is .Some(message) {
+                return .Some(.ToolError { message })
+            }
+        }
+        .None => {}
+    }
+    let item = guard_item_for_tool(name, args_json)
+    let feedback_id = guard_feedback_from_args(args_json)
+    if !item.is_empty() && !feedback_id.is_empty() {
+        let own = match token_opt.clone() {
+            .Some(tok) => tok.item == item && tok.request == feedback_id
+            .None => false,
+        }
+        if !own {
+            let consent = guard_consent_from_store(ws, store.clone(), item, feedback_id)
+            if consent is .Some(message) {
+                return .Some(.ToolError { message })
+            }
+        }
+    }
+    .None
+}
+
+priv fn guard_json_str(v: view std.json.Value, key: str) -> str {
+    let .Some(field) = v.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn guard_json_bool(v: view std.json.Value, key: str) -> bool {
+    let .Some(field) = v.get_view(key) else { return false }
+    field.as_bool() ?? false
+}
+
+/// Runs before a workspace mutation. Returns a tool error outcome when the write must be refused:
+/// conflicting ids, invalid/stale board run token, workspace writes during another run's active
+/// ownership, or a waiting/owned request. Returns .None when the mutation may proceed.
+pub fn guard_before_mutation(
+    ws: cutfac.core.Workspace,
+    run_json: str,
+    name: str,
+    args_json: str,
+) -> Option<ToolCallOutcome> needs { std.sys.Fs } {
+    let conflict = guard_conflict_error(args_json)
+    if conflict is .Some(message) {
+        return .Some(.ToolError { message })
+    }
+
+    let raw_token = run_json.clone()
+    let token: Option<RunToken> = if raw_token.is_empty() {
+        .None
+    } else {
+        match parse_run_token(raw_token) {
+            .Some(t) => .Some(t)
+            .None => return .Some(.ToolError {
+                message: "Invalid run token; this change was not saved.",
+            }),
+        }
+    }
+
+    let binding = guard_token_binding(ws, run_json)
+    if binding is .Some(message) {
+        return .Some(.ToolError { message })
+    }
+
+    let consent = guard_consent_check(name, ws, run_json, args_json)
+    if consent is .Some(message) {
+        return .Some(.ToolError { message })
+    }
+
+    let item = guard_item_for_tool(name, args_json)
+    let feedback_id = guard_feedback_from_args(args_json)
+    let run_id = match token.clone() {
+        .Some(t) => t.run.clone()
+        .None => ""
+    }
+    let guard_item = item.clone()
+    if guard_item.is_empty() {
+        if token.clone() is .Some(t) {
+            guard_item = t.item.clone()
+        }
+    }
+    let lock_feedback = feedback_id.clone()
+    if lock_feedback.is_empty() {
+        if token.clone() is .Some(t) {
+            lock_feedback = t.request.clone()
+        }
+    }
+
+    if !guard_item.is_empty() || !run_id.is_empty() {
+        let fence = try {
+            cutfac.core.lock_run_write(ws, guard_item.clone(), run_id.clone(), lock_feedback.clone())?
+        } catch {
+            e => return .Some(.ToolError { message: guard_token_failure_message(e, !raw_token.is_empty()) })
+        }
+        defer cutfac.core.unlock_edit(move fence)
+        let verify = guard_fence_verify(ws, run_json, name, args_json)
+        if verify is .Some(outcome) {
+            return .Some(outcome)
+        }
+    }
+
+    .None
+}

@@ -1,0 +1,103 @@
+namespace cutfac.desktop
+
+priv const MENU_COMMAND: u64 = 1u64 << 20
+priv const MENU_SHIFT: u64 = 1u64 << 17
+priv const MENU_CONTROL: u64 = 1u64 << 18
+priv const MENU_OPTION: u64 = 1u64 << 19
+
+// A trailing colon denotes an AppKit responder action. All other commands
+// belong to the studio, including Close and Quit (both must pass its guard).
+priv struct MenuEntry {
+    title: str = ""
+    command: str = ""
+    key: str = ""
+    modifiers: u64 = 0
+}
+
+priv struct MenuSection {
+    title: str
+    items: Vec<MenuEntry>
+}
+
+priv fn menu_sections(locale: str, release: bool) -> Vec<MenuSection> {
+    let ko = locale == "ko"
+    let app: Vec<MenuEntry> = [
+        MenuEntry { title: if ko { "컷팩에 관하여" } else { "About Cutfac" }, command: "orderFrontStandardAboutPanel:" },
+        MenuEntry {},
+        MenuEntry { title: if ko { "설정…" } else { "Settings…" }, command: "settings", key: "," },
+    ]
+    if release {
+        app.push(MenuEntry { title: if ko { "업데이트 확인…" } else { "Check for Updates…" }, command: "updates" })
+        app.push(MenuEntry { title: if ko { "라이선스 키…" } else { "License Key…" }, command: "license" })
+        app.push(MenuEntry { title: if ko { "이 Mac 비활성화…" } else { "Deactivate This Mac…" }, command: "deactivate" })
+    }
+    app.push(MenuEntry {})
+    app.push(MenuEntry { title: if ko { "서비스" } else { "Services" }, command: "services" })
+    app.push(MenuEntry {})
+    app.push(MenuEntry { title: if ko { "컷팩 가리기" } else { "Hide Cutfac" }, command: "hide:", key: "h" })
+    app.push(MenuEntry { title: if ko { "기타 가리기" } else { "Hide Others" }, command: "hideOtherApplications:", key: "h", modifiers: MENU_OPTION })
+    app.push(MenuEntry { title: if ko { "모두 보기" } else { "Show All" }, command: "unhideAllApplications:" })
+    app.push(MenuEntry {})
+    app.push(MenuEntry { title: if ko { "컷팩 종료" } else { "Quit Cutfac" }, command: "quit", key: "q" })
+    [
+        MenuSection { title: "Cutfac", items: app },
+        MenuSection { title: if ko { "파일" } else { "File" }, items: [
+            MenuEntry { title: if ko { "새 영상" } else { "New Video" }, command: "new", key: "n" },
+            MenuEntry { title: if ko { "워크스페이스 열기…" } else { "Open Workspace…" }, command: "open", key: "o" },
+            MenuEntry {},
+            MenuEntry { title: if ko { "윈도우 닫기" } else { "Close Window" }, command: "quit", key: "w" },
+        ] },
+        MenuSection { title: if ko { "편집" } else { "Edit" }, items: [
+            MenuEntry { title: if ko { "실행 취소" } else { "Undo" }, command: "undo", key: "z" },
+            MenuEntry { title: if ko { "실행 복귀" } else { "Redo" }, command: "redo", key: "Z", modifiers: MENU_SHIFT },
+            MenuEntry {},
+            MenuEntry { title: if ko { "오려두기" } else { "Cut" }, command: "cut:", key: "x" },
+            MenuEntry { title: if ko { "복사하기" } else { "Copy" }, command: "copy:", key: "c" },
+            MenuEntry { title: if ko { "붙여넣기" } else { "Paste" }, command: "paste:", key: "v" },
+            MenuEntry { title: if ko { "붙여넣고 스타일 일치시키기" } else { "Paste and Match Style" }, command: "pasteAsPlainText:", key: "V", modifiers: MENU_OPTION | MENU_SHIFT },
+            MenuEntry { title: if ko { "삭제" } else { "Delete" }, command: "delete:" },
+            MenuEntry { title: if ko { "전체 선택" } else { "Select All" }, command: "selectAll:", key: "a" },
+        ] },
+        MenuSection { title: if ko { "보기" } else { "View" }, items: [
+            MenuEntry { title: if ko { "명령 팔레트…" } else { "Command Palette…" }, command: "palette", key: "k" },
+            MenuEntry { title: if ko { "사이드바 열고 닫기" } else { "Toggle Sidebar" }, command: "sidebar", key: "b" },
+            MenuEntry {},
+            MenuEntry { title: if ko { "뒤로" } else { "Back" }, command: "back", key: "[" },
+            MenuEntry { title: if ko { "앞으로" } else { "Forward" }, command: "forward", key: "]" },
+            MenuEntry {},
+            MenuEntry { title: if ko { "영상" } else { "Videos" }, command: "board", key: "1" },
+            MenuEntry { title: if ko { "브리프" } else { "Brief" }, command: "learn", key: "2" },
+            MenuEntry { title: if ko { "템플릿" } else { "Templates" }, command: "templates", key: "3" },
+            MenuEntry {},
+            MenuEntry { title: if ko { "전체 화면 켜기/끄기" } else { "Toggle Full Screen" }, command: "toggleFullScreen:", key: "f", modifiers: MENU_CONTROL },
+        ] },
+        MenuSection { title: if ko { "윈도우" } else { "Window" }, items: [
+            MenuEntry { title: if ko { "최소화" } else { "Minimize" }, command: "performMiniaturize:", key: "m" },
+            MenuEntry { title: if ko { "확대/축소" } else { "Zoom" }, command: "performZoom:" },
+            MenuEntry {},
+            MenuEntry { title: if ko { "모두 앞으로 가져오기" } else { "Bring All to Front" }, command: "arrangeInFront:" },
+        ] },
+    ]
+}
+
+priv struct MenuQuestion {
+    title: str
+    detail: str
+    keep: str
+    stop: str
+}
+
+priv fn menu_question(locale: str, busy: u64) -> MenuQuestion {
+    if locale == "ko" {
+        return MenuQuestion {
+            title: "작업 중인 영상이 ${busy}개 있어요",
+            detail: "종료하거나 워크스페이스를 바꾸면 에이전트 작업과 렌더링이 멈춰요. 나중에 다시 시작할 수 있어요.",
+            keep: "계속 작업하기", stop: "작업 중지",
+        }
+    }
+    MenuQuestion {
+        title: if busy == 1 { "A video is still being worked on" } else { "$busy videos are still being worked on" },
+        detail: "Quitting or switching workspaces stops your agent and any render now. You can start them again later.",
+        keep: "Keep Working", stop: "Stop Work",
+    }
+}

@@ -1,0 +1,254 @@
+namespace cutfac.server
+
+priv fn chatx_is_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn chatx_is_opaque(b: u8) -> bool {
+    chatx_is_alnum(b) || b == 95 || b == 45 || b == 46 || b == 43 || b == 47 || b == 61 || b == 126
+}
+
+priv fn chatx_ci_at(s: str, i: u64, pat: str) -> bool {
+    if i + pat.len() > s.len() { return false }
+    let k: u64 = 0
+    while k < pat.len() {
+        let a = s.byte(i + k)
+        let b = pat.byte(k)
+        let al = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let bl = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if al != bl { return false }
+        k += 1
+    }
+    true
+}
+
+priv fn chatx_boundary_before(s: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let p = s.byte(i - 1)
+    p <= 32 || p == 34 || p == 39 || p == 60 || p == 62 || p == 96 || p == 61 || p == 58 ||
+        p == 40 || p == 91 || p == 123 || p == 44 || p == 59 || p == 124 || p == 47
+}
+
+priv fn chatx_path_root_at(s: str, i: u64) -> bool {
+    // Windows drive paths are often embedded in escaped JSON.
+    let c = s.byte(i)
+    if i + 2 < s.len() && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) &&
+        s.byte(i + 1) == 58 && (s.byte(i + 2) == 92 || s.byte(i + 2) == 47) {
+        return true
+    }
+    if c != 47 && c != 126 { return false }
+    let roots: Vec<str> = [
+        "/applications/", "/volumes/", "/library/", "/private/", "/users/",
+        "/home/", "/root/", "/etc/", "/opt/", "/var/", "/tmp/", "/mnt/", "/usr/", "~/",
+    ]
+    let k: u64 = 0
+    while k < roots.len() {
+        if chatx_ci_at(s, i, roots[k]) { return true }
+        k += 1
+    }
+    false
+}
+
+priv fn chatx_secret_prefix_at(s: str, i: u64) -> bool {
+    let prefixes: Vec<str> = [
+        "github_pat_", "pk_live_", "pk_test_", "rk_live_", "sk-proj-", "glpat-",
+        "xoxb-", "xoxp-", "xoxa-", "xoxr-", "ghp_", "gho_", "ghs_", "ghu_",
+        "akia", "asia", "aiza", "sk-", "sk_", "eyj",
+    ]
+    let k: u64 = 0
+    while k < prefixes.len() {
+        if chatx_ci_at(s, i, prefixes[k]) { return true }
+        k += 1
+    }
+    false
+}
+
+priv fn chatx_sensitive_field(s: str, sep: u64) -> bool {
+    let end = sep
+    while end > 0 && s.byte(end - 1) <= 32 { end -= 1 }
+    if end > 0 && (s.byte(end - 1) == 34 || s.byte(end - 1) == 39 || s.byte(end - 1) == 96) {
+        end -= 1
+        while end > 0 && s.byte(end - 1) == 92 { end -= 1 }
+    }
+    let start = end
+    while start > 0 {
+        let c = s.byte(start - 1)
+        if !chatx_is_alnum(c) && c != 95 && c != 45 { break }
+        start -= 1
+    }
+    if start == end { return false }
+    let name = std.bytes.Bytes.with_capacity(end - start)
+    while start < end {
+        let c = s.byte(start)
+        if chatx_is_alnum(c) { name.push_byte(c) }
+        start += 1
+    }
+    let key = cutfac.core.fp_ascii_lower(name.to_str() ?? "")
+    key.contains("authorization") || key.contains("secret") || key.contains("token") ||
+        key.contains("credential") || key.contains("password") || key.contains("passwd") ||
+        key.contains("passphrase") || key.contains("apikey") || key.contains("privatekey") ||
+        key.contains("accesskey") || key.contains("session") || key.contains("cookie") ||
+        key == "auth" || key == "bearer" || key == "key"
+}
+
+// Process assignments before opaque tokens: a token matcher may otherwise consume the
+// separator or just the scheme. A provider message has no reliable end-of-value delimiter
+// (quoted strings, multiline keys, nested JSON, Digest parameters), so hide the remainder.
+priv fn chatx_hide_fields(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 45 && chatx_ci_at(text, i, "-----begin ") {
+            let prefix = text[0..i].clone()
+            return "${prefix}[secret]"
+        }
+        if c == 45 && chatx_ci_at(text, i, "--") && chatx_boundary_before(text, i) {
+            let end = i + 2
+            while end < text.len() && (chatx_is_alnum(text.byte(end)) || text.byte(end) == 45 || text.byte(end) == 95) {
+                end += 1
+            }
+            if end < text.len() && text.byte(end) <= 32 && chatx_sensitive_field(text, end) {
+                let prefix = text[0..end].clone()
+                return "${prefix} [secret]"
+            }
+        }
+        let assignment = (c == 58 || c == 61) && chatx_sensitive_field(text, i)
+        let bearer = (c == 32 || c == 9) && i >= 6 && chatx_ci_at(text, i - 6, "bearer") &&
+            chatx_boundary_before(text, i - 6)
+        if assignment || bearer {
+            let prefix = text[0..(i + 1)].clone()
+            return "${prefix}[secret]"
+        }
+        i += 1
+    }
+    text.clone()
+}
+
+/// Redact secrets and private OS paths from provider-generated output before display.
+/// User-authored workspace text (feedback bodies, captions) is shown escaped and is not passed here.
+priv fn chatx_redact(text: str) -> str {
+    let input = chatx_hide_fields(text)
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        let handled = false
+        let next = i + 1
+        let b = input.byte(i)
+        // URLs with embedded credentials.
+        let scheme_len: u64 = 0
+        if chatx_ci_at(input, i, "https://") {
+            scheme_len = 8
+        } else if chatx_ci_at(input, i, "http://") {
+            scheme_len = 7
+        }
+        if scheme_len > 0 {
+            let end_scheme = i + scheme_len
+            let k = i
+            while k < end_scheme {
+                out.push_byte(input.byte(k))
+                k += 1
+            }
+            let j = end_scheme
+            let at: u64 = 0
+            let has_at = false
+            while j < n {
+                let c = input.byte(j)
+                if c <= 32 || c == 47 || c == 63 || c == 35 || c == 34 || c == 39 || c == 96 || c == 60 || c == 62 || c == 41 || c == 93 || c == 125 || c == 44 || c == 59 {
+                    break
+                }
+                if c == 64 && !has_at {
+                    at = j
+                    has_at = true
+                }
+                j += 1
+            }
+            if has_at {
+                out.push_str("[secret]@")
+                let m = at + 1
+                while m < j {
+                    out.push_byte(input.byte(m))
+                    m += 1
+                }
+                handled = true
+                next = j
+            } else {
+                handled = true
+                next = end_scheme
+            }
+        }
+        // Private absolute OS paths.
+        if !handled && chatx_boundary_before(input, i) && chatx_path_root_at(input, i) {
+            let j = i
+            let stop = false
+            while j < n && !stop {
+                let c = input.byte(j)
+                if c <= 32 || c == 34 || c == 39 || c == 60 || c == 62 || c == 96 || c == 41 || c == 93 || c == 125 || c == 44 || c == 59 {
+                    stop = true
+                } else {
+                    j += 1
+                }
+            }
+            out.push_str("[path]")
+            handled = true
+            next = j
+        }
+        // Known token prefixes.
+        if !handled && chatx_boundary_before(input, i) && chatx_secret_prefix_at(input, i) {
+            out.push_str("[secret]")
+            let j = i
+            while j < n && chatx_is_opaque(input.byte(j)) {
+                j += 1
+            }
+            handled = true
+            next = j
+        }
+        // Long opaque token with letters and digits (hashes, base64 blobs).
+        if !handled && chatx_boundary_before(input, i) && chatx_is_opaque(b) {
+            let j = i
+            let digits: u64 = 0
+            let alpha: u64 = 0
+            while j < n && chatx_is_opaque(input.byte(j)) {
+                let c = input.byte(j)
+                if c >= 48 && c <= 57 {
+                    digits += 1
+                } else if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+                    alpha += 1
+                }
+                j += 1
+            }
+            if j - i >= 36 && digits > 0 && alpha > 0 {
+                out.push_str("[secret]")
+                handled = true
+                next = j
+            }
+        }
+        if !handled { out.push_byte(b) }
+        i = next
+    }
+    out.to_str() ?? ""
+}
+
+// A provider may already have removed details before sending the summary. Never
+// authorize an operation from a placeholder or a materially different presentation.
+priv fn chatx_approval_visible(raw: str, shown: str) -> bool {
+    if raw != shown || raw.trim().is_empty() || raw.len() > 4000 { return false }
+    let lower = cutfac.core.fp_ascii_lower(raw)
+    let markers: Vec<str> = [
+        "…", "...", "omitted", "truncated", "unavailable", "redacted", "undisclosed",
+        "cannot be displayed", "too large to display", "not displayed", "not available",
+        "[secret]", "[path]", "[hidden]", "<hidden>", "<url>", "<path>", "***", "•••",
+        "<secret>", "[masked]", "<masked>", "[filtered]", "<filtered>", "permissions requested",
+    ]
+    for marker in markers {
+        if lower.contains(marker) { return false }
+    }
+    for cp in raw.chars() {
+        if (cp < 32 && cp != 9 && cp != 10 && cp != 13) || (cp >= 127 && cp <= 159) ||
+            cp == 0x061c || (cp >= 0x200b && cp <= 0x200f) || cp == 0xfeff ||
+            (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) {
+            return false
+        }
+    }
+    true
+}

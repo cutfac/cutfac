@@ -1,0 +1,51 @@
+namespace cutfac.desktop
+
+test "menu release actions stay out of source builds in either language" {
+    for locale in ["en", "ko"] {
+        for release in [false, true] {
+            let actions: Vec<str> = []
+            for section in menu_sections(locale, release) {
+                for entry in section.items {
+                    if entry.command == "updates" || entry.command == "license" || entry.command == "deactivate" {
+                        actions.push(entry.command.clone())
+                        assert entry.key == ""
+                        if entry.command == "license" {
+                            assert entry.title == (if locale == "ko" { "라이선스 키…" } else { "License Key…" })
+                        }
+                    }
+                }
+            }
+            if release { assert actions == ["updates", "license", "deactivate"] }
+            else { assert actions.is_empty() }
+        }
+    }
+}
+
+test "menu close and quit both route through the guard and shortcuts are unambiguous" {
+    for locale in ["ko", "en"] {
+        let keys: Vec<str> = []
+        let close: Vec<str> = []
+        for section in menu_sections(locale, true) {
+            for entry in section.items {
+                if entry.key == "" { continue }
+                let chord = "${entry.modifiers}:${entry.key}"
+                assert !keys.contains(chord)
+                keys.push(chord)
+                if entry.key == "q" || entry.key == "w" {
+                    assert entry.command == "quit"
+                    assert entry.modifiers == 0
+                    close.push(entry.key.clone())
+                }
+            }
+        }
+        assert close.len() == 2
+    }
+}
+
+test "menu busy prompt localizes work counts and the safe choice" {
+    assert menu_question("en", 1).title == "A video is still being worked on"
+    assert menu_question("en", 3).title == "3 videos are still being worked on"
+    let ko = menu_question("ko", 12)
+    assert ko.title == "작업 중인 영상이 12개 있어요"
+    assert ko.keep == "계속 작업하기"
+}

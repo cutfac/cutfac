@@ -1,0 +1,240 @@
+namespace cutfac.server
+
+// Create a film, edit its timeline or caption layers and travel through its history.
+
+priv fn wp_compose_apply(ws: cutfac.core.Workspace, id: str, request: str) -> u16 needs { std.sys.Fs } {
+    try {
+        let _ = cutfac.core.compose_json(ws, id, request)?
+        0
+    } catch {
+        cutfac.core.CompositionError.StaleRevision { .. } => 409
+        cutfac.core.WorkspaceError.NotFound { .. } => 404
+        cutfac.core.WorkspaceError.Io { .. } => 500
+        cutfac.core.CompositionError.InvalidFps { .. } |
+        cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => 400
+    }
+}
+
+priv fn wp_save_film(
+    ws: cutfac.core.Workspace,
+    id: str,
+    tab: str,
+    ko: bool,
+    request: str,
+    create_from: str,
+) -> HttpReply needs { std.sys.Fs, WebAdmission } {
+    if web_admit(ws, id, ko) is .Some(err) { return err }
+    // Admission can take time. Recheck the storyboard before passing its pinned
+    // scenes to compose_json, which checks the film revision under its own lock.
+    if !create_from.is_empty() && !wp_plan_matches(ws, id, create_from) {
+        return wp_stale_plan_error(ko)
+    }
+    let code = wp_compose_apply(ws, id, request)
+    if code == 409 && !create_from.is_empty() {
+        return web_error(ko, 409, "A film was created or changed elsewhere. Reload the film before trying again.", "다른 곳에서 필름이 만들어졌거나 바뀌었습니다. 필름을 다시 불러온 뒤 시도하세요.")
+    }
+    if code != 0 { return wp_film_error(ko, code) }
+    web_redirect(wp_tab_url(id, tab, ko))
+}
+
+priv fn wp_post_compose(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> HttpReply needs { std.sys.Fs, WebAdmission } {
+    let tab = match wp_tab_value(p, "film") {
+        .Some(t) => t
+        .None => return web_error(ko, 400, "Invalid tab.", "잘못된 탭입니다."),
+    }
+    let id = web_get(p, "id")
+    let op = web_get(p, "op").trim().clone()
+
+    if op == "create" {
+        let allowed: Vec<str> = ["action", "id", "lang", "tab", "op", "base", "revision"]
+        if !wp_only_keys(p, allowed) {
+            return wp_unexpected_field(ko)
+        }
+        let revision = web_get(p, "revision")
+        if !wp_token_ok(revision, 512) {
+            return wp_missing_revision(ko)
+        }
+        let .Some(root) = wp_comp_read(ws, id) else {
+            return web_error(ko, 400, "The film could not be read, so nothing was created.", "필름을 읽지 못해 아무것도 만들지 않았습니다.")
+        }
+        let existing = wp_film_from(root)
+        if existing.exists {
+            return web_error(ko, 409, "A film already exists. Reload the film before creating another.", "필름이 이미 있습니다. 새로 만들기 전에 필름을 다시 불러오세요.")
+        }
+        let .Some(plan_root) = wp_plan_read(ws, id) else {
+            return web_error(ko, 400, "The plan could not be read, so no film was created.", "기획을 읽지 못해 필름을 만들지 않았습니다.")
+        }
+        let live_plan_rev = wp_jstr(plan_root, "revision")
+        if live_plan_rev.is_empty() || revision != live_plan_rev {
+            return wp_stale_plan_error(ko)
+        }
+        let book = wp_book_from(plan_root)
+        let base = web_get(p, "base")
+        let version = if base.is_empty() {
+            match wp_working_board(book) {
+                .Some(v) => v
+                .None => return web_error(ko, 400, "There is no storyboard version to build a film from yet.", "필름으로 만들 스토리보드 버전이 아직 없습니다."),
+            }
+        } else {
+            if !wp_token_ok(base, 256) {
+                return web_error(ko, 400, "Choose a storyboard version from the list.", "목록에서 스토리보드 버전을 선택하세요.")
+            }
+            let .Some(v) = wp_find_version(book, base) else {
+                return web_error(ko, 400, "That storyboard version is no longer available. Reload the page.", "그 스토리보드 버전은 이제 사용할 수 없습니다. 페이지를 다시 불러오세요.")
+            }
+            if v.kind != "board" {
+                return web_error(ko, 400, "Choose a storyboard version with cuts.", "컷이 있는 스토리보드 버전을 선택하세요.")
+            }
+            v
+        }
+        let .Some(output) = wp_pick_output(ws, id) else {
+            return web_error(ko, 500, "Could not check the item's files before choosing an output name, so no film was created.", "출력 이름을 정하기 전에 항목 파일을 확인할 수 없어 필름을 만들지 않았습니다.")
+        }
+        let film_val = match wp_film_value_from_shots(version.shots, output, ko) {
+            .Ok(v) => v
+            .Err(reply) => return reply,
+        }
+        if !wp_layers_fit_film(film_val) {
+            return wp_film_error(ko, 400)
+        }
+        let .Some(planning) = plan_root.get_view("planning") else { return wp_stale_plan_error(ko) }
+        let .Some(owner) = cutfac.core.fm_get_str(planning, "created") else { return wp_stale_plan_error(ko) }
+        let guard = std.json.object()
+        guard.push("owner", wp_sv(owner))
+        guard.push("film", wp_sv("none"))
+        let req = std.json.object()
+        req.push("film", film_val)
+        req.push("ifMatch", guard.finish())
+        return wp_save_film(ws, id, tab, ko, std.json.encode(req.finish()), revision)
+    }
+
+    if op == "caption" {
+        let allowed: Vec<str> = ["action", "id", "lang", "tab", "op", "revision", "scene", "layer", "text"]
+        if !wp_only_keys(p, allowed) {
+            return wp_unexpected_field(ko)
+        }
+        if !web_has(p, "scene") || !web_has(p, "layer") || !web_has(p, "text") {
+            return web_error(ko, 400, "The caption form is incomplete. Reload the film and try again.", "캡션 양식이 완전하지 않습니다. 필름을 다시 불러온 뒤 시도하세요.")
+        }
+        let scene_id = web_get(p, "scene")
+        let layer_id = web_get(p, "layer")
+        if !wp_token_ok(scene_id, 256) || !wp_token_ok(layer_id, 256) {
+            return web_error(ko, 400, "Invalid caption layer. Reload the film and try again.", "잘못된 캡션 레이어입니다. 필름을 다시 불러온 뒤 시도하세요.")
+        }
+        let revision = web_get(p, "revision")
+        if !wp_token_ok(revision, 512) {
+            return wp_missing_revision(ko)
+        }
+        let .Some(caption_text) = wp_caption_strict(web_get(p, "text")) else {
+            return web_error(ko, 400, "Enter caption text of up to 600 characters in at most 5 lines.", "캡션은 600자 이내, 최대 5줄의 일반 텍스트로 입력하세요.")
+        }
+        let .Some(root) = wp_comp_read(ws, id) else {
+            return web_error(ko, 400, "The film could not be read, so nothing was changed.", "필름을 읽지 못해 아무것도 바꾸지 않았습니다.")
+        }
+        let film = wp_film_from(root)
+        if !film.exists {
+            return web_error(ko, 400, "There is no film to edit yet.", "편집할 필름이 아직 없습니다.")
+        }
+        if film.revision.is_empty() || revision != film.revision {
+            return wp_stale_film_error(ko)
+        }
+        let .Some(bounds) = wp_film_scene_text_bounds(root, scene_id, layer_id) else {
+            return web_error(ko, 409, "That caption layer changed. Reload the film and try again.", "캡션 레이어가 바뀌었습니다. 필름을 다시 불러온 뒤 시도하세요.")
+        }
+        let (scene_from, scene_until, font_size) = bounds
+        if scene_from >= scene_until {
+            return web_error(ko, 400, "The caption layer has no visible length.", "캡션 레이어에 표시 구간이 없습니다.")
+        }
+        if !cutfac.core.fv_text_height_ok(caption_text, font_size, film.width) {
+            return web_error(ko, 400, "This caption is too large for the film width. Use fewer lines or shorter text.", "이 캡션은 필름 너비에 비해 너무 큽니다. 줄이나 글자를 줄이세요.")
+        }
+        let cmd = std.json.object()
+        cmd.push("kind", wp_sv("text"))
+        cmd.push("range", wp_frame_range(scene_from, scene_until))
+        cmd.push("sceneId", wp_sv(scene_id))
+        cmd.push("layerId", wp_sv(layer_id))
+        cmd.push("text", wp_sv(caption_text))
+        let req = std.json.object()
+        req.push("revision", wp_sv(revision))
+        req.push("command", cmd.finish())
+        return wp_save_film(ws, id, tab, ko, std.json.encode(req.finish()), "")
+    }
+
+    if !(op == "split" || op == "trim" || op == "delete" || op == "undo" || op == "redo") {
+        return web_error(ko, 400, "Unknown film edit. Reload the film and try again.", "알 수 없는 필름 편집입니다. 필름을 다시 불러온 뒤 시도하세요.")
+    }
+    let allowed: Vec<str> = ["action", "id", "lang", "tab", "op", "revision"]
+    if op == "split" {
+        allowed.push("at")
+    } else if op == "trim" || op == "delete" {
+        allowed.push("from")
+        allowed.push("until")
+    }
+    if !wp_only_keys(p, allowed) {
+        return wp_unexpected_field(ko)
+    }
+    let revision = web_get(p, "revision")
+    if !wp_token_ok(revision, 512) {
+        return wp_missing_revision(ko)
+    }
+    let .Some(root) = wp_comp_read(ws, id) else {
+        return web_error(ko, 400, "The film could not be read, so nothing was changed.", "필름을 읽지 못해 아무것도 바꾸지 않았습니다.")
+    }
+    let film = wp_film_from(root)
+    if !film.exists {
+        return web_error(ko, 400, "There is no film to edit yet. Create one from the storyboard first.", "편집할 필름이 아직 없습니다. 먼저 스토리보드로 필름을 만드세요.")
+    }
+    if film.revision.is_empty() || revision != film.revision {
+        return wp_stale_film_error(ko)
+    }
+    let total = film.total_frames
+    let req = std.json.object()
+    req.push("revision", wp_sv(revision))
+    if op == "split" {
+        if !web_has(p, "at") {
+            return web_error(ko, 400, "Enter the frame to split at.", "나눌 프레임을 입력하세요.")
+        }
+        let .Some(at) = wp_parse_u64(web_get(p, "at")) else {
+            return web_error(ko, 400, "Enter a whole frame number to split at.", "나눌 프레임을 정수로 입력하세요.")
+        }
+        if total <= 1 {
+            return web_error(ko, 400, "A film needs at least two frames to split.", "나누려면 필름에 프레임이 두 개 이상 있어야 합니다.")
+        }
+        if at == 0 || at >= total {
+            return web_error(ko, 400, "Choose a split frame inside the film, after frame 0 and before the end.", "필름 안쪽의 프레임(0보다 크고 끝보다 작은 값)을 선택하세요.")
+        }
+        let cmd = std.json.object()
+        cmd.push("kind", wp_sv("split"))
+        cmd.push("at", wp_uv(at))
+        req.push("command", cmd.finish())
+    } else if op == "trim" || op == "delete" {
+        if !web_has(p, "from") || !web_has(p, "until") {
+            return web_error(ko, 400, "Enter both range frames.", "시작과 끝 프레임을 모두 입력하세요.")
+        }
+        let .Some(from) = wp_parse_u64(web_get(p, "from")) else {
+            return web_error(ko, 400, "Enter a whole start frame for the range.", "구간의 시작 프레임을 정수로 입력하세요.")
+        }
+        let .Some(until) = wp_parse_u64(web_get(p, "until")) else {
+            return web_error(ko, 400, "Enter a whole end frame for the range.", "구간의 끝 프레임을 정수로 입력하세요.")
+        }
+        if from >= until {
+            return web_error(ko, 400, "The range end must come after its start.", "구간의 끝 프레임은 시작 프레임보다 커야 합니다.")
+        }
+        if until > total {
+            return web_error(ko, 400, "The range is outside the film.", "구간이 필름 범위를 벗어났습니다.")
+        }
+        if op == "delete" && from == 0 && until >= total {
+            return web_error(ko, 400, "A film must keep at least one frame.", "필름에는 최소 한 프레임이 남아야 합니다.")
+        }
+        let cmd = std.json.object()
+        cmd.push("kind", wp_sv(op))
+        cmd.push("range", wp_frame_range(from, until))
+        req.push("command", cmd.finish())
+    } else {
+        req.push(op, wp_bv(true))
+    }
+    wp_save_film(ws, id, tab, ko, std.json.encode(req.finish()), "")
+}

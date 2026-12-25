@@ -1,0 +1,460 @@
+namespace cutfac.core
+
+// Real FFmpeg decode coverage for the scene3d panel bridge and its timing.
+// Geometry/lighting correctness is owned by spatial_*.blood; these tests check
+// the bridge's frame timeline, PAM/image2 wiring, guards, and motion timing
+// against the actual spatial backend. Every test owns a fresh workspace.
+
+priv fn s3dt_run(program: str, args: Vec<str>) -> () needs { std.sys.Process } fails { MediaError } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail MediaError.ToolUnavailable { tool: program.clone() }
+        std.sys.Nonzero { output } => {
+            let detail = output.stderr.trim()
+            fail MediaError.CommandFailed {
+                tool: program.clone(),
+                message: if detail.is_empty() { "tool failed" } else { detail.clone() },
+            }
+        }
+    }
+}
+
+priv fn s3dt_decode_rgba(graph: RenderGraph, label: str, raw_path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y"]
+    let i: u64 = 0
+    while i < graph.args.len() {
+        args.push(graph.args[i].clone())
+        i += 1
+    }
+    let fc = ""
+    let fi: u64 = 0
+    while fi < graph.filters.len() {
+        if fi > 0 {
+            fc.push(";")
+        }
+        fc.push(graph.filters[fi])
+        fi += 1
+    }
+    if !graph.filters.is_empty() {
+        fc.push(";")
+    }
+    fc.push("[$label]null[out]")
+    args.push("-filter_complex")
+    args.push(fc)
+    args.push("-map")
+    args.push("[out]")
+    args.push("-fps_mode")
+    args.push("passthrough")
+    args.push("-f")
+    args.push("rawvideo")
+    args.push("-pix_fmt")
+    args.push("rgba")
+    args.push(raw_path.clone())
+    s3dt_run("ffmpeg", args)?
+}
+
+priv fn s3dt_make_ws(t: std.test.TempDir) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let root = std.path.join(std.test.TempDir.path(t), "studio")
+    let _ = init_workspace(root, "Scene3D Bridge Tests", "claude")?
+    open_workspace(root)?
+}
+
+priv fn s3dt_centroid_x(bytes: Vec<u8>, width: u64, height: u64, frame: u64) -> f64 {
+    let base = frame * width * height * 4
+    let sum: f64 = 0.0
+    let weight: f64 = 0.0
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let o = base + (y * width + x) * 4
+            let a = bytes[o + 3]
+            if a >= 64 {
+                let w = a.to_f64()
+                sum += x.to_f64() * w
+                weight += w
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if weight <= 0.0 { -1.0 } else { sum / weight }
+}
+
+priv fn s3dt_pixel(bytes: Vec<u8>, width: u64, height: u64, frame: u64, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = frame * width * height * 4 + (y * width + x) * 4
+    (bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3])
+}
+
+priv fn s3dt_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "scene3d bridge renders moving pixels and honors the motion window" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-scene3d-move-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = s3dt_make_ws(t)?
+
+        let raw = r##"{
+          "kind": "scene3d", "id": "stage", "width": 96, "height": 96,
+          "background": "transparent", "environment": "none", "easing": "linear",
+          "motion": { "from": 1, "until": 5 },
+          "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0], "near": 0.1, "far": 100 },
+          "lights": [
+            { "kind": "ambient", "intensity": 0.9 },
+            { "kind": "directional", "position": [0, 0, 5], "intensity": 1.2 }
+          ],
+          "objects": [
+            {
+              "kind": "primitive", "id": "box", "shape": "box", "size": [1, 1, 1],
+              "position": [-0.8, 0, 0], "toPosition": [0.8, 0, 0],
+              "material": { "color": "#ff3020", "roughness": 0.5 }
+            }
+          ]
+        }"##
+        let layer = std.json.Value.parse(raw)?
+        let graph = RenderGraph { temp_prefix: "tmp/scene3d-move", item_id: "clip-1" }
+        let label = render_scene_panel(ws, layer, 5, "30/1", mut graph)?
+
+        assert label == "0:v"
+        assert graph.inputs == 1
+        assert graph.temps.len() == 5
+        assert graph.args.contains("-framerate")
+        assert graph.args.contains("30/1")
+        let tp: u64 = 0
+        while tp < graph.temps.len() {
+            assert ws.exists(graph.temps[tp].clone())?
+            tp += 1
+        }
+
+        let analysis = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+        let raw_path = std.path.join(analysis, "move.rgba")
+        s3dt_decode_rgba(graph, label, raw_path)?
+        let pixels = std.sys.Fs.read(raw_path)?
+        assert pixels.len() == 5 * 96 * 96 * 4
+
+        // motion window [1, 5): steps = 5 - 1 - 1 = 3, so frames 0 and 1 are at the
+        // start (clamped), frame 2 is 1/3, frame 3 is 2/3, frame 4 reaches the target.
+        let c0 = s3dt_centroid_x(pixels, 96, 96, 0)
+        let c1 = s3dt_centroid_x(pixels, 96, 96, 1)
+        let c2 = s3dt_centroid_x(pixels, 96, 96, 2)
+        let c4 = s3dt_centroid_x(pixels, 96, 96, 4)
+        assert c0 > 0.0 && c1 > 0.0 && c2 > 0.0 && c4 > 0.0
+        assert s3dt_close(c0, c1, 0.01)
+        assert c2 > c1 + 5.0
+        assert c4 > c2 + 8.0
+
+        // Straight alpha transparent corner.
+        let (r0, g0, b0, a0) = s3dt_pixel(pixels, 96, 96, 0, 0, 0)
+        let _ = (r0, g0, b0)
+        assert a0 == 0
+    }
+}
+
+test "scene3d bridge reuses a static frame at exact rational length and escapes percent paths" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-scene3d-static-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = s3dt_make_ws(t)?
+
+        let raw = r##"{
+          "kind": "scene3d", "id": "stage", "width": 64, "height": 64,
+          "background": "#102030", "environment": "none",
+          "camera": { "fov": 40, "position": [0, 0, 3.2], "target": [0, 0, 0] },
+          "lights": [{ "kind": "ambient", "intensity": 1.0 }],
+          "objects": [
+            { "kind": "primitive", "id": "box", "shape": "box", "size": [1, 1, 1], "material": { "color": "#ffffff" } }
+          ]
+        }"##
+        let layer = std.json.Value.parse(raw)?
+        let graph = RenderGraph { temp_prefix: "tmp/100% 장면/panel", item_id: "clip-1" }
+        let label = render_scene_panel(ws, layer, 5, "30000/1001", mut graph)?
+
+        assert graph.inputs == 1
+        assert graph.temps.len() == 1
+        assert graph.args.contains("-loop")
+        assert graph.args.contains("-protocol_whitelist")
+        assert graph.args.contains("-format_whitelist")
+        assert graph.args.contains("-pattern_type")
+        assert graph.args.contains("none")
+        assert ws.exists(graph.temps[0].clone())?
+
+        let analysis = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+        let raw_path = std.path.join(analysis, "static.rgba")
+        s3dt_decode_rgba(graph, label, raw_path)?
+        let pixels = std.sys.Fs.read(raw_path)?
+        assert pixels.len() == 5 * 64 * 64 * 4
+
+        let f: u64 = 0
+        while f < 5 {
+            let (r, g, b, a) = s3dt_pixel(pixels, 64, 64, f, 0, 0)
+            assert r == 16 && g == 32 && b == 48 && a == 255
+            f += 1
+        }
+        // At least one pixel differs from the opaque background.
+        let non_bg: u64 = 0
+        let p: u64 = 0
+        while p < 64 * 64 {
+            let o = 2 * 64 * 64 * 4 + p * 4
+            if pixels[o] != 16 || pixels[o + 1] != 32 || pixels[o + 2] != 48 || pixels[o + 3] != 255 {
+                non_bg += 1
+            }
+            p += 1
+        }
+        assert non_bg > 0
+    }
+}
+
+test "scene3d bridge timing eases motion progress and measures elapsed from origin" {
+    let ease_in_raw = r##"{
+      "kind": "scene3d", "width": 16, "height": 16, "easing": "easeIn",
+      "from": 2, "motion": { "from": 4, "until": 8 }
+    }"##
+    let ease_in = std.json.Value.parse(ease_in_raw)?
+    let timing = s3d_parse_timing(ease_in, 10)?
+    // origin 4, finish 8, steps = 8 - 4 - 1 = 3.
+    assert s3d_progress_at(timing, 0) == 0.0
+    assert s3d_progress_at(timing, 4) == 0.0
+    assert s3dt_close(s3d_progress_at(timing, 5), 1.0 / 9.0, 1e-12)
+    assert s3dt_close(s3d_progress_at(timing, 6), 4.0 / 9.0, 1e-12)
+    assert s3d_progress_at(timing, 7) == 1.0
+    // elapsed_seconds uses the same motion origin at the supplied rational rate.
+    assert s3dt_close(s3d_elapsed_at(timing, 7, 30000, 1001), 3.0 * 1001.0 / 30000.0, 1e-12)
+    assert s3dt_close(s3d_elapsed_at(timing, 2, 30, 1), -2.0 / 30.0, 1e-12)
+
+    let spring_raw = r##"{
+      "kind": "scene3d", "width": 16, "height": 16, "easing": "spring",
+      "motion": { "from": 0, "until": 21 }
+    }"##
+    let spring_layer = std.json.Value.parse(spring_raw)?
+    let spring = s3d_parse_timing(spring_layer, 21)?
+    assert s3d_progress_at(spring, 0) == 0.0
+    assert s3d_progress_at(spring, 20) == 1.0
+    assert s3d_progress_at(spring, 10) > 1.0
+}
+
+test "scene3d bridge renders only the selected intersection, keeps absolute motion clock, and tpad pads" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-scene3d-range-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = s3dt_make_ws(t)?
+
+        let raw = r##"{
+          "kind": "scene3d", "id": "stage", "width": 96, "height": 96,
+          "background": "transparent", "environment": "none", "easing": "linear",
+          "motion": { "from": 1, "until": 5 },
+          "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0], "near": 0.1, "far": 100 },
+          "lights": [
+            { "kind": "ambient", "intensity": 0.9 },
+            { "kind": "directional", "position": [0, 0, 5], "intensity": 1.2 }
+          ],
+          "objects": [
+            { "kind": "primitive", "id": "box", "shape": "box", "size": [1, 1, 1],
+              "position": [-0.8, 0, 0], "toPosition": [0.8, 0, 0],
+              "material": { "color": "#ff3020", "roughness": 0.5 } }
+          ]
+        }"##
+        let layer = std.json.Value.parse(raw)?
+        // Request only scene-local frames [2, 4): absolute frames 2 and 3.
+        let graph = RenderGraph {
+            temp_prefix: "tmp/scene3d-range%20/panel",
+            item_id: "clip-1",
+            scene_from: 2,
+            scene_until: 4,
+        }
+        let label = render_scene_panel(ws, layer, 5, "30/1", mut graph)?
+        assert graph.inputs == 1
+        assert graph.temps.len() == 2
+        assert !graph.filters.is_empty()
+        assert label != "0:v"
+        assert graph.args.contains("-pattern_type")
+        assert graph.args.contains("sequence")
+        assert graph.args.contains("-protocol_whitelist")
+        assert graph.args.contains("-format_whitelist")
+
+        let analysis = std.path.join(std.test.TempDir.path(t), "range-analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+        let raw_path = std.path.join(analysis, "range.rgba")
+        s3dt_decode_rgba(graph, label, raw_path)?
+        let pixels = std.sys.Fs.read(raw_path)?
+        assert pixels.len() == 5 * 96 * 96 * 4
+
+        // tpad start=2 clones the first evaluated frame (absolute frame 2) twice;
+        // stop=1 clones the last evaluated frame (absolute frame 3) once.
+        let c0 = s3dt_centroid_x(pixels, 96, 96, 0)
+        let c1 = s3dt_centroid_x(pixels, 96, 96, 1)
+        let c2 = s3dt_centroid_x(pixels, 96, 96, 2)
+        let c3 = s3dt_centroid_x(pixels, 96, 96, 3)
+        let c4 = s3dt_centroid_x(pixels, 96, 96, 4)
+        assert c0 > 30.0 && c0 < 52.0
+        assert s3dt_close(c0, c1, 0.01)
+        assert s3dt_close(c0, c2, 0.01)
+        assert c3 > c0 + 8.0
+        assert s3dt_close(c3, c4, 0.01)
+
+        // Requested range with no visible layer frames: transparent bounded input,
+        // one temp file, no backend render.
+        let hidden_raw = std.text.replace(raw, "\"id\": \"stage\"", "\"id\": \"stage\", \"until\": 2")
+        let hidden = std.json.Value.parse(hidden_raw)?
+        let empty_graph = RenderGraph {
+            temp_prefix: "tmp/scene3d-range-empty",
+            item_id: "clip-1",
+            scene_from: 2,
+            scene_until: 4,
+        }
+        let empty_label = render_scene_panel(ws, hidden, 5, "30/1", mut empty_graph)?
+        assert empty_graph.temps.len() == 1
+        assert empty_graph.filters.is_empty()
+        let empty_path = std.path.join(analysis, "empty.rgba")
+        s3dt_decode_rgba(empty_graph, empty_label, empty_path)?
+        let empty_pixels = std.sys.Fs.read(empty_path)?
+        assert empty_pixels.len() == 5 * 96 * 96 * 4
+        let f: u64 = 0
+        while f < 5 {
+            let (r, g, b, a) = s3dt_pixel(empty_pixels, 96, 96, f, 48, 48)
+            let _ = (r, g, b)
+            assert a == 0
+            f += 1
+        }
+    }
+}
+
+test "scene3d bridge selected one-frame range of a long animated scene stays within budgets" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-scene3d-long-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = s3dt_make_ws(t)?
+
+        let raw = r##"{
+          "kind": "scene3d", "id": "stage", "width": 8, "height": 8,
+          "background": "transparent", "environment": "none", "easing": "linear",
+          "motion": { "from": 0, "until": 5000 },
+          "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0] },
+          "lights": [{ "kind": "ambient", "intensity": 1.0 }],
+          "objects": [
+            { "kind": "primitive", "id": "box", "shape": "box", "size": [1, 1, 1],
+              "position": [-0.8, 0, 0], "toPosition": [0.8, 0, 0],
+              "material": { "color": "#ff3020" } }
+          ]
+        }"##
+        let layer = std.json.Value.parse(raw)?
+        // 5000 scene frames would exceed the animated frame budget; one selected
+        // frame must render only that frame and pad the rest via tpad.
+        let graph = RenderGraph {
+            temp_prefix: "tmp/scene3d-long",
+            item_id: "clip-1",
+            scene_from: 4999,
+            scene_until: 5000,
+        }
+        let label = render_scene_panel(ws, layer, 5000, "30/1", mut graph)?
+        assert graph.inputs == 1
+        assert graph.temps.len() == 1
+        assert !graph.filters.is_empty()
+
+        let analysis = std.path.join(std.test.TempDir.path(t), "long-analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+        let raw_path = std.path.join(analysis, "long.rgba")
+        s3dt_decode_rgba(graph, label, raw_path)?
+        let pixels = std.sys.Fs.read(raw_path)?
+        assert pixels.len() == 5000 * 8 * 8 * 4
+    }
+}
+
+test "scene3d bridge rejects missing item id, bad rates, empty timelines, and oversized panels" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-scene3d-guard-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = s3dt_make_ws(t)?
+
+        let raw = r##"{
+          "kind": "scene3d", "id": "s", "width": 32, "height": 32,
+          "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0] },
+          "objects": []
+        }"##
+        let layer = std.json.Value.parse(raw)?
+
+        let no_item_graph = RenderGraph { temp_prefix: "tmp/guard-a" }
+        let no_item_failed = try {
+            let _ = render_scene_panel(ws, layer, 1, "30/1", mut no_item_graph)?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } | MediaError.ParseFailed { .. } | MediaError.ToolUnavailable { .. } | MediaError.CommandFailed { .. } => false
+        }
+        assert no_item_failed
+        assert no_item_graph.inputs == 0
+
+        let bad_item_graph = RenderGraph { temp_prefix: "tmp/guard-b", item_id: "../escape" }
+        let bad_item_failed = try {
+            let _ = render_scene_panel(ws, layer, 1, "30/1", mut bad_item_graph)?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } | MediaError.ParseFailed { .. } | MediaError.ToolUnavailable { .. } | MediaError.CommandFailed { .. } => false
+        }
+        assert bad_item_failed
+
+        let zero_graph = RenderGraph { temp_prefix: "tmp/guard-c", item_id: "clip-1" }
+        let zero_failed = try {
+            let _ = render_scene_panel(ws, layer, 0, "30/1", mut zero_graph)?
+            false
+        } catch {
+            MediaError.ParseFailed { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } | MediaError.ToolUnavailable { .. } | MediaError.CommandFailed { .. } => false
+        }
+        assert zero_failed
+
+        let rate_graph = RenderGraph { temp_prefix: "tmp/guard-d", item_id: "clip-1" }
+        let rate_failed = try {
+            let _ = render_scene_panel(ws, layer, 1, "not-a-rate", mut rate_graph)?
+            false
+        } catch {
+            MediaError.ParseFailed { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } | MediaError.ToolUnavailable { .. } | MediaError.CommandFailed { .. } => false
+        }
+        assert rate_failed
+
+        let escape_graph = RenderGraph { temp_prefix: "../escape", item_id: "clip-1" }
+        let escape_failed = try {
+            let _ = render_scene_panel(ws, layer, 1, "30/1", mut escape_graph)?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } | MediaError.ParseFailed { .. } | MediaError.ToolUnavailable { .. } | MediaError.CommandFailed { .. } => false
+        }
+        assert escape_failed
+        assert escape_graph.inputs == 0
+
+        let huge_raw = r##"{
+          "kind": "scene3d", "id": "s", "width": 5000, "height": 32,
+          "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0] },
+          "objects": []
+        }"##
+        let huge = std.json.Value.parse(huge_raw)?
+        let huge_graph = RenderGraph { temp_prefix: "tmp/guard-e", item_id: "clip-1" }
+        let huge_failed = try {
+            let _ = render_scene_panel(ws, huge, 1, "30/1", mut huge_graph)?
+            false
+        } catch {
+            MediaError.CommandFailed { .. } => true
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.PathEscape { .. } => false
+            WorkspaceError.NotFound { .. } => false
+            WorkspaceError.Io { .. } => false
+            MediaError.ParseFailed { .. } => false
+            MediaError.ToolUnavailable { .. } => false
+        }
+        assert huge_failed
+        assert huge_graph.inputs == 0
+    }
+}

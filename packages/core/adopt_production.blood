@@ -1,0 +1,24 @@
+namespace cutfac.core
+
+// production_json: the engine entry point for production validation, style frames, adoption
+// previews and adopting selected cuts into the live film.
+
+pub fn production_json(ws: Workspace, item_id: str, request: str) -> str needs { std.sys.Fs } fails { WorkspaceError, PlanningError, CompositionError } {
+    let base = item_dir(ws, item_id)?
+    if !(ws.exists("$base/item.yaml")?) {
+        fail WorkspaceError.NotFound { message: "Unknown item $item_id." }
+    }
+    let root = sj_parse_object(request, "Production request")?
+    let kind = sj_required_str(root, "kind", "Production request")?
+    let result: std.json.Value = match kind {
+        "adoption-preview" => adoption_preview_request(ws, item_id, root)?
+        "adopt" => adopt_request(ws, item_id, root)?
+        "production" => production_request(ws, item_id, root)?
+        "style-frame" => style_frame_request(ws, item_id, root)?
+        _ => {
+            fail .Conflict { message: "Unknown production request kind $kind." }
+            .Null
+        }
+    }
+    std.json.Value.encode(result)
+}

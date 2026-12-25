@@ -1,0 +1,412 @@
+namespace cutfac.server
+
+priv struct TbFormat {
+    pub id: str
+    pub title: str
+    pub source: str
+    pub reason: str
+}
+
+struct TbEntryState {
+    pub site: str = ""
+    pub audience: str = ""
+    pub channel: str = "Instagram"
+    pub access: str = ""
+    pub style: str = ""
+    pub notes: str = ""
+    pub brief_error: str = ""
+    pub recover_error: str = ""
+}
+
+struct TbPlanState {
+    pub access: str
+    pub product: str
+    pub audience: str
+    pub channel: str
+    pub style: str = "전후 비교"
+    pub notes: str = ""
+    pub error: str = ""
+}
+
+fn tb_formats() -> Vec<TbFormat> {
+    [
+        TbFormat {
+            id: "P72wjbUuh9M",
+            title: "전후 비교",
+            source: "포스터 리디자인",
+            reason: "결과를 먼저 보여주고 같은 장면에서 무엇이 달라졌는지 비교해요.",
+        },
+        TbFormat {
+            id: "DGPs3MlFJwU",
+            title: "3초 퀴즈",
+            source: "체스 퍼즐",
+            reason: "답을 잠깐 숨겨서 보는 사람이 먼저 선택할 시간을 줘요.",
+        },
+        TbFormat {
+            id: "Byx-XAsonxs",
+            title: "도구 추천",
+            source: "자주 쓰는 웹사이트",
+            reason: "도구 이름보다 언제 꺼내 쓰는지를 먼저 보여줘요.",
+        },
+    ]
+}
+
+fn tb_channels() -> Vec<str> {
+    ["Instagram", "TikTok", "YouTube Shorts"]
+}
+
+fn tb_esc(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38 {
+            out.push_str("&amp;")
+        } else if b == 60 {
+            out.push_str("&lt;")
+        } else if b == 62 {
+            out.push_str("&gt;")
+        } else if b == 34 {
+            out.push_str("&quot;")
+        } else if b == 39 {
+            out.push_str("&#39;")
+        } else if b == 0 {
+            out.push_str("&#65533;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn tb_page(title: str, inner: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(inner.len() + 12000)
+    out.push_str("<!doctype html>\n<html lang=\"ko\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark\">\n<title>")
+    out.push_str(tb_esc(title))
+    out.push_str("</title>\n<style>\n")
+    out.push_str(tb_css())
+    out.push_str("\n</style>\n</head>\n<body>\n<div class=\"shell\">\n<header class=\"top\"><a class=\"brand\" href=\"/\">Cutfac</a><span class=\"tag\">제작 요청</span></header>\n<main class=\"page\">\n")
+    out.push_str(inner)
+    out.push_str("\n</main>\n<footer class=\"foot\"><p>제품 링크와 요청 내용은 제작팀에 저장됩니다. 비밀번호나 비공개 자료는 입력하지 마세요.</p></footer>\n</div>\n</body>\n</html>\n")
+    out.to_str() ?? ""
+}
+
+fn tb_hidden(name: str, value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + value.len() + 40)
+    out.push_str("<input type=\"hidden\" name=\"")
+    out.push_str(tb_esc(name))
+    out.push_str("\" value=\"")
+    out.push_str(tb_esc(value))
+    out.push_str("\">")
+    out.to_str() ?? ""
+}
+
+priv fn tb_alert(message: str) -> str {
+    if message.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(message.len() + 48)
+    out.push_str("<p class=\"alert\" role=\"alert\">")
+    out.push_str(tb_esc(message))
+    out.push_str("</p>")
+    out.to_str() ?? ""
+}
+
+priv fn tb_recover_card(error: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(1400 + error.len())
+    out.push_str("<section class=\"recover\" aria-labelledby=\"recover-title\">\n<h2 id=\"recover-title\">전용 코드로 이어 보기</h2>\n<p>접수할 때 받은 전용 코드를 넣으면 진행 상황과 완성본을 다시 볼 수 있어요. 예전에 저장한 주소의 # 뒤 코드를 붙여 넣어도 됩니다.</p>\n")
+    if !error.is_empty() {
+        out.push_str(tb_alert(error))
+        out.push_str("\n")
+    }
+    out.push_str("<form class=\"inline-form\" method=\"post\" action=\"/try/recover\">\n<label class=\"sr-only\" for=\"recover-code\">전용 코드</label>\n<input id=\"recover-code\" name=\"access\" type=\"password\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" maxlength=\"600\" placeholder=\"전용 코드 붙여 넣기\" required>\n<button class=\"btn btn-secondary\" type=\"submit\">결과 확인</button>\n</form>\n</section>")
+    out.to_str() ?? ""
+}
+
+priv fn tb_entry_inner(state: TbEntryState) -> str {
+    let out = std.bytes.Bytes.with_capacity(5000 + state.site.len() + state.audience.len())
+    out.push_str("<div class=\"stack\">\n<div>\n<h1>어떤 제품을 알리고 싶나요?</h1>\n<p class=\"lede\">제품 링크를 넣고 마음에 드는 쇼츠 구성을 고르세요. 컷팩 제작팀이 AI를 활용해 게시용 콘텐츠와 캡션을 만들어 드려요.</p>\n</div>\n")
+    if !state.brief_error.is_empty() {
+        out.push_str(tb_alert(state.brief_error))
+        out.push_str("\n")
+    }
+    out.push_str("<form class=\"card stack\" method=\"post\" action=\"/try/plan\">\n")
+    if !state.access.is_empty() {
+        out.push_str(tb_hidden("access", state.access))
+        out.push_str("\n")
+    }
+    if !state.style.is_empty() {
+        out.push_str(tb_hidden("style", state.style))
+        out.push_str("\n")
+    }
+    if !state.notes.is_empty() {
+        out.push_str(tb_hidden("notes", state.notes))
+        out.push_str("\n")
+    }
+    out.push_str("<div class=\"field\">\n<label for=\"site\">제품 웹사이트</label>\n<input id=\"site\" name=\"site\" type=\"text\" inputmode=\"url\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" required maxlength=\"500\" placeholder=\"yourproduct.com\" value=\"")
+    out.push_str(tb_esc(state.site))
+    out.push_str("\">\n</div>\n<div class=\"field\">\n<label for=\"audience\">주 고객 <small>(선택)</small></label>\n<input id=\"audience\" name=\"audience\" type=\"text\" autocomplete=\"off\" maxlength=\"120\" placeholder=\"예시 · 체스를 처음 배우는 직장인\" value=\"")
+    out.push_str(tb_esc(state.audience))
+    out.push_str("\">\n</div>\n<fieldset class=\"field\">\n<legend>게시할 채널</legend>\n<div class=\"chips\">\n")
+    let channels = tb_channels()
+    let i: u64 = 0
+    while i < channels.len() {
+        let ch = channels[i]
+        out.push_str("<label class=\"chip\"><input type=\"radio\" name=\"channel\" value=\"")
+        out.push_str(tb_esc(ch))
+        out.push_str("\"")
+        if ch == state.channel {
+            out.push_str(" checked")
+        }
+        out.push_str("><span>")
+        out.push_str(tb_esc(ch))
+        out.push_str("</span></label>\n")
+        i += 1
+    }
+    out.push_str("</div>\n</fieldset>\n<button class=\"btn btn-primary\" type=\"submit\">쇼츠 사례 고르기</button>\n</form>\n<div class=\"divider\">이미 요청을 보냈다면</div>\n")
+    out.push_str(tb_recover_card(state.recover_error))
+    out.push_str("\n</div>")
+    out.to_str() ?? ""
+}
+
+fn tb_entry_reply(status: u16, state: TbEntryState) -> HttpReply {
+    let html = tb_page("Cutfac · 숏폼 제작 요청", tb_entry_inner(state))
+    HttpReply {
+        status,
+        content_type: "text/html; charset=utf-8",
+        body: html,
+    }
+}
+
+priv fn tb_plan_inner(state: TbPlanState) -> str {
+    let out = std.bytes.Bytes.with_capacity(6000 + state.product.len() + state.notes.len())
+    out.push_str("<div class=\"stack\">\n<div>\n<h1>어떤 구성으로 만들까요?</h1>\n<p class=\"lede\">")
+    out.push_str(tb_esc(state.product))
+    out.push_str(" · ")
+    out.push_str(tb_esc(state.channel))
+    out.push_str("</p>\n</div>\n")
+    if !state.error.is_empty() {
+        out.push_str(tb_alert(state.error))
+        out.push_str("\n")
+    }
+    out.push_str("<form class=\"stack\" method=\"post\" action=\"/try/submit\">\n")
+    out.push_str(tb_hidden("access", state.access))
+    out.push_str("\n")
+    out.push_str(tb_hidden("product", state.product))
+    out.push_str("\n")
+    out.push_str(tb_hidden("audience", state.audience))
+    out.push_str("\n")
+    out.push_str(tb_hidden("channel", state.channel))
+    out.push_str("\n<button class=\"btn btn-ghost btn-sm\" type=\"submit\" formaction=\"/try/edit\" formmethod=\"post\" formnovalidate>← 제품 정보 수정</button>\n<fieldset class=\"field\">\n<legend>제작 스타일</legend>\n<div class=\"style-list\">\n")
+    let formats = tb_formats()
+    let i: u64 = 0
+    while i < formats.len() {
+        let fmt = formats[i]
+        out.push_str("<label class=\"style-option\"><input type=\"radio\" name=\"style\" value=\"")
+        out.push_str(tb_esc(fmt.title))
+        out.push_str("\"")
+        if fmt.title == state.style {
+            out.push_str(" checked")
+        }
+        out.push_str("><span class=\"style-card\"><span class=\"style-dot\" aria-hidden=\"true\"></span><span><span class=\"style-title\">")
+        out.push_str(tb_esc(fmt.title))
+        out.push_str("</span><span class=\"style-reason\">")
+        out.push_str(tb_esc(fmt.reason))
+        out.push_str("</span><a class=\"style-link\" href=\"https://www.youtube.com/watch?v=")
+        out.push_str(tb_esc(fmt.id))
+        out.push_str("\" target=\"_blank\" rel=\"noreferrer noopener\">")
+        out.push_str(tb_esc(fmt.source))
+        out.push_str(" 사례 보기</a></span></span></label>\n")
+        i += 1
+    }
+    out.push_str("</div>\n</fieldset>\n<div class=\"card stack\">\n<div class=\"field\">\n<label for=\"notes\">제작 요청 사항 <small>(선택)</small></label>\n<textarea id=\"notes\" name=\"notes\" maxlength=\"600\" placeholder=\"강조할 기능, 원하는 언어, 피할 표현 등을 적어 주세요.\">")
+    out.push_str(tb_esc(state.notes))
+    out.push_str("</textarea>\n</div>\n<p class=\"note\">요청 내용은 제작팀에 저장돼요. 비밀번호나 비공개 자료는 넣지 마세요. 직접 고른 사례의 구성만 참고해 새 콘텐츠를 만들어요. 접수 후 받은 전용 코드로 결과를 확인할 수 있어요.</p>\n</div>\n<button class=\"btn btn-primary\" type=\"submit\">제작 요청 보내기</button>\n</form>\n</div>")
+    out.to_str() ?? ""
+}
+
+fn tb_plan_reply(status: u16, state: TbPlanState) -> HttpReply {
+    let html = tb_page("Cutfac · 구성 고르기", tb_plan_inner(state))
+    HttpReply {
+        status,
+        content_type: "text/html; charset=utf-8",
+        body: html,
+    }
+}
+
+priv fn tb_results_inner(
+    status: cutfac.core.TrialStatus,
+    access: str,
+    alert: str,
+    draft: str,
+) -> str {
+    let pending = status.deliveries.len() == status.changes.len()
+    let out = std.bytes.Bytes.with_capacity(9000 + status.order.product.len() + access.len())
+    let heading = if pending {
+        if status.changes.len() == 0 {
+            "제작 요청을 받았어요"
+        } else {
+            "수정 요청을 받았어요"
+        }
+    } else {
+        "콘텐츠가 준비됐어요"
+    }
+    let pill = if pending {
+        if status.changes.len() == 0 { "접수됨 · 검수 대기" } else { "수정 반영 중" }
+    } else {
+        "완성본 준비됨"
+    }
+    let progress = if pending {
+        if status.changes.len() == 0 {
+            "제작팀이 요청 내용을 확인하고 있어요. 검수가 끝나면 이 화면에 파일과 캡션이 표시돼요."
+        } else {
+            let next_round = status.changes.len() + 1
+            "수정 요청을 반영해 v$next_round 완성본을 준비하고 있어요. 완성된 버전은 아래에 차례로 쌓여요."
+        }
+    } else {
+        let latest = status.deliveries.len()
+        "v$latest 완성본이 준비됐어요. 파일을 미리 보거나 저장하고, 필요하면 아래에서 수정을 요청하세요."
+    }
+    out.push_str("<div class=\"stack results\">\n<div>\n<div class=\"results-head\"><div><span class=\"status-pill ")
+    out.push_str(if pending { "pending" } else { "ready" })
+    out.push_str("\"><span class=\"dot\"></span>")
+    out.push_str(pill)
+    out.push_str("</span><h1>")
+    out.push_str(heading)
+    out.push_str("</h1></div><form method=\"post\" action=\"/try/status\">")
+    out.push_str(tb_hidden("access", access))
+    out.push_str("<button class=\"btn btn-ghost btn-sm\" type=\"submit\">새로고침</button></form></div>\n<p class=\"lede\">")
+    out.push_str(progress)
+    out.push_str("</p>\n</div>\n")
+    if !alert.is_empty() {
+        out.push_str(tb_alert(alert))
+        out.push_str("\n")
+    }
+    out.push_str("<div class=\"summary\"><span class=\"product\">")
+    out.push_str(tb_esc(status.order.product))
+    out.push_str("</span><span class=\"meta\">")
+    out.push_str(tb_esc(status.order.channel))
+    out.push_str(" · ")
+    out.push_str(tb_esc(status.order.style))
+    out.push_str("</span></div>\n")
+    if pending {
+        out.push_str("<p class=\"progress-note\">제작팀 검수가 끝나면 이 페이지에 파일과 캡션이 표시돼요. 나중에 다시 열거나 새로고침해 주세요.</p>\n")
+    }
+    if status.changes.len() > 0 {
+        out.push_str("<div class=\"history\"><h2 class=\"section-title\">수정 요청 기록</h2>\n<ol class=\"history-list\">\n")
+        let i: u64 = 0
+        while i < status.changes.len() {
+            let change = status.changes[i]
+            let change_round = change.round
+            out.push_str("<li><span class=\"round\">v")
+            out.push_str("${change_round}")
+            out.push_str(" 수정 요청</span><span class=\"message\">")
+            out.push_str(tb_esc(change.message))
+            out.push_str("</span></li>\n")
+            i += 1
+        }
+        out.push_str("</ol></div>\n")
+    }
+    out.push_str("<details class=\"save\"")
+    if pending {
+        out.push_str(" open")
+    }
+    out.push_str("><summary>전용 코드를 저장해 주세요</summary><p>이 코드를 가진 사람은 누구나 결과를 보고 수정을 요청할 수 있어요. 비밀번호처럼 안전한 곳에 보관하고, 다른 사람과 공유하지 마세요.</p><code class=\"access\" id=\"access-code\">")
+    out.push_str(tb_esc(access))
+    out.push_str("</code><p>나중에 다시 열 때는 첫 화면의 ‘전용 코드로 이어 보기’에 이 코드를 붙여 넣으세요. 예전에 저장한 주소가 있다면 # 뒤의 코드를 붙여 넣어도 됩니다.</p></details>\n")
+    let deliveries = status.deliveries.len()
+    let k: u64 = 0
+    while k < deliveries {
+        let idx = deliveries - 1 - k
+        let round = (idx + 1).to_i64()
+        let delivery = status.deliveries[idx]
+        out.push_str("<section class=\"delivery\" aria-labelledby=\"delivery-v${round}\"><h2 id=\"delivery-v${round}\">완성본 v${round}</h2><div class=\"files\">\n")
+        let f: u64 = 0
+        while f < delivery.files.len() {
+            let name = delivery.files[f]
+            out.push_str("<div class=\"file-row\"><span class=\"name\">")
+            out.push_str(tb_esc(name))
+            out.push_str("</span><form method=\"post\" action=\"/try/preview\" target=\"_blank\">")
+            out.push_str(tb_hidden("access", access))
+            out.push_str(tb_hidden("round", "${round}"))
+            out.push_str(tb_hidden("name", name))
+            out.push_str("<button class=\"btn btn-ghost btn-sm\" type=\"submit\">미리 보기</button></form><form method=\"post\" action=\"/try/download\">")
+            out.push_str(tb_hidden("access", access))
+            out.push_str(tb_hidden("round", "${round}"))
+            out.push_str(tb_hidden("name", name))
+            out.push_str("<button class=\"btn btn-secondary btn-sm\" type=\"submit\">저장</button></form></div>\n")
+            f += 1
+        }
+        out.push_str("</div><h3>게시글</h3><div class=\"caption\">")
+        out.push_str(tb_esc(delivery.caption))
+        out.push_str("</div></section>\n")
+        k += 1
+    }
+    if !pending {
+        let next_round = status.deliveries.len().to_i64()
+        out.push_str("<div class=\"revise\"><form method=\"post\" action=\"/try/revise\">")
+        out.push_str(tb_hidden("access", access))
+        out.push_str(tb_hidden("round", "${next_round}"))
+        out.push_str("<div class=\"field\"><label for=\"change\">수정할 부분이 있나요?</label><textarea id=\"change\" name=\"message\" maxlength=\"600\" placeholder=\"예시 · 첫 장면에 제품 사용 화면을 더 길게 보여주세요.\">")
+        out.push_str(tb_esc(draft))
+        out.push_str("</textarea></div><p class=\"note\">수정 요청을 보내면 새 완성본을 준비해요. 같은 요청은 한 번만 접수돼요.</p><button class=\"btn btn-secondary\" type=\"submit\">수정 요청</button></form><div class=\"inquiry\"><a class=\"btn btn-ghost btn-sm\" href=\"mailto:hello@cutfac.com?subject=Cutfac%20weekly%20pilot\" rel=\"noreferrer noopener\">주간 콘텐츠 유료 제작 문의</a></div></div>\n")
+    }
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+fn tb_results_reply(
+    http_status: u16,
+    access: str,
+    status: cutfac.core.TrialStatus,
+    alert: str,
+    draft: str,
+) -> HttpReply {
+    let html = tb_page("Cutfac · 제작 현황", tb_results_inner(status, access, alert, draft))
+    HttpReply {
+        status: http_status,
+        content_type: "text/html; charset=utf-8",
+        body: html,
+    }
+}
+
+priv fn tb_error_inner(heading: str, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(1200 + heading.len() + message.len())
+    out.push_str("<div class=\"stack error-page\">\n<div>\n<h1>")
+    out.push_str(tb_esc(heading))
+    out.push_str("</h1>\n<p class=\"lede\">")
+    out.push_str(tb_esc(message))
+    out.push_str("</p>\n</div>\n<div class=\"actions-row\"><a class=\"btn btn-secondary\" href=\"/\">처음 화면으로</a></div>\n</div>")
+    out.to_str() ?? ""
+}
+
+fn tb_generic_error(status: u16, heading: str, message: str) -> HttpReply {
+    let html = tb_page("Cutfac · 요청 확인", tb_error_inner(heading, message))
+    HttpReply {
+        status,
+        content_type: "text/html; charset=utf-8",
+        body: html,
+    }
+}
+
+fn tb_status_retry_reply(status: u16, access: str, message: str, show_code: bool) -> HttpReply {
+    let out = std.bytes.Bytes.with_capacity(2400 + message.len() + access.len())
+    out.push_str("<div class=\"stack error-page\">\n<div>\n<h1>잠시 문제가 생겼어요</h1>\n<p class=\"lede\">")
+    out.push_str(tb_esc(message))
+    out.push_str("</p>\n</div>\n")
+    if show_code {
+        out.push_str("<div class=\"card stack\"><p class=\"note\">결과를 불러오기 전에 전용 코드를 먼저 저장해 두세요.</p><code class=\"access\" id=\"access-code\">")
+        out.push_str(tb_esc(access))
+        out.push_str("</code></div>\n")
+    }
+    out.push_str("<div class=\"card\"><form method=\"post\" action=\"/try/status\">")
+    out.push_str(tb_hidden("access", access))
+    out.push_str("<button class=\"btn btn-primary\" type=\"submit\">다시 불러오기</button></form></div>\n<div class=\"actions-row\"><a class=\"btn btn-ghost\" href=\"/\">처음 화면으로</a></div>\n</div>")
+    let html = tb_page("Cutfac · 요청 확인", out.to_str() ?? "")
+    HttpReply {
+        status,
+        content_type: "text/html; charset=utf-8",
+        body: html,
+    }
+}

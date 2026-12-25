@@ -1,0 +1,929 @@
+namespace cutfac.core
+
+// Open feedback selections on a normalized main film DOM, strict anchor metadata parsing,
+// an anchor builder for persisted requests, and compose request selection binding.
+
+priv const FSEL_MAX_SPANS: u64 = 256
+
+priv struct FselMessage {
+    timecode_present: bool
+    timecode: Option<f64>
+    end_present: bool
+    end: Option<f64>
+    reg_present: bool
+    reg: Option<FselRegion>
+    media_present: bool
+    media: str
+    context_rev_present: bool
+    context_rev: Option<str>
+    anchor_present: bool
+    anchor: Option<FselAnchor>
+    valid: bool
+}
+
+priv struct FselContextParse {
+    valid: bool
+    rev_present: bool
+    rev: Option<str>
+    anchor_present: bool
+    anchor: Option<FselAnchor>
+}
+
+priv fn fsel_message_default() -> FselMessage {
+    FselMessage {
+        timecode_present: false,
+        timecode: .None,
+        end_present: false,
+        end: .None,
+        reg_present: false,
+        reg: .None,
+        media_present: false,
+        media: "",
+        context_rev_present: false,
+        context_rev: .None,
+        anchor_present: false,
+        anchor: .None,
+        valid: true,
+    }
+}
+
+priv fn fsel_json_num(v: view std.json.Value, key: str) -> Option<f64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    match found.as_f64() {
+        .Some(n) => {
+            if std.f64.is_finite(n) {
+                .Some(n)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn fsel_json_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    match found.as_u64() {
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+}
+
+priv fn fsel_json_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    match found.as_str() {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
+}
+
+priv fn fsel_region_valid_values(x: f64, y: f64, w: f64, h: f64, at: f64) -> bool {
+    std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(w) &&
+    std.f64.is_finite(h) && std.f64.is_finite(at) &&
+    x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0 &&
+    x + w <= 1.0001 && y + h <= 1.0001 && at >= 0.0
+}
+
+priv fn fsel_parse_json_region(v: view std.json.Value) -> Option<FselRegion> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(x) = fsel_json_num(v, "x") else { return .None }
+    let .Some(y) = fsel_json_num(v, "y") else { return .None }
+    let .Some(w) = fsel_json_num(v, "w") else { return .None }
+    let .Some(h) = fsel_json_num(v, "h") else { return .None }
+    let .Some(at) = fsel_json_num(v, "at") else { return .None }
+    if !fsel_region_valid_values(x, y, w, h, at) {
+        return .None
+    }
+    .Some(FselRegion { x, y, w, h, at })
+}
+
+priv fn fsel_parse_json_span(v: view std.json.Value) -> Option<FselAnchorSpan> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(id) = fsel_json_str(v, "id") else { return .None }
+    if id.is_empty() || id.len() > 96 {
+        return .None
+    }
+    let .Some(frm) = fsel_json_num(v, "from") else { return .None }
+    let .Some(unt) = fsel_json_num(v, "until") else { return .None }
+    if frm < 0.0 || unt > 10_368_000.0 || unt <= frm {
+        return .None
+    }
+    .Some(FselAnchorSpan { id, from: frm, until: unt })
+}
+
+priv fn fsel_parse_json_focus(v: view std.json.Value) -> Option<FselFocus> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(id) = fsel_json_str(v, "id") else { return .None }
+    if id.is_empty() || id.len() > 96 {
+        return .None
+    }
+    let .Some(kind) = fsel_json_str(v, "kind") else { return .None }
+    if kind != "text" && kind != "image" && kind != "box" && kind != "scene3d" {
+        return .None
+    }
+    let .Some(x) = fsel_json_num(v, "x") else { return .None }
+    let .Some(y) = fsel_json_num(v, "y") else { return .None }
+    let .Some(w) = fsel_json_num(v, "w") else { return .None }
+    let .Some(h) = fsel_json_num(v, "h") else { return .None }
+    let mut_opt_ok = true
+    let mut_width_y: Option<f64> = .None
+    if v.get_view("widthY").is_some() {
+        match fsel_json_num(v, "widthY") {
+            .Some(n) => mut_width_y = .Some(n),
+            .None => mut_opt_ok = false,
+        }
+    }
+    let mut_height_x: Option<f64> = .None
+    if v.get_view("heightX").is_some() {
+        match fsel_json_num(v, "heightX") {
+            .Some(n) => mut_height_x = .Some(n),
+            .None => mut_opt_ok = false,
+        }
+    }
+    if !mut_opt_ok {
+        return .None
+    }
+    .Some(FselFocus {
+        id,
+        kind,
+        x,
+        y,
+        w,
+        h,
+        width_y: mut_width_y,
+        height_x: mut_height_x,
+    })
+}
+
+priv fn fsel_parse_json_anchor(v: view std.json.Value) -> Option<FselAnchor> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(fps) = v.get_view("fps") else { return .None }
+    if !fps.is_object() {
+        return .None
+    }
+    let .Some(num) = fsel_json_u64(fps, "num") else { return .None }
+    let .Some(den) = fsel_json_u64(fps, "den") else { return .None }
+    // FrameRate schema bounds and integral rational rate.
+    if num < 1 || num > 120_000 || den < 1 || den > 1001 || num < den || num > 120 * den {
+        return .None
+    }
+    let .Some(spans_v) = v.get_view("spans") else { return .None }
+    if !spans_v.is_array() {
+        return .None
+    }
+    let count = spans_v.len()
+    if count == 0 || count > FSEL_MAX_SPANS {
+        return .None
+    }
+    let spans: Vec<FselAnchorSpan> = []
+    let i: u64 = 0
+    while i < count {
+        let .Some(item) = spans_v.at_view(i) else { return .None }
+        let .Some(span) = fsel_parse_json_span(item) else { return .None }
+        spans.push(span)
+        i += 1
+    }
+    let mut_mark: Option<FselAnchorSpan> = .None
+    if v.get_view("mark").is_some() {
+        let .Some(mark_v) = v.get_view("mark") else { return .None }
+        let .Some(ms) = fsel_parse_json_span(mark_v) else { return .None }
+        mut_mark = .Some(ms)
+    }
+    let mut_layer: Option<FselFocus> = .None
+    if v.get_view("layer").is_some() {
+        let .Some(layer_v) = v.get_view("layer") else { return .None }
+        let .Some(lf) = fsel_parse_json_focus(layer_v) else { return .None }
+        mut_layer = .Some(lf)
+    }
+    .Some(FselAnchor {
+        fps_num: num,
+        fps_den: den,
+        spans,
+        mark: mut_mark,
+        layer: mut_layer,
+    })
+}
+
+priv fn fsel_parse_json_context(v: view std.json.Value) -> FselContextParse {
+    let out = FselContextParse {
+        valid: true,
+        rev_present: false,
+        rev: .None,
+        anchor_present: false,
+        anchor: .None,
+    }
+    if !v.is_object() {
+        out.valid = false
+        return out
+    }
+    if v.get_view("revision").is_some() {
+        out.rev_present = true
+        let .Some(rev_v) = v.get_view("revision") else {
+            out.valid = false
+            return out
+        }
+        let .Some(rs) = rev_v.as_str() else {
+            out.valid = false
+            return out
+        }
+        out.rev = .Some(rs)
+    }
+    if v.get_view("anchor").is_some() {
+        out.anchor_present = true
+        let .Some(anchor_v) = v.get_view("anchor") else {
+            out.valid = false
+            return out
+        }
+        let .Some(anchor) = fsel_parse_json_anchor(anchor_v) else {
+            out.valid = false
+            return out
+        }
+        out.anchor = .Some(anchor)
+    }
+    out
+}
+
+priv fn fsel_parse_json_message(v: view std.json.Value) -> FselMessage {
+    let msg = fsel_message_default()
+    if !v.is_object() {
+        msg.valid = false
+        return msg
+    }
+    if v.get_view("media").is_some() {
+        msg.media_present = true
+        let .Some(media_v) = v.get_view("media") else {
+            msg.valid = false
+            return msg
+        }
+        let .Some(ms) = media_v.as_str() else {
+            msg.valid = false
+            return msg
+        }
+        msg.media = ms
+    }
+    if v.get_view("timecode").is_some() {
+        msg.timecode_present = true
+        let .Some(tc_v) = v.get_view("timecode") else {
+            msg.valid = false
+            return msg
+        }
+        let .Some(tc) = tc_v.as_f64() else {
+            msg.valid = false
+            return msg
+        }
+        if !std.f64.is_finite(tc) || tc < 0.0 {
+            msg.valid = false
+            return msg
+        }
+        msg.timecode = .Some(tc)
+    }
+    if v.get_view("end").is_some() {
+        msg.end_present = true
+        let .Some(end_v) = v.get_view("end") else {
+            msg.valid = false
+            return msg
+        }
+        let .Some(en) = end_v.as_f64() else {
+            msg.valid = false
+            return msg
+        }
+        if !std.f64.is_finite(en) || en < 0.0 {
+            msg.valid = false
+            return msg
+        }
+        msg.end = .Some(en)
+    }
+    if v.get_view("region").is_some() {
+        msg.reg_present = true
+        let .Some(reg_v) = v.get_view("region") else {
+            msg.valid = false
+            return msg
+        }
+        let reg_opt = fsel_parse_json_region(reg_v)
+        match reg_opt {
+            .Some(reg) => msg.reg = .Some(reg),
+            .None => {
+                msg.valid = false
+                return msg
+            }
+        }
+    }
+    if v.get_view("context").is_some() {
+        let .Some(ctx_v) = v.get_view("context") else {
+            msg.valid = false
+            return msg
+        }
+        let ctx = fsel_parse_json_context(ctx_v)
+        msg.context_rev_present = ctx.rev_present
+        msg.context_rev = ctx.rev
+        msg.anchor_present = ctx.anchor_present
+        msg.anchor = ctx.anchor
+        if !ctx.valid {
+            msg.valid = false
+        }
+    }
+    msg
+}
+
+priv fn fsel_parse_typed_message(fb: Feedback) -> FselMessage {
+    let msg = fsel_message_default()
+    if !fb.media.is_empty() {
+        msg.media_present = true
+        msg.media = fb.media.clone()
+    }
+    if fb.timecode >= 0.0 && std.f64.is_finite(fb.timecode) {
+        msg.timecode_present = true
+        msg.timecode = .Some(fb.timecode)
+    }
+    if fb.end >= 0.0 && std.f64.is_finite(fb.end) {
+        msg.end_present = true
+        msg.end = .Some(fb.end)
+    }
+    match fb.r#region {
+        .Some(reg) => {
+            msg.reg_present = true
+            if fsel_region_valid_values(reg.x, reg.y, reg.w, reg.h, reg.at) {
+                msg.reg = .Some(FselRegion { x: reg.x, y: reg.y, w: reg.w, h: reg.h, at: reg.at })
+            } else {
+                msg.valid = false
+            }
+        }
+        .None => {}
+    }
+    msg
+}
+
+priv fn fsel_parse_feedback(fb: Feedback) -> (FselMessage, Vec<FselMessage>) {
+    let followups: Vec<FselMessage> = []
+    let raw_text = fb.raw_json.trim()
+    if raw_text.is_empty() {
+        return (fsel_parse_typed_message(fb), followups)
+    }
+    let parsed = try {
+        std.json.Value.parse(raw_text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let root = fsel_parse_typed_message(fb)
+            root.valid = false
+            return (root, followups)
+        }
+    }
+    if !parsed.is_object() {
+        let root = fsel_parse_typed_message(fb)
+        root.valid = false
+        return (root, followups)
+    }
+    let root = fsel_parse_json_message(parsed)
+    if parsed.get_view("followUps").is_some() {
+        let .Some(fus) = parsed.get_view("followUps") else {
+            root.valid = false
+            return (root, followups)
+        }
+        if fus.is_array() {
+            let i: u64 = 0
+            while i < fus.len() {
+                let .Some(item) = fus.at_view(i) else {
+                    root.valid = false
+                    i += 1
+                    continue
+                }
+                followups.push(fsel_parse_json_message(item))
+                i += 1
+            }
+        } else {
+            root.valid = false
+        }
+    }
+    (root, followups)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Open feedback selection projection
+
+pub fn film_selections(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    revision: str,
+) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError } {
+    let doc = get_item(ws, item_id)?
+    let parsed_film = fsel_parse_film(film)
+    let output = fsel_get_str(film, "output") ?? ""
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("selections")
+    w.begin_array()
+    let unavailable: Vec<str> = []
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        let fb = doc.feedback[i].clone()
+        if fb.status == "open" {
+            let (root_msg, followups) = fsel_parse_feedback(fb)
+            // Collect [root, ...followUps] and take the last message with timecode or region.
+            let messages: Vec<FselMessage> = []
+            messages.push(root_msg)
+            let k: u64 = 0
+            while k < followups.len() {
+                messages.push(followups[k].clone())
+                k += 1
+            }
+            let mut_target_idx: Option<u64> = .None
+            let mi: u64 = 0
+            while mi < messages.len() {
+                if messages[mi].timecode_present || messages[mi].reg_present {
+                    mut_target_idx = .Some(mi)
+                }
+                mi += 1
+            }
+            if mut_target_idx is .Some(target_idx) {
+                let target = messages[target_idx]
+                // media fallback: target.media ?? root.media ?? film.output
+                let mut_media = output.clone()
+                if messages[0].media_present {
+                    mut_media = messages[0].media.clone()
+                }
+                if target.media_present {
+                    mut_media = target.media.clone()
+                }
+                if mut_media == output {
+                    if !target.valid {
+                        unavailable.push(fb.id.clone())
+                    } else {
+                        let mut_selection_ok = false
+                        let mut_resolved: Option<FselResolved> = .None
+                        if target.anchor_present {
+                            match target.anchor {
+                                .Some(anchor) => {
+                                    mut_resolved = fsel_resolve_anchor(parsed_film, anchor)
+                                }
+                                .None => {}
+                            }
+                        } else if target.context_rev_present {
+                            // Stale context revision without a captured anchor must not rebind.
+                            let stale = match target.context_rev {
+                                .Some(rev) => rev != revision,
+                                .None => true,
+                            }
+                            if !stale {
+                                let anchor_opt = fsel_anchor_selection(
+                                    parsed_film,
+                                    target.timecode,
+                                    target.end,
+                                    target.reg,
+                                )
+                                match anchor_opt {
+                                    .Some(anchor) => {
+                                        mut_resolved = fsel_resolve_anchor(parsed_film, anchor)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        } else {
+                            let anchor_opt = fsel_anchor_selection(
+                                parsed_film,
+                                target.timecode,
+                                target.end,
+                                target.reg,
+                            )
+                            match anchor_opt {
+                                .Some(anchor) => {
+                                    mut_resolved = fsel_resolve_anchor(parsed_film, anchor)
+                                }
+                                .None => {}
+                            }
+                        }
+                        match mut_resolved {
+                            .Some(res) => {
+                                mut_selection_ok = true
+                                let range_from = fsel_frame_u64(res.range_from)
+                                let range_until = fsel_frame_u64(res.range_until)
+                                let mark = res.mark
+                                // Projected box: target region merged with followed layer rect.
+                                let mut_out_reg: Option<FselRegion> = .None
+                                match (target.reg, mark) {
+                                    (.Some(tr), .Some(m)) => {
+                                        let mut_rx = tr.x
+                                        let mut_ry = tr.y
+                                        let mut_rw = tr.w
+                                        let mut_rh = tr.h
+                                        match res.r#region {
+                                            .Some(rr) => {
+                                                mut_rx = rr.x
+                                                mut_ry = rr.y
+                                                mut_rw = rr.w
+                                                mut_rh = rr.h
+                                            }
+                                            .None => {}
+                                        }
+                                        let at = fsel_seconds_at(parsed_film, m)
+                                        mut_out_reg = .Some(FselRegion {
+                                            x: mut_rx,
+                                            y: mut_ry,
+                                            w: mut_rw,
+                                            h: mut_rh,
+                                            at,
+                                        })
+                                    }
+                                    _ => {}
+                                }
+                                // Emit selection entry.
+                                w.begin_object()
+                                w.field_str("feedbackId", fb.id.clone())
+                                if target.context_rev_present {
+                                    match target.context_rev {
+                                        .Some(rv) => w.field_str("revision", rv.clone()),
+                                        .None => {}
+                                    }
+                                }
+                                w.key("range")
+                                w.begin_object()
+                                w.field_u64("from", range_from)
+                                w.field_u64("until", range_until)
+                                w.end_object()
+                                w.key("scenes")
+                                w.begin_array()
+                                let si: u64 = 0
+                                let mut_scursor: f64 = 0.0
+                                while si < parsed_film.scenes.len() {
+                                    let sc = parsed_film.scenes[si]
+                                    let shot_until = mut_scursor + sc.frames
+                                    if res.range_from < shot_until && res.range_until > mut_scursor {
+                                        w.str(sc.id.clone())
+                                    }
+                                    mut_scursor = shot_until
+                                    si += 1
+                                }
+                                w.end_array()
+                                match mut_out_reg {
+                                    .Some(oreg) => {
+                                        w.key("region")
+                                        w.begin_object()
+                                        w.field_f64("x", oreg.x)
+                                        w.field_f64("y", oreg.y)
+                                        w.field_f64("w", oreg.w)
+                                        w.field_f64("h", oreg.h)
+                                        w.field_f64("at", oreg.at)
+                                        w.end_object()
+                                        match mark {
+                                            .Some(m) => {
+                                                let layers = fsel_layers_in(parsed_film, oreg, m)
+                                                w.key("layers")
+                                                w.begin_array()
+                                                let li: u64 = 0
+                                                while li < layers.len() {
+                                                    w.begin_object()
+                                                    w.field_str("sceneId", layers[li].scene_id.clone())
+                                                    w.field_str("layerId", layers[li].layer_id.clone())
+                                                    w.end_object()
+                                                    li += 1
+                                                }
+                                                w.end_array()
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                w.end_object()
+                            }
+                            .None => {}
+                        }
+                        if !mut_selection_ok {
+                            unavailable.push(fb.id.clone())
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    w.end_array()
+    w.key("unavailableSelections")
+    w.begin_array()
+    let ui: u64 = 0
+    while ui < unavailable.len() {
+        w.str(unavailable[ui].clone())
+        ui += 1
+    }
+    w.end_array()
+    w.end_object()
+    fsel_json_value(w.finish())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public anchor builder for persistence (feedback_request.blood)
+
+priv fn fsel_write_pos(mut w: std.json.Writer, value: f64) {
+    if value >= 0.0 && value == std.f64.floor(value) && value <= 9_000_000_000_000_000.0 {
+        w.u64(value.to_u64())
+    } else {
+        w.f64(value)
+    }
+}
+
+priv fn fsel_write_span(mut w: std.json.Writer, span: FselAnchorSpan) {
+    w.begin_object()
+    w.field_str("id", span.id.clone())
+    w.key("from")
+    fsel_write_pos(mut w, span.from)
+    w.key("until")
+    fsel_write_pos(mut w, span.until)
+    w.end_object()
+}
+
+priv fn fsel_anchor_json_text(anchor: FselAnchor) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("fps")
+    w.begin_object()
+    w.field_u64("num", anchor.fps_num)
+    w.field_u64("den", anchor.fps_den)
+    w.end_object()
+    w.key("spans")
+    w.begin_array()
+    let i: u64 = 0
+    while i < anchor.spans.len() {
+        fsel_write_span(mut w, anchor.spans[i])
+        i += 1
+    }
+    w.end_array()
+    match anchor.mark {
+        .Some(ms) => {
+            w.key("mark")
+            fsel_write_span(mut w, ms)
+        }
+        .None => {}
+    }
+    match anchor.layer {
+        .Some(lf) => {
+            w.key("layer")
+            w.begin_object()
+            w.field_str("id", lf.id.clone())
+            w.field_str("kind", lf.kind.clone())
+            w.field_f64("x", lf.x)
+            w.field_f64("y", lf.y)
+            w.field_f64("w", lf.w)
+            w.field_f64("h", lf.h)
+            match lf.width_y {
+                .Some(v) => w.field_f64("widthY", v),
+                .None => {}
+            }
+            match lf.height_x {
+                .Some(v) => w.field_f64("heightX", v),
+                .None => {}
+            }
+            w.end_object()
+        }
+        .None => {}
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Build the persisted main SelectionAnchor JSON text for a film target, or "" when none resolves.
+/// `timecode`/`end` are present only when the request supplied them; `region` is the marked box.
+pub fn film_anchor_json(
+    film: std.json.Value,
+    timecode: Option<f64>,
+    end: Option<f64>,
+    box_region: Option<Region>,
+) -> str {
+    let tc: Option<f64> = .None
+    match timecode {
+        .Some(t) => {
+            if !std.f64.is_finite(t) || t < 0.0 {
+                return ""
+            }
+            tc = .Some(t)
+        }
+        .None => {}
+    }
+    let en: Option<f64> = .None
+    match end {
+        .Some(e) => {
+            if !std.f64.is_finite(e) || e < 0.0 {
+                return ""
+            }
+            en = .Some(e)
+        }
+        .None => {}
+    }
+    let reg_opt: Option<FselRegion> = .None
+    match box_region {
+        .Some(r) => {
+            if !fsel_region_valid_values(r.x, r.y, r.w, r.h, r.at) {
+                return ""
+            }
+            reg_opt = .Some(FselRegion { x: r.x, y: r.y, w: r.w, h: r.h, at: r.at })
+        }
+        .None => {}
+    }
+    let parsed_film = fsel_parse_film(film)
+    let anchor_opt = fsel_anchor_selection(parsed_film, tc, en, reg_opt)
+    match anchor_opt {
+        .Some(anchor) => fsel_anchor_json_text(anchor),
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compose request selection binding
+
+priv fn fsel_num_at(v: view std.json.Value) -> Option<f64> {
+    match v.as_f64() {
+        .Some(n) => {
+            if std.f64.is_finite(n) {
+                .Some(n)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn fsel_find_selection(
+    selections: view std.json.Value,
+    feedback_id: str,
+) -> Option<std.json.Value> {
+    let .Some(list) = fsel_get(selections, "selections") else { return .None }
+    if !list.is_array() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        if fsel_array_at(list, i) is .Some(entry) {
+            if (fsel_get_str(entry, "feedbackId") ?? "") == feedback_id {
+                return .Some(entry)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn fsel_range_eq(sel_from: u64, sel_until: u64, obj: view std.json.Value) -> bool {
+    let .Some(range_v) = fsel_get(obj, "range") else { return false }
+    if !range_v.is_object() {
+        return false
+    }
+    let .Some(rf) = fsel_get_u64(range_v, "from") else { return false }
+    let .Some(ru) = fsel_get_u64(range_v, "until") else { return false }
+    rf == sel_from && ru == sel_until
+}
+
+priv fn fsel_check_bound_command(
+    selections: view std.json.Value,
+    feedback_id: str,
+    cmd: view std.json.Value,
+) -> () fails { CompositionError } {
+    let fail_id = feedback_id.clone()
+    let .Some(entry) = fsel_find_selection(selections, feedback_id) else {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    let .Some(sel_range) = fsel_get(entry, "range") else {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    if !sel_range.is_object() {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    let .Some(sel_from) = fsel_get_u64(sel_range, "from") else {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    let .Some(sel_until) = fsel_get_u64(sel_range, "until") else {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    let kind = match cmd.get_view("kind") {
+        .Some(kv) => kv.as_str() ?? "",
+        .None => "",
+    }
+    let is_point = kind == "split" || kind == "insert"
+    let has_at = cmd.get_view("at").is_some()
+    let has_range = cmd.get_view("range").is_some()
+    if is_point {
+        // Only split/insert use a point, and never together with a range.
+        if !has_at || has_range {
+            fail CompositionError.SceneNotFound { id: fail_id }
+        }
+        let .Some(at_v) = cmd.get_view("at") else {
+            fail CompositionError.SceneNotFound { id: fail_id }
+        }
+        let .Some(at) = fsel_num_at(at_v) else {
+            fail CompositionError.SceneNotFound { id: fail_id }
+        }
+        if !(at >= sel_from.to_f64() && at < sel_until.to_f64()) {
+            fail CompositionError.SceneNotFound { id: fail_id }
+        }
+        return
+    }
+    // Range commands must not smuggle a point `at` to bypass the supplied range.
+    if has_at || !has_range {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    // Layer-targeted commands additionally need the selection's layers to include that layer.
+    if cmd.get_view("layerId") is .Some(layer_v) {
+        if layer_v.as_str() is .Some(want_layer) {
+            let want_scene = match cmd.get_view("sceneId") {
+                .Some(sv) => sv.as_str() ?? "",
+                .None => "",
+            }
+            if entry.get_view("layers") is .Some(layers_v) {
+                if layers_v.is_array() {
+                    let found = false
+                    let k: u64 = 0
+                    while k < layers_v.len() {
+                        if layers_v.at_view(k) is .Some(item) {
+                            if item.is_object() {
+                                if (fsel_get_str(item, "sceneId") ?? "") == want_scene &&
+                                   (fsel_get_str(item, "layerId") ?? "") == want_layer {
+                                    found = true
+                                }
+                            }
+                        }
+                        k += 1
+                    }
+                    if !found {
+                        fail CompositionError.SceneNotFound { id: fail_id }
+                    }
+                } else {
+                    fail CompositionError.SceneNotFound { id: fail_id }
+                }
+            }
+        }
+    }
+    if !fsel_range_eq(sel_from, sel_until, cmd) {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+}
+
+priv fn fsel_check_bound_patch(
+    selections: view std.json.Value,
+    feedback_id: str,
+    patch: view std.json.Value,
+) -> () fails { CompositionError } {
+    let fail_id = feedback_id.clone()
+    let .Some(entry) = fsel_find_selection(selections, feedback_id) else {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    let .Some(sel_range) = fsel_get(entry, "range") else {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    if !sel_range.is_object() {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    let .Some(sel_from) = fsel_get_u64(sel_range, "from") else {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    let .Some(sel_until) = fsel_get_u64(sel_range, "until") else {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+    if patch.get_view("at").is_some() || !fsel_range_eq(sel_from, sel_until, patch) {
+        fail CompositionError.SceneNotFound { id: fail_id }
+    }
+}
+
+/// Check that optional command/patch feedbackId bindings match a current open selection.
+pub fn film_check_selection(
+    selections: std.json.Value,
+    request: std.json.Value,
+) -> () fails { CompositionError } {
+    if !request.is_object() {
+        return
+    }
+    if request.get_view("command") is .Some(cmd) {
+        if cmd.is_object() {
+            if cmd.get_view("feedbackId") is .Some(fv) {
+                let .Some(fid) = fv.as_str() else {
+                    fail CompositionError.SceneNotFound { id: "feedbackId" }
+                }
+                if fid.is_empty() {
+                    fail CompositionError.SceneNotFound { id: "feedbackId" }
+                }
+                fsel_check_bound_command(selections, fid, cmd)?
+            }
+        }
+    }
+    if request.get_view("patch") is .Some(patch) {
+        if patch.is_object() {
+            if patch.get_view("feedbackId") is .Some(fv) {
+                let .Some(fid) = fv.as_str() else {
+                    fail CompositionError.SceneNotFound { id: "feedbackId" }
+                }
+                if fid.is_empty() {
+                    fail CompositionError.SceneNotFound { id: "feedbackId" }
+                }
+                fsel_check_bound_patch(selections, fid, patch)?
+            }
+        }
+    }
+    ()
+}

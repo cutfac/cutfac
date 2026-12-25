@@ -1,0 +1,1640 @@
+namespace cutfac.server
+
+// Non-blocking HTTP/1.1 transport loop: bounded per-connection state machines, file streaming
+// with byte ranges, persistent SSE streams, multipart upload handoff, trial isolation, and
+// the agent runner pump owned by the server entry points.
+
+priv const TRANSPORT_READ_CHUNK: u64 = 65536
+priv const TRANSPORT_HEAD_READ_CHUNK: u64 = 16384
+priv const TRANSPORT_FILE_CHUNK: u64 = 262144
+priv const TRANSPORT_MAX_CONNS: u64 = 128
+priv const TRANSPORT_MAX_STREAMS: u64 = 64
+priv const TRANSPORT_LOOP_IDLE_NS: u64 = 5_000_000
+priv const TRANSPORT_LOOP_PENDING_NS: u64 = 1_000_000
+priv const TRANSPORT_STREAM_TICK_NS: u64 = 100_000_000
+priv const TRANSPORT_HEARTBEAT_NS: u64 = 25_000_000_000
+priv const TRANSPORT_FILE_BATCH: u64 = 16
+priv const TRANSPORT_HEADER_TIMEOUT_NS: u64 = 15_000_000_000
+priv const TRANSPORT_BODY_TIMEOUT_NS: u64 = 60_000_000_000
+priv const TRANSPORT_UPLOAD_TIMEOUT_NS: u64 = 120_000_000_000
+priv const TRANSPORT_STALL_TIMEOUT_NS: u64 = 30_000_000_000
+priv const TRANSPORT_SPOOL_DIR: str = ".cutfac/transport-uploads"
+
+@derive(Eq, Show, Copy)
+priv enum TPhase {
+    Reading
+    Upload
+    Streaming
+    FileStream
+    Responding
+}
+
+@derive(Copy)
+priv enum TOutcome {
+    Keep
+    Close
+}
+
+@derive(Copy)
+priv enum TFlush {
+    Flushed
+    Blocked
+    Failed
+}
+
+priv struct TConn {
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    phase: TPhase
+    head_parsed: bool
+    headers_ready: bool
+    header_end: u64
+    body_start: u64
+    body_len: u64
+    has_content_length: bool
+    has_transfer_encoding: bool
+    has_expect: bool
+    expect_continue: bool
+    sent_continue: bool
+    progressed: bool
+    last_activity_ns: u64
+    method: str
+    target: str
+    headers: Vec<(str, str)>
+    s_path: str
+    s_query: str
+    s_prev: str
+    s_started: bool
+    s_done: bool
+    s_last_tick_ns: u64
+    s_last_ping_ns: u64
+    file_fd: i32
+    file_at: u64
+    file_remaining: u64
+    u_rel: str
+    u_fd: i32
+    u_written: u64
+    u_ctype: str
+}
+
+priv struct TServer {
+    ws: cutfac.core.Workspace
+    listener: i32
+    conns: Map<i32, TConn>
+    board_ready: Vec<(i32, str)>
+    is_trial: bool
+    web_dir: str
+    web_root: str
+    listen_host: str
+    streams: u64
+    progress: bool
+    stop: bool
+    fatal: bool
+    now_ns: u64
+}
+
+priv fn tconn_new() -> TConn {
+    TConn {
+        inbox: std.bytes.Bytes.with_capacity(8192),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        phase: TPhase.Reading,
+        head_parsed: false,
+        headers_ready: false,
+        header_end: 0,
+        body_start: 0,
+        body_len: 0,
+        has_content_length: false,
+        has_transfer_encoding: false,
+        has_expect: false,
+        expect_continue: false,
+        sent_continue: false,
+        progressed: false,
+        last_activity_ns: 0,
+        method: "",
+        target: "",
+        headers: [],
+        s_path: "",
+        s_query: "",
+        s_prev: "",
+        s_started: false,
+        s_done: false,
+        s_last_tick_ns: 0,
+        s_last_ping_ns: 0,
+        file_fd: -1,
+        file_at: 0,
+        file_remaining: 0,
+        u_rel: "",
+        u_fd: -1,
+        u_written: 0,
+        u_ctype: "",
+    }
+}
+
+priv fn transport_resolve_web_root(web_dir: str) -> str needs { std.sys.Fs } {
+    let raw = web_dir.trim()
+    if raw.is_empty() { return "" }
+    let lst: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(raw.clone())?)
+    } catch {
+        _ => .None
+    }
+    let .Some(initial) = lst else { return "" }
+    if initial.kind != std.sys.FileKind.Dir { return "" }
+    let resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(raw.clone())?)
+    } catch {
+        _ => .None
+    }
+    let .Some(root) = resolved else { return "" }
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(root.clone())?)
+    } catch {
+        _ => .None
+    }
+    let .Some(info) = st else { return "" }
+    if info.kind != std.sys.FileKind.Dir { return "" }
+    root
+}
+
+priv fn transport_recover_runs(ws: cutfac.core.Workspace) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { cutfac.core.WorkspaceError } {
+    // Core run-store receipts gate every claim: forged queued records without a private
+    // authority receipt are never started by pump_runs. Recovery only settles dead owners.
+    cutfac.core.recover_runs(ws)?
+}
+
+priv fn transport_bind_listener(host: str, port: u16, quiet: bool) -> Option<(i32, u16)> needs { std.sys.Net, std.sys.Stdio } {
+    let h = host.trim()
+    let addr_opt: Option<std.sys.SocketAddr> = if h.is_empty() || h == "localhost" {
+        .Some(std.sys.SocketAddr.localhost(port))
+    } else {
+        let parsed: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(h.clone(), port)?)
+        } catch {
+            _ => .None
+        }
+        parsed
+    }
+    let .Some(addr) = addr_opt else {
+        if !quiet {
+            std.sys.Stdio.eprintln("Invalid bind host")
+        }
+        return .None
+    }
+    let listener_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 64 })?)
+    } catch {
+        err => .Err(err)
+    }
+    let listener = match listener_res {
+        .Err(_) => {
+            if !quiet {
+                std.sys.Stdio.eprintln("Failed to listen on port $port")
+            }
+            return .None
+        }
+        .Ok(fd) => fd,
+    }
+    let raw = std.os.into_raw(move listener)
+    let lfd = std.os.from_raw(raw)
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(lfd, true)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.os.into_raw(move lfd)
+    match nb_res {
+        .Err(err) => {
+            if !quiet {
+                std.sys.Stdio.eprintln("Could not make listener non-blocking: ${std.text.show(err)}")
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            return .None
+        }
+        .Ok(()) => (),
+    }
+    let lfd2 = std.os.from_raw(raw)
+    let port_res: Option<u16> = try {
+        .Some(std.sys.Net.local_port(lfd2)?)
+    } catch {
+        _ => .None
+    }
+    let _ = std.os.into_raw(move lfd2)
+    let bound_port = port_res ?? port
+    if bound_port == 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        return .None
+    }
+    .Some((raw, bound_port))
+}
+
+priv fn transport_listen_address(host: str, bound_port: u16) -> str {
+    if host == "127.0.0.1" || host == "localhost" {
+        return "http://127.0.0.1:$bound_port"
+    }
+    "port $bound_port"
+}
+
+priv fn transport_close_watcher(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try { std.sys.Signals.close(watcher)? } catch { _ => () }
+}
+
+priv fn transport_shutdown_code(watcher: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Signals } {
+    let received: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.try_recv(watcher)
+    match received {
+        .Ok(.None) => .None,
+        .Ok(.Some(_)) => .Some(0),
+        .Err(err) => if err.is_interrupted() { .None } else { .Some(1) },
+    }
+}
+
+priv fn transport_serve_board(
+    ws: cutfac.core.Workspace,
+    host: str,
+    port: u16,
+    web_dir: str,
+    mut runner: cutfac.core.AgentRunner,
+    watcher: std.sys.SignalWatcher,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Signals } {
+    let bound = transport_bind_listener(host.clone(), port, false)
+    let .Some(pair) = bound else {
+        return 1
+    }
+    let (listener_raw, bound_port) = pair
+    let listen_host = if host.trim().is_empty() { default_host() } else { host.trim().clone() }
+    std.sys.Stdio.eprintln("Cutfac local API listening on ${transport_listen_address(listen_host, bound_port)}")
+    let web_root = transport_resolve_web_root(web_dir.clone())
+    let srv = TServer {
+        ws: ws.clone(),
+        listener: listener_raw,
+        conns: Map.new(),
+        board_ready: [],
+        is_trial: false,
+        web_dir: web_dir.clone(),
+        web_root,
+        listen_host,
+        streams: 0,
+        progress: false,
+        stop: false,
+        fatal: false,
+        now_ns: 0,
+    }
+    let code: u8 = 0u8
+    loop {
+        if transport_shutdown_code(watcher) is .Some(exit_code) {
+            code = exit_code
+            break
+        }
+        let _pumped: u64 = try {
+            cutfac.core.pump_runs(ws, mut runner)?
+        } catch {
+            _ => 0
+        }
+        let delay = tserver_cycle(mut srv)
+        // Only this listener has desktop authority. Drain completed requests before
+        // the next socket cycle, while their connection descriptors are still held.
+        srv.board_ready.reverse()
+        while srv.board_ready.len() > 0 {
+            let .Ok((fd, body)) = try srv.board_ready.pop() else { break }
+            let .Some(c) = srv.conns.remove(fd) else { continue }
+            let reply = dispatch_live(srv.ws, c.method.clone(), c.target.clone(), c.headers.clone(), body)
+            tconn_queue_reply(mut srv, mut c, reply)
+            srv.conns.insert(fd, move c)
+        }
+        if srv.stop {
+            code = if srv.fatal { 1 } else { 0 }
+            break
+        }
+        if delay > 0 {
+            std.sys.Clock.sleep(std.time.nanos(delay))
+        }
+    }
+    tserver_cleanup(mut srv)
+    let _stopped: () = try {
+        cutfac.core.stop_runs(ws, mut runner)?
+    } catch {
+        _ => ()
+    }
+    code
+}
+
+priv fn transport_serve_trial(
+    ws: cutfac.core.Workspace,
+    host: str,
+    port: u16,
+    watcher: std.sys.SignalWatcher,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Signals } {
+    let bound = transport_bind_listener(host.clone(), port, true)
+    let .Some(pair) = bound else {
+        return 1
+    }
+    let (listener_raw, bound_port) = pair
+    let listen_host = if host.trim().is_empty() { default_host() } else { host.trim().clone() }
+    std.sys.Stdio.eprintln("Cutfac trial API listening on ${transport_listen_address(listen_host, bound_port)}")
+    let srv = TServer {
+        ws: ws.clone(),
+        listener: listener_raw,
+        conns: Map.new(),
+        board_ready: [],
+        is_trial: true,
+        web_dir: "",
+        web_root: "",
+        listen_host,
+        streams: 0,
+        progress: false,
+        stop: false,
+        fatal: false,
+        now_ns: 0,
+    }
+    let code: u8 = 0u8
+    loop {
+        if transport_shutdown_code(watcher) is .Some(exit_code) {
+            code = exit_code
+            break
+        }
+        let delay = tserver_cycle(mut srv)
+        if srv.stop {
+            code = if srv.fatal { 1 } else { 0 }
+            break
+        }
+        if delay > 0 {
+            std.sys.Clock.sleep(std.time.nanos(delay))
+        }
+    }
+    tserver_cleanup(mut srv)
+    code
+}
+
+priv fn tserver_cleanup(mut srv: TServer) needs { std.sys.Fs, std.sys.Net } {
+    let ws = srv.ws.clone()
+    let keys = srv.conns.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let fd = keys[i]
+        match srv.conns.remove(fd) {
+            .Some(c) => tdispose_conn(ws, fd, mut c),
+            .None => (),
+        }
+        i += 1
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(srv.listener))
+    srv.streams = 0
+}
+
+priv fn tconn_timed_out(c: TConn, now: u64) -> bool {
+    if c.last_activity_ns == 0 || now <= c.last_activity_ns {
+        return false
+    }
+    let age = now - c.last_activity_ns
+    match c.phase {
+        TPhase.Reading => {
+            if !c.head_parsed {
+                age > TRANSPORT_HEADER_TIMEOUT_NS
+            } else {
+                age > TRANSPORT_BODY_TIMEOUT_NS
+            }
+        }
+        TPhase.Upload => age > TRANSPORT_UPLOAD_TIMEOUT_NS,
+        _ => {
+            if c.outbox.len() > 0 {
+                age > TRANSPORT_STALL_TIMEOUT_NS
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn tserver_cycle(mut srv: TServer) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    srv.progress = false
+    srv.now_ns = std.sys.Clock.now()
+    let now = srv.now_ns
+    tserver_accept_all(mut srv)
+    let keys = srv.conns.keys()
+    let pending = false
+    let i: u64 = 0
+    while i < keys.len() {
+        let fd = keys[i]
+        let held = srv.conns.remove(fd)
+        match held {
+            .None => (),
+            .Some(c) => {
+                c.progressed = false
+                let ws = srv.ws.clone()
+                if tconn_timed_out(c, now) {
+                    if c.phase == TPhase.Upload {
+                        tconn_spool_cleanup(ws, mut c)
+                        tconn_queue_error(srv, mut c, 408, "Request timeout")
+                        srv.progress = true
+                        pending = true
+                        srv.conns.insert(fd, move c)
+                    } else if c.phase == TPhase.Reading {
+                        tconn_queue_error(srv, mut c, 408, "Request timeout")
+                        srv.progress = true
+                        pending = true
+                        srv.conns.insert(fd, move c)
+                    } else {
+                        if c.phase == TPhase.Streaming && srv.streams > 0 {
+                            srv.streams -= 1
+                        }
+                        tdispose_conn(ws, fd, mut c)
+                    }
+                } else {
+                    let before_phase = c.phase
+                    let outcome = tconn_step(mut srv, fd, mut c, now)
+                    if c.progressed || c.phase != before_phase {
+                        c.last_activity_ns = now
+                    }
+                    match outcome {
+                        TOutcome.Close => {
+                            if c.phase == TPhase.Streaming && srv.streams > 0 {
+                                srv.streams -= 1
+                            }
+                            tdispose_conn(ws, fd, mut c)
+                        }
+                        TOutcome.Keep => {
+                            if c.phase == TPhase.Responding || c.phase == TPhase.FileStream || c.outbox.len() > 0 {
+                                pending = true
+                            }
+                            srv.conns.insert(fd, move c)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if srv.progress {
+        return 0
+    }
+    if pending {
+        return TRANSPORT_LOOP_PENDING_NS
+    }
+    TRANSPORT_LOOP_IDLE_NS
+}
+
+priv fn tserver_accept_all(mut srv: TServer) needs { std.sys.Net } {
+    if srv.stop { return }
+    loop {
+        let lfd = std.os.from_raw(srv.listener)
+        let res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(lfd)?)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move lfd)
+        match res {
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.WouldBlock || err.is_interrupted() {
+                    break
+                }
+                if err.kind == std.sys.IoKind.Invalid {
+                    srv.fatal = true
+                    srv.stop = true
+                }
+                break
+            }
+            .Ok(client) => {
+                let raw = std.os.into_raw(move client)
+                if srv.conns.len() >= TRANSPORT_MAX_CONNS {
+                    std.sys.Net.close_quiet(std.os.from_raw(raw))
+                    continue
+                }
+                let fresh = tconn_new()
+                fresh.last_activity_ns = srv.now_ns
+                srv.conns.insert(raw, move fresh)
+                srv.progress = true
+                continue
+            }
+        }
+    }
+}
+
+priv fn tconn_spool_cleanup(ws: cutfac.core.Workspace, mut c: TConn) needs { std.sys.Fs } {
+    if c.u_fd >= 0 {
+        std.sys.Fs.close_quiet(std.os.from_raw(c.u_fd))
+        c.u_fd = -1
+    }
+    if !c.u_rel.is_empty() {
+        let rel = c.u_rel.clone()
+        let _: Result<(), cutfac.core.WorkspaceError> = try {
+            ws.remove_file(rel)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        c.u_rel = ""
+    }
+}
+
+priv fn tdispose_conn(ws: cutfac.core.Workspace, fd: i32, mut c: TConn) needs { std.sys.Fs, std.sys.Net } {
+    tconn_spool_cleanup(ws, mut c)
+    if c.file_fd >= 0 {
+        std.sys.Fs.close_quiet(std.os.from_raw(c.file_fd))
+        c.file_fd = -1
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+priv fn tconn_step(mut srv: TServer, fd: i32, mut c: TConn, now: u64) -> TOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    match c.phase {
+        TPhase.Reading => {
+            let ok = tconn_step_reading(mut srv, fd, mut c)
+            if !ok {
+                return .Close
+            }
+            if c.phase == TPhase.Responding {
+                return tconn_pump_buffered(mut c, fd)
+            }
+            if c.phase == TPhase.FileStream {
+                return tconn_pump_file(mut c, fd)
+            }
+            .Keep
+        }
+        TPhase.Upload => tconn_step_upload(mut srv, fd, mut c),
+        TPhase.Streaming => tconn_step_stream(mut srv, fd, mut c, now),
+        TPhase.FileStream => tconn_pump_file(mut c, fd),
+        TPhase.Responding => tconn_pump_buffered(mut c, fd),
+    }
+}
+
+priv fn tconn_step_reading(mut srv: TServer, fd: i32, mut c: TConn) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    if c.outbox.len() > 0 {
+        match tconn_flush(mut c, fd) {
+            .Failed => return false,
+            .Blocked => return true,
+            .Flushed => {
+                c.progressed = true
+                srv.progress = true
+            }
+        }
+        if c.outbox.len() > 0 {
+            return true
+        }
+    }
+    let max_read: u64 = if c.headers_ready {
+        let avail = tbody_available(c)
+        if avail >= c.body_len {
+            0u64
+        } else {
+            let need = c.body_len - avail
+            if need < TRANSPORT_READ_CHUNK { need } else { TRANSPORT_READ_CHUNK }
+        }
+    } else if c.head_parsed {
+        0u64
+    } else {
+        let cap = TRANSPORT_MAX_HEADER_BYTES - c.inbox.len()
+        if cap == 0 {
+            0u64
+        } else if cap < TRANSPORT_HEAD_READ_CHUNK {
+            cap
+        } else {
+            TRANSPORT_HEAD_READ_CHUNK
+        }
+    }
+    if max_read > 0 {
+        let sk = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(sk, mut c.inbox, max_read)?)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move sk)
+        match res {
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.WouldBlock || err.is_interrupted() {
+                    // seek more input next time
+                } else {
+                    return false
+                }
+            }
+            .Ok(0) => return false,
+            .Ok(n) => {
+                if n > 0 {
+                    c.progressed = true
+                    srv.progress = true
+                }
+            }
+        }
+    }
+    tconn_advance_reading(mut srv, fd, mut c)
+    true
+}
+
+priv fn tbody_available(c: TConn) -> u64 {
+    if c.inbox.len() <= c.body_start {
+        0
+    } else {
+        c.inbox.len() - c.body_start
+    }
+}
+
+priv fn transport_is_stream_path(path: str) -> bool {
+    path == "/api/events" || path == "/api/item/run" ||
+        path == "/api/import/run" || path == "/api/item/render"
+}
+
+priv fn transport_is_api_path(path: str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
+priv fn transport_stream_admission(ws: cutfac.core.Workspace, path: str, query: str) -> Option<HttpReply> needs { std.sys.Fs } {
+    if path == "/api/events" {
+        match transport_query_get(query, "id") {
+            .Invalid => return .Some(transport_error_reply(400, "Invalid query")),
+            _ => return .None,
+        }
+    }
+    if path == "/api/item/run" || path == "/api/item/render" {
+        let id = match transport_query_get(query, "id") {
+            .Missing => return .Some(transport_error_reply(400, "Missing id query parameter")),
+            .Invalid => return .Some(transport_error_reply(400, "Invalid query")),
+            .Found { value } => value,
+        }
+        let trimmed = id.trim()
+        if trimmed.is_empty() {
+            return .Some(transport_error_reply(400, "Missing id query parameter"))
+        }
+        let exists: Result<cutfac.core.ItemDoc, cutfac.core.WorkspaceError> = try {
+            .Ok(cutfac.core.get_item(ws, trimmed.clone())?)
+        } catch {
+            e => .Err(e)
+        }
+        return match exists {
+            .Ok(_) => .None,
+            .Err(err) => match err {
+                cutfac.core.WorkspaceError.PathEscape { .. } => {
+                    .Some(transport_error_reply(400, "Invalid item id"))
+                }
+                _ => .Some(transport_error_reply(404, "Item not found")),
+            },
+        }
+    }
+    if path == "/api/import/run" {
+        let id = match transport_query_get(query, "id") {
+            .Missing => return .Some(transport_error_reply(400, "Missing id query parameter")),
+            .Invalid => return .Some(transport_error_reply(400, "Invalid query")),
+            .Found { value } => value,
+        }
+        let trimmed = id.trim()
+        if trimmed.is_empty() {
+            return .Some(transport_error_reply(400, "Missing id query parameter"))
+        }
+        let exists: Result<cutfac.core.ImportRecord, cutfac.core.WorkspaceError> = try {
+            .Ok(cutfac.core.get_import(ws, trimmed.clone())?)
+        } catch {
+            e => .Err(e)
+        }
+        return match exists {
+            .Ok(_) => .None,
+            .Err(err) => match err {
+                cutfac.core.WorkspaceError.PathEscape { .. } => {
+                    .Some(transport_error_reply(400, "Invalid import id"))
+                }
+                _ => .Some(transport_error_reply(404, "Import not found")),
+            },
+        }
+    }
+    .None
+}
+
+priv fn tconn_queue_continue(mut c: TConn) {
+    if c.expect_continue && c.body_len > 0 && !c.sent_continue && c.outbox.len() == 0 {
+        c.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        c.sent_continue = true
+    }
+}
+
+priv fn tconn_advance_reading(mut srv: TServer, fd: i32, mut c: TConn) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    if !c.head_parsed {
+        let found = transport_find_header_end_bytes(c.inbox.view_of())
+        match found {
+            .None => {
+                if c.inbox.len() >= TRANSPORT_MAX_HEADER_BYTES {
+                    tconn_queue_error(srv, mut c, 431, "Request header fields too large")
+                }
+                return
+            }
+            .Some(hd) => {
+                let (head_end, sep_len) = hd
+                if head_end > TRANSPORT_MAX_HEADER_BYTES {
+                    tconn_queue_error(srv, mut c, 431, "Request header fields too large")
+                    return
+                }
+                let raw_opt: Option<str> = try {
+                    .Some(std.bytes.to_str(c.inbox.view_range(0, head_end))?)
+                } catch {
+                    _ => .None
+                }
+                let .Some(raw) = raw_opt else {
+                    tconn_queue_error(srv, mut c, 400, "Malformed HTTP request")
+                    return
+                }
+                match transport_parse_head(raw) {
+                    .Err(msg) => {
+                        tconn_queue_error(srv, mut c, 400, msg)
+                        return
+                    }
+                    .Ok(head) => {
+                        c.head_parsed = true
+                        c.header_end = head_end
+                        c.body_start = head_end + sep_len
+                        c.method = head.method
+                        c.target = head.target
+                        c.headers = head.headers
+                        c.body_len = head.content_length ?? 0
+                        c.has_content_length = head.has_content_length
+                        c.has_transfer_encoding = head.has_transfer_encoding
+                        c.has_expect = head.has_expect
+                        c.expect_continue = head.expect_continue
+                    }
+                }
+            }
+        }
+    }
+    if !c.head_parsed {
+        return
+    }
+    if !c.headers_ready {
+        let problem = transport_guard_headers(c.method.clone(), c.headers.clone(), srv.listen_host.clone())
+        if problem is .Some(msg) {
+            tconn_queue_error(srv, mut c, 403, msg)
+            return
+        }
+        if c.has_transfer_encoding {
+            tconn_queue_error(srv, mut c, 501, "Transfer-Encoding is not supported")
+            return
+        }
+        if c.has_expect && !c.expect_continue {
+            tconn_queue_error(srv, mut c, 417, "Expectation Failed")
+            return
+        }
+        if srv.is_trial {
+            if c.body_len > TRANSPORT_TRIAL_MAX_BODY {
+                tconn_queue_trial_413(mut c)
+                srv.progress = true
+                return
+            }
+            tconn_queue_continue(mut c)
+            c.headers_ready = true
+        } else {
+            let (path, query) = transport_split_target(c.target.clone())
+            if c.method == "GET" && transport_is_stream_path(path.clone()) {
+                match transport_stream_admission(srv.ws, path.clone(), query.clone()) {
+                    .Some(reply) => {
+                        tconn_queue_buffered_reply(mut c, reply)
+                        srv.progress = true
+                    }
+                    .None => tconn_start_stream(mut srv, mut c, path, query),
+                }
+                return
+            }
+            if c.method == "GET" && path.starts_with("/files/") {
+                tconn_serve_files_path(mut srv, mut c, path)
+                srv.progress = true
+                return
+            }
+            if !srv.web_dir.is_empty() && !transport_is_api_path(path.clone()) && !path.starts_with("/files/") {
+                if c.method == "GET" {
+                    tconn_serve_static(mut srv, mut c, path)
+                    return
+                }
+                tconn_queue_error(srv, mut c, 404, "Not found")
+                return
+            }
+            if c.method == "POST" {
+                let ctype = transport_header_first(c.headers.clone(), "content-type") ?? ""
+                if transport_is_multipart(ctype.clone()) {
+                    if !c.has_content_length {
+                        tconn_queue_error(srv, mut c, 411, "Length Required")
+                        return
+                    }
+                    if c.body_len > TRANSPORT_MAX_UPLOAD_BYTES {
+                        tconn_queue_error(srv, mut c, 413, "Request body too large")
+                        return
+                    }
+                    tconn_begin_upload(mut srv, fd, mut c, ctype)
+                    return
+                }
+            }
+            if c.body_len > TRANSPORT_MAX_BODY_BYTES {
+                tconn_queue_error(srv, mut c, 413, "Request body too large")
+                return
+            }
+            tconn_queue_continue(mut c)
+            c.headers_ready = true
+        }
+    }
+    if c.headers_ready {
+        let avail = tbody_available(c)
+        if avail < c.body_len {
+            return
+        }
+        tconn_dispatch_body(mut srv, fd, mut c)
+    }
+}
+
+priv fn tconn_dispatch_body(mut srv: TServer, fd: i32, mut c: TConn) needs { std.sys.Fs, std.sys.Clock } {
+    let body_opt: Option<str> = if c.body_len == 0 {
+        .Some("")
+    } else {
+        let end = c.body_start + c.body_len
+        try {
+            .Some(std.bytes.to_str(c.inbox.view_range(c.body_start, end))?)
+        } catch {
+            _ => .None
+        }
+    }
+    let .Some(body) = body_opt else {
+        tconn_queue_error(srv, mut c, 400, "Request body must be UTF-8")
+        return
+    }
+    c.inbox.clear()
+    if srv.is_trial {
+        let reply = trial_route(srv.ws, c.method.clone(), c.target.clone(), c.headers.clone(), body)
+        tconn_queue_reply(mut srv, mut c, reply)
+    } else {
+        srv.board_ready.push((fd, body))
+    }
+    srv.progress = true
+}
+
+priv fn transport_spool_write(raw: i32, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(f, bytes)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn transport_spool_open(ws: cutfac.core.Workspace, now: u64, fd: i32) -> Option<(str, i32)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dirs_ok = try {
+        ws.mkdir(TRANSPORT_SPOOL_DIR)?
+        true
+    } catch {
+        _ => false
+    }
+    if !dirs_ok { return .None }
+    let pid = std.sys.Process.pid().to_u64()
+    let fd_u = fd.to_u64()
+    let attempt: u64 = 0
+    while attempt < 32 {
+        let rel = "$TRANSPORT_SPOOL_DIR/$now-$pid-$fd_u-$attempt"
+        let full_opt: Option<str> = try {
+            .Some(ws.checked_path(rel.clone())?)
+        } catch {
+            _ => .None
+        }
+        let .Some(full) = full_opt else { return .None }
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(full.clone()), std.sys.OpenHow.ReadWriteCreateNew, 0o600)?)
+        } catch {
+            e => .Err(e)
+        }
+        match opened {
+            .Ok(f) => {
+                let raw = std.os.into_raw(move f)
+                return .Some((rel, raw))
+            }
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.Exists {
+                    attempt += 1
+                    continue
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn tconn_finalize_upload(mut srv: TServer, mut c: TConn) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    if c.u_fd >= 0 {
+        std.sys.Fs.close_quiet(std.os.from_raw(c.u_fd))
+        c.u_fd = -1
+    }
+    let rel = c.u_rel.clone()
+    let abs_opt: Option<str> = try {
+        .Some(srv.ws.checked_path(rel)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(abs) = abs_opt else {
+        tconn_spool_cleanup(srv.ws, mut c)
+        tconn_queue_error(srv, mut c, 500, "Could not store upload")
+        return
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(abs.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(rfd) = opened else {
+        tconn_spool_cleanup(srv.ws, mut c)
+        tconn_queue_error(srv, mut c, 500, "Could not store upload")
+        return
+    }
+    let raw_rfd = std.os.into_raw(move rfd)
+    let sfd = std.os.from_raw(raw_rfd)
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(sfd)?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.os.into_raw(move sfd)
+    let ok_stat = match st_res {
+        .Ok(st) => st.kind == std.sys.FileKind.File && st.len == c.body_len,
+        .Err(_) => false,
+    }
+    if !ok_stat {
+        std.sys.Fs.close_quiet(std.os.from_raw(raw_rfd))
+        tconn_spool_cleanup(srv.ws, mut c)
+        tconn_queue_error(srv, mut c, 500, "Could not store upload")
+        return
+    }
+    let rfd2 = std.os.from_raw(raw_rfd)
+    let empty = std.bytes.Bytes.new()
+    let reply = receive_upload(srv.ws, rfd2, c.target.clone(), c.u_ctype.clone(), c.body_len, empty)
+    let _ = std.os.into_raw(move rfd2)
+    std.sys.Fs.close_quiet(std.os.from_raw(raw_rfd))
+    tconn_spool_cleanup(srv.ws, mut c)
+    tconn_queue_reply(mut srv, mut c, reply)
+    srv.progress = true
+}
+
+priv fn tconn_begin_upload(mut srv: TServer, fd: i32, mut c: TConn, ctype: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    let opened = transport_spool_open(srv.ws, srv.now_ns, fd)
+    let .Some(pair) = opened else {
+        tconn_queue_error(srv, mut c, 500, "Could not store upload")
+        return
+    }
+    let (rel, wfd) = pair
+    c.u_rel = rel
+    c.u_fd = wfd
+    c.u_ctype = ctype.clone()
+    c.u_written = 0
+    let avail = tbody_available(c)
+    let take = if avail < c.body_len { avail } else { c.body_len }
+    if take > 0 {
+        let wrote = transport_spool_write(c.u_fd, c.inbox.view_range(c.body_start, c.body_start + take))
+        if !wrote {
+            tconn_spool_cleanup(srv.ws, mut c)
+            tconn_queue_error(srv, mut c, 500, "Could not store upload")
+            return
+        }
+        c.u_written = take
+    }
+    c.inbox.clear()
+    tconn_queue_continue(mut c)
+    if c.u_written >= c.body_len {
+        tconn_finalize_upload(mut srv, mut c)
+        return
+    }
+    c.phase = TPhase.Upload
+    srv.progress = true
+}
+
+priv fn tconn_step_upload(mut srv: TServer, fd: i32, mut c: TConn) -> TOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    if c.outbox.len() > 0 {
+        match tconn_flush(mut c, fd) {
+            .Blocked => return .Keep,
+            .Failed => return .Close,
+            .Flushed => {
+                c.progressed = true
+                srv.progress = true
+            }
+        }
+    }
+    if c.u_written >= c.body_len {
+        tconn_finalize_upload(mut srv, mut c)
+        return .Keep
+    }
+    let remaining = c.body_len - c.u_written
+    let want = if remaining < TRANSPORT_READ_CHUNK { remaining } else { TRANSPORT_READ_CHUNK }
+    let sk = std.os.from_raw(fd)
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(sk, mut c.inbox, want)?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.os.into_raw(move sk)
+    match res {
+        .Err(err) => {
+            if err.kind == std.sys.IoKind.WouldBlock || err.is_interrupted() {
+                return .Keep
+            }
+            tconn_spool_cleanup(srv.ws, mut c)
+            return .Close
+        }
+        .Ok(0) => {
+            tconn_spool_cleanup(srv.ws, mut c)
+            return .Close
+        }
+        .Ok(n) => {
+            if n == 0 {
+                return .Keep
+            }
+            let wrote = transport_spool_write(c.u_fd, c.inbox.view_of())
+            c.inbox.clear()
+            if !wrote {
+                tconn_spool_cleanup(srv.ws, mut c)
+                tconn_queue_error(srv, mut c, 500, "Could not store upload")
+                return .Keep
+            }
+            c.u_written += n
+            c.progressed = true
+            srv.progress = true
+        }
+    }
+    if c.u_written >= c.body_len {
+        tconn_finalize_upload(mut srv, mut c)
+    }
+    .Keep
+}
+
+priv fn tconn_start_stream(mut srv: TServer, mut c: TConn, path: str, query: str) {
+    if srv.streams >= TRANSPORT_MAX_STREAMS {
+        tconn_queue_error(srv, mut c, 503, "Too many event streams")
+        return
+    }
+    srv.streams += 1
+    c.phase = TPhase.Streaming
+    c.s_path = path.clone()
+    c.s_query = query.clone()
+    c.s_prev = ""
+    c.s_started = false
+    c.s_done = false
+    c.s_last_tick_ns = 0
+    c.s_last_ping_ns = srv.now_ns
+    c.inbox.clear()
+    c.outbox.clear()
+    let extras: Vec<(str, str)> = [("Cache-Control", "no-cache")]
+    transport_append_response_head(mut c.outbox, 200, "text/event-stream", .None, extras)
+    srv.progress = true
+}
+
+priv fn tconn_drain_stream_input(mut c: TConn, fd: i32) -> bool needs { std.sys.Net } {
+    c.inbox.clear()
+    let sk = std.os.from_raw(fd)
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(sk, mut c.inbox, 4096)?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.os.into_raw(move sk)
+    match res {
+        .Err(err) => {
+            if err.kind == std.sys.IoKind.WouldBlock || err.is_interrupted() {
+                true
+            } else {
+                false
+            }
+        }
+        .Ok(0) => false,
+        .Ok(_n) => {
+            c.inbox.clear()
+            true
+        }
+    }
+}
+
+priv fn tconn_step_stream(mut srv: TServer, fd: i32, mut c: TConn, now: u64) -> TOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    if c.s_done {
+        return tconn_pump_sse(mut c, fd)
+    }
+    let due = if !c.s_started {
+        true
+    } else if now <= c.s_last_tick_ns {
+        true
+    } else {
+        now - c.s_last_tick_ns >= TRANSPORT_STREAM_TICK_NS
+    }
+    if due && c.outbox.len() == 0 {
+        let alive = tconn_drain_stream_input(mut c, fd)
+        if !alive {
+            return .Close
+        }
+        let tick = stream_tick(srv.ws, c.s_path.clone(), c.s_query.clone(), c.s_prev.clone())
+        let (next, frame, done) = tick
+        c.s_started = true
+        c.s_last_tick_ns = now
+        if !next.is_empty() {
+            c.s_prev = next.clone()
+        }
+        if !frame.is_empty() {
+            c.outbox.push_str(frame)
+            c.s_last_ping_ns = now
+            c.progressed = true
+            srv.progress = true
+        }
+        if done {
+            c.s_done = true
+        } else if frame.is_empty() && now > c.s_last_ping_ns && now - c.s_last_ping_ns >= TRANSPORT_HEARTBEAT_NS {
+            c.outbox.push_str("event: ping\ndata: \n\n")
+            c.s_last_ping_ns = now
+            c.progressed = true
+            srv.progress = true
+        }
+    }
+    tconn_pump_sse(mut c, fd)
+}
+
+priv fn tconn_pump_sse(mut c: TConn, fd: i32) -> TOutcome needs { std.sys.Net } {
+    match tconn_flush(mut c, fd) {
+        .Failed => .Close,
+        .Blocked => .Keep,
+        .Flushed => {
+            if c.s_done { .Close } else { .Keep }
+        }
+    }
+}
+
+priv fn tconn_pump_buffered(mut c: TConn, fd: i32) -> TOutcome needs { std.sys.Net } {
+    match tconn_flush(mut c, fd) {
+        .Flushed => .Close,
+        .Blocked => .Keep,
+        .Failed => .Close,
+    }
+}
+
+priv fn tconn_flush(mut c: TConn, fd: i32) -> TFlush needs { std.sys.Net } {
+    let pos: u64 = 0
+    loop {
+        if pos >= c.outbox.len() {
+            if pos > 0 {
+                c.outbox.consume(pos)
+            }
+            break TFlush.Flushed
+        }
+        let sk = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(sk, c.outbox, pos)?)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move sk)
+        match res {
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.WouldBlock {
+                    if pos > 0 {
+                        c.outbox.consume(pos)
+                    }
+                    break TFlush.Blocked
+                }
+                if err.is_interrupted() {
+                    continue
+                }
+                break TFlush.Failed
+            }
+            .Ok(n) => {
+                if n == 0 {
+                    break TFlush.Failed
+                }
+                c.progressed = true
+                pos += n
+                continue
+            }
+        }
+    }
+}
+
+priv fn tconn_pump_file(mut c: TConn, fd: i32) -> TOutcome needs { std.sys.Fs, std.sys.Net } {
+    let batches: u64 = 0
+    loop {
+        if c.outbox.len() == 0 {
+            if c.file_remaining == 0 {
+                if c.file_fd >= 0 {
+                    std.sys.Fs.close_quiet(std.os.from_raw(c.file_fd))
+                    c.file_fd = -1
+                }
+                break TOutcome.Close
+            }
+            if batches >= TRANSPORT_FILE_BATCH {
+                break TOutcome.Keep
+            }
+            let want = if c.file_remaining < TRANSPORT_FILE_CHUNK {
+                c.file_remaining
+            } else {
+                TRANSPORT_FILE_CHUNK
+            }
+            let ff = std.os.from_raw(c.file_fd)
+            let res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.read_at(ff, c.file_at, want, mut c.outbox)?)
+            } catch {
+                e => .Err(e)
+            }
+            let _ = std.os.into_raw(move ff)
+            match res {
+                .Err(_) => {
+                    break TOutcome.Close
+                }
+                .Ok(n) => {
+                    if n == 0 {
+                        break TOutcome.Close
+                    }
+                    c.file_at += n
+                    c.file_remaining -= n
+                    c.progressed = true
+                }
+            }
+        }
+        let flushed = tconn_flush(mut c, fd)
+        match flushed {
+            .Blocked => break TOutcome.Keep,
+            .Failed => break TOutcome.Close,
+            .Flushed => {
+                batches += 1
+                continue
+            }
+        }
+    }
+}
+
+priv fn tconn_queue_reply(mut srv: TServer, mut c: TConn, reply: HttpReply) needs { std.sys.Fs } {
+    srv.progress = true
+    if !reply.file_rel.is_empty() {
+        if !srv.is_trial && !file_allowed(reply.file_rel.clone()) {
+            tconn_queue_error(srv, mut c, 403, "Forbidden file")
+            return
+        }
+        let checked: Result<str, cutfac.core.WorkspaceError> = try {
+            .Ok(srv.ws.checked_path(reply.file_rel.clone())?)
+        } catch {
+            e => .Err(e)
+        }
+        match checked {
+            .Err(err) => {
+                tconn_queue_workspace_error(srv, mut c, err, "File not found")
+            }
+            .Ok(full) => {
+                let range = transport_request_range(c.headers.clone())
+                tconn_finish_file(mut c, full, reply.status, reply.content_type.clone(), reply.extra_headers.clone(), reply.file_name.clone(), range, srv.is_trial)
+            }
+        }
+    } else {
+        tconn_queue_buffered_reply(mut c, reply)
+    }
+}
+
+priv fn tconn_queue_workspace_error(srv: TServer, mut c: TConn, err: cutfac.core.WorkspaceError, fallback: str) {
+    let _ = srv
+    match err {
+        cutfac.core.WorkspaceError.PathEscape { .. } => {
+            tconn_queue_error(srv, mut c, 403, "Forbidden path")
+        }
+        cutfac.core.WorkspaceError.NotFound { message } => {
+            tconn_queue_error(srv, mut c, 404, message)
+        }
+        cutfac.core.WorkspaceError.Io { .. } => {
+            tconn_queue_error(srv, mut c, 404, fallback)
+        }
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            tconn_queue_error(srv, mut c, 500, message)
+        }
+    }
+}
+
+priv fn tconn_queue_error(srv: TServer, mut c: TConn, status: u16, message: str) {
+    let extras: Vec<(str, str)> = []
+    if srv.is_trial {
+        let th = transport_trial_headers()
+        let i: u64 = 0
+        while i < th.len() {
+            let (k, v) = th[i].clone()
+            extras.push((k, v))
+            i += 1
+        }
+    }
+    tconn_queue_error_headers(mut c, status, message, extras)
+}
+
+priv fn tconn_queue_trial_413(mut c: TConn) {
+    let extras = transport_trial_headers()
+    let reply = HttpReply {
+        status: 413,
+        content_type: "text/plain; charset=utf-8",
+        body: "",
+        extra_headers: extras,
+    }
+    tconn_queue_buffered_reply(mut c, reply)
+}
+
+priv fn tconn_queue_error_headers(mut c: TConn, status: u16, message: str, extras: Vec<(str, str)>) {
+    let reply = transport_error_reply(status, message)
+    reply.extra_headers = extras.clone()
+    tconn_queue_buffered_reply(mut c, reply)
+}
+
+priv fn tconn_queue_buffered_reply(mut c: TConn, reply: HttpReply) {
+    let body_len = if !reply.body_bytes.is_empty() {
+        reply.body_bytes.len()
+    } else {
+        reply.body.len()
+    }
+    c.outbox.clear()
+    transport_append_response_head(mut c.outbox, reply.status, reply.content_type.clone(), .Some(body_len), reply.extra_headers.clone())
+    if !reply.body_bytes.is_empty() {
+        c.outbox.push_bytes(reply.body_bytes)
+    } else {
+        c.outbox.push_str(reply.body)
+    }
+    c.phase = TPhase.Responding
+}
+
+priv fn tconn_serve_files_path(mut srv: TServer, mut c: TConn, path: str) needs { std.sys.Fs } {
+    let raw_rel = path[7..path.len()].clone()
+    if raw_rel.is_empty() {
+        tconn_queue_error(srv, mut c, 404, "File not found")
+        return
+    }
+    let rel_opt = transport_url_decode_path(raw_rel)
+    let .Some(rel) = rel_opt else {
+        tconn_queue_error(srv, mut c, 403, "Forbidden file")
+        return
+    }
+    if rel.is_empty() {
+        tconn_queue_error(srv, mut c, 404, "File not found")
+        return
+    }
+    if !file_allowed(rel.clone()) {
+        tconn_queue_error(srv, mut c, 403, "Forbidden file")
+        return
+    }
+    let checked: Result<str, cutfac.core.WorkspaceError> = try {
+        .Ok(srv.ws.checked_path(rel.clone())?)
+    } catch {
+        e => .Err(e)
+    }
+    match checked {
+        .Err(err) => {
+            tconn_queue_workspace_error(srv, mut c, err, "File not found")
+        }
+        .Ok(full) => {
+            let range = transport_request_range(c.headers.clone())
+            let extras: Vec<(str, str)> = [("Cache-Control", "no-cache")]
+            tconn_finish_file(mut c, full, 200, transport_mime_type(rel.clone()), extras, "", range, srv.is_trial)
+        }
+    }
+}
+
+priv enum TStaticLookup {
+    Found { full: str }
+    Missing
+    Forbidden
+}
+
+priv fn transport_web_lookup(root: str, segs: Vec<str>) -> TStaticLookup needs { std.sys.Fs } {
+    if root.is_empty() || segs.is_empty() { return .Missing }
+    let cur = root.clone()
+    let i: u64 = 0
+    while i < segs.len() {
+        let seg = segs[i].clone()
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with(".") {
+            return .Missing
+        }
+        let bad = false
+        let j: u64 = 0
+        while j < seg.len() {
+            let b = seg.byte(j)
+            if b == 0 || b == 47 || b == 92 || b < 32 || b == 127 {
+                bad = true
+                break
+            }
+            j += 1
+        }
+        if bad { return .Forbidden }
+        let full = transport_join_path(cur.clone(), seg.clone())
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(full.clone())?)
+        } catch {
+            _ => .None
+        }
+        let .Some(info) = st else {
+            return .Missing
+        }
+        if info.kind == std.sys.FileKind.Symlink {
+            return .Forbidden
+        }
+        if i + 1 < segs.len() {
+            if info.kind != std.sys.FileKind.Dir {
+                return .Missing
+            }
+            cur = full
+        } else {
+            if info.kind != std.sys.FileKind.File {
+                return .Forbidden
+            }
+            return .Found { full }
+        }
+        i += 1
+    }
+    .Missing
+}
+
+priv fn tconn_serve_static(mut srv: TServer, mut c: TConn, path: str) needs { std.sys.Fs } {
+    if srv.web_root.is_empty() {
+        tconn_queue_error(srv, mut c, 404, "Not found")
+        return
+    }
+    if path == "/" {
+        let index_segs: Vec<str> = ["index.html"]
+        tconn_try_static_file(mut srv, mut c, index_segs, false)
+        return
+    }
+    let tail = path[1..path.len()].clone()
+    let raw_segs = tail.split("/")
+    let segs: Vec<str> = []
+    let i: u64 = 0
+    while i < raw_segs.len() {
+        let raw = raw_segs[i].clone()
+        if raw.is_empty() {
+            tconn_queue_error(srv, mut c, 404, "Not found")
+            return
+        }
+        let decoded = transport_decode_segment(raw)
+        let .Some(seg) = decoded else {
+            tconn_queue_error(srv, mut c, 400, "Invalid path")
+            return
+        }
+        if seg.starts_with(".") || transport_ascii_lower(seg.clone()) == "orders" {
+            tconn_queue_error(srv, mut c, 404, "Not found")
+            return
+        }
+        segs.push(seg)
+        i += 1
+    }
+    if segs.is_empty() {
+        let index_segs: Vec<str> = ["index.html"]
+        tconn_try_static_file(mut srv, mut c, index_segs, false)
+        return
+    }
+    let last = segs[segs.len() - 1].clone()
+    tconn_try_static_file(mut srv, mut c, segs, last.contains("."))
+}
+
+priv fn tconn_try_static_file(mut srv: TServer, mut c: TConn, segs: Vec<str>, is_asset: bool) needs { std.sys.Fs } {
+    let rel = std.text.join(segs.clone(), "/")
+    let looked = transport_web_lookup(srv.web_root.clone(), segs.clone())
+    match looked {
+        .Found { full } => {
+            let range = transport_request_range(c.headers.clone())
+            let extras: Vec<(str, str)> = [("Cache-Control", "no-cache")]
+            tconn_finish_file(mut c, full, 200, transport_mime_type(rel.clone()), extras, "", range, false)
+            srv.progress = true
+            return
+        }
+        .Forbidden => {
+            tconn_queue_error(srv, mut c, 403, "Forbidden path")
+            return
+        }
+        .Missing => (),
+    }
+    if is_asset {
+        tconn_queue_error(srv, mut c, 404, "Not found")
+        return
+    }
+    let index_segs: Vec<str> = ["index.html"]
+    let idx = transport_web_lookup(srv.web_root.clone(), index_segs)
+    match idx {
+        .Found { full } => {
+            let range = transport_request_range(c.headers.clone())
+            let extras: Vec<(str, str)> = [("Cache-Control", "no-cache")]
+            tconn_finish_file(mut c, full, 200, "text/html; charset=utf-8", extras, "", range, false)
+            srv.progress = true
+        }
+        .Forbidden => tconn_queue_error(srv, mut c, 403, "Forbidden path"),
+        .Missing => tconn_queue_error(srv, mut c, 404, "Not found"),
+    }
+}
+
+priv fn tconn_trial_error_extras(trial_errors: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if trial_errors {
+        let th = transport_trial_headers()
+        let i: u64 = 0
+        while i < th.len() {
+            let (k, v) = th[i].clone()
+            out.push((k, v))
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn tconn_finish_file(
+    mut c: TConn,
+    full: str,
+    status_base: u16,
+    content_type_in: str,
+    extra_in: Vec<(str, str)>,
+    file_name_in: str,
+    range_opt: Option<str>,
+    trial_errors: bool,
+) needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(full.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        e => .Err(e)
+    }
+    let open_raw = match opened {
+        .Err(err) => {
+            let status = if err.kind == std.sys.IoKind.NotFound {
+                404u16
+            } else if err.kind == std.sys.IoKind.Denied {
+                403u16
+            } else {
+                500u16
+            }
+            let msg = if status == 404 {
+                "File not found"
+            } else if status == 403 {
+                "Forbidden file"
+            } else {
+                "Could not read file"
+            }
+            tconn_queue_error_headers(mut c, status, msg, tconn_trial_error_extras(trial_errors))
+            return
+        }
+        .Ok(fd) => std.os.into_raw(move fd),
+    }
+    let fstat = std.os.from_raw(open_raw)
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(fstat)?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.os.into_raw(move fstat)
+    let st = match st_res {
+        .Err(_) => {
+            std.sys.Fs.close_quiet(std.os.from_raw(open_raw))
+            tconn_queue_error_headers(mut c, 404, "File not found", tconn_trial_error_extras(trial_errors))
+            return
+        }
+        .Ok(s) => s,
+    }
+    if st.kind != std.sys.FileKind.File || st.nlink > 1 || (trial_errors && st.len == 0) {
+        std.sys.Fs.close_quiet(std.os.from_raw(open_raw))
+        tconn_queue_error_headers(mut c, 403, "Forbidden file", tconn_trial_error_extras(trial_errors))
+        return
+    }
+    let total = st.len
+    let status: u16 = status_base
+    let at: u64 = 0
+    let remaining: u64 = total
+    let range_extra: Vec<(str, str)> = []
+    if range_opt is .Some(range_raw) {
+        let rt = range_raw.trim()
+        if !rt.is_empty() {
+            match transport_range_for(rt.clone(), total) {
+                .Whole => (),
+                .Unsatisfiable => {
+                    std.sys.Fs.close_quiet(std.os.from_raw(open_raw))
+                    let eh = tconn_trial_error_extras(trial_errors)
+                    eh.push(("Content-Range", "bytes */$total"))
+                    eh.push(("Accept-Ranges", "bytes"))
+                    tconn_queue_error_headers(mut c, 416, "Range not satisfiable", eh)
+                    return
+                }
+                .Partial { start, end } => {
+                    status = 206
+                    at = start
+                    remaining = end - start + 1
+                    range_extra.push(("Content-Range", "bytes $start-$end/$total"))
+                }
+            }
+        }
+    }
+    let extras: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < range_extra.len() {
+        let (k, v) = range_extra[i].clone()
+        extras.push((k, v))
+        i += 1
+    }
+    let j: u64 = 0
+    while j < extra_in.len() {
+        let (k, v) = extra_in[j].clone()
+        extras.push((k, v))
+        j += 1
+    }
+    if !file_name_in.is_empty() && !transport_has_header(extras.clone(), "content-disposition") {
+        let safe = transport_safe_filename(file_name_in.clone())
+        extras.push(("Content-Disposition", "attachment; filename=\"$safe\""))
+    }
+    if !transport_has_header(extras.clone(), "accept-ranges") {
+        extras.push(("Accept-Ranges", "bytes"))
+    }
+    c.outbox.clear()
+    transport_append_response_head(mut c.outbox, status, content_type_in.clone(), .Some(remaining), extras)
+    c.phase = TPhase.FileStream
+    c.file_fd = open_raw
+    c.file_at = at
+    c.file_remaining = remaining
+}

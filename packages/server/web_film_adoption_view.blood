@@ -1,0 +1,289 @@
+namespace cutfac.server
+
+// Preview storyboard cuts and select scenes to apply.
+
+priv fn wp_adopt_preview_read(ws: cutfac.core.Workspace, id: str, base: str, shots: Vec<str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let call = wp_produce_call(ws, id, wp_preview_request(base, shots))
+    if call.status != 200 { return .None }
+    wp_json_parse(call.body)
+}
+
+priv fn wp_shot_checkbox(mut out: std.bytes.Bytes, shot: WpShot, number: u64, checked: bool) {
+    out.push_str("<li><label><input type=\"checkbox\" name=\"shot-${number}\" value=\"1\"")
+    if checked { out.push_str(" checked") }
+    out.push_str("><span class=\"wp-check-text\"><span>#${number} ")
+    out.push_str(web_h(if shot.line.is_empty() { shot.visual } else { shot.line }))
+    out.push_str("</span><small>")
+    out.push_str(web_h(wp_secs(shot.seconds)))
+    out.push_str("s</small></span></label></li>")
+}
+
+priv fn wp_adopt_preview_html(preview: view std.json.Value, base: str, plan_revision: str, base_shots: Vec<WpShot>, requested: Vec<str>, film: WpFilm, id: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(6144)
+    out.push_str("<div class=\"panel stack\"><h3>")
+    out.push_str(web_h(web_t(ko, "Adoption preview", "적용 미리 보기")))
+    out.push_str("</h3>")
+
+    // Applicable cuts
+    let placeable: Vec<str> = []
+    if preview.get_view("cuts") is .Some(cuts) {
+        if cuts.is_array() && cuts.len() > 0 {
+            out.push_str("<ul class=\"wp-preview-list\">")
+            let i: u64 = 0
+            while i < cuts.len() {
+                if cuts.at_view(i) is .Some(c) {
+                    let shot = wp_jstr(c, "shot")
+                    placeable.push(shot)
+                    let number = wp_ju64(c, "number")
+                    let scene = wp_ju64(c, "scene")
+                    let start = wp_jf64(c, "start")
+                    let end = wp_jf64(c, "end")
+                    let seconds = wp_jf64(c, "seconds")
+                    out.push_str("<li><strong>")
+                    out.push_str(web_h(web_t(ko, "Cut", "컷")))
+                    out.push_str(" #${number}</strong> → ")
+                    out.push_str(web_h(web_t(ko, "scene", "장면")))
+                    out.push_str(" ${scene} · ")
+                    out.push_str(web_h(wp_secs(start)))
+                    out.push_str("–")
+                    out.push_str(web_h(wp_secs(end)))
+                    out.push_str("s → ")
+                    out.push_str(web_h(wp_secs(seconds)))
+                    out.push_str("s</li>")
+                }
+                i += 1
+            }
+            out.push_str("</ul>")
+        }
+    }
+    if preview.get_view("blocked") is .Some(blocked) {
+        if blocked.is_array() && blocked.len() > 0 {
+            out.push_str("<ul class=\"wp-preview-list\">")
+            let i: u64 = 0
+            while i < blocked.len() {
+                if blocked.at_view(i) is .Some(b) {
+                    let number = wp_ju64(b, "number")
+                    let reason = wp_jstr(b, "reason")
+                    out.push_str("<li><span class=\"pill danger\">")
+                    out.push_str(web_h(web_t(ko, "Blocked", "적용 불가")))
+                    out.push_str("</span> ")
+                    if reason == "missing" {
+                        out.push_str(web_h(web_t(ko, "Cut #${number} is not in the video.", "${number}번 컷은 영상에 없습니다.")))
+                    } else if reason == "pieces" {
+                        out.push_str(web_h(web_t(ko, "Cut #${number} plays in several pieces in the video.", "${number}번 컷은 영상에서 여러 조각으로 나뉘어 있습니다.")))
+                    } else {
+                        out.push_str(web_h(web_t(ko, "Cut #${number} cannot be applied.", "${number}번 컷은 적용할 수 없습니다.")))
+                    }
+                    out.push_str("</li>")
+                }
+                i += 1
+            }
+            out.push_str("</ul>")
+        }
+    }
+    if placeable.is_empty() {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "None of the chosen cuts can be applied to the film.", "선택한 컷 중 필름에 적용할 수 있는 컷이 없습니다.")))
+        out.push_str("</p></div>")
+        return out.to_str() ?? ""
+    }
+
+    let shift = wp_jf64(preview, "shift")
+    if shift > 0.0001 || shift < -0.0001 {
+        out.push_str("<p class=\"wp-notice\">")
+        out.push_str(web_h(web_t(ko, "Later scenes shift by ${wp_signed_secs(shift)}s.", "뒤 장면의 시작이 ${wp_signed_secs(shift)}초만큼 바뀝니다.")))
+        out.push_str("</p>")
+    }
+    if preview.get_view("moved") is .Some(moved) {
+        if moved.is_array() && moved.len() > 0 {
+            let names: Vec<str> = []
+            let i: u64 = 0
+            while i < moved.len() {
+                if moved.at_view(i) is .Some(item) {
+                    if item.as_u64() is .Some(n) {
+                        names.push("$n")
+                    }
+                }
+                i += 1
+            }
+            if !names.is_empty() {
+                let names_text = std.text.join(names, ", ")
+                let msg = web_t(ko, "These scenes start at a different time: $names_text.", "시작 시간이 바뀌는 장면: $names_text.")
+                out.push_str("<p class=\"wp-notice\">")
+                out.push_str(web_h(msg))
+                out.push_str("</p>")
+            }
+        }
+    }
+    if preview.get_view("touched") is .Some(touched) {
+        if touched.is_array() && touched.len() > 0 {
+            let names: Vec<str> = []
+            let i: u64 = 0
+            while i < touched.len() {
+                if touched.at_view(i) is .Some(item) {
+                    let s = item.as_str() ?? ""
+                    if !s.is_empty() {
+                        names.push(s)
+                    }
+                }
+                i += 1
+            }
+            if !names.is_empty() {
+                let names_text = std.text.join(names, ", ")
+                let msg = web_t(ko, "The video changed since this row was made in: $names_text. Applying replaces those changes with this plan.", "이 줄을 만든 뒤 영상에서 바뀐 장면: $names_text. 적용하면 그 변경을 이 기획으로 바꿉니다.")
+                out.push_str("<p class=\"wp-notice warn\">")
+                out.push_str(web_h(msg))
+                out.push_str("</p>")
+            }
+        }
+    }
+    if wp_jbool(preview, "sound") {
+        out.push_str("<p class=\"wp-notice\">")
+        out.push_str(web_h(web_t(ko, "Music and sound stay where they are.", "음악과 소리는 지금 자리에 그대로 있습니다.")))
+        out.push_str("</p>")
+    }
+
+    // Apply form: only placeable shots, checked when requested in the preview.
+    wp_open_form(mut out, "stack", "produce", "adopt", ko, id, film.revision)
+    out.push_str(web_hidden("plan_revision", plan_revision))
+    out.push_str(web_hidden("base", base))
+    out.push_str("<fieldset><legend>")
+    out.push_str(web_h(web_t(ko, "Cuts to apply to the video", "영상에 적용할 컷")))
+    out.push_str("</legend><ul class=\"wp-checklist\" role=\"list\">")
+    for i in 0..base_shots.len() {
+        let shot = base_shots[i]
+        if wp_list_has(placeable, shot.id) {
+            wp_shot_checkbox(mut out, shot, i + 1, wp_list_has(requested, shot.id))
+        }
+    }
+    out.push_str("</ul></fieldset>")
+    out.push_str("<p class=\"muted\">")
+    out.push_str(web_h(web_t(ko, "Applying updates each picked scene's duration and storyboard caption and leaves other scenes unchanged. It cannot be undone from this page; Undo is available after applying.", "적용하면 고른 장면의 길이와 스토리보드 캡션을 바꾸고 다른 장면은 그대로 둡니다. 이 페이지에서는 되돌릴 수 없으며 적용 후 실행 취소를 사용할 수 있어요.")))
+    out.push_str("</p><label class=\"check\"><input type=\"checkbox\" name=\"confirm\" value=\"adopt\" required> <span>")
+    out.push_str(web_h(web_t(ko, "I understand this changes the film", "필름이 바뀌는 것을 확인합니다")))
+    out.push_str("</span></label><div><button class=\"primary\" type=\"submit\">")
+    out.push_str(web_h(web_t(ko, "Apply cuts to film", "필름에 컷 적용")))
+    out.push_str("</button></div></form></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wp_adoption_html(ws: cutfac.core.Workspace, book: Option<WpBook>, film: WpFilm, id: str, p: Vec<(str, str)>, ko: bool) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(6144)
+    out.push_str("<section class=\"wp-sec\" aria-labelledby=\"wp-adopt-h\"><h2 id=\"wp-adopt-h\">")
+    out.push_str(web_h(web_t(ko, "Apply storyboard cuts", "스토리보드 컷 적용")))
+    out.push_str("</h2><p class=\"muted\">")
+    out.push_str(web_h(web_t(ko, "Preview how picked cuts change the film's scenes and timing before applying them. Applying updates the picked scenes' duration and storyboard caption, and keeps every other scene unchanged.", "고른 컷이 필름 장면과 길이를 어떻게 바꾸는지 미리 본 뒤 적용하세요. 적용하면 고른 장면의 길이와 스토리보드 캡션을 바꾸고 나머지 장면은 그대로 둡니다.")))
+    out.push_str("</p>")
+    let .Some(book_doc) = book else {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "The plan could not be read, so adoption is unavailable.", "기획을 읽지 못해 적용을 사용할 수 없습니다.")))
+        out.push_str("</p></section>")
+        return out.to_str() ?? ""
+    }
+
+    // Existing preview, if the redirect carried a compact index selection tied to the plan revision.
+    let preview_base = web_get(p, "adopt_base")
+    let preview_rev = web_get(p, "adopt_rev")
+    let preview_film = web_get(p, "adopt_film")
+    let preview_pick = web_get(p, "adopt_pick")
+    if !preview_base.is_empty() || !preview_rev.is_empty() || !preview_film.is_empty() || !preview_pick.is_empty() {
+        let base_version = wp_find_version(book_doc, preview_base)
+        let valid_board = base_version is .Some(v) && v.kind == "board"
+        if !valid_board || preview_rev.is_empty() || preview_rev != book_doc.revision ||
+            preview_film.is_empty() || preview_film != film.revision {
+            out.push_str("<p class=\"wp-notice danger\">")
+            out.push_str(web_h(web_t(ko, "This preview is no longer available. Refresh the plan and preview the cuts again.", "이 미리 보기는 더 이상 사용할 수 없습니다. 기획을 새로 불러온 뒤 컷을 다시 미리 보세요.")))
+            out.push_str("</p></section>")
+            return out.to_str() ?? ""
+        }
+        let .Some(base_ver) = base_version else {
+            return out.to_str() ?? ""
+        }
+        let parts = preview_pick.split(",")
+        let picks: Vec<u64> = []
+        let valid = true
+        let pi: u64 = 0
+        while pi < parts.len() {
+            let raw_idx = parts[pi].trim()
+            let .Some(n) = wp_parse_u64(raw_idx) else {
+                valid = false
+                break
+            }
+            if n < 1 || n > base_ver.shots.len() || wp_list_has_numbers(picks, n) {
+                valid = false
+                break
+            }
+            picks.push(n)
+            pi += 1
+        }
+        let requested: Vec<str> = []
+        if valid {
+            let j: u64 = 0
+            while j < picks.len() {
+                requested.push(base_ver.shots[picks[j] - 1].id.clone())
+                j += 1
+            }
+        }
+        if !valid || requested.is_empty() {
+            out.push_str("<p class=\"wp-notice danger\">")
+            out.push_str(web_h(web_t(ko, "This preview is no longer available. Choose cuts and preview again.", "이 미리 보기는 더 이상 사용할 수 없습니다. 컷을 다시 골라 미리 보세요.")))
+            out.push_str("</p>")
+        } else if wp_adopt_preview_read(ws, id, preview_base, requested) is .Some(preview) {
+            // The preview engine reads the plan and film separately. Never show a
+            // confirmation form against a different snapshot than the displayed row.
+            if wp_jstr(preview, "revision") != film.revision || !wp_plan_matches(ws, id, preview_rev) {
+                out.push_str("<p class=\"wp-notice danger\">")
+                out.push_str(web_h(web_t(ko, "The film or storyboard changed. Reload the film and preview the cuts again.", "필름이나 스토리보드가 바뀌었습니다. 필름을 다시 불러온 뒤 컷을 다시 미리 보세요.")))
+                out.push_str("</p>")
+            } else {
+                out.push_str(wp_adopt_preview_html(preview, preview_base, book_doc.revision, base_ver.shots, requested, film, id, ko))
+            }
+        } else {
+            out.push_str("<p class=\"wp-notice danger\">")
+            out.push_str(web_h(web_t(ko, "The adoption preview could not be prepared. Check the film and try again.", "적용 미리 보기를 준비하지 못했습니다. 필름을 확인한 뒤 다시 시도하세요.")))
+            out.push_str("</p>")
+        }
+    }
+
+    // Preview forms for each board version with cuts.
+    let has_board = false
+    let vi: u64 = 0
+    while vi < book_doc.versions.len() {
+        let v = book_doc.versions[vi]
+        if v.kind == "board" && !v.shots.is_empty() {
+            has_board = true
+            let open_attr = if v.active || v.id == book_doc.current { " open" } else { "" }
+            out.push_str("<details class=\"panel\"")
+            out.push_str(open_attr)
+            out.push_str("><summary>")
+            out.push_str(web_h(web_t(ko, "Preview cuts from", "다음 버전에서 컷 미리 보기")))
+            out.push_str(" ")
+            if v.title.is_empty() {
+                out.push_str(web_h(v.id))
+            } else {
+                out.push_str(web_h("${v.title} (${v.id})"))
+            }
+            out.push_str("</summary>")
+            wp_open_form(mut out, "stack", "produce", "preview", ko, id, film.revision)
+            out.push_str(web_hidden("plan_revision", book_doc.revision))
+            out.push_str(web_hidden("base", v.id))
+            out.push_str("<fieldset><legend>")
+            out.push_str(web_h(web_t(ko, "Cuts to preview", "미리 볼 컷")))
+            out.push_str("</legend><ul class=\"wp-checklist\" role=\"list\">")
+            for s in 0..v.shots.len() {
+                wp_shot_checkbox(mut out, v.shots[s], s + 1, true)
+            }
+            out.push_str("</ul></fieldset><div><button class=\"button\" type=\"submit\">")
+            out.push_str(web_h(web_t(ko, "Preview cuts", "컷 미리 보기")))
+            out.push_str("</button></div></form></details>")
+        }
+        vi += 1
+    }
+    if !has_board {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "No storyboard with cuts is available yet.", "컷이 있는 스토리보드가 아직 없습니다.")))
+        out.push_str("</p>")
+    }
+    out.push_str("</section>")
+    out.to_str() ?? ""
+}

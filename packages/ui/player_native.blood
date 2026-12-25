@@ -1,0 +1,230 @@
+namespace cutfac.ui
+
+// AVPlayer owns the clock and the audio. The UI polls AVPlayerItemVideoOutput
+// on that same timeline, including while paused after an exact seek.
+@derive(Copy)
+@repr(transparent)
+priv struct PObj { priv raw: u64 = 0 }
+
+@derive(Copy)
+@repr(C)
+struct CMTime {
+    value: i64
+    timescale: i32
+    flags: u32
+    epoch: i64
+}
+
+pub extern service PlayerNative {
+    @objc_class("NSString") fn string_cls() -> PObj
+    @objc("initWithBytes:length:encoding:") fn string_init(obj: PObj, @ptr bytes: [u8], size: u64, enc: u64) -> PObj
+    @objc_class("NSURL") fn url_cls() -> PObj
+    @objc("fileURLWithPath:") fn file_url(cls: PObj, path: PObj) -> PObj
+    @objc_class("NSMutableDictionary") fn dict_cls() -> PObj
+    @objc("alloc") fn alloc(cls: PObj) -> PObj
+    @objc("init") fn init(obj: PObj) -> PObj
+    @objc("release") fn release(obj: PObj)
+    @objc("setObject:forKey:") fn dict_set(dict: PObj, value: PObj, key: PObj)
+    @objc_class("NSNumber") fn number_cls() -> PObj
+    @objc("numberWithUnsignedInt:") fn number_u32(cls: PObj, v: u32) -> PObj
+    @c_symbol("AVURLAssetReferenceRestrictionsKey") fn restrictions_key() -> std.ffi.Ptr<u64>
+    @c_symbol("kCVPixelBufferPixelFormatTypeKey") fn pixel_format_key() -> std.ffi.Ptr<u64>
+    fn load_slot(mut target: u64, src: std.ffi.Ptr<u64>, size: u64) -> u64 = "memcpy"
+    @objc_class("AVURLAsset") fn asset_cls() -> PObj
+    @objc("initWithURL:options:") fn asset_init(obj: PObj, url: PObj, options: PObj) -> PObj
+    @objc_class("AVPlayerItem") fn item_cls() -> PObj
+    @objc("initWithAsset:") fn item_init(obj: PObj, asset: PObj) -> PObj
+    @objc("addOutput:") fn item_add_output(item: PObj, out: PObj)
+    @objc("status") fn status(obj: PObj) -> i64
+    @objc("duration") fn duration(item: PObj) -> CMTime
+    @objc_class("AVPlayerItemVideoOutput") fn output_cls() -> PObj
+    @objc("initWithPixelBufferAttributes:") fn output_init(obj: PObj, attrs: PObj) -> PObj
+    // Blood @repr(C) arguments default to a pointer. AVFoundation takes CMTime
+    // by value, except for the output parameter containing the actual frame PTS.
+    @objc("hasNewPixelBufferForItemTime:") fn output_has_new(out: PObj, move t: CMTime) -> bool
+    @objc("copyPixelBufferForItemTime:itemTimeForDisplay:") fn output_copy_pb(out: PObj, move t: CMTime, mut display: CMTime) -> u64
+    @objc("itemTimeForHostTime:") fn output_item_time(out: PObj, host: f64) -> CMTime
+    @objc_class("AVPlayer") fn player_cls() -> PObj
+    @objc("initWithPlayerItem:") fn player_init(player: PObj, item: PObj) -> PObj
+    @objc("play") fn player_play(player: PObj)
+    @objc("pause") fn player_pause(player: PObj)
+    @objc("rate") fn player_rate(player: PObj) -> f32
+    @objc("currentTime") fn player_time(player: PObj) -> CMTime
+    @objc("seekToTime:toleranceBefore:toleranceAfter:")
+    fn player_seek(player: PObj, move t: CMTime, move before: CMTime, move after: CMTime)
+    @objc_class("NSRunLoop") fn runloop_cls() -> PObj
+    @objc("currentRunLoop") fn current_runloop(cls: PObj) -> PObj
+    @objc("runUntilDate:") fn runloop_run(rl: PObj, date: PObj)
+    @objc_class("NSDate") fn date_cls() -> PObj
+    @objc("dateWithTimeIntervalSinceNow:") fn date_now(cls: PObj, secs: f64) -> PObj
+    fn cv_lock(pb: u64, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress"
+    fn cv_unlock(pb: u64, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress"
+    fn cv_format(pb: u64) -> u32 = "CVPixelBufferGetPixelFormatType"
+    fn cv_data_size(pb: u64) -> u64 = "CVPixelBufferGetDataSize"
+    fn cv_base(pb: u64) -> u64 = "CVPixelBufferGetBaseAddress"
+    fn cv_bpr(pb: u64) -> u64 = "CVPixelBufferGetBytesPerRow"
+    fn cv_w(pb: u64) -> u64 = "CVPixelBufferGetWidth"
+    fn cv_h(pb: u64) -> u64 = "CVPixelBufferGetHeight"
+    fn cf_release(obj: u64) = "CFRelease"
+    fn copy_bytes(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn host_time() -> f64 = "CACurrentMediaTime"
+}
+
+priv const PLAYER_BGRA: u32 = 0x42475241
+priv const PLAYER_READ_ONLY: u64 = 1
+
+priv fn cm_from_seconds(sec: f64) -> CMTime {
+    CMTime { value: (sec * 60000.0 + 0.5).to_i64(), timescale: 60000, flags: 1, epoch: 0 }
+}
+
+priv fn cm_seconds(t: CMTime) -> f64 {
+    // kCMTimeFlags_Valid, with no infinity or indefinite flags.
+    if t.timescale <= 0 || (t.flags & 29u32) != 1u32 { return -1.0 }
+    t.value.to_f64() / t.timescale.to_f64()
+}
+
+@derive(Copy)
+priv struct PlayerSession {
+    player: PObj = PObj {}
+    item: PObj = PObj {}
+    output: PObj = PObj {}
+    deadline: f64 = 0.0
+    issued: bool = false
+}
+
+priv fn native_release(mut session: PlayerSession) needs { PlayerNative } {
+    if session.player.raw == 0 { return }
+    PlayerNative.player_pause(session.player)
+    PlayerNative.release(session.player)
+    PlayerNative.release(session.item)
+    PlayerNative.release(session.output)
+    session = PlayerSession {}
+}
+
+// Framework constants are addresses of NSString*/CFStringRef slots, not strings.
+priv fn native_option(key: std.ffi.Ptr<u64>, value: u32) -> PObj needs { PlayerNative } {
+    if key.is_null() { return PObj {} }
+    let raw = 0u64
+    let _ = PlayerNative.load_slot(mut raw, key, 8)
+    let number = PlayerNative.number_u32(PlayerNative.number_cls(), value)
+    if raw == 0 || number.raw == 0 { return PObj {} }
+    let dict = PlayerNative.init(PlayerNative.alloc(PlayerNative.dict_cls()))
+    PlayerNative.dict_set(dict, number, PObj { raw })
+    dict
+}
+
+// Never wait for readyToPlay here. The app's event loop services AVFoundation
+// between ticks; the headless tests service the same Cocoa run loop explicitly.
+priv fn native_open(mut session: PlayerSession, path: str) -> bool needs { PlayerNative } {
+    let name = PlayerNative.string_init(PlayerNative.alloc(PlayerNative.string_cls()), path, path.len(), 4)
+    if name.raw == 0 { return false }
+    defer PlayerNative.release(name)
+    let url = PlayerNative.file_url(PlayerNative.url_cls(), name)
+    if url.raw == 0 { return false }
+    // AVAssetReferenceRestrictionForbidAll: never follow external data references,
+    // even when both the referring file and the target use the file: protocol.
+    let options = native_option(PlayerNative.restrictions_key(), 0xFFFF)
+    if options.raw == 0 { return false }
+    defer PlayerNative.release(options)
+    let asset = PlayerNative.asset_init(PlayerNative.alloc(PlayerNative.asset_cls()), url, options)
+    if asset.raw == 0 { return false }
+    defer PlayerNative.release(asset)
+    let attrs = native_option(PlayerNative.pixel_format_key(), PLAYER_BGRA)
+    if attrs.raw == 0 { return false }
+    defer PlayerNative.release(attrs)
+    let item = PlayerNative.item_init(PlayerNative.alloc(PlayerNative.item_cls()), asset)
+    if item.raw == 0 { return false }
+    let output = PlayerNative.output_init(PlayerNative.alloc(PlayerNative.output_cls()), attrs)
+    if output.raw == 0 {
+        PlayerNative.release(item)
+        return false
+    }
+    PlayerNative.item_add_output(item, output)
+    let player = PlayerNative.player_init(PlayerNative.alloc(PlayerNative.player_cls()), item)
+    if player.raw == 0 {
+        PlayerNative.release(output)
+        PlayerNative.release(item)
+        return false
+    }
+    session = PlayerSession { player, item, output, deadline: PlayerNative.host_time() + 5.0 }
+    true
+}
+
+priv fn native_status(session: PlayerSession) -> i64 needs { PlayerNative } {
+    if session.player.raw == 0 || PlayerNative.status(session.player) == 2 { return 2 }
+    PlayerNative.status(session.item)
+}
+
+priv fn native_current_seconds(s: StudioState) -> f64 needs { PlayerNative } {
+    if s.player.stage.player.raw == 0 { return -1.0 }
+    cm_seconds(PlayerNative.player_time(s.player.stage.player))
+}
+
+priv fn native_seek(mut session: PlayerSession, target: f64) needs { PlayerNative } {
+    PlayerNative.player_pause(session.player)
+    let zero = cm_from_seconds(0.0)
+    PlayerNative.player_seek(session.player, cm_from_seconds(target), zero, zero)
+    session.issued = true
+    session.deadline = PlayerNative.host_time() + 3.0
+}
+
+priv enum PlayerSample {
+    Waiting
+    BadBuffer
+    Frame(PlayerFrame, f64)
+}
+
+priv fn native_grab_frame(
+    session: PlayerSession,
+    mut raw: std.bytes.Bytes,
+    meta: PlayerMedia,
+    target: f64,
+    playing: bool,
+    max_dim: u64,
+) -> PlayerSample needs { PlayerNative } {
+    let out = session.output
+    let t = if playing {
+        PlayerNative.output_item_time(out, PlayerNative.host_time())
+    } else {
+        // Never present a pre-seek frame under the requested time. AVPlayer seeks
+        // asynchronously, even with both tolerances set to zero.
+        let ct = cm_seconds(PlayerNative.player_time(session.player))
+        if ct < 0.0 || ct < target - 0.002 || ct > target + 0.002 { return .Waiting }
+        cm_from_seconds(target)
+    }
+    if cm_seconds(t) < 0.0 || (playing && !PlayerNative.output_has_new(out, t)) {
+        return .Waiting
+    }
+    let display = CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 }
+    let pb = PlayerNative.output_copy_pb(out, t, mut display)
+    if pb == 0 { return .Waiting }
+    defer PlayerNative.cf_release(pb)
+    let pts = cm_seconds(display)
+    // currentTime can already equal the new target while the video output
+    // still owns the *old* image. Do not finish a paused seek on that image.
+    if pts < 0.0 || (!playing && (pts > target + 0.002 || pts + 1.0 / meta.fps + 0.002 < target)) {
+        return .Waiting
+    }
+    if PlayerNative.cv_format(pb) != PLAYER_BGRA { return .BadBuffer }
+    let w = PlayerNative.cv_w(pb)
+    let h = PlayerNative.cv_h(pb)
+    let stride = PlayerNative.cv_bpr(pb)
+    if !player_layout_ok(w, h, stride) { return .BadBuffer }
+    let total = stride * h
+    if total > PlayerNative.cv_data_size(pb) { return .BadBuffer }
+    if raw.len() < total { raw.resize(total, 0) }
+    if PlayerNative.cv_lock(pb, PLAYER_READ_ONLY) != 0 { return .BadBuffer }
+    // This is the only region with a locked pixel buffer. No early returns;
+    // copying finishes before unlock, conversion runs after unlock.
+    let base = PlayerNative.cv_base(pb)
+    if base != 0 {
+        let dst = raw.slice_mut(0, total)
+        let _ = PlayerNative.copy_bytes(mut dst, base, total)
+    }
+    let unlocked = PlayerNative.cv_unlock(pb, PLAYER_READ_ONLY) == 0
+    if base == 0 || !unlocked { return .BadBuffer }
+    let frame = player_orient_bgra(raw.view_of(), w, h, stride, meta.rotation, max_dim)
+    .Frame(move frame, pts)
+}

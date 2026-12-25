@@ -1,0 +1,234 @@
+namespace cutfac.core
+
+// Exact JavaScript `\s` set (WhiteSpace + LineTerminator): trim/replace(/\s+/gu).
+const JS_SPACE_RANGES: [u32; 20] = [
+    0x0009, 0x000D,
+    0x0020, 0x0020,
+    0x00A0, 0x00A0,
+    0x1680, 0x1680,
+    0x2000, 0x200A,
+    0x2028, 0x2029,
+    0x202F, 0x202F,
+    0x205F, 0x205F,
+    0x3000, 0x3000,
+    0xFEFF, 0xFEFF,
+]
+
+// Script=Hangul, Hiragana, Katakana, Han ranges (Unicode 17.0).
+const EAST_ASIAN_RANGES: [u32; 104] = [
+    0x1100, 0x11FF, 0x2E80, 0x2E99, 0x2E9B, 0x2EF3, 0x2F00, 0x2FD5, 0x3005, 0x3005, 0x3007, 0x3007, 0x3021, 0x3029, 0x302E, 0x302F, 0x3038, 0x303B, 0x3041, 0x3096, 0x309D, 0x309F, 0x30A1, 0x30FA, 0x30FD, 0x30FF, 0x3131, 0x318E, 0x31F0, 0x321E, 0x3260, 0x327E, 0x32D0, 0x32FE, 0x3300, 0x3357, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xA960, 0xA97C, 0xAC00, 0xD7A3, 0xD7B0, 0xD7C6, 0xD7CB, 0xD7FB, 0xF900, 0xFA6D, 0xFA70, 0xFAD9, 0xFF66, 0xFF6F, 0xFF71, 0xFF9D, 0xFFA0, 0xFFBE, 0xFFC2, 0xFFC7, 0xFFCA, 0xFFCF, 0xFFD2, 0xFFD7, 0xFFDA, 0xFFDC, 0x16FE2, 0x16FE3, 0x16FF0, 0x16FF6, 0x1AFF0, 0x1AFF3, 0x1AFF5, 0x1AFFB, 0x1AFFD, 0x1AFFE, 0x1B000, 0x1B122, 0x1B132, 0x1B132, 0x1B150, 0x1B152, 0x1B155, 0x1B155, 0x1B164, 0x1B167, 0x1F200, 0x1F200, 0x20000, 0x2A6DF, 0x2A700, 0x2B81D, 0x2B820, 0x2CEAD, 0x2CEB0, 0x2EBE0, 0x2EBF0, 0x2EE5D, 0x2F800, 0x2FA1D, 0x30000, 0x3134A, 0x31350, 0x33479,
+]
+
+// Each sorted record starts with inclusive [first, last] bounds.
+priv fn unicode_range_offset(ranges: [u32], width: u64, cp: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = ranges.len() / width
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = mid * width
+        if cp < ranges[at] {
+            hi = mid
+        } else if cp > ranges[at + 1] {
+            lo = mid + 1
+        } else {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+priv fn in_ranges(ranges: [u32], cp: u32) -> bool {
+    unicode_range_offset(ranges, 2, cp).is_some()
+}
+
+/// Unicode General_Category Mark (Mn, Mc, Me).
+priv fn unicode_is_mark(cp: u32) -> bool {
+    in_ranges(MARK_RANGES, cp)
+}
+
+/// Exact JavaScript regex `\s` whitespace.
+priv fn unicode_is_js_space(cp: u32) -> bool {
+    in_ranges(JS_SPACE_RANGES, cp)
+}
+
+/// True when `cp` belongs to Hangul, Hiragana, Katakana, or Han script.
+priv fn unicode_is_east_asian(cp: u32) -> bool {
+    in_ranges(EAST_ASIAN_RANGES, cp)
+}
+
+priv fn is_cased(cp: u32) -> bool {
+    in_ranges(CASED_RANGES, cp)
+}
+
+priv fn is_case_ignorable(cp: u32) -> bool {
+    in_ranges(CASE_IGNORABLE_RANGES, cp)
+}
+
+// These scans run only at Σ, which is never case-ignorable. Each intervening
+// run is visited at most once in each direction across the entire input.
+priv fn preceded_by_cased(cps: Vec<u32>, from: u64) -> bool {
+    let i = from
+    while i > 0 {
+        i -= 1
+        let cp = cps[i]
+        if !is_case_ignorable(cp) {
+            return is_cased(cp)
+        }
+    }
+    false
+}
+
+priv fn followed_by_cased(cps: Vec<u32>, from: u64) -> bool {
+    let i = from
+    while i < cps.len() {
+        let cp = cps[i]
+        if !is_case_ignorable(cp) {
+            return is_cased(cp)
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn slug_lower_ascii(cp: u32) -> u32 {
+    if cp >= 0x41 && cp <= 0x5A { cp + 32 } else { cp }
+}
+
+/// Use the same Unicode version for lowercase, sigma context and filtering.
+priv fn lower_scalar(cps: Vec<u32>, idx: u64) -> u32 {
+    let cp = cps[idx]
+    if cp == 0x03A3 && preceded_by_cased(cps, idx) && !followed_by_cased(cps, idx + 1) {
+        return 0x03C2
+    }
+    match unicode_range_offset(LOWER_RANGES, 4, cp) {
+        .None => cp
+        .Some(at) => {
+            let delta = cp - LOWER_RANGES[at]
+            if delta % LOWER_RANGES[at + 3] == 0 { LOWER_RANGES[at + 2] + delta } else { cp }
+        }
+    }
+}
+
+priv fn append_group(keys: [u32], outs: [u32], width: u64, cp: u32, mut out: Vec<u32>) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = keys[mid]
+        if key == cp {
+            let j: u64 = 0
+            while j < width {
+                out.push(outs[mid * width + j])
+                j += 1
+            }
+            return true
+        }
+        if key < cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn is_hangul_syllable(cp: u32) -> bool {
+    cp >= 0xAC00 && cp <= 0xD7A3
+}
+
+priv fn append_hangul_decomp(cp: u32, mut out: Vec<u32>) {
+    let s = cp - 0xAC00
+    out.push(0x1100 + s / 588)
+    out.push(0x1161 + (s % 588) / 28)
+    let t = s % 28
+    if t != 0 {
+        out.push(0x11A7 + t)
+    }
+}
+
+priv fn contains_key(keys: [u32], cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = keys[mid]
+        if key == cp { return true }
+        if key < cp { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+// Append the recursive compatibility decomposition of `cp`, with combining marks removed.
+priv fn append_nfkd(cp: u32, mut out: Vec<u32>) -> bool {
+    if contains_key(NFKD_EMPTY, cp) { return true }
+    if append_group(NFKD_K1, NFKD_O1, 1, cp, mut out) { return true }
+    if append_group(NFKD_K2, NFKD_O2, 2, cp, mut out) { return true }
+    if append_group(NFKD_K3, NFKD_O3, 3, cp, mut out) { return true }
+    if append_group(NFKD_K4, NFKD_O4, 4, cp, mut out) { return true }
+    if append_group(NFKD_K5, NFKD_O5, 5, cp, mut out) { return true }
+    if append_group(NFKD_K6, NFKD_O6, 6, cp, mut out) { return true }
+    if append_group(NFKD_K7, NFKD_O7, 7, cp, mut out) { return true }
+    if append_group(NFKD_K8, NFKD_O8, 8, cp, mut out) { return true }
+    if append_group(NFKD_K18, NFKD_O18, 18, cp, mut out) { return true }
+    false
+}
+
+/// Canonical composition after marks were removed: Hangul syllables plus Kirat Rai vowels.
+priv fn nfc_compose(expanded: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for cp in expanded {
+        let n = out.len()
+        let merged = false
+        if n > 0 {
+            let last = out[n - 1]
+            if last >= 0x1100 && last <= 0x1112 && cp >= 0x1161 && cp <= 0x1175 {
+                out[n - 1] = 0xAC00 + ((last - 0x1100) * 21 + (cp - 0x1161)) * 28
+                merged = true
+            } else if last >= 0xAC00 && last <= 0xD7A3 && (last - 0xAC00) % 28 == 0 && cp >= 0x11A8 && cp <= 0x11C2 {
+                out[n - 1] = last + (cp - 0x11A7)
+                merged = true
+            } else if last == 0x16D67 && cp == 0x16D67 {
+                out[n - 1] = 0x16D68
+                merged = true
+            } else if last == 0x16D63 && cp == 0x16D67 {
+                out[n - 1] = 0x16D69
+                merged = true
+            } else if last == 0x16D69 && cp == 0x16D67 {
+                out[n - 1] = 0x16D6A
+                merged = true
+            }
+        }
+        if !merged {
+            out.push(cp)
+        }
+    }
+    out
+}
+
+/// Lowercase, NFKD, remove marks, and NFC: the normalized character stream `slugify` filters.
+priv fn unicode_slug_chars(text: str) -> Vec<u32> {
+    let input: Vec<u32> = []
+    for cp in text.chars() {
+        let v: u32 = cp
+        input.push(v)
+    }
+    let expanded: Vec<u32> = []
+    let idx: u64 = 0
+    while idx < input.len() {
+        if input[idx] < 0x80 {
+            expanded.push(slug_lower_ascii(input[idx]))
+            idx += 1
+            continue
+        }
+        let cp = lower_scalar(input, idx)
+        if !unicode_is_mark(cp) {
+            if is_hangul_syllable(cp) {
+                append_hangul_decomp(cp, mut expanded)
+            } else if !append_nfkd(cp, mut expanded) {
+                expanded.push(cp)
+            }
+        }
+        idx += 1
+    }
+    nfc_compose(expanded)
+}

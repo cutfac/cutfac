@@ -1,0 +1,147 @@
+namespace cutfac.core
+
+/// Pure three-way merge on the validated film DOM. The range and returned
+/// cut positions use current-film frames, even when the take has a new pace.
+pub fn merge_variant_options(
+    base: Composition, current: Composition, variant: Composition, from: u64, until: u64,
+    choices: Vec<VariantMergeChoice>, split: bool,
+) -> VariantMergeResult {
+    let range = VariantMergeRange { from, until }
+    let .Ok(result) = try {
+        ve_merge(base, current, variant, range, choices, split)?
+    } else {
+        return vm_unavailable("invalid", "The selection would produce an invalid film.")
+    }
+    result
+}
+
+priv fn ve_merge(
+    base: Composition, current: Composition, variant: Composition, range: VariantMergeRange,
+    choices: Vec<VariantMergeChoice>, split: bool,
+) -> VariantMergeResult fails { CompositionError } {
+    let b = film_normalized(base)?
+    let c = film_normalized(current)?
+    let v = film_normalized(variant)?
+    let format: Vec<str> = ["width", "height", "output"]
+    if !ve_fields_equal(b, c, format) || !ve_fields_equal(b, v, format) ||
+        tl_film_fps(b)? != tl_film_fps(c)? || tl_film_fps(b)? != tl_film_fps(v)? {
+        return vm_unavailable("format", "This version changes the video's format, so only the whole version can be picked.")
+    }
+    if range.from >= range.until || range.until > current.total_frames() {
+        return vm_unavailable("invalid", "Select a range inside the film.")
+    }
+    let root = fm_remove(fm_remove(v, "scenes"), "music")
+    if !fsel_val_eq(root, fm_remove(fm_remove(b, "scenes"), "music")) &&
+        !fsel_val_eq(root, fm_remove(fm_remove(c, "scenes"), "music")) {
+        return vm_unavailable("invalid", "Film-wide metadata changes require picking the whole version.")
+    }
+    let seen: Vec<str> = []
+    for choice in choices {
+        if (choice.side != "mine" && choice.side != "theirs") || seen.contains(choice.id) {
+            return vm_unavailable("invalid", "Choose mine or theirs once per item.")
+        }
+        seen.push(choice.id.clone())
+    }
+    let result = ve_once(b, c, v, range, choices)?
+    if result.status != "ready" { return result }
+    let requested = ve_cut_points(result.items, range)
+    if !requested.is_empty() {
+        // Simulate the cuts even for an unsplit preview. A retimed source
+        // may not have an integral frame there, leaving a coarse choice
+        // across that edge. Do not offer (or persist) such a cut.
+        let trial = ve_once(b, ve_split(c, requested)?, v, range, choices)?
+        if trial.status != "ready" { return trial }
+        let cuts: Vec<u64> = []
+        for point in requested {
+            let blocked = false
+            for item in trial.items {
+                if item.mine_from < point && point < item.mine_until { blocked = true }
+            }
+            if !blocked { cuts.push(point) }
+        }
+        if split && !cuts.is_empty() {
+            result = if cuts.len() == requested.len() { trial } else {
+                ve_once(b, ve_split(c, cuts)?, v, range, choices)?
+            }
+            if result.status != "ready" { return result }
+        }
+        result.cuts = cuts
+    }
+    // Choices name the actual final preview, not a pre-split intermediate.
+    for choice in choices {
+        let found = false
+        for item in result.items {
+            if item.id == choice.id { found = true }
+        }
+        if !found {
+            return vm_unavailable("invalid", "Check the preview again: ${choice.id} is no longer a choice.")
+        }
+    }
+    result.revision = current.revision_digest()
+    result
+}
+
+priv fn ve_once(
+    b: std.json.Value, c: std.json.Value, v: std.json.Value, range: VariantMergeRange,
+    choices: Vec<VariantMergeChoice>,
+) -> VariantMergeResult fails { CompositionError } {
+    let a = ve_align(b, c, v)?
+    let ctx = VeContext { range, choices: choices.clone() }
+    if ve_ambiguous(mut ctx, a)? {
+        return vm_unavailable("ambiguous", "This version uses the same shot more than once here, so its part can't be matched. Select another range or pick the whole version.")
+    }
+    if ve_moved_in_range(a, range) {
+        return vm_unavailable("order", "This version moves shots around, so only the whole version can be picked.")
+    }
+    let ordered = ve_order(mut ctx, a)?
+    let film = ve_music(mut ctx, b, c, v, tl_film_total(c)?, tl_film_total(v)?)
+    let scenes = ve_assemble(mut ctx, a, ordered)?
+    let merged = tl_dom_set(film, "scenes", tl_make_list(scenes))
+    let result = VariantMergeResult {
+        status: "ready", range, range_from: "request", items: ctx.items, taken: ctx.taken, outside: ctx.outside,
+        film: decode_composition(std.json.Value.encode(merged))?,
+    }
+    for change in film_hist_parse_changes(film_changes(c, merged)) {
+        result.changes.push(VariantMergeRange { from: change.from, until: change.until })
+    }
+    result
+}
+
+priv fn ve_cut_points(items: Vec<VariantMergeItem>, range: VariantMergeRange) -> Vec<u64> {
+    let requested: Vec<u64> = []
+    for point in [range.from, range.until] {
+        for item in items {
+            if item.kind == "edge" && item.part != "order" && item.part != "music" &&
+                item.mine_from < point && point < item.mine_until {
+                requested.push(point)
+                break
+            }
+        }
+    }
+    requested
+}
+
+priv fn ve_split(film: std.json.Value, cuts: Vec<u64>) -> std.json.Value fails { CompositionError } {
+    let shots = tl_timeline_of_film(film)?
+    let used: Vec<str> = []
+    for shot in shots {
+        used.push(tl_scene_id(shot.scene)?)
+        if tl_scene_clip_id(shot.scene) is .Some(id) { used.push(id) }
+    }
+    let scenes: Vec<std.json.Value> = []
+    for shot in move shots {
+        let start = shot.from
+        let id = tl_scene_id(shot.scene)?
+        for point in cuts {
+            if start < point && point < shot.until {
+                scenes.push(ve_slice(shot.scene, start - shot.from, point - shot.from, id)?)
+                start = point
+                id = tl_next_scene_id(mut used, shot.scene)
+            }
+        }
+        scenes.push(ve_slice(shot.scene, start - shot.from, shot.until - shot.from, id)?)
+    }
+    let out = fm_set(film, "scenes", tl_make_list(scenes))
+    tl_validate_main_dom(out)?
+    out
+}

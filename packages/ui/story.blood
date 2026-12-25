@@ -1,0 +1,1133 @@
+namespace cutfac.ui
+
+@derive(Eq, Show)
+pub struct StoryVersionView {
+    pub id: str
+    pub title: str = ""
+    pub kind: str = ""
+    pub origin: str = ""
+    pub parent: str = ""
+    pub manual: bool = false
+    pub active: bool = false
+    pub cuts: Vec<cutfac.core.StoryCut> = []
+}
+
+@derive(Eq, Show)
+pub struct StoryNoteDraft {
+    pub id: str
+    pub text: str
+    pub revision: str
+}
+
+@derive(Eq, Show)
+pub struct StoryState {
+    pub item_id: str = ""
+    pub item_created: str = ""
+    pub loaded: bool = false
+    pub mode: u64 = 0
+    pub cuts: Vec<cutfac.core.StoryCut> = []
+    pub canvas: Vec<cutfac.core.CanvasItem> = []
+    pub rev: u64 = 1
+    pub plan_revision: str = ""
+    pub plan_owner: str = ""
+    pub selection: Vec<str> = []
+    pub selection_invalid: bool = false
+    pub error: str = ""
+    pub line: str = ""
+    pub visual: str = ""
+    pub seconds: str = "2.5"
+    pub editing_cut: str = ""
+    pub edit_line: str = ""
+    pub edit_visual: str = ""
+    pub edit_seconds: str = ""
+    pub edit_base_rev: str = ""
+    pub note_id: str = ""
+    pub note_text: str = ""
+    pub note_dirty: bool = false
+    pub note_base_rev: str = ""
+    pub note_drafts: Vec<StoryNoteDraft> = []
+    pub tool: u64 = 0
+    pub arrow_tag: u64 = 0
+    pub dragging_id: str = ""
+    pub drag_mode: str = ""
+    pub drag_base_rev: str = ""
+    pub drag_origin_x: f64 = 0.0
+    pub drag_origin_y: f64 = 0.0
+    pub drag_origin_w: f64 = 0.0
+    pub drag_origin_h: f64 = 0.0
+    pub drag_cur_x: f64 = 0.0
+    pub drag_cur_y: f64 = 0.0
+    pub drag_cur_w: f64 = 0.0
+    pub drag_cur_h: f64 = 0.0
+    pub drag_start_x: f64 = 0.0
+    pub drag_start_y: f64 = 0.0
+    pub sketch_pts: Vec<f32> = []
+    pub arrow_x1: f32 = 0.0
+    pub arrow_y1: f32 = 0.0
+    pub arrow_x2: f32 = 0.0
+    pub arrow_y2: f32 = 0.0
+    pub drawing_active: bool = false
+    pub view_zoom: f64 = 1.0
+    pub view_pan_x: f64 = 0.0
+    pub view_pan_y: f64 = 0.0
+    pub view_ready: bool = false
+    pub versions: Vec<StoryVersionView> = []
+    pub current_version: str = ""
+    pub draft_base: str = ""
+    pub draft_token: str = ""
+    pub combine_ids: Vec<str> = []
+    pub combine_revision: str = ""
+    pub preview_open: bool = false
+    pub preview_replaceable: Vec<str> = []
+    pub preview_missing: Vec<str> = []
+    pub preview_blocked: Vec<str> = []
+    pub preview_shift: f64 = 0.0
+    pub preview_moved: Vec<u64> = []
+    pub preview_touched: Vec<str> = []
+    pub preview_sound: bool = false
+    pub preview_plan_rev: str = ""
+    pub adopt_ids: Vec<str> = []
+    pub adopt_revision: str = ""
+    pub adopt_base: str = ""
+}
+
+pub enum StoryMsg {
+    AddCut
+    LineInput(str)
+    SecondsInput(str)
+    VisualInput(str)
+    SelectCut(str)
+    EditCut(str)
+    EditLine(str)
+    EditVisual(str)
+    EditSeconds(str)
+    SaveCut
+    CancelEdit
+    DeleteCut
+    Mode(u64)
+    Tool(u64)
+    ArrowTag(u64)
+    ZoomIn
+    ZoomOut
+    FitView
+    AddNote
+    CanvasDrag(ui.DragEvent)
+    DeleteSelected
+    SelectNote(str)
+    NoteInput(str)
+    SaveNote
+    RevertNote
+    SaveVersion
+    DiscardDraft
+    SelectVersion(str)
+    ToggleCombine(str)
+    CombineVersions
+    PreviewAdopt
+    ToggleAdoptCut(str)
+    ApplyAdopt
+    CancelPreview
+    ClearError
+}
+
+pub const STORY_WORLD_W: f32 = 640.0
+pub const STORY_WORLD_H: f32 = 360.0
+
+pub fn story_selected(s: StudioState, id: str) -> bool {
+    s.story.selection.contains(id)
+}
+
+pub fn story_is_sketch_item(item: cutfac.core.CanvasItem) -> bool {
+    item.kind == "sketch" || (item.kind == "text" && item.text.starts_with("sketch:"))
+}
+
+priv fn story_toggle(mut ids: Vec<str>, id: str) {
+    if cutfac.core.sj_index_of(ids, id) is .Some(idx) {
+        let _ = std.Vec.remove(mut ids, idx) ?? ""
+    } else {
+        ids.push(id.clone())
+    }
+}
+
+priv fn story_cut_ids(cuts: Vec<cutfac.core.StoryCut>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for cut in cuts { ids.push(cut.id.clone()) }
+    ids
+}
+
+priv fn story_note_id(st: StoryState) -> str {
+    for id in st.selection {
+        for item in st.canvas {
+            if item.id == id && item.kind == "note" { return id.clone() }
+        }
+    }
+    ""
+}
+
+// A note draft belongs to one note and to the revision at which editing began.
+// Even an empty draft is intentional, not permission to take the next note's text.
+priv fn story_focus_note(mut st: StoryState) {
+    let target = story_note_id(st)
+    if st.note_dirty && st.note_id == target { return }
+    if st.note_dirty && !st.note_id.is_empty() {
+        st.note_drafts.push(StoryNoteDraft {
+            id: st.note_id.clone(), text: st.note_text.clone(), revision: st.note_base_rev.clone()
+        })
+    }
+    st.note_dirty = false
+    st.note_id = target.clone()
+    st.note_text = ""
+    st.note_base_rev = st.plan_revision.clone()
+    if target.is_empty() { return }
+    let i: u64 = 0
+    while i < st.note_drafts.len() {
+        if st.note_drafts[i].id == target {
+            let draft = try { std.Vec.remove(mut st.note_drafts, i)? } catch { std.NotFound { .. } => return }
+            st.note_text = draft.text
+            st.note_base_rev = draft.revision
+            st.note_dirty = true
+            return
+        }
+        i += 1
+    }
+    for item in st.canvas {
+        if item.id == target {
+            st.note_text = item.text.clone()
+            return
+        }
+    }
+}
+
+pub fn story_refresh_selection(mut st: StoryState) {
+    let known = story_cut_ids(st.cuts)
+    for item in st.canvas { known.push(item.id.clone()) }
+    st.selection_invalid = false
+    for id in st.selection {
+        if !known.contains(id) { st.selection_invalid = true }
+    }
+    story_focus_note(mut st)
+}
+
+priv fn story_draft_token(book: std.json.Value, base: str) -> str {
+    let drafts = cutfac.core.pj_get(book, "drafts") ?? .Null
+    if cutfac.core.pj_list_find(drafts, "base", base) is .Some(draft) {
+        return cutfac.core.sj_optional_str(draft, "token")
+    }
+    ""
+}
+
+priv fn story_versions(book: std.json.Value) -> Vec<StoryVersionView> {
+    let versions: Vec<StoryVersionView> = []
+    let current = cutfac.core.sj_book_current(book)
+    for entry in cutfac.core.sj_book_versions(book) {
+        let id = cutfac.core.sj_optional_str(entry, "id")
+        let plan = cutfac.core.sj_version_plan(entry) ?? .Null
+        let cuts: Vec<cutfac.core.StoryCut> = []
+        for shot in cutfac.core.sj_plan_shots(plan) {
+            cuts.push(cutfac.core.StoryCut {
+                id: cutfac.core.pj_get_str(shot, "id") ?? "cut-${cuts.len() + 1}"
+                line: cutfac.core.sj_optional_str(shot, "line")
+                visual: cutfac.core.sj_optional_str(shot, "visual")
+                seconds: cutfac.core.sj_optional_f64(shot, "seconds", 0.0)
+            })
+        }
+        versions.push(StoryVersionView {
+            id: id.clone(), active: id == current, cuts
+            title: cutfac.core.sj_optional_str(plan, "title")
+            kind: cutfac.core.sj_version_kind(entry)
+            origin: cutfac.core.sj_optional_str(entry, "origin")
+            parent: cutfac.core.sj_version_parent(entry)
+            manual: cutfac.core.pj_get_bool(entry, "manual") ?? false
+        })
+    }
+    versions
+}
+
+pub fn load_story(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) needs { std.sys.Fs } {
+    let id = s.selected_id()
+    let .Some(item) = s.selected_doc else { s.story = StoryState {}; return }
+    let created = item.created.clone()
+    let st = move s.story
+    if changed || st.item_id != id || st.item_created != created {
+        st = StoryState { item_id: id.clone(), item_created: created.clone(), mode: st.mode }
+    }
+    // Native cuts, the visible canvas and version metadata must describe the *same*
+    // read. Do not bless old text with the newer token if a write raced this refresh.
+    let doc = cutfac.core.load_planning(ws, id)
+    let (book, _, token) = cutfac.core.prod_load_book(ws, id) ?? (std.json.Value.Null, std.json.Value.Null, "")
+    if token.is_empty() || token != doc.read_token || doc.read_owner.is_empty() ||
+        cutfac.core.sj_optional_str(book, "created") != created {
+        st.loaded = false
+        st.selection_invalid = !st.selection.is_empty()
+        st.error = tr(s.ko, "Cannot read planning.json. Refresh before editing.", "planning.json을 읽을 수 없어요. 새로고침 후 수정하세요.")
+        s.story = move st
+        return
+    }
+    if !st.loaded { st.error = "" }
+    st.loaded = true
+    st.plan_revision = token
+    st.plan_owner = doc.read_owner
+    st.rev = doc.rev
+    st.cuts = doc.cuts
+    st.canvas = doc.canvas
+    st.current_version = cutfac.core.sj_book_current(book)
+    st.versions = story_versions(book)
+    st.draft_base = cutfac.core.planning_shown_board_id(book)
+    st.draft_token = story_draft_token(book, st.draft_base)
+    let i: u64 = 0
+    while i < st.canvas.len() {
+        if st.canvas[i].id == st.dragging_id {
+            if st.drag_mode == "move" {
+                st.canvas[i].x = st.drag_cur_x
+                st.canvas[i].y = st.drag_cur_y
+            } else if st.drag_mode == "resize" {
+                st.canvas[i].w = st.drag_cur_w
+                st.canvas[i].h = st.drag_cur_h
+            }
+        }
+        i += 1
+    }
+    if !st.view_ready {
+        story_fit_view(mut st)
+        st.view_ready = true
+    }
+    if st.preview_open && st.preview_plan_rev != st.plan_revision { st.preview_open = false }
+    let existing = story_cut_ids(st.cuts)
+    let keep: Vec<str> = []
+    for picked in st.adopt_ids {
+        if existing.contains(picked) { keep.push(picked.clone()) }
+    }
+    st.adopt_ids = move keep
+    story_refresh_selection(mut st)
+    s.story = move st
+}
+
+priv fn story_error(mut s: StudioState, en: str, kr: str) {
+    let msg = tr(s.ko, en, kr)
+    s.story.error = msg.clone()
+    s.status_banner = move msg
+}
+
+priv fn story_conflict(mut s: StudioState) {
+    story_error(mut s, "The storyboard changed. Refresh and review your edit before saving.", "스토리보드가 바뀌었어요. 새로고침한 뒤 수정 내용을 확인하세요.")
+}
+
+priv fn story_ready(s: StudioState, id: str, expected: str) -> bool {
+    s.story.loaded && !id.is_empty() && id == s.story.item_id &&
+        !expected.is_empty() && expected == s.story.plan_revision
+}
+
+priv fn story_current_book(ws: cutfac.core.Workspace, id: str, mut s: StudioState) -> Option<std.json.Value>
+    needs { std.sys.Fs } {
+    if ws.root != s.workspace_root || !story_ready(s, id, s.story.plan_revision) {
+        story_conflict(mut s)
+        return .None
+    }
+    let (book, _, token) = cutfac.core.prod_load_book(ws, id) ?? (std.json.Value.Null, std.json.Value.Null, "")
+    if token != s.story.plan_revision || cutfac.core.sj_optional_str(book, "created") != s.story.item_created {
+        story_conflict(mut s)
+        return .None
+    }
+    .Some(book)
+}
+
+priv fn story_charge(ws: cutfac.core.Workspace, id: str, mut s: StudioState) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    try {
+        cutfac.desktop.work_on(ws, id)?
+        true
+    } catch {
+        err => {
+            let reason = describe_workspace_error(err)
+            story_error(mut s, "Could not start work: $reason", "작업을 시작하지 못했어요: $reason")
+            false
+        }
+    }
+}
+
+priv fn story_saved(ws: cutfac.core.Workspace, id: str, mut s: StudioState, en: str, kr: str) needs { std.sys.Fs } {
+    s.story.error = ""
+    s.status_banner = tr(s.ko, en, kr)
+    refresh_studio(ws, mut s, id)
+}
+
+// The JSON writer checks the displayed revision again while holding the edit lock.
+// All canvas mutations are targeted board operations, never a rebuilt PlanningDoc.
+priv fn story_commit(
+    ws: cutfac.core.Workspace, id: str, mut s: StudioState, key: str, payload: std.json.Value,
+) -> bool needs { std.sys.Fs } {
+    let request = std.json.object()
+    request.push("revision", cutfac.core.pj_str(s.story.plan_revision))
+    request.push("owner", cutfac.core.pj_str(s.story.item_created))
+    request.push(key, payload)
+    try {
+        let _ = cutfac.core.planning_json(ws, id, std.json.encode(request.finish()))?
+        true
+    } catch {
+        cutfac.core.PlanningError.Conflict { message } => {
+            story_error(mut s, "Not saved: $message", "저장하지 못했어요: $message")
+            false
+        }
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } |
+        cutfac.core.PlanningError.CanvasFull { .. } |
+        cutfac.core.PlanningError.ItemNotFound { .. } |
+        cutfac.core.PlanningError.OutOfSelection { .. } |
+        cutfac.core.PlanningError.CannotRemoveRow { .. } => {
+            story_error(mut s, "Could not save planning.json.", "planning.json을 저장하지 못했어요.")
+            false
+        }
+    }
+}
+
+priv fn story_end_cut_edit(mut st: StoryState) {
+    st.editing_cut = ""
+    st.edit_line = ""
+    st.edit_visual = ""
+    st.edit_seconds = ""
+    st.edit_base_rev = ""
+}
+
+priv fn story_begin_cut_edit(mut s: StudioState, id: str) {
+    for cut in s.story.cuts {
+        if cut.id == id {
+            s.story.editing_cut = id.clone()
+            s.story.edit_line = cut.line.clone()
+            s.story.edit_visual = cut.visual.clone()
+            s.story.edit_seconds = "${cut.seconds}"
+            s.story.edit_base_rev = s.story.plan_revision.clone()
+            return
+        }
+    }
+    story_error(mut s, "That cut no longer exists.", "그 컷은 이제 없어요.")
+}
+
+priv fn story_mutate_cut(ws: cutfac.core.Workspace, mut s: StudioState, add: bool, remove: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    let expected = if add { s.story.plan_revision.clone() } else { s.story.edit_base_rev.clone() }
+    if !story_ready(s, id, expected) { story_conflict(mut s); return }
+    let line = if add { s.story.line.trim() } else { s.story.edit_line.trim() }
+    if add && line.is_empty() {
+        story_error(mut s, "Write a line for the new cut first.", "새 컷에 넣을 대사를 먼저 적어 주세요.")
+        return
+    }
+    let input = if add { s.story.seconds.trim() } else { s.story.edit_seconds.trim() }
+    let seconds = std.num.parse_f64(input) ?? 0.0
+    if !remove && !(seconds >= 0.01 && seconds <= 3600.0) {
+        story_error(mut s, "Enter a duration from 0.01 to 3600 seconds.", "시간은 0.01초에서 3600초 사이로 입력하세요.")
+        return
+    }
+    let doc = cutfac.core.load_planning(ws, id)
+    if doc.read_token != expected || doc.read_owner != s.story.plan_owner || doc.cuts != s.story.cuts {
+        story_conflict(mut s)
+        return
+    }
+    let ids = story_cut_ids(doc.cuts)
+    let target = s.story.editing_cut.clone()
+    if add {
+        let n = ids.len() + 1
+        while ids.contains("cut-$n") { n += 1 }
+        target = "cut-$n"
+    }
+    let visual = if add { s.story.visual.trim() } else { s.story.edit_visual.trim() }
+    let cut = cutfac.core.StoryCut {
+        id: target.clone(), seconds, line: line.clone()
+        visual: if visual.is_empty() { line.clone() } else { visual.clone() }
+    }
+    if add {
+        doc.cuts.push(move cut)
+    } else {
+        let .Some(idx) = cutfac.core.sj_index_of(ids, target) else { story_conflict(mut s); return }
+        if remove {
+            if doc.cuts.len() <= 1 {
+                story_error(mut s, "A storyboard needs at least one cut.", "스토리보드에는 컷이 하나 이상 있어야 해요.")
+                return
+            }
+            let _ = try { std.Vec.remove(mut doc.cuts, idx)? } catch { std.NotFound { .. } => return }
+        } else {
+            if doc.cuts[idx] == cut { story_end_cut_edit(mut s.story); return }
+            doc.cuts[idx] = move cut
+        }
+    }
+    if !story_charge(ws, id, mut s) { return }
+    // Keep the native owner/token from the original load. Core preserves artwork,
+    // creates the first manual board or updates only the shown version's draft.
+    try {
+        let _ = cutfac.core.save_planning(ws, id, doc)?
+    } catch {
+        err => {
+            let reason = describe_workspace_error(err)
+            story_error(mut s, "Cut not saved: $reason", "컷을 저장하지 못했어요: $reason")
+            return
+        }
+    }
+    if add {
+        s.story.line = ""
+        s.story.visual = ""
+    } else {
+        story_end_cut_edit(mut s.story)
+    }
+    if remove {
+        story_saved(ws, id, mut s, "Deleted cut $target.", "컷 ${target}을 삭제했어요.")
+    } else {
+        story_saved(ws, id, mut s, "Saved cut $target.", "컷 ${target}을 저장했어요.")
+    }
+}
+
+// Version selection, discard and checkpoint are different core operations. Their
+// expected values are the IDs/tokens the user saw, never ones from a fresh read.
+priv fn story_version_change(ws: cutfac.core.Workspace, mut s: StudioState, kind: str, base: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    let .Some(book) = story_current_book(ws, id, mut s) else { return }
+    let selecting = kind == "select"
+    let expected = if selecting { s.story.current_version.clone() } else { s.story.draft_token.clone() }
+    if base.is_empty() || (!selecting && expected.is_empty()) { story_conflict(mut s); return }
+    if selecting && expected == base { return }
+    let change = std.json.object()
+    change.push("kind", cutfac.core.pj_str(kind))
+    change.push("base", cutfac.core.pj_str(base))
+    change.push("expected", if expected.is_empty() { .Null } else { cutfac.core.pj_str(expected) })
+    let copying = selecting && !story_draft_token(book, base).is_empty() &&
+        cutfac.core.cv_row_plan(book, base).is_some()
+    if (kind == "checkpoint" || copying) && !story_charge(ws, id, mut s) { return }
+    if !story_commit(ws, id, mut s, "change", change.finish()) { return }
+    s.story.combine_ids = []
+    s.story.preview_open = false
+    s.story.adopt_ids = []
+    if selecting {
+        story_saved(ws, id, mut s, "Switched working version.", "작업 버전을 바꿨어요.")
+    } else if kind == "discard" {
+        story_saved(ws, id, mut s, "Discarded the working draft.", "작업 초안을 버렸어요.")
+    } else {
+        story_saved(ws, id, mut s, "Saved the draft as a new version.", "작업 초안을 새 버전으로 저장했어요.")
+    }
+}
+
+priv fn story_alternative(ws: cutfac.core.Workspace, mut s: StudioState, combine: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    let base = s.story.draft_base.clone()
+    if !combine && !s.story.draft_token.is_empty() {
+        story_version_change(ws, mut s, "checkpoint", base)
+        return
+    }
+    if combine && s.story.combine_ids.is_empty() {
+        story_error(mut s, "Pick another version to combine.", "합칠 다른 버전을 골라 주세요.")
+        return
+    }
+    if combine && s.story.combine_revision != s.story.plan_revision {
+        story_conflict(mut s)
+        return
+    }
+    let .Some(book) = story_current_book(ws, id, mut s) else { return }
+    let .Some(plan) = cutfac.core.cv_row_plan(book, base) else {
+        story_error(mut s, "Add a cut before saving a version.", "버전을 저장하려면 먼저 컷을 추가하세요.")
+        return
+    }
+    // Keep working order and whole shot objects. A draft's text, timing and artwork
+    // win over the historical version and over any colliding imported shot IDs.
+    let shots = cutfac.core.sj_plan_shots(plan)
+    let used = story_cut_ids(s.story.cuts)
+    if combine {
+        for chosen in s.story.combine_ids {
+            let .Some(version) = cutfac.core.sj_find_version(book, chosen) else { story_conflict(mut s); return }
+            let .Some(other) = cutfac.core.sj_version_plan(version) else { story_conflict(mut s); return }
+            for shot in cutfac.core.sj_plan_shots(other) {
+                let key = cutfac.core.sj_optional_str(shot, "id")
+                if key.is_empty() || !used.contains(key) {
+                    used.push(key.clone())
+                    shots.push(shot.clone())
+                }
+            }
+        }
+    }
+    let updated = cutfac.core.pj_set(plan, "shots", cutfac.core.pj_list(shots))
+    let .Some(source) = cutfac.core.sj_find_version(book, base) else { story_conflict(mut s); return }
+    let drafts = cutfac.core.pj_get(book, "drafts") ?? .Null
+    let working = cutfac.core.pj_list_find(drafts, "base", base) ?? source
+    let .Some(existing) = cutfac.core.pj_get(working, "value") else { story_conflict(mut s); return }
+    let value = cutfac.core.pj_set(existing, "plan", updated)
+    let fork = std.json.object()
+    fork.push("kind", cutfac.core.pj_str("fork"))
+    fork.push("base", cutfac.core.pj_str(base))
+    fork.push("value", value)
+    // Stage fork + selection as a single revision-checked write, retaining all
+    // other versions, drafts, row bindings and opaque book members.
+    let .Ok(next) = try {
+        cutfac.core.planning_apply_change(book, fork.finish(), cutfac.core.persistence_now_iso(), s.story.rev)?
+    } else {
+        story_error(mut s, "Cannot save this alternative. Check the selected cuts.", "대안을 저장하지 못했어요. 선택한 컷을 확인하세요.")
+        return
+    }
+    let versions = cutfac.core.sj_book_versions(next)
+    if versions.len() != s.story.versions.len() + 1 { story_conflict(mut s); return }
+    let selected = cutfac.core.sj_optional_str(versions[versions.len() - 1], "id")
+    let saved = cutfac.core.pj_set(next, "current", cutfac.core.pj_str(selected))
+    if !story_charge(ws, id, mut s) || !story_commit(ws, id, mut s, "planning", saved) { return }
+    s.story.combine_ids = []
+    s.story.adopt_ids = []
+    s.story.preview_open = false
+    story_saved(ws, id, mut s, "Saved an alternative version.", "대안 버전을 저장했어요.")
+}
+
+priv fn story_preview(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs } {
+    s.story.preview_open = false
+    let id = s.selected_id()
+    let .Some(book) = story_current_book(ws, id, mut s) else { return }
+    let base = s.story.draft_base.clone()
+    let .Some(plan) = cutfac.core.cv_row_plan(book, base) else {
+        story_error(mut s, "Save a storyboard before previewing cuts.", "미리 보려면 먼저 스토리보드를 저장하세요.")
+        return
+    }
+    let preview = try {
+        let .Some((film, revision)) = cutfac.core.prod_live_film(ws, id)? else {
+            story_error(mut s, "This item has no video yet.", "아직 영상이 없어요.")
+            return
+        }
+        let normalized = cutfac.core.prod_normalize_film(film)?
+        cutfac.core.adopt_preview_of(book, film, normalized, revision, base, s.story.adopt_ids, .Some(plan))?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } |
+        cutfac.core.PlanningError.CanvasFull { .. } |
+        cutfac.core.PlanningError.ItemNotFound { .. } |
+        cutfac.core.PlanningError.OutOfSelection { .. } |
+        cutfac.core.PlanningError.CannotRemoveRow { .. } |
+        cutfac.core.PlanningError.Conflict { .. } |
+        cutfac.core.CompositionError.InvalidFps { .. } |
+        cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } |
+        cutfac.core.CompositionError.StaleRevision { .. } => {
+            story_error(mut s, "Cannot preview these cuts. Check the storyboard and video.", "컷을 미리 볼 수 없어요. 스토리보드와 영상을 확인하세요.")
+            return
+        }
+    }
+    let ready: Vec<str> = []
+    for cut in preview.cuts { ready.push(cut.shot.clone()) }
+    let blocked: Vec<str> = []
+    let missing: Vec<str> = []
+    for cut in preview.blocked {
+        missing.push(cut.shot.clone())
+        let reason = if cut.reason == "missing" { tr(s.ko, "missing", "장면 없음") } else { tr(s.ko, "split clip", "분할된 클립") }
+        blocked.push("${cut.shot} ($reason)")
+    }
+    s.story.preview_open = true
+    s.story.adopt_base = base
+    s.story.preview_plan_rev = s.story.plan_revision.clone()
+    s.story.adopt_revision = preview.revision
+    s.story.preview_replaceable = move ready
+    s.story.preview_missing = move missing
+    s.story.preview_blocked = move blocked
+    s.story.preview_shift = preview.shift
+    s.story.preview_moved = preview.moved
+    s.story.preview_touched = preview.touched
+    s.story.preview_sound = preview.sound
+    s.story.error = ""
+}
+
+priv fn story_apply_adopt(ws: cutfac.core.Workspace, mut s: StudioState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if !s.story.preview_open || s.story.adopt_revision.is_empty() ||
+        s.story.preview_plan_rev != s.story.plan_revision || s.story.adopt_base != s.story.draft_base {
+        s.story.preview_open = false
+        story_error(mut s, "Preview these cuts again before applying.", "적용하기 전에 컷을 다시 미리 보세요.")
+        return
+    }
+    if !s.story.preview_blocked.is_empty() || s.story.adopt_ids.is_empty() || s.story.adopt_ids != s.story.preview_replaceable {
+        story_error(mut s, "Unpick blocked cuts before applying.", "적용할 수 없는 컷은 먼저 선택을 풀어 주세요.")
+        return
+    }
+    s.story.preview_open = false
+    let id = s.selected_id()
+    let .Some(book) = story_current_book(ws, id, mut s) else { return }
+    let .Some(plan) = cutfac.core.cv_row_plan(book, s.story.adopt_base) else { story_conflict(mut s); return }
+    let film = try {
+        let .Some((live, revision)) = cutfac.core.prod_live_film(ws, id)? else { story_conflict(mut s); return }
+        if revision != s.story.adopt_revision {
+            story_error(mut s, "The video changed. Preview these cuts again.", "영상이 바뀌었어요. 컷을 다시 미리 보세요.")
+            return
+        }
+        let fps = cutfac.core.sj_fps(live)?
+        let scenes = cutfac.core.sj_scenes(live)
+        for shot in s.story.adopt_ids {
+            let .Some(idx) = cutfac.core.sj_find_scene(scenes, shot) else { story_conflict(mut s); return }
+            let .Some(cut) = cutfac.core.sj_find_plan_shot(plan, shot) else { story_conflict(mut s); return }
+            let seconds = cutfac.core.sj_optional_f64(cut, "seconds", 0.0)
+            let frames = std.num.max<u64>(1, cutfac.core.sj_frames_at(fps, seconds))
+            scenes[idx] = cutfac.core.pj_set(scenes[idx], "frames", cutfac.core.pj_u64(frames))
+        }
+        cutfac.core.pj_set(live, "scenes", cutfac.core.pj_list(scenes))
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } |
+        cutfac.core.PlanningError.CanvasFull { .. } |
+        cutfac.core.PlanningError.ItemNotFound { .. } |
+        cutfac.core.PlanningError.OutOfSelection { .. } |
+        cutfac.core.PlanningError.CannotRemoveRow { .. } |
+        cutfac.core.PlanningError.Conflict { .. } |
+        cutfac.core.CompositionError.InvalidFps { .. } |
+        cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } |
+        cutfac.core.CompositionError.StaleRevision { .. } => {
+            story_error(mut s, "Could not read the video.", "영상을 읽지 못했어요.")
+            return
+        }
+    }
+    let shots: Vec<std.json.Value> = []
+    for shot in s.story.adopt_ids { shots.push(cutfac.core.pj_str(shot)) }
+    let request = std.json.object()
+    request.push("kind", cutfac.core.pj_str("adopt"))
+    request.push("revision", cutfac.core.pj_str(s.story.adopt_revision))
+    request.push("base", cutfac.core.pj_str(s.story.adopt_base))
+    request.push("shots", cutfac.core.pj_list(shots))
+    request.push("plan", plan)
+    request.push("film", film)
+    // Standalone manual adoption has no production feedback authority.
+    if !story_charge(ws, id, mut s) { return }
+    let result = cutfac.core.production_json(ws, id, std.json.encode(request.finish())) ?? ""
+    if result.is_empty() {
+        story_error(mut s, "Cuts not applied. Check the video and preview again.", "컷을 적용하지 못했어요. 영상을 확인하고 다시 미리 보세요.")
+        return
+    }
+    story_saved(ws, id, mut s, "Applied the selected cuts to the video.", "선택한 컷을 영상에 적용했어요.")
+}
+
+pub fn story_save_canvas_ops(
+    ws: cutfac.core.Workspace, id: str, ops: Vec<cutfac.core.CanvasOp>, selected: Vec<str>,
+    expected: str, mut s: StudioState,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if !story_ready(s, id, expected) { story_conflict(mut s); return false }
+    let doc = cutfac.core.load_planning(ws, id)
+    if doc.read_token != expected || doc.read_owner != s.story.plan_owner {
+        story_conflict(mut s)
+        return false
+    }
+    let rev = doc.rev
+    let .Ok(report) = try {
+        cutfac.core.apply_canvas_ops(mut doc, ops, selected, rev)?
+    } else { story_conflict(mut s); return false }
+    if !report.skipped.is_empty() { story_conflict(mut s); return false }
+    if report.removed == 0 && report.changed == 0 && report.added == 0 { return false }
+    if !story_charge(ws, id, mut s) { return false }
+    try {
+        let _ = cutfac.core.save_planning(ws, id, doc)?
+    } catch {
+        err => {
+            let reason = describe_workspace_error(err)
+            story_error(mut s, "Canvas not saved: $reason", "캔버스를 저장하지 못했어요: $reason")
+            return false
+        }
+    }
+    s.story.error = ""
+    refresh_studio(ws, mut s, id)
+    true
+}
+
+pub fn story_add_canvas_item(
+    ws: cutfac.core.Workspace, id: str, item: cutfac.core.CanvasItem, expected: str, mut s: StudioState,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if !story_ready(s, id, expected) { story_conflict(mut s); return false }
+    let .Some(_) = story_current_book(ws, id, mut s) else { return false }
+    if s.story.canvas.len() >= cutfac.core.MAX_CANVAS_ITEMS {
+        story_error(mut s, "Remove a canvas item first. The limit is 400.", "캔버스는 항목을 400개까지 담을 수 있어요. 먼저 하나를 삭제하세요.")
+        return false
+    }
+    let ids = story_cut_ids(s.story.cuts)
+    for other in s.story.canvas { ids.push(other.id.clone()) }
+    let n = s.story.rev + 1
+    let prefix = if story_is_sketch_item(item) { "sketch" } else { item.kind.clone() }
+    while ids.contains("$prefix-$n") { n += 1 }
+    let new_id = "$prefix-$n"
+    let raw = std.json.object()
+    raw.push("id", cutfac.core.pj_str(new_id))
+    raw.push("kind", cutfac.core.pj_str(item.kind))
+    raw.push("x", cutfac.core.pj_f64(item.x))
+    raw.push("y", cutfac.core.pj_f64(item.y))
+    raw.push("w", cutfac.core.pj_f64(item.w))
+    raw.push("h", cutfac.core.pj_f64(item.h))
+    raw.push("text", cutfac.core.pj_str(item.text))
+    if item.kind == "arrow" {
+        let .Some((a, b, c, d, tag)) = story_arrow_rel_parts(item.text) else { return false }
+        raw.push("start", cutfac.core.pj_obj2("x", cutfac.core.pj_f64(a), "y", cutfac.core.pj_f64(b)))
+        raw.push("end", cutfac.core.pj_obj2("x", cutfac.core.pj_f64(c), "y", cutfac.core.pj_f64(d)))
+        raw.push("motion", cutfac.core.pj_str(tag))
+    }
+    let op = cutfac.core.pj_obj2("op", cutfac.core.pj_str("add"), "item", raw.finish())
+    let change = cutfac.core.pj_obj2("kind", cutfac.core.pj_str("canvas"), "ops", cutfac.core.pj_list([op]))
+    if !story_charge(ws, id, mut s) || !story_commit(ws, id, mut s, "change", change) { return false }
+    s.story.selection = [new_id]
+    story_saved(ws, id, mut s, "Added a canvas item.", "캔버스에 항목을 추가했어요.")
+    true
+}
+
+priv fn story_add_note(ws: cutfac.core.Workspace, mut s: StudioState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    let token = s.story.plan_revision.clone()
+    let n: u64 = 0
+    let x = 16.0
+    let y = 16.0
+    while n <= cutfac.core.MAX_CANVAS_ITEMS {
+        x = 16.0 + (n % 10).to_f64() * 184.0
+        y = 16.0 + (n / 10).to_f64() * 96.0
+        let occupied = for item in s.story.canvas {
+            if item.x < x + 160.0 && item.y < y + 80.0 && item.x + item.w > x && item.y + item.h > y {
+                break true
+            }
+        } else { false }
+        if !occupied { break }
+        n += 1
+    }
+    let note = cutfac.core.CanvasItem { id: "", kind: "note", x, y, w: 160.0, h: 80.0 }
+    if story_add_canvas_item(ws, id, note, token, mut s) {
+        s.story.tool = 0
+        story_fit_view(mut s.story)
+    }
+}
+
+priv fn story_save_note(ws: cutfac.core.Workspace, mut s: StudioState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    let target = s.story.note_id.clone()
+    if target.is_empty() || target != story_note_id(s.story) { story_conflict(mut s); return }
+    if !s.story.note_dirty { return }
+    let text = s.story.note_text.clone()
+    let count: u64 = 0
+    for _cp in text.chars() { count += 1 }
+    if count > 4000 {
+        story_error(mut s, "Notes can hold up to 4000 characters.", "메모는 4000자까지 적을 수 있어요.")
+        return
+    }
+    let expected = s.story.note_base_rev.clone()
+    if !story_ready(s, id, expected) { story_conflict(mut s); return }
+    for item in s.story.canvas {
+        if item.id == target && item.text == text { s.story.note_dirty = false; return }
+    }
+    let op = cutfac.core.CanvasOp.WriteText { id: target.clone(), text }
+    if story_save_canvas_ops(ws, id, [op], [target], expected, mut s) {
+        s.story.note_dirty = false
+        story_focus_note(mut s.story)
+        s.status_banner = tr(s.ko, "Saved note.", "메모를 저장했어요.")
+    }
+}
+
+priv fn story_delete_selected(ws: cutfac.core.Workspace, mut s: StudioState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let ops: Vec<cutfac.core.CanvasOp> = []
+    for item in s.story.canvas {
+        if item.kind != "row" && s.story.selection.contains(item.id) {
+            ops.push(.Remove { id: item.id.clone() })
+        }
+    }
+    if ops.is_empty() {
+        story_error(mut s, "Select a canvas item other than a storyboard row.", "스토리보드 줄을 제외한 캔버스 항목을 선택하세요.")
+        return
+    }
+    let id = s.selected_id()
+    let selected = s.story.selection.clone()
+    let expected = s.story.plan_revision.clone()
+    if story_save_canvas_ops(ws, id, ops, selected, expected, mut s) {
+        s.status_banner = tr(s.ko, "Deleted the selected canvas items.", "선택한 캔버스 항목을 삭제했어요.")
+    }
+}
+
+pub fn on_story(ws: cutfac.core.Workspace, mut s: StudioState, move msg: StoryMsg)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    match move msg {
+        .LineInput(value) => { s.story.line = value }
+        .SecondsInput(value) => { s.story.seconds = value }
+        .VisualInput(value) => { s.story.visual = value }
+        .EditLine(value) => { s.story.edit_line = value }
+        .EditVisual(value) => { s.story.edit_visual = value }
+        .EditSeconds(value) => { s.story.edit_seconds = value }
+        .EditCut(id) => story_begin_cut_edit(mut s, id)
+        .CancelEdit => story_end_cut_edit(mut s.story)
+        .AddCut => story_mutate_cut(ws, mut s, true, false)
+        .SaveCut => story_mutate_cut(ws, mut s, false, false)
+        .DeleteCut => story_mutate_cut(ws, mut s, false, true)
+        .SelectCut(id) => {
+            story_toggle(mut s.story.selection, id)
+            story_refresh_selection(mut s.story)
+        }
+        .Mode(m) => { if m <= 2 { s.story.mode = m } }
+        .Tool(t) => {
+            s.story.tool = if t <= 2 { t } else { 0 }
+            s.story.drawing_active = false
+            s.story.drag_mode = ""
+            s.story.sketch_pts = []
+        }
+        .ArrowTag(t) => { s.story.arrow_tag = t % 3 }
+        .ZoomIn => story_zoom_by(mut s.story, 1.25)
+        .ZoomOut => story_zoom_by(mut s.story, 0.8)
+        .FitView => story_fit_view(mut s.story)
+        .AddNote => story_add_note(ws, mut s)
+        .CanvasDrag(ev) => story_on_canvas_drag(ws, mut s, ev)
+        .DeleteSelected => story_delete_selected(ws, mut s)
+        .SelectNote(id) => {
+            s.story.selection = [id]
+            story_refresh_selection(mut s.story)
+            story_fit_view(mut s.story)
+        }
+        .NoteInput(value) => {
+            if !s.story.note_id.is_empty() && s.story.note_id == story_note_id(s.story) {
+                s.story.note_text = value
+                s.story.note_dirty = true
+            }
+        }
+        .SaveNote => story_save_note(ws, mut s)
+        .RevertNote => {
+            s.story.note_dirty = false
+            story_focus_note(mut s.story)
+            s.story.error = ""
+        }
+        .SaveVersion => story_alternative(ws, mut s, false)
+        .DiscardDraft => {
+            let base = s.story.draft_base.clone()
+            story_version_change(ws, mut s, "discard", base)
+        }
+        .SelectVersion(id) => story_version_change(ws, mut s, "select", id)
+        .ToggleCombine(id) => {
+            if s.story.combine_ids.is_empty() { s.story.combine_revision = s.story.plan_revision.clone() }
+            story_toggle(mut s.story.combine_ids, id)
+        }
+        .CombineVersions => story_alternative(ws, mut s, true)
+        .PreviewAdopt => {
+            if s.story.adopt_ids.is_empty() { s.story.adopt_ids = story_cut_ids(s.story.cuts) }
+            story_preview(ws, mut s)
+        }
+        .ToggleAdoptCut(id) => {
+            story_toggle(mut s.story.adopt_ids, id)
+            if s.story.adopt_ids.is_empty() {
+                s.story.preview_open = false
+            } else if s.story.preview_open {
+                story_preview(ws, mut s)
+            }
+        }
+        .ApplyAdopt => story_apply_adopt(ws, mut s)
+        .CancelPreview => {
+            s.story.preview_open = false
+            s.story.adopt_ids = []
+        }
+        .ClearError => { s.story.error = "" }
+    }
+}
+
+pub fn fmt1(v: f64) -> str {
+    let n = (v.abs() * 10.0 + 0.5).to_u64()
+    let sign = if v < 0.0 { "-" } else { "" }
+    "$sign${n / 10}.${n % 10}"
+}
+
+pub fn fmt2(v: f64) -> str {
+    let n = (v.abs() * 100.0 + 0.5).to_u64()
+    let sign = if v < 0.0 { "-" } else { "" }
+    "$sign${n / 100}.${n / 10 % 10}${n % 10}"
+}
+
+pub fn story_tag_label(tag: u64, ko: bool) -> str {
+    match tag {
+        0 => tr(ko, "Camera", "카메라")
+        1 => tr(ko, "Subject", "피사체")
+        _ => tr(ko, "Entrance", "등장")
+    }
+}
+
+pub fn story_tag_key(tag: u64) -> str {
+    match tag {
+        0 => "camera"
+        1 => "subject"
+        _ => "entrance"
+    }
+}
+
+priv fn story_card(mut v: ui.View<StudioMsg>, selected: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(studio_surface())
+        border: .Some(if selected { studio_gold() } else { studio_border() })
+        border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0)
+    })
+}
+
+priv fn story_actions(mut v: ui.View<StudioMsg>, key: str, width: f32, body: |mut ui.View<StudioMsg>| -> ()) {
+    let spec = ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }
+    if width < 300.0 {
+        v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, body)
+    } else {
+        v.row(key, spec, body)
+    }
+}
+
+priv fn draw_story_cuts(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    let ko = s.ko
+    let field = studio_field_style(mut v)
+    let time = ui.FieldSpec { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: 32.0 }, style: field.style }
+    v.field("new-line", tr(ko, "Line", "대사"), s.story.line, field, |move val| StudioMsg.Story(.LineInput(move val)))
+    story_actions(mut v, "story-add", width) { mut v =>
+        v.field("new-visual", tr(ko, "Visual", "화면"), s.story.visual, field, |move val| StudioMsg.Story(.VisualInput(move val)))
+        v.field("new-sec", tr(ko, "Sec", "초"), s.story.seconds, time, |move val| StudioMsg.Story(.SecondsInput(move val)))
+        studio_button(mut v, "story-add-cut", tr(ko, "+ Add cut", "+ 컷 추가"), .Story(.AddCut), true)
+    }
+    let total = 0.0
+    let warnings: u64 = 0
+    for cut in s.story.cuts {
+        total += cut.seconds
+        if cutfac.core.line_overrun(cut.line, cut.seconds).is_some() { warnings += 1 }
+    }
+    let count = s.story.cuts.len()
+    studio_text(mut v, "story-cuts-summary",
+        tr(ko, "$count cuts · ${fmt1(total)}s · $warnings timing warnings", "컷 ${count}개 · 총 ${fmt1(total)}초 · 타이밍 경고 ${warnings}개"), true)
+    if count == 0 {
+        studio_text(mut v, "story-cuts-empty", tr(ko, "Write a line to add the first cut.", "대사를 적고 첫 컷을 추가하세요."), true)
+    }
+    let cursor = 0.0
+    for i in 0..count {
+        let cut = s.story.cuts[i].clone()
+        let cid = cut.id.clone()
+        let card = story_card(mut v, story_selected(s, cid))
+        let start = fmt1(cursor)
+        cursor += cut.seconds
+        let end = fmt1(cursor)
+        let rate = fmt2(cutfac.core.voice_rate(cut.line, cut.seconds))
+        v.col("cut-$cid", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card }) { mut v =>
+            v.on_click(.Story(.SelectCut(cid.clone())))
+            story_actions(mut v, "cut-head", width) { mut v =>
+                studio_text(mut v, "cut-num", "#${i + 1}  $start–${end}s · ${rate}×", true)
+                if cutfac.core.line_overrun(cut.line, cut.seconds) is .Some(needed) {
+                    ui.kit.badge(mut v, "cut-timing", tr(ko, "Needs ${fmt1(needed)}s", "${fmt1(needed)}초 필요"), .Danger, .Dark)
+                }
+                if s.story.editing_cut != cid {
+                    studio_button(mut v, "cut-edit", tr(ko, "Edit", "편집"), .Story(.EditCut(cid.clone())), false)
+                }
+            }
+            if s.story.editing_cut == cid {
+                v.field("edit-line", tr(ko, "Line", "대사"), s.story.edit_line, field, |move val| StudioMsg.Story(.EditLine(move val)))
+                v.field("edit-visual", tr(ko, "Visual", "화면"), s.story.edit_visual, field, |move val| StudioMsg.Story(.EditVisual(move val)))
+                story_actions(mut v, "edit-actions", width) { mut v =>
+                    v.field("edit-sec", tr(ko, "Sec", "초"), s.story.edit_seconds, time, |move val| StudioMsg.Story(.EditSeconds(move val)))
+                    studio_button(mut v, "cut-save", tr(ko, "Save", "저장"), .Story(.SaveCut), true)
+                    studio_button(mut v, "cut-cancel", tr(ko, "Cancel", "취소"), .Story(.CancelEdit), false)
+                    studio_button(mut v, "cut-delete", tr(ko, "Delete", "삭제"), .Story(.DeleteCut), false)
+                }
+            } else {
+                let label = if cut.line.is_empty() { tr(ko, "Silent cut", "무음 컷") } else { cut.line.clone() }
+                studio_text(mut v, "cut-line", label, false)
+                if !cut.visual.is_empty() { studio_text(mut v, "cut-visual", cut.visual, true) }
+            }
+        }
+    }
+}
+
+priv fn draw_story_preview(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    let ko = s.ko
+    let ready = s.story.preview_replaceable.len()
+    let shift = fmt2(s.story.preview_shift)
+    let moved = s.story.preview_moved.len()
+    studio_heading(mut v, "adopt-preview-card", tr(ko, "Apply cuts to video", "영상에 컷 적용"))
+    studio_text(mut v, "adopt-shift", tr(ko, "$ready ready · ${shift}s shift · $moved scenes moved", "적용 가능 ${ready}개 · ${shift}초 이동 · 장면 ${moved}개 이동"), true)
+    if !s.story.preview_touched.is_empty() {
+        let names = std.text.join(s.story.preview_touched, ", ")
+        studio_text(mut v, "adopt-touched", tr(ko, "Changed scenes: $names", "수정된 장면: $names"), false)
+    }
+    if s.story.preview_sound {
+        studio_text(mut v, "adopt-sound", tr(ko, "Existing sound remains.", "기존 소리를 유지해요."), true)
+    }
+    if !s.story.preview_blocked.is_empty() {
+        let names = std.text.join(s.story.preview_blocked, ", ")
+        studio_text(mut v, "adopt-blocked-list", tr(ko, "Exclude first: $names", "먼저 제외할 컷: $names"), false)
+    }
+    for cut in s.story.cuts {
+        let id = cut.id.clone()
+        let picked = s.story.adopt_ids.contains(id)
+        let label = if picked { tr(ko, "Included", "포함됨") } else { tr(ko, "Excluded", "제외됨") }
+        story_actions(mut v, "adopt-$id", width) { mut v =>
+            studio_button(mut v, "adopt-toggle", label, .Story(.ToggleAdoptCut(id.clone())), picked)
+            studio_text(mut v, "adopt-cut-label", "$id · ${fmt1(cut.seconds)}s", true)
+        }
+    }
+    story_actions(mut v, "adopt-actions", width) { mut v =>
+        if s.story.preview_blocked.is_empty() && ready > 0 {
+            studio_button(mut v, "adopt-apply", tr(ko, "Apply cuts", "컷 적용"), .Story(.ApplyAdopt), true)
+        }
+        studio_button(mut v, "adopt-cancel", tr(ko, "Cancel", "취소"), .Story(.CancelPreview), false)
+    }
+}
+
+priv fn draw_story_versions(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    let ko = s.ko
+    if s.story.preview_open {
+        draw_story_preview(s, mut v, width)
+        return
+    }
+    if !s.story.draft_token.is_empty() {
+        story_actions(mut v, "story-draft-row", width) { mut v =>
+            ui.kit.badge(mut v, "story-draft-badge", tr(ko, "Working draft", "작업 초안"), .Warn, .Dark)
+            studio_button(mut v, "story-discard-draft", tr(ko, "Discard draft", "초안 버리기"), .Story(.DiscardDraft), false)
+        }
+    }
+    if s.story.cuts.is_empty() {
+        studio_text(mut v, "story-versions-empty", tr(ko, "Add a cut to start a storyboard.", "컷을 추가해 스토리보드를 시작하세요."), true)
+    } else {
+        story_actions(mut v, "adopt-open-row", width) { mut v =>
+            studio_button(mut v, "save-version", tr(ko, "Save version", "버전 저장"), .Story(.SaveVersion), true)
+            studio_button(mut v, "adopt-open", tr(ko, "Preview changes", "적용 미리보기"), .Story(.PreviewAdopt), false)
+        }
+    }
+    if !s.story.combine_ids.is_empty() {
+        studio_button(mut v, "combine-versions", tr(ko, "Combine selected", "선택 버전 합치기"), .Story(.CombineVersions), true)
+    }
+    for version in s.story.versions {
+        let vid = version.id.clone()
+        let highlighted = s.story.combine_ids.contains(vid)
+        let card = story_card(mut v, version.active || highlighted)
+        let title = if version.title.is_empty() { vid.clone() } else { version.title.clone() }
+        v.col("version-$vid", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card }) { mut v =>
+            studio_heading(mut v, "ver-title", title)
+            let count = version.cuts.len()
+            let label = if version.active { tr(ko, "Working", "작업 중") } else { version.origin.clone() }
+            studio_text(mut v, "ver-meta", tr(ko, "$vid · $label · $count cuts", "$vid · $label · 컷 ${count}개"), true)
+            if !version.active {
+                story_actions(mut v, "ver-actions", width) { mut v =>
+                    studio_button(mut v, "ver-select", tr(ko, "Use version", "이 버전 사용"), .Story(.SelectVersion(vid.clone())), false)
+                    if version.kind == "board" && vid != s.story.draft_base {
+                        let toggle = if highlighted { tr(ko, "Unpick", "선택 해제") } else { tr(ko, "Combine", "합치기") }
+                        studio_button(mut v, "ver-combine", toggle, .Story(.ToggleCombine(vid.clone())), false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_story(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
+    let ko = s.ko
+    let inner = ui.nonneg_f32(width - 24.0)
+    let root = v.style(ui.Style { bg: .Some(studio_bg()), pad: ui.Insets.all(12.0) })
+    v.col("story-root", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, gap: 8.0, style: root }) { mut v =>
+        if height > 260.0 { studio_heading(mut v, "story-title", tr(ko, "Storyboard", "스토리보드")) }
+        ui.kit.segments(mut v, "story-modes", [
+            tr(ko, "Cuts", "컷"), tr(ko, "Canvas", "캔버스"), tr(ko, "Versions", "버전")
+        ], s.story.mode, if inner < 320.0 { inner } else { 320.0 }, .Dark, |ix| StudioMsg.Story(.Mode(ix)))
+        v.scroll("story-body-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            if s.selected_doc.is_none() {
+                studio_text(mut v, "story-no-item", tr(ko, "Select an item to plan.", "기획할 항목을 고르세요."), true)
+                return
+            }
+            if !s.story.error.is_empty() {
+                studio_text(mut v, "story-error", s.story.error, false)
+                studio_button(mut v, "story-error-clear", tr(ko, "Dismiss", "닫기"), .Story(.ClearError), false)
+            }
+            match s.story.mode {
+                1 => draw_story_canvas(s, mut v, inner, ui.nonneg_f32(height - 140.0))
+                2 => draw_story_versions(s, mut v, inner)
+                _ => draw_story_cuts(s, mut v, inner)
+            }
+        }
+    }
+}

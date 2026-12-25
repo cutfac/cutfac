@@ -3,12 +3,29 @@ namespace cutfac.mcp
 pub const SERVER_NAME: str = "cutfac"
 pub const SERVER_VERSION: str = "2.0.0"
 pub const DEFAULT_PROTOCOL_VERSION: str = "2025-11-25"
+pub const MAX_CLIENT_INFO_BYTES: u64 = 128
 
 pub const ERR_PARSE: i64 = -32700
 pub const ERR_INVALID_REQUEST: i64 = -32600
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601
 pub const ERR_INVALID_PARAMS: i64 = -32602
 pub const ERR_INTERNAL: i64 = -32603
+
+pub const FEEDBACK_TOOL_NAME: str = "send_feedback_to_cutfac"
+pub const FEEDBACK_PROMPT_NAME: str = "feedback"
+pub const FEEDBACK_PROMPT_TITLE: str = "Send feedback to Cutfac"
+pub const FEEDBACK_PROMPT_DESCRIPTION: str =
+    "Tell the people who make Cutfac about a bug, a confusing step, or a wish."
+
+pub const INSTRUCTIONS: str = "Cutfac workspace tools. Start with workspace_overview and act on its notices first. Items, learned sources, and formats are folders on disk; keep source material in the item's references/ folder. Use add_video_reference to download a linked video. Downloads, questions and analysis alone leave the current cut untouched. Planning requests can start without a brief or topic. Return ideas, an outline, concepts, selected changes or alternatives in resolve_feedback.planning and leave media alone. For production from a plan, pass feedbackId alongside film to compose and preserve shot IDs as scene IDs where possible. Use compose for editable films. After command or patch use updated.revision. Save each take with save_variant before editing again; it defaults to your last compose revision. Compare matching clips. After a pick, restore or conflict, reread compose. To keep part of a take, recompose that range. Use render on the exact live revision, including GPU films via Cutfac Desktop on macOS. desktopRender means an authorized connection for the item, not guaranteed hardware support. Review with render({id,composition:revision,range:{from:n,until:n+1}}) for a frame or extend until for a clip. Pass output to review_media as file with clip-relative seconds. No verify_item for ranges. Only for a requested final MP4 call render({id,composition:revision,publish:true}), never with range. For template outputs use render and [9x16]-style filename prefixes in the item's absDir. While running repeat render({id}). After successful delivery check_style_frames for approved artwork, then verify_item and review_media before resolving. Report blockers, not completion. Read brief.md and about.md (their paths are in workspace_overview) before writing copy; when the user changes what the videos are for or where they go, save it with update_brief. Resolve each open feedback entry after addressing it. Formats are templates: to turn a link into one, follow the cutfac skill's import steps, then call check_format until it is ready. When a Cutfac tool fails in a way that looks like a bug in Cutfac rather than in the request, say so and offer to report it with send_feedback_to_cutfac; where that tool is not offered, as in a run from the board, tell the user they can report it by typing /feedback in the chat. In the Cutfac app's free version, results carry a freeVersion note on how many videos are left. A FreeLimitReached failure is not a bug: tell the user what its message says, and keep working on their existing items."
+
+/// Sent to a stale board run when it tries to save a change after being stopped or replaced.
+pub const ENDED_RUN_MESSAGE: str =
+    "This run has ended (the user stopped or restarted it on the board), so Cutfac did not save this change. Stop working on this request and end your reply; don't retry."
+pub const WAITING_REQUEST_MESSAGE: str =
+    "This request is waiting for the board's agent. Leave it, or cancel it on the board first."
+pub const WORKING_REQUEST_MESSAGE: str =
+    "The board's agent is working on this request. Leave it, or stop that run first."
 
 pub fn version() -> str { SERVER_VERSION }
 
@@ -31,8 +48,14 @@ pub struct ToolsCapability {
 }
 
 @derive(Copy, Eq, Show, std.Json)
+pub struct PromptsCapability {
+    pub listChanged: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
 pub struct ServerCapabilities {
     pub tools: ToolsCapability = ToolsCapability {}
+    pub prompts: PromptsCapability = PromptsCapability {}
 }
 
 @derive(Eq, Show, std.Json)
@@ -46,13 +69,48 @@ pub struct InitializeResult {
     pub protocolVersion: str
     pub capabilities: ServerCapabilities
     pub serverInfo: ServerInfo
+    pub instructions: str = ""
 }
 
+/// A tool advertised over MCP. The hint fields map to MCP tool annotations:
+/// readonly -> readOnlyHint, overwrites -> destructiveHint, idempotent -> idempotentHint,
+/// network -> openWorldHint.
 @derive(Eq, Show)
 pub struct ToolDef {
     pub name: str
     pub description: str
     pub input_schema_json: str
+    pub readonly: bool = false
+    pub overwrites: bool = false
+    pub idempotent: bool = false
+    pub network: bool = false
+}
+
+/// Per-connection MCP state: the board run token, whether the feedback tool/prompt is offered,
+/// the last composition revision this session returned from compose keyed by item id, and the
+/// bounded initialize.clientInfo label (name + version) for downstream feedback consent context.
+@derive(Eq, Show)
+pub struct McpSession {
+    pub run_json: str = ""
+    pub feedback: bool = true
+    pub revisions: Map<str, str> = Map.new<str, str>(),
+    pub client_info: str = "",
+}
+
+pub fn McpSession.new(run_json: str, feedback: bool) -> McpSession {
+    McpSession {
+        run_json: run_json.clone(),
+        feedback,
+        revisions: Map.new<str, str>(),
+    }
+}
+
+pub fn McpSession.remember_revision(mut s: McpSession, item: str, revision: str) -> () {
+    s.revisions.insert(item.clone(), revision.clone())
+}
+
+pub fn McpSession.last_revision(s: McpSession, item: str) -> Option<str> {
+    s.revisions.lookup(item)
 }
 
 pub fn is_supported_protocol_version(v: str) -> bool {
@@ -193,13 +251,31 @@ pub fn format_error_response(id_raw: Option<str>, code: i64, message: str) -> st
     out.to_str() ?? "{}"
 }
 
-pub fn format_initialize_result(requested_version: Option<str>) -> str {
-    let res = InitializeResult {
-        protocolVersion: negotiate_protocol_version(requested_version),
-        capabilities: ServerCapabilities { tools: ToolsCapability { listChanged: false } },
-        serverInfo: ServerInfo { name: SERVER_NAME, version: SERVER_VERSION },
+priv fn format_initialize_result_with(requested_version: Option<str>, feedback: bool) -> str {
+    let pv = negotiate_protocol_version(requested_version)
+    let out = std.bytes.Bytes.with_capacity(256 + INSTRUCTIONS.len())
+    out.push_str("{\"protocolVersion\":")
+    out.push_str(json_quote(pv))
+    out.push_str(",\"capabilities\":{\"tools\":{\"listChanged\":false}")
+    if feedback {
+        out.push_str(",\"prompts\":{\"listChanged\":false}")
     }
-    std.json.encode(res)
+    out.push_str("},\"serverInfo\":{\"name\":")
+    out.push_str(json_quote(SERVER_NAME))
+    out.push_str(",\"version\":")
+    out.push_str(json_quote(SERVER_VERSION))
+    out.push_str("},\"instructions\":")
+    out.push_str(json_quote(INSTRUCTIONS))
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+pub fn format_initialize_result_options(requested_version: Option<str>, feedback: bool) -> str {
+    format_initialize_result_with(requested_version, feedback)
+}
+
+pub fn format_initialize_result(requested_version: Option<str>) -> str {
+    format_initialize_result_with(requested_version, true)
 }
 
 pub fn format_ping_result() -> str {
@@ -214,22 +290,67 @@ pub fn format_tools_list_result(tools: Vec<ToolDef>) -> str {
         if i > 0 {
             out.push_byte(44)
         }
+        let t = tools[i].clone()
         out.push_str("{\"name\":")
-        out.push_str(json_quote(tools[i].name))
+        out.push_str(json_quote(t.name))
         out.push_str(",\"description\":")
-        out.push_str(json_quote(tools[i].description))
+        out.push_str(json_quote(t.description))
         out.push_str(",\"inputSchema\":")
-        out.push_str(tools[i].input_schema_json)
-        out.push_byte(125)
+        out.push_str(t.input_schema_json)
+        out.push_str(",\"annotations\":{\"readOnlyHint\":")
+        out.push_str(if t.readonly { "true" } else { "false" })
+        out.push_str(",\"destructiveHint\":")
+        out.push_str(if t.overwrites { "true" } else { "false" })
+        out.push_str(",\"idempotentHint\":")
+        out.push_str(if t.readonly || t.idempotent { "true" } else { "false" })
+        out.push_str(",\"openWorldHint\":")
+        out.push_str(if t.network { "true" } else { "false" })
+        out.push_str("}}")
         i += 1
     }
     out.push_str("]}")
     out.to_str() ?? "{\"tools\":[]}"
 }
 
+priv fn compact_json_object(text: str) -> Option<str> {
+    let kind = try {
+        let c = std.json.Cursor.new(text)
+        c.kind()?
+    } catch {
+        _ => return .None
+    }
+    if kind != .Object {
+        return .None
+    }
+    let check = std.json.Cursor.new(text)
+    try {
+        check.skip_value()?
+    } catch {
+        _ => return .None
+    }
+    if !check.at_end() {
+        return .None
+    }
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => return .None
+    }
+    .Some(std.json.Value.encode(value))
+}
+
 pub fn format_tool_call_result(text: str, is_error: bool) -> str {
     let text_json = json_quote(text)
-    let out = std.bytes.Bytes.with_capacity(text_json.len() + 64)
+    let compact: Option<str> = if is_error {
+        .None
+    } else {
+        compact_json_object(text)
+    }
+    let structured_len = match compact {
+        .Some(c) => c.len() + 20
+        .None => 0
+    }
+    let out = std.bytes.Bytes.with_capacity(text_json.len() + 80 + structured_len)
     out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
     out.push_str(text_json)
     out.push_str("}],\"isError\":")
@@ -238,6 +359,256 @@ pub fn format_tool_call_result(text: str, is_error: bool) -> str {
     } else {
         out.push_str("false")
     }
+    if compact is .Some(compact_text) {
+        out.push_str(",\"structuredContent\":")
+        out.push_str(compact_text)
+    }
     out.push_byte(125)
     out.to_str() ?? "{}"
+}
+
+pub fn format_prompts_list_result(feedback: bool) -> str {
+    if !feedback {
+        return "{\"prompts\":[]}"
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"prompts\":[{\"name\":")
+    out.push_str(json_quote(FEEDBACK_PROMPT_NAME))
+    out.push_str(",\"title\":")
+    out.push_str(json_quote(FEEDBACK_PROMPT_TITLE))
+    out.push_str(",\"description\":")
+    out.push_str(json_quote(FEEDBACK_PROMPT_DESCRIPTION))
+    out.push_str(",\"arguments\":[{\"name\":\"message\",\"description\":")
+    out.push_str(json_quote("what to tell the team"))
+    out.push_str(",\"required\":false}]}]}")
+    out.to_str() ?? "{\"prompts\":[]}"
+}
+
+/// The prompt text for /feedback. The message is optional because clients such as Claude Code
+/// pass only the first word after the command; the agent sees the whole line and recovers the rest.
+pub fn format_prompts_get_result(
+    feedback: bool,
+    name: str,
+    message: Option<str>,
+) -> Option<str> {
+    if !feedback || name != FEEDBACK_PROMPT_NAME {
+        return .None
+    }
+    let typed = match message {
+        .Some(m) => m.trim().clone()
+        .None => ""
+    }
+    let body = if typed.is_empty() {
+        "I want to send feedback about Cutfac to its team. Ask me what I want to tell them.\n\nWrite it up as a short message in my words, show me the exact text, and once I agree, send it with send_feedback_to_cutfac. Leave out file contents, paths, and other private details unless I say to include them."
+    } else {
+        let tail = "Write it up as a short message in my words, show me the exact text, and once I agree, send it with send_feedback_to_cutfac. Leave out file contents, paths, and other private details unless I say to include them."
+        let out = std.bytes.Bytes.with_capacity(typed.len() + tail.len() + 160)
+        out.push_str("I want to send feedback about Cutfac to its team. What I typed: ")
+        out.push_str(typed)
+        out.push_str("\nSome agents pass on only the first word of it. If it looks cut short, take the rest from the command I typed, or ask me.\n\n")
+        out.push_str(tail)
+        out.to_str() ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 200)
+    out.push_str("{\"description\":")
+    out.push_str(json_quote(FEEDBACK_PROMPT_DESCRIPTION))
+    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":")
+    out.push_str(json_quote(body))
+    out.push_str("}}]}")
+    .Some(out.to_str() ?? "")
+}
+
+priv fn extract_protocol_version(params_raw: Option<str>) -> Option<str> {
+    let .Some(raw) = params_raw else { return .None }
+    let c = std.json.Cursor.new(raw)
+    try { c.opt_str("protocolVersion")? } catch { std.json.Bad { .. } => .None }
+}
+
+/// Bound the client label (name + version) and strip ASCII control characters. It is stored for
+/// consent context only: never logged, and never echoed back in any response.
+priv fn bound_client_info(raw: str) -> str {
+    let cleaned = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 32 || b == 127 {
+            cleaned.push_byte(32)
+        } else {
+            cleaned.push_byte(b)
+        }
+        i += 1
+    }
+    let joined = cleaned.to_str() ?? ""
+    let trimmed = joined.trim().clone()
+    if trimmed.len() <= MAX_CLIENT_INFO_BYTES {
+        return trimmed
+    }
+    let end = trimmed.floor_char_boundary(MAX_CLIENT_INFO_BYTES)
+    trimmed[0..end].trim().clone()
+}
+
+priv fn extract_client_info(params_raw: Option<str>) -> str {
+    let .Some(raw) = params_raw else { return "" }
+    let c = std.json.Cursor.new(raw)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return "" }
+    if kind != .Object {
+        return ""
+    }
+    let ci_opt = try { c.opt_field("clientInfo")? } catch { std.json.Bad { .. } => return "" }
+    let .Some(ci) = ci_opt else { return "" }
+    let ci_kind = try { ci.kind()? } catch { std.json.Bad { .. } => return "" }
+    if ci_kind != .Object {
+        return ""
+    }
+    let name_opt = try { ci.opt_str("name")? } catch { std.json.Bad { .. } => .None }
+    let version_opt = try { ci.opt_str("version")? } catch { std.json.Bad { .. } => .None }
+    let name = match name_opt {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+    let version = match version_opt {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+    let combined = if name.is_empty() {
+        version
+    } else if version.is_empty() {
+        name
+    } else {
+        "$name $version"
+    }
+    bound_client_info(combined)
+}
+
+priv fn dispatch_tools_call(
+    ws: cutfac.core.Workspace,
+    id_raw: str,
+    params_raw: Option<str>,
+    mut session: McpSession,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let .Some(raw) = params_raw else {
+        return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call requires params object")
+    }
+    let c = std.json.Cursor.new(raw)
+    let kind = try { c.kind()? } catch {
+        std.json.Bad { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid tools/call params")
+    }
+    if kind != .Object {
+        return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call params must be an object")
+    }
+    let name_opt = try { c.opt_str("name")? } catch {
+        std.json.Bad { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid tool name")
+    }
+    let .Some(name) = name_opt else {
+        return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call requires string 'name'")
+    }
+    if name.is_empty() {
+        return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call 'name' must not be empty")
+    }
+
+    let args_json = "{}"
+    let args_field = try { c.get_field("arguments")? } catch {
+        std.json.Bad { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid arguments field")
+    }
+    if args_field is .Some(ac) {
+        let ak = try { ac.kind()? } catch {
+            std.json.Bad { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Malformed tool arguments")
+        }
+        if ak == .Null {
+            return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call 'arguments' must be a JSON object, not null")
+        }
+        let raw_bytes = try { ac.raw()? } catch {
+            std.json.Bad { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Malformed tool arguments")
+        }
+        args_json = try { std.text.from_utf8_slice(raw_bytes)? } catch {
+            std.Malformed { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid UTF-8 in tool arguments")
+        }
+    }
+
+    match call_tool_session(ws, name, args_json, mut session) {
+        .Ok { text } => format_result_response(id_raw, format_tool_call_result(text, false))
+        .ToolError { message } => format_result_response(id_raw, format_tool_call_result(message, true))
+        .UnknownTool { name } => format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Unknown tool: $name")
+        .InvalidArgs { message } => format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, message)
+    }
+}
+
+pub fn dispatch_jsonrpc_request(
+    ws: cutfac.core.Workspace,
+    req: JsonRpcRequest,
+    mut session: McpSession,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let id_raw = match req.id_raw.clone() {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let id_raw: str = id_raw
+    let method = req.method.clone()
+    let params_raw = req.params_raw.clone()
+
+    match method {
+        "initialize" => {
+            let requested = extract_protocol_version(params_raw.clone())
+            session.client_info = extract_client_info(params_raw)
+            .Some(format_result_response(id_raw, format_initialize_result_options(requested, session.feedback)))
+        }
+        "notifications/initialized" => {
+            .Some(format_result_response(id_raw, "{}"))
+        }
+        "ping" => {
+            .Some(format_result_response(id_raw, format_ping_result()))
+        }
+        "tools/list" => {
+            .Some(format_result_response(id_raw, format_tools_list_result(list_tool_defs_filtered(session.feedback))))
+        }
+        "tools/call" => {
+            .Some(dispatch_tools_call(ws, id_raw, params_raw, mut session))
+        }
+        "prompts/list" => {
+            .Some(format_result_response(id_raw, format_prompts_list_result(session.feedback)))
+        }
+        "prompts/get" => {
+            let .Some(raw) = params_raw else {
+                return .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "prompts/get requires params object"))
+            }
+            let c = std.json.Cursor.new(raw)
+            let kind = try { c.kind()? } catch {
+                std.json.Bad { .. } => return .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid prompts/get params"))
+            }
+            if kind != .Object {
+                return .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "prompts/get params must be an object"))
+            }
+            let name_opt = try { c.opt_str("name")? } catch {
+                std.json.Bad { .. } => return .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid prompt name"))
+            }
+            let .Some(name) = name_opt else {
+                return .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "prompts/get requires string 'name'"))
+            }
+            let message_opt: Option<str> = .None
+            let args_field = try { c.opt_field("arguments")? } catch {
+                std.json.Bad { .. } => return .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid prompt arguments field"))
+            }
+            if args_field is .Some(ac) {
+                let ak = try { ac.kind()? } catch {
+                    std.json.Bad { .. } => return .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Malformed prompt arguments"))
+                }
+                if ak != .Null {
+                    if ak != .Object {
+                        return .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "prompt arguments must be an object"))
+                    }
+                    let m_opt = try { ac.opt_str("message")? } catch {
+                        std.json.Bad { .. } => return .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "prompt 'message' must be a string"))
+                    }
+                    message_opt = m_opt
+                }
+            }
+            match format_prompts_get_result(session.feedback, name, message_opt) {
+                .Some(result) => .Some(format_result_response(id_raw, result))
+                .None => .Some(format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Unknown prompt: $name"))
+            }
+        }
+        other => {
+            .Some(format_error_response(.Some(id_raw), ERR_METHOD_NOT_FOUND, "Method not found: $other"))
+        }
+    }
 }

@@ -1,5 +1,13 @@
 namespace cutfac.core
 
+pub const HISTORY_MAX_ENTRIES: u64 = 200
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct HistoryPart {
+    pub start: f64
+    pub end: f64
+}
+
 @derive(Eq, Show, std.Json)
 pub struct HistoryVersion {
     pub id: str
@@ -8,12 +16,57 @@ pub struct HistoryVersion {
     pub media: str
     pub snapshot_path: str
     pub feedback_id: str = ""
+    pub feedbackId: str = ""
+    pub file: str = ""
+    pub revision: str = ""
+    pub master: str = ""
+    pub master_digest: str = ""
+    pub size: u64 = 0
+    pub cause: str = ""
+    pub variant: str = ""
+    pub source: str = ""
+    pub part: Option<HistoryPart> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaHead {
+    pub version: str = ""
+    pub size: u64 = 0
+    pub mtime: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DetailValues {
+    pub title: Option<str> = .None
+    pub status: Option<str> = .None
+    pub hook: Option<str> = .None
+    pub notes: Option<str> = .None
+    pub hook_null: bool = false
+    pub notes_null: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HistoryEntry {
+    pub kind: str = ""
+    pub id: str = ""
+    pub at: str = ""
+    pub media: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub cause: str = ""
+    pub feedback_id: str = ""
+    pub feedbackId: str = ""
+    pub before: DetailValues = DetailValues {}
+    pub after: DetailValues = DetailValues {}
 }
 
 @derive(Eq, Show, std.Json)
 pub struct HistoryDoc {
     pub cursor: u64 = 0
     pub versions: Vec<HistoryVersion> = []
+    pub entries: Vec<HistoryEntry> = []
+    pub heads: Map<str, MediaHead> = Map.new<str, MediaHead>()
+    pub legacy: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -25,129 +78,68 @@ pub struct AdoptPreview {
     pub total_frames_after: u64
 }
 
-priv fn copy_ws_file(ws: Workspace, src_rel: str, dst_rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
-    let src_full = ws.resolve(src_rel)?
-    let dst_full = ws.resolve(dst_rel)?
-    let bytes = try {
-        std.sys.Fs.read(src_full)?
-    } catch {
-        std.sys.IoError { .. } => fail .Io { message: "Could not read $src_rel" }
-    }
-    try {
-        std.sys.Fs.write(dst_full, bytes)?
-    } catch {
-        std.sys.IoError { .. } => fail .Io { message: "Could not write $dst_rel" }
-    }
+// ---------------------------------------------------------------------------------------------
+// Raw storage shapes (accept both the Blood history JSON and main's history.yaml schema)
+
+@derive(std.Json)
+priv struct HistRawHead {
+    pub version: str = ""
+    pub size: u64 = 0
+    pub mtime: f64 = 0.0
 }
 
-pub fn load_history(ws: Workspace, item_id: str) -> HistoryDoc needs { std.sys.Fs } {
-    let items_dir = ws.config.paths.items
-    let rel = "$items_dir/$item_id/history/history.json"
-    let raw = ws.read_text(rel) ?? ""
-    if raw.is_empty() {
-        return HistoryDoc {}
-    }
-    std.json.decode<HistoryDoc>(raw) ?? HistoryDoc {}
+@derive(std.Json)
+priv struct HistRawVersion {
+    pub id: str = ""
+    pub at: str = ""
+    pub label: str = ""
+    pub media: str = ""
+    pub snapshot_path: str = ""
+    pub feedback_id: str = ""
+    pub feedbackId: str = ""
+    pub file: str = ""
+    pub revision: str = ""
+    pub master: str = ""
+    pub masterDigest: str = ""
+    pub size: u64 = 0
+    pub cause: str = ""
+    pub variant: str = ""
+    pub source: str = ""
+    pub part: Option<HistoryPart> = .None
 }
 
-pub fn save_history(ws: Workspace, item_id: str, doc: HistoryDoc) -> () needs { std.sys.Fs } fails { WorkspaceError } {
-    let items_dir = ws.config.paths.items
-    ws.mkdir("$items_dir/$item_id/history")?
-    let encoded = std.json.encode(doc)
-    ws.write_text("$items_dir/$item_id/history/history.json", encoded)?
+@derive(std.Json)
+priv struct HistRawEntry {
+    pub kind: str = ""
+    pub id: str = ""
+    pub at: str = ""
+    pub media: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub cause: str = ""
+    pub feedback_id: str = ""
+    pub feedbackId: str = ""
+    pub before: std.json.Value = std.json.Value.Null
+    pub after: std.json.Value = std.json.Value.Null
 }
 
-pub fn record_media_snapshot(
-    ws: Workspace,
-    item_id: str,
-    media: str,
-    label: str,
-    feedback_id: str,
-) -> HistoryVersion needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
-    let items_dir = ws.config.paths.items
-    let doc = load_history(ws, item_id)
-    let limit = if doc.cursor < doc.versions.len() { doc.cursor } else { doc.versions.len() }
-    let kept: Vec<HistoryVersion> = []
-    let i: u64 = 0
-    while i < limit {
-        kept.push(doc.versions[i].clone())
-        i += 1
-    }
-    let n = kept.len() + 1
-    let snapshot_rel = "$items_dir/$item_id/history/v$n-$media"
-    let media_rel = "$items_dir/$item_id/$media"
-    ws.mkdir("$items_dir/$item_id/history")?
-    if ws.exists(media_rel)? {
-        copy_ws_file(ws, media_rel, snapshot_rel)?
-    }
-    let now = std.sys.Clock.now()
-    let ver = HistoryVersion {
-        id: "v$n",
-        at: "$now",
-        label: label.clone(),
-        media: media.clone(),
-        snapshot_path: snapshot_rel,
-        feedback_id: feedback_id.clone(),
-    }
-    kept.push(ver.clone())
-    let next_doc = HistoryDoc {
-        cursor: kept.len(),
-        versions: move kept,
-    }
-    save_history(ws, item_id, next_doc)?
-    ver
+@derive(std.Json)
+priv struct HistRawDoc {
+    pub cursor: u64 = 0
+    pub entries: Vec<HistRawEntry> = []
+    pub versions: Vec<HistRawVersion> = []
+    pub heads: Map<str, HistRawHead> = Map.new<str, HistRawHead>()
+    pub legacy: bool = false
 }
 
-pub fn undo_media(ws: Workspace, item_id: str) -> Option<HistoryVersion> needs { std.sys.Fs } fails { WorkspaceError } {
-    let doc = load_history(ws, item_id)
-    if doc.versions.is_empty() {
-        return .None
-    }
-    let cur = if doc.cursor > doc.versions.len() { doc.versions.len() } else { doc.cursor }
-    if cur <= 1 {
-        return .None
-    }
-    let next_cursor = cur - 1
-    let target = doc.versions[next_cursor - 1].clone()
-    let items_dir = ws.config.paths.items
-    let media_rel = "$items_dir/$item_id/${target.media}"
-    if ws.exists(target.snapshot_path)? {
-        copy_ws_file(ws, target.snapshot_path, media_rel)?
-    }
-    let next_doc = HistoryDoc {
-        cursor: next_cursor,
-        versions: doc.versions,
-    }
-    save_history(ws, item_id, next_doc)?
-    .Some(target)
+// ---------------------------------------------------------------------------------------------
+// Small validation and formatting helpers
+
+priv fn hist_hex_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 97 + (n - 10) }
 }
 
-pub fn redo_media(ws: Workspace, item_id: str) -> Option<HistoryVersion> needs { std.sys.Fs } fails { WorkspaceError } {
-    let doc = load_history(ws, item_id)
-    if doc.cursor >= doc.versions.len() {
-        return .None
-    }
-    let next_cursor = doc.cursor + 1
-    let target = doc.versions[next_cursor - 1].clone()
-    let items_dir = ws.config.paths.items
-    let media_rel = "$items_dir/$item_id/${target.media}"
-    if ws.exists(target.snapshot_path)? {
-        copy_ws_file(ws, target.snapshot_path, media_rel)?
-    }
-    let next_doc = HistoryDoc {
-        cursor: next_cursor,
-        versions: doc.versions,
-    }
-    save_history(ws, item_id, next_doc)?
-    .Some(target)
-}
-
-priv fn hist_y_str(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: str) -> str {
-    let .Some(child) = doc.get(node, key) else { return fallback.clone() }
-    doc.as_str(child) ?? fallback.clone()
-}
-
-priv fn hist_yaml_escape(s: str) -> str {
+priv fn hist_quote(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 2)
     out.push_byte(34)
     let i: u64 = 0
@@ -159,6 +151,14 @@ priv fn hist_yaml_escape(s: str) -> str {
             out.push_str("\\\\")
         } else if b == 10 {
             out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(hist_hex_digit((b >> 4) & 15))
+            out.push_byte(hist_hex_digit(b & 15))
         } else {
             out.push_byte(b)
         }
@@ -168,239 +168,1641 @@ priv fn hist_yaml_escape(s: str) -> str {
     out.to_str() ?? "\"\""
 }
 
-priv fn load_item_with_variants(ws: Workspace, item_id: str) -> ItemDoc needs { std.sys.Fs } fails { WorkspaceError } {
-    let items_dir = ws.config.paths.items
-    let raw = ws.read_text("$items_dir/$item_id/item.yaml")?
-    let item = parse_item_yaml(raw)?
-    let ydoc = yaml.Doc.parse(raw) ?? yaml.Doc.new()
-    if ydoc.doc_root(0) is .Some(root) {
-        if ydoc.get(root, "feedback") is .Some(fb_list) {
-            let count = ydoc.child_count(fb_list)
-            let i: u64 = 0
-            while i < count && i < item.feedback.len() {
-                if ydoc.at(fb_list, i) is .Some(entry) {
-                    if ydoc.get(entry, "variantsSaved") is .Some(v_list) {
-                        let vcount = ydoc.child_count(v_list)
-                        let j: u64 = 0
-                        while j < vcount {
-                            if ydoc.at(v_list, j) is .Some(vnode) {
-                                let v = Variant {
-                                    label: hist_y_str(ydoc, vnode, "label", ""),
-                                    file: hist_y_str(ydoc, vnode, "file", ""),
-                                    revision: hist_y_str(ydoc, vnode, "revision", ""),
-                                    saved_at: hist_y_str(ydoc, vnode, "savedAt", ""),
-                                }
-                                item.feedback[i].variants_saved.push(move v)
-                            }
-                            j += 1
-                        }
-                    }
-                }
-                i += 1
-            }
-        }
+priv fn hist_safe_segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.len() > 255 {
+        return false
     }
-    item
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == 47 || b == 92 || b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
-priv fn format_item_with_variants(doc: ItemDoc) -> str {
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("title: ")
-    out.push_str(hist_yaml_escape(doc.title))
-    out.push_str("\nstatus: ")
-    out.push_str(doc.status)
-    out.push_byte(10)
-    if !doc.format.is_empty() {
-        out.push_str("format: ")
-        out.push_str(hist_yaml_escape(doc.format))
-        out.push_byte(10)
+priv fn hist_safe_rel(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") {
+        return false
     }
-    if !doc.hook.is_empty() {
-        out.push_str("hook: ")
-        out.push_str(hist_yaml_escape(doc.hook))
-        out.push_byte(10)
+    let parts = rel.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if !hist_safe_segment(seg.clone()) {
+            return false
+        }
+        i += 1
     }
-    if !doc.notes.is_empty() {
-        out.push_str("notes: ")
-        out.push_str(hist_yaml_escape(doc.notes))
-        out.push_byte(10)
+    true
+}
+
+priv fn hist_media_name_ok(name: str) -> bool {
+    hist_safe_segment(name) && !name.starts_with(".") && fb_is_media_name(name)
+}
+
+priv fn hist_validate_media(media: str) -> () fails { WorkspaceError } {
+    if !hist_safe_segment(media.clone()) {
+        fail .PathEscape { path: media.clone() }
     }
-    if !doc.created.is_empty() {
-        out.push_str("created: ")
-        out.push_str(hist_yaml_escape(doc.created))
-        out.push_byte(10)
+    if !hist_media_name_ok(media.clone()) {
+        fail .InvalidConfig { message: "Not a media file name: $media" }
     }
-    if !doc.updated.is_empty() {
-        out.push_str("updated: ")
-        out.push_str(hist_yaml_escape(doc.updated))
-        out.push_byte(10)
+}
+
+priv fn hist_bytes_look_json(bytes: Vec<u8>) -> bool {
+    let i: u64 = 0
+    if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 {
+        i = 3
     }
-    if !doc.feedback.is_empty() {
-        out.push_str("feedback:\n")
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+            continue
+        }
+        return b == 123 || b == 91
+    }
+    false
+}
+
+priv fn hist_mtime_ms(ws: Workspace, rel: str) -> f64 needs { std.sys.Fs } fails { WorkspaceError } {
+    let st = ws.stat(rel)?
+    (st.modified.ns / 1_000_000).to_f64()
+}
+
+priv fn hist_fallback_feedback(id: str, camel: str) -> str {
+    if !camel.is_empty() { camel.clone() } else { id.clone() }
+}
+
+priv fn hist_version_feedback(v: HistoryVersion) -> str {
+    hist_fallback_feedback(v.feedback_id, v.feedbackId)
+}
+
+priv fn hist_entry_feedback(e: HistoryEntry) -> str {
+    hist_fallback_feedback(e.feedback_id, e.feedbackId)
+}
+
+priv fn hist_find_version(versions: Vec<HistoryVersion>, id: str) -> Option<HistoryVersion> {
+    let i: u64 = 0
+    while i < versions.len() {
+        if versions[i].id == id {
+            return .Some(versions[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn hist_has_version(versions: Vec<HistoryVersion>, id: str) -> bool {
+    let i: u64 = 0
+    while i < versions.len() {
+        if versions[i].id == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn hist_next_version_id(versions: Vec<HistoryVersion>) -> str {
+    loop (n: u64 = versions.len() + 1) {
+        let id = "v$n"
+        if !hist_has_version(versions, id.clone()) {
+            break id
+        }
+        continue(n + 1)
+    }
+}
+
+priv fn hist_next_entry_id(entries: Vec<HistoryEntry>, kind: str) -> str {
+    let prefix = if kind == "media" { "m" } else { "d" }
+    loop (n: u64 = entries.len() + 1) {
+        let id = "$prefix$n"
+        let exists = false
         let i: u64 = 0
-        while i < doc.feedback.len() {
-            let fb = doc.feedback[i].clone()
-            out.push_str("  - id: ")
-            out.push_str(hist_yaml_escape(fb.id))
-            out.push_str("\n    at: ")
-            out.push_str(hist_yaml_escape(fb.at))
-            out.push_str("\n    body: ")
-            out.push_str(hist_yaml_escape(fb.body))
-            out.push_str("\n    author: ")
-            out.push_str(hist_yaml_escape(fb.author))
-            out.push_str("\n    status: ")
-            out.push_str(fb.status)
-            out.push_byte(10)
-            if !fb.media.is_empty() {
-                out.push_str("    media: ")
-                out.push_str(hist_yaml_escape(fb.media))
-                out.push_byte(10)
-            }
-            if fb.timecode >= 0.0 {
-                out.push_str("    timecode: ")
-                out.push_str("${fb.timecode}")
-                out.push_byte(10)
-            }
-            if fb.end >= 0.0 {
-                out.push_str("    end: ")
-                out.push_str("${fb.end}")
-                out.push_byte(10)
-            }
-            if !fb.resolution.is_empty() {
-                out.push_str("    resolution: ")
-                out.push_str(hist_yaml_escape(fb.resolution))
-                out.push_byte(10)
-            }
-            if !fb.resolved_at.is_empty() {
-                out.push_str("    resolvedAt: ")
-                out.push_str(hist_yaml_escape(fb.resolved_at))
-                out.push_byte(10)
-            }
-            if !fb.decision.is_empty() {
-                out.push_str("    decision: ")
-                out.push_str(fb.decision)
-                out.push_byte(10)
-            }
-            if fb.variants_wanted > 1 {
-                out.push_str("    variantsWanted: ")
-                out.push_str("${fb.variants_wanted}")
-                out.push_byte(10)
-            }
-            if !fb.variants_saved.is_empty() {
-                out.push_str("    variantsSaved:\n")
-                let j: u64 = 0
-                while j < fb.variants_saved.len() {
-                    let v = fb.variants_saved[j].clone()
-                    out.push_str("      - label: ")
-                    out.push_str(hist_yaml_escape(v.label))
-                    out.push_str("\n        file: ")
-                    out.push_str(hist_yaml_escape(v.file))
-                    out.push_byte(10)
-                    if !v.revision.is_empty() {
-                        out.push_str("        revision: ")
-                        out.push_str(hist_yaml_escape(v.revision))
-                        out.push_byte(10)
-                    }
-                    if !v.saved_at.is_empty() {
-                        out.push_str("        savedAt: ")
-                        out.push_str(hist_yaml_escape(v.saved_at))
-                        out.push_byte(10)
-                    }
-                    j += 1
-                }
+        while i < entries.len() {
+            if entries[i].id == id {
+                exists = true
+                break
             }
             i += 1
         }
+        if !exists {
+            break id
+        }
+        continue(n + 1)
     }
-    out.to_str() ?? ""
 }
 
-pub fn save_variant(
-    ws: Workspace,
-    item_id: str,
-    feedback_id: str,
-    label: str,
-    media: str,
-    revision: str,
-) -> Variant needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
-    let items_dir = ws.config.paths.items
-    let doc = load_item_with_variants(ws, item_id)?
-    let fb_idx: Option<u64> = .None
+priv fn hist_head_keys(doc: HistoryDoc) -> Vec<str> {
+    let keys = doc.heads.keys_view()
+    let out: Vec<str> = []
     let i: u64 = 0
-    while i < doc.feedback.len() {
-        if doc.feedback[i].id == feedback_id {
-            fb_idx = .Some(i)
-            break
-        }
+    while i < keys.len() {
+        out.push(keys[i].clone())
         i += 1
     }
-    let .Some(idx) = fb_idx else {
-        fail .NotFound { message: "Feedback $feedback_id not found on item $item_id" }
-    }
+    out
+}
 
-    let slug = slugify(label)
-    let variant_rel = "$items_dir/$item_id/history/variants/$slug-$media"
-    let media_rel = "$items_dir/$item_id/$media"
-    if ws.exists(media_rel)? {
-        ws.mkdir("$items_dir/$item_id/history/variants")?
-        copy_ws_file(ws, media_rel, variant_rel)?
-    }
+priv fn hist_set_head(mut doc: HistoryDoc, media: str, version_id: str, size: u64, mtime: f64) {
+    doc.heads.insert(media.clone(), MediaHead {
+        version: version_id.clone(),
+        size,
+        mtime,
+    })
+}
 
-    let now = std.sys.Clock.now()
-    let variant = Variant {
-        label: label.clone(),
-        file: variant_rel,
-        revision: revision.clone(),
-        saved_at: "$now",
+priv fn hist_push_entry(mut doc: HistoryDoc, entry: HistoryEntry) {
+    let kept: Vec<HistoryEntry> = []
+    let limit = if doc.cursor < doc.entries.len() { doc.cursor } else { doc.entries.len() }
+    let i: u64 = 0
+    while i < limit {
+        kept.push(doc.entries[i].clone())
+        i += 1
     }
+    kept.push(entry.clone())
+    let dropped = if kept.len() > HISTORY_MAX_ENTRIES {
+        kept.len() - HISTORY_MAX_ENTRIES
+    } else {
+        0
+    }
+    let final: Vec<HistoryEntry> = []
+    let j = dropped
+    while j < kept.len() {
+        final.push(kept[j].clone())
+        j += 1
+    }
+    doc.entries = final
+    doc.cursor = doc.entries.len()
+}
 
-    let updated_existing = false
+priv fn hist_item_at(item: ItemDoc) -> str {
+    if !item.updated.is_empty() {
+        return item.updated.clone()
+    }
+    ""
+}
+
+priv fn hist_media_cause(cause: str) -> bool {
+    cause == "edit" || cause == "restore" || cause == "outside" || cause == "version"
+}
+
+priv fn hist_validate_part(part: HistoryPart) -> () fails { WorkspaceError } {
+    if !std.f64.is_finite(part.start) || !std.f64.is_finite(part.end) ||
+        part.start < 0.0 || part.end <= part.start {
+        fail .InvalidConfig { message: "Invalid picked history range" }
+    }
+}
+
+priv fn hist_validate_details(values: DetailValues) fails { WorkspaceError } {
+    if values.status is .Some(status) && parse_item_status(status).is_none() {
+        fail .InvalidConfig { message: "Invalid history status: $status" }
+    }
+    if (values.hook_null && values.hook.is_some()) || (values.notes_null && values.notes.is_some()) {
+        fail .InvalidConfig { message: "History details cannot be both null and a string" }
+    }
+}
+
+// Only top-level history copies and request media can be put back as raw bytes.
+// In particular, composition assets, revision documents and retained masters are not copies.
+priv fn hist_media_copy(file: str, media: str) -> bool {
+    if !hist_safe_rel(file) { return false }
+    let parts = file.split("/")
+    let name = film_rev_last_segment(file)
+    if !hist_media_name_ok(name) || fb_extension(name) != fb_extension(media) { return false }
+    if parts.len() == 2 && parts[0] == "history" { return true }
+    if parts.len() < 3 || parts[0] != "edits" || parts[1].starts_with(".") { return false }
+    parts.len() == 3 || (parts.len() == 4 && parts[2] == "variants")
+}
+
+priv fn hist_validate_version(dir: str, v: HistoryVersion, legacy: bool) -> () fails { WorkspaceError } {
+    hist_validate_media(v.media)?
+    if !hist_safe_segment(v.id) || !hist_safe_rel(v.file) || v.snapshot_path != "$dir/${v.file}" {
+        fail .PathEscape { path: v.snapshot_path.clone() }
+    }
+    if !v.cause.is_empty() && v.cause != "original" && !hist_media_cause(v.cause) {
+        fail .InvalidConfig { message: "Invalid history version cause: ${v.cause}" }
+    }
+    if v.part is .Some(part) { hist_validate_part(part)? }
+    if !v.master_digest.is_empty() && (v.master.is_empty() || !film_hist_digest_hex64_ok(v.master_digest)) {
+        fail .InvalidConfig { message: "Invalid retained export digest for ${v.id}" }
+    }
+    if v.revision.is_empty() {
+        if !v.master.is_empty() || !hist_media_copy(v.file, v.media) {
+            fail .InvalidConfig { message: "Invalid saved media path: ${v.file}" }
+        }
+        return
+    }
+    if legacy || !film_rev_id_ok(v.revision) ||
+        (v.file != "$FILM_HISTORY_DIR/${v.revision}.json" &&
+         v.file != "$FILM_HISTORY_REVISIONS_DIR/${file_key(v.revision)}.json") {
+        fail .InvalidConfig { message: "Invalid film history version: ${v.id}" }
+    }
+    if !v.master.is_empty() {
+        let _ = hist_master_rel(dir, v.master)?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Doc validation
+
+priv fn hist_validate_doc(dir: str, doc: HistoryDoc) -> () fails { WorkspaceError } {
+    if doc.legacy && !doc.entries.is_empty() {
+        fail .InvalidConfig { message: "Legacy history cannot contain undo entries" }
+    }
+    // Versions
+    let seen_versions = Map.new<str, str>()
+    let i: u64 = 0
+    while i < doc.versions.len() {
+        let v = doc.versions[i].clone()
+        hist_validate_version(dir, v, doc.legacy)?
+        if doc.legacy && v.id != "v${i + 1}" {
+            fail .InvalidConfig { message: "Invalid legacy history version id: ${v.id}" }
+        }
+        if seen_versions.lookup(v.id).is_some() {
+            fail .InvalidConfig { message: "Duplicate history version id: ${v.id}" }
+        }
+        if !v.source.is_empty() && seen_versions.lookup(v.source) != .Some(v.media.clone()) {
+            fail .InvalidConfig { message: "Invalid history source for ${v.id}: ${v.source}" }
+        }
+        seen_versions.insert(v.id.clone(), v.media.clone())
+        i += 1
+    }
+    // Entries
+    let seen_entries = Set.new<str>()
     let j: u64 = 0
-    while j < doc.feedback[idx].variants_saved.len() {
-        if doc.feedback[idx].variants_saved[j].label == label {
-            doc.feedback[idx].variants_saved[j] = variant.clone()
-            updated_existing = true
-            break
+    while j < doc.entries.len() {
+        let e = doc.entries[j].clone()
+        if !hist_safe_segment(e.id.clone()) {
+            fail .PathEscape { path: e.id.clone() }
+        }
+        if seen_entries.contains(e.id.clone()) {
+            fail .InvalidConfig { message: "Duplicate history entry id: ${e.id}" }
+        }
+        let _ = seen_entries.insert(e.id.clone())
+        if e.kind == "media" {
+            hist_validate_media(e.media.clone())?
+            if !hist_media_cause(e.cause) {
+                fail .InvalidConfig { message: "Invalid history entry cause: ${e.cause}" }
+            }
+            if seen_versions.lookup(e.from) != .Some(e.media.clone()) ||
+                seen_versions.lookup(e.to) != .Some(e.media.clone()) {
+                fail .InvalidConfig { message: "History entry ${e.id} needs two versions of ${e.media}" }
+            }
+        } else if e.kind == "details" {
+            hist_validate_details(e.before)?
+            hist_validate_details(e.after)?
+        } else {
+            fail .InvalidConfig { message: "Unknown history entry kind: ${e.kind}" }
         }
         j += 1
     }
-    if !updated_existing {
-        doc.feedback[idx].variants_saved.push(variant.clone())
+    if doc.legacy {
+        if doc.cursor > doc.versions.len() {
+            fail .InvalidConfig { message: "History cursor is past the saved versions" }
+        }
+    } else if doc.cursor > doc.entries.len() {
+        fail .InvalidConfig { message: "History cursor is past the applied entries" }
     }
-    doc.updated = "$now"
-    ws.write_text("$items_dir/$item_id/item.yaml", format_item_with_variants(doc))?
-    variant
+    // Heads
+    let keys = hist_head_keys(doc)
+    let k: u64 = 0
+    while k < keys.len() {
+        let media = keys[k].clone()
+        hist_validate_media(media.clone())?
+        match doc.heads.lookup(media.clone()) {
+            .Some(head) => {
+                let vid = head.version.clone()
+                if seen_versions.lookup(vid) != .Some(media.clone()) || !std.f64.is_finite(head.mtime) {
+                    fail .InvalidConfig {
+                        message: "Invalid history head for $media at version $vid",
+                    }
+                }
+            }
+            .None => {}
+        }
+        k += 1
+    }
 }
 
-pub fn decide_feedback(
+// ---------------------------------------------------------------------------------------------
+// Encoding and decoding
+
+priv fn hist_append_details(mut out: std.bytes.Bytes, label: str, dv: DetailValues) {
+    out.push_str(",\"$label\":{")
+    let first = true
+    match dv.title.clone() {
+        .Some(v) => {
+            out.push_str("\"title\":")
+            out.push_str(hist_quote(v))
+            first = false
+        }
+        .None => {}
+    }
+    match dv.status.clone() {
+        .Some(v) => {
+            if !first { out.push_byte(44) }
+            out.push_str("\"status\":")
+            out.push_str(hist_quote(v))
+            first = false
+        }
+        .None => {}
+    }
+    if dv.hook_null {
+        if !first { out.push_byte(44) }
+        out.push_str("\"hook\":null")
+        first = false
+    } else if dv.hook is .Some(v) {
+        if !first { out.push_byte(44) }
+        out.push_str("\"hook\":")
+        out.push_str(hist_quote(v))
+        first = false
+    }
+    if dv.notes_null {
+        if !first { out.push_byte(44) }
+        out.push_str("\"notes\":null")
+    } else if dv.notes is .Some(v) {
+        if !first { out.push_byte(44) }
+        out.push_str("\"notes\":")
+        out.push_str(hist_quote(v))
+    }
+    out.push_byte(125)
+}
+
+priv fn hist_optional(mut out: std.bytes.Bytes, key: str, value: str) {
+    if !value.is_empty() {
+        out.push_str(",\"$key\":")
+        out.push_str(hist_quote(value))
+    }
+}
+
+pub fn history_json(doc: HistoryDoc) -> str {
+    hist_encode_doc(doc)
+}
+
+priv fn hist_encode_doc(doc: HistoryDoc) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"cursor\":")
+    out.push_str("${doc.cursor}")
+    out.push_str(",\"entries\":[")
+    let i: u64 = 0
+    while i < doc.entries.len() {
+        if i > 0 { out.push_byte(44) }
+        let e = doc.entries[i].clone()
+        out.push_str("{\"kind\":")
+        out.push_str(hist_quote(e.kind.clone()))
+        out.push_str(",\"id\":")
+        out.push_str(hist_quote(e.id.clone()))
+        out.push_str(",\"at\":")
+        out.push_str(hist_quote(e.at.clone()))
+        if e.kind == "media" {
+            out.push_str(",\"media\":")
+            out.push_str(hist_quote(e.media.clone()))
+            out.push_str(",\"from\":")
+            out.push_str(hist_quote(e.from.clone()))
+            out.push_str(",\"to\":")
+            out.push_str(hist_quote(e.to.clone()))
+            out.push_str(",\"cause\":")
+            out.push_str(hist_quote(e.cause.clone()))
+            let fb = hist_entry_feedback(e.clone())
+            if !fb.is_empty() {
+                out.push_str(",\"feedbackId\":")
+                out.push_str(hist_quote(fb))
+            }
+        } else {
+            hist_append_details(mut out, "before", e.before.clone())
+            hist_append_details(mut out, "after", e.after.clone())
+        }
+        out.push_byte(125)
+        i += 1
+    }
+    out.push_str("],\"versions\":[")
+    let j: u64 = 0
+    while j < doc.versions.len() {
+        if j > 0 { out.push_byte(44) }
+        let v = doc.versions[j].clone()
+        out.push_str("{\"id\":")
+        out.push_str(hist_quote(v.id.clone()))
+        out.push_str(",\"at\":")
+        out.push_str(hist_quote(v.at.clone()))
+        if doc.legacy {
+            out.push_str(",\"label\":")
+            out.push_str(hist_quote(v.label))
+            out.push_str(",\"snapshot_path\":")
+            out.push_str(hist_quote(v.snapshot_path))
+        } else {
+            hist_optional(mut out, "label", v.label)
+        }
+        out.push_str(",\"media\":")
+        out.push_str(hist_quote(v.media.clone()))
+        let fb = hist_version_feedback(v.clone())
+        if doc.legacy { hist_optional(mut out, "feedback_id", fb) }
+        hist_optional(mut out, "feedbackId", fb)
+        out.push_str(",\"file\":")
+        out.push_str(hist_quote(v.file.clone()))
+        hist_optional(mut out, "revision", v.revision)
+        hist_optional(mut out, "master", v.master)
+        hist_optional(mut out, "masterDigest", v.master_digest)
+        out.push_str(",\"size\":")
+        out.push_str("${v.size}")
+        hist_optional(mut out, "cause", v.cause)
+        hist_optional(mut out, "variant", v.variant)
+        hist_optional(mut out, "source", v.source)
+        if v.part is .Some(part) {
+            out.push_str(",\"part\":")
+            out.push_str(std.json.encode(part))
+        }
+        out.push_byte(125)
+        j += 1
+    }
+    out.push_str("],\"heads\":{")
+    let keys = hist_head_keys(doc)
+    let k: u64 = 0
+    while k < keys.len() {
+        if k > 0 { out.push_byte(44) }
+        let media = keys[k].clone()
+        out.push_str(hist_quote(media.clone()))
+        out.push_byte(58)
+        match doc.heads.lookup(media) {
+            .Some(head) => {
+                out.push_str("{\"version\":")
+                out.push_str(hist_quote(head.version.clone()))
+                out.push_str(",\"size\":")
+                out.push_str("${head.size}")
+                out.push_str(",\"mtime\":")
+                out.push_str("${head.mtime}")
+                out.push_byte(125)
+            }
+            .None => out.push_str("{}"),
+        }
+        k += 1
+    }
+    out.push_byte(125)
+    if doc.legacy {
+        out.push_str(",\"legacy\":true")
+    }
+    out.push_byte(125)
+    let compact = out.to_str() ?? "{}"
+    std.json.format_pretty(compact.clone()) ?? compact
+}
+
+priv fn hist_parse_detail_field(obj: std.json.Value, name: str) -> Option<str> fails { WorkspaceError } {
+    let .Some(v) = obj.get_view(name) else { return .None }
+    if v is .Null && (name == "notes" || name == "hook") { return .None }
+    let .Some(text) = v.as_str() else {
+        fail .InvalidConfig { message: "History details $name is not a string" }
+    }
+    .Some(text.clone())
+}
+
+priv fn hist_parse_details(v: std.json.Value) -> DetailValues fails { WorkspaceError } {
+    if !v.is_object() {
+        fail .InvalidConfig { message: "History detail values must be an object" }
+    }
+    let out = DetailValues {
+        title: hist_parse_detail_field(v, "title")?,
+        hook: hist_parse_detail_field(v, "hook")?,
+        notes: hist_parse_detail_field(v, "notes")?,
+        hook_null: v.get_view("hook") is .Some(.Null),
+        notes_null: v.get_view("notes") is .Some(.Null),
+    }
+    if hist_parse_detail_field(v, "status")? is .Some(status) {
+        let .Some(parsed) = parse_item_status(status) else {
+            fail .InvalidConfig { message: "Invalid history status: $status" }
+        }
+        out.status = .Some(parsed.as_str())
+    }
+    out
+}
+
+priv fn hist_rel_snapshot(dir: str, items_dir: str, snapshot_path: str, file: str) -> str fails { WorkspaceError } {
+    let prefix = "$dir/"
+    let candidate = if !snapshot_path.is_empty() {
+        snapshot_path.clone()
+    } else {
+        file.clone()
+    }
+    if candidate.is_empty() {
+        fail .InvalidConfig { message: "History version has no snapshot path" }
+    }
+    if candidate.starts_with("/") || candidate.contains("\\") {
+        fail .PathEscape { path: candidate.clone() }
+    }
+    if !file.is_empty() && !hist_safe_rel(file.clone()) {
+        fail .PathEscape { path: file.clone() }
+    }
+    let out = if candidate.starts_with(prefix) {
+        let suffix = candidate[prefix.len()..candidate.len()].clone()
+        if !hist_safe_rel(suffix) {
+            fail .PathEscape { path: candidate.clone() }
+        }
+        candidate
+    } else {
+        if candidate.starts_with("$items_dir/") {
+            fail .PathEscape { path: candidate.clone() }
+        }
+        if !hist_safe_rel(candidate.clone()) {
+            fail .PathEscape { path: candidate.clone() }
+        }
+        "$dir/$candidate"
+    }
+    out
+}
+
+priv fn hist_load_text(
     ws: Workspace,
     item_id: str,
-    feedback_id: str,
-    decision: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
-    if decision != "approved" && decision != "restored" {
-        return false
+    raw_text: str,
+) -> HistoryDoc fails { WorkspaceError } {
+    let dir = item_dir(ws, item_id)?
+    let items_dir = ws.config.paths.items
+    let trimmed = raw_text.trim()
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "~" {
+        return HistoryDoc {}
     }
-    let doc = load_item_with_variants(ws, item_id)?
-    let found = false
+    let decoded: Option<HistRawDoc> = try {
+        .Some(std.json.decode<HistRawDoc>(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let raw = match decoded {
+        .Some(r) => r,
+        .None => {
+            let converted = yaml_to_json(raw_text)?
+            try {
+                std.json.decode<HistRawDoc>(converted)?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidConfig {
+                    message: "history data is not valid JSON or YAML",
+                }
+            }
+        }
+    }
+    let doc = HistoryDoc {}
+    doc.legacy = raw.legacy
+    doc.cursor = raw.cursor
+    let snap_prefix = "$dir/"
     let i: u64 = 0
-    while i < doc.feedback.len() {
-        if doc.feedback[i].id == feedback_id {
-            doc.feedback[i].decision = decision.clone()
-            found = true
-            break
+    while i < raw.versions.len() {
+        let rv = raw.versions[i].clone()
+        let fb = hist_fallback_feedback(rv.feedback_id.clone(), rv.feedbackId.clone())
+        let snap = hist_rel_snapshot(dir, items_dir, rv.snapshot_path.clone(), rv.file.clone())?
+        let rel_file = if !rv.file.is_empty() {
+            rv.file.clone()
+        } else {
+            if snap.starts_with(snap_prefix) {
+                snap[snap_prefix.len()..snap.len()].clone()
+            } else {
+                ""
+            }
+        }
+        let v = HistoryVersion {
+            id: rv.id.clone(),
+            at: rv.at.clone(),
+            label: rv.label.clone(),
+            media: rv.media.clone(),
+            snapshot_path: snap,
+            feedback_id: fb.clone(),
+            feedbackId: fb,
+            file: rel_file,
+            revision: rv.revision.clone(),
+            master: rv.master.clone(),
+            master_digest: rv.masterDigest.clone(),
+            size: rv.size,
+            cause: rv.cause.clone(),
+            variant: rv.variant.clone(),
+            source: rv.source.clone(),
+            part: rv.part,
+        }
+        doc.versions.push(move v)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < raw.entries.len() {
+        let re = raw.entries[j].clone()
+        let fb = hist_fallback_feedback(re.feedback_id.clone(), re.feedbackId.clone())
+        if re.kind == "media" {
+            let entry = HistoryEntry {
+                kind: "media",
+                id: re.id.clone(),
+                at: re.at.clone(),
+                media: re.media.clone(),
+                from: re.from.clone(),
+                to: re.to.clone(),
+                cause: re.cause.clone(),
+                feedback_id: fb.clone(),
+                feedbackId: fb,
+            }
+            doc.entries.push(move entry)
+        } else if re.kind == "details" {
+            let before = hist_parse_details(re.before.clone())?
+            let after = hist_parse_details(re.after.clone())?
+            let entry = HistoryEntry {
+                kind: "details",
+                id: re.id.clone(),
+                at: re.at.clone(),
+                before,
+                after,
+            }
+            doc.entries.push(move entry)
+        } else {
+            fail .InvalidConfig { message: "Unknown history entry kind: ${re.kind}" }
+        }
+        j += 1
+    }
+    let keys = raw.heads.keys_view()
+    let hk: Vec<str> = []
+    let k: u64 = 0
+    while k < keys.len() {
+        hk.push(keys[k].clone())
+        k += 1
+    }
+    let h: u64 = 0
+    while h < hk.len() {
+        let media = hk[h].clone()
+        match raw.heads.get_view(media.clone()) {
+            .Some(rh) => {
+                doc.heads.insert(media, MediaHead {
+                    version: rh.version.clone(),
+                    size: rh.size,
+                    mtime: rh.mtime,
+                })
+            }
+            .None => {}
+        }
+        h += 1
+    }
+    // Only the old Blood shape has a version cursor without entries. A main
+    // file-only version (or a revision) cannot opt into legacy byte placement.
+    if doc.entries.is_empty() && doc.cursor > 0 && !raw.legacy {
+        doc.legacy = !raw.versions.is_empty() && raw.heads.len() == 0
+        let n: u64 = 0
+        while n < raw.versions.len() {
+            if raw.versions[n].snapshot_path.is_empty() || !raw.versions[n].file.is_empty() {
+                doc.legacy = false
+            }
+            n += 1
+        }
+    }
+    hist_validate_doc(dir, doc.clone())?
+    doc
+}
+
+priv fn hist_save_unlocked(ws: Workspace, item_id: str, doc: HistoryDoc) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item_id)?
+    let saved = doc.clone()
+    // A versions-only document with a legacy cursor is the old snapshot-stack shape.
+    if !saved.legacy && saved.entries.is_empty() && saved.cursor > 0 && !saved.versions.is_empty() {
+        saved.legacy = true
+    }
+    let items_dir = ws.config.paths.items
+    let dir_prefix = "$dir/"
+    let vi: u64 = 0
+    while vi < saved.versions.len() {
+        let v = saved.versions[vi].clone()
+        let full = hist_rel_snapshot(dir, items_dir, v.snapshot_path, v.file)?
+        saved.versions[vi].snapshot_path = full.clone()
+        if v.file.is_empty() {
+            saved.versions[vi].file = full[dir_prefix.len()..].clone()
+        }
+        vi += 1
+    }
+    hist_validate_doc(dir.clone(), saved.clone())?
+    let text = hist_encode_doc(saved.clone())
+    let yaml_rel = "$dir/history/history.yaml"
+    let json_rel = "$dir/history/history.json"
+    let _ = ws.checked_path(yaml_rel)?
+    let _ = ws.checked_path(json_rel)?
+    let write_json = saved.legacy || ws.exists(json_rel)?
+    if !write_json {
+        return ws.write_text(yaml_rel, text)?
+    }
+    // The canonical file is committed last. Read the mirror before writing
+    // either path, and restore its exact bytes if publication fails.
+    let prior = film_rev_read_source_opt(ws, json_rel)?
+    if ws.exists(yaml_rel)? && ws.stat(yaml_rel)?.kind != .File {
+        fail .Io { message: "Expected a history file at $yaml_rel" }
+    }
+    ws.write_text(json_rel, text)?
+    try {
+        ws.write_text(yaml_rel, text)?
+    } catch {
+        err => {
+            hist_rollback_media(ws, json_rel, prior)
+            fail err
+        }
+    }
+    ()
+}
+
+// Load the canonical history.yaml first, falling back to the legacy history.json.
+pub fn load_history_checked(ws: Workspace, item_id: str) -> HistoryDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item_id)?
+    let yaml_rel = "$dir/history/history.yaml"
+    let json_rel = "$dir/history/history.json"
+    let _ = ws.checked_path(yaml_rel.clone())?
+    let _ = ws.checked_path(json_rel.clone())?
+    if ws.exists(yaml_rel.clone())? {
+        let raw = ws.read_text(yaml_rel)?
+        return hist_load_text(ws, item_id.clone(), raw)?
+    }
+    if ws.exists(json_rel.clone())? {
+        let raw = ws.read_text(json_rel)?
+        return hist_load_text(ws, item_id.clone(), raw)?
+    }
+    HistoryDoc {}
+}
+
+pub fn load_history(ws: Workspace, item_id: str) -> HistoryDoc needs { std.sys.Fs } {
+    try {
+        load_history_checked(ws, item_id)?
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => HistoryDoc {}
+    }
+}
+
+pub fn save_history(ws: Workspace, item_id: str, doc: HistoryDoc) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    hist_save_unlocked(ws, item_id, doc)?
+    ()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Legacy snapshot compatibility (versions stack with cursor as the current version)
+
+priv fn hist_record_legacy_snapshot(
+    ws: Workspace,
+    item_id: str,
+    dir: str,
+    doc: HistoryDoc,
+    media: str,
+    label: str,
+    feedback_id: str,
+    at: str,
+) -> HistoryVersion needs { std.sys.Fs } fails { WorkspaceError } {
+    let media_rel = "$dir/$media"
+    if !(ws.exists(media_rel.clone())?) {
+        fail .NotFound { message: "Media $media not found on $item_id" }
+    }
+    let bytes = ws.read_bytes(media_rel)?
+    if hist_bytes_look_json(bytes) { fail .InvalidConfig { message: "Cannot record metadata as media" } }
+    let head_mtime = hist_mtime_ms(ws, media_rel)?
+    let limit = if doc.cursor < doc.versions.len() { doc.cursor } else { doc.versions.len() }
+    let kept: Vec<HistoryVersion> = []
+    let i: u64 = 0
+    while i < limit {
+        kept.push(doc.versions[i].clone())
+        i += 1
+    }
+    let n = kept.len() + 1
+    let id = "v$n"
+    let rel_file = hist_fresh_file(ws, dir, id, media)?
+    let snapshot_rel = "$dir/$rel_file"
+    let size = bytes.len()
+    ws.mkdir("$dir/history")?
+    ws.write_bytes(snapshot_rel.clone(), bytes)?
+    errdefer hist_rollback_media(ws, snapshot_rel, .None)
+    let ver = HistoryVersion {
+        id: id.clone(),
+        at: at.clone(),
+        label: label.clone(),
+        media: media.clone(),
+        snapshot_path: snapshot_rel.clone(),
+        feedback_id: feedback_id.clone(),
+        feedbackId: feedback_id.clone(),
+        file: rel_file.clone(),
+        size,
+        cause: if n == 1 { "original" } else { "edit" },
+    }
+    let next = doc.clone()
+    kept.push(ver.clone())
+    next.versions = kept
+    next.entries = []
+    next.cursor = next.versions.len()
+    next.legacy = true
+    hist_set_head(mut next, media.clone(), ver.id.clone(), size, head_mtime)
+    hist_save_unlocked(ws, item_id, next)?
+    ver
+}
+
+priv fn hist_to_main(doc: HistoryDoc) -> HistoryDoc {
+    if !doc.legacy {
+        return doc.clone()
+    }
+    let out = HistoryDoc {
+        cursor: 0,
+        versions: doc.versions.clone(),
+        entries: [],
+        heads: Map.new<str, MediaHead>(),
+        legacy: false,
+    }
+    let previous = Map.new<str, str>()
+    let i: u64 = 0
+    while i < doc.versions.len() {
+        let cur = doc.versions[i].clone()
+        if previous.lookup(cur.media) is .Some(prev) {
+            let fb = hist_version_feedback(cur)
+            out.entries.push(HistoryEntry {
+                kind: "media", id: "m$i", at: cur.at.clone(), media: cur.media.clone(),
+                from: prev.clone(), to: cur.id.clone(), cause: "edit",
+                feedback_id: fb.clone(), feedbackId: fb,
+            })
+            if i < doc.cursor { out.cursor += 1 }
+        }
+        previous.insert(cur.media.clone(), cur.id.clone())
+        if i < doc.cursor {
+            hist_set_head(mut out, cur.media, cur.id, cur.size, 0.0)
         }
         i += 1
     }
-    if !found {
-        return false
-    }
-    let now = std.sys.Clock.now()
-    doc.updated = "$now"
-    let items_dir = ws.config.paths.items
-    ws.write_text("$items_dir/$item_id/item.yaml", format_item_with_variants(doc))?
-    true
+    out
 }
+
+// Never replace a saved copy, including a legacy redo tail or an unreferenced
+// copy left by an interrupted write. Media names can already occupy 255 bytes.
+priv fn hist_fresh_file(
+    ws: Workspace, dir: str, vid: str, media: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let ext = fb_extension(media)
+    let key = file_key(vid)
+    let file = "history/$key.$ext"
+    let n: u64 = 0
+    while ws.exists("$dir/$file")? {
+        n += 1
+        file = "history/$key-$n.$ext"
+    }
+    file
+}
+
+// ---------------------------------------------------------------------------------------------
+// Main media recording/undo/redo
+
+priv fn hist_record_media_main(
+    ws: Workspace,
+    item_id: str,
+    doc: HistoryDoc,
+    media: str,
+    label: str,
+    feedback_id: str,
+    at: str,
+    existing_rel: str,
+) -> HistoryVersion needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item_id)?
+    let media_rel = "$dir/$media"
+    let reuse_existing = !existing_rel.is_empty() && hist_media_copy(existing_rel, media) &&
+        (ws.exists("$dir/$existing_rel") ?? false)
+    let source_rel = if reuse_existing { "$dir/$existing_rel" } else { media_rel.clone() }
+    if !(ws.exists(source_rel.clone())?) {
+        fail .NotFound { message: "Media $media not found on $item_id" }
+    }
+    let bytes = ws.read_bytes(source_rel)?
+    let size = bytes.len()
+    if hist_bytes_look_json(bytes) { fail .InvalidConfig { message: "Cannot record metadata as media" } }
+    let head_mtime = if ws.exists(media_rel.clone()) ?? false { hist_mtime_ms(ws, media_rel)? } else { 0.0 }
+    let next = doc.clone()
+    match next.heads.lookup(media.clone()) {
+        .Some(head) => {
+            let head_ver = hist_find_version(next.versions.clone(), head.version.clone())
+            match head_ver {
+                .Some(prev) => {
+                    if prev.revision.is_empty() {
+                        let prev_bytes = hist_read_snapshot(ws, dir, prev)?
+                        if prev_bytes == bytes {
+                            return prev
+                        }
+                    } else {
+                        fail .InvalidConfig { message: "Record the film revision, not the rendered bytes of $media" }
+                    }
+                }
+                .None => fail .NotFound { message: "Head version ${head.version} is missing" },
+            }
+        }
+        .None => {}
+    }
+    let vid = hist_next_version_id(next.versions.clone())
+    let rel_file = if reuse_existing {
+        existing_rel.clone()
+    } else {
+        hist_fresh_file(ws, dir, vid, media)?
+    }
+    let snapshot_rel = "$dir/$rel_file"
+    let head_before: Option<str> = match next.heads.lookup(media.clone()) {
+        .Some(h) => Option.Some(h.version.clone()),
+        .None => Option.None,
+    }
+    let cause = match head_before {
+        .Some(_) => if label == "Restore" && !feedback_id.is_empty() { "restore" } else { "edit" },
+        .None => "original",
+    }
+    let ver = HistoryVersion {
+        id: vid.clone(),
+        at: at.clone(),
+        label: label.clone(),
+        media: media.clone(),
+        snapshot_path: snapshot_rel.clone(),
+        feedback_id: feedback_id.clone(),
+        feedbackId: feedback_id.clone(),
+        file: rel_file.clone(),
+        size,
+        cause: cause.clone(),
+    }
+    if cause == "edit" && !feedback_id.is_empty() {
+        ver.variant = hist_variant_label(ws, item_id, feedback_id, media, label)?
+    }
+    if cause == "restore" {
+        ver.source = hist_restore_source(next, ver)
+    }
+    if !reuse_existing {
+        ws.write_bytes(snapshot_rel, bytes)?
+    }
+    errdefer if !reuse_existing { hist_rollback_media(ws, snapshot_rel, .None) }
+    next.versions.push(ver.clone())
+    hist_set_head(mut next, media.clone(), vid.clone(), size, head_mtime)
+    next.legacy = false
+    match head_before {
+        .Some(prev_id) => {
+            let eid = hist_next_entry_id(next.entries.clone(), "media")
+            let fb = feedback_id.clone()
+            let entry = HistoryEntry {
+                kind: "media",
+                id: eid,
+                at: at.clone(),
+                media: media.clone(),
+                from: prev_id,
+                to: vid.clone(),
+                cause,
+                feedback_id: fb.clone(),
+                feedbackId: fb,
+            }
+            hist_push_entry(mut next, entry)
+        }
+        .None => {}
+    }
+    hist_save_unlocked(ws, item_id, next)?
+    ver
+}
+
+/// Record a snapshot of the media as it is now. For legacy compatibility this keeps the historical
+/// versions-stack behavior when the item has no main-style history yet.
+pub fn record_media_snapshot(
+    ws: Workspace,
+    item_id: str,
+    media: str,
+    label: str,
+    feedback_id: str,
+) -> HistoryVersion needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let dir = item_dir(ws, item_id)?
+    hist_validate_media(media.clone())?
+    let loaded = load_history_checked(ws, item_id.clone())?
+    let at = persistence_now_iso()
+    let is_legacy = !hist_cross_media(loaded, media) && loaded.entries.is_empty() && (loaded.legacy ||
+        (loaded.versions.is_empty() && loaded.heads.len() == 0))
+    if is_legacy {
+        return hist_record_legacy_snapshot(ws, item_id, dir, loaded, media, label, feedback_id, at)?
+    }
+    let main_doc = hist_to_main(loaded)
+    hist_record_media_main(ws, item_id, main_doc, media, label, feedback_id, at, "")?
+}
+
+/// Record changed media bytes in main history semantics, optionally referencing an existing
+/// immutable snapshot under `edits/` instead of creating a duplicate `history/` copy.
+pub fn record_media_at_unlocked(
+    ws: Workspace,
+    item_id: str,
+    media: str,
+    label: str,
+    feedback_id: str,
+    existing_rel: str,
+) -> HistoryVersion needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let _ = item_dir(ws, item_id)?
+    hist_validate_media(media.clone())?
+    let loaded = load_history_checked(ws, item_id.clone())?
+    let doc = hist_to_main(loaded)
+    let at = persistence_now_iso()
+    hist_record_media_main(ws, item_id, doc, media, label, feedback_id, at, existing_rel)?
+}
+
+/// Record changed media bytes in main history semantics. The caller holds the workspace lock and
+/// rolls back its other writes when this fails. Calling before and after a byte change yields an
+/// undoable entry.
+pub fn record_media_unlocked(
+    ws: Workspace,
+    item_id: str,
+    media: str,
+    label: str,
+    feedback_id: str,
+) -> HistoryVersion needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    record_media_at_unlocked(ws, item_id, media, label, feedback_id, "")?
+}
+
+priv fn hist_item_optional(item: ItemDoc, key: str) -> Option<str> fails { WorkspaceError } {
+    let text = if key == "notes" { item.notes.clone() } else { item.hook.clone() }
+    if !text.is_empty() { return .Some(text) }
+    if item.raw_yaml.is_empty() { return .None }
+    let raw = meta_parse_object(yaml_to_json(item.raw_yaml)?)
+    if fm_get_str(raw, key) == .Some("") { return .Some("") }
+    .None
+}
+
+pub fn record_details_unlocked(
+    ws: Workspace,
+    id: str,
+    before: ItemDoc,
+    after: ItemDoc,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = item_dir(ws, id)?
+    let loaded = load_history_checked(ws, id.clone())?
+    let doc = hist_to_main(loaded)
+    let before_values = DetailValues {}
+    let after_values = DetailValues {}
+    let changed = false
+    if before.title != after.title {
+        before_values.title = .Some(before.title.clone())
+        after_values.title = .Some(after.title.clone())
+        changed = true
+    }
+    if before.status != after.status {
+        before_values.status = .Some(before.status.clone())
+        after_values.status = .Some(after.status.clone())
+        changed = true
+    }
+    let old_hook = hist_item_optional(before, "hook")?
+    let new_hook = hist_item_optional(after, "hook")?
+    if old_hook != new_hook {
+        before_values.hook = old_hook.clone()
+        after_values.hook = new_hook.clone()
+        before_values.hook_null = old_hook.is_none()
+        after_values.hook_null = new_hook.is_none()
+        changed = true
+    }
+    let old_notes = hist_item_optional(before, "notes")?
+    let new_notes = hist_item_optional(after, "notes")?
+    if old_notes != new_notes {
+        before_values.notes = old_notes.clone()
+        after_values.notes = new_notes.clone()
+        before_values.notes_null = old_notes.is_none()
+        after_values.notes_null = new_notes.is_none()
+        changed = true
+    }
+    if !changed {
+        return ()
+    }
+    let at = if !after.updated.is_empty() {
+        after.updated.clone()
+    } else {
+        hist_item_at(before.clone())
+    }
+    let eid = hist_next_entry_id(doc.entries.clone(), "details")
+    let entry = HistoryEntry {
+        kind: "details",
+        id: eid,
+        at,
+        before: before_values,
+        after: after_values,
+    }
+    let next = doc.clone()
+    hist_push_entry(mut next, entry)
+    next.legacy = false
+    hist_save_unlocked(ws, id, next)?;
+    ()
+}
+
+priv fn hist_read_snapshot(
+    ws: Workspace,
+    dir: str,
+    version: HistoryVersion,
+) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    let snap = version.snapshot_path.clone()
+    if !version.revision.is_empty() || !hist_media_copy(version.file, version.media) ||
+        snap != "$dir/${version.file}" {
+        fail .InvalidConfig { message: "Version ${version.id} is not a media snapshot" }
+    }
+    hist_validate_media(version.media.clone())?
+    let prefix = "$dir/"
+    if !snap.starts_with(prefix.clone()) {
+        fail .PathEscape { path: snap.clone() }
+    }
+    let suffix = snap[prefix.len()..snap.len()].clone()
+    if !hist_safe_rel(suffix) {
+        fail .PathEscape { path: snap.clone() }
+    }
+    let _ = ws.checked_path(snap.clone())?
+    if !(ws.exists(snap.clone())?) {
+        fail .NotFound { message: "Saved snapshot for version ${version.id} is missing" }
+    }
+    let bytes = ws.read_bytes(snap)?
+    if hist_bytes_look_json(bytes.clone()) {
+        fail .InvalidConfig { message: "Saved snapshot for ${version.id} is not media bytes" }
+    }
+    return bytes
+}
+
+priv fn hist_capture_outside(
+    ws: Workspace,
+    item_id: str,
+    doc: HistoryDoc,
+    at: str,
+    mut created: Vec<str>,
+) -> (HistoryDoc, bool) needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item_id)?
+    let next = doc.clone()
+    let changed = false
+    let keys = hist_head_keys(doc.clone())
+    let i: u64 = 0
+    while i < keys.len() {
+        let media = keys[i].clone()
+        let head = match doc.heads.lookup(media.clone()) {
+            .Some(h) => h,
+            .None => {
+                i += 1
+                continue
+            }
+        }
+        let head_ver_opt = hist_find_version(next.versions.clone(), head.version.clone())
+        let .Some(head_ver) = head_ver_opt else {
+            fail .NotFound { message: "Head version ${head.version} is missing" }
+        }
+        if !head_ver.revision.is_empty() {
+            if hist_capture_draft(ws, item_id, mut next, head_ver, at)? {
+                changed = true
+            }
+            i += 1
+            continue
+        }
+        let media_rel = "$dir/$media"
+        let _ = ws.checked_path(media_rel)?
+        if !(ws.exists(media_rel)?) {
+            i += 1
+            continue
+        }
+        // The head stamp is advisory: an external edit can preserve both size
+        // and timestamp. Compare the guarded files without loading two films.
+        if snap_files_equal(ws, media_rel, head_ver.snapshot_path)? {
+            i += 1
+            continue
+        }
+        let bytes = ws.read_bytes(media_rel)?
+        let vid = hist_next_version_id(next.versions)
+        if hist_bytes_look_json(bytes) { fail .InvalidConfig { message: "$media is not media" } }
+        let rel_file = hist_fresh_file(ws, dir, vid, media)?
+        let snapshot_rel = "$dir/$rel_file"
+        let size = bytes.len()
+        let ver_at = if !at.is_empty() { at.clone() } else { head_ver.at.clone() }
+        let head_mtime = hist_mtime_ms(ws, media_rel.clone())?
+        ws.mkdir("$dir/history")?
+        ws.write_bytes(snapshot_rel.clone(), bytes)?
+        created.push(snapshot_rel.clone())
+        // head sizes are advisory and content comparison is authoritative.
+        let ver = HistoryVersion {
+            id: vid.clone(),
+            at: ver_at.clone(),
+            label: "Changed outside Cutfac",
+            media: media.clone(),
+            snapshot_path: snapshot_rel,
+            feedback_id: "",
+            feedbackId: "",
+            file: rel_file,
+            size,
+            cause: "outside",
+        }
+        next.versions.push(ver.clone())
+        hist_set_head(mut next, media.clone(), vid.clone(), size, head_mtime)
+        let eid = hist_next_entry_id(next.entries.clone(), "media")
+        let entry = HistoryEntry {
+            kind: "media",
+            id: eid,
+            at: ver_at,
+            media: media.clone(),
+            from: head.version.clone(),
+            to: vid,
+            cause: "outside",
+        }
+        hist_push_entry(mut next, entry)
+        changed = true
+        i += 1
+    }
+    next.legacy = false
+    (next, changed)
+}
+
+priv fn hist_try_write_bytes(ws: Workspace, rel: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        ws.write_bytes(rel, bytes)?
+        true
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn hist_try_remove_file(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } {
+    try {
+        ws.remove_file(rel)?
+        true
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn hist_rollback_media(
+    ws: Workspace,
+    media_rel: str,
+    old: Option<Vec<u8>>,
+) -> () needs { std.sys.Fs } {
+    match old {
+        .Some(bytes) => {
+            let _ = hist_try_write_bytes(ws, media_rel, bytes)
+        }
+        .None => {
+            let _ = hist_try_remove_file(ws, media_rel)
+        }
+    }
+    ()
+}
+
+priv struct HistRevisionBackup {
+    paths: Vec<str> = []
+    old: Vec<Option<Vec<u8>>> = []
+    committed: u64 = 0
+    master_digest: str = ""
+}
+
+priv fn hist_film_backup(
+    ws: Workspace, item_id: str, version: HistoryVersion,
+) -> HistRevisionBackup needs { std.sys.Fs } fails { WorkspaceError } {
+    let backup = HistRevisionBackup {
+        paths: [
+            film_rev_live_rel(ws, item_id),
+            film_rev_manifest_rel(ws, item_id),
+            film_rev_review_rel(ws, item_id),
+        ],
+    }
+    if !version.master.is_empty() {
+        backup.paths.push(film_rev_published_rel(ws, item_id))
+        backup.paths.push(film_rev_published_file_rel(ws, item_id, version.media))
+        backup.paths.push("${item_dir(ws, item_id)?}/${version.media}")
+    }
+    let i: u64 = 0
+    while i < backup.paths.len() {
+        backup.old.push(film_rev_read_source_opt(ws, backup.paths[i])?)
+        i += 1
+    }
+    backup
+}
+
+priv fn hist_restore_film_backup(
+    ws: Workspace,
+    backup: HistRevisionBackup,
+) needs { std.sys.Fs } {
+    let i = backup.committed
+    while i > 0 {
+        i -= 1
+        if i == 5 && !backup.master_digest.is_empty() {
+            let .Some(bytes) = film_rev_read_bytes(ws, backup.paths[i]) else { continue }
+            if film_rev_sha256_vec(bytes) != backup.master_digest { continue }
+        }
+        hist_rollback_media(ws, backup.paths[i], backup.old[i])
+    }
+}
+
+priv fn hist_master_rel(dir: str, master: str) -> str fails { WorkspaceError } {
+    if master.is_empty() || master.starts_with("/") || master.contains("\\") {
+        fail .PathEscape { path: master.clone() }
+    }
+    let parts = master.split("/")
+    if parts.is_empty() || parts[0].starts_with(".") || !hist_safe_rel(master.clone()) {
+        fail .PathEscape { path: master.clone() }
+    }
+    if !hist_media_copy(master, "render.mp4") &&
+        !(parts.len() == 3 && master.starts_with("$FILM_HISTORY_DIR/") &&
+          !parts[2].starts_with(".") && parts[2].ends_with(".mp4")) {
+        fail .InvalidConfig { message: "Invalid saved master: $master" }
+    }
+    "$dir/$master"
+}
+
+priv fn hist_place_revision(
+    ws: Workspace,
+    item_id: str,
+    dir: str,
+    version: HistoryVersion,
+) -> HistRevisionBackup needs { std.sys.Fs } fails { WorkspaceError } {
+    hist_validate_media(version.media.clone())?
+    let snap = hist_open_film(ws, item_id, version.media, version.revision)?
+    let expected = match film_store_load_live(ws, item_id) {
+        .Some(current) => {
+            if current.output != version.media {
+                fail .InvalidConfig { message: "The current film has a different output" }
+            }
+            current.revision.clone()
+        }
+        .None => "",
+    }
+    let has_master = !version.master.is_empty()
+    let master_bytes: Vec<u8> = if has_master {
+        hist_verified_master(ws, item_id, dir, version)?
+    } else { [] }
+    let backup = hist_film_backup(ws, item_id, version)?
+    let restored_opt = film_hist_restore_film(ws, item_id.clone(), move snap)?
+    let .Some(restored) = restored_opt else {
+        fail .NotFound {
+            message: "Saved film revision ${version.revision} cannot be restored",
+        }
+    }
+    let restored_text = std.json.Value.encode(restored)
+    let comp = try {
+        decode_composition(restored_text)?
+    } catch {
+        CompositionError.InvalidFps { .. } |
+        CompositionError.InvalidRange { .. } |
+        CompositionError.SceneNotFound { .. } |
+        CompositionError.StaleRevision { .. } => fail .InvalidConfig {
+            message: "Saved film revision ${version.revision} is invalid",
+        }
+    }
+    let saved = try {
+        film_store_save_comp(ws, item_id, comp, .Some(expected.clone()))?
+    } catch {
+        CompositionError.StaleRevision { actual, .. } => fail .InvalidConfig {
+            message: "STALE_REVISION:film:$actual Read the film again and retry.",
+        }
+        CompositionError.InvalidFps { .. } | CompositionError.InvalidRange { .. } |
+        CompositionError.SceneNotFound { .. } => fail .InvalidConfig { message: "Could not restore the saved film" }
+        WorkspaceError.NotFound { message } => fail .NotFound { message }
+        WorkspaceError.PathEscape { path } => fail .PathEscape { path }
+        WorkspaceError.InvalidConfig { message } => fail .InvalidConfig { message }
+        WorkspaceError.Io { message } => fail .Io { message }
+    }
+    // film_store_save_comp already rolls back a failed commit. Only restore
+    // files that we actually published, never a superseding external export.
+    backup.committed = 3
+    if has_master {
+        try {
+            let output = "$dir/${version.media}"
+            if film_rev_read_source_opt(ws, output)? != backup.old[backup.old.len() - 1] ||
+                !film_rev_output_allowed(ws, item_id, version.media) {
+                fail WorkspaceError.InvalidConfig { message: "The export changed during restore" }
+            }
+            backup.master_digest = film_rev_sha256_vec(master_bytes)
+            ws.write_bytes(output, master_bytes)?
+            backup.committed = backup.paths.len()
+            film_mark_published_locked(ws, item_id, saved, version.media)?
+            if !film_rev_is_published(ws, item_id, saved, version.media) ||
+                !film_hist_source_matches(ws, output, backup.master_digest) {
+                fail WorkspaceError.InvalidConfig { message: "The export changed during publication" }
+            }
+        } catch {
+            err => {
+                hist_restore_film_backup(ws, backup)
+                fail err
+            }
+        }
+    }
+    backup
+}
+
+priv fn hist_apply_media_landing(
+    ws: Workspace,
+    item_id: str,
+    dir: str,
+    doc: HistoryDoc,
+    entry: HistoryEntry,
+    version_id: str,
+    save_cursor: u64,
+    undo: bool,
+    at: str,
+) -> HistoryVersion needs { std.sys.Fs } fails { WorkspaceError } {
+    let media = entry.media.clone()
+    let landing = match hist_find_version(doc.versions.clone(), version_id.clone()) {
+        .Some(v) => v,
+        .None => fail .NotFound { message: "Version $version_id not found on $item_id" },
+    }
+    if landing.media != media {
+        fail .InvalidConfig { message: "Version $version_id is not a version of $media" }
+    }
+    hist_validate_media(media.clone())?
+    let next = doc.clone()
+    next.cursor = save_cursor
+    let media_rel = "$dir/$media"
+    if !landing.revision.is_empty() {
+        let backup = hist_place_revision(ws, item_id.clone(), dir.clone(), landing.clone())?
+        hist_set_head(mut next, media.clone(), landing.id.clone(), landing.size, -1.0)
+        try {
+            hist_commit_landing(ws, item_id, next, landing, entry, undo, at)?
+        } catch {
+            err => {
+                hist_restore_film_backup(ws, backup)
+                fail err
+            }
+        }
+        return landing
+    }
+    let bytes = hist_read_snapshot(ws, dir.clone(), landing.clone())?
+    let size = bytes.len()
+    let old = film_rev_read_source_opt(ws, media_rel)?
+    if doc.heads.lookup(media) is .Some(head) {
+        if hist_find_version(doc.versions, head.version) is .Some(prev) && !prev.revision.is_empty() &&
+            !film_rev_output_allowed(ws, item_id, media) && old != .Some(bytes.clone()) {
+            fail .InvalidConfig { message: "Refusing to overwrite an unrelated export: $media" }
+        }
+    }
+    ws.write_bytes(media_rel, bytes)?
+    try {
+        let head_mtime = hist_mtime_ms(ws, media_rel)?
+        hist_set_head(mut next, media, landing.id, size, head_mtime)
+        hist_commit_landing(ws, item_id, next, landing, entry, undo, at)?
+    } catch {
+        err => {
+            hist_rollback_media(ws, media_rel, old)
+            fail err
+        }
+    }
+    landing
+}
+
+priv fn hist_apply_details_landing(
+    ws: Workspace,
+    item_id: str,
+    doc: HistoryDoc,
+    entry: HistoryEntry,
+    undo: bool,
+    save_cursor: u64,
+    at: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let (expected, target) = if undo {
+        (entry.after.clone(), entry.before.clone())
+    } else {
+        (entry.before.clone(), entry.after.clone())
+    }
+    let current = get_item(ws, item_id)?
+    let previous = current.raw_yaml.clone()
+    let next = doc.clone()
+    next.cursor = save_cursor
+    if hist_apply_details(mut current, expected, target)? {
+        current.updated = at.clone()
+        return hist_commit_item(ws, item_id, next, current, previous)?
+    }
+    hist_save_unlocked(ws, item_id, next)?
+    ()
+}
+
+priv fn hist_apply_details(
+    mut doc: ItemDoc,
+    expected: DetailValues,
+    target: DetailValues,
+) -> bool fails { WorkspaceError } {
+    let changed = false
+    match target.title.clone() {
+        .Some(tv) => {
+            let ev = expected.title.clone() ?? ""
+            if doc.title == ev {
+                doc.title = tv
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    match target.status.clone() {
+        .Some(tv) => {
+            let ev = expected.status.clone() ?? ""
+            if doc.status == ev {
+                doc.status = tv
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    let hook = hist_item_optional(doc, "hook")?
+    let notes = hist_item_optional(doc, "notes")?
+    let apply_hook = (target.hook_null || target.hook.is_some()) && hook == expected.hook
+    let apply_notes = (target.notes_null || target.notes.is_some()) && notes == expected.notes
+    if apply_hook || apply_notes {
+        if apply_hook { doc.hook = target.hook.clone() ?? "" }
+        if apply_notes { doc.notes = target.notes.clone() ?? "" }
+        // The item projection stores both an absent value and an empty string
+        // as "". Keep that distinction in the original YAML tree itself.
+        let raw = format_item_yaml(doc)
+        let ast = meta_new_ast()
+        let root = meta_ast_parse_root(raw, mut ast)
+        if apply_hook && doc.hook.is_empty() {
+            if target.hook_null { meta_ast_remove_key(mut ast, root, "hook") }
+            else { meta_ast_set_key_str(mut ast, root, "hook", "") }
+        }
+        if apply_notes && doc.notes.is_empty() {
+            if target.notes_null { meta_ast_remove_key(mut ast, root, "notes") }
+            else { meta_ast_set_key_str(mut ast, root, "notes", "") }
+        }
+        doc.raw_yaml = meta_ast_emit(raw, ast, root)
+        changed = true
+    }
+    changed
+}
+
+priv fn hist_detail_token(entry: HistoryEntry) -> HistoryVersion {
+    HistoryVersion {
+        id: entry.id.clone(),
+        at: entry.at.clone(),
+        label: "details",
+        media: "",
+        snapshot_path: "",
+    }
+}
+
+pub fn undo_media(ws: Workspace, item_id: str) -> Option<HistoryVersion> needs { std.sys.Fs } fails { WorkspaceError } {
+    hist_step(ws, item_id, true, .None, .None, .None, .None, "")?
+}
+
+pub fn redo_media(ws: Workspace, item_id: str) -> Option<HistoryVersion> needs { std.sys.Fs } fails { WorkspaceError } {
+    hist_step(ws, item_id, false, .None, .None, .None, .None, "")?
+}
+
+/// Put an earlier saved version back in its media file as a new version and entry.
+pub fn restore_version(
+    ws: Workspace,
+    item_id: str,
+    version_id: str,
+) -> HistoryVersion needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    restore_version_checked(ws, item_id, version_id, .None, .None, .None)?
+}
+
+pub fn restore_version_checked(
+    ws: Workspace, item_id: str, version_id: str,
+    owner: Option<str>, history: Option<str>, film: Option<str>,
+) -> HistoryVersion needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let dir = item_dir(ws, item_id)?
+    hist_check_tokens(ws, item_id, owner, history, film)?
+    let loaded = load_history_checked(ws, item_id.clone())?
+    let base = hist_to_main(loaded)
+    let at = persistence_now_iso()
+    let picked = match hist_find_version(base.versions, version_id) {
+        .Some(v) => v,
+        .None => fail .NotFound { message: "Version $version_id not found on $item_id" },
+    }
+    let doc = hist_sync(ws, item_id, base, at)?
+    hist_validate_media(picked.media.clone())?
+    let media_rel = "$dir/${picked.media}"
+    let head_before: Option<str> = match doc.heads.lookup(picked.media.clone()) {
+        .Some(h) => Option.Some(h.version.clone()),
+        .None => Option.None,
+    }
+    match head_before {
+        .Some(hid) => {
+            if hid == picked.id {
+                return picked
+            }
+            let head_ver = hist_find_version(doc.versions.clone(), hid.clone())
+            match head_ver {
+                .Some(hv) => {
+                    if hv.snapshot_path == picked.snapshot_path ||
+                        (!hv.file.is_empty() && hv.file == picked.file) {
+                        return picked
+                    }
+                }
+                .None => fail .NotFound { message: "Head version $hid is missing" },
+            }
+        }
+        .None => {}
+    }
+    if head_before.is_none() && picked.revision.is_empty() && ws.exists(media_rel)? {
+        fail .InvalidConfig { message: "Cannot replace untracked media: ${picked.media}" }
+    }
+    let version = picked.clone()
+    version.id = hist_next_version_id(doc.versions)
+    version.at = at.clone()
+    version.feedback_id = ""
+    version.feedbackId = ""
+    version.cause = "version"
+    version.source = picked.id.clone()
+    version.variant = ""
+    version.part = hist_made_by(doc, picked).part
+    doc.versions.push(version.clone())
+    let entry = HistoryEntry {
+        kind: "media", id: hist_next_entry_id(doc.entries, "media"), at: at.clone(),
+        media: picked.media.clone(), from: head_before.clone() ?? "", to: version.id.clone(), cause: "version",
+    }
+    if head_before.is_some() { hist_push_entry(mut doc, entry) }
+    hist_apply_media_landing(ws, item_id, dir, doc, entry, version.id, doc.cursor, false, at)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adopt preview (unchanged)
 
 priv fn find_cut_by_id(cuts: Vec<StoryCut>, id: str) -> Option<u64> {
     let i: u64 = 0

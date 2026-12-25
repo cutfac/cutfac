@@ -1,0 +1,260 @@
+namespace cutfac.server
+
+priv fn chatx_run_token(count: u64, item_rev: str) -> str {
+    "run-${count}-${item_rev}"
+}
+
+priv fn chatx_run_token_shape_ok(token: str) -> bool {
+    if !token.starts_with("run-") || token.len() > 96 { return false }
+    let parts = token.split("-")
+    if parts.len() != 3 || !chatx_hex64_ok(parts[2]) { return false }
+    let .Some(count) = chatx_parse_u64(parts[1]) else { return false }
+    token == chatx_run_token(count, parts[2])
+}
+
+/// Model names as agent CLIs write them: aliases or `provider/id`.
+priv fn chatx_model_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let alnum = chatx_is_alnum(b)
+        let allowed = alnum || b == 95 || b == 46 || b == 58 || b == 91 || b == 93 || b == 45 || b == 47
+        if !allowed { return false }
+        if i == 0 && !alnum { return false }
+        if b == 47 {
+            if i + 1 >= s.len() { return false }
+            if !chatx_is_alnum(s.byte(i + 1)) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn chatx_effort_ok(s: str) -> bool {
+    s == "low" || s == "medium" || s == "high" || s == "max"
+}
+
+priv fn chatx_agent_permitted(ws: cutfac.core.Workspace, agent: cutfac.core.AgentName) -> bool needs { std.sys.Fs, WebAdmission } {
+    if agent != .Claude && agent != .Codex { return false }
+    let settings = WebAdmission.settings(ws)
+    if settings is .Some(app) {
+        let .Ok(status) = try cutfac.core.trust_status(ws, app) else { return false }
+        if status.needed { return false }
+    }
+    let mode = try cutfac.core.trust_gate(ws, settings, agent)
+    mode.is_ok()
+}
+
+/// Check before admission and again while holding the registry lock. An exact retry
+/// acknowledges the previous submission, never a second admission or an enqueue.
+priv fn chatx_run_gate(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+    item_rev: str,
+    key: str,
+) -> Option<HttpReply> needs { std.sys.Fs } {
+    let .Ok(store) = try cutfac.core.run_load(ws) else {
+        return .Some(web_error(ko, 409, "The run queue could not be read. Reload and try again.", "실행 대기열을 읽지 못했습니다. 새로고침 후 다시 시도하세요."))
+    }
+    let count: u64 = 0
+    if cutfac.core.run_find_item(store, id) is .Some(ix) {
+        let state = store.items[ix]
+        count = state.runs.len()
+        for rec in state.runs {
+            if rec.input.request_key == key {
+                // Core retires receipts for terminal records once their slot is released.
+                if chatx_active_status(rec.run.status) || state.active == rec.run.id {
+                    let authorized = cutfac.core.run_authorized(ws, rec) ?? false
+                    if !authorized {
+                        return .Some(web_error(ko, 409, "The previous run could not be verified. Reload and check its status.", "이전 실행을 확인하지 못했습니다. 새로고침한 뒤 상태를 확인하세요."))
+                    }
+                }
+                return .Some(chatx_redirect(ws, id, ko, p))
+            }
+        }
+    }
+    if web_get(p, "form_token") != chatx_run_token(count, item_rev) {
+        return .Some(web_error(ko, 409, "This run form is stale: the item or run list changed since the page loaded. Reload before starting a run.", "이 실행 양식은 오래되었습니다. 페이지를 불러온 뒤 항목이나 실행 목록이 변경되었습니다. 새로고침 후 다시 시작하세요."))
+    }
+    // Also covers case aliases and a canceled worker still occupying its slot.
+    if web_route_run_busy(ws, id) {
+        return .Some(web_error(ko, 409, "Another agent run is already active or queued on this item. Wait for it or cancel it before starting another.", "이 항목에는 이미 실행 중이거나 대기 중인 에이전트 실행이 있습니다. 기다리거나 취소한 뒤 새로 시작하세요."))
+    }
+    .None
+}
+
+priv fn chatx_post_run(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let confirm = web_get(p, "confirm")
+    if confirm != "run" {
+        return web_error(ko, 403, "Tick the confirmation box before starting a run.", "실행을 시작하려면 확인란을 선택하세요.")
+    }
+    let bad_agent_en = "Choose an available agent: Claude Code or Codex."
+    let bad_agent_kr = "사용 가능한 에이전트(Claude Code 또는 Codex)를 선택하세요."
+    let agent_raw = web_get(p, "agent")
+    let .Some(agent) = cutfac.core.parse_agent_name(agent_raw) else {
+        return web_error(ko, 400, bad_agent_en, bad_agent_kr)
+    }
+    if (agent != .Claude && agent != .Codex) || agent.as_str() != agent_raw {
+        return web_error(ko, 400, bad_agent_en, bad_agent_kr)
+    }
+
+    let fid = web_get(p, "feedback")
+    let linked = !fid.is_empty()
+    let prompt_field = chatx_textarea_value(p, "prompt").trim().clone()
+    if linked {
+        if !prompt_field.is_empty() {
+            return web_error(ko, 400, "Choose a linked request or enter a new prompt, not both.", "요청을 연결하거나 새 프롬프트를 입력하세요. 둘 중 하나만 선택할 수 있습니다.")
+        }
+        if !chatx_token_ok(fid) {
+            return web_error(ko, 400, "That linked request was not found.", "연결한 요청을 찾을 수 없습니다.")
+        }
+    } else {
+        if prompt_field.is_empty() {
+            return web_error(ko, 400, "Enter a prompt or link an open request.", "프롬프트를 입력하거나 진행 중인 요청을 연결하세요.")
+        }
+        if chatx_too_long(prompt_field, 20000) {
+            return web_error(ko, 400, "The prompt is too long. Keep it under 20000 characters.", "프롬프트가 너무 깁니다. 20000자 이내로 줄이세요.")
+        }
+    }
+
+    let model = web_get(p, "model").trim().clone()
+    if !model.is_empty() && !chatx_model_ok(model) {
+        return web_error(ko, 400, "Enter a valid model name using letters, digits and . _ : [ ] - / only, up to 100 characters.", "올바른 모델 이름을 입력하세요. 문자, 숫자와 . _ : [ ] - /만 쓸 수 있으며 100자 이내입니다.")
+    }
+    let effort = web_get(p, "effort").trim().clone()
+    if !effort.is_empty() && !chatx_effort_ok(effort) {
+        return web_error(ko, 400, "Choose an effort level or leave it at Default.", "작업 강도를 선택하거나 기본값으로 두세요.")
+    }
+
+    // The run form token must be the one this page rendered: shape checked here, and its
+    // revision/run-counter binding checked under the run lock below.
+    let token = web_get(p, "form_token")
+    if !chatx_run_token_shape_ok(token) {
+        return web_error(ko, 400, "Reload the page before starting a run.", "실행을 시작하기 전에 페이지를 새로고침하세요.")
+    }
+
+    // Bind the key to the submitted values, not a newly generated feedback id or
+    // a rebuilt prompt (both can differ by the time a lost response is retried).
+    let seed = chatx_seed_add("web-run-v3", "item", id)
+    seed = chatx_seed_add(seed, "token", token)
+    seed = chatx_seed_add(seed, "agent", agent_raw)
+    seed = chatx_seed_add(seed, "feedback", fid)
+    seed = chatx_seed_add(seed, "prompt", prompt_field)
+    seed = chatx_seed_add(seed, "model", model)
+    seed = chatx_seed_add(seed, "effort", effort)
+    let run_key = chatx_form_key("web-run-", seed)
+
+    let item_rev = cutfac.core.text_revision(doc.raw_yaml)
+    if chatx_run_gate(ws, p, ko, id, item_rev, run_key) is .Some(reply) { return reply }
+    if linked {
+        let .Some(fi) = chatx_feedback_index(doc, fid) else {
+            return web_error(ko, 404, "That linked request was not found.", "연결한 요청을 찾을 수 없습니다.")
+        }
+        if !doc.feedback[fi].is_open() {
+            return web_error(ko, 409, "Only an open request can be linked to a run. Reload to see its current state.", "진행 중인 요청만 실행에 연결할 수 있습니다. 새로고침해 상태를 확인하세요.")
+        }
+    }
+    if !chatx_agent_permitted(ws, agent) {
+        return web_error(ko, 403, "The selected agent is not trusted or permitted on this workspace. Review trust and permissions in Setup, then try again. Nothing was queued.", "선택한 에이전트가 이 작업 공간에서 신뢰되거나 허용되지 않았습니다. 설정에서 신뢰와 권한을 확인한 뒤 다시 시도하세요. 대기열에 추가되지 않았습니다.")
+    }
+    if web_admit(ws, id, ko) is .Some(err) { return err }
+
+    // Serialize the duplicate/staleness checks and the enqueue under one run-registry lock.
+    // Nothing here takes the workspace edit lock directly; request_edit (prompt-only) takes it
+    // briefly after the run lock, which is the supported order.
+    let lock = try {
+        cutfac.core.run_lock_acquire(ws)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, "The run queue could not be locked. Reload and try again.", "실행 대기열을 잠그지 못했습니다. 새로고침 후 다시 시도하세요.")
+    }
+    defer cutfac.core.unlock_edit(move lock)
+
+    let changed_en = "This item or its request changed while the run was being prepared. Reload and try again."
+    let changed_kr = "실행을 준비하는 동안 항목이나 요청이 변경되었습니다. 새로고침 후 다시 시도하세요."
+    let current = try {
+        cutfac.core.read_item_raw(ws, id)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, changed_en, changed_kr)
+    }
+    if chatx_run_gate(ws, p, ko, id, cutfac.core.text_revision(current), run_key) is .Some(reply) { return reply }
+    let target_fid = fid.clone()
+    let expected_rev = item_rev.clone()
+    let fb_key = chatx_form_key("web-runreq-", seed)
+    if !linked {
+        // A prompt-only run first becomes a real, idempotent request; the run links to it.
+        let edit_req = cutfac.core.EditRequest {
+            body: prompt_field.clone(),
+            request_key: fb_key.clone(),
+        }
+        let created = try {
+            cutfac.core.request_edit(ws, id, edit_req)?
+        } catch {
+            err => return chatx_workspace_error(ko, err, "The run could not be prepared. Reload and try again.", "실행을 준비하지 못했습니다. 새로고침 후 다시 시도하세요.")
+        }
+        if !chatx_token_ok(created.id) || !created.is_open() || created.body != prompt_field || created.request_key != fb_key {
+            return web_error(ko, 409, "The run could not be prepared. Reload and try again.", "실행을 준비하지 못했습니다. 새로고침 후 다시 시도하세요.")
+        }
+        target_fid = created.id.clone()
+        let post_raw = try {
+            cutfac.core.read_item_raw(ws, id)?
+        } catch {
+            err => return chatx_workspace_error(ko, err, changed_en, changed_kr)
+        }
+        expected_rev = cutfac.core.text_revision(post_raw)
+    }
+
+    let prompt = cutfac.core.edit_prompt(ws, id, target_fid) ?? ""
+    if prompt.trim().is_empty() {
+        if !linked {
+            return web_error(ko, 409, "The request was saved, but its prompt could not be built. Run it from the thread instead.", "요청은 저장되었지만 프롬프트를 만들지 못했습니다. 대화 기록에서 실행하세요.")
+        }
+        return web_error(ko, 400, "Could not build a prompt for that request. Add an open request and try again.", "이 요청의 프롬프트를 만들지 못했습니다. 진행 중인 요청을 추가한 뒤 다시 시도하세요.")
+    }
+
+    // Final revision + linked-request check immediately before the atomic enqueue.
+    let final_doc = try {
+        cutfac.core.get_item(ws, id)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, changed_en, changed_kr)
+    }
+    if cutfac.core.text_revision(final_doc.raw_yaml) != expected_rev {
+        return web_error(ko, 409, changed_en, changed_kr)
+    }
+    let .Some(final_fi) = chatx_feedback_index(final_doc, target_fid) else {
+        return web_error(ko, 409, changed_en, changed_kr)
+    }
+    if !linked && (final_doc.feedback[final_fi].request_key != fb_key || final_doc.feedback[final_fi].body != prompt_field) {
+        return web_error(ko, 409, changed_en, changed_kr)
+    }
+    if !final_doc.feedback[final_fi].is_open() {
+        return web_error(ko, 409, "Only an open request can be linked to a run. Reload to see its current state.", "진행 중인 요청만 실행에 연결할 수 있습니다. 새로고침해 상태를 확인하세요.")
+    }
+
+    if !chatx_agent_permitted(ws, agent) {
+        return web_error(ko, 403, "Review trust and permissions before starting this run.", "실행 전에 신뢰와 권한을 확인하세요.")
+    }
+    let req = cutfac.core.RunRequest {
+        item: id.clone(),
+        prompt: prompt.clone(),
+        agent,
+        feedback: target_fid.clone(),
+        model: model.clone(),
+        effort: effort.clone(),
+        request_key: run_key.clone(),
+    }
+    let _ = try {
+        cutfac.core.queue_run_locked(ws, req)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, "The run could not be queued. Reload and try again.", "실행을 대기열에 추가하지 못했습니다. 새로고침 후 다시 시도하세요.")
+    }
+    chatx_redirect(ws, id, ko, p)
+}

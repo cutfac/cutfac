@@ -1,0 +1,149 @@
+namespace cutfac.core
+
+priv fn fchg_t_get(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn fchg_t_film(scenes: str) -> std.json.Value {
+    let text = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[${scenes}]}"
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn fchg_t_ranges(v: std.json.Value) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if !v.is_array() {
+        return out
+    }
+    let i: u64 = 0
+    while i < v.len() {
+        if v.at_view(i) is .Some(item) {
+            if item.is_object() {
+                let frm = fchg_t_get(item, "from")
+                let unt = fchg_t_get(item, "until")
+                match (frm, unt) {
+                    (.Some(fv), .Some(uv)) => {
+                        match (fv.as_u64(), uv.as_u64()) {
+                            (.Some(f), .Some(u)) => out.push((f, u)),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn fchg_t_eq_ranges(a: Vec<(u64, u64)>, b: Vec<(u64, u64)>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "film_changes matches identical films and marks top-level resets" {
+    let a = fchg_t_film("{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[]}")
+    let same = film_changes(a.clone(), a.clone())
+    assert fchg_t_eq_ranges(fchg_t_ranges(same), [])
+
+    let wider = std.json.Value.parse("{\"version\":1,\"output\":\"film.mp4\",\"width\":640,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[]}]}")?
+    let reset = film_changes(a.clone(), wider)
+    assert fchg_t_eq_ranges(fchg_t_ranges(reset), [(0, 30)])
+}
+
+test "film_changes marks inserted and deleted cuts without shifting unrelated scenes" {
+    let before = fchg_t_film("{\"id\":\"a\",\"frames\":15,\"background\":\"#202040\",\"layers\":[]},{\"id\":\"b\",\"frames\":18,\"background\":\"#332211\",\"layers\":[{\"kind\":\"box\",\"id\":\"bar\",\"x\":64,\"y\":90,\"width\":70,\"height\":41,\"color\":\"#fe2137\",\"toX\":153,\"from\":1,\"until\":14}]},{\"id\":\"c\",\"frames\":15,\"background\":\"#202040\",\"layers\":[]}")
+    let inserted = fchg_t_film("{\"id\":\"before\",\"frames\":15,\"background\":\"#101010\",\"layers\":[]},{\"id\":\"a\",\"frames\":15,\"background\":\"#202040\",\"layers\":[]},{\"id\":\"b\",\"frames\":18,\"background\":\"#332211\",\"layers\":[{\"kind\":\"box\",\"id\":\"bar\",\"x\":64,\"y\":90,\"width\":70,\"height\":41,\"color\":\"#fe2137\",\"toX\":153,\"from\":1,\"until\":14}]},{\"id\":\"c\",\"frames\":15,\"background\":\"#202040\",\"layers\":[]}")
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(before.clone(), inserted)), [(0, 15)])
+
+    let deleted = fchg_t_film("{\"id\":\"a\",\"frames\":15,\"background\":\"#202040\",\"layers\":[]},{\"id\":\"c\",\"frames\":15,\"background\":\"#202040\",\"layers\":[]}")
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(before.clone(), deleted)), [(15, 16)])
+}
+
+test "film_changes marks only the edited subrange of a layer" {
+    let before = fchg_t_film("{\"id\":\"scene\",\"frames\":200,\"background\":\"#111111\",\"layers\":[{\"kind\":\"box\",\"id\":\"square\",\"x\":20,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\",\"toX\":210,\"easing\":\"easeInOut\"}]}")
+    let after = fchg_t_film("{\"id\":\"scene\",\"frames\":200,\"background\":\"#111111\",\"layers\":[{\"kind\":\"box\",\"id\":\"left\",\"originId\":\"square\",\"x\":20,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\",\"toX\":210,\"easing\":\"easeInOut\",\"from\":0,\"until\":80,\"motion\":{\"from\":0,\"until\":200}},{\"kind\":\"box\",\"id\":\"mid\",\"originId\":\"square\",\"x\":40,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\",\"toX\":230,\"easing\":\"easeInOut\",\"from\":80,\"until\":130,\"motion\":{\"from\":0,\"until\":200}},{\"kind\":\"box\",\"id\":\"right\",\"originId\":\"square\",\"x\":20,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\",\"toX\":210,\"easing\":\"easeInOut\",\"from\":130,\"until\":200,\"motion\":{\"from\":0,\"until\":200}}]}")
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(before, after)), [(80, 130)])
+}
+
+test "film_changes keeps split clips on the same identity and source timing" {
+    let before = fchg_t_film("{\"id\":\"first\",\"frames\":300,\"background\":\"#330011\",\"video\":{\"src\":\"one.mp4\",\"offset\":10},\"audio\":{\"src\":\"voice.wav\",\"offset\":5},\"fadeIn\":30,\"fadeOut\":30,\"layers\":[{\"kind\":\"box\",\"id\":\"square\",\"x\":20,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\",\"toX\":210,\"easing\":\"easeInOut\"}]},{\"id\":\"second\",\"frames\":120,\"background\":\"#ff0000\",\"video\":{\"src\":\"two.mp4\",\"offset\":8},\"layers\":[]}")
+    let after = std.json.Value.parse("{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"first\",\"frames\":9,\"background\":\"#330011\",\"clip\":{\"id\":\"first\",\"from\":0,\"until\":9},\"video\":{\"src\":\"one.mp4\",\"offset\":10},\"audio\":{\"src\":\"voice.wav\",\"offset\":5},\"fadeIn\":30,\"layers\":[{\"kind\":\"box\",\"id\":\"square\",\"x\":20,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\",\"toX\":210,\"easing\":\"easeInOut\",\"from\":0,\"until\":9,\"motion\":{\"from\":0,\"until\":300}}]},{\"id\":\"first-b\",\"frames\":273,\"background\":\"#330011\",\"clip\":{\"id\":\"first\",\"from\":9,\"until\":282},\"video\":{\"src\":\"one.mp4\",\"offset\":19},\"audio\":{\"src\":\"voice.wav\",\"offset\":14},\"fadeIn\":30,\"fadeInOffset\":9,\"fadeOut\":30,\"fadeOutOffset\":18,\"layers\":[{\"kind\":\"box\",\"id\":\"square\",\"x\":20,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\",\"toX\":210,\"easing\":\"easeInOut\",\"from\":0,\"until\":273,\"motion\":{\"from\":-9,\"until\":291}}]},{\"id\":\"first-c\",\"frames\":18,\"background\":\"#330011\",\"clip\":{\"id\":\"first\",\"from\":282,\"until\":300},\"video\":{\"src\":\"one.mp4\",\"offset\":292},\"audio\":{\"src\":\"voice.wav\",\"offset\":287},\"fadeOut\":30,\"layers\":[{\"kind\":\"box\",\"id\":\"square\",\"x\":20,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\",\"toX\":210,\"easing\":\"easeInOut\",\"from\":0,\"until\":18,\"motion\":{\"from\":-282,\"until\":18}}]},{\"id\":\"second\",\"frames\":120,\"background\":\"#ff0000\",\"video\":{\"src\":\"two.mp4\",\"offset\":8},\"layers\":[]}]}")?
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(before, after)), [])
+}
+
+test "film_changes isolates repeated shot edits and track changes per scene" {
+    let before = std.json.Value.parse("{\"version\":1,\"output\":\"film.mp4\",\"width\":160,\"height\":90,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"s1\",\"frames\":30,\"background\":\"#111111\",\"clip\":{\"id\":\"x\",\"from\":0,\"until\":30},\"layers\":[]},{\"id\":\"s2\",\"frames\":30,\"background\":\"#111111\",\"clip\":{\"id\":\"x\",\"from\":0,\"until\":30},\"layers\":[]}]}")?
+    let boxed = std.json.Value.parse("{\"version\":1,\"output\":\"film.mp4\",\"width\":160,\"height\":90,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"s1\",\"frames\":30,\"background\":\"#111111\",\"clip\":{\"id\":\"x\",\"from\":0,\"until\":30},\"layers\":[]},{\"id\":\"s2\",\"frames\":30,\"background\":\"#111111\",\"clip\":{\"id\":\"x\",\"from\":0,\"until\":30},\"layers\":[{\"kind\":\"box\",\"id\":\"box\",\"x\":80,\"y\":45,\"width\":20,\"height\":20,\"color\":\"#ffffff\"}]}]}")?
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(before.clone(), boxed)), [(30, 60)])
+
+    let tracks = fchg_t_film("{\"id\":\"a\",\"frames\":30,\"background\":\"#111111\",\"video\":{\"src\":\"one.mp4\",\"offset\":5},\"layers\":[]},{\"id\":\"b\",\"frames\":30,\"background\":\"#222222\",\"video\":{\"src\":\"two.mp4\",\"offset\":5},\"audio\":{\"src\":\"voice.wav\",\"volume\":1.0},\"layers\":[]}")
+    let changed = fchg_t_film("{\"id\":\"a\",\"frames\":30,\"background\":\"#111111\",\"video\":{\"src\":\"one.mp4\",\"offset\":5},\"layers\":[]},{\"id\":\"b\",\"frames\":30,\"background\":\"#222222\",\"video\":{\"src\":\"two.mp4\",\"offset\":9},\"audio\":{\"src\":\"voice.wav\",\"volume\":0.5},\"layers\":[]}")
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(tracks, changed)), [(30, 60)])
+}
+
+test "film_changes marks only fade and partial visibility intervals" {
+    let plain = fchg_t_film("{\"id\":\"scene\",\"frames\":100,\"background\":\"#141a30\",\"layers\":[]}")
+    let faded = fchg_t_film("{\"id\":\"scene\",\"frames\":100,\"background\":\"#141a30\",\"fadeIn\":20,\"layers\":[]}")
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(plain.clone(), faded)), [(0, 20)])
+    let out_fade = fchg_t_film("{\"id\":\"scene\",\"frames\":100,\"background\":\"#141a30\",\"fadeOut\":20,\"layers\":[]}")
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(plain.clone(), out_fade)), [(80, 100)])
+
+    let visible = fchg_t_film("{\"id\":\"scene\",\"frames\":100,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"box\",\"id\":\"sq\",\"x\":10,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#ffffff\",\"from\":10,\"until\":20}]}")
+    let visible2 = fchg_t_film("{\"id\":\"scene\",\"frames\":100,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"box\",\"id\":\"sq\",\"x\":10,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#ffffff\",\"from\":15,\"until\":30}]}")
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(visible, visible2)), [(10, 15), (20, 30)])
+
+    let hidden = fchg_t_film("{\"id\":\"scene\",\"frames\":100,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"box\",\"id\":\"sq\",\"x\":10,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#ffffff\",\"opacity\":0}]}")
+    let hidden2 = fchg_t_film("{\"id\":\"scene\",\"frames\":100,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"box\",\"id\":\"sq\",\"x\":30,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#ffffff\",\"opacity\":0}]}")
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(hidden, hidden2)), [])
+}
+
+test "film_changes bounds fades to the clip and remaining ramp" {
+    let plain = fchg_t_film(r#"{"id":"a","frames":9,"clip":{"id":"parent","from":0,"until":9},"layers":[]},{"id":"b","frames":40,"layers":[]}"#)
+    let clipped = fchg_t_film(r#"{"id":"a","frames":9,"clip":{"id":"parent","from":0,"until":9},"fadeIn":30,"layers":[]},{"id":"b","frames":40,"layers":[]}"#)
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(plain, clipped)), [(0, 9)])
+
+    let before = fchg_t_film(r#"{"id":"b","frames":40,"clip":{"id":"parent","from":9,"until":49},"fadeIn":15,"fadeInOffset":9,"fadeOut":20,"fadeOutOffset":17,"layers":[]}"#)
+    let after = fchg_t_film(r#"{"id":"b","frames":40,"clip":{"id":"parent","from":9,"until":49},"fadeIn":20,"fadeInOffset":9,"fadeOut":18,"fadeOutOffset":17,"layers":[]}"#)
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(before, after)), [(0, 11), (37, 40)])
+}
+
+test "film_changes_assets scopes same-path music and tracks to their timelines" {
+    let film = std.json.Value.parse(r#"{"version":1,"width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"song.wav"},"scenes":[{"id":"a","frames":9,"audio":{"src":"voice.wav"},"layers":[]},{"id":"b","frames":11,"video":{"src":"film.mp4"},"clipAudio":{"src":"take.mp4"},"layers":[]}]}"#)?
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes_assets(film, film, ["song.wav"])), [(0, 9), (9, 20)])
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes_assets(film, film, ["voice.wav"])), [(0, 9)])
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes_assets(film, film, ["film.mp4"])), [(9, 20)])
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes_assets(film, film, ["take.mp4"])), [(9, 20)])
+}
+
+test "film_changes_assets unions visible image and GLB spans in global frames" {
+    let film = fchg_t_film(r#"{"id":"intro","frames":7,"layers":[]},{"id":"b","frames":30,"layers":[{"kind":"image","id":"logo","src":"logo.png","from":2,"until":10},{"kind":"scene3d","id":"stage","objects":[{"kind":"box"},{"kind":"glb","src":"toy.glb"}],"from":8,"until":15},{"kind":"image","id":"hidden","src":"logo.png","opacity":0},{"kind":"image","id":"repeat","src":"logo.png","from":20,"until":23}]}"#)
+    let changes = film_changes_assets(film, film, ["logo.png", "toy.glb"])
+    assert fchg_t_eq_ranges(fchg_t_ranges(changes), [(9, 22), (27, 30)])
+}
+
+test "film_changes matches shifted static and moving captions" {
+    let before = std.json.Value.parse("{\"version\":1,\"output\":\"Master.mp4\",\"width\":160,\"height\":90,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"scene\",\"frames\":360,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"text\",\"id\":\"title\",\"x\":80,\"y\":45,\"color\":\"#ffffff\",\"size\":29,\"text\":\"A\",\"from\":90,\"until\":180}]}]}")?
+    let after = std.json.Value.parse("{\"version\":1,\"output\":\"Master.mp4\",\"width\":160,\"height\":90,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"scene\",\"frames\":360,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"text\",\"id\":\"title\",\"x\":80,\"y\":45,\"color\":\"#ffffff\",\"size\":29,\"text\":\"A\",\"from\":105,\"until\":195}]}]}")?
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(before, after)), [(90, 105), (180, 195)])
+
+    let moving_before = std.json.Value.parse("{\"version\":1,\"output\":\"Master.mp4\",\"width\":160,\"height\":90,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"scene\",\"frames\":360,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"text\",\"id\":\"title\",\"x\":80,\"y\":45,\"color\":\"#ffffff\",\"size\":29,\"text\":\"A\",\"from\":90,\"until\":180,\"toX\":42}]}]}")?
+    let moving_after = std.json.Value.parse("{\"version\":1,\"output\":\"Master.mp4\",\"width\":160,\"height\":90,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"scene\",\"frames\":360,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"text\",\"id\":\"title\",\"x\":80,\"y\":45,\"color\":\"#ffffff\",\"size\":29,\"text\":\"A\",\"from\":105,\"until\":195,\"toX\":42}]}]}")?
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(moving_before, moving_after)), [(90, 195)])
+
+    let changed_text = std.json.Value.parse("{\"version\":1,\"output\":\"Master.mp4\",\"width\":160,\"height\":90,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"scene\",\"frames\":360,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"text\",\"id\":\"title\",\"x\":80,\"y\":45,\"color\":\"#ffffff\",\"size\":29,\"text\":\"B\",\"from\":90,\"until\":180}]}]}")?
+    let original = std.json.Value.parse("{\"version\":1,\"output\":\"Master.mp4\",\"width\":160,\"height\":90,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"scene\",\"frames\":360,\"background\":\"#141a30\",\"layers\":[{\"kind\":\"text\",\"id\":\"title\",\"x\":80,\"y\":45,\"color\":\"#ffffff\",\"size\":29,\"text\":\"A\",\"from\":90,\"until\":180}]}]}")?
+    assert fchg_t_eq_ranges(fchg_t_ranges(film_changes(original, changed_text)), [(90, 180)])
+}

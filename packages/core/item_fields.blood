@@ -1,0 +1,593 @@
+namespace cutfac.core
+
+// Item inputs and sources helpers shared by item create/update flows.
+// Inputs are resolved against the format's input fields; sources are cleaned without
+// touching the paths or links they name. Everything else in the item is preserved.
+
+const IF_MAX_SOURCES: u64 = 20
+
+priv struct IfField {
+    id: str
+    title: str
+    choices: Vec<str>
+    has_default: bool
+    default: str
+    required: bool
+}
+
+// ---------------------------------------------------------------------------------------------
+// Format input fields (only the parts resolution needs)
+
+/// A scalar that resolves as a string under YAML 1.2 Core Schema, never a plain
+/// number, boolean, or null, and never a collection.
+priv fn if_strict_str(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    try {
+        .Some(meta_as_str_value(doc, node, "format.yaml")?)
+    } catch {
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => .None
+    }
+}
+
+priv fn if_req_str(
+    doc: yaml.Doc,
+    node: yaml.NodeId,
+    key: str,
+    label: str,
+) -> str fails { WorkspaceError } {
+    let .Some(child) = doc.get(node, key) else {
+        fail .InvalidConfig { message: "format.yaml is missing $label" }
+    }
+    let .Some(value) = if_strict_str(doc, child) else {
+        fail .InvalidConfig { message: "format.yaml $label must be a string" }
+    }
+    value
+}
+
+priv fn if_strings(doc: yaml.Doc, node: yaml.NodeId, keys: Vec<str>) -> () fails { WorkspaceError } {
+    for key in keys {
+        if doc.get(node, key) is .Some(_) {
+            let _ = if_req_str(doc, node, key, key)?
+        }
+    }
+}
+
+priv fn if_string_list(doc: yaml.Doc, node: yaml.NodeId, key: str) -> () fails { WorkspaceError } {
+    let .Some(seq) = doc.get(node, key) else { return }
+    let _ = meta_seq_node(doc, seq, "format.yaml $key")?
+    let i: u64 = 0
+    while i < doc.child_count(seq) {
+        if doc.at(seq, i) is .Some(value) {
+            let s = meta_as_str_value(doc, value, "format.yaml $key")?
+            if key == "aspects" && !fl_is_valid_aspect(s) {
+                fail .InvalidConfig { message: "Invalid format aspect" }
+            }
+        }
+        i += 1
+    }
+}
+
+// Decode schema shape separately from spec/readiness (e.g. missing programs).
+// Both listing and creation must use the very same text and scalar types.
+priv fn if_decode_format(raw: str, id: str) -> (FormatSummary, Vec<IfField>) fails { WorkspaceError } {
+    let doc = try {
+        yaml.Doc.parse(raw)?
+    } catch {
+        _ => fail .InvalidConfig { message: "format.yaml is not valid YAML" }
+    }
+    let .Some(root) = doc.doc_root(0) else {
+        fail .InvalidConfig { message: "format.yaml is empty" }
+    }
+    if doc.kind(root) != .Map {
+        fail .InvalidConfig { message: "format.yaml must be a map" }
+    }
+    let title = if_req_str(doc, root, "title", "title")?
+    if_strings(doc, root, ["summary", "description", "render"])?
+    for key in ["references", "aspects", "hookRules", "structure", "checklist", "requires"] {
+        if_string_list(doc, root, key)?
+    }
+    if doc.get(root, "fps") is .Some(fps) {
+        let _ = meta_as_num_value(doc, fps, "format.yaml fps")?
+    }
+    if doc.get(root, "duration") is .Some(duration) {
+        let _ = meta_map_node(doc, duration, "format.yaml duration")?
+        for key in ["min", "max"] {
+            let .Some(child) = doc.get(duration, key) else {
+                fail .InvalidConfig { message: "format.yaml is missing duration.$key" }
+            }
+            let _ = meta_as_num_value(doc, child, "format.yaml duration.$key")?
+        }
+    }
+    if doc.get(root, "requireAudio") is .Some(flag) {
+        if !(meta_scalar_value(doc, flag)? is .Bool { .. }) {
+            fail .InvalidConfig { message: "format.yaml requireAudio must be true or false" }
+        }
+    }
+    if doc.get(root, "metadata") is .Some(metadata) {
+        let _ = meta_map_node(doc, metadata, "format.yaml metadata")?
+    }
+    if doc.get(root, "source") is .Some(source) {
+        let _ = meta_map_node(doc, source, "format.yaml source")?
+        if_strings(doc, source, ["url", "author", "license"])?
+    }
+    if doc.get(root, "skills") is .Some(skills) {
+        let _ = meta_seq_node(doc, skills, "format.yaml skills")?
+        let i: u64 = 0
+        while i < doc.child_count(skills) {
+            if doc.at(skills, i) is .Some(skill) {
+                let _ = meta_map_node(doc, skill, "format.yaml skills[$i]")?
+                let _ = if_req_str(doc, skill, "name", "skills[$i].name")?
+                if_strings(doc, skill, ["source"])?
+            }
+            i += 1
+        }
+    }
+    let description = y_str(doc, root, "description", "")
+    if description.is_empty() { description = y_str(doc, root, "summary", "") }
+    (FormatSummary { id: id.clone(), title, description }, if_parse_inputs(doc, root)?)
+}
+
+priv fn if_parse_inputs(doc: yaml.Doc, root: yaml.NodeId) -> Vec<IfField> fails { WorkspaceError } {
+    let fields: Vec<IfField> = []
+    let .Some(inputs) = doc.get(root, "inputs") else { return fields }
+    if doc.kind(inputs) != .Seq {
+        fail .InvalidConfig { message: "format.yaml inputs must be a list" }
+    }
+    let count = doc.child_count(inputs)
+    let i: u64 = 0
+    while i < count {
+        let .Some(item) = doc.at(inputs, i) else {
+            i += 1
+            continue
+        }
+        let base = "inputs[$i]"
+        if doc.kind(item) != .Map {
+            fail .InvalidConfig { message: "format.yaml $base must be a map" }
+        }
+        let id = if_req_str(doc, item, "id", "$base.id")?
+        let title = if_req_str(doc, item, "title", "$base.title")?
+        if_strings(doc, item, ["description"])?
+
+        let has_default = false
+        let default = ""
+        if doc.get(item, "default") is .Some(def_node) {
+            let .Some(def_value) = if_strict_str(doc, def_node) else {
+                fail .InvalidConfig { message: "format.yaml $base.default must be a string" }
+            }
+            has_default = true
+            default = def_value
+        }
+
+        let required = false
+        if doc.get(item, "required") is .Some(req_node) {
+            match meta_scalar_value(doc, req_node)? {
+                .Bool { value } => { required = value }
+                _ => {
+                    fail .InvalidConfig { message: "format.yaml $base.required must be true or false" }
+                }
+            }
+        }
+
+        let choices: Vec<str> = []
+        if doc.get(item, "choices") is .Some(choices_node) {
+            if doc.kind(choices_node) != .Seq {
+                fail .InvalidConfig { message: "format.yaml $base.choices must be a list" }
+            }
+            let choice_count = doc.child_count(choices_node)
+            let j: u64 = 0
+            while j < choice_count {
+                let .Some(choice) = doc.at(choices_node, j) else {
+                    j += 1
+                    continue
+                }
+                let cbase = "$base.choices[$j]"
+                if doc.kind(choice) != .Map {
+                    fail .InvalidConfig { message: "format.yaml $cbase must be a map" }
+                }
+                let choice_id = if_req_str(doc, choice, "id", "$cbase.id")?
+                let _ = if_req_str(doc, choice, "title", "$cbase.title")?
+                if_strings(doc, choice, ["summary", "preview"])?
+                if_string_list(doc, choice, "files")?
+                choices.push(choice_id)
+                j += 1
+            }
+        }
+
+        fields.push(IfField {
+            id,
+            title,
+            choices,
+            has_default,
+            default,
+            required,
+        })
+        i += 1
+    }
+    fields
+}
+
+/// Load the inputs of the item's format when that format has a readable format.yaml.
+/// Invalid format ids and missing folders mean the format names no inputs.
+priv fn if_load_fields(ws: Workspace, format_id: str) -> Vec<IfField> needs { std.sys.Fs } fails { WorkspaceError } {
+    if format_id.is_empty() || !fl_is_simple_id(format_id) {
+        return []
+    }
+    let formats = ws.config.paths.formats
+    let rel = "$formats/$format_id/format.yaml"
+    let _ = ws.checked_path(rel)?
+    if !(ws.exists(rel)?) {
+        return []
+    }
+    let raw = ws.read_text(rel)?
+    let (_, fields) = if_decode_format(raw, format_id)?
+    fields
+}
+
+// ---------------------------------------------------------------------------------------------
+// Item JSON merging
+
+/// Merge one top-level field through the metadata owner's lossless patch path.
+/// Comments, unknown fields, tags, and nested extras are kept exactly, or the patch
+/// fails without producing a changed document.
+priv fn if_with_json_key(
+    doc: ItemDoc,
+    key: str,
+    value: Option<std.json.Value>,
+) -> ItemDoc fails { WorkspaceError } {
+    patch_item_field_yaml(doc, key, value)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inputs
+
+priv fn if_given_value(given: Vec<(str, str)>, id: str) -> Option<str> {
+    let i: u64 = 0
+    while i < given.len() {
+        if given[i].0 == id {
+            return .Some(given[i].1.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parse the inputs JSON object. `""` and `{}` mean no values were given.
+priv fn if_parse_given(raw: str) -> Vec<(str, str)> fails { WorkspaceError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        _ => fail .InvalidConfig { message: "inputs must be a JSON object" }
+    }
+    let out: Vec<(str, str)> = []
+    match value {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i].clone()
+                let v = std.buf.view_of(values)[i]
+                let .Some(s) = v.as_str() else {
+                    fail .InvalidConfig { message: "inputs must map input ids to strings" }
+                }
+                out.push((k, s.clone()))
+                i += 1
+            }
+        }
+        _ => fail .InvalidConfig { message: "inputs must be a JSON object" },
+    }
+    out
+}
+
+/// Resolve the item's format inputs and merge them into the item, keeping everything else.
+/// `inputs_json` is a JSON object by input id; blank values fall back to the field's default.
+pub fn with_item_inputs(
+    ws: Workspace,
+    doc: ItemDoc,
+    inputs_json: str,
+) -> ItemDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    let given = if_parse_given(inputs_json)?
+    let format_id = doc.format.clone()
+
+    if format_id.is_empty() {
+        if given.len() > 0 {
+            fail .InvalidConfig { message: "Inputs belong to a format; pick one first" }
+        }
+        return if_with_json_key(doc, "inputs", .None)?
+    }
+
+    let fields = if_load_fields(ws, format_id)?
+    let unknown: Vec<str> = []
+    let i: u64 = 0
+    while i < given.len() {
+        let id = given[i].0.clone()
+        let known = false
+        let j: u64 = 0
+        while j < fields.len() {
+            if fields[j].id == id {
+                known = true
+                break
+            }
+            j += 1
+        }
+        if !known {
+            unknown.push(id)
+        }
+        i += 1
+    }
+    if unknown.len() > 0 {
+        let names: Vec<str> = []
+        let k: u64 = 0
+        while k < fields.len() {
+            names.push(fields[k].id.clone())
+            k += 1
+        }
+        let known_names = if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+        fail .InvalidConfig {
+            message: "Format $format_id has no input ${std.text.join(unknown, ", ")} (its inputs: $known_names)",
+        }
+    }
+
+    let resolved: Vec<(str, str)> = []
+    let f: u64 = 0
+    while f < fields.len() {
+        let field = fields[f].clone()
+        let value: Option<str> = match if_given_value(given, field.id) {
+            .Some(raw) => {
+                let trimmed = raw.trim()
+                if !trimmed.is_empty() {
+                    .Some(trimmed.clone())
+                } else if field.has_default {
+                    .Some(field.default.clone())
+                } else {
+                    .None
+                }
+            }
+            .None => {
+                if field.has_default {
+                    .Some(field.default.clone())
+                } else {
+                    .None
+                }
+            }
+        }
+        match value {
+            .None => {
+                if field.required {
+                    fail .InvalidConfig {
+                        message: "Format $format_id needs ${field.title} (${field.id})",
+                    }
+                }
+            }
+            .Some(chosen) => {
+                if field.choices.len() > 0 {
+                    let allowed = false
+                    let c: u64 = 0
+                    while c < field.choices.len() {
+                        if field.choices[c] == chosen {
+                            allowed = true
+                            break
+                        }
+                        c += 1
+                    }
+                    if !allowed {
+                        fail .InvalidConfig {
+                            message: "${field.title} (${field.id}) must be one of ${std.text.join(field.choices, ", ")}",
+                        }
+                    }
+                }
+                resolved.push((field.id.clone(), chosen.clone()))
+            }
+        }
+        f += 1
+    }
+
+    if resolved.is_empty() {
+        return if_with_json_key(doc, "inputs", .None)?
+    }
+
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let r: u64 = 0
+    while r < resolved.len() {
+        std.buf.push(mut keys, resolved[r].0.clone())
+        std.buf.push(mut values, pj_str(resolved[r].1))
+        r += 1
+    }
+    let inputs_value = std.json.Value.Object { keys, values }
+    if_with_json_key(doc, "inputs", .Some(inputs_value))?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sources
+
+/// A normalized path. Handles `.` and `..` lexically without touching the filesystem.
+/// Relative paths keep leading `..` segments; absolute paths stay anchored at `/`.
+priv fn if_norm_path(raw: str) -> str {
+    let absolute = raw.starts_with("/")
+    let parts = raw.split("/")
+    let segs: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg != "" && seg != "." {
+            if seg == ".." {
+                if !segs.is_empty() && segs[segs.len() - 1] != ".." {
+                    let _dropped = segs.pop() ?? ""
+                } else if !absolute {
+                    segs.push(seg)
+                }
+            } else {
+                segs.push(seg)
+            }
+        }
+        i += 1
+    }
+    let joined = std.text.join(segs, "/")
+    if absolute { "/$joined" } else { joined }
+}
+
+/// Clean one source path: paths inside the lexical workspace root stay relative, outside
+/// paths stay absolute. An empty/relative root such as "." never turns an outside absolute
+/// path into a workspace-relative one.
+priv fn if_clean_path(ws: Workspace, text: str) -> str fails { WorkspaceError } {
+    let given = text.trim()
+    if given.is_empty() {
+        fail .InvalidConfig { message: "A source needs a path or a link" }
+    }
+    if given == "~" || given.starts_with("~/") {
+        fail .InvalidConfig { message: "Write the full path instead of $given" }
+    }
+    let root = if_norm_path(ws.root)
+    let full = if given.starts_with("/") {
+        if_norm_path(given)
+    } else if root.is_empty() {
+        if_norm_path(given)
+    } else {
+        if_norm_path("$root/$given")
+    }
+    if !root.is_empty() {
+        if full == root {
+            return "."
+        }
+        let prefix = if root == "/" { "/" } else { "$root/" }
+        if full.starts_with(prefix) {
+            let rel = full[prefix.len()..].clone()
+            if rel.is_empty() {
+                return "."
+            }
+            return rel
+        }
+    }
+    full
+}
+
+/// URL fragments can hold a query-like part (`#?token=...`); drop one leading `?` from
+/// the fragment so the shared secret checker sees the same parameter names.
+priv fn if_fragment_as_query(href: str) -> str {
+    let n = href.len()
+    let hash: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if href.byte(i) == 35 {
+            hash = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(at) = hash else { return href.clone() }
+    let q = at + 1
+    if q < n && href.byte(q) == 63 {
+        let tail = q + 1
+        return "${href[0..q]}${href[tail..n]}"
+    }
+    href.clone()
+}
+
+/// Clean one http(s) source link and return its canonical form.
+priv fn if_clean_url(text: str) -> str fails { WorkspaceError } {
+    let given = text.trim()
+    let parsed = try {
+        std.url.parse(given)?
+    } catch {
+        _ => fail .InvalidConfig { message: "A source link must start with http(s)://" }
+    }
+    let href = parsed.href()
+    if !href.starts_with("http://") && !href.starts_with("https://") {
+        fail .InvalidConfig { message: "A source link must start with http(s)://" }
+    }
+    let fragment_norm = if_fragment_as_query(href)
+    if fl_carries_secret(href) || fl_carries_secret(fragment_norm) {
+        fail .InvalidConfig { message: "That link carries a login or token; use one without it" }
+    }
+    href
+}
+
+/// Read one source entry as ("url" | "path", text). Failures never echo the given value.
+priv fn if_source_entry(item: std.json.Value) -> (str, str) fails { WorkspaceError } {
+    let has_url = pj_has(item, "url")
+    let has_path = pj_has(item, "path")
+    if has_url == has_path {
+        fail .InvalidConfig { message: "A source must be a path or a link" }
+    }
+    if has_url {
+        match pj_get_str(item, "url") {
+            .Some(url) => ("url", url)
+            .None => fail .InvalidConfig { message: "A source link must be text" }
+        }
+    } else {
+        match pj_get_str(item, "path") {
+            .Some(path) => ("path", path)
+            .None => fail .InvalidConfig { message: "A source path must be text" }
+        }
+    }
+}
+
+/// Clean, dedupe, and merge the item's sources list, keeping everything else.
+/// `sources_json` is a JSON list of `{"path": ...}` or `{"url": ...}`; `""` keeps the item as is.
+pub fn with_item_sources(
+    ws: Workspace,
+    doc: ItemDoc,
+    sources_json: str,
+) -> ItemDoc fails { WorkspaceError } {
+    let trimmed = sources_json.trim()
+    if trimmed.is_empty() {
+        return doc.clone()
+    }
+    let value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        _ => fail .InvalidConfig { message: "sources must be a JSON list" }
+    }
+    let .List { items } = value else {
+        fail .InvalidConfig { message: "sources must be a JSON list" }
+    }
+    let entries: Vec<(str, str)> = []
+    let n = std.buf.len(items)
+    let i: u64 = 0
+    while i < n {
+        let entry = std.buf.view_of(items)[i].clone()
+        let (kind, text) = if_source_entry(entry)?
+        let cleaned = if kind == "url" {
+            if_clean_url(text)?
+        } else {
+            if_clean_path(ws, text)?
+        }
+        entries.push((kind, cleaned))
+        i += 1
+    }
+
+    let unique: Vec<(str, str)> = []
+    let e: u64 = 0
+    while e < entries.len() {
+        let kind = entries[e].0.clone()
+        let cleaned = entries[e].1.clone()
+        let seen = false
+        let u: u64 = 0
+        while u < unique.len() {
+            if unique[u].1 == cleaned {
+                seen = true
+                break
+            }
+            u += 1
+        }
+        if !seen {
+            unique.push((kind, cleaned))
+        }
+        e += 1
+    }
+    if unique.len() > IF_MAX_SOURCES {
+        fail .InvalidConfig { message: "An item can point at up to $IF_MAX_SOURCES sources" }
+    }
+
+    let list: Vec<std.json.Value> = []
+    let k: u64 = 0
+    while k < unique.len() {
+        list.push(pj_obj1(unique[k].0.clone(), pj_str(unique[k].1)))
+        k += 1
+    }
+    if_with_json_key(doc, "sources", .Some(pj_list(list)))?
+}

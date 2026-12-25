@@ -1,0 +1,989 @@
+namespace cutfac.ui
+
+// Focused chat fixtures. They exercise durable workspace files and the real run store through
+// cutfac.core and never start a real agent process: runs are queued/claimed/canceled/recorded
+// directly, and an explicit inert runner is used only with the guarded chat pump.
+
+priv fn chat_test_workspace() -> (cutfac.core.Workspace, str) needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/chat-studio", "Chat Studio", "claude")?
+    let ws = cutfac.core.open_workspace("/chat-studio")?
+    let (id, _) = cutfac.core.create_item(ws, "Launch Teaser", "reel", "3-second hook", "")?
+    ws.write_text("items/$id/clip.mp4", "baseline-media")?
+    (ws, id)
+}
+
+priv fn chat_test_find_feedback(doc: cutfac.core.ItemDoc, fid: str) -> Option<cutfac.core.Feedback> {
+    let i: u64 = 0u64
+    while i < doc.feedback.len() {
+        if doc.feedback[i].id == fid {
+            return .Some(doc.feedback[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn chat_test_find_run(runs: Vec<cutfac.core.AgentRun>, rid: str) -> Option<cutfac.core.AgentRun> {
+    let i: u64 = 0u64
+    while i < runs.len() {
+        if runs[i].id == rid {
+            return .Some(runs[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn chat_test_draw_wide(s: StudioState, mut v: ui.View<StudioMsg>) {
+    v.col("chat-test-root", ui.Box { w: .Fixed { pt: 380.0 }, h: .Fixed { pt: 560.0 } }, |mut v| {
+        draw_chat(s, mut v, 380.0, 560.0)
+    })
+}
+
+priv fn chat_test_draw_small(s: StudioState, mut v: ui.View<StudioMsg>) {
+    v.col("chat-test-root", ui.Box { w: .Fixed { pt: 190.0 }, h: .Fixed { pt: 130.0 } }, |mut v| {
+        draw_chat(s, mut v, 190.0, 130.0)
+    })
+}
+
+// Capture the actual hit-test result without dispatching any desktop action.
+priv fn chat_test_click(mut scene: ui.Scene<StudioMsg>, s: StudioState, key: ui.Id) -> StudioMsg {
+    let rect = scene.rect_of(key) ?? ui.Rect.zero()
+    assert rect.w > 0.0 && rect.h > 0.0 && rect.x >= 0.0 && rect.y >= 0.0
+    assert rect.right() <= 190.0 && rect.bottom() <= 130.0
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    let sent: Option<StudioMsg> = .None
+    for event in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+        scene.input_with(mut sent, event, |_, mut v| { chat_test_draw_small(s, mut v) }, |mut out, move msg, move cmds| {
+            assert out.is_none()
+            out = .Some(move msg)
+            move cmds
+        })
+    }
+    let .Some(action) = sent else { assert false; return .Quit }
+    action
+}
+
+test "compact editor exposes explicit dictation and submits four takes through the selected agent" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            let scene = ui.Scene.open<StudioMsg>(256, 190.0, 130.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            let composer = ui.key("chat-test-root").child("chat-root").child("chat-composer")
+            let dictate = composer.child("chat-input").child("chat-dictate")
+            let options = composer.child("chat-options")
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_small)
+            assert scene.rect_of(dictate).is_none()
+            s.platform.profile.dir = "/chat-test-profile"
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_small)
+            let menu = chat_test_click(mut scene, s, dictate)
+            assert menu is .Menu(action) && action == "dictate"
+            for key in ["chat-agent", "chat-variants", "chat-variants", "chat-variants"] {
+                scene.invalidate()
+                let _ = scene.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_small)
+                let .Chat(msg) = chat_test_click(mut scene, s, options.child(key)) else { assert false; return }
+                on_chat(ws, mut s, move msg)
+            }
+            on_chat(ws, mut s, .Draft("Try different openings"))
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_small)
+            let .Chat(send) = chat_test_click(mut scene, s, composer.child("chat-actions-1").child("chat-primary")) else {
+                assert false
+                return
+            }
+            on_chat(ws, mut s, move send)
+            let doc = cutfac.core.get_item(ws, id)?
+            assert doc.feedback.len() == 1 && doc.feedback[0].variants_wanted == 4
+            let .Some(job) = cutfac.core.claim_authorized_run(ws, s.chat.authorized_runs)? else { assert false; return }
+            assert job.run.feedback == doc.feedback[0].id && job.input.agent is .Codex
+            assert job.input.prompt.contains("4 versions") && job.input.prompt.contains("save_variant")
+        }
+    }
+}
+
+test "slash feedback opens review without creating an edit, steering, answering or resuming a saved command" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.platform.profile.dir = "/chat-test-profile"
+            s.platform.profile.workspace = ws.root.clone()
+            on_chat(ws, mut s, .Draft("/feedback"))
+            on_chat(ws, mut s, .Send)
+            assert s.platform.open && !s.chat.active
+            assert s.platform.section is .Feedback && s.platform.feedback.message.is_empty()
+            assert s.platform.feedback.via == "slash" && !s.platform.feedback.logs
+            assert s.platform.confirm.is_empty() && s.platform.queued.is_empty()
+            close_platform(mut s)
+            assert s.chat.draft == "/feedback" && cutfac.core.load_chat_draft(ws, id)? == "/feedback"
+            assert cutfac.core.get_item(ws, id)?.feedback.is_empty()
+            // A prefix alone does not make a command. Bind an actual running
+            // request so the default Enter route would otherwise steer it.
+            on_chat(ws, mut s, .Draft("/feedback-loop title"))
+            on_chat(ws, mut s, .Send)
+            let .Some(job) = cutfac.core.claim_authorized_run(ws, s.chat.authorized_runs)? else { assert false; return }
+            let rid = job.run.id.clone()
+            on_chat(ws, mut s, .Refresh)
+            s.platform.profile.follow_up = "steer"
+            on_chat(ws, mut s, .Draft("  /feedback   편집기 개선  "))
+            for msg in [ChatMsg.Send, ChatMsg.Alternate, ChatMsg.Steer, ChatMsg.Queue, ChatMsg.Note] {
+                on_chat(ws, mut s, msg.clone())
+                assert s.platform.open
+                assert s.platform.feedback.message == "편집기 개선" && !s.platform.feedback.logs
+                assert s.platform.confirm.is_empty() && s.platform.queued.is_empty()
+                close_platform(mut s)
+                assert s.chat.draft == "  /feedback   편집기 개선  "
+            }
+            cutfac.core.record_run_event(ws, id, rid, "question", "Choose a style", "q")?
+            on_chat(ws, mut s, .Refresh)
+            on_chat(ws, mut s, .Answer("/feedback\tquestion panel"))
+            on_chat(ws, mut s, .AnswerSend)
+            assert s.platform.open && s.chat.answer_draft == "/feedback\tquestion panel"
+            assert s.platform.feedback.message == "question panel"
+            close_platform(mut s)
+            assert cutfac.core.take_actions(ws, id, rid)?.is_empty()
+            assert cutfac.core.get_item(ws, id)?.feedback.len() == 1
+            assert cutfac.core.run_history(ws, id)?.len() == 1
+            cutfac.core.record_run_event(ws, id, rid, "done", "complete", "")?
+            on_chat(ws, mut s, .Refresh)
+            on_chat(ws, mut s, .Draft("New opening"))
+            on_chat(ws, mut s, .Send)
+            let pending = s.chat.run_id.clone()
+            cutfac.core.reword_run(ws, id, pending, "/feedback changed elsewhere")?
+            let runner = cutfac.core.agent_runner("cutfac")
+            defer cutfac.core.close_runner(ws, move runner)
+            let _ = pump_chat(ws, mut s, mut runner)
+            assert cutfac.core.run_history(ws, id)?[1].status == "queued" && !s.chat.active
+            on_chat(ws, mut s, .Continue)
+            assert s.platform.open && s.platform.feedback.message == "changed elsewhere"
+            close_platform(mut s)
+            cutfac.core.cancel_run(ws, id, pending)?
+            on_chat(ws, mut s, .Draft("Keep this draft separate"))
+            // A request saved by an older build must not escape via Run or Continue.
+            let legacy = cutfac.core.request_edit(ws, id, cutfac.core.EditRequest { body: "/feedback older draft" })?
+            on_chat(ws, mut s, .Refresh)
+            on_chat(ws, mut s, .Run(legacy.id.clone()))
+            assert s.platform.open && cutfac.core.run_history(ws, id)?.len() == 2
+            assert s.platform.feedback.message == "older draft"
+            close_platform(mut s)
+            let _ = cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+                item: id.clone(), feedback: legacy.id.clone(), agent: .Claude
+                prompt: cutfac.core.edit_prompt(ws, id, legacy.id)?
+            })?
+            on_chat(ws, mut s, .Refresh)
+            on_chat(ws, mut s, .Continue)
+            assert s.platform.open && s.platform.feedback.message == "older draft"
+            assert s.chat.authorized_runs.is_empty()
+            assert cutfac.core.load_chat_draft(ws, id)? == "Keep this draft separate"
+        }
+    }
+}
+
+test "chat draft persists per item + created and never overwrites a newer disk draft" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            assert !s.chat.active
+            on_chat(ws, mut s, .Draft("keep this draft"))
+            assert s.chat.draft == "keep this draft"
+            let saved = cutfac.core.load_chat_draft(ws, id)?
+            assert saved == "keep this draft"
+            assert append_dictation(ws, mut s, "  한 문장  ")
+            assert cutfac.core.load_chat_draft(ws, id)? == "keep this draft 한 문장"
+            assert replace_chat_draft(ws, mut s, "keep this draft 한 문장", "keep this draft 한 문장.")
+            assert !replace_chat_draft(ws, mut s, "keep this draft 한 문장", "outdated correction")
+            assert cutfac.core.load_chat_draft(ws, id)? == "keep this draft 한 문장."
+            assert replace_chat_draft(ws, mut s, "keep this draft 한 문장.", "keep this draft 한 문장")
+            refresh_studio(ws, mut s, id.clone())
+            assert s.chat.draft == "keep this draft 한 문장"
+            assert !s.chat.active
+
+            // Another window writes a newer draft; the local editor must not overwrite it.
+            let _ = cutfac.core.save_chat_draft(ws, id.clone(), "from another window")?
+            // Even an identical suggestion must not grant Undo over another window's write.
+            assert !replace_chat_draft(ws, mut s, "keep this draft 한 문장", "from another window")
+            assert !append_dictation(ws, mut s, "do not append")
+            assert s.chat.draft == "keep this draft 한 문장"
+            on_chat(ws, mut s, .Draft("local unsaved text"))
+            assert s.chat.draft == "local unsaved text"
+            assert s.chat.draft_conflict
+            assert !s.chat.error.is_empty()
+            let disk_kept = cutfac.core.load_chat_draft(ws, id)?
+            assert disk_kept == "from another window"
+            on_chat(ws, mut s, .Send)
+            assert cutfac.core.get_item(ws, id)?.feedback.is_empty()
+            assert cutfac.core.load_chat_draft(ws, id)? == "from another window"
+            on_chat(ws, mut s, .ReloadDraft)
+            assert s.chat.draft == "from another window"
+            assert !s.chat.draft_conflict
+            cutfac.core.save_chat_draft(ws, id, "")?
+            on_chat(ws, mut s, .Draft("must not resurrect a deleted draft"))
+            assert s.chat.draft_conflict
+            assert cutfac.core.load_chat_draft(ws, id)?.is_empty()
+            on_chat(ws, mut s, .ReloadDraft)
+            on_chat(ws, mut s, .Draft("saved after reload"))
+            let disk_after = cutfac.core.load_chat_draft(ws, id)?
+            assert disk_after == "saved after reload"
+
+            // Drafts are kept per item identity, not carried across a selection change.
+            let created = s.chat.target_created.clone()
+            let (second_id, _) = cutfac.core.create_item(ws, "Second Clip", "short", "Hook", "")?
+            refresh_studio(ws, mut s, second_id.clone())
+            assert s.selected_id() == second_id
+            assert s.chat.draft.is_empty()
+            on_chat(ws, mut s, .Draft("for the second item"))
+            on_chat(ws, mut s, .DraftFor(id.clone(), created.clone(), "delayed text"))
+            on_chat(ws, mut s, .SubmitFor(id.clone(), created.clone(), "", "send"))
+            assert cutfac.core.get_item(ws, second_id)?.feedback.is_empty()
+            assert cutfac.core.load_chat_draft(ws, second_id)? == "for the second item"
+            refresh_studio(ws, mut s, id.clone())
+            assert s.chat.draft == "saved after reload"
+
+            let fresh = build_initial_state(ws)
+            refresh_studio(ws, mut fresh, id.clone())
+            assert fresh.chat.draft == "saved after reload"
+            assert !fresh.chat.active
+            assert cutfac.core.run_history(ws, id)?.is_empty()
+        }
+    }
+}
+
+test "chat Note saves selection-linked feedback disk-side without starting an agent run" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let created = cutfac.core.get_item(ws, id)?.created.clone()
+            let plan = "{\"version\":1,\"created\":\"$created\",\"revision\":7,\"versions\":[],\"drafts\":[],\"cuts\":[{\"id\":\"cut-1\",\"line\":\"Intro\",\"visual\":\"Title\",\"seconds\":2}],\"canvas\":{\"items\":[{\"id\":\"note-2\",\"kind\":\"note\",\"x\":10,\"y\":12,\"text\":\"Hook\"}]}}"
+            ws.write_text(cutfac.core.planning_file_rel(ws, id), plan)?
+            let s = build_initial_state(ws)
+            assert s.selected_id() == id
+            assert s.media == "clip.mp4"
+            assert !s.chat.active
+
+            // Storyboard selection: original item ids + planning revision are carried in the
+            // persisted prompt; unrelated video range/region/media are not attached.
+            s.active_tab = .Storyboard
+            s.chat.draft = "Tighten the hook"
+            s.range_start = 1.0
+            s.range_end = 2.5
+            s.r#region = .Some(cutfac.core.Region { x: 0.1, y: 0.2, w: 0.3, h: 0.4, at: 1.5 })
+            s.story.selection = ["cut-1", "note-2"]
+            let token = s.story.plan_revision.clone()
+            assert !token.is_empty()
+            s.chat.variants_wanted = 2u64
+            on_chat(ws, mut s, .Note)
+
+            let doc = cutfac.core.get_item(ws, id.clone())?
+            assert doc.feedback.len() == 1u64
+            let fb = doc.feedback[0].clone()
+            assert fb.body.contains("Tighten the hook")
+            assert fb.body.contains("cut-1")
+            assert fb.body.contains("note-2")
+            assert fb.body.contains(token)
+            assert fb.media.is_empty()
+            assert fb.timecode < 0.0
+            assert fb.end < 0.0
+            assert fb.r#region.is_none()
+            assert fb.variants_wanted == 2u64
+            assert !fb.request_key.is_empty()
+            assert fb.status == "open"
+            assert s.chat.selected_feedback == fb.id
+            assert s.chat.draft.is_empty()
+            assert cutfac.core.run_history(ws, id.clone())?.is_empty()
+            assert !s.chat.active
+
+            // An external change before refresh invalidates both Note and Send.
+            s.chat.draft = "Keep this prompt"
+            ws.write_text(cutfac.core.planning_file_rel(ws, id), plan.replace("Intro", "New intro"))?
+            on_chat(ws, mut s, .Note)
+            assert s.chat.draft == "Keep this prompt"
+            assert !s.chat.error.is_empty()
+            assert cutfac.core.get_item(ws, id.clone())?.feedback.len() == 1u64
+            on_chat(ws, mut s, .Send)
+            assert s.chat.draft == "Keep this prompt"
+            assert cutfac.core.get_item(ws, id.clone())?.feedback.len() == 1u64
+            assert cutfac.core.run_history(ws, id.clone())?.is_empty()
+
+            // Video range AND box are preserved together; in-only range normalizes to a point.
+            s.active_tab = .Editor
+            s.chat.draft = "Box this corner"
+            s.range_start = 1.0
+            s.range_end = 2.5
+            s.r#region = .Some(cutfac.core.Region { x: 0.1, y: 0.2, w: 0.3, h: 0.4, at: 1.5 })
+            on_chat(ws, mut s, .Note)
+            let doc2 = cutfac.core.get_item(ws, id.clone())?
+            assert doc2.feedback.len() == 2u64
+            let fb2 = doc2.feedback[1].clone()
+            assert fb2.body == "Box this corner"
+            assert fb2.media == "clip.mp4"
+            assert fb2.timecode >= 0.99 && fb2.timecode <= 1.01
+            assert fb2.end >= 2.49 && fb2.end <= 2.51
+            let .Some(reg) = fb2.r#region else {
+                assert false
+                return
+            }
+            assert reg.x >= 0.099 && reg.x <= 0.101
+            assert reg.at >= 1.49 && reg.at <= 1.51
+
+            s.chat.draft = "In-only point"
+            s.range_start = 0.75
+            s.range_end = -1.0
+            s.r#region = .None
+            on_chat(ws, mut s, .Note)
+            let doc3 = cutfac.core.get_item(ws, id.clone())?
+            assert doc3.feedback.len() == 3u64
+            let fb3 = doc3.feedback[2].clone()
+            assert fb3.timecode >= 0.74 && fb3.timecode <= 0.76
+            assert fb3.end < 0.0
+            assert fb3.r#region.is_none()
+
+            // A selected reference is attached instead of becoming an unsupported media target.
+            ws.write_text("items/$id/references/ref.mp4", "reference-bytes")?
+            s.media = "references/ref.mp4"
+            s.range_start = -1.0
+            s.range_end = -1.0
+            s.chat.draft = "Use this reference"
+            on_chat(ws, mut s, .Note)
+            let doc4 = cutfac.core.get_item(ws, id.clone())?
+            assert doc4.feedback.len() == 4u64
+            let fb4 = doc4.feedback[3].clone()
+            assert fb4.body == "Use this reference"
+            assert fb4.media.is_empty()
+            assert s.chat.error.is_empty()
+
+            // Unsupported/missing media target fails before charging and keeps the draft.
+            s.chat.draft = "Unsupported target keeps me"
+            s.media = "nested/not-a-target.mp4"
+            on_chat(ws, mut s, .Note)
+            assert s.chat.draft == "Unsupported target keeps me"
+            assert !s.chat.error.is_empty()
+            assert cutfac.core.get_item(ws, id.clone())?.feedback.len() == 4u64
+
+            assert cutfac.core.run_history(ws, id)?.is_empty()
+            assert !s.chat.active
+        }
+    }
+}
+
+test "chat Send queues a real run; edits keep target id; steer/queue/stop/continue follow run store lifecycle" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            on_chat(ws, mut s, .Draft("Add punchier captions"))
+            s.range_start = 0.5
+            s.range_end = 1.5
+            on_chat(ws, mut s, .Send)
+
+            assert s.chat.active
+            assert !s.chat.running
+            let first_fb = s.chat.run_feedback.clone()
+            let first_run = s.chat.run_id.clone()
+            let first_item = s.chat.run_item.clone()
+            assert first_item == id
+            assert !first_fb.is_empty()
+            assert !first_run.is_empty()
+            assert s.chat.authorized_runs.len() == 1u64
+            assert s.chat.authorized_runs[0] == first_run
+
+            let doc1 = cutfac.core.get_item(ws, id.clone())?
+            assert doc1.feedback.len() == 1u64
+            assert doc1.feedback[0].id == first_fb
+            assert doc1.feedback[0].body == "Add punchier captions"
+            assert doc1.feedback[0].media == "clip.mp4"
+            assert doc1.feedback[0].timecode >= 0.49 && doc1.feedback[0].timecode <= 0.51
+            assert doc1.feedback[0].end >= 1.49 && doc1.feedback[0].end <= 1.51
+            assert !doc1.feedback[0].request_key.is_empty()
+
+            let runs1 = cutfac.core.run_history(ws, id.clone())?
+            assert runs1.len() == 1u64
+            assert runs1[0].id == first_run
+            assert runs1[0].item == id
+            assert runs1[0].feedback == first_fb
+            assert runs1[0].agent == "claude"
+            assert runs1[0].status == "queued"
+            assert s.chat.draft.is_empty()
+            let draft_cleared = cutfac.core.load_chat_draft(ws, id)?
+            assert draft_cleared.is_empty()
+
+            // Claim the queued run in the real run store (claim_run never spawns a process).
+            let .Some(job1) = cutfac.core.claim_run(ws)? else {
+                assert false
+                return
+            }
+            assert job1.run.id == first_run
+            on_chat(ws, mut s, .Refresh)
+            assert s.chat.run_status == "running"
+
+            // Editing the draft and selection while a run is bound must not change its target id.
+            on_chat(ws, mut s, .Draft("Second request queued behind"))
+            s.media = "clip.mp4"
+            s.range_start = -1.0
+            s.range_end = -1.0
+            s.r#region = .Some(cutfac.core.Region { x: 0.0, y: 0.0, w: 0.5, h: 0.5, at: 0.5 })
+            assert s.chat.run_feedback == first_fb
+            assert s.chat.run_id == first_run
+            assert s.chat.run_item == first_item
+
+            on_chat(ws, mut s, .Queue)
+            assert s.chat.run_feedback == first_fb
+            assert s.chat.run_id == first_run
+            assert s.chat.run_item == first_item
+            let doc2 = cutfac.core.get_item(ws, id.clone())?
+            assert doc2.feedback.len() == 2u64
+            assert doc2.feedback[1].body == "Second request queued behind"
+            let runs2 = cutfac.core.run_history(ws, id.clone())?
+            assert runs2.len() == 2u64
+            assert runs2[1].feedback == doc2.feedback[1].id
+            assert runs2[1].id != first_run
+            let second_run = runs2[1].id.clone()
+
+            // follow_up=queue makes Enter/Send queue another request instead of steering.
+            s.platform.profile.follow_up = "queue"
+            on_chat(ws, mut s, .Draft("Third request queued"))
+            on_chat(ws, mut s, .Send)
+            let doc3 = cutfac.core.get_item(ws, id.clone())?
+            assert doc3.feedback.len() == 3u64
+            let runs3 = cutfac.core.run_history(ws, id.clone())?
+            assert runs3.len() == 3u64
+            assert s.chat.run_id == first_run
+            assert s.chat.run_feedback == first_fb
+            assert s.chat.draft.is_empty()
+
+            // follow_up=steer routes Enter/Send to steer_run while the real run owner is active.
+            s.platform.profile.follow_up = "steer"
+            on_chat(ws, mut s, .Draft("Steer the first run"))
+            on_chat(ws, mut s, .Send)
+            let doc4 = cutfac.core.get_item(ws, id.clone())?
+            assert doc4.feedback.len() == 3u64
+            let runs4 = cutfac.core.run_history(ws, id.clone())?
+            assert runs4.len() == 3u64
+            assert s.chat.run_id == first_run
+            assert s.chat.run_feedback == first_fb
+            assert s.chat.draft.is_empty()
+            assert s.chat.error.is_empty()
+            let actions = cutfac.core.take_actions(ws, id.clone(), first_run.clone())?
+            let has_steer = false
+            let ai: u64 = 0u64
+            while ai < actions.len() {
+                if actions[ai].kind == "steer" && actions[ai].text == "Steer the first run" {
+                    has_steer = true
+                }
+                ai += 1u64
+            }
+            assert has_steer
+
+            // Stopping the active run cancels it in the run store and pauses its queue.
+            on_chat(ws, mut s, .Stop)
+            let runs5 = cutfac.core.run_history(ws, id.clone())?
+            let .Some(first_after_stop) = chat_test_find_run(runs5, first_run.clone()) else {
+                assert false
+                return
+            }
+            assert first_after_stop.status == "stopped"
+            assert !s.chat.running
+            assert s.chat.active
+            assert s.chat.paused
+            assert s.chat.authorized_runs.is_empty()
+            // The pump acknowledges the cancel by recording the terminal stopped event.
+            let _ = cutfac.core.record_run_event(ws, id.clone(), first_run.clone(), "stopped", "", "")?
+            on_chat(ws, mut s, .Refresh)
+            assert s.chat.can_continue
+            on_chat(ws, mut s, .Draft("Added while paused"))
+            on_chat(ws, mut s, .Send)
+            assert s.chat.paused
+            assert !s.chat.running
+            assert s.chat.queued == 3u64
+            assert s.chat.authorized_runs.is_empty()
+            assert cutfac.core.claim_run(ws)?.is_none()
+            // Explicit Continue resumes the paused queue and authorizes its queued runs.
+            on_chat(ws, mut s, .Continue)
+            assert s.chat.active
+            let .Some(job2) = cutfac.core.claim_run(ws)? else {
+                assert false
+                return
+            }
+            assert job2.run.id == second_run
+        }
+    }
+}
+
+test "chat approvals queue once until ack with full text and steer/cancel follow the active run" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            on_chat(ws, mut s, .Draft("Build a caption pass"))
+            on_chat(ws, mut s, .Send)
+            let first_fb = s.chat.run_feedback.clone()
+            let first_run = s.chat.run_id.clone()
+            let .Some(job1) = cutfac.core.claim_run(ws)? else {
+                assert false
+                return
+            }
+            assert job1.run.id == first_run
+            on_chat(ws, mut s, .Refresh)
+            assert s.chat.run_status == "running"
+
+            // Full pending text longer than the old display caps is kept intact.
+            let long = ""
+            let i: u64 = 0u64
+            while i < 40u64 {
+                long = "$long approval-detail-$i;"
+                i += 1u64
+            }
+            long = "$long END"
+            let _ = cutfac.core.record_run_event(ws, id.clone(), first_run.clone(), "approval", long.clone(), "req-a")?
+            on_chat(ws, mut s, .Refresh)
+            assert s.chat.pending_id == "req-a"
+            assert s.chat.pending_run == first_run
+            assert s.chat.pending_kind == "approval"
+            assert s.chat.pending_text == long
+            assert s.chat.pending_text.contains("END")
+            assert s.chat.pending_text.len() > 400u64
+            assert s.chat.pending_answered_key.is_empty()
+
+            on_chat(ws, mut s, .PendingFor("$id|$first_run|obsolete", "allow", ""))
+            assert cutfac.core.take_actions(ws, id, first_run)?.is_empty()
+            on_chat(ws, mut s, .PendingFor("$id|$first_run|req-a", "allow", ""))
+            assert s.chat.error.is_empty()
+            assert s.chat.pending_answered_key == "$id|$first_run|req-a"
+            assert s.chat.pending_id == "req-a"
+            let first_actions = cutfac.core.take_actions(ws, id.clone(), first_run.clone())?
+            assert first_actions.len() == 1u64
+            assert first_actions[0].kind == "answer"
+            assert first_actions[0].text == "allow"
+            assert first_actions[0].allow
+
+            // Duplicate click is suppressed until the run acknowledges the request id.
+            on_chat(ws, mut s, .AnswerAllow)
+            assert cutfac.core.take_actions(ws, id.clone(), first_run.clone())?.is_empty()
+
+            let _ = cutfac.core.record_run_event(ws, id.clone(), first_run.clone(), "answered", "", "req-a")?
+            on_chat(ws, mut s, .Refresh)
+            assert s.chat.pending_id.is_empty()
+            assert s.chat.pending_answered_key.is_empty()
+            assert s.chat.run_status == "running"
+
+            // Steer queues a control for the active owner; draft clears only after acceptance.
+            on_chat(ws, mut s, .Draft("Focus on captions"))
+            on_chat(ws, mut s, .Steer)
+            assert s.chat.error.is_empty()
+            assert s.chat.draft.is_empty()
+            let steer_actions = cutfac.core.take_actions(ws, id.clone(), first_run.clone())?
+            assert steer_actions.len() == 1u64
+            assert steer_actions[0].kind == "steer"
+            assert steer_actions[0].text == "Focus on captions"
+            assert first_fb == s.chat.run_feedback
+
+            // Queue a follow-up behind the active owner, then cancel the owner and settle.
+            on_chat(ws, mut s, .Draft("Queued follow-up"))
+            on_chat(ws, mut s, .Queue)
+            let runs_before_stop = cutfac.core.run_history(ws, id.clone())?
+            assert runs_before_stop.len() == 2u64
+            let second_run = runs_before_stop[1].id.clone()
+            on_chat(ws, mut s, .Stop)
+            let _ = cutfac.core.record_run_event(ws, id.clone(), first_run.clone(), "stopped", "", "")?
+            on_chat(ws, mut s, .Refresh)
+            assert s.chat.can_continue
+            on_chat(ws, mut s, .Continue)
+            let .Some(job2) = cutfac.core.claim_run(ws)? else {
+                assert false
+                return
+            }
+            assert job2.run.id == second_run
+        }
+    }
+}
+
+test "chat variants preview before snapshot, compare restore, pick/approve/restore follow disk state" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let fb_in = cutfac.core.Feedback {
+                id: ""
+                at: ""
+                body: "Tighten the captions"
+                media: "clip.mp4"
+                timecode: 0.0
+                end: 2.0
+                variants_wanted: 2u64
+                request_key: "seed-variants"
+            }
+            let fb = cutfac.core.add_feedback_full(ws, id.clone(), fb_in)?
+            // The request captures the original. A and B are different from it and
+            // each other, so picking A proves a real change from live B.
+            ws.write_text("items/$id/clip.mp4", "variant-a-bytes")?
+            let _ = cutfac.core.save_variant(ws, id.clone(), fb.id.clone(), "A", "clip.mp4", "")?
+            ws.write_text("items/$id/clip.mp4", "variant-b-bytes")?
+            let _ = cutfac.core.save_variant(ws, id.clone(), fb.id.clone(), "B", "clip.mp4", "")?
+            assert ws.read_text("items/$id/clip.mp4")? == "variant-b-bytes"
+
+            let s = build_initial_state(ws)
+            let .Some(doc0) = s.selected_doc.clone() else {
+                assert false
+                return
+            }
+            assert doc0.feedback.len() == 1u64
+            assert doc0.feedback[0].variants_saved.len() == 2u64
+            assert doc0.feedback[0].variants_saved[0].label == "A"
+            assert doc0.feedback[0].variants_saved[1].label == "B"
+            let variant_a = doc0.feedback[0].variants_saved[0].clone()
+            let variant_b = doc0.feedback[0].variants_saved[1].clone()
+            assert !variant_b.id.is_empty()
+            assert ws.read_text("items/$id/edits/${fb.id}/before.mp4")? == "baseline-media"
+            assert s.media == "clip.mp4"
+
+            // An active run blocks decisions and early picks; guard_run_write also protects.
+            let active_run = cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+                item: id.clone()
+                prompt: "agent working"
+                agent: .Claude
+                feedback: fb.id.clone()
+                request_key: "seed-active-run"
+            })?
+            let .Some(job) = cutfac.core.claim_run(ws)? else {
+                assert false
+                return
+            }
+            assert job.run.id == active_run.id
+            on_chat(ws, mut s, .Refresh)
+            assert s.chat.run_status == "running"
+            on_chat(ws, mut s, .Approve(fb.id.clone()))
+            assert !s.chat.error.is_empty()
+            on_chat(ws, mut s, .PickVariant(fb.id.clone(), variant_b.id.clone(), variant_b.label.clone()))
+            assert !s.chat.error.is_empty()
+            assert ws.read_text("items/$id/clip.mp4")? == "variant-b-bytes"
+            let doc_guard = cutfac.core.get_item(ws, id.clone())?
+            let .Some(fb_guard) = chat_test_find_feedback(doc_guard, fb.id.clone()) else {
+                assert false
+                return
+            }
+            assert fb_guard.decision.is_empty()
+            assert fb_guard.variants_picked.is_empty()
+            let _ = cutfac.core.record_run_event(ws, id.clone(), active_run.id.clone(), "done", "reply", "")?
+
+            // A queued (not yet active) run for the feedback still blocks decisions/early pick.
+            let queued_run = cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+                item: id.clone()
+                prompt: "agent queued"
+                agent: .Claude
+                feedback: fb.id.clone()
+                request_key: "seed-queued-run"
+            })?
+            on_chat(ws, mut s, .Refresh)
+            s.chat.error = ""
+            on_chat(ws, mut s, .PickVariant(fb.id.clone(), variant_b.id.clone(), variant_b.label.clone()))
+            assert !s.chat.error.is_empty()
+            assert ws.read_text("items/$id/clip.mp4")? == "variant-b-bytes"
+            let _ = cutfac.core.cancel_run(ws, id.clone(), queued_run.id.clone())?
+            on_chat(ws, mut s, .Refresh)
+            s.chat.error = ""
+
+            // Pick requires the immutable variant id + label; stale/wrong identity is rejected.
+            on_chat(ws, mut s, .PickVariant(fb.id.clone(), "wrong-variant-id", "B"))
+            assert !s.chat.error.is_empty()
+            s.chat.error = ""
+            on_chat(ws, mut s, .PickVariant(fb.id.clone(), variant_b.id.clone(), "Wrong label"))
+            assert !s.chat.error.is_empty()
+            let doc_mismatch = cutfac.core.get_item(ws, id.clone())?
+            let .Some(unpicked) = chat_test_find_feedback(doc_mismatch, fb.id) else {
+                assert false
+                return
+            }
+            assert unpicked.variants_picked.is_empty()
+
+            // Compare: preview saved A, preview the request's immutable before snapshot, then
+            // closing compare restores the live target media.
+            on_chat(ws, mut s, .Compare(fb.id.clone()))
+            assert s.chat.compare_feedback == fb.id
+            let seek0 = s.seek_serial
+            s.range_start = 1.0
+            s.range_end = 2.0
+            s.r#region = .Some(cutfac.core.Region { x: 0.2, y: 0.2, w: 0.5, h: 0.5, at: 1.5 })
+            on_chat(ws, mut s, .PreviewVariant(fb.id.clone(), variant_a.id.clone()))
+            assert s.media.contains("variants/")
+            assert ws.read_text("items/$id/${s.media}")? == "variant-a-bytes"
+            assert s.range_start < 0.0 && s.range_end < 0.0 && s.r#region.is_none()
+            on_chat(ws, mut s, .Draft("Not on the live clip"))
+            on_chat(ws, mut s, .Note)
+            assert cutfac.core.get_item(ws, id)?.feedback.len() == 1u64
+            assert s.chat.draft == "Not on the live clip"
+            assert !s.playing
+            assert s.seek_serial == seek0 + 1u64
+            assert s.chat.preview_restore_media == "clip.mp4"
+            on_chat(ws, mut s, .PreviewOriginal(fb.id.clone()))
+            assert s.media.contains("before.")
+            assert ws.read_text("items/$id/${s.media}")? == "baseline-media"
+            assert !s.playing
+            assert s.seek_serial == seek0 + 2u64
+            on_chat(ws, mut s, .CloseCompare)
+            assert s.chat.compare_feedback.is_empty()
+            assert s.chat.preview_feedback.is_empty()
+            assert s.media == "clip.mp4"
+            assert s.seek_serial == seek0 + 3u64
+
+            // Replacement of a label cannot retarget an old preview button.
+            let replacement = cutfac.core.save_variant(ws, id, fb.id, "B", "clip.mp4", "")?
+            assert replacement.id != variant_b.id
+            on_chat(ws, mut s, .PreviewVariant(fb.id.clone(), variant_b.id.clone()))
+            assert !s.chat.error.is_empty()
+            assert s.media == "clip.mp4"
+            on_chat(ws, mut s, .Refresh)
+            // Preview A, then pick it: bytes replace the live media and invalidate the player.
+            on_chat(ws, mut s, .Compare(fb.id.clone()))
+            let media_serial0 = s.media_serial
+            on_chat(ws, mut s, .PreviewVariant(fb.id.clone(), variant_a.id.clone()))
+            assert s.media.contains("variants/")
+            on_chat(ws, mut s, .PickVariant(fb.id.clone(), variant_a.id.clone(), variant_a.label.clone()))
+            let doc1 = cutfac.core.get_item(ws, id.clone())?
+            let .Some(fb1) = chat_test_find_feedback(doc1, fb.id.clone()) else {
+                assert false
+                return
+            }
+            assert fb1.decision == "approved"
+            assert fb1.variants_picked == "A"
+            assert fb1.status == "resolved"
+            assert ws.read_text("items/$id/clip.mp4")? == "variant-a-bytes"
+            assert s.media == "clip.mp4"
+            assert s.media_serial == media_serial0 + 1u64
+            assert !s.playing
+            assert s.chat.preview_feedback.is_empty()
+
+            // A stale click cannot reverse a decision. Restore a separate pending request.
+            on_chat(ws, mut s, .Restore(fb.id.clone()))
+            assert !s.chat.error.is_empty()
+            assert ws.read_text("items/$id/clip.mp4")? == "variant-a-bytes"
+            let rollback = cutfac.core.request_edit(ws, id, cutfac.core.EditRequest {
+                body: "Try a different ending", media: "clip.mp4", variants_wanted: 2u64
+            })?
+            ws.write_text("items/$id/clip.mp4", "candidate-ending")?
+            let _ = cutfac.core.save_variant(ws, id, rollback.id, "Alternative", "clip.mp4", "")?
+            on_chat(ws, mut s, .Refresh)
+            let serial_before_restore = s.media_serial
+            on_chat(ws, mut s, .Restore(rollback.id.clone()))
+            let doc2 = cutfac.core.get_item(ws, id.clone())?
+            let .Some(fb2) = chat_test_find_feedback(doc2, rollback.id) else {
+                assert false
+                return
+            }
+            assert fb2.decision == "restored"
+            assert ws.read_text("items/$id/clip.mp4")? == "variant-a-bytes"
+            assert s.media == "clip.mp4"
+            assert s.media_serial > serial_before_restore
+
+            // Approval of a plain (non-variant) result is written to item.yaml.
+            let second_in = cutfac.core.Feedback {
+                id: ""
+                at: ""
+                body: "Keep this edit"
+                media: "clip.mp4"
+                request_key: "seed-approve"
+            }
+            let second = cutfac.core.add_feedback_full(ws, id.clone(), second_in)?
+            let s2 = build_initial_state(ws)
+            on_chat(ws, mut s2, .Approve(second.id.clone()))
+            assert !s2.chat.error.is_empty()
+            assert cutfac.core.get_item(ws, id)?.feedback[2].decision.is_empty()
+            let completed = cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+                item: id.clone(), agent: .Claude, prompt: "Make the edit", feedback: second.id.clone()
+            })?
+            let .Some(job2) = cutfac.core.claim_run(ws)? else {
+                assert false
+                return
+            }
+            cutfac.core.capture_run_edit(ws, job2, "before")?
+            ws.write_text("items/$id/clip.mp4", "plain edit")?
+            cutfac.core.begin_run_drain(ws, id, completed.id)?
+            cutfac.core.capture_run_edit(ws, job2, "after")?
+            cutfac.core.record_run_event(ws, id, completed.id, "done", "ready", "")?
+            on_chat(ws, mut s2, .Refresh)
+            on_chat(ws, mut s2, .Approve(second.id.clone()))
+            let doc3 = cutfac.core.get_item(ws, id.clone())?
+            let .Some(approved) = chat_test_find_feedback(doc3, second.id.clone()) else {
+                assert false
+                return
+            }
+            assert approved.decision == "approved"
+            assert approved.status == "resolved"
+            assert s2.chat.error.is_empty()
+        }
+    }
+}
+
+test "chat keeps runner alive across selection and cancellation without authorizing another item's queue" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let (second_id, _) = cutfac.core.create_item(ws, "Second Clip", "short", "Hook", "")?
+            let other_run = cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+                item: second_id.clone()
+                prompt: "other queued job"
+                agent: .Claude
+                request_key: "seed-other-item"
+            })?
+            let s = build_initial_state(ws)
+            refresh_studio(ws, mut s, id.clone())
+            assert s.selected_id() == id
+            assert !s.chat.active
+            assert !s.chat.running
+
+            let runner = cutfac.core.agent_runner("cutfac")
+            defer cutfac.core.close_runner(ws, move runner)
+            let inactive_changed = pump_chat(ws, mut s, mut runner)
+            assert !inactive_changed
+            assert !s.chat.active
+            let others = cutfac.core.run_history(ws, second_id.clone())?
+            assert others.len() == 1u64
+            assert others[0].status == "queued"
+
+            // Simulate the store claim without invoking a provider. The older
+            // unrelated job was not admitted by Send or the selection switch.
+            on_chat(ws, mut s, .Draft("First request"))
+            on_chat(ws, mut s, .Send)
+            assert s.chat.active
+            assert s.chat.authorized_runs.len() == 1u64
+            assert s.chat.authorized_runs[0] != other_run.id
+            let mine = s.chat.run_id.clone()
+            refresh_studio(ws, mut s, second_id.clone())
+            assert s.chat.active
+            let .Some(job) = cutfac.core.claim_authorized_run(ws, s.chat.authorized_runs)? else {
+                assert false
+                return
+            }
+            assert job.run.id == mine
+            refresh_studio(ws, mut s, id.clone())
+            on_chat(ws, mut s, .Stop)
+            assert s.chat.active
+            assert s.chat.authorized_runs.is_empty()
+            cutfac.core.record_run_event(ws, id, mine, "stopped", "", "")?
+            refresh_studio(ws, mut s, second_id.clone())
+            assert s.chat.active
+            assert pump_chat(ws, mut s, mut runner)
+            assert !s.chat.active
+            let still_other = cutfac.core.run_history(ws, second_id.clone())?
+            assert still_other[0].status == "queued"
+            assert still_other[0].id == other_run.id
+        }
+    }
+}
+
+test "chat preserves provider choices, supports queue/no-spawn, and fails closed for unsupported agents" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/chat-agents", "Agent Studio", "opencode")?
+            let ws = cutfac.core.open_workspace("/chat-agents")?
+            let (id, _) = cutfac.core.create_item(ws, "Launch Teaser", "reel", "Hook", "")?
+            ws.write_text("items/$id/clip.mp4", "baseline-media")?
+            let s = build_initial_state(ws)
+            // Configured provider is preserved; it is not silently mapped to Claude.
+            assert s.chat.agent == "opencode"
+
+            on_chat(ws, mut s, .Draft("Run this with the configured provider"))
+            on_chat(ws, mut s, .Send)
+            assert !s.chat.error.is_empty()
+            assert s.chat.draft == "Run this with the configured provider"
+            assert cutfac.core.get_item(ws, id.clone())?.feedback.len() == 0u64
+            assert cutfac.core.run_history(ws, id.clone())?.is_empty()
+            assert !s.chat.active
+
+            // Queue (no agent) stores the request without spawning a run.
+            on_chat(ws, mut s, .SetAgent(2u8))
+            assert s.chat.agent == "queue"
+            on_chat(ws, mut s, .Send)
+            assert s.chat.error.is_empty()
+            assert s.chat.draft.is_empty()
+            assert cutfac.core.get_item(ws, id.clone())?.feedback.len() == 1u64
+            assert cutfac.core.run_history(ws, id.clone())?.is_empty()
+            assert !s.chat.active
+
+            // Explicit Claude selection starts a real queued run for the next request.
+            on_chat(ws, mut s, .SetAgent(0u8))
+            assert s.chat.agent == "claude"
+            on_chat(ws, mut s, .Draft("Run with Claude"))
+            on_chat(ws, mut s, .Send)
+            let runs = cutfac.core.run_history(ws, id.clone())?
+            assert runs.len() == 1u64
+            assert runs[0].agent == "claude"
+            assert s.chat.active
+            assert s.chat.authorized_runs.len() == 1u64
+            assert s.chat.authorized_runs[0] == runs[0].id
+        }
+    }
+}
+
+test "draw_chat renders disk-backed review, compare, pending approval/question and compact sizes headlessly" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let fb_in = cutfac.core.Feedback {
+                id: ""
+                at: ""
+                body: "Make the opening brighter"
+                media: "clip.mp4"
+                timecode: 0.25
+                request_key: "seed-render"
+            }
+            let fb = cutfac.core.add_feedback_full(ws, id.clone(), fb_in)?
+            let s = build_initial_state(ws)
+            s.chat.compare_feedback = fb.id.clone()
+            s.chat.notice = "Loaded"
+
+            let w = ui.Scene.open<StudioMsg>(64u64, 420.0, 620.0)
+            let sh = ui.Window.headless(.Dark)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_wide)
+            assert !(kind is .Idle)
+
+            w.invalidate()
+            let kind_small = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_small)
+            assert !(kind_small is .Idle)
+
+            // Pending approval renders with one-time answer controls only.
+            s.chat.pending_item = id.clone()
+            s.chat.pending_run = "run-pending"
+            s.chat.pending_id = "req-1"
+            s.chat.pending_kind = "approval"
+            s.chat.pending_text = "Run a shell command\nwith a second line"
+            s.chat.run_item = id.clone()
+            s.chat.run_id = "run-pending"
+            s.chat.run_status = "waiting"
+            s.chat.running = true
+            w.invalidate()
+            let kind_approval = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_wide)
+            assert !(kind_approval is .Idle)
+
+            // Answered-but-unacked approval is suppressed (no duplicate controls).
+            s.chat.pending_answered_key = "$id|run-pending|req-1"
+            w.invalidate()
+            let kind_answered = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_wide)
+            assert !(kind_answered is .Idle)
+            s.chat.pending_answered_key = ""
+
+            // Pending question renders its answer field and skip control.
+            s.chat.pending_kind = "question"
+            s.chat.pending_text = "Which caption style should I use?"
+            s.chat.answer_draft = "Bold"
+            w.invalidate()
+            let kind_question = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_wide)
+            assert !(kind_question is .Idle)
+
+            // A queued request stays opt-in until its item is explicitly resumed.
+            let _ = cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+                item: id.clone(), prompt: "pending request", feedback: fb.id.clone(), agent: .Claude
+            })?
+            on_chat(ws, mut s, .Refresh)
+            assert s.chat.can_continue
+            w.invalidate()
+            let kind_queue = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_wide)
+            assert !(kind_queue is .Idle)
+            w.close()
+        }
+    }
+}

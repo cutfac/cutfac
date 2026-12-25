@@ -1,0 +1,505 @@
+namespace cutfac.core
+
+// Fixtures were generated independently from the pre-Blood main shapes:
+// old revision = sha256(2-space JSON film + ordered src:stamp join), content = SHA-256 bytes.
+
+priv const LEGACY_FILM_T_OLD_REV: str = "cbcbf423c9fb13e0dd3b1472611c3c1d98c81813b54a7f5ce722569f69a75fa1"
+priv const LEGACY_FILM_T_NEW_REV: str = "2aa8ed9a11b60582f6c5a7a044366b3abf18d8d0a19c859567a90a9afb4fd1be"
+priv const LEGACY_FILM_T_D_SONG: str = "7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111"
+priv const LEGACY_FILM_T_D_VIDEO: str = "5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986"
+priv const LEGACY_FILM_T_D_STILL: str = "8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"
+priv const LEGACY_FILM_T_D_OUT: str = "e048971d3fc4081d130706a85836470969b55bfd62f5794aeb131a5e244a1b16"
+priv const LEGACY_FILM_T_OLD_REV0: str = "e937e35a329cadb381a32911846110baeb7487e26dfa4b08e07927077194eb13"
+priv const LEGACY_FILM_T_SHORT_REV0: str = "bb9edfedbe313fca"
+priv const LEGACY_FILM_T_NEW_REV0: str = "d2861d4bafa074e6ddb908a33515adb1b4e725350aa1bce84c5f9013aaad628b"
+priv const LEGACY_FILM_T_BAD64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const LEGACY_FILM_T_SHA_VALID_OLD: str = "56e18daad29ba3da5991bd379e2f533bae42035693dca5b4f67551b0b63f19ce"
+priv const LEGACY_FILM_T_SHA_BAD_OLD: str = "3996ca271a408001a6e25c118a0139b3f680fefd8c80acc71f24e0e5a28b03fb"
+priv const LEGACY_FILM_T_MODEL_INVALID_DIGEST: str = "fe8ff93c01af7b66a87587532a47fbbfc07f3bcbc24b257389df4008ddea07b4"
+priv const LEGACY_FILM_T_MODEL_VALID_DIGEST: str = "f74cabc3532658af0aa3e7abdd6939d22aa5cd78849dc06e3817248fe1c3788d"
+priv const LEGACY_FILM_T_MODEL_OLD: str = "cfce38ce28669e2cc74e1a219b9cd24152ba90ed80ee68d17a587be6304bb58d"
+priv const LEGACY_FILM_T_MODEL_VALID_NEW: str = "24ed0a53c75de48af033a653047a8d4c748003f114ca312e764e41816a9d851c"
+
+priv const LEGACY_FILM_T_DRAFT: str = r##"{"film":{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"references/song.wav"},"scenes":[{"id":"a","frames":60,"background":"#123456","layers":[{"kind":"image","id":"still","src":"references/still.png","x":160,"y":90,"width":100,"height":80}],"video":{"src":"references/one.mp4"}}]},"assets":{"references/song.wav":"v1-11-22-1712345678.5-1712345678.5-9","references/one.mp4":"v1-11-23-1712345679.5-1712345679.5-9","references/still.png":"v1-11-24-1712345680.5-1712345680.5-9"},"content":{"references/song.wav":"7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"}}"##
+
+priv const LEGACY_FILM_T_LATEST: str = r##"{"film":{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"references/song.wav"},"scenes":[{"id":"a","frames":60,"background":"#123456","layers":[{"kind":"image","id":"still","src":"references/still.png","x":160,"y":90,"width":100,"height":80}],"video":{"src":"references/one.mp4"}}]},"revision":"cbcbf423c9fb13e0dd3b1472611c3c1d98c81813b54a7f5ce722569f69a75fa1","assets":{"references/song.wav":"v1-11-22-1712345678.5-1712345678.5-9","references/one.mp4":"v1-11-23-1712345679.5-1712345679.5-9","references/still.png":"v1-11-24-1712345680.5-1712345680.5-9"},"master":{"size":15,"mtime":1712345700.5},"digest":"e048971d3fc4081d130706a85836470969b55bfd62f5794aeb131a5e244a1b16","content":{"references/song.wav":"7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"}}"##
+
+priv const LEGACY_FILM_T_DRAFT0: str = r##"{"film":{"version":1,"output":"render.mp4","width":160,"height":90,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[]}]},"assets":{},"content":{}}"##
+
+priv const LEGACY_FILM_T_DRAFT_SHA: str = r##"{"film":{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"references/song.wav"},"scenes":[{"id":"a","frames":60,"background":"#123456","layers":[{"kind":"image","id":"still","src":"references/still.png","x":160,"y":90,"width":100,"height":80}],"video":{"src":"references/one.mp4"}}]},"assets":{"references/song.wav":"sha256-7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"sha256-5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"sha256-8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"},"content":{"references/song.wav":"7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"}}"##
+
+priv const LEGACY_FILM_T_DRAFT_SHA_NOCONTENT: str = r##"{"film":{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"references/song.wav"},"scenes":[{"id":"a","frames":60,"background":"#123456","layers":[{"kind":"image","id":"still","src":"references/still.png","x":160,"y":90,"width":100,"height":80}],"video":{"src":"references/one.mp4"}}]},"assets":{"references/song.wav":"sha256-7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"sha256-5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"sha256-8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"}}"##
+
+priv const LEGACY_FILM_T_DRAFT_SHA_BAD: str = r##"{"film":{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"references/song.wav"},"scenes":[{"id":"a","frames":60,"background":"#123456","layers":[{"kind":"image","id":"still","src":"references/still.png","x":160,"y":90,"width":100,"height":80}],"video":{"src":"references/one.mp4"}}]},"assets":{"references/song.wav":"sha256-7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","references/still.png":"sha256-8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"},"content":{"references/song.wav":"7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"}}"##
+
+priv const LEGACY_FILM_T_LATEST_SHA: str = r##"{"film":{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"references/song.wav"},"scenes":[{"id":"a","frames":60,"background":"#123456","layers":[{"kind":"image","id":"still","src":"references/still.png","x":160,"y":90,"width":100,"height":80}],"video":{"src":"references/one.mp4"}}]},"revision":"56e18daad29ba3da5991bd379e2f533bae42035693dca5b4f67551b0b63f19ce","assets":{"references/song.wav":"sha256-7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"sha256-5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"sha256-8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"},"master":{"size":15,"mtime":1712345700.5},"digest":"e048971d3fc4081d130706a85836470969b55bfd62f5794aeb131a5e244a1b16","content":{"references/song.wav":"7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"}}"##
+
+priv const LEGACY_FILM_T_LATEST_SHA_NOCONTENT: str = r##"{"film":{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"references/song.wav"},"scenes":[{"id":"a","frames":60,"background":"#123456","layers":[{"kind":"image","id":"still","src":"references/still.png","x":160,"y":90,"width":100,"height":80}],"video":{"src":"references/one.mp4"}}]},"revision":"56e18daad29ba3da5991bd379e2f533bae42035693dca5b4f67551b0b63f19ce","assets":{"references/song.wav":"sha256-7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"sha256-5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"sha256-8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"},"master":{"size":15,"mtime":1712345700.5},"digest":"e048971d3fc4081d130706a85836470969b55bfd62f5794aeb131a5e244a1b16"}"##
+
+priv const LEGACY_FILM_T_LATEST_SHA_BAD: str = r##"{"film":{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"music":{"src":"references/song.wav"},"scenes":[{"id":"a","frames":60,"background":"#123456","layers":[{"kind":"image","id":"still","src":"references/still.png","x":160,"y":90,"width":100,"height":80}],"video":{"src":"references/one.mp4"}}]},"revision":"3996ca271a408001a6e25c118a0139b3f680fefd8c80acc71f24e0e5a28b03fb","assets":{"references/song.wav":"sha256-7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","references/still.png":"sha256-8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"},"master":{"size":15,"mtime":1712345700.5},"digest":"e048971d3fc4081d130706a85836470969b55bfd62f5794aeb131a5e244a1b16","content":{"references/song.wav":"7b3855a49bb2a486727c59e2494d28629cdc0a50d186b24a77b54103c54bc111","references/one.mp4":"5bd5a549b68b40a85eef56314fd2a231416c3bd8e957694faa7ca03954406986","references/still.png":"8f81413241884229c9135da4ae01c0753131bf403587455763d667ee025cb129"}}"##
+
+priv const LEGACY_FILM_T_MODEL_DRAFT: str = r##"{"film":{"version":1,"output":"model.mp4","width":160,"height":90,"fps":{"num":30,"den":1},"scenes":[{"id":"s","frames":30,"background":"#000000","layers":[{"kind":"scene3d","id":"stage","x":0,"y":0,"width":64,"height":64,"background":"transparent","environment":"none","camera":{"fov":45,"position":[0,0,3],"target":[0,0,0]},"objects":[{"kind":"glb","id":"toy","src":"references/toy.gltf"}]}]}]},"assets":{"references/toy.gltf":"v1-model"},"content":{"references/toy.gltf":"f74cabc3532658af0aa3e7abdd6939d22aa5cd78849dc06e3817248fe1c3788d"}}"##
+
+priv const LEGACY_FILM_T_MODEL_INVALID_DRAFT: str = r##"{"film":{"version":1,"output":"model.mp4","width":160,"height":90,"fps":{"num":30,"den":1},"scenes":[{"id":"s","frames":30,"background":"#000000","layers":[{"kind":"scene3d","id":"stage","x":0,"y":0,"width":64,"height":64,"background":"transparent","environment":"none","camera":{"fov":45,"position":[0,0,3],"target":[0,0,0]},"objects":[{"kind":"glb","id":"toy","src":"references/toy.gltf"}]}]}]},"assets":{"references/toy.gltf":"v1-model"},"content":{"references/toy.gltf":"fe8ff93c01af7b66a87587532a47fbbfc07f3bcbc24b257389df4008ddea07b4"}}"##
+
+priv const LEGACY_FILM_T_LATEST0: str = r##"{"film":{"version":1,"output":"render.mp4","width":160,"height":90,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[]}]},"revision":"e937e35a329cadb381a32911846110baeb7487e26dfa4b08e07927077194eb13","assets":{},"master":{"size":15,"mtime":1712345700.5},"digest":"e048971d3fc4081d130706a85836470969b55bfd62f5794aeb131a5e244a1b16","content":{}}"##
+
+priv fn legacy_film_t_seed(ws: Workspace, id: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let item_dir = "items/$id"
+    ws.mkdir("$item_dir/references")?
+    ws.write_text("$item_dir/references/song.wav", "audio-one")?
+    ws.write_text("$item_dir/references/one.mp4", "video-one")?
+    ws.write_text("$item_dir/references/still.png", "image-one")?
+    ws.write_text("$item_dir/film.mp4", "rendered-mp4-v1")?
+    ws.write_text("$item_dir/render.mp4", "rendered-mp4-v1")?
+    ()
+}
+
+priv fn legacy_film_t_write_rev(
+    ws: Workspace,
+    id: str,
+    revision: str,
+    text: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let rel = "items/$id/history/compositions/revisions/${revision}.json"
+    ws.write_text(rel, text)?
+    ()
+}
+
+priv fn legacy_film_t_write_latest(
+    ws: Workspace,
+    id: str,
+    text: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.write_text("items/$id/history/compositions/latest.json", text)?
+    ()
+}
+
+test "legacy film snapshots validate exact old revisions and map content digests" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let id = "legacy-film"
+        legacy_film_t_seed(ws, id.clone())?
+        legacy_film_t_write_rev(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone(), LEGACY_FILM_T_DRAFT.clone())?
+
+        let .Some(doc) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone()) else {
+            assert false
+            return
+        }
+        assert doc.assets.len() == 3
+        assert doc.assets[0].src == "references/song.wav"
+        assert doc.assets[0].digest == LEGACY_FILM_T_D_SONG
+        assert doc.assets[1].src == "references/one.mp4"
+        assert doc.assets[1].digest == LEGACY_FILM_T_D_VIDEO
+        assert doc.assets[2].src == "references/still.png"
+        assert doc.assets[2].digest == LEGACY_FILM_T_D_STILL
+        assert film_rev_dom_output(doc.film.clone()) == "film.mp4"
+        assert doc.comp.scenes.len() == 1 && doc.comp.scenes[0].frames == 60
+        let stamps = film_rev_stamps(doc.assets.clone())
+        assert film_rev_compute(doc.comp.clone(), doc.film.clone(), stamps) == LEGACY_FILM_T_NEW_REV
+
+        // The same legacy snapshot is found by the equivalent current live revision.
+        let .Some(by_live) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_NEW_REV.clone()) else {
+            assert false
+            return
+        }
+        assert by_live.assets == doc.assets
+        let .Some(opened) = film_hist_open_snapshot(ws, id.clone(), LEGACY_FILM_T_NEW_REV.clone()) else {
+            assert false
+            return
+        }
+        assert opened.assets == doc.assets
+        assert legacy_film_snapshot(
+            ws,
+            id.clone(),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ) is .None
+
+        // A film with no sources uses the current no-source revision mapping as well.
+        legacy_film_t_write_rev(ws, id.clone(), LEGACY_FILM_T_OLD_REV0.clone(), LEGACY_FILM_T_DRAFT0.clone())?
+        let .Some(doc0) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV0.clone()) else {
+            assert false
+            return
+        }
+        assert doc0.assets.is_empty()
+        assert doc0.comp.revision_digest() == LEGACY_FILM_T_SHORT_REV0
+        assert legacy_film_snapshot(ws, id, LEGACY_FILM_T_SHORT_REV0).is_some()
+        assert film_rev_compute(doc0.comp.clone(), doc0.film.clone(), film_rev_stamps(doc0.assets.clone())) == LEGACY_FILM_T_NEW_REV0
+        let .Some(doc0_live) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_NEW_REV0.clone()) else {
+            assert false
+            return
+        }
+        assert doc0_live.assets.is_empty()
+    }
+}
+
+test "legacy film snapshots refuse corrupt revision, content, pins, and malformed films" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let id = "corrupt-film"
+        legacy_film_t_seed(ws, id.clone())?
+
+        // Film changed without its legacy revision matching.
+        let changed_film = std.text.replace(
+            LEGACY_FILM_T_DRAFT.clone(),
+            "\"width\":320",
+            "\"width\":322",
+        )
+        legacy_film_t_write_rev(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone(), changed_film)?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone()).is_none()
+
+        // Content digest changed to a value no trusted source or pin holds.
+        let changed_content = std.text.replace(
+            LEGACY_FILM_T_DRAFT.clone(),
+            LEGACY_FILM_T_D_VIDEO.clone(),
+            LEGACY_FILM_T_BAD64.clone(),
+        )
+        legacy_film_t_write_rev(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone(), changed_content)?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone()).is_none()
+
+        // Restore the valid snapshot, then change the source: needs a valid pin.
+        legacy_film_t_write_rev(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone(), LEGACY_FILM_T_DRAFT.clone())?
+        ws.write_text("items/$id/references/one.mp4", "video-two")?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone()).is_none()
+        let pin_rel = film_rev_pin_rel(ws, id, LEGACY_FILM_T_D_VIDEO, "references/one.mp4")
+        assert pin_rel == "items/$id/history/compositions/assets/${LEGACY_FILM_T_D_VIDEO}.mp4"
+        ws.write_text(pin_rel.clone(), "video-one")?
+        let .Some(with_pin) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone()) else {
+            assert false
+            return
+        }
+        assert with_pin.assets[1].digest == LEGACY_FILM_T_D_VIDEO
+        ws.write_text(pin_rel.clone(), "tampered-pin")?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone()).is_none()
+
+        // Malformed JSON, simplified film without main marker, and missing content are unsupported.
+        legacy_film_t_write_rev(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone(), "not json")?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone()).is_none()
+        let simplified = r##"{"film":{"output":"render.mp4","width":160,"height":90,"scenes":[{"id":"a","frames":30,"captions":[]}]},"assets":{},"content":{}}"##
+        legacy_film_t_write_rev(ws, id.clone(), LEGACY_FILM_T_OLD_REV0.clone(), simplified)?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV0.clone()).is_none()
+        let no_content = std.text.replace(LEGACY_FILM_T_DRAFT.clone(), ",\"content\":", ",\"ignored\":")
+        legacy_film_t_write_rev(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone(), no_content)?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_OLD_REV.clone()).is_none()
+    }
+}
+
+test "legacy film published markers verify output bytes and return current live revision" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let id = "legacy-export"
+        legacy_film_t_seed(ws, id.clone())?
+        legacy_film_t_write_latest(ws, id.clone(), LEGACY_FILM_T_LATEST.clone())?
+
+        let .Some(mark) = legacy_film_published(ws, id.clone()) else {
+            assert false
+            return
+        }
+        assert mark.revision == LEGACY_FILM_T_NEW_REV
+        assert mark.file == "film.mp4"
+        assert mark.digest == LEGACY_FILM_T_D_OUT
+        assert film_rev_output_allowed(ws, id, "film.mp4")
+        assert film_rev_is_published(ws, id, LEGACY_FILM_T_NEW_REV, "film.mp4")
+        let .Some(read) = film_rev_read_published(ws, id.clone()) else {
+            assert false
+            return
+        }
+        assert read.revision == LEGACY_FILM_T_NEW_REV && read.file == "film.mp4"
+
+        // Current source bytes can stand in for pins; a changed source needs its valid pin.
+        ws.write_text("items/$id/references/one.mp4", "video-two")?
+        assert legacy_film_published(ws, id.clone()).is_none()
+        let pin_rel = film_rev_pin_rel(ws, id, LEGACY_FILM_T_D_VIDEO, "references/one.mp4")
+        ws.write_text(pin_rel.clone(), "video-one")?
+        let .Some(pinned) = legacy_film_published(ws, id.clone()) else {
+            assert false
+            return
+        }
+        assert pinned.revision == LEGACY_FILM_T_NEW_REV && pinned.digest == LEGACY_FILM_T_D_OUT
+
+        // No-source latest uses the current no-source revision.
+        legacy_film_t_write_latest(ws, id.clone(), LEGACY_FILM_T_LATEST0.clone())?
+        let .Some(mark0) = legacy_film_published(ws, id.clone()) else {
+            assert false
+            return
+        }
+        assert mark0.revision == LEGACY_FILM_T_NEW_REV0
+        assert mark0.file == "render.mp4"
+        assert film_rev_is_published(ws, id, LEGACY_FILM_T_NEW_REV0, "render.mp4")
+    }
+}
+
+test "legacy film published markers refuse bad markers and never authorize user media" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let id = "user-media"
+        legacy_film_t_seed(ws, id.clone())?
+        legacy_film_t_write_latest(ws, id.clone(), LEGACY_FILM_T_LATEST.clone())?
+
+        // Same-size bytes that are not the verified export must not authorize overwrite.
+        ws.write_text("items/$id/film.mp4", "123456789012345")?
+        assert legacy_film_published(ws, id.clone()).is_none()
+        assert !film_rev_output_allowed(ws, id, "film.mp4")
+        assert ws.read_text("items/$id/film.mp4")? == "123456789012345"
+
+        // Restore the verified export before checking unrelated output names, so the user-media
+        // refusal comes from the marker file name rather than a missing mark.
+        ws.write_text("items/$id/film.mp4", "rendered-mp4-v1")?
+        ws.write_text("items/$id/user.mp4", "user-video")?
+        assert !film_rev_output_allowed(ws, id, "user.mp4")
+        assert ws.read_text("items/$id/user.mp4")? == "user-video"
+        let latest_rel = "items/$id/history/compositions/latest.json"
+
+        let bad_master = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            "\"size\":15",
+            "\"size\":16",
+        )
+        legacy_film_t_write_latest(ws, id.clone(), bad_master)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+        assert !film_rev_output_allowed(ws, id, "film.mp4")
+
+        let bad_digest = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            LEGACY_FILM_T_D_OUT.clone(),
+            LEGACY_FILM_T_BAD64.clone(),
+        )
+        legacy_film_t_write_latest(ws, id.clone(), bad_digest)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        let bad_revision = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            LEGACY_FILM_T_OLD_REV.clone(),
+            LEGACY_FILM_T_BAD64.clone(),
+        )
+        legacy_film_t_write_latest(ws, id.clone(), bad_revision)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        let bad_content = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            LEGACY_FILM_T_D_VIDEO.clone(),
+            LEGACY_FILM_T_BAD64.clone(),
+        )
+        legacy_film_t_write_latest(ws, id.clone(), bad_content)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        let escaped_output = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            "\"output\":\"film.mp4\"",
+            "\"output\":\"../escape.mp4\"",
+        )
+        legacy_film_t_write_latest(ws, id.clone(), escaped_output)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        ws.write_text(latest_rel.clone(), "not json")?
+        assert legacy_film_published(ws, id.clone()).is_none()
+        ws.remove_file(latest_rel.clone())?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        // Restoring the valid marker must not hide a missing output file.
+        legacy_film_t_write_latest(ws, id.clone(), LEGACY_FILM_T_LATEST.clone())?
+        ws.remove_file("items/$id/film.mp4")?
+        assert legacy_film_published(ws, id.clone()).is_none()
+    }
+}
+
+test "a separate export preserves the canonical legacy latest and its review baseline" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Two masters", "", "", "")?
+        legacy_film_t_seed(ws, id)?
+        legacy_film_t_write_latest(ws, id, LEGACY_FILM_T_LATEST)?
+        let film = std.json.Value.parse(LEGACY_FILM_T_LATEST)?.get("film")?
+        ws.write_text("items/$id/composition.json", std.json.Value.encode(film))?
+        ws.write_text("items/$id/alternative.mp4", "alternate")?
+        film_mark_published(ws, id, LEGACY_FILM_T_NEW_REV, "alternative.mp4")?
+        assert film_rev_is_published(ws, id, LEGACY_FILM_T_NEW_REV, "film.mp4")
+        assert film_rev_is_published(ws, id, LEGACY_FILM_T_NEW_REV, "alternative.mp4")
+        assert film_rev_output_allowed(ws, id, "film.mp4")
+        assert film_rev_read_published(ws, id) is .Some(mark) && mark.file == "film.mp4"
+        let updated = std.text.replace(std.json.Value.encode(film), "#123456", "#112233")
+        ws.write_text("items/$id/composition.json", updated)?
+        let doc = std.json.Value.parse(compose_json(ws, id, "{}")?)?.get("composition")?
+        assert std.json.Value.encode(doc.get("sinceExport")?) == "[{\"from\":0,\"until\":60}]"
+        assert std.json.Value.encode(doc.get("changes")?) == "[{\"from\":0,\"until\":60}]"
+    }
+}
+
+test "legacy film sha256 identities match content and allow missing content only when verified" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let id = "sha-film"
+        legacy_film_t_seed(ws, id.clone())?
+        legacy_film_t_write_rev(
+            ws,
+            id.clone(),
+            LEGACY_FILM_T_SHA_VALID_OLD.clone(),
+            LEGACY_FILM_T_DRAFT_SHA.clone(),
+        )?
+        let .Some(snap) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_SHA_VALID_OLD.clone()) else {
+            assert false
+            return
+        }
+        assert snap.assets[1].digest == LEGACY_FILM_T_D_VIDEO
+        let .Some(by_live) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_NEW_REV.clone()) else {
+            assert false
+            return
+        }
+        assert by_live.assets == snap.assets
+
+        // Absent content is still verifiable when every legacy identity is sha256-<digest>.
+        legacy_film_t_write_rev(
+            ws,
+            id.clone(),
+            LEGACY_FILM_T_SHA_VALID_OLD.clone(),
+            LEGACY_FILM_T_DRAFT_SHA_NOCONTENT.clone(),
+        )?
+        let .Some(derived) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_SHA_VALID_OLD.clone()) else {
+            assert false
+            return
+        }
+        assert derived.assets == snap.assets
+
+        // A sha256 identity disagreeing with content is rejected even when bytes and pins match it.
+        let pin_rel = film_rev_pin_rel(ws, id, LEGACY_FILM_T_D_VIDEO, "references/one.mp4")
+        ws.write_text(pin_rel.clone(), "video-one")?
+        legacy_film_t_write_rev(
+            ws,
+            id.clone(),
+            LEGACY_FILM_T_SHA_BAD_OLD.clone(),
+            LEGACY_FILM_T_DRAFT_SHA_BAD.clone(),
+        )?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_SHA_BAD_OLD.clone()).is_none()
+
+        // The same checks apply to the export marker.
+        legacy_film_t_write_latest(ws, id.clone(), LEGACY_FILM_T_LATEST_SHA.clone())?
+        let .Some(sha_mark) = legacy_film_published(ws, id.clone()) else {
+            assert false
+            return
+        }
+        assert sha_mark.revision == LEGACY_FILM_T_NEW_REV
+        legacy_film_t_write_latest(ws, id.clone(), LEGACY_FILM_T_LATEST_SHA_NOCONTENT.clone())?
+        let .Some(derived_mark) = legacy_film_published(ws, id.clone()) else {
+            assert false
+            return
+        }
+        assert derived_mark.revision == LEGACY_FILM_T_NEW_REV
+        legacy_film_t_write_latest(ws, id.clone(), LEGACY_FILM_T_LATEST_SHA_BAD.clone())?
+        assert legacy_film_published(ws, id.clone()).is_none()
+    }
+}
+
+test "legacy film latest validates optional plan and bounded ordered changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let id = "meta-film"
+        legacy_film_t_seed(ws, id.clone())?
+
+        let with_meta = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            "\"master\":",
+            "\"plan\":\"plan-1\",\"changes\":[{\"from\":0,\"until\":10},{\"from\":10,\"until\":60}],\"master\":",
+        )
+        legacy_film_t_write_latest(ws, id.clone(), with_meta)?
+        assert legacy_film_published(ws, id.clone()).is_some()
+
+        let bad_plan = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            "\"master\":",
+            "\"plan\":42,\"master\":",
+        )
+        legacy_film_t_write_latest(ws, id.clone(), bad_plan)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        let bad_changes_type = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            "\"master\":",
+            "\"changes\":{},\"master\":",
+        )
+        legacy_film_t_write_latest(ws, id.clone(), bad_changes_type)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        let empty_range = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            "\"master\":",
+            "\"changes\":[{\"from\":10,\"until\":10}],\"master\":",
+        )
+        legacy_film_t_write_latest(ws, id.clone(), empty_range)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        let out_of_bounds = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            "\"master\":",
+            "\"changes\":[{\"from\":0,\"until\":61}],\"master\":",
+        )
+        legacy_film_t_write_latest(ws, id.clone(), out_of_bounds)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        let unordered = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            "\"master\":",
+            "\"changes\":[{\"from\":20,\"until\":30},{\"from\":10,\"until\":20}],\"master\":",
+        )
+        legacy_film_t_write_latest(ws, id.clone(), unordered)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+
+        let fractional = std.text.replace(
+            LEGACY_FILM_T_LATEST.clone(),
+            "\"master\":",
+            "\"changes\":[{\"from\":0,\"until\":10.5}],\"master\":",
+        )
+        legacy_film_t_write_latest(ws, id.clone(), fractional)?
+        assert legacy_film_published(ws, id.clone()).is_none()
+    }
+}
+
+test "legacy film model sources and pins must be self-contained models" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let id = "model-film"
+        let item_dir = "items/$id"
+        ws.mkdir("$item_dir/references")?
+        ws.write_text("$item_dir/references/toy.gltf", "{\"asset\":{\"version\":\"2.0\"}}")?
+        legacy_film_t_write_rev(
+            ws,
+            id.clone(),
+            LEGACY_FILM_T_MODEL_OLD.clone(),
+            LEGACY_FILM_T_MODEL_DRAFT.clone(),
+        )?
+        let .Some(valid) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_MODEL_OLD.clone()) else {
+            assert false
+            return
+        }
+        assert valid.assets[0].digest == LEGACY_FILM_T_MODEL_VALID_DIGEST
+        let .Some(valid_live) = legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_MODEL_VALID_NEW.clone()) else {
+            assert false
+            return
+        }
+        assert valid_live.assets == valid.assets
+
+        // Matching bytes that are not a self-contained model are refused.
+        ws.write_text("$item_dir/references/toy.gltf", "not-a-model")?
+        legacy_film_t_write_rev(
+            ws,
+            id.clone(),
+            LEGACY_FILM_T_MODEL_OLD.clone(),
+            LEGACY_FILM_T_MODEL_INVALID_DRAFT.clone(),
+        )?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_MODEL_OLD.clone()).is_none()
+
+        // A pin carrying invalid model bytes is refused as well.
+        ws.write_text("$item_dir/references/toy.gltf", "changed-source")?
+        let pin_rel = film_rev_pin_rel(ws, id, LEGACY_FILM_T_MODEL_INVALID_DIGEST, "references/toy.gltf")
+        assert pin_rel == "items/$id/history/compositions/assets/${LEGACY_FILM_T_MODEL_INVALID_DIGEST}.gltf"
+        ws.write_text(pin_rel.clone(), "not-a-model")?
+        assert legacy_film_snapshot(ws, id.clone(), LEGACY_FILM_T_MODEL_OLD.clone()).is_none()
+    }
+}

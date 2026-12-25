@@ -4,9 +4,12 @@ Package {
     entry: "cutfac.main"
     deps: [
         Dep { name: "cutfac.core" }
-        Dep { name: "cutfac.mcp" }
-        Dep { name: "cutfac.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "cutfac.mcp", allow_ffi: true }
+        Dep { name: "cutfac.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "cutfac.ui", allow_ffi: true }
+        Dep { name: "cutfac.desktop", allow_ffi: true }
+        Dep { name: "objc", allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
+    ffi: Ffi {}
 }

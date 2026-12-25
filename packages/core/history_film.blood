@@ -1,0 +1,258 @@
+namespace cutfac.core
+
+// Film history points at the film store's immutable snapshots. The exported
+// MP4 is optional, and its provenance is checked separately from the draft.
+priv fn hist_open_film(
+    ws: Workspace, item_id: str, media: str, revision: str,
+) -> FilmSnapshotDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    if !film_rev_id_ok(revision) {
+        fail .InvalidConfig { message: "Invalid film revision: $revision" }
+    }
+    let .Some(snap) = film_hist_open_snapshot(ws, item_id, revision) else {
+        fail .NotFound { message: "Missing or invalid saved film revision $revision" }
+    }
+    if film_rev_dom_output(snap.film) != media {
+        fail .InvalidConfig { message: "Film revision $revision does not output $media" }
+    }
+    snap
+}
+
+priv fn hist_film_file(
+    ws: Workspace, item_id: str, revision: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    if ws.exists(film_rev_snapshot_rel(ws, item_id, revision))? {
+        return "$FILM_HISTORY_DIR/$revision.json"
+    }
+    "$FILM_HISTORY_REVISIONS_DIR/${file_key(revision)}.json"
+}
+
+priv fn hist_film_version(
+    ws: Workspace, item_id: str, doc: HistoryDoc, media: str, revision: str,
+    master: str, cause: str, feedback_id: str, variant: str, part: Option<HistoryPart>, at: str,
+) -> HistoryVersion needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item_id)?
+    let file = hist_film_file(ws, item_id, revision)?
+    let path = "$dir/$file"
+    let st = ws.stat(path)?
+    if st.kind != .File {
+        fail .InvalidConfig { message: "Not a saved film: $file" }
+    }
+    HistoryVersion {
+        id: hist_next_version_id(doc.versions),
+        at: at.clone(),
+        label: variant.clone(),
+        media: media.clone(),
+        snapshot_path: path,
+        file,
+        size: st.len,
+        revision: revision.clone(),
+        master: master.clone(),
+        cause: cause.clone(),
+        feedback_id: feedback_id.clone(),
+        feedbackId: feedback_id.clone(),
+        variant: variant.clone(),
+        part,
+    }
+}
+
+priv fn hist_add_film(mut doc: HistoryDoc, v: HistoryVersion) {
+    if doc.heads.lookup(v.media) is .Some(old) {
+        let entry = HistoryEntry {
+            kind: "media",
+            id: hist_next_entry_id(doc.entries, "media"),
+            at: v.at.clone(),
+            media: v.media.clone(),
+            from: old.version.clone(),
+            to: v.id.clone(),
+            cause: v.cause.clone(),
+            feedback_id: v.feedback_id.clone(),
+            feedbackId: v.feedbackId.clone(),
+        }
+        hist_push_entry(mut doc, entry)
+    }
+    hist_set_head(mut doc, v.media, v.id, v.size, -1.0)
+    doc.versions.push(v.clone())
+}
+
+priv fn hist_capture_draft(
+    ws: Workspace, id: str, mut doc: HistoryDoc, head: HistoryVersion, at: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(live) = film_store_load_live(ws, id) else {
+        if ws.exists(film_rev_live_rel(ws, id))? {
+            fail .InvalidConfig { message: "Cannot read the current film" }
+        }
+        return false
+    }
+    if live.output != head.media {
+        fail .InvalidConfig { message: "The film head and current output disagree" }
+    }
+    if live.revision == head.revision || film_hist_matches_slot(ws, id, head.revision, live.film, live.assets) {
+        return false
+    }
+    let item = get_item(ws, id)?
+    for fb in item.feedback {
+        if fb.status == "open" && fb.variants_wanted > 1 &&
+            (hist_feedback_media(fb).is_empty() || hist_feedback_media(fb) == head.media) &&
+            !meta_has(meta_parse_object(fb.raw_json), "waiting") {
+            return false
+        }
+    }
+    let assets = try {
+        film_hist_collect_assets(ws, id, live.film, true)?
+    } catch {
+        _ => fail .InvalidConfig { message: "Cannot capture external film sources" }
+    }
+    if assets != live.assets {
+        fail .InvalidConfig { message: "The film changed while it was being captured" }
+    }
+    film_hist_write_snapshot(ws, id, live.revision, std.json.Value.encode(live.film), move assets)?
+    let v = hist_film_version(ws, id, doc, head.media, live.revision, "", "outside", "", "", .None, at)?
+    hist_add_film(mut doc, v)
+    true
+}
+
+// A native publication marker describes the current export, and will change
+// on the next render. Retain its verified identity separately from the history
+// row, so redirecting a row to an unrelated MP4 cannot authorize a restore.
+priv fn hist_export_receipt(dir: str, revision: str, digest: str) -> str {
+    "$dir/$FILM_HISTORY_DIR/published/retained/${file_key(revision)}/$digest.json"
+}
+
+priv fn hist_save_film_record(
+    ws: Workspace, id: str, doc: HistoryDoc, version: HistoryVersion,
+) needs { std.sys.Fs } fails { WorkspaceError } {
+    if !version.master_digest.is_empty() {
+        let dir = item_dir(ws, id)?
+        let rel = hist_export_receipt(dir, version.revision, version.master_digest)
+        let text = std.json.encode(FilmPublished {
+            file: version.media.clone(), revision: version.revision.clone(), digest: version.master_digest.clone(),
+        })
+        if !ws.exists(rel)? {
+            ws.write_text(rel, text)?
+            errdefer hist_rollback_media(ws, rel, .None)
+            return hist_save_unlocked(ws, id, doc)?
+        }
+        if ws.read_text(rel)? != text {
+            fail .InvalidConfig { message: "Conflicting saved film export" }
+        }
+    }
+    hist_save_unlocked(ws, id, doc)?
+}
+
+/// Record a film revision while holding the workspace edit lock. Recording the
+/// old revision first supplies the undo baseline, even without a rendered file.
+pub fn record_film_unlocked(
+    ws: Workspace, item_id: str, media: str, revision: str, master: str,
+    cause: str, feedback_id: str, variant: str, start: f64, end: f64,
+) -> HistoryVersion needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let dir = item_dir(ws, item_id)?
+    hist_validate_media(media)?
+    if cause != "original" && cause != "edit" && cause != "restore" && cause != "outside" {
+        fail .InvalidConfig { message: "Invalid film history cause: $cause" }
+    }
+    let part: Option<HistoryPart> = if start == -1.0 && end == -1.0 {
+        .None
+    } else {
+        let p = HistoryPart { start, end }
+        hist_validate_part(p)?
+        .Some(p)
+    }
+    let doc = hist_to_main(load_history_checked(ws, item_id)?)
+    let snap = hist_open_film(ws, item_id, media, revision)?
+    let expected = film_rev_compute(snap.comp, snap.film, film_rev_stamps(snap.assets))
+    let .Some(live) = film_store_load_live(ws, item_id) else {
+        fail .InvalidConfig { message: "Cannot record an unavailable film" }
+    }
+    if live.output != media || live.revision != expected {
+        fail .InvalidConfig { message: "STALE_REVISION:film:${live.revision} Read the film again and retry." }
+    }
+    let origin = if cause == "original" && doc.heads.lookup(media).is_some() { "outside" } else { cause }
+    let version = hist_film_version(
+        ws, item_id, doc, media, revision, master, origin, feedback_id, variant, part, persistence_now_iso(),
+    )?
+    if !master.is_empty() {
+        let bytes = ws.read_bytes(hist_master_rel(dir, master)?)?
+        if hist_bytes_look_json(bytes) || bytes.is_empty() || !film_rev_is_published(ws, item_id, expected, media) {
+            fail .InvalidConfig { message: "Unverified saved export for $media" }
+        }
+        let .Some(mark) = film_rev_read_published_for_file(ws, item_id, media) else {
+            fail .InvalidConfig { message: "Missing export marker for $media" }
+        }
+        if film_rev_sha256_vec(bytes) != mark.digest {
+            fail .InvalidConfig { message: "Saved export differs from $media" }
+        }
+        version.master_digest = mark.digest.clone()
+    }
+    if doc.heads.lookup(media) is .Some(head) {
+        let .Some(prev) = hist_find_version(doc.versions, head.version) else {
+            fail .InvalidConfig { message: "Missing film head for $media" }
+        }
+        if prev.revision == revision && (cause == "original" ||
+            (prev.variant == variant && prev.part == part && prev.feedback_id == feedback_id)) {
+            if master.is_empty() || (prev.master == master && prev.master_digest == version.master_digest) {
+                return prev
+            }
+            let saved = prev.clone()
+            saved.master = master.clone()
+            saved.master_digest = version.master_digest.clone()
+            let i: u64 = 0
+            while i < doc.versions.len() {
+                if doc.versions[i].id == saved.id { doc.versions[i] = saved.clone() }
+                i += 1
+            }
+            hist_save_film_record(ws, item_id, doc, saved)?
+            return saved
+        }
+    }
+    hist_add_film(mut doc, version)
+    hist_save_film_record(ws, item_id, doc, version)?
+    version
+}
+
+// A main-format history has no native digest field. Its digest-addressed
+// export snapshot must agree on bytes, revision, and the output it owns.
+priv fn hist_verified_master(
+    ws: Workspace, item_id: str, dir: str, version: HistoryVersion,
+) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    let path = hist_master_rel(dir, version.master)?
+    let bytes = ws.read_bytes(path)?
+    let digest = film_rev_sha256_vec(bytes)
+    if bytes.is_empty() || hist_bytes_look_json(bytes) {
+        fail .InvalidConfig { message: "Saved export is not media" }
+    }
+    if version.master_digest.is_empty() {
+        let proof = "$dir/$FILM_HISTORY_DIR/$digest.json"
+        let .Some(raw) = film_rev_read_document(ws, proof, FILM_MAX_BYTES * 2) else {
+            fail .InvalidConfig { message: "Missing saved export marker" }
+        }
+        let .Some(mark) = film_rev_parse_json(raw) else {
+            fail .InvalidConfig { message: "Invalid saved export marker" }
+        }
+        let film = fm_get(mark, "film") ?? .Null
+        if version.master != "$FILM_HISTORY_DIR/$digest.mp4" ||
+            fm_get_str(mark, "digest") != .Some(digest.clone()) ||
+            fm_get_str(mark, "revision") != .Some(version.revision.clone()) ||
+            film_rev_dom_output(film) != version.media ||
+            legacy_film_master_size(mark) != .Some(bytes.len()) ||
+            legacy_film_parse_snapshot_at(ws, item_id, proof, version.revision).is_none() {
+            fail .InvalidConfig { message: "Saved export does not match its film revision" }
+        }
+    } else {
+        if version.master_digest != digest {
+            fail .InvalidConfig { message: "Saved export has changed" }
+        }
+        let receipt = hist_export_receipt(dir, version.revision, digest)
+        let .Some(raw) = film_rev_read_document(ws, receipt, 4096) else {
+            fail .InvalidConfig { message: "No verified export for this film revision" }
+        }
+        let proof = std.json.decode<FilmPublished>(raw) ?? FilmPublished { file: "", digest: "", revision: "" }
+        if proof.revision != version.revision || proof.digest != digest || proof.file != version.media {
+            fail .InvalidConfig { message: "Export does not belong to this film revision" }
+        }
+    }
+    let _ = ws.checked_path("$dir/${version.media}")?
+    if !film_rev_output_allowed(ws, item_id, version.media) {
+        fail .InvalidConfig { message: "Refusing to replace an unrelated or changed export: ${version.media}" }
+    }
+    bytes
+}

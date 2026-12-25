@@ -1,0 +1,901 @@
+namespace cutfac.ui
+
+priv fn story_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn story_board_scale(width: f32, avail_h: f32) -> f32 {
+    let w = if width > 40.0 { width } else { 40.0 }
+    let max_h = if avail_h > 160.0 { avail_h - 140.0 } else { 120.0 }
+    let sx = w / STORY_WORLD_W
+    let sy = max_h / STORY_WORLD_H
+    let s = if sx < sy { sx } else { sy }
+    if s > 1.0 { s = 1.0 }
+    if s < 0.12 { s = 0.12 }
+    s
+}
+
+pub const STORY_WORLD_MAX: f64 = 4000.0
+
+pub fn story_content_bounds(canvas: Vec<cutfac.core.CanvasItem>) -> (f64, f64, f64, f64) {
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_x: f64 = STORY_WORLD_W.to_f64()
+    let max_y: f64 = STORY_WORLD_H.to_f64()
+    let i: u64 = 0
+    while i < canvas.len() {
+        let item = canvas[i].clone()
+        if item.x < min_x { min_x = item.x }
+        if item.y < min_y { min_y = item.y }
+        let rx = item.x + item.w
+        let ry = item.y + item.h
+        if rx > max_x { max_x = rx }
+        if ry > max_y { max_y = ry }
+        i += 1
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+pub fn story_pan_limit(canvas: Vec<cutfac.core.CanvasItem>, zoom: f64) -> (f64, f64, f64, f64) {
+    let z = if zoom > 0.05 { zoom } else { 1.0 }
+    let (min_x, min_y, max_x, max_y) = story_content_bounds(canvas)
+    let vw = STORY_WORLD_W.to_f64() / z
+    let vh = STORY_WORLD_H.to_f64() / z
+    let lo_x = min_x - 24.0
+    let hi_x = max_x + 24.0 - vw
+    let lo_y = min_y - 24.0
+    let hi_y = max_y + 24.0 - vh
+    (lo_x, if hi_x < lo_x { lo_x } else { hi_x }, lo_y, if hi_y < lo_y { lo_y } else { hi_y })
+}
+
+pub fn story_clamp_pan(mut st: StoryState) {
+    let z = if st.view_zoom > 0.05 { st.view_zoom } else { 1.0 }
+    let (lo_x, hi_x, lo_y, hi_y) = story_pan_limit(st.canvas, z)
+    st.view_pan_x = story_clamp_f64(st.view_pan_x, lo_x, hi_x)
+    st.view_pan_y = story_clamp_f64(st.view_pan_y, lo_y, hi_y)
+}
+
+pub fn story_fit_view(mut st: StoryState) {
+    let (min_x, min_y, max_x, max_y) = story_content_bounds(st.canvas)
+    let fits = min_x >= 0.0 && min_y >= 0.0 &&
+        max_x <= STORY_WORLD_W.to_f64() && max_y <= STORY_WORLD_H.to_f64()
+    if fits {
+        st.view_zoom = 1.0
+        st.view_pan_x = 0.0
+        st.view_pan_y = 0.0
+        return
+    }
+    let cw = max_x - min_x + 24.0
+    let ch = max_y - min_y + 24.0
+    let zx = STORY_WORLD_W.to_f64() / (if cw > 1.0 { cw } else { 1.0 })
+    let zy = STORY_WORLD_H.to_f64() / (if ch > 1.0 { ch } else { 1.0 })
+    let z = if zx < zy { zx } else { zy }
+    if z > 1.0 { z = 1.0 }
+    if z < 0.08 { z = 0.08 }
+    st.view_zoom = z
+    st.view_pan_x = min_x - 12.0
+    st.view_pan_y = min_y - 12.0
+    story_clamp_pan(mut st)
+}
+
+pub fn story_zoom_by(mut st: StoryState, factor: f64) {
+    let old = if st.view_zoom > 0.05 { st.view_zoom } else { 1.0 }
+    let z = old * factor
+    if z < 0.1 { z = 0.1 }
+    if z > 4.0 { z = 4.0 }
+    let cx = st.view_pan_x + (STORY_WORLD_W.to_f64() * 0.5) / old
+    let cy = st.view_pan_y + (STORY_WORLD_H.to_f64() * 0.5) / old
+    st.view_zoom = z
+    st.view_pan_x = cx - (STORY_WORLD_W.to_f64() * 0.5) / z
+    st.view_pan_y = cy - (STORY_WORLD_H.to_f64() * 0.5) / z
+    story_clamp_pan(mut st)
+}
+
+pub fn story_point_of(ev: ui.DragEvent, pan_x: f64, pan_y: f64, zoom: f64) -> (f64, f64) {
+    let base = if ev.rect.w > 1.0 && std.f32.is_finite(ev.rect.w) {
+        (ev.rect.w / STORY_WORLD_W).to_f64()
+    } else {
+        1.0
+    }
+    let z = if zoom > 0.05 { zoom } else { 1.0 }
+    let scale = base * z
+    let wx = (ev.x - ev.rect.x).to_f64() / scale + pan_x
+    let wy = (ev.y - ev.rect.y).to_f64() / scale + pan_y
+    (wx, wy)
+}
+
+pub fn story_on_canvas_drag(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    ev: ui.DragEvent,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let id = s.selected_id()
+    if id.is_empty() || !s.story.loaded {
+        return
+    }
+    let zoom = if s.story.view_zoom > 0.05 { s.story.view_zoom } else { 1.0 }
+    let (wx_raw, wy_raw) = story_point_of(ev, s.story.view_pan_x, s.story.view_pan_y, zoom)
+    let wx = story_clamp_f64(wx_raw, -STORY_WORLD_MAX, STORY_WORLD_MAX)
+    let wy = story_clamp_f64(wy_raw, -STORY_WORLD_MAX, STORY_WORLD_MAX)
+    if ev.kind is .Start {
+        let st = move s.story
+        st.error = ""
+        st.drawing_active = false
+        st.dragging_id = ""
+        st.drag_mode = ""
+        st.drag_base_rev = st.plan_revision.clone()
+        if st.tool == 1 {
+            let pts: Vec<f32> = []
+            st.sketch_pts = move pts
+            st.drawing_active = true
+            st.drag_mode = "sketch"
+            st.sketch_pts.push(wx.to_f32())
+            st.sketch_pts.push(wy.to_f32())
+            s.story = move st
+            return
+        }
+        if st.tool == 2 {
+            st.drawing_active = true
+            st.drag_mode = "arrow"
+            st.arrow_x1 = wx.to_f32()
+            st.arrow_y1 = wy.to_f32()
+            st.arrow_x2 = wx.to_f32()
+            st.arrow_y2 = wy.to_f32()
+            s.story = move st
+            return
+        }
+        // Check the resize handle of a single selected note first.
+        let inflate = if ev.rect.w > 1.0 { (ev.rect.w.to_f64() / STORY_WORLD_W.to_f64()) * zoom } else { 1.0 }
+        let handle_r = if inflate < 0.05 { 260.0 } else { 12.0 / inflate + 2.0 }
+        let handle_item = ""
+        let k: u64 = 0
+        while k < st.selection.len() {
+            let sid = st.selection[k].clone()
+            let j: u64 = 0
+            while j < st.canvas.len() {
+                if st.canvas[j].id == sid && st.canvas[j].kind == "note" {
+                    let hx = st.canvas[j].x + st.canvas[j].w
+                    let hy = st.canvas[j].y + st.canvas[j].h
+                    let dx = wx - hx
+                    let dy = wy - hy
+                    let adx = if dx < 0.0 { -dx } else { dx }
+                    let ady = if dy < 0.0 { -dy } else { dy }
+                    if adx <= handle_r && ady <= handle_r {
+                        handle_item = sid.clone()
+                    }
+                    break
+                }
+                j += 1
+            }
+            k += 1
+        }
+        if !handle_item.is_empty() {
+            let j: u64 = 0
+            while j < st.canvas.len() {
+                if st.canvas[j].id == handle_item {
+                    st.dragging_id = handle_item.clone()
+                    st.drag_mode = "resize"
+                    st.drag_origin_x = st.canvas[j].x
+                    st.drag_origin_y = st.canvas[j].y
+                    st.drag_origin_w = st.canvas[j].w
+                    st.drag_origin_h = st.canvas[j].h
+                    st.drag_cur_x = st.drag_origin_x
+                    st.drag_cur_y = st.drag_origin_y
+                    st.drag_cur_w = st.drag_origin_w
+                    st.drag_cur_h = st.drag_origin_h
+                    st.drag_start_x = wx
+                    st.drag_start_y = wy
+                    break
+                }
+                j += 1
+            }
+            s.story = move st
+            return
+        }
+        let hit = story_hit_item(st.canvas, wx, wy)
+        if hit is .Some(target) {
+            let already = st.selection.contains(target)
+            if !already {
+                st.selection = [target.clone()]
+                st.selection_invalid = false
+            }
+            let j: u64 = 0
+            while j < st.canvas.len() {
+                if st.canvas[j].id == target {
+                    st.dragging_id = target.clone()
+                    st.drag_mode = "move"
+                    st.drag_origin_x = st.canvas[j].x
+                    st.drag_origin_y = st.canvas[j].y
+                    st.drag_origin_w = st.canvas[j].w
+                    st.drag_origin_h = st.canvas[j].h
+                    st.drag_cur_x = st.drag_origin_x
+                    st.drag_cur_y = st.drag_origin_y
+                    st.drag_cur_w = st.drag_origin_w
+                    st.drag_cur_h = st.drag_origin_h
+                    st.drag_start_x = wx
+                    st.drag_start_y = wy
+                    break
+                }
+                j += 1
+            }
+        } else {
+            st.selection = []
+            st.drag_mode = "pan"
+            st.drag_origin_x = st.view_pan_x
+            st.drag_origin_y = st.view_pan_y
+            st.drag_start_x = wx
+            st.drag_start_y = wy
+        }
+        story_refresh_selection(mut st)
+        s.story = move st
+    } else if ev.kind is .Move || ev.kind is .End {
+        // A release is a position sample too. A short gesture may contain no
+        // Move at all, or a coalesced last Move behind the pointer's release.
+        let mode = s.story.drag_mode.clone()
+        if mode == "pan" {
+            let zoom_now = if s.story.view_zoom > 0.05 { s.story.view_zoom } else { 1.0 }
+            let base = if ev.rect.w > 1.0 { (ev.rect.w / STORY_WORLD_W).to_f64() } else { 1.0 }
+            let sc = base * zoom_now
+            if sc > 0.001 {
+                let st = move s.story
+                st.view_pan_x = st.drag_origin_x - ev.dx.to_f64() / sc
+                st.view_pan_y = st.drag_origin_y - ev.dy.to_f64() / sc
+                story_clamp_pan(mut st)
+                s.story = move st
+            }
+        } else if mode == "sketch" {
+            let len = s.story.sketch_pts.len()
+            if len >= 2 {
+                let lx = s.story.sketch_pts[len - 2]
+                let ly = s.story.sketch_pts[len - 1]
+                let dx = wx.to_f32() - lx
+                let dy = wy.to_f32() - ly
+                let d2 = dx * dx + dy * dy
+                if d2 > 4.0 || (ev.kind is .End && len >= 4 && d2 > 0.0) {
+                    if len < 240 {
+                        s.story.sketch_pts.push(wx.to_f32())
+                        s.story.sketch_pts.push(wy.to_f32())
+                    } else {
+                        s.story.sketch_pts[len - 2] = wx.to_f32()
+                        s.story.sketch_pts[len - 1] = wy.to_f32()
+                    }
+                }
+            }
+        } else if mode == "arrow" {
+            s.story.arrow_x2 = wx.to_f32()
+            s.story.arrow_y2 = wy.to_f32()
+        } else if mode == "move" {
+            let target = s.story.dragging_id.clone()
+            if !target.is_empty() {
+                let j: u64 = 0
+                while j < s.story.canvas.len() {
+                    if s.story.canvas[j].id == target {
+                        let w = s.story.canvas[j].w
+                        let h = s.story.canvas[j].h
+                        let nx = story_clamp_f64(s.story.drag_origin_x + (wx - s.story.drag_start_x), -STORY_WORLD_MAX, STORY_WORLD_MAX - w)
+                        let ny = story_clamp_f64(s.story.drag_origin_y + (wy - s.story.drag_start_y), -STORY_WORLD_MAX, STORY_WORLD_MAX - h)
+                        s.story.canvas[j].x = nx
+                        s.story.canvas[j].y = ny
+                        s.story.drag_cur_x = nx
+                        s.story.drag_cur_y = ny
+                        break
+                    }
+                    j += 1
+                }
+            }
+        } else if mode == "resize" {
+            let target = s.story.dragging_id.clone()
+            if !target.is_empty() {
+                let j: u64 = 0
+                while j < s.story.canvas.len() {
+                    if s.story.canvas[j].id == target {
+                        let max_w_raw = STORY_WORLD_MAX - s.story.drag_origin_x
+                        let max_h_raw = STORY_WORLD_MAX - s.story.drag_origin_y
+                        let max_w = if max_w_raw > 1600.0 { 1600.0 } else { max_w_raw }
+                        let max_h = if max_h_raw > 1600.0 { 1600.0 } else { max_h_raw }
+                        let nw = story_clamp_f64(s.story.drag_origin_w + (wx - s.story.drag_start_x), 120.0, max_w)
+                        let nh = story_clamp_f64(s.story.drag_origin_h + (wy - s.story.drag_start_y), 80.0, max_h)
+                        s.story.canvas[j].w = nw
+                        s.story.canvas[j].h = nh
+                        s.story.drag_cur_w = nw
+                        s.story.drag_cur_h = nh
+                        break
+                    }
+                    j += 1
+                }
+            }
+        }
+        if ev.kind is .Move { return }
+        if mode == "sketch" {
+            let pts = s.story.sketch_pts.clone()
+            let st = move s.story
+            st.drawing_active = false
+            st.drag_mode = ""
+            st.sketch_pts = []
+            s.story = move st
+            if pts.len() >= 4 {
+                let item = story_make_sketch(pts, s.story.rev)
+                let expected = s.story.drag_base_rev.clone()
+                let _ = story_add_canvas_item(ws, id, item, expected, mut s)
+            }
+            return
+        }
+        if mode == "arrow" {
+            let x1 = s.story.arrow_x1.to_f64()
+            let y1 = s.story.arrow_y1.to_f64()
+            let x2 = s.story.arrow_x2.to_f64()
+            let y2 = s.story.arrow_y2.to_f64()
+            let tag = s.story.arrow_tag
+            let st = move s.story
+            st.drawing_active = false
+            st.drag_mode = ""
+            s.story = move st
+            let dx = x2 - x1
+            let dy = y2 - y1
+            if dx * dx + dy * dy >= 36.0 {
+                let item = story_make_arrow(x1, y1, x2, y2, tag, s.story.rev)
+                let expected = s.story.drag_base_rev.clone()
+                let _ = story_add_canvas_item(ws, id, item, expected, mut s)
+            }
+            return
+        }
+        if mode == "pan" {
+            let st = move s.story
+            st.dragging_id = ""
+            st.drag_mode = ""
+            s.story = move st
+            return
+        }
+        if mode == "move" || mode == "resize" {
+            let target = s.story.dragging_id.clone()
+            let ox = s.story.drag_origin_x
+            let oy = s.story.drag_origin_y
+            let ow = s.story.drag_origin_w
+            let oh = s.story.drag_origin_h
+            let nx = s.story.drag_cur_x
+            let ny = s.story.drag_cur_y
+            let nw = s.story.drag_cur_w
+            let nh = s.story.drag_cur_h
+            let expected = s.story.drag_base_rev.clone()
+            let st = move s.story
+            st.dragging_id = ""
+            st.drag_mode = ""
+            s.story = move st
+            if !target.is_empty() {
+                let changed = if mode == "move" {
+                    (nx - ox).abs() > 0.01 || (ny - oy).abs() > 0.01
+                } else {
+                    (nw - ow).abs() > 0.01 || (nh - oh).abs() > 0.01
+                }
+                if changed {
+                    if mode == "move" {
+                        let ops: Vec<cutfac.core.CanvasOp> = [
+                            cutfac.core.CanvasOp.Move { id: target.clone(), x: nx, y: ny },
+                        ]
+                        if story_save_canvas_ops(ws, id, ops, [target], expected, mut s) {
+                            s.story.error = ""
+                            s.status_banner = tr(s.ko, "Moved canvas item.", "캔버스 항목을 옮겼어요.")
+                        } else {
+                            load_story(ws, mut s, false)
+                        }
+                    } else {
+                        let ops: Vec<cutfac.core.CanvasOp> = [
+                            cutfac.core.CanvasOp.Resize { id: target.clone(), w: nw, h: nh },
+                        ]
+                        if story_save_canvas_ops(ws, id, ops, [target], expected, mut s) {
+                            s.story.error = ""
+                            s.status_banner = tr(s.ko, "Resized canvas item.", "캔버스 항목 크기를 바꿨어요.")
+                        } else {
+                            load_story(ws, mut s, false)
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Cancel: discard any draft gesture and restore the last saved positions.
+        let mode = s.story.drag_mode.clone()
+        let st = move s.story
+        if mode == "pan" {
+            st.view_pan_x = st.drag_origin_x
+            st.view_pan_y = st.drag_origin_y
+        }
+        st.drawing_active = false
+        st.drag_mode = ""
+        st.dragging_id = ""
+        st.sketch_pts = []
+        s.story = move st
+        if mode == "move" || mode == "resize" {
+            refresh_studio(ws, mut s, id)
+        }
+    }
+}
+
+pub fn story_hit_item(canvas: Vec<cutfac.core.CanvasItem>, wx: f64, wy: f64) -> Option<str> {
+    let n = canvas.len()
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        let item = canvas[idx].clone()
+        let pad = if item.kind == "arrow" { 12.0 } else { 8.0 }
+        let x0 = item.x - pad
+        let y0 = item.y - pad
+        let x1 = item.x + item.w + pad
+        let y1 = item.y + item.h + pad
+        if wx >= x0 && wx <= x1 && wy >= y0 && wy <= y1 {
+            return .Some(item.id)
+        }
+    }
+    .None
+}
+
+pub fn story_make_sketch(pts: Vec<f32>, rev: u64) -> cutfac.core.CanvasItem {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("sketch:")
+    let n = pts.len() / 2
+    let min_x_raw: f64 = if n > 0 { pts[0].to_f64() } else { 0.0 }
+    let max_x_raw: f64 = min_x_raw
+    let min_y_raw: f64 = if n > 0 { pts[1].to_f64() } else { 0.0 }
+    let max_y_raw: f64 = min_y_raw
+    let min_x = min_x_raw
+    let max_x = max_x_raw
+    let min_y = min_y_raw
+    let max_y = max_y_raw
+    let i: u64 = 0
+    while i < n {
+        let x = pts[i * 2].to_f64()
+        let y = pts[i * 2 + 1].to_f64()
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+        i += 1
+    }
+    let k: u64 = 0
+    let written: u64 = 0
+    while k < n && written < 120 {
+        let rx = pts[k * 2].to_f64() - min_x
+        let ry = pts[k * 2 + 1].to_f64() - min_y
+        let piece = if written > 0 { ";${fmt2(rx)},${fmt2(ry)}" } else { "${fmt2(rx)},${fmt2(ry)}" }
+        if out.len() + piece.len() > 1980 {
+            break
+        }
+        out.push_str(piece)
+        written += 1
+        k += 1
+    }
+    let w = max_x - min_x
+    let h = max_y - min_y
+    if w < 1.0 { w = 1.0 }
+    if h < 1.0 { h = 1.0 }
+    cutfac.core.CanvasItem {
+        id: "sketch-${rev + 1}"
+        kind: "text"
+        x: min_x
+        y: min_y
+        w
+        h
+        text: out.to_str() ?? "sketch:0,0"
+        rev
+    }
+}
+
+pub fn story_make_arrow(x1: f64, y1: f64, x2: f64, y2: f64, tag: u64, rev: u64) -> cutfac.core.CanvasItem {
+    let x = if x1 < x2 { x1 } else { x2 }
+    let y = if y1 < y2 { y1 } else { y2 }
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let w = if dx < 0.0 { -dx } else { dx }
+    let h = if dy < 0.0 { -dy } else { dy }
+    if w < 8.0 { w = 8.0 }
+    if h < 8.0 { h = 8.0 }
+    let rx1 = x1 - x
+    let ry1 = y1 - y
+    let rx2 = x2 - x
+    let ry2 = y2 - y
+    let text = "${fmt2(rx1)},${fmt2(ry1)},${fmt2(rx2)},${fmt2(ry2)}|${story_tag_key(tag)}"
+    cutfac.core.CanvasItem {
+        id: "arrow-${rev + 1}"
+        kind: "arrow"
+        x
+        y
+        w
+        h
+        text
+        rev
+    }
+}
+
+pub fn story_sketch_points(raw: str) -> Vec<f32> {
+    let pts: Vec<f32> = []
+    let coords = if raw.starts_with("sketch:") { raw[7..].clone() } else { raw.clone() }
+    let segments = coords.split(";")
+    let i: u64 = 0
+    while i < segments.len() && pts.len() < 240 {
+        let parts = segments[i].split(",")
+        if parts.len() >= 2 {
+            let x = std.num.parse_f64(parts[0].trim()) ?? 0.0
+            let y = std.num.parse_f64(parts[1].trim()) ?? 0.0
+            pts.push(x.to_f32())
+            pts.push(y.to_f32())
+        }
+        i += 1
+    }
+    pts
+}
+
+pub fn story_arrow_rel_parts(text: str) -> Option<(f64, f64, f64, f64, str)> {
+    let coords = text.clone()
+    let tag = ""
+    let bar = text.split("|")
+    if bar.len() >= 2 {
+        coords = bar[0].clone()
+        tag = bar[1].trim().clone()
+    }
+    let parts = coords.split(",")
+    if parts.len() >= 4 {
+        let .Ok(a) = try { std.num.parse_f64(parts[0].trim())? } else { return .None }
+        let .Ok(b) = try { std.num.parse_f64(parts[1].trim())? } else { return .None }
+        let .Ok(c) = try { std.num.parse_f64(parts[2].trim())? } else { return .None }
+        let .Ok(d) = try { std.num.parse_f64(parts[3].trim())? } else { return .None }
+        if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() { return .Some((a, b, c, d, tag)) }
+    }
+    .None
+}
+
+/// Absolute world endpoints for an arrow item; our new arrows store endpoints relative to x/y.
+pub fn story_arrow_abs(item: cutfac.core.CanvasItem) -> (f64, f64, f64, f64, str) {
+    if story_arrow_rel_parts(item.text) is .Some((rx1, ry1, rx2, ry2, tag)) {
+        (item.x + rx1, item.y + ry1, item.x + rx2, item.y + ry2, tag)
+    } else {
+        let tag = if item.text == "camera" || item.text == "subject" || item.text == "entrance" {
+            item.text.clone()
+        } else {
+            "camera"
+        }
+        let w = if item.w > 1.0 { item.w } else { 40.0 }
+        let h = if item.h > 1.0 { item.h } else { 20.0 }
+        (item.x, item.y, item.x + w, item.y + h, tag)
+    }
+}
+
+pub fn story_paint_canvas(s: StudioState, mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let base = if w > 0.0 { w / STORY_WORLD_W } else { 1.0 }
+    let zoom = if s.story.view_zoom > 0.05 { s.story.view_zoom } else { 1.0 }
+    let scale = base.to_f64() * zoom
+    let px_scale = scale.to_f32()
+    let pan_x = s.story.view_pan_x
+    let pan_y = s.story.view_pan_y
+    let vw = STORY_WORLD_W.to_f64() / zoom
+    let vh = STORY_WORLD_H.to_f64() / zoom
+    let vx1 = pan_x + vw
+    let vy1 = pan_y + vh
+    let t = ui.Theme.dark()
+    let gold = ui.Color.srgb(243u8, 189u8, 85u8, 1.0)
+    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: t.subtle.with_alpha(0.24) }
+    let gx: f64 = -STORY_WORLD_MAX
+    while gx <= STORY_WORLD_MAX {
+        if gx >= pan_x && gx <= vx1 {
+            let x = ((gx - pan_x) * scale).to_f32()
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), grid)
+        }
+        gx += 80.0
+    }
+    let gy: f64 = -STORY_WORLD_MAX
+    while gy <= STORY_WORLD_MAX {
+        if gy >= pan_y && gy <= vy1 {
+            let y = ((gy - pan_y) * scale).to_f32()
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), grid)
+        }
+        gy += 120.0
+    }
+
+    let len = s.story.canvas.len()
+    let i: u64 = 0
+    while i < len {
+        let item = s.story.canvas[i].clone()
+        let selected = story_selected(s, item.id)
+        let culled = item.x + item.w < pan_x - 20.0 || item.x > vx1 + 20.0 ||
+            item.y + item.h < pan_y - 20.0 || item.y > vy1 + 20.0
+        if !culled {
+            if story_is_sketch_item(item) {
+                let pts = story_sketch_points(item.text)
+                let st = ui.canvas.StrokeStyle {
+                    width: if selected { 2.5 } else { 1.8 }
+                    ink: if selected { gold } else { ui.Color.srgb(212u8, 212u8, 216u8, 1.0) }
+                    caps: ui.CAP_ROUND
+                }
+                let n = pts.len() / 2
+                let k: u64 = 1
+                while k < n {
+                    let ax = ((item.x + pts[(k - 1) * 2].to_f64() - pan_x) * scale).to_f32()
+                    let ay = ((item.y + pts[(k - 1) * 2 + 1].to_f64() - pan_y) * scale).to_f32()
+                    let bx = ((item.x + pts[k * 2].to_f64() - pan_x) * scale).to_f32()
+                    let by = ((item.y + pts[k * 2 + 1].to_f64() - pan_y) * scale).to_f32()
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), st)
+                    k += 1
+                }
+                if selected {
+                    let box = ui.canvas.StrokeStyle { width: 1.0, ink: gold.with_alpha(0.5) }
+                    let x0 = ((item.x - pan_x) * scale).to_f32()
+                    let y0 = ((item.y - pan_y) * scale).to_f32()
+                    let x3 = ((item.x + item.w - pan_x) * scale).to_f32()
+                    let y3 = ((item.y + item.h - pan_y) * scale).to_f32()
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x3, y0), box)
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x3, y0), ui.canvas.Pt.new(x3, y3), box)
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x3, y3), ui.canvas.Pt.new(x0, y3), box)
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y3), ui.canvas.Pt.new(x0, y0), box)
+                }
+            } else if item.kind == "arrow" {
+                let (x1, y1, x2, y2, _tag) = story_arrow_abs(item)
+                let p1 = ui.canvas.Pt.new(((x1 - pan_x) * scale).to_f32(), ((y1 - pan_y) * scale).to_f32())
+                let p2 = ui.canvas.Pt.new(((x2 - pan_x) * scale).to_f32(), ((y2 - pan_y) * scale).to_f32())
+                let st = ui.canvas.StrokeStyle {
+                    width: if selected { 3.0 } else { 2.0 }
+                    ink: if selected { gold } else { ui.Color.srgb(226u8, 226u8, 232u8, 1.0) }
+                    caps: ui.CAP_ROUND
+                }
+                ui.canvas.Ctx.line(mut c, p1, p2, st)
+                let dx = p2.x - p1.x
+                let dy = p2.y - p1.y
+                let dist = std.f32.sqrt(dx * dx + dy * dy)
+                if dist > 0.01 {
+                    let ux = dx / dist
+                    let uy = dy / dist
+                    let head_raw = 12.0 * px_scale
+                    let head = if head_raw < 6.0 { 6.0 } else { head_raw }
+                    let px = -uy * head * 0.5
+                    let py = ux * head * 0.5
+                    let base_x = p2.x - ux * head
+                    let base_y = p2.y - uy * head
+                    ui.canvas.Ctx.line(mut c, p2, ui.canvas.Pt.new(base_x + px, base_y + py), st)
+                    ui.canvas.Ctx.line(mut c, p2, ui.canvas.Pt.new(base_x - px, base_y - py), st)
+                }
+                if selected {
+                    let box = ui.canvas.StrokeStyle { width: 1.0, ink: gold.with_alpha(0.35) }
+                    let x0 = ((item.x - pan_x) * scale).to_f32()
+                    let y0 = ((item.y - pan_y) * scale).to_f32()
+                    let x3 = ((item.x + item.w - pan_x) * scale).to_f32()
+                    let y3 = ((item.y + item.h - pan_y) * scale).to_f32()
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x3, y0), box)
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x3, y0), ui.canvas.Pt.new(x3, y3), box)
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x3, y3), ui.canvas.Pt.new(x0, y3), box)
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y3), ui.canvas.Pt.new(x0, y0), box)
+                }
+            } else {
+                // Notes (and unknown item kinds) draw as a framed box with text-line marks.
+                let x0 = ((item.x - pan_x) * scale).to_f32()
+                let y0 = ((item.y - pan_y) * scale).to_f32()
+                let x3 = ((item.x + item.w - pan_x) * scale).to_f32()
+                let y3 = ((item.y + item.h - pan_y) * scale).to_f32()
+                let fill = if selected { ui.Color.srgb(42u8, 36u8, 24u8, 1.0) } else { ui.Color.srgb(27u8, 27u8, 31u8, 1.0) }
+                let p0 = ui.canvas.Pt.new(x0, y0)
+                let p1 = ui.canvas.Pt.new(x3, y0)
+                let p2 = ui.canvas.Pt.new(x3, y3)
+                let p3 = ui.canvas.Pt.new(x0, y3)
+                ui.canvas.Ctx.tri_solid(mut c, p0, p1, p2, fill, 0u32)
+                ui.canvas.Ctx.tri_solid(mut c, p0, p2, p3, fill, 0u32)
+                let border = ui.canvas.StrokeStyle {
+                    width: if selected { 2.0 } else { 1.0 }
+                    ink: if selected { gold } else { t.subtle }
+                    caps: ui.CAP_ROUND
+                }
+                ui.canvas.Ctx.line(mut c, p0, p1, border)
+                ui.canvas.Ctx.line(mut c, p1, p2, border)
+                ui.canvas.Ctx.line(mut c, p2, p3, border)
+                ui.canvas.Ctx.line(mut c, p3, p0, border)
+                if !item.text.is_empty() {
+                    let ink = if selected { gold.with_alpha(0.75) } else { t.muted.with_alpha(0.75) }
+                    let text_st = ui.canvas.StrokeStyle { width: 1.0, ink, caps: ui.CAP_ROUND }
+                    let lines = std.num.min<u64>(3, 1 + item.text.len() / 28)
+                    let li: u64 = 0
+                    while li < lines {
+                        let ly = y0 + (12.0 + li.to_f32() * 10.0) * px_scale * 1.6
+                        if ly < y3 - 4.0 * px_scale {
+                            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0 + 8.0 * px_scale, ly), ui.canvas.Pt.new(x3 - 8.0 * px_scale, ly), text_st)
+                        }
+                        li += 1
+                    }
+                }
+                if selected && item.kind == "note" {
+                    let hs = 5.0 * px_scale
+                    let hx = x3 - 10.0 * px_scale
+                    let hy = y3 - 10.0 * px_scale
+                    let hst = ui.canvas.StrokeStyle { width: 1.5, ink: gold }
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(hx - hs, hy), ui.canvas.Pt.new(hx + hs, hy), hst)
+                    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(hx, hy - hs), ui.canvas.Pt.new(hx, hy + hs), hst)
+                }
+            }
+        }
+        i += 1
+    }
+
+    // In-progress sketch preview.
+    if s.story.drawing_active && s.story.tool == 1 && s.story.sketch_pts.len() >= 4 {
+        let pts = s.story.sketch_pts.clone()
+        let st = ui.canvas.StrokeStyle { width: 2.0, ink: gold, caps: ui.CAP_ROUND }
+        let n = pts.len() / 2
+        let k: u64 = 1
+        while k < n {
+            let ax = ((pts[(k - 1) * 2].to_f64() - pan_x) * scale).to_f32()
+            let ay = ((pts[(k - 1) * 2 + 1].to_f64() - pan_y) * scale).to_f32()
+            let bx = ((pts[k * 2].to_f64() - pan_x) * scale).to_f32()
+            let by = ((pts[k * 2 + 1].to_f64() - pan_y) * scale).to_f32()
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), st)
+            k += 1
+        }
+    }
+    // In-progress arrow preview.
+    if s.story.drawing_active && s.story.tool == 2 {
+        let p1 = ui.canvas.Pt.new(((s.story.arrow_x1.to_f64() - pan_x) * scale).to_f32(), ((s.story.arrow_y1.to_f64() - pan_y) * scale).to_f32())
+        let p2 = ui.canvas.Pt.new(((s.story.arrow_x2.to_f64() - pan_x) * scale).to_f32(), ((s.story.arrow_y2.to_f64() - pan_y) * scale).to_f32())
+        let st = ui.canvas.StrokeStyle { width: 2.0, ink: gold, caps: ui.CAP_ROUND }
+        ui.canvas.Ctx.line(mut c, p1, p2, st)
+    }
+}
+
+pub fn draw_story_canvas(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, avail_h: f32) {
+    let ko = s.ko
+    let t = ui.Theme.dark()
+    let cw = ui.nonneg_f32(width)
+    let scale = story_board_scale(cw, avail_h)
+    let board_w = STORY_WORLD_W * scale
+    let board_h = STORY_WORLD_H * scale
+    let total: u64 = 0
+    let notes: u64 = 0
+    let sketches: u64 = 0
+    let arrows: u64 = 0
+    let i: u64 = 0
+    while i < s.story.canvas.len() {
+        total += 1
+        if story_is_sketch_item(s.story.canvas[i]) { sketches += 1 }
+        else if s.story.canvas[i].kind == "arrow" { arrows += 1 }
+        else if s.story.canvas[i].kind == "note" { notes += 1 }
+        i += 1
+    }
+    let selected_note = s.story.note_id.clone()
+    let has_sel = !s.story.selection.is_empty()
+
+    // Toolbar.
+    let btn_add = tr(ko, "+ Note", "+ 메모")
+    let btn_sel = if s.story.tool == 0 { tr(ko, "• Select", "• 선택") } else { tr(ko, "Select", "선택") }
+    let btn_sketch = if s.story.tool == 1 { tr(ko, "• Sketch", "• 스케치") } else { tr(ko, "Sketch", "스케치") }
+    let btn_arrow = if s.story.tool == 2 { tr(ko, "• Arrow", "• 화살표") } else { tr(ko, "Arrow", "화살표") }
+    let btn_tag = tr(ko, "Tag: ${story_tag_label(s.story.arrow_tag, ko)}", "태그: ${story_tag_label(s.story.arrow_tag, ko)}")
+    let btn_del = tr(ko, "Delete", "삭제")
+    let btn_zin = tr(ko, "Zoom +", "확대 +")
+    let btn_zout = tr(ko, "Zoom −", "축소 −")
+    let btn_fit = tr(ko, "Fit", "맞춤")
+
+    if cw >= 540.0 {
+        v.col("canvas-tools", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("ct-draw", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                studio_button(mut v, "cv-add-note", btn_add, StudioMsg.Story(StoryMsg.AddNote), true)
+                studio_button(mut v, "cv-tool-select", btn_sel, StudioMsg.Story(StoryMsg.Tool(0)), false)
+                studio_button(mut v, "cv-tool-sketch", btn_sketch, StudioMsg.Story(StoryMsg.Tool(1)), false)
+                studio_button(mut v, "cv-tool-arrow", btn_arrow, StudioMsg.Story(StoryMsg.Tool(2)), false)
+                if s.story.tool == 2 {
+                    studio_button(mut v, "cv-arrow-tag", btn_tag, StudioMsg.Story(StoryMsg.ArrowTag((s.story.arrow_tag + 1) % 3)), false)
+                }
+                studio_button(mut v, "cv-delete", btn_del, StudioMsg.Story(StoryMsg.DeleteSelected), false)
+            }
+            v.row("ct-view", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                studio_button(mut v, "cv-zoom-out", btn_zout, StudioMsg.Story(StoryMsg.ZoomOut), false)
+                studio_button(mut v, "cv-zoom-in", btn_zin, StudioMsg.Story(StoryMsg.ZoomIn), false)
+                studio_button(mut v, "cv-fit", btn_fit, StudioMsg.Story(StoryMsg.FitView), false)
+            }
+        }
+    } else if cw >= 300.0 {
+        v.col("canvas-tools", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("ct1", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                studio_button(mut v, "cv-add-note", btn_add, StudioMsg.Story(StoryMsg.AddNote), true)
+                studio_button(mut v, "cv-tool-select", btn_sel, StudioMsg.Story(StoryMsg.Tool(0)), false)
+                studio_button(mut v, "cv-tool-sketch", btn_sketch, StudioMsg.Story(StoryMsg.Tool(1)), false)
+            }
+            v.row("ct2", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                studio_button(mut v, "cv-tool-arrow", btn_arrow, StudioMsg.Story(StoryMsg.Tool(2)), false)
+                if s.story.tool == 2 {
+                    studio_button(mut v, "cv-arrow-tag", btn_tag, StudioMsg.Story(StoryMsg.ArrowTag((s.story.arrow_tag + 1) % 3)), false)
+                }
+                studio_button(mut v, "cv-delete", btn_del, StudioMsg.Story(StoryMsg.DeleteSelected), false)
+            }
+            v.row("ct3", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                studio_button(mut v, "cv-zoom-out", btn_zout, StudioMsg.Story(StoryMsg.ZoomOut), false)
+                studio_button(mut v, "cv-zoom-in", btn_zin, StudioMsg.Story(StoryMsg.ZoomIn), false)
+                studio_button(mut v, "cv-fit", btn_fit, StudioMsg.Story(StoryMsg.FitView), false)
+            }
+        }
+    } else {
+        v.col("canvas-tools", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("ct1", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                studio_button(mut v, "cv-add-note", btn_add, StudioMsg.Story(StoryMsg.AddNote), true)
+                studio_button(mut v, "cv-delete", btn_del, StudioMsg.Story(StoryMsg.DeleteSelected), false)
+            }
+            v.row("ct2", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                studio_button(mut v, "cv-tool-select", btn_sel, StudioMsg.Story(StoryMsg.Tool(0)), false)
+                studio_button(mut v, "cv-tool-sketch", btn_sketch, StudioMsg.Story(StoryMsg.Tool(1)), false)
+            }
+            v.row("ct3", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                studio_button(mut v, "cv-tool-arrow", btn_arrow, StudioMsg.Story(StoryMsg.Tool(2)), false)
+                if s.story.tool == 2 {
+                    studio_button(mut v, "cv-arrow-tag", btn_tag, StudioMsg.Story(StoryMsg.ArrowTag((s.story.arrow_tag + 1) % 3)), false)
+                }
+            }
+            v.row("ct4", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                studio_button(mut v, "cv-zoom-out", btn_zout, StudioMsg.Story(StoryMsg.ZoomOut), false)
+                studio_button(mut v, "cv-zoom-in", btn_zin, StudioMsg.Story(StoryMsg.ZoomIn), false)
+                studio_button(mut v, "cv-fit", btn_fit, StudioMsg.Story(StoryMsg.FitView), false)
+            }
+        }
+    }
+
+    // Canvas board.
+    let board_style = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+    })
+    v.canvas_static_styled("story-canvas-board", ui.Size { w: board_w, h: board_h }, board_style, |mut c: ui.canvas.Ctx| {
+        story_paint_canvas(s, mut c, board_w, board_h)
+    })
+    v.on_drag(|ev: ui.DragEvent| -> Option<StudioMsg> {
+        .Some(StudioMsg.Story(StoryMsg.CanvasDrag(ev)))
+    })
+
+    // Do not reuse a focused field's native text buffer for a different note.
+    if !selected_note.is_empty() {
+        let field_key = "note-text-${s.story.item_id.len()}-${s.story.item_id}-$selected_note"
+        let spec = studio_field_style(mut v)
+        v.field(field_key, tr(ko, "Note text", "메모 내용"), s.story.note_text, spec, |move val| StudioMsg.Story(.NoteInput(move val)))
+        studio_button(mut v, "note-save", tr(ko, "Save note", "메모 저장"), .Story(.SaveNote), s.story.note_dirty)
+        if s.story.note_dirty {
+            studio_button(mut v, "note-revert", tr(ko, "Revert", "취소"), .Story(.RevertNote), false)
+        }
+    } else if !has_sel {
+        studio_text(mut v, "canvas-note-hint", tr(ko, "Select a note to edit. Drag a corner to resize.", "메모를 선택해 내용을 고치고, 모서리를 끌어 크기를 바꿔요."), true)
+    }
+    let hint = tr(ko, "Drag an item to move it or empty space to pan.", "항목을 끌어 옮기거나 빈 곳을 끌어 화면을 이동해요.")
+    studio_text(mut v, "canvas-hint", hint, true)
+    let zoom = fmt1(s.story.view_zoom * 100.0)
+    let counts = tr(ko, "$zoom% · $notes notes · $sketches sketches · $arrows arrows", "$zoom% · 메모 ${notes}개 · 스케치 ${sketches}개 · 화살표 ${arrows}개")
+    studio_text(mut v, "canvas-counts", counts, true)
+
+    // Readable canvas item text (notes, sketch labels and arrow tags).
+    if total > 0 {
+        let list_st = v.style(ui.Style {
+            font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+            color: .Some(t.muted)
+        })
+        let listed: u64 = 0
+        let ci: u64 = 0
+        while ci < s.story.canvas.len() {
+            let item = s.story.canvas[ci].clone()
+            if item.kind == "note" {
+                let txt = if item.text.trim().is_empty() { tr(ko, "(empty note)", "(빈 메모)") } else { item.text.clone() }
+                let nid = item.id.clone()
+                let style = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                    color: .Some(if selected_note == nid { studio_gold() } else { t.text })
+                    pad: ui.Insets.xy(8.0, 6.0)
+                })
+                v.text_box("canvas-note-$nid", txt, .Fill, .Hug, style)
+                v.on_click(.Story(.SelectNote(nid.clone())))
+                listed += 1
+            } else if story_is_sketch_item(item) {
+                let pts_n = story_sketch_points(item.text).len() / 2
+                let label = tr(ko, "Sketch · $pts_n points", "스케치 · 점 ${pts_n}개")
+                v.text("canvas-sketch-text-$listed", label, list_st)
+                listed += 1
+            } else if item.kind == "arrow" {
+                let (_x1, _y1, _x2, _y2, tag) = story_arrow_abs(item)
+                let tag_label = if tag == "subject" { tr(ko, "Subject", "피사체") } else if tag == "entrance" { tr(ko, "Entrance", "등장") } else { tr(ko, "Camera", "카메라") }
+                let label = tr(ko, "Arrow · $tag_label", "화살표 · $tag_label")
+                v.text("canvas-arrow-text-$listed", label, list_st)
+                listed += 1
+            }
+            ci += 1
+        }
+    }
+
+}

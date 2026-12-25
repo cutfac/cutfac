@@ -32,14 +32,25 @@ pub struct CanvasItem {
     pub w: f64
     pub h: f64
     pub text: str = ""
-    pub rev: u64 = 1
+    /// Stamped canvas items carry the planning revision that last changed them; 0 is unstamped.
+    pub rev: u64 = 0
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Show, std.Json)
 pub struct PlanningDoc {
     pub rev: u64 = 1
     pub cuts: Vec<StoryCut> = []
     pub canvas: Vec<CanvasItem> = []
+    /// Assigned by load_planning. Editing rev or canvas stamps must not advance this read guard.
+    pub read_owner: str = ""
+    pub read_token: str = ""
+}
+
+impl std.Eq for PlanningDoc {
+    fn eq(a: PlanningDoc, b: PlanningDoc) -> bool {
+        // The guard describes the read, not the document's contents.
+        a.rev == b.rev && a.cuts == b.cuts && a.canvas == b.canvas
+    }
 }
 
 @derive(Eq, Show, std.Json)
@@ -84,18 +95,69 @@ priv fn in_selection(selected: Vec<str>, id: str) -> bool {
     false
 }
 
-/// Apply atomic canvas operations with selection checks, 400-item cap, duplicate note convergence,
-/// and per-item `rev` conflict skipping so user moves made while an agent works are preserved.
+priv fn note_removed(scheduled: Vec<str>, id: str) -> bool {
+    let i: u64 = 0
+    while i < scheduled.len() {
+        if scheduled[i] == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn op_touched(touched: Vec<str>, id: str) -> bool {
+    let i: u64 = 0
+    while i < touched.len() {
+        if touched[i] == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Apply a batch of canvas ops atomically to `doc`: on any failure `doc` is left untouched.
+/// Selection checks apply to every op except AddNote. Items whose `rev` is newer than
+/// `request_rev` are skipped and reported (unstamped legacy `rev == 0` is never stale), while a
+/// later op in the same batch may still edit an item this batch already added or changed.
+/// No-op moves, resizes and writes keep the item's `rev` and report no change. A note whose
+/// trimmed text matches a remaining note is skipped (duplicate convergence); notes removed by
+/// the same batch do not block an incoming note. Rows cannot be resized, rewritten or removed.
 pub fn apply_canvas_ops(
     mut doc: PlanningDoc,
     ops: Vec<CanvasOp>,
     selected: Vec<str>,
     request_rev: u64,
 ) -> CanvasApplyReport fails { PlanningError } {
+    let working_canvas = doc.canvas.clone()
+    let working_rev = doc.rev
     let added: u64 = 0
     let changed: u64 = 0
     let removed: u64 = 0
     let skipped: Vec<str> = []
+    let touched: Vec<str> = []
+
+    // Notes the batch will remove (in selection, present, not stale) are excluded from the
+    // duplicate-note check regardless of where in the batch the removal appears.
+    let scheduled: Vec<str> = []
+    let s: u64 = 0
+    while s < ops.len() {
+        let op = ops[s].clone()
+        match move op {
+            .Remove { id } => {
+                if in_selection(selected, id) {
+                    if find_canvas_idx(doc.canvas, id) is .Some(idx) {
+                        if doc.canvas[idx].kind == "note" && doc.canvas[idx].rev <= request_rev {
+                            scheduled.push(id)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        s += 1
+    }
 
     let i: u64 = 0
     while i < ops.len() {
@@ -105,21 +167,24 @@ pub fn apply_canvas_ops(
                 let trimmed = text.trim()
                 let dup = false
                 let j: u64 = 0
-                while j < doc.canvas.len() {
-                    if doc.canvas[j].kind == "note" && doc.canvas[j].text.trim() == trimmed {
+                while j < working_canvas.len() {
+                    if working_canvas[j].kind == "note" &&
+                        !note_removed(scheduled, working_canvas[j].id) &&
+                        working_canvas[j].text.trim() == trimmed {
                         dup = true
                         break
                     }
                     j += 1
                 }
-                if dup {
+                let id_exists = find_canvas_idx(working_canvas, id).is_some()
+                if dup || id_exists {
                     skipped.push(id)
                 } else {
-                    if doc.canvas.len() >= MAX_CANVAS_ITEMS {
-                        fail .CanvasFull { limit: MAX_CANVAS_ITEMS }
+                    working_rev = planning_next_revision(doc.rev)?
+                    working_canvas.push(CanvasItem { id: id.clone(), kind: "note", x, y, w, h, text, rev: working_rev })
+                    if !op_touched(touched, id) {
+                        touched.push(id)
                     }
-                    doc.rev += 1
-                    doc.canvas.push(CanvasItem { id, kind: "note", x, y, w, h, text, rev: doc.rev })
                     added += 1
                 }
             }
@@ -127,16 +192,22 @@ pub fn apply_canvas_ops(
                 if !in_selection(selected, id) {
                     fail .OutOfSelection { id }
                 }
-                let .Some(idx) = find_canvas_idx(doc.canvas, id) else {
+                let .Some(idx) = find_canvas_idx(working_canvas, id) else {
                     fail .ItemNotFound { id }
                 }
-                if doc.canvas[idx].rev > request_rev {
+                let fresh = op_touched(touched, id)
+                if !fresh && working_canvas[idx].rev > request_rev {
                     skipped.push(id)
+                } else if working_canvas[idx].x == x && working_canvas[idx].y == y {
+                    // no-op
                 } else {
-                    doc.rev += 1
-                    doc.canvas[idx].x = x
-                    doc.canvas[idx].y = y
-                    doc.canvas[idx].rev = doc.rev
+                    working_rev = planning_next_revision(doc.rev)?
+                    working_canvas[idx].x = x
+                    working_canvas[idx].y = y
+                    working_canvas[idx].rev = working_rev
+                    if !op_touched(touched, id) {
+                        touched.push(id)
+                    }
                     changed += 1
                 }
             }
@@ -144,16 +215,25 @@ pub fn apply_canvas_ops(
                 if !in_selection(selected, id) {
                     fail .OutOfSelection { id }
                 }
-                let .Some(idx) = find_canvas_idx(doc.canvas, id) else {
+                let .Some(idx) = find_canvas_idx(working_canvas, id) else {
                     fail .ItemNotFound { id }
                 }
-                if doc.canvas[idx].rev > request_rev {
+                if working_canvas[idx].kind == "row" {
+                    fail .Conflict { message: "Canvas rows cannot be resized." }
+                }
+                let fresh = op_touched(touched, id)
+                if !fresh && working_canvas[idx].rev > request_rev {
                     skipped.push(id)
+                } else if working_canvas[idx].w == w && working_canvas[idx].h == h {
+                    // no-op
                 } else {
-                    doc.rev += 1
-                    doc.canvas[idx].w = w
-                    doc.canvas[idx].h = h
-                    doc.canvas[idx].rev = doc.rev
+                    working_rev = planning_next_revision(doc.rev)?
+                    working_canvas[idx].w = w
+                    working_canvas[idx].h = h
+                    working_canvas[idx].rev = working_rev
+                    if !op_touched(touched, id) {
+                        touched.push(id)
+                    }
                     changed += 1
                 }
             }
@@ -161,15 +241,24 @@ pub fn apply_canvas_ops(
                 if !in_selection(selected, id) {
                     fail .OutOfSelection { id }
                 }
-                let .Some(idx) = find_canvas_idx(doc.canvas, id) else {
+                let .Some(idx) = find_canvas_idx(working_canvas, id) else {
                     fail .ItemNotFound { id }
                 }
-                if doc.canvas[idx].rev > request_rev {
+                if working_canvas[idx].kind == "row" {
+                    fail .Conflict { message: "Canvas rows cannot be rewritten." }
+                }
+                let fresh = op_touched(touched, id)
+                if !fresh && working_canvas[idx].rev > request_rev {
                     skipped.push(id)
+                } else if working_canvas[idx].text == text {
+                    // no-op
                 } else {
-                    doc.rev += 1
-                    doc.canvas[idx].text = text
-                    doc.canvas[idx].rev = doc.rev
+                    working_rev = planning_next_revision(doc.rev)?
+                    working_canvas[idx].text = text
+                    working_canvas[idx].rev = working_rev
+                    if !op_touched(touched, id) {
+                        touched.push(id)
+                    }
                     changed += 1
                 }
             }
@@ -177,31 +266,42 @@ pub fn apply_canvas_ops(
                 if !in_selection(selected, id) {
                     fail .OutOfSelection { id }
                 }
-                let .Some(idx) = find_canvas_idx(doc.canvas, id) else {
+                let .Some(idx) = find_canvas_idx(working_canvas, id) else {
                     fail .ItemNotFound { id }
                 }
-                if doc.canvas[idx].kind == "row" {
+                if working_canvas[idx].kind == "row" {
                     fail .CannotRemoveRow { id }
                 }
-                if doc.canvas[idx].rev > request_rev {
+                let fresh = op_touched(touched, id)
+                if !fresh && working_canvas[idx].rev > request_rev {
                     skipped.push(id)
                 } else {
                     let next: Vec<CanvasItem> = []
                     let k: u64 = 0
-                    while k < doc.canvas.len() {
+                    while k < working_canvas.len() {
                         if k != idx {
-                            next.push(doc.canvas[k].clone())
+                            next.push(working_canvas[k].clone())
                         }
                         k += 1
                     }
-                    doc.canvas = move next
-                    doc.rev += 1
+                    working_canvas = move next
+                    working_rev = planning_next_revision(doc.rev)?
                     removed += 1
+                    if !op_touched(touched, id) {
+                        touched.push(id)
+                    }
                 }
             }
         }
         i += 1
     }
 
+    if working_canvas.len() > MAX_CANVAS_ITEMS {
+        fail .CanvasFull { limit: MAX_CANVAS_ITEMS }
+    }
+
+    // Commit only after the whole batch succeeded.
+    doc.rev = working_rev
+    doc.canvas = move working_canvas
     CanvasApplyReport { changed, added, removed, skipped }
 }

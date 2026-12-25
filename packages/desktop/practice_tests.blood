@@ -1,0 +1,228 @@
+namespace cutfac.desktop
+
+// Exercise the actual checked installer, records and quota policy. These tests
+// never resolve a desktop profile, read the login keychain or request a grant.
+priv fn practice_studio(root: str) -> cutfac.core.Workspace
+    needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace(root, "Practice", "queue")?
+    cutfac.core.open_workspace(root)?
+}
+
+test "practice source copies use fresh catalog IDs and never adopt media folders" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("practice-source-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = practice_studio(t.join("studio")?)?
+        let prepared = cutfac.core.prepare_sample("", "playful", "ko")?
+        for (title, choice) in [("title", "calm"), ("title", "../playful"), ("  ", "playful")] {
+            let rejected = try {
+                let _ = practice_create_locked(ws, title, choice, prepared, "", false, .None)?
+                false
+            } catch {
+                cutfac.core.WorkspaceError.InvalidConfig { .. } => true
+                e => fail e
+            }
+            assert rejected && ws.list_dir("items")?.is_empty()
+        }
+        ws.write_text("items/sample-playful/keep.txt", "my clip")?
+        ws.mkdir("items/sample-playful-2")?
+        let (id, doc, update) = practice_create_locked(
+            ws, "  My practice  ", "playful", prepared, "", false, .None
+        )?
+        assert id == "sample-playful-3" && update.is_none()
+        assert ws.read_text("items/sample-playful/keep.txt")? == "my clip"
+        assert ws.list_dir("items/sample-playful")?.len() == 1
+        assert ws.list_dir("items/sample-playful-2")?.is_empty()
+        assert doc.title == "My practice" && !doc.created.is_empty()
+        assert doc.notes.contains("[9x16] playful.mp4")
+        assert cutfac.core.get_item(ws, id)? == doc
+        assert ws.read_text("items/$id/src/copy.json")?.contains("꾸준")
+        assert ws.exists("items/$id/src/film.json")?
+        assert ws.stat("items/$id/[9x16] playful.mp4")?.len > 1000000
+    }
+}
+
+// A competing writer creates the last destination after the installer's
+// preflight. Delegate the link so the real filesystem returns Exists.
+priv layer PracticeCollision(
+    ws: cutfac.core.Workspace, rel: str, target: str,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(src: std.path.OsPath, dst: std.path.OsPath) fails { std.sys.IoError } {
+        if dst.eq_bytes(target) {
+            try {
+                ws.write_text(rel, "external edit")?
+            } catch {
+                _ => fail std.sys.io(.Invalid, rel)
+            }
+        }
+        std.sys.Fs.link_os(src, dst)?
+    }
+    ..
+}
+
+test "practice late installation failure spends neither entitlement nor charge; retries count once" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("practice-fail-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = practice_studio(t.join("studio")?)?
+        let dir = t.join("records")?
+        let prepared = cutfac.core.prepare_sample("", "calm", "en")?
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        write_record(dir, "videos.log", "1 made existing@1\n")?
+        for attempt in 0..2 {
+            let before = read_record(dir, "videos.log", 4096)?
+            let failed = if attempt == 0 { "sample-calm" } else { "sample-calm-3" }
+            let rel = "items/$failed/src/film.json"
+            let target = ws.checked_path(rel)?
+            let rejected = provide { PracticeCollision(ws, rel, target) } {
+                try {
+                    let _ = practice_create_locked(ws, "My copy", "calm", prepared, dir, false, .Some([]))?
+                    false
+                } catch {
+                    cutfac.core.WorkspaceError.InvalidConfig { message } => message.contains(rel)
+                    e => fail e
+                }
+            }
+            assert rejected
+            assert read_record(dir, "videos.log", 4096)? == before
+            assert ws.read_text(rel)? == "external edit"
+            assert !ws.exists("items/$failed/item.yaml")?
+            assert !ws.exists("items/$failed/[9x16] calm.mp4")?
+            assert !ws.exists("items/$failed/src/copy.json")?
+            let (id, doc, backup) = practice_create_locked(
+                ws, "Retry", "calm", prepared, dir, false, .Some([])
+            )?
+            let .Some(lines) = backup else { assert false; return }
+            let kind = if attempt == 0 { "sample" } else { "made" }
+            assert lines.len() == attempt + 2
+            assert lines[attempt + 1].ends_with(" $kind $id@${doc.created}")
+            assert ws.exists("items/$id/src/film.json")?
+            let after = read_record(dir, "videos.log", 4096)?
+            assert after == "$before${lines[attempt + 1]}\n"
+            let _ = quota_work_locked(dir, "$id@${doc.created}", false, .None)?
+            assert read_record(dir, "videos.log", 4096)? == after
+        }
+    }
+}
+
+test "practice first copy works past the limit; backup prevents a second exemption on another workspace" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("practice-limit-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = practice_studio(t.join("studio")?)?
+        let other = practice_studio(t.join("other")?)?
+        let dir = t.join("records")?
+        let prepared = cutfac.core.prepare_sample("", "calm", "ko")?
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        let full = "1 made a@1\n2 made b@2\n3 made c@3\n"
+        write_record(dir, "videos.log", full)?
+        let (id, doc, backup) = practice_create_locked(
+            ws, "Practice", "calm", prepared, dir, false, .Some([])
+        )?
+        assert id == "sample-calm"
+        let .Some(lines) = backup else { assert false; return }
+        assert lines.len() == 4 && lines[3].ends_with(" sample $id@${doc.created}")
+        assert read_record(dir, "videos.log", 4096)? == "$full${lines[3]}\n"
+        write_record(dir, "videos.log", full)?
+        let refused = try {
+            let _ = practice_create_locked(other, "Again", "calm", prepared, dir, false, .Some(lines.clone()))?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => message.contains("free version")
+            e => fail e
+        }
+        assert refused && other.list_dir("items")?.is_empty()
+        assert read_record(dir, "videos.log", 4096)? == full
+        let (paid_id, paid_doc, next) = practice_create_locked(
+            other, "Paid", "calm", prepared, dir, true, .Some(lines)
+        )?
+        let .Some(updated) = next else { assert false; return }
+        assert updated.len() == 5 && updated[4].ends_with(" made $paid_id@${paid_doc.created}")
+        assert read_record(dir, "videos.log", 4096)? == "$full${updated[4]}\n"
+    }
+}
+
+// Fail the actual final records rename. An independent replacement, even
+// with byte-identical content, is not part of the original installation.
+priv layer PracticeRecordFailure(
+    ws: cutfac.core.Workspace, record: str, replace: str,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(src: str, dst: str) fails { std.sys.IoError } {
+        if dst == record {
+            try {
+                let bytes = ws.read_bytes(replace)?
+                ws.write_bytes(replace, bytes)?
+            } catch {
+                _ => fail std.sys.io(.Invalid, replace)
+            }
+            fail std.sys.io(.Invalid, record)
+        }
+        std.sys.Fs.rename(src, dst)?
+    }
+    ..
+}
+
+test "practice record failure unpublishes only the original unchanged installation" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("practice-record-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = practice_studio(t.join("studio")?)?
+        let dir = t.join("records")?
+        let prepared = cutfac.core.prepare_sample("", "calm", "en")?
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        let before = "1 made old@1\n"
+        write_record(dir, "videos.log", before)?
+        let item = "items/sample-calm"
+        let copy = "$item/src/copy.json"
+        let failed = provide { PracticeRecordFailure(ws, "$dir/videos.log", copy) } {
+            try {
+                let _ = practice_create_locked(ws, "Practice", "calm", prepared, dir, false, .Some([]))?
+                false
+            } catch {
+                cutfac.core.WorkspaceError.Io { message } => message.contains("record")
+                e => fail e
+            }
+        }
+        assert failed
+        assert read_record(dir, "videos.log", 4096)? == before
+        assert ws.read_text(copy)?.contains("HALO")
+        assert !ws.exists("$item/item.yaml")?
+        assert !ws.exists("$item/[9x16] calm.mp4")?
+        assert !ws.exists("$item/src/film.json")?
+        assert ws.list_dir("$item/src/fonts")?.is_empty()
+    }
+}
+
+// A filesystem error after rename is different from a refused rename: the
+// new record already names a real item and a retry must not consume it twice.
+priv layer PracticeLateFlush(dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if path.eq_bytes(dir) { fail std.sys.io(.Invalid, dir) }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    ..
+}
+
+test "practice a published charge retains its item after a late directory flush failure" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("practice-flush-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = practice_studio(t.join("studio")?)?
+        let dir = t.join("records")?
+        let prepared = cutfac.core.prepare_sample("", "calm", "en")?
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        write_record(dir, "videos.log", "1 sample existing@1\n")?
+        let (id, doc, backup) = provide { PracticeLateFlush(dir) } {
+            practice_create_locked(ws, "Copy", "calm", prepared, dir, false, .Some([]))?
+        }
+        let .Some(lines) = backup else { assert false; return }
+        assert lines.len() == 2 && lines[1].ends_with(" made $id@${doc.created}")
+        assert read_record(dir, "videos.log", 4096)? == "1 sample existing@1\n${lines[1]}\n"
+        assert cutfac.core.get_item(ws, id)? == doc
+        assert ws.exists("items/$id/src/film.json")?
+    }
+}

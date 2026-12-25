@@ -1,0 +1,149 @@
+namespace cutfac.core
+
+priv fn hist_cross_media(doc: HistoryDoc, media: str) -> bool {
+    if !doc.legacy || doc.versions.is_empty() { return false }
+    let first = doc.versions[0].media.clone()
+    if !media.is_empty() && first != media { return true }
+    let i: u64 = 1
+    while i < doc.versions.len() {
+        if doc.versions[i].media != first { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn hist_variant_label(
+    ws: Workspace, item_id: str, feedback_id: str, media: str, label: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let item = get_item(ws, item_id)?
+    for fb in item.feedback {
+        if fb.id != feedback_id || hist_feedback_media(fb) != media { continue }
+        for take in fb.variants_saved {
+            if take.label == label { return label.clone() }
+        }
+    }
+    ""
+}
+
+priv fn hist_feedback_media(fb: Feedback) -> str {
+    if !fb.media.is_empty() { fb.media.clone() } else { fb.variants_media.clone() }
+}
+
+priv fn hist_restore_source(doc: HistoryDoc, version: HistoryVersion) -> str {
+    for entry in doc.entries {
+        if entry.kind == "media" && entry.cause == "edit" && entry.media == version.media &&
+            hist_entry_feedback(entry) == hist_version_feedback(version) {
+            if hist_find_version(doc.versions, entry.from) is .Some(base) && base.size == version.size {
+                return base.id.clone()
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+// A version pick points at a prior version. Follow only picks: a restore is
+// itself a verdict even when it reuses the bytes of the original.
+priv fn hist_made_by(doc: HistoryDoc, picked: HistoryVersion) -> HistoryVersion {
+    let cur = picked.clone()
+    let i: u64 = 0
+    while cur.cause == "version" && !cur.source.is_empty() && i < doc.versions.len() {
+        let .Some(prev) = hist_find_version(doc.versions, cur.source) else { break }
+        cur = prev
+        i += 1
+    }
+    cur
+}
+
+priv fn hist_decided(
+    fb: Feedback, decision: str, landing: HistoryVersion, made: HistoryVersion, at: str,
+) -> Feedback {
+    let next = fb.clone()
+    let raw = meta_parse_object(fb.raw_json)
+    let label = if hist_version_feedback(made) == fb.id { made.variant.clone() } else { "" }
+    next.decision = decision.clone()
+    for take in fb.variants_saved {
+        let matches = if !label.is_empty() {
+            take.label == label
+        } else {
+            !take.id.is_empty() && landing.file.starts_with("edits/${fb.id}/kept-${take.id}.")
+        }
+        if !matches { continue }
+        next.variants_picked = take.label.clone()
+        next.variants_combined = ""
+        next.decision = "approved"
+        let rev = if !landing.revision.is_empty() { landing.revision.clone() } else { take.revision.clone() }
+        let variants = fm_remove(fm_get(raw, "variants") ?? meta_empty_obj(), "part")
+        if !rev.is_empty() {
+            let ctx = fm_get(raw, "context") ?? meta_empty_obj()
+            ctx = fm_set(ctx, "after", fm_val_str(landing.file))
+            raw = fm_set(raw, "context", fm_set(ctx, "afterRevision", fm_val_str(rev)))
+            if made.part is .Some(part) && hist_version_feedback(made) == fb.id {
+                next.variants_combined = rev.clone()
+                let range = fm_set(meta_empty_obj(), "start", meta_f64_value(part.start))
+                variants = fm_set(variants, "part", fm_set(range, "end", meta_f64_value(part.end)))
+            }
+        }
+        raw = fm_set(raw, "variants", variants)
+        break
+    }
+    if next.decision == "restored" {
+        next.variants_combined = ""
+        if fm_get(raw, "variants") is .Some(variants) {
+            raw = fm_set(raw, "variants", fm_remove(variants, "part"))
+        }
+    }
+    if next.status == "open" {
+        next.status = "resolved"
+        next.resolved_at = at.clone()
+        next.resolution = if next.decision == "approved" { "Approved" } else { "Rolled back to before" }
+    }
+    next.raw_json = std.json.Value.encode(raw)
+    next
+}
+
+priv fn hist_commit_item(
+    ws: Workspace, id: str, doc: HistoryDoc, item: ItemDoc, previous: str,
+) needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, id)?
+    if read_item_raw(ws, id)? != previous {
+        fail .InvalidConfig { message: "The item changed during history travel" }
+    }
+    save_item_unlocked(ws, id, item)?
+    try {
+        hist_save_unlocked(ws, id, doc)?
+    } catch {
+        err => {
+            ws.write_text("$dir/item.yaml", previous)?
+            fail err
+        }
+    }
+}
+
+priv fn hist_commit_landing(
+    ws: Workspace, id: str, doc: HistoryDoc, landing: HistoryVersion, entry: HistoryEntry, undo: bool, at: str,
+) needs { std.sys.Fs } fails { WorkspaceError } {
+    let made = hist_made_by(doc, landing)
+    let cause = entry.cause.clone()
+    let feedback = hist_entry_feedback(entry)
+    if cause == "version" {
+        cause = made.cause.clone()
+        feedback = hist_version_feedback(made)
+    }
+    if !feedback.is_empty() && (cause == "edit" || cause == "restore") {
+        let approved = if entry.cause == "version" { cause == "edit" } else { (cause == "edit") != undo }
+        let decision = if approved { "approved" } else { "restored" }
+        let item = get_item(ws, id)?
+        let i: u64 = 0
+        while i < item.feedback.len() {
+            let fb = item.feedback[i].clone()
+            if fb.id == feedback && hist_feedback_media(fb) == landing.media {
+                item.feedback[i] = hist_decided(fb, decision, landing, made, at)
+                item.updated = at.clone()
+                return hist_commit_item(ws, id, doc, item, item.raw_yaml)?
+            }
+            i += 1
+        }
+    }
+    hist_save_unlocked(ws, id, doc)?
+}

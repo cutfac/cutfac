@@ -1,0 +1,135 @@
+namespace cutfac.ui
+
+/// An app feedback draft is not an item note or a message to the editing agent.
+/// It lives only while this review is open; never derive Show for its contents.
+pub struct StudioFeedback {
+    pub via: str = "board"
+    pub message: str = ""
+    pub email: str = ""
+    pub logs: bool = false
+    preview: str = ""
+    serial: u64 = 0
+    review: Option<DesktopJob> = .None
+}
+
+pub fn open_studio_feedback(mut s: StudioState, via: str, message: str) {
+    if via != "board" && via != "slash" { return }
+    s.playing = false
+    s.commands_open = false
+    s.reviewing_trust = false
+    s.platform.open = true
+    s.platform.section = .Feedback
+    s.platform.practice = PracticePicker {}
+    s.platform.queued = ""
+    platform_clear_messages(mut s)
+    s.platform.feedback = StudioFeedback { via: via.clone(), message: message.clone() }
+}
+
+priv fn platform_edit_feedback(mut s: StudioState) -> bool {
+    if !s.platform.open || s.platform.section != .Feedback || s.platform.feedback.serial != 0 { return false }
+    platform_clear_messages(mut s)
+    s.platform.queued = ""
+    s.platform.feedback.review = .None
+    true
+}
+
+priv fn platform_feedback_logs(mut s: StudioState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if !platform_attached(s) || s.platform.feedback.via != "board" || !platform_edit_feedback(mut s) { return }
+    if s.platform.feedback.logs {
+        s.platform.feedback.logs = false
+        s.platform.feedback.preview = ""
+        return
+    }
+    if cutfac.desktop.is_release() {
+        s.platform.feedback.preview = cutfac.desktop.recent_logs()
+    }
+    s.platform.feedback.logs = !s.platform.feedback.preview.is_empty()
+    if !s.platform.feedback.logs {
+        s.platform.error_text = tr(s.ko, "There are no recent logs to attach.", "첨부할 최근 로그가 없습니다.")
+    }
+}
+
+priv fn platform_review_feedback(mut s: StudioState) {
+    if !platform_edit_feedback(mut s) { return }
+    let .Some(message) = cutfac.desktop.feedback_trim_message(s.platform.feedback.message) else {
+        s.platform.error_text = tr(s.ko, "Enter a message of 1–5,000 characters.", "의견을 1~5,000자로 입력하세요.")
+        return
+    }
+    let email = s.platform.feedback.email.trim()
+    if email.len() > 320 || email.contains("\n") || email.contains("\r") || (!email.is_empty() && !email.contains("@")) {
+        s.platform.error_text = tr(s.ko, "Check the email address or leave it blank.", "이메일 주소를 확인하거나 비워 두세요.")
+        return
+    }
+    let via = s.platform.feedback.via.clone()
+    if via != "board" && via != "slash" { return }
+    let logs = via == "board" && s.platform.feedback.logs && !s.platform.feedback.preview.is_empty()
+    let agent = match s.chat.agent {
+        "claude" | "codex" | "opencode" | "antigravity" => s.chat.agent.clone()
+        _ => ""
+    }
+    s.platform.feedback.review = .Some(DesktopJob {
+        kind: "feedback", text: message, email: email.clone(), via, logs,
+        locale: if s.ko { "ko" } else { "en" }, agent,
+    })
+    platform_arm(mut s, "feedback")
+}
+
+priv fn draw_studio_feedback(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let f = s.platform.feedback
+    studio_heading(mut v, "feedback-title", tr(s.ko, "Feedback for the Cutfac team", "Cutfac 팀에 의견 보내기"))
+    studio_text(mut v, "feedback-privacy", tr(s.ko,
+        "Send your message and optional email to cutfac.com along with the app version, platform, language and agent name. This is not an edit request.",
+        "의견과 이메일(선택)을 앱 버전, 플랫폼, 언어, 에이전트 이름과 함께 cutfac.com으로 보냅니다. 영상 편집 요청이 아닙니다.",
+    ), true)
+    if f.serial != 0 || s.platform.queued == "feedback" {
+        studio_text(mut v, "feedback-sending", tr(s.ko, "Sending feedback…", "의견을 보내는 중…"), false)
+        return
+    }
+    if s.platform.confirm == "feedback" && f.review is .Some(job) {
+        studio_text(mut v, "feedback-review-message", job.text, false)
+        if !job.email.is_empty() { studio_text(mut v, "feedback-review-email", job.email, false) }
+        if !job.agent.is_empty() { studio_text(mut v, "feedback-review-agent", job.agent, true) }
+        if job.via == "board" && job.logs {
+            studio_text(mut v, "feedback-review-logs", tr(s.ko,
+                "Attach recent logs. With error reporting enabled they may include your installation ID.",
+                "최근 로그를 첨부합니다. 오류 보고를 켠 경우 설치 ID가 포함될 수 있습니다.",
+            ), false)
+            v.scroll("feedback-confirm-log", ui.Box { w: .Fill, h: .Fixed { pt: 100.0 } }) { mut v =>
+                studio_text(mut v, "preview", f.preview, true)
+            }
+        } else {
+            studio_text(mut v, "feedback-review-no-logs", tr(s.ko, "No logs attached.", "로그를 첨부하지 않습니다."), true)
+        }
+        v.row("feedback-actions", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            studio_button(mut v, "feedback-send", tr(s.ko, "Send feedback", "의견 보내기"), StudioMsg.Platform(.Confirm), true)
+            studio_button(mut v, "feedback-edit", tr(s.ko, "Edit", "수정"), StudioMsg.Platform(.Cancel), false)
+            studio_button(mut v, "feedback-cancel", tr(s.ko, "Cancel", "취소"), StudioMsg.Platform(.Close), false)
+        }
+        return
+    }
+    let message = tr(s.ko, "Message", "의견")
+    let email = tr(s.ko, "Email for a reply (optional)", "답변을 받을 이메일 (선택)")
+    studio_text(mut v, "feedback-message-label", message, false)
+    let spec = studio_field_style(mut v)
+    v.field("feedback-message", message, f.message.clone(), spec, |move value| StudioMsg.Platform(.FeedbackMessage(value)))
+    studio_text(mut v, "feedback-email-label", email, false)
+    let email_spec = studio_field_style(mut v)
+    v.field("feedback-email", email, f.email.clone(), email_spec, |move value| StudioMsg.Platform(.FeedbackEmail(value)))
+    if f.via == "board" {
+        studio_text(mut v, "feedback-logs-help", tr(s.ko,
+            "Optional diagnostics include recent operation logs and may include the installation ID if error reporting is on. Preview them before sending.",
+            "선택 사항인 진단 정보에는 최근 작업 로그가 포함되며 오류 보고를 켠 경우 설치 ID도 포함될 수 있습니다. 보내기 전에 확인하세요.",
+        ), true)
+        let choice = if f.logs { tr(s.ko, "✓ Attach logs", "✓ 로그 첨부") } else { tr(s.ko, "Preview and attach logs", "로그 확인 후 첨부") }
+        studio_button(mut v, "feedback-logs", choice, StudioMsg.Platform(.FeedbackLogs), false)
+        if f.logs {
+            v.scroll("feedback-log-body", ui.Box { w: .Fill, h: .Fixed { pt: 100.0 } }) { mut v =>
+                studio_text(mut v, "feedback-preview", f.preview, true)
+            }
+        }
+    } else {
+        studio_text(mut v, "feedback-no-logs", tr(s.ko, "No logs are attached to /feedback.", "/feedback에는 로그가 첨부되지 않습니다."), true)
+    }
+    studio_button(mut v, "feedback-review", tr(s.ko, "Review before sending", "보내기 전에 확인"), StudioMsg.Platform(.ReviewFeedback), true)
+}

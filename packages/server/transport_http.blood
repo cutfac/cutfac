@@ -1,0 +1,840 @@
+namespace cutfac.server
+
+// Transport-only pure helpers: HTTP request head parsing, host/origin/Sec-Fetch guard,
+// URL path decoding, response header safety, and MIME helpers. No workspace I/O here.
+
+priv const TRANSPORT_MAX_HEADERS: u64 = 128
+priv const TRANSPORT_MAX_HEADER_BYTES: u64 = 65536
+priv const TRANSPORT_MAX_BODY_BYTES: u64 = 4194304
+priv const TRANSPORT_MAX_UPLOAD_BYTES: u64 = 8589934592
+priv const TRANSPORT_TRIAL_MAX_BODY: u64 = 16384
+
+pub struct THead {
+    pub method: str
+    pub target: str
+    pub version: str
+    pub headers: Vec<(str, str)>
+    pub content_length: Option<u64>
+    pub has_content_length: bool
+    pub has_transfer_encoding: bool
+    pub has_expect: bool
+    pub expect_continue: bool
+}
+
+priv fn transport_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn transport_hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+priv fn transport_is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let punct = b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 ||
+            b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 ||
+            b == 96 || b == 124 || b == 126
+        if !alnum && !punct { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn transport_header_value_ok(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 9 {
+            i += 1
+            continue
+        }
+        if b < 32 || b == 127 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn transport_strip_cr(line: str) -> str {
+    if !line.is_empty() && line.byte(line.len() - 1) == 13 {
+        return line[0..(line.len() - 1)].clone()
+    }
+    line.clone()
+}
+
+priv fn transport_find_header_end_bytes(buf: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i < buf.len() {
+        if buf[i] == 13 && i + 3 < buf.len() && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some((i, 4))
+        }
+        if buf[i] == 10 && i + 1 < buf.len() && buf[i + 1] == 10 {
+            return .Some((i, 2))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn transport_parse_port(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 5 { return .None }
+    let i: u64 = 0
+    let value: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    if value > 65535 { return .None }
+    .Some(value)
+}
+
+@derive(Eq, Show)
+priv enum TQueryLookup {
+    Missing
+    Invalid
+    Found { value: str }
+}
+
+priv fn transport_query_decode(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 {
+            if i + 2 >= raw.len() { return .None }
+            let hi = transport_hex_val(raw.byte(i + 1))
+            let lo = transport_hex_val(raw.byte(i + 2))
+            let .Some(h) = hi else { return .None }
+            let .Some(l) = lo else { return .None }
+            out.push_byte(h * 16 + l)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let text: Option<str> = try { .Some(out.to_str()?) } catch { _ => .None }
+    text
+}
+
+priv fn transport_query_get(query: str, key: str) -> TQueryLookup {
+    if query.is_empty() { return .Missing }
+    let pairs = query.split("&")
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs[i].clone()
+        if !pair.is_empty() {
+            let eq = std.text.find(pair, "=") ?? pair.len()
+            let raw_k = if eq < pair.len() { pair[0..eq].clone() } else { pair.clone() }
+            let raw_v = if eq < pair.len() { pair[(eq + 1)..pair.len()].clone() } else { "" }
+            let decoded_k = transport_query_decode(raw_k)
+            let .Some(k) = decoded_k else { return .Invalid }
+            if k == key {
+                let decoded_v = transport_query_decode(raw_v)
+                let .Some(v) = decoded_v else { return .Invalid }
+                if found is .Some(_) { return .Invalid }
+                found = .Some(v)
+            }
+        }
+        i += 1
+    }
+    match found {
+        .Some(value) => .Found { value },
+        .None => .Missing,
+    }
+}
+
+priv fn transport_host_header_ok(host: str) -> bool {
+    let h = host.trim()
+    if h.is_empty() || h.len() > 255 { return false }
+    let i: u64 = 0
+    while i < h.len() {
+        let b = h.byte(i)
+        if b <= 32 || b >= 127 { return false }
+        i += 1
+    }
+    if h.byte(0) == 91 {
+        let close = try { std.text.find(h, "]")? } catch { NotFound { .. } => return false }
+        if close == 0 { return false }
+        let inner = h[1..close].clone()
+        if inner.is_empty() || !transport_host_chars_ok(inner) { return false }
+        if close + 1 >= h.len() { return true }
+        if h.byte(close + 1) != 58 { return false }
+        let port_raw = h[(close + 2)..h.len()].clone()
+        return transport_parse_port(port_raw).is_some()
+    }
+    let colon: Option<u64> = .None
+    let k: u64 = 0
+    while k < h.len() {
+        let b = h.byte(k)
+        if b == 58 {
+            if colon is .Some(_) { return false }
+            colon = .Some(k)
+        } else if b == 91 || b == 93 || b == 64 || b == 47 || b == 92 {
+            return false
+        }
+        k += 1
+    }
+    let host_part = match colon {
+        .Some(c) => h[0..c].clone(),
+        .None => h.clone(),
+    }
+    if !transport_host_chars_ok(host_part) { return false }
+    match colon {
+        .None => true,
+        .Some(c) => {
+            let port_raw = h[(c + 1)..h.len()].clone()
+            transport_parse_port(port_raw).is_some()
+        }
+    }
+}
+
+priv fn transport_host_chars_ok(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b <= 32 || b >= 127 { return false }
+        let bad = b == 34 || b == 39 || b == 47 || b == 60 || b == 62 || b == 92 ||
+            b == 94 || b == 96 || b == 123 || b == 124 || b == 125
+        if bad { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn transport_origin_host(origin: str) -> Option<str> {
+    let s = origin.trim()
+    if s.is_empty() { return .None }
+    let sep = try { std.text.find(s, "://")? } catch { NotFound { .. } => return .None }
+    if sep == 0 { return .None }
+    let i: u64 = 0
+    while i < sep {
+        let b = s.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        if i == 0 {
+            if !alpha { return .None }
+        } else {
+            let ok = alpha || digit || b == 43 || b == 45 || b == 46
+            if !ok { return .None }
+        }
+        i += 1
+    }
+    let scheme = transport_ascii_lower(s[0..sep].clone())
+    let rest_start = sep + 3
+    if rest_start >= s.len() { return .None }
+    let mut_end = rest_start
+    while mut_end < s.len() {
+        let b = s.byte(mut_end)
+        if b == 47 || b == 63 || b == 35 { break }
+        mut_end += 1
+    }
+    if mut_end == rest_start { return .None }
+    let auth = s[rest_start..mut_end].clone()
+    let at: Option<u64> = .None
+    let j: u64 = 0
+    while j < auth.len() {
+        if auth.byte(j) == 64 { at = .Some(j) }
+        j += 1
+    }
+    let hp = match at {
+        .Some(pos) => auth[(pos + 1)..auth.len()].clone(),
+        .None => auth.clone(),
+    }
+    if hp.is_empty() { return .None }
+
+    if hp.byte(0) == 91 {
+        let close = try { std.text.find(hp, "]")? } catch { NotFound { .. } => return .None }
+        if close == 0 { return .None }
+        let host_part = transport_ascii_lower(hp[0..(close + 1)].clone())
+        let inner = hp[1..close].clone()
+        if !transport_host_chars_ok(inner) { return .None }
+        let after = if close + 1 < hp.len() { hp[(close + 1)..hp.len()].clone() } else { "" }
+        if after.is_empty() {
+            return .Some(host_part)
+        }
+        if after.byte(0) != 58 { return .None }
+        let port_raw = after[1..after.len()].clone()
+        let port = match transport_parse_port(port_raw) { .Some(p) => p, .None => return .None }
+        let default_port = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+        if default_port {
+            return .Some(host_part)
+        }
+        return .Some("$host_part:$port")
+    }
+
+    let colon: Option<u64> = .None
+    let k: u64 = 0
+    while k < hp.len() {
+        let b = hp.byte(k)
+        if b == 58 {
+            colon = .Some(k)
+            break
+        }
+        if b == 91 || b == 93 || b == 64 { return .None }
+        k += 1
+    }
+    let host_raw = match colon {
+        .Some(pos) => hp[0..pos].clone(),
+        .None => hp.clone(),
+    }
+    if !transport_host_chars_ok(host_raw) { return .None }
+    let host = transport_ascii_lower(host_raw)
+    match colon {
+        .None => .Some(host),
+        .Some(pos) => {
+            let port_raw = hp[(pos + 1)..hp.len()].clone()
+            let port = match transport_parse_port(port_raw) { .Some(p) => p, .None => return .None }
+            let default_port = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+            if default_port {
+                return .Some(host)
+            }
+            let pb = std.bytes.Bytes.new()
+            pb.push_u64(port)
+            let pstr = pb.to_str() ?? ""
+            .Some("$host:$pstr")
+        }
+    }
+}
+
+priv fn transport_is_wildcard_listen(listen_lower: str) -> bool {
+    listen_lower == "0.0.0.0" || listen_lower == "::" || listen_lower == "[::]"
+}
+
+priv fn transport_is_loopback_name(name: str) -> bool {
+    name == "localhost" || name.ends_with(".localhost") || name == "127.0.0.1" || name == "[::1]"
+}
+
+priv fn transport_hostname_of(host: str) -> str {
+    let lower = transport_ascii_lower(host)
+    if lower.starts_with("[") {
+        let close = try { std.text.find(lower, "]")? } catch { NotFound { .. } => return "" }
+        return lower[0..(close + 1)].clone()
+    }
+    let colon = try { std.text.find(lower, ":")? } catch { NotFound { .. } => return lower.clone() }
+    lower[0..colon].clone()
+}
+
+priv fn transport_as_hostname(listen_lower: str) -> str {
+    if listen_lower.contains(":") && !listen_lower.starts_with("[") {
+        return "[$listen_lower]"
+    }
+    listen_lower.clone()
+}
+
+priv fn transport_request_problem(
+    method: str,
+    host_opt_raw: Option<str>,
+    origin_opt_raw: Option<str>,
+    fetch_site_opt_raw: Option<str>,
+    fetch_mode_opt_raw: Option<str>,
+    fetch_dest_opt_raw: Option<str>,
+    listen_raw: str,
+) -> Option<str> {
+    let listen_lower = transport_ascii_lower(listen_raw.trim())
+    let host_opt: Option<str> = match host_opt_raw {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    let origin_opt: Option<str> = match origin_opt_raw {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    let fetch_site: Option<str> = match fetch_site_opt_raw {
+        .Some(v) => .Some(transport_ascii_lower(v.trim())),
+        .None => .None,
+    }
+    let fetch_mode: Option<str> = match fetch_mode_opt_raw {
+        .Some(v) => .Some(transport_ascii_lower(v.trim())),
+        .None => .None,
+    }
+    let fetch_dest: Option<str> = match fetch_dest_opt_raw {
+        .Some(v) => .Some(transport_ascii_lower(v.trim())),
+        .None => .None,
+    }
+
+    if host_opt is .Some(host_raw) {
+        if !transport_host_header_ok(host_raw.clone()) {
+            return .Some("Malformed Host")
+        }
+        if !transport_is_wildcard_listen(listen_lower) {
+            let name = transport_hostname_of(host_raw.clone())
+            if !transport_is_loopback_name(name.clone()) && name != transport_as_hostname(listen_lower.clone()) {
+                return .Some("Unexpected host")
+            }
+        }
+    }
+
+    if origin_opt is .Some(origin_raw) {
+        let .Some(host_raw) = host_opt else {
+            return .Some("Cross-origin request")
+        }
+        let .Some(ohost) = transport_origin_host(origin_raw) else {
+            return .Some("Cross-origin request")
+        }
+        if ohost != transport_ascii_lower(host_raw.trim()) {
+            return .Some("Cross-origin request")
+        }
+    }
+
+    let from_other_site = fetch_site is .Some(v) && (v == "cross-site" || v == "same-site")
+    let navigation = (method == "GET" || method == "HEAD") &&
+        fetch_mode is .Some(m) && m == "navigate" &&
+        fetch_dest is .Some(d) && d == "document"
+    if from_other_site && !navigation {
+        return .Some("Cross-site request")
+    }
+    .None
+}
+
+priv fn transport_header_first(headers: Vec<(str, str)>, lower_name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < headers.len() {
+        let (k, v) = headers[i].clone()
+        if transport_ascii_lower(k) == lower_name {
+            return .Some(v)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn transport_header_count(headers: Vec<(str, str)>, lower_name: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < headers.len() {
+        let (k, _v) = headers[i].clone()
+        if transport_ascii_lower(k) == lower_name { count += 1 }
+        i += 1
+    }
+    count
+}
+
+priv fn transport_has_header(headers: Vec<(str, str)>, lower_name: str) -> bool {
+    transport_header_count(headers, lower_name) > 0
+}
+
+priv fn transport_guard_headers(method: str, headers: Vec<(str, str)>, listen: str) -> Option<str> {
+    if transport_header_count(headers, "host") > 1 ||
+        transport_header_count(headers, "origin") > 1 ||
+        transport_header_count(headers, "sec-fetch-site") > 1 ||
+        transport_header_count(headers, "sec-fetch-mode") > 1 ||
+        transport_header_count(headers, "sec-fetch-dest") > 1 {
+        return .Some("Duplicate security header")
+    }
+    transport_request_problem(
+        method,
+        transport_header_first(headers, "host"),
+        transport_header_first(headers, "origin"),
+        transport_header_first(headers, "sec-fetch-site"),
+        transport_header_first(headers, "sec-fetch-mode"),
+        transport_header_first(headers, "sec-fetch-dest"),
+        listen,
+    )
+}
+
+priv fn transport_parse_head(raw: str) -> Result<THead, str> {
+    let lines = raw.split("\n")
+    if lines.len() == 0 { return .Err("Malformed HTTP request") }
+    let req_line = transport_strip_cr(lines[0].clone()).trim()
+    if req_line.is_empty() { return .Err("Malformed HTTP request") }
+    let sp1 = try { std.text.find(req_line, " ")? } catch { NotFound { .. } => return .Err("Malformed HTTP request") }
+    let method = req_line[0..sp1].clone()
+    if !transport_is_token(method) { return .Err("Malformed HTTP request") }
+    let after_method = req_line[(sp1 + 1)..req_line.len()].trim()
+    if after_method.is_empty() { return .Err("Malformed HTTP request") }
+    let sp2 = try { std.text.find(after_method, " ")? } catch { NotFound { .. } => return .Err("Malformed HTTP request") }
+    let target = after_method[0..sp2].clone()
+    let version = after_method[(sp2 + 1)..after_method.len()].trim()
+    if target.is_empty() || !target.starts_with("/") { return .Err("Malformed HTTP request") }
+    let ti: u64 = 0
+    while ti < target.len() {
+        let b = target.byte(ti)
+        if b <= 32 || b == 127 { return .Err("Malformed HTTP request") }
+        ti += 1
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .Err("Malformed HTTP request")
+    }
+
+    let headers: Vec<(str, str)> = []
+    let content_len: Option<u64> = .None
+    let has_cl = false
+    let has_te = false
+    let has_expect = false
+    let expect_c = false
+    let i: u64 = 1
+    while i < lines.len() {
+        let raw_line = transport_strip_cr(lines[i].clone())
+        if !raw_line.is_empty() && (raw_line.starts_with(" ") || raw_line.starts_with("\t")) {
+            return .Err("Malformed HTTP request")
+        }
+        let line = raw_line.trim()
+        if line.is_empty() {
+            i += 1
+            continue
+        }
+        let colon = try { std.text.find(line, ":")? } catch { NotFound { .. } => return .Err("Malformed HTTP request") }
+        if colon == 0 { return .Err("Malformed HTTP request") }
+        let raw_name = line[0..colon].clone()
+        if !transport_is_token(raw_name) { return .Err("Malformed HTTP request") }
+        let value = line[(colon + 1)..line.len()].trim()
+        if !transport_header_value_ok(value) { return .Err("Malformed HTTP request") }
+        let name = transport_ascii_lower(raw_name)
+        headers.push((name.clone(), value.clone()))
+        if headers.len() > TRANSPORT_MAX_HEADERS { return .Err("Too many headers") }
+        if name == "content-length" {
+            if !transport_is_digits(value) { return .Err("Invalid Content-Length") }
+            let parsed: u64 = try {
+                std.text.parse_u64(value)?
+            } catch {
+                _ => return .Err("Invalid Content-Length")
+            }
+            match content_len {
+                .Some(prev) => {
+                    if prev != parsed { return .Err("Conflicting Content-Length") }
+                }
+                .None => content_len = .Some(parsed),
+            }
+            has_cl = true
+        } else if name == "transfer-encoding" {
+            has_te = true
+        } else if name == "host" {
+            if !transport_host_header_ok(value) {
+                return .Err("Malformed Host header")
+            }
+        } else if name == "expect" {
+            has_expect = true
+            if transport_ascii_lower(value) == "100-continue" && !expect_c {
+                expect_c = true
+            } else {
+                expect_c = false
+            }
+        }
+        i += 1
+    }
+
+    .Ok(THead {
+        method,
+        target,
+        version,
+        headers,
+        content_length: content_len,
+        has_content_length: has_cl,
+        has_transfer_encoding: has_te,
+        has_expect: has_expect,
+        expect_continue: expect_c,
+    })
+}
+
+priv fn transport_is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn transport_split_target(target: str) -> (str, str) {
+    let hash = std.text.find(target, "#") ?? target.len()
+    let clean = target[0..hash].clone()
+    let q = try {
+        std.text.find(clean, "?")?
+    } catch {
+        NotFound { .. } => return (clean.clone(), ""),
+    }
+    (clean[0..q].clone(), clean[(q + 1)..clean.len()].clone())
+}
+
+priv fn transport_url_decode_path(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37 {
+            if i + 2 >= raw.len() { return .None }
+            let hi = transport_hex_val(raw.byte(i + 1))
+            let lo = transport_hex_val(raw.byte(i + 2))
+            let .Some(h) = hi else { return .None }
+            let .Some(l) = lo else { return .None }
+            out.push_byte(h * 16 + l)
+            i += 3
+        } else {
+            if b == 0 { return .None }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let text: Option<str> = try { .Some(out.to_str()?) } catch { _ => .None }
+    let .Some(s) = text else { return .None }
+    let j: u64 = 0
+    while j < s.len() {
+        let b = s.byte(j)
+        if b == 0 || b == 92 || b < 32 || b == 127 { return .None }
+        j += 1
+    }
+    .Some(s)
+}
+
+priv fn transport_decode_segment(raw: str) -> Option<str> {
+    if raw.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37 {
+            if i + 2 >= raw.len() { return .None }
+            let hi = transport_hex_val(raw.byte(i + 1))
+            let lo = transport_hex_val(raw.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte(h * 16 + l)
+                i += 3
+                continue
+            }
+            return .None
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let text: Option<str> = try { .Some(out.to_str()?) } catch { _ => .None }
+    let .Some(s) = text else { return .None }
+    if s.is_empty() || s == "." || s == ".." { return .None }
+    let j: u64 = 0
+    while j < s.len() {
+        let b = s.byte(j)
+        if b == 0 || b == 47 || b == 92 || b < 32 || b == 127 { return .None }
+        j += 1
+    }
+    .Some(s)
+}
+
+priv fn transport_extra_headers_safe(extras: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < extras.len() {
+        let (k, v) = extras[i].clone()
+        let lk = transport_ascii_lower(k)
+        let skip = lk == "content-length" || lk == "connection" ||
+            lk == "transfer-encoding" || lk == "content-type"
+        if !skip && transport_is_token(k) && transport_header_value_ok(v) {
+            out.push((k.clone(), v.clone()))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn transport_safe_content_type(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || !transport_header_value_ok(t) {
+        return "application/octet-stream"
+    }
+    t.clone()
+}
+
+priv fn transport_safe_filename(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 46 || b == 45 || b == 95 || b == 32
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95)
+        }
+        i += 1
+    }
+    let s = out.to_str() ?? ""
+    let trimmed = s.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "download"
+    }
+    trimmed.clone()
+}
+
+priv fn transport_mime_type(rel: str) -> str {
+    let lower = transport_ascii_lower(rel)
+    if lower.ends_with(".mp4") || lower.ends_with(".m4v") { return "video/mp4" }
+    if lower.ends_with(".mov") { return "video/quicktime" }
+    if lower.ends_with(".webm") { return "video/webm" }
+    if lower.ends_with(".mkv") { return "video/x-matroska" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".webp") { return "image/webp" }
+    if lower.ends_with(".gif") { return "image/gif" }
+    if lower.ends_with(".avif") { return "image/avif" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".ico") { return "image/x-icon" }
+    if lower.ends_with(".wav") { return "audio/wav" }
+    if lower.ends_with(".mp3") { return "audio/mpeg" }
+    if lower.ends_with(".m4a") { return "audio/mp4" }
+    if lower.ends_with(".ogg") { return "audio/ogg" }
+    if lower.ends_with(".flac") { return "audio/flac" }
+    if lower.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lower.ends_with(".md") { return "text/markdown; charset=utf-8" }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") { return "text/yaml; charset=utf-8" }
+    if lower.ends_with(".txt") || lower.ends_with(".srt") { return "text/plain; charset=utf-8" }
+    if lower.ends_with(".vtt") { return "text/vtt; charset=utf-8" }
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if lower.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if lower.ends_with(".wasm") { return "application/wasm" }
+    if lower.ends_with(".glb") { return "model/gltf-binary" }
+    if lower.ends_with(".gltf") { return "model/gltf+json" }
+    if lower.ends_with(".woff") { return "font/woff" }
+    if lower.ends_with(".woff2") { return "font/woff2" }
+    if lower.ends_with(".ttf") { return "font/ttf" }
+    if lower.ends_with(".otf") { return "font/otf" }
+    if lower.ends_with(".map") { return "application/json; charset=utf-8" }
+    "application/octet-stream"
+}
+
+@derive(Eq, Show, Copy)
+priv enum TRangeKind {
+    Whole
+    Partial { start: u64, end: u64 }
+    Unsatisfiable
+}
+
+priv fn transport_request_range(headers: Vec<(str, str)>) -> Option<str> {
+    if transport_header_count(headers, "range") != 1 { return .None }
+    transport_header_first(headers, "range")
+}
+
+priv fn transport_range_for(header: str, total: u64) -> TRangeKind {
+    let raw = header.trim()
+    if raw.is_empty() { return .Whole }
+    let lower = transport_ascii_lower(raw)
+    if !lower.starts_with("bytes=") { return .Whole }
+    let spec = raw[6..raw.len()].trim()
+    if spec.is_empty() { return .Whole }
+    let dash_count: u64 = 0
+    let dash: u64 = 0
+    let i: u64 = 0
+    while i < spec.len() {
+        let b = spec.byte(i)
+        if b == 45 {
+            dash_count += 1
+            dash = i
+        } else if b < 48 || b > 57 {
+            return .Whole
+        }
+        i += 1
+    }
+    if dash_count != 1 { return .Whole }
+    let start_raw = spec[0..dash].clone()
+    let end_raw = spec[(dash + 1)..spec.len()].clone()
+    if start_raw.is_empty() && end_raw.is_empty() { return .Whole }
+    if total == 0 { return .Unsatisfiable }
+    if start_raw.is_empty() {
+        let suffix: u64 = try { std.text.parse_u64(end_raw)? } catch { _ => return .Unsatisfiable }
+        if suffix == 0 { return .Unsatisfiable }
+        if suffix >= total { return .Partial { start: 0, end: total - 1 } }
+        return .Partial { start: total - suffix, end: total - 1 }
+    }
+    let start: u64 = try { std.text.parse_u64(start_raw)? } catch { _ => return .Unsatisfiable }
+    if start >= total { return .Unsatisfiable }
+    if end_raw.is_empty() {
+        return .Partial { start, end: total - 1 }
+    }
+    let end_val: u64 = try { std.text.parse_u64(end_raw)? } catch { _ => return .Unsatisfiable }
+    if start > end_val { return .Unsatisfiable }
+    let end = if end_val >= total { total - 1 } else { end_val }
+    .Partial { start, end }
+}
+
+priv fn transport_append_response_head(
+    mut out: std.bytes.Bytes,
+    status: u16,
+    content_type: str,
+    content_len: Option<u64>,
+    extras: Vec<(str, str)>,
+) {
+    out.push_str("HTTP/1.1 ")
+    out.push_str("$status")
+    out.push_str(" ")
+    out.push_str(reason_phrase(status))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(transport_safe_content_type(content_type))
+    out.push_str("\r\n")
+    if content_len is .Some(n) {
+        out.push_str("Content-Length: ")
+        out.push_u64(n)
+        out.push_str("\r\n")
+    }
+    let safe = transport_extra_headers_safe(extras)
+    let i: u64 = 0
+    while i < safe.len() {
+        let (k, v) = safe[i].clone()
+        out.push_str(k)
+        out.push_str(": ")
+        out.push_str(v)
+        out.push_str("\r\n")
+        i += 1
+    }
+    out.push_str("Connection: close\r\n\r\n")
+}
+
+priv fn transport_join_path(base: str, rel: str) -> str {
+    if rel.is_empty() { return base.clone() }
+    if base.is_empty() { return rel.clone() }
+    if base.ends_with("/") {
+        return "$base$rel"
+    }
+    "$base/$rel"
+}
+
+priv fn transport_is_multipart(content_type: str) -> bool {
+    let lower = transport_ascii_lower(content_type.trim())
+    lower.starts_with("multipart/form-data")
+}
+
+priv fn transport_error_reply(status: u16, message: str) -> HttpReply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", message)
+    w.end_object()
+    HttpReply {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: w.finish(),
+    }
+}
+
+priv fn transport_trial_headers() -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    headers.push(("Cache-Control", "no-store"))
+    headers.push(("X-Content-Type-Options", "nosniff"))
+    headers.push(("Referrer-Policy", "no-referrer"))
+    headers.push(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"))
+    headers
+}

@@ -1,0 +1,83 @@
+namespace cutfac.mcp
+
+priv fn ski_test_setup() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Test Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn ski_test_sha(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn ski_test_has_hash(want: str) -> bool {
+    let i: u64 = 0
+    while i < SKILL_SHIPPED.len() {
+        if SKILL_SHIPPED[i] == want {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+test "embedded cutfac skill is the exact shipped oracle bytes and hash" {
+    assert SKILL_MARKDOWN.len() == 27193
+    assert ski_test_sha(SKILL_MARKDOWN) == "4c89ff0e930286a441c85c587eca77d33f166b09e68d16973fb843fc5c4af320"
+    assert SKILL_SHIPPED.len() == 61
+    assert ski_test_has_hash(ski_test_sha(SKILL_MARKDOWN))
+    assert SKILL_COPY_PATHS.len() == 2
+}
+
+test "sync_skills installs both copies with exact bytes and reports only changes" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = ski_test_setup()?
+            let first = sync_skills(ws, false)?
+            assert first.len() == 2
+            assert first[0] == "Installed skill → .agents/skills/cutfac/SKILL.md"
+            assert first[1] == "Installed skill → .claude/skills/cutfac/SKILL.md"
+            assert ws.read_text(".agents/skills/cutfac/SKILL.md")? == SKILL_MARKDOWN
+            assert ws.read_text(".claude/skills/cutfac/SKILL.md")? == SKILL_MARKDOWN
+            let second = sync_skills(ws, false)?
+            assert second.is_empty()
+        }
+    }
+}
+
+test "sync_skills preserves edited copies, ignores untrusted state hashes, and force never clobbers" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = ski_test_setup()?
+            let _ = sync_skills(ws, false)?
+            let custom = "# My own cutfac skill\n"
+            ws.write_text(".claude/skills/cutfac/SKILL.md", custom)?
+            // A workspace-written state file is untrusted and must not turn the edit into outdated.
+            ws.mkdir(".cutfac")?
+            ws.write_text(
+                ".cutfac/skill.sha",
+                "${ski_test_sha(custom)}\n${ski_test_sha(SKILL_MARKDOWN)}\n",
+            )?
+            let lines = sync_skills(ws, true)?
+            assert ws.read_text(".claude/skills/cutfac/SKILL.md")? == custom
+            assert lines.len() == 1
+            assert lines[0] == "Kept your edited skill → .claude/skills/cutfac/SKILL.md (your agent will offer the new one)"
+            assert ws.read_text(".agents/skills/cutfac/SKILL.md")? == SKILL_MARKDOWN
+        }
+    }
+}
+
+test "sync_skills skips a symlinked copy without writing through it or reporting it" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = ski_test_setup()?
+            ws.mkdir(".claude/skills")?
+            std.sys.Fs.make_dir_all("/outside")?
+            std.sys.Fs.symlink("/outside", "/studio/.claude/skills/cutfac")?
+            let lines = sync_skills(ws, false)?
+            assert lines.len() == 1
+            assert lines[0] == "Installed skill → .agents/skills/cutfac/SKILL.md"
+            assert !(ws.exists(".claude/skills/cutfac/SKILL.md") ?? false)
+            assert !(std.sys.Fs.exists("/outside/SKILL.md") ?? false)
+        }
+    }
+}

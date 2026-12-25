@@ -3,5 +3,7 @@ Package {
     version: "2.0.0"
     deps: [
         Dep { name: "cutfac.core" }
+        Dep { name: "cutfac.desktop", allow_ffi: true }
     ]
+    ffi: Ffi {}
 }

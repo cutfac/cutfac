@@ -1,0 +1,645 @@
+namespace cutfac.core
+
+test "save_format normalizes docs, reports problems, and preserves README and template edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        ws.mkdir("items/base-item")?
+        ws.write_text("items/base-item/item.yaml", "title: Base\n")?
+        ws.write_text("items/base-item/template.py", "print('base')\n")?
+        ws.mkdir("items/base-item/history")?
+        ws.write_text("items/base-item/history/v1.txt", "old")?
+
+        let yaml = "title: Art motion\nsummary: Still artwork brought to life\naspects: [16x9, 9x16]\nduration: { min: 6, max: 12 }\nrequireAudio: false\nsource:\n  url: https://example.com/art-motion\n  author: Example Studio\n  license: MIT\nskills:\n  - name: art-motion\n    source: https://github.com/example/art-motion\nrequires: [ffmpeg]\ninputs:\n  - id: style\n    title: Style\n    required: true\n    default: swiss\n    choices:\n      - id: swiss\n        title: Swiss grid\n        preview: previews/swiss.png\n        files: [styles/swiss.md]\n      - id: neon\n        title: Neon\nchecklist:\n  - Motion never warps faces\nmetadata:\n  model: example-motion-v2\n  seed: 7\n  quotedBool: 'false'\n  quotedNum: '123'\n  nested:\n    flags:\n      - 'true'\n      - '456'\n    note: 'null'\n  taggedNum: !!str 12\n  taggedBool: !!str false\nunknownTop: dropped\n"
+        let detail = save_format(ws, "art", yaml, "# Art\n", "base-item")?
+        assert detail.id == "art"
+        assert detail.title == "Art motion"
+        assert detail.description == "Still artwork brought to life"
+        assert detail.has_readme
+        assert detail.has_template
+
+        let saved = ws.read_text("formats/art/format.yaml")?
+        assert !saved.contains("unknownTop")
+        assert saved.contains("metadata:")
+        assert saved.contains("  model: example-motion-v2")
+        assert saved.contains("  seed: 7")
+        assert saved.contains("  quotedBool: \"false\"")
+        assert saved.contains("  quotedNum: \"123\"")
+        assert saved.contains("- \"true\"")
+        assert saved.contains("- \"456\"")
+        assert saved.contains("    note: \"null\"")
+        assert saved.contains("  taggedNum: !!str 12")
+        assert saved.contains("  taggedBool: !!str false")
+        assert saved.contains("summary: \"Still artwork brought to life\"")
+        assert saved.contains("default: \"swiss\"")
+        assert saved.contains("required: true")
+        assert ws.read_text("formats/art/template/template.py")? == "print('base')\n"
+        assert !ws.exists("formats/art/template/item.yaml")?
+        assert !ws.exists("formats/art/template/history/v1.txt")?
+
+        let before = check_format(ws, "art")?
+        assert !before.ready
+        assert before.issues.contains("Skill \"art-motion\" is not installed in .agents/skills or .claude/skills; install it from https://github.com/example/art-motion")
+        assert before.issues.contains("formats/art/previews/swiss.png does not exist")
+        assert before.issues.contains("formats/art/styles/swiss.md does not exist")
+        assert before.issues.len() == 3
+
+        ws.mkdir(".agents/skills/art-motion")?
+        ws.write_text(".agents/skills/art-motion/SKILL.md", "---\nname: art-motion\n---\n")?
+        ws.mkdir("formats/art/previews")?
+        ws.write_text("formats/art/previews/swiss.png", "png")?
+        ws.mkdir("formats/art/styles")?
+        ws.write_text("formats/art/styles/swiss.md", "grid")?
+        let after = check_format(ws, "art")?
+        assert after.ready
+        assert after.issues.is_empty()
+
+        // Saving again without new README or template content keeps user edits in place.
+        ws.write_text("formats/art/README.md", "# My README\n")?
+        ws.write_text("items/base-item/template.py", "print('changed')\n")?
+        let detail2 = save_format(ws, "art", "title: Art motion v2\nsummary: New summary\n", "", "base-item")?
+        assert detail2.title == "Art motion v2"
+        assert detail2.description == "New summary"
+        assert detail2.has_readme
+        assert detail2.has_template
+        assert ws.read_text("formats/art/README.md")? == "# My README\n"
+        assert ws.read_text("formats/art/template/template.py")? == "print('base')\n"
+
+        // An explicit readme replaces it, while an empty id derives the slug from the title.
+        let titled = save_format(ws, "", "title: Hook Reel\nsummary: Fast hook\n", "# New README\n", "")?
+        assert titled.id == "hook-reel"
+        assert titled.has_readme
+        assert ws.read_text("formats/hook-reel/README.md")? == "# New README\n"
+    }
+}
+
+test "template copies skip private edits and generated material and support nested item ids" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        ws.mkdir("items/series/base")?
+        ws.write_text("items/series/base/item.yaml", "title: Base\n")?
+        ws.write_text("items/series/base/brief.md", "# Brief\n")?
+        ws.write_text("items/series/base/shotlist.md", "hook\n")?
+        ws.mkdir("items/series/base/custom")?
+        ws.write_text("items/series/base/custom/render.sh", "echo ok\n")?
+        ws.mkdir("items/series/base/edits/fb1")?
+        ws.write_text("items/series/base/edits/fb1/private.txt", "private")?
+        ws.mkdir("items/series/base/history")?
+        ws.write_text("items/series/base/history/history.yaml", "versions: []\n")?
+        ws.mkdir("items/series/base/review")?
+        ws.write_text("items/series/base/review/contact.jpg", "jpg")?
+        ws.mkdir("items/series/base/frames")?
+        ws.write_text("items/series/base/frames/f000.jpg", "jpg")?
+        ws.mkdir("items/series/base/raw")?
+        ws.write_text("items/series/base/raw/raw.bin", "raw")?
+        ws.mkdir("items/series/base/references")?
+        ws.write_text("items/series/base/references/ref.mp4", "mp4")?
+        ws.mkdir("items/series/base/.feedback")?
+        ws.write_text("items/series/base/.feedback/request.json", "{}")?
+        ws.write_text("items/series/base/.chat-draft", "draft")?
+        ws.write_text("items/series/base/planning.json", "{}")?
+        ws.write_text("items/series/base/composition.json", "{}")?
+        ws.write_text("items/series/base/ITEM.YAML", "title: upper\n")?
+        ws.write_text("items/series/base/Planning.JSON", "{}")?
+        ws.write_text("items/series/base/Composition.JSON", "{}")?
+        ws.mkdir("items/series/base/Edits/case")?
+        ws.write_text("items/series/base/Edits/case/private.txt", "private")?
+        ws.mkdir("items/series/base/HISTORY")?
+        ws.write_text("items/series/base/HISTORY/h.yaml", "old")?
+        ws.mkdir("items/series/base/References")?
+        ws.write_text("items/series/base/References/ref.mp4", "mp4")?
+
+        let _ = save_format(
+            ws,
+            "from-nested",
+            "title: From nested\nsummary: Nested source\n",
+            "",
+            "series/base",
+        )?
+        let tpl = "formats/from-nested/template"
+        assert ws.exists("$tpl/brief.md")?
+        assert ws.exists("$tpl/shotlist.md")?
+        assert ws.read_text("$tpl/custom/render.sh")? == "echo ok\n"
+        assert !ws.exists("$tpl/edits/fb1/private.txt")?
+        assert !ws.exists("$tpl/history/history.yaml")?
+        assert !ws.exists("$tpl/review/contact.jpg")?
+        assert !ws.exists("$tpl/frames/f000.jpg")?
+        assert !ws.exists("$tpl/raw/raw.bin")?
+        assert !ws.exists("$tpl/references/ref.mp4")?
+        assert !ws.exists("$tpl/.feedback/request.json")?
+        assert !ws.exists("$tpl/.chat-draft")?
+        assert !ws.exists("$tpl/planning.json")?
+        assert !ws.exists("$tpl/composition.json")?
+        assert !ws.exists("$tpl/item.yaml")?
+        assert !ws.exists("$tpl/ITEM.YAML")?
+        assert !ws.exists("$tpl/Planning.JSON")?
+        assert !ws.exists("$tpl/Composition.JSON")?
+        assert !ws.exists("$tpl/Edits")?
+        assert !ws.exists("$tpl/HISTORY")?
+        assert !ws.exists("$tpl/References")?
+
+        ws.write_text("items/series/base/brief.md", "# Edited source\n")?
+        let _ = save_format(ws, "from-nested", "title: From nested\nsummary: Again\n", "", "series/base")?
+        assert ws.read_text("$tpl/brief.md")? == "# Brief\n"
+    }
+}
+
+test "save_format refuses malformed docs, secrets with encoded keys, bad ids, overlaps, and missing template items" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        let bad_yaml = try {
+            let _ = save_format(ws, "bad-yaml", "title: [\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert bad_yaml
+        assert !ws.exists("formats/bad-yaml")?
+
+        let no_title = try {
+            let _ = save_format(ws, "no-title", "summary: Only summary\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert no_title
+        assert !ws.exists("formats/no-title")?
+
+        let wrong_type = try {
+            let _ = save_format(ws, "wrong-type", "title: X\nsummary: [a, b]\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert wrong_type
+
+        let bad_aspect = try {
+            let _ = save_format(ws, "bad-aspect", "title: X\naspects: [5x5]\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert bad_aspect
+
+        let secret_source = try {
+            let _ = save_format(ws, "secret-source", "title: X\nsource:\n  url: https://user:pass@example.com/art\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert secret_source
+        assert !ws.exists("formats/secret-source")?
+
+        let secret_skill = try {
+            let _ = save_format(ws, "secret-skill", "title: X\nskills:\n  - name: art-motion\n    source: https://example.com/skill.zip?token=abc\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert secret_skill
+        assert !ws.exists("formats/secret-skill")?
+
+        let encoded_query = try {
+            let _ = save_format(ws, "secret-encoded", "title: X\nsource:\n  url: https://example.com/art?%74oken=abc\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert encoded_query
+
+        let spaced_query = try {
+            let _ = save_format(ws, "secret-spaced", "title: X\nsource:\n  url: https://example.com/art?%20token=abc\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert spaced_query
+
+        let encoded_fragment = try {
+            let _ = save_format(ws, "secret-fragment", "title: X\nskills:\n  - name: art-motion\n    source: https://example.com/skill#%74oken=abc\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert encoded_fragment
+
+        let fragment_query = try {
+            save_format(ws, "fragment-query", "title: X\nsource:\n  url: https://example.com/art?lang=en#?access_token=abc\n", "", "")?
+        }
+        assert fragment_query is .Err(.InvalidConfig { message }) && message.contains("password or token")
+        assert !ws.exists("formats/fragment-query")?
+
+        let lead_userinfo = try {
+            let _ = save_format(ws, "secret-lead-user", "title: X\nsource:\n  url: \"   https://user:pass@example.com/art\"\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert lead_userinfo
+
+        let lead_token = try {
+            let _ = save_format(ws, "secret-lead-token", "title: X\nskills:\n  - name: art-motion\n    source: \"  https://example.com/skill?%74oken=abc\"\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert lead_token
+
+        let escape_id = try {
+            let _ = save_format(ws, "../escape", "title: X\n", "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert escape_id
+        assert !ws.exists("escape/format.yaml")?
+
+        let missing_item = try {
+            let _ = save_format(ws, "missing-tpl", "title: X\n", "", "nope")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert missing_item
+        assert !ws.exists("formats/missing-tpl")?
+        assert !ws.exists(".cutfac")?
+
+        ws.mkdir("items/not-an-item/item.yaml")?
+        let bad_template = try { save_format(ws, "not-an-item", "title: X\n", "", "not-an-item")? }
+        assert bad_template.is_err()
+        assert !ws.exists("formats/not-an-item")?
+        // Overlapping template source and destination are rejected before writing.
+        ws.write_text("cutfac.yaml", "name: Overlap\npaths:\n  formats: ITEMS\n  items: items\n  learned: learned\nagent:\n  default: claude\n")?
+        let overlap_ws = open_workspace("/studio")?
+        overlap_ws.mkdir("items/base")?
+        overlap_ws.write_text("items/base/item.yaml", "title: Base\n")?
+        overlap_ws.write_text("items/base/keep.txt", "keep")?
+        let overlap = try {
+            let _ = save_format(overlap_ws, "base", "title: Overlap\nsummary: Bad\n", "", "base")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert overlap
+        assert overlap_ws.read_text("items/base/item.yaml")? == "title: Base\n"
+        assert overlap_ws.read_text("items/base/keep.txt")? == "keep"
+        assert !overlap_ws.exists("items/base/template")?
+        assert !overlap_ws.exists("items/base/format.yaml")?
+
+        // Spec-level mistakes are saved and reported by check_format, not rejected by save.
+        let broken = "title: Broken\nsummary: Broken one\nduration:\n  min: 30\n  max: 10\nskills:\n  - name: Huashu Art\nrequires:\n  - uv run deliver.py\ninputs:\n  - id: style\n    title: Style\n    default: pastel\n    choices:\n      - id: swiss\n        title: Swiss\n      - id: neon\n        title: Neon\n  - id: style\n    title: Again\n  - id: look\n    title: Look\n    choices:\n      - id: a\n        title: A\n        preview: ../outside.png\n      - id: a\n        title: Again\n"
+        let _ = save_format(ws, "broken", broken, "", "")?
+        let check = check_format(ws, "broken")?
+        assert !check.ready
+        assert check.issues.contains("duration.min is longer than duration.max")
+        assert check.issues.contains("Skill name \"Huashu Art\" must be lowercase words joined by hyphens")
+        assert check.issues.contains("\"uv run deliver.py\" is not a program name; list just the name")
+        assert check.issues.contains("Input \"style\" appears twice")
+        assert check.issues.contains("Default \"pastel\" is not one of the choices")
+        assert check.issues.contains("Choice \"a\" appears twice")
+        assert check.issues.contains("\"../outside.png\" must be a path inside the format folder")
+    }
+}
+
+test "main-style recipe formats are ready without README, template, or description" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        let detail = save_format(ws, "recipe", "title: Recipe\nsummary: A recipe-only format\n", "", "")?
+        assert !detail.has_readme
+        assert !detail.has_template
+        let recipe = check_format(ws, "recipe")?
+        assert recipe.ready
+        assert recipe.issues.is_empty()
+
+        // Legacy docs without summary still need description, README, and template.
+        ws.mkdir("formats/legacy")?
+        ws.write_text("formats/legacy/format.yaml", "title: Legacy\n")?
+        let legacy = check_format(ws, "legacy")?
+        assert !legacy.ready
+        assert legacy.issues.len() == 3
+        ws.write_text("formats/legacy/format.yaml", "title: Legacy\ndescription: Old style\n")?
+        ws.write_text("formats/legacy/README.md", "# Legacy\n")?
+        ws.write_text("formats/legacy/template.yaml", "fps: 30\n")?
+        let legacy_done = check_format(ws, "legacy")?
+        assert legacy_done.ready
+        assert legacy_done.issues.is_empty()
+
+        // Saving legacy docs must not silently add a main-style summary/description sentinel.
+        let saved_legacy = save_format(ws, "legacy-save", "title: Legacy Save\n", "", "")?
+        assert !saved_legacy.has_readme
+        assert !saved_legacy.has_template
+        let saved_raw = ws.read_text("formats/legacy-save/format.yaml")?
+        assert !saved_raw.contains("summary:")
+        assert !saved_raw.contains("description:")
+        let saved_check = check_format(ws, "legacy-save")?
+        assert !saved_check.ready
+        assert saved_check.issues.len() == 3
+
+        let _ = save_format(ws, "legacy-desc-save", "title: Legacy Desc\ndescription: Old description\n", "", "")?
+        let desc_raw = ws.read_text("formats/legacy-desc-save/format.yaml")?
+        assert desc_raw.contains("description: \"Old description\"")
+        assert !desc_raw.contains("summary:")
+        let desc_check = check_format(ws, "legacy-desc-save")?
+        assert !desc_check.ready
+        assert desc_check.issues.len() == 2
+    }
+}
+
+test "check_format_programs looks up validated programs on a synthetic PATH without running them" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/fake/bin")
+        std.sys.Fs.make_dir_all("/fake/bin")?
+        std.sys.write_text("/fake/bin/tool", "#!/bin/sh\nexit 0\n")?
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        let _ = save_format(ws, "prog", "title: Prog\nsummary: Needs tools\nrequires:\n  - tool\n  - missing-tool\n", "", "")?
+        let res = check_format_programs(ws, "prog")?
+        assert !res.ready
+        assert res.issues.contains("missing-tool is not installed or not on PATH")
+        assert !res.issues.contains("tool is not installed or not on PATH")
+
+        std.sys.write_text("/fake/bin/missing-tool", "#!/bin/sh\nexit 0\n")?
+        let res2 = check_format_programs(ws, "prog")?
+        assert res2.ready
+        assert res2.issues.is_empty()
+
+        // Unsafe program names are a spec issue and are never handed to which.
+        let _ = save_format(ws, "bad-prog", "title: Bad\nsummary: Bad program\nrequires:\n  - /bin/sh\n", "", "")?
+        let bad = check_format_programs(ws, "bad-prog")?
+        assert !bad.ready
+        assert bad.issues.len() == 1
+        assert bad.issues.contains("\"/bin/sh\" is not a program name; list just the name")
+    }
+}
+
+test "save_format preflights symlinks in the template destination before replacing format or README" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("items/base")?
+        ws.write_text("items/base/item.yaml", "title: Base\n")?
+        ws.write_text("items/base/custom.txt", "custom")?
+
+        ws.mkdir("formats/symfmt")?
+        ws.write_text("formats/symfmt/format.yaml", "title: Old\nsummary: Old summary\n")?
+        ws.write_text("formats/symfmt/README.md", "old readme\n")?
+        std.sys.Fs.symlink("/studio/items/base", "/studio/formats/symfmt/template")?
+
+        let bad = try {
+            let _ = save_format(ws, "symfmt", "title: New\nsummary: New summary\n", "new readme\n", "base")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert bad
+        assert ws.read_text("formats/symfmt/format.yaml")? == "title: Old\nsummary: Old summary\n"
+        assert ws.read_text("formats/symfmt/README.md")? == "old readme\n"
+        assert !ws.exists(".cutfac")?
+
+        // A symlink deeper in an existing template tree is refused too, even without a new copy.
+        ws.mkdir("formats/deepfmt")?
+        ws.write_text("formats/deepfmt/format.yaml", "title: Deep Old\nsummary: Old summary\n")?
+        ws.write_text("formats/deepfmt/README.md", "deep old\n")?
+        ws.mkdir("formats/deepfmt/template")?
+        ws.mkdir("formats/deepfmt/template/sub")?
+        std.sys.Fs.symlink("/studio/items/base", "/studio/formats/deepfmt/template/sub/link")?
+        let deep_bad = try {
+            let _ = save_format(ws, "deepfmt", "title: Deep New\nsummary: New summary\n", "deep new\n", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert deep_bad
+        assert ws.read_text("formats/deepfmt/format.yaml")? == "title: Deep Old\nsummary: Old summary\n"
+        assert ws.read_text("formats/deepfmt/README.md")? == "deep old\n"
+    }
+}
+
+test "check_format never echoes unsafe skill sources" {
+    provide { std.sys.MemFs } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir("formats/unsafe-skill")?
+        ws.write_text(
+            "formats/unsafe-skill/format.yaml",
+            "title: Unsafe\nsummary: Unsafe skills\nskills:\n  - name: secret-skill\n    source: \"  https://user:pass@example.com/x\"\n  - name: control-skill\n    source: \"https://example.com/a\\nb\"\n",
+        )?
+        let check = check_format(ws, "unsafe-skill")?
+        assert !check.ready
+        assert check.issues.len() == 2
+        assert check.issues.contains("Skill \"secret-skill\" is not installed in .agents/skills or .claude/skills; install it")
+        assert check.issues.contains("Skill \"control-skill\" is not installed in .agents/skills or .claude/skills; install it")
+        let i: u64 = 0
+        while i < check.issues.len() {
+            let issue = check.issues[i].clone()
+            assert !issue.contains("user:pass")
+            assert !issue.contains("example.com")
+            assert !issue.contains("\\n")
+            i += 1
+        }
+    }
+}
+
+test "save_format rejects cyclic and oversized metadata aliases" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        let cyclic = "title: Cycle\nsummary: Cyclic metadata\nmetadata: &m\n  self: *m\n"
+        let cycle_bad = try {
+            let _ = save_format(ws, "cycle", cyclic, "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert cycle_bad
+        assert !ws.exists("formats/cycle")?
+        assert !ws.exists(".cutfac")?
+
+        let bom = std.bytes.Bytes.with_capacity(16384)
+        bom.push_str("title: Bomb\nsummary: Bomb metadata\nmetadata:\n  seed: &s [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n  fan:\n")
+        let i: u64 = 0
+        while i < 500 {
+            bom.push_str("    - *s\n")
+            i += 1
+        }
+        let bomb = bom.to_str() ?? ""
+        let bomb_bad = try {
+            let _ = save_format(ws, "bomb", bomb, "", "")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert bomb_bad
+        assert !ws.exists("formats/bomb")?
+    }
+}
+
+test "check_format and get_format tolerate hand-edited broken format.yaml files" {
+    provide { std.sys.MemFs } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        ws.mkdir("formats/garbled")?
+        ws.write_text("formats/garbled/format.yaml", "title: [\n")?
+        let garbled = get_format(ws, "garbled")?
+        assert garbled.title == "garbled"
+        assert garbled.description == ""
+        let garbled_check = check_format(ws, "garbled")?
+        assert !garbled_check.ready
+        assert garbled_check.issues.contains("format.yaml is not valid YAML")
+
+        ws.mkdir("formats/notitle")?
+        ws.write_text("formats/notitle/format.yaml", "summary: No title here\ninputs: nope\n")?
+        let detail = get_format(ws, "notitle")?
+        assert detail.title == "notitle"
+        assert detail.description == "No title here"
+        let check = check_format(ws, "notitle")?
+        assert !check.ready
+        assert check.issues.contains("format.yaml is missing a title")
+        assert check.issues.contains("\"inputs\" must be a list")
+        assert !check.issues.contains("README.md is missing")
+        assert !check.issues.contains("template is missing")
+        assert !check.issues.contains("format description is empty")
+    }
+}
+
+test "list_learned honors about.md unread markers and keeps metadata-only fallback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        let _ = create_learned(ws, CreateLearnedInput {
+            id: "meta",
+            kind: "reference",
+            title: "Metadata Only",
+        })?
+        ws.mkdir("learned/linked")?
+        ws.write_text("learned/linked/learned.yaml", "id: \"linked\"\nkind: \"page\"\ntitle: \"Linked Page\"\nunread: true\n")?
+        ws.mkdir("learned/read")?
+        ws.write_text("learned/read/learned.yaml", "id: \"read\"\nkind: \"video\"\ntitle: \"Read Video\"\nunread: true\n")?
+        ws.write_text(
+            "about.md",
+            "# About\n\n## Linked Page\n<!-- learned:linked -->\n> Not read yet\n\n## Read Video\n<!-- learned:read -->\nRead already.\n",
+        )?
+
+        let entries = list_learned(ws)?
+        assert entries.len() == 3
+        let i: u64 = 0
+        while i < entries.len() {
+            let e = entries[i].clone()
+            if e.id == "meta" {
+                assert e.unread
+                assert e.title == "Metadata Only"
+            } else if e.id == "linked" {
+                assert e.unread
+                assert e.kind == "page"
+                assert e.title == "Linked Page"
+            } else if e.id == "read" {
+                assert !e.unread
+                assert e.kind == "video"
+                assert e.title == "Read Video"
+            }
+            i += 1
+        }
+
+        ws.write_text(
+            "about.md",
+            "# About\n\n## Linked Page\n<!-- learned:linked -->\nRead now.\n\n## Read Video\n<!-- learned:read -->\nRead already.\n",
+        )?
+        let entries2 = list_learned(ws)?
+        i = 0
+        while i < entries2.len() {
+            let e = entries2[i].clone()
+            if e.id == "linked" { assert !e.unread }
+            if e.id == "meta" { assert e.unread }
+            i += 1
+        }
+    }
+}
+
+test "create_learned never overwrites existing metadata or notes, rejects secret links, and suffixes collisions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        let secret_url = try {
+            let _ = create_learned(ws, CreateLearnedInput {
+                id: "secret-study",
+                kind: "video",
+                title: "Secret Study",
+                source_url: "https://example.com/clip?%74oken=abc",
+            })?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert secret_url
+        assert !ws.exists("learned/secret-study")?
+
+        ws.write_text("learned/file-collision", "not a dir")?
+        let file_collision = create_learned(ws, CreateLearnedInput {
+            id: "file-collision",
+            kind: "reference",
+            title: "File Collision",
+        })?
+        assert file_collision.id == "file-collision-2"
+        assert ws.read_text("learned/file-collision")? == "not a dir"
+
+        let first = create_learned(ws, CreateLearnedInput {
+            id: "study",
+            kind: "video",
+            title: "Study",
+            source_url: "https://example.com/one",
+        })?
+        assert first.id == "study"
+        ws.write_text("learned/study/notes.md", "my own notes\n")?
+        ws.write_text("learned/study/learned.yaml", "my own metadata\n")?
+
+        ws.mkdir("learned/study-2")?
+        ws.write_text("learned/study-2/learned.yaml", "existing two\n")?
+        ws.write_text("learned/study-2/notes.md", "existing notes two\n")?
+
+        let second = create_learned(ws, CreateLearnedInput {
+            id: "study",
+            kind: "video",
+            title: "Study",
+            source_url: "https://example.com/two",
+        })?
+        assert second.id == "study-3"
+        assert second.title == "Study"
+        assert ws.read_text("learned/study/notes.md")? == "my own notes\n"
+        assert ws.read_text("learned/study/learned.yaml")? == "my own metadata\n"
+        assert ws.read_text("learned/study-2/learned.yaml")? == "existing two\n"
+        assert ws.read_text("learned/study-2/notes.md")? == "existing notes two\n"
+        assert ws.read_text("learned/study-3/learned.yaml")?.contains("study-3")
+        assert ws.read_text("learned/study-3/notes.md")?.contains("https://example.com/two")
+    }
+}

@@ -1,0 +1,287 @@
+namespace cutfac.desktop
+
+@derive(Copy)
+@repr(transparent)
+priv struct HostObject { priv raw: u64 }
+
+// The server can share its subset across workers without granting any of the
+// main-thread Cocoa or block services.
+pub bundle DesktopWorker = { HostNative, LicenseKit, PrivacyKit, QuotaKit, UpdateKit }
+pub bundle DesktopHost = {
+    DesktopWorker, AppleKit, SpeechKit, LifecycleKit, MenuKit,
+    PlacementKit, ExportKit, std.os.Libc
+}
+
+// Release builders set this to the public ten-character Apple Team ID before
+// compiling. Never trust an ID supplied by the running bundle or environment.
+pub const RELEASE_TEAM_ID: str = ""
+
+pub shareable extern service HostNative {
+    fn push() -> u64 = "objc_autoreleasePoolPush";
+    fn pop(pool: u64) = "objc_autoreleasePoolPop";
+    @objc_class("NSBundle") fn bundle_class() -> HostObject;
+    @objc_class("NSLocale") fn locale_class() -> HostObject;
+    @objc_class("NSProcessInfo") fn process_class() -> HostObject;
+    @objc("processInfo") fn process(cls: HostObject) -> HostObject;
+    @objc("arguments") fn arguments(process: HostObject) -> HostObject;
+    @objc("isEqualToString:") fn equals(obj: HostObject, other: HostObject) -> bool;
+    @objc("hasPrefix:") fn prefix(obj: HostObject, prefix: HostObject) -> bool;
+    @objc_class("NSString") fn string_class() -> HostObject;
+    @objc("mainBundle") fn bundle(cls: HostObject) -> HostObject;
+    @objc("bundlePath") fn path(bundle: HostObject) -> HostObject;
+    @objc("executablePath") fn executable(bundle: HostObject) -> HostObject;
+    @objc("infoDictionary") fn info(bundle: HostObject) -> HostObject;
+    @objc("objectForKey:") fn get(dict: HostObject, key: HostObject) -> HostObject;
+    @objc("stringWithUTF8String:") fn string(cls: HostObject, p: std.ffi.CStr) -> HostObject;
+    @objc("stringWithUTF8String:") fn home(cls: HostObject, p: u64) -> HostObject;
+    @objc("UTF8String") fn utf8(obj: HostObject) -> Option<str>;
+    @objc("lengthOfBytesUsingEncoding:") fn bytes(obj: HostObject, encoding: u64) -> u64;
+    @objc("preferredLanguages") fn languages(cls: HostObject) -> HostObject;
+    @objc("count") fn count(array: HostObject) -> u64;
+    @objc("objectAtIndex:") fn at(array: HostObject, index: u64) -> HostObject;
+    fn type_id(obj: HostObject) -> u64 = "CFGetTypeID";
+    fn string_id() -> u64 = "CFStringGetTypeID";
+    fn bool_id() -> u64 = "CFBooleanGetTypeID";
+    fn number_id() -> u64 = "CFNumberGetTypeID";
+    fn boolean(obj: HostObject) -> u8 = "CFBooleanGetValue";
+    fn floating(obj: HostObject) -> u8 = "CFNumberIsFloatType";
+    fn number(obj: HostObject, kind: i32, mut n: i64) -> u8 = "CFNumberGetValue";
+    fn now() -> f64 = "CFAbsoluteTimeGetCurrent";
+    fn requirement(text: HostObject, flags: u32, mut req: u64) -> i32 = "SecRequirementCreateWithString";
+    fn current(flags: u32, mut code: u64) -> i32 = "SecCodeCopySelf";
+    fn check(code: u64, flags: u32, req: u64) -> i32 = "SecCodeCheckValidity";
+    fn static_code(code: u64, flags: u32, mut result: u64) -> i32 = "SecCodeCopyStaticCode";
+    fn check_static(code: u64, flags: u32, req: u64) -> i32 = "SecStaticCodeCheckValidity";
+    fn release(value: u64) = "CFRelease";
+    fn uid() -> u32 = "getuid";
+    fn account(uid: u32, @ptr mut record: [u64], mut buf: [u8], mut result: u64) -> i32 = "getpwuid_r";
+    fn env(name: std.ffi.CStr) -> Option<str> = "getenv";
+}
+
+priv fn host_text(obj: HostObject) -> str needs { HostNative } {
+    if obj.raw == 0 || HostNative.type_id(obj) != HostNative.string_id() { return "" }
+    let .Some(s) = HostNative.utf8(obj) else { return "" }
+    if HostNative.bytes(obj, 4) != s.len() { return "" }
+    s
+}
+
+priv fn host_field(key: std.ffi.CStr) -> HostObject needs { HostNative } {
+    let bundle = HostNative.bundle(HostNative.bundle_class())
+    HostNative.get(HostNative.info(bundle), HostNative.string(HostNative.string_class(), key))
+}
+
+priv fn host_bundle_id() -> str needs { HostNative } {
+    let bundle = HostNative.bundle(HostNative.bundle_class())
+    let path = host_text(HostNative.path(bundle))
+    if !path.ends_with(".app") || host_text(HostNative.executable(bundle)) != "$path/Contents/MacOS/cutfac" { return "" }
+    let id = host_text(host_field(c"CFBundleIdentifier"))
+    if id == "com.cutfac.app" || id == "com.cutfac.app.dev" { return id }
+    ""
+}
+
+pub fn is_app_bundle() -> bool needs { HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    !host_bundle_id().is_empty()
+}
+
+pub fn app_version() -> str needs { HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    host_text(host_field(c"CFBundleShortVersionString"))
+}
+
+priv fn host_team_valid(team: str) -> bool {
+    if team.len() != 10 { return false }
+    let i = 0u64
+    while i < team.len() {
+        let c = team.byte(i)
+        if !(c >= 65 && c <= 90) && !(c >= 48 && c <= 57) { return false }
+        i += 1
+    }
+    true
+}
+
+test "release pin accepts only ten uppercase ASCII letters or digits" {
+    assert host_team_valid("AB12CD34EF")
+    assert !host_team_valid("")
+    assert !host_team_valid("AB12CD34E")
+    assert !host_team_valid("AB12CD34EFG")
+    assert !host_team_valid("AB12CD34Ef")
+    assert !host_team_valid("AB12CD34E\"")
+    assert !host_team_valid("AB12CD34Ｅ")
+}
+
+priv fn host_signed() -> bool needs { HostNative } {
+    let team = RELEASE_TEAM_ID
+    if !host_team_valid(team) { return false }
+    let expression = "identifier \"com.cutfac.app\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\""
+    let rule = provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(expression) ?? { return false }
+        HostNative.string(HostNative.string_class(), text)
+    }
+    let req = 0u64
+    if rule.raw == 0 || HostNative.requirement(rule, 0, mut req) != 0 || req == 0 { return false }
+    defer HostNative.release(req)
+    let code = 0u64
+    if HostNative.current(0, mut code) != 0 || code == 0 { return false }
+    defer HostNative.release(code)
+    // kSecCSNoNetworkAccess applies to both the running process and the
+    // on-disk bundle. Also check all architectures, nested code and strict seal.
+    let offline = 1u32 << 29
+    if HostNative.check(code, offline, req) != 0 { return false }
+    let disk = 0u64
+    if HostNative.static_code(code, 0, mut disk) != 0 || disk == 0 { return false }
+    defer HostNative.release(disk)
+    HostNative.check_static(disk, offline | 25u32, req) == 0
+}
+
+priv fn host_version_valid(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() != 3 { return false }
+    let i = 0u64
+    while i < parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() || part.len() > 10 { return false }
+        let j = 0u64
+        while j < part.len() {
+            if part.byte(j) < 48 || part.byte(j) > 57 { return false }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn released_at() -> u64 needs { HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    if host_bundle_id() != "com.cutfac.app" || !host_version_valid(app_version()) { return 0 }
+    let flag = host_field(c"CutfacRelease")
+    if flag.raw == 0 || HostNative.type_id(flag) != HostNative.bool_id() || HostNative.boolean(flag) != 1 { return 0 }
+    let date = host_field(c"CutfacReleasedAt")
+    if date.raw == 0 || HostNative.type_id(date) != HostNative.number_id() || HostNative.floating(date) != 0 { return 0 }
+    let ms = 0i64
+    if HostNative.number(date, 4, mut ms) != 1 || ms < 1_000_000_000_000 { return 0 }
+    let now_ms = (HostNative.now() + 978307200.0) * 1000.0
+    if ms.to_f64() > now_ms + 60_000.0 || !host_signed() { return 0 }
+    ms.to_u64()
+}
+
+pub fn is_release() -> bool needs { HostNative } { released_at() != 0 }
+
+pub fn release_config(field: str) -> str needs { HostNative } {
+    if field != "CutfacReportingKey" || !is_release() { return "" }
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    host_text(host_field(c"CutfacReportingKey"))
+}
+
+pub fn preferred_locale() -> str needs { HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    let languages = HostNative.languages(HostNative.locale_class())
+    let count = HostNative.count(languages)
+    let i = 0u64
+    while i < count {
+        let tag = host_text(HostNative.at(languages, i))
+        if tag == "ko" || tag.starts_with("ko-") || tag.starts_with("ko_") { return "ko" }
+        if tag == "en" || tag.starts_with("en-") || tag.starts_with("en_") { return "en" }
+        i += 1
+    }
+    "en"
+}
+
+pub fn account_home() -> str needs { HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    if !host_override().is_empty() { return "" }
+    // Darwin LP64 pwd.h: 72 bytes; pw_dir at byte 48 points inside buf.
+    let record = [0u64; 9]
+    let buf = [0u8; 16384]
+    let result = 0u64
+    if HostNative.account(HostNative.uid(), mut record, mut buf, mut result) != 0 || result == 0 || record[6] == 0 { return "" }
+    let home = host_text(HostNative.home(HostNative.string_class(), record[6]))
+    if host_absolute(home) { return home }
+    ""
+}
+
+priv fn host_absolute(path: str) -> bool {
+    path.starts_with("/") && path.len() > 1 && !path.contains("\0") && !path.contains("/../") && !path.ends_with("/..")
+}
+
+// Paths used outside load_profile (plan and logging) must respect the same
+// isolation. Inspect only the override, never copy unrelated argument values.
+priv fn host_override() -> str needs { HostNative } {
+    let args = HostNative.arguments(HostNative.process(HostNative.process_class()))
+    let count = HostNative.count(args)
+    let key = HostNative.string(HostNative.string_class(), c"--user-data-dir")
+    let prefix = HostNative.string(HostNative.string_class(), c"--user-data-dir=")
+    let i = 1u64
+    while i < count {
+        let arg = HostNative.at(args, i)
+        if HostNative.equals(arg, key) {
+            if i + 1 == count { return "/dev/null/cutfac" }
+            let dir = host_text(HostNative.at(args, i + 1))
+            if host_absolute(dir) { return dir }
+            return "/dev/null/cutfac"
+        }
+        if HostNative.prefix(arg, prefix) {
+            let text = host_text(arg)
+            if text.len() <= 16 { return "/dev/null/cutfac" }
+            let dir = text[16..text.len()].clone()
+            if host_absolute(dir) { return dir }
+            return "/dev/null/cutfac"
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn host_default(production: bool) -> str needs { HostNative } {
+    let home = account_home()
+    if home.is_empty() { return "/dev/null/cutfac" }
+    if production { return "$home/Library/Application Support/Cutfac" }
+    "$home/Library/Application Support/Cutfac Dev"
+}
+
+pub fn desktop_data() -> str needs { HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    let id = host_bundle_id()
+    if id == "com.cutfac.app.dev" {
+        let override_dir = host_override()
+        if !override_dir.is_empty() { return override_dir }
+    }
+    if !id.is_empty() { return host_default(id == "com.cutfac.app") }
+    let .Some(dir) = HostNative.env(c"CUTFAC_DESKTOP_DATA") else { return "" }
+    if dir.is_empty() || host_absolute(dir) { return dir }
+    "/dev/null/cutfac"
+}
+
+pub fn data_dir(override_dir: str) -> str needs { HostNative } {
+    if !override_dir.is_empty() {
+        let pool = HostNative.push()
+        defer HostNative.pop(pool)
+        if host_bundle_id() != "com.cutfac.app" && host_absolute(override_dir) { return override_dir.clone() }
+        return "/dev/null/cutfac"
+    }
+    let dir = desktop_data()
+    if !dir.is_empty() { return dir }
+    host_default(false)
+}
+
+pub fn logs_dir() -> str needs { HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    let id = host_bundle_id()
+    if id.is_empty() {
+        let .Some(dir) = HostNative.env(c"CUTFAC_LOG_DIR") else { return "" }
+        if host_absolute(dir) { return dir }
+        return ""
+    }
+    let home = account_home()
+    if home.is_empty() { return "" }
+    if id == "com.cutfac.app" { return "$home/Library/Logs/Cutfac" }
+    "$home/Library/Logs/Cutfac Dev"
+}

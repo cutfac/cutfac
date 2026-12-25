@@ -1,0 +1,138 @@
+namespace cutfac.desktop
+
+// Raw Ed25519 verification bytes from the published SubjectPublicKeyInfo.
+priv const LICENSE_VERIFIER: str = "406066d463f1a06898f4679ff1ad3a2a998b6a5b78560a708ea7ed5a234cd19c"
+
+pub shareable extern service LicenseKit {
+    @c_symbol("kSecAttrKeyType") fn kind() -> std.ffi.Ptr<u64>
+    @c_symbol("kSecAttrKeyClass") fn class_key() -> std.ffi.Ptr<u64>
+    @c_symbol("kSecAttrKeyClassPublic") fn class_public() -> std.ffi.Ptr<u64>
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn lookup(handle: u64, name: std.ffi.CStr) -> Option<std.ffi.Ptr<u64>> = "dlsym"
+    fn close(handle: u64) -> i32 = "dlclose"
+    fn load(mut target: u64, src: std.ffi.Ptr<u64>, n: u64) -> u64 = "memcpy"
+    fn data(allocator: u64, bytes: [u8]) -> u64 = "CFDataCreate"
+    fn attributes(allocator: u64, @ptr keys: [u64], @ptr values: [u64], count: i64, kc: u64, vc: u64) -> u64 = "CFDictionaryCreate"
+    fn key(data: u64, attrs: u64, error: u64) -> u64 = "SecKeyCreateWithData"
+    fn supports(key: u64, op: i64, algo: u64) -> u8 = "SecKeyIsAlgorithmSupported"
+    fn verify(key: u64, algo: u64, data: u64, sig: u64, error: u64) -> u8 = "SecKeyVerifySignature"
+    fn release(ref: u64) = "CFRelease"
+    fn sha256(@ptr input: [u8], n: u32, @ptr mut digest: [u8]) -> u64 = "CC_SHA256"
+    fn uuid(@ptr mut out: [u8], @ptr timeout: [i64]) -> i32 = "gethostuuid"
+    fn format_uuid(@ptr input: [u8], @ptr mut out: [u8]) = "uuid_unparse_upper"
+    fn computer_name(store: u64, encoding: u64) -> LicenseObject = "SCDynamicStoreCopyComputerName"
+    @objc("UTF8String") fn utf8(name: LicenseObject) -> Option<str>
+}
+
+@derive(Copy)
+@repr(transparent)
+pub struct LicenseObject { priv raw: u64 }
+
+// Each exported constant is the address of a CFStringRef slot on Darwin LP64.
+priv fn license_constant(ptr: std.ffi.Ptr<u64>) -> u64 needs { LicenseKit } {
+    if ptr.is_null() { return 0 }
+    let out = 0u64
+    let _ = LicenseKit.load(mut out, ptr, 8)
+    out
+}
+
+priv fn license_signature(sig: [u8], msg: [u8], verifier: [u8]) -> bool needs { LicenseKit } {
+    if sig.len != 64 || verifier.len != 32 || msg.len == 0 { return false }
+    // The EdDSA constants are exported in Security.tbd but not public SDK
+    // headers. Don't hard-link them: Darwin RTLD_NOW | RTLD_NOLOAD | RTLD_FIRST
+    // restricts lookup to the already linked system framework. No fallback.
+    let security = LicenseKit.open(c"/System/Library/Frameworks/Security.framework/Security", 274)
+    if security == 0 { return false }
+    defer { let _ = LicenseKit.close(security) }
+    let .Some(kind_ptr) = LicenseKit.lookup(security, c"kSecAttrKeyTypeEd25519") else { return false }
+    let .Some(algo_ptr) = LicenseKit.lookup(security, c"kSecKeyAlgorithmEdDSASignatureMessageCurve25519SHA512") else { return false }
+    let kind = license_constant(kind_ptr)
+    let algo = license_constant(algo_ptr)
+    if kind == 0 || algo == 0 { return false }
+    // Immutable system constants outlive the dictionary. Import only a raw
+    // public key, in memory, without creating or querying a keychain item.
+    let keys = [license_constant(LicenseKit.kind()), license_constant(LicenseKit.class_key())]
+    let values = [kind, license_constant(LicenseKit.class_public())]
+    let attrs = LicenseKit.attributes(0, keys, values, 2, 0, 0)
+    if attrs == 0 { return false }
+    defer LicenseKit.release(attrs)
+    let raw = LicenseKit.data(0, verifier)
+    if raw == 0 { return false }
+    defer LicenseKit.release(raw)
+    let key = LicenseKit.key(raw, attrs, 0)
+    if key == 0 { return false }
+    defer LicenseKit.release(key)
+    // kSecKeyOperationTypeVerify = 1. This algorithm takes the original
+    // message bytes, not an application-computed digest or re-encoded JSON.
+    if LicenseKit.supports(key, 1, algo) == 0 { return false }
+    let body = LicenseKit.data(0, msg)
+    if body == 0 { return false }
+    defer LicenseKit.release(body)
+    let signed = LicenseKit.data(0, sig)
+    if signed == 0 { return false }
+    defer LicenseKit.release(signed)
+    LicenseKit.verify(key, algo, body, signed, 0) != 0
+}
+
+@derive(Copy)
+priv struct LicenseGrant {
+    checked: u64
+    expires: Option<u64>
+    until: Option<u64>
+}
+
+priv fn license_text(obj: view std.json.Value, field: str) -> str {
+    let .Some(v) = obj.get_view(field) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn license_open(key: str, token: str, verifier: str) -> Option<LicenseGrant> needs { LicenseKit } {
+    if key.is_empty() || token.is_empty() || token.len() > 8192 { return .None }
+    let parts = token.split(".")
+    if parts.len() != 2 || parts[1].len() != 86 { return .None }
+    let payload = std.enc.base64_decode_vec(parts[0], .UrlNoPad) ?? Vec.new<u8>()
+    let signature = std.enc.base64_decode_vec(parts[1], .UrlNoPad) ?? Vec.new<u8>()
+    let signer = std.enc.hex_decode_vec(verifier) ?? Vec.new<u8>()
+    if !license_signature(signature, payload, signer) { return .None }
+    let grant = std.json.decode_value_bytes(payload, 8) ?? std.json.Value.Null
+    if license_text(grant, "key") != key { return .None }
+    let .Some(at) = grant.get_view("checkedAt") else { return .None }
+    let .Some(checked) = at.as_u64() else { return .None }
+    let .Some(end) = grant.get_view("expiresAt") else { return .None }
+    let expires = end.as_u64()
+    if !end.is_null() && expires.is_none() { return .None }
+    let until: Option<u64> = .None
+    if grant.get_view("updatesUntil") is .Some(updates) {
+        until = updates.as_u64()
+        if !updates.is_null() && until.is_none() { return .None }
+    }
+    .Some(LicenseGrant { checked, expires, until })
+}
+
+priv fn license_saved(raw: str, verifier: str) -> Option<LicenseGrant> needs { LicenseKit } {
+    let settings = std.json.Value.parse(raw) ?? std.json.Value.Null
+    let .Some(record) = settings.get_view("license") else { return .None }
+    if record.get_view("refusal").is_some() { return .None }
+    license_open(license_text(settings, "licenseKey"), license_text(record, "token"), verifier)
+}
+
+priv fn license_holds(grant: LicenseGrant, now: u64, release: u64) -> bool {
+    if grant.expires is .Some(end) {
+        if now >= end { return false }
+    }
+    if grant.until is .Some(end) {
+        if release > end { return false }
+    }
+    if now < grant.checked { return grant.checked - now <= 86400000 }
+    now - grant.checked <= 604800000
+}
+
+pub fn paid_in_settings(raw: str, now_ms: u64, release_ms: u64) -> bool needs { LicenseKit } {
+    let .Some(grant) = license_saved(raw, LICENSE_VERIFIER) else { return false }
+    license_holds(grant, now_ms, release_ms)
+}
+
+pub fn updates_until(raw: str) -> Option<u64> needs { LicenseKit } {
+    let .Some(grant) = license_saved(raw, LICENSE_VERIFIER) else { return .None }
+    grant.until
+}

@@ -1,0 +1,402 @@
+namespace cutfac.core
+
+// Shared value contract for the spatial scene pipeline. Plain package-local
+// types so sibling modules can build scenes without a data model of their own.
+
+@derive(Copy)
+struct SpV {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+}
+
+@derive(Copy)
+struct SpMatrix {
+    x: SpV = SpV { x: 1.0, y: 0.0, z: 0.0 }
+    y: SpV = SpV { x: 0.0, y: 1.0, z: 0.0 }
+    z: SpV = SpV { x: 0.0, y: 0.0, z: 1.0 }
+    t: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@derive(Copy)
+struct SpVertex {
+    p: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    n: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    u: f64 = 0.0
+    v: f64 = 0.0
+    color: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    alpha: f64 = 1.0
+}
+
+@derive(Copy)
+struct SpMaterial {
+    base: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    emission: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    metal: f64 = 0.1
+    rough: f64 = 0.5
+    opacity: f64 = 1.0
+    wire: bool = false
+    double_sided: bool = false
+    unlit: bool = false
+    alpha_mode: u64 = 0
+    cutoff: f64 = 0.5
+    base_tex: u64 = 0
+    mr_tex: u64 = 0
+    emission_tex: u64 = 0
+    normal_tex: u64 = 0
+    occlusion_tex: u64 = 0
+    normal_scale: f64 = 1.0
+    occlusion_strength: f64 = 1.0
+}
+
+@derive(Copy)
+struct SpLight {
+    kind: u64 = 0
+    pos: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    target: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    color: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    ground: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    intensity: f64 = 1.0
+    angle: f64 = 0.523_598_775_598_298_8
+    penumbra: f64 = 0.2
+    distance: f64 = 0.0
+    decay: f64 = 2.0
+    cast: bool = false
+    shadow_size: u64 = 1024
+    shadow_bounds: f64 = 6.0
+    shadow_bias: f64 = -0.000_5
+}
+
+@derive(Copy)
+struct SpView {
+    eye: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    right: SpV = SpV { x: 1.0, y: 0.0, z: 0.0 }
+    up: SpV = SpV { x: 0.0, y: 1.0, z: 0.0 }
+    fwd: SpV = SpV { x: 0.0, y: 0.0, z: 1.0 }
+    focal: f64 = 1.0
+    near: f64 = 0.1
+    far: f64 = 1000.0
+}
+
+@derive(Copy)
+struct SpDraw {
+    object_index: u64 = 0
+    mesh_index: u64 = 0
+    matrix: SpMatrix = SpMatrix {}
+    cast: bool = false
+    receive: bool = false
+}
+
+struct SpTexture {
+    width: u64 = 0
+    height: u64 = 0
+    pixels: Vec<u8> = []
+}
+
+@derive(Copy)
+struct SpSampler {
+    image: u64 = 0
+    wrap_s: u64 = 10497
+    wrap_t: u64 = 10497
+    nearest: bool = false
+}
+
+struct SpMesh {
+    vertices: Vec<SpVertex> = []
+    indices: Vec<u64> = []
+    mat: SpMaterial = SpMaterial {}
+    bounds_min: SpV = SpV {}
+    bounds_max: SpV = SpV {}
+}
+
+struct SpAsset {
+    meshes: Vec<SpMesh> = []
+    images: Vec<SpTexture> = []
+    samplers: Vec<SpSampler> = []
+    animation: SpAnimation = SpAnimation {}
+    cost: u64 = 0
+}
+
+struct SpObject {
+    src: str = ""
+    clip_name: str = ""
+    clip_speed: f64 = 1.0
+    clip_offset: f64 = 0.0
+    normalize_height: f64 = 0.0
+    clip_loop: bool = true
+    shape: str = ""
+    size: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    mat: SpMaterial = SpMaterial {}
+    pos: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    rot: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    to_pos: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    to_rot: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    scale: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    to_scale: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    visible: bool = true
+    cast: bool = false
+    receive: bool = false
+}
+
+struct SpScene {
+    width: u64 = 0
+    height: u64 = 0
+    transparent: bool = true
+    bg: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    studio: bool = true
+    exposure: f64 = 1.0
+    lights: Vec<SpLight> = []
+    objects: Vec<SpObject> = []
+    camera: SpCamera = SpCamera {}
+}
+
+// ---- Vector math ----------------------------------------------------------
+
+fn sp_v(x: f64, y: f64, z: f64) -> SpV {
+    SpV { x, y, z }
+}
+
+fn sp_add(a: SpV, b: SpV) -> SpV {
+    SpV { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+fn sp_sub(a: SpV, b: SpV) -> SpV {
+    SpV { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+fn sp_mul(a: SpV, b: SpV) -> SpV {
+    SpV { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+fn sp_cross(a: SpV, b: SpV) -> SpV {
+    SpV {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+fn sp_lerp(a: SpV, b: SpV, t: f64) -> SpV {
+    SpV {
+        x: a.x + (b.x - a.x) * t
+        y: a.y + (b.y - a.y) * t
+        z: a.z + (b.z - a.z) * t
+    }
+}
+
+fn sp_scale(a: SpV, s: f64) -> SpV {
+    SpV { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+fn sp_dot(a: SpV, b: SpV) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn sp_len(a: SpV) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+fn sp_norm(a: SpV) -> SpV {
+    let l = sp_len(a)
+    if l <= 1e-12 {
+        return SpV { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    SpV { x: a.x / l, y: a.y / l, z: a.z / l }
+}
+
+fn sp_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+// ---- Affine transforms (columns x, y, z and translation t) ----------------
+
+fn sp_point(m: SpMatrix, p: SpV) -> SpV {
+    SpV {
+        x: m.x.x * p.x + m.y.x * p.y + m.z.x * p.z + m.t.x
+        y: m.x.y * p.x + m.y.y * p.y + m.z.y * p.z + m.t.y
+        z: m.x.z * p.x + m.y.z * p.y + m.z.z * p.z + m.t.z
+    }
+}
+
+fn sp_vector(m: SpMatrix, p: SpV) -> SpV {
+    SpV {
+        x: m.x.x * p.x + m.y.x * p.y + m.z.x * p.z
+        y: m.x.y * p.x + m.y.y * p.y + m.z.y * p.z
+        z: m.x.z * p.x + m.y.z * p.y + m.z.z * p.z
+    }
+}
+
+/// Overflow/underflow-safe vector length for normal transforms.
+fn sp_stable_len(a: SpV) -> f64 {
+    let m = std.f64.max(std.f64.abs(a.x), std.f64.max(std.f64.abs(a.y), std.f64.abs(a.z)))
+    if m == 0.0 || !std.f64.is_finite(m) {
+        return m
+    }
+    let x = a.x / m
+    let y = a.y / m
+    let z = a.z / m
+    m * std.f64.sqrt(x * x + y * y + z * z)
+}
+
+/// Scaled partial-pivoting solve of M^T x = n for near-singular or cancelling
+/// transforms. Scaling M and n independently preserves x's direction; the
+/// 3x4 augmented system lives on the stack.
+fn sp_solve_normal(m: SpMatrix, n: SpV) -> SpV {
+    let mm = std.f64.max(
+        std.f64.max(std.f64.abs(m.x.x), std.f64.max(std.f64.abs(m.x.y), std.f64.abs(m.x.z))),
+        std.f64.max(
+            std.f64.max(std.f64.abs(m.y.x), std.f64.max(std.f64.abs(m.y.y), std.f64.abs(m.y.z))),
+            std.f64.max(std.f64.abs(m.z.x), std.f64.max(std.f64.abs(m.z.y), std.f64.abs(m.z.z)))
+        )
+    )
+    let nm = std.f64.max(std.f64.abs(n.x), std.f64.max(std.f64.abs(n.y), std.f64.abs(n.z)))
+    if mm == 0.0 || nm == 0.0 || !std.f64.is_finite(mm) || !std.f64.is_finite(nm) {
+        return sp_norm(n)
+    }
+    let ms = 1.0 / mm
+    let ns = 1.0 / nm
+    let a: [f64; 12] = [
+        m.x.x * ms, m.x.y * ms, m.x.z * ms, n.x * ns,
+        m.y.x * ms, m.y.y * ms, m.y.z * ms, n.y * ns,
+        m.z.x * ms, m.z.y * ms, m.z.z * ms, n.z * ns
+    ]
+    let col: u64 = 0
+    while col < 3 {
+        let piv = col
+        let best = std.f64.abs(a[col * 4 + col])
+        let r = col + 1
+        while r < 3 {
+            let v = std.f64.abs(a[r * 4 + col])
+            if v > best {
+                best = v
+                piv = r
+            }
+            r += 1
+        }
+        if best == 0.0 || !std.f64.is_finite(best) {
+            return sp_norm(n)
+        }
+        if piv != col {
+            let c = col
+            while c < 4 {
+                let tmp = a[col * 4 + c]
+                a[col * 4 + c] = a[piv * 4 + c]
+                a[piv * 4 + c] = tmp
+                c += 1
+            }
+        }
+        let pv = a[col * 4 + col]
+        let r = col + 1
+        while r < 3 {
+            let factor = a[r * 4 + col] / pv
+            if factor != 0.0 {
+                let c = col + 1
+                while c < 4 {
+                    a[r * 4 + c] = a[r * 4 + c] - factor * a[col * 4 + c]
+                    c += 1
+                }
+            }
+            a[r * 4 + col] = 0.0
+            r += 1
+        }
+        col += 1
+    }
+    let x2 = a[11] / a[10]
+    let x1 = (a[7] - a[6] * x2) / a[5]
+    let x0 = (a[3] - a[1] * x1 - a[2] * x2) / a[0]
+    let l = sp_stable_len(SpV { x: x0, y: x1, z: x2 })
+    if l == 0.0 || !std.f64.is_finite(l) {
+        return sp_norm(n)
+    }
+    SpV { x: x0 / l, y: x1 / l, z: x2 / l }
+}
+
+fn sp_normal(m: SpMatrix, n: SpV) -> SpV {
+    let nm = std.f64.max(std.f64.abs(n.x), std.f64.max(std.f64.abs(n.y), std.f64.abs(n.z)))
+    if nm == 0.0 || !std.f64.is_finite(nm) {
+        return sp_norm(n)
+    }
+    let nx = n.x / nm
+    let ny = n.y / nm
+    let nz = n.z / nm
+    let lx = sp_stable_len(m.x)
+    let ly = sp_stable_len(m.y)
+    let lz = sp_stable_len(m.z)
+    if lx == 0.0 || ly == 0.0 || lz == 0.0 ||
+        !std.f64.is_finite(lx) || !std.f64.is_finite(ly) || !std.f64.is_finite(lz) {
+        return sp_norm(n)
+    }
+    let ux = sp_scale(m.x, 1.0 / lx)
+    let uy = sp_scale(m.y, 1.0 / ly)
+    let uz = sp_scale(m.z, 1.0 / lz)
+    let c0 = sp_cross(uy, uz)
+    let c1 = sp_cross(uz, ux)
+    let c2 = sp_cross(ux, uy)
+    let det = sp_dot(ux, c0)
+    if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-8 {
+        return sp_solve_normal(m, n)
+    }
+    // Inverse transpose rows are the normalized-axis cofactors scaled by the
+    // other two column lengths. Divide all weights by the largest length squared
+    // so neither tiny nor huge well-conditioned transforms lose the direction.
+    let k = std.f64.max(lx, std.f64.max(ly, lz))
+    let wx = lx / k
+    let wy = ly / k
+    let wz = lz / k
+    let out = sp_add(
+        sp_add(sp_scale(c0, wy * wz * nx), sp_scale(c1, wz * wx * ny)),
+        sp_scale(c2, wx * wy * nz),
+    )
+    let l = sp_stable_len(out)
+    let mag = wy * wz * std.f64.abs(nx) + wz * wx * std.f64.abs(ny) + wx * wy * std.f64.abs(nz)
+    if l == 0.0 || !std.f64.is_finite(l) || l <= mag * 1e-9 {
+        return sp_solve_normal(m, n)
+    }
+    // Fold the determinant sign into the divisor so tiny cofactors (down to
+    // subnormal range) normalize in one pass with no epsilon cutoff.
+    let signed = if det < 0.0 { -l } else { l }
+    SpV { x: out.x / signed, y: out.y / signed, z: out.z / signed }
+}
+
+fn sp_compose(parent: SpMatrix, child: SpMatrix) -> SpMatrix {
+    SpMatrix {
+        x: sp_vector(parent, child.x)
+        y: sp_vector(parent, child.y)
+        z: sp_vector(parent, child.z)
+        t: sp_point(parent, child.t)
+    }
+}
+
+/// Euler XYZ radians (three.js `Euler` order "XYZ"): R = Rx * Ry * Rz.
+fn sp_trs(pos: SpV, rot: SpV, scale: SpV) -> SpMatrix {
+    let a = std.f64.cos(rot.x)
+    let b = std.f64.sin(rot.x)
+    let c = std.f64.cos(rot.y)
+    let d = std.f64.sin(rot.y)
+    let e = std.f64.cos(rot.z)
+    let f = std.f64.sin(rot.z)
+    SpMatrix {
+        x: SpV {
+            x: c * e * scale.x
+            y: (a * f + b * e * d) * scale.x
+            z: (b * f - a * e * d) * scale.x
+        }
+        y: SpV {
+            x: -c * f * scale.y
+            y: (a * e - b * f * d) * scale.y
+            z: (b * e + a * f * d) * scale.y
+        }
+        z: SpV {
+            x: d * scale.z
+            y: -b * c * scale.z
+            z: a * c * scale.z
+        }
+        t: pos
+    }
+}

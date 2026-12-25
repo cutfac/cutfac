@@ -1,0 +1,517 @@
+namespace cutfac.ui
+
+/// Thumbnail geometry for 9:16 board covers (center-cropped from the item's first media).
+pub const GALLERY_COVER_WIDTH: u64 = 216u64
+pub const GALLERY_COVER_HEIGHT: u64 = 384u64
+
+pub const GALLERY_PENDING: u8 = 0u8
+pub const GALLERY_READY: u8 = 1u8
+pub const GALLERY_FAILED: u8 = 2u8
+
+/// Allow for FFmpeg startup under CPU contention. One deadline covers the entire
+/// child (including partial reads and exit); never retry a stalled source per tick.
+priv const GALLERY_TIMEOUT_NS: u64 = 1_000_000_000u64
+
+/// Single-file demuxers only. In particular, image2 may interpret a filename as a sequence.
+priv const GALLERY_INPUT_FORMATS: str = "mov,matroska,webm,png_pipe,jpeg_pipe,webp_pipe"
+
+/// One item's board cover cache slot. `signature` identifies the chosen media source
+/// (relative path, byte length, modification time); replacing that media invalidates the cover.
+pub struct GalleryEntry {
+    pub item_id: str = ""
+    pub media: str = ""
+    pub signature: str = ""
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub state: u8 = GALLERY_PENDING
+    pub failed_signature: str = ""
+    pub error: str = ""
+}
+
+/// Lazy, bounded board cover loader state. GPU images are released on page/filter changes,
+/// visibility eviction, close, or when a cover fails or its media signature changes.
+pub struct GalleryState {
+    pub loaded: bool = false
+    pub tick: u64 = 0u64
+    pub scan_key: str = ""
+    pub entries: Vec<GalleryEntry> = []
+    pub last_error: str = ""
+    pub attempts: u64 = 0u64
+    pub failures: u64 = 0u64
+}
+
+priv struct GalleryPick {
+    pub media: str = ""
+    pub signature: str = ""
+    pub error: str = ""
+}
+
+priv struct GalleryDecode {
+    pub ok: bool = false
+    pub bytes: Vec<u8> = []
+    pub error: str = ""
+}
+
+priv fn gallery_name_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb {
+            return true
+        }
+        if ca > cb {
+            return false
+        }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+/// Lower is preferred: video first, then still images, everything else ignored.
+priv fn gallery_media_rank(name: str) -> u8 {
+    if name.starts_with(".") {
+        return 9u8
+    }
+    if name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
+        name.ends_with(".m4v") || name.ends_with(".mkv") {
+        return 0u8
+    }
+    if name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") ||
+        name.ends_with(".webp") {
+        return 1u8
+    }
+    9u8
+}
+
+/// Mirrors core media path safety before an input path reaches ffmpeg.
+priv fn gallery_path_arg_ok(path: str) -> bool {
+    if path.is_empty() || path.starts_with("-") || path.len() > 4096u64 {
+        return false
+    }
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 || b == 58u8 {
+            return false
+        }
+        i += 1u64
+    }
+    !path.contains("://")
+}
+
+priv fn gallery_has_id(ids: Vec<str>, id: str) -> bool {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Only covers for the currently rendered gallery page are wanted: `board_filtered_indices`
+/// applies search/archive filters and gallery pagination (one page matches the cache bound).
+priv fn gallery_page(s: StudioState) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let key = ""
+    if s.platform.open || !(s.active_tab is .Board) || s.board.layout != "gallery" {
+        return (out, key)
+    }
+    let filtered = board_filtered_indices(s)
+    let i = 0u64
+    while i < filtered.len() {
+        let ix = filtered[i]
+        if ix < s.items.len() {
+            let id = s.items[ix].id.clone()
+            if !id.is_empty() && !gallery_has_id(out, id.clone()) {
+                key = "$key|${id.len()}:$id:${s.items[ix].media_count}"
+                out.push(move id)
+            }
+        }
+        i += 1u64
+    }
+    (out, key)
+}
+
+priv fn gallery_item_rel(ws: cutfac.core.Workspace, item_id: str) -> Option<str> {
+    let out: Option<str> = try {
+        .Some(cutfac.core.item_dir(ws, item_id)?)
+    } catch {
+        _ => .None
+    }
+    out
+}
+
+/// Signature of a regular, symlink-free workspace file after the checked-path guard.
+priv fn gallery_file_signature(ws: cutfac.core.Workspace, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let out: Option<str> = try {
+        let abs = ws.checked_path(rel)?
+        let st = std.sys.Fs.stat(abs)?
+        if st.kind is std.sys.FileKind.File {
+            .Some("${st.len}|${st.modified.ns}")
+        } else {
+            .None
+        }
+    } catch {
+        _ => .None
+    }
+    out
+}
+
+/// Pick the deterministic first valid media inside an item (direct files before references,
+/// videos before still posters). Nested item ids are resolved through `item_dir` + checked paths.
+priv fn gallery_pick_media(ws: cutfac.core.Workspace, item_id: str) -> GalleryPick needs { std.sys.Fs } {
+    if item_id.is_empty() {
+        return GalleryPick { error: "Empty item" }
+    }
+    let item_rel_opt = gallery_item_rel(ws, item_id)
+    let .Some(item_rel) = item_rel_opt else {
+        return GalleryPick { error: "Item path blocked" }
+    }
+    let item_abs_opt: Option<str> = try {
+        .Some(ws.checked_path(item_rel.clone())?)
+    } catch {
+        _ => .None
+    }
+    if item_abs_opt is .None {
+        return GalleryPick { error: "Item folder blocked or missing" }
+    }
+
+    let best_media = ""
+    let best_sig = ""
+    let best_name = ""
+    let best_rank: u8 = 9u8
+    let best_root: u64 = 2u64
+    let root_ix = 0u64
+    while root_ix < 2u64 {
+        let root_rel = if root_ix == 0u64 { item_rel.clone() } else { "$item_rel/references" }
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(ws.list_dir(root_rel.clone())?)
+        } catch {
+            _ => .None
+        }
+        if entries_opt is .Some(entries) {
+            let k = 0u64
+            while k < entries.len() {
+                let ent_name = entries[k].name.clone()
+                if entries[k].kind is std.sys.FileKind.File && !ent_name.starts_with(".") {
+                    let rank = gallery_media_rank(ent_name.clone())
+                    if rank < 9u8 {
+                        let media = if root_ix == 0u64 {
+                            ent_name.clone()
+                        } else {
+                            "references/$ent_name"
+                        }
+                        let base_sig_opt = gallery_file_signature(ws, "$item_rel/$media")
+                        if base_sig_opt is .Some(base_sig) {
+                            let better = if rank < best_rank {
+                                true
+                            } else if rank > best_rank {
+                                false
+                            } else if root_ix < best_root {
+                                true
+                            } else if root_ix > best_root {
+                                false
+                            } else if best_media.is_empty() {
+                                true
+                            } else {
+                                gallery_name_less(ent_name.clone(), best_name.clone())
+                            }
+                            if better {
+                                best_rank = rank
+                                best_root = root_ix
+                                best_name = ent_name.clone()
+                                best_sig = "$media|$base_sig"
+                                best_media = media
+                            }
+                        }
+                    }
+                }
+                k += 1u64
+            }
+        }
+        root_ix += 1u64
+    }
+    if best_media.is_empty() {
+        return GalleryPick { error: "No cover media" }
+    }
+    GalleryPick {
+        media: best_media
+        signature: best_sig
+        error: ""
+    }
+}
+
+/// Spawn one ffmpeg that streams a single 9:16 center-cropped RGBA frame from a guarded regular
+/// workspace file. The process service captures bounded binary output and reaps the child
+/// before returning; no subprocess handles are stored in the view model.
+priv fn gallery_decode(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+    media_rel: str,
+) -> GalleryDecode needs { std.sys.Fs, std.sys.Process } {
+    if item_id.is_empty() || media_rel.is_empty() {
+        return GalleryDecode { error: "No cover media" }
+    }
+    let item_rel_opt = gallery_item_rel(ws, item_id)
+    let .Some(item_rel) = item_rel_opt else {
+        return GalleryDecode { error: "Item path blocked" }
+    }
+    let full_rel = "$item_rel/$media_rel"
+    let in_abs_opt: Option<str> = try {
+        let abs = ws.checked_path(full_rel.clone())?
+        let st = std.sys.Fs.stat(abs.clone())?
+        if st.kind is std.sys.FileKind.File {
+            .Some(abs)
+        } else {
+            .None
+        }
+    } catch {
+        _ => .None
+    }
+    let .Some(in_abs) = in_abs_opt else {
+        return GalleryDecode { error: "Cover source blocked or not a file" }
+    }
+    if !gallery_path_arg_ok(in_abs.clone()) {
+        return GalleryDecode { error: "Cover source path is unsafe" }
+    }
+
+    let vf = "scale=${GALLERY_COVER_WIDTH}:${GALLERY_COVER_HEIGHT}:force_original_aspect_ratio=increase,crop=${GALLERY_COVER_WIDTH}:${GALLERY_COVER_HEIGHT}"
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-filter_threads",
+        "1",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        GALLERY_INPUT_FORMATS.clone(),
+        "-threads",
+        "1",
+        "-max_pixels",
+        "33554432",
+        "-i",
+        in_abs,
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-an",
+        "-sn",
+        "-vf",
+        vf,
+        "-threads",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "pipe:1",
+    ]
+    let cmd = std.sys.command("ffmpeg")
+    let ai = 0u64
+    while ai < args.len() {
+        std.sys.arg(mut cmd, args[ai].clone())
+        ai += 1u64
+    }
+    let expected = GALLERY_COVER_WIDTH * GALLERY_COVER_HEIGHT * 4u64
+    std.sys.timeout(mut cmd, GALLERY_TIMEOUT_NS)
+    let out = try {
+        std.sys.run_bytes(cmd, expected + 1u64)?
+    } catch {
+        err => return GalleryDecode { error: "Cover decoder: ${err.kind.message()}" }
+    }
+    if out.timed_out {
+        return GalleryDecode { error: "Cover decoder timed out" }
+    }
+    if out.spawn is .Some(err) {
+        return GalleryDecode { error: "Cover decoder: ${err.kind.message()}" }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return GalleryDecode { error: "Cover decoder failed" }
+    }
+    if out.truncated || out.stdout.len() != expected {
+        return GalleryDecode { error: "Unexpected cover frame size" }
+    }
+    GalleryDecode { ok: true, bytes: out.stdout }
+}
+
+/// Look up a ready cover image for one board card. Returns `ui.ImageId.none()` on cache miss.
+pub fn gallery_cover(s: StudioState, item_id: str) -> ui.ImageId {
+    let i = 0u64
+    while i < s.gallery.entries.len() {
+        if s.gallery.entries[i].item_id == item_id {
+            if s.gallery.entries[i].state == GALLERY_READY {
+                return s.gallery.entries[i].image
+            }
+            return ui.ImageId.none()
+        }
+        i += 1u64
+    }
+    ui.ImageId.none()
+}
+
+/// Lazily scan the visible gallery page, decode at most one cover per turn with bounded work
+/// (no scratch files), and upload completed frames. Failures latch per media signature and are
+/// not retried until the media or page changes; returns true when the board needs a redraw.
+pub fn pump_gallery(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    mut window: ui.Window,
+) -> bool needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    s.gallery.tick = s.gallery.tick + 1u64
+    let changed = false
+
+    let (wanted, scan_key_now) = gallery_page(s)
+
+    // Evict entries no longer on the visible page (or when the Board gallery is not shown).
+    let page_changed = !s.gallery.loaded || s.gallery.scan_key != scan_key_now
+    if page_changed {
+        let j = 0u64
+        while j < s.gallery.entries.len() {
+            let img = s.gallery.entries[j].image
+            if !img.is_none() && !gallery_has_id(wanted, s.gallery.entries[j].item_id) {
+                window.release_image(img)
+                changed = true
+            }
+            j += 1u64
+        }
+        let kept: Vec<GalleryEntry> = []
+        let w = 0u64
+        while w < wanted.len() {
+            let q = 0u64
+            while q < s.gallery.entries.len() && s.gallery.entries[q].item_id != wanted[w] {
+                q += 1u64
+            }
+            if q < s.gallery.entries.len() {
+                kept.push(s.gallery.entries[q].clone())
+            } else {
+                kept.push(GalleryEntry { item_id: wanted[w].clone() })
+                changed = true
+            }
+            w += 1u64
+        }
+        s.gallery.entries = kept
+    }
+
+    if page_changed || (s.gallery.tick % 10u64) == 0u64 {
+        let ei = 0u64
+        while ei < s.gallery.entries.len() {
+            let eid = s.gallery.entries[ei].item_id.clone()
+            let pick = gallery_pick_media(ws, eid)
+            let cur_sig = s.gallery.entries[ei].signature.clone()
+            if !pick.error.is_empty() {
+                let esig = "!${pick.error}"
+                if cur_sig != esig || s.gallery.entries[ei].state != GALLERY_FAILED {
+                    let old_img = s.gallery.entries[ei].image
+                    if !old_img.is_none() {
+                        window.release_image(old_img)
+                    }
+                    s.gallery.entries[ei].image = ui.ImageId.none()
+                    s.gallery.entries[ei].media = ""
+                    s.gallery.entries[ei].signature = esig.clone()
+                    s.gallery.entries[ei].failed_signature = esig.clone()
+                    s.gallery.entries[ei].state = GALLERY_FAILED
+                    s.gallery.entries[ei].width = 0u64
+                    s.gallery.entries[ei].height = 0u64
+                    s.gallery.entries[ei].error = pick.error.clone()
+                    changed = true
+                }
+            } else if cur_sig != pick.signature {
+                let old_img = s.gallery.entries[ei].image
+                if !old_img.is_none() {
+                    window.release_image(old_img)
+                }
+                s.gallery.entries[ei].image = ui.ImageId.none()
+                s.gallery.entries[ei].media = pick.media.clone()
+                s.gallery.entries[ei].signature = pick.signature.clone()
+                s.gallery.entries[ei].failed_signature = ""
+                s.gallery.entries[ei].state = GALLERY_PENDING
+                s.gallery.entries[ei].width = 0u64
+                s.gallery.entries[ei].height = 0u64
+                s.gallery.entries[ei].error = ""
+                changed = true
+            }
+            ei += 1u64
+        }
+        s.gallery.scan_key = scan_key_now
+        s.gallery.loaded = true
+    }
+
+    // At most one bounded decode/upload per pump turn.
+    let di = 0u64
+    let did_one = false
+    while di < s.gallery.entries.len() && !did_one {
+        if s.gallery.entries[di].state == GALLERY_PENDING &&
+            !s.gallery.entries[di].signature.is_empty() {
+            let sig = s.gallery.entries[di].signature.clone()
+            if s.gallery.entries[di].failed_signature == sig {
+                s.gallery.entries[di].state = GALLERY_FAILED
+                changed = true
+            } else {
+                let item_id = s.gallery.entries[di].item_id.clone()
+                let media = s.gallery.entries[di].media.clone()
+                s.gallery.attempts = s.gallery.attempts + 1u64
+                did_one = true
+                let dec = gallery_decode(ws, item_id, media)
+                if dec.ok {
+                    let img = window.upload_image(
+                        dec.bytes.view_of(),
+                        GALLERY_COVER_WIDTH,
+                        GALLERY_COVER_HEIGHT,
+                    )
+                    if img.is_none() {
+                        s.gallery.entries[di].image = ui.ImageId.none()
+                        s.gallery.entries[di].state = GALLERY_FAILED
+                        s.gallery.entries[di].failed_signature = sig
+                        s.gallery.entries[di].error = "Could not upload cover"
+                        s.gallery.failures = s.gallery.failures + 1u64
+                        s.gallery.last_error = "Could not upload cover"
+                    } else {
+                        s.gallery.entries[di].image = img
+                        s.gallery.entries[di].width = GALLERY_COVER_WIDTH
+                        s.gallery.entries[di].height = GALLERY_COVER_HEIGHT
+                        s.gallery.entries[di].state = GALLERY_READY
+                        s.gallery.entries[di].error = ""
+                        s.gallery.last_error = ""
+                    }
+                } else {
+                    s.gallery.entries[di].image = ui.ImageId.none()
+                    s.gallery.entries[di].state = GALLERY_FAILED
+                    s.gallery.entries[di].failed_signature = sig
+                    s.gallery.entries[di].error = dec.error.clone()
+                    s.gallery.failures = s.gallery.failures + 1u64
+                    s.gallery.last_error = dec.error.clone()
+                }
+                changed = true
+            }
+        }
+        di += 1u64
+    }
+    changed
+}
+
+/// Release every uploaded cover image and reset the gallery cache.
+pub fn close_gallery(mut s: StudioState, mut window: ui.Window) needs { ui.WindowHost } {
+    let i = 0u64
+    while i < s.gallery.entries.len() {
+        let img = s.gallery.entries[i].image
+        if !img.is_none() {
+            window.release_image(img)
+        }
+        i += 1u64
+    }
+    s.gallery.entries = []
+    s.gallery.loaded = false
+    s.gallery.scan_key = ""
+    s.gallery.tick = 0u64
+    s.gallery.last_error = ""
+    s.gallery.attempts = 0u64
+    s.gallery.failures = 0u64
+}

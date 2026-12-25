@@ -1,0 +1,203 @@
+namespace render_measure
+
+struct Problem { message: str }
+struct Ctx { root: str, exe: str, legacy: bool }
+@derive(Copy)
+struct Times { cold_ns: u64, edit_ns: u64, warm_ns: u64 }
+
+fn command(c: Ctx, program: str, args: Vec<str>) -> std.sys.Command {
+    // Resolve bare media tools after replacing the environment, never via the parent's PATH.
+    let media = program == "ffmpeg" || program == "ffprobe"
+    let cmd = std.sys.command(if media { "/usr/bin/env" } else { program.clone() })
+    if media { std.sys.arg(mut cmd, program) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.cwd = "${c.root}/cwd"
+    cmd.env = .Some([
+        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME=${c.root}/home", "TMPDIR=${c.root}/tmp", "PWD=${cmd.cwd}",
+        "CUTFAC_DESKTOP_DATA=${c.root}/desktop", "LANG=C", "LC_ALL=C", "TZ=UTC",
+        "NO_COLOR=1", "DO_NOT_TRACK=1", "BUN_DISABLE_TELEMETRY=1",
+    ])
+    cmd.timeout_ns = 120_000_000_000
+    cmd.stderr = .Null
+    cmd
+}
+
+fn run(c: Ctx, program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let label = if program == c.exe { "init" } else { program.clone() }
+    let out = try {
+        std.sys.Process.run_status(command(c, program, args))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$label: ${kind.message()}" }
+    }
+    if out.timed_out { fail Problem { message: "$label: timeout" } }
+    match out.status {
+        .Code { code } => if code != 0 { fail Problem { message: "$label: exit $code" } },
+        .Signal { number } => fail Problem { message: "$label: signal $number" },
+        .Unknown => fail Problem { message: "$label: unknown exit status" },
+    }
+    out.stdout
+}
+
+fn safe_metadata(s: str) -> bool {
+    if s.is_empty() || s.len() > 96 { return false }
+    for ch in s.chars() {
+        if !(ch >= 48 && ch <= 57 || ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122
+            || ch == 32 || ch == 43 || ch == 45 || ch == 46 || ch == 95) { return false }
+    }
+    true
+}
+
+fn identify(c: Ctx) needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let host = run(c, "/usr/bin/uname", ["-srm"])?.trim()
+    if !safe_metadata(host) { fail Problem { message: "invalid host identifier" } }
+    let tools = ["ffmpeg", "ffprobe"]
+    std.sys.Stdio.eprintln("render-measure (Blood 0.0.22) host=$host")
+    for tool in tools {
+        let parts = run(c, tool, ["-version"])?.split(" ")
+        if parts.len() < 3 || parts[0] != tool || parts[1] != "version" || !safe_metadata(parts[2]) {
+            fail Problem { message: "$tool: invalid version banner" }
+        }
+        std.sys.Stdio.eprintln("$tool=${parts[2]}")
+    }
+}
+
+struct Sample { times: Times, evidence: Evidence }
+
+fn workload(c: Ctx, first: bool) -> Sample
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let step = "setup"
+    try {
+        let dirs = ["home", "tmp", "desktop", "cwd"]
+        for dir in dirs { std.sys.Fs.make_dir_all("${c.root}/$dir")? }
+        if first { identify(c)? }
+        let ws = "${c.root}/ws"
+        let _ = run(c, c.exe, ["init", ws.clone(), "--name", "RenderMeasure", "--no-connect"])?
+        let item = "$ws/items/film"
+        std.sys.Fs.make_dir_all(item)?
+        std.sys.write_text("$item/item.yaml", "title: Film\nstatus: drafting\ncreated: \"2026-12-01T12:00:00.000Z\"\n")?
+        step = "assets"
+        assets(c)?
+        step = "MCP"
+        let times = measure(c)?
+        step = "verify"
+        Sample { times, evidence: verify(c)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$step: ${kind.message()}" }
+        Problem { message } => fail Problem { message: "$step: $message" }
+    }
+}
+
+fn arm(exe: str, legacy: bool, n: u64) -> Sample
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let name = if legacy { "legacy" } else { "candidate" }
+    let label = "sample=$n arm=$name"
+    std.sys.Stdio.eprintln(label)
+    let td = try { std.r#test.TempDir.with_prefix("render-measure")? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$label tempdir: ${kind.message()}" }
+    }
+    let c = Ctx { root: td.path().clone(), exe: exe.clone(), legacy }
+    // Hold success or failure until the owned tree is closed in either case.
+    let result = try workload(c, legacy && n == 1)
+    try { td.close()? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$label cleanup: ${kind.message()}" }
+    }
+    match result {
+        .Ok(v) => v,
+        .Err(e) => fail Problem { message: "$label ${e.message}" },
+    }
+}
+
+fn report(name: str, samples: Vec<Times>) -> str {
+    if samples.len() < 3 { return "$name: correctness only\n" }
+    let text = ""
+    let cold = Vec.new<u64>()
+    let edit = Vec.new<u64>()
+    let warm = Vec.new<u64>()
+    let combined = Vec.new<u64>()
+    for t in samples {
+        cold.push(t.cold_ns)
+        edit.push(t.edit_ns)
+        warm.push(t.warm_ns)
+        let total = t.edit_ns + t.warm_ns
+        combined.push(total)
+        text.push("$name ${cold.len()} ${t.cold_ns} ${t.edit_ns} ${t.warm_ns} $total\n")
+    }
+    cold.sort()
+    edit.sort()
+    warm.sort()
+    combined.sort()
+    let i = samples.len() / 2
+    text.push("$name median ${cold[i]} ${edit[i]} ${warm[i]} ${combined[i]}\n")
+    text
+}
+
+fn compare(args: Vec<str>, count: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let legacy = Vec.new<Times>()
+    let candidate = Vec.new<Times>()
+    let n: u64 = 1
+    while n <= count {
+        let old_first = n % 2 == 1
+        let first = arm(args[if old_first { 0 } else { 1 }], old_first, n)?
+        if args.len() == 1 { legacy.push(first.times); break }
+        let second = arm(args[if old_first { 1 } else { 0 }], !old_first, n)?
+        let (a, b) = if old_first { (first, second) } else { (second, first) }
+        try { parity(a.evidence, b.evidence)? } catch {
+            Problem { message } => fail Problem { message: "sample=$n legacy/candidate parity: $message" }
+        }
+        legacy.push(a.times)
+        candidate.push(b.times)
+        n += 1
+    }
+    let text = "PASS: cold=first export in fresh workspace (OS caches retained); warm=same MCP after HI -> WAVE\n"
+    if count >= 3 {
+        text.push("Monotonic wall time: arm sample cold_ns revision_save_ns warm_ns edit+render_ns\n")
+    }
+    text.push(report("legacy", legacy))
+    if !candidate.is_empty() { text.push(report("candidate", candidate)) }
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "report: write failed" }
+    }
+}
+
+// Bundled legacy builds ignore HOME and CUTFAC_DESKTOP_DATA. Check both
+// spellings, then launch only the resolved path, never the original alias.
+fn bundled(path: str) -> bool {
+    std.text.ascii_lower_str(path).contains(".app/")
+}
+
+fn prepare(mut args: Vec<str>) -> Option<u64> needs { std.sys.Fs } {
+    if args.is_empty() || args.len() > 3 { return .None }
+    let count = if args.len() == 3 { std.num.parse_u64(args[2]) ?? 0 } else if args.len() == 2 { 5u64 } else { 1u64 }
+    if count % 2 == 0 || count > 31 { return .None }
+    let previous: Option<std.sys.FileId> = .None
+    for i in 0u64..std.num.min(args.len(), 2u64) {
+        if !args[i].starts_with("/") || bundled(args[i]) { return .None }
+        let path = std.sys.Fs.resolve(args[i]) ?? ""
+        if !path.starts_with("/") || bundled(path) { return .None }
+        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+        let id = st.file_id()?
+        if st.kind != .File || (st.mode & 0o111) == 0 || previous == .Some(id) { return .None }
+        previous = .Some(id)
+        args[i] = path
+    }
+    .Some(count)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let .Some(count) = prepare(mut args) else {
+        std.sys.Stdio.eprintln("usage: render-measure /absolute/legacy [/absolute/candidate [samples]] (distinct non-bundled executables; odd 1..31)")
+        return 2
+    }
+    try {
+        compare(args, count)?
+        0u8
+    } catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln("NOT COMPARABLE: $message")
+            1u8
+        }
+    }
+}

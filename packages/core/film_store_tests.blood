@@ -1,0 +1,707 @@
+namespace cutfac.core
+
+priv fn fs_t_field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn fs_t_at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn fs_t_str(v: std.json.Value, key: str) -> str {
+    fs_t_field(v, key).as_str() ?? ""
+}
+
+priv fn fs_t_u64(v: std.json.Value, key: str) -> u64 {
+    fs_t_field(v, key).as_u64() ?? 999999
+}
+
+test "native film saves preserve the main DOM and reject detached lossy projections" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Main DOM", "", "", "")?
+        let live = "items/$id/composition.json"
+        ws.write_text("items/$id/music.wav", "song")?
+        ws.write_text("items/$id/take.mp4", "shot")?
+        // Deliberately use the native default output, so the output guard cannot catch the loss.
+        let header = r##"{"version":1,"output":"render.mp4","width":320,"height":180,"fps":{"num":30000,"den":1001},"music":{"src":"music.wav","volume":0.5},"custom":{"keep":[1,2]},"scenes":["##
+        let shot = r##"{"id":"a","frames":30,"background":"#123456","video":{"src":"take.mp4","offset":7,"lens":"wide"},"layers":[{"kind":"box","id":"card","x":10,"y":20,"width":30,"height":40,"color":"#ff0000"},{"kind":"text","id":"title","text":"First","size":20,"color":"#ffffff","x":50,"y":60,"from":2,"until":20,"motion":{"from":0,"until":25},"toX":160,"easing":"easeOut","outlineV2":true}]}"##
+        let end = r##"{"id":"b","frames":20,"background":"#654321","layers":[],"future":true}"##
+        let raw = "$header$shot,$end]}"
+        ws.write_text(live, raw)?
+        let .Some(native) = load_composition(ws, id) else { assert false; return }
+        let initial = film_live_revision(ws, id, native)?
+        assert save_composition(ws, id, native, .Some(initial.clone()))? == initial
+        assert ws.read_text(live)? == raw
+        let first = native.scenes[0].clone()
+        first.captions[0].text = "Edited"
+        native.scenes = [native.scenes[1].clone(), first]
+        let rev = save_composition(ws, id, native, .Some(initial.clone()))?
+        let edited = std.text.replace(shot, "First", "Edited")
+        let expected = "$header$end,$edited]}"
+        assert ws.read_text(live)? == expected
+        assert ws.read_text("items/$id/history/compositions/$rev.json")? == expected
+        // A legacy client round-trips only the projected fields, without the main film.
+        native.film = .Null
+        native.scenes[1].captions[0].text = "Flattened"
+        let rejected = try {
+            let _ = save_composition(ws, id, native, .Some(rev.clone()))?
+            false
+        } catch {
+            CompositionError.InvalidRange { .. } => true
+            _ => ?
+        }
+        assert rejected
+        let bare = std.json.encode(native)
+        let rejected_json = try {
+            let _ = compose_json(ws, id, "{\"revision\":\"$rev\",\"film\":$bare}")?
+            false
+        } catch {
+            CompositionError.InvalidRange { .. } => true
+            _ => ?
+        }
+        assert rejected_json
+        assert ws.read_text(live)? == expected
+        assert film_hist_load_manifest(ws, id).revisions == [initial, rev]
+
+        // The same legacy payload is valid when its target is losslessly representable.
+        let (simple_id, _) = create_item(ws, "Plain DOM", "", "", "")?
+        let intro_comp = Composition {
+            scenes: [Scene { id: "intro", frames: 10 }],
+        }
+        let saved_simple = save_composition(ws, simple_id, intro_comp.clone(), .None)?
+        let alias = intro_comp.revision_digest()
+        let simple = fs_t_write(ws, simple_id, "{}")?
+        assert alias.len() == 16 && simple.len() == 64 && saved_simple == simple
+        assert film_hist_open_snapshot(ws, simple_id, alias).is_some()
+        let saved = fs_t_write(ws, simple_id, "{\"revision\":\"$simple\",\"film\":$bare}")?
+        assert saved != simple
+        let .Some(projected) = load_composition(ws, simple_id) else { assert false; return }
+        assert projected.scenes[1].captions[0].text == "Flattened"
+    }
+}
+
+test "text-only public revisions are SHA-256 across compose, render guards and short history restores" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Public revision", "", "", "")?
+        let owner = get_item(ws, id)?.created
+        let film = r##"{"version":1,"output":"render.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[{"kind":"text","id":"title","text":"Hello","size":20,"color":"#ffffff","x":80,"y":60}]}]}"##
+        // Independently computed over the exact compact UTF-8 film above.
+        let sha = "8a2bff07b1c0478e00be25bb0431c88bdd13fd356952f33bb57c2a222fcf74ad"
+        let short = "edec534a1a5fbc37"
+        let saved = fs_t_write(ws, id, "{\"film\":$film,\"ifMatch\":{\"owner\":\"$owner\",\"film\":\"none\"}}")?
+        assert saved == sha
+        let .Some(comp) = load_composition(ws, id) else { assert false; return }
+        assert comp.revision_digest() == short
+        assert film_live_revision(ws, id, comp)? == sha
+        assert save_composition(ws, id, comp, .Some(sha.clone()))? == sha
+        let stale = try {
+            let _ = compose_json(ws, id, "{\"revision\":\"$short\",\"film\":$film}")?
+            false
+        } catch {
+            CompositionError.StaleRevision { actual, .. } => actual == sha
+            _ => ?
+        }
+        assert stale
+        let dir = "items/$id/history/compositions"
+        ws.write_text("$dir/$short.json", film)?
+        ws.write_text("$dir/revisions/$short.json", "{\"revision\":\"$short\",\"assets\":[]}")?
+        ws.write_text("$dir/manifest.json", "{\"cursor\":1,\"revisions\":[\"$short\"]}")?
+        let next = std.text.replace(film, "Hello", "Edited")
+        let changed = fs_t_write(ws, id, "{\"revision\":\"$sha\",\"ifMatch\":{\"owner\":\"$owner\",\"film\":\"$sha\"},\"film\":$next}")?
+        assert changed.len() == 64 && changed != sha
+        assert fs_t_write(ws, id, "{\"revision\":\"$changed\",\"undo\":true}")? == sha
+        assert fs_t_write(ws, id, "{\"revision\":\"$sha\",\"redo\":true}")? == changed
+        assert fs_t_write(ws, id, "{\"revision\":\"$changed\",\"restore\":\"$short\"}")? == sha
+        ws.write_text("$dir/$short.json", next)?
+        assert film_hist_open_snapshot(ws, id, short).is_none()
+        // Before main-film support native snapshots were the typed document alone.
+        let native = r#"{"fps":30,"width":320,"height":180,"scenes":[{"id":"a","frames":30,"source":"","captions":[]}]}"#
+        ws.write_text("$dir/f429d9a32274cc48.json", native)?
+        assert film_hist_open_snapshot(ws, id, "f429d9a32274cc48").is_some()
+    }
+}
+
+test "compose_json reads absent, creates, updates, and rejects malformed or stale requests" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Film One", "", "", "")?
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/one.mp4", "source-v1")?
+
+        let read0 = std.json.Value.parse(compose_json(ws, id, "{}")?)?
+        assert fs_t_field(read0, "composition").is_null()
+        assert fs_t_field(read0, "selections").is_array()
+
+        let bad_json = try {
+            let _ = compose_json(ws, id, "not json")?
+            false
+        } catch {
+            CompositionError.SceneNotFound { .. } => true
+            _ => ?
+        }
+        assert bad_json
+        let bad_array = try {
+            let _ = compose_json(ws, id, "[]")?
+            false
+        } catch {
+            CompositionError.SceneNotFound { .. } => true
+            _ => ?
+        }
+        assert bad_array
+        assert !(ws.exists("items/$id/composition.json")?)
+
+        let film_a = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let reply_a = std.json.Value.parse(compose_json(ws, id, "{\"film\":${film_a}}")?)?
+        assert fs_t_field(reply_a, "composition").is_object()
+        let rev_a = fs_t_str(fs_t_field(reply_a, "composition"), "revision")
+        assert rev_a.len() > 0
+        assert fs_t_str(fs_t_field(reply_a, "updated"), "revision") == rev_a
+        assert fs_t_field(fs_t_field(reply_a, "updated"), "changes").len() == 0
+
+        let .Some(loaded_a) = load_composition(ws, id) else {
+            assert false
+            return
+        }
+        assert film_live_revision(ws, id, loaded_a)? == rev_a
+        let stored_a = ws.read_text("items/$id/composition.json")?
+        assert stored_a.contains("film.mp4")
+
+        let film_b = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#654321\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let stale = try {
+            let _ = compose_json(ws, id, "{\"revision\":\"wrong-rev\",\"film\":${film_b}}")?
+            false
+        } catch {
+            CompositionError.StaleRevision { expected, actual } => {
+                assert expected == "wrong-rev"
+                assert actual == rev_a
+                true
+            }
+            _ => ?
+        }
+        assert stale
+        assert ws.read_text("items/$id/composition.json")? == stored_a
+
+        let missing_rev = try {
+            let _ = compose_json(ws, id, "{\"film\":${film_b}}")?
+            false
+        } catch {
+            CompositionError.StaleRevision { .. } => true
+            _ => ?
+        }
+        assert missing_rev
+
+        let reply_b = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${rev_a}\",\"film\":${film_b}}")?)?
+        let rev_b = fs_t_str(fs_t_field(reply_b, "composition"), "revision")
+        assert rev_b != rev_a
+        let upd = fs_t_field(reply_b, "updated")
+        assert fs_t_str(upd, "revision") == rev_b
+        let upd_changes = fs_t_field(upd, "changes")
+        assert upd_changes.is_array()
+        assert upd_changes.len() == 1
+        assert fs_t_u64(fs_t_at(upd_changes, 0), "from") == 0
+        assert fs_t_u64(fs_t_at(upd_changes, 0), "until") == 30
+
+        // A malformed or invalid film must not publish a new composition.
+        let (id2, _) = create_item(ws, "Bad Film", "", "", "")?
+        let bad_film = try {
+            let _ = compose_json(ws, id2, "{\"film\":{\"version\":1,\"output\":\"../escape.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":10,\"background\":\"#000000\",\"layers\":[]}]}}")?
+            false
+        } catch {
+            CompositionError.InvalidRange { .. } | CompositionError.SceneNotFound { .. } => true
+            _ => ?
+        }
+        assert bad_film
+        assert !(ws.exists("items/$id2/composition.json")?)
+
+        // Do not overwrite an existing unpinned output file.
+        let (id3, _) = create_item(ws, "Output Collision", "", "", "")?
+        ws.mkdir("items/$id3/references")?
+        ws.write_text("items/$id3/references/one.mp4", "source-v1")?
+        ws.write_text("items/$id3/film.mp4", "user-video")?
+        let collide = try {
+            let _ = compose_json(ws, id3, "{\"film\":${film_a}}")?
+            false
+        } catch {
+            CompositionError.SceneNotFound { .. } => true
+            _ => ?
+        }
+        assert collide
+        assert ws.read_text("items/$id3/film.mp4")? == "user-video"
+        assert !(ws.exists("items/$id3/composition.json")?)
+
+        // Missing referenced media stays a saveable draft but cannot render.
+        let (id4, _) = create_item(ws, "Draft Missing", "", "", "")?
+        let draft_film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[],\"video\":{\"src\":\"references/missing.mp4\"}}]}"
+        let draft_reply = std.json.Value.parse(compose_json(ws, id4, "{\"film\":${draft_film}}")?)?
+        assert fs_t_field(draft_reply, "composition").is_object()
+        let .Some(draft_comp) = load_composition(ws, id4) else {
+            assert false
+            return
+        }
+        let draft_live = try {
+            let _ = film_live_revision(ws, id4, draft_comp)?
+            false
+        } catch {
+            CompositionError.SceneNotFound { .. } => true
+            _ => ?
+        }
+        assert draft_live
+    }
+}
+
+test "compose_json snapshots pin source bytes and restore leaves newer files alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Pinned Film", "", "", "")?
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/one.mp4", "v1")?
+
+        let film_a = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#111111\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let reply_a = std.json.Value.parse(compose_json(ws, id, "{\"film\":${film_a}}")?)?
+        let rev_a = fs_t_str(fs_t_field(reply_a, "composition"), "revision")
+        assert ws.exists("items/$id/history/compositions/$rev_a.json")?
+
+        // Source content changing outside Cutfac changes the live revision.
+        ws.write_text("items/$id/references/one.mp4", "v2")?
+        let .Some(loaded) = load_composition(ws, id) else {
+            assert false
+            return
+        }
+        let rev_source = film_live_revision(ws, id, loaded)?
+        assert rev_source != rev_a
+
+        let film_b = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#222222\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let reply_b = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${rev_source}\",\"film\":${film_b}}")?)?
+        let rev_b = fs_t_str(fs_t_field(reply_b, "composition"), "revision")
+        assert rev_b != rev_source
+
+        ws.write_text("items/$id/film.mp4", "published-b")?
+        film_mark_published(ws, id, rev_b, "film.mp4")?
+        let restored = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${rev_b}\",\"restore\":\"${rev_a}\"}")?)?
+        let restore_rev = fs_t_str(fs_t_field(restored, "composition"), "revision")
+        let restored_film = fs_t_field(fs_t_field(restored, "composition"), "film")
+        let sources = film_sources(restored_film)
+        assert sources.len() == 1
+        assert sources[0] != "references/one.mp4"
+        assert sources[0].starts_with("history/compositions/assets/")
+        assert ws.read_text("items/$id/${sources[0]}")? == "v1"
+        assert ws.read_text("items/$id/references/one.mp4")? == "v2"
+        // The restored review is clear even though the edit differs from the last export.
+        let review = std.json.Value.parse(compose_json(ws, id, "{}")?)?.get("composition")?
+        assert review.get("changes")?.len() == 0
+        assert std.json.Value.encode(review.get("sinceExport")?) == "[{\"from\":0,\"until\":60}]"
+        assert std.json.Value.encode(restored.get("updated")?.get("changes")?) == "[{\"from\":0,\"until\":60}]"
+
+        // Undo goes back to the newer saved state; redo returns the restored pin state.
+        let undone = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${restore_rev}\",\"undo\":true}")?)?
+        let undo_rev = fs_t_str(fs_t_field(undone, "updated"), "revision")
+        assert undo_rev == rev_b
+        let undo_film = fs_t_field(fs_t_field(undone, "composition"), "film")
+        let undo_sources = film_sources(undo_film)
+        assert undo_sources[0] == "references/one.mp4"
+        let redone = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${undo_rev}\",\"redo\":true}")?)?
+        assert fs_t_str(fs_t_field(redone, "updated"), "revision") == restore_rev
+        let redo_film = fs_t_field(fs_t_field(redone, "composition"), "film")
+        let redo_sources = film_sources(redo_film)
+        assert ws.read_text("items/$id/${redo_sources[0]}")? == "v1"
+
+        // Corrupt history is refused without changing the live film.
+        let live_before = ws.read_text("items/$id/composition.json")?
+        ws.write_text("items/$id/history/compositions/$rev_a.json", "not-json")?
+        let corrupt = try {
+            let _ = compose_json(ws, id, "{\"revision\":\"${restore_rev}\",\"restore\":\"${rev_a}\"}")?
+            false
+        } catch {
+            CompositionError.SceneNotFound { .. } => true
+            _ => ?
+        }
+        assert corrupt
+        assert ws.read_text("items/$id/composition.json")? == live_before
+    }
+}
+
+test "save_composition keeps missing media draft compatibility and film_live_revision blocks render" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Native Draft", "", "", "")?
+        let comp = Composition {
+            fps: 30,
+            width: 1080,
+            height: 1920,
+            scenes: [
+                Scene { id: "scene-1", frames: 45, source: "intro.mp4", captions: [] },
+            ],
+        }
+        let rev = save_composition(ws, id, comp, .None)?
+        assert ws.exists("items/$id/history/compositions/$rev.json")?
+        let .Some(loaded) = load_composition(ws, id) else {
+            assert false
+            return
+        }
+        assert loaded.scenes.len() == 1
+        assert loaded.scenes[0].id == "scene-1"
+        assert loaded.scenes[0].source == "intro.mp4"
+        let blocked = try {
+            let _ = film_live_revision(ws, id, loaded)?
+            false
+        } catch {
+            CompositionError.SceneNotFound { .. } => true
+            _ => ?
+        }
+        assert blocked
+    }
+}
+
+test "film_selections projects open feedback and film_check_selection rejects edits outside it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Selected Film", "", "", "")?
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/one.mp4", "source")?
+        let film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#123456\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let reply = std.json.Value.parse(compose_json(ws, id, "{\"film\":${film}}")?)?
+        let rev = fs_t_str(fs_t_field(reply, "composition"), "revision")
+        let fb = add_feedback(ws, id, "Trim the start", "film.mp4", 0.0, 1.0, 1)?
+
+        let read = std.json.Value.parse(compose_json(ws, id, "{}")?)?
+        let selections = fs_t_field(read, "selections")
+        assert selections.is_array()
+        assert selections.len() == 1
+        let entry = fs_t_at(selections, 0)
+        assert fs_t_str(entry, "feedbackId") == fb.id
+        assert fs_t_u64(fs_t_field(entry, "range"), "from") == 0
+        assert fs_t_u64(fs_t_field(entry, "range"), "until") == 30
+        assert fs_t_field(entry, "scenes").is_array()
+        assert (fs_t_at(fs_t_field(entry, "scenes"), 0).as_str() ?? "") == "a"
+
+        let outside = try {
+            let _ = compose_json(ws, id, "{\"revision\":\"${rev}\",\"command\":{\"kind\":\"split\",\"at\":45,\"feedbackId\":\"${fb.id}\"}}")?
+            false
+        } catch {
+            CompositionError.SceneNotFound { .. } | CompositionError.InvalidRange { .. } => true
+            _ => ?
+        }
+        assert outside
+
+        let .Some(loaded) = load_composition(ws, id) else {
+            assert false
+            return
+        }
+        assert film_live_revision(ws, id, loaded)? == rev
+    }
+}
+
+test "compose_json and save_composition refuse missing items and corrupt manifests" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[]}]}"
+        let ghost = try {
+            let _ = compose_json(ws, "ghost-item", "{\"film\":${film}}")?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } => true
+            _ => ?
+        }
+        assert ghost
+        assert !(ws.exists("items/ghost-item")?)
+
+        let (id, _) = create_item(ws, "Manifest Guard", "", "", "")?
+        let reply = std.json.Value.parse(compose_json(ws, id, "{\"film\":${film}}")?)?
+        let rev = fs_t_str(fs_t_field(reply, "composition"), "revision")
+        let live_before = ws.read_text("items/$id/composition.json")?
+        ws.write_text("items/$id/history/compositions/manifest.json", "not-json")?
+        let film2 = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#654321\",\"layers\":[]}]}"
+        let refused = try {
+            let _ = compose_json(ws, id, "{\"revision\":\"${rev}\",\"film\":${film2}}")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert ws.read_text("items/$id/composition.json")? == live_before
+    }
+}
+
+test "film_mark_published_locked marks only the matching live revision and verified file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Published Film", "", "", "")?
+        let film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[]}]}"
+        let reply = std.json.Value.parse(compose_json(ws, id, "{\"film\":${film}}")?)?
+        let rev = fs_t_str(fs_t_field(reply, "composition"), "revision")
+        ws.write_text("items/$id/film.mp4", "export-bytes")?
+        film_mark_published_locked(ws, id, rev, "film.mp4")?
+        let read1 = std.json.Value.parse(compose_json(ws, id, "{}")?)?
+        assert fs_t_field(fs_t_field(read1, "composition"), "published").as_bool() is .Some(true)
+        ws.write_text("items/$id/film.mp4", "changed-outside")?
+        let read2 = std.json.Value.parse(compose_json(ws, id, "{}")?)?
+        assert fs_t_field(fs_t_field(read2, "composition"), "published").as_bool() is .Some(false)
+    }
+}
+
+test "compose_json captures an externally written draft before undo and edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "External Draft", "", "", "")?
+        let film_a = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#111111\",\"layers\":[]}]}"
+        let film_b = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#222222\",\"layers\":[]}]}"
+        let film_c = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#333333\",\"layers\":[]}]}"
+        let film_d = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#444444\",\"layers\":[]}]}"
+        let ra = std.json.Value.parse(compose_json(ws, id, "{\"film\":${film_a}}")?)?
+        let rev_a = fs_t_str(fs_t_field(ra, "composition"), "revision")
+        let rb = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${rev_a}\",\"film\":${film_b}}")?)?
+        let rev_b = fs_t_str(fs_t_field(rb, "composition"), "revision")
+
+        // A direct disk edit is preserved in history before undo.
+        ws.write_text("items/$id/composition.json", film_c)?
+        let rc = std.json.Value.parse(compose_json(ws, id, "{}")?)?
+        let rev_c = fs_t_str(fs_t_field(rc, "composition"), "revision")
+        assert rev_c != rev_b
+        let undone = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${rev_c}\",\"undo\":true}")?)?
+        assert fs_t_str(fs_t_field(undone, "updated"), "revision") == rev_b
+        let redone = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${rev_b}\",\"redo\":true}")?)?
+        assert fs_t_str(fs_t_field(redone, "updated"), "revision") == rev_c
+
+        // A new edit after the external write captures it as the undo target.
+        let rd = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${rev_c}\",\"film\":${film_d}}")?)?
+        let rev_d = fs_t_str(fs_t_field(rd, "composition"), "revision")
+        let undo_d = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${rev_d}\",\"undo\":true}")?)?
+        assert fs_t_str(fs_t_field(undo_d, "updated"), "revision") == rev_c
+    }
+}
+
+test "compose_json enforces ifMatch owner and film tokens without side effects" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Owned Film", "", "", "")?
+        let owner = get_item(ws, id)?.created
+        let film_a = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#111111\",\"layers\":[]}]}"
+        let film_b = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#222222\",\"layers\":[]}]}"
+        let ownerless = try {
+            let _ = compose_json(ws, id, "{\"film\":$film_a,\"ifMatch\":{}}")?
+            false
+        } catch {
+            CompositionError.SceneNotFound { .. } => true
+            _ => ?
+        }
+        assert ownerless
+        let missing = try {
+            let _ = compose_json(ws, id, "{\"film\":$film_a,\"ifMatch\":{\"owner\":\"$owner\",\"film\":\"prior\"}}")?
+            false
+        } catch {
+            CompositionError.StaleRevision { actual, .. } => actual == "none"
+            _ => ?
+        }
+        assert missing
+        assert !ws.exists("items/$id/history/compositions")?
+        let ra = std.json.Value.parse(compose_json(ws, id, "{\"film\":$film_a,\"ifMatch\":{\"owner\":\"$owner\",\"film\":\"none\"}}")?)?
+        let rev_a = fs_t_str(fs_t_field(ra, "composition"), "revision")
+        let live_before = ws.read_text("items/$id/composition.json")?
+
+        let stale_owner = try {
+            let _ = compose_json(ws, id, "{\"revision\":\"${rev_a}\",\"film\":${film_b},\"ifMatch\":{\"owner\":\"other-owner\"}}")?
+            false
+        } catch {
+            CompositionError.StaleRevision { expected, actual } => {
+                assert expected == "other-owner"
+                assert actual == owner
+                true
+            }
+            _ => ?
+        }
+        assert stale_owner
+        assert ws.read_text("items/$id/composition.json")? == live_before
+
+        let stale_film = try {
+            let _ = compose_json(ws, id, "{\"revision\":\"${rev_a}\",\"film\":${film_b},\"ifMatch\":{\"owner\":\"${owner}\",\"film\":\"old-film\"}}")?
+            false
+        } catch {
+            CompositionError.StaleRevision { .. } => true
+            _ => ?
+        }
+        assert stale_film
+        assert ws.read_text("items/$id/composition.json")? == live_before
+
+        let ok = std.json.Value.parse(compose_json(ws, id, "{\"revision\":\"${rev_a}\",\"film\":${film_b},\"ifMatch\":{\"owner\":\"${owner}\",\"film\":\"${rev_a}\"}}")?)?
+        assert fs_t_str(fs_t_field(ok, "composition"), "revision") != rev_a
+    }
+}
+
+test "film_mark_published separates alternate outputs and rejects mismatched markers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Publish Marker", "", "", "")?
+        let film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[]}]}"
+        let reply = std.json.Value.parse(compose_json(ws, id, "{\"film\":${film}}")?)?
+        let rev = fs_t_str(fs_t_field(reply, "composition"), "revision")
+        ws.write_text("items/$id/film.mp4", "canonical-bytes")?
+        ws.write_text("items/$id/other.mp4", "alternate-bytes")?
+
+        // A stale render must not grant permission to replace an unrelated file.
+        let stale = try {
+            film_mark_published(ws, id, "wrong-rev", "film.mp4")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            _ => ?
+        }
+        assert stale
+        assert !film_rev_output_allowed(ws, id, "film.mp4")
+        let mismatched = std.json.Value.parse(compose_json(ws, id, "{}")?)?
+        assert fs_t_field(fs_t_field(mismatched, "composition"), "published").as_bool() is .Some(false)
+
+        // Marking an alternate output does not unpublish the canonical output.
+        film_mark_published_locked(ws, id, rev, "film.mp4")?
+        film_mark_published_locked(ws, id, rev, "other.mp4")?
+        let both = std.json.Value.parse(compose_json(ws, id, "{}")?)?
+        assert fs_t_field(fs_t_field(both, "composition"), "published").as_bool() is .Some(true)
+        assert film_rev_read_published(ws, id) is .Some(mark) && mark.file == "film.mp4"
+        assert film_rev_output_allowed(ws, id, "other.mp4")
+        ws.write_text("items/$id/other.mp4", "external edit")?
+        assert !film_rev_output_allowed(ws, id, "other.mp4")
+        assert film_rev_output_allowed(ws, id, "film.mp4")
+    }
+}
+
+test "compose_json assets, review mismatch, and sinceExport see same-path source replacement" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Replaced Source", "", "", "")?
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/one.mp4", "v1")?
+        let film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let reply = std.json.Value.parse(compose_json(ws, id, "{\"film\":${film}}")?)?
+        let comp = fs_t_field(reply, "composition")
+        let rev1 = fs_t_str(comp, "revision")
+        let assets1 = fs_t_field(comp, "assets")
+        let digest1 = fs_t_str(assets1, "references/one.mp4")
+        assert digest1.len() == 64
+
+        // Publishing the verified full export gives the baseline for sinceExport.
+        ws.write_text("items/$id/film.mp4", "export-bytes")?
+        film_mark_published_locked(ws, id, rev1, "film.mp4")?
+
+        // Same-path source content replacement changes live assets and review/sinceExport ranges.
+        ws.write_text("items/$id/references/one.mp4", "v2")?
+        let after = std.json.Value.parse(compose_json(ws, id, "{}")?)?
+        let comp2 = fs_t_field(after, "composition")
+        let digest2 = fs_t_str(fs_t_field(comp2, "assets"), "references/one.mp4")
+        assert digest2.len() == 64
+        assert digest2 != digest1
+        assert fs_t_field(comp2, "published").as_bool() is .Some(false)
+        assert fs_t_field(comp2, "changes").len() == 1
+        assert fs_t_field(comp2, "sinceExport").len() == 1
+    }
+}
+
+priv fn fs_t_write(ws: Workspace, id: str, request: str) -> str needs { std.sys.Fs } fails { WorkspaceError, CompositionError, std.json.Bad, std.NotFound } {
+    std.json.Value.parse(compose_json(ws, id, request)?)?.get("composition")?.get("revision")?.as_str() ?? ""
+}
+
+test "undo and redo traverse a relinked slot without recapturing it as an external change" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Traversal", "", "", "")?
+        let first = r##"{"version":1,"output":"film.mp4","fps":{"num":30,"den":1},"width":320,"height":180,"scenes":[{"id":"shot","frames":30,"background":"#000000","layers":[]}]}"##
+        let middle = std.text.replace(first, "\"layers\":[]", "\"layers\":[],\"video\":{\"src\":\"shot.mp4\"}")
+        let last = std.text.replace(first, "#000000", "#334455")
+        let a = fs_t_write(ws, id, "{\"film\":$first}")?
+        ws.write_text("items/$id/shot.mp4", "original")?
+        let b = fs_t_write(ws, id, "{\"revision\":\"$a\",\"film\":$middle}")?
+        let c = fs_t_write(ws, id, "{\"revision\":\"$b\",\"film\":$last}")?
+        ws.write_text("items/$id/shot.mp4", "replacement")?
+        let pinned = fs_t_write(ws, id, "{\"revision\":\"$c\",\"undo\":true}")?
+        assert pinned != b
+        let .Some(restored) = load_composition(ws, id) else { assert false; return }
+        assert ws.read_text("items/$id/${restored.scenes[0].source}")? == "original"
+        assert fs_t_write(ws, id, "{\"revision\":\"$pinned\",\"undo\":true}")? == a
+        assert fs_t_write(ws, id, "{\"revision\":\"$a\",\"redo\":true}")? == pinned
+        assert fs_t_write(ws, id, "{\"revision\":\"$pinned\",\"redo\":true}")? == c
+        assert ws.read_text("items/$id/history/compositions/$b.json")? == middle
+        assert ws.read_text("items/$id/shot.mp4")? == "replacement"
+        assert film_hist_load_manifest(ws, id).revisions == [a, b, c]
+    }
+}
+
+test "repair skips broken outside models and missing outside footage without losing the last good undo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let good = r##"{"version":1,"output":"model.mp4","width":160,"height":90,"fps":{"num":30,"den":1},"scenes":[{"id":"s","frames":30,"background":"#000000","layers":[]}]}"##
+        let model = r##"{"kind":"scene3d","id":"stage","x":0,"y":0,"width":64,"height":64,"background":"transparent","environment":"none","camera":{"fov":45,"position":[0,0,3],"target":[0,0,0]},"objects":[{"kind":"glb","id":"toy","src":"toy.gltf"}]}"##
+        let broken = std.text.replace(good, "\"layers\":[]", "\"layers\":[$model]")
+        let missing = std.text.replace(good, "\"layers\":[]", "\"layers\":[],\"video\":{\"src\":\"lost.mp4\"}")
+        let fixed = std.text.replace(good, "#000000", "#334455")
+        for outside in [broken, missing] {
+            let (id, _) = create_item(ws, "Source repair", "", "", "")?
+            let a = fs_t_write(ws, id, "{\"film\":$good}")?
+            ws.write_text("items/$id/toy.gltf", "invalid model")?
+            ws.write_text("items/$id/composition.json", outside)?
+            let stale = fs_t_write(ws, id, "{}")?
+            let repaired = fs_t_write(ws, id, "{\"revision\":\"$stale\",\"film\":$fixed}")?
+            assert !ws.exists("items/$id/history/compositions/$stale.json")?
+            assert ws.list_dir("items/$id/history/compositions/assets")?.is_empty()
+            assert fs_t_write(ws, id, "{\"revision\":\"$repaired\",\"undo\":true}")? == a
+            assert fs_t_write(ws, id, "{\"revision\":\"$a\",\"redo\":true}")? == repaired
+        }
+    }
+}
+
+test "a replaced owner or racing outside source leaves no history or pins from the interrupted save" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Interrupted", "", "", "")?
+        let dir = "items/$id"
+        let owner = get_item(ws, id)?.created
+        let raw = r##"{"version":1,"output":"film.mp4","fps":{"num":30,"den":1},"width":320,"height":180,"scenes":[{"id":"shot","frames":30,"background":"#000000","layers":[],"video":{"src":"shot.mp4"}}]}"##
+        ws.write_text("$dir/shot.mp4", "first")?
+        ws.write_text("$dir/composition.json", raw)?
+        ws.write_text("$dir/new.mp4", "replacement")?
+        let edit = std.text.replace(raw, "shot.mp4", "new.mp4")
+        // Interrupt the real read/prepare/publish transaction at each I/O boundary.
+        let observed = film_store_observe(ws, id)
+        let prepared = film_store_prepare_film(edit)?
+        ws.write_text("$dir/shot.mp4", "changed during capture")?
+        let raced = try {
+            let draft = film_store_build_plan(ws, id, move observed, move prepared, owner, .None, .Null)?
+            let _ = film_store_publish_plan(ws, id, draft)?
+            false
+        } catch {
+            CompositionError.StaleRevision { .. } => true
+            _ => ?
+        }
+        assert raced
+        assert !ws.exists("$dir/history/compositions")?
+        let fresh = film_store_observe(ws, id)
+        let replacement = film_store_prepare_film(edit)?
+        let plan = film_store_build_plan(ws, id, move fresh, move replacement, owner, .None, .Null)?
+        ws.write_text("$dir/item.yaml", "title: Other\nstatus: drafting\ncreated: replacement\n")?
+        let rejected = try {
+            let _ = film_store_publish_plan(ws, id, plan)?
+            false
+        } catch {
+            CompositionError.StaleRevision { expected, actual } => expected == owner && actual == "replacement"
+            _ => ?
+        }
+        assert rejected
+        assert !ws.exists("$dir/history/compositions")?
+        assert ws.read_text("$dir/composition.json")? == raw
+    }
+}

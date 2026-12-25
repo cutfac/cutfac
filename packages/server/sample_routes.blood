@@ -1,0 +1,187 @@
+namespace cutfac.server
+
+@derive(std.Json)
+priv struct SampleRequestBody {
+    pub id: str
+    pub lang: str
+    pub title: str
+}
+
+// Use the hosting executable, never a client-supplied path. If the native
+// bundle has no path, core can still discover a pinned source checkout.
+priv fn sample_trusted_executable() -> str needs { cutfac.desktop.DesktopWorker } {
+    let pool = cutfac.desktop.HostNative.push()
+    defer cutfac.desktop.HostNative.pop(pool)
+    let cls = cutfac.desktop.HostNative.bundle_class()
+    let bundle = cutfac.desktop.HostNative.bundle(cls)
+    cutfac.desktop.HostNative.utf8(cutfac.desktop.HostNative.executable(bundle)) ?? ""
+}
+
+priv fn sample_query(query: str, key: str) -> Result<str, HttpReply> {
+    let found: Option<str> = .None
+    for pair in query.split("&") {
+        if query_value(pair, key) is .Some(value) {
+            if found.is_some() { return .Err(error_reply(400, "Duplicate $key")) }
+            found = .Some(value)
+        }
+    }
+    .Ok(found ?? "")
+}
+
+priv fn sample_resource_error(err: cutfac.core.WorkspaceError, fallback: str) -> HttpReply {
+    match err {
+        .NotFound { message } => error_reply(404, message)
+        .PathEscape { .. } => error_reply(400, "Invalid sample request")
+        .InvalidConfig { .. } | .Io { .. } => error_reply(500, fallback)
+    }
+}
+
+priv fn sample_preview_reply(move bytes: Vec<u8>, headers: Vec<(str, str)>) -> HttpReply {
+    let total = bytes.len()
+    let range = ""
+    for header in headers {
+        if ascii_lower(header.0.trim()) == "range" {
+            range = header.1.clone()
+            break
+        }
+    }
+    let response_headers: Vec<(str, str)> = [
+        ("Accept-Ranges", "bytes"),
+        ("Cache-Control", "max-age=3600"),
+    ]
+    if range.trim().is_empty() {
+        return HttpReply {
+            status: 200, content_type: "video/mp4", body: "",
+            body_bytes: bytes, extra_headers: response_headers,
+        }
+    }
+    let .Some((start, end)) = parse_byte_range(range, total) else {
+        response_headers.push(("Content-Range", "bytes */$total"))
+        let reply = error_reply(416, "Range not satisfiable")
+        reply.extra_headers = response_headers
+        return reply
+    }
+    response_headers.push(("Content-Range", "bytes $start-$end/$total"))
+    HttpReply {
+        status: 206, content_type: "video/mp4", body: "",
+        body_bytes: bytes.slice(start, end + 1), extra_headers: response_headers,
+    }
+}
+
+priv fn sample_get(path: str, query: str, headers: Vec<(str, str)>) -> HttpReply
+    needs { std.sys.Fs, cutfac.desktop.DesktopWorker } {
+    let preview = path == "/api/samples/preview"
+    let id = if preview {
+        match sample_query(query, "id") {
+            .Err(reply) => return reply
+            .Ok(value) => value
+        }
+    } else { "" }
+    if preview && id.is_empty() { return error_reply(400, "Missing id") }
+    let lang = match sample_query(query, "lang") {
+        .Err(reply) => return reply
+        .Ok(value) => value
+    }
+    if lang != "en" && lang != "ko" { return error_reply(400, "Invalid lang") }
+    let executable = sample_trusted_executable()
+    if preview {
+        let bytes = try {
+            cutfac.core.sample_preview_at(executable, id, lang)?
+        } catch {
+            err => return sample_resource_error(err, "Could not load the sample preview")
+        }
+        return sample_preview_reply(move bytes, headers)
+    }
+    let picker = path == "/api/samples/pick"
+    let ko = lang == "ko"
+    let samples = try {
+        cutfac.core.list_samples_at(executable, lang)?
+    } catch {
+        err => {
+            if picker {
+                return sample_pick_error_page(ko, 500, web_t(
+                    ko, "Samples are unavailable right now.", "지금은 샘플을 사용할 수 없어요.",
+                ))
+            }
+            return sample_resource_error(err, "Samples are unavailable")
+        }
+    }
+    if picker { return sample_pick_page(ko, samples) }
+    json_reply(200, std.json.encode(samples))
+}
+
+// Validation and preparation happen before admission. Desktop owns the entire
+// transaction: the official ID, installation, quota and any necessary rollback.
+priv fn sample_create(ws: cutfac.core.Workspace, request: SampleRequestBody) -> Result<str, HttpReply>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let id = request.id
+    let lang = request.lang
+    let trimmed_title = request.title.trim()
+    if lang != "en" && lang != "ko" { return .Err(error_reply(400, "Invalid lang")) }
+    if id.is_empty() { return .Err(error_reply(400, "Missing sample id")) }
+    if trimmed_title.is_empty() { return .Err(error_reply(400, "Missing title")) }
+    let prepared = try {
+        cutfac.core.prepare_sample(sample_trusted_executable(), id, lang)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { message } => {
+            // Unknown choices are client errors on POST; missing package files are not.
+            let status: u16 = if message == "No sample named $id" { 400 } else { 404 }
+            return .Err(error_reply(status, message))
+        }
+        err => return .Err(sample_resource_error(err, "Could not prepare the sample files"))
+    }
+    let (item_id, _) = try {
+        cutfac.desktop.create_practice_item(ws, trimmed_title, id, prepared)?
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            if ascii_lower(message).contains("free version") {
+                return .Err(error_reply(402, message))
+            }
+            return .Err(error_reply(500, "Could not create the sample item"))
+        }
+        err => return .Err(sample_resource_error(err, "Could not create the sample item"))
+    }
+    .Ok(item_id)
+}
+
+priv fn sample_post_json(ws: cutfac.core.Workspace, body: str) -> HttpReply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let request = try {
+        std.json.decode<SampleRequestBody>(body)?
+    } catch {
+        std.json.Bad { .. } => return error_reply(400, "Invalid sample request")
+    }
+    match sample_create(ws, request) {
+        .Ok(item_id) => board_item(ws, item_id)
+        .Err(reply) => reply
+    }
+}
+
+/// The board passes through the original headers for preview ranges and the
+/// same-origin checks on the standalone HTML picker form.
+pub fn samples_route_with_headers(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let (path, query) = split_target(target)
+    match (method, path) {
+        ("GET", "/api/samples") | ("GET", "/api/samples/preview") | ("GET", "/api/samples/pick") =>
+            .Some(sample_get(path, query, headers))
+        ("POST", "/api/samples") => .Some(sample_post_json(ws, body))
+        ("POST", "/api/samples/pick") => .Some(sample_post_pick(ws, headers, body))
+        _ => .None
+    }
+}
+
+/// Headerless calls serve full previews and fail closed on form POSTs.
+pub fn samples_route(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    samples_route_with_headers(ws, method, target, [], body)
+}

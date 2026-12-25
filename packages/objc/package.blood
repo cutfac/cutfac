@@ -1,0 +1,11 @@
+Package {
+    name: "objc"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: ["_Block_copy", "_Block_release"]
+        macos: Link {
+            frameworks: ["Foundation"]
+        }
+    }
+}

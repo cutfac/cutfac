@@ -1,0 +1,2377 @@
+namespace cutfac.server
+
+// Engine HTTP role: composition, planning, preview, verify, frame-rate, references, render and
+// production. Caption/scrub/source/replacement go to route_pixels, scene/film-row go to
+// route_sequences, style-check routes go to route_style, and multipart uploads go to uploads.
+// Legacy Blood projection payloads that do not match the original engine contracts return .None
+// so the API owner keeps serving them.
+
+priv const ENG_RENDERS_DIR: str = ".cutfac/renders"
+priv const ENG_PREVIEWS_DIR: str = ".cutfac/previews"
+priv const ENG_POINTER_ERROR: str = "Send one JPEG frame of at most 256 KB"
+priv const ENG_JPEG_PREFIX: str = "data:image/jpeg;base64,"
+priv const ENG_POSTER_BYTES: u64 = 262144
+priv const ENG_FRAME_BYTES: u64 = 32768
+priv const ENG_PREVIEW_FRAMES: u64 = 16
+priv const ENG_MAX_FRAME_INDEX: u64 = 10368000
+
+// ---------------------------------------------------------------------------------------------
+// Query, reply and JSON helpers
+
+priv fn eng_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn eng_hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+priv fn eng_url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 && i + 2 < s.len() {
+            if eng_hex_val(s.byte(i + 1)) is .Some(hi) {
+                if eng_hex_val(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+            out.push_byte(b)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn eng_query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let pairs = query.split("&")
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs[i].clone()
+        if !pair.is_empty() {
+            let eq = std.text.find(pair, "=") ?? pair.len()
+            let k = eng_url_decode(pair[0..eq].clone())
+            if k == key {
+                if eq >= pair.len() { return .Some("") }
+                return .Some(eng_url_decode(pair[(eq + 1)..pair.len()].clone()))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn eng_required_query(query: str, key: str, message: str) -> Result<str, HttpReply> {
+    match eng_query_param(query, key) {
+        .Some(raw) => {
+            let value = raw.trim()
+            if value.is_empty() {
+                .Err(eng_error_reply(400, message))
+            } else {
+                .Ok(value.clone())
+            }
+        }
+        .None => .Err(eng_error_reply(400, message))
+    }
+}
+
+priv fn eng_require_id(query: str) -> Result<str, HttpReply> {
+    eng_required_query(query, "id", "Missing id query parameter")
+}
+
+priv fn eng_json_reply(status: u16, body: str) -> HttpReply {
+    if status == 200 && !eng_valid_json(body) {
+        return HttpReply {
+            status: 500,
+            content_type: "application/json; charset=utf-8",
+            body: "{\"error\":\"Incomplete engine response\"}",
+        }
+    }
+    HttpReply {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: body.clone(),
+    }
+}
+
+priv fn eng_error_reply(status: u16, message: str) -> HttpReply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", message)
+    w.end_object()
+    eng_json_reply(status, w.finish())
+}
+
+priv fn eng_stale_message(part: str) -> str {
+    match part {
+        "owner" => "This video was replaced by another with the same name."
+        "item" => "This video's details changed since they were read. Read them again and retry."
+        "planning" => "The plan changed since it was read. Read it again and retry."
+        "history" => "This video's history changed since it was read. Read it again and retry."
+        "kept" => "The kept references changed since they were read. Read them again and retry."
+        "film" => "The composition changed. Read it again before saving."
+        "style" => "The style check changed since it was read. Read it again and retry."
+        _ => "This part changed since it was read. Read it again and retry."
+    }
+}
+
+priv fn eng_stale_reply(part: str, current: str) -> HttpReply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", eng_stale_message(part))
+    w.key("stale")
+    w.begin_object()
+    w.field_str("part", part)
+    w.field_str("current", current)
+    w.end_object()
+    w.end_object()
+    eng_json_reply(409, w.finish())
+}
+
+priv fn eng_workspace_reply(err: cutfac.core.WorkspaceError, fallback: str) -> HttpReply {
+    match err {
+        .PathEscape { path } => eng_error_reply(400, "Invalid path: $path")
+        .NotFound { message } => eng_error_reply(404, message)
+        .InvalidConfig { message } => eng_error_reply(400, message)
+        .Io { .. } => eng_error_reply(500, fallback)
+    }
+}
+
+priv fn eng_desktop_error(err: cutfac.core.WorkspaceError) -> HttpReply {
+    match err {
+        .PathEscape { path } => eng_error_reply(400, "Invalid path: $path")
+        .NotFound { message } => eng_error_reply(404, message)
+        .Io { message } => eng_error_reply(500, message)
+        .InvalidConfig { message } => {
+            let lower = eng_ascii_lower(message.clone())
+            if lower.contains("pricing") || lower.contains("free version") ||
+                lower.contains("license") || lower.contains("new video") ||
+                lower.contains("limit") {
+                eng_error_reply(402, message)
+            } else {
+                eng_error_reply(400, message)
+            }
+        }
+    }
+}
+
+priv fn eng_valid_json(body: str) -> bool {
+    let cur = std.json.Cursor.new(body)
+    let ok = try {
+        cur.skip_value()?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return false }
+    cur.at_end()
+}
+
+priv fn eng_json_object(body: str) -> Option<std.json.Cursor> {
+    let cur = std.json.Cursor.new(body)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Object => .Some(cur)
+        _ => .None
+    }
+}
+
+priv fn eng_body_object(body: str) -> Result<std.json.Cursor, HttpReply> {
+    if !eng_valid_json(body) {
+        return .Err(eng_error_reply(400, "Invalid JSON payload"))
+    }
+    match eng_json_object(body) {
+        .Some(cur) => .Ok(cur)
+        .None => .Err(eng_error_reply(400, "Request body must be a JSON object"))
+    }
+}
+
+priv fn eng_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { cur.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn eng_has_field(cur: std.json.Cursor, key: str) -> bool {
+    eng_field(cur, key).is_some()
+}
+
+priv fn eng_get_str(cur: std.json.Cursor, key: str) -> str {
+    let .Some(field) = eng_field(cur, key) else { return "" }
+    try { field.as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn eng_get_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let .Some(field) = eng_field(cur, key) else { return .None }
+    try { .Some(field.as_f64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn eng_get_u64(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let .Some(field) = eng_field(cur, key) else { return .None }
+    try { .Some(field.as_u64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn eng_get_raw(cur: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(field) = eng_field(cur, key) else { return .None }
+    let bytes = try { field.raw()? } catch { std.json.Bad { .. } => return .None }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn eng_kind_of(cur: std.json.Cursor, key: str) -> Option<std.json.Kind> {
+    let .Some(field) = eng_field(cur, key) else { return .None }
+    try { .Some(field.kind()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn eng_field_is_object(cur: std.json.Cursor, key: str) -> bool {
+    match eng_kind_of(cur, key) {
+        .Some(kind) => kind == .Object
+        .None => false
+    }
+}
+
+priv fn eng_field_is_array(cur: std.json.Cursor, key: str) -> bool {
+    match eng_kind_of(cur, key) {
+        .Some(kind) => kind == .Array
+        .None => false
+    }
+}
+
+priv fn eng_list_has(list: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == needle { return true }
+        i += 1
+    }
+    false
+}
+
+/// True only when `raw` is an object whose keys are exactly `required` plus any `optional`.
+priv fn eng_keys_match(raw: str, required: Vec<str>, optional: Vec<str>) -> bool {
+    let value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return false }
+    if !value.is_object() { return false }
+    match value {
+        .Object { keys, values } => {
+            let _ = values
+            let n = std.buf.len(keys)
+            if n < required.len() || n > required.len() + optional.len() {
+                return false
+            }
+            let i: u64 = 0
+            while i < n {
+                let key = std.buf.view_of(keys)[i]
+                if !eng_list_has(required.clone(), key.clone()) &&
+                    !eng_list_has(optional.clone(), key.clone()) {
+                    return false
+                }
+                let j: u64 = 0
+                while j < i {
+                    if std.buf.view_of(keys)[j] == key { return false }
+                    j += 1
+                }
+                i += 1
+            }
+            let r: u64 = 0
+            while r < required.len() {
+                let found = false
+                let j: u64 = 0
+                while j < n {
+                    if std.buf.view_of(keys)[j] == required[r] {
+                        found = true
+                        break
+                    }
+                    j += 1
+                }
+                if !found { return false }
+                r += 1
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn eng_valid_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn eng_item_ok(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = cutfac.core.get_item(ws, id)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn eng_get_item(ws: cutfac.core.Workspace, id: str) -> Result<cutfac.core.ItemDoc, HttpReply> needs { std.sys.Fs } {
+    try {
+        .Ok(cutfac.core.get_item(ws, id)?)
+    } catch {
+        err => .Err(eng_workspace_reply(err, "Item not found"))
+    }
+}
+
+priv fn eng_parse_ifmatch(cur: std.json.Cursor) -> Result<Option<str>, HttpReply> {
+    let .Some(if_match) = eng_field(cur, "ifMatch") else { return .Ok(.None) }
+    let kind = try { if_match.kind()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid ifMatch field")) }
+    if kind != .Object {
+        return .Err(eng_error_reply(400, "Invalid ifMatch field"))
+    }
+    let owner_field = match eng_field(if_match, "owner") {
+        .Some(field) => field
+        .None => return .Err(eng_error_reply(400, "Missing ifMatch owner"))
+    }
+    let okind = try { owner_field.kind()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid ifMatch owner")) }
+    if okind != .Str {
+        return .Err(eng_error_reply(400, "Invalid ifMatch owner"))
+    }
+    let owner = try { owner_field.as_str()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid ifMatch owner")) }
+    .Ok(.Some(owner))
+}
+
+priv fn eng_owned_item(
+    ws: cutfac.core.Workspace,
+    id: str,
+    expected_owner: Option<str>,
+) -> Result<cutfac.core.ItemDoc, HttpReply> needs { std.sys.Fs } {
+    let doc = match eng_get_item(ws, id) {
+        .Ok(value) => value
+        .Err(reply) => return .Err(reply)
+    }
+    match expected_owner {
+        .Some(expected) => {
+            if doc.created != expected {
+                return .Err(eng_stale_reply("owner", doc.created.clone()))
+            }
+        }
+        .None => ()
+    }
+    .Ok(doc)
+}
+
+/// Re-read the item after an expensive operation and refuse to commit work for a replacement.
+priv fn eng_owner_still(ws: cutfac.core.Workspace, id: str, expected_created: str) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    let doc = match eng_get_item(ws, id) {
+        .Ok(value) => value
+        .Err(reply) => return .Err(reply)
+    }
+    if doc.created != expected_created {
+        return .Err(eng_stale_reply("owner", doc.created.clone()))
+    }
+    .Ok(())
+}
+
+priv fn eng_work_on(ws: cutfac.core.Workspace, id: str) -> Result<(), HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    try {
+        cutfac.desktop.work_on(ws, id.clone())?
+        .Ok(())
+    } catch {
+        err => .Err(eng_desktop_error(err))
+    }
+}
+
+priv fn eng_active_run(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
+    let runs = try { cutfac.core.run_history(ws, id.clone())? } catch { _ => return false }
+    let i: u64 = 0
+    while i < runs.len() {
+        let status = runs[i].status.clone()
+        if status == "running" || status == "waiting" { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn eng_require_str(cur: std.json.Cursor, key: str, message: str) -> Result<str, HttpReply> {
+    let .Some(field) = eng_field(cur, key) else { return .Err(eng_error_reply(400, message)) }
+    let kind = try { field.kind()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, message)) }
+    if kind != .Str { return .Err(eng_error_reply(400, message)) }
+    let value = try { field.as_str()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, message)) }
+    if value.trim().is_empty() { return .Err(eng_error_reply(400, message)) }
+    .Ok(value)
+}
+
+priv fn eng_require_focus(cur: std.json.Cursor, message: str) -> Result<u64, HttpReply> {
+    let .Some(field) = eng_field(cur, "focus") else { return .Err(eng_error_reply(400, message)) }
+    let kind = try { field.kind()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, message)) }
+    if kind != .Number { return .Err(eng_error_reply(400, message)) }
+    let focus = try { field.as_u64()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, message)) }
+    if focus > ENG_MAX_FRAME_INDEX { return .Err(eng_error_reply(400, message)) }
+    .Ok(focus)
+}
+
+priv fn eng_valid_range_raw(raw: str) -> bool {
+    if !eng_valid_json(raw) { return false }
+    let .Some(cur) = eng_json_object(raw) else { return false }
+    if !eng_keys_match(raw, ["from", "until"], []) { return false }
+    let from = eng_get_u64(cur, "from") ?? ENG_MAX_FRAME_INDEX + 1
+    let until = eng_get_u64(cur, "until") ?? ENG_MAX_FRAME_INDEX + 1
+    if from > ENG_MAX_FRAME_INDEX || until > ENG_MAX_FRAME_INDEX || from >= until {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Editable source films
+
+priv struct EngSourceBase {
+    film: std.json.Value
+    text: str
+    revision: str
+    assets: Vec<cutfac.core.FilmAsset>
+}
+
+priv fn eng_parse_value(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn eng_comp_error(err: cutfac.core.CompositionError) -> HttpReply {
+    match err {
+        .StaleRevision { actual, .. } => eng_stale_reply("film", actual)
+        .InvalidFps { fps } => eng_error_reply(400, "Invalid fps: $fps")
+        .InvalidRange { from, until } => eng_error_reply(400, "Invalid range: $from..$until")
+        .SceneNotFound { id } => eng_error_reply(400, "Invalid composition: $id")
+    }
+}
+
+priv fn eng_source_stale_reply(current: str) -> HttpReply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", "The source video changed. Open it again.")
+    w.key("stale")
+    w.begin_object()
+    w.field_str("part", "film")
+    w.field_str("current", current)
+    w.end_object()
+    w.end_object()
+    eng_json_reply(409, w.finish())
+}
+
+priv fn eng_decode_comp(raw: str) -> Result<cutfac.core.Composition, HttpReply> {
+    try {
+        .Ok(cutfac.core.decode_composition(raw)?)
+    } catch {
+        err => .Err(eng_comp_error(err))
+    }
+}
+
+priv fn eng_normalize_comp(comp: cutfac.core.Composition) -> Result<std.json.Value, HttpReply> {
+    try {
+        .Ok(cutfac.core.film_normalized(comp)?)
+    } catch {
+        err => .Err(eng_comp_error(err))
+    }
+}
+
+/// Ask the pixels owner for the guarded editable-source descriptor for `media`.
+priv fn eng_source_base(
+    ws: cutfac.core.Workspace,
+    id: str,
+    media: str,
+) -> Result<EngSourceBase, HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let query = "id=${cutfac.core.encode_uri_component(id.clone())}&media=${cutfac.core.encode_uri_component(media.clone())}"
+    let reply = match route_pixels(
+        ws.clone(),
+        "GET",
+        "/api/item/composition/source",
+        query,
+        "",
+    ) {
+        .Some(r) => r
+        .None => return .Err(eng_error_reply(500, "Could not read the source video."))
+    }
+    if reply.status != 200 {
+        return .Err(reply)
+    }
+    let root = match eng_parse_value(reply.body.clone()) {
+        .Some(v) => v
+        .None => return .Err(eng_error_reply(500, "Source film response was invalid"))
+    }
+    if !root.is_object() {
+        return .Err(eng_error_reply(500, "Source film response was invalid"))
+    }
+    let film = match root.get_view("film") {
+        .Some(v) => {
+            if !v.is_object() {
+                return .Err(eng_error_reply(500, "Source film response was invalid"))
+            }
+            v.to_owned()
+        }
+        .None => return .Err(eng_error_reply(500, "Source film response was invalid"))
+    }
+    let revision = match root.get_view("revision") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone()
+            .None => return .Err(eng_error_reply(500, "Source film response was invalid"))
+        }
+        .None => return .Err(eng_error_reply(500, "Source film response was invalid"))
+    }
+    if !eng_valid_hex64(revision.clone()) {
+        return .Err(eng_error_reply(500, "Source film response was invalid"))
+    }
+    let assets_val = match root.get_view("assets") {
+        .Some(v) => v
+        .None => return .Err(eng_error_reply(500, "Source film response was invalid"))
+    }
+    if !assets_val.is_object() {
+        return .Err(eng_error_reply(500, "Source film response was invalid"))
+    }
+    let sources = cutfac.core.film_sources(film.clone())
+    let assets: Vec<cutfac.core.FilmAsset> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        let digest = match assets_val.get_view(src.clone()) {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone()
+                .None => return .Err(eng_error_reply(500, "Source film response was invalid"))
+            }
+            .None => return .Err(eng_error_reply(500, "Source film response was invalid"))
+        }
+        if !eng_valid_hex64(digest.clone()) {
+            return .Err(eng_error_reply(500, "Source film response was invalid"))
+        }
+        assets.push(cutfac.core.FilmAsset { src: src.clone(), digest })
+        i += 1
+    }
+    let text = std.json.Value.encode(film.clone())
+    let decodes = try {
+        let _ = cutfac.core.decode_composition(text.clone())?
+        true
+    } catch {
+        _ => false
+    }
+    if !decodes {
+        return .Err(eng_error_reply(500, "Source film response was invalid"))
+    }
+    .Ok(EngSourceBase { film, text, revision, assets })
+}
+
+priv fn eng_source_seed_cleanup(
+    ws: cutfac.core.Workspace,
+    manifest_rel: str,
+    manifest_had: bool,
+    manifest_text: Option<str>,
+    snap_rel: str,
+    snap_had: bool,
+    meta_rel: str,
+    meta_had: bool,
+) needs { std.sys.Fs } {
+    if !snap_had {
+        let _ = cutfac.core.film_rev_remove_quiet(ws.clone(), snap_rel)
+    }
+    if !meta_had {
+        let _ = cutfac.core.film_rev_remove_quiet(ws.clone(), meta_rel)
+    }
+    if manifest_had {
+        match manifest_text {
+            .Some(text) => {
+                let _ = try {
+                    cutfac.core.film_rev_write_text(ws.clone(), manifest_rel, text)?
+                    true
+                } catch {
+                    _ => false
+                }
+            }
+            .None => ()
+        }
+    } else {
+        let _ = cutfac.core.film_rev_remove_quiet(ws.clone(), manifest_rel)
+    }
+}
+
+priv fn eng_ranges_from_json(value: std.json.Value) -> Vec<cutfac.core.FilmChange> {
+    let ranges: Vec<cutfac.core.FilmChange> = []
+    let .Some(items) = cutfac.core.fm_array_items(value.clone()) else { return ranges }
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        let from = cutfac.core.fm_get_u64(item.clone(), "from") ?? 0
+        let until = cutfac.core.fm_get_u64(item.clone(), "until") ?? 0
+        if until > from {
+            ranges.push(cutfac.core.FilmChange { from, until })
+        }
+        i += 1
+    }
+    ranges
+}
+
+/// Save the first editable film for an item opened from a source media file. The base source
+/// draft is recorded in history so Undo returns to it, and the write rechecks the owner, live
+/// absence and source revision under the workspace edit lock.
+priv fn eng_source_commit(
+    ws: cutfac.core.Workspace,
+    id: str,
+    media: str,
+    owner: str,
+    base: EngSourceBase,
+    next_comp: cutfac.core.Composition,
+    next_film: std.json.Value,
+    report_changes: bool,
+) -> Result<(), HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let lock = try {
+        ws.lock_edit()?
+    } catch {
+        err => return .Err(eng_workspace_reply(err, "Could not lock the workspace"))
+    }
+    defer cutfac.core.unlock_edit(move lock)
+
+    match eng_owner_still(ws.clone(), id.clone(), owner.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return .Err(reply)
+    }
+    let live_rel = cutfac.core.film_rev_live_rel(ws.clone(), id.clone())
+    if cutfac.core.film_rev_file_exists(ws.clone(), live_rel.clone()) {
+        return .Err(eng_error_reply(409, "This item already has an editable film."))
+    }
+    let current = match eng_source_base(ws.clone(), id.clone(), media.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return .Err(reply)
+    }
+    if current.revision != base.revision {
+        return .Err(eng_source_stale_reply(current.revision))
+    }
+    let manifest_rel = cutfac.core.film_rev_manifest_rel(ws.clone(), id.clone())
+    let existing = match cutfac.core.film_hist_load_manifest_checked(ws.clone(), id.clone()) {
+        .Some(v) => v
+        .None => return .Err(eng_error_reply(500, "Saved composition history is invalid"))
+    }
+    if !existing.revisions.is_empty() {
+        return .Err(eng_error_reply(409, "This item already has an editable film."))
+    }
+    let manifest_had = cutfac.core.film_rev_file_exists(ws.clone(), manifest_rel.clone())
+    let manifest_text: Option<str> = if manifest_had {
+        cutfac.core.film_rev_read_text(ws.clone(), manifest_rel.clone())
+    } else {
+        .None
+    }
+    let snap_rel = cutfac.core.film_rev_snapshot_rel(ws.clone(), id.clone(), base.revision.clone())
+    let meta_rel = cutfac.core.film_rev_meta_rel(ws.clone(), id.clone(), base.revision.clone())
+    let snap_had = cutfac.core.film_rev_file_exists(ws.clone(), snap_rel.clone())
+    let meta_had = cutfac.core.film_rev_file_exists(ws.clone(), meta_rel.clone())
+
+    let seed_res: Result<(), cutfac.core.WorkspaceError> = try {
+        cutfac.core.film_hist_ensure_dirs(ws.clone(), id.clone())?
+        cutfac.core.film_hist_write_snapshot(
+            ws.clone(),
+            id.clone(),
+            base.revision.clone(),
+            base.text.clone(),
+            base.assets.clone(),
+        )?
+        let seed_manifest = cutfac.core.FilmManifest {
+            cursor: 1,
+            revisions: [base.revision.clone()],
+        }
+        cutfac.core.film_hist_save_manifest(ws.clone(), id.clone(), seed_manifest)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match seed_res {
+        .Ok(()) => ()
+        .Err(err) => {
+            eng_source_seed_cleanup(
+                ws.clone(),
+                manifest_rel.clone(),
+                manifest_had,
+                manifest_text.clone(),
+                snap_rel.clone(),
+                snap_had,
+                meta_rel.clone(),
+                meta_had,
+            )
+            return .Err(eng_workspace_reply(err, "Could not save source film"))
+        }
+    }
+
+    let expected_rev: Option<str> = .None
+    let saved_res: Result<str, HttpReply> = try {
+        .Ok(cutfac.core.film_store_save_comp(
+            ws.clone(),
+            id.clone(),
+            next_comp.clone(),
+            expected_rev,
+        )?)
+    } catch {
+        cutfac.core.CompositionError.StaleRevision { actual, .. } => .Err(eng_source_stale_reply(actual))
+        cutfac.core.CompositionError.InvalidFps { fps } => .Err(eng_error_reply(400, "Invalid fps: $fps"))
+        cutfac.core.CompositionError.InvalidRange { from, until } => .Err(eng_error_reply(400, "Invalid range: $from..$until"))
+        cutfac.core.CompositionError.SceneNotFound { id } => .Err(eng_error_reply(400, "Invalid composition: $id"))
+        err => .Err(eng_workspace_reply(err, "Could not save composition"))
+    }
+    let new_rev = match saved_res {
+        .Ok(v) => v
+        .Err(reply) => {
+            eng_source_seed_cleanup(
+                ws.clone(),
+                manifest_rel,
+                manifest_had,
+                manifest_text.clone(),
+                snap_rel,
+                snap_had,
+                meta_rel,
+                meta_had,
+            )
+            return .Err(reply)
+        }
+    }
+
+    if new_rev == base.revision {
+        let single = cutfac.core.FilmManifest {
+            cursor: 1,
+            revisions: [base.revision.clone()],
+        }
+        try {
+            cutfac.core.film_hist_save_manifest(ws.clone(), id.clone(), single)?
+        } catch {
+            err => return .Err(eng_workspace_reply(err, "Could not save composition history"))
+        }
+    } else if report_changes {
+        let diff = cutfac.core.film_changes(base.film.clone(), next_film.clone())
+        let ranges = eng_ranges_from_json(diff)
+        try {
+            cutfac.core.film_hist_save_review(ws.clone(), id.clone(), new_rev.clone(), ranges)?
+        } catch {
+            err => return .Err(eng_workspace_reply(err, "Could not save composition review"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn eng_live_reply(ws: cutfac.core.Workspace, id: str) -> HttpReply needs { std.sys.Fs } {
+    let raw = match eng_compose_result(ws, id, "{}") {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    match eng_unwrap_composition(raw) {
+        .Ok(body) => eng_json_reply(200, body)
+        .Err(reply) => reply
+    }
+}
+
+priv fn eng_source_film_post(
+    ws: cutfac.core.Workspace,
+    id: str,
+    revision: str,
+    film_raw: str,
+    source: str,
+    expected_owner: Option<str>,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let req_comp = match eng_decode_comp(film_raw.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    let req_film = match eng_normalize_comp(req_comp.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    let owner = match eng_owned_item(ws.clone(), id.clone(), expected_owner) {
+        .Ok(doc) => doc.created.clone()
+        .Err(reply) => return reply
+    }
+    match eng_work_on(ws.clone(), id.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    let base = match eng_source_base(ws.clone(), id.clone(), source.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    if base.revision != revision {
+        return eng_source_stale_reply(base.revision)
+    }
+    let base_output = cutfac.core.film_rev_dom_output(base.film.clone())
+    let req_output = cutfac.core.film_rev_dom_output(req_film.clone())
+    if req_output != base_output {
+        return eng_error_reply(409, "Open the latest video before editing it.")
+    }
+    match eng_source_commit(
+        ws.clone(),
+        id.clone(),
+        source,
+        owner,
+        base,
+        req_comp,
+        req_film,
+        false,
+    ) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    eng_live_reply(ws, id)
+}
+
+priv fn eng_source_command_post(
+    ws: cutfac.core.Workspace,
+    id: str,
+    revision: str,
+    command_raw: str,
+    source: str,
+    expected_owner: Option<str>,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let request_raw = "{\"command\":${command_raw}}"
+    let request_val = match eng_parse_value(request_raw) {
+        .Some(v) => v
+        .None => return eng_error_reply(400, "Invalid command")
+    }
+    let owner = match eng_owned_item(ws.clone(), id.clone(), expected_owner) {
+        .Ok(doc) => doc.created.clone()
+        .Err(reply) => return reply
+    }
+    match eng_work_on(ws.clone(), id.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    let base = match eng_source_base(ws.clone(), id.clone(), source.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    if base.revision != revision {
+        return eng_source_stale_reply(base.revision)
+    }
+    let selections = try {
+        cutfac.core.film_selections(ws.clone(), id.clone(), base.film.clone(), base.revision.clone())?
+    } catch {
+        err => return eng_workspace_reply(err, "Could not check selections")
+    }
+    let check_res: Result<(), cutfac.core.CompositionError> = try {
+        cutfac.core.film_check_selection(selections, request_val.clone())?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match check_res {
+        .Ok(()) => ()
+        .Err(err) => return eng_comp_error(err)
+    }
+    let replace_res: Result<(), cutfac.core.CompositionError> = try {
+        cutfac.core.film_validate_replacement(ws.clone(), id.clone(), base.film.clone(), request_val.clone())?
+        .Ok(())
+    } catch {
+        cutfac.core.WorkspaceError.PathEscape { path } => return eng_error_reply(400, "Invalid path: $path")
+        cutfac.core.WorkspaceError.NotFound { message } => return eng_error_reply(404, message)
+        cutfac.core.WorkspaceError.InvalidConfig { message } => return eng_error_reply(400, message)
+        cutfac.core.WorkspaceError.Io { .. } => return eng_error_reply(500, "Could not check replacement")
+        err => .Err(err)
+    }
+    match replace_res {
+        .Ok(()) => ()
+        .Err(err) => return eng_comp_error(err)
+    }
+    let edited_res: Result<std.json.Value, HttpReply> = try {
+        .Ok(cutfac.core.edit_film(base.film.clone(), request_val.clone())?)
+    } catch {
+        cutfac.core.CompositionError.StaleRevision { actual, .. } => .Err(eng_stale_reply("film", actual))
+        cutfac.core.CompositionError.InvalidFps { fps } => .Err(eng_error_reply(400, "Invalid fps: $fps"))
+        cutfac.core.CompositionError.InvalidRange { from, until } => .Err(eng_error_reply(400, "Invalid range: $from..$until"))
+        cutfac.core.CompositionError.SceneNotFound { id } => .Err(eng_error_reply(400, "Invalid composition: $id"))
+    }
+    let edited = match edited_res {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let edited_text = std.json.Value.encode(edited.clone())
+    let edited_comp = match eng_decode_comp(edited_text) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    match eng_source_commit(
+        ws.clone(),
+        id.clone(),
+        source,
+        owner,
+        base,
+        edited_comp,
+        edited,
+        true,
+    ) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    eng_live_reply(ws, id)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Composition
+
+priv fn eng_compose_result(ws: cutfac.core.Workspace, id: str, request: str) -> Result<str, HttpReply> needs { std.sys.Fs } {
+    try {
+        .Ok(cutfac.core.compose_json(ws, id, request)?)
+    } catch {
+        cutfac.core.CompositionError.StaleRevision { actual, .. } => .Err(eng_stale_reply("film", actual))
+        cutfac.core.CompositionError.InvalidFps { fps } => .Err(eng_error_reply(400, "Invalid fps: $fps"))
+        cutfac.core.CompositionError.InvalidRange { from, until } => .Err(eng_error_reply(400, "Invalid range: $from..$until"))
+        cutfac.core.CompositionError.SceneNotFound { id } => .Err(eng_error_reply(400, "Invalid composition: $id"))
+        err => .Err(eng_workspace_reply(err, "Item not found"))
+    }
+}
+
+priv fn eng_unwrap_composition(raw: str) -> Result<str, HttpReply> {
+    if !eng_valid_json(raw) {
+        return .Err(eng_error_reply(500, "Composition response was invalid"))
+    }
+    let .Some(cur) = eng_json_object(raw) else {
+        return .Err(eng_error_reply(500, "Composition response was invalid"))
+    }
+    match eng_get_raw(cur, "composition") {
+        .Some(value) => .Ok(value)
+        .None => .Err(eng_error_reply(500, "Composition response was incomplete"))
+    }
+}
+
+priv fn eng_composition_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if !eng_item_ok(ws, id.clone()) {
+        return eng_error_reply(404, "Item not found")
+    }
+    match eng_query_param(query, "revision") {
+        .Some(raw_rev) => {
+            let revision = raw_rev.trim().clone()
+            if !eng_valid_hex64(revision.clone()) {
+                return eng_error_reply(400, "Invalid revision")
+            }
+            let snapshot = cutfac.core.film_hist_open_snapshot(ws, id, revision.clone())
+            let .Some(doc) = snapshot else {
+                return eng_error_reply(404, "This edit is no longer available.")
+            }
+            let film_raw = std.json.Value.encode(doc.film.clone())
+            let w = std.json.Writer.new()
+            w.begin_object()
+            let film_ok = try {
+                w.field_raw("film", film_raw)?
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if !film_ok {
+                return eng_error_reply(500, "Saved edit could not be read")
+            }
+            w.field_str("revision", revision)
+            w.key("assets")
+            w.begin_object()
+            let i: u64 = 0
+            while i < doc.assets.len() {
+                let asset = doc.assets[i].clone()
+                w.key(asset.src)
+                w.str(asset.digest)
+                i += 1
+            }
+            w.end_object()
+            w.key("changes")
+            w.begin_array()
+            w.end_array()
+            w.field_bool("published", false)
+            w.end_object()
+            eng_json_reply(200, w.finish())
+        }
+        .None => {
+            let raw = match eng_compose_result(ws, id, "{}") {
+                .Ok(value) => value
+                .Err(reply) => return reply
+            }
+            match eng_unwrap_composition(raw) {
+                .Ok(body) => eng_json_reply(200, body)
+                .Err(reply) => reply
+            }
+        }
+    }
+}
+
+priv fn eng_legacy_composition(cur: std.json.Cursor) -> bool {
+    eng_has_field(cur, "composition") || eng_has_field(cur, "expectedRevision") ||
+    (eng_has_field(cur, "id") && !eng_has_field(cur, "film"))
+}
+
+priv fn eng_composition_post(ws: cutfac.core.Workspace, query: str, body: str) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    if !eng_valid_json(body) {
+        return .Some(eng_error_reply(400, "Invalid composition payload"))
+    }
+    let .Some(cur) = eng_json_object(body) else {
+        return .Some(eng_error_reply(400, "Request body must be a JSON object"))
+    }
+    if eng_legacy_composition(cur) {
+        return .None
+    }
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return .Some(reply)
+    }
+    let revision = match eng_require_str(cur, "revision", "Missing revision") {
+        .Ok(value) => value
+        .Err(reply) => return .Some(reply)
+    }
+    if !eng_field_is_object(cur, "film") {
+        return .Some(eng_error_reply(400, "Invalid film field"))
+    }
+    let film_raw = match eng_get_raw(cur, "film") {
+        .Some(value) => value
+        .None => return .Some(eng_error_reply(400, "Invalid film field"))
+    }
+    let expected_owner = match eng_parse_ifmatch(cur) {
+        .Ok(value) => value
+        .Err(reply) => return .Some(reply)
+    }
+    if eng_has_field(cur, "source") {
+        let source = match eng_require_str(cur, "source", "Invalid source field") {
+            .Ok(value) => value
+            .Err(reply) => return .Some(reply)
+        }
+        return .Some(eng_source_film_post(
+            ws,
+            id.clone(),
+            revision.clone(),
+            film_raw.clone(),
+            source,
+            expected_owner.clone(),
+        ))
+    }
+    match eng_owned_item(ws, id.clone(), expected_owner) {
+        .Ok(_) => ()
+        .Err(reply) => return .Some(reply)
+    }
+    match eng_work_on(ws, id.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return .Some(reply)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("revision", revision)
+    let raw_ok = try {
+        w.field_raw("film", film_raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !raw_ok { return .Some(eng_error_reply(400, "Invalid film field")) }
+    w.end_object()
+    let raw = match eng_compose_result(ws, id, w.finish()) {
+        .Ok(value) => value
+        .Err(reply) => return .Some(reply)
+    }
+    match eng_unwrap_composition(raw) {
+        .Ok(body_out) => .Some(eng_json_reply(200, body_out))
+        .Err(reply) => .Some(reply)
+    }
+}
+
+priv fn eng_composition_command(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let cur = match eng_body_object(body) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let revision = match eng_require_str(cur, "revision", "Missing revision") {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if !eng_field_is_object(cur, "command") {
+        return eng_error_reply(400, "Missing command")
+    }
+    let command_raw = match eng_get_raw(cur, "command") {
+        .Some(value) => value
+        .None => return eng_error_reply(400, "Missing command")
+    }
+    let expected_owner = match eng_parse_ifmatch(cur) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if eng_has_field(cur, "source") {
+        let source = match eng_require_str(cur, "source", "Invalid source field") {
+            .Ok(value) => value
+            .Err(reply) => return reply
+        }
+        return eng_source_command_post(
+            ws,
+            id.clone(),
+            revision.clone(),
+            command_raw.clone(),
+            source,
+            expected_owner.clone(),
+        )
+    }
+    match eng_owned_item(ws, id.clone(), expected_owner) {
+        .Ok(_) => ()
+        .Err(reply) => return reply
+    }
+    match eng_work_on(ws, id.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("revision", revision)
+    let raw_ok = try {
+        w.field_raw("command", command_raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !raw_ok { return eng_error_reply(400, "Invalid command") }
+    w.end_object()
+    let raw = match eng_compose_result(ws, id, w.finish()) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let .Some(out_cur) = eng_json_object(raw) else {
+        return eng_error_reply(500, "Composition response was invalid")
+    }
+    let mut_rev = match eng_field(out_cur, "updated") {
+        .Some(updated) => eng_get_str(updated, "revision")
+        .None => ""
+    }
+    let comp_rev = match eng_field(out_cur, "composition") {
+        .Some(comp_field) => eng_get_str(comp_field, "revision")
+        .None => ""
+    }
+    if !mut_rev.is_empty() && !comp_rev.is_empty() && mut_rev != comp_rev {
+        return eng_error_reply(409, "Another edit was saved. Check the latest version.")
+    }
+    match eng_get_raw(out_cur, "composition") {
+        .Some(body_out) => eng_json_reply(200, body_out)
+        .None => eng_json_reply(200, "null")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Planning
+
+priv fn eng_planning_token(ws: cutfac.core.Workspace, id: str) -> Result<str, HttpReply> needs { std.sys.Fs } {
+    let raw = try { cutfac.core.planning_json(ws, id, "{}")? } catch {
+        err => return .Err(eng_error_reply(409, "Could not read the planning book"))
+    }
+    let .Some(cur) = eng_json_object(raw) else {
+        return .Err(eng_error_reply(500, "Planning response was invalid"))
+    }
+    .Ok(eng_get_str(cur, "revision"))
+}
+
+priv fn eng_legacy_planning(cur: std.json.Cursor) -> bool {
+    if eng_has_field(cur, "id") { return true }
+    eng_has_field(cur, "planning") && !eng_has_field(cur, "revision") && !eng_has_field(cur, "ifMatch")
+}
+
+priv fn eng_field_from_ifmatch(cur: std.json.Cursor, key: str) -> Result<Option<str>, HttpReply> {
+    let .Some(if_match) = eng_field(cur, "ifMatch") else { return .Ok(.None) }
+    let kind = try { if_match.kind()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid ifMatch field")) }
+    if kind != .Object { return .Err(eng_error_reply(400, "Invalid ifMatch field")) }
+    let .Some(field) = eng_field(if_match, key) else { return .Ok(.None) }
+    let fkind = try { field.kind()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid ifMatch field")) }
+    if fkind != .Str { return .Err(eng_error_reply(400, "Invalid ifMatch field")) }
+    let value = try { field.as_str()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid ifMatch field")) }
+    .Ok(.Some(value))
+}
+
+priv fn eng_call_planning(ws: cutfac.core.Workspace, id: str, request: str) -> HttpReply needs { std.sys.Fs } {
+    try {
+        let out = cutfac.core.planning_json(ws, id, request)?
+        eng_json_reply(200, out)
+    } catch {
+        cutfac.core.PlanningError.CanvasFull { limit } => eng_error_reply(400, "Canvas is full: limit $limit")
+        cutfac.core.PlanningError.ItemNotFound { id } => eng_error_reply(404, "Item not found: $id")
+        cutfac.core.PlanningError.OutOfSelection { id } => eng_error_reply(400, "Not in the current selection: $id")
+        cutfac.core.PlanningError.CannotRemoveRow { id } => eng_error_reply(400, "Cannot remove storyboard row: $id")
+        cutfac.core.PlanningError.Conflict { message } => eng_error_reply(409, message)
+        err => eng_workspace_reply(err, "Item not found")
+    }
+}
+
+priv fn eng_planning_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if !eng_item_ok(ws, id) {
+        return eng_error_reply(404, "Item not found")
+    }
+    eng_call_planning(ws, id, "{}")
+}
+
+priv fn eng_planning_post(ws: cutfac.core.Workspace, query: str, body: str) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    if !eng_valid_json(body) {
+        return .Some(eng_error_reply(400, "Invalid planning payload"))
+    }
+    let .Some(cur) = eng_json_object(body) else {
+        return .Some(eng_error_reply(400, "Request body must be a JSON object"))
+    }
+    if eng_legacy_planning(cur) {
+        return .None
+    }
+    let legacy_ifmatch = eng_has_field(cur, "ifMatch") && !eng_has_field(cur, "revision")
+    if !legacy_ifmatch && !(eng_has_field(cur, "change") || eng_has_field(cur, "planning") ||
+        eng_has_field(cur, "ops") || eng_has_field(cur, "revision")) {
+        return .None
+    }
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return .Some(reply)
+    }
+    let mut_request = body.clone()
+    if legacy_ifmatch {
+        let expected_owner = match eng_parse_ifmatch(cur) {
+            .Ok(.Some(owner)) => owner
+            .Ok(.None) => return .Some(eng_error_reply(400, "Invalid ifMatch field"))
+            .Err(reply) => return .Some(reply)
+        }
+        let doc = match eng_owned_item(ws, id.clone(), .Some(expected_owner.clone())) {
+            .Ok(value) => value
+            .Err(reply) => return .Some(reply)
+        }
+        let planning_expected = match eng_field_from_ifmatch(cur, "planning") {
+            .Ok(value) => value
+            .Err(reply) => return .Some(reply)
+        }
+        let change_raw = match eng_get_raw(cur, "change") {
+            .Some(value) => value
+            .None => return .Some(eng_error_reply(400, "Missing change"))
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        let change_ok = try {
+            w.field_raw("change", change_raw)?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !change_ok { return .Some(eng_error_reply(400, "Invalid change")) }
+        w.field_str("owner", doc.created)
+        if planning_expected is .Some(expected_rev) {
+            let token = match eng_planning_token(ws, id.clone()) {
+                .Ok(value) => value
+                .Err(reply) => return .Some(reply)
+            }
+            if token != expected_rev {
+                return .Some(eng_stale_reply("planning", token))
+            }
+            w.field_str("revision", token)
+        }
+        w.end_object()
+        mut_request = w.finish()
+    }
+    match eng_work_on(ws, id.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return .Some(reply)
+    }
+    .Some(eng_call_planning(ws, id, mut_request))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Production
+
+priv fn eng_call_production(ws: cutfac.core.Workspace, id: str, request: str) -> HttpReply needs { std.sys.Fs } {
+    try {
+        let out = cutfac.core.production_json(ws, id, request)?
+        eng_json_reply(200, out)
+    } catch {
+        cutfac.core.PlanningError.CanvasFull { limit } => eng_error_reply(400, "Canvas is full: limit $limit")
+        cutfac.core.PlanningError.ItemNotFound { id } => eng_error_reply(404, "Item not found: $id")
+        cutfac.core.PlanningError.OutOfSelection { id } => eng_error_reply(400, "Not in the current selection: $id")
+        cutfac.core.PlanningError.CannotRemoveRow { id } => eng_error_reply(400, "Cannot remove storyboard row: $id")
+        cutfac.core.PlanningError.Conflict { message } => eng_error_reply(409, message)
+        cutfac.core.CompositionError.StaleRevision { actual, .. } => eng_stale_reply("film", actual)
+        cutfac.core.CompositionError.InvalidFps { fps } => eng_error_reply(400, "Invalid fps: $fps")
+        cutfac.core.CompositionError.InvalidRange { from, until } => eng_error_reply(400, "Invalid range: $from..$until")
+        cutfac.core.CompositionError.SceneNotFound { id } => eng_error_reply(400, "Invalid composition: $id")
+        err => eng_workspace_reply(err, "Production request failed")
+    }
+}
+
+priv fn eng_with_kind(kind: str, body: str) -> Result<str, HttpReply> {
+    let trimmed = body.trim()
+    if !trimmed.starts_with("{") {
+        return .Err(eng_error_reply(400, "Request body must be a JSON object"))
+    }
+    let .Some(cur) = eng_json_object(trimmed) else {
+        return .Err(eng_error_reply(400, "Request body must be a JSON object"))
+    }
+    let existing = try { cur.opt_str("kind")? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid kind field")) }
+    match existing {
+        .Some(name) => {
+            if name == kind {
+                .Ok(trimmed.clone())
+            } else {
+                .Err(eng_error_reply(400, "Unexpected request kind"))
+            }
+        }
+        .None => {
+            let rest = trimmed[1..trimmed.len()].clone()
+            if rest.trim().is_empty() || rest.trim() == "}" {
+                .Ok("{\"kind\":${std.json.encode(kind)}}")
+            } else {
+                .Ok("{\"kind\":${std.json.encode(kind)},${rest}")
+            }
+        }
+    }
+}
+
+priv fn eng_validate_adoption_preview(cur: std.json.Cursor) -> Result<(), HttpReply> {
+    let _ = match eng_require_str(cur, "base", "Missing base") {
+        .Ok(value) => value
+        .Err(reply) => return .Err(reply)
+    }
+    if !eng_field_is_array(cur, "shots") {
+        return .Err(eng_error_reply(400, "Invalid shots field"))
+    }
+    let .Some(shots) = eng_field(cur, "shots") else { return .Err(eng_error_reply(400, "Invalid shots field")) }
+    let it = shots
+    let seen: Vec<str> = []
+    loop {
+        match try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid shots field")) } {
+            .Some(el) => {
+                let kind = try { el.kind()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid shots field")) }
+                if kind != .Str { return .Err(eng_error_reply(400, "Invalid shots field")) }
+                let shot = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid shots field")) }
+                if shot.trim().is_empty() { return .Err(eng_error_reply(400, "Invalid shots field")) }
+                if seen.contains(shot.clone()) { return .Err(eng_error_reply(400, "Pick each cut once")) }
+                seen.push(shot)
+                if seen.len() > 256 { return .Err(eng_error_reply(400, "Pick at most 256 cuts")) }
+            }
+            .None => break
+        }
+    }
+    if seen.is_empty() {
+        return .Err(eng_error_reply(400, "Pick at least one cut to adopt."))
+    }
+    if eng_has_field(cur, "plan") && !eng_field_is_object(cur, "plan") {
+        return .Err(eng_error_reply(400, "Invalid plan field"))
+    }
+    .Ok(())
+}
+
+priv fn eng_production_post(
+    ws: cutfac.core.Workspace,
+    query: str,
+    body: str,
+    kind: str,
+    require_base: bool,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    if !eng_valid_json(body) {
+        return .Some(eng_error_reply(400, "Invalid production payload"))
+    }
+    let .Some(cur) = eng_json_object(body) else {
+        return .Some(eng_error_reply(400, "Request body must be a JSON object"))
+    }
+    if require_base && !eng_has_field(cur, "base") && !eng_has_field(cur, "kind") {
+        return .None
+    }
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return .Some(reply)
+    }
+    if require_base {
+        match eng_validate_adoption_preview(cur) {
+            .Ok(()) => ()
+            .Err(reply) => return .Some(reply)
+        }
+    }
+    let request = match eng_with_kind(kind, body) {
+        .Ok(value) => value
+        .Err(reply) => return .Some(reply)
+    }
+    if kind != "adoption-preview" {
+        if !eng_item_ok(ws, id.clone()) {
+            return .Some(eng_error_reply(404, "Item not found"))
+        }
+        match eng_work_on(ws, id.clone()) {
+            .Ok(()) => ()
+            .Err(reply) => return .Some(reply)
+        }
+    }
+    .Some(eng_call_production(ws, id, request))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Render state, SSE tick, stop
+
+priv fn eng_render_state_rel(id: str) -> str {
+    "$ENG_RENDERS_DIR/${cutfac.core.file_key(id)}.json"
+}
+
+priv fn eng_render_stop_rel(id: str, job_id: str) -> str {
+    if job_id.is_empty() {
+        "$ENG_RENDERS_DIR/${cutfac.core.file_key(id)}.stop"
+    } else {
+        "$ENG_RENDERS_DIR/${cutfac.core.file_key(id)}-${cutfac.core.file_key(job_id)}.stop"
+    }
+}
+
+priv fn eng_process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn eng_state_mtime_ms(ws: cutfac.core.Workspace, rel: str) -> u64 needs { std.sys.Fs } {
+    let full = try { ws.checked_path(rel)? } catch { _ => return 0 }
+    let st = try { std.sys.Fs.stat(full)? } catch { _ => return 0 }
+    let ns = st.modified.ns
+    if ns <= 0 { 0 } else { (ns / 1000000).to_u64() }
+}
+
+/// Read one item's render state. The state must name this item; a running state whose owning
+/// process is gone reads as stopped at the state file's mtime, without its live preview.
+priv fn eng_read_render_state(ws: cutfac.core.Workspace, id: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Process } {
+    let rel = eng_render_state_rel(id.clone())
+    let raw = try { ws.read_text(rel.clone())? } catch { _ => return .None }
+    if raw.trim().is_empty() { return .None }
+    let value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    if !value.is_object() { return .None }
+    let .Some(item_v) = value.get_view("item") else { return .None }
+    let .Some(item_name) = item_v.as_str() else { return .None }
+    if item_name != id { return .None }
+    let .Some(status_v) = value.get_view("status") else { return .None }
+    let .Some(status) = status_v.as_str() else { return .None }
+    if status != "running" && status != "done" && status != "failed" && status != "stopped" {
+        return .None
+    }
+    if value.get_view("jobId") is .Some(job_v) {
+        if job_v.as_str() is .None { return .None }
+    }
+    if status == "running" {
+        if value.get_view("owner") is .Some(owner_v) {
+            let .Some(owner) = owner_v.as_u64() else { return .None }
+            if !eng_process_alive(owner) {
+                let ended = eng_state_mtime_ms(ws, rel)
+                let mut_value = cutfac.core.pj_set(value, "status", cutfac.core.pj_str("stopped"))
+                mut_value = cutfac.core.pj_set(mut_value, "endedAt", cutfac.core.pj_u64(ended))
+                return .Some(cutfac.core.pj_remove(mut_value, "preview"))
+            }
+        }
+    }
+    .Some(move value)
+}
+
+priv fn eng_state_text(state: Option<std.json.Value>) -> str {
+    match state {
+        .Some(value) => std.json.Value.encode(value)
+        .None => "null"
+    }
+}
+
+priv fn eng_render_stopped_marker(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
+    let rel = eng_render_state_rel(id.clone())
+    let raw = try { ws.read_text(rel)? } catch {
+        _ => return (try { ws.exists(eng_render_stop_rel(id.clone(), ""))? } catch { _ => false })
+    }
+    let value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return false }
+    if !value.is_object() { return false }
+    if value.get_view("item") is .Some(item_v) {
+        let .Some(item_name) = item_v.as_str() else { return false }
+        if item_name != id { return false }
+    }
+    let mut_job = ""
+    if value.get_view("jobId") is .Some(job_v) {
+        if job_v.as_str() is .Some(name) {
+            mut_job = name
+        }
+    }
+    try { ws.exists(eng_render_stop_rel(id, mut_job))? } catch { _ => false }
+}
+
+priv fn eng_render_stop(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let state = eng_read_render_state(ws, id.clone())
+    let .Some(value) = state else {
+        return eng_json_reply(200, "null")
+    }
+    let status = match value.get_view("status") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if status == "running" {
+        let job_id = match value.get_view("jobId") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let marker = eng_render_stop_rel(id.clone(), job_id)
+        try {
+            ws.mkdir(ENG_RENDERS_DIR)?
+            ws.write_text(marker, "")?
+        } catch {
+            err => return eng_workspace_reply(err, "Could not stop render")
+        }
+    }
+    eng_json_reply(200, std.json.Value.encode(value))
+}
+
+pub fn render_tick(
+    ws: cutfac.core.Workspace,
+    path: str,
+    query: str,
+    previous: str,
+) -> (str, str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = path
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(_) => return ("", "", true)
+    }
+    if !eng_item_ok(ws, id.clone()) {
+        return ("", "", true)
+    }
+    let state = eng_read_render_state(ws, id)
+    let next = eng_state_text(state)
+    if previous == next {
+        return (next, "", false)
+    }
+    let wire = "event: render\ndata: $next\n\n"
+    (next, wire, false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Render, export and download
+
+priv fn eng_render_call(ws: cutfac.core.Workspace, id: str, request: str) -> Result<str, HttpReply> needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let out = cutfac.core.render_json(ws, id, request)?
+        let file = eng_render_output_field(out.clone(), "file")
+        let digest = eng_render_output_field(out.clone(), "digest")
+        if file.is_empty() || file.starts_with("/") || file.contains("..") || file.contains("\\") ||
+            !eng_valid_hex64(digest.clone()) {
+            return .Err(eng_error_reply(500, "Render returned an invalid output"))
+        }
+        let bytes = ws.read_bytes("${ws.config.paths.items}/$id/$file")?
+        if bytes.is_empty() || cutfac.core.film_rev_sha256_vec(bytes) != digest {
+            return .Err(eng_error_reply(500, "Rendered video is empty or changed"))
+        }
+        .Ok(out)
+    } catch {
+        cutfac.core.CompositionError.StaleRevision { actual, .. } => .Err(eng_stale_reply("film", actual))
+        cutfac.core.CompositionError.InvalidFps { fps } => .Err(eng_error_reply(400, "Invalid fps: $fps"))
+        cutfac.core.CompositionError.InvalidRange { from, until } => .Err(eng_error_reply(400, "Invalid range: $from..$until"))
+        cutfac.core.CompositionError.SceneNotFound { id } => .Err(eng_error_reply(400, "Invalid composition: $id"))
+        cutfac.core.MediaError.ToolUnavailable { tool } => .Err(eng_error_reply(500, "Media tool unavailable: $tool"))
+        cutfac.core.MediaError.CommandFailed { tool, message } => {
+            let detail = message.trim()
+            if detail.is_empty() {
+                .Err(eng_error_reply(500, "$tool failed"))
+            } else {
+                .Err(eng_error_reply(500, detail.clone()))
+            }
+        }
+        cutfac.core.MediaError.ParseFailed { message } => .Err(eng_error_reply(500, message))
+        err => .Err(eng_workspace_reply(err, "Render failed"))
+    }
+}
+
+priv fn eng_render_request(body: str) -> Result<str, HttpReply> {
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return .Err(eng_error_reply(400, "Invalid render payload")) }
+    if !eng_valid_json(trimmed) { return .Err(eng_error_reply(400, "Invalid render payload")) }
+    let .Some(cur) = eng_json_object(trimmed) else {
+        return .Err(eng_error_reply(400, "Request body must be a JSON object"))
+    }
+    if eng_has_field(cur, "composition") {
+        let comp = eng_get_str(cur, "composition")
+        if comp.trim().is_empty() {
+            return .Err(eng_error_reply(400, "Missing composition"))
+        }
+        if eng_has_field(cur, "range") {
+            let range_raw = match eng_get_raw(cur, "range") {
+                .Some(value) => value
+                .None => return .Err(eng_error_reply(400, "Invalid range"))
+            }
+            if !eng_valid_range_raw(range_raw) {
+                return .Err(eng_error_reply(400, "Invalid range"))
+            }
+        }
+        if eng_has_field(cur, "focus") {
+            if eng_get_u64(cur, "focus") is .None {
+                return .Err(eng_error_reply(400, "Invalid focus"))
+            }
+        }
+        return .Ok(trimmed.clone())
+    }
+    if !eng_has_field(cur, "revision") {
+        return .Err(eng_error_reply(400, "Missing revision"))
+    }
+    let revision = match eng_require_str(cur, "revision", "Missing revision") {
+        .Ok(value) => value
+        .Err(reply) => return .Err(reply)
+    }
+    let focus = match eng_require_focus(cur, "Invalid focus") {
+        .Ok(value) => value
+        .Err(reply) => return .Err(reply)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("composition", revision)
+    if eng_has_field(cur, "range") {
+        let range_raw = match eng_get_raw(cur, "range") {
+            .Some(value) => value
+            .None => return .Err(eng_error_reply(400, "Invalid range"))
+        }
+        if !eng_valid_range_raw(range_raw.clone()) {
+            return .Err(eng_error_reply(400, "Invalid range"))
+        }
+        try { w.field_raw("range", range_raw)? } catch { std.json.Bad { .. } => return .Err(eng_error_reply(400, "Invalid range")) }
+    }
+    w.field_u64("focus", focus)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn eng_retain_master(ws: cutfac.core.Workspace, id: str, src_rel: str, digest: str) -> Result<str, HttpReply> needs { std.sys.Fs } {
+    if !eng_valid_hex64(digest.clone()) {
+        return .Err(eng_error_reply(500, "Render returned an invalid digest"))
+    }
+    let items_dir = ws.config.paths.items
+    let dest_rel = "$items_dir/$id/history/compositions/${digest}.mp4"
+    let dest_exists = try { ws.exists(dest_rel.clone())? } catch {
+        err => return .Err(eng_workspace_reply(err, "Saved export unavailable"))
+    }
+    if !dest_exists {
+        let bytes = try { ws.read_bytes(src_rel)? } catch {
+            err => return .Err(eng_workspace_reply(err, "Rendered file unavailable"))
+        }
+        if bytes.is_empty() || cutfac.core.film_rev_sha256_vec(bytes) != digest {
+            return .Err(eng_error_reply(409, "The rendered video changed before it could be saved."))
+        }
+        // Publish complete bytes exclusively. A concurrent winner is usable only
+        // if the read-back below confirms it has the same digest.
+        try {
+            let _ = ws.sample_write_new(dest_rel.clone(), bytes)?
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => ()
+            err => return .Err(eng_workspace_reply(err, "Could not retain the export"))
+        }
+    }
+    let copied = try { ws.read_bytes(dest_rel.clone())? } catch {
+        err => return .Err(eng_workspace_reply(err, "Could not verify the export"))
+    }
+    if copied.is_empty() || cutfac.core.film_rev_sha256_vec(copied) != digest {
+        return .Err(eng_error_reply(409, "The saved video no longer matches this export."))
+    }
+    .Ok(dest_rel)
+}
+
+priv fn eng_render_output_field(raw: str, key: str) -> str {
+    let .Some(cur) = eng_json_object(raw) else { return "" }
+    eng_get_str(cur, key)
+}
+
+priv fn eng_validate_export_common(cur: std.json.Cursor, allow_range: bool) -> Result<(str, u64, str), HttpReply> {
+    let revision = match eng_require_str(cur, "revision", "Missing revision") {
+        .Ok(value) => value
+        .Err(reply) => return .Err(reply)
+    }
+    let focus = match eng_require_focus(cur, "Invalid focus") {
+        .Ok(value) => value
+        .Err(reply) => return .Err(reply)
+    }
+    let mut_range = ""
+    if eng_has_field(cur, "range") {
+        if !allow_range {
+            return .Err(eng_error_reply(400, "Unexpected range field"))
+        }
+        let range_raw = match eng_get_raw(cur, "range") {
+            .Some(value) => value
+            .None => return .Err(eng_error_reply(400, "Invalid range field"))
+        }
+        if !eng_valid_range_raw(range_raw.clone()) {
+            return .Err(eng_error_reply(400, "Invalid range field"))
+        }
+        mut_range = range_raw
+    }
+    .Ok((revision, focus, mut_range))
+}
+
+priv fn eng_export_post(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if !eng_valid_json(body) {
+        return eng_error_reply(400, "Invalid export payload")
+    }
+    if !eng_keys_match(body, ["revision", "focus"], ["range", "ifMatch"]) {
+        return eng_error_reply(400, "Invalid export payload")
+    }
+    let .Some(cur) = eng_json_object(body) else {
+        return eng_error_reply(400, "Request body must be a JSON object")
+    }
+    let expected_owner = match eng_parse_ifmatch(cur) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let (revision, focus, range_raw) = match eng_validate_export_common(cur, true) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if eng_active_run(ws, id.clone()) {
+        return eng_error_reply(409, "Wait for the current edit before exporting.")
+    }
+    let doc = match eng_owned_item(ws, id.clone(), expected_owner) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let owner = doc.created.clone()
+    match eng_work_on(ws, id.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    match eng_owner_still(ws, id.clone(), owner.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("composition", revision)
+    w.field_u64("focus", focus)
+    if !range_raw.is_empty() {
+        try { w.field_raw("range", range_raw)? } catch { std.json.Bad { .. } => return eng_error_reply(400, "Invalid range field") }
+    }
+    w.end_object()
+    let out = match eng_render_call(ws, id.clone(), w.finish()) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    match eng_owner_still(ws, id.clone(), owner) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    eng_json_reply(200, out)
+}
+
+priv fn eng_download_post(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if !eng_valid_json(body) {
+        return eng_error_reply(400, "Invalid download payload")
+    }
+    if !eng_keys_match(body, ["revision", "focus"], ["ifMatch"]) {
+        return eng_error_reply(400, "Invalid download payload")
+    }
+    let .Some(cur) = eng_json_object(body) else {
+        return eng_error_reply(400, "Request body must be a JSON object")
+    }
+    let expected_owner = match eng_parse_ifmatch(cur) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let (revision, focus, _) = match eng_validate_export_common(cur, false) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if eng_active_run(ws, id.clone()) {
+        return eng_error_reply(409, "Wait for the current edit before exporting.")
+    }
+    let doc = match eng_owned_item(ws, id.clone(), expected_owner) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let owner = doc.created.clone()
+    match eng_work_on(ws, id.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    if eng_render_stopped_marker(ws, id.clone()) {
+        return eng_json_reply(200, "{\"file\":null}")
+    }
+    match eng_owner_still(ws, id.clone(), owner.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("composition", revision)
+    w.field_u64("focus", focus)
+    w.end_object()
+    let out = match eng_render_call(ws, id.clone(), w.finish()) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    match eng_owner_still(ws, id.clone(), owner) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    if eng_render_stopped_marker(ws, id.clone()) {
+        return eng_json_reply(200, "{\"file\":null}")
+    }
+    let file = eng_render_output_field(out.clone(), "file")
+    let digest = eng_render_output_field(out, "digest")
+    if file.is_empty() || file.starts_with("/") || file.contains("..") || file.contains("\\") || digest.is_empty() {
+        return eng_error_reply(500, "Render returned an invalid output")
+    }
+    let items_dir = ws.config.paths.items
+    let src_rel = "$items_dir/$id/$file"
+    let retained = match eng_retain_master(ws, id, src_rel, digest) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let rw = std.json.Writer.new()
+    rw.begin_object()
+    rw.field_str("file", retained)
+    rw.end_object()
+    eng_json_reply(200, rw.finish())
+}
+
+priv fn eng_render_post(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let request = match eng_render_request(body.clone()) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if eng_active_run(ws, id.clone()) {
+        return eng_error_reply(409, "Wait for the current edit before exporting.")
+    }
+    let doc = match eng_owned_item(ws, id.clone(), .None) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let owner = doc.created.clone()
+    match eng_work_on(ws, id.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    match eng_owner_still(ws, id.clone(), owner.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    let out = match eng_render_call(ws, id.clone(), request) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    match eng_owner_still(ws, id, owner) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    eng_json_reply(200, out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Verify, frame rate, preview
+
+priv fn eng_verify(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if !eng_item_ok(ws, id.clone()) {
+        return eng_error_reply(404, "Item not found")
+    }
+    let args = "{\"id\":${std.json.encode(id)}}"
+    let outcome = cutfac.mcp.call_tool(ws, "verify_item", args)
+    match outcome {
+        .Ok { text } => eng_json_reply(200, text)
+        .ToolError { message } => eng_error_reply(500, message)
+        .InvalidArgs { message } => eng_error_reply(400, message)
+        .UnknownTool { name } => eng_error_reply(500, "Verification tool unavailable: $name")
+    }
+}
+
+priv fn eng_safe_media_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    let lower = eng_ascii_lower(name)
+    lower.ends_with(".mp4") || lower.ends_with(".m4v") || lower.ends_with(".mov") ||
+    lower.ends_with(".webm") || lower.ends_with(".mkv")
+}
+
+priv fn eng_media_exists(ws: cutfac.core.Workspace, rel: str) -> bool needs { std.sys.Fs } {
+    if !(try { ws.exists(rel)? } catch { _ => false }) { return false }
+    let full = try { ws.checked_path(rel)? } catch { _ => return false }
+    try {
+        let st = std.sys.Fs.stat(full)?
+        st.kind == .File
+    } catch {
+        _ => false
+    }
+}
+
+priv fn eng_frame_rate(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Process } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let file = match eng_required_query(query, "file", "Missing file query parameter") {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    if !eng_item_ok(ws, id.clone()) {
+        return eng_error_reply(404, "Item not found")
+    }
+    if !eng_safe_media_name(file.clone()) {
+        return eng_error_reply(404, "No video named $file on $id")
+    }
+    let items_dir = ws.config.paths.items
+    let rel = "$items_dir/$id/$file"
+    if !eng_media_exists(ws, rel.clone()) {
+        return eng_error_reply(404, "No video named $file on $id")
+    }
+    let full = try { ws.checked_path(rel)? } catch {
+        err => return eng_workspace_reply(err, "Video unavailable")
+    }
+    try {
+        let probe = cutfac.core.probe_media(full)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_f64("fps", probe.fps)
+        w.end_object()
+        eng_json_reply(200, w.finish())
+    } catch {
+        cutfac.core.MediaError.ToolUnavailable { tool } => eng_error_reply(500, "Media tool unavailable: $tool")
+        cutfac.core.MediaError.CommandFailed { tool, message } => eng_error_reply(500, if message.trim().is_empty() { "$tool failed" } else { message.trim().clone() })
+        cutfac.core.MediaError.ParseFailed { message } => eng_error_reply(500, message)
+    }
+}
+
+priv fn eng_parse_f64(raw: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(raw.trim())?) } catch { _ => .None }
+}
+
+priv fn eng_stat_matches(ws: cutfac.core.Workspace, src_rel: str, mtime: f64, size: f64) -> bool needs { std.sys.Fs } {
+    let full = try { ws.checked_path(src_rel)? } catch { _ => return false }
+    let st = try { std.sys.Fs.stat(full)? } catch { _ => return false }
+    if st.kind != .File { return false }
+    if (st.len.to_f64() - size).abs() > 0.5 { return false }
+    let ns = st.modified.ns.to_f64()
+    let ms = ns / 1000000.0
+    (ms - mtime).abs() <= 1.0 || (ns - mtime).abs() <= 1.0
+}
+
+priv fn eng_valid_jpeg_url(raw: str, max_bytes: u64) -> bool {
+    if !raw.starts_with(ENG_JPEG_PREFIX) { return false }
+    let prefix_len = ENG_JPEG_PREFIX.len()
+    if raw.len() <= prefix_len { return false }
+    let b64 = raw[prefix_len..raw.len()].clone()
+    let max_b64: u64 = ((max_bytes + 2) / 3) * 4
+    if b64.len() > max_b64 { return false }
+    let decoded = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?
+    } catch {
+        _ => return false
+    }
+    if decoded.len() < 4 || decoded.len() > max_bytes { return false }
+    if decoded[0] != 0xff || decoded[1] != 0xd8 || decoded[2] != 0xff {
+        return false
+    }
+    let n = decoded.len()
+    decoded[n - 2] == 0xff && decoded[n - 1] == 0xd9
+}
+
+/// Validate a complete VideoPreview object and its 16 bounded JPEG data URLs.
+priv fn eng_valid_preview_raw(raw: str) -> bool {
+    if !eng_keys_match(raw, ["width", "height", "duration", "poster", "frames"], ["fps"]) {
+        return false
+    }
+    let .Some(cur) = eng_json_object(raw) else { return false }
+    let width = eng_get_u64(cur, "width") ?? 0
+    let height = eng_get_u64(cur, "height") ?? 0
+    if width == 0 || height == 0 { return false }
+    let duration = eng_get_f64(cur, "duration") ?? -1.0
+    if !(duration > 0.0) || !duration.is_finite() { return false }
+    if eng_has_field(cur, "fps") {
+        let fps = eng_get_f64(cur, "fps") ?? -1.0
+        if !(fps > 0.0) || !fps.is_finite() { return false }
+    }
+    let poster = eng_get_str(cur, "poster")
+    if !eng_valid_jpeg_url(poster, ENG_POSTER_BYTES) { return false }
+    if !eng_field_is_array(cur, "frames") { return false }
+    let .Some(frames_cur) = eng_field(cur, "frames") else { return false }
+    let it = frames_cur
+    let count: u64 = 0
+    loop {
+        match try { it.next_elem()? } catch { std.json.Bad { .. } => return false } {
+            .Some(el) => {
+                if count >= ENG_PREVIEW_FRAMES { return false }
+                let kind = try { el.kind()? } catch { std.json.Bad { .. } => return false }
+                if kind != .Str { return false }
+                let frame = try { el.as_str()? } catch { std.json.Bad { .. } => return false }
+                if !eng_valid_jpeg_url(frame, ENG_FRAME_BYTES) { return false }
+                count += 1
+            }
+            .None => break
+        }
+    }
+    count == ENG_PREVIEW_FRAMES
+}
+
+priv fn eng_preview_path(ws: cutfac.core.Workspace, id: str, file: str) -> str {
+    let items_dir = ws.config.paths.items
+    "$items_dir/$id/$file"
+}
+
+priv fn eng_preview_cache_rel(src_rel: str) -> str {
+    "$ENG_PREVIEWS_DIR/${cutfac.core.file_key(src_rel)}.json"
+}
+
+priv fn eng_preview_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let file = match eng_required_query(query, "file", "Missing file query parameter") {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let mtime = match eng_query_param(query, "mtime") {
+        .Some(raw) => eng_parse_f64(raw) ?? -1.0
+        .None => -1.0
+    }
+    let size = match eng_query_param(query, "size") {
+        .Some(raw) => eng_parse_f64(raw) ?? -1.0
+        .None => -1.0
+    }
+    if mtime < 0.0 || size < 0.0 {
+        return eng_error_reply(400, "Missing preview key")
+    }
+    if !eng_item_ok(ws, id.clone()) {
+        return eng_error_reply(404, "Item not found")
+    }
+    if !eng_safe_media_name(file.clone()) {
+        return eng_error_reply(404, "Video not found")
+    }
+    let src = eng_preview_path(ws, id, file)
+    if !eng_media_exists(ws, src.clone()) {
+        return eng_error_reply(404, "Video not found")
+    }
+    if !eng_stat_matches(ws, src.clone(), mtime, size) {
+        return eng_json_reply(200, "null")
+    }
+    let cache_rel = eng_preview_cache_rel(src.clone())
+    let raw = try { ws.read_text(cache_rel)? } catch { _ => return eng_json_reply(200, "null") }
+    if !eng_valid_json(raw) {
+        return eng_json_reply(200, "null")
+    }
+    if !eng_keys_match(raw, ["version", "path", "mtime", "size", "preview"], []) {
+        return eng_json_reply(200, "null")
+    }
+    let .Some(cur) = eng_json_object(raw) else { return eng_json_reply(200, "null") }
+    if (eng_get_u64(cur, "version") ?? 0) != 1 {
+        return eng_json_reply(200, "null")
+    }
+    if eng_get_str(cur, "path") != src {
+        return eng_json_reply(200, "null")
+    }
+    let stored_mtime = eng_get_f64(cur, "mtime") ?? -1.0
+    let stored_size = eng_get_f64(cur, "size") ?? -1.0
+    if (stored_mtime - mtime).abs() > 1.0 || (stored_size - size).abs() > 0.5 {
+        return eng_json_reply(200, "null")
+    }
+    let preview_raw = match eng_get_raw(cur, "preview") {
+        .Some(value) => value
+        .None => return eng_json_reply(200, "null")
+    }
+    if !eng_valid_preview_raw(preview_raw.clone()) {
+        return eng_json_reply(200, "null")
+    }
+    if !eng_stat_matches(ws, src.clone(), stored_mtime, stored_size) ||
+        !eng_stat_matches(ws, src, mtime, size) {
+        return eng_json_reply(200, "null")
+    }
+    eng_json_reply(200, preview_raw)
+}
+
+priv fn eng_preview_post(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    if !eng_valid_json(body) {
+        return eng_error_reply(400, "Invalid preview payload")
+    }
+    if !eng_keys_match(body, ["id", "file", "mtime", "size", "preview"], []) {
+        return eng_error_reply(400, "Invalid preview payload")
+    }
+    let .Some(cur) = eng_json_object(body) else {
+        return eng_error_reply(400, "Request body must be a JSON object")
+    }
+    let id = match eng_require_str(cur, "id", "Missing id") {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let file = match eng_require_str(cur, "file", "Missing file") {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let mtime = eng_get_f64(cur, "mtime") ?? -1.0
+    let size = eng_get_f64(cur, "size") ?? -1.0
+    if mtime < 0.0 || size < 0.0 {
+        return eng_error_reply(400, "Missing preview key")
+    }
+    let preview_raw = match eng_get_raw(cur, "preview") {
+        .Some(value) => value
+        .None => return eng_error_reply(400, "Missing preview")
+    }
+    if !eng_valid_preview_raw(preview_raw.clone()) {
+        return eng_error_reply(400, "Invalid preview")
+    }
+    if !eng_safe_media_name(file.clone()) {
+        return eng_error_reply(404, "Video not found")
+    }
+    if !eng_item_ok(ws, id.clone()) {
+        return eng_error_reply(404, "Item not found")
+    }
+    let src = eng_preview_path(ws, id, file)
+    if !eng_media_exists(ws, src.clone()) {
+        return eng_error_reply(404, "Video not found")
+    }
+    let current = eng_stat_matches(ws, src.clone(), mtime, size)
+    if !current {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("saved", false)
+        w.end_object()
+        return eng_json_reply(200, w.finish())
+    }
+    let cache_rel = eng_preview_cache_rel(src.clone())
+    let cache = std.json.Writer.new()
+    cache.begin_object()
+    cache.field_u64("version", 1)
+    cache.field_str("path", src.clone())
+    cache.field_f64("mtime", mtime)
+    cache.field_f64("size", size)
+    let raw_ok = try {
+        cache.field_raw("preview", preview_raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !raw_ok { return eng_error_reply(400, "Invalid preview") }
+    cache.end_object()
+    let saved0 = try {
+        ws.mkdir(ENG_PREVIEWS_DIR)?
+        ws.write_text(cache_rel, cache.finish())?
+        true
+    } catch {
+        _ => false
+    }
+    let saved = saved0 && eng_stat_matches(ws, src, mtime, size)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("saved", saved)
+    w.end_object()
+    eng_json_reply(200, w.finish())
+}
+
+// ---------------------------------------------------------------------------------------------
+// References (nonmultipart JSON routes)
+
+priv fn eng_clean_reference_path(path: str) -> Option<str> {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") {
+        return .None
+    }
+    let parts = path.split("/")
+    let clean: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg == ".." { return .None }
+        if !seg.is_empty() && seg != "." { clean.push(seg) }
+        i += 1
+    }
+    if clean.len() != 2 || clean[0] != "references" || clean[1].starts_with(".") {
+        return .None
+    }
+    .Some("references/${clean[1]}")
+}
+
+priv fn eng_reference_link(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let cur = match eng_body_object(body) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let url = match eng_require_str(cur, "url", "Missing url") {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let expected_owner = match eng_parse_ifmatch(cur) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let doc = match eng_owned_item(ws, id.clone(), expected_owner) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let owner = doc.created.clone()
+    let added = try {
+        cutfac.core.add_linked_video(ws, id.clone(), url)?
+    } catch {
+        err => return eng_workspace_reply(err, "Could not add linked video")
+    }
+    match eng_owner_still(ws, id.clone(), owner) {
+        .Ok(()) => ()
+        // The replacement item may own the same path. Never unlink it as rollback.
+        .Err(reply) => return reply
+    }
+    let detail = board_item(ws, id)
+    if detail.status != 200 { return detail }
+    eng_json_reply(200, "{\"item\":${detail.body},\"added\":[${std.json.encode(added)}]}")
+}
+
+priv fn eng_reference_remove(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match eng_require_id(query) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let cur = match eng_body_object(body) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let path = match eng_require_str(cur, "path", "Missing path") {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let clean_path = match eng_clean_reference_path(path) {
+        .Some(value) => value
+        .None => return eng_error_reply(400, "Invalid reference path")
+    }
+    if !eng_field_is_object(cur, "expect") {
+        return eng_error_reply(400, "Invalid expect field")
+    }
+    let .Some(expect_cur) = eng_field(cur, "expect") else {
+        return eng_error_reply(400, "Invalid expect field")
+    }
+    let expect_size = eng_get_f64(expect_cur, "size") ?? -1.0
+    let expect_mtime = eng_get_f64(expect_cur, "mtime") ?? -1.0
+    if expect_size < 0.0 || expect_mtime < 0.0 {
+        return eng_error_reply(400, "Invalid expect field")
+    }
+    let expected_owner = match eng_parse_ifmatch(cur) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let doc = match eng_owned_item(ws, id.clone(), expected_owner) {
+        .Ok(value) => value
+        .Err(reply) => return reply
+    }
+    let owner = doc.created.clone()
+    let stamp = try {
+        cutfac.core.reference_stamp(ws, id.clone(), clean_path.clone())?
+    } catch {
+        err => return eng_workspace_reply(err, "References unavailable")
+    }
+    let .Some(current) = stamp else { return board_item(ws, id) }
+    // The board lists integer milliseconds. Keep the full observed nanoseconds for
+    // core's second comparison under the edit lock, not a rounded client value.
+    if current.size.to_f64() != expect_size || (current.mtime_ns / 1000000).to_f64() != expect_mtime {
+        return eng_error_reply(409, "${clean_path} was replaced since it was listed, so it stays. Look at it again.")
+    }
+    match eng_owner_still(ws, id.clone(), owner) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    try {
+        cutfac.core.remove_reference_checked(ws, id.clone(), clean_path, current)?
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { message } => return eng_error_reply(409, message)
+        err => return eng_workspace_reply(err, "Could not remove reference")
+    }
+    board_item(ws, id)
+}
+
+priv fn eng_pointer_frame() -> HttpReply {
+    eng_error_reply(400, ENG_POINTER_ERROR)
+}
+
+pub fn route_engine(
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    match route_pixels(ws, method.clone(), path.clone(), query.clone(), body.clone()) {
+        .Some(reply) => return .Some(reply)
+        .None => ()
+    }
+    match route_sequences(ws, method.clone(), path.clone(), query.clone(), body.clone()) {
+        .Some(reply) => return .Some(reply)
+        .None => ()
+    }
+    if (method == "GET" && path == "/api/item/style-check") ||
+        (method == "POST" && path == "/api/item/style-check/frame") {
+        return route_style(ws, method, path, query, body)
+    }
+    match (method, path) {
+        ("GET", "/api/item/composition") => .Some(eng_composition_get(ws, query))
+        ("POST", "/api/item/composition") => eng_composition_post(ws, query, body)
+        ("POST", "/api/item/composition/command") => .Some(eng_composition_command(ws, query, body))
+        ("POST", "/api/item/composition/export") => .Some(eng_export_post(ws, query, body))
+        ("POST", "/api/item/composition/download") => .Some(eng_download_post(ws, query, body))
+        ("POST", "/api/item/render") => .Some(eng_render_post(ws, query, body))
+        ("POST", "/api/item/render/stop") => .Some(eng_render_stop(ws, query))
+        ("GET", "/api/item/planning") => .Some(eng_planning_get(ws, query))
+        ("POST", "/api/item/planning") => eng_planning_post(ws, query, body)
+        ("POST", "/api/item/adopt/preview") => eng_production_post(ws, query, body, "adoption-preview", true)
+        ("POST", "/api/item/adopt") => eng_production_post(ws, query, body, "adopt", false)
+        ("POST", "/api/item/production") => eng_production_post(ws, query, body, "production", false)
+        ("POST", "/api/item/style-frame") => eng_production_post(ws, query, body, "style-frame", false)
+        ("GET", "/api/item/verify") => .Some(eng_verify(ws, query))
+        ("GET", "/api/item/frame-rate") => .Some(eng_frame_rate(ws, query))
+        ("GET", "/api/item/preview") => .Some(eng_preview_get(ws, query))
+        ("POST", "/api/item/preview") => .Some(eng_preview_post(ws, body))
+        ("POST", "/api/pointer-frame") => .Some(eng_pointer_frame())
+        ("POST", "/api/item/references/link") => .Some(eng_reference_link(ws, query, body))
+        ("POST", "/api/item/references/remove") => .Some(eng_reference_remove(ws, query, body))
+        ("POST", "/api/item/media") => {
+            let trimmed = body.trim()
+            if trimmed.starts_with("{") || trimmed.is_empty() {
+                .Some(eng_error_reply(400, "Expected multipart/form-data upload"))
+            } else {
+                .None
+            }
+        }
+        ("POST", "/api/item/references") => {
+            let trimmed = body.trim()
+            if trimmed.starts_with("{") || trimmed.is_empty() {
+                .Some(eng_error_reply(400, "Expected multipart/form-data upload"))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}

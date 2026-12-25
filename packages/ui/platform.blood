@@ -1,0 +1,940 @@
+namespace cutfac.ui
+
+/// Sections of the desktop panel. The panel replaces the studio center content while open.
+@derive(Copy, Eq, Show)
+pub enum PlatformSection {
+    Library
+    Setup
+    Dictation
+    Privacy
+    Plan
+    Update
+    Feedback
+}
+
+pub const PLATFORM_SECTION_COUNT: u8 = 7u8
+
+pub fn PlatformSection.index(p: PlatformSection) -> u64 {
+    match p {
+        .Library => 0u64
+        .Setup => 1u64
+        .Dictation => 2u64
+        .Privacy => 3u64
+        .Plan => 4u64
+        .Update => 5u64
+        .Feedback => 6u64
+    }
+}
+
+pub fn PlatformSection.from_index(ix: u8) -> PlatformSection {
+    match ix {
+        0u8 => .Library
+        1u8 => .Setup
+        2u8 => .Dictation
+        3u8 => .Privacy
+        4u8 => .Plan
+        5u8 => .Update
+        6u8 => .Feedback
+        _ => .Library
+    }
+}
+
+/// Desktop-panel messages. Every action is user-initiated on an explicit click; nothing here
+/// reads real settings, requests permissions, or calls the network on its own. Release actions
+/// (license, updates, renewing the installation ID) first arm a confirmation and run only on
+/// `Confirm`.
+pub enum PlatformMsg {
+    Open
+    Close
+    Confirm
+    Cancel
+    Section(u8)
+    RefreshLibrary
+    SelectWorkspace(u64)
+    NewName(str)
+    NewAgent(str)
+    CreateWorkspace
+    SetLocale(str)
+    ToggleAutoCorrect
+    Practice(PracticeMsg)
+    SetupFinish
+    SetupSkip
+    DictationStart
+    DictationStop
+    DictationCancel
+    DictationInsert
+    CorrectDictation
+    UndoCorrection
+    ShareErrors(bool)
+    ShareStats(bool)
+    SaveSharing
+    RenewInstallId
+    RefreshPlan
+    LicenseInput(str)
+    LicenseActivate
+    LicenseRefresh
+    LicenseDeactivate
+    LicenseRenewal
+    CheckUpdates
+    InstallUpdate(bool)
+    FeedbackMessage(str)
+    FeedbackEmail(str)
+    FeedbackLogs
+    ReviewFeedback
+    RefreshProfile
+}
+
+/// App-owned desktop state. `profile` is supplied by the shell (launch_desktop / runtime
+/// launch_studio) and only used when `profile.dir` is nonempty; the default is unattached.
+pub struct PlatformState {
+    pub open: bool = false
+    pub switch_to: str = ""
+    pub profile: cutfac.desktop.Profile = cutfac.desktop.Profile {}
+    pub section: PlatformSection = .Library
+    practice: PracticePicker = PracticePicker {}
+    pub entries: Vec<cutfac.desktop.LibraryEntry> = []
+    pub library_loaded: bool = false
+    pub new_name: str = ""
+    pub new_agent: str = "claude"
+    pub notice: str = ""
+    pub error_text: str = ""
+    pub confirm: str = ""
+    pub queued: str = ""
+    pub dictation: cutfac.desktop.Dictation = cutfac.desktop.Dictation {}
+    pub dictation_workspace: str = ""
+    pub dictation_item: str = ""
+    pub dictation_item_created: str = ""
+    pub dictation_handled: bool = false
+    pub dictation_last_status: str = ""
+    pub auto_correct: bool = false
+    pub sharing: cutfac.desktop.Sharing = cutfac.desktop.Sharing {}
+    pub share_errors: Option<bool> = .None
+    pub share_stats: Option<bool> = .None
+    pub privacy_loaded: bool = false
+    pub plan: cutfac.desktop.Plan = cutfac.desktop.Plan {}
+    pub plan_loaded: bool = false
+    pub license_input: str = ""
+    pub license_status: str = ""
+    pub renewal_url: str = ""
+    pub update: cutfac.desktop.UpdateState = cutfac.desktop.UpdateState {}
+    pub install_on_quit: bool = false
+    pub restart_requested: bool = false
+    pub feedback: StudioFeedback = StudioFeedback {}
+    jobs: PlatformJobs = PlatformJobs {}
+    correction: PlatformCorrection = PlatformCorrection {}
+}
+
+pub fn platform_attached(s: StudioState) -> bool {
+    !s.platform.profile.dir.is_empty()
+}
+
+pub fn platform_setup_current(s: StudioState) -> bool {
+    if s.platform.profile.workspace.is_empty() {
+        return false
+    }
+    let step = s.platform.profile.step.clone()
+    step == "empty"
+}
+
+pub fn platform_license_label(s: StudioState, code: str) -> str {
+    match code {
+        "granted" => tr(s.ko, "License active.", "라이선스가 활성화되었습니다.")
+        "unchanged" => tr(s.ko, "No change.", "변경 사항이 없습니다.")
+        "invalid" => tr(s.ko, "That license key is not valid.", "올바르지 않은 라이선스 키입니다.")
+        "ended" => tr(s.ko, "This license has ended.", "이 라이선스는 종료되었습니다.")
+        "full" => tr(s.ko, "This license cannot activate another Mac.", "이 라이선스로 다른 Mac을 활성화할 수 없습니다.")
+        "unavailable" => tr(s.ko, "License service unavailable. Try again later.", "라이선스 서비스를 사용할 수 없습니다. 나중에 다시 시도하세요.")
+        "deactivated" => tr(s.ko, "This Mac was deactivated.", "이 Mac의 활성화를 해제했습니다.")
+        "" => ""
+        _ => code.clone()
+    }
+}
+
+pub fn platform_update_label(s: StudioState) -> str {
+    let status = s.platform.update.status.clone()
+    let version = s.platform.update.version.clone()
+    match status {
+        "disabled" => tr(s.ko, "Updates are disabled in this build.", "이 빌드에서는 업데이트가 비활성화되어 있습니다.")
+        "checking" => tr(s.ko, "Checking for updates…", "업데이트를 확인하는 중…")
+        "current" => tr(s.ko, "Cutfac is up to date.", "Cutfac이 최신 버전입니다.")
+        "available" => if version.is_empty() {
+            tr(s.ko, "An update is available.", "업데이트가 있습니다.")
+        } else {
+            tr(s.ko, "Version $version is available.", "$version 버전을 사용할 수 있습니다.")
+        }
+        "ready" => if version.is_empty() {
+            tr(s.ko, "An update is ready to install.", "업데이트 설치 준비가 되었습니다.")
+        } else {
+            tr(s.ko, "Version $version is ready to install.", "$version 버전 설치 준비가 되었습니다.")
+        }
+        "expired" => tr(s.ko, "Update access for this license has ended.", "이 라이선스의 업데이트 기간이 끝났습니다.")
+        "failed" => tr(s.ko, "Update check failed.", "업데이트 확인에 실패했습니다.")
+        "installing" => tr(s.ko, "Installing the update…", "업데이트를 설치하는 중…")
+        _ => tr(s.ko, "No update check yet.", "아직 업데이트를 확인하지 않았습니다.")
+    }
+}
+
+pub fn platform_dictation_status(s: StudioState) -> str {
+    s.platform.dictation.status.clone()
+}
+
+pub fn platform_dictation_text(s: StudioState) -> str {
+    s.platform.dictation.text.clone()
+}
+
+priv fn platform_current_item_created(s: StudioState) -> str {
+    match s.selected_doc {
+        .Some(doc) => doc.created.clone()
+        .None => ""
+    }
+}
+
+pub fn platform_dictation_label(s: StudioState) -> str {
+    let status = platform_dictation_status(s)
+    match status {
+        "idle" => tr(s.ko, "Idle", "대기 중")
+        "requesting" => tr(s.ko, "Waiting for permission", "권한을 기다리는 중")
+        "recording" => tr(s.ko, "Listening", "듣는 중")
+        "transcribing" => tr(s.ko, "Transcribing", "받아쓰는 중")
+        "done" => tr(s.ko, "Done", "완료")
+        "denied" => tr(s.ko, "Permission denied", "권한 거부됨")
+        "unavailable" => tr(s.ko, "Unavailable", "사용할 수 없음")
+        "failed" => tr(s.ko, "Failed", "실패")
+        _ => status.clone()
+    }
+}
+
+pub fn platform_confirm_text(s: StudioState) -> str {
+    let key = s.platform.confirm.clone()
+    match key {
+        "activate" => tr(
+            s.ko,
+            "Send this license key to cutfac.com for activation?",
+            "활성화를 위해 이 라이선스 키를 cutfac.com에 보낼까요?",
+        )
+        "license_refresh" => tr(
+            s.ko,
+            "Refresh the license with cutfac.com?",
+            "cutfac.com에서 라이선스를 새로고침할까요?",
+        )
+        "license_deactivate" => tr(
+            s.ko,
+            "Deactivate this Mac's license? cutfac.com is asked to release this activation.",
+            "이 Mac의 라이선스 활성화를 해제할까요? cutfac.com에 해제를 요청합니다.",
+        )
+        "license_renewal" => tr(
+            s.ko,
+            "Ask cutfac.com for a renewal page link for this license?",
+            "이 라이선스의 갱신 페이지 링크를 cutfac.com에 요청할까요?",
+        )
+        "check_updates" => tr(
+            s.ko,
+            "Check cutfac.com for a newer version?",
+            "cutfac.com에서 새 버전을 확인할까요?",
+        )
+        "install_restart" => tr(
+            s.ko,
+            "Install the downloaded update and restart Cutfac now?",
+            "내려받은 업데이트를 설치하고 지금 Cutfac을 다시 시작할까요?",
+        )
+        "install_later" => tr(
+            s.ko,
+            "Install the downloaded update next time you quit Cutfac?",
+            "Cutfac을 종료할 때 내려받은 업데이트를 설치할까요?",
+        )
+        "correct" => tr(s.ko,
+            "Send just this transcript to ${s.platform.correction.agent} for proofreading? A correction replaces only the dictated words. You can undo it.",
+            "받아쓴 부분만 ${s.platform.correction.agent}에 보내 교정할까요? 해당 부분만 바뀌며 교정을 되돌릴 수 있습니다.",
+        )
+        "renew_id" => tr(
+            s.ko,
+            "Create a new installation ID? Your saved sharing choices stay the same. Unsaved changes will be discarded.",
+            "설치 ID를 새로 만들까요? 저장한 공유 설정은 그대로 유지되며, 저장하지 않은 변경 사항은 사라집니다.",
+        )
+        _ => "",
+    }
+}
+
+priv fn platform_sanitize_agent(agent: str) -> str {
+    if agent == "claude" || agent == "codex" || agent == "opencode" || agent == "antigravity" {
+        agent.clone()
+    } else {
+        "claude"
+    }
+}
+
+pub fn platform_apply_locale(mut s: StudioState) {
+    let locale = s.platform.profile.locale.clone()
+    if locale == "ko" {
+        s.ko = true
+    } else if locale == "en" {
+        s.ko = false
+    }
+}
+
+priv fn platform_save_profile(p: cutfac.desktop.Profile) -> bool needs { std.sys.Fs } {
+    let saved = try cutfac.desktop.save_profile(p)
+    saved.is_ok()
+}
+
+priv fn platform_fail(mut s: StudioState, err: cutfac.core.WorkspaceError) {
+    s.platform.error_text = describe_workspace_error(err)
+    s.platform.notice = ""
+}
+
+pub fn platform_clear_messages(mut s: StudioState) {
+    s.platform.error_text = ""
+    s.platform.notice = ""
+    s.platform.confirm = ""
+}
+
+priv fn platform_arm(mut s: StudioState, key: str) {
+    s.platform.confirm = key.clone()
+    s.platform.queued = ""
+    s.platform.error_text = ""
+    s.platform.notice = ""
+}
+
+priv fn platform_load_sharing(mut s: StudioState) needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    let sh = cutfac.desktop.sharing(s.platform.profile)
+    s.platform.sharing = move sh
+    s.platform.share_errors = s.platform.sharing.error_reports
+    s.platform.share_stats = s.platform.sharing.usage_stats
+    s.platform.privacy_loaded = true
+}
+
+priv fn platform_reload_library(mut s: StudioState) -> bool needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    if !platform_attached(s) {
+        s.platform.entries = []
+        s.platform.library_loaded = false
+        return false
+    }
+    s.platform.entries = cutfac.desktop.list_workspaces(s.platform.profile)
+    s.platform.library_loaded = true
+    true
+}
+
+/// Sync locale, dictation preference and shared flags from the profile the shell assigned.
+/// Never reads any real profile when `s.platform.profile.dir` is empty (default state, tests,
+/// unattached launch) and performs no desktop host calls, so this stays filesystem-only.
+/// Library entries and sharing controls load when the panel opens (an explicit action).
+pub fn load_platform(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs } {
+    let _ = ws
+    if !platform_attached(s) {
+        s.platform.entries = []
+        s.platform.library_loaded = false
+        return
+    }
+    platform_apply_locale(mut s)
+    s.platform.auto_correct = s.platform.profile.auto_correct
+}
+
+priv fn platform_dictation_owned(ws: cutfac.core.Workspace, s: StudioState) -> bool {
+    s.platform.open && s.platform.section == .Dictation && platform_attached(s) &&
+    s.workspace_root == ws.root && s.platform.dictation_workspace == ws.root &&
+    !s.platform.dictation_item.is_empty() && s.platform.dictation_item == s.selected_id() &&
+    s.selected_doc.is_some() && s.platform.dictation_item_created == platform_current_item_created(s)
+}
+
+priv fn platform_discard_dictation(mut s: StudioState) needs { cutfac.desktop.DesktopHost } {
+    platform_cancel_dictation(mut s)
+    s.platform.error_text = tr(
+        s.ko,
+        "The video changed. Dictation was cancelled and nothing was inserted.",
+        "영상이 바뀌어 받아쓰기를 취소했습니다. 초안은 변경되지 않았습니다.",
+    )
+    s.platform.notice = ""
+}
+
+/// Insert a finished transcript into the chat draft once, only for the item that was selected
+/// when recording started, and persist it through the guarded chat-draft path.
+priv fn platform_commit_dictation(ws: cutfac.core.Workspace, mut s: StudioState)
+    needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    if !platform_dictation_owned(ws, s) {
+        platform_discard_dictation(mut s)
+        return
+    }
+    let text = platform_dictation_text(s)
+    s.platform.dictation_handled = true
+    if text.trim().is_empty() {
+        s.platform.notice = tr(s.ko, "Dictation finished with no text.", "받아쓰기가 끝났지만 텍스트가 없습니다.")
+    } else if append_dictation(ws, mut s, text) {
+        s.platform.correction = PlatformCorrection {
+            workspace: ws.root.clone(), item: s.selected_id(), created: s.platform.dictation_item_created.clone(), draft: s.chat.draft.clone(),
+        }
+        s.platform.error_text = ""
+        s.platform.notice = tr(s.ko, "Dictation inserted into the chat draft and saved.", "받아쓴 내용을 채팅 초안에 넣고 저장했습니다.")
+    } else {
+        s.platform.notice = ""
+        let reason = s.chat.error.clone()
+        s.platform.error_text = tr(
+            s.ko,
+            "Dictation was not inserted. Keep a copy of the transcript before closing. $reason",
+            "받아쓴 내용을 넣지 못했습니다. 창을 닫기 전에 내용을 따로 보관하세요. $reason",
+        )
+    }
+}
+
+/// Route one desktop-panel message. Desktop calls are guarded by an attached profile; failures
+/// surface in the panel's visible error line. Release operations run only after `Confirm`.
+pub fn on_platform(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    move msg: PlatformMsg,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    if s.chat.draft_conflict && (msg is .SelectWorkspace(_) || msg is .CreateWorkspace ||
+        msg is .SetupFinish || msg is .SetupSkip) {
+        s.platform.error_text = tr(s.ko, "Resolve your unsaved chat draft before switching workspaces.", "작업공간을 바꾸기 전에 저장하지 않은 채팅 초안을 확인하세요.")
+        return
+    }
+    match move msg {
+        .Open => {
+            s.platform.open = true
+            s.platform.error_text = ""
+            s.platform.notice = ""
+            s.platform.confirm = ""
+            s.platform.queued = ""
+            if !platform_attached(s) {
+                return
+            }
+            let _ = platform_reload_library(mut s)
+            platform_load_sharing(mut s)
+        }
+        .Close => close_platform(mut s)
+        .Cancel => {
+            s.platform.confirm = ""
+            s.platform.queued = ""
+            s.platform.feedback.review = .None
+        }
+        .Confirm => {
+            if s.platform.confirm == "install_restart" || s.platform.confirm == "install_later" {
+                if s.platform.update.status == "ready" && platform_attached(s) {
+                    s.platform.install_on_quit = true
+                    s.platform.restart_requested = s.platform.confirm == "install_restart"
+                    s.platform.notice = tr(s.ko, "The update will install when Cutfac quits.", "Cutfac을 종료할 때 업데이트를 설치합니다.")
+                }
+                s.platform.confirm = ""
+            } else if !s.platform.confirm.is_empty() {
+                s.platform.queued = s.platform.confirm.clone()
+                s.platform.confirm = ""
+            }
+        }
+        .Section(ix) => {
+            let sec = PlatformSection.from_index(ix)
+            if sec == .Feedback {
+                if s.platform.section != .Feedback {
+                    platform_cancel_dictation(mut s)
+                    open_studio_feedback(mut s, "board", "")
+                }
+                return
+            }
+            s.platform.feedback = StudioFeedback {}
+            if sec != .Setup { s.platform.practice = PracticePicker {} }
+            if sec != .Dictation {
+                platform_cancel_dictation(mut s)
+            }
+            s.platform.section = sec
+            platform_clear_messages(mut s)
+            s.platform.queued = ""
+            if !platform_attached(s) {
+                return
+            }
+            match sec {
+                .Library => {
+                    let _ = platform_reload_library(mut s)
+                }
+                .Privacy => platform_load_sharing(mut s)
+                _ => ()
+            }
+        }
+        .RefreshLibrary => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            let _ = platform_reload_library(mut s)
+            s.platform.error_text = ""
+            s.platform.notice = tr(s.ko, "Library refreshed.", "라이브러리를 새로고침했습니다.")
+        }
+        .SelectWorkspace(ix) => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            if ix >= s.platform.entries.len() {
+                s.platform.error_text = tr(s.ko, "That workspace is no longer in the library.", "해당 작업공간이 더 이상 라이브러리에 없습니다.")
+                return
+            }
+            let entry = s.platform.entries[ix].clone()
+            let path = entry.path.clone()
+            if path.is_empty() || !path.starts_with("/") {
+                s.platform.error_text = tr(s.ko, "That library entry has no valid folder.", "이 라이브러리 항목에는 올바른 폴더가 없습니다.")
+                return
+            }
+            if path == s.workspace_root {
+                s.platform.notice = tr(s.ko, "That workspace is already open.", "이미 열려 있는 작업공간입니다.")
+                s.platform.error_text = ""
+                return
+            }
+            let switched: Option<cutfac.core.Workspace> = try {
+                .Some(cutfac.desktop.switch_workspace(mut s.platform.profile, path.clone())?)
+            } catch {
+                err => {
+                    platform_fail(mut s, err)
+                    .None
+                }
+            }
+            match switched {
+                .Some(w) => {
+                    // switch_workspace already saved the selection atomically.
+                    close_platform(mut s)
+                    s.platform.switch_to = w.root.clone()
+                }
+                .None => ()
+            }
+        }
+        .NewName(v) => {
+            s.platform.new_name = v
+            s.platform.error_text = ""
+        }
+        .NewAgent(v) => {
+            s.platform.new_agent = v
+        }
+        .CreateWorkspace => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            let name = s.platform.new_name.trim().clone()
+            if name.is_empty() {
+                s.platform.error_text = tr(s.ko, "Enter a workspace name first.", "먼저 작업공간 이름을 입력하세요.")
+                return
+            }
+            let agent = platform_sanitize_agent(s.platform.new_agent.clone())
+            let created: Option<cutfac.core.Workspace> = try {
+                .Some(cutfac.desktop.create_workspace(mut s.platform.profile, name.clone(), agent)?)
+            } catch {
+                err => {
+                    platform_fail(mut s, err)
+                    .None
+                }
+            }
+            match created {
+                .Some(w) => {
+                    close_platform(mut s)
+                    s.platform.new_name = ""
+                    s.platform.switch_to = w.root.clone()
+                }
+                .None => ()
+            }
+        }
+        .SetLocale(v) => {
+            if v != "ko" && v != "en" {
+                return
+            }
+            s.ko = v == "ko"
+            if !platform_attached(s) {
+                return
+            }
+            if s.platform.practice.open {
+                let ko = s.ko
+                practice_browse(mut s.platform.practice, ko)
+            }
+            s.platform.profile.locale = v
+            if platform_save_profile(s.platform.profile) {
+                s.platform.error_text = ""
+                s.platform.notice = ""
+            } else {
+                s.platform.error_text = tr(s.ko, "Could not save the language choice.", "언어 선택을 저장하지 못했습니다.")
+            }
+        }
+        .ToggleAutoCorrect => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            s.platform.profile.auto_correct = !s.platform.profile.auto_correct
+            s.platform.auto_correct = s.platform.profile.auto_correct
+            if platform_save_profile(s.platform.profile) {
+                s.platform.error_text = ""
+            } else {
+                s.platform.error_text = tr(s.ko, "Could not save the dictation preference.", "받아쓰기 설정을 저장하지 못했습니다.")
+            }
+        }
+        .Practice(action) => {
+            if s.platform.open && s.platform.section == .Setup && platform_attached(s) {
+                platform_clear_messages(mut s)
+                let ko = s.ko
+                on_practice(mut s.platform.practice, ko, move action)
+            }
+        }
+        .SetupSkip => platform_finish_setup(mut s, true)
+        .SetupFinish => platform_finish_setup(mut s, false)
+        .DictationStart => platform_start_dictation(mut s),
+        .DictationStop => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            cutfac.desktop.stop_dictation(mut s.platform.dictation)
+        }
+        .DictationCancel => platform_cancel_dictation(mut s),
+        .CorrectDictation => {
+            if platform_dictation_owned(ws, s) && platform_can_correct(s) {
+                s.platform.correction.agent = s.chat.agent.clone()
+                platform_arm(mut s, "correct")
+            }
+        }
+        .UndoCorrection => platform_undo_correction(ws, mut s)
+        .DictationInsert => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            let status = platform_dictation_status(s)
+            if status != "done" {
+                s.platform.notice = tr(s.ko, "No finished dictation to insert.", "넣을 완료된 받아쓰기가 없습니다.")
+                return
+            }
+            if s.platform.dictation_handled {
+                s.platform.notice = tr(s.ko, "This dictation was already inserted.", "이미 초안에 넣은 받아쓰기입니다.")
+                return
+            }
+            platform_commit_dictation(ws, mut s)
+        }
+        .ShareErrors(share) => {
+            if !platform_attached(s) || !s.platform.sharing.available {
+                return
+            }
+            s.platform.share_errors = .Some(share)
+            s.platform.error_text = ""
+            s.platform.notice = ""
+        }
+        .ShareStats(share) => {
+            if !platform_attached(s) || !s.platform.sharing.available {
+                return
+            }
+            s.platform.share_stats = .Some(share)
+            s.platform.error_text = ""
+            s.platform.notice = ""
+        }
+        .SaveSharing => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            if !s.platform.sharing.available {
+                s.platform.error_text = tr(s.ko, "Sharing controls are unavailable in this build.", "이 빌드에서는 공유 설정을 사용할 수 없습니다.")
+                return
+            }
+            // Do not re-assert a stale decision for the other purpose.
+            let errors: Option<bool> = if s.platform.share_errors != s.platform.sharing.error_reports {
+                s.platform.share_errors
+            } else { .None }
+            let stats: Option<bool> = if s.platform.share_stats != s.platform.sharing.usage_stats {
+                s.platform.share_stats
+            } else { .None }
+            let saved = try {
+                cutfac.desktop.save_sharing(s.platform.profile, errors, stats, false)?
+                true
+            } catch {
+                err => {
+                    platform_fail(mut s, err)
+                    false
+                }
+            }
+            if saved {
+                platform_load_sharing(mut s)
+                s.platform.error_text = ""
+                s.platform.notice = tr(s.ko, "Sharing choices saved.", "공유 설정을 저장했습니다.")
+            }
+        }
+        .RenewInstallId => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            if !s.platform.sharing.available {
+                s.platform.confirm = ""
+                s.platform.error_text = tr(s.ko, "Sharing controls are unavailable in this build.", "이 빌드에서는 공유 설정을 사용할 수 없습니다.")
+                return
+            }
+            platform_arm(mut s, "renew_id")
+        }
+        .RefreshPlan => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            let plan = cutfac.desktop.plan_status()
+            s.platform.plan = move plan
+            s.platform.plan_loaded = true
+            s.platform.error_text = ""
+            s.platform.notice = ""
+        }
+        .LicenseInput(v) => {
+            s.platform.license_input = v
+            s.platform.error_text = ""
+            if s.platform.confirm == "activate" {
+                s.platform.confirm = ""
+            }
+            if s.platform.queued == "activate" { s.platform.queued = "" }
+        }
+        .LicenseActivate => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            if s.platform.license_input.trim().is_empty() {
+                s.platform.confirm = ""
+                s.platform.error_text = tr(s.ko, "Enter a license key first.", "먼저 라이선스 키를 입력하세요.")
+                return
+            }
+            platform_arm(mut s, "activate")
+        }
+        .LicenseRefresh => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            platform_arm(mut s, "license_refresh")
+        }
+        .LicenseDeactivate => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            platform_arm(mut s, "license_deactivate")
+        }
+        .LicenseRenewal => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            platform_arm(mut s, "license_renewal")
+        }
+        .CheckUpdates => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            if s.platform.update.status != "ready" && s.platform.jobs.update_serial == 0 {
+                platform_arm(mut s, "check_updates")
+            }
+        }
+        .InstallUpdate(restart) => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            if s.platform.update.status != "ready" {
+                s.platform.confirm = ""
+                s.platform.error_text = tr(s.ko, "No downloaded update is ready to install.", "설치할 준비가 된 업데이트가 없습니다.")
+                return
+            }
+            if restart {
+                platform_arm(mut s, "install_restart")
+            } else {
+                platform_arm(mut s, "install_later")
+            }
+        }
+        .FeedbackMessage(text) => {
+            if platform_edit_feedback(mut s) { s.platform.feedback.message = text }
+        }
+        .FeedbackEmail(text) => {
+            if platform_edit_feedback(mut s) { s.platform.feedback.email = text }
+        }
+        .FeedbackLogs => platform_feedback_logs(mut s)
+        .ReviewFeedback => platform_review_feedback(mut s)
+        .RefreshProfile => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            let dir = s.platform.profile.dir.clone()
+            let reloaded: Option<cutfac.desktop.Profile> = try {
+                .Some(cutfac.desktop.load_profile(dir)?)
+            } catch {
+                err => {
+                    platform_fail(mut s, err)
+                    .None
+                }
+            }
+            match reloaded {
+                .Some(p) => {
+                    s.platform.profile = move p
+                    platform_apply_locale(mut s)
+                    s.platform.auto_correct = s.platform.profile.auto_correct
+                    let _ = platform_reload_library(mut s)
+                    platform_load_sharing(mut s)
+                    s.platform.error_text = ""
+                    s.platform.notice = tr(s.ko, "Desktop profile reloaded.", "데스크톱 프로필을 다시 불러왔습니다.")
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn platform_renew_id(mut s: StudioState) needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    // Only rotate the identifier. The store preserves current choices under its lock.
+    try {
+        cutfac.desktop.save_sharing(s.platform.profile, .None, .None, true)?
+    } catch {
+        err => { platform_fail(mut s, err); return }
+    }
+    platform_load_sharing(mut s)
+    s.platform.error_text = ""
+    s.platform.notice = tr(s.ko, "Installation ID renewed.", "설치 ID를 새로 만들었습니다.")
+}
+
+priv fn platform_finish_setup(mut s: StudioState, skip: bool) needs { std.sys.Fs, std.sys.Clock, cutfac.desktop.DesktopHost } {
+    if !platform_attached(s) {
+        s.platform.error_text = tr(s.ko, "Open Cutfac from the desktop app to finish setup.", "설정을 마치려면 데스크톱 앱에서 Cutfac을 여세요.")
+        return
+    }
+    let finished: Option<cutfac.core.Workspace> = try {
+        if !skip && cutfac.desktop.privacy_available() {
+            platform_save_setup_sharing(s.platform.profile)?
+        }
+        .Some(cutfac.desktop.finish_setup(mut s.platform.profile, skip)?)
+    } catch {
+        err => {
+            platform_fail(mut s, err)
+            .None
+        }
+    }
+    match finished {
+        .Some(w) => {
+            close_platform(mut s)
+            s.platform.switch_to = w.root.clone()
+        }
+        .None => ()
+    }
+}
+
+priv fn platform_start_dictation(mut s: StudioState) needs { std.sys.Clock, cutfac.desktop.DesktopHost } {
+    if !platform_attached(s) {
+        s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+        return
+    }
+    let status = platform_dictation_status(s)
+    if status == "requesting" || status == "recording" || status == "transcribing" {
+        return
+    }
+    let target = s.selected_id()
+    if !s.platform.open || s.platform.section != .Dictation || target.is_empty() || s.selected_doc.is_none() {
+        s.platform.error_text = tr(s.ko, "Select a video before starting dictation.", "받아쓰기를 시작하기 전에 영상을 선택하세요.")
+        return
+    }
+    let locale = if s.platform.profile.locale == "ko" { "ko" } else { "en" }
+    let now_ms = std.sys.Clock.now() / 1000000u64
+    s.playing = false
+    s.platform.correction = PlatformCorrection {}
+    s.platform.dictation_workspace = s.workspace_root.clone()
+    s.platform.dictation_item = target
+    s.platform.dictation_item_created = platform_current_item_created(s)
+    s.platform.dictation_handled = false
+    s.platform.dictation_last_status = ""
+    s.platform.error_text = ""
+    s.platform.notice = ""
+    cutfac.desktop.start_dictation(mut s.platform.dictation, locale, now_ms)
+}
+
+priv fn platform_cancel_dictation(mut s: StudioState) needs { cutfac.desktop.DesktopHost } {
+    if s.platform.dictation.status != "idle" {
+        cutfac.desktop.cancel_dictation(mut s.platform.dictation)
+    }
+    s.platform.dictation_handled = false
+    if s.platform.correction.edit.after.is_empty() { s.platform.correction = PlatformCorrection {} }
+    if s.platform.confirm == "correct" || s.platform.queued == "correct" {
+        s.platform.confirm = ""
+        s.platform.queued = ""
+    }
+    s.platform.dictation_workspace = ""
+    s.platform.dictation_item = ""
+    s.platform.dictation_item_created = ""
+    s.platform.dictation_last_status = s.platform.dictation.status.clone()
+}
+
+/// Cancel stale capture before polling: polling a pending session may advance its permission flow.
+/// Only an explicit Start can create a session; no transcript is sent to an agent.
+pub fn pump_platform(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    if s.platform.dictation.status != "idle" && !platform_dictation_owned(ws, s) {
+        platform_discard_dictation(mut s)
+        return true
+    }
+    if !s.platform.open || !platform_attached(s) {
+        return false
+    }
+    if s.platform.practice.pending {
+        if s.platform.section != .Setup || s.workspace_root != ws.root || !s.platform.switch_to.is_empty() {
+            s.platform.practice = PracticePicker {}
+        } else if s.chat.draft_conflict {
+            s.platform.practice.pending = false
+            s.platform.error_text = tr(s.ko, "Resolve your unsaved chat draft before creating a copy.", "복사본을 만들기 전에 저장하지 않은 채팅 초안을 확인하세요.")
+        } else {
+            practice_panel_copy(ws, mut s)
+        }
+        return true
+    }
+    let redraw = false
+    if s.platform.queued == "renew_id" {
+        s.platform.queued = ""
+        platform_renew_id(mut s)
+        redraw = true
+    }
+    let status = platform_dictation_status(s)
+    let active = status == "requesting" || status == "recording" || status == "transcribing"
+    if active {
+        let now_ms = std.sys.Clock.now() / 1000000u64
+        if cutfac.desktop.poll_dictation(mut s.platform.dictation, now_ms) {
+            redraw = true
+        }
+    }
+    let now_status = platform_dictation_status(s)
+    if now_status != s.platform.dictation_last_status {
+        s.platform.dictation_last_status = now_status.clone()
+        redraw = true
+        match now_status {
+            "denied" => {
+                s.platform.error_text = tr(s.ko, "Microphone or speech permission was denied. No audio was kept.", "마이크 또는 음성 인식 권한이 거부되었습니다. 오디오는 보관되지 않았습니다.")
+            }
+            "unavailable" => {
+                s.platform.error_text = if s.platform.dictation.reason == "missing_assets" {
+                    tr(s.ko, "Install the on-device dictation language in System Settings, then try again.", "시스템 설정에서 기기 내 받아쓰기 언어를 설치한 뒤 다시 시도하세요.")
+                } else {
+                    tr(s.ko, "Dictation is not available on this Mac.", "이 Mac에서는 받아쓰기를 사용할 수 없습니다.")
+                }
+            }
+            "failed" => {
+                s.platform.error_text = tr(s.ko, "Dictation failed. Nothing was inserted.", "받아쓰기에 실패했습니다. 아무것도 넣지 않았습니다.")
+            }
+            "done" => {
+                if !s.platform.dictation_handled {
+                    platform_commit_dictation(ws, mut s)
+                }
+            }
+            _ => ()
+        }
+    }
+    redraw
+}
+
+/// Cancel any pending dictation and close the desktop panel. Called on Close, quit, navigation
+/// and workspace switch. Cancelling resets the dictation state so a finished transcript can
+/// never be inserted into another item after the panel reopens.
+pub fn close_platform(mut s: StudioState) needs { cutfac.desktop.DesktopHost } {
+    platform_cancel_dictation(mut s)
+    s.platform.practice = PracticePicker {}
+    s.platform.feedback = StudioFeedback {}
+    if s.platform.section == .Feedback { s.platform.section = .Library }
+    s.platform.open = false
+    platform_clear_messages(mut s)
+    s.platform.queued = ""
+    s.platform.license_input = ""
+    s.platform.renewal_url = ""
+}

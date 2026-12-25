@@ -1,0 +1,418 @@
+namespace cutfac.core
+
+// Thin bridge for `scene3d` layer panels.
+//
+// The 3D geometry/rendering backend lives in the external `spatial_*.blood`
+// modules: `validate_spatial_panel`, `render_spatial_panel`,
+// `prepare_spatial_panel`, and `render_prepared_spatial_panel`. This file owns
+// only the panel-timeline bridge: item-id and path guards, bounded resource
+// checks, layer motion timing (progress + elapsed seconds), selected-range
+// intersection with tpad cloning, PAM frame output, temp registration, and
+// FFmpeg image2 input wiring.
+//
+// Spatial panel pixels are straight (unpremultiplied) RGBA8 in row-major order,
+// exactly width * height * 4 bytes.
+
+priv const S3D_MAX_SIDE: u64 = 4096
+priv const S3D_MAX_PIXELS: u64 = 4_194_304
+priv const S3D_MAX_ANIMATED_FRAMES: u64 = 3600
+priv const S3D_MAX_TIMELINE: u64 = 432_000
+priv const S3D_MAX_SCRATCH_BYTES: u64 = 1_073_741_824
+
+@derive(Copy, Eq)
+priv enum S3dEasing {
+    Linear
+    EaseIn
+    EaseOut
+    EaseInOut
+    Spring
+}
+
+@derive(Copy)
+priv struct S3dTiming {
+    origin: f64 = 0.0
+    steps: f64 = 1.0
+    easing: S3dEasing = .Linear
+}
+
+priv fn s3d_bad(message: str) -> MediaError {
+    MediaError.ParseFailed { message: message.clone() }
+}
+
+priv fn s3d_error(message: str) -> MediaError {
+    MediaError.CommandFailed { tool: "scene3d", message: message.clone() }
+}
+
+priv fn s3d_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn s3d_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn s3d_field_present(obj: view std.json.Value, key: str) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        return !v.is_null()
+    }
+    false
+}
+
+// ---- Timing ---------------------------------------------------------------
+
+priv fn s3d_parse_easing(layer: view std.json.Value) -> S3dEasing fails { MediaError } {
+    if layer.get_view("easing") is .Some(ev) {
+        let .Some(raw) = ev.as_str() else {
+            fail s3d_bad("scene3d easing must be a string")
+        }
+        let s = raw
+        if s == "linear" { return .Linear }
+        if s == "easeIn" { return .EaseIn }
+        if s == "easeOut" { return .EaseOut }
+        if s == "easeInOut" { return .EaseInOut }
+        if s == "spring" { return .Spring }
+        fail s3d_bad("Unsupported scene3d easing '$s'")
+    }
+    .Linear
+}
+
+/// Parse layer motion placement exactly like the pre-port compositor:
+/// origin = motion.from ?? from ?? 0, finish = motion.until ?? until ?? frames,
+/// steps = max(1, finish - origin - 1).
+priv fn s3d_parse_timing(layer: view std.json.Value, frames: u64) -> S3dTiming fails { MediaError } {
+    let from = fm_get_u64(layer, "from") ?? 0
+    let until = fm_get_u64(layer, "until") ?? frames
+    if from >= until || until > frames { fail s3d_bad("Invalid layer visibility range") }
+    let origin = from.to_f64()
+    let finish = until.to_f64()
+    if layer.get_view("motion") is .Some(mv) {
+        let .Some(start) = fm_get_i64(mv, "from") else {
+            fail s3d_bad("Layer motion requires an integer from")
+        }
+        let .Some(end) = fm_get_u64(mv, "until") else {
+            fail s3d_bad("Layer motion requires an integer until")
+        }
+        if start < -10_368_000 || end > 10_368_000 || start >= end.to_i64() {
+            fail s3d_bad("Invalid layer motion window")
+        }
+        origin = start.to_f64()
+        finish = end.to_f64()
+    }
+    let steps = std.f64.max(1.0, finish - origin - 1.0)
+    S3dTiming { origin, steps, easing: s3d_parse_easing(layer)? }
+}
+
+priv fn s3d_ease(kind: S3dEasing, t: f64) -> f64 {
+    let x = std.f64.clamp(t, 0.0, 1.0)
+    match kind {
+        .Linear => x
+        .EaseIn => x * x
+        .EaseOut => x * (2.0 - x)
+        .EaseInOut => x * x * (3.0 - 2.0 * x)
+        .Spring => {
+            if x <= 0.0 || x >= 1.0 {
+                x
+            } else {
+                1.0 - std.f64.exp(-7.0 * x) * (std.f64.cos(9.0 * x) + (7.0 / 9.0) * std.f64.sin(9.0 * x))
+            }
+        }
+    }
+}
+
+/// Eased layer motion position at a zero-based timeline frame.
+priv fn s3d_progress_at(timing: S3dTiming, frame: u64) -> f64 {
+    let raw = (frame.to_f64() - timing.origin) / timing.steps
+    s3d_ease(timing.easing, raw)
+}
+
+/// Seconds elapsed from the layer's motion origin at `rate` num/den.
+priv fn s3d_elapsed_at(timing: S3dTiming, frame: u64, rate_num: u64, rate_den: u64) -> f64 {
+    (frame.to_f64() - timing.origin) * rate_den.to_f64() / rate_num.to_f64()
+}
+
+// ---- Layer introspection for the panel bridge -----------------------------
+
+priv fn s3d_panel_size(layer: view std.json.Value) -> (u64, u64) fails { MediaError } {
+    if !layer.is_object() {
+        fail s3d_bad("scene3d layer must be a JSON object")
+    }
+    let .Some(wv) = layer.get_view("width") else {
+        fail s3d_bad("scene3d layer is missing width")
+    }
+    let .Some(hv) = layer.get_view("height") else {
+        fail s3d_bad("scene3d layer is missing height")
+    }
+    let .Some(width) = wv.as_u64() else {
+        fail s3d_bad("scene3d layer width must be an integer")
+    }
+    let .Some(height) = hv.as_u64() else {
+        fail s3d_bad("scene3d layer height must be an integer")
+    }
+    if width == 0 || height == 0 || width > S3D_MAX_SIDE || height > S3D_MAX_SIDE {
+        fail s3d_error("scene3d panel dimensions are out of bounds")
+    }
+    if width * height > S3D_MAX_PIXELS {
+        fail s3d_error("scene3d panel exceeds the CPU renderer pixel budget")
+    }
+    (width, height)
+}
+
+priv fn s3d_object_has_3d_animation(obj: view std.json.Value) -> bool {
+    if !obj.is_object() {
+        return false
+    }
+    // Models may animate clips against elapsed time; render every frame.
+    if obj.get_view("kind") is .Some(kv) {
+        if kv.as_str() is .Some(kind) {
+            if kind == "glb" {
+                return true
+            }
+        }
+    }
+    s3d_field_present(obj, "toPosition") ||
+    s3d_field_present(obj, "toRotation") ||
+    s3d_field_present(obj, "toScale")
+}
+
+/// Whether any 3D camera/object motion exists in this layer. 2D placement
+/// motion (`toX`/`toY`/layer rotation/etc.) is the layer builder's business and
+/// does not require a new 3D panel frame.
+priv fn s3d_layer_animated(layer: view std.json.Value) -> bool {
+    if layer.get_view("camera") is .Some(cam) {
+        if cam.is_object() {
+            if s3d_field_present(cam, "toPosition") ||
+               s3d_field_present(cam, "toTarget") ||
+               s3d_field_present(cam, "toOrbit") {
+                return true
+            }
+        }
+    }
+    if layer.get_view("objects") is .Some(objs) {
+        if objs.is_array() {
+            let i: u64 = 0
+            while i < objs.len() {
+                if objs.at_view(i) is .Some(obj) {
+                    if s3d_object_has_3d_animation(obj) {
+                        return true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+// ---- PAM / FFmpeg wiring --------------------------------------------------
+
+priv fn s3d_parse_rate(rate: str) -> Option<(u64, u64)> {
+    let s = rate.trim()
+    if s.is_empty() { return .None }
+    let parts = s.split("/")
+    if parts.len() == 2 {
+        let a = try { std.num.parse_u64(parts[0].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let b = try { std.num.parse_u64(parts[1].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if a == 0 || b == 0 { return .None }
+        return .Some((a, b))
+    }
+    if parts.len() == 1 {
+        let a = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if a == 0 { return .None }
+        return .Some((a, 1))
+    }
+    .None
+}
+
+priv fn s3d_pam_bytes(width: u64, height: u64, pixels: Vec<u8>) -> Vec<u8> {
+    let header = "P7\nWIDTH $width\nHEIGHT $height\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+    let bytes = std.bytes.of_str(header)
+    bytes.push_bytes(pixels.view_of())
+    bytes
+}
+
+priv fn s3d_escape_percent(path: str) -> str {
+    path.replace("%", "%%")
+}
+
+priv fn s3d_pad6(n: u64) -> str {
+    let text = "000000$n"
+    text[text.len() - 6..text.len()].clone()
+}
+
+/// Render a `scene3d` layer's panel timeline into straight-alpha PAM frames and
+/// register the image sequence as an FFmpeg input on `graph`. Returns the
+/// unbracketed input label (for example `3:v`) that the caller uses as `[3:v]`.
+pub fn render_scene_panel(
+    ws: Workspace,
+    layer: std.json.Value,
+    frames: u64,
+    rate: str,
+    mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    if frames == 0 || frames > S3D_MAX_TIMELINE {
+        fail s3d_bad("scene3d timeline must contain 1 to $S3D_MAX_TIMELINE frames")
+    }
+    let .Some((rate_num, rate_den)) = s3d_parse_rate(rate) else {
+        fail s3d_bad("Invalid rate '$rate'; expected num/den")
+    }
+    if rate_den > 1001 || rate_num > 120_000 || rate_num < rate_den || rate_num > 120 * rate_den {
+        fail s3d_bad("scene3d frame rate is out of range")
+    }
+
+    // Complete layer JSON is handed to the external spatial backend untouched.
+    let layer_json = std.json.Value.encode(layer)
+    let item_id = graph.item_id.clone()
+    if !film_item_ok(item_id) {
+        fail WorkspaceError.PathEscape { path: item_id.clone() }
+    }
+    let items_dir = ws.config.paths.items
+    let _ = ws.checked_path("$items_dir/$item_id")?
+    validate_spatial_panel(layer_json)?
+
+    let (width, height) = s3d_panel_size(layer)?
+    let frame_bytes = width * height * 4
+    let timing = s3d_parse_timing(layer, frames)?
+
+    // Requested scene-local render intersection; 0/0 means the full scene.
+    let req_start_raw = graph.scene_from
+    let req_start = s3d_min_u64(req_start_raw, frames)
+    let req_end_raw = if graph.scene_until == 0 { frames } else { graph.scene_until }
+    let req_end = s3d_min_u64(req_end_raw, frames)
+
+    // Visible frames of this layer, intersected with the requested range.
+    let layer_from = fm_get_u64(layer, "from") ?? 0
+    let layer_until = fm_get_u64(layer, "until") ?? frames
+    let vis_start = s3d_max_u64(req_start, layer_from)
+    let vis_end = s3d_min_u64(req_end, layer_until)
+    let intersects = req_start < req_end && layer_from < layer_until && vis_start < vis_end
+    let visible_count = if intersects { vis_end - vis_start } else { 0 }
+    let animated = s3d_layer_animated(layer) && intersects
+
+    if animated && visible_count > S3D_MAX_ANIMATED_FRAMES {
+        fail s3d_error("Animated scene3d layer exceeds the frame budget")
+    }
+    let files: u64 = if animated { visible_count } else { 1 }
+    lr_reserve(ws, graph, files * (frame_bytes + 128))?
+    let mark = lr_mark(graph)
+    errdefer lr_rollback(ws, mut graph, mark)
+
+    // Unique Workspace-relative stem per render inputs, position and process.
+    let (pid, nonce) = std.sys.Fs.temp_seed("scene3d")
+    let stem_tag = fnv1a("${graph.temp_prefix}|${graph.inputs}|$pid|$nonce")
+    let prefix = if graph.temp_prefix.is_empty() { ".cutfac/scene3d" } else { graph.temp_prefix.clone() }
+    let _ = ws.checked_path(prefix)?
+    let dir = std.path.parent(prefix) ?? ""
+    let stem_rel = if dir.is_empty() { "scene3d-$stem_tag" } else { "$dir/scene3d-$stem_tag" }
+    // Preflight the PAM output path through the workspace guard before any
+    // expensive spatial preparation/rendering runs.
+    let _ = ws.checked_path("$stem_rel.pam")?
+    let input_index = graph.inputs
+    let label = "$input_index:v"
+
+    let need_pad = animated && (vis_start > 0 || vis_end < frames)
+
+    if !animated {
+        // Static layers loop one rendered PAM over the full scene timeline. A layer
+        // with no visible intersection uses a transparent bounded PAM and skips the
+        // spatial backend entirely.
+        let pixels = if intersects {
+            let progress = s3d_progress_at(timing, vis_start)
+            let elapsed = s3d_elapsed_at(timing, vis_start, rate_num, rate_den)
+            render_spatial_panel(ws, item_id, layer_json, progress, elapsed)?
+        } else {
+            Vec.filled(frame_bytes, 0u8)
+        }
+        if pixels.len() != frame_bytes {
+            fail s3d_error("spatial renderer returned an unexpected pixel buffer size")
+        }
+        let pam = s3d_pam_bytes(width, height, pixels)
+        let rel = "$stem_rel.pam"
+        if ws.exists(rel)? { fail s3d_error("Panel scratch file already exists") }
+        ws.write_bytes(rel, pam)?
+        graph.temps.push(rel.clone())
+        let full = ws.checked_path(rel)?
+        // (frames - 0.5) / fps keeps exactly `frames` image2 frames without
+        // materializing duplicate static PAM files.
+        let duration = (frames.to_f64() - 0.5) * rate_den.to_f64() / rate_num.to_f64()
+        graph.args.push("-protocol_whitelist")
+        graph.args.push("file")
+        graph.args.push("-format_whitelist")
+        graph.args.push("image2")
+        graph.args.push("-f")
+        graph.args.push("image2")
+        graph.args.push("-pattern_type")
+        graph.args.push("none")
+        graph.args.push("-loop")
+        graph.args.push("1")
+        graph.args.push("-framerate")
+        graph.args.push(rate.clone())
+        graph.args.push("-t")
+        graph.args.push(std.text.fmt_f64_fixed(duration, 9))
+        graph.args.push("-threads")
+        graph.args.push("1")
+        graph.args.push("-vcodec")
+        graph.args.push("pam")
+        graph.args.push("-i")
+        graph.args.push(full)
+        graph.inputs = input_index + 1
+        return label
+    }
+
+    // Animated panels always bind their assets exactly once, even when a
+    // range selects just one sample late in a long animation.
+    let panel = prepare_spatial_panel(ws, item_id, layer_json)?
+    let j: u64 = 0
+    while j < visible_count {
+        let abs_frame = vis_start + j
+        let progress = s3d_progress_at(timing, abs_frame)
+        let elapsed = s3d_elapsed_at(timing, abs_frame, rate_num, rate_den)
+        let pixels = render_prepared_spatial_panel(panel, progress, elapsed)?
+        if pixels.len() != frame_bytes {
+            fail s3d_error("spatial renderer returned an unexpected pixel buffer size")
+        }
+        let pam = s3d_pam_bytes(width, height, pixels)
+        let rel = "${stem_rel}-sel-${s3d_pad6(j)}.pam"
+        if ws.exists(rel)? { fail s3d_error("Panel scratch file already exists") }
+        ws.write_bytes(rel, pam)?
+        graph.temps.push(rel)
+        j += 1
+    }
+    let full0 = ws.checked_path("${stem_rel}-sel-000000.pam")?
+    let suffix = "-sel-000000.pam"
+    if full0.len() <= suffix.len() {
+        fail s3d_error("scene3d temp path is unexpectedly short")
+    }
+    let base_full = full0[0..full0.len() - suffix.len()].clone()
+    let pattern = "${s3d_escape_percent(base_full)}-sel-%06d.pam"
+    graph.args.push("-protocol_whitelist")
+    graph.args.push("file")
+    graph.args.push("-format_whitelist")
+    graph.args.push("image2")
+    graph.args.push("-f")
+    graph.args.push("image2")
+    graph.args.push("-pattern_type")
+    graph.args.push("sequence")
+    graph.args.push("-framerate")
+    graph.args.push(rate.clone())
+    graph.args.push("-start_number")
+    graph.args.push("0")
+    graph.args.push("-threads")
+    graph.args.push("1")
+    graph.args.push("-vcodec")
+    graph.args.push("pam")
+    graph.args.push("-i")
+    graph.args.push(pattern)
+
+    // Pad outside the evaluated span by cloning the edge frames so layer_render
+    // still sees a full scene-length stream at absolute frame positions.
+    if need_pad {
+        let out_label = "s3dp_$stem_tag"
+        let stop_count = frames - vis_end
+        let fragment = "[${label}]tpad=start_mode=clone:start=${vis_start}:stop_mode=clone:stop=${stop_count}[${out_label}]"
+        graph.filters.push(fragment)
+        graph.inputs = input_index + 1
+        return out_label
+    }
+    graph.inputs = input_index + 1
+    label
+}

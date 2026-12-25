@@ -1,0 +1,423 @@
+namespace cutfac.desktop
+
+/// The plan now: the open-source CLI with no limit, the paid desktop app, or
+/// the free desktop version with its count of videos used on this Mac.
+@derive(Eq, Show, std.Json)
+pub struct Plan {
+    pub edition: str = "open-source"
+    pub paid: bool = false
+    pub used: u64 = 0
+    pub limit: u64 = 0
+}
+
+/// The desktop app's data folder may be absent for the open-source CLI.
+/// Desktop edits unlock the paid plan only with a key and its signed grant.
+/// An app bundle must have a validated nonzero release time before any paid
+/// status is accepted, so a failed release gate cannot zero the updates cutoff.
+pub fn plan_status() -> Plan
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, LicenseKit, QuotaKit } {
+    let dir = desktop_data()
+    if dir.is_empty() { return quota_open_plan() }
+    let now = quota_now_ms()
+    let release = released_at()
+    let app_bundle = is_app_bundle()
+    let lock = try {
+        lock_records(dir)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return quota_fail_closed_plan()
+    }
+    defer unlock_records(move lock)
+    let settings_res = try {
+        settings_text(dir)?
+    }
+    let settings_ok = settings_res.is_ok()
+    let raw_settings = settings_res.ok() ?? ""
+    let paid = if settings_ok {
+        quota_paid_decision(raw_settings, now, release, app_bundle)
+    } else {
+        false
+    }
+    let kept = quota_keychain_read()
+    let (plan, copy_update) = quota_status_locked(dir, paid, settings_ok, kept)
+    if copy_update is .Some(lines) {
+        quota_keychain_write(lines)
+    }
+    plan
+}
+
+/// The plan as `/api/plan` sends it, omitting a count where there is none.
+pub fn plan_json() -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, LicenseKit, QuotaKit } {
+    quota_plan_json(plan_status())
+}
+
+/// Create a regular item. Practice copies require create_practice_item so
+/// only a successful installation can earn the first-sample exemption.
+pub fn create_counted_item(
+    ws: cutfac.core.Workspace,
+    title: str,
+    format: str,
+    hook: str,
+    notes: str,
+    sample: bool,
+) -> (str, cutfac.core.ItemDoc)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, LicenseKit, QuotaKit }
+    fails { cutfac.core.WorkspaceError } {
+    create_counted_item_full(ws, title, format, hook, notes, "", "", sample)?
+}
+
+/// The counted wrapper for explicit item ids and format inputs. Identity is
+/// validated before any reservation or workspace mutation; a pending count
+/// reservation is written before core creation and finalized after it.
+pub fn create_counted_item_full(
+    ws: cutfac.core.Workspace,
+    title: str,
+    format: str,
+    hook: str,
+    notes: str,
+    explicit_id: str,
+    inputs_json: str,
+    sample: bool,
+) -> (str, cutfac.core.ItemDoc)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, LicenseKit, QuotaKit }
+    fails { cutfac.core.WorkspaceError } {
+    quota_require_regular_item(sample)?
+    let dir = desktop_data()
+    if dir.is_empty() {
+        return cutfac.core.create_item_full(
+            ws, title, format, hook, notes, explicit_id, inputs_json
+        )?
+    }
+    quota_validate_create(title, format, explicit_id)?
+    quota_validate_inputs(inputs_json)?
+    let lock = lock_records(dir)?
+    defer unlock_records(move lock)
+    let settings = settings_text(dir)?
+    let now = quota_now_ms()
+    let release = released_at()
+    let paid = quota_paid_decision(settings, now, release, is_app_bundle())
+    let kept = quota_keychain_read()
+    let reconciled = quota_reconcile_update(dir, kept)
+    if reconciled is .Some(lines) {
+        quota_keychain_write(lines)
+    }
+    let item = QuotaItem {
+        title: title.clone(),
+        format: format.clone(),
+        hook: hook.clone(),
+        notes: notes.clone(),
+        explicit_id: explicit_id.clone(),
+        inputs_json: inputs_json.clone(),
+    }
+    let (id, doc, copy_update) = quota_create_locked(ws, item, sample, dir, paid, kept)?
+    if copy_update is .Some(lines) {
+        quota_keychain_write(lines)
+    }
+    (id, doc)
+}
+
+/// Count work on a video before editing, rendering, or making a version.
+/// A scene counts as the video it belongs to, an already counted video is free,
+/// and an uncounted item past the free limit is refused.
+pub fn work_on(
+    ws: cutfac.core.Workspace,
+    id: str,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, LicenseKit, QuotaKit }
+    fails { cutfac.core.WorkspaceError } {
+    let dir = desktop_data()
+    if dir.is_empty() { return }
+    let owner = plan_owner(ws, id)?
+    let key = quota_item_key(owner.id, owner.created)?
+    let lock = lock_records(dir)?
+    defer unlock_records(move lock)
+    let settings = settings_text(dir)?
+    let now = quota_now_ms()
+    let release = released_at()
+    let paid = quota_paid_decision(settings, now, release, is_app_bundle())
+    let kept = quota_keychain_read()
+    let reconciled = quota_reconcile_update(dir, kept)
+    if reconciled is .Some(lines) {
+        quota_keychain_write(lines)
+    }
+    let copy_update = quota_work_locked(dir, key, paid, kept)?
+    if copy_update is .Some(lines) {
+        quota_keychain_write(lines)
+    }
+}
+
+priv struct PlanOwner {
+    id: str
+    created: str
+}
+
+priv fn plan_find_from(text: str, needle: str, from: u64) -> u64 {
+    let found = try std.text.find_from(text, needle, from)
+    found.ok() ?? text.len()
+}
+
+priv fn plan_hex8(s: str) -> bool {
+    if s.len() != 8 { return false }
+    let i: u64 = 0
+    while i < 8 {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn plan_scene_number(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 2 { return .None }
+    let first = s.byte(0)
+    if first < 49 || first > 57 { return .None }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    if n < 1 || n > 99 { return .None }
+    .Some(n)
+}
+
+/// The outermost video and scene position of a scene item id:
+/// `<video>/edits/scenes/<8 hex>/<1..99>`.
+priv fn plan_scene_address(id: str) -> Option<(str, str, u64)> {
+    let marker = "/edits/scenes/"
+    let found: Option<(str, str, u64)> = .None
+    let from: u64 = 0
+    while from < id.len() {
+        let idx = plan_find_from(id, marker, from)
+        if idx >= id.len() || idx < from { break }
+        let after = idx + marker.len()
+        if after < id.len() {
+            let rest = id[after..id.len()].clone()
+            let parts = rest.split("/")
+            if parts.len() == 2 {
+                let batch = parts[0].clone()
+                let num = parts[1].clone()
+                if plan_hex8(batch) {
+                    if plan_scene_number(num) is .Some(number) {
+                        let parent = id[0..idx].clone()
+                        if !parent.is_empty() {
+                            found = .Some((parent, batch, number))
+                        }
+                    }
+                }
+            }
+        }
+        from = idx + 1
+    }
+    found
+}
+
+priv fn quota_yaml_unique(doc: yaml.Doc, node: yaml.NodeId) -> bool {
+    let keys: Vec<str> = []
+    let count = doc.pair_count(node)
+    let i: u64 = 0
+    while i < count {
+        let .Some(key_node) = doc.at(node, 2 * i) else { return false }
+        if doc.kind(key_node) != .Scalar { return false }
+        let .Some(name) = doc.as_str(key_node) else { return false }
+        if keys.contains(name.clone()) { return false }
+        keys.push(move name)
+        i += 1
+    }
+    true
+}
+
+priv fn quota_yaml_string_node(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    if doc.kind(node) != .Scalar || doc.is_null(node) { return .None }
+    if doc.scalar_style(node) == .Plain &&
+        (doc.as_bool(node).is_some() || doc.as_i64(node).is_some() || doc.as_u64(node).is_some() ||
+        doc.as_f64(node).is_some()) {
+        return .None
+    }
+    doc.as_str(node)
+}
+
+priv fn quota_yaml_field_string(
+    doc: yaml.Doc,
+    node: yaml.NodeId,
+    key: str,
+) -> Option<str> {
+    let .Some(child) = doc.get(node, key) else { return .None }
+    quota_yaml_string_node(doc, child)
+}
+
+priv fn quota_yaml_field_bool(
+    doc: yaml.Doc,
+    node: yaml.NodeId,
+    key: str,
+) -> Option<bool> {
+    let .Some(child) = doc.get(node, key) else { return .None }
+    if doc.kind(child) != .Scalar || doc.scalar_style(child) != .Plain { return .None }
+    doc.as_bool(child)
+}
+
+priv fn quota_yaml_field_number(
+    doc: yaml.Doc,
+    node: yaml.NodeId,
+    key: str,
+) -> Option<f64> {
+    let .Some(child) = doc.get(node, key) else { return .None }
+    if doc.kind(child) != .Scalar || doc.is_null(child) || doc.scalar_style(child) != .Plain {
+        return .None
+    }
+    let .Some(n) = doc.as_f64(child) else { return .None }
+    if n != n || n >= 1e308 || n <= -1e308 { return .None }
+    .Some(n)
+}
+
+priv fn quota_yaml_stamp_node(doc: yaml.Doc, node: yaml.NodeId) -> bool {
+    if doc.kind(node) != .Map || !quota_yaml_unique(doc, node) { return false }
+    quota_yaml_field_number(doc, node, "size").is_some() &&
+        quota_yaml_field_number(doc, node, "mtime").is_some()
+}
+
+priv fn quota_yaml_clip_node(doc: yaml.Doc, node: yaml.NodeId) -> bool {
+    if doc.kind(node) != .Map || !quota_yaml_unique(doc, node) { return false }
+    if quota_yaml_field_number(doc, node, "size").is_none() ||
+        quota_yaml_field_number(doc, node, "mtime").is_none() ||
+        quota_yaml_field_number(doc, node, "duration").is_none() {
+        return false
+    }
+    if doc.get(node, "saved") is .Some(saved) {
+        if quota_yaml_string_node(doc, saved).is_none() { return false }
+    }
+    true
+}
+
+priv fn quota_yaml_scene_spec_node(doc: yaml.Doc, node: yaml.NodeId) -> bool {
+    if doc.kind(node) != .Map || !quota_yaml_unique(doc, node) { return false }
+    let .Some(title) = quota_yaml_field_string(doc, node, "title") else { return false }
+    if title.is_empty() || std.text.char_count(title) > 120 { return false }
+    let .Some(duration) = quota_yaml_field_number(doc, node, "duration") else { return false }
+    duration > 0.0
+}
+
+priv fn quota_scene_output_valid(output: str) -> bool {
+    if output.len() < 5 { return false }
+    let first = output.byte(0)
+    if first == 46 || first == 47 || first == 92 || first == 13 || first == 10 { return false }
+    let i: u64 = 1
+    while i < output.len() {
+        let b = output.byte(i)
+        if b == 47 || b == 92 || b == 13 || b == 10 { return false }
+        i += 1
+    }
+    let at = output.len() - 4
+    if output.byte(at) != 46 { return false }
+    let m = output.byte(at + 1)
+    let p = output.byte(at + 2)
+    let four = output.byte(at + 3)
+    (m == 109 || m == 77) && (p == 112 || p == 80) && four == 52
+}
+
+/// Full sequence metadata, matching the scene schema: batch, output name,
+/// 2–32 titled shots with positive durations, real clips, joined flag, and
+/// assemblies of real clips. Lengths alone do not prove a scene is ready.
+priv fn quota_scene_valid(doc: yaml.Doc, batch: str, number: u64) -> bool {
+    if doc.doc_count() != 1 { return false }
+    let .Some(root) = doc.doc_root(0) else { return false }
+    if doc.kind(root) != .Map || !quota_yaml_unique(doc, root) { return false }
+    let .Some(got_batch) = quota_yaml_field_string(doc, root, "batch") else { return false }
+    if got_batch != batch || !plan_hex8(got_batch) { return false }
+    let .Some(output) = quota_yaml_field_string(doc, root, "output") else { return false }
+    if !quota_scene_output_valid(output) { return false }
+    if quota_yaml_field_bool(doc, root, "joined").is_none() { return false }
+    if doc.get(root, "format") is .Some(format_node) {
+        if quota_yaml_string_node(doc, format_node).is_none() { return false }
+    }
+    if doc.get(root, "master") is .Some(master_node) {
+        if !quota_yaml_stamp_node(doc, master_node) { return false }
+    }
+    let .Some(shots) = doc.get(root, "shots") else { return false }
+    if doc.kind(shots) != .Seq { return false }
+    let shots_count = doc.child_count(shots)
+    if shots_count < 2 || shots_count > 32 { return false }
+    let i: u64 = 0
+    while i < shots_count {
+        let .Some(shot) = doc.at(shots, i) else { return false }
+        if !quota_yaml_scene_spec_node(doc, shot) { return false }
+        i += 1
+    }
+    let .Some(clips) = doc.get(root, "clips") else { return false }
+    if doc.kind(clips) != .Seq { return false }
+    let clips_count = doc.child_count(clips)
+    if clips_count > shots_count || number > clips_count { return false }
+    i = 0
+    while i < clips_count {
+        let .Some(clip) = doc.at(clips, i) else { return false }
+        if !quota_yaml_clip_node(doc, clip) { return false }
+        i += 1
+    }
+    let .Some(assemblies) = doc.get(root, "assemblies") else { return false }
+    if doc.kind(assemblies) != .Map || !quota_yaml_unique(doc, assemblies) { return false }
+    let assembly_count = doc.pair_count(assemblies)
+    i = 0
+    while i < assembly_count {
+        let .Some(key_node) = doc.at(assemblies, 2 * i) else { return false }
+        let .Some(value_node) = doc.at(assemblies, 2 * i + 1) else { return false }
+        if doc.as_str(key_node).is_none() { return false }
+        if doc.kind(value_node) != .Seq { return false }
+        let list_count = doc.child_count(value_node)
+        let j: u64 = 0
+        while j < list_count {
+            let .Some(clip) = doc.at(value_node, j) else { return false }
+            if !quota_yaml_clip_node(doc, clip) { return false }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+/// The scene's sequence must have real metadata for this batch and must have
+/// published this scene position; otherwise the scene isn't ready to work on.
+priv fn plan_scene_ready(
+    ws: cutfac.core.Workspace,
+    parent: str,
+    batch: str,
+    number: u64,
+) -> bool needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let items_dir = ws.config.paths.items
+    let rel = "$items_dir/$parent/edits/scenes/$batch/sequence.yaml"
+    let present = ws.exists(rel)?
+    if !present {
+        fail .InvalidConfig { message: "Scene isn't ready" }
+    }
+    let raw = ws.read_text(rel)?
+    let doc = try {
+        yaml.Doc.parse(raw)?
+    } catch {
+        _ => fail .InvalidConfig { message: "Scene isn't ready" }
+    }
+    if !quota_scene_valid(doc, batch, number) {
+        fail .InvalidConfig { message: "Scene isn't ready" }
+    }
+    true
+}
+
+priv fn plan_owner(
+    ws: cutfac.core.Workspace,
+    id: str,
+) -> PlanOwner needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    if id.is_empty() {
+        fail .NotFound { message: "Item not found" }
+    }
+    if plan_scene_address(id) is .Some(address) {
+        let (parent, batch, number) = address
+        let _ = cutfac.core.get_item(ws, id)?
+        let doc = cutfac.core.get_item(ws, parent)?
+        let _ = plan_scene_ready(ws, parent, batch, number)?
+        return PlanOwner { id: parent, created: doc.created.clone() }
+    }
+    let doc = cutfac.core.get_item(ws, id)?
+    PlanOwner { id: id.clone(), created: doc.created.clone() }
+}

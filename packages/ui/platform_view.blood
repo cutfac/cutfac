@@ -1,0 +1,704 @@
+namespace cutfac.ui
+
+priv fn platform_line(mut v: ui.View<StudioMsg>, key: str, text: str, color: ui.Color) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(color)
+    })
+    v.text(key, text, st)
+}
+
+priv fn platform_card_style(mut v: ui.View<StudioMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(studio_surface())
+        border_w: 1.0
+        border: .Some(studio_border())
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+    })
+}
+
+priv fn platform_section_label(s: StudioState, sec: PlatformSection) -> str {
+    match sec {
+        .Library => tr(s.ko, "Library", "라이브러리")
+        .Setup => tr(s.ko, "Setup", "초기 설정")
+        .Dictation => tr(s.ko, "Dictation", "받아쓰기")
+        .Privacy => tr(s.ko, "Privacy", "개인정보")
+        .Plan => tr(s.ko, "Plan", "요금제")
+        .Update => tr(s.ko, "Updates", "업데이트")
+        .Feedback => tr(s.ko, "Feedback", "의견 보내기")
+    }
+}
+
+priv fn platform_section_button(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    sec: PlatformSection,
+) {
+    let label = platform_section_label(s, sec)
+    let ix = PlatformSection.index(sec).to_u8()
+    if s.platform.section == sec {
+        let marked = "• $label"
+        studio_button(mut v, key, marked, StudioMsg.Platform(PlatformMsg.Section(ix)), false)
+    } else {
+        studio_button(mut v, key, label, StudioMsg.Platform(PlatformMsg.Section(ix)), false)
+    }
+}
+
+priv fn platform_agent_label(ko: bool, id: str) -> str {
+    match id {
+        "claude" => "Claude Code"
+        "codex" => "Codex"
+        "opencode" => "OpenCode"
+        "antigravity" => tr(ko, "Antigravity", "Antigravity")
+        _ => id.clone()
+    }
+}
+
+priv fn platform_marked(selected: bool, label: str) -> str {
+    if selected { "• $label" } else { label.clone() }
+}
+
+priv fn draw_platform_library(s: StudioState, mut v: ui.View<StudioMsg>, card_st: ui.StyleId) {
+    let muted = studio_muted()
+    studio_heading(mut v, "platform-lib-heading", tr(s.ko, "Workspace library", "작업공간 라이브러리"))
+    let library_dir = s.platform.profile.library.clone()
+    platform_line(mut v, "platform-lib-dir", library_dir, muted)
+
+    if s.platform.entries.is_empty() {
+        studio_text(
+            mut v,
+            "platform-lib-empty",
+            tr(s.ko, "No workspaces in the library yet. Create one below.", "라이브러리에 아직 작업공간이 없습니다. 아래에서 만드세요."),
+            true,
+        )
+    } else {
+        v.col("platform-lib-list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            let i: u64 = 0
+            while i < s.platform.entries.len() {
+                let entry = s.platform.entries[i].clone()
+                let is_current = entry.path == s.workspace_root
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+                    studio_text(mut v, "name", entry.name.clone(), false)
+                    platform_line(mut v, "path", entry.path.clone(), muted)
+                    if is_current {
+                        platform_line(
+                            mut v,
+                            "current",
+                            tr(s.ko, "Current workspace", "현재 작업공간"),
+                            studio_gold(),
+                        )
+                    } else {
+                        studio_button(
+                            mut v,
+                            "open",
+                            tr(s.ko, "Open", "열기"),
+                            StudioMsg.Platform(PlatformMsg.SelectWorkspace(i)),
+                            false,
+                        )
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    v.col("platform-new-ws", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        studio_heading(mut v, "platform-new-heading", tr(s.ko, "New workspace", "새 작업공간"))
+        studio_text(
+            mut v,
+            "platform-new-hint",
+            tr(s.ko, "Creates a folder in the library and switches to it.", "라이브러리에 폴더를 만들고 그곳으로 전환합니다."),
+            true,
+        )
+        let spec = studio_field_style(mut v)
+        v.field(
+            "platform-new-name",
+            tr(s.ko, "Workspace name", "작업공간 이름"),
+            s.platform.new_name.clone(),
+            spec,
+            |move value| StudioMsg.Platform(PlatformMsg.NewName(value)),
+        )
+        studio_text(mut v, "platform-agent-label", tr(s.ko, "Agent", "에이전트"), true)
+        let agents = ["claude", "codex", "opencode", "antigravity"]
+        let a: u64 = 0
+        while a < 4u64 {
+            let sel = s.platform.new_agent == agents[a]
+            let key = "platform-agent-${a}"
+            let label = platform_marked(sel, platform_agent_label(s.ko, agents[a]))
+            let msg = StudioMsg.Platform(PlatformMsg.NewAgent(agents[a].clone()))
+            studio_button(mut v, key, label, msg, false)
+            a += 1u64
+        }
+        let primary = !s.platform.new_name.is_empty()
+        v.row("platform-new-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            studio_button(
+                mut v,
+                "platform-create",
+                tr(s.ko, "Create workspace", "작업공간 만들기"),
+                StudioMsg.Platform(PlatformMsg.CreateWorkspace),
+                primary,
+            )
+            studio_button(
+                mut v,
+                "platform-refresh",
+                tr(s.ko, "Refresh", "새로고침"),
+                StudioMsg.Platform(PlatformMsg.RefreshLibrary),
+                false,
+            )
+        }
+    }
+}
+
+priv fn draw_platform_setup(s: StudioState, mut v: ui.View<StudioMsg>, card_st: ui.StyleId) {
+    let muted = studio_muted()
+    let text = studio_ink()
+    studio_heading(mut v, "platform-setup-heading", tr(s.ko, "Setup", "초기 설정"))
+    draw_practice(s.platform.practice, s.ko, false, mut v, |move action| StudioMsg.Platform(.Practice(move action)))
+    if s.platform.practice.open { return }
+    let complete = platform_setup_current(s)
+    if complete {
+        studio_text(
+            mut v,
+            "platform-setup-complete",
+            tr(s.ko, "Setup is complete.", "설정을 마쳤습니다."),
+            false,
+        )
+    } else {
+        studio_text(
+            mut v,
+            "platform-setup-pending",
+            tr(s.ko, "Setup is not finished for this profile.", "이 프로필의 설정이 아직 끝나지 않았습니다."),
+            false,
+        )
+    }
+
+    v.col("platform-setup-card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+        let step = s.platform.profile.step.clone()
+        let step_text = if step.is_empty() { "welcome" } else { step }
+        platform_line(mut v, "step", tr(s.ko, "Step: $step_text", "단계: $step_text"), text)
+        let ws = s.platform.profile.workspace.clone()
+        let ws_text = if ws.is_empty() {
+            tr(s.ko, "Workspace: not created yet", "작업공간: 아직 없음")
+        } else {
+            tr(s.ko, "Workspace: $ws", "작업공간: $ws")
+        }
+        platform_line(mut v, "workspace", ws_text, muted)
+        let agent = s.platform.profile.draft.agent.clone()
+        let agent_text = platform_agent_label(s.ko, agent)
+        platform_line(mut v, "agent", tr(s.ko, "Agent: $agent_text", "에이전트: $agent_text"), muted)
+        let purpose = s.platform.profile.draft.purpose.clone()
+        if !purpose.is_empty() {
+            platform_line(mut v, "purpose", tr(s.ko, "Purpose: $purpose", "목적: $purpose"), muted)
+        }
+        let platforms = std.text.join(s.platform.profile.draft.platforms, ", ")
+        if !platforms.is_empty() {
+            platform_line(mut v, "platforms", tr(s.ko, "Platforms: $platforms", "플랫폼: $platforms"), muted)
+        }
+        let sources = std.text.join(s.platform.profile.draft.sources, ", ")
+        if !sources.is_empty() {
+            platform_line(mut v, "sources", tr(s.ko, "Sources: $sources", "자료: $sources"), muted)
+        }
+        if s.platform.profile.draft.brief_skipped {
+            platform_line(
+                mut v,
+                "brief-skipped",
+                tr(s.ko, "Brief: skipped", "브리프: 건너뜀"),
+                muted,
+            )
+        }
+    }
+
+    studio_text(mut v, "platform-locale-label", tr(s.ko, "Language", "언어"), true)
+    v.row("platform-locale-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        let en_label = platform_marked(!s.ko, "English")
+        studio_button(
+            mut v,
+            "platform-locale-en",
+            en_label,
+            StudioMsg.Platform(PlatformMsg.SetLocale("en")),
+            false,
+        )
+        let ko_label = platform_marked(s.ko, "한국어")
+        studio_button(
+            mut v,
+            "platform-locale-ko",
+            ko_label,
+            StudioMsg.Platform(PlatformMsg.SetLocale("ko")),
+            false,
+        )
+    }
+
+    if !complete {
+        v.row("platform-setup-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            studio_button(
+                mut v,
+                "platform-setup-finish",
+                tr(s.ko, "Finish setup", "설정 마치기"),
+                StudioMsg.Platform(PlatformMsg.SetupFinish),
+                true,
+            )
+            studio_button(
+                mut v,
+                "platform-setup-skip",
+                tr(s.ko, "Skip setup", "설정 건너뛰기"),
+                StudioMsg.Platform(PlatformMsg.SetupSkip),
+                false,
+            )
+        }
+    }
+}
+
+priv fn draw_platform_dictation(s: StudioState, mut v: ui.View<StudioMsg>, card_st: ui.StyleId) {
+    let text = studio_ink()
+    studio_heading(mut v, "platform-dict-heading", tr(s.ko, "Dictation", "받아쓰기"))
+    let status = platform_dictation_label(s)
+    platform_line(mut v, "platform-dict-status", tr(s.ko, "Status: $status", "상태: $status"), text)
+    studio_text(
+        mut v,
+        "platform-dict-hint",
+        tr(
+            s.ko,
+            "Recording starts only when you press Start. Finished text is added once to the chat draft of the video selected when you started, saved with that draft, and nothing is sent.",
+            "시작을 누를 때만 녹음합니다. 끝난 텍스트는 시작할 때 선택한 영상의 채팅 초안에 한 번 들어가 저장되며 아무것도 전송되지 않습니다.",
+        ),
+        true,
+    )
+    let raw = platform_dictation_status(s)
+    let active = raw == "requesting" || raw == "recording" || raw == "transcribing"
+    v.row("platform-dict-controls", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        if !active {
+            studio_button(
+                mut v,
+                "platform-dict-start",
+                tr(s.ko, "Start", "시작"),
+                StudioMsg.Platform(PlatformMsg.DictationStart),
+                true,
+            )
+        }
+        if raw == "recording" {
+            studio_button(
+                mut v,
+                "platform-dict-stop",
+                tr(s.ko, "Stop", "중지"),
+                StudioMsg.Platform(PlatformMsg.DictationStop),
+                false,
+            )
+        }
+        if active {
+            studio_button(
+                mut v,
+                "platform-dict-cancel",
+                tr(s.ko, "Cancel", "취소"),
+                StudioMsg.Platform(PlatformMsg.DictationCancel),
+                false,
+            )
+        }
+        if raw == "done" && !s.platform.dictation_handled {
+            studio_button(
+                mut v,
+                "platform-dict-insert",
+                tr(s.ko, "Insert into chat draft", "채팅 초안에 넣기"),
+                StudioMsg.Platform(PlatformMsg.DictationInsert),
+                false,
+            )
+        }
+    }
+
+    v.row("platform-dict-correct", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        let state_label = if s.platform.auto_correct {
+            tr(s.ko, "Agent proofreading: On", "에이전트 교정: 켜짐")
+        } else {
+            tr(s.ko, "Agent proofreading: Off", "에이전트 교정: 꺼짐")
+        }
+        platform_line(mut v, "platform-dict-correct-state", state_label, text)
+        studio_button(
+            mut v,
+            "platform-dict-correct-toggle",
+            tr(s.ko, "Change", "변경"),
+            StudioMsg.Platform(PlatformMsg.ToggleAutoCorrect),
+            false,
+        )
+    }
+    studio_text(
+        mut v,
+        "platform-dict-correct-hint",
+        tr(
+            s.ko,
+            "After dictating, you can ask your selected, signed-in Claude Code or Codex CLI to proofread the transcript. It is shared only after you confirm.",
+            "받아쓰기를 마친 뒤 로그인한 Claude Code 또는 Codex CLI에 교정을 요청할 수 있습니다. 확인을 눌러야 받아쓴 내용이 전달됩니다.",
+        ),
+        true,
+    )
+    if platform_correction_current(s) {
+        if !s.platform.correction.edit.after.is_empty() {
+            studio_text(mut v, "platform-corrected", s.platform.correction.edit.after, false)
+            studio_button(mut v, "platform-undo-correction", tr(s.ko, "Undo correction", "교정 되돌리기"), StudioMsg.Platform(.UndoCorrection), true)
+        } else if s.platform.correction.edit.id != 0 || s.platform.queued == "correct" {
+            studio_text(mut v, "platform-correcting", tr(s.ko, "Proofreading…", "교정 중…"), true)
+        } else if platform_can_correct(s) && s.platform.confirm != "correct" {
+            let label = platform_agent_label(s.ko, s.chat.agent)
+            studio_button(mut v, "platform-correct", tr(s.ko, "Proofread with $label", "$label 교정 요청"), StudioMsg.Platform(.CorrectDictation), true)
+        }
+    }
+
+    let transcript = platform_dictation_text(s)
+    if !transcript.is_empty() {
+        v.col("platform-dict-text-card", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+            studio_text(mut v, "platform-dict-text-label", tr(s.ko, "Transcript", "받아쓴 텍스트"), true)
+            studio_text(mut v, "platform-dict-text", transcript.clone(), false)
+        }
+    }
+}
+
+priv fn draw_platform_privacy(s: StudioState, mut v: ui.View<StudioMsg>, card_st: ui.StyleId) {
+    studio_heading(mut v, "platform-privacy-heading", tr(s.ko, "Privacy & sharing", "개인정보 및 공유"))
+    if !s.platform.sharing.available {
+        studio_text(
+            mut v,
+            "platform-privacy-unavailable",
+            tr(
+                s.ko,
+                "Sharing controls are unavailable in this build. Nothing is sent from Cutfac.",
+                "이 빌드에서는 공유 설정을 사용할 수 없습니다. Cutfac은 아무것도 보내지 않습니다.",
+            ),
+            true,
+        )
+        return
+    }
+    studio_text(
+        mut v,
+        "platform-privacy-hint",
+        tr(
+            s.ko,
+            "Choose what to share, then save. No reports or usage statistics are sent without your consent.",
+            "공유할 항목을 선택한 뒤 저장하세요. 동의하지 않은 오류 보고서나 사용 통계는 보내지 않습니다.",
+        ),
+        true,
+    )
+    v.col("platform-privacy-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.row("platform-privacy-errors", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            studio_text(mut v, "platform-privacy-errors-label", tr(s.ko, "Error reports", "오류 보고서"), false)
+            let choice = s.platform.share_errors
+            studio_button(mut v, "share", platform_marked(choice is .Some(true), tr(s.ko, "Share", "공유")), StudioMsg.Platform(.ShareErrors(true)), false)
+            studio_button(mut v, "decline", platform_marked(choice is .Some(false), tr(s.ko, "Don't share", "공유 안 함")), StudioMsg.Platform(.ShareErrors(false)), false)
+        }
+        v.row("platform-privacy-stats", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            studio_text(mut v, "platform-privacy-stats-label", tr(s.ko, "Usage statistics", "사용 통계"), false)
+            let choice = s.platform.share_stats
+            studio_button(mut v, "share", platform_marked(choice is .Some(true), tr(s.ko, "Share", "공유")), StudioMsg.Platform(.ShareStats(true)), false)
+            studio_button(mut v, "decline", platform_marked(choice is .Some(false), tr(s.ko, "Don't share", "공유 안 함")), StudioMsg.Platform(.ShareStats(false)), false)
+        }
+    }
+    studio_text(
+        mut v,
+        "platform-privacy-note",
+        tr(
+            s.ko,
+            "Choices are stored in the app's own settings for this Mac. This panel itself sends nothing. Renewing the installation ID keeps the saved choices, not unsaved toggles.",
+            "선택은 이 Mac의 앱 자체 설정에 저장됩니다. 이 패널은 아무것도 보내지 않습니다. 설치 ID를 새로 만들 때는 저장되지 않은 변경이 아니라 저장된 선택을 유지합니다.",
+        ),
+        true,
+    )
+    v.row("platform-privacy-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        studio_button(
+            mut v,
+            "platform-privacy-save",
+            tr(s.ko, "Save choices", "선택 저장"),
+            StudioMsg.Platform(PlatformMsg.SaveSharing),
+            true,
+        )
+        studio_button(
+            mut v,
+            "platform-privacy-renew",
+            tr(s.ko, "Renew installation ID", "설치 ID 새로 만들기"),
+            StudioMsg.Platform(PlatformMsg.RenewInstallId),
+            false,
+        )
+    }
+}
+
+priv fn draw_platform_plan(s: StudioState, mut v: ui.View<StudioMsg>, card_st: ui.StyleId) {
+    let muted = studio_muted()
+    studio_heading(mut v, "platform-plan-heading", tr(s.ko, "Plan & license", "요금제 및 라이선스"))
+    if s.platform.jobs.license_serial != 0 {
+        studio_text(mut v, "platform-license-busy", tr(s.ko, "Contacting the license service…", "라이선스 확인 중…"), true)
+    } else if !s.platform.license_status.is_empty() {
+        platform_line(mut v, "platform-license-status", platform_license_label(s, s.platform.license_status), studio_ink())
+    }
+    if !s.platform.plan_loaded {
+        studio_text(
+            mut v,
+            "platform-plan-unloaded",
+            tr(
+                s.ko,
+                "Plan details are loaded only when you refresh them.",
+                "요금제 정보는 새로고침할 때만 불러옵니다.",
+            ),
+            true,
+        )
+        studio_button(
+            mut v,
+            "platform-plan-refresh",
+            tr(s.ko, "Refresh plan", "요금제 새로고침"),
+            StudioMsg.Platform(PlatformMsg.RefreshPlan),
+            true,
+        )
+        return
+    }
+
+    v.col("platform-plan-card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+        let edition = s.platform.plan.edition.clone()
+        if edition == "desktop" {
+            let paid = if s.platform.plan.paid {
+                tr(s.ko, "Desktop plan · Paid", "데스크톱 요금제 · 유료")
+            } else {
+                tr(s.ko, "Desktop plan · Free", "데스크톱 요금제 · 무료")
+            }
+            studio_text(mut v, "platform-plan-edition", paid, false)
+            let used = s.platform.plan.used
+            let limit = s.platform.plan.limit
+            let usage = if limit == 0u64 {
+                tr(s.ko, "Videos used: $used (no limit)", "사용한 영상: $used (제한 없음)")
+            } else {
+                tr(s.ko, "Videos used: $used of $limit", "사용한 영상: $used / $limit")
+            }
+            studio_text(mut v, "platform-plan-usage", usage, false)
+        } else {
+            studio_text(
+                mut v,
+                "platform-plan-edition",
+                tr(s.ko, "Open-source build — no license is needed.", "오픈소스 빌드 — 라이선스가 필요 없습니다."),
+                false,
+            )
+        }
+    }
+
+    let desktop = s.platform.plan.edition == "desktop"
+    if desktop {
+        studio_text(mut v, "platform-license-hint", tr(s.ko, "License key", "라이선스 키"), true)
+        let spec = studio_field_style(mut v)
+        v.field(
+            "platform-license-input",
+            tr(s.ko, "License key", "라이선스 키"),
+            s.platform.license_input.clone(),
+            spec,
+            |move value| StudioMsg.Platform(PlatformMsg.LicenseInput(value)),
+        )
+        studio_text(
+            mut v,
+            "platform-license-note",
+            tr(
+                s.ko,
+                "The key stays in the app's own settings on this Mac and is never logged.",
+                "키는 이 Mac의 앱 자체 설정에만 저장되며 기록되지 않습니다.",
+            ),
+            true,
+        )
+        v.row("platform-license-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let activate_primary = !s.platform.license_input.is_empty()
+            studio_button(
+                mut v,
+                "platform-license-activate",
+                tr(s.ko, "Activate", "활성화"),
+                StudioMsg.Platform(PlatformMsg.LicenseActivate),
+                activate_primary,
+            )
+            studio_button(
+                mut v,
+                "platform-license-refresh",
+                tr(s.ko, "Refresh license", "라이선스 새로고침"),
+                StudioMsg.Platform(PlatformMsg.LicenseRefresh),
+                false,
+            )
+            studio_button(
+                mut v,
+                "platform-license-deactivate",
+                tr(s.ko, "Deactivate", "비활성화"),
+                StudioMsg.Platform(PlatformMsg.LicenseDeactivate),
+                false,
+            )
+            studio_button(
+                mut v,
+                "platform-license-renewal",
+                tr(s.ko, "Renewal page", "갱신 페이지"),
+                StudioMsg.Platform(PlatformMsg.LicenseRenewal),
+                false,
+            )
+        }
+        if !s.platform.renewal_url.is_empty() {
+            platform_line(mut v, "platform-license-url", s.platform.renewal_url, muted)
+        }
+    }
+    studio_button(
+        mut v,
+        "platform-plan-refresh",
+        tr(s.ko, "Refresh plan", "요금제 새로고침"),
+        StudioMsg.Platform(PlatformMsg.RefreshPlan),
+        false,
+    )
+}
+
+priv fn draw_platform_update(s: StudioState, mut v: ui.View<StudioMsg>, card_st: ui.StyleId) {
+    studio_heading(mut v, "platform-update-heading", tr(s.ko, "Updates", "업데이트"))
+    v.col("platform-update-card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+        studio_text(mut v, "platform-update-status", platform_update_label(s), false)
+    }
+    studio_text(
+        mut v,
+        "platform-update-hint",
+        tr(
+            s.ko,
+            "Release builds check for updates in the background. Installation waits until you quit or restart Cutfac.",
+            "정식 버전은 백그라운드에서 업데이트를 확인합니다. 설치는 Cutfac을 종료하거나 재시작할 때 진행합니다.",
+        ),
+        true,
+    )
+    let status = s.platform.update.status.clone()
+    let ready = status == "ready"
+    let busy = status == "checking" || status == "installing"
+    if ready {
+        studio_text(
+            mut v,
+            "platform-update-install-note",
+            tr(
+                s.ko,
+                "Restart now or keep working and install when you quit.",
+                "지금 재시작하거나 작업을 계속한 뒤 종료할 때 설치하세요.",
+            ),
+            true,
+        )
+        v.row("platform-update-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            studio_button(
+                mut v,
+                "platform-update-install-restart",
+                tr(s.ko, "Install and restart", "설치하고 재시작"),
+                StudioMsg.Platform(PlatformMsg.InstallUpdate(true)),
+                true,
+            )
+            if !s.platform.install_on_quit {
+                studio_button(mut v, "platform-update-install-later", tr(s.ko, "Install on quit", "종료할 때 설치"),
+                    StudioMsg.Platform(PlatformMsg.InstallUpdate(false)), false)
+            }
+        }
+    } else if !busy {
+        studio_button(
+            mut v,
+            "platform-update-check",
+            tr(s.ko, "Check for updates", "업데이트 확인"),
+            StudioMsg.Platform(PlatformMsg.CheckUpdates),
+            true,
+        )
+    }
+}
+
+pub fn draw_platform(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
+    let cw = if width > 4.0 { width } else { 4.0 }
+    let ch = if height > 4.0 { height } else { 4.0 }
+    let root_st = v.style(ui.Style {
+        bg: .Some(studio_bg())
+        pad: ui.Insets.all(12.0)
+    })
+    let card_st = platform_card_style(mut v)
+
+    v.col("platform-root", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, gap: 8.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.Platform(PlatformMsg.Close))
+        v.row("platform-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            studio_heading(mut v, "platform-title", tr(s.ko, "Desktop", "데스크톱"))
+            studio_button(
+                mut v,
+                "platform-close",
+                tr(s.ko, "Close", "닫기"),
+                StudioMsg.Platform(PlatformMsg.Close),
+                false,
+            )
+        }
+
+        if !platform_attached(s) {
+            v.col("platform-detached", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                studio_text(
+                    mut v,
+                    "platform-detached-title",
+                    tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다."),
+                    false,
+                )
+                studio_text(
+                    mut v,
+                    "platform-detached-body",
+                    tr(
+                        s.ko,
+                        "Library, setup, dictation, privacy, plan and updates need the desktop app profile. Open Cutfac from the desktop app to use them.",
+                        "라이브러리, 설정, 받아쓰기, 개인정보, 요금제, 업데이트는 데스크톱 앱 프로필이 필요합니다. 데스크톱 앱에서 Cutfac을 열어 사용하세요.",
+                    ),
+                    true,
+                )
+            }
+            return
+        }
+
+        if !s.platform.error_text.is_empty() {
+            platform_line(mut v, "platform-error", s.platform.error_text.clone(), studio_danger())
+        }
+        if !s.platform.notice.is_empty() {
+            platform_line(mut v, "platform-notice", s.platform.notice.clone(), studio_muted())
+        }
+        if !s.platform.queued.is_empty() && s.platform.queued != "renew_id" && s.platform.queued != "feedback" {
+            platform_line(
+                mut v,
+                "platform-queued",
+                tr(s.ko, "Preparing request…", "요청을 준비하는 중…"),
+                studio_muted(),
+            )
+        }
+        if !s.platform.confirm.is_empty() && s.platform.confirm != "feedback" {
+            v.col("platform-confirm-card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                studio_text(mut v, "platform-confirm-text", platform_confirm_text(s), false)
+                v.row("platform-confirm-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    studio_button(
+                        mut v,
+                        "platform-confirm-yes",
+                        tr(s.ko, "Confirm", "확인"),
+                        StudioMsg.Platform(PlatformMsg.Confirm),
+                        true,
+                    )
+                    studio_button(
+                        mut v,
+                        "platform-confirm-cancel",
+                        tr(s.ko, "Cancel", "취소"),
+                        StudioMsg.Platform(PlatformMsg.Cancel),
+                        false,
+                    )
+                }
+            }
+        }
+
+        v.row("platform-tabs-a", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            platform_section_button(s, mut v, "platform-tab-library", .Library)
+            platform_section_button(s, mut v, "platform-tab-setup", .Setup)
+            platform_section_button(s, mut v, "platform-tab-dictation", .Dictation)
+        }
+        v.row("platform-tabs-b", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            platform_section_button(s, mut v, "platform-tab-privacy", .Privacy)
+            platform_section_button(s, mut v, "platform-tab-plan", .Plan)
+            platform_section_button(s, mut v, "platform-tab-update", .Update)
+            platform_section_button(s, mut v, "platform-tab-feedback", .Feedback)
+        }
+
+        let section = s.platform.section.index()
+        let body_key = if s.platform.practice.open { "platform-practice" }
+            else if s.platform.confirm == "feedback" { "platform-feedback-review" }
+            else { "platform-body-$section" }
+        v.scroll(body_key, ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            match s.platform.section {
+                .Library => draw_platform_library(s, mut v, card_st)
+                .Setup => draw_platform_setup(s, mut v, card_st)
+                .Dictation => draw_platform_dictation(s, mut v, card_st)
+                .Privacy => draw_platform_privacy(s, mut v, card_st)
+                .Plan => draw_platform_plan(s, mut v, card_st)
+                .Update => draw_platform_update(s, mut v, card_st)
+                .Feedback => draw_studio_feedback(s, mut v)
+            }
+        }
+    }
+}

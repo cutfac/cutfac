@@ -1,0 +1,326 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// Strict YAML encoding and decoding for request.yaml and ready.yaml
+
+priv const TR_MAX_YAML_BYTES: u64 = 1048576
+priv const TR_MAX_YAML_NODES: u64 = 8192
+
+priv fn tr_parse_yaml(raw: str) -> yaml.Doc fails { TrialError } {
+    let opts = yaml.Options.default()
+    opts.allow_duplicate_keys = false
+    opts.validate_aliases = true
+    opts.max_depth = 16
+    opts.max_nodes = TR_MAX_YAML_NODES
+    opts.max_input_bytes = TR_MAX_YAML_BYTES
+    opts.max_decoded_bytes = TR_MAX_YAML_BYTES
+    try {
+        yaml.Doc.parse_with(raw, opts)?
+    } catch {
+        _ => fail .Storage
+    }
+}
+
+priv fn tr_yaml_root(doc: yaml.Doc) -> yaml.NodeId fails { TrialError } {
+    let .Some(root) = doc.doc_root(0) else { fail .Storage }
+    if doc.kind(root) != .Map { fail .Storage }
+    root
+}
+
+/// Every required key must be present exactly once. Unknown keys are allowed for compatibility
+/// with operator metadata; Some(true) reports their presence so a rewrite can fail closed.
+priv fn tr_map_required(doc: yaml.Doc, node: yaml.NodeId, required: Vec<str>) -> Option<bool> {
+    if doc.kind(node) != .Map { return .None }
+    let n = doc.pair_count(node)
+    let seen: Vec<str> = []
+    let has_extra = false
+    let i: u64 = 0
+    while i < n {
+        let .Some(kn) = doc.at(node, i * 2) else { return .None }
+        if doc.kind(kn) != .Scalar { return .None }
+        let .Some(k) = doc.as_str(kn) else { return .None }
+        if required.contains(k) {
+            if seen.contains(k) { return .None }
+            seen.push(k)
+        } else {
+            has_extra = true
+        }
+        i += 1
+    }
+    if seen.len() != required.len() { return .None }
+    .Some(has_extra)
+}
+
+/// Lexical YAML 1.2 core integer (decimal, 0x hex, 0o octal), including values beyond i64.
+priv fn tr_plain_is_integer(text: str) -> bool {
+    let n = text.len()
+    if n == 0 { return false }
+    let start: u64 = 0
+    let b0 = text.byte(0)
+    if b0 == 43 || b0 == 45 { start = 1 }
+    if start >= n { return false }
+    if start + 2 < n && text.byte(start) == 48 &&
+        (text.byte(start + 1) == 120 || text.byte(start + 1) == 88) {
+        return tr_all_hex(text[(start + 2)..n])
+    }
+    if start + 2 < n && text.byte(start) == 48 &&
+        (text.byte(start + 1) == 111 || text.byte(start + 1) == 79) {
+        let j: u64 = start + 2
+        while j < n {
+            let b = text.byte(j)
+            if b < 48 || b > 55 { return false }
+            j += 1
+        }
+        return true
+    }
+    tr_all_digits(text[start..n])
+}
+
+/// Lexical YAML 1.2 core float (decimal/scientific, .inf, .nan), including out-of-range values.
+priv fn tr_plain_is_float(text: str) -> bool {
+    let n = text.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    let b0 = text.byte(0)
+    if b0 == 43 || b0 == 45 { i = 1 }
+    if i >= n { return false }
+    let rest = text[i..n]
+    let lower = tr_lower_ascii_text(rest)
+    if lower == ".inf" || lower == ".nan" { return true }
+    let before: u64 = 0
+    while i < n && tr_is_ascii_digit(text.byte(i)) {
+        before += 1
+        i += 1
+    }
+    let after: u64 = 0
+    if i < n && text.byte(i) == 46 {
+        i += 1
+        while i < n && tr_is_ascii_digit(text.byte(i)) {
+            after += 1
+            i += 1
+        }
+    }
+    if before == 0 && after == 0 { return false }
+    if i < n && (text.byte(i) == 101 || text.byte(i) == 69) {
+        i += 1
+        if i < n && (text.byte(i) == 43 || text.byte(i) == 45) { i += 1 }
+        let exp_digits: u64 = 0
+        while i < n && tr_is_ascii_digit(text.byte(i)) {
+            exp_digits += 1
+            i += 1
+        }
+        if exp_digits == 0 { return false }
+    }
+    i == n
+}
+
+priv fn tr_plain_looks_numeric(text: str) -> bool {
+    tr_plain_is_integer(text) || tr_plain_is_float(text)
+}
+
+priv fn tr_yaml_tag_name(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    let .Some(tag_bytes) = doc.tag(node) else { return .None }
+    let name = try {
+        std.text.from_utf8_slice(tag_bytes)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(name)
+}
+
+priv fn tr_yaml_string(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    if doc.kind(node) != .Scalar { return .None }
+    if doc.tag(node) is .Some(_) {
+        let .Some(tag) = tr_yaml_tag_name(doc, node) else { return .None }
+        if tag == "tag:yaml.org,2002:str" {
+            // Explicit !!str keeps numeric-looking text as a string.
+            return doc.as_str(node)
+        }
+        // Explicit !!null/!!bool/!!int/!!float (even quoted or beyond i64) and unknown tags are
+        // not string values.
+        return .None
+    }
+    if doc.is_null(node) || doc.as_bool(node).is_some() || doc.as_i64(node).is_some() ||
+        doc.as_f64(node).is_some() {
+        return .None
+    }
+    let .Some(text) = doc.as_str(node) else { return .None }
+    // Quoted/block strings stay strings; plain numeric-looking scalars (including unsigned
+    // overflow such as 0xFFFFFFFFFFFFFFFF) are numbers, not strings.
+    if doc.scalar_style(node) == .Plain && tr_plain_looks_numeric(text) {
+        return .None
+    }
+    .Some(text)
+}
+
+priv fn tr_get_string(doc: yaml.Doc, node: yaml.NodeId, key: str) -> str fails { TrialError } {
+    let .Some(child) = doc.get(node, key) else { fail .Storage }
+    let .Some(text) = tr_yaml_string(doc, child) else { fail .Storage }
+    text
+}
+
+priv fn tr_get_i64(doc: yaml.Doc, node: yaml.NodeId, key: str) -> i64 fails { TrialError } {
+    let .Some(child) = doc.get(node, key) else { fail .Storage }
+    if doc.kind(child) != .Scalar { fail .Storage }
+    let .Some(value) = doc.as_i64(child) else { fail .Storage }
+    value
+}
+
+priv fn tr_parse_ticket(raw: str) -> TrialTicket fails { TrialError } {
+    let doc = tr_parse_yaml(raw)?
+    let root = tr_yaml_root(doc)?
+    let ticket_keys: Vec<str> = ["order", "created", "changes"]
+    let .Some(ticket_extra) = tr_map_required(doc, root, ticket_keys) else { fail .Storage }
+    let has_extra = ticket_extra
+    let .Some(onode) = doc.get(root, "order") else { fail .Storage }
+    let order_keys: Vec<str> = ["product", "audience", "notes", "style", "channel"]
+    let .Some(order_extra) = tr_map_required(doc, onode, order_keys) else { fail .Storage }
+    if order_extra { has_extra = true }
+    let order = TrialOrder {
+        product: tr_get_string(doc, onode, "product")?,
+        audience: tr_get_string(doc, onode, "audience")?,
+        notes: tr_get_string(doc, onode, "notes")?,
+        style: tr_get_string(doc, onode, "style")?,
+        channel: tr_get_string(doc, onode, "channel")?,
+    }
+    if !valid_trial_order(order) { fail .Storage }
+    let created = tr_get_string(doc, root, "created")?
+    let .Some(cnode) = doc.get(root, "changes") else { fail .Storage }
+    if doc.kind(cnode) != .Seq { fail .Storage }
+    let count = doc.child_count(cnode)
+    let changes: Vec<TrialChange> = []
+    let i: u64 = 0
+    while i < count {
+        let .Some(enode) = doc.at(cnode, i) else { fail .Storage }
+        let change_keys: Vec<str> = ["round", "message", "created"]
+        let .Some(change_extra) = tr_map_required(doc, enode, change_keys) else { fail .Storage }
+        if change_extra { has_extra = true }
+        let round = tr_get_i64(doc, enode, "round")?
+        let expected = i.to_i64() + 1
+        if round != expected { fail .Storage }
+        let message = tr_get_string(doc, enode, "message")?
+        if !tr_valid_post(message) { fail .Storage }
+        let made = tr_get_string(doc, enode, "created")?
+        changes.push(TrialChange { round, message, created: made })
+        i += 1
+    }
+    TrialTicket { order, created, changes, has_extra }
+}
+
+priv fn tr_parse_delivery(raw: str) -> TrialDelivery fails { TrialError } {
+    let doc = tr_parse_yaml(raw)?
+    let root = tr_yaml_root(doc)?
+    let delivery_keys: Vec<str> = ["files", "caption"]
+    if tr_map_required(doc, root, delivery_keys) is .None { fail .Storage }
+    let .Some(fnode) = doc.get(root, "files") else { fail .Storage }
+    if doc.kind(fnode) != .Seq { fail .Storage }
+    let count = doc.child_count(fnode)
+    if count < 1 || count > 12 { fail .Storage }
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+        let .Some(item) = doc.at(fnode, i) else { fail .Storage }
+        if doc.kind(item) != .Scalar { fail .Storage }
+        let .Some(name) = doc.as_str(item) else { fail .Storage }
+        if !valid_trial_asset(name) { fail .Storage }
+        files.push(name)
+        i += 1
+    }
+    let caption = tr_get_string(doc, root, "caption")?
+    let caption_len = tr_utf16_len(caption)
+    if caption_len == 0 || caption_len > 5000 { fail .Storage }
+    TrialDelivery { files, caption }
+}
+
+priv fn tr_hex_digit(n: u32) -> u8 {
+    if n < 10 { 48 + n.to_u8() } else { 87 + n.to_u8() }
+}
+
+priv fn tr_push_hex4(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(tr_hex_digit((v >> 12) & 15))
+    out.push_byte(tr_hex_digit((v >> 8) & 15))
+    out.push_byte(tr_hex_digit((v >> 4) & 15))
+    out.push_byte(tr_hex_digit(v & 15))
+}
+
+priv fn tr_push_hex8(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(tr_hex_digit((v >> 28) & 15))
+    out.push_byte(tr_hex_digit((v >> 24) & 15))
+    out.push_byte(tr_hex_digit((v >> 20) & 15))
+    out.push_byte(tr_hex_digit((v >> 16) & 15))
+    tr_push_hex4(mut out, v & 65535)
+}
+
+priv fn tr_yaml_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    for c in s.chars() {
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c >= 0x20 && c <= 0x7E {
+            out.push_byte(c.to_u8())
+        } else if c <= 0xFFFF {
+            out.push_str("\\u")
+            tr_push_hex4(mut out, c)
+        } else {
+            out.push_str("\\U")
+            tr_push_hex8(mut out, c)
+        }
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn tr_ticket_yaml(ticket: TrialTicket) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("order:\n  product: ")
+    out.push_str(tr_yaml_quote(ticket.order.product))
+    out.push_str("\n  audience: ")
+    out.push_str(tr_yaml_quote(ticket.order.audience))
+    out.push_str("\n  notes: ")
+    out.push_str(tr_yaml_quote(ticket.order.notes))
+    out.push_str("\n  style: ")
+    out.push_str(tr_yaml_quote(ticket.order.style))
+    out.push_str("\n  channel: ")
+    out.push_str(tr_yaml_quote(ticket.order.channel))
+    out.push_str("\ncreated: ")
+    out.push_str(tr_yaml_quote(ticket.created))
+    out.push_str("\nchanges:")
+    if ticket.changes.is_empty() {
+        out.push_str(" []\n")
+    } else {
+        out.push_byte(10)
+        let i: u64 = 0
+        while i < ticket.changes.len() {
+            out.push_str("  - round: ${ticket.changes[i].round}\n    message: ")
+            out.push_str(tr_yaml_quote(ticket.changes[i].message))
+            out.push_str("\n    created: ")
+            out.push_str(tr_yaml_quote(ticket.changes[i].created))
+            out.push_byte(10)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tr_ticket_matches(a: TrialTicket, b: TrialTicket) -> bool {
+    a.created == b.created && a.order == b.order && a.changes == b.changes
+}
+
+/// Serialize a ticket and prove the exact bytes parse back to the intended values under the
+/// same strict parser used for reads. Refusing here keeps an oversized round from replacing a
+/// readable ticket with one this workspace could no longer read.
+priv fn tr_encode_ticket(ticket: TrialTicket) -> str fails { TrialError } {
+    let raw = tr_ticket_yaml(ticket)
+    let parsed = tr_parse_ticket(raw)?
+    if !tr_ticket_matches(parsed, ticket) { fail .Storage }
+    raw
+}

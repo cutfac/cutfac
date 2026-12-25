@@ -1,0 +1,476 @@
+namespace cutfac.desktop
+
+// Profile tests run entirely on the in-memory filesystem with explicit isolated paths, explicit
+// locale and library, and no account or OS locale queries. The only host service named is the
+// extern HostNative provided for data_dir's override gate (it receives an explicit dev override).
+
+test "profile round-trips every preference and draft field, preserving unknown and window fields on disk" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        write_record(dir, "settings.json", "{\"licenseKey\":\"KEY-1\",\"license\":{\"token\":\"grant\"},\"future\":{\"kept\":true},\"window\":{\"x\":-1210.5,\"y\":35.0,\"width\":1100.0,\"height\":800.0,\"maximized\":true}}\n")?
+        let ws_path = "/isolated/library/workspaces/Launch"
+        let _ = cutfac.core.init_workspace(ws_path.clone(), "Launch", "claude")?
+
+        let p = Profile {
+            dir: dir.clone(),
+            library: "/isolated/library",
+            workspace: ws_path.clone(),
+            locale: "ko",
+            follow_up: "queue",
+            auto_correct: false,
+            port: 4321,
+            page: "#/item/a%20b",
+            step: "empty",
+            prepared: "",
+            draft: Draft {
+                agent: "codex",
+                purpose: "own",
+                platforms: ["shorts", "tiktok"],
+                body: " Quick dinners ",
+                sources: ["https://example.com/a"],
+                brief_skipped: false,
+                share_errors: .Some(true),
+                share_usage: .Some(false),
+            },
+            window: WindowPlace { x: -1210.5, y: 35.0, width: 1100.0, height: 800.0, maximized: true },
+        }
+        save_profile(p)?
+
+        let raw = settings_text(dir.clone())?
+        // Original camelCase fields remain on disk, with the nested brief shape; the flat draft alias is cleared.
+        assert raw.contains("\"followUp\":\"queue\"")
+        assert raw.contains("\"autoCorrectDictation\":false")
+        assert raw.contains("\"step\":\"empty\"")
+        assert !raw.contains("\"onboarding\":")
+        assert raw.contains("\"onboardingDraft\":{")
+        assert raw.contains("\"brief\":{")
+        assert raw.contains("\"purpose\":\"own\"")
+        assert raw.contains("\"platforms\":[\"shorts\",\"tiktok\"]")
+        assert raw.contains("\"briefSkipped\":false")
+        assert raw.contains("\"errorReports\":true")
+        assert raw.contains("\"usageStats\":false")
+        assert !raw.contains("\"draft\":")
+        assert raw.contains("\"licenseKey\":\"KEY-1\"")
+        assert raw.contains("\"future\":{\"kept\":true}")
+        // Placement's geometry is untouched by profile saves.
+        assert raw.contains("\"window\":{\"x\":-1210.5,\"y\":35.0,\"width\":1100.0,\"height\":800.0,\"maximized\":true}")
+        let doc = std.json.Doc.parse(raw.clone())?
+        assert doc.root().is_object()
+
+        let loaded = load_profile(dir.clone())?
+        assert loaded == p
+
+        // Saving again with different in-memory window geometry never overwrites placement's value.
+        let moved = Profile { window: WindowPlace { x: 1.0, y: 2.0, width: 900.0, height: 700.0, maximized: false }, ..loaded }
+        save_profile(moved)?
+        let raw2 = settings_text(dir)?
+        assert raw2.contains("\"window\":{\"x\":-1210.5,\"y\":35.0,\"width\":1100.0,\"height\":800.0,\"maximized\":true}")
+        assert raw2.contains("\"licenseKey\":\"KEY-1\"")
+    }
+}
+
+test "merge_settings preserves unknown keys, deletes null keys and leaves the file alone on bad patches" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/merge"
+        write_record(dir, "settings.json", "{\"licenseKey\":\"KEY-1\",\"nested\":{\"a\":[1,2]},\"gone\":true,\"keep\":0}")?
+        merge_settings(dir, "{\"gone\":null,\"port\":4317,\"extra\":\"한\"}")?
+
+        let raw = settings_text(dir.clone())?
+        let doc = std.json.Doc.parse(raw.clone())?
+        assert doc.root().is_object()
+        assert doc.root().get("gone") is .None
+        assert !raw.contains("autoCorrectDictation")
+        assert raw.contains("\"licenseKey\":\"KEY-1\"")
+        assert raw.contains("\"nested\":{\"a\":[1,2]}")
+        assert raw.contains("\"keep\":0")
+        assert raw.contains("\"port\":4317")
+        assert raw.contains("\"extra\":\"한\"")
+        assert settings_text("/isolated/missing-dir")? == "{}"
+
+        let before = raw.clone()
+        let bad = try {
+            merge_settings(dir.clone(), "[1]")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => true,
+            other => fail other,
+        }
+        assert bad
+        let bad2 = try {
+            merge_settings(dir.clone(), "{nope")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => true,
+            other => fail other,
+        }
+        assert bad2
+        assert settings_text(dir)? == before
+    }
+}
+
+test "profile recovers malformed settings with auto correction off and reads each field independently" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        // A half-written file must not silently enable automatic correction once replaced.
+        let dir = "/isolated/broken"
+        write_record(dir, "settings.json", "{ half written")?
+        let clean = Profile {
+            dir: dir.clone(),
+            library: "/isolated/library",
+            locale: "en",
+            auto_correct: false,
+        }
+        save_profile(clean)?
+        let recovered = load_profile(dir)?
+        assert recovered.auto_correct == false
+        assert recovered.locale == "en"
+        assert recovered.library == "/isolated/library"
+        let recovered_raw = settings_text("/isolated/broken")?
+        assert recovered_raw.contains("\"autoCorrectDictation\":false")
+        let doc = std.json.Doc.parse(recovered_raw)?
+        assert doc.root().is_object()
+
+        // One unreadable field does not disturb the others.
+        let mixed = "/isolated/mixed"
+        write_record(mixed, "settings.json",
+            "{\"library\":\"/isolated/library\",\"locale\":\"ko\",\"port\":80,\"followUp\":\"sideways\",\"onboarding\":\"somewhere\",\"window\":{\"x\":0,\"y\":0,\"width\":0,\"height\":600,\"maximized\":false},\"onboardingDraft\":{\"brief\":{\"purpose\":\"own\",\"platforms\":[\"shorts\",\"bogus\",\"shorts\"],\"body\":\"Hi\"},\"sources\":[\"https://example.com/a\"],\"briefSkipped\":false}}")?
+        let q = load_profile(mixed)?
+        assert q.port == 0
+        assert q.follow_up == "steer"
+        assert q.auto_correct == true
+        assert q.locale == "ko"
+        assert q.window == WindowPlace {}
+        assert q.workspace.is_empty() && q.page.is_empty()
+        assert q.step == "welcome"
+        assert q.draft.purpose == "own" && q.draft.body == "Hi"
+        assert q.draft.platforms == ["shorts"]
+        assert q.draft.sources == ["https://example.com/a"]
+        assert !q.draft.brief_skipped
+    }
+}
+
+test "unrelated patches to malformed or empty settings keep automatic correction off" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_record("/isolated/merge-broken", "settings.json", "{ half written")?
+        merge_settings("/isolated/merge-broken", "{\"locale\":\"ko\"}")?
+        let mb = settings_text("/isolated/merge-broken")?
+        assert mb.contains("\"autoCorrectDictation\":false")
+        assert mb.contains("\"locale\":\"ko\"")
+        let mbl = load_profile("/isolated/merge-broken")?
+        assert mbl.auto_correct == false
+        assert mbl.locale == "ko"
+        assert mbl.library == "/isolated/merge-broken/library"
+
+        // A window-only patch on an existing-but-empty file behaves the same.
+        write_record("/isolated/merge-empty", "settings.json", "")?
+        merge_settings("/isolated/merge-empty", "{\"locale\":\"en\",\"window\":{\"x\":1.0,\"y\":2.0,\"width\":900.0,\"height\":700.0,\"maximized\":false}}")?
+        let me = settings_text("/isolated/merge-empty")?
+        assert me.contains("\"autoCorrectDictation\":false")
+        assert me.contains("\"window\":")
+        let mel = load_profile("/isolated/merge-empty")?
+        assert mel.auto_correct == false
+        assert mel.locale == "en"
+        assert mel.window == WindowPlace { x: 1.0, y: 2.0, width: 900.0, height: 700.0, maximized: false }
+    }
+}
+
+test "only canonical URLs and absolute paths survive in saved drafts" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/sources"
+        let p = Profile {
+            dir: dir.clone(),
+            library: "/isolated/library",
+            locale: "en",
+            draft: Draft {
+                sources: [
+                    "https://user:pass@example.com/x",
+                    "not a url",
+                    "relative/kit",
+                    "relative/file.pdf",
+                    "/Users/me/brand kit/",
+                    "https://example.com/a",
+                    "cutfac.com",
+                ],
+            },
+        }
+        save_profile(p)?
+        let raw = settings_text(dir.clone())?
+        assert !raw.contains("user:pass")
+        assert !raw.contains("relative/kit")
+        assert !raw.contains("relative/file.pdf")
+        assert !raw.contains("not a url")
+        let loaded = load_profile(dir)?
+        assert loaded.draft.sources == ["/Users/me/brand kit", "https://example.com/a", "https://cutfac.com/"]
+    }
+}
+
+test "profile loading keeps setup steps across relaunch and treats a missing workspace as the folder step" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Explicit dev override with no stored library uses <dir>/library without account data.
+        write_record("/isolated/override", "settings.json", "{\"locale\":\"en\"}")?
+        let o = load_profile("/isolated/override")?
+        assert o.dir == "/isolated/override"
+        assert o.library == "/isolated/override/library"
+        assert o.workspace.is_empty() && o.step == "welcome" && o.page.is_empty()
+
+        // A previously saved workspace that vanished leads to the folder step.
+        write_record("/isolated/gone-case", "settings.json",
+            "{\"library\":\"/isolated/library\",\"locale\":\"en\",\"workspace\":\"/isolated/gone\",\"onboarding\":\"empty\"}")?
+        let gone = load_profile("/isolated/gone-case")?
+        assert gone.workspace.is_empty() && gone.step == "folder" && gone.prepared.is_empty()
+
+        // Even without a draft, a vanished saved workspace leads to folder, not make.
+        write_record("/isolated/gone-case2", "settings.json",
+            "{\"library\":\"/isolated/library\",\"locale\":\"en\",\"workspace\":\"/isolated/gone\",\"onboarding\":\"access\"}")?
+        assert load_profile("/isolated/gone-case2")?.step == "folder"
+
+        // No saved workspace ever and no draft: go back to the questions.
+        write_record("/isolated/no-draft", "settings.json",
+            "{\"library\":\"/isolated/library\",\"locale\":\"en\",\"onboarding\":\"access\"}")?
+        assert load_profile("/isolated/no-draft")?.step == "make"
+
+        // An explicit skip in the saved draft survives at the access step.
+        write_record("/isolated/skipped", "settings.json",
+            "{\"library\":\"/isolated/library\",\"locale\":\"en\",\"onboarding\":\"access\",\"onboardingDraft\":{\"brief\":{\"purpose\":null,\"platforms\":[],\"body\":\"\"},\"sources\":[],\"briefSkipped\":true}}")?
+        let skipped = load_profile("/isolated/skipped")?
+        assert skipped.step == "access"
+        assert skipped.draft.brief_skipped
+
+        // A prepared workspace keeps its step on relaunch while p.workspace stays empty.
+        let dir = "/isolated/prepared"
+        let p = Profile { dir: dir.clone(), library: "/isolated/library", locale: "en", step: "access" }
+        p.draft = Draft { purpose: "brand", body: "My brand", sources: ["https://brand.example/a"] }
+        let ws = prepare_setup(mut p)?
+        assert p.workspace.is_empty() && p.prepared == ws.root && p.step == "access"
+        let loaded = load_profile(dir)?
+        assert loaded.workspace.is_empty()
+        assert loaded.step == "access"
+        assert loaded.prepared == ws.root
+        assert loaded.draft.body == "My brand"
+
+        std.sys.Fs.symlink("/isolated/library", "/isolated/linked-library")?
+        write_record("/isolated/linked-setup", "settings.json",
+            "{\"library\":\"/isolated/linked-library\",\"locale\":\"en\",\"onboarding\":\"access\",\"prepared\":\"/isolated/linked-library/workspaces/brand.example\"}")?
+        assert load_profile("/isolated/linked-setup")?.prepared.is_empty()
+
+        // Setup step wins over an active workspace, and a prepared path outside the library is ignored.
+        let _ = cutfac.core.init_workspace("/isolated/library/workspaces/Active", "Active", "claude")?
+        std.sys.Fs.make_dir_all("/isolated/external")?
+        write_record("/isolated/conflict", "settings.json",
+            "{\"library\":\"/isolated/library\",\"locale\":\"en\",\"onboarding\":\"access\",\"workspace\":\"/isolated/library/workspaces/Active\",\"prepared\":\"/isolated/external\"}")?
+        let conflict = load_profile("/isolated/conflict")?
+        assert conflict.step == "access"
+        assert conflict.workspace.is_empty() && conflict.page.is_empty()
+        assert conflict.prepared.is_empty()
+    }
+}
+
+test "only a missing auto-correction preference defaults on; invalid or empty settings disable it" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        // A present but non-boolean value disables transcription correction.
+        write_record("/isolated/ac1", "settings.json", "{\"library\":\"/isolated/library\",\"locale\":\"en\",\"autoCorrectDictation\":\"false\"}")?
+        assert load_profile("/isolated/ac1")?.auto_correct == false
+        write_record("/isolated/ac2", "settings.json", "{\"library\":\"/isolated/library\",\"locale\":\"en\",\"autoCorrectDictation\":null}")?
+        assert load_profile("/isolated/ac2")?.auto_correct == false
+        write_record("/isolated/ac3", "settings.json", "{\"library\":\"/isolated/library\",\"locale\":\"en\",\"autoCorrectDictation\":1}")?
+        assert load_profile("/isolated/ac3")?.auto_correct == false
+        // Missing preference defaults on.
+        write_record("/isolated/ac4", "settings.json", "{\"library\":\"/isolated/library\",\"locale\":\"en\"}")?
+        assert load_profile("/isolated/ac4")?.auto_correct == true
+        write_record("/isolated/conflicting-ac", "settings.json", "{\"locale\":\"en\",\"autoCorrectDictation\":true,\"auto_correct\":false}")?
+        assert !load_profile("/isolated/conflicting-ac")?.auto_correct
+        merge_settings("/isolated/ac4", "{\"autoCorrectDictation\":true}")?
+        merge_settings("/isolated/ac4", "{\"auto_correct\":false}")?
+        assert !load_profile("/isolated/ac4")?.auto_correct
+        // An existing empty file is unreadable, not a fresh install.
+        write_record("/isolated/ac5", "settings.json", "")?
+        let empty = load_profile("/isolated/ac5")?
+        assert empty.auto_correct == false
+        assert empty.locale == "en"
+        assert empty.library == "/isolated/ac5/library"
+        // A malformed file also disables it without querying the OS locale.
+        write_record("/isolated/ac6", "settings.json", "{ not json")?
+        let broken = load_profile("/isolated/ac6")?
+        assert broken.auto_correct == false
+        assert broken.locale == "en"
+    }
+}
+
+test "editor drafts are bounded, private per workspace and refuse symlinks" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/editors-profile"
+        let repeated = std.bytes.Bytes.with_capacity(600)
+        for _ in 0..30 {
+            repeated.push_str("프로젝트/")
+        }
+        let long = repeated.to_str() ?? ""
+        let a = "${long}A"
+        let b = "${long}B"
+        let pa = Profile { dir: dir.clone(), workspace: a.clone(), locale: "en" }
+        let pb = Profile { dir: dir.clone(), workspace: b.clone(), locale: "en" }
+        let pc = Profile { dir: dir.clone(), workspace: "/unseen", locale: "en" }
+        let draft_a = "{\"workspace\":\"a\",\"clip\":\"아직 보내지 않음\"}"
+
+        save_editors(pa, draft_a.clone())?
+        save_editors(pb, "different")?
+        assert load_editors(pa)? == draft_a
+        assert load_editors(pb)? == "different"
+        assert load_editors(pc)? == ""
+        assert !settings_text(dir.clone())?.contains("아직")
+
+        // Over the 8 MiB bound is refused and leaves the saved draft alone.
+        let unit = std.bytes.Bytes.with_capacity(1024)
+        for _ in 0..1024 {
+            unit.push_str("x")
+        }
+        let chunk = unit.to_str() ?? ""
+        let big = std.bytes.Bytes.with_capacity(8390656)
+        for _ in 0..8193 {
+            big.push_str(chunk)
+        }
+        let oversized = big.to_str() ?? ""
+        assert oversized.len() > 8388608
+        let refused = try {
+            save_editors(pa, oversized)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.Io { .. } => true,
+            other => fail other,
+        }
+        assert refused
+        assert load_editors(pa)? == draft_a
+
+        // A symlinked draft file is refused for reading and writing; its target is untouched.
+        std.sys.write_text("/isolated/outside.txt", "secret")?
+        let draft_path = "${dir}/editors/${cutfac.core.file_key(a.clone())}.json"
+        std.sys.Fs.remove(draft_path.clone())?
+        std.sys.Fs.symlink("/isolated/outside.txt", draft_path.clone())?
+        let refused_read = try {
+            load_editors(pa)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.Io { .. } => true,
+            other => fail other,
+        }
+        assert refused_read
+        let refused_write = try {
+            save_editors(pa, "changed")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.Io { .. } => true,
+            other => fail other,
+        }
+        assert refused_write
+        assert std.sys.Fs.read_text("/isolated/outside.txt")? == "secret"
+
+        // A symlinked editors folder is refused too.
+        let other_dir = "/isolated/editors-linked"
+        std.sys.Fs.make_dir_all(other_dir.clone())?
+        std.sys.Fs.symlink("/isolated/outside-editors", "${other_dir}/editors")?
+        let pd = Profile { dir: other_dir, workspace: a.clone(), locale: "en" }
+        let refused_dir = try {
+            save_editors(pd, "x")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.PathEscape { path } => path == "/isolated/editors-linked/editors",
+            other => fail other,
+        }
+        assert refused_dir
+        assert !std.sys.Fs.exists("/isolated/outside-editors")?
+
+        // A linked profile folder (symlinked ancestor) is refused for both reading and writing.
+        std.sys.Fs.make_dir_all("/isolated/real-editors")?
+        std.sys.Fs.symlink("/isolated/real-editors", "/isolated/linked-editors")?
+        let pe = Profile { dir: "/isolated/linked-editors", workspace: a.clone(), locale: "en" }
+        let refused_ancestor = try {
+            save_editors(pe, "x")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.PathEscape { .. } => true,
+            other => fail other,
+        }
+        assert refused_ancestor
+        let refused_load = try {
+            load_editors(pe)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.PathEscape { .. } => true,
+            other => fail other,
+        }
+        assert refused_load
+        assert !std.sys.Fs.exists("/isolated/real-editors/editors")?
+    }
+}
+
+test "settings set aside and restore keep the first backup and never treat unsaved settings as present" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/aside"
+        set_settings_aside(dir)?
+        assert settings_set_aside(dir)
+        assert settings_text(dir)? == "{}"
+        assert restore_settings(dir)?
+        assert settings_text(dir)? == "{}\n"
+        assert !settings_set_aside(dir)
+        assert !restore_settings(dir)?
+
+        // Existing settings move to the backup and come back byte for byte.
+        write_record(dir, "settings.json", "{\"workspace\":\"/work\"}\n")?
+        set_settings_aside(dir)?
+        assert !std.sys.Fs.exists("${dir}/settings.json")?
+        write_record(dir, "settings.json", "{\"workspace\":\"/qa\"}\n")?
+        set_settings_aside(dir)?
+        assert !std.sys.Fs.exists("${dir}/settings.json")?
+        assert restore_settings(dir)?
+        assert settings_text(dir)? == "{\"workspace\":\"/work\"}\n"
+        assert !settings_set_aside(dir)
+    }
+}
+
+test "shortcuts classify app, editor and dictation keys without stealing typing undo" {
+    // Palette, settings and new work with either modifier; shift or extra modifiers do not.
+    assert shortcut("k", true, false, false, false) == "palette"
+    assert shortcut("K", false, true, false, true) == "palette"
+    assert shortcut("k", true, false, true, false) == "empty"
+    assert shortcut(",", true, false, false, false) == "settings"
+    assert shortcut("n", false, true, false, true) == "new"
+    assert shortcut("n", true, false, true, false) == "empty"
+    assert shortcut("o", true, false, false, false) == "open"
+    assert shortcut("O", false, true, false, true) == "open"
+    assert shortcut("o", true, false, true, false) == "empty"
+    assert shortcut("o", false, false, false, false) == "empty"
+
+    // `?` opens the shortcut list outside text fields.
+    assert shortcut("?", false, false, true, false) == "shortcuts"
+    assert shortcut("?", false, false, true, true) == "empty"
+
+    // Control-Shift-M dictates only while a text box has focus.
+    assert shortcut("m", false, true, true, true) == "dictate"
+    assert shortcut("M", false, true, true, true) == "dictate"
+    assert shortcut("m", false, true, true, false) == "empty"
+    assert shortcut("m", true, true, true, true) == "empty"
+
+    // Escape cancels; undo/redo yield to a text field's own undo while editing.
+    assert shortcut("Escape", false, false, false, false) == "cancel"
+    assert shortcut("Escape", false, false, false, true) == "cancel"
+    assert shortcut("Escape", true, false, false, false) == "empty"
+    assert shortcut("z", true, false, false, false) == "undo"
+    assert shortcut("z", true, false, true, false) == "redo"
+    assert shortcut("y", false, true, false, false) == "redo"
+    assert shortcut("z", true, false, false, true) == "empty"
+    assert shortcut("z", true, false, true, true) == "empty"
+    assert shortcut("y", false, true, false, true) == "empty"
+    assert shortcut("", false, false, false, false) == "empty"
+    assert shortcut("x", false, false, false, false) == "empty"
+    assert shortcut("k", false, false, false, false) == "empty"
+}
+
+test "onboarding page hashes lead back to their step" {
+    for step in ["welcome", "agent", "make", "access", "folder"] {
+        let page = onboarding_page(step.clone())
+        assert onboarding_step(page) == .Some(step.clone())
+    }
+    assert onboarding_page("welcome") == "#/welcome"
+    assert onboarding_page("make") == "#/welcome/make"
+    for hash in ["", "#/", "#/board", "#/welcome/", "#/welcome/other", "#/welcome/welcome", "#/new"] {
+        assert onboarding_step(hash.clone()).is_none()
+    }
+}

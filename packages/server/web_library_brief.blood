@@ -1,0 +1,491 @@
+namespace cutfac.server
+
+priv fn wlib_purpose_label(ko: bool, purpose: str) -> str {
+    match purpose {
+        "promote" => web_t(ko, "Promote a product or service", "제품·서비스 홍보")
+        "tips" => web_t(ko, "Share tips and information", "팁과 정보 공유")
+        "brand" => web_t(ko, "Build a personal brand", "개인 브랜드 만들기")
+        "own" => web_t(ko, "In my own words", "직접 설명")
+        _ => purpose.clone()
+    }
+}
+
+priv fn wlib_platform_label(ko: bool, platform: str) -> str {
+    match platform {
+        "tiktok" => "TikTok"
+        "shorts" => web_t(ko, "YouTube Shorts", "유튜브 쇼츠")
+        "reels" => web_t(ko, "Instagram Reels", "인스타그램 릴스")
+        "other" => web_t(ko, "Somewhere else", "다른 곳")
+        _ => platform.clone()
+    }
+}
+
+priv fn wlib_brief_structured_form(
+    brief: cutfac.core.Brief,
+    revision: str,
+    ko: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let current_purpose = match brief.purpose.clone() {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    out.push_str("<section class=\"panel stack\" aria-labelledby=\"brief-structured-title\"><h2 id=\"brief-structured-title\">")
+    out.push_str(web_t(ko, "Video guidelines", "영상 제작 방향"))
+    out.push_str("</h2>")
+    out.push_str(web_form("brief", "", ko))
+    out.push_str(web_hidden("revision", revision))
+    out.push_str(web_hidden("brief_form", "structured"))
+    out.push_str(web_hidden("platforms_present", "1"))
+    out.push_str("<div class=\"wlib-field\"><label for=\"brief-purpose\">")
+    out.push_str(web_t(ko, "Purpose", "목적"))
+    out.push_str("</label><select id=\"brief-purpose\" name=\"purpose\"><option value=\"\">")
+    if current_purpose.is_empty() {
+        out.push_str(web_t(ko, "Not set yet", "아직 정하지 않음"))
+    } else {
+        out.push_str(web_t(ko, "Leave purpose unchanged", "목적 그대로 두기"))
+    }
+    out.push_str("</option>")
+    let purposes = cutfac.core.brief_purposes()
+    let i: u64 = 0
+    while i < purposes.len() {
+        let p = purposes[i].clone()
+        out.push_str("<option value=\"")
+        out.push_str(web_h(p))
+        out.push_str("\"")
+        if p == current_purpose { out.push_str(" selected") }
+        out.push_str(">")
+        out.push_str(web_h(wlib_purpose_label(ko, p)))
+        out.push_str("</option>")
+        i += 1
+    }
+    out.push_str("</select></div>")
+    out.push_str("<fieldset class=\"wlib-fieldset\" aria-describedby=\"brief-platforms-hint\"><legend class=\"wlib-legend\">")
+    out.push_str(web_t(ko, "Where the videos go", "영상을 올리는 곳"))
+    out.push_str("</legend><div class=\"wlib-choice-grid\">")
+    let platforms = cutfac.core.brief_platforms()
+    let j: u64 = 0
+    while j < platforms.len() {
+        let pl = platforms[j].clone()
+        let checked = brief.platforms.contains(pl.clone())
+        out.push_str("<label class=\"wlib-check\"><input type=\"checkbox\" name=\"")
+        out.push_str(web_h("platform_$pl"))
+        out.push_str("\" value=\"1\"")
+        if checked { out.push_str(" checked") }
+        out.push_str("><span>")
+        out.push_str(web_h(wlib_platform_label(ko, pl)))
+        out.push_str("</span></label>")
+        j += 1
+    }
+    out.push_str("</div><p id=\"brief-platforms-hint\" class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "Tick every place the videos go. Leave all unticked if you have not decided yet.",
+        "영상을 올리는 곳을 모두 체크해 주세요. 아직 정하지 않았으면 모두 비워 두세요.",
+    ))
+    out.push_str("</p></fieldset>")
+    out.push_str("<div class=\"wlib-field\"><label for=\"brief-notes\">")
+    out.push_str(web_t(ko, "Notes for your agent", "에이전트에게 남길 말"))
+    out.push_str("</label><textarea id=\"brief-notes\" name=\"brief_body\" rows=\"10\" class=\"wlib-textarea wlib-notes\" spellcheck=\"true\" aria-describedby=\"brief-notes-hint\" placeholder=\"")
+    out.push_str(web_h(web_t(
+        ko,
+        "Who it is for, how it should feel, what to never say.",
+        "누구를 위한 영상인지, 어떤 느낌이면 좋은지, 절대 하면 안 되는 말은 뭔지.",
+    )))
+    out.push_str("\">\n")
+    out.push_str(web_h(brief.body))
+    out.push_str("</textarea><p id=\"brief-notes-hint\" class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "Use Markdown. Your choices and notes are saved in brief.md.",
+        "마크다운으로 작성할 수 있어요. 선택한 항목과 메모는 brief.md에 저장돼요.",
+    ))
+    out.push_str("</p></div><div class=\"wlib-actions\"><button class=\"primary\" type=\"submit\">")
+    out.push_str(web_t(ko, "Save brief", "브리프 저장"))
+    out.push_str("</button></div></form></section>")
+    out.to_str() ?? ""
+}
+
+// The plain editor is never a fallback for a fenced file. A missing closing
+// fence is ambiguous to parse_brief (it treats the whole file as Markdown).
+priv fn wlib_plain_brief(raw: str) -> bool {
+    let text = raw.trim()
+    let bom = text.len() >= 3 && text.byte(0) == 239 && text.byte(1) == 187 && text.byte(2) == 191
+    !bom && !text.starts_with("---")
+}
+
+// parse_brief is deliberately lenient. Do not present or overwrite a selection
+// that would silently drop unknown purpose/platform values. Leave other keys
+// to patch_brief_checked's preservation check.
+priv fn wlib_editable_brief(raw: str) -> bool {
+    if !wlib_multiline_ok(raw, WLIB_BRIEF_MAX) { return false }
+    if wlib_plain_brief(raw) { return true }
+    if !raw.starts_with("---\n") && !raw.starts_with("---\r\n") { return false }
+    let lines = raw.split("\n")
+    let front = std.bytes.Bytes.with_capacity(256)
+    let i: u64 = 1
+    while i < lines.len() && lines[i].trim_end() != "---" {
+        front.push_str(lines[i])
+        front.push_byte(10)
+        i += 1
+    }
+    if i == lines.len() { return false }
+    let .Ok(yaml_text) = try front.to_str() else { return false }
+    if yaml_text.trim().is_empty() { return true }
+    let .Ok(json) = try cutfac.core.yaml_to_json(yaml_text) else { return false }
+    let .Ok(fields) = try std.json.Value.parse(json) else { return false }
+    if !fields.is_object() { return false }
+    if cutfac.core.pj_get(fields, "purpose") is .Some(value) {
+        let .Some(purpose) = value.as_str() else { return false }
+        if !cutfac.core.is_brief_purpose(purpose) { return false }
+    }
+    if cutfac.core.pj_get(fields, "platforms") is .Some(value) {
+        let .Some(platforms) = cutfac.core.pj_array_items(value) else { return false }
+        let j: u64 = 0
+        while j < platforms.len() {
+            let .Some(name) = platforms[j].as_str() else { return false }
+            if !cutfac.core.is_brief_platform(name) { return false }
+            j += 1
+        }
+    }
+    true
+}
+
+priv fn wlib_brief_plain_form(raw: str, revision: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2048)
+    out.push_str("<details class=\"wlib-details\"><summary>")
+    out.push_str(web_t(ko, "Keep as plain Markdown", "마크다운으로만 편집"))
+    out.push_str("</summary><p class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "Save just this text, without a YAML header or the choices above.",
+        "YAML 머리말이나 위에서 선택한 항목 없이 아래 내용만 저장해요.",
+    ))
+    out.push_str("</p>")
+    out.push_str(web_form("brief", "", ko))
+    out.push_str(web_hidden("revision", revision))
+    out.push_str("<div class=\"wlib-field\"><label for=\"brief-raw\">")
+    out.push_str(web_t(ko, "brief.md contents", "brief.md 내용"))
+    out.push_str("</label><textarea id=\"brief-raw\" name=\"body\" rows=\"18\" class=\"wlib-textarea wlib-tall\" spellcheck=\"true\" required placeholder=\"")
+    out.push_str(web_h(web_t(
+        ko,
+        "# Workspace Brief\n\nWhat your videos are for, who they help, and where they go.",
+        "# 워크스페이스 브리프\n\n영상이 무엇을 위한 것인지, 누구에게 도움이 되는지, 어디에 올리는지 적어 주세요.",
+    )))
+    out.push_str("\">\n")
+    out.push_str(web_h(raw))
+    out.push_str("</textarea></div><div class=\"wlib-actions\"><button class=\"button\" type=\"submit\">")
+    out.push_str(web_t(ko, "Save Markdown", "마크다운 저장"))
+    out.push_str("</button><a class=\"button\" href=\"")
+    out.push_str(web_h(web_url("/brief", "", ko)))
+    out.push_str("\">")
+    out.push_str(web_t(ko, "Reload file", "파일 새로고침"))
+    out.push_str("</a></div></form></details>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_brief_body(ws: cutfac.core.Workspace, ko: bool) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(6144)
+    out.push_str("<div class=\"narrow stack wlib\"><header class=\"wlib-head\"><h1>")
+    out.push_str(web_t(ko, "Brief", "브리프"))
+    out.push_str("</h1><p class=\"muted\">")
+    out.push_str(web_t(
+        ko,
+        "What this workspace's videos are for and where they go. Your agent reads brief.md before every video.",
+        "이 워크스페이스의 영상이 무엇을 위한 것인지, 어디에 올리는지 적는 곳이에요. 에이전트는 영상을 만들 때마다 brief.md를 먼저 읽어요.",
+    ))
+    out.push_str("</p></header>")
+
+    let brief_rel = cutfac.core.BRIEF_FILE.clone()
+    let exists_opt = wlib_exists_opt(ws, brief_rel)
+    let .Some(exists) = exists_opt else {
+        out.push_str("<div class=\"panel stack\"><h2>")
+        out.push_str(web_t(ko, "Could not check brief.md", "brief.md를 확인하지 못했어요"))
+        out.push_str("</h2><p class=\"wlib-hint\">")
+        out.push_str(web_t(
+            ko,
+            "Editing is turned off here so an existing file is never overwritten blindly. Reload in a moment, or check that the workspace files are reachable.",
+            "이미 있는 파일을 잘못 덮어쓰지 않도록 편집을 잠시 꺼 두었어요. 잠시 후 새로고침하거나 워크스페이스 파일에 접근할 수 있는지 확인해 주세요.",
+        ))
+        out.push_str("</p></div></div>")
+        return out.to_str() ?? ""
+    }
+    let raw_opt: Option<str> = if exists { wlib_read_opt(ws, brief_rel) } else { .Some("") }
+    let .Some(raw) = raw_opt else {
+        out.push_str("<div class=\"panel stack\"><h2>")
+        out.push_str(web_t(ko, "brief.md exists but could not be read", "brief.md가 있지만 읽지 못했어요"))
+        out.push_str("</h2><p class=\"wlib-hint\">")
+        out.push_str(web_t(
+            ko,
+            "Editing is turned off here so the existing file is not overwritten. Check that brief.md is readable UTF-8 text, fix its contents in the workspace if needed, then reload this page.",
+            "있던 파일을 덮어쓰지 않도록 편집을 꺼 두었어요. brief.md가 읽을 수 있는 UTF-8 텍스트인지 확인하고, 필요하면 워크스페이스에서 고친 뒤 이 페이지를 새로고침해 주세요.",
+        ))
+        out.push_str("</p></div></div>")
+        return out.to_str() ?? ""
+    }
+
+    if !wlib_editable_brief(raw) {
+        out.push_str("<p class=\"wlib-notice\">")
+        out.push_str(web_t(
+            ko,
+            "Can’t safely edit this brief here. Check the size, YAML header, purpose and platforms in brief.md, then reload.",
+            "이 브리프는 여기서 안전하게 편집할 수 없어요. brief.md의 크기와 YAML 머리말, purpose, platforms를 확인한 뒤 새로고침하세요.",
+        ))
+        out.push_str("</p></div>")
+        return out.to_str() ?? ""
+    }
+    let revision = cutfac.core.text_revision(raw)
+    let parsed = cutfac.core.parse_brief(raw)
+    let purpose_label = match parsed.purpose.clone() {
+        .Some(p) => wlib_purpose_label(ko, p)
+        .None => web_t(ko, "No purpose chosen yet", "아직 목적을 고르지 않음")
+    }
+    out.push_str("<div class=\"wlib-meta\"><span class=\"pill\">brief.md</span><span class=\"pill\">")
+    if exists {
+        out.push_str(web_t(ko, "Saved file", "저장된 파일"))
+    } else {
+        out.push_str(web_t(ko, "Not created yet", "아직 없음"))
+    }
+    out.push_str("</span><span class=\"pill\">")
+    out.push_str(web_h(purpose_label))
+    out.push_str("</span>")
+    if parsed.platforms.is_empty() {
+        out.push_str("<span class=\"pill\">")
+        out.push_str(web_t(ko, "No platforms yet", "아직 올리는 곳 없음"))
+        out.push_str("</span>")
+    } else {
+        let k: u64 = 0
+        while k < parsed.platforms.len() {
+            out.push_str("<span class=\"pill\">")
+            out.push_str(web_h(wlib_platform_label(ko, parsed.platforms[k].clone())))
+            out.push_str("</span>")
+            k += 1
+        }
+    }
+    out.push_str("</div>")
+    out.push_str(wlib_brief_structured_form(parsed, revision, ko))
+    if wlib_plain_brief(raw) {
+        out.push_str(wlib_brief_plain_form(raw, revision, ko))
+    }
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_brief_stale(ko: bool) -> HttpReply {
+    web_error(
+        ko, 409,
+        "The brief changed. Reload Brief and review the latest file before saving.",
+        "브리프가 바뀌었어요. 새로고침하고 최신 내용을 확인한 뒤 저장하세요.",
+    )
+}
+
+priv fn wlib_brief_unreadable(ko: bool) -> HttpReply {
+    web_error(
+        ko, 409,
+        "Can’t read brief.md safely. Check the file and reload Brief.",
+        "brief.md를 안전하게 읽을 수 없어요. 파일을 확인하고 브리프를 새로고침하세요.",
+    )
+}
+
+priv fn wlib_brief_post(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+) -> HttpReply needs { std.sys.Fs } {
+    let allowed: Vec<str> = [
+        "action", "id", "lang", "revision", "body", "purpose", "brief_form", "brief_body",
+        "platforms_present", "platform_tiktok", "platform_shorts", "platform_reels",
+        "platform_other",
+    ]
+    if !wlib_only_keys(p, allowed) {
+        return web_error(
+            ko,
+            400,
+            "The brief form contained fields this page does not use. Reload /brief and try again.",
+            "브리프 양식에 이 페이지가 쓰지 않는 항목이 들어 있어요. /brief를 새로고침하고 다시 시도해 주세요.",
+        )
+    }
+    // Only a complete form may replace the list, including when every box is
+    // unchecked. A plain Markdown submission must contain no structured keys.
+    let plain_keys: Vec<str> = ["action", "id", "lang", "revision", "body"]
+    let plain = web_has(p, "body") && wlib_only_keys(p, plain_keys)
+    let structured = !web_has(p, "body") && web_get(p, "brief_form") == "structured" &&
+        web_has(p, "purpose") && web_get(p, "platforms_present") == "1" && web_has(p, "brief_body")
+    if !plain && !structured {
+        return web_error(
+            ko,
+            400,
+            "The brief form is incomplete or mixed. Reload Brief and submit one full form.",
+            "브리프 양식이 섞였거나 일부가 빠졌어요. 새로고침하고 한 양식을 모두 작성해 저장하세요.",
+        )
+    }
+    let revision = web_get(p, "revision")
+    if revision.is_empty() || revision.len() > 128 {
+        return web_error(
+            ko,
+            400,
+            "The brief's revision is missing or invalid. Reload /brief and try again.",
+            "브리프의 리비전이 없거나 올바르지 않아요. /brief를 새로고침하고 다시 시도해 주세요.",
+        )
+    }
+    let previous = try {
+        let _ = ws.checked_path(cutfac.core.BRIEF_FILE)?;
+        if ws.exists(cutfac.core.BRIEF_FILE)? { ws.read_text(cutfac.core.BRIEF_FILE)? } else { "" }
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.Io { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } => return wlib_brief_unreadable(ko)
+    }
+    if cutfac.core.text_revision(previous) != revision {
+        return wlib_brief_stale(ko)
+    }
+    if !wlib_editable_brief(previous) || (plain && !wlib_plain_brief(previous)) {
+        return web_error(
+            ko, 409,
+            "Can’t safely replace this brief. Check the YAML header in brief.md and reload Brief.",
+            "브리프를 안전하게 바꿀 수 없어요. brief.md의 YAML 머리말을 확인하고 브리프를 새로고침하세요.",
+        )
+    }
+
+    if plain {
+        // Never pass incoming front matter to the unvalidated whole-file writer.
+        let body = web_get(p, "body")
+        if !wlib_plain_brief(body) {
+            return web_error(
+                ko, 400,
+                "Use the video guidelines form for purpose and platforms. Plain Markdown can’t start with a YAML header.",
+                "목적과 플랫폼은 영상 제작 방향에서 선택하세요. 마크다운 편집에서는 YAML 머리말을 쓸 수 없어요.",
+            )
+        }
+        if !wlib_multiline_ok(body, WLIB_BRIEF_MAX) {
+            return web_error(
+                ko,
+                400,
+                "The brief is too large or contains control characters. Shorten it or check its text, then try again.",
+                "브리프가 너무 길거나 제어 문자가 들어 있어요. 내용을 줄이거나 확인한 뒤 다시 시도해 주세요.",
+            )
+        }
+        if body.trim().is_empty() {
+            return web_error(
+                ko,
+                400,
+                "Write something in brief.md before saving so the existing brief is not replaced with an empty file.",
+                "브리프를 빈 파일로 덮어쓰지 않도록 brief.md에 저장할 내용을 적어 주세요.",
+            )
+        }
+        try {
+            let _ = cutfac.core.update_brief_checked(ws, body, revision)?;
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => {
+                if message.starts_with("STALE_REVISION") {
+                    return wlib_brief_stale(ko)
+                }
+                return wlib_brief_unreadable(ko)
+            }
+            cutfac.core.WorkspaceError.PathEscape { .. } => return wlib_brief_unreadable(ko)
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.Io { .. } => return web_error(
+                ko,
+                500,
+                "The brief could not be saved. Check that the workspace is writable, then try again.",
+                "브리프를 저장하지 못했어요. 워크스페이스에 쓸 수 있는지 확인한 뒤 다시 시도해 주세요.",
+            )
+        }
+        return web_redirect(web_url("/brief", "", ko))
+    }
+
+    let purpose_opt: Option<str> = .None
+    let purpose = web_get(p, "purpose")
+    if !purpose.is_empty() {
+        if !cutfac.core.is_brief_purpose(purpose) {
+            return web_error(
+                ko, 400,
+                "Choose a listed purpose or leave it unchanged.",
+                "목록에서 목적을 선택하거나 그대로 두세요.",
+            )
+        }
+        purpose_opt = .Some(purpose)
+    }
+    let selected_platforms: Vec<str> = []
+    let platform_options = cutfac.core.brief_platforms()
+    let i: u64 = 0
+    while i < platform_options.len() {
+        let pl = platform_options[i].clone()
+        let field = "platform_$pl"
+        if web_has(p, field) {
+            let value = web_get(p, field)
+            if value != "1" {
+                return web_error(
+                    ko,
+                    400,
+                    "The platform choices were not recognised. Reload /brief and tick the boxes again.",
+                    "올리는 곳 선택을 알아보지 못했어요. /brief를 새로고침하고 다시 체크해 주세요.",
+                )
+            }
+            selected_platforms.push(pl)
+        }
+        i += 1
+    }
+    let notes_body = web_get(p, "brief_body")
+    if !wlib_multiline_ok(notes_body, WLIB_BRIEF_MAX) {
+        return web_error(
+            ko, 400,
+            "Shorten the notes or remove control characters and try again.",
+            "메모를 줄이거나 제어 문자를 지우고 다시 시도하세요.",
+        )
+    }
+    if previous.is_empty() && purpose_opt is .None && selected_platforms.is_empty() && notes_body.trim().is_empty() {
+        return web_error(
+            ko,
+            400,
+            "Add a purpose, at least one platform, or some notes before creating brief.md.",
+            "brief.md를 만들기 전에 목적, 올리는 곳 하나 이상, 또는 메모를 적어 주세요.",
+        )
+    }
+
+    let patch = cutfac.core.BriefPatch {
+        purpose: purpose_opt,
+        platforms: .Some(selected_platforms),
+        body: .Some(notes_body),
+    }
+    try {
+        let _ = cutfac.core.patch_brief_checked(ws, patch, revision)?;
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            if message.starts_with("STALE_REVISION") {
+                return wlib_brief_stale(ko)
+            }
+            if message.contains("front matter") {
+                return web_error(
+                    ko,
+                    409,
+                    "Can’t preserve this YAML header. Edit brief.md directly and reload Brief.",
+                    "이 YAML 머리말을 유지할 수 없어요. brief.md를 직접 수정하고 브리프를 새로고침하세요.",
+                )
+            }
+            return web_error(
+                ko,
+                400,
+                "The brief choices were not accepted, so nothing was changed. Reload /brief and try again.",
+                "브리프 선택이 받아들여지지 않아 아무것도 바뀌지 않았어요. /brief를 새로고침하고 다시 시도해 주세요.",
+            )
+        }
+        cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(
+            ko,
+            409,
+            "brief.md or its workspace folder path is not safe, so nothing was saved. Check the workspace files and reload /brief.",
+            "brief.md나 워크스페이스 폴더 경로가 안전하지 않아 저장하지 않았어요. 워크스페이스 파일을 확인하고 /brief를 새로고침해 주세요.",
+        )
+        cutfac.core.WorkspaceError.NotFound { .. } => return web_error(
+            ko,
+            500,
+            "The brief could not be saved because a workspace folder was missing. Check the workspace files and try again.",
+            "워크스페이스 폴더가 없어 브리프를 저장하지 못했어요. 워크스페이스 파일을 확인하고 다시 시도해 주세요.",
+        )
+        cutfac.core.WorkspaceError.Io { .. } => return web_error(
+            ko,
+            500,
+            "The brief could not be saved. Check that the workspace is writable, then try again.",
+            "브리프를 저장하지 못했어요. 워크스페이스에 쓸 수 있는지 확인한 뒤 다시 시도해 주세요.",
+        )
+    }
+    web_redirect(web_url("/brief", "", ko))
+}

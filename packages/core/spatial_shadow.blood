@@ -1,0 +1,281 @@
+namespace cutfac.core
+
+// Indexed by scene light, then by cube face. Empty entries cost no texels.
+struct SpShadow {
+    faces: Vec<SpShadowFace> = []
+}
+
+struct SpShadowFace {
+    camera: SpShadowCamera
+    depth: Vec<f32>
+}
+
+struct SpShadowCamera {
+    view: SpView
+    size: u64
+    perspective: bool
+    bias: f64
+}
+
+@derive(Copy)
+struct SpShadowVertex {
+    p: SpV
+    uv_alpha: SpV
+    inv_w: f64 = 1.0
+}
+
+priv fn sps_faces(light: SpLight) -> u64 {
+    if !light.cast || light.kind < 2 || light.intensity <= 0.0 { return 0 }
+    // A single perspective map becomes singular at a 180-degree spot FOV.
+    // For wide cones use the same cube projection as a point source; the
+    // spot attenuation in lighting still limits illumination to its cone.
+    if light.kind == 3 || (light.kind == 4 && light.angle > 1.4) { 6 } else { 1 }
+}
+
+priv fn sps_axis(face: u64) -> SpV {
+    if face == 0 { return sp_v(1.0, 0.0, 0.0) }
+    if face == 1 { return sp_v(-1.0, 0.0, 0.0) }
+    if face == 2 { return sp_v(0.0, 1.0, 0.0) }
+    if face == 3 { return sp_v(0.0, -1.0, 0.0) }
+    if face == 4 { return sp_v(0.0, 0.0, 1.0) }
+    sp_v(0.0, 0.0, -1.0)
+}
+
+priv fn sps_face(d: SpV) -> u64 {
+    let x = std.f64.abs(d.x)
+    let y = std.f64.abs(d.y)
+    let z = std.f64.abs(d.z)
+    if x >= y && x >= z { return if d.x >= 0.0 { 0 } else { 1 } }
+    if y >= z { return if d.y >= 0.0 { 2 } else { 3 } }
+    if d.z >= 0.0 { 4 } else { 5 }
+}
+
+priv fn sps_camera(light: SpLight, face: u64) -> SpShadowCamera {
+    let cube = sps_faces(light) == 6
+    let fwd = if cube { sps_axis(face) } else { sp_norm(sp_sub(light.target, light.pos)) }
+    if sp_dot(fwd, fwd) == 0.0 { fwd = sp_v(0.0, 0.0, -1.0) }
+    let up = if std.f64.abs(fwd.y) > 0.999 { sp_v(0.0, 0.0, 1.0) } else { sp_v(0.0, 1.0, 0.0) }
+    let right = sp_norm(sp_cross(fwd, up))
+    let focal = 1.0 / light.shadow_bounds
+    let near = 0.5
+    let far = 40.0
+    if light.kind != 2 {
+        focal = if cube { 1.0 } else { std.f64.cos(light.angle) / std.f64.sin(light.angle) }
+        far = if light.distance > 0.0 { light.distance } else { 500.0 }
+        near = std.f64.min(0.1, far * 0.01)
+    }
+    SpShadowCamera {
+        view: SpView { eye: light.pos, fwd, right, up: sp_cross(right, fwd), focal, near, far }
+        size: light.shadow_size
+        perspective: light.kind != 2
+        bias: light.shadow_bias
+    }
+}
+
+priv fn sps_local(cam: SpView, p: SpV) -> SpV {
+    let d = sp_sub(p, cam.eye)
+    sp_v(sp_dot(d, cam.right), sp_dot(d, cam.up), sp_dot(d, cam.fwd))
+}
+
+// Post-divide depth is affine in screen space, including on perspective
+// faces. Keep inverse w separately for the mask texture and vertex alpha.
+priv fn sps_project(cam: SpShadowCamera, p: SpV, inv_w: f64) -> SpV {
+    let half = cam.size.to_f64() * 0.5
+    let scale = cam.view.focal * inv_w * half
+    let depth = (p.z - cam.view.near) / (cam.view.far - cam.view.near)
+    if cam.perspective { depth *= cam.view.far * inv_w }
+    sp_v(half + p.x * scale, half + p.y * scale, depth)
+}
+
+priv fn sps_covered(asset: SpAsset, mat: SpMaterial, a: SpShadowVertex, b: SpShadowVertex,
+    c: SpShadowVertex, wa: f64, wb: f64, wc: f64) -> bool {
+    let x = wa * a.inv_w
+    let y = wb * b.inv_w
+    let z = wc * c.inv_w
+    let sum = x + y + z
+    if sum <= 0.0 { return false }
+    let uv = sp_scale(sp_add(sp_add(sp_scale(a.uv_alpha, x), sp_scale(b.uv_alpha, y)),
+        sp_scale(c.uv_alpha, z)), 1.0 / sum)
+    sp_surface_alpha(asset, mat, uv.x, uv.y, uv.z) > 0.0
+}
+
+priv fn sps_raster(mut map: SpShadowFace, mut remaining: u64, asset: SpAsset, mat: SpMaterial,
+    a: SpShadowVertex, b: SpShadowVertex, c: SpShadowVertex) fails { WorkspaceError } {
+    let p = a.p
+    let q = b.p
+    let r = c.p
+    let area = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+    if !std.f64.is_finite(area) || std.f64.abs(area) < 1e-12 { return }
+    let n = map.camera.size
+    let hi = n.to_f64()
+    let x0 = sp_clamp(std.f64.min(p.x, std.f64.min(q.x, r.x)), 0.0, hi).to_u64()
+    let y0 = sp_clamp(std.f64.min(p.y, std.f64.min(q.y, r.y)), 0.0, hi).to_u64()
+    let x1 = sp_clamp(std.f64.max(p.x, std.f64.max(q.x, r.x)) + 1.0, 0.0, hi).to_u64()
+    let y1 = sp_clamp(std.f64.max(p.y, std.f64.max(q.y, r.y)) + 1.0, 0.0, hi).to_u64()
+    if x0 >= x1 || y0 >= y1 { return }
+    let cost = (x1 - x0) * (y1 - y0)
+    if cost > remaining {
+        fail .InvalidConfig { message: "scene3d shadow raster work exceeds the frame budget" }
+    }
+    remaining -= cost
+    let ax = (q.y - r.y) / area
+    let ay = (r.x - q.x) / area
+    let bx = (r.y - p.y) / area
+    let by = (p.x - r.x) / area
+    let wire_a = 0.5 * std.f64.sqrt(ax * ax + ay * ay)
+    let wire_b = 0.5 * std.f64.sqrt(bx * bx + by * by)
+    let wire_c = 0.5 * std.f64.sqrt((ax + bx) * (ax + bx) + (ay + by) * (ay + by))
+    let y = y0
+    while y < y1 {
+        let x = x0
+        let wa = (x0.to_f64() + 0.5 - q.x) * ax + (y.to_f64() + 0.5 - q.y) * ay
+        let wb = (x0.to_f64() + 0.5 - r.x) * bx + (y.to_f64() + 0.5 - r.y) * by
+        while x < x1 {
+            let wc = 1.0 - wa - wb
+            if wa >= -1e-10 && wb >= -1e-10 && wc >= -1e-10 &&
+                (!mat.wire || wa <= wire_a || wb <= wire_b || wc <= wire_c) {
+                let depth = wa * p.z + wb * q.z + wc * r.z
+                let i = y * n + x
+                if depth >= 0.0 && depth <= 1.0 && depth < map.depth[i].to_f64() &&
+                    (mat.alpha_mode == 0 || sps_covered(asset, mat, a, b, c, wa, wb, wc)) {
+                    map.depth[i] = depth.to_f32()
+                }
+            }
+            wa += ax
+            wb += bx
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn sps_vertex(cam: SpView, matrix: SpMatrix, v: SpVertex) -> SpShadowVertex {
+    SpShadowVertex { p: sps_local(cam, sp_point(matrix, v.p)), uv_alpha: sp_v(v.u, v.v, v.alpha) }
+}
+
+priv fn sps_draw(mut map: SpShadowFace, mut remaining: u64, asset: SpAsset, mesh: SpMesh,
+    matrix: SpMatrix) fails { WorkspaceError } {
+    let view = map.camera.view
+    let i: u64 = 0
+    while i + 2 < mesh.indices.len() {
+        let a = sps_vertex(view, matrix, mesh.vertices[mesh.indices[i]])
+        let b = sps_vertex(view, matrix, mesh.vertices[mesh.indices[i + 1]])
+        let c = sps_vertex(view, matrix, mesh.vertices[mesh.indices[i + 2]])
+        i += 3
+        // Clip before dividing. A triangle cut by one plane has at most four
+        // corners; far and lateral limits are enforced during rasterization.
+        let input: [SpShadowVertex; 3] = [a, b, c]
+        let poly: [SpShadowVertex; 4] = [a, b, c, c]
+        let count: u64 = 0
+        let prev = c
+        let j: u64 = 0
+        while j < 3 {
+            let cur = input[j]
+            let near = view.near
+            if (prev.p.z >= near) != (cur.p.z >= near) {
+                let t = (near - prev.p.z) / (cur.p.z - prev.p.z)
+                let hit = sp_lerp(prev.p, cur.p, t)
+                hit.z = near
+                poly[count] = SpShadowVertex { p: hit, uv_alpha: sp_lerp(prev.uv_alpha, cur.uv_alpha, t) }
+                count += 1
+            }
+            if cur.p.z >= near {
+                poly[count] = cur
+                count += 1
+            }
+            prev = cur
+            j += 1
+        }
+        j = 0
+        while j < count {
+            let v = poly[j]
+            if map.camera.perspective { v.inv_w = 1.0 / v.p.z }
+            v.p = sps_project(map.camera, v.p, v.inv_w)
+            poly[j] = v
+            j += 1
+        }
+        if count >= 3 { sps_raster(mut map, mut remaining, asset, mesh.mat, poly[0], poly[1], poly[2])? }
+        if count == 4 { sps_raster(mut map, mut remaining, asset, mesh.mat, poly[0], poly[2], poly[3])? }
+    }
+}
+
+fn sp_shadows(scene: SpScene, assets: Vec<SpAsset>, draws: Vec<SpDraw>) -> Vec<SpShadow> fails { WorkspaceError } {
+    let result: Vec<SpShadow> = []
+    let faces: u64 = 0
+    let texels: u64 = 0
+    for light in scene.lights {
+        let count = sps_faces(light)
+        faces += count
+        texels += count * light.shadow_size * light.shadow_size
+    }
+    if faces == 0 { return result }
+    let triangles: u64 = 0
+    for draw in draws {
+        if draw.cast {
+            triangles += assets[draw.object_index].meshes[draw.mesh_index].indices.len() / 3
+        }
+    }
+    if triangles == 0 { return result }
+    // Preflight all lights together before allocating any depth buffers.
+    // 24 Mi f32 texels = 96 MiB. Charge actual clipped bounding boxes too.
+    if texels > 25_165_824 || triangles > 8_000_000 / faces {
+        fail .InvalidConfig { message: "scene3d shadow maps exceed the frame memory or triangle budget" }
+    }
+    let remaining: u64 = 160_000_000
+    for light in scene.lights {
+        let shadow = SpShadow {}
+        let face: u64 = 0
+        while face < sps_faces(light) {
+            let pixels = light.shadow_size * light.shadow_size
+            let depth = Vec.filled<f32>(pixels, 2.0f32)
+            let map = SpShadowFace { camera: sps_camera(light, face), depth: move depth }
+            for draw in draws {
+                if draw.cast {
+                    sps_draw(mut map, mut remaining, assets[draw.object_index],
+                        assets[draw.object_index].meshes[draw.mesh_index], draw.matrix)?
+                }
+            }
+            shadow.faces.push(move map)
+            face += 1
+        }
+        result.push(move shadow)
+    }
+    result
+}
+
+priv fn sps_compare(map: SpShadowFace, i: u64, depth: f64) -> f64 {
+    if depth <= map.depth[i].to_f64() { 1.0 } else { 0.0 }
+}
+
+priv fn sps_visibility(map: SpShadowFace, p: SpV) -> f64 {
+    let local = sps_local(map.camera.view, p)
+    if local.z < map.camera.view.near || local.z > map.camera.view.far { return 1.0 }
+    let inv_w = if map.camera.perspective { 1.0 / local.z } else { 1.0 }
+    let s = sps_project(map.camera, local, inv_w)
+    let n = map.camera.size
+    if !(s.x >= 0.0 && s.x <= n.to_f64() && s.y >= 0.0 && s.y <= n.to_f64()) { return 1.0 }
+    // Bilinear percentage-closer filtering. Clamp taps at the face boundary.
+    let x = sp_clamp(s.x - 0.5, 0.0, (n - 1).to_f64())
+    let y = sp_clamp(s.y - 0.5, 0.0, (n - 1).to_f64())
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let dx = x - ix.to_f64()
+    let dy = y - iy.to_f64()
+    let x1 = if ix + 1 < n { ix + 1 } else { ix }
+    let y1 = if iy + 1 < n { iy + 1 } else { iy }
+    let z = s.z + map.camera.bias
+    let a = sps_compare(map, iy * n + ix, z)
+    let b = sps_compare(map, iy * n + x1, z)
+    let c = sps_compare(map, y1 * n + ix, z)
+    let d = sps_compare(map, y1 * n + x1, z)
+    (a + (b - a) * dx) * (1.0 - dy) + (c + (d - c) * dx) * dy
+}
+
+fn sp_shadow_visibility(shadows: Vec<SpShadow>, light_index: u64, p: SpV) -> f64 {
+    if light_index >= shadows.len() || shadows[light_index].faces.len() == 0 { return 1.0 }
+    let face: u64 = 0
+    if shadows[light_index].faces.len() == 6 {
+        face = sps_face(sp_sub(p, shadows[light_index].faces[0].camera.view.eye))
+    }
+    sps_visibility(shadows[light_index].faces[face], p)
+}

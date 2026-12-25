@@ -1,0 +1,340 @@
+namespace cutfac.core
+
+// Focused synthetic fixtures for replacement and model asset guards.
+// Embedded ffmpeg fixtures: 16x16 black at 2 fps for 1.5s; MP4 has a 0.5s
+// empty edit. MP4 and WebM also have 3s of mono silence. Tests run in MemFs.
+
+const CAT_PNG_B64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+priv fn cat_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn cat_sha(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+const CAT_MP4: str = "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"
+
+const CAT_MOV: str = "AAAAFGZ0eXBxdCAgAAACAHF0ICAAAAAId2lkZQAAACdtZGF0AAABswAQBwAAAbYWBRgj234AAAG2XwI3AAABtmsBGwAAAzZtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAF3AABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAConRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAF3AAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAEAAAABAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAABdwAAAAAAAEAAAAAAhptZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAEAAAABgAH//AAAAAAAtaGRscgAAAABtaGxydmlkZQAAAAAAAAAAAAAAAAxWaWRlb0hhbmRsZXIAAAHFbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAALGhkbHIAAAAAZGhscnVybCAAAAAAAAAAAAAAAAALRGF0YUhhbmRsZXIAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAFZc3RibAAAANVzdHNkAAAAAAAAAAEAAADFbXA0dgAAAAAAAAABAAAAAEZGTVAAAAIAAAACAAAQABAASAAAAEgAAAAAAAAAARJMYXZjNjMuMS4xMDIgbXBlZzQAAAAAAAAAAAAAAAAAABj//wAAAF9lc2RzAAAAAAOAgIBOAAEABICAgEAgEQAAAAADDUAAAAClBYCAgC4AAAGwAQAAAbWJEwAAAQAAAAEgAMSNiAAVAIQCFGMAAAGyTGF2YzYzLjEuMTAyBoCAgAECAAAAEHBhc3AAAAABAAAAAQAAABhzdHRzAAAAAAAAAAEAAAADAAAgAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAADAAAAAQAAACBzdHN6AAAAAAAAAAAAAAADAAAAEQAAAAcAAAAHAAAAFHN0Y28AAAAAAAAAAQAAACQAAAAgdWR0YQAAABipc3dyAAxVxExhdmY2My4xLjEwMg=="
+
+const CAT_WEBM: str = "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwEAAAAAAAXFEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggGkTbuMU6uEHFO7a1OsggWv7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjMuMS4xMDJXQYxMYXZmNjMuMS4xMDJEiYhAp4AAAAAAABZUrmtAyK4BAAAAAAAATteBAXPFiBoXMdhcN19GnIEAIrWcg3VuZIiBAIaFVl9WUDiDgQEj44OEHc1lAOCQsIEQuoEQmoECVbCEVbmBAVXugQDsAQAAAAAAAAIAAK4BAAAAAAAAaNeBAnPFiO1LI/z4EapenIEAIrWcg3VuZIiBAIaGQV9PUFVTVqqDYy6gVruEBMS0AIOBAiPjg4QDk4cA4ZGfgQG1iEC/QAAAAAAAYmSBEFXugQBjopNPcHVzSGVhZAEBOAFAHwAAAAAAElTDZ0DTc3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2My4xLjEwMnNz1WPAi2PFiBoXMdhcN19GZ8igRaOHRU5DT0RFUkSHk0xhdmM2My4xLjEwMiBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAxLjUwMDAwMDAwMABzc9ZjwItjxYjtSyP8+BGqXmfIoUWjh0VOQ09ERVJEh5RMYXZjNjMuMS4xMDIgbGlib3B1c2fIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDMuMDA4MDAwMDAwAB9DtnVDLOeBAKOMggAAgJsD//7//v/+o6OBAACAEAIAnQEqEAAQAABHCIWFiIWEiAICAAwNYAD+/6tQgKOMggA9gJsD//7//v/+o4yCAHmAmwP//v/+//6jjIIAtYCbA//+//7//qOMggDxgJsD//7//v/+o4yCAS2AmwP//v/+//6jjIIBaYCbA//+//7//qOMggGlgJsD//7//v/+o4yCAeGAmwP//v/+//6jlYEB9ACxAQAFEKwAGAAYWC/0AAgAAKOMggIdgJsD//7//v/+o4yCAlmAmwP//v/+//6jjIIClYCbA//+//7//qOMggLRgJsD//7//v/+o4yCAw2AmwP//v/+//6jjIIDSYCbA//+//7//qOMggOFgJsD//7//v/+o4yCA8GAmwP//v/+//6jlYED6ACxAQAFEKwAGAAYWC/0AAgAAKOMggP9gJsD//7//v/+o4yCBDmAmwP//v/+//6jjIIEdYCbA//+//7//qOMggSxgJsD//7//v/+o4yCBO2AmwP//v/+//6jjIIFKYCbA//+//7//qOMggVlgJsD//7//v/+o4yCBaGAmwP//v/+//6jjIIF3YCbA//+//7//qOMggYZgJsD//7//v/+o4yCBlWAmwP//v/+//6jjIIGkYCbA//+//7//qOMggbNgJsD//7//v/+o4yCBwmAmwP//v/+//6jjIIHRYCbA//+//7//qOMggeBgJsD//7//v/+o4yCB72AmwP//v/+//6jjIIH+YCbA//+//7//qOMggg1gJsD//7//v/+o4yCCHGAmwP//v/+//6jjIIIrYCbA//+//7//qOMggjpgJsD//7//v/+o4yCCSWAmwP//v/+//6jjIIJYYCbA//+//7//qOMggmdgJsD//7//v/+o4yCCdmAmwP//v/+//6jjIIKFYCbA//+//7//qOMggpRgJsD//7//v/+o4yCCo2AmwP//v/+//6jjIIKyYCbA//+//7//qOMggsFgJsD//7//v/+o4yCC0GAmwP//v/+//6jjIILfYCbA//+//7//qCYoYyCC7kAmwP//v/+//6bgQd1ooQDMFhgHFO7a5G7j7OBALeK94EB8YICffCBEQ=="
+
+const CAT_AUDIO: str = "AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAAhmcmVlAAAAe21kYXTcAExhdmM2My4xLjEwMgACMEAOARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHAAADcm1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAH0AAAF3AAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAKddHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAF3AAAAAAAAAAAAAAAABAQAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAJGVkdHMAAAAcZWxzdAAAAAAAAAABAABdwAAABAAAAQAAAAACFW1kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAH0AAAGHAVcQAAAAAAC1oZGxyAAAAAAAAAABzb3VuAAAAAAAAAAAAAAAAU291bmRIYW5kbGVyAAAAAcBtaW5mAAAAEHNtaGQAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAYRzdGJsAAAAfnN0c2QAAAAAAAAAAQAAAG5tcDRhAAAAAAAAAAEAAAAAAAAAAAABABAAAAAAH0AAAAAAADZlc2RzAAAAAAOAgIAlAAEABICAgBdAFQAAAAAAu4AAAAEmBYCAgAUViFblAAaAgIABAgAAABRidHJ0AAAAAAAAu4AAAAEmAAAAIHN0dHMAAAAAAAAAAgAAABgAAAQAAAAAAQAAAcAAAAAcc3RzYwAAAAAAAAABAAAAAQAAABkAAAABAAAAeHN0c3oAAAAAAAAAAAAAABkAAAATAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAFHN0Y28AAAAAAAAAAQAAACwAAAAac2dwZAEAAAByb2xsAAAAAgAAAAH//wAAABxzYmdwAAAAAHJvbGwAAAABAAAAGQAAAAEAAABhdWR0YQAAAFltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAACxpbHN0AAAAJKl0b28AAAAcZGF0YQAAAAEAAAAATGF2ZjYzLjEuMTAy"
+
+const CAT_WEBP: str = "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAgA0JaQAA3AA/vv9UAA="
+
+priv fn cat_glb(json: str, bin: Vec<u8>) -> Vec<u8> {
+    let json_bytes = std.bytes.of_str(json)
+    let json_pad = (4 - (json_bytes.len() % 4)) % 4
+    let bin_pad = (4 - (bin.len() % 4)) % 4
+    let json_len = json_bytes.len() + json_pad
+    let bin_len = bin.len() + bin_pad
+    let total = 12 + 8 + json_len + 8 + bin_len
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_le(0x46546c67)
+    b.push_u32_le(2)
+    b.push_u32_le(total.to_u32())
+    b.push_u32_le(json_len.to_u32())
+    b.push_u32_le(0x4e4f534a)
+    b.push_bytes(json_bytes.view_of())
+    let i: u64 = 0
+    while i < json_pad {
+        b.push_byte(32)
+        i += 1
+    }
+    b.push_u32_le(bin_len.to_u32())
+    b.push_u32_le(0x004e4942)
+    b.push_bytes(bin.view_of())
+    let j: u64 = 0
+    while j < bin_pad {
+        b.push_byte(0)
+        j += 1
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cat_reject_replace(
+    ws: Workspace,
+    id: str,
+    film: std.json.Value,
+    req: std.json.Value,
+) -> bool needs { std.sys.Fs } fails {} {
+    try {
+        film_validate_replacement(ws, id, film, req)?
+        false
+    } catch {
+        CompositionError.SceneNotFound { .. } |
+        CompositionError.InvalidRange { .. } |
+        CompositionError.StaleRevision { .. } |
+        WorkspaceError.NotFound { .. } => true
+        CompositionError.InvalidFps { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn cat_reject_model(
+    ws: Workspace,
+    id: str,
+    film: std.json.Value,
+) -> bool needs { std.sys.Fs } fails {} {
+    try {
+        film_validate_model_assets(ws, id, film)?
+        false
+    } catch {
+        CompositionError.SceneNotFound { .. } => true
+        CompositionError.InvalidFps { .. } |
+        CompositionError.InvalidRange { .. } |
+        CompositionError.StaleRevision { .. } |
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+test "replacement validates real MP4/MOV/WebM metadata, duration, stamp and path confinement" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let id = "item-1"
+        ws.mkdir("items/$id/references")?
+
+        let film = cat_json(
+            r#"{"version":1,"output":"Film.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[]}"#,
+        )
+        let mp4 = std.enc.base64_decode_vec(CAT_MP4, std.enc.Base64.Standard)?
+        ws.write_bytes("items/$id/references/good.mp4", mp4.clone())?
+        let stamp = cat_sha(mp4.view_of())
+
+        let ok_req = cat_json(
+            r#"{"command":{"kind":"replace","src":"references/good.mp4","range":{"from":0,"until":30},"offset":15}}"#,
+        )
+        film_validate_replacement(ws, id, film.clone(), ok_req)?
+
+        let stamped_text = "{\"command\":{\"kind\":\"replace\",\"src\":\"references/good.mp4\",\"range\":{\"from\":0,\"until\":30},\"offset\":15,\"stamp\":\"${stamp}\"}}"
+        let stamped = cat_json(stamped_text)
+        film_validate_replacement(ws, id, film.clone(), stamped)?
+        let pin = FilmAsset { src: "references/good.mp4", digest: stamp.clone() }
+        film_validate_replacement_capture(ws, id, film, stamped, [pin.clone()])?
+        let missing_pin = try {
+            film_validate_replacement_capture(ws, id, film, ok_req, [])?
+            false
+        } catch {
+            CompositionError.SceneNotFound { .. } => true
+            CompositionError.InvalidFps { .. } |
+            CompositionError.InvalidRange { .. } |
+            CompositionError.StaleRevision { .. } |
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert missing_pin
+        let stale_pin = try {
+            let changed = FilmAsset { src: pin.src.clone(), digest: cat_sha([1, 2, 3]) }
+            film_validate_replacement_capture(ws, id, film, ok_req, [changed])?
+            false
+        } catch {
+            CompositionError.StaleRevision { actual, .. } => actual == stamp
+            CompositionError.InvalidFps { .. } |
+            CompositionError.InvalidRange { .. } |
+            CompositionError.SceneNotFound { .. } |
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert stale_pin
+
+        // Exact boundary: 2s at 30fps holds frames 0..59. Offset 30 + 30 frames ends at
+        // frame 59 (valid); 31 frames ends at frame 60 == 2s (rejected).
+        let edge_ok = cat_json(
+            r#"{"kind":"replace","src":"references/good.mp4","range":{"from":0,"until":30},"offset":30}"#,
+        )
+        film_validate_replacement(ws, id, film.clone(), edge_ok)?
+
+        let short = cat_json(
+            r#"{"command":{"kind":"replace","src":"references/good.mp4","range":{"from":0,"until":31},"offset":30}}"#,
+        )
+        assert cat_reject_replace(ws, id, film.clone(), short)
+
+        let wrong_stamp = cat_json(
+            r#"{"command":{"kind":"replace","src":"references/good.mp4","range":{"from":0,"until":30},"offset":15,"stamp":"other"}}"#,
+        )
+        assert cat_reject_replace(ws, id, film.clone(), wrong_stamp)
+
+        // A spoofed text file with a video extension is not a readable video stream.
+        ws.write_text("items/$id/references/fake.mp4", "not a video")?
+        let fake = cat_json(
+            r#"{"command":{"kind":"replace","src":"references/fake.mp4","range":{"from":0,"until":1},"offset":0}}"#,
+        )
+        assert cat_reject_replace(ws, id, film.clone(), fake)
+
+        // Audio-only MP4 is also refused as a replacement picture.
+        let audio_bytes = std.enc.base64_decode_vec(CAT_AUDIO, std.enc.Base64.Standard)?
+        ws.write_bytes("items/$id/references/audio.mp4", audio_bytes)?
+        let audio = cat_json(
+            r#"{"command":{"kind":"replace","src":"references/audio.mp4","range":{"from":0,"until":1},"offset":0}}"#,
+        )
+        assert cat_reject_replace(ws, id, film.clone(), audio)
+
+        // Preserve the sample tables but replace mdat's payload with a free box.
+        let empty = mp4.clone()
+        empty[39] = 8
+        empty[47] = 146
+        empty[44] = 0
+        empty[45] = 0
+        empty[46] = 0
+        empty[48] = 102
+        empty[49] = 114
+        empty[50] = 101
+        empty[51] = 101
+        ws.write_bytes("items/$id/references/good.mp4", empty)?
+        assert cat_reject_replace(ws, id, film, ok_req)
+
+        let escape = cat_json(
+            r#"{"command":{"kind":"replace","src":"../escape.mp4","range":{"from":0,"until":1},"offset":0}}"#,
+        )
+        assert cat_reject_replace(ws, id, film.clone(), escape)
+
+        let missing = cat_json(
+            r#"{"command":{"kind":"replace","src":"references/missing.mp4","range":{"from":0,"until":1},"offset":0}}"#,
+        )
+        assert cat_reject_replace(ws, id, film.clone(), missing)
+
+        // Non-replace commands are untouched by this asset check.
+        let split = cat_json(r#"{"command":{"kind":"split","at":10}}"#)
+        film_validate_replacement(ws, id, film.clone(), split)?
+        let trim = cat_json(r#"{"kind":"trim","range":{"from":0,"until":5}}"#)
+        film_validate_replacement(ws, id, film.clone(), trim)?
+
+        // MOV (QuickTime brand) and WebM metadata are parsed as well.
+        let mov = std.enc.base64_decode_vec(CAT_MOV, std.enc.Base64.Standard)?
+        ws.write_bytes("items/$id/references/clip.mov", mov.clone())?
+        let mov_req = cat_json(
+            r#"{"command":{"kind":"replace","src":"references/clip.mov","range":{"from":0,"until":30},"offset":0}}"#,
+        )
+        film_validate_replacement(ws, id, film.clone(), mov_req)?
+
+        let webm = std.enc.base64_decode_vec(CAT_WEBM, std.enc.Base64.Standard)?
+        ws.write_bytes("items/$id/references/clip.webm", webm.clone())?
+        let webm_ok = cat_json(
+            r#"{"command":{"kind":"replace","src":"references/clip.webm","range":{"from":0,"until":15},"offset":30}}"#,
+        )
+        film_validate_replacement(ws, id, film.clone(), webm_ok)?
+        let webm_short = cat_json(
+            r#"{"command":{"kind":"replace","src":"references/clip.webm","range":{"from":0,"until":16},"offset":30}}"#,
+        )
+        assert cat_reject_replace(ws, id, film.clone(), webm_short)
+        // Reassign all three VP8 SimpleBlocks to the audio track.
+        webm[710] = 0x82
+        webm[859] = 0x82
+        webm[994] = 0x82
+        ws.write_bytes("items/$id/references/clip.webm", webm.clone())?
+        assert cat_reject_replace(ws, id, film, webm_ok)
+        // Reduce Cluster to its Timestamp, replacing the remaining bytes with Void.
+        webm[689] = 0x40
+        webm[690] = 3
+        webm[694] = 0xec
+        webm[695] = 0x43
+        webm[696] = 0x26
+        ws.write_bytes("items/$id/references/clip.webm", webm)?
+        assert cat_reject_replace(ws, id, film, webm_ok)
+    }
+}
+
+test "model assets require present, self-contained GLB/glTF payloads with no external references" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let id = "item-1"
+        ws.mkdir("items/$id/references")?
+
+        let film = cat_json(
+            r##"{"version":1,"output":"Film.mp4","fps":{"num":30,"den":1},"width":160,"height":90,"scenes":[{"id":"s","frames":30,"background":"#000000","layers":[{"kind":"scene3d","id":"p","x":0,"y":0,"width":160,"height":90,"objects":[{"kind":"glb","id":"m","src":"references/toy.gltf"}]}]}]}"##,
+        )
+        let gltf = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4,\"uri\":\"data:application/octet-stream;base64,AQIDBA==\"}],\"images\":[{\"uri\":\"data:image/png;base64,${CAT_PNG_B64}\"}]}"
+
+        let missing_film = film.clone()
+        assert cat_reject_model(ws, id, missing_film)
+
+        ws.write_text("items/$id/references/toy.gltf", gltf)?
+        film_validate_model_assets(ws, id, film.clone())?
+        let texture = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"한글 모델링 도구\"},\"images\":[{\"uri\":\"data:image/webp;base64,$CAT_WEBP\"}]}"
+        ws.write_text("items/$id/references/toy.gltf", texture)?
+        film_validate_model_assets(ws, id, film)?
+        let hazards: Vec<str> = [
+            r#""URI":"mesh.bin""#,
+            r#""uri\u3000":"mesh.bin""#,
+            r#""name":"\u00a0https://example.org/mesh.bin""#,
+        ]
+        for hazard in hazards {
+            let model = std.text.replace(gltf, "\"byteLength\":4", "\"byteLength\":4,$hazard")
+            ws.write_text("items/$id/references/toy.gltf", model)?
+            assert cat_reject_model(ws, id, film)
+        }
+
+        let glb_json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":4}]}"#
+        let glb = cat_glb(glb_json, [1, 2, 3, 4])
+        ws.write_bytes("items/$id/references/toy.glb", glb)?
+        let glb_film = cat_json(
+            r#"{"scenes":[{"layers":[{"kind":"scene3d","objects":[{"kind":"glb","src":"references/toy.glb"}]}]}]}"#,
+        )
+        film_validate_model_assets(ws, id, glb_film)?
+
+        // External buffer URI.
+        ws.write_text(
+            "items/$id/references/ext.gltf",
+            r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":2,"uri":"mesh.bin"}]}"#,
+        )?
+        let ext_film = cat_json(
+            r#"{"scenes":[{"layers":[{"kind":"scene3d","objects":[{"kind":"glb","src":"references/ext.gltf"}]}]}]}"#,
+        )
+        assert cat_reject_model(ws, id, ext_film)
+
+        // Nested URL hazard inside extensions.
+        ws.write_text(
+            "items/$id/references/hazard.gltf",
+            r#"{"asset":{"version":"2.0"},"extensions":{"EXT_audio":{"clips":[{"uri":"a.ogg"}]}}}"#,
+        )?
+        let hazard_film = cat_json(
+            r#"{"scenes":[{"layers":[{"kind":"scene3d","objects":[{"kind":"glb","src":"references/hazard.gltf"}]}]}]}"#,
+        )
+        assert cat_reject_model(ws, id, hazard_film)
+
+        // External texture URL in extras.
+        ws.write_text(
+            "items/$id/references/extras.gltf",
+            r#"{"asset":{"version":"2.0"},"extras":{"nested":{"textureURL":"https://example.org/a.png"}}}"#,
+        )?
+        let extras_film = cat_json(
+            r#"{"scenes":[{"layers":[{"kind":"scene3d","objects":[{"kind":"glb","src":"references/extras.gltf"}]}]}]}"#,
+        )
+        assert cat_reject_model(ws, id, extras_film)
+
+        // A corrupt GLB envelope is rejected.
+        ws.write_text(
+            "items/$id/references/broken.glb",
+            "glTF-not-a-valid-envelope",
+        )?
+        let broken_film = cat_json(
+            r#"{"scenes":[{"layers":[{"kind":"scene3d","objects":[{"kind":"glb","src":"references/broken.glb"}]}]}]}"#,
+        )
+        assert cat_reject_model(ws, id, broken_film)
+
+        // A model path that escapes the item is rejected before filesystem access.
+        let escape_film = cat_json(
+            r#"{"scenes":[{"layers":[{"kind":"scene3d","objects":[{"kind":"glb","src":"../escape.gltf"}]}]}]}"#,
+        )
+        assert cat_reject_model(ws, id, escape_film)
+
+        // Non-model sources are intentionally not checked by this function.
+        let other_film = cat_json(
+            r#"{"music":{"src":"references/missing.mp3"},"scenes":[{"video":{"src":"references/missing.mp4"},"layers":[]}]}"#,
+        )
+        film_validate_model_assets(ws, id, other_film)?
+    }
+}

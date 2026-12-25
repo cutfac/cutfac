@@ -1,0 +1,293 @@
+namespace cutfac.server
+
+// --- public view -----------------------------------------------------------
+
+pub fn web_chat_view(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    doc: cutfac.core.ItemDoc,
+    media: str,
+) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(12288)
+    let id = web_get(p, "id")
+    if !chatx_item_ok(ws, id) {
+        let msg = web_h(web_t(ko, "This video item is not available.", "이 영상 항목을 사용할 수 없습니다."))
+        return "<p class=\"empty chatx-empty\">$msg</p>"
+    }
+
+    let all_media = web_media(ws, id)
+    let cur_media = chatx_pick_media(media, web_get(p, "media"), all_media)
+    let tc_opt = chatx_query_time(p, "timecode")
+    let raw_end = chatx_query_time(p, "end")
+    let end_opt: Option<f64> = .None
+    if tc_opt is .Some(tc) {
+        if raw_end is .Some(e) {
+            if e > tc { end_opt = .Some(e) }
+        }
+    }
+
+    // The revision shown in forms is the one belonging to the exact document rendered here.
+    let item_rev = cutfac.core.text_revision(doc.raw_yaml)
+    let draft_result = try cutfac.core.load_chat_draft(ws, id)
+    let draft_ok = draft_result.is_ok()
+    let draft = draft_result.ok() ?? ""
+    let refs_result = try cutfac.core.list_references(ws, id)
+    let refs_ok = refs_result.is_ok()
+    let refs = refs_result.ok() ?? []
+    let stamps = chatx_reference_stamps(ws, id, refs)
+
+    let open_n: u64 = 0
+    let await_n: u64 = 0
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if doc.feedback[i].is_open() { open_n += 1 }
+        if doc.feedback[i].awaits_decision() { await_n += 1 }
+        i += 1
+    }
+
+    out.push_str("<div class=\"chatx\">")
+    chatx_push_style(mut out)
+
+    // Header with counts and a plain reload link.
+    out.push_str("<header class=\"chatx-meta chatx-head\"><div class=\"chatx-stack\"><h2>")
+    out.push_str(web_h(web_t(ko, "Chat", "채팅")))
+    out.push_str("</h2><p class=\"chatx-mut chatx-small\">")
+    out.push_str(web_h(web_t(ko, "Requests, feedback and agent runs for this video.", "이 영상의 요청, 피드백, 에이전트 실행 기록입니다.")))
+    out.push_str("</p></div><div class=\"chatx-row\">")
+    if open_n > 0 {
+        chatx_push_pill(mut out, "gold", web_t(ko, "${open_n} open", "${open_n}개 진행 중"))
+    }
+    if await_n > 0 {
+        chatx_push_pill(mut out, "ok", web_t(ko, "${await_n} awaiting decision", "${await_n}개 결정 대기"))
+    }
+    let here = chatx_view_url(id, ko, cur_media, tc_opt, end_opt)
+    out.push_str("<a class=\"button chatx-refresh\" href=\"")
+    out.push_str(web_h(here))
+    out.push_str("\">")
+    out.push_str(web_h(web_t(ko, "Refresh", "새로고침")))
+    out.push_str("</a></div></header>")
+
+    // --- composer ---
+    out.push_str("<section class=\"chatx-stack chatx-panel\" aria-labelledby=\"chatx-new-title\">")
+    out.push_str("<h3 id=\"chatx-new-title\">")
+    out.push_str(web_h(web_t(ko, "New request", "새 요청")))
+    out.push_str("</h3><p class=\"chatx-mut chatx-small\">")
+    out.push_str(web_h(web_t(ko, "Say what should change. Adding a request keeps it with this video; it does not start an agent.", "바꿀 내용을 적으세요. 요청은 이 영상에 저장되며 에이전트는 실행되지 않습니다.")))
+    out.push_str("</p>")
+    chatx_push_caption_context(mut out, ws, id, ko, tc_opt)
+
+    out.push_str(web_form("request", id, ko))
+    out.push_str(web_hidden("form_token", item_rev))
+    out.push_str("<div class=\"chatx-stack\">")
+    chatx_labeled_textarea(
+        mut out,
+        ChatxField { id: "chatx-req-body", name: "body", label: web_t(ko, "Request", "요청 내용") },
+        draft,
+        web_t(ko, "What should change?", "무엇을 바꿀까요?"),
+        "required rows=\"3\" maxlength=\"8000\"",
+    )
+    out.push_str("<div class=\"chatx-grid\">")
+    chatx_open_select(mut out, ChatxField { id: "chatx-req-media", name: "media", label: web_t(ko, "Clip", "클립") }, false)
+    chatx_option(mut out, "", web_t(ko, "No specific clip", "특정 클립 없음"), cur_media.is_empty())
+    let mi: u64 = 0
+    while mi < all_media.len() {
+        let mname = all_media[mi].clone()
+        chatx_option(mut out, mname, mname, cur_media == mname)
+        mi += 1
+    }
+    out.push_str("</select></div>")
+    let seconds = "min=\"0\" max=\"86400\" step=\"any\" inputmode=\"decimal\""
+    chatx_labeled_input(
+        mut out,
+        ChatxField { id: "chatx-req-start", name: "timecode", label: web_t(ko, "Start (seconds)", "시작(초)") },
+        chatx_time_value(tc_opt), "number", seconds,
+    )
+    chatx_labeled_input(
+        mut out,
+        ChatxField { id: "chatx-req-end", name: "end", label: web_t(ko, "End (seconds)", "끝(초)") },
+        chatx_time_value(end_opt), "number", seconds,
+    )
+    chatx_open_select(mut out, ChatxField { id: "chatx-req-variants", name: "variants", label: web_t(ko, "Versions", "버전 수") }, false)
+    let count: u64 = 1
+    while count <= cutfac.core.MAX_VARIANTS {
+        let label = web_t(ko, if count == 1 { "1 version" } else { "${count} versions" }, "버전 ${count}개")
+        chatx_option(mut out, "${count}", label, count == 1)
+        count += 1
+    }
+    out.push_str("</select></div>")
+    out.push_str("</div>")
+
+    out.push_str("<details><summary>")
+    out.push_str(web_h(web_t(ko, "Region on the frame (optional)", "프레임 영역(선택)")))
+    out.push_str("</summary><p class=\"chatx-mut chatx-small\">")
+    out.push_str(web_h(web_t(ko, "Leave blank for no region. Values are fractions of the frame; At defaults to the start time.", "비워 두면 영역이 없습니다. 값은 프레임 대비 비율이며 시점은 비워 두면 시작 시간을 씁니다.")))
+    out.push_str("</p><div class=\"chatx-grid\">")
+    let fraction = "min=\"0\" max=\"1\" step=\"any\" inputmode=\"decimal\""
+    chatx_labeled_input(mut out, ChatxField { id: "chatx-reg-x", name: "x", label: web_t(ko, "Left (0–1)", "왼쪽(0–1)") }, "", "number", fraction)
+    chatx_labeled_input(mut out, ChatxField { id: "chatx-reg-y", name: "y", label: web_t(ko, "Top (0–1)", "위(0–1)") }, "", "number", fraction)
+    chatx_labeled_input(mut out, ChatxField { id: "chatx-reg-w", name: "w", label: web_t(ko, "Width (0–1)", "너비(0–1)") }, "", "number", fraction)
+    chatx_labeled_input(mut out, ChatxField { id: "chatx-reg-h", name: "h", label: web_t(ko, "Height (0–1)", "높이(0–1)") }, "", "number", fraction)
+    chatx_labeled_input(mut out, ChatxField { id: "chatx-reg-at", name: "at", label: web_t(ko, "At (seconds)", "시점(초)") }, "", "number", seconds)
+    out.push_str("</div></details>")
+
+    chatx_push_attachments(mut out, ko, refs, stamps)
+
+    out.push_str("<div class=\"chatx-row chatx-submit\"><span class=\"chatx-mut chatx-small\">")
+    out.push_str(web_h(web_t(ko, "Adds a request for review. No agent starts automatically.", "검토용 요청을 추가합니다. 에이전트는 자동으로 시작되지 않습니다.")))
+    out.push_str("</span><button class=\"primary\" type=\"submit\">")
+    out.push_str(web_h(web_t(ko, "Add request", "요청 추가")))
+    out.push_str("</button></div></div></form>")
+
+    if draft_ok {
+        out.push_str("<details><summary>")
+        out.push_str(web_h(web_t(ko, "Draft", "초안")))
+        out.push_str("</summary>")
+        out.push_str(web_form("draft", id, ko))
+        out.push_str(web_hidden("media", cur_media))
+        out.push_str(web_hidden("draft_rev", cutfac.core.text_revision(draft)))
+        out.push_str("<div class=\"chatx-stack\">")
+        chatx_labeled_textarea(mut out, ChatxField { id: "chatx-draft-body", name: "body", label: web_t(ko, "Draft", "초안") }, draft, "", "rows=\"2\" maxlength=\"8000\"")
+        out.push_str("<div class=\"chatx-row chatx-submit\"><span class=\"chatx-mut chatx-small\">")
+        out.push_str(web_h(web_t(ko, "A draft stays with this item. It is not sent to an agent.", "초안은 이 항목에 보관되며 에이전트로 전송되지 않습니다.")))
+        out.push_str("</span><button class=\"button\" type=\"submit\">")
+        out.push_str(web_h(web_t(ko, "Save draft", "초안 저장")))
+        out.push_str("</button></div></div></form></details>")
+    } else {
+        out.push_str(web_h(web_t(ko, "The draft could not be loaded. Reload before saving.", "초안을 불러오지 못했습니다. 새로고침 후 저장하세요.")))
+    }
+    out.push_str("</section>")
+
+    // --- thread ---
+    out.push_str("<section class=\"chatx-stack\" aria-labelledby=\"chatx-thread-title\"><h3 id=\"chatx-thread-title\">")
+    out.push_str(web_h(web_t(ko, "Thread", "대화 기록")))
+    out.push_str("</h3>")
+    if doc.feedback.is_empty() {
+        out.push_str("<p class=\"empty chatx-empty\">")
+        out.push_str(web_h(web_t(ko, "No requests yet. Add the first one above.", "아직 요청이 없습니다. 위에서 첫 요청을 추가하세요.")))
+        out.push_str("</p>")
+    } else {
+        out.push_str("<div class=\"thread chatx-thread\">")
+        let fi: u64 = 0
+        while fi < doc.feedback.len() {
+            chatx_push_feedback(mut out, ws, id, ko, item_rev, cur_media, doc.feedback[fi], fi)
+            fi += 1
+        }
+        out.push_str("</div>")
+    }
+    out.push_str("</section>")
+
+    // --- references ---
+    out.push_str("<section class=\"chatx-stack\" aria-labelledby=\"chatx-refs-title\"><h3 id=\"chatx-refs-title\">")
+    out.push_str(web_h(web_t(ko, "References", "레퍼런스")))
+    out.push_str("</h3><p class=\"chatx-mut chatx-small\">")
+    out.push_str(web_h(web_t(ko, "Files kept with this item that a request or run can use.", "요청이나 실행에 사용할 수 있도록 이 항목에 보관된 파일입니다.")))
+    out.push_str("</p>")
+    if refs_ok {
+        chatx_push_refs(mut out, ws, id, ko, cur_media, refs, stamps)
+    } else {
+        out.push_str(web_h(web_t(ko, "References could not be loaded. Reload and try again.", "레퍼런스를 불러오지 못했습니다. 새로고침 후 다시 시도하세요.")))
+    }
+    out.push_str("</section>")
+
+    // --- agent runs ---
+    out.push_str("<section class=\"chatx-stack\" aria-labelledby=\"chatx-runs-title\"><h3 id=\"chatx-runs-title\">")
+    out.push_str(web_h(web_t(ko, "Agent runs", "에이전트 실행")))
+    out.push_str("</h3>")
+    let .Some(state) = chatx_run_state(ws, id) else {
+        out.push_str("<p class=\"empty chatx-empty\">")
+        out.push_str(web_h(web_t(ko, "The run queue could not be read. Reload and try again.", "실행 대기열을 읽지 못했습니다. 새로고침 후 다시 시도하세요.")))
+        out.push_str("</p></section></div>")
+        return out.to_str() ?? ""
+    }
+    // A render-unique token (run counter + item revision) keeps retries of this exact form
+    // idempotent while allowing a later, deliberate identical run from a fresh page.
+    let run_token = chatx_run_token(state.runs.len(), item_rev)
+    chatx_push_run_form(mut out, id, ko, doc, cur_media, run_token)
+    if chatx_paused_queue(state) {
+        out.push_str("<div class=\"chatx-panel chatx-stack\"><p class=\"chatx-sub\">")
+        out.push_str(web_h(web_t(ko, "Queued runs are paused", "대기 중인 실행이 일시중지되었습니다")))
+        out.push_str("</p><p class=\"chatx-mut chatx-small\">")
+        out.push_str(web_h(web_t(ko, "Resume the queue to let queued requests continue on this item.", "대기 중인 요청이 이 항목에서 계속 진행되도록 대기열을 재개하세요.")))
+        out.push_str("</p>")
+        out.push_str(web_form("resume", id, ko))
+        out.push_str(web_hidden("form_token", run_token))
+        out.push_str(web_hidden("media", cur_media))
+        out.push_str("<div class=\"chatx-row chatx-resolve\">")
+        chatx_checkbox(mut out, "chatx-resume-confirm", "resume", web_t(ko, "I confirm resuming the paused run queue on this item.", "이 항목의 일시중지된 실행 대기열을 재개하는 데 동의합니다."))
+        out.push_str("<button class=\"button\" type=\"submit\">")
+        out.push_str(web_h(web_t(ko, "Resume queue", "대기열 재개")))
+        out.push_str("</button></div></form></div>")
+    }
+    if state.runs.is_empty() {
+        out.push_str("<p class=\"empty chatx-empty\">")
+        out.push_str(web_h(web_t(ko, "No runs recorded yet.", "아직 실행 기록이 없습니다.")))
+        out.push_str("</p>")
+    } else {
+        let ri = state.runs.len()
+        while ri > 0 {
+            ri -= 1
+            chatx_push_run(mut out, id, ko, doc, cur_media, state.runs[ri], state.events, ri + 1)
+        }
+    }
+    out.push_str("</section>")
+
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+pub fn web_chat_post(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let action = web_get(p, "action")
+    let lang = web_get(p, "lang")
+    if !lang.is_empty() && lang != "en" && lang != "ko" {
+        return web_error(ko, 400, "Choose a supported language.", "지원하는 언어를 선택하세요.")
+    }
+    let id = web_get(p, "id")
+    if !chatx_item_ok(ws, id) {
+        return web_error(ko, 400, "This video item is not available.", "이 영상 항목을 사용할 수 없습니다.")
+    }
+    let doc = try {
+        cutfac.core.get_item(ws, id)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, "This video item could not be loaded.", "이 영상 항목을 불러오지 못했습니다.")
+    }
+
+    if action == "request" {
+        return chatx_post_request(ws, p, ko, id, doc)
+    }
+    if action == "draft" {
+        return chatx_post_draft(ws, p, ko, id)
+    }
+    if action == "resolve" {
+        return chatx_post_resolve(ws, p, ko, id, doc)
+    }
+    if action == "decide" {
+        return chatx_post_decide(ws, p, ko, id, doc)
+    }
+    if action == "pick" {
+        return chatx_post_pick(ws, p, ko, id, doc)
+    }
+    if action == "remove-ref" {
+        return chatx_post_remove_ref(ws, p, ko, id)
+    }
+    if action == "run" {
+        return chatx_post_run(ws, p, ko, id, doc)
+    }
+    if action == "resume" {
+        return chatx_post_resume(ws, p, ko, id, doc)
+    }
+    if action == "cancel" {
+        return chatx_post_cancel(ws, p, ko, id)
+    }
+    if action == "steer" {
+        return chatx_post_steer(ws, p, ko, id)
+    }
+    if action == "answer" {
+        return chatx_post_answer(ws, p, ko, id)
+    }
+    web_error(ko, 400, "That chat action is not supported.", "지원하지 않는 채팅 동작입니다.")
+}

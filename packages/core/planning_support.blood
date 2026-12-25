@@ -1,0 +1,320 @@
+namespace cutfac.core
+
+// JSON tree helpers for the lossless planning book (`planning.json`).
+// All helpers preserve member order and untouched fields.
+
+pub fn pj_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn pj_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn pj_f64(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+pub fn pj_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn pj_null() -> std.json.Value {
+    std.json.Value.Null
+}
+
+pub fn pj_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut buf, items[i].clone())
+        i += 1
+    }
+    std.json.Value.List { items: buf }
+}
+
+pub fn pj_empty_list() -> std.json.Value {
+    std.json.Value.List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn pj_obj1(k1: str, v1: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, k1.clone())
+    std.buf.push(mut values, v1.clone())
+    std.json.Value.Object { keys, values }
+}
+
+pub fn pj_obj2(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, k1.clone())
+    std.buf.push(mut values, v1.clone())
+    std.buf.push(mut keys, k2.clone())
+    std.buf.push(mut values, v2.clone())
+    std.json.Value.Object { keys, values }
+}
+
+/// Clone a member of a JSON object, or `.None` when absent or not an object.
+pub fn pj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(value) = v.get_view(key) else { return .None }
+    .Some(value.to_owned())
+}
+
+/// Clone a JSON array element by index.
+pub fn pj_list_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let .Some(value) = v.at_view(i) else { return .None }
+    .Some(value.to_owned())
+}
+
+pub fn pj_get_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(found) {
+        return found.as_str()
+    }
+    .None
+}
+
+pub fn pj_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(found) {
+        return found.as_u64()
+    }
+    .None
+}
+
+pub fn pj_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_f64() is .Some(n) {
+            return .Some(n)
+        }
+        if found.as_u64() is .Some(n) {
+            return .Some(n.to_f64())
+        }
+        if found.as_i64() is .Some(n) {
+            return .Some(n.to_f64())
+        }
+    }
+    .None
+}
+
+pub fn pj_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(found) {
+        return found.as_bool()
+    }
+    .None
+}
+
+pub fn pj_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+pub fn pj_is_null(v: std.json.Value) -> bool {
+    v.is_null()
+}
+
+pub fn pj_list_len(v: std.json.Value) -> u64 {
+    if v.is_array() {
+        return v.len()
+    }
+    0
+}
+
+pub fn pj_array_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !v.is_array() {
+        return .None
+    }
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if pj_list_at(v, i) is .Some(item) {
+            out.push(item)
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Return a copy of the object `v` with `key` set to `val`, replacing a present key in place.
+pub fn pj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let owned = v.clone()
+    match move owned {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let found: u64 = n
+            let i: u64 = 0
+            while i < n {
+                if std.buf.view_of(keys)[i] == key {
+                    found = i
+                    break
+                }
+                i += 1
+            }
+            if found < n {
+                std.buf.set(mut values, found, val.clone())
+            } else {
+                std.buf.push(mut keys, key.clone())
+                std.buf.push(mut values, val.clone())
+            }
+            .Object { keys, values }
+        }
+        _ => {
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            std.buf.push(mut keys, key.clone())
+            std.buf.push(mut values, val.clone())
+            .Object { keys, values }
+        }
+    }
+}
+
+/// Return a copy of the object `v` without `key`.
+pub fn pj_remove(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i]
+                if k != key {
+                    std.buf.push(mut nk, k.clone())
+                    std.buf.push(mut nv, std.buf.view_of(values)[i].clone())
+                }
+                i += 1
+            }
+            .Object { keys: nk, values: nv }
+        }
+        _ => v.clone(),
+    }
+}
+
+/// Copy every member of `patch` onto `base`, preserving base's other members and member order.
+pub fn pj_merge_object(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let out = base.clone()
+    match patch {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                out = pj_set(out, std.buf.view_of(keys)[i], std.buf.view_of(values)[i])
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn pj_list_append(list: std.json.Value, item: std.json.Value) -> std.json.Value {
+    let owned = list.clone()
+    match move owned {
+        .List { items } => {
+            std.buf.push(mut items, item.clone())
+            .List { items }
+        }
+        _ => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            std.buf.push(mut items, item.clone())
+            .List { items }
+        }
+    }
+}
+
+pub fn pj_list_index_by_id(list: std.json.Value, key: str, id: str) -> Option<u64> {
+    if !list.is_array() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(entry) {
+            if entry.get_view(key) is .Some(field) && field.as_str() is .Some(found) && found == id {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn pj_list_find(list: std.json.Value, key: str, val: str) -> Option<std.json.Value> {
+    if pj_list_index_by_id(list, key, val) is .Some(i) {
+        return pj_list_at(list, i)
+    }
+    .None
+}
+
+pub fn pj_list_remove_index(list: std.json.Value, drop: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    if list.is_array() {
+        let i: u64 = 0
+        while i < list.len() {
+            if i != drop {
+                if pj_list_at(list, i) is .Some(entry) {
+                    out.push(entry)
+                }
+            }
+            i += 1
+        }
+    }
+    pj_list(out)
+}
+
+pub fn pj_list_with_index(list: std.json.Value, at: u64, item: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let n = pj_list_len(list)
+    if at < n {
+        let i: u64 = 0
+        while i < n {
+            if i == at {
+                out.push(item.clone())
+            } else if pj_list_at(list, i) is .Some(entry) {
+                out.push(entry)
+            }
+            i += 1
+        }
+        return pj_list(out)
+    }
+    let j: u64 = 0
+    while j < n {
+        if pj_list_at(list, j) is .Some(entry) {
+            out.push(entry)
+        }
+        j += 1
+    }
+    out.push(item.clone())
+    pj_list(out)
+}
+
+pub fn pj_list_upsert_by_id(list: std.json.Value, id: str, item: std.json.Value) -> std.json.Value {
+    if pj_list_index_by_id(list, "id", id) is .Some(idx) {
+        return pj_list_with_index(list, idx, item)
+    }
+    pj_list_append(list, item)
+}
+
+pub fn pj_list_filter_not(list: std.json.Value, key: str, value: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let n = pj_list_len(list)
+    let i: u64 = 0
+    while i < n {
+        if pj_list_at(list, i) is .Some(entry) {
+            let field = pj_get_str(entry, key) ?? ""
+            if field != value {
+                out.push(entry)
+            }
+        }
+        i += 1
+    }
+    pj_list(out)
+}
+
+pub fn pj_contains_str(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}

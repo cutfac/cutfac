@@ -1,0 +1,285 @@
+namespace cutfac.desktop
+
+pub struct UpdateState {
+    pub status: str = "idle"
+    pub version: str = ""
+    pub checked: Option<u64> = .None
+    pub pending: Option<UpdatePending> = .None
+}
+
+// Keep UpdateState {} constructible outside the package without exposing
+// a constructor for a download ticket, archive hash or expected version.
+pub enum UpdatePending {
+    priv Download { offer: UpdateOffer, receipt: UpdateReceipt }
+}
+
+priv struct UpdateReceipt {
+    ticket: u64
+    parent: std.sys.Stat
+    archive: std.sys.Stat
+}
+
+priv const UPDATE_BASE: str = "https://cutfac.com/api/updates/mac/"
+
+priv fn update_due(state: UpdateState, manual: bool, now: u64) -> bool {
+    if state.status == "checking" || state.status == "available" ||
+        state.status == "ready" || state.status == "installing" { return false }
+    if manual { return true }
+    let .Some(last) = state.checked else { return true }
+    now < last || now - last >= 14400000000000
+}
+
+priv fn update_decision(current: str, installed: u64, version: str, released: u64,
+    now: u64, until: Option<u64>) -> str {
+    if installed == 0 || update_semver(current).is_empty() || update_semver(version).is_empty() ||
+        released == 0 || released > now { return "failed" }
+    if !update_newer(version, current) { return "current" }
+    if released <= installed || !host_version_valid(version) { return "failed" }
+    if until is .Some(end) {
+        if released > end { return "expired" }
+    }
+    "available"
+}
+
+priv fn update_policy(version: str, released: u64, installed: u64, require_grant: bool) -> str
+    needs { HostNative, LicenseKit, std.sys.Fs, std.sys.Clock } {
+    let raw = settings_text(desktop_data()) ?? ""
+    let ns = std.sys.Clock.wall().ns
+    if raw.is_empty() || ns <= 0 { return "failed" }
+    let settings = std.json.Doc.parse(raw) ?? { return "failed" }
+    if settings.is_empty() || !settings.root().is_object() { return "failed" }
+    let until = updates_until(raw)
+    // A missing/refused record is not evidence of a renewal. A signed
+    // subscription without a perpetual cutoff, on the other hand, is.
+    if require_grant && until.is_none() && license_saved(raw, LICENSE_VERIFIER).is_none() { return "expired" }
+    update_decision(app_version(), installed, version, released, ns.to_u64() / 1000000, until)
+}
+
+// One refresh budget per check, shared between the feed and signed bundle.
+// The server response alone never authorizes a download: reread the grant.
+priv fn update_review(mut refreshed: bool, evaluate: (bool) -> str, renew: () -> str) -> str {
+    let first = evaluate(refreshed)
+    if first != "expired" || refreshed { return first }
+    refreshed = true
+    let result = renew()
+    let latest = evaluate(true)
+    if result != "granted" { return "expired" }
+    latest
+}
+
+priv fn update_check_policy(mut refreshed: bool, version: str, released: u64, installed: u64) -> str
+    needs { HostNative, LicenseKit, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    update_review(mut refreshed,
+        |required| update_policy(version, released, installed, required),
+        || refresh_license())
+}
+
+priv fn update_ticket() -> u64 needs { UpdateKit } {
+    (UpdateKit.nonce().to_u64() << 32) | UpdateKit.nonce().to_u64()
+}
+
+priv fn update_private(root: str, ticket: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ticket == 0 || !root.starts_with("/") || root == "/" || std.sys.Fs.resolve(root)? != root { return "" }
+    let dir = "$root/.cutfac-update-$ticket"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let st = std.sys.Fs.lstat(dir)?
+    if st.kind != .Dir || (st.mode & 0o777) != 0o700 || std.sys.Fs.resolve(dir)? != dir { return "" }
+    dir
+}
+
+// No directory scans or persisted cleanup instructions. A live receipt
+// identifies exactly one file in the private directory this check created.
+priv fn update_receipt(dir: str, ticket: u64) -> Option<UpdateReceipt>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.sys.Fs.lstat(dir)?
+    let archive = std.sys.Fs.lstat("$dir/update.zip")?
+    if ticket == 0 || parent.kind != .Dir || parent.file_id().is_none() ||
+        archive.kind != .File || archive.file_id().is_none() || archive.nlink != 1 { return .None }
+    .Some(UpdateReceipt { ticket, parent, archive })
+}
+
+priv fn update_owned(root: str, receipt: UpdateReceipt) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ticket = receipt.ticket
+    let dir = "$root/.cutfac-update-$ticket"
+    if !root.starts_with("/") || root == "/" || std.sys.Fs.resolve(dir)? != dir { return "" }
+    let .Some(current) = update_receipt(dir, ticket)? else { return "" }
+    if current.parent.file_id() != receipt.parent.file_id() ||
+        current.parent.mode != receipt.parent.mode || current.archive != receipt.archive { return "" }
+    dir
+}
+
+priv fn update_discard(root: str, receipt: UpdateReceipt) needs { std.sys.Fs } {
+    let dir = update_owned(root, receipt) ?? ""
+    if dir.is_empty() { return }
+    let _ = std.sys.Fs.remove("$dir/update.zip") ?? ()
+    // Non-recursive: an unexpected sibling is never removed.
+    let _ = std.sys.Fs.remove(dir) ?? ()
+}
+
+// Only the fresh extraction tree can be recursively removed. In particular
+// the same pathname after a swap names a different directory (the old app).
+priv fn update_candidate(path: str) -> Option<std.sys.FileId>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(path, 0o755)?
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .Dir || std.sys.Fs.resolve(path)? != path { return .None }
+    st.file_id()
+}
+
+priv fn update_remove_candidate(path: str, id: std.sys.FileId) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .Dir || st.file_id() != .Some(id) || std.sys.Fs.resolve(path)? != path { return false }
+    std.sys.Fs.remove_tree(path)?
+    true
+}
+
+priv fn update_extract(zip: str, offer: UpdateOffer, stage: str) -> bool
+    needs { std.sys.Fs, UpdateKit } fails { std.sys.IoError } {
+    if offer.size == 0 || offer.size > UPDATE_LIMIT || std.sys.Fs.resolve(zip)? != zip { return false }
+    let fd = std.sys.Fs.open(zip, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.len != offer.size || st.nlink != 1 { return false }
+    let bytes = std.bytes.Bytes.with_capacity(offer.size)
+    if std.sys.Fs.read_at(fd, 0, offer.size, mut bytes)? != offer.size ||
+        update_digest(bytes.view_of()) != offer.digest { return false }
+    // libarchive consumes exactly the immutable bytes that CommonCrypto hashed.
+    update_unpack(bytes.view_of(), stage)
+}
+
+priv fn update_fetch(mut state: UpdateState, offer: UpdateOffer, req: u64, installed: u64, mut refreshed: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostNative, LicenseKit, UpdateKit } {
+    let ticket = update_ticket()
+    let root = desktop_data()
+    let dir = update_private(root, ticket) ?? ""
+    if dir.is_empty() { return "failed" }
+    let zip = "$dir/update.zip"
+    let file = offer.file.clone()
+    if !release_download("$UPDATE_BASE$file", zip, offer.size) {
+        let _ = std.sys.Fs.remove(dir) ?? ()
+        return "failed"
+    }
+    let .Some(receipt) = update_receipt(dir, ticket) ?? .None else { return "failed" }
+    let keep = false
+    defer { if !keep { update_discard(root, receipt) } }
+    let candidate = "$dir/Cutfac.app"
+    let .Some(id) = update_candidate(candidate) ?? .None else { return "failed" }
+    defer { if !keep { let _ = update_remove_candidate(candidate, id) ?? false } }
+    if !(update_extract(zip, offer, dir) ?? false) { return "failed" }
+    let signed = update_signed_ms(candidate, offer.version, req) ?? 0
+    let policy = update_check_policy(mut refreshed, offer.version, signed, installed)
+    if policy != "available" { return policy }
+    // Never use an unpacked tree left sitting on disk at install time.
+    if !(update_remove_candidate(candidate, id) ?? false) ||
+        (update_owned(root, receipt) ?? "") != dir { return "failed" }
+    state.pending = .Some(UpdatePending.Download { offer: offer.clone(), receipt: receipt.clone() })
+    keep = true
+    "ready"
+}
+
+pub fn check_updates(mut state: UpdateState, manual: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, LicenseKit, UpdateKit } {
+    let installed = released_at()
+    if installed == 0 { state = UpdateState { status: "disabled" }; return }
+    let now = std.sys.Clock.now()
+    if !update_due(state, manual, now) { return }
+    if state.pending is .Some(.Download { receipt, .. }) { update_discard(desktop_data(), receipt) }
+    state = UpdateState { status: "checking", checked: .Some(now) }
+    let req = update_requirement()
+    if req == 0 { state.status = "failed"; return }
+    defer HostNative.release(req)
+    if (update_active(req, installed) ?? "").is_empty() { state.status = "failed"; return }
+    let reply = release_request("GET", "${UPDATE_BASE}latest-mac.yml", "", "", "", "")
+    if reply.status != 200 { state.status = "failed"; return }
+    let .Some(offer) = update_feed(reply.body) else { state.status = "failed"; return }
+    state.version = offer.version.clone()
+    let refreshed = false
+    state.status = update_check_policy(mut refreshed, offer.version, offer.released, installed)
+    if state.status == "available" {
+        let result = update_fetch(mut state, offer, req, installed, mut refreshed)
+        state.status = move result
+    }
+}
+
+// Replace the process rather than racing a second instance for the GUI
+// lock. No environment-derived program, shell, or old command line.
+priv fn update_reopen(app: str) needs { UpdateKit } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str("$app/Contents/MacOS/cutfac") ?? { return }
+        let args: [u64; 2] = [path.as_ptr(), 0]
+        let _ = UpdateKit.restart(path, args)
+    }
+}
+
+// Never delete the old tree if rollback itself fails.
+priv fn update_swap(app: str, candidate: str, mut preserve: bool, confirm: () -> bool) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exchange(candidate, app)?
+    preserve = true
+    let ok = confirm()
+    if !ok { std.sys.Fs.exchange(candidate, app)? }
+    preserve = false
+    ok
+}
+
+priv fn update_replace(app: str, root: str, receipt: UpdateReceipt, offer: UpdateOffer,
+    req: u64, installed: u64, restart: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, LicenseKit, UpdateKit }
+    fails { std.sys.IoError } {
+    // A sibling on the same volume permits an atomic RENAME_SWAP. Never
+    // elevate or fall back to deleting the installed app before renaming.
+    let download = update_owned(root, receipt)?
+    if download.is_empty() { return "failed" }
+    let dir = update_private(std.path.parent(app) ?? "", update_ticket())?
+    if dir.is_empty() { return "failed" }
+    defer { let _ = std.sys.Fs.remove(dir) ?? () }
+    let candidate = "$dir/Cutfac.app"
+    let .Some(id) = update_candidate(candidate)? else { return "failed" }
+    let preserve = false
+    defer {
+        if !preserve { let _ = update_remove_candidate(candidate, id) ?? false }
+    }
+    if !update_extract("$download/update.zip", offer, dir)? { return "failed" }
+    // execv skips defers. Drop the download now, before a possible restart.
+    update_discard(root, receipt)
+    // The publication date in the feed is no longer authoritative.
+    let signed = update_signed_ms(candidate, offer.version, req)?
+    let policy = update_policy(offer.version, signed, installed, false)
+    if policy != "available" { return policy }
+    if update_active(req, installed)? != app { return "failed" }
+    let ok = update_swap(app, candidate, mut preserve, || {
+        let valid = (update_signed_ms(app, offer.version, req) ?? 0) == signed
+        if valid && restart {
+            // Successful exec never returns. Deliberately keep the original
+            // app in the private sibling as a recovery copy. A later run has
+            // no trusted ticket for it and must never sweep by name.
+            update_reopen(app)
+        }
+        valid && !restart
+    })?
+    // Quit installs keep the same private recovery copy as restarts. Neither
+    // the app's former path nor a future launch proves its contents disposable.
+    if ok { preserve = true; return "installing" }
+    "failed"
+}
+
+pub fn install_update(mut state: UpdateState, restart: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, LicenseKit, UpdateKit } {
+    if state.status != "ready" { return }
+    let installed = released_at()
+    if installed == 0 { state = UpdateState { status: "disabled" }; return }
+    let .Some(.Download { offer, receipt }) = state.pending else { state.status = "failed"; return }
+    state.status = "failed"
+    let root = desktop_data()
+    defer update_discard(root, receipt)
+    if state.version != offer.version { return }
+    let req = update_requirement()
+    if req == 0 { return }
+    defer HostNative.release(req)
+    let app = update_active(req, installed) ?? ""
+    if app.is_empty() { return }
+    state.status = update_replace(app, root, receipt, offer, req, installed, restart) ?? "failed"
+}

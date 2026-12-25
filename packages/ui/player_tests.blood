@@ -1,0 +1,669 @@
+namespace cutfac.ui
+
+// ---------------------------------------------------------------------------
+// Test fixtures: generated non-private local media in an isolated TempDir.
+// Playback fixtures are video-only. AAC metadata and paused-seek fixtures
+// contain only digital silence and are never played.
+// ---------------------------------------------------------------------------
+
+priv fn pt_ffmpeg(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    std.sys.arg(mut cmd, "-nostdin")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn pt_gen_video(path: str, w: u64, h: u64, dur: f64, with_audio: bool) -> bool needs { std.sys.Process } {
+    let size = "${w}x${h}"
+    let src = "testsrc2=size=$size:rate=24:duration=$dur"
+    if with_audio {
+        let audio = "anullsrc=r=44100:cl=mono:d=$dur"
+        let args: Vec<str> = [
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", src,
+            "-f", "lavfi", "-i", audio,
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+            "-c:a", "aac", "-shortest",
+            "-movflags", "+faststart",
+            path.clone(),
+        ]
+        pt_ffmpeg(args)
+    } else {
+        let args: Vec<str> = [
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", src,
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+            "-movflags", "+faststart",
+            path.clone(),
+        ]
+        pt_ffmpeg(args)
+    }
+}
+
+priv fn pt_rotate_copy(src: str, dst: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-y", "-v", "error",
+        "-display_rotation", "90",
+        "-i", src.clone(),
+        "-c", "copy",
+        dst.clone(),
+    ]
+    pt_ffmpeg(args)
+}
+
+priv fn pt_gen_image(path: str, w: u64, h: u64) -> bool needs { std.sys.Process } {
+    let size = "${w}x${h}"
+    let src = "color=c=0xE85050:s=$size:d=1"
+    let args: Vec<str> = [
+        "-y", "-v", "error",
+        "-f", "lavfi", "-i", src,
+        "-frames:v", "1",
+        path.clone(),
+    ]
+    pt_ffmpeg(args)
+}
+
+priv fn pt_state(ws: cutfac.core.Workspace, ids: Vec<str>, media: str) -> StudioState {
+    let items: Vec<cutfac.core.ItemSummary> = []
+    let i: u64 = 0u64
+    while i < ids.len() {
+        items.push(cutfac.core.ItemSummary { id: ids[i].clone(), title: ids[i].clone(), status: "drafting", format: "", media_count: 1u64, open_feedback: 0u64, awaiting_decision: 0u64 })
+        i += 1u64
+    }
+    StudioState {
+        workspace_name: ws.config.name.clone()
+        workspace_root: ws.root.clone()
+        items
+        selected_index: 0
+        active_tab: .Editor
+        media: media.clone()
+        player: PlayerState {}
+    }
+}
+
+priv fn pt_window() -> ui.Window needs { ui.WindowHost } {
+    ui.Window.open(64.0, 64.0, "player-test", .Dark, .Headless { scale: .Scale1x })
+}
+
+priv fn pt_draw_frame(id: ui.ImageId, mut v: ui.View<u64>) {
+    v.image("frame", ui.Size { w: 64.0, h: 64.0 }, id)
+}
+
+// Read the presented Metal texture, not a hash of bytes submitted for upload.
+priv fn pt_center_color(mut sh: ui.Window, id: ui.ImageId) -> (u8, u8) needs { ui.WindowHost } {
+    let scene = ui.Scene.open<u64>(16, 64.0, 64.0)
+    let kind = scene.step_with(id, mut sh, ui.OutlineText {}, pt_draw_frame)
+    let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), kind, false)
+    let pixels = Vec.filled<u8>(64 * 64 * 4, 0)
+    if sh.read_pixels(mut pixels) != pixels.len() { return (0u8, 0u8) }
+    let offset = (32u64 * 64u64 + 32u64) * 4u64
+    (pixels[offset + 2], pixels[offset]) // BGRA readback
+}
+
+// There is no desktop runner in these tests. Let the AVFoundation callbacks
+// run on the current Cocoa loop between polls, without creating an OS window.
+priv fn pt_tick() needs { PlayerNative } {
+    let pool = PlayerNative.pool_push()
+    defer PlayerNative.pool_pop(pool)
+    let rl = PlayerNative.current_runloop(PlayerNative.runloop_cls())
+    let until = PlayerNative.date_now(PlayerNative.date_cls(), 0.004)
+    PlayerNative.runloop_run(rl, until)
+}
+
+priv fn pt_pump_until_frame(ws: cutfac.core.Workspace, mut s: StudioState, mut sh: ui.Window, thumbs: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    let deadline = PlayerNative.host_time() + 10.0
+    while PlayerNative.host_time() < deadline {
+        let _ = pump_player(ws, mut s, mut sh)
+        if !s.player.error_banner.is_empty() { return false }
+        if !s.player.frame.is_none() && (!thumbs || s.player.thumbs.len() == PLAYER_THUMB_COUNT) {
+            return true
+        }
+        pt_tick()
+    }
+    false
+}
+
+priv fn pt_pump_until_frame_time(ws: cutfac.core.Workspace, mut s: StudioState, mut sh: ui.Window, target: f64, tolerance: f64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    let deadline = PlayerNative.host_time() + 4.0
+    while PlayerNative.host_time() < deadline {
+        let _ = pump_player(ws, mut s, mut sh)
+        if !s.player.error_banner.is_empty() { return false }
+        let d = s.player.frame_time - target
+        let ad = if d < 0.0 { -d } else { d }
+        if ad <= tolerance && !s.player.fetch_pending {
+            return true
+        }
+        pt_tick()
+    }
+    false
+}
+
+priv fn pt_approx(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+// ---------------------------------------------------------------------------
+// Orientation conversion (pure): channel order, rotation metadata convention, scaling
+// ---------------------------------------------------------------------------
+
+test "player orientation conversion rotates, swaps channels, and clamps dimensions" {
+    // 2x2 BGRA frame: TL red, TR green, BL blue, BR yellow (opaque).
+    let raw: [u8] = [
+        0u8, 0u8, 255u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 255u8, 255u8,
+    ]
+    let f0 = player_orient_bgra(raw, 2u64, 2u64, 8u64, 0u64, 16u64)
+    assert f0.width == 2u64 && f0.height == 2u64
+    let p0 = f0.rgba.view_of()
+    // RGBA out: TL red, TR green, BL blue, BR yellow.
+    assert p0[0u8] == 255u8 && p0[1u8] == 0u8 && p0[2u8] == 0u8 && p0[3u8] == 255u8
+    assert p0[4u8] == 0u8 && p0[5u8] == 255u8 && p0[6u8] == 0u8 && p0[7u8] == 255u8
+    assert p0[8u8] == 0u8 && p0[9u8] == 0u8 && p0[10u8] == 255u8 && p0[11u8] == 255u8
+    assert p0[12u8] == 255u8 && p0[13u8] == 255u8 && p0[14u8] == 0u8 && p0[15u8] == 255u8
+
+    // rotation 90: display TL = raw TR (green), TR = raw BR (yellow), BL = raw TL (red), BR = raw BL (blue)
+    let f90 = player_orient_bgra(raw, 2u64, 2u64, 8u64, 90u64, 16u64)
+    let p90 = f90.rgba.view_of()
+    assert p90[0u8] == 0u8 && p90[1u8] == 255u8 && p90[2u8] == 0u8
+    assert p90[4u8] == 255u8 && p90[5u8] == 255u8 && p90[6u8] == 0u8
+    assert p90[8u8] == 255u8 && p90[9u8] == 0u8 && p90[10u8] == 0u8
+    assert p90[12u8] == 0u8 && p90[13u8] == 0u8 && p90[14u8] == 255u8
+
+    // rotation 180: TL = raw BR, TR = raw BL, BL = raw TR, BR = raw TL
+    let f180 = player_orient_bgra(raw, 2u64, 2u64, 8u64, 180u64, 16u64)
+    let p180 = f180.rgba.view_of()
+    assert p180[0u8] == 255u8 && p180[1u8] == 255u8 && p180[2u8] == 0u8
+    assert p180[4u8] == 0u8 && p180[5u8] == 0u8 && p180[6u8] == 255u8
+    assert p180[8u8] == 0u8 && p180[9u8] == 255u8 && p180[10u8] == 0u8
+    assert p180[12u8] == 255u8 && p180[13u8] == 0u8 && p180[14u8] == 0u8
+
+    // rotation 270: TL = raw BL, TR = raw TL, BL = raw BR, BR = raw TR
+    let f270 = player_orient_bgra(raw, 2u64, 2u64, 8u64, 270u64, 16u64)
+    let p270 = f270.rgba.view_of()
+    assert p270[0u8] == 0u8 && p270[1u8] == 0u8 && p270[2u8] == 255u8
+    assert p270[4u8] == 255u8 && p270[5u8] == 0u8 && p270[6u8] == 0u8
+    assert p270[8u8] == 255u8 && p270[9u8] == 255u8 && p270[10u8] == 0u8
+    assert p270[12u8] == 0u8 && p270[13u8] == 255u8 && p270[14u8] == 0u8
+
+    // Pixel strides wider than width*4 are respected.
+    let padded: [u8] = [
+        0u8, 0u8, 255u8, 255u8, 0u8, 255u8, 0u8, 255u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+        255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 255u8, 255u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    ]
+    let fp = player_orient_bgra(padded, 2u64, 2u64, 16u64, 0u64, 16u64)
+    let pp = fp.rgba.view_of()
+    assert pp[0u8] == 255u8 && pp[4u8] == 0u8 && pp[5u8] == 255u8 && pp[8u8] == 0u8 && pp[9u8] == 0u8 && pp[10u8] == 255u8
+
+    // 90-degree metadata swaps display dimensions when fit to a max dimension.
+    assert player_scaled_dims(320u64, 180u64, 0u64, 160u64) == (160u64, 90u64)
+    assert player_scaled_dims(320u64, 180u64, 90u64, 160u64) == (90u64, 160u64)
+    assert player_scaled_dims(1080u64, 1920u64, 90u64, 1280u64) == (1280u64, 720u64)
+    assert player_scaled_dims(0u64, 180u64, 0u64, 160u64) == (0u64, 0u64)
+    // Reject invalid lengths before any multiplication or allocation.
+    assert player_orient_bgra(raw, 2, 2, 7, 0, 16).rgba.len() == 0
+    assert player_orient_bgra(raw, 2, 2, 16, 0, 16).rgba.len() == 0
+    assert player_orient_bgra(raw, 2, 2, 0xffffffffffffffffu64, 0, 16).rgba.len() == 0
+    assert player_scaled_dims(0xffffffffffffffffu64, 1, 0, 1280) == (0u64, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Real ffprobe metadata, real thumbnails, orientation, still image, error paths
+// ---------------------------------------------------------------------------
+
+test "player loads real media metadata, oriented thumbnails, frames, image, and errors" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-player-meta-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Player Meta", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "meta"
+        ws.mkdir("items/$id")?
+        let abs_clip = ws.checked_path("items/$id/clip.mp4")?
+        let abs_rot = ws.checked_path("items/$id/rot.mp4")?
+        let abs_still = ws.checked_path("items/$id/still.png")?
+        assert pt_gen_video(abs_clip, 320u64, 180u64, 0.7, false)
+        assert pt_rotate_copy(abs_clip, abs_rot)
+        assert pt_gen_image(abs_still, 640u64, 480u64)
+
+        // This valid concat input references the generated local video. An
+        // unrestricted probe would follow it despite the misleading suffix.
+        ws.write_text("items/$id/list.mp4", "ffconcat version 1.0\nfile clip.mp4\n")?
+        let playlist = ws.checked_path("items/$id/list.mp4")?
+        assert probe_player_media(playlist).is_none()
+
+        let s = pt_state(ws, [id.clone()], "clip.mp4")
+        let sh = pt_window()
+        defer sh.close()
+        assert sh.is_open()
+        assert pt_pump_until_frame(ws, mut s, mut sh, true)
+        let meta = s.player.meta
+        assert meta.width == 320u64 && meta.height == 180u64
+        assert meta.rotation == 0u64
+        assert !meta.has_audio
+        assert meta.duration > 0.5 && meta.duration < 0.9
+        assert meta.fps > 20.0 && meta.fps < 30.0
+        assert s.player.width == 320u64 && s.player.height == 180u64
+        assert s.player.thumb_w == 160u64 && s.player.thumb_h == 90u64
+        assert s.player.thumb_digest != 0u64
+        assert s.player.frame_w == 320u64 && s.player.frame_h == 180u64
+        assert s.player.frame_digest != 0u64
+        let clip_digest = s.player.frame_digest
+        let clip_thumb_digest = s.player.thumb_digest
+
+        // Rotated media: display dims and thumbnail dims follow rotation metadata.
+        s.media = "rot.mp4"
+        s.media_serial += 1u64
+        s.seek_serial += 1u64
+        s.playhead = 0.0
+        assert pt_pump_until_frame(ws, mut s, mut sh, true)
+        assert s.player.meta.rotation == 90u64
+        assert s.player.width == 180u64 && s.player.height == 320u64
+        assert pt_approx(s.duration, meta.duration, 0.1)
+        assert s.player.thumb_w == 90u64 && s.player.thumb_h == 160u64
+        assert s.player.thumb_digest != 0u64
+        assert s.player.frame_w == 180u64 && s.player.frame_h == 320u64
+        assert s.player.frame_digest != 0u64
+        assert s.player.frame_digest != clip_digest || s.player.thumb_digest != clip_thumb_digest
+
+        // Still image: one decode on the next tick, no playback, single thumbnail.
+        s.media = "still.png"
+        s.media_serial += 1u64
+        s.seek_serial += 1u64
+        s.playhead = 0.0
+        s.playing = false
+        assert pt_pump_until_frame(ws, mut s, mut sh, false)
+        assert s.duration == 0.0
+        assert s.player.width == 640u64 && s.player.height == 480u64
+        assert s.player.frame_w == 640u64 && s.player.frame_h == 480u64
+        assert s.player.frame_digest != 0u64
+        assert s.player.thumbs.len() == 1u64
+        assert s.player.thumb_w == 160u64 && s.player.thumb_h == 120u64
+        s.playing = true
+        let _ = pump_player(ws, mut s, mut sh)
+        assert !s.playing
+
+        // A windowless scene has no GPU. A decoded image is not a successful upload.
+        let unavailable = ui.Window.headless(.Dark)
+        let failed = pt_state(ws, [id.clone()], "still.png")
+        assert !pt_pump_until_frame(ws, mut failed, mut unavailable, false)
+        let _ = pump_player(ws, mut failed, mut unavailable)
+        assert failed.player.frame.is_none() && failed.player.thumbs.is_empty()
+        assert failed.player.frame_serial == 0
+        assert failed.status_banner.contains("upload")
+        close_player(mut failed, mut unavailable)
+
+        // Missing file: visible error, no stale frame/dims/thumbnails, playback stopped.
+        s.media = "missing.mp4"
+        s.media_serial += 1u64
+        s.seek_serial += 1u64
+        s.playing = true
+        let changed = pump_player(ws, mut s, mut sh)
+        assert changed
+        assert !s.playing
+        assert !s.player.loaded
+        assert s.player.width == 0u64 && s.player.height == 0u64
+        assert s.player.frame.is_none()
+        assert s.player.thumbs.is_empty()
+        assert s.player.frame_serial == 0u64
+        assert s.status_banner.contains("Player:")
+
+        // Path escape is rejected before any media process touches it.
+        s.status_banner = ""
+        s.media = "../../outside.mp4"
+        s.media_serial += 1u64
+        s.seek_serial += 1u64
+        let changed2 = pump_player(ws, mut s, mut sh)
+        assert changed2
+        assert s.status_banner.contains("Player:")
+        assert s.player.width == 0u64 && !s.player.loaded
+        assert s.player.frame.is_none()
+
+        close_player(mut s, mut sh)
+        assert !s.playing
+        assert s.player.frame.is_none()
+        assert s.player.thumbs.is_empty()
+        assert s.player.width == 0u64 && s.player.height == 0u64
+        assert s.player.stage.player.raw == 0 && s.player.sampler.player.raw == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real playback clock, pause, seek, range loop, end stop
+// ---------------------------------------------------------------------------
+
+test "player plays in real time, pauses, seeks, loops selection, and stops at end" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-player-play-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Player Play", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "play"
+        ws.mkdir("items/$id")?
+        let abs_clip = ws.checked_path("items/$id/clip.mp4")?
+        assert pt_gen_video(abs_clip, 320u64, 180u64, 0.7, false)
+
+        let s = pt_state(ws, [id.clone()], "clip.mp4")
+        let sh = pt_window()
+        defer sh.close()
+        assert sh.is_open()
+        let _ = pump_player(ws, mut s, mut sh)
+        assert pt_pump_until_frame(ws, mut s, mut sh, false)
+        let base_serial = s.player.frame_serial
+        assert !s.playing
+
+        // Play: playhead advances on the real clock, multiple distinct frames decode.
+        s.playing = true
+        let start_ns = std.sys.Clock.now()
+        let last_digest = 0u64
+        let digest_changes = 0u64
+        while s.playing && std.sys.Clock.now() - start_ns < 5_000_000_000 {
+            let _ = pump_player(ws, mut s, mut sh)
+            if s.player.frame_digest != 0u64 && s.player.frame_digest != last_digest {
+                last_digest = s.player.frame_digest
+                digest_changes += 1u64
+            }
+            pt_tick()
+        }
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+        assert !s.playing
+        assert elapsed_ms >= 450u64
+        assert s.player.error_banner.is_empty()
+        assert pt_approx(s.playhead, s.duration, 0.08)
+        assert s.player.frame_serial > base_serial + 3u64
+        assert digest_changes >= 4u64
+
+        // Seek while paused: frame matches requested time.
+        s.playhead = 0.12
+        s.seek_serial += 1u64
+        assert pt_pump_until_frame_time(ws, mut s, mut sh, 0.12, 0.06)
+        assert s.player.frame_time >= 0.0 && s.player.frame_time <= 0.25
+        assert s.player.frame_digest != 0u64
+
+        // Play briefly, then pause and verify the playhead/frame stop advancing.
+        s.playing = true
+        let t0 = std.sys.Clock.now()
+        while std.sys.Clock.now() - t0 < 3_000_000_000u64 && s.playhead < 0.30 && s.playing {
+            let _ = pump_player(ws, mut s, mut sh)
+            pt_tick()
+        }
+        assert s.playhead >= 0.25
+        s.playing = false
+        let _ = pump_player(ws, mut s, mut sh)
+        let pause_target = s.playhead
+        assert pt_pump_until_frame_time(ws, mut s, mut sh, pause_target, 0.06)
+        let paused_at = s.playhead
+        let paused_frame_time = s.player.frame_time
+        let paused_digest = s.player.frame_digest
+        for _i in 0..12u64 { pt_tick() }
+        let _ = pump_player(ws, mut s, mut sh)
+        assert pt_approx(s.playhead, paused_at, 0.0001)
+        assert pt_approx(s.player.frame_time, paused_frame_time, 0.0001)
+        assert s.player.frame_digest == paused_digest
+        assert paused_at >= 0.25
+
+        // Seek while paused to a later time; decoded frame changes.
+        s.playhead = 0.52
+        s.seek_serial += 1u64
+        assert pt_pump_until_frame_time(ws, mut s, mut sh, 0.52, 0.06)
+        assert s.player.frame_time >= 0.44 && s.player.frame_time <= 0.6
+        assert s.player.frame_digest != paused_digest
+
+        // A selection ending at the end of the item still loops. The
+        // AVPlayer's automatic rate change to zero must not end this loop.
+        let ends: Vec<f64> = [0.30, s.duration]
+        for end in ends {
+            s.range_start = 0.10
+            s.range_end = end
+            s.playhead = 0.10
+            s.seek_serial += 1u64
+            s.playing = true
+            let saw_high = false
+            let wrapped = false
+            let loop_deadline = PlayerNative.host_time() + 4.0
+            while PlayerNative.host_time() < loop_deadline && s.playing && !wrapped {
+                let _ = pump_player(ws, mut s, mut sh)
+                if s.playhead >= end - 0.08 { saw_high = true }
+                if saw_high && s.playhead < 0.20 && !s.player.fetch_pending {
+                    wrapped = true
+                }
+                pt_tick()
+            }
+            assert wrapped && s.playing
+            assert pt_approx(native_current_seconds(s), 0.10, 0.08)
+        }
+        s.playing = false
+        s.range_start = -1.0
+        s.range_end = -1.0
+        let _ = pump_player(ws, mut s, mut sh)
+
+        // Teardown while playing stops the session and frees native handles.
+        s.playing = true
+        let _ = pump_player(ws, mut s, mut sh)
+        close_player(mut s, mut sh)
+        assert !s.playing
+        assert s.player.stage.player.raw == 0 && s.player.sampler.player.raw == 0
+        assert !s.player.ready && !s.player.loaded
+        assert s.player.frame.is_none() && s.player.thumbs.is_empty()
+        close_player(mut s, mut sh)
+        assert s.player.stage.player.raw == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selection/media replacement, leave-tab teardown, return reload, close reset
+// ---------------------------------------------------------------------------
+
+test "player resets on item and media changes, tears down on tab leave, and reloads on return" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-player-life-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Player Life", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id1 = "first"
+        let id2 = "second"
+        ws.mkdir("items/$id1")?
+        ws.mkdir("items/$id2")?
+        let abs1 = ws.checked_path("items/$id1/clip.mp4")?
+        let abs2 = ws.checked_path("items/$id2/clip.mp4")?
+        assert pt_gen_video(abs1, 160u64, 90u64, 0.5, false)
+        assert pt_gen_video(abs2, 240u64, 136u64, 0.5, false)
+
+        let s = pt_state(ws, [id1.clone(), id2.clone()], "clip.mp4")
+        let sh = pt_window()
+        defer sh.close()
+        assert sh.is_open()
+        let _ = pump_player(ws, mut s, mut sh)
+        assert pt_pump_until_frame(ws, mut s, mut sh, true)
+        assert s.player.width == 160u64 && s.player.height == 90u64
+
+        // Same media filename in the next item still replaces the decoded media by item id.
+        s.selected_index = 1u64
+        s.playhead = 0.0
+        s.seek_serial += 1u64
+        s.media_serial += 1u64
+        assert pt_pump_until_frame(ws, mut s, mut sh, true)
+        assert s.player.width == 240u64 && s.player.height == 136u64
+        assert s.player.thumb_w == 160u64 && s.player.thumb_h == 91u64
+        assert s.player.frame_w == 240u64 && s.player.frame_h == 136u64
+
+        // Replacing media contents in place (media_serial bump) reloads the same filename.
+        let _ = pump_player(ws, mut s, mut sh)
+        s.playhead = 0.2
+        s.seek_serial += 1u64
+        let _ = pump_player(ws, mut s, mut sh)
+        assert pt_pump_until_frame_time(ws, mut s, mut sh, 0.2, 0.08)
+        s.media_serial += 1u64
+        s.playing = true
+        let replaced = pump_player(ws, mut s, mut sh)
+        assert replaced
+        assert s.playing
+        assert s.player.frame_serial == 0u64
+        assert pt_pump_until_frame(ws, mut s, mut sh, false)
+        assert s.playing && PlayerNative.player_rate(s.player.stage.player) > 0.0
+        assert s.player.frame_digest != 0u64
+
+        // Leaving Editor tears down native/GPU state; returning reloads it.
+        s.playing = true
+        let _ = pump_player(ws, mut s, mut sh)
+        s.active_tab = .Board
+        let left = pump_player(ws, mut s, mut sh)
+        assert left
+        assert !s.playing
+        assert !s.player.loaded && !s.player.ready
+        assert s.player.stage.player.raw == 0 && s.player.sampler.player.raw == 0
+        assert s.player.frame.is_none() && s.player.thumbs.is_empty()
+        assert s.player.width == 0u64 && s.player.height == 0u64
+        let left_again = pump_player(ws, mut s, mut sh)
+        assert !left_again
+
+        // Returning to the Editor reloads the selected media at the retained playhead.
+        s.active_tab = .Editor
+        let back = pump_player(ws, mut s, mut sh)
+        assert back
+        assert pt_pump_until_frame(ws, mut s, mut sh, false)
+        assert s.player.loaded
+        assert s.player.width == 240u64 && s.player.height == 136u64
+        assert s.player.frame_digest != 0u64
+        assert s.player.frame_time >= 0.0
+        assert pt_approx(s.player.frame_time, s.playhead, 0.2)
+
+        // Switching tab to Timeline counts as a video workspace; toggling back keeps playing session.
+        s.active_tab = .Timeline
+        let _ = pump_player(ws, mut s, mut sh)
+        assert s.player.loaded
+        assert s.player.width == 240u64
+
+        // close_player resets everything and is idempotent.
+        close_player(mut s, mut sh)
+        assert !s.playing
+        assert !s.player.loaded && !s.player.ready
+        assert s.player.frame.is_none() && s.player.thumbs.is_empty()
+        assert s.player.width == 0u64 && s.player.height == 0u64
+        assert s.player.frame_serial == 0u64
+        close_player(mut s, mut sh)
+        assert s.player.stage.player.raw == 0
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Real headless GPU upload, 1080x1920 H.264+AAC nested path with spaces
+// ---------------------------------------------------------------------------
+
+test "player uploads real decoded frames and thumbnails to a headless GPU window" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-player-gpu-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Player GPU", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "gpu"
+        ws.mkdir("items/$id")?
+        let abs_clip = ws.checked_path("items/$id/clip.mp4")?
+        assert pt_ffmpeg([
+            "-y", "-v", "error", "-f", "lavfi", "-i",
+            "color=c=red:s=160x90:r=24:d=1,drawbox=color=blue:t=fill:enable=gte(t\\,0.5)",
+            "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+            "-movflags", "+faststart", abs_clip,
+        ])
+
+        let s = pt_state(ws, [id.clone()], "clip.mp4")
+        let sh = pt_window()
+        defer sh.close()
+        assert sh.is_open()
+        assert pt_pump_until_frame(ws, mut s, mut sh, true)
+        assert !s.player.frame.is_none()
+        assert s.player.frame_w == 160u64 && s.player.frame_h == 90u64
+        let i: u64 = 0u64
+        while i < s.player.thumbs.len() {
+            assert !s.player.thumbs[i].is_none()
+            i += 1u64
+        }
+        let frame_id = s.player.frame
+        let (initial_red, initial_blue) = pt_center_color(mut sh, frame_id)
+        assert initial_red > 200 && initial_blue < 50
+        // Playing replaces the same GPU image instead of leaking a new id per frame.
+        s.playing = true
+        let deadline = PlayerNative.host_time() + 4.0
+        while PlayerNative.host_time() < deadline && s.playing && s.playhead < 0.15 {
+            let _ = pump_player(ws, mut s, mut sh)
+            pt_tick()
+        }
+        assert s.playhead >= 0.15
+        // One scrub event both pauses and seeks. Do not publish the old playing clock.
+        s.playing = false
+        s.playhead = 0.77
+        s.seek_serial += 1
+        let _ = pump_player(ws, mut s, mut sh)
+        assert pt_approx(s.playhead, 0.77, 0.001)
+        assert pt_pump_until_frame_time(ws, mut s, mut sh, 0.77, 0.05)
+        assert pt_approx(native_current_seconds(s), 0.77, 0.01)
+        let (later_red, later_blue) = pt_center_color(mut sh, s.player.frame)
+        assert later_blue > 200 && later_red < 50
+        s.playhead = 0.10
+        s.seek_serial += 1
+        assert pt_pump_until_frame_time(ws, mut s, mut sh, 0.10, 0.05)
+        assert pt_approx(native_current_seconds(s), 0.10, 0.01)
+        let (again_red, again_blue) = pt_center_color(mut sh, s.player.frame)
+        assert again_red > 200 && again_blue < 50
+        assert !s.player.frame.is_none()
+        assert s.player.frame.raw == frame_id.raw
+        close_player(mut s, mut sh)
+        assert s.player.frame.is_none()
+        assert s.player.thumbs.is_empty()
+        assert sh.is_open()
+    }
+}
+
+test "player decodes 1080x1920 H.264+AAC media at a nested path with spaces while paused" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac player space ")?
+        defer td.close_quiet()
+        let root = "${td.path()}/Work Space"
+        let _ = cutfac.core.init_workspace(root, "Space Studio", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        ws.mkdir("items/story/city")?
+        let abs_clip = ws.checked_path("items/story/city/[9x16] 원본.mp4")?
+        // 1080x1920 H.264 with AAC; never played in tests, so no audible output.
+        assert pt_gen_video(abs_clip, 1080u64, 1920u64, 0.8, true)
+
+        let s = pt_state(ws, ["story/city"], "[9x16] 원본.mp4")
+        let sh = pt_window()
+        defer sh.close()
+        assert sh.is_open()
+        let presented = pt_pump_until_frame(ws, mut s, mut sh, true)
+        assert s.player.error_banner == ""
+        assert presented
+        assert s.player.meta.has_audio
+        assert s.player.meta.has_video
+        assert s.player.meta.width == 1080u64 && s.player.meta.height == 1920u64
+        assert s.player.width == 1080u64 && s.player.height == 1920u64
+        assert s.player.meta.duration > 0.6 && s.player.meta.duration < 1.2
+        assert s.player.frame_w == 720u64 && s.player.frame_h == 1280u64
+        assert s.player.frame_digest != 0u64
+        assert s.player.thumb_w == 90u64 && s.player.thumb_h == 160u64
+        assert s.player.thumb_digest != 0u64
+        let d0 = s.player.frame_digest
+        s.playhead = 0.45
+        s.seek_serial += 1u64
+        let sought = pt_pump_until_frame_time(ws, mut s, mut sh, 0.45, 0.08)
+        assert s.player.error_banner == ""
+        assert sought
+        assert s.player.frame_w == 720u64 && s.player.frame_h == 1280u64
+        assert s.player.frame_digest != d0
+        assert !s.playing
+        close_player(mut s, mut sh)
+        assert s.player.width == 0u64 && s.player.height == 0u64
+    }
+}

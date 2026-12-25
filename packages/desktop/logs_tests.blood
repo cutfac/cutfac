@@ -1,0 +1,400 @@
+namespace cutfac.desktop
+
+test "logs allow only known processes and safe operation names" {
+    assert logs_process_ok("app")
+    assert logs_process_ok("server")
+    assert logs_process_ok("mcp")
+    assert !logs_process_ok("")
+    assert !logs_process_ok("worker")
+    assert !logs_process_ok("APP")
+
+    assert logs_safe_operation("render.run") == "render.run"
+    assert logs_safe_operation("GET /api/items") == "GET /api/items"
+    assert logs_safe_operation("server.GET /api/health") == "server.GET /api/health"
+    assert logs_safe_operation("McpServer.tools/call list_items") ==
+        "McpServer.tools/call list_items"
+    assert logs_safe_operation("tools/call compose") == "tools/call compose"
+    assert logs_safe_operation("mcp.review_media") == "mcp.review_media"
+    assert logs_safe_operation("tool.send_feedback_to_cutfac") == "tool.send_feedback_to_cutfac"
+
+    assert logs_safe_operation("") == ""
+    assert logs_safe_operation("render.run secret prompt") == ""
+    assert logs_safe_operation("GET /api/items?title=My%20secret") == ""
+    assert logs_safe_operation("message=hello") == ""
+    assert logs_safe_operation("McpServer.tools/call unknown_tool") == ""
+    assert logs_safe_operation("tool.list_items more") == ""
+    assert logs_safe_operation("/Users/someone/work/cut.mp4") == ""
+    assert logs_safe_operation("render.run\nsecret") == ""
+    assert logs_safe_operation("x".repeat(500)) == ""
+
+    assert logs_split_name("app-2026-10-28.log") == .Some(("app", "2026-10-28"))
+    assert logs_split_name("notes-2026-10-28.log").is_none()
+    assert logs_split_name("app-2026-10-28.txt").is_none()
+    assert logs_split_name("app-2026-1-28.log").is_none()
+    assert logs_split_name("app-2026-10-28.log.bak").is_none()
+}
+
+test "log lines are JSON with only safe fields and failed errors" {
+    let ok = logs_format_line("server", "render.run", 1500, false, 1793178000000)
+    assert ok.ends_with("\n")
+    let ok_line = ok.trim()
+    let ok_cur = std.json.Cursor.new(ok_line)
+    assert ok_cur.u64_or("time_ms", 0)? == 1793178000000
+    assert ok_cur.str_or("level", "")? == "INFO"
+    assert ok_cur.str_or("message", "")? == "render.run took 1500ms"
+    assert ok_cur.str_or("process", "")? == "server"
+    assert ok_cur.str_or("operation", "")? == "render.run"
+    assert ok_cur.u64_or("elapsed_ms", 0)? == 1500
+    assert ok_cur.bool_or("failed", true)? == false
+
+    let bad = logs_format_line("mcp", "McpServer.tools/call get_item", 0, true, 1793178000000)
+    let bad_cur = std.json.Cursor.new(bad.trim())
+    assert bad_cur.str_or("level", "")? == "ERROR"
+    assert bad_cur.str_or("message", "")? ==
+        "McpServer.tools/call get_item took 0ms and failed"
+    assert bad_cur.bool_or("failed", false)? == true
+
+    assert logs_scrub_home("Could not read /Users/someone/work/cut.mp4", "/Users/someone") ==
+        "Could not read ~/work/cut.mp4"
+    assert logs_scrub_home("kept text", "") == "kept text"
+    assert logs_scrub_home("root path /", "/") == "root path /"
+}
+
+test "operations write on failure, slow takes, and agent calls only" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/logs"
+        let home = "/Users/someone"
+        let now = 1793178000000
+
+        logs_operation_in(dir, "server", "render.run", 200, false, now, home)
+        assert logs_day_files(dir).is_empty()
+
+        logs_operation_in(dir, "server", "render.run", 200, true, now, home)
+        logs_operation_in(dir, "server", "render.run", 1000, false, now, home)
+        logs_operation_in(dir, "server", "render.run", 999, false, now, home)
+        logs_operation_in(dir, "mcp", "McpServer.tools/call list_items", 5, false, now, home)
+        logs_operation_in(dir, "server", "POST /api/team-feedback?message=secret", 5, true, now,
+            home)
+        logs_operation_in(dir, "server", "message=hello", 5, true, now, home)
+        logs_operation_in(dir, "worker", "render.run", 5, true, now, home)
+        logs_operation_in(dir, "app", "render.run", 5, true, now, home)
+
+        let server = std.sys.Fs.read_text("$dir/server-2026-10-28.log")?
+        let lines = server.lines()
+        assert lines.len() == 2
+        assert std.json.Cursor.new(lines[0]).str_or("level", "")? == "ERROR"
+        assert std.json.Cursor.new(lines[1]).str_or("level", "")? == "INFO"
+        assert std.json.Cursor.new(lines[1]).u64_or("elapsed_ms", 0)? == 1000
+        assert !server.contains("secret")
+        assert !server.contains("POST")
+
+        let mcp = std.sys.Fs.read_text("$dir/mcp-2026-10-28.log")?
+        assert std.json.Cursor.new(mcp.trim()).str_or("operation", "")? ==
+            "McpServer.tools/call list_items"
+        assert mcp.contains("list_items")
+        assert !mcp.contains("secret")
+        let app = std.sys.Fs.read_text("$dir/app-2026-10-28.log")?
+        assert app.lines().len() == 1
+        assert std.json.Cursor.new(app.trim()).str_or("process", "")? == "app"
+    }
+}
+
+test "prune removes days past a week and oldest over the size cap, leaving other files" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/prune"
+        let now = 1793178000000
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/app-2026-10-20.log", "old\n")?
+        std.sys.write_text("$dir/mcp-2026-10-21.log", "edge\n")?
+        std.sys.write_text("$dir/app-2026-10-27.log", "new\n")?
+        std.sys.write_text("$dir/notes.txt", "keep me\n")?
+        std.sys.write_text("$dir/other-2026-10-27.log", "keep too\n")?
+        std.sys.write_text("$dir/app-2026-02-30.log", "not a day\n")?
+
+        logs_prune_limit(dir, now, 52428800)
+        assert !std.sys.Fs.exists("$dir/app-2026-10-20.log")?
+        assert std.sys.Fs.exists("$dir/mcp-2026-10-21.log")?
+        assert std.sys.Fs.exists("$dir/app-2026-10-27.log")?
+        assert std.sys.Fs.exists("$dir/notes.txt")?
+        assert std.sys.Fs.exists("$dir/other-2026-10-27.log")?
+        assert std.sys.Fs.exists("$dir/app-2026-02-30.log")?
+
+        let small = "/isolated/small"
+        std.sys.Fs.make_dir_all(small)?
+        std.sys.write_text("$small/app-2026-10-26.log", "012345678901234567890123456789")?
+        std.sys.write_text("$small/app-2026-10-27.log", "012345678901234567890123456789")?
+        logs_prune_limit(small, now, 35)
+        assert !std.sys.Fs.exists("$small/app-2026-10-26.log")?
+        assert std.sys.Fs.exists("$small/app-2026-10-27.log")?
+    }
+}
+
+test "unsafe expired files block retention and append without unlinking another record" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/unsafe"
+        let now = 1793178000000
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("/isolated/record", "keep\n")?
+        let old = "$dir/app-2026-10-20.log"
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/isolated/record"),
+            std.path.OsPath.from_str(old))?
+        logs_operation_in(dir, "server", "render.run", 1, true, now, "")
+        assert std.sys.Fs.exists(old)?
+        assert !std.sys.Fs.exists("$dir/server-2026-10-28.log")?
+        assert !logs_prune_limit_for(dir, now, 1, 0)
+    }
+}
+
+test "an unsafe directory lock prevents both pruning and writing" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/lock"
+        let now = 1793178000000
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/app-2026-10-20.log", "old\n")?
+        std.sys.Fs.symlink("$dir/app-2026-10-20.log", "$dir/.cutfac.lock")?
+        logs_operation_in(dir, "server", "render.run", 1, true, now, "")
+        assert std.sys.Fs.exists("$dir/app-2026-10-20.log")?
+        assert !std.sys.Fs.exists("$dir/server-2026-10-28.log")?
+        assert !logs_prune_limit_for(dir, now, 1, 0)
+    }
+}
+
+test "another log writer cannot prune or append until the directory lock is released" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let now = 1793178000000
+        let dir = "/logs"
+        let old = "$dir/app-2026-10-20.log"
+        let current = "$dir/server-2026-10-28.log"
+        {
+            let lock = lock_records(dir)?
+            defer unlock_records(move lock)
+            std.sys.write_text(old, "expired\n")?
+            logs_operation_in(dir, "server", "render.run", 1, true, now, "")
+            assert std.sys.Fs.exists(old)? && !std.sys.Fs.exists(current)?
+        }
+        logs_operation_in(dir, "server", "render.run", 1, true, now, "")
+        assert !std.sys.Fs.exists(old)? && std.sys.Fs.exists(current)?
+    }
+}
+
+test "metadata failures during retention cannot leave an expired log beside a new append" {
+    // Sweep the metadata operations, including listing, sizing and unlinking,
+    // without depending on the exact call number of any one of them.
+    for step in 1..24 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let dir = "/logs"
+            let old = "$dir/app-2026-10-20.log"
+            let current = "$dir/server-2026-10-28.log"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(old, "expired\n")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: step })
+            logs_operation_in(dir, "server", "render.run", 1, true, 1793178000000, "")
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert !std.sys.Fs.exists(old)? || !std.sys.Fs.exists(current)?
+        }
+    }
+}
+
+test "recent logs keep newest whole lines, oldest first, bounded and scrubbed" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/recent"
+        let home = "/Users/someone"
+        std.sys.Fs.make_dir_all(dir)?
+        let old_ms = 1793091600000
+        let new_ms = 1793178000000
+        let older = std.bytes.Bytes.with_capacity(500000)
+        let i: u64 = 0
+        while i < 3000 {
+            older.push_str(logs_format_line("app", "render.run", i, false, old_ms))
+            i += 1
+        }
+        let newer = std.bytes.Bytes.with_capacity(800000)
+        i = 0
+        while i < 4000 {
+            newer.push_str(logs_format_line("server", "render.run", i, false, new_ms))
+            i += 1
+        }
+
+        std.sys.write_text("$dir/app-2026-10-20.log", "never read\n")?
+        std.sys.write_text("$dir/app-2026-10-27.log", older.to_str() ?? "")?
+        std.sys.write_text("$dir/server-2026-10-28.log", newer.to_str() ?? "")?
+        std.sys.write_text("$dir/notes.txt", "not a log\n")?
+
+        let logs = logs_recent_in(dir, home, new_ms)
+        assert logs.len() <= LOGS_FEEDBACK_LIMIT
+        assert logs.len() > LOGS_FEEDBACK_LIMIT - 500
+        assert logs.starts_with("# app-2026-10-27.log\n")
+        let older_at = logs.find("# app-2026-10-27.log") ?? 0
+        let newer_at = logs.find("# server-2026-10-28.log") ?? 0
+        assert older_at < newer_at
+        let last = logs_format_line("server", "render.run", 3999, false, new_ms)
+        assert logs.ends_with(last)
+        assert !logs.contains("never read")
+        assert !logs.contains("not a log")
+        let second = logs.lines()[1]
+        let parsed = std.json.Value.parse(second) ?? std.json.Value.Null
+        assert parsed.is_object()
+        assert std.json.Cursor.new(second).str_or("level", "")? == "INFO"
+        assert std.json.Cursor.new(second).str_or("operation", "")? == "render.run"
+        assert std.json.Cursor.new(second).str_or("process", "")? == "app"
+
+        let sample: Vec<str> = [
+            "# server-2026-10-28.log",
+            "{\"message\":\"Listening\",\"level\":\"INFO\"}",
+            "{\"message\":\"render.run took 2000ms and failed\",\"level\":\"ERROR\"}",
+            "{\"message\":\"get_item answered with an error\",\"level\":\"WARN\"}",
+            "{\"message\":\"died\",\"level\":\"FATAL\"}",
+            "not json",
+        ]
+        assert logs_error_count(std.text.join(sample, "\n")) == 2
+        assert logs_error_count("") == 0
+        assert logs_recent_in("/isolated/empty", home, new_ms) == ""
+    }
+}
+
+test "tampered lines, symlinks and arbitrary files never enter the preview" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/tamper"
+        let home = "/Users/someone"
+        let day = 1793178000000
+        std.sys.Fs.make_dir_all(dir)?
+        let valid = logs_format_line("server", "render.run", 5, false, day)
+        let tampered_message =
+            "{\"time_ms\":1793178000000,\"level\":\"INFO\",\"message\":\"secret prompt\",\"process\":\"server\",\"operation\":\"render.run\",\"elapsed_ms\":5,\"failed\":false}\n"
+        let extra_field =
+            "{\"time_ms\":1793178000000,\"level\":\"INFO\",\"message\":\"render.run took 5ms\",\"process\":\"server\",\"operation\":\"render.run\",\"elapsed_ms\":5,\"failed\":false,\"extra\":\"secret\"}\n"
+        let old_style = "{\"level\":\"ERROR\",\"message\":\"secret file contents\"}\n"
+        let wrong_day = logs_format_line("server", "render.run", 5, false, day - 86400000)
+        let wrong_process = logs_format_line("app", "render.run", 5, false, day)
+        let unsafe_operation = logs_format_line("server", "render.run secret", 5, false, day)
+        std.sys.write_text(
+            "$dir/server-2026-10-28.log",
+            "$valid$tampered_message$extra_field$old_style$wrong_day$wrong_process$unsafe_operation",
+        )?
+        let symlink_line = logs_format_line("app", "render.run", 7, false, day)
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/secret.log", symlink_line)?
+        std.sys.Fs.symlink("/outside/secret.log", "$dir/app-2026-10-28.log")?
+        std.sys.write_text("$dir/mcp-2026-10-28.log", "plain arbitrary text\n")?
+
+        let logs = logs_recent_in(dir, home, day)
+        assert logs == "# server-2026-10-28.log\n$valid"
+        assert !logs.contains("secret")
+        assert !logs.contains("arbitrary")
+        assert !logs.contains("app-2026")
+        assert !logs.contains("mcp-2026")
+        assert !logs.contains("took 7ms")
+    }
+}
+
+test "append refuses links and never clobbers existing log text" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/append"
+        std.sys.Fs.make_dir_all(dir)?
+        let now = 1793178000000
+        logs_append(dir, "server-2026-10-28.log", "first\n", now)
+        logs_append(dir, "server-2026-10-28.log", "second\n", now)
+        let written = std.sys.Fs.read_text("$dir/server-2026-10-28.log")?
+        assert written == "first\nsecond\n"
+
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/target.log", "outside\n")?
+        std.sys.Fs.symlink("/outside/target.log", "$dir/mcp-2026-10-28.log")?
+        logs_append(dir, "mcp-2026-10-28.log", "leak\n", now)
+        assert std.sys.Fs.read_text("/outside/target.log")? == "outside\n"
+
+        std.sys.write_text("/outside/other.log", "other\n")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/outside/other.log"),
+            std.path.OsPath.from_str("$dir/app-2026-10-28.log"))?
+        logs_append(dir, "app-2026-10-28.log", "leak\n", now)
+        assert std.sys.Fs.read_text("/outside/other.log")? == "other\n"
+    }
+}
+
+test "linked parent directories are never followed for logs" {
+    provide { std.sys.MemFs } {
+        let now = 1793178000000
+        let old = 1792486800000
+        let home = "/Users/someone"
+        std.sys.Fs.make_dir_all("/outside/logs")?
+        std.sys.Fs.make_dir_all("/outside/library/Logs/Cutfac")?
+        let valid = logs_format_line("server", "render.run", 5, true, now)
+        let old_valid = logs_format_line("app", "render.run", 5, true, old)
+        std.sys.write_text("/outside/logs/server-2026-10-28.log", valid)?
+        std.sys.write_text("/outside/logs/app-2026-10-20.log", old_valid)?
+        std.sys.write_text("/outside/library/Logs/Cutfac/server-2026-10-28.log", valid)?
+        std.sys.Fs.symlink("/outside/logs", "/linked-logs")?
+        std.sys.Fs.make_dir_all("/fixtures")?
+        std.sys.Fs.symlink("/outside/library", "/fixtures/Library")?
+
+        let linked = "/linked-logs"
+        let deep = "/fixtures/Library/Logs/Cutfac"
+        assert logs_day_files(linked).is_empty()
+        assert logs_day_files(deep).is_empty()
+        assert logs_recent_in(linked, home, now) == ""
+        assert logs_recent_in(deep, home, now) == ""
+
+        logs_operation_in(linked, "server", "render.run", 5, true, now, home)
+        logs_operation_in(deep, "server", "render.run", 5, true, now, home)
+        logs_append(linked, "mcp-2026-10-28.log", "leak\n", now)
+        logs_append(deep, "mcp-2026-10-28.log", "leak\n", now)
+        assert std.sys.Fs.read_text("/outside/logs/server-2026-10-28.log")? == valid
+        assert std.sys.Fs.read_text("/outside/library/Logs/Cutfac/server-2026-10-28.log")?
+            == valid
+        assert !std.sys.Fs.exists("/outside/logs/mcp-2026-10-28.log")?
+        assert !std.sys.Fs.exists("/outside/library/Logs/Cutfac/mcp-2026-10-28.log")?
+
+        logs_prune_limit(linked, now, 1)
+        logs_prune_limit(deep, now, 1)
+        assert std.sys.Fs.exists("/outside/logs/app-2026-10-20.log")?
+        assert std.sys.Fs.exists("/outside/library/Logs/Cutfac/server-2026-10-28.log")?
+    }
+}
+
+test "preview excludes expired and future days and prunes old files" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/aged"
+        let home = "/Users/someone"
+        let now = 1793178000000
+        let old = 1792486800000
+        let future = 1793264400000
+        std.sys.Fs.make_dir_all(dir)?
+        let current_line = logs_format_line("server", "render.run", 5, false, now)
+        let future_line = logs_format_line("server", "render.run", 6, false, future)
+        std.sys.write_text("$dir/app-2026-10-20.log",
+            logs_format_line("app", "render.run", 5, false, old))?
+        std.sys.write_text("$dir/server-2026-10-28.log", current_line)?
+        std.sys.write_text("$dir/mcp-2026-10-29.log", future_line)?
+
+        let logs = logs_recent_in(dir, home, now)
+        assert logs == "# server-2026-10-28.log\n$current_line"
+        assert !std.sys.Fs.exists("$dir/app-2026-10-20.log")?
+        assert std.sys.Fs.exists("$dir/server-2026-10-28.log")?
+        assert !logs.contains("mcp-2026")
+    }
+}
+
+test "fifty megabyte cap accounts for incoming bytes before append" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/cap"
+        let now = 1793178000000
+        std.sys.Fs.make_dir_all(dir)?
+        let line = logs_format_line("app", "render.run", 5, false, now)
+        std.sys.write_text("$dir/app-2026-10-26.log", "012345678901234567890123456789")?
+        std.sys.write_text("$dir/app-2026-10-27.log", "01234567890123456789012345")?
+        assert logs_prune_limit_for(dir, now, 65, 15)
+        assert !std.sys.Fs.exists("$dir/app-2026-10-26.log")?
+        assert std.sys.Fs.exists("$dir/app-2026-10-27.log")?
+        assert !logs_prune_limit_for(dir, now, 50, 51)
+
+        let big = "/isolated/cap-big"
+        std.sys.Fs.make_dir_all(big)?
+        std.sys.write_text("$big/server-2026-10-28.log", line)?
+        let before = std.sys.Fs.stat("$big/server-2026-10-28.log")?.len
+        logs_operation_in(big, "server", "render.run", 5, true, now, "/Users/someone")
+        let after = std.sys.Fs.stat("$big/server-2026-10-28.log")?.len
+        assert after == before + logs_format_line("server", "render.run", 5, true, now).len()
+        assert logs_prune_limit_for(big, now, 20, 5)
+        assert !std.sys.Fs.exists("$big/server-2026-10-28.log")?
+    }
+}

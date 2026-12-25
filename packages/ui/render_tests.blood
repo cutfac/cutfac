@@ -1,0 +1,357 @@
+namespace cutfac.ui
+
+// Present the production scene to a native offscreen target. Use the *presented*
+// rectangles to aim pointer events, not Activate, which bypasses hit testing.
+fn rt_present(mut w: ui.Scene<StudioMsg>, mut sh: ui.Window, s: StudioState) needs { ui.WindowHost } {
+    w.invalidate()
+    let kind = w.step_host_with(s, mut sh, draw_studio)
+    assert !(kind is .Idle)
+    let submitted = sh.present_offscreen(mut w, kind, true)
+    assert submitted > 0
+}
+
+fn rt_edit_root() -> ui.Id {
+    ui.key("root").child("body").child("stage").child("video-workspace").child("edit-pane").child("edit-root")
+}
+
+fn rt_rect(w: ui.Scene<StudioMsg>, id: ui.Id) -> ui.Rect {
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.h > 0.0
+    r
+}
+
+// The only effectful route under test is a status change in our disposable
+// workspace. Never dispatch an unexpected action if a control is obscured.
+priv fn rt_input(
+    ws: cutfac.core.Workspace,
+    mut w: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    ev: ui.Input,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    // Blood 0.0.22 does not allow ambient services in this callback. Capture
+    // the actual hit-test result, then dispatch it before the next input.
+    let sent: Option<StudioMsg> = .None
+    w.input_with(mut sent, ev, |_, mut v| { draw_studio(s, mut v) }, |mut out, move msg, move cmds| {
+        assert out.is_none()
+        if msg is .Quit { cmds.quit() }
+        out = .Some(move msg)
+        move cmds
+    })
+    if move sent is .Some(msg) {
+        match msg {
+            .Quit | .Board(.OpenVideo(_)) | .Board(.ToggleStatusMenu(_)) | .Board(.SetStatus(_, _))
+            | .SelectItem(_) | .Edit(.ClipDrag(_)) | .Edit(.Range(_)) | .Edit(.Region(_)) => ()
+            .Menu(action) => { assert action == "palette" }
+            _ => { assert false; return }
+        }
+        update_studio(ws, mut s, move msg)
+    }
+}
+
+priv fn rt_click(
+    ws: cutfac.core.Workspace,
+    mut w: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    x: f32,
+    y: f32,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    let root = rt_rect(w, ui.key("root"))
+    assert root.contains(x, y)
+    rt_input(ws, mut w, mut s, .Move { x, y })
+    rt_input(ws, mut w, mut s, .Down { x, y })
+    rt_input(ws, mut w, mut s, .Up { x, y })
+}
+
+fn rt_click_center(
+    ws: cutfac.core.Workspace,
+    mut w: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    r: ui.Rect,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    rt_click(ws, mut w, mut s, r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn rt_drag(
+    ws: cutfac.core.Workspace,
+    mut w: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    rt_input(ws, mut w, mut s, .Down { x: x0, y: y0 })
+    // Release beyond the last move: selection must use the final pointer position.
+    rt_input(ws, mut w, mut s, .Move { x: (x0 + x1) * 0.5, y: (y0 + y1) * 0.5 })
+    rt_input(ws, mut w, mut s, .Up { x: x1, y: y1 })
+}
+
+priv const RT_W: f32 = 1200.0
+priv const RT_H: f32 = 780.0
+
+priv fn rt_render(mut w: ui.Scene<StudioMsg>, mut sh: ui.Window, s: StudioState) -> buf<u8> needs { ui.WindowHost } {
+    rt_present(mut w, mut sh, s)
+    let size = sh.pixel_size()
+    assert size.w == 1200u32 && size.h == 780u32
+    let px = std.buf.filled<u8>(size.byte_len(), 0u8)
+    let n = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut px, 0, size.byte_len())
+        sh.read_pixels(mut dst)
+    }
+    assert n == size.byte_len()
+    px
+}
+
+priv fn rt_prepare_workspace() -> cutfac.core.Workspace needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Render Studio", "queue")?
+    let ws = cutfac.core.open_workspace("/studio")?
+    let (id1, _) = cutfac.core.create_item(ws, "Launch Teaser", "", "", "")?
+    let (id2, _) = cutfac.core.create_item(ws, "Second Reel", "", "", "")?
+    // These files exercise discovery only; decoding is covered by player_tests.
+    ws.write_text("items/$id1/intro.mp4", "media slot")?
+    ws.write_text("items/$id2/second.mp4", "media slot")?
+    ws
+}
+
+// Straight-alpha RGBA quadrants: magenta, cyan, yellow, green. The output
+// checks below sample BGRA readback independently of the upload code.
+priv fn rt_attach_frame(mut sh: ui.Window, mut s: StudioState) -> ui.ImageId needs { ui.WindowHost } {
+    let px: Vec<u8> = []
+    for y in 0..32u64 {
+        for x in 0..18u64 {
+            px.push(if x < 9 { 255u8 } else { 0u8 })
+            px.push(if y < 16 && x < 9 { 0u8 } else { 255u8 })
+            px.push(if y < 16 { 255u8 } else { 0u8 })
+            px.push(255u8)
+        }
+    }
+    let image = sh.upload_image(px.view_of(), 18, 32)
+    assert !image.is_none()
+    s.player.frame = image
+    s.player.width = 18
+    s.player.height = 32
+    image
+}
+
+priv fn rt_color_at(px: buf<u8>, x: u64, y: u64) -> u8 {
+    let base = (y * 1200 + x) * 4
+    let b = px[base]
+    let g = px[base + 1]
+    let r = px[base + 2]
+    if px[base + 3] < 220 { return 4 }
+    if r > 220 && g < 40 && b > 220 { return 0 }
+    if r < 40 && g > 220 && b > 220 { return 1 }
+    if r > 220 && g > 220 && b < 40 { return 2 }
+    if r < 40 && g > 220 && b < 40 { return 3 }
+    4
+}
+
+priv fn rt_stage(w: ui.Scene<StudioMsg>, px: buf<u8>) -> ui.Rect {
+    let pane = rt_rect(w, rt_edit_root())
+    let frame = rt_rect(w, rt_edit_root().child("edit-stage-row").child("edit-stage").child("edit-stage-frame"))
+    assert pane.x > 0.0 && pane.right() < RT_W && pane.y > 0.0 && pane.bottom() < RT_H
+    assert frame.w > 100.0 && frame.h > 175.0
+    assert (frame.w - frame.h * 9.0 / 16.0).abs() < 2.0
+    assert frame.x >= pane.x && frame.right() <= pane.right()
+    assert frame.y >= pane.y && frame.bottom() <= pane.bottom()
+    let offset = (frame.x + frame.w * 0.5) - (pane.x + pane.w * 0.5)
+    assert offset > -2.0 && offset < 2.0
+    // Sample throughout each quadrant, not just one possibly unobscured pixel.
+    for row in 0..4u64 {
+        for col in 0..4u64 {
+            let x = (frame.x + (col.to_f32() + 0.5) * frame.w * 0.25).to_u64()
+            let y = (frame.y + (row.to_f32() + 0.5) * frame.h * 0.25).to_u64()
+            assert rt_color_at(px, x, y).to_u64() == (row / 2) * 2 + col / 2
+        }
+    }
+    frame
+}
+
+priv fn rt_palette_count(px: buf<u8>, except: ui.Rect) -> u64 {
+    let count: u64 = 0
+    for y in 0..780u64 {
+        for x in 0..1200u64 {
+            if rt_color_at(px, x, y) < 4 && !except.contains(x.to_f32() + 0.5, y.to_f32() + 0.5) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn rt_abs_diff(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn rt_diff(a: buf<u8>, b: buf<u8>, r: ui.Rect, threshold: u8) -> u64 {
+    assert r.x >= 0.0 && r.y >= 0.0 && r.right() <= RT_W && r.bottom() <= RT_H
+    let count: u64 = 0
+    for y in r.y.to_u64()..r.bottom().to_u64() {
+        for x in r.x.to_u64()..r.right().to_u64() {
+            let offset = (y * 1200 + x) * 4
+            for ch in 0..4u64 {
+                if rt_abs_diff(a[offset + ch], b[offset + ch]) > threshold {
+                    count += 1
+                    break
+                }
+            }
+        }
+    }
+    count
+}
+
+test "At minimum window size the status menu and cover have independent pointer targets" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = rt_prepare_workspace()?
+            let s = build_initial_state(ws)
+            assert s.items.len() == 2 && s.active_tab == .Board
+            let other = if s.selected_index == 0 { 1u64 } else { 0u64 }
+            let id = s.items[other].id.clone()
+            let sh = ui.Window.open(760.0, 520.0, "Gallery pointer", .Dark, .Headless { scale: .Scale1x })
+            defer sh.close()
+            assert sh.is_open()
+            let w = ui.Scene.open<StudioMsg>(2048, 760.0, 520.0)
+            defer w.close()
+            rt_present(mut w, mut sh, s)
+            let gallery = ui.key("root").child("body").child("stage").child("board-root").child("gallery-scroll")
+            let viewport = rt_rect(w, gallery)
+            let card = gallery.child("grow-0").child("gcell-$other").child("card-$id")
+            let menu = rt_rect(w, card.child("card-actions").child("move-btn"))
+            assert menu.y >= viewport.y && menu.bottom() <= viewport.bottom()
+            rt_click_center(ws, mut w, mut s, menu)
+            assert s.active_tab == .Board && s.selected_id() != id
+            rt_present(mut w, mut sh, s)
+            let choice = rt_rect(w, card.child("cover").child("status-menu").child("move-to-review"))
+            assert choice.y >= viewport.y && choice.bottom() <= viewport.bottom()
+            rt_click_center(ws, mut w, mut s, choice)
+            assert s.active_tab == .Board && s.selected_id() != id
+            assert cutfac.core.get_item(ws, id)?.status == "review"
+            assert cutfac.core.get_item(ws, s.selected_id())?.status == "drafting"
+
+            rt_present(mut w, mut sh, s)
+            let cover = rt_rect(w, card.child("cover"))
+            let bottom = if cover.bottom() < viewport.bottom() { cover.bottom() } else { viewport.bottom() }
+            assert cover.x >= viewport.x && cover.right() <= viewport.right()
+            assert cover.y >= viewport.y && bottom - cover.y >= 40.0 && cover.w >= 40.0
+            assert viewport.right() <= 760.0 && bottom <= 520.0
+            rt_click(ws, mut w, mut s, cover.x + cover.w * 0.5, (cover.y + bottom) * 0.5)
+            assert s.active_tab == .Editor && s.selected_id() == id
+            assert !s.media.is_empty()
+        }
+    }
+}
+
+test "Editor stage visibly renders an uploaded fixture frame through real draw_studio GPU output" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = rt_prepare_workspace()?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .SetTab(1u8))
+            let sh = ui.Window.open(RT_W, RT_H, "Stage pixels", .Dark, .Headless { scale: .Scale1x })
+            defer sh.close()
+            assert sh.is_open()
+            let w = ui.Scene.open<StudioMsg>(2048, RT_W, RT_H)
+            defer w.close()
+            let empty = rt_render(mut w, mut sh, s)
+            assert rt_palette_count(empty, ui.Rect.zero()) == 0
+            let image = rt_attach_frame(mut sh, mut s)
+            defer sh.release_image(image)
+            let pixels = rt_render(mut w, mut sh, s)
+            let frame = rt_stage(w, pixels)
+            // Pixel snapping may cover the boundary pixel of a fractional layout rect.
+            let bounds = ui.Rect.new(frame.x - 1.0, frame.y - 1.0, frame.w + 2.0, frame.h + 2.0)
+            assert rt_palette_count(pixels, bounds) == 0
+            let repeat = rt_render(mut w, mut sh, s)
+            assert rt_diff(pixels, repeat, ui.Rect.new(0.0, 0.0, RT_W, RT_H), 0) == 0
+        }
+    }
+}
+
+test "Editor clip selection changes the rendered clip lane while the stage fixture stays visible" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = rt_prepare_workspace()?
+            let id = build_initial_state(ws).selected_id()
+            let film = r##"{"version":1,"output":"fixture.mp4","width":360,"height":640,"fps":{"num":30,"den":1},"scenes":[{"id":"clip-a","frames":30,"background":"#101010","layers":[]},{"id":"clip-b","frames":30,"background":"#202020","layers":[]}]}"##
+            let _ = cutfac.core.compose_json(ws, id, "{\"film\":$film}")?
+            let s = build_initial_state(ws)
+            assert s.selected_id() == id && s.duration == 2.0
+            update_studio(ws, mut s, .SetTab(1u8))
+            let sh = ui.Window.open(RT_W, RT_H, "Clip pixels", .Dark, .Headless { scale: .Scale1x })
+            defer sh.close()
+            assert sh.is_open()
+            let w = ui.Scene.open<StudioMsg>(2048, RT_W, RT_H)
+            defer w.close()
+            let image = rt_attach_frame(mut sh, mut s)
+            defer sh.release_image(image)
+            let base = rt_render(mut w, mut sh, s)
+            let frame = rt_stage(w, base)
+            let lane = rt_rect(w, rt_edit_root().child("edit-lower-scroll").child("edit-clip-lane"))
+            assert lane.w >= 200.0 && lane.h >= 24.0 && lane.bottom() <= RT_H
+            let left = lane.with_w(lane.w * 0.5).inset(5.0)
+            let right = left.offset(lane.w * 0.5, 0.0)
+            let y = lane.y + lane.h * 0.5
+            rt_click(ws, mut w, mut s, lane.x + lane.w * 0.75, y)
+            assert s.edit.selected_clip == 1
+            let selected = rt_render(mut w, mut sh, s)
+            assert rt_diff(base, selected, right, 8) >= 500
+            assert rt_diff(base, selected, left, 8) == 0
+            assert rt_diff(base, selected, frame, 8) == 0
+            // Highlight follows selection and disappears from the previous clip.
+            rt_click(ws, mut w, mut s, lane.x + lane.w * 0.25, y)
+            assert s.edit.selected_clip == 0
+            let moved = rt_render(mut w, mut sh, s)
+            assert rt_diff(base, moved, left, 8) >= 500
+            assert rt_diff(base, moved, right, 8) == 0
+            assert rt_diff(base, moved, frame, 8) == 0
+        }
+    }
+}
+
+test "Pointer drags highlight the selected time span and video area in GPU pixels" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = rt_prepare_workspace()?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .SetTab(1u8))
+            let sh = ui.Window.open(RT_W, RT_H, "Selection pixels", .Dark, .Headless { scale: .Scale1x })
+            defer sh.close()
+            assert sh.is_open()
+            let w = ui.Scene.open<StudioMsg>(2048, RT_W, RT_H)
+            defer w.close()
+            let image = rt_attach_frame(mut sh, mut s)
+            defer sh.release_image(image)
+            s.duration = 12.0
+            s.playhead = 3.0
+            let base = rt_render(mut w, mut sh, s)
+            let frame = rt_stage(w, base)
+            let strip = rt_rect(w, rt_edit_root().child("edit-strip"))
+            let ruler = rt_rect(w, rt_edit_root().child("edit-ruler"))
+            let y = strip.y + strip.h * 0.5
+            rt_drag(ws, mut w, mut s, strip.x + strip.w * 0.25, y, strip.x + strip.w * 0.75, y)
+            assert s.range_start > 2.99 && s.range_start < 3.01
+            assert s.range_end > 8.99 && s.range_end < 9.01
+            let ranged = rt_render(mut w, mut sh, s)
+            for track in [strip, ruler] {
+                // Exclude the playhead and edges: these are filled pixels, not just a cursor.
+                let inside = track.inset_xy(track.w * 0.3, 3.0)
+                assert rt_diff(base, ranged, inside, 8) >= 500
+                let margin = track.with_w(track.w * 0.2)
+                assert rt_diff(base, ranged, margin, 8) == 0
+                assert rt_diff(base, ranged, margin.offset(track.w * 0.8, 0.0), 8) == 0
+            }
+            assert rt_diff(base, ranged, frame, 8) == 0
+            let area = frame.inset_xy(frame.w * 0.25, frame.h * 0.25)
+            rt_drag(ws, mut w, mut s, area.x, area.y, area.right(), area.bottom())
+            let .Some(mark) = s.r#region else { assert false; return }
+            assert mark.x > 0.24 && mark.x < 0.26 && mark.y > 0.24 && mark.y < 0.26
+            assert mark.w > 0.49 && mark.w < 0.51 && mark.h > 0.49 && mark.h < 0.51
+            assert mark.at > 2.99 && mark.at < 3.01
+            let marked = rt_render(mut w, mut sh, s)
+            assert rt_diff(ranged, marked, area.inset(4.0), 8) >= 512
+            assert rt_diff(ranged, marked, frame.with_w(frame.w * 0.2), 8) == 0
+            assert rt_diff(ranged, marked, strip, 8) == 0
+        }
+    }
+}

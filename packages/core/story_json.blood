@@ -1,0 +1,853 @@
+namespace cutfac.core
+
+// JSON helpers and storyboard-plan validation for the production engine.
+// All plan access is by JSON member name so the on-disk planning.json format stays authoritative.
+
+pub const ADOPT_MAX_SHOTS: u64 = 256
+pub const ADOPT_MAX_SECONDS: f64 = 3600.0
+
+priv fn sj_msg(message: str) -> PlanningError {
+    PlanningError.Conflict { message: message.clone() }
+}
+
+priv fn sj_bad(message: str) -> () fails { PlanningError } {
+    fail PlanningError.Conflict { message: message.clone() }
+}
+
+pub fn sj_str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn sj_u64_value(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn sj_i64_value(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn sj_f64_value(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+pub fn sj_bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+/// JSON number for a whole-numbered pixel coordinate; fractional values stay floats.
+pub fn sj_num_value(n: f64) -> std.json.Value {
+    if n >= 0.0 && n <= 9_007_199_254_740_992.0 && n == n.floor() {
+        return std.json.Value.from_u64(n.to_u64())
+    }
+    std.json.Value.from_f64(n)
+}
+
+pub fn sj_list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    pj_list(items)
+}
+
+priv fn sj_nonempty_obj(k1: str, v1: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(k1, v1)
+    o.finish()
+}
+
+pub fn sj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    pj_get(v, key)
+}
+
+pub fn sj_get_str(v: std.json.Value, key: str) -> Option<str> {
+    pj_get_str(v, key)
+}
+
+pub fn sj_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    pj_get_u64(v, key)
+}
+
+pub fn sj_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    pj_get_f64(v, key)
+}
+
+pub fn sj_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    pj_get_bool(v, key)
+}
+
+pub fn sj_str_is(v: std.json.Value, key: str, want: str) -> bool {
+    if sj_get_str(v, key) is .Some(found) {
+        return found == want
+    }
+    false
+}
+
+/// True when `key` is present and not JSON null.
+pub fn sj_present(v: std.json.Value, key: str) -> bool {
+    if sj_get(v, key) is .Some(found) {
+        return !found.is_null()
+    }
+    false
+}
+
+pub fn sj_is_null(v: std.json.Value) -> bool {
+    v.is_null()
+}
+
+/// A non-empty string field, trimmed copy for messages.
+pub fn sj_required_str(v: std.json.Value, key: str, what: str) -> str fails { PlanningError } {
+    if sj_get(v, key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            if !s.trim().is_empty() {
+                return s.clone()
+            }
+        }
+    }
+    sj_bad("$what needs a non-empty $key.")?
+    ""
+}
+
+pub fn sj_optional_str(v: std.json.Value, key: str) -> str {
+    sj_get_str(v, key) ?? ""
+}
+
+pub fn sj_optional_f64(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    sj_get_f64(v, key) ?? fallback
+}
+
+pub fn sj_optional_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    sj_get_u64(v, key) ?? fallback
+}
+
+/// Parse a JSON request object; any malformed text is a refused request.
+pub fn sj_parse_object(raw: str, what: str) -> std.json.Value fails { PlanningError } {
+    let value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            sj_bad("$what is not valid JSON.")?
+            .Null
+        }
+    }
+    if !value.is_object() {
+        sj_bad("$what must be a JSON object.")?
+    }
+    value
+}
+
+pub fn sj_array_field(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    if sj_get(v, key) is .Some(found) {
+        return pj_array_items(found)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Film shape helpers (main composition JSON)
+
+pub fn sj_scenes(film: std.json.Value) -> Vec<std.json.Value> {
+    if sj_get(film, "scenes") is .Some(found) {
+        return pj_array_items(found) ?? []
+    }
+    []
+}
+
+/// Frame rate numerator and denominator of a film.
+pub fn sj_fps(film: std.json.Value) -> (u64, u64) fails { CompositionError } {
+    let num: u64 = 0
+    let den: u64 = 0
+    if sj_get(film, "fps") is .Some(fps) {
+        num = sj_get_u64(fps, "num") ?? 0
+        den = sj_get_u64(fps, "den") ?? 0
+    }
+    if num == 0 || den == 0 {
+        fail .InvalidFps { fps: num }
+    }
+    (num, den)
+}
+
+pub fn sj_scene_id(scene: std.json.Value) -> str {
+    sj_get_str(scene, "id") ?? ""
+}
+
+pub fn sj_scene_frames(scene: std.json.Value) -> u64 {
+    sj_get_u64(scene, "frames") ?? 0
+}
+
+/// The clip identity of a scene: `clip.id` when cut, else the scene id.
+pub fn sj_scene_clip_id(scene: std.json.Value) -> str {
+    if sj_get(scene, "clip") is .Some(clip) {
+        if !clip.is_null() {
+            if sj_get_str(clip, "id") is .Some(id) {
+                if !id.is_empty() {
+                    return id
+                }
+            }
+        }
+    }
+    sj_scene_id(scene)
+}
+
+pub fn sj_scene_has_track(scene: std.json.Value) -> bool {
+    sj_present(scene, "audio") || sj_present(scene, "clipAudio") || sj_present(scene, "video")
+}
+
+/// Cumulative first frame of each scene.
+pub fn sj_scene_starts(scenes: Vec<std.json.Value>) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < scenes.len() {
+        starts.push(at)
+        at += sj_scene_frames(scenes[i])
+        i += 1
+    }
+    starts
+}
+
+pub fn sj_seconds_at(fps: (u64, u64), frame: u64) -> f64 {
+    frame.to_f64() * fps.1.to_f64() / fps.0.to_f64()
+}
+
+pub fn sj_frames_at(fps: (u64, u64), seconds: f64) -> u64 {
+    if seconds <= 0.0 {
+        return 0
+    }
+    (seconds * fps.0.to_f64() / fps.1.to_f64() + 0.5).floor().to_u64()
+}
+
+pub fn sj_find_scene(scenes: Vec<std.json.Value>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < scenes.len() {
+        if sj_scene_id(scenes[i]) == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn sj_has_music(film: std.json.Value) -> bool {
+    sj_present(film, "music")
+}
+
+// ---------------------------------------------------------------------------
+// Storyboard plan validation
+
+pub fn sj_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 96 {
+        return false
+    }
+    let count: u64 = 0
+    for c in name.chars() {
+        count += 1
+        if count > 96 {
+            return false
+        }
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            c == 45 || c == 95 || c >= 0x80
+        if !ok {
+            return false
+        }
+    }
+    count > 0
+}
+
+fn sj_whole(n: f64) -> bool {
+    n == n.floor() && !std.f64.is_nan(n) && !std.f64.is_infinite(n)
+}
+
+/// Validate a style frame object (canvas size, background, image layers, placement).
+pub fn sj_validate_style_frame(frame: std.json.Value, where: str) -> () fails { PlanningError } {
+    if !frame.is_object() {
+        sj_bad("$where needs a style frame object.")?
+    }
+    if !sj_whole(sj_get_f64(frame, "width") ?? -1.0) || !sj_whole(sj_get_f64(frame, "height") ?? -1.0) {
+        sj_bad("$where width and height must be whole numbers.")?
+    }
+    let width = sj_get_u64(frame, "width") ?? 0
+    let height = sj_get_u64(frame, "height") ?? 0
+    if width < 16 || height < 16 || width > 4096 || height > 4096 || width % 2 != 0 || height % 2 != 0 {
+        sj_bad("$where width and height must be even numbers between 16 and 4096.")?
+    }
+    if width * height > 4096 * 2160 {
+        sj_bad("$where exceeds the 4096 × 2160 canvas limit.")?
+    }
+    let bg = sj_get_str(frame, "background") ?? ""
+    if !sj_valid_color(bg) {
+        sj_bad("$where needs a #rrggbb background.")?
+    }
+    let .Some(layers) = sj_get(frame, "layers") else {
+        sj_bad("$where needs image layers.")?
+        return
+    }
+    if !layers.is_array() || layers.len() == 0 {
+        sj_bad("$where needs at least one image layer.")?
+    }
+    if layers.len() > 48 {
+        sj_bad("$where uses more than 48 layers.")?
+    }
+    let layer_list = pj_array_items(layers) ?? []
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < layer_list.len() {
+        let layer = layer_list[i].clone()
+        let id = sj_required_str(layer, "id", where)?
+        if !sj_name_ok(id) {
+            sj_bad("$where layer id $id must be letters, digits, _ or - up to 96 characters.")?
+        }
+        if seen.contains(id) {
+            sj_bad("$where repeats layer id $id.")?
+        }
+        seen.insert(id.clone())
+        let kind = sj_get_str(layer, "kind") ?? ""
+        if kind != "image" {
+            sj_bad("$where layer $id must be an image layer.")?
+        }
+        let src = sj_required_str(layer, "src", where)?
+        if !sj_style_asset_src_ok(src) {
+            sj_bad("$where layer $id must use pinned artwork history/compositions/assets/<sha256>.<png|jpg|jpeg|webp>.")?
+        }
+        let x_opt = sj_get_f64(layer, "x")
+        let y_opt = sj_get_f64(layer, "y")
+        let w_opt = sj_get_f64(layer, "width")
+        let h_opt = sj_get_f64(layer, "height")
+        let .Some(x) = x_opt else { sj_bad("$where layer $id needs an integer x.")?; return }
+        let .Some(y) = y_opt else { sj_bad("$where layer $id needs an integer y.")?; return }
+        let .Some(w) = w_opt else { sj_bad("$where layer $id needs an integer width.")?; return }
+        let .Some(h) = h_opt else { sj_bad("$where layer $id needs an integer height.")?; return }
+        if !sj_whole(x) || !sj_whole(y) || !sj_whole(w) || !sj_whole(h) {
+            sj_bad("$where layer $id needs whole-number geometry.")?
+        }
+        if x < -16384.0 || x > 16384.0 || y < -16384.0 || y > 16384.0 {
+            sj_bad("$where layer $id sits outside the supported canvas coordinates.")?
+        }
+        if w < 1.0 || h < 1.0 || w > 4096.0 || h > 4096.0 {
+            sj_bad("$where layer $id size must be between 1 and 4096.")?
+        }
+        if x + w / 2.0 <= 0.0 || x - w / 2.0 >= width.to_f64() ||
+            y + h / 2.0 <= 0.0 || y - h / 2.0 >= height.to_f64() {
+            sj_bad("$where layer $id must sit inside the frame.")?
+        }
+        i += 1
+    }
+}
+
+pub fn sj_valid_color(raw: str) -> bool {
+    if raw.len() != 7 || raw.byte(0) != 35 {
+        return false
+    }
+    let i: u64 = 1
+    while i < 7 {
+        let b = raw.byte(i)
+        let hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if !hex {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A literal path under the item's pinned composition assets.
+pub fn sj_style_asset_src_ok(src: str) -> bool {
+    let prefix = "history/compositions/assets/"
+    if !src.starts_with(prefix) {
+        return false
+    }
+    let leaf = src[prefix.len()..]
+    if leaf.is_empty() || leaf.contains("/") {
+        return false
+    }
+    let dot = leaf.find(".") ?? leaf.len()
+    if dot != 64 || dot + 1 >= leaf.len() {
+        return false
+    }
+    let ext = leaf[dot + 1..]
+    if !(ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp") {
+        return false
+    }
+    let i: u64 = 0
+    while i < 64 {
+        let b = leaf.byte(i)
+        let hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !hex {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The sha256 digest encoded by a pinned asset path.
+pub fn sj_style_asset_digest(src: str) -> str {
+    if !sj_style_asset_src_ok(src) {
+        return ""
+    }
+    let prefix = "history/compositions/assets/"
+    let leaf = src[prefix.len()..]
+    let dot = leaf.find(".") ?? leaf.len()
+    leaf[0..dot].clone()
+}
+
+/// The extension of a pinned or candidate image path (lowercase, no dot).
+pub fn sj_extension(path: str) -> str {
+    let dot: u64 = path.len()
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 46 {
+            dot = i
+        }
+        i += 1
+    }
+    if dot >= path.len() {
+        return ""
+    }
+    let raw = path[dot + 1..]
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let j: u64 = 0
+    while j < raw.len() {
+        let b = raw.byte(j)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        j += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// A local file path under the item folder that does not escape it.
+pub fn sj_local_file_ok(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") {
+        return false
+    }
+    if path.len() > 512 {
+        return false
+    }
+    let parts = path.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        let j: u64 = 0
+        while j < seg.len() {
+            let b = seg.byte(j)
+            if b < 32 || b == 127 || b == 58 {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+fn sj_validate_film_still(still: std.json.Value, where: str) -> () fails { PlanningError } {
+    if !still.is_object() {
+        sj_bad("$where still must be an object.")?
+    }
+    let src = sj_required_str(still, "src", "$where still")?
+    if !sj_style_asset_src_ok(src) {
+        sj_bad("$where still src must be a pinned asset path.")?
+    }
+    let w = sj_get_u64(still, "width") ?? 0
+    let h = sj_get_u64(still, "height") ?? 0
+    if w == 0 || h == 0 {
+        sj_bad("$where still needs positive width and height.")?
+    }
+    sj_required_str(still, "scene", "$where still")?
+    sj_required_str(still, "revision", "$where still")?
+    let digest = sj_required_str(still, "digest", "$where still")?
+    if digest.len() != 64 {
+        sj_bad("$where still digest must be 64 lowercase hex characters.")?
+    }
+    let k: u64 = 0
+    while k < 64 {
+        let b = digest.byte(k)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            sj_bad("$where still digest must be 64 lowercase hex characters.")?
+        }
+        k += 1
+    }
+    let t = sj_get_f64(still, "time") ?? -1.0
+    if t < 0.0 {
+        sj_bad("$where still time must be non-negative.")?
+    }
+}
+
+/// Validate one shot object in a storyboard plan.
+pub fn sj_validate_shot(shot: std.json.Value, where: str) -> () fails { PlanningError } {
+    if !shot.is_object() {
+        sj_bad("$where must be a shot object.")?
+    }
+    if sj_get(shot, "id") is .Some(id_view) {
+        if !id_view.is_null() {
+            let id = id_view.as_str() ?? ""
+            if id.is_empty() {
+                sj_bad("$where has an empty shot id.")?
+            }
+            if id.len() > 256 {
+                sj_bad("$where shot id is too long.")?
+            }
+        }
+    }
+    let seconds = sj_get_f64(shot, "seconds") ?? -1.0
+    if !(seconds > 0.0 && seconds <= ADOPT_MAX_SECONDS) {
+        sj_bad("$where seconds must be between 0 and 3600.")?
+    }
+    // sketch, line and purpose are strings; visual must be non-empty.
+    if sj_get(shot, "sketch") is .Some(sketch) {
+        if sketch.as_str().is_none() {
+            sj_bad("$where sketch must be a string.")?
+        }
+    }
+    let visual = sj_get_str(shot, "visual") ?? ""
+    if visual.trim().is_empty() {
+        sj_bad("$where needs a non-empty visual.")?
+    }
+    if sj_get(shot, "line") is .Some(line) {
+        if line.as_str().is_none() {
+            sj_bad("$where line must be a string.")?
+        }
+    }
+    if sj_get(shot, "purpose") is .Some(purpose) {
+        if purpose.as_str().is_none() {
+            sj_bad("$where purpose must be a string.")?
+        }
+    }
+    if sj_present(shot, "frame") {
+        let .Some(frame) = sj_get(shot, "frame") else {
+            sj_bad("$where frame is unreadable.")?
+            return
+        }
+        sj_validate_style_frame(frame, "$where frame")?
+    }
+    if sj_present(shot, "still") {
+        let .Some(still) = sj_get(shot, "still") else {
+            sj_bad("$where still is unreadable.")?
+            return
+        }
+        sj_validate_film_still(still, where)?
+    }
+    if sj_present(shot, "figures") {
+        if sj_get(shot, "figures") is .Some(figures) {
+            if !figures.is_array() {
+                sj_bad("$where figures must be an array.")?
+            }
+        }
+    }
+}
+
+/// Validate a full storyboard concept (`{title, why, shots}`).
+pub fn sj_validate_plan(plan: std.json.Value, where: str) -> () fails { PlanningError } {
+    if !plan.is_object() {
+        sj_bad("$where must be a plan object.")?
+    }
+    sj_required_str(plan, "title", where)?
+    sj_required_str(plan, "why", where)?
+    let .Some(shots_view) = sj_get(plan, "shots") else {
+        sj_bad("$where needs shots.")?
+        return
+    }
+    if !shots_view.is_array() {
+        sj_bad("$where shots must be an array.")?
+    }
+    let count = shots_view.len()
+    if count == 0 {
+        sj_bad("$where needs at least one shot.")?
+    }
+    if count > ADOPT_MAX_SHOTS {
+        sj_bad("$where has too many shots.")?
+    }
+    let shot_list = pj_array_items(shots_view) ?? []
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < count {
+        let shot = shot_list[i].clone()
+        let label = "shot ${i + 1}"
+        sj_validate_shot(shot, "$where $label")?
+        if sj_get_str(shot, "id") is .Some(id) {
+            if seen.contains(id) {
+                sj_bad("$where repeats shot id $id.")?
+            }
+            seen.insert(id.clone())
+        }
+        i += 1
+    }
+}
+
+/// Validate a shots array alone, as sent to adoption.
+pub fn sj_validate_shots(shots: std.json.Value, where: str) -> Vec<str> fails { PlanningError } {
+    if !shots.is_array() {
+        sj_bad("$where must be an array of shot ids.")?
+    }
+    let count = shots.len()
+    if count == 0 {
+        sj_bad("$where needs at least one shot.")?
+    }
+    if count > ADOPT_MAX_SHOTS {
+        sj_bad("$where has too many shots.")?
+    }
+    let shot_ids = pj_array_items(shots) ?? []
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < count {
+        let item = shot_ids[i].clone()
+        let id = item.as_str() ?? ""
+        if id.is_empty() {
+            sj_bad("$where has an empty shot id.")?
+        }
+        if seen.contains(id) {
+            sj_bad("$where repeats shot $id.")?
+        }
+        seen.insert(id.clone())
+        ids.push(id.clone())
+        i += 1
+    }
+    ids
+}
+
+// ---------------------------------------------------------------------------
+// Plan accessors for adoption
+
+pub fn sj_plan_shots(plan: std.json.Value) -> Vec<std.json.Value> {
+    if sj_get(plan, "shots") is .Some(found) {
+        if found.is_array() {
+            return pj_array_items(found) ?? []
+        }
+    }
+    []
+}
+
+/// Number, seconds and first shot index by shot id (first occurrence wins).
+pub fn sj_shot_numbers(plan: std.json.Value) -> (Vec<str>, Vec<u64>, Vec<f64>) {
+    let shots = sj_plan_shots(plan)
+    let ids: Vec<str> = []
+    let numbers: Vec<u64> = []
+    let seconds: Vec<f64> = []
+    let i: u64 = 0
+    while i < shots.len() {
+        if sj_get_str(shots[i], "id") is .Some(id) {
+            if !sj_contains(ids, id) {
+                ids.push(id.clone())
+                numbers.push(i + 1)
+                seconds.push(sj_get_f64(shots[i], "seconds") ?? 0.0)
+            }
+        }
+        i += 1
+    }
+    (ids, numbers, seconds)
+}
+
+pub fn sj_contains(ids: Vec<str>, id: str) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn sj_index_of(ids: Vec<str>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Find the first shot with `id` in a plan.
+pub fn sj_find_plan_shot(plan: std.json.Value, id: str) -> Option<std.json.Value> {
+    let shots = sj_plan_shots(plan)
+    let i: u64 = 0
+    while i < shots.len() {
+        if sj_str_is(shots[i], "id", id) {
+            return .Some(shots[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The plan restricted to adopted shot ids, retaining original order.
+pub fn sj_adopted_plan(plan: std.json.Value, shots: Vec<str>) -> std.json.Value {
+    let kept: Vec<std.json.Value> = []
+    let all = sj_plan_shots(plan)
+    let i: u64 = 0
+    while i < all.len() {
+        if sj_get_str(all[i], "id") is .Some(id) {
+            if sj_contains(shots, id) {
+                kept.push(all[i].clone())
+            }
+        }
+        i += 1
+    }
+    pj_set(plan.clone(), "shots", pj_list(kept))
+}
+
+// ---------------------------------------------------------------------------
+// Planning book accessors (planning_json envelope)
+
+pub fn sj_book_versions(book: std.json.Value) -> Vec<std.json.Value> {
+    if sj_get(book, "versions") is .Some(found) {
+        if found.is_array() {
+            return pj_array_items(found) ?? []
+        }
+    }
+    []
+}
+
+pub fn sj_find_version(book: std.json.Value, id: str) -> Option<std.json.Value> {
+    let versions = sj_book_versions(book)
+    let i: u64 = 0
+    while i < versions.len() {
+        if sj_str_is(versions[i], "id", id) {
+            return .Some(versions[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn sj_version_parent(version: std.json.Value) -> str {
+    sj_get_str(version, "parent") ?? ""
+}
+
+pub fn sj_version_kind(version: std.json.Value) -> str {
+    if sj_get(version, "value") is .Some(value) {
+        if sj_get_str(value, "kind") is .Some(kind) {
+            return kind
+        }
+    }
+    ""
+}
+
+pub fn sj_version_plan(version: std.json.Value) -> Option<std.json.Value> {
+    if sj_get(version, "value") is .Some(value) {
+        if sj_get(value, "plan") is .Some(plan) {
+            if plan.is_object() {
+                return .Some(plan.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn sj_book_current(book: std.json.Value) -> str {
+    sj_get_str(book, "current") ?? ""
+}
+
+/// IDs of plan versions along the parent chain from `start`, newest first.
+pub fn sj_chain_plans(book: std.json.Value, start: str, active: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let plans: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new<str>()
+    let current = start.clone()
+    let override = active.clone()
+    let has_override = override.is_some()
+    while !current.is_empty() && !seen.contains(current) {
+        seen.insert(current.clone())
+        let .Some(version) = sj_find_version(book, current) else {
+            break
+        }
+        if sj_version_kind(version) == "board" {
+            if has_override && override.is_some() && plans.is_empty() {
+                if override is .Some(plan) {
+                    plans.push(plan.clone())
+                }
+            } else if sj_version_plan(version) is .Some(plan) {
+                plans.push(plan)
+            }
+        }
+        let parent = sj_version_parent(version)
+        current = parent
+    }
+    plans
+}
+
+/// First recorded film-still digest for a shot along the chain, newest plan first.
+pub fn sj_still_digest(plans: Vec<std.json.Value>, shot_id: str) -> Option<str> {
+    let i: u64 = 0
+    while i < plans.len() {
+        if sj_find_plan_shot(plans[i], shot_id) is .Some(shot) {
+            if sj_get(shot, "still") is .Some(still) {
+                if sj_get_str(still, "digest") is .Some(digest) {
+                    return .Some(digest.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Recursively sort object keys (arrays keep order), matching the former sceneDigest canonicalJson.
+pub fn sj_canonical_value(v: std.json.Value) -> std.json.Value {
+    let owned = v.clone()
+    match move owned {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            let n = std.buf.len(items)
+            let i: u64 = 0
+            while i < n {
+                let item = std.buf.view_of(items)[i].clone()
+                out.push(sj_canonical_value(item))
+                i += 1
+            }
+            pj_list(out)
+        }
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let order: Vec<u64> = []
+            let a: u64 = 0
+            while a < n {
+                order.push(a)
+                a += 1
+            }
+            let i: u64 = 1
+            while i < n {
+                let cur = order[i]
+                let key_owned = std.buf.view_of(keys)[cur].clone()
+                let j = i
+                while j > 0 && sj_key_less(std.buf.view_of(keys)[order[j - 1]], key_owned) {
+                    order[j] = order[j - 1]
+                    j -= 1
+                }
+                order[j] = cur
+                i += 1
+            }
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let k: u64 = 0
+            while k < n {
+                let idx = order[k]
+                std.buf.push(mut out_keys, std.buf.view_of(keys)[idx].clone())
+                let val = std.buf.view_of(values)[idx].clone()
+                std.buf.push(mut out_vals, sj_canonical_value(val))
+                k += 1
+            }
+            std.json.Value.Object { keys: out_keys, values: out_vals }
+        }
+        other => other,
+    }
+}
+
+fn sj_key_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+        i += 1
+    }
+    a.len() < b.len()
+}

@@ -1,0 +1,325 @@
+namespace cutfac.core
+
+// Only mutable heads are rolled back. Film snapshots and assets are immutable,
+// shared by revision; they must never be removed or replaced by this operation.
+priv struct VarBackup {
+    path: str
+    old: Option<Vec<u8>>
+    written: str = ""
+}
+
+priv fn var_watch(ws: Workspace, path: str) -> VarBackup needs { std.sys.Fs } fails { WorkspaceError } {
+    VarBackup { path: path.clone(), old: film_rev_read_source_opt(ws, path)? }
+}
+
+// A second write to the same head must still follow our first one. Otherwise
+// adopting a newer writer's document into this journal would roll it back too.
+priv fn var_expect(
+    ws: Workspace, journal: Vec<VarBackup>, path: str,
+) needs { std.sys.Fs } fails { WorkspaceError } {
+    for entry in journal {
+        if entry.path != path { continue }
+        let current = film_rev_read_source_opt(ws, path)?
+        let same = if entry.written.is_empty() { current == entry.old } else { var_written(current, entry.written) }
+        if !same { fail .InvalidConfig { message: "History changed while saving the decision: $path" } }
+        return
+    }
+    fail .InvalidConfig { message: "Missing history backup: $path" }
+}
+
+priv fn var_observe(ws: Workspace, mut journal: Vec<VarBackup>, path: str) needs { std.sys.Fs } fails { WorkspaceError } {
+    let i: u64 = 0
+    while i < journal.len() {
+        if journal[i].path == path && ws.exists(path)? {
+            journal[i].written = film_rev_sha256_vec(ws.read_bytes(path)?)
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn var_rollback(ws: Workspace, journal: Vec<VarBackup>) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let i = journal.len()
+    while i > 0 {
+        i -= 1
+        let entry = journal[i]
+        if entry.written.is_empty() { continue }
+        let restored = try {
+            // A writer outside our advisory lock may have superseded this change.
+            // Never restore a backup over a different file, even on an error path.
+            let current = film_rev_read_source_opt(ws, entry.path)?
+            if current == entry.old {
+                true
+            } else if !var_written(current, entry.written) {
+                false
+            } else {
+                if entry.old is .Some(previous) {
+                    ws.write_bytes(entry.path, previous)?
+                } else {
+                    ws.remove_file(entry.path)?
+                }
+                true
+            }
+        } catch {
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } => false
+        }
+        if !restored { ok = false }
+    }
+    ok
+}
+
+priv fn var_written(bytes: Option<Vec<u8>>, digest: str) -> bool {
+    let .Some(actual) = bytes else { return false }
+    film_rev_sha256_vec(actual) == digest
+}
+
+priv struct VarLanding {
+    label: str = ""
+    master: str = ""
+    film: Option<Composition> = .None
+    result_revision: str = ""
+    restore: bool = false
+    start: f64 = -1.0
+    end: f64 = -1.0
+}
+
+// A verified export can still be a newer, different result. Only replace an
+// export attached to this request, not another revision's latest master.
+priv fn var_allow_master(
+    ws: Workspace, item: str, target: VarTarget, fb: Feedback,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let output = "${target.dir}/${target.media}"
+    let _ = ws.checked_path(output)?
+    if !(ws.exists(output)?) { return true }
+    let .Some(mark) = film_rev_read_published_for_file(ws, item, target.media) else { return false }
+    if !film_rev_output_allowed(ws, item, target.media) { return false }
+    if mark.revision == target.live || mark.revision == target.before_rev || mark.revision == target.after_rev {
+        return true
+    }
+    for take in fb.variants_saved {
+        if take.revision == mark.revision { return true }
+    }
+    false
+}
+
+priv fn var_verdict(
+    fb: Feedback, landing: VarLanding, revision: str, now: str,
+) -> Feedback {
+    let next = fb.clone()
+    next.decision = if landing.restore { "restored" } else { "approved" }
+    if next.status == "open" {
+        next.status = "resolved"
+        next.resolved_at = now.clone()
+        next.resolution = if landing.restore { "Rolled back to before" } else { "Approved" }
+    }
+    let raw = meta_parse_object(fb.raw_json)
+    if !landing.label.is_empty() {
+        next.variants_picked = landing.label.clone()
+        let file = if revision.is_empty() { landing.master.clone() } else { "$FILM_HISTORY_DIR/$revision.json" }
+        let ctx = fm_set(var_context(fb), "after", fm_val_str(file))
+        if !revision.is_empty() {
+            ctx = fm_set(ctx, "afterRevision", fm_val_str(revision))
+        } else {
+            ctx = fm_remove(ctx, "afterRevision")
+        }
+        raw = fm_set(raw, "context", ctx)
+    }
+    if landing.restore || !landing.label.is_empty() {
+        next.variants_combined = ""
+        if fm_get(raw, "variants") is .Some(saved) {
+            let updated = fm_remove(saved, "part")
+            if landing.start >= 0.0 {
+                next.variants_combined = revision.clone()
+                let part = fm_set(meta_empty_obj(), "start", meta_f64_value(landing.start))
+                updated = fm_set(updated, "part", fm_set(part, "end", meta_f64_value(landing.end)))
+            }
+            raw = fm_set(raw, "variants", updated)
+        }
+    }
+    next.raw_json = std.json.Value.encode(raw)
+    next
+}
+
+priv fn var_immutable_copy(
+    ws: Workspace, src: str, dest: str, mut journal: Vec<VarBackup>,
+) needs { std.sys.Fs } fails { WorkspaceError } {
+    let bytes = var_media_bytes(ws, src)?
+    if ws.exists(dest)? {
+        if ws.read_bytes(dest)? != bytes {
+            fail .InvalidConfig { message: "A different saved copy already exists: $dest" }
+        }
+        return
+    }
+    ws.write_bytes(dest, bytes)?
+    journal.push(VarBackup { path: dest.clone(), old: .None, written: film_rev_sha256_vec(bytes) })
+}
+
+priv fn var_record(
+    ws: Workspace, item: str, target: VarTarget, feedback_id: str, revision: str,
+    landing: VarLanding, prior: bool, mut journal: Vec<VarBackup>,
+) needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let dir = target.dir.clone()
+    let cause = if prior { "original" } else if landing.restore { "restore" } else { "edit" }
+    var_expect(ws, journal, "$dir/history/history.yaml")?
+    var_expect(ws, journal, "$dir/history/history.json")?
+    let fresh = ""
+    if !revision.is_empty() {
+        let _ = record_film_unlocked(ws, item, target.media, revision, landing.master, cause,
+            feedback_id, landing.label, landing.start, landing.end)?
+    } else {
+        let label = if prior { "Before decision" } else if landing.restore { "Restore" } else { landing.label.clone() }
+        let ver_fb = if prior { "" } else { feedback_id.clone() }
+        let existing_rel = if prior { target.before.clone() } else { landing.master.clone() }
+        let previous = load_history_checked(ws, item)?
+        let version = record_media_at_unlocked(ws, item, target.media, label, ver_fb, existing_rel)?
+        // Byte recording can reuse a head. Only undo a newly allocated copy,
+        // never a snapshot held by a pre-existing entry or redo branch.
+        if !hist_has_version(previous.versions, version.id) && version.file.starts_with("history/") {
+            fresh = version.snapshot_path.clone()
+        }
+    }
+    var_observe(ws, mut journal, "$dir/history/history.yaml")?
+    var_observe(ws, mut journal, "$dir/history/history.json")?
+    if !fresh.is_empty() {
+        let stamp = film_rev_sha256_vec(ws.read_bytes(fresh)?)
+        journal.push(VarBackup { path: fresh, old: .None, written: stamp })
+    }
+}
+
+priv fn var_write_film(
+    ws: Workspace, item: str, expected: str, comp: Composition,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        film_store_save_comp(ws, item, comp, .Some(expected.clone()))?
+    } catch {
+        CompositionError.StaleRevision { actual, .. } => fail .InvalidConfig {
+            message: "STALE_REVISION:film:$actual Review the current film before replacing it.",
+        }
+        _ => fail .InvalidConfig { message: "Could not save the selected film" }
+    }
+}
+
+priv fn var_commit_steps(
+    ws: Workspace, item: str, doc: ItemDoc, index: u64, target: VarTarget, landing: VarLanding,
+    mut journal: Vec<VarBackup>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let dir = target.dir.clone()
+    let media = target.media.clone()
+    let output = "$dir/$media"
+    let fb = doc.feedback[index].clone()
+    let before = VarLanding {}
+    let film = !target.live.is_empty()
+    if film && film_rev_is_published(ws, item, target.live, media) {
+        let prior_master = "edits/${fb.id}/previous-${target.live}.${fb_extension(media)}"
+        var_immutable_copy(ws, output, "$dir/$prior_master", mut journal)?
+        before.master = prior_master.clone()
+    }
+    if !landing.master.is_empty() && film && !(var_allow_master(ws, item, target, fb)?) {
+        fail .InvalidConfig { message: "The exported media changed outside the film" }
+    }
+    let old_media: Option<Vec<u8>> = if !landing.master.is_empty() { film_rev_read_source_opt(ws, output)? } else { .None }
+    if !landing.master.is_empty() && !landing.restore {
+        let take = var_take(fb, landing.label)?
+        let source = var_source(ws, target, fb, take)?
+        var_immutable_copy(ws, source, "$dir/${landing.master}", mut journal)?
+    }
+    let current = var_target(ws, item, fb, media)?
+    if current.live != target.live {
+        fail .InvalidConfig { message: "STALE_REVISION:film:${current.live} The current film changed." }
+    }
+    var_require_current(ws, item, fb, current)?
+    if read_item_raw(ws, item)? != doc.raw_yaml {
+        fail .InvalidConfig { message: "The request changed. Read the item again." }
+    }
+    var_record(ws, item, target, fb.id, target.live, before, true, mut journal)?
+    let committed = ""
+    if landing.film is .Some(comp) {
+        let wanted = var_revision(ws, item, comp)?
+        if wanted != landing.result_revision {
+            fail .InvalidConfig { message: "A film asset changed after selecting the result" }
+        }
+        if target.live == wanted {
+            committed = wanted.clone()
+        } else {
+            var_expect(ws, journal, film_rev_manifest_rel(ws, item))?
+            var_expect(ws, journal, film_rev_review_rel(ws, item))?
+            let live_watch = var_watch(ws, "$dir/composition.json")?
+            committed = var_write_film(ws, item, target.live, comp)?
+            live_watch.written = text_revision(encode_composition(comp))
+            journal.push(live_watch)
+            var_observe(ws, mut journal, film_rev_manifest_rel(ws, item))?
+            var_observe(ws, mut journal, film_rev_review_rel(ws, item))?
+            if wanted != committed { fail .InvalidConfig { message: "A film asset changed during the decision" } }
+        }
+    }
+    if !landing.master.is_empty() {
+        let bytes = var_media_bytes(ws, "$dir/${landing.master}")?
+        if film_rev_read_source_opt(ws, output)? != old_media ||
+            (film && !(var_allow_master(ws, item, target, fb)?)) {
+            fail .InvalidConfig { message: "Media changed while applying the decision" }
+        }
+        ws.write_bytes(output, bytes)?
+        journal.push(VarBackup { path: output.clone(), old: old_media, written: film_rev_sha256_vec(bytes) })
+        if film {
+            let per_file = film_rev_published_file_rel(ws, item, media)
+            let global = film_rev_published_rel(ws, item)
+            let marker = FilmPublished { revision: committed.clone(), file: media.clone(), digest: film_rev_sha256_vec(bytes) }
+            let stamp = text_revision(std.json.encode(marker))
+            let per_watch = var_watch(ws, per_file)?
+            let global_watch = var_watch(ws, global)?
+            per_watch.written = stamp.clone()
+            global_watch.written = stamp
+            journal.push(per_watch)
+            journal.push(global_watch)
+            film_mark_published_locked(ws, item, committed, media)?
+        }
+    }
+    var_record(ws, item, target, fb.id, committed, landing, false, mut journal)?
+    if film {
+        let .Some(current) = film_store_load_live(ws, item) else { fail .InvalidConfig { message: "The film is no longer live" } }
+        if current.revision != committed || current.output != media {
+            fail .InvalidConfig { message: "The film changed before the decision could be recorded" }
+        }
+    }
+    if !landing.master.is_empty() && !(snap_files_equal(ws, output, "$dir/${landing.master}")?) {
+        fail .InvalidConfig { message: "The media changed before the decision could be recorded" }
+    }
+    let next = doc.clone()
+    next.updated = persistence_now_iso()
+    next.feedback[index] = var_verdict(fb, landing, committed, next.updated)
+    var_save_doc(ws, item, next)?
+    committed
+}
+
+priv fn var_commit(
+    ws: Workspace, item: str, doc: ItemDoc, index: u64, target: VarTarget, landing: VarLanding,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    if target.live.is_empty() != landing.film.is_none() || (landing.film.is_none() && landing.master.is_empty()) {
+        fail .InvalidConfig { message: "Invalid version for this media" }
+    }
+    let dir = target.dir.clone()
+    let _ = load_history_checked(ws, item)?
+    let journal: Vec<VarBackup> = [
+        var_watch(ws, "$dir/history/history.yaml")?,
+        var_watch(ws, "$dir/history/history.json")?,
+    ]
+    if !target.live.is_empty() {
+        if film_hist_load_manifest_checked(ws, item).is_none() {
+            fail .InvalidConfig { message: "Invalid composition history" }
+        }
+        journal.push(var_watch(ws, film_rev_manifest_rel(ws, item))?)
+        journal.push(var_watch(ws, film_rev_review_rel(ws, item))?)
+    }
+    try {
+        var_commit_steps(ws, item, doc, index, target, landing, mut journal)?
+    } catch {
+        err => {
+            if !var_rollback(ws, journal) {
+                fail .Io { message: "Decision failed and a file changed. Review the item and history." }
+            }
+            fail err
+        }
+    }
+}

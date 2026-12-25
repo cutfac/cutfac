@@ -1,0 +1,450 @@
+namespace cutfac.desktop
+
+// Sharing choices, error reports, usage statistics and the random installation ID.
+// Only a verified release that carries the CutfacReportingKey can send anything, only after
+// the person chooses to share that purpose, and never with user content or credentials.
+
+/// Whether this build can offer sharing at all. Only a verified release with the reporting key.
+pub fn privacy_available() -> bool needs { HostNative } {
+    is_release() && !release_config("CutfacReportingKey").is_empty()
+}
+
+/// The sharing choices and installation ID as the board reads them. `available` gates the UI.
+@derive(Eq, Show)
+pub struct Sharing {
+    pub available: bool = false
+    pub error_reports: Option<bool> = .None
+    pub usage_stats: Option<bool> = .None
+    pub install_id: Option<str> = .None
+}
+
+/// The record in `telemetry.json`, and the choices a first-launch screen saves.
+@derive(Eq, Show)
+pub struct PrivacySettings {
+    pub error_reports: Option<bool> = .None
+    pub usage_stats: Option<bool> = .None
+    pub install_id: Option<str> = .None
+}
+
+/// One failure as a PostHog exception. Only safe names, numbers and scrubbed text.
+@derive(Eq, Show)
+pub struct PrivacyException {
+    pub kind: str = "OperationFailed"
+    pub message: str = ""
+    pub operation: str = ""
+    pub cause: str = ""
+    pub at_ms: u64 = 0
+}
+
+/// Each process reports each failure once a run, and at most this many reports leave a run.
+pub const PRIVACY_MAX_REPORTS: u64 = 20
+
+priv const PRIVACY_STORE: str = "telemetry.json"
+priv const PRIVACY_STORE_BYTES: u64 = 262144
+priv const PRIVACY_REPORTS_URL: str = "https://us.i.posthog.com/i/v0/e/"
+priv const PRIVACY_MAX_CAUSE: u64 = 4000
+
+@derive(Copy)
+@repr(transparent)
+priv struct PrivacyObj { priv raw: u64 = 0 }
+
+/// Secure operating-system randomness and in-process Foundation report state, provided at the root.
+/// The report set is an NSMutableSet associated with NSProcessInfo (retained nonatomically):
+/// no files, no environment variables, and no child inheritance.
+pub shareable extern service PrivacyKit {
+    fn entropy(mut buf: [u8]) -> i32 = "getentropy";
+    fn associated_get(obj: u64, key: u64) -> u64 = "objc_getAssociatedObject";
+    fn associated_set(obj: u64, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject";
+    fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    fn sync_enter(obj: u64) -> i32 = "objc_sync_enter";
+    fn sync_exit(obj: u64) -> i32 = "objc_sync_exit";
+    @objc_class("NSProcessInfo") fn process_class() -> PrivacyObj;
+    @objc("processInfo") fn process(cls: PrivacyObj) -> PrivacyObj;
+    @objc_class("NSMutableSet") fn set_class() -> PrivacyObj;
+    @objc("set") fn make_set(cls: PrivacyObj) -> PrivacyObj;
+    @objc("count") fn count(set: PrivacyObj) -> u64;
+    @objc("addObject:") fn add(set: PrivacyObj, item: PrivacyObj);
+    @objc("containsObject:") fn contains(set: PrivacyObj, item: PrivacyObj) -> bool;
+    @objc_class("NSNumber") fn number_class() -> PrivacyObj;
+    @objc("numberWithUnsignedLongLong:") fn number(cls: PrivacyObj, value: u64) -> PrivacyObj;
+}
+
+/// Whether `id` is a canonical lowercase version-4 UUID, the only installation ID form sent.
+pub fn privacy_valid_install_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    let i: u64 = 0
+    while i < 36 {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else {
+            let hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+            if !hex { return false }
+        }
+        i += 1
+    }
+    if id.byte(14) != 52 { return false }
+    let variant = id.byte(19)
+    variant == 56 || variant == 57 || variant == 97 || variant == 98
+}
+
+/// A fresh random version-4 UUID from the operating system's secure randomness.
+pub fn privacy_new_install_id() -> str needs { PrivacyKit } fails { cutfac.core.WorkspaceError } {
+    let buf = [0u8; 16]
+    let ok = PrivacyKit.entropy(mut buf) == 0
+    if !ok {
+        fail .Io { message: "Could not create installation ID" }
+    }
+    buf[6] = (buf[6] & 15) | 64
+    buf[8] = (buf[8] & 63) | 128
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(40)
+    let i: u64 = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte(45)
+        }
+        let b = buf[i]
+        out.push_byte(hex.byte(((b >> 4) & 15).to_u64()))
+        out.push_byte(hex.byte((b & 15).to_u64()))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn privacy_json_bool(root: view std.json.Value, camel: str, snake: str) -> Option<bool> {
+    if root.get_view(camel) is .Some(v) {
+        if v.as_bool() is .Some(b) { return .Some(b) }
+    }
+    if root.get_view(snake) is .Some(v) {
+        if v.as_bool() is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+priv fn privacy_json_install_id(root: view std.json.Value) -> Option<str> {
+    if root.get_view("installId") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            if privacy_valid_install_id(s) { return .Some(s.clone()) }
+            return .None
+        }
+    }
+    if root.get_view("install_id") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            if privacy_valid_install_id(s) { return .Some(s.clone()) }
+        }
+    }
+    .None
+}
+
+/// Reads `telemetry.json`; none when the text is not a JSON object. Empty is the defaults.
+pub fn privacy_decode_settings(raw: str) -> Option<PrivacySettings> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(PrivacySettings {}) }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !parsed.is_object() { return .None }
+    .Some(PrivacySettings {
+        error_reports: privacy_json_bool(parsed, "errorReports", "error_reports"),
+        usage_stats: privacy_json_bool(parsed, "usageStats", "usage_stats"),
+        install_id: privacy_json_install_id(parsed),
+    })
+}
+
+/// Serializes the choices and installation ID, leaving unanswered choices out.
+pub fn privacy_settings_json(settings: PrivacySettings) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{")
+    let sep = ""
+    if settings.error_reports is .Some(v) {
+        out.push_str(sep)
+        out.push_str("\"errorReports\":")
+        out.push_str(if v { "true" } else { "false" })
+        sep = ","
+    }
+    if settings.usage_stats is .Some(v) {
+        out.push_str(sep)
+        out.push_str("\"usageStats\":")
+        out.push_str(if v { "true" } else { "false" })
+        sep = ","
+    }
+    if settings.install_id is .Some(id) {
+        out.push_str(sep)
+        out.push_str("\"installId\":")
+        out.push_str(std.json.encode(id))
+    }
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+priv fn privacy_read(dir: str) -> PrivacySettings needs { std.sys.Fs } {
+    if dir.is_empty() { return PrivacySettings {} }
+    let raw = read_record(dir, PRIVACY_STORE, PRIVACY_STORE_BYTES) ?? ""
+    privacy_decode_settings(raw) ?? PrivacySettings {}
+}
+
+/// The sharing choices and installation ID kept in the app's data folder.
+pub fn sharing(p: Profile) -> Sharing needs { std.sys.Fs, HostNative } {
+    let available = privacy_available()
+    let settings = privacy_read(p.dir)
+    Sharing {
+        available,
+        error_reports: settings.error_reports,
+        usage_stats: settings.usage_stats,
+        install_id: settings.install_id,
+    }
+}
+
+/// Saves the person's choices; a choice left out stays as it was. The first answer makes the
+/// installation ID, and `renew` replaces it with a fresh random one.
+pub fn save_sharing(p: Profile, errors: Option<bool>, usage: Option<bool>, renew: bool)
+    needs { std.sys.Fs, PrivacyKit } fails { cutfac.core.WorkspaceError } {
+    let lock = lock_records(p.dir)?
+    defer unlock_records(move lock)
+    let raw = read_record(p.dir, PRIVACY_STORE, PRIVACY_STORE_BYTES)?
+    let current = match privacy_decode_settings(raw) {
+        .Some(settings) => settings,
+        .None => fail .InvalidConfig { message: "telemetry.json is not valid JSON" },
+    }
+    let next_errors: Option<bool> =
+        if errors is .Some(value) { .Some(value) } else { current.error_reports }
+    let next_usage: Option<bool> =
+        if usage is .Some(value) { .Some(value) } else { current.usage_stats }
+    let answered = errors.is_some() || usage.is_some()
+    let install_id: Option<str> = if renew || (answered && current.install_id.is_none()) {
+        .Some(privacy_new_install_id()?)
+    } else {
+        current.install_id
+    }
+    let next = PrivacySettings {
+        error_reports: next_errors,
+        usage_stats: next_usage,
+        install_id,
+    }
+    write_record(p.dir, PRIVACY_STORE, privacy_settings_json(next))?
+}
+
+priv fn privacy_iso_time(ms: u64) -> str {
+    let max_ms: u64 = 9223372036854
+    let safe = if ms > max_ms { max_ms } else { ms }
+    std.time.format_rfc3339(std.time.Timestamp { ns: (safe * 1000000).to_i64() })
+}
+
+/// Up to `limit` characters of `text`, never splitting a UTF-8 code point.
+pub fn privacy_truncate_chars(text: str, limit: u64) -> str {
+    let cap = if limit > 2305843009213693951 { text.len() } else { limit * 4 }
+    let room = if text.len() < cap { text.len() } else { cap }
+    let out = std.bytes.Bytes.with_capacity(room)
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < text.len() && count < limit {
+        let decoded = std.text.decode_char(text, at)
+        let next = at + decoded.len
+        out.push_str(text[at..next])
+        at = next
+        count += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds the PostHog `$exception` event for one failure. The home folder is shown as `~`,
+/// the cause is cut to 4,000 characters, and no person profile is attached.
+pub fn privacy_exception_event(key: str, install_id: str, process: str, exception: PrivacyException,
+    home: str, version: str) -> str {
+    let message = logs_scrub_home(exception.message, home)
+    let cause = privacy_truncate_chars(logs_scrub_home(exception.cause, home), PRIVACY_MAX_CAUSE)
+    let operation = logs_safe_operation(exception.operation)
+    let kind = exception.kind.clone()
+    let where = if operation.is_empty() { "" } else { " in $operation" }
+    let issue = "$kind$where ($process)"
+    let fingerprint = "$process:$operation:$kind"
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"api_key\":")
+    out.push_str(std.json.encode(key))
+    out.push_str(",\"event\":\"$$exception\",\"distinct_id\":")
+    out.push_str(std.json.encode(install_id))
+    out.push_str(",\"timestamp\":")
+    out.push_str(std.json.encode(privacy_iso_time(exception.at_ms)))
+    out.push_str(",\"properties\":{\"$$exception_list\":[{\"type\":")
+    out.push_str(std.json.encode(kind))
+    out.push_str(",\"value\":")
+    out.push_str(std.json.encode(message))
+    out.push_str(",\"mechanism\":{\"handled\":true,\"synthetic\":false}}]")
+    out.push_str(",\"$$exception_level\":\"error\",\"$$exception_fingerprint\":")
+    out.push_str(std.json.encode(fingerprint))
+    out.push_str(",\"$$issue_name\":")
+    out.push_str(std.json.encode(issue))
+    out.push_str(",\"$$process_person_profile\":false,\"process\":")
+    out.push_str(std.json.encode(process))
+    out.push_str(",\"operation\":")
+    out.push_str(std.json.encode(operation))
+    out.push_str(",\"app_version\":")
+    out.push_str(std.json.encode(version))
+    out.push_str(",\"platform\":\"darwin\",\"cause\":")
+    out.push_str(std.json.encode(cause))
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+/// Whether `event` is one of the counted usage events.
+pub fn privacy_usage_event_ok(event: str) -> bool {
+    event == "onboarding_finished" || event == "video_created" ||
+        event == "edit_requested" || event == "take_kept"
+}
+
+/// Builds one PostHog usage event. Only counts and switches are sent; never what was made.
+pub fn privacy_usage_event(key: str, install_id: str, event: str, first: bool, second: bool,
+    versions: u64, version: str) -> str {
+    if !privacy_usage_event_ok(event) { return "" }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"api_key\":")
+    out.push_str(std.json.encode(key))
+    out.push_str(",\"event\":")
+    out.push_str(std.json.encode(event))
+    out.push_str(",\"distinct_id\":")
+    out.push_str(std.json.encode(install_id))
+    out.push_str(",\"properties\":{")
+    if event == "onboarding_finished" {
+        out.push_str("\"screen_recording\":")
+        out.push_str(if first { "true" } else { "false" })
+        out.push_str(",\"accessibility\":")
+        out.push_str(if second { "true" } else { "false" })
+        out.push_str(",")
+    } else if event == "video_created" {
+        out.push_str("\"template\":")
+        out.push_str(if first { "true" } else { "false" })
+        out.push_str(",")
+    } else if event == "edit_requested" {
+        out.push_str("\"versions\":")
+        out.push_u64(versions)
+        out.push_str(",")
+    }
+    out.push_str("\"$$process_person_profile\":false,\"app_version\":")
+    out.push_str(std.json.encode(version))
+    out.push_str(",\"platform\":\"darwin\"}}")
+    out.to_str() ?? ""
+}
+
+/// Stable fingerprint for one failure, used only as a process-local dedup key.
+pub fn privacy_failure_hash(process: str, operation: str, kind: str, message: str) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str(process)
+    out.push_byte(58)
+    out.push_str(operation)
+    out.push_byte(58)
+    out.push_str(kind)
+    out.push_byte(58)
+    out.push_str(message)
+    cutfac.core.fnv1a_u64(out.to_str() ?? "")
+}
+
+/// Records one failure in this process only, returning false for a repeat or once 20 have gone.
+/// The NSMutableSet lives on NSProcessInfo for this process lifetime and is guarded by
+/// objc_sync_enter/exit, so concurrent callers serialize the cap and duplicate checks.
+pub fn privacy_report_accept(id: u64) -> bool needs { PrivacyKit, HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    let anchor = PrivacyKit.process(PrivacyKit.process_class())
+    if anchor.raw == 0 { return false }
+    if PrivacyKit.sync_enter(anchor.raw) != 0 { return false }
+    defer { let _ = PrivacyKit.sync_exit(anchor.raw) }
+    let key = PrivacyKit.selector(c"cutfac.privacy.reports")
+    if key == 0 { return false }
+    let existing = PrivacyKit.associated_get(anchor.raw, key)
+    let set: PrivacyObj = if existing != 0 {
+        PrivacyObj { raw: existing }
+    } else {
+        let created = PrivacyKit.make_set(PrivacyKit.set_class())
+        if created.raw == 0 { return false }
+        PrivacyKit.associated_set(anchor.raw, key, created.raw, 1)
+        created
+    }
+    if PrivacyKit.count(set) >= PRIVACY_MAX_REPORTS { return false }
+    let item = PrivacyKit.number(PrivacyKit.number_class(), id)
+    if item.raw == 0 { return false }
+    if PrivacyKit.contains(set, item) { return false }
+    PrivacyKit.add(set, item)
+    true
+}
+
+/// The install ID error reports may use: available release, explicit error consent, valid UUID.
+/// None when unasked, withdrawn, unavailable, or the stored ID is not canonical.
+pub fn privacy_error_install(available: bool, settings: PrivacySettings) -> Option<str> {
+    if !available || settings.error_reports != .Some(true) { return .None }
+    let .Some(id) = settings.install_id else { return .None }
+    if !privacy_valid_install_id(id) { return .None }
+    .Some(id.clone())
+}
+
+/// The install ID usage statistics may use: available release, explicit usage consent, valid UUID.
+pub fn privacy_usage_install(available: bool, settings: PrivacySettings) -> Option<str> {
+    if !available || settings.usage_stats != .Some(true) { return .None }
+    let .Some(id) = settings.install_id else { return .None }
+    if !privacy_valid_install_id(id) { return .None }
+    .Some(id.clone())
+}
+
+/// The app's saved telemetry settings in its data folder. Read-only, isolated by caller.
+pub fn privacy_settings_here() -> PrivacySettings needs { std.sys.Fs, HostNative } {
+    privacy_read(desktop_data())
+}
+
+/// Sends a failed top-level operation's report, once per run and at most 20 per run.
+/// Nothing leaves unless this is a verified release, error reports are on, and an ID exists.
+/// Synchronous and bounded; adapters schedule it off the UI thread and no background thread runs.
+pub fn privacy_operation_failed(process: str, operation: str, now_ms: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, PrivacyKit } {
+    let available = privacy_available()
+    if !available || !logs_process_ok(process) { return }
+    let safe = logs_safe_operation(operation)
+    if safe.is_empty() { return }
+    let key = release_config("CutfacReportingKey")
+    if key.is_empty() { return }
+    let dir = desktop_data()
+    if dir.is_empty() { return }
+    let settings = privacy_read(dir)
+    let .Some(install_id) = privacy_error_install(available, settings) else { return }
+    let kind = "OperationFailed"
+    let message = "$safe failed"
+    let id = privacy_failure_hash(process, safe, kind, message)
+    if !privacy_report_accept(id) { return }
+    let event = privacy_exception_event(key, install_id, process, PrivacyException {
+        kind,
+        message,
+        operation: safe,
+        cause: "",
+        at_ms: now_ms,
+    }, account_home(), app_version())
+    let _ = release_request("POST", PRIVACY_REPORTS_URL, "", "", "", event)
+}
+
+pub fn privacy_feedback_install_of(with_logs: bool, available: bool, settings: PrivacySettings)
+    -> str {
+    if !with_logs || !available { return "" }
+    if settings.error_reports != .Some(true) { return "" }
+    let .Some(id) = settings.install_id else { return "" }
+    if !privacy_valid_install_id(id) { return "" }
+    id.clone()
+}
+
+/// Counts one usage event when this is a verified release, usage sharing is on, and an ID exists.
+/// Invalid event names are ignored. Payloads never contain user content, paths or credentials.
+/// Synchronous and bounded; adapters schedule it off the UI thread and no background thread runs.
+pub fn usage(event: str, first: bool, second: bool, versions: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative } {
+    if !privacy_usage_event_ok(event) { return }
+    let available = privacy_available()
+    if !available { return }
+    let key = release_config("CutfacReportingKey")
+    if key.is_empty() { return }
+    let dir = desktop_data()
+    if dir.is_empty() { return }
+    let settings = privacy_read(dir)
+    let .Some(install_id) = privacy_usage_install(available, settings) else { return }
+    let body = privacy_usage_event(key, install_id, event, first, second, versions, app_version())
+    if body.is_empty() { return }
+    let _ = release_request("POST", PRIVACY_REPORTS_URL, "", "", "", body)
+}

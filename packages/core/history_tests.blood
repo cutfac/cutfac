@@ -1,0 +1,485 @@
+namespace cutfac.core
+
+test "main history records media, undo/redo, and preserves versions on branch" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "History Main Clip", "", "", "")?
+
+        ws.write_text("items/$id/video.mp4", "one")?
+        let v1 = record_media_unlocked(ws, id, "video.mp4", "Base", "")?
+        assert v1.id == "v1"
+        assert ws.read_text(v1.snapshot_path)? == "one"
+        let doc0 = load_history_checked(ws, id)?
+        assert doc0.cursor == 0
+        assert doc0.versions.len() == 1
+        assert doc0.entries.is_empty()
+        assert doc0.heads.lookup("video.mp4") is .Some(h) && h.version == "v1"
+        let persisted = std.json.Value.parse(ws.read_text("items/$id/history/history.yaml")?)?
+        let first = persisted.get("versions")?.at(0)?
+        assert ws.read_text("items/$id/${first.get("file")?.as_str() ?? ""}")? == "one"
+        for key in ["revision", "master", "feedbackId", "variant", "part", "source", "snapshot_path"] {
+            assert first.get_view(key).is_none()
+        }
+
+        ws.write_text("items/$id/video.mp4", "two")?
+        let v2 = record_media_unlocked(ws, id, "video.mp4", "Edit", "fb-1")?
+        assert v2.id == "v2"
+        let doc1 = load_history_checked(ws, id)?
+        assert doc1.cursor == 1
+        assert doc1.versions.len() == 2
+        assert doc1.entries.len() == 1
+        assert doc1.entries[0].kind == "media"
+        assert doc1.entries[0].from == "v1"
+        assert doc1.entries[0].to == "v2"
+        assert doc1.entries[0].cause == "edit"
+        assert doc1.entries[0].feedback_id == "fb-1"
+
+        let undone = undo_media(ws, id)?
+        assert undone is .Some(u) && u.id == "v1"
+        assert ws.read_text("items/$id/video.mp4")? == "one"
+        let after_undo = load_history_checked(ws, id)?
+        assert after_undo.cursor == 0
+        assert after_undo.heads.lookup("video.mp4") is .Some(h) && h.version == "v1"
+
+        let redone = redo_media(ws, id)?
+        assert redone is .Some(r) && r.id == "v2"
+        assert ws.read_text("items/$id/video.mp4")? == "two"
+
+        // Branching drops redoable entries but keeps every saved version.
+        let undone2 = undo_media(ws, id)?
+        assert undone2 is .Some(u) && u.id == "v1"
+        ws.write_text("items/$id/video.mp4", "alt")?
+        let v3 = record_media_unlocked(ws, id, "video.mp4", "Alt", "")?
+        assert v3.id == "v3"
+        let doc2 = load_history_checked(ws, id)?
+        assert doc2.cursor == 1
+        assert doc2.entries.len() == 1
+        assert doc2.entries[0].to == "v3"
+        assert doc2.versions.len() == 3
+        assert doc2.versions[1].id == "v2"
+        assert redo_media(ws, id)?.is_none()
+        assert ws.exists(v2.snapshot_path)?
+        assert ws.read_text(v2.snapshot_path)? == "two"
+    }
+}
+
+test "main history captures outside edits before undo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Outside Clip", "", "", "")?
+
+        ws.write_text("items/$id/video.mp4", "one")?
+        let _ = record_media_unlocked(ws, id, "video.mp4", "Base", "")?
+        ws.write_text("items/$id/video.mp4", "two")?
+        let v2 = record_media_unlocked(ws, id, "video.mp4", "Edit", "")?
+
+        // A change made outside the history is captured as its own version first.
+        ws.write_text("items/$id/video.mp4", "outside")?
+        let undone = undo_media(ws, id)?
+        assert undone is .Some(u) && u.id == v2.id
+        assert ws.read_text("items/$id/video.mp4")? == "two"
+        let doc = load_history_checked(ws, id)?
+        assert doc.versions.len() == 3
+        assert doc.entries.len() == 2
+        assert doc.entries[1].cause == "outside"
+        assert doc.versions[2].cause == "outside"
+        assert doc.cursor == 1
+
+        let redone = redo_media(ws, id)?
+        assert redone is .Some(r) && r.id == doc.versions[2].id
+        assert ws.read_text("items/$id/video.mp4")? == "outside"
+        assert load_history_checked(ws, id)?.cursor == 2
+    }
+}
+
+test "details history records only changed fields and undo respects still-at" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Details Clip", "", "oldhook", "")?
+
+        let before = get_item(ws, id)?
+        let same = before.clone()
+        record_details_unlocked(ws, id, before.clone(), same)?
+        assert load_history_checked(ws, id)?.entries.is_empty()
+
+        let after = before.clone()
+        after.title = "New Title"
+        after.hook = "newhook"
+        after.updated = "2026-01-02T03:04:05Z"
+        save_item_unlocked(ws, id, after.clone())?
+        record_details_unlocked(ws, id, before.clone(), after.clone())?
+        let doc = load_history_checked(ws, id)?
+        assert doc.entries.len() == 1
+        assert doc.cursor == 1
+        assert doc.entries[0].kind == "details"
+        assert doc.entries[0].after.title is .Some("New Title")
+        assert doc.entries[0].before.hook is .Some("oldhook")
+        assert doc.entries[0].after.status is .None
+
+        // A field edited after the recorded change is left alone; matching fields undo.
+        let current = get_item(ws, id)?
+        current.title = "External Title"
+        save_item_unlocked(ws, id, current)?
+        let undone = undo_media(ws, id)?
+        assert undone.is_some()
+        let after_undo = get_item(ws, id)?
+        assert after_undo.title == "External Title"
+        assert after_undo.hook == "oldhook"
+        assert load_history_checked(ws, id)?.cursor == 0
+
+        let redone = redo_media(ws, id)?
+        assert redone.is_some()
+        let after_redo = get_item(ws, id)?
+        assert after_redo.title == "External Title"
+        assert after_redo.hook == "newhook"
+        assert load_history_checked(ws, id)?.cursor == 1
+    }
+}
+
+test "restore_version adds a new version and entry and fails safely" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Restore Clip", "", "", "")?
+
+        ws.write_text("items/$id/video.mp4", "one")?
+        let v1 = record_media_unlocked(ws, id, "video.mp4", "One", "")?
+        ws.write_text("items/$id/video.mp4", "two")?
+        let v2 = record_media_unlocked(ws, id, "video.mp4", "Two", "")?
+        ws.write_text("items/$id/video.mp4", "three")?
+        let v3 = record_media_unlocked(ws, id, "video.mp4", "Three", "")?
+
+        let restored = restore_version(ws, id, v1.id.clone())?
+        assert restored.id != v1.id
+        assert restored.source == v1.id
+        assert restored.cause == "version"
+        assert ws.read_text("items/$id/video.mp4")? == "one"
+        let doc = load_history_checked(ws, id)?
+        assert doc.versions.len() == 4
+        assert doc.entries.len() == 3
+        assert doc.cursor == 3
+        assert doc.entries[2].cause == "version"
+        assert doc.entries[2].from == v3.id
+        assert doc.entries[2].to == restored.id
+        assert doc.heads.lookup("video.mp4") is .Some(h) && h.version == restored.id
+
+        let undone = undo_media(ws, id)?
+        assert undone is .Some(u) && u.id == v3.id
+        assert ws.read_text("items/$id/video.mp4")? == "three"
+        let redone = redo_media(ws, id)?
+        assert redone is .Some(r) && r.id == restored.id
+        assert ws.read_text("items/$id/video.mp4")? == "one"
+
+        let missing = try {
+            let _ = restore_version(ws, id, "missing-version")?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } => true
+            err => fail err
+        }
+        assert missing
+        assert ws.read_text("items/$id/video.mp4")? == "one"
+
+        ws.remove_file(v2.snapshot_path.clone())?
+        let gone = try {
+            let _ = restore_version(ws, id, v2.id.clone())?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } => true
+            err => fail err
+        }
+        assert gone
+        assert ws.read_text("items/$id/video.mp4")? == "one"
+        assert load_history_checked(ws, id)?.versions.len() == 4
+    }
+}
+
+test "checked history load accepts legacy yaml, json, and null and rejects corruption" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Load Clip", "", "", "")?
+        let yaml_rel = "items/$id/history/history.yaml"
+        let json_rel = "items/$id/history/history.json"
+
+        assert load_history_checked(ws, id)?.versions.is_empty()
+        ws.write_text(yaml_rel.clone(), "null")?
+        assert load_history_checked(ws, id)?.versions.is_empty()
+
+        // Main's history.yaml is JSON (possibly pretty) and also accepts YAML syntax.
+        let pretty = "{\n  \"cursor\": 0,\n  \"entries\": [],\n  \"versions\": [\n    {\n      \"id\": \"v1\",\n      \"at\": \"t\",\n      \"media\": \"video.mp4\",\n      \"file\": \"history/v1-video.mp4\",\n      \"snapshot_path\": \"items/$id/history/v1-video.mp4\",\n      \"size\": 3,\n      \"cause\": \"original\",\n      \"feedbackId\": \"fb-1\"\n    }\n  ],\n  \"heads\": {\"video.mp4\": {\"version\": \"v1\", \"size\": 3, \"mtime\": 0.0}}\n}"
+        ws.write_text(yaml_rel.clone(), pretty)?
+        let loaded = load_history_checked(ws, id)?
+        assert !loaded.legacy
+        assert loaded.versions.len() == 1
+        assert loaded.versions[0].id == "v1"
+        assert loaded.versions[0].file == "history/v1-video.mp4"
+        assert loaded.versions[0].snapshot_path == "items/$id/history/v1-video.mp4"
+        assert loaded.versions[0].feedback_id == "fb-1"
+        assert loaded.heads.lookup("video.mp4") is .Some(h) && h.version == "v1"
+
+        let as_yaml = "cursor: 0\nentries: []\nversions:\n  - id: v1\n    at: t\n    media: video.mp4\n    snapshot_path: items/$id/history/v1-video.mp4\n    file: history/v1-video.mp4\nheads: {}\n"
+        ws.write_text(yaml_rel.clone(), as_yaml)?
+        let from_yaml = load_history_checked(ws, id)?
+        assert from_yaml.versions.len() == 1
+        assert from_yaml.versions[0].snapshot_path == "items/$id/history/v1-video.mp4"
+
+        // Old Blood history.json (versions stack) stays readable as legacy mode.
+        ws.remove_file(yaml_rel.clone())?
+        let legacy_json = "{\"cursor\":1,\"versions\":[{\"id\":\"v1\",\"at\":\"t\",\"label\":\"Initial\",\"media\":\"video.mp4\",\"snapshot_path\":\"items/$id/history/v1-video.mp4\",\"feedback_id\":\"\"}]}"
+        ws.write_text(json_rel.clone(), legacy_json)?
+        let old = load_history_checked(ws, id)?
+        assert old.legacy
+        assert old.cursor == 1
+        assert old.versions.len() == 1
+        assert undo_media(ws, id)?.is_none()
+
+        // The same old versions-only shape also reads from history.yaml.
+        ws.write_text(yaml_rel.clone(), legacy_json.clone())?
+        let old_yaml = load_history_checked(ws, id)?
+        assert old_yaml.legacy
+        assert old_yaml.cursor == 1
+        assert old_yaml.versions.len() == 1
+
+        // Corrupt data fails checked loads instead of appearing empty; load_history stays lenient.
+        ws.write_text(yaml_rel.clone(), "{ not history")?
+        let corrupt = try {
+            let _ = load_history_checked(ws, id)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert corrupt
+        assert load_history(ws, id).versions.is_empty()
+
+        // Corrupted snapshot paths and cursor values are refused.
+        let escape = "{\"cursor\":0,\"entries\":[],\"versions\":[{\"id\":\"v1\",\"at\":\"t\",\"label\":\"\",\"media\":\"video.mp4\",\"snapshot_path\":\"../escape.mp4\"}],\"heads\":{}}"
+        ws.write_text(yaml_rel.clone(), escape)?
+        let escaped = try {
+            let _ = load_history_checked(ws, id)?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            err => fail err
+        }
+        assert escaped
+
+        let bad_cursor = "{\"cursor\":99,\"entries\":[],\"versions\":[],\"heads\":{}}"
+        ws.write_text(yaml_rel.clone(), bad_cursor)?
+        let cursor_err = try {
+            let _ = load_history_checked(ws, id)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert cursor_err
+
+        let bad_media = try {
+            let _ = record_media_unlocked(ws, id, "../escape.mp4", "Bad", "")?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            err => fail err
+        }
+        assert bad_media
+    }
+}
+
+test "history caps undo entries at 200 while retaining every version" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Cap Clip", "", "", "")?
+
+        ws.write_text("items/$id/video.mp4", "v0")?
+        let _ = record_media_unlocked(ws, id, "video.mp4", "Base", "")?
+        let i: u64 = 1
+        while i <= 201 {
+            ws.write_text("items/$id/video.mp4", "v$i")?
+            let _ = record_media_unlocked(ws, id, "video.mp4", "Edit $i", "")?
+            i += 1
+        }
+        let doc = load_history_checked(ws, id)?
+        assert doc.versions.len() == 202
+        assert doc.entries.len() == 200
+        assert doc.cursor == 200
+        assert doc.versions[0].id == "v1"
+        assert doc.heads.lookup("video.mp4") is .Some(h) && h.version == "v202"
+
+        let undone = undo_media(ws, id)?
+        assert undone is .Some(u) && u.id == "v201"
+        assert ws.read_text("items/$id/video.mp4")? == "v200"
+        assert load_history_checked(ws, id)?.cursor == 199
+    }
+}
+
+test "history never treats a revision as legacy media or reads snapshots from unrelated folders" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Bad stack", "", "", "")?
+        let dir = "items/$id"
+        let path = "$dir/history/history.yaml"
+        ws.write_text("$dir/render.mp4", "original bytes")?
+        ws.write_text("$dir/history/compositions/r1.json", "{\"film\":{}}")?
+        let row = "  - id: v1\n    media: render.mp4\n    at: t\n    size: 11\n    file: history/compositions/r1.json\n    revision: r1\n"
+        let stack = "cursor: 2\nversions:\n${row}  - id: v2\n    media: render.mp4\n    at: t\n    size: 14\n    file: history/second.mp4\n"
+        ws.write_text(path, stack)?
+        let rejected = try {
+            let _ = undo_media(ws, id)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert ws.read_text("$dir/render.mp4")? == "original bytes"
+        assert rejected
+        assert ws.read_text(path)? == stack
+
+        let bad = ["references/foo.mp4", "notes.md", "history/config.txt", "history/compositions/assets/pin.mp4", "edits/fb/before.json"]
+        for file in bad {
+            ws.write_text(path, "versions:\n  - id: v1\n    media: render.mp4\n    at: t\n    size: 12\n    file: $file\n")?
+            let blocked = try {
+                let _ = load_history_checked(ws, id)?
+                false
+            } catch {
+                WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } => true
+                err => fail err
+            }
+            assert blocked
+        }
+    }
+}
+
+test "unwritable history mirror preserves canonical history and item or media landing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Mirror", "", "", "")?
+        let dir = "items/$id"
+        let path = "$dir/history/history.yaml"
+        let mirror = "$dir/history/history.json"
+        ws.write_text("$dir/show.mp4", "first")?
+        let _ = record_media_unlocked(ws, id, "show.mp4", "First", "")?
+        ws.write_text("$dir/show.mp4", "next")?
+        let _ = record_media_unlocked(ws, id, "show.mp4", "Next", "")?
+        let raw2 = ws.read_text(path)?
+        let _ = update_item(ws, id, .Some("New title"), .None, .None, .None)?
+        let raw = ws.read_text(path)?
+        let item = read_item_raw(ws, id)?
+        ws.mkdir(mirror)?
+        let blocked = try {
+            let _ = undo_media(ws, id)?
+            false
+        } catch {
+            WorkspaceError.Io { .. } => true
+            err => fail err
+        }
+        assert blocked
+        assert raw == ws.read_text(path)?
+        assert item == read_item_raw(ws, id)?
+        ws.write_text(path, raw2)?
+        let failed = try {
+            let _ = undo_media(ws, id)?
+            false
+        } catch {
+            WorkspaceError.Io { .. } => true
+            err => fail err
+        }
+        assert failed
+        assert raw2 == ws.read_text(path)?
+        assert ws.read_text("$dir/show.mp4")? == "next"
+        let files = ws.list_dir("$dir/history")?.len()
+        ws.write_text("$dir/show.mp4", "unrecorded")?
+        let recording_failed = try {
+            let _ = record_media_unlocked(ws, id, "show.mp4", "New", "")?
+            false
+        } catch {
+            WorkspaceError.Io { .. } => true
+            err => fail err
+        }
+        assert recording_failed && ws.list_dir("$dir/history")?.len() == files
+        assert raw2 == ws.read_text(path)?
+        assert ws.read_text("$dir/show.mp4")? == "unrecorded"
+    }
+}
+
+test "revision version rows restore the film without copying JSON over media" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Revision Clip", "", "", "")?
+
+        let comp = Composition {
+            fps: 30,
+            width: 320,
+            height: 240,
+            scenes: [Scene { id: "s1", frames: 30 }],
+        }
+        let rev = save_composition(ws, id, comp.clone(), .None)?
+        let later = comp.clone()
+        later.scenes[0].frames = 61
+        let rev2 = save_composition(ws, id, later, .Some(rev.clone()))?
+        ws.write_text("items/$id/render.mp4", "safe-mp4-bytes")?
+        let raw = "cursor: 1\nentries:\n  - kind: media\n    id: e1\n    at: t\n    media: render.mp4\n    from: v1\n    to: v2\n    cause: edit\nversions:\n  - id: v1\n    at: t\n    media: render.mp4\n    file: history/compositions/$rev.json\n    revision: $rev\n    size: 10\n    cause: original\n  - id: v2\n    at: t\n    media: render.mp4\n    file: history/compositions/$rev2.json\n    revision: $rev2\n    size: 11\n    cause: edit\n    part:\n      start: 0.5\n      end: 1.75\nheads:\n  render.mp4:\n    version: v2\n    size: 11\n    mtime: -1\n"
+        ws.write_text("items/$id/history/history.yaml", raw)?
+
+        let undone = undo_media(ws, id)?
+        assert undone is .Some(u) && u.revision == rev
+        // The JSON revision is never copied over the MP4 bytes.
+        assert ws.read_text("items/$id/render.mp4")? == "safe-mp4-bytes"
+        assert load_composition(ws, id) is .Some(c2) && c2.scenes[0].frames == 30
+        let after = load_history_checked(ws, id)?
+        assert after.cursor == 0
+        assert after.heads.lookup("render.mp4") is .Some(h) && h.version == "v1"
+        assert after.versions[1].part is .Some(part) && part.start == 0.5 && part.end == 1.75
+
+        let redone = redo_media(ws, id)?
+        assert redone is .Some(r) && r.id == "v2"
+        assert load_composition(ws, id) is .Some(c4) && c4.scenes[0].frames == 61
+        assert ws.read_text("items/$id/render.mp4")? == "safe-mp4-bytes"
+
+        let restored = restore_version(ws, id, "v1")?
+        assert restored.revision == rev
+        assert restored.cause == "version"
+        assert ws.read_text("items/$id/render.mp4")? == "safe-mp4-bytes"
+        assert load_composition(ws, id) is .Some(c3) && c3.scenes[0].frames == 30
+    }
+}
+
+test "media history rejects metadata and traversal media names" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Guard Clip", "", "", "")?
+        ws.write_text("items/$id/video.mp4", "bytes")?
+
+        let bad_names: Vec<str> = ["item.yaml", "pointers.json", "metadata", "history", "brief.md"]
+        let i: u64 = 0
+        while i < bad_names.len() {
+            let refused = try {
+                let _ = record_media_unlocked(ws, id, bad_names[i].clone(), "Bad", "")?
+                false
+            } catch {
+                WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } => true
+                err => fail err
+            }
+            assert refused
+            i += 1
+        }
+        let escaped = try {
+            let _ = record_media_snapshot(ws, id, "../video.mp4", "Bad", "")?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            err => fail err
+        }
+        assert escaped
+        assert ws.read_text("items/$id/item.yaml")?.contains("Guard Clip")
+    }
+}

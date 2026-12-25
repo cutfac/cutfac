@@ -1,0 +1,165 @@
+namespace cutfac.ui
+
+// These snapshots can hold a draft or a license key. Don't derive Show, log
+// a request, or carry its payload back in an error.
+pub struct DesktopJob {
+    pub kind: str = ""
+    pub serial: u64 = 0
+    pub profile: cutfac.desktop.Profile = cutfac.desktop.Profile {}
+    pub text: str = ""
+    pub email: str = ""
+    pub via: str = ""
+    pub logs: bool = false
+    pub agent: str = ""
+    pub locale: str = "en"
+    pub update: cutfac.desktop.UpdateState = cutfac.desktop.UpdateState {}
+    pub event: str = ""
+    pub first: bool = false
+    pub second: bool = false
+    pub versions: u64 = 0
+}
+
+pub struct DesktopReply {
+    pub kind: str = ""
+    pub serial: u64 = 0
+    pub text: str = ""
+    pub ok: bool = false
+    pub update: cutfac.desktop.UpdateState = cutfac.desktop.UpdateState {}
+}
+
+// One owner per session. Both the window loop and the scoped worker borrow
+// these ports; neither a callback nor StudioState owns a channel.
+pub struct JobPorts {
+    priv requests: std.sync.Channel<DesktopJob>
+    priv replies: std.sync.Channel<DesktopReply>
+}
+
+pub fn offer_job(ports: JobPorts, job: DesktopJob) -> bool {
+    !std.tasks.scope_cancelled() && ports.requests.try_send(job.clone()).is_ok()
+}
+
+pub fn take_reply(ports: JobPorts) -> Option<DesktopReply> {
+    let .Ok(reply) = ports.replies.try_recv() else { return .None }
+    .Some(move reply)
+}
+
+priv fn close_job_ports(ports: JobPorts) {
+    std.sync.Channel.close(ports.requests)
+    std.sync.Channel.close(ports.replies)
+}
+
+priv fn release_job_ports(move ports: JobPorts) {
+    let JobPorts { requests, replies } = move ports
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+}
+
+priv fn execute_job(job: DesktopJob) -> DesktopReply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let reply = DesktopReply { kind: job.kind.clone(), serial: job.serial }
+    match job.kind {
+        "correct" => {
+            if cutfac.desktop.correct_dictation(job.profile, job.agent, job.text) is .Some(text) {
+                reply.text = move text
+                reply.ok = true
+            }
+        }
+        "feedback" => {
+            if job.via == "board" || job.via == "slash" {
+                reply.ok = cutfac.desktop.send_feedback(job.text, job.email, job.locale,
+                    job.via, job.agent, job.via == "board" && job.logs)
+            }
+        }
+        "check_updates" | "auto_updates" => {
+            reply.update = job.update.clone()
+            cutfac.desktop.check_updates(mut reply.update, job.kind == "check_updates")
+            reply.ok = reply.update.status == "current" || reply.update.status == "ready"
+        }
+        "activate" | "license_refresh" | "license_deactivate" => {
+            reply.text = match job.kind {
+                "activate" => cutfac.desktop.set_license(job.text)
+                "license_refresh" => cutfac.desktop.refresh_license()
+                _ => cutfac.desktop.deactivate_license()
+            }
+            reply.ok = reply.text == "granted" || reply.text == "unchanged" || reply.text == "deactivated"
+        }
+        "license_renewal" => {
+            reply.text = cutfac.desktop.renewal_url(job.locale)
+            reply.ok = !reply.text.is_empty()
+        }
+        "usage" => {
+            if cutfac.desktop.privacy_usage_event_ok(job.event) {
+                cutfac.desktop.usage(job.event, job.first, job.second, job.versions)
+                reply.ok = true
+            }
+        }
+        "log" => {
+            let label = cutfac.desktop.logs_safe_operation(job.event)
+            if !label.is_empty() {
+                cutfac.desktop.log_operation("app", label, 0, false)
+                reply.ok = true
+            }
+        }
+        _ => {}
+    }
+    reply
+}
+
+// A fork captures a shareable service, not the caller's whole DesktopHost
+// bundle (which includes AppKit and other thread-affine extern services).
+priv shareable service JobExecutor {
+    fn execute(job: DesktopJob) -> DesktopReply
+}
+
+priv layer NativeJobExecutor: JobExecutor
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    fn execute(job: DesktopJob) -> DesktopReply { execute_job(job) }
+}
+
+priv fn desktop_worker(ports: JobPorts, caller: u64, started: std.sync.WaitFlag) needs { JobExecutor } {
+    // PoolTasks may fall back to inline execution under resource pressure.
+    // Refuse new work rather than parking the window thread on recv().
+    if std.perf.thread_id() == caller { close_job_ports(ports) }
+    started.notify_all()
+    loop {
+        let job = ports.requests.recv() ?? return
+        // Channel.close wakes the receiver but preserves buffered items.
+        // Never start the next queued operation on a closing workspace.
+        if ports.requests.is_closed() || std.tasks.scope_cancelled() { return }
+        let reply = JobExecutor.execute(job)
+        if ports.replies.send(move reply) is .Err(_) { return }
+    }
+}
+
+// Only the channel loop crosses the task boundary. The caller owns the
+// application event loop and all main-thread-only effects for its lifetime.
+@inline
+priv fn with_job_worker(session: |JobPorts| -> SessionResult) -> SessionResult
+    needs { std.tasks.Tasks, JobExecutor } {
+    let ports = JobPorts {
+        requests: std.sync.Channel.new<DesktopJob>(8)
+        replies: std.sync.Channel.new<DesktopReply>(8)
+    }
+    defer release_job_ports(move ports)
+    let caller = std.perf.thread_id()
+    let started = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move started)
+    scope {
+        // A window host can hold the pool's last runnable slot during native waits.
+        let worker: Option<std.tasks.Task<(), std.tasks.NoError>> = if std.tasks.Tasks.width() < 2 ||
+            std.tasks.scope_cancelled() {
+            close_job_ports(ports)
+            .None
+        } else {
+            let task = fork { desktop_worker(ports, caller, started) }
+            if !started.wait_cancel(.Some(250_000_000)) { close_job_ports(ports) }
+            .Some(move task)
+        }
+        let result = session(ports)
+        // Wake both an idle reader and a writer blocked on a full inbox
+        // before joining. On return the session owns no outstanding work.
+        close_job_ports(ports)
+        if move worker is .Some(task) { std.tasks.Task.join_ok(move task) }
+        result
+    }
+}

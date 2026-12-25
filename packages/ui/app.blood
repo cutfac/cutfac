@@ -2,15 +2,536 @@ namespace cutfac.ui
 
 pub fn app_title() -> str { "Cutfac Studio" }
 
-priv fn on_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) {
-    let should_quit = msg == .Quit
-    update_state(mut s, move msg)
-    if should_quit {
-        cmds.quit()
+enum SessionResult {
+    Exit { code: u8 }
+    Switch { workspace: cutfac.core.Workspace, profile: cutfac.desktop.Profile }
+    Install { update: cutfac.desktop.UpdateState, restart: bool }
+}
+
+priv fn active_video(s: StudioState) -> bool {
+    !s.platform.open && !s.commands_open && !s.reviewing_trust && s.active_tab.is_video_workspace()
+}
+
+priv fn active_gallery(s: StudioState) -> bool {
+    !s.platform.open && !s.commands_open && !s.reviewing_trust &&
+        s.active_tab == .Board && s.board.layout == "gallery"
+}
+
+priv fn studio_locale(s: StudioState) -> str { if s.ko { "ko" } else { "en" } }
+
+priv fn absolute_switch_target(path: str) -> bool {
+    path.len() > 1 && path.starts_with("/") && !path.contains("\0") &&
+        !path.contains("\n") && !path.contains("\r") && !path.contains("\\") &&
+        !path.starts_with("/dev/null") && std.path.normalize(path) == path
+}
+
+/// Always derive the runner's trust store from the attached desktop profile, never
+/// from project config, the current directory, or another profile's saved workspace.
+fn studio_settings(ws: cutfac.core.Workspace, profile: cutfac.desktop.Profile) -> cutfac.core.Workspace
+    needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    if !absolute_switch_target(profile.dir) || !resume_same_workspace(profile.workspace, ws.root) {
+        fail .InvalidConfig { message: "No matching desktop profile for this workspace" }
+    }
+    let home = cutfac.core.Workspace {
+        root: profile.dir.clone()
+        config: cutfac.core.WorkspaceConfig { name: "Cutfac" }
+    }
+    let settings = cutfac.core.Workspace {
+        root: home.checked_path("settings")?
+        config: home.config.clone()
+    }
+    // Core compares resolved paths before touching any permission or trust record.
+    // Do not create a settings directory in a workspace, even on a first launch.
+    let _ = cutfac.core.trust_status(ws, settings)?
+    if !(home.exists("settings")?) { home.mkdir("settings")? }
+    settings
+}
+
+/// A desktop picker has already persisted the new profile. Never turn an invalid
+/// nested folder into its nearest enclosing workspace via open_workspace's CLI search.
+fn studio_switch_workspace(profile: cutfac.desktop.Profile, target: str, profile_dir: str)
+    -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    if !absolute_switch_target(target) || !absolute_switch_target(profile_dir) ||
+        profile.dir != profile_dir || profile.workspace != target || !cutfac.core.is_workspace_root(target) {
+        fail .InvalidConfig { message: "Not a valid workspace for this profile" }
+    }
+    let next = cutfac.core.open_workspace(target)?
+    if next.root != target {
+        fail .InvalidConfig { message: "The selected workspace moved" }
+    }
+    let _ = studio_settings(next, profile)?
+    next
+}
+
+priv fn studio_shell(s: StudioState, mut sh: ui.app.Shell<ui.app.Main, StudioMsg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(1200.0, 780.0)
+            min: .Some(ui.app.Size.new(760.0, 520.0))
+            close: .Ask
+        }
+        capacity: 2048
+    }
+    sh.window_with(ui.app.MAIN, app_title(), spec)
+    sh.on_close(StudioMsg.Quit)
+    sh.on_quit(StudioMsg.Quit)
+    if active_video(s) {
+        let ms: i64 = if s.playing { 16 } else { 33 }
+        sh.every("player", std.time.millis(ms), StudioMsg.PlayerTick)
+    }
+    if active_gallery(s) {
+        sh.every("gallery", std.time.millis(100), StudioMsg.GalleryTick)
+    }
+    if s.chat.active {
+        sh.every("chat", std.time.millis(120), StudioMsg.ChatTick)
+    }
+    if s.platform.open {
+        sh.every("platform", std.time.millis(120), StudioMsg.PlatformTick)
+    }
+    sh.every("refresh", std.time.millis(1500), StudioMsg.RefreshTick)
+}
+
+priv fn studio_draw(_w: ui.app.Main, s: StudioState, mut v: ui.View<StudioMsg>) {
+    draw_studio(s, mut v)
+}
+
+/// Only lightweight signals cross the shell callback boundary. Neither the GPU
+/// window nor the linear runner is cloned into state or retained by a callback.
+@derive(Copy)
+struct StudioTicks {
+    player: bool = false
+    gallery: bool = false
+    chat: bool = false
+    platform: bool = false
+    refresh: bool = false
+    quit: bool = false
+}
+
+priv struct StudioMedia {
+    player: bool = false
+    gallery: bool = false
+    tab: StudioTab = .Board
+    item: str = ""
+    name: str = ""
+    serial: u64 = 0
+    seek: u64 = 0
+    playing: bool = false
+}
+
+priv fn release_stale_images(mut s: StudioState, mut window: ui.Window) needs { ui.WindowHost } {
+    for image in s.pending_media_release { window.release_image(image) }
+    s.pending_media_release.clear()
+}
+
+priv fn sync_media(
+    mut r: ui.app.Runner<ui.app.Main, StudioMsg>,
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    mut media: StudioMedia,
+    tick: StudioTicks,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    let video = active_video(s)
+    let gallery = active_gallery(s)
+    let pump_video = video && (!media.player || tick.player || media.tab != s.active_tab ||
+        media.item != s.selected_id() || media.name != s.media || media.serial != s.media_serial ||
+        media.seek != s.seek_serial || media.playing != s.playing)
+    let pump_covers = gallery && (!media.gallery || tick.gallery)
+    if !pump_video && !pump_covers && media.player == video && media.gallery == gallery &&
+        s.pending_media_release.is_empty() { return }
+
+    let changed = false
+    let opened = r.with_window(ui.app.MAIN, |mut window| {
+        release_stale_images(mut s, mut window)
+        if media.player && !video {
+            close_player(mut s, mut window)
+            changed = true
+        }
+        if media.gallery && !gallery {
+            close_gallery(mut s, mut window)
+            changed = true
+        }
+        // pump_player owns decoder replacement and must see the original play
+        // request on the first turn, including when an item's name just changed.
+        if pump_video && pump_player(ws, mut s, mut window) { changed = true }
+        if pump_covers && pump_gallery(ws, mut s, mut window) { changed = true }
+    })
+    if !opened { return }
+    media.player = video
+    media.gallery = gallery
+    media.tab = s.active_tab
+    media.item = s.selected_id()
+    media.name = s.media.clone()
+    media.serial = s.media_serial
+    media.seek = s.seek_serial
+    media.playing = s.playing
+    if changed { r.invalidate(ui.app.MAIN) }
+}
+
+priv fn build_session_state(ws: cutfac.core.Workspace, profile: cutfac.desktop.Profile) -> StudioState
+    needs { std.sys.Fs } {
+    let s = build_initial_state(ws)
+    s.platform.profile = profile.clone()
+    load_platform(ws, mut s)
+    restore_studio_page(ws, mut s, profile.page)
+    restore_editor(mut s)
+    refresh_media_signature(ws, mut s)
+    s.platform.profile.page = studio_page(s)
+    s
+}
+
+priv fn studio_busy(s: StudioState) -> u64 {
+    if !s.chat.active { return 0 }
+    if s.chat.authorized_runs.is_empty() { 1 } else { s.chat.authorized_runs.len() }
+}
+
+priv fn switching(msg: StudioMsg) -> bool {
+    match msg {
+        .Platform(.SelectWorkspace(_)) | .Platform(.CreateWorkspace) |
+        .Platform(.SetupFinish) | .Platform(.SetupSkip) => true
+        _ => false
     }
 }
 
-pub fn launch_studio(ws: cutfac.core.Workspace) -> u8 needs { std.sys.Fs, ui.WindowHost } {
-    let state = build_initial_state(ws)
-    ui.app.run(app_title(), 1200.0, 780.0, move state, draw_studio, on_studio)
+priv fn update_attention(mut attention: cutfac.desktop.Attention, ws: cutfac.core.Workspace, s: StudioState)
+    needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    let waiting = 0u64
+    let questions: Vec<cutfac.desktop.Ask> = []
+    let store = cutfac.core.run_load(ws) ?? return
+    for item in s.items {
+        waiting += item.awaiting_decision
+        let .Some(ix) = cutfac.core.run_find_item(store, item.id) else { continue }
+        let active = store.items[ix].active.clone()
+        if active.is_empty() { continue }
+        let .Some(ri) = cutfac.core.run_find_run(store.items[ix], active) else { continue }
+        let run = store.items[ix].runs[ri].run
+        if run.status == "waiting" && !run.pending_id.is_empty() {
+            waiting += 1
+            questions.push(cutfac.desktop.Ask {
+                id: item.id.clone(), title: item.title.clone(), about: run.pending_kind.clone()
+            })
+        }
+    }
+    cutfac.desktop.update_attention(mut attention, ws.root, studio_locale(s), waiting, questions)
+}
+
+/// AppKit consumes the menu equivalent before the window sees its key. When a
+/// field owns focus, queue the chord through the real runner: its update must
+/// run BEFORE the field's redraw, or View.field sees an external overwrite and
+/// clears its own undo history. Never fall back to video undo on a full inbox.
+fn studio_field_history(
+    mut r: ui.app.Runner<ui.app.Main, StudioMsg>,
+    mut s: StudioState,
+    redo: bool,
+) -> bool needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(slot) {
+        defer r.restore_slot(ix, move slot)
+        if slot.session.scene.field_route(slot.session.scene.focused()).is_none() { return false }
+        let mods = ui.engine.mac_mod_bits(ui.Mods { cmd: true, shift: redo })
+        if !slot.sh.post_event(ui.engine.EV_KEY, mods, 'z', 0) {
+            s.status_banner = tr(s.ko, "Could not edit this field. Try again.", "입력란을 편집하지 못했습니다. 다시 시도하세요.")
+        }
+        true
+    } else { false }
+}
+
+/// Advance the production scene without borrowing a window from the runner
+/// until all native input in this turn has been dispatched.
+fn studio_turn(
+    mut r: ui.app.Runner<ui.app.Main, StudioMsg>,
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    mut before_switch: cutfac.desktop.Profile,
+    mut tick: StudioTicks,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, cutfac.desktop.DesktopHost } {
+    r.next(mut s, studio_shell, studio_draw, |mut st, move msg, mut _cmds| {
+        if !tick.quit && st.platform.switch_to.is_empty() {
+            match move msg {
+                .PlayerTick => tick.player = true
+                .GalleryTick => tick.gallery = true
+                .ChatTick => tick.chat = true
+                .PlatformTick => tick.platform = true
+                .RefreshTick => tick.refresh = true
+                .Quit => tick.quit = true
+                m => {
+                    if switching(m) {
+                        // The picker persists its choice, so a refusal must come
+                        // before the platform handler, not after it has run.
+                        if cutfac.desktop.confirm_quit(studio_locale(st), studio_busy(st)) {
+                            before_switch = st.platform.profile.clone()
+                            update_studio(ws, mut st, move m)
+                        }
+                    } else {
+                        update_studio(ws, mut st, move m)
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn run_studio_session(
+    ws: cutfac.core.Workspace,
+    profile: cutfac.desktop.Profile,
+    save_page: bool,
+) -> SessionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+    let settings = try { studio_settings(ws, profile)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("Cutfac: ${describe_workspace_error(err)}")
+            return .Exit { code: 2 }
+        }
+    }
+    let cli = try { std.sys.Process.self_path()? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Cutfac: cannot resolve the running application")
+            return .Exit { code: 2 }
+        }
+    }
+    let runner = cutfac.core.agent_runner(cli)
+    defer cutfac.core.close_runner(ws, move runner)
+    cutfac.core.configure_runner(mut runner, settings)
+    let s = build_session_state(ws, profile)
+    let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
+    defer r.close()
+    // A native menu or URL callback does not itself emit a scene message.
+    r.set_idle_wait_ms(120)
+    let attention = cutfac.desktop.Attention {}
+    let media = StudioMedia {}
+    let last_disk = ""
+    let last_runs = ""
+    let menu_locale = ""
+    let opened = false
+    let last_size = ui.Size { w: 0.0, h: 0.0 }
+    let placement_due = 0u64
+    let result = SessionResult.Exit { code: 0 }
+    let before_switch = profile.clone()
+    let was_pumping = false
+    loop {
+        let tick = StudioTicks {}
+        let alive = studio_turn(mut r, ws, mut s, mut before_switch, mut tick)
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { return .Exit { code: 2 } }
+            opened = true
+            try { cutfac.desktop.restore_window(profile)? } catch {
+                err => s.status_banner = describe_workspace_error(err)
+            }
+            tick.refresh = true
+        }
+        if !alive { break }
+        if !s.platform.switch_to.is_empty() {
+            let next = try {
+                studio_switch_workspace(s.platform.profile, s.platform.switch_to, profile.dir)?
+            } catch {
+                err => {
+                    s.platform.switch_to = ""
+                    s.platform.profile = before_switch.clone()
+                    s.platform.open = true
+                    let reason = describe_workspace_error(err)
+                    s.platform.error_text = tr(s.ko, "Workspace switch failed: $reason", "작업공간 전환 실패: $reason")
+                    try { cutfac.desktop.save_profile(before_switch)? } catch {
+                        rollback => s.status_banner = describe_workspace_error(rollback)
+                    }
+                    r.invalidate(ui.app.MAIN)
+                    continue
+                }
+            }
+            result = .Switch { workspace: move next, profile: s.platform.profile.clone() }
+            s.platform.profile = before_switch.clone()
+            break
+        }
+        let locale = studio_locale(s)
+        if menu_locale != locale {
+            cutfac.desktop.install_menu(locale)
+            menu_locale = locale.clone()
+        }
+        let action = cutfac.desktop.take_menu_action()
+        let restart = s.platform.restart_requested && s.platform.update.status == "ready"
+        if tick.quit || action == "quit" || restart {
+            if cutfac.desktop.confirm_quit(locale, studio_busy(s)) {
+                update_studio(ws, mut s, .Quit)
+                if s.platform.update.status == "ready" && (restart || s.platform.install_on_quit) {
+                    result = .Install { update: s.platform.update.clone(), restart }
+                }
+                break
+            }
+            s.platform.restart_requested = false
+            r.invalidate(ui.app.MAIN)
+        } else if !action.is_empty() {
+            let field_handled = (action == "undo" || action == "redo") &&
+                studio_field_history(mut r, mut s, action == "redo")
+            if !field_handled {
+                update_studio(ws, mut s, .Menu(action.clone()))
+            }
+            r.invalidate(ui.app.MAIN)
+        }
+        // Leave an incoming link queued while a draft would otherwise be lost.
+        if s.board.hook.is_empty() && s.board.editing_id.is_empty() && cutfac.desktop.app_link_waiting() {
+            let prompt = cutfac.desktop.take_app_link()
+            if !prompt.is_empty() {
+                update_studio(ws, mut s, .NewPrompt(move prompt))
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+        let attention_id = cutfac.desktop.take_attention(mut attention, ws.root)
+        if !attention_id.is_empty() {
+            for ix in 0..s.items.len() {
+                if s.items[ix].id == attention_id {
+                    update_studio(ws, mut s, .Board(.OpenVideo(ix)))
+                    r.invalidate(ui.app.MAIN)
+                    break
+                }
+            }
+        }
+        if tick.refresh {
+            let sig = workspace_quick_signature(ws, s)
+            let disk_changed = sig != last_disk
+            if disk_changed {
+                let keep = s.selected_id()
+                if load_studio(ws, mut s, keep, false) {
+                    // Don't consume a write that raced the refresh itself.
+                    last_disk = sig
+                }
+                r.invalidate(ui.app.MAIN)
+            }
+            let runs = path_signature(ws, cutfac.core.RUN_STORE_FILE)
+            if runs != last_runs || disk_changed {
+                if !disk_changed && !s.chat.active {
+                    load_chat(ws, mut s, false)
+                    r.invalidate(ui.app.MAIN)
+                }
+                update_attention(mut attention, ws, s)
+                last_runs = runs
+            }
+        }
+        if tick.chat && s.chat.active {
+            was_pumping = true
+            if pump_chat(ws, mut s, mut runner) {
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+        if was_pumping && !s.chat.active {
+            // Don't leave a child with unread pipes when the final authorization
+            // goes away. Normal item switches retain the workspace's live owner.
+            try {
+                cutfac.core.stop_runs(ws, mut runner)?
+                was_pumping = false
+            } catch {
+                err => {
+                    s.status_banner = describe_workspace_error(err)
+                    r.invalidate(ui.app.MAIN)
+                }
+            }
+        }
+        if tick.platform && s.platform.open && pump_platform(ws, mut s) { r.invalidate(ui.app.MAIN) }
+        sync_media(mut r, ws, mut s, mut media, tick)
+
+        if r.window(ui.app.MAIN) is .Some(info) {
+            if info.w != last_size.w || info.h != last_size.h {
+                last_size = ui.Size { w: info.w, h: info.h }
+                placement_due = r.now_ns() + 500_000_000
+            }
+            // WindowInfo reports size, not origin. Also sample on a slow tick
+            // for moves between displays; remember_window skips equal frames.
+            if (placement_due != 0 && r.now_ns() >= placement_due) || (placement_due == 0 && tick.refresh) {
+                placement_due = 0
+                try { cutfac.desktop.remember_window(profile)? } catch {
+                    err => s.status_banner = describe_workspace_error(err)
+                }
+            }
+        }
+    }
+    remember_editor(mut s)
+    let _ = r.with_window(ui.app.MAIN, |mut window| {
+        close_player(mut s, mut window)
+        close_gallery(mut s, mut window)
+        release_stale_images(mut s, mut window)
+    })
+    close_platform(mut s)
+    cutfac.desktop.clear_attention(mut attention)
+    try { cutfac.desktop.remember_window(profile)? } catch {
+        err => std.sys.Stdio.eprintln("Cutfac: ${describe_workspace_error(err)}")
+    }
+    if !(result is .Switch) && save_page && s.platform.profile.workspace == ws.root {
+        s.platform.profile.page = studio_page(s)
+        try { cutfac.desktop.save_profile(s.platform.profile)? } catch {
+            err => std.sys.Stdio.eprintln("Cutfac: ${describe_workspace_error(err)}")
+        }
+    }
+    result
+}
+
+/// The explicit workspace route must not resume another project's page or
+/// silently fall back to an unattached profile if a settings read is refused.
+pub fn launch_studio(ws: cutfac.core.Workspace) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+    let profile = try { cutfac.desktop.load_profile("")? } catch {
+        err => {
+            std.sys.Stdio.eprintln("Cutfac: ${describe_workspace_error(err)}")
+            return 2
+        }
+    }
+    open_studio_sessions(ws, profile, resume_same_workspace(profile.workspace, ws.root))
+}
+
+/// Desktop reopening is exact. A missing saved child must not quietly open its
+/// parent; only the explicit CLI workspace route allows ancestor discovery.
+pub fn launch_profile_studio(ws: cutfac.core.Workspace, profile: cutfac.desktop.Profile) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+    if !resume_same_workspace(profile.workspace, ws.root) {
+        std.sys.Stdio.eprintln("Cutfac: the saved workspace is no longer available")
+        return 2
+    }
+    open_studio_sessions(ws, profile, true)
+}
+
+/// One nonblocking profile lease for the entire GUI lifetime, across every
+/// workspace switch. The previous session fully unwinds before the next opens.
+priv fn open_studio_sessions(ws: cutfac.core.Workspace, profile: cutfac.desktop.Profile, resume_page: bool) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+    let result = leased_studio_sessions(ws, profile, resume_page)
+    match move result {
+        .Exit { code } => code
+        .Install { update, restart } => {
+            // A successful restart may execv and skip all defers. Even the
+            // profile lease must already have been released before this call.
+            cutfac.desktop.install_update(mut update, restart)
+            if update.status == "failed" {
+                std.sys.Stdio.eprintln("Cutfac: the downloaded update could not be installed")
+                return 2
+            }
+            0
+        }
+        .Switch { .. } => 2
+    }
+}
+
+priv fn leased_studio_sessions(ws: cutfac.core.Workspace, profile: cutfac.desktop.Profile, resume_page: bool) -> SessionResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+    let lock = try { cutfac.desktop.claim_instance(profile)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("Cutfac: ${describe_workspace_error(err)}")
+            return .Exit { code: 2 }
+        }
+    }
+    defer cutfac.desktop.release_instance(move lock)
+    cutfac.desktop.install_app_links()
+    let current = ws.clone()
+    let attached = profile.clone()
+    let save_page = resume_page
+    if !save_page {
+        attached.workspace = ws.root.clone()
+        attached.page = "#/new"
+    }
+    loop {
+        let result = run_studio_session(current, attached, save_page)
+        match move result {
+            .Switch { workspace, profile: next_profile } => {
+                current = move workspace
+                attached = move next_profile
+                save_page = true
+            }
+            finished => return move finished
+        }
+    }
 }

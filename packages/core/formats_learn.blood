@@ -39,28 +39,7 @@ priv fn fl_y_bool(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: bool) ->
     fallback
 }
 
-priv fn fl_yaml_escape(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
-    out.push_byte(34)
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == 34 {
-            out.push_str("\\\"")
-        } else if b == 92 {
-            out.push_str("\\\\")
-        } else if b == 10 {
-            out.push_str("\\n")
-        } else {
-            out.push_byte(b)
-        }
-        i += 1
-    }
-    out.push_byte(34)
-    out.to_str() ?? "\"\""
-}
-
-priv fn is_preview_media(name: str) -> bool {
+priv fn fl_is_preview_media(name: str) -> bool {
     name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
     name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") ||
     name.ends_with(".webp") || name.ends_with(".gif")
@@ -69,6 +48,9 @@ priv fn is_preview_media(name: str) -> bool {
 pub fn get_format(ws: Workspace, id: str) -> FormatDetail needs { std.sys.Fs } fails { WorkspaceError } {
     let dir = ws.config.paths.formats
     let rel_dir = "$dir/$id"
+    if !fl_is_simple_id(id) {
+        fail .NotFound { message: "Format $id not found" }
+    }
     let abs_dir = ws.resolve(rel_dir)?
     if !(ws.exists(rel_dir)?) {
         fail .NotFound { message: "Format $id not found" }
@@ -79,11 +61,10 @@ pub fn get_format(ws: Workspace, id: str) -> FormatDetail needs { std.sys.Fs } f
     let yaml_rel = "$rel_dir/format.yaml"
     if ws.exists(yaml_rel)? {
         let raw = ws.read_text(yaml_rel) ?? ""
-        let ydoc = yaml.Doc.parse(raw) ?? yaml.Doc.new()
-        if ydoc.doc_root(0) is .Some(root) {
-            title = fl_y_str(ydoc, root, "title", id)
-            description = fl_y_str(ydoc, root, "description", "")
-        }
+        let parsed = fl_parse_text(raw)
+        let f = parsed.f
+        if f.has_title { title = f.title.clone() }
+        description = fl_display_description(f)
     }
 
     let has_readme = (ws.exists("$rel_dir/README.md")?) || (ws.exists("$rel_dir/readme.md")?)
@@ -97,7 +78,7 @@ pub fn get_format(ws: Workspace, id: str) -> FormatDetail needs { std.sys.Fs } f
     let i: u64 = 0
     while i < entries.len() {
         let name = entries[i].name.clone()
-        if is_preview_media(name) {
+        if fl_is_preview_media(name) {
             previews.push(move name)
         }
         i += 1
@@ -108,7 +89,7 @@ pub fn get_format(ws: Workspace, id: str) -> FormatDetail needs { std.sys.Fs } f
         let j: u64 = 0
         while j < p_entries.len() {
             let pname = p_entries[j].name.clone()
-            if is_preview_media(pname) {
+            if fl_is_preview_media(pname) {
                 previews.push("previews/$pname")
             }
             j += 1
@@ -129,18 +110,109 @@ pub fn get_format(ws: Workspace, id: str) -> FormatDetail needs { std.sys.Fs } f
 pub fn check_format(ws: Workspace, id: str) -> FormatCheckResult needs { std.sys.Fs } fails { WorkspaceError } {
     let detail = get_format(ws, id)?
     let dir = ws.config.paths.formats
+    let rel_dir = "$dir/$id"
+    let yaml_rel = "$rel_dir/format.yaml"
     let issues: Vec<str> = []
-    if !(ws.exists("$dir/$id/format.yaml")?) {
+    let has_yaml = ws.exists(yaml_rel)?
+    let raw = if has_yaml { ws.read_text(yaml_rel) ?? "" } else { "" }
+    let parsed = if has_yaml { fl_parse_text(raw) } else { FlReadResult {} }
+    let main_style = has_yaml && parsed.fatal.is_empty() && parsed.f.has_summary_field
+
+    if !has_yaml {
         issues.push("format.yaml is missing")
     }
-    if detail.description.trim().is_empty() {
-        issues.push("format description is empty")
+    if !main_style {
+        if detail.description.trim().is_empty() {
+            issues.push("format description is empty")
+        }
+        if !detail.has_readme {
+            issues.push("README.md is missing")
+        }
+        if !detail.has_template {
+            issues.push("template is missing")
+        }
     }
-    if !detail.has_readme {
-        issues.push("README.md is missing")
+
+    if has_yaml {
+        if !parsed.fatal.is_empty() {
+            issues.push(parsed.fatal.clone())
+        } else {
+            let i: u64 = 0
+            while i < parsed.issues.len() {
+                issues.push(parsed.issues[i].clone())
+                i += 1
+            }
+            let spec = fl_spec_issues(parsed.f)
+            i = 0
+            while i < spec.len() {
+                issues.push(spec[i].clone())
+                i += 1
+            }
+
+            i = 0
+            while i < parsed.f.skills.len() {
+                let sk = parsed.f.skills[i].clone()
+                if sk.has_name && fl_is_valid_skill_name(sk.name) {
+                    let installed = (ws.exists(".agents/skills/${sk.name}/SKILL.md")?) ||
+                        (ws.exists(".claude/skills/${sk.name}/SKILL.md")?)
+                    if !installed {
+                        let base = "Skill \"${sk.name}\" is not installed in .agents/skills or .claude/skills; install it"
+                        if sk.has_source && fl_skill_source_display_ok(sk.source) {
+                            let src = sk.source.trim()
+                            issues.push("$base from $src")
+                        } else {
+                            issues.push(base)
+                        }
+                    }
+                }
+                i += 1
+            }
+
+            let files = fl_format_files(parsed.f)
+            i = 0
+            while i < files.len() {
+                let path = files[i].clone()
+                if fl_is_format_path(path) {
+                    let rel = "$rel_dir/$path"
+                    if !(ws.exists(rel)?) {
+                        issues.push("$rel_dir/$path does not exist")
+                    }
+                }
+                i += 1
+            }
+        }
     }
-    if !detail.has_template {
-        issues.push("template is missing")
+
+    FormatCheckResult {
+        id: id.clone(),
+        ready: issues.is_empty(),
+        issues,
+    }
+}
+
+/// Like check_format, and also reports each program in `requires` that is not on PATH.
+/// Only validated program names are looked up, and nothing is executed.
+pub fn check_format_programs(ws: Workspace, id: str) -> FormatCheckResult needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
+    let base = check_format(ws, id)?
+    let issues = base.issues
+    let dir = ws.config.paths.formats
+    let yaml_rel = "$dir/$id/format.yaml"
+    if ws.exists(yaml_rel)? {
+        let raw = ws.read_text(yaml_rel) ?? ""
+        let parsed = fl_parse_text(raw)
+        if parsed.fatal.is_empty() {
+            let i: u64 = 0
+            while i < parsed.f.required_programs.len() {
+                let prog = parsed.f.required_programs[i].clone()
+                if fl_is_valid_program_name(prog) {
+                    let found = std.sys.which(prog, std.sys.WhichMode.AllowScripts)
+                    if found is .None {
+                        issues.push("$prog is not installed or not on PATH")
+                    }
+                }
+                i += 1
+            }
+        }
     }
     FormatCheckResult {
         id: id.clone(),
@@ -149,36 +221,479 @@ pub fn check_format(ws: Workspace, id: str) -> FormatCheckResult needs { std.sys
     }
 }
 
+priv fn fl_is_within_path(child: str, parent: str) -> bool {
+    if child == parent { return true }
+    if parent == "/" { return child.starts_with("/") }
+    child.starts_with("$parent/")
+}
+
+priv fn fl_fold_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? path.clone()
+}
+
+priv fn fl_lex_overlap(a: str, b: str) -> bool {
+    let fa = fl_fold_path(a)
+    let fb = fl_fold_path(b)
+    fl_is_within_path(fa, fb) || fl_is_within_path(fb, fa)
+}
+
+priv fn fl_eq_fold(a: str, lower: str) -> bool {
+    if a.len() != lower.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let b = a.byte(i)
+        let fb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if fb != lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn fl_template_skip(name: str, top: bool) -> bool {
+    if name.starts_with(".") { return true }
+    if !top { return false }
+    if fl_eq_fold(name, "item.yaml") || fl_eq_fold(name, "planning.json") ||
+       fl_eq_fold(name, "composition.json") {
+        return true
+    }
+    fl_eq_fold(name, "edits") || fl_eq_fold(name, "history") ||
+    fl_eq_fold(name, "references") || fl_eq_fold(name, "review") ||
+    fl_eq_fold(name, "frames") || fl_eq_fold(name, "raw") ||
+    fl_eq_fold(name, "node_modules")
+}
+
+priv fn fl_lstat_full(full: str, rel: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { WorkspaceError } {
+    let found: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(full)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail .Io { message: "Could not inspect $rel" }
+            }
+        }
+    }
+    found
+}
+
+priv fn fl_existing_dir_id(ws: Workspace, rel: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    match fl_lstat_full(full, rel)? {
+        .None => .None
+        .Some(st) => {
+            if st.kind == .Dir { st.file_id() } else { .None }
+        }
+    }
+}
+
+priv fn fl_ancestor_dir_ids(ws: Workspace, rel: str) -> Vec<std.sys.FileId> needs { std.sys.Fs } fails { WorkspaceError } {
+    let ids: Vec<std.sys.FileId> = []
+    let parts = rel.split("/")
+    let cur = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if !seg.is_empty() && seg != "." {
+            cur = if cur.is_empty() { seg } else { "$cur/$seg" }
+            let full = ws.checked_path(cur)?
+            match fl_lstat_full(full, cur)? {
+                .None => break
+                .Some(st) => {
+                    if st.kind == .Symlink { fail .PathEscape { path: cur.clone() } }
+                    if st.kind == .Dir {
+                        let fid = st.file_id()
+                        if fid is .Some(id) { ids.push(id) }
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    ids
+}
+
+/// Canonical overlap: folded lexical ancestor test plus existing-directory file identity
+/// (catches case-insensitive APFS aliases and symlinked ancestors).
+priv fn fl_paths_overlap_canonical(ws: Workspace, a_rel: str, b_rel: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let a_abs = ws.resolve(a_rel)?
+    let b_abs = ws.resolve(b_rel)?
+    if fl_lex_overlap(a_abs, b_abs) { return true }
+    let a_id = fl_existing_dir_id(ws, a_rel)?
+    if a_id is .Some(aid) {
+        let chain = fl_ancestor_dir_ids(ws, b_rel)?
+        let i: u64 = 0
+        while i < chain.len() {
+            if chain[i] == aid { return true }
+            i += 1
+        }
+    }
+    let b_id = fl_existing_dir_id(ws, b_rel)?
+    if b_id is .Some(bid) {
+        let chain = fl_ancestor_dir_ids(ws, a_rel)?
+        let i: u64 = 0
+        while i < chain.len() {
+            if chain[i] == bid { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+/// Claim a directory atomically. True when created, false when it already exists as a directory
+/// (or any entry when `require_dir` is false). Existing symlinks are refused.
+priv fn fl_claim_dir(ws: Workspace, rel: str, require_dir: bool) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    let created = try {
+        std.sys.Fs.create_dir_mode(full.clone(), 0o755)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Exists {
+                false
+            } else if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "Could not create directory $rel" }
+            } else {
+                fail .Io { message: "Could not create directory $rel" }
+            }
+        }
+    }
+    if created { return true }
+    let full2 = ws.checked_path(rel)?
+    match fl_lstat_full(full2, rel)? {
+        .None => false
+        .Some(st) => {
+            if st.kind == .Symlink { fail .PathEscape { path: rel.clone() } }
+            if st.kind == .Dir { return false }
+            if require_dir {
+                fail .Io { message: "Not a directory: $rel" }
+            }
+            false
+        }
+    }
+}
+
+/// Claim every missing component of a directory path atomically (create_dir_mode per segment).
+priv fn fl_claim_dir_path(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let parts = rel.split("/")
+    let cur = ""
+    let made_any = false
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if !seg.is_empty() && seg != "." {
+            cur = if cur.is_empty() { seg } else { "$cur/$seg" }
+            let made = fl_claim_dir(ws, cur, true)?
+            if made { made_any = true }
+        }
+        i += 1
+    }
+    made_any
+}
+
+/// Create a new file without replacing an existing entry. False means the destination already
+/// exists (including when an independent writer wins the race).
+priv fn fl_write_new(ws: Workspace, rel: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(full.clone(), std.sys.OpenHow.CreateNew)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Exists {
+                .None
+            } else {
+                fail .Io { message: "Could not create $rel" }
+            }
+        }
+    }
+    let .Some(fd) = opened else { return false }
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !write_ok {
+        let _ = try {
+            std.sys.Fs.remove(full)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        fail .Io { message: "Could not write $rel" }
+    }
+    true
+}
+
+priv fn fl_preflight_template_tree(ws: Workspace, rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    match fl_lstat_full(full, rel)? {
+        .None => return
+        .Some(st) => {
+            if st.kind == .Symlink { fail .PathEscape { path: rel.clone() } }
+            if st.kind != .Dir { fail .InvalidConfig { message: "Template destination is not a folder: $rel" } }
+        }
+    }
+    let entries = ws.list_dir(rel)?
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        let child = "$rel/$name"
+        if kind == .Symlink { fail .PathEscape { path: child.clone() } }
+        if kind == .Dir {
+            fl_preflight_template_tree(ws, child)?
+        } else if kind != .File {
+            fail .InvalidConfig { message: "Unsupported entry in template folder: $child" }
+        }
+        i += 1
+    }
+}
+
+priv fn fl_preflight_destination(ws: Workspace, rel_dir: str, tpl_dir_rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel_dir)?
+    match fl_lstat_full(full, rel_dir)? {
+        .None => {}
+        .Some(st) => {
+            if st.kind == .Symlink { fail .PathEscape { path: rel_dir.clone() } }
+            if st.kind != .Dir { fail .InvalidConfig { message: "Format folder is not a directory: $rel_dir" } }
+        }
+    }
+    fl_preflight_file_leaf(ws, "$rel_dir/format.yaml")?
+    fl_preflight_file_leaf(ws, "$rel_dir/README.md")?
+    fl_preflight_template_tree(ws, tpl_dir_rel)?
+}
+
+priv fn fl_preflight_file_leaf(ws: Workspace, rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    match fl_lstat_full(full, rel)? {
+        .None => {}
+        .Some(st) => {
+            if st.kind == .Symlink { fail .PathEscape { path: rel.clone() } }
+            if st.kind != .File { fail .InvalidConfig { message: "Expected a regular file: $rel" } }
+        }
+    }
+}
+
+priv fn fl_copy_template_tree(
+    ws: Workspace,
+    src_rel: str,
+    dst_rel: str,
+    dst_root_rel: str,
+    top: bool,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if fl_paths_overlap_canonical(ws, src_rel, dst_root_rel)? { return }
+    let entries = ws.list_dir(src_rel)?
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        if !fl_template_skip(name, top) {
+            let src_child = "$src_rel/$name"
+            let dst_child = "$dst_rel/$name"
+            if !(fl_paths_overlap_canonical(ws, src_child, dst_root_rel)?) {
+                if kind is .Dir {
+                    let _created = fl_claim_dir(ws, dst_child, true)?
+                    fl_copy_template_tree(ws, src_child, dst_child, dst_root_rel, false)?
+                } else if kind is .File {
+                    let bytes = ws.read_bytes(src_child)?
+                    let _created = fl_write_new(ws, dst_child, bytes)?
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn fl_skill_source_display_ok(source: str) -> bool {
+    let s = source.trim()
+    if s.is_empty() || s.len() > 300 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 || b == 34 || b == 39 || b == 60 || b == 62 || b == 96 {
+            return false
+        }
+        i += 1
+    }
+    !fl_carries_secret(s)
+}
+
+/// Save a format's format.yaml (validated and normalized), optional README, and optional
+/// template copied from an existing item. Existing README/template files are kept unless the
+/// caller provides new content or explicitly names a template item; template copies never
+/// overwrite files already present in the format folder.
+pub fn save_format(
+    ws: Workspace,
+    id: str,
+    yaml_text: str,
+    readme: str,
+    template_item: str,
+) -> FormatDetail needs { std.sys.Fs } fails { WorkspaceError } {
+    let doc = try {
+        yaml.Doc.parse(yaml_text)?
+    } catch {
+        _ => fail .InvalidConfig { message: "format.yaml is not valid YAML" }
+    }
+    let .Some(root) = doc.doc_root(0) else {
+        fail .InvalidConfig { message: "format.yaml is empty" }
+    }
+    if doc.kind(root) != .Map {
+        fail .InvalidConfig { message: "format.yaml must be a map" }
+    }
+    let issues: Vec<str> = []
+    let f = fl_read_format(doc, root, mut issues)
+    if !issues.is_empty() {
+        fail .InvalidConfig { message: issues[0].clone() }
+    }
+    if !f.has_title {
+        fail .InvalidConfig { message: "format.yaml is missing a title" }
+    }
+
+    let raw_id = id.trim()
+    let target_id = if raw_id.is_empty() { slugify(f.title) } else { raw_id.clone() }
+    if !fl_is_simple_id(target_id) {
+        fail .InvalidConfig { message: "Not a format id: $target_id" }
+    }
+
+    if f.has_source && !f.source_url.is_empty() && fl_carries_secret(f.source_url) {
+        fail .InvalidConfig { message: "source.url carries a password or token; record the link without it" }
+    }
+    let i: u64 = 0
+    while i < f.skills.len() {
+        let sk = f.skills[i].clone()
+        if sk.has_source && fl_carries_secret(sk.source) {
+            fail .InvalidConfig {
+                message: "the source of skill ${sk.name} carries a password or token; record the link without it",
+            }
+        }
+        i += 1
+    }
+
+    let dir = ws.config.paths.formats
+    let rel_dir = "$dir/$target_id"
+    let tpl_dir_rel = "$rel_dir/template"
+    let tpl = template_item.trim()
+    let tpl_src_rel = ""
+    if !tpl.is_empty() {
+        tpl_src_rel = item_dir(ws, tpl)?
+        if fl_paths_overlap_canonical(ws, tpl_src_rel, tpl_dir_rel)? {
+            fail .InvalidConfig { message: "Template item $tpl overlaps the format template folder" }
+        }
+        if !(ws.exists("$tpl_src_rel/item.yaml")?) {
+            fail .NotFound { message: "Template item $tpl not found" }
+        }
+        fl_preflight_file_leaf(ws, "$tpl_src_rel/item.yaml")?
+    }
+    fl_preflight_destination(ws, rel_dir, tpl_dir_rel)?
+
+    let metadata_node: Option<yaml.NodeId> = .None
+    if f.has_metadata {
+        if doc.get(root, "metadata") is .Some(mnode) {
+            let mb = FlMetaBudget {}
+            if !fl_meta_validate(doc, mnode, 0, mut mb) {
+                fail .InvalidConfig { message: "metadata is cyclic, too deep, or too large" }
+            }
+            metadata_node = .Some(mnode)
+        }
+    }
+    let text = fl_emit_format(f, doc, metadata_node)
+
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    if !tpl.is_empty() {
+        if ws.stat("$tpl_src_rel/item.yaml")?.kind != .File {
+            fail .NotFound { message: "Template item $tpl not found" }
+        }
+    }
+    fl_preflight_destination(ws, rel_dir, tpl_dir_rel)?
+
+    let _root = fl_claim_dir_path(ws, dir)?
+    let _rel = fl_claim_dir_path(ws, rel_dir)?
+    if !tpl.is_empty() {
+        let _tpl = fl_claim_dir_path(ws, tpl_dir_rel)?
+        fl_copy_template_tree(ws, tpl_src_rel, tpl_dir_rel, tpl_dir_rel, true)?
+    }
+    ws.write_text("$rel_dir/format.yaml", text)?
+    if !readme.is_empty() {
+        ws.write_text("$rel_dir/README.md", readme)?
+    }
+    get_format(ws, target_id)?
+}
+
 pub fn list_learned(ws: Workspace) -> Vec<LearnedSummary> needs { std.sys.Fs } fails { WorkspaceError } {
     let dir = ws.config.paths.learned
     let entries = ws.list_dir(dir)?
+    let about = ws.read_text(ABOUT_FILE) ?? ""
+    let sections = learn_about_sections(about)
     let out: Vec<LearnedSummary> = []
     let i: u64 = 0
     while i < entries.len() {
         let name = entries[i].name.clone()
         if !name.starts_with(".") {
             let rel_dir = "$dir/$name"
-            let abs_dir = ws.resolve(rel_dir) ?? ""
-            let kind = "reference"
-            let title = name.clone()
-            let unread = true
             let yaml_rel = "$rel_dir/learned.yaml"
+            let summary_opt: Option<LearnedSummary> = .None
             if ws.exists(yaml_rel) ?? false {
-                let raw = ws.read_text(yaml_rel) ?? ""
-                let ydoc = yaml.Doc.parse(raw) ?? yaml.Doc.new()
-                if ydoc.doc_root(0) is .Some(root) {
-                    kind = fl_y_str(ydoc, root, "kind", "reference")
-                    title = fl_y_str(ydoc, root, "title", name)
-                    unread = fl_y_bool(ydoc, root, "unread", true)
+                let has_section = false
+                let s: u64 = 0
+                while s < sections.len() {
+                    if sections[s].id is .Some(found) {
+                        if found == name {
+                            has_section = true
+                            break
+                        }
+                    }
+                    s += 1
+                }
+                if has_section {
+                    summary_opt = try {
+                        .Some(get_learned(ws, name)?)
+                    } catch {
+                        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+                        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => .None
+                    }
                 }
             }
-            out.push(LearnedSummary {
-                id: name,
-                kind,
-                title,
-                abs_dir,
-                unread,
-            })
+            if summary_opt is .Some(summary) {
+                out.push(summary)
+            } else {
+                let abs_dir = ws.resolve(rel_dir) ?? ""
+                let kind = "reference"
+                let title = name.clone()
+                let unread = true
+                if ws.exists(yaml_rel) ?? false {
+                    let raw = ws.read_text(yaml_rel) ?? ""
+                    let ydoc = yaml.Doc.parse(raw) ?? yaml.Doc.new()
+                    if ydoc.doc_root(0) is .Some(root) {
+                        kind = fl_y_str(ydoc, root, "kind", "reference")
+                        title = fl_y_str(ydoc, root, "title", name)
+                        unread = fl_y_bool(ydoc, root, "unread", true)
+                    }
+                }
+                out.push(LearnedSummary {
+                    id: name,
+                    kind,
+                    title,
+                    abs_dir,
+                    unread,
+                })
+            }
         }
         i += 1
     }
@@ -186,30 +701,54 @@ pub fn list_learned(ws: Workspace) -> Vec<LearnedSummary> needs { std.sys.Fs } f
 }
 
 pub fn create_learned(ws: Workspace, input: CreateLearnedInput) -> LearnedSummary needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    if !input.source_url.is_empty() && fl_carries_secret(input.source_url) {
+        fail .InvalidConfig { message: "source_url carries a password or token; record the link without it" }
+    }
     let dir = ws.config.paths.learned
-    let id = if input.id.trim().is_empty() { slugify(input.title) } else { slugify(input.id) }
+    let base = if input.id.trim().is_empty() { slugify(input.title) } else { slugify(input.id) }
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let _root = fl_claim_dir_path(ws, dir)?
+    let id = base.clone()
+    let n: u64 = 2
+    let claimed = false
+    while !claimed {
+        let candidate = "$dir/$id"
+        let created = fl_claim_dir(ws, candidate, false)?
+        if created {
+            claimed = true
+        } else {
+            if n > 100000 {
+                fail .Io { message: "Could not allocate a learned folder for $base" }
+            }
+            id = "$base-$n"
+            n += 1
+        }
+    }
     let kind = if input.kind.trim().is_empty() { "reference" } else { input.kind.trim().clone() }
     let title = if input.title.trim().is_empty() { id.clone() } else { input.title.clone() }
     let rel_dir = "$dir/$id"
-    ws.mkdir(rel_dir)?
 
     let now = std.sys.Clock.now()
     let yml = std.bytes.Bytes.with_capacity(256)
     yml.push_str("id: ")
-    yml.push_str(fl_yaml_escape(id))
+    yml.push_str(fl_quote(id))
     yml.push_str("\nkind: ")
-    yml.push_str(fl_yaml_escape(kind))
+    yml.push_str(fl_quote(kind))
     yml.push_str("\ntitle: ")
-    yml.push_str(fl_yaml_escape(title))
+    yml.push_str(fl_quote(title))
     yml.push_str("\nunread: true\ncreated: ")
-    yml.push_str(fl_yaml_escape("$now"))
+    yml.push_str(fl_quote("$now"))
     yml.push_byte(10)
     if !input.source_url.is_empty() {
         yml.push_str("sourceUrl: ")
-        yml.push_str(fl_yaml_escape(input.source_url))
+        yml.push_str(fl_quote(input.source_url))
         yml.push_byte(10)
     }
-    ws.write_text("$rel_dir/learned.yaml", yml.to_str() ?? "")?
+    let yml_bytes = std.bytes.of_str(yml.to_str() ?? "")
+    if !fl_write_new(ws, "$rel_dir/learned.yaml", yml_bytes)? {
+        fail .Io { message: "Learned metadata already exists for $id" }
+    }
 
     let notes = std.bytes.Bytes.with_capacity(128)
     notes.push_str("# ")
@@ -220,9 +759,12 @@ pub fn create_learned(ws: Workspace, input: CreateLearnedInput) -> LearnedSummar
         notes.push_str(input.source_url)
         notes.push_byte(10)
     }
-    ws.write_text("$rel_dir/notes.md", notes.to_str() ?? "")?
+    let notes_bytes = std.bytes.of_str(notes.to_str() ?? "")
+    if !fl_write_new(ws, "$rel_dir/notes.md", notes_bytes)? {
+        fail .Io { message: "Learned notes already exist for $id" }
+    }
 
-    let abs_dir = ws.resolve(rel_dir)?
+    let abs_dir = ws.checked_path(rel_dir)?
     LearnedSummary {
         id,
         kind,

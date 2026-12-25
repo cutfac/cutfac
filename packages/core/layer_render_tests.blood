@@ -1,0 +1,171 @@
+namespace cutfac.core
+
+// Exercise the lower-level exporter with *unvalidated* placement windows, just
+// like the original encodePart regression. Saving a film is deliberately stricter.
+priv fn lr_test_pixels(ws: Workspace, film: std.json.Value, from: u64, until: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let graph = RenderGraph {
+        temp_prefix: "tmp/장면 [1]/layers", item_id: "clip",
+        scene_from: from, scene_until: until,
+        filters: ["color=black:s=160x90:r=30,format=yuv444p,trim=end_frame=$until[base]"],
+    }
+    let out = render_layers(ws, "items/clip", film, 0, "base", mut graph)?
+    graph.filters.push("[$out]trim=start_frame=$from,setpts=PTS-STARTPTS,scale=in_color_matrix=bt709:in_range=tv,format=rgba[test]")
+    let rel = "tmp/$from-$until.rgba"
+    s3dt_decode_rgba(graph, "test", ws.checked_path(rel)?)?
+    ws.read_bytes(rel)?
+}
+
+priv fn lr_test_bounds(pixels: Vec<u8>, frame: u64) -> (u64, u64, u64, u64) {
+    let left: u64 = 160
+    let right: u64 = 0
+    let top: u64 = 90
+    let bottom: u64 = 0
+    let y: u64 = 0
+    while y < 90 {
+        let x: u64 = 0
+        while x < 160 {
+            let at = ((frame * 90 + y) * 160 + x) * 4
+            if pixels[at] > 128 {
+                if x < left { left = x }
+                if x > right { right = x }
+                if y < top { top = y }
+                if y > bottom { bottom = y }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    (left, right, top, bottom)
+}
+
+test "layer export clamps short motion windows but film validation requires containment" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("cutfac-motion-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ws = s3dt_make_ws(dir)?
+        let film = std.json.Value.parse(r##"{
+          "version":1,"output":"Master.mp4","width":160,"height":90,"fps":{"num":30,"den":1},
+          "scenes":[{"id":"clip","frames":30,"background":"#000000","layers":[
+            {"id":"dot","kind":"box","x":20,"y":45,"toX":140,"toY":45,"easing":"easeInOut",
+             "from":0,"until":30,"motion":{"from":5,"until":20},"color":"#ffffff","width":10,"height":10}
+          ]}]}"##)?
+        let rejected = try { fv_validate_main(film)?; false } catch {
+            CompositionError.InvalidRange { .. } => true
+            other => fail other
+        }
+        assert rejected
+        let pixels = lr_test_pixels(ws, film, 0, 30)?
+        assert pixels.len() == 30 * 160 * 90 * 4
+        assert lr_test_bounds(pixels, 2) == (15, 24, 40, 49)
+        assert lr_test_bounds(pixels, 12) == (75, 84, 40, 49)
+        assert lr_test_bounds(pixels, 25) == (135, 144, 40, 49)
+    }
+}
+
+test "layer export preserves odd placement, clipped half pixels and RGB during long moves" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("cutfac-long-motion-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ws = s3dt_make_ws(dir)?
+        let film = std.json.Value.parse(r##"{
+          "width":160,"height":90,"fps":{"num":30,"den":1},
+          "scenes":[{"frames":2800,"layers":[
+            {"id":"dot","kind":"box","x":10,"y":45,"toX":16300,"color":"#ffffff","width":10,"height":10},
+            {"id":"부분","kind":"box","x":0,"y":14,"width":11,"height":11,"color":"#0066ff"}
+          ]}]}"##)?
+        let pixels = lr_test_pixels(ws, film, 0, 11)?
+        assert pixels.len() == 11 * 160 * 90 * 4
+        assert lr_test_bounds(pixels, 0) == (5, 14, 40, 49)
+        assert lr_test_bounds(pixels, 5) == (34, 43, 40, 49)
+        assert lr_test_bounds(pixels, 10) == (63, 72, 40, 49)
+        // JS Math.round(-5.5) = -5, not -6. The sixth column remains blue.
+        let (r, g, b, _) = s3dt_pixel(pixels, 160, 90, 0, 5, 14)
+        assert r < 5 && g >= 98 && g <= 106 && b >= 250
+        let (_, _, next, _) = s3dt_pixel(pixels, 160, 90, 0, 6, 14)
+        assert next < 5
+    }
+}
+
+test "a partial export scales and turns around the original anchor on the uncut clock" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("cutfac-anchor-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ws = s3dt_make_ws(dir)?
+        let film = std.json.Value.parse(r##"{
+          "width":160,"height":90,"fps":{"num":30,"den":1},
+          "scenes":[{"frames":9,"layers":[
+            {"id":"early","kind":"image","x":0,"y":0,"width":4,"height":4,
+             "src":"references/not-selected.png","until":3},
+            {"id":"card","kind":"box","x":48,"y":30,"toX":88,"width":12,"height":8,"color":"#ffffff",
+             "motion":{"from":-2,"until":9},"easing":"easeIn","toScaleX":2,"toRotation":90,
+             "anchorX":0,"anchorY":0}
+          ]}]}"##)?
+        let pixels = lr_test_pixels(ws, film, 3, 9)?
+        assert pixels.len() == 6 * 160 * 90 * 4
+        // Frame 3: t=(5/10)^2, pivot=(52,26), width=15, rotation=22.5°.
+        let (left, right, top, bottom) = lr_test_bounds(pixels, 0)
+        assert left == 49 && right == 65 && top == 26 && bottom == 38
+        // Frame 8: the 24x8 rectangle has turned clockwise about (82,26).
+        assert lr_test_bounds(pixels, 5) == (74, 81, 26, 49)
+    }
+}
+
+test "image fit keeps source alpha and rounds the fitted picture rather than its letterbox" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("cutfac-picture-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.join(std.test.TempDir.path(dir), "100%d [확인]")
+        let _ = init_workspace(root, "Layer images", "claude")?
+        let ws = open_workspace(root)?
+        let png = std.path.join(std.test.TempDir.path(dir), "source.png")
+        let _ = run_tool("magick", ["-size", "40x20", "xc:#00ff0080", "PNG32:$png"])?
+        ws.write_bytes("items/clip/references/장면 [01].png", std.sys.Fs.read(png)?)?
+        let film = std.json.Value.parse(r##"{
+          "width":160,"height":90,"fps":{"num":30,"den":1},
+          "scenes":[{"frames":1,"layers":[
+            {"id":"fit","kind":"image","x":40,"y":40,"width":40,"height":40,
+             "src":"references/장면 [01].png","radius":8,"fit":"contain"},
+            {"id":"crop","kind":"image","x":100,"y":40,"width":40,"height":40,
+             "src":"references/장면 [01].png","opacity":0.5,"fit":"cover"}
+          ]}]}"##)?
+        let pixels = lr_test_pixels(ws, film, 0, 1)?
+        assert pixels.len() == 160 * 90 * 4
+        let (_, letterbox, _, _) = s3dt_pixel(pixels, 160, 90, 0, 40, 24)
+        let (_, corner, _, _) = s3dt_pixel(pixels, 160, 90, 0, 20, 30)
+        let (_, center, _, _) = s3dt_pixel(pixels, 160, 90, 0, 40, 40)
+        let (_, crop, _, _) = s3dt_pixel(pixels, 160, 90, 0, 100, 24)
+        assert letterbox < 4 && corner < 4
+        assert center >= 124 && center <= 132
+        assert crop >= 60 && crop <= 68
+    }
+}
+
+test "a disguised image fails without retaining a partially composed layer stack" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("cutfac-rollback-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ws = s3dt_make_ws(dir)?
+        ws.write_text("items/clip/wrong.png", "<svg></svg>")?
+        ws.write_text("tmp/prior.pam", "prior input")?
+        let film = std.json.Value.parse(r##"{
+          "width":160,"height":90,"fps":{"num":30,"den":1},
+          "scenes":[{"frames":3,"layers":[
+            {"id":"card","kind":"box","x":48,"y":30,"width":12,"height":8,"color":"#ffffff"},
+            {"id":"picture","kind":"image","x":10,"y":20,"width":4,"height":4,"src":"wrong.png"}
+          ]}]}"##)?
+        let graph = RenderGraph { temp_prefix: "tmp/stack", temps: ["tmp/prior.pam"] }
+        let failed = try {
+            let _ = render_layers(ws, "items/clip", film, 0, "base", mut graph)?
+            false
+        } catch {
+            MediaError.ParseFailed { message } => message.contains("wrong.png")
+            _ => { assert false; false }
+        }
+        assert failed
+        assert ws.list_dir("tmp")?.len() == 1
+        assert ws.read_text("tmp/prior.pam")? == "prior input"
+        assert graph.inputs == 0 && graph.args.is_empty() && graph.filters.is_empty()
+        assert graph.temps == ["tmp/prior.pam"]
+    }
+}

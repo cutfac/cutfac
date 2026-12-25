@@ -1,0 +1,400 @@
+namespace cutfac.core
+
+// Boundary coverage for self-contained GLB/glTF models in spatial panels:
+// Data URIs, embedded textures, clip time vs eased progress, looping/clamping,
+// reverse/offset speed, deterministic random seeks, normalizeHeight, and hard
+// failures for malformed, external, unknown-clip and oversized model input.
+// The GLB/glTF bytes are produced natively in this test file (no scripts).
+
+const SMOD_PNG_RED: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAABAAAAAQBPJcTWAAAADElEQVR4nGP8x8AAAAMCAQBFsWYPAAAAAElFTkSuQmCC"
+
+priv fn smod_push_f32(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u32_le(std.f32.to_bits(v.to_f32()))
+}
+
+priv fn smod_cube_binary() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(216)
+    let positions: Vec<(f64, f64, f64)> = [
+        (-0.5, -0.5, 0.5),
+        (0.5, -0.5, 0.5),
+        (0.5, 0.5, 0.5),
+        (-0.5, 0.5, 0.5),
+        (-0.5, -0.5, -0.5),
+        (0.5, -0.5, -0.5),
+        (0.5, 0.5, -0.5),
+        (-0.5, 0.5, -0.5),
+    ]
+    let i: u64 = 0
+    while i < positions.len() {
+        let p = positions[i]
+        smod_push_f32(mut b, p.0)
+        smod_push_f32(mut b, p.1)
+        smod_push_f32(mut b, p.2)
+        i += 1
+    }
+    let indices: Vec<u64> = [
+        0, 1, 2, 0, 2, 3,
+        1, 5, 6, 1, 6, 2,
+        5, 4, 7, 5, 7, 6,
+        4, 0, 3, 4, 3, 7,
+        3, 2, 6, 3, 6, 7,
+        4, 5, 1, 4, 1, 0,
+    ]
+    let j: u64 = 0
+    while j < indices.len() {
+        b.push_u16_le(indices[j].to_u16())
+        j += 1
+    }
+    let times: Vec<f64> = [0.0, 1.0, 2.0]
+    let k: u64 = 0
+    while k < times.len() {
+        smod_push_f32(mut b, times[k])
+        k += 1
+    }
+    let translations: Vec<(f64, f64, f64)> = [
+        (-1.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+    ]
+    let m: u64 = 0
+    while m < translations.len() {
+        let p = translations[m]
+        smod_push_f32(mut b, p.0)
+        smod_push_f32(mut b, p.1)
+        smod_push_f32(mut b, p.2)
+        m += 1
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn smod_glb(json: str, bin: Vec<u8>) -> Vec<u8> {
+    let json_bytes = std.bytes.of_str(json)
+    let json_pad = (4 - (json_bytes.len() % 4)) % 4
+    let bin_pad = (4 - (bin.len() % 4)) % 4
+    let json_len = json_bytes.len() + json_pad
+    let bin_len = bin.len() + bin_pad
+    let total = 12 + 8 + json_len + 8 + bin_len
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_le(0x46546c67)
+    b.push_u32_le(2)
+    b.push_u32_le(total.to_u32())
+    b.push_u32_le(json_len.to_u32())
+    b.push_u32_le(0x4e4f534a)
+    b.push_bytes(json_bytes.view_of())
+    let i: u64 = 0
+    while i < json_pad {
+        b.push_byte(32)
+        i += 1
+    }
+    b.push_u32_le(bin_len.to_u32())
+    b.push_u32_le(0x004e4942)
+    b.push_bytes(bin.view_of())
+    let j: u64 = 0
+    while j < bin_pad {
+        b.push_byte(0)
+        j += 1
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn smod_glb_animated() -> Vec<u8> {
+    let json = r#"{"asset":{"version":"2.0","generator":"cutfac-spatial-tests"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Cube","mesh":0}],"meshes":[{"name":"Cube","primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0,"mode":4}]}],"materials":[{"name":"Cube","pbrMetallicRoughness":{"baseColorFactor":[0.8,0.05,0.02,1.0],"metallicFactor":0.0,"roughnessFactor":1.0}}],"animations":[{"name":"move","samplers":[{"input":2,"output":3,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":8,"type":"VEC3","min":[-0.5,-0.5,-0.5],"max":[0.5,0.5,0.5]},{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"},{"bufferView":2,"componentType":5126,"count":3,"type":"SCALAR","min":[0.0],"max":[2.0]},{"bufferView":3,"componentType":5126,"count":3,"type":"VEC3"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":96,"target":34962},{"buffer":0,"byteOffset":96,"byteLength":72,"target":34963},{"buffer":0,"byteOffset":168,"byteLength":12},{"buffer":0,"byteOffset":180,"byteLength":36}],"buffers":[{"byteLength":216}]}"#
+    smod_glb(json, smod_cube_binary())
+}
+
+priv fn smod_glb_static(offset: bool) -> Vec<u8> {
+    let node = if offset {
+        r#"{"name":"Cube","mesh":0,"translation":[4.0,3.0,-2.0]}"#
+    } else {
+        r#"{"name":"Cube","mesh":0}"#
+    }
+    let json = r#"{"asset":{"version":"2.0","generator":"cutfac-spatial-tests"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[__NODE__],"meshes":[{"name":"Cube","primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0,"mode":4}]}],"materials":[{"name":"Cube","pbrMetallicRoughness":{"baseColorFactor":[0.8,0.05,0.02,1.0],"metallicFactor":0.0,"roughnessFactor":1.0}}],"accessors":[{"bufferView":0,"componentType":5126,"count":8,"type":"VEC3","min":[-0.5,-0.5,-0.5],"max":[0.5,0.5,0.5]},{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":96,"target":34962},{"buffer":0,"byteOffset":96,"byteLength":72,"target":34963}],"buffers":[{"byteLength":216}]}"#
+    let filled = json.replace("__NODE__", node)
+    smod_glb(filled, smod_cube_binary())
+}
+
+priv fn smod_quad_binary() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(92)
+    let positions: Vec<(f64, f64, f64)> = [
+        (-0.8, -0.8, 0.0),
+        (0.8, -0.8, 0.0),
+        (0.8, 0.8, 0.0),
+        (-0.8, 0.8, 0.0),
+    ]
+    let i: u64 = 0
+    while i < positions.len() {
+        let p = positions[i]
+        smod_push_f32(mut b, p.0)
+        smod_push_f32(mut b, p.1)
+        smod_push_f32(mut b, p.2)
+        i += 1
+    }
+    let uvs: Vec<(f64, f64)> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    let j: u64 = 0
+    while j < uvs.len() {
+        let p = uvs[j]
+        smod_push_f32(mut b, p.0)
+        smod_push_f32(mut b, p.1)
+        j += 1
+    }
+    let indices: Vec<u64> = [0, 1, 2, 0, 2, 3]
+    let k: u64 = 0
+    while k < indices.len() {
+        b.push_u16_le(indices[k].to_u16())
+        k += 1
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn smod_gltf_textured() -> str {
+    let bin = smod_quad_binary()
+    let buf_b64 = std.enc.base64_str(bin.view_of(), std.enc.Base64.Standard)
+    let template = r#"{"asset":{"version":"2.0","generator":"cutfac-spatial-tests"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Quad","mesh":0}],"meshes":[{"name":"Quad","primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":0,"mode":4}]}],"materials":[{"name":"Quad","pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,1.0],"baseColorTexture":{"index":0},"metallicFactor":0.0,"roughnessFactor":1.0}}],"textures":[{"source":0}],"images":[{"uri":"data:image/png;base64,__PNG__"}],"accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.8,-0.8,0.0],"max":[0.8,0.8,0.0]},{"bufferView":1,"componentType":5126,"count":4,"type":"VEC2"},{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":48,"target":34962},{"buffer":0,"byteOffset":48,"byteLength":32,"target":34962},{"buffer":0,"byteOffset":80,"byteLength":12,"target":34963}],"buffers":[{"byteLength":92,"uri":"data:application/octet-stream;base64,__BUF__"}]}"#
+    let with_buf = template.replace("__BUF__", buf_b64)
+    with_buf.replace("__PNG__", SMOD_PNG_RED)
+}
+
+priv fn smod_fails_invalid_config(ws: Workspace, item: str, layer_json: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = render_spatial_panel(ws, item, layer_json, 0.0, 0.0)?
+        false
+    } catch {
+        WorkspaceError.InvalidConfig { .. } => true
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn smod_fails_not_found(ws: Workspace, item: str, layer_json: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = render_spatial_panel(ws, item, layer_json, 0.0, 0.0)?
+        false
+    } catch {
+        WorkspaceError.NotFound { .. } => true
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn smod_fails_path_escape(ws: Workspace, item: str, layer_json: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = render_spatial_panel(ws, item, layer_json, 0.0, 0.0)?
+        false
+    } catch {
+        WorkspaceError.PathEscape { .. } => true
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn smod_glb_layer(fields: str) -> str {
+    "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":96,\"height\":96,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":[{\"kind\":\"glb\",\"id\":\"model\",\"src\":\"references/box.glb\"$fields}]}"
+}
+
+test "spatial glb clip animation depends on elapsed seconds, not eased progress, and loops or clamps" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Clips", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.write_bytes("items/clip-1/references/box.glb", smod_glb_animated())?
+
+        let base = smod_glb_layer("")
+        let el0 = render_spatial_panel(ws, "clip-1", base, 0.0, 0.0)?
+        let el1 = render_spatial_panel(ws, "clip-1", base, 0.0, 1.0)?
+        let el0_p1 = render_spatial_panel(ws, "clip-1", base, 1.0, 0.0)?
+        // A GLB animation clip is relative to elapsed seconds; eased progress alone cannot advance it.
+        assert spt_max_diff(el0, el0_p1) == 0
+        let c0 = spt_centroid_x(el0, 96, 96)
+        let c1 = spt_centroid_x(el1, 96, 96)
+        assert c0 > 0.0 && c1 > c0 + 15.0
+
+        // Loop wraps at clip end (2 seconds) back to the first frame.
+        let el2_loop = render_spatial_panel(ws, "clip-1", base, 0.0, 2.0)?
+        assert spt_max_diff(el0, el2_loop) == 0
+        let el2_5_loop = render_spatial_panel(ws, "clip-1", base, 0.0, 2.5)?
+        let el0_5 = render_spatial_panel(ws, "clip-1", base, 0.0, 0.5)?
+        assert spt_max_diff(el2_5_loop, el0_5) == 0
+        // LINEAR puts the cube center at +/-0.5, not at the preceding STEP key.
+        // Its front face at depth 3.5 projects half a unit to ~16.6 pixels.
+        let base_15 = render_spatial_panel(ws, "clip-1", base, 0.0, 1.5)?
+        let left = spt_centroid_x(el0_5, 96, 96)
+        let right = spt_centroid_x(base_15, 96, 96)
+        assert left > 30.0 && left < 32.0
+        assert right > 63.0 && right < 65.0
+
+        // Loop disabled clamps at the clip end and at time zero.
+        let clamp = smod_glb_layer(",\"clipLoop\":false")
+        let cmax = render_spatial_panel(ws, "clip-1", clamp, 0.0, 2.0)?
+        let cmax_again = render_spatial_panel(ws, "clip-1", clamp, 0.0, 9.0)?
+        let cmin = render_spatial_panel(ws, "clip-1", clamp, 0.0, 0.0)?
+        let cneg = render_spatial_panel(ws, "clip-1", clamp, 0.0, -3.0)?
+        assert spt_max_diff(cmax, cmax_again) == 0
+        assert spt_max_diff(cmin, cneg) == 0
+        assert spt_centroid_x(cmax, 96, 96) > c1 + 15.0
+
+        // Offset and negative speed map to the same sample time as the equivalent positive sample.
+        let offset = smod_glb_layer(",\"clipOffset\":1.0")
+        let offset_el0 = render_spatial_panel(ws, "clip-1", offset, 0.0, 0.0)?
+        assert spt_max_diff(offset_el0, el1) == 0
+
+        let reversed = smod_glb_layer(",\"clipSpeed\":-1.0,\"clipOffset\":1.5,\"clipLoop\":false")
+        let reversed_start = render_spatial_panel(ws, "clip-1", reversed, 0.0, 0.0)?
+        let reversed_later = render_spatial_panel(ws, "clip-1", reversed, 0.0, 1.0)?
+        assert spt_max_diff(base_15, reversed_start) == 0
+        assert spt_max_diff(el0_5, reversed_later) == 0
+        assert spt_centroid_x(reversed_start, 96, 96) > spt_centroid_x(reversed_later, 96, 96) + 30.0
+
+        let doubled = smod_glb_layer(",\"clipSpeed\":2.0")
+        let doubled_05 = render_spatial_panel(ws, "clip-1", doubled, 0.0, 0.5)?
+        assert spt_max_diff(doubled_05, el1) == 0
+
+        // Explicit first clip name selects the same animation; progress still does not move the clip.
+        let named = smod_glb_layer(",\"clipName\":\"move\"")
+        let named_el1 = render_spatial_panel(ws, "clip-1", named, 0.5, 1.0)?
+        assert spt_max_diff(named_el1, el1) == 0
+    }
+}
+
+test "spatial glb prepared panel random seeks are deterministic and independent of request order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Seek", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.write_bytes("items/clip-1/references/box.glb", smod_glb_animated())?
+        let layer = smod_glb_layer("")
+        let panel = prepare_spatial_panel(ws, "clip-1", layer)?
+
+        let times: Vec<f64> = [0.0, 0.19, 0.53, 1.0, 1.37, 1.81, 2.0, 2.43]
+        let progresses: Vec<f64> = [0.0, 0.2, 0.5, 1.0, 1.3, 0.0, 0.7, 2.0]
+        let first: Vec<Vec<u8>> = []
+        let i: u64 = 0
+        while i < times.len() {
+            first.push(render_prepared_spatial_panel(panel, progresses[i], times[i])?)
+            i += 1
+        }
+        assert spt_diff_pixels(first[1], first[5], 4) > 500
+        // Replay in reverse order and random repeated seeks on the same prepared panel.
+        let i2 = times.len()
+        while i2 > 0 {
+            i2 -= 1
+            let again = render_prepared_spatial_panel(panel, progresses[i2], times[i2])?
+            assert spt_max_diff(first[i2], again) == 0
+        }
+        let repeat = render_prepared_spatial_panel(panel, 1.3, 1.37)?
+        assert spt_max_diff(first[4], repeat) == 0
+        let fresh = render_spatial_panel(ws, "clip-1", layer, 1.3, 1.37)?
+        assert spt_max_diff(first[4], fresh) == 0
+    }
+}
+
+test "spatial glb normalizeHeight scales, centers X/Z, and rests the model base on y=0" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Normalize", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.write_bytes("items/clip-1/references/centered.glb", smod_glb_static(false))?
+        ws.write_bytes("items/clip-1/references/offset.glb", smod_glb_static(true))?
+        let head = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":96,\"height\":96,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,1,4],\"target\":[0,1,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":[{\"kind\":\"glb\",\"id\":\"model\",\"src\":\"references/__SRC__\"__EXTRA__}]}"
+        let raw = render_spatial_panel(
+            ws, "clip-1",
+            head.replace("__SRC__", "centered.glb").replace("__EXTRA__", ""),
+            0.0, 0.0,
+        )?
+        let normalized_centered = render_spatial_panel(
+            ws, "clip-1",
+            head.replace("__SRC__", "centered.glb").replace("__EXTRA__", ",\"normalizeHeight\":2.0"),
+            0.0, 0.0,
+        )?
+        let normalized_offset = render_spatial_panel(
+            ws, "clip-1",
+            head.replace("__SRC__", "offset.glb").replace("__EXTRA__", ",\"normalizeHeight\":2.0"),
+            0.0, 0.0,
+        )?
+        assert spt_opaque(raw) > 200
+        assert spt_opaque(normalized_centered) > spt_opaque(raw) * 3
+        let raw_box = spt_bbox(raw, 96, 96)
+        let norm_box = spt_bbox(normalized_centered, 96, 96)
+        let bh = raw_box.3 - raw_box.2 + 1
+        let nh = norm_box.3 - norm_box.2 + 1
+        assert nh > bh * 3 / 2
+        // Centered and off-center source models normalize to the same world placement.
+        assert spt_max_diff(normalized_centered, normalized_offset) <= 2
+    }
+}
+
+test "spatial gltf renders embedded buffers and textures but rejects equivalent sidecars" {
+    // The model loader decodes embedded PNG textures through a trusted local FFmpeg process.
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-spatial-texture-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(std.test.TempDir.path(tmp), "studio")
+        let _ = init_workspace(root, "Spatial Textures", "claude")?
+        let ws = open_workspace(root)?
+        let gltf = smod_gltf_textured()
+        ws.write_text("items/clip-1/references/tex.gltf", gltf)?
+        let raw = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":64,\"height\":64,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,3],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":[{\"kind\":\"glb\",\"id\":\"quad\",\"src\":\"references/tex.gltf\"}]}"
+        let px = render_spatial_panel(ws, "clip-1", raw, 0.0, 0.0)?
+        assert spt_opaque(px) > 1000
+        let o = (32 * 64 + 32) * 4
+        let r = px[o]
+        let g = px[o + 1]
+        let b = px[o + 2]
+        let a = px[o + 3]
+        assert a >= 240
+        assert r.to_u64() > g.to_u64() + 80 && r.to_u64() > b.to_u64() + 80
+
+        // External buffer URI: the sidecar exists, so only the self-contained rule rejects it.
+        let quad_bin = smod_quad_binary()
+        ws.write_bytes("items/clip-1/references/mesh.bin", quad_bin)?
+        let buf_b64 = std.enc.base64_str(quad_bin.view_of(), std.enc.Base64.Standard)
+        let buf_uri = "data:application/octet-stream;base64,$buf_b64"
+        ws.write_text("items/clip-1/references/tex.gltf", gltf.replace(buf_uri, "mesh.bin"))?
+        assert smod_fails_invalid_config(ws, "clip-1", raw)
+
+        // External image URI: the tiny PNG sidecar exists, so only the self-contained rule rejects it.
+        let png_bytes = std.enc.base64_decode_vec(SMOD_PNG_RED, std.enc.Base64.Standard)?
+        ws.write_bytes("items/clip-1/references/tex.png", png_bytes)?
+        let img_uri = "data:image/png;base64,$SMOD_PNG_RED"
+        ws.write_text("items/clip-1/references/tex.gltf", gltf.replace(img_uri, "tex.png"))?
+        assert smod_fails_invalid_config(ws, "clip-1", raw)
+
+        // A viewless accessor requests zero initialization, not bytes from a short view.
+        let with_zero = gltf.replace("],\"bufferViews\":", ",{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"bufferViews\":")
+        ws.write_text("items/clip-1/references/tex.gltf", with_zero)?
+        let control = render_spatial_panel(ws, "clip-1", raw, 0.0, 0.0)?
+        assert spt_max_diff(px, control) == 0
+        ws.write_text("items/clip-1/references/tex.gltf", with_zero.replace("\"count\":3,", "\"count\":100000000,"))?
+        assert smod_fails_invalid_config(ws, "clip-1", raw)
+    }
+}
+
+test "spatial model failures reject malformed files, unknown clips, out-of-view accessors, and path escapes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Model Errors", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.write_bytes("items/clip-1/references/box.glb", smod_glb_animated())?
+        let valid = smod_glb_layer("")
+        let ok = render_spatial_panel(ws, "clip-1", valid, 0.0, 1.0)?
+        assert spt_opaque(ok) > 100
+
+        // Malformed file bytes and malformed JSON.
+        ws.write_bytes("items/clip-1/references/broken.glb", std.bytes.of_str("not a glb"))?
+        assert smod_fails_invalid_config(ws, "clip-1", smod_glb_layer("").replace("box.glb", "broken.glb"))
+        ws.write_text("items/clip-1/references/broken.gltf", "{")?
+        assert smod_fails_invalid_config(ws, "clip-1", smod_glb_layer("").replace("box.glb", "broken.gltf"))
+        assert smod_fails_not_found(ws, "clip-1", smod_glb_layer("").replace("box.glb", "missing.glb"))
+
+        // Unknown named clip on an otherwise valid animated model.
+        assert smod_fails_invalid_config(ws, "clip-1", smod_glb_layer(",\"clipName\":\"missing\""))
+
+        // A POSITION accessor cannot extend past the end of its buffer view.
+        let oversize = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12}],"buffers":[{"byteLength":12,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAA"}]}"#
+        ws.write_text("items/clip-1/references/oversize.gltf", oversize)?
+        assert smod_fails_invalid_config(ws, "clip-1", smod_glb_layer("").replace("box.glb", "oversize.gltf"))
+
+        // Item id escapes are refused before loading a model.
+        assert smod_fails_path_escape(ws, "../escape", valid)
+        let still_ok = render_spatial_panel(ws, "clip-1", valid, 0.0, 1.0)?
+        assert spt_opaque(still_ok) > 100
+    }
+}

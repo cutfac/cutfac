@@ -1,0 +1,716 @@
+namespace cutfac.core
+
+// glTF 2.0 node transforms and scene-graph traversal.
+//
+// Nodes carry either a column-major affine `matrix` or quaternion TRS
+// (`translation`, `rotation` xyzw, `scale`). Every node has at most one parent;
+// cycles, fan-out, and runaway depth are rejected before allocation-free
+// traversal. Rest-pose world bounds are computed from the selected scene before
+// any object wrapper transform.
+
+const SPN_MAX_NODES: u64 = 262_144
+const SPN_MAX_DEPTH: u64 = 4_096
+// Charge repeated raster work against the shared 512 MiB panel budget.
+// Even tiny primitives consume a draw slot; reserve room for primitive objects.
+const SPN_DRAW_STORAGE: u64 = 256
+const SPN_DRAW_WORK: u64 = 8_192
+const SPN_VERTEX_COST: u64 = 32
+const SPN_INDEX_COST: u64 = 8
+const SPN_MAX_INSTANCED_WORK: u64 = 536_870_912
+const SPN_MATRIX_EPS: f64 = 1.0e-5
+
+@derive(Copy)
+struct SpnSceneInfo {
+    min: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    max: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    has_bounds: bool = false
+}
+
+@derive(Copy)
+struct SpnUsage {
+    work: u64 = 0
+    draw_count: u64 = 0
+}
+
+// ---- Quaternion helpers ---------------------------------------------------
+
+fn spn_quat_norm_strict(q: SpQuat, what: str) -> SpQuat fails { WorkspaceError } {
+    let len = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if !std.f64.is_finite(len) || std.f64.abs(len - 1.0) > 0.001 {
+        fail spa_err("$what: expected a finite unit quaternion")
+    }
+    SpQuat { x: q.x / len, y: q.y / len, z: q.z / len, w: q.w / len }
+}
+
+fn spn_quat_norm_safe(q: SpQuat) -> SpQuat {
+    let len = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if !std.f64.is_finite(len) || len <= 1e-12 {
+        return SpQuat {}
+    }
+    SpQuat { x: q.x / len, y: q.y / len, z: q.z / len, w: q.w / len }
+}
+
+fn spn_quat_matrix(pos: SpV, q: SpQuat, scale: SpV) -> SpMatrix {
+    let x = q.x
+    let y = q.y
+    let z = q.z
+    let w = q.w
+    let xx = x * x
+    let yy = y * y
+    let zz = z * z
+    let xy = x * y
+    let xz = x * z
+    let yz = y * z
+    let wx = w * x
+    let wy = w * y
+    let wz = w * z
+    let m00 = 1.0 - 2.0 * (yy + zz)
+    let m01 = 2.0 * (xy - wz)
+    let m02 = 2.0 * (xz + wy)
+    let m10 = 2.0 * (xy + wz)
+    let m11 = 1.0 - 2.0 * (xx + zz)
+    let m12 = 2.0 * (yz - wx)
+    let m20 = 2.0 * (xz - wy)
+    let m21 = 2.0 * (yz + wx)
+    let m22 = 1.0 - 2.0 * (xx + yy)
+    SpMatrix {
+        x: SpV { x: m00 * scale.x, y: m10 * scale.x, z: m20 * scale.x }
+        y: SpV { x: m01 * scale.y, y: m11 * scale.y, z: m21 * scale.y }
+        z: SpV { x: m02 * scale.z, y: m12 * scale.z, z: m22 * scale.z }
+        t: pos
+    }
+}
+
+/// Shortest-arc spherical interpolation with a linear fallback for nearly
+/// parallel quaternions; output is always normalized.
+fn spn_slerp(a: SpQuat, b: SpQuat, t: f64) -> SpQuat {
+    let bx = b.x
+    let by = b.y
+    let bz = b.z
+    let bw = b.w
+    let mut_dot = a.x * bx + a.y * by + a.z * bz + a.w * bw
+    if mut_dot < 0.0 {
+        bx = -bx
+        by = -by
+        bz = -bz
+        bw = -bw
+        mut_dot = -mut_dot
+    }
+    if mut_dot > 0.9995 {
+        return spn_quat_norm_safe(SpQuat {
+            x: a.x + (bx - a.x) * t,
+            y: a.y + (by - a.y) * t,
+            z: a.z + (bz - a.z) * t,
+            w: a.w + (bw - a.w) * t,
+        })
+    }
+    if mut_dot > 1.0 {
+        mut_dot = 1.0
+    }
+    let theta = std.f64.acos(mut_dot)
+    let sin_theta = std.f64.sin(theta)
+    if sin_theta <= 1e-12 {
+        return spn_quat_norm_safe(SpQuat {
+            x: a.x + (bx - a.x) * t,
+            y: a.y + (by - a.y) * t,
+            z: a.z + (bz - a.z) * t,
+            w: a.w + (bw - a.w) * t,
+        })
+    }
+    let w1 = std.f64.sin((1.0 - t) * theta) / sin_theta
+    let w2 = std.f64.sin(t * theta) / sin_theta
+    spn_quat_norm_safe(SpQuat {
+        x: a.x * w1 + bx * w2,
+        y: a.y * w1 + by * w2,
+        z: a.z * w1 + bz * w2,
+        w: a.w * w1 + bw * w2,
+    })
+}
+
+// ---- Node JSON ------------------------------------------------------------
+
+fn spn_parse_vec3(v: view std.json.Value, what: str) -> SpV fails { WorkspaceError } {
+    if !v.is_array() || v.len() != 3 {
+        fail spa_err("$what must be an array of 3 numbers")
+    }
+    let .Some(xv) = v.at_view(0) else {
+        fail spa_err("$what is malformed")
+    }
+    let .Some(yv) = v.at_view(1) else {
+        fail spa_err("$what is malformed")
+    }
+    let .Some(zv) = v.at_view(2) else {
+        fail spa_err("$what is malformed")
+    }
+    sp_v(
+        spa_f64_value(xv, "${what}[0]")?,
+        spa_f64_value(yv, "${what}[1]")?,
+        spa_f64_value(zv, "${what}[2]")?,
+    )
+}
+
+fn spn_parse_quat(v: view std.json.Value, what: str) -> SpQuat fails { WorkspaceError } {
+    if !v.is_array() || v.len() != 4 {
+        fail spa_err("$what must be an array of 4 numbers")
+    }
+    let .Some(xv) = v.at_view(0) else {
+        fail spa_err("$what is malformed")
+    }
+    let .Some(yv) = v.at_view(1) else {
+        fail spa_err("$what is malformed")
+    }
+    let .Some(zv) = v.at_view(2) else {
+        fail spa_err("$what is malformed")
+    }
+    let .Some(wv) = v.at_view(3) else {
+        fail spa_err("$what is malformed")
+    }
+    SpQuat {
+        x: spa_f64_value(xv, "${what}[0]")?
+        y: spa_f64_value(yv, "${what}[1]")?
+        z: spa_f64_value(zv, "${what}[2]")?
+        w: spa_f64_value(wv, "${what}[3]")?
+    }
+}
+
+fn spn_parse_matrix(v: view std.json.Value, what: str) -> SpMatrix fails { WorkspaceError } {
+    if !v.is_array() || v.len() != 16 {
+        fail spa_err("$what must be an array of 16 numbers")
+    }
+    let vals: Vec<f64> = Vec.with_capacity<f64>(16)
+    let i: u64 = 0
+    while i < 16 {
+        let .Some(ev) = v.at_view(i) else {
+            fail spa_err("$what is malformed")
+        }
+        vals.push(spa_f64_value(ev, "${what}[$i]")?)
+        i += 1
+    }
+    if std.f64.abs(vals[3]) > SPN_MATRIX_EPS ||
+        std.f64.abs(vals[7]) > SPN_MATRIX_EPS ||
+        std.f64.abs(vals[11]) > SPN_MATRIX_EPS ||
+        std.f64.abs(vals[15] - 1.0) > SPN_MATRIX_EPS {
+        fail spa_err("$what must be an affine column-major matrix with bottom row 0,0,0,1")
+    }
+    SpMatrix {
+        x: sp_v(vals[0], vals[1], vals[2])
+        y: sp_v(vals[4], vals[5], vals[6])
+        z: sp_v(vals[8], vals[9], vals[10])
+        t: sp_v(vals[12], vals[13], vals[14])
+    }
+}
+
+fn spn_count_nodes(doc: SpDocument) -> u64 fails { WorkspaceError } {
+    if doc.root.get_view("nodes") is .Some(nodes) {
+        if !nodes.is_array() {
+            fail spa_err("glTF: nodes must be an array")
+        }
+        if nodes.len() > SPN_MAX_NODES {
+            fail spa_err("glTF: node count ${nodes.len()} exceeds the cap")
+        }
+        return nodes.len()
+    }
+    0
+}
+
+fn spn_validate_forest(
+    n: u64,
+    parent: Vec<i64>,
+    child_start: Vec<u64>,
+    child_list: Vec<u64>,
+) fails { WorkspaceError } {
+    if n == 0 {
+        return ()
+    }
+    let depth: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    while i < n {
+        depth.push(0)
+        i += 1
+    }
+    let queue: Vec<u64> = Vec.with_capacity<u64>(n)
+    let r: u64 = 0
+    while r < n {
+        if parent[r] < 0 {
+            queue.push(r)
+        }
+        r += 1
+    }
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let u = queue[cursor]
+        cursor += 1
+        let p = parent[u]
+        let d: u64 = if p < 0 {
+            0
+        } else {
+            let pu = p.to_u64()
+            if pu >= n {
+                fail spa_err("glTF: node parent index is out of range")
+            }
+            depth[pu] + 1
+        }
+        if d > SPN_MAX_DEPTH {
+            fail spa_err("glTF: node hierarchy exceeds maximum depth $SPN_MAX_DEPTH")
+        }
+        depth[u] = d
+        if u + 1 >= child_start.len() {
+            fail spa_err("glTF: node child table is malformed")
+        }
+        let cs = child_start[u]
+        let ce = child_start[u + 1]
+        let k = cs
+        while k < ce {
+            if k >= child_list.len() {
+                fail spa_err("glTF: node child table is malformed")
+            }
+            queue.push(child_list[k])
+            k += 1
+        }
+    }
+    if queue.len() != n {
+        fail spa_err("glTF: node hierarchy contains a cycle")
+    }
+    ()
+}
+
+fn spn_scene_roots(doc: SpDocument, n: u64, parent: Vec<i64>) -> Vec<u64> fails { WorkspaceError } {
+    let roots: Vec<u64> = []
+    let scene_opt = spa_opt_u64(doc.root, "scene", "glTF")?
+    let .Some(scenes) = doc.root.get_view("scenes") else {
+        if scene_opt is .Some(si) {
+            fail spa_err("glTF: scene index $si but no scenes array")
+        }
+        fail spa_err("glTF: missing scenes array")
+    }
+    if !scenes.is_array() || scenes.len() == 0 {
+        fail spa_err("glTF: scenes must be a non-empty array")
+    }
+    let selected: i64 = -1
+    if scene_opt is .Some(si) {
+        if si >= scenes.len() {
+            fail spa_err("glTF: scene index $si is out of range (scenes: ${scenes.len()})")
+        }
+        selected = si.to_i64()
+    } else if scenes.len() > 0 {
+        selected = 0
+    }
+    let stamps: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    while i < n {
+        stamps.push(0)
+        i += 1
+    }
+    let si: u64 = 0
+    while si < scenes.len() {
+        let .Some(scene) = scenes.at_view(si) else {
+            fail spa_err("glTF: scene $si is malformed")
+        }
+        if !scene.is_object() {
+            fail spa_err("glTF: scene $si must be an object")
+        }
+        spa_fields(scene, ["name", "nodes", "extras", "extensions"], "scene $si")?
+        let gen = si + 1
+        if scene.get_view("nodes") is .Some(scene_nodes) {
+            if !scene_nodes.is_array() {
+                fail spa_err("glTF: scene $si.nodes must be an array")
+            }
+            let k: u64 = 0
+            while k < scene_nodes.len() {
+                let .Some(nv) = scene_nodes.at_view(k) else {
+                    fail spa_err("glTF: scene $si.nodes is malformed")
+                }
+                let idx = spa_u64_value(nv, "glTF: scene root")?
+                if idx >= n {
+                    fail spa_err("glTF: scene root node $idx is out of range (nodes: $n)")
+                }
+                if parent[idx] >= 0 {
+                    fail spa_err("glTF: scene root node $idx is also a child node")
+                }
+                if stamps[idx] == gen {
+                    fail spa_err("glTF: scene $si lists root node $idx more than once")
+                }
+                stamps[idx] = gen
+                if selected >= 0 && si == selected.to_u64() {
+                    roots.push(idx)
+                }
+                k += 1
+            }
+        }
+        si += 1
+    }
+    roots
+}
+
+fn spn_build_order(
+    n: u64,
+    roots: Vec<u64>,
+    child_start: Vec<u64>,
+    child_list: Vec<u64>,
+) -> Vec<u64> fails { WorkspaceError } {
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let stack: Vec<u64> = Vec.with_capacity<u64>(n)
+    let ri = roots.len()
+    while ri > 0 {
+        ri -= 1
+        stack.push(roots[ri])
+    }
+    while stack.len() > 0 {
+        let u = stack.pop() ?? 0
+        order.push(u)
+        if order.len() > n {
+            fail spa_err("glTF: node hierarchy traversal exceeded node count")
+        }
+        if u + 1 >= child_start.len() {
+            fail spa_err("glTF: node child table is malformed")
+        }
+        let cs = child_start[u]
+        let ce = child_start[u + 1]
+        let k = ce
+        while k > cs {
+            k -= 1
+            stack.push(child_list[k])
+        }
+    }
+    order
+}
+
+/// Populate `anim` node tables from the selected glTF document. `anim.node_count`
+/// must already be set and its node arrays empty.
+fn spn_fill_nodes(doc: SpDocument, mut anim: SpAnimation, mesh_count: u64) fails { WorkspaceError } {
+    let n = anim.node_count
+    let neg_one: i64 = -1
+    let i: u64 = 0
+    while i < n {
+        anim.parent.push(neg_one)
+        anim.mesh_of_node.push(neg_one)
+        anim.has_matrix.push(false)
+        anim.rest_pos.push(sp_v(0.0, 0.0, 0.0))
+        anim.rest_rot.push(SpQuat {})
+        anim.rest_scale.push(sp_v(1.0, 1.0, 1.0))
+        anim.rest_local.push(SpMatrix {})
+        i += 1
+    }
+    let child_start: Vec<u64> = Vec.with_capacity<u64>(n + 1)
+    child_start.push(0)
+    let child_list: Vec<u64> = Vec.with_capacity<u64>(n)
+    if n > 0 {
+        let .Some(nodes) = doc.root.get_view("nodes") else {
+            fail spa_err("glTF: nodes is missing")
+        }
+        if !nodes.is_array() {
+            fail spa_err("glTF: nodes must be an array")
+        }
+        let ni: u64 = 0
+        while ni < n {
+            let .Some(node) = nodes.at_view(ni) else {
+                fail spa_err("glTF: node $ni is malformed")
+            }
+            if !node.is_object() {
+                fail spa_err("glTF: node $ni must be an object")
+            }
+            let label = "node $ni"
+            spa_fields(node, [
+                "mesh", "matrix", "children", "rotation", "scale", "translation",
+                "name", "extras", "extensions", "skin", "weights", "camera",
+            ], label)?
+            if node.get_view("camera").is_some() {
+                fail spa_err("$label: embedded cameras are not supported")
+            }
+            if spa_opt_u64(node, "mesh", label)? is .Some(mi) {
+                if mi >= mesh_count {
+                    fail spa_err("$label: mesh index $mi is out of range (meshes: $mesh_count)")
+                }
+                anim.mesh_of_node[ni] = mi.to_i64()
+            }
+            if node.get_view("skin") is .Some(_) {
+                fail spa_err("$label: skinning is not supported")
+            }
+            if node.get_view("weights") is .Some(_) {
+                fail spa_err("$label: morph target weights are not supported")
+            }
+            if node.get_view("matrix") is .Some(mv) {
+                if node.get_view("translation").is_some() ||
+                    node.get_view("rotation").is_some() ||
+                    node.get_view("scale").is_some() {
+                    fail spa_err("$label: matrix cannot be combined with TRS properties")
+                }
+                let m = spn_parse_matrix(mv, "$label.matrix")?
+                anim.has_matrix[ni] = true
+                anim.rest_local[ni] = m
+            } else {
+                let pos = if node.get_view("translation") is .Some(tv) {
+                    spn_parse_vec3(tv, "$label.translation")?
+                } else {
+                    sp_v(0.0, 0.0, 0.0)
+                }
+                let rot_raw = if node.get_view("rotation") is .Some(rv) {
+                    spn_parse_quat(rv, "$label.rotation")?
+                } else {
+                    SpQuat {}
+                }
+                let rot = spn_quat_norm_strict(rot_raw, "$label.rotation")?
+                let scale = if node.get_view("scale") is .Some(sv) {
+                    spn_parse_vec3(sv, "$label.scale")?
+                } else {
+                    sp_v(1.0, 1.0, 1.0)
+                }
+                anim.rest_pos[ni] = pos
+                anim.rest_rot[ni] = rot
+                anim.rest_scale[ni] = scale
+                anim.rest_local[ni] = spn_quat_matrix(pos, rot, scale)
+            }
+            if !spn_matrix_finite(anim.rest_local[ni]) {
+                fail spa_err("$label: transform is non-finite")
+            }
+            if node.get_view("children") is .Some(chv) {
+                if !chv.is_array() {
+                    fail spa_err("$label: children must be an array")
+                }
+                let cj: u64 = 0
+                while cj < chv.len() {
+                    let .Some(cv) = chv.at_view(cj) else {
+                        fail spa_err("$label: children is malformed")
+                    }
+                    let child = spa_u64_value(cv, "$label.children")?
+                    if child >= n {
+                        fail spa_err("$label: child node $child is out of range (nodes: $n)")
+                    }
+                    if child == ni {
+                        fail spa_err("$label: node cannot be its own child")
+                    }
+                    if anim.parent[child] >= 0 {
+                        fail spa_err("glTF: node $child has more than one parent (fan-out)")
+                    }
+                    anim.parent[child] = ni.to_i64()
+                    child_list.push(child)
+                    cj += 1
+                }
+            }
+            child_start.push(child_list.len())
+            ni += 1
+        }
+    }
+    spn_validate_forest(n, anim.parent, child_start, child_list)?
+    let roots = spn_scene_roots(doc, n, anim.parent)?
+    let order = spn_build_order(n, roots, child_start, child_list)?
+    anim.order = order
+    anim.slot = Vec.with_capacity<u64>(n)
+    let k: u64 = 0
+    while k < n {
+        anim.slot.push(n)
+        k += 1
+    }
+    k = 0
+    while k < anim.order.len() {
+        anim.slot[anim.order[k]] = k
+        k += 1
+    }
+    ()
+}
+
+// ---- Rest-pose bounds, normalizeHeight and instanced work -----------------
+
+fn spn_matrix_finite(m: SpMatrix) -> bool {
+    std.f64.is_finite(m.x.x) && std.f64.is_finite(m.x.y) && std.f64.is_finite(m.x.z) &&
+    std.f64.is_finite(m.y.x) && std.f64.is_finite(m.y.y) && std.f64.is_finite(m.y.z) &&
+    std.f64.is_finite(m.z.x) && std.f64.is_finite(m.z.y) && std.f64.is_finite(m.z.z) &&
+    std.f64.is_finite(m.t.x) && std.f64.is_finite(m.t.y) && std.f64.is_finite(m.t.z)
+}
+
+// First count ranges in O(selected nodes), without walking any primitives.
+// This rejects multiplicative fan-out before even the bounds pass.
+fn spn_instance_cost(anim: SpAnimation, asset: SpAsset) -> SpnUsage fails { WorkspaceError } {
+    let usage = SpnUsage {}
+    let i: u64 = 0
+    while i < anim.order.len() {
+        let mi = anim.mesh_of_node[anim.order[i]]
+        if mi >= 0 {
+            let m = mi.to_u64()
+            usage.draw_count += anim.mesh_offsets[m + 1] - anim.mesh_offsets[m]
+            if usage.draw_count > SPA_MAX_DRAWS {
+                fail spa_err("glTF: aggregate instanced draw count exceeds the cap")
+            }
+        }
+        i += 1
+    }
+    usage.work = usage.draw_count * (SPN_DRAW_STORAGE + SPN_DRAW_WORK)
+    i = 0
+    while i < anim.order.len() {
+        let mi = anim.mesh_of_node[anim.order[i]]
+        if mi >= 0 {
+            let m = mi.to_u64()
+            let j = anim.mesh_offsets[m]
+            while j < anim.mesh_offsets[m + 1] {
+                usage.work += spa_checked_mul(asset.meshes[j].vertices.len(), SPN_VERTEX_COST, "instanced vertices")?
+                usage.work += spa_checked_mul(asset.meshes[j].indices.len(), SPN_INDEX_COST, "instanced indices")?
+                if usage.work > SPN_MAX_INSTANCED_WORK {
+                    fail spa_err("glTF: aggregate instanced geometry work exceeds the cap")
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    usage
+}
+
+fn spn_measure_scene(mut anim: SpAnimation, asset: SpAsset) -> SpnSceneInfo fails { WorkspaceError } {
+    let info = SpnSceneInfo {}
+    let world = Vec.with_capacity<SpMatrix>(anim.order.len())
+    let oi: u64 = 0
+    while oi < anim.order.len() {
+        let u = anim.order[oi]
+        let local = anim.rest_local[u]
+        let p = anim.parent[u]
+        let w = if p < 0 {
+            local
+        } else {
+            sp_compose(world[anim.slot[p.to_u64()]], local)
+        }
+        if !spn_matrix_finite(w) {
+            fail spa_err("glTF: rest world transform is non-finite")
+        }
+        world.push(w)
+        let mi = anim.mesh_of_node[u]
+        if mi >= 0 {
+            let m = mi.to_u64()
+            if m + 1 >= anim.mesh_offsets.len() {
+                fail spa_err("glTF: node mesh mapping is missing")
+            }
+            let start = anim.mesh_offsets[m]
+            let end = anim.mesh_offsets[m + 1]
+            if end > asset.meshes.len() {
+                fail spa_err("glTF: node mesh range exceeds prepared primitives")
+            }
+            let j = start
+            while j < end {
+                let bmin = asset.meshes[j].bounds_min
+                let bmax = asset.meshes[j].bounds_max
+                if !std.f64.is_finite(bmin.x) ||
+                    !std.f64.is_finite(bmin.y) ||
+                    !std.f64.is_finite(bmin.z) ||
+                    !std.f64.is_finite(bmax.x) ||
+                    !std.f64.is_finite(bmax.y) ||
+                    !std.f64.is_finite(bmax.z) ||
+                    bmax.x < bmin.x ||
+                    bmax.y < bmin.y ||
+                    bmax.z < bmin.z {
+                    fail spa_err("glTF: prepared mesh bounds are invalid")
+                }
+                let xi: u64 = 0
+                while xi < 2 {
+                    let cx = if xi == 0 { bmin.x } else { bmax.x }
+                    let yi: u64 = 0
+                    while yi < 2 {
+                        let cy = if yi == 0 { bmin.y } else { bmax.y }
+                        let zi: u64 = 0
+                        while zi < 2 {
+                            let cz = if zi == 0 { bmin.z } else { bmax.z }
+                            let corner = sp_point(w, sp_v(cx, cy, cz))
+                            if !std.f64.is_finite(corner.x) ||
+                                !std.f64.is_finite(corner.y) ||
+                                !std.f64.is_finite(corner.z) {
+                                fail spa_err("glTF: transformed world bounds are non-finite")
+                            }
+                            if info.has_bounds {
+                                if corner.x < info.min.x {
+                                    info.min.x = corner.x
+                                }
+                                if corner.x > info.max.x {
+                                    info.max.x = corner.x
+                                }
+                                if corner.y < info.min.y {
+                                    info.min.y = corner.y
+                                }
+                                if corner.y > info.max.y {
+                                    info.max.y = corner.y
+                                }
+                                if corner.z < info.min.z {
+                                    info.min.z = corner.z
+                                }
+                                if corner.z > info.max.z {
+                                    info.max.z = corner.z
+                                }
+                            } else {
+                                info.min = corner
+                                info.max = corner
+                                info.has_bounds = true
+                            }
+                            zi += 1
+                        }
+                        yi += 1
+                    }
+                    xi += 1
+                }
+                j += 1
+            }
+        }
+        oi += 1
+    }
+    if info.has_bounds && (!std.f64.is_finite(info.max.x - info.min.x) ||
+        !std.f64.is_finite(info.max.y - info.min.y) ||
+        !std.f64.is_finite(info.max.z - info.min.z)) {
+        fail spa_err("glTF: world bounds span is non-finite")
+    }
+    if anim.clips.len() == 0 {
+        anim.static_world = world
+        let visible: Vec<u64> = []
+        let i: u64 = 0
+        while i < anim.order.len() {
+            let u = anim.order[i]
+            if anim.mesh_of_node[u] >= 0 {
+                visible.push(u)
+            }
+            i += 1
+        }
+        anim.order = visible
+    }
+    info
+}
+
+/// Uniform scale + translation equivalent to the web `computeAutoFitScale`,
+/// applied inside the object wrapper. `normalize_height <= 0` or non-finite
+/// disables normalization (identity).
+fn spn_fit_matrix(anim: SpAnimation, normalize_height: f64) -> SpMatrix {
+    if !anim.has_bounds ||
+        !std.f64.is_finite(normalize_height) ||
+        normalize_height <= 0.0 {
+        return SpMatrix {}
+    }
+    let bmin = anim.bounds_min
+    let bmax = anim.bounds_max
+    let ordered = std.f64.is_finite(bmin.x) &&
+        std.f64.is_finite(bmin.y) &&
+        std.f64.is_finite(bmin.z) &&
+        std.f64.is_finite(bmax.x) &&
+        std.f64.is_finite(bmax.y) &&
+        std.f64.is_finite(bmax.z) &&
+        bmax.x >= bmin.x &&
+        bmax.y >= bmin.y &&
+        bmax.z >= bmin.z
+    if !ordered {
+        return SpMatrix {}
+    }
+    let dx = bmax.x - bmin.x
+    let dy = bmax.y - bmin.y
+    let dz = bmax.z - bmin.z
+    let span = if dx > dz { dx } else { dz }
+    let mut_scale: f64 = 1.0
+    if dy > 1e-6 {
+        mut_scale = normalize_height / dy
+    } else if span > 1e-6 {
+        mut_scale = normalize_height / span
+    }
+    if !std.f64.is_finite(mut_scale) {
+        return SpMatrix {}
+    }
+    let center_x = bmin.x * 0.5 + bmax.x * 0.5
+    let center_z = bmin.z * 0.5 + bmax.z * 0.5
+    SpMatrix {
+        x: sp_v(mut_scale, 0.0, 0.0)
+        y: sp_v(0.0, mut_scale, 0.0)
+        z: sp_v(0.0, 0.0, mut_scale)
+        t: sp_v(-center_x * mut_scale, -bmin.y * mut_scale, -center_z * mut_scale)
+    }
+}

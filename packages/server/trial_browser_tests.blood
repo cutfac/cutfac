@@ -1,0 +1,832 @@
+namespace cutfac.server
+
+// Boundary tests for the server-rendered trial browser through trial_route.
+// Real host filesystem in temporary workspaces so access codes come from /dev/urandom.
+
+priv fn tbt_form(fields: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let i: u64 = 0
+    while i < fields.len() {
+        if i > 0 { out.push_byte(38) }
+        out.push_str(cutfac.core.encode_uri_component(fields[i].0.clone()))
+        out.push_byte(61)
+        out.push_str(cutfac.core.encode_uri_component(fields[i].1.clone()))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tbt_repeat(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    let i: u64 = 0
+    while i < count {
+        out.push_str(s)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tbt_fake_access(seed: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(48)
+    let i: u64 = 0
+    while i < 48 {
+        out.push_byte(digits.byte((i * 7 + seed * 11 + (i / 3)) % 16))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tbt_is_hex48(s: str) -> bool {
+    if s.len() != 48 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tbt_setup(root: str) -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    cutfac.core.init_workspace(root, "Trial Browser", "claude")?
+    cutfac.core.open_workspace(root)?
+}
+
+priv fn tbt_temp_base() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("target")?
+    std.sys.Fs.resolve("target")?
+}
+
+priv fn tbt_get(ws: cutfac.core.Workspace, target: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    trial_route(ws, "GET", target, [("Host", "127.0.0.1:5188")], "")
+}
+
+priv fn tbt_post_headers(ws: cutfac.core.Workspace, target: str, headers: Vec<(str, str)>, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    trial_route(ws, "POST", target, headers, body)
+}
+
+priv fn tbt_post(ws: cutfac.core.Workspace, target: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let headers: Vec<(str, str)> = [
+        ("Host", "127.0.0.1:5188"),
+        ("Origin", "http://127.0.0.1:5188"),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+    ]
+    trial_route(ws, "POST", target, headers, body)
+}
+
+priv fn tbt_find(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .None }
+    try { .Some(std.text.find(hay, needle)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn tbt_has(hay: str, needle: str) -> bool {
+    tbt_find(hay, needle).is_some()
+}
+
+priv fn tbt_count(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < hay.len() {
+        let found: Option<u64> = try {
+            .Some(std.text.find_from(hay, needle, pos)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        let .Some(at) = found else { break }
+        count += 1
+        pos = at + needle.len()
+    }
+    count
+}
+
+priv fn tbt_before(hay: str, first: str, second: str) -> bool {
+    let .Some(a) = tbt_find(hay, first) else { return false }
+    let .Some(b) = tbt_find(hay, second) else { return false }
+    a < b
+}
+
+priv fn tbt_ordered3(hay: str, a: str, b: str, c: str) -> bool {
+    let .Some(i) = tbt_find(hay, a) else { return false }
+    let .Some(j) = tbt_find(hay, b) else { return false }
+    let .Some(k) = tbt_find(hay, c) else { return false }
+    i < j && j < k
+}
+
+priv fn tbt_hidden(html: str, name: str) -> str {
+    let needle = "name=\"$name\" value=\""
+    let .Some(at) = tbt_find(html, needle) else { return "" }
+    let after = at + needle.len()
+    if after > html.len() { return "" }
+    let rest = html[after..html.len()].clone()
+    let .Some(end) = tbt_find(rest, "\"") else { return "" }
+    rest[0..end].clone()
+}
+
+priv fn tbt_hidden_fields_in(html: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let name_key = "type=\"hidden\" name=\""
+    let value_key = " value=\""
+    let pos: u64 = 0
+    while pos < html.len() && out.len() < 12 {
+        let found: Option<u64> = try {
+            .Some(std.text.find_from(html, name_key, pos)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        let .Some(at) = found else { break }
+        let after = at + name_key.len()
+        if after > html.len() { break }
+        let rest = html[after..html.len()]
+        let .Some(qend) = tbt_find(rest, "\"") else { break }
+        let name = rest[0..qend].clone()
+        let vstart = after + qend + 1 + value_key.len()
+        if vstart > html.len() { break }
+        let vrest = html[vstart..html.len()]
+        let .Some(vend) = tbt_find(vrest, "\"") else { break }
+        out.push((name, vrest[0..vend].clone()))
+        pos = vstart + vend + 1
+    }
+    out
+}
+
+priv fn tbt_form_slice(html: str, anchor: str, action: str) -> str {
+    let start = if anchor.is_empty() { 0 } else {
+        tbt_find(html, anchor) ?? html.len()
+    }
+    let tail = html[start..html.len()]
+    let needle = "method=\"post\" action=\"$action\""
+    let .Some(at) = tbt_find(tail, needle) else { return "" }
+    let rest = tail[at..tail.len()]
+    let .Some(end) = tbt_find(rest, "</form>") else { return "" }
+    rest[0..end].clone()
+}
+
+priv fn tbt_form_fields(html: str, anchor: str, action: str) -> Vec<(str, str)> {
+    let slice = tbt_form_slice(html, anchor, action)
+    tbt_hidden_fields_in(slice)
+}
+
+priv fn tbt_checked_radio(html: str, name: str) -> str {
+    let key = "<input type=\"radio\" name=\"$name\" value=\""
+    let pos: u64 = 0
+    while pos < html.len() {
+        let found: Option<u64> = try {
+            .Some(std.text.find_from(html, key, pos)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        let .Some(at) = found else { break }
+        let after = at + key.len()
+        if after > html.len() { break }
+        let rest = html[after..html.len()]
+        let .Some(qend) = tbt_find(rest, "\"") else { break }
+        let .Some(tag_end) = tbt_find(rest, ">") else { break }
+        if rest[qend..tag_end].contains(" checked") { return rest[0..qend].clone() }
+        pos = after
+    }
+    ""
+}
+
+priv fn tbt_code(html: str) -> str {
+    let .Some(at) = tbt_find(html, "id=\"access-code\">") else { return "" }
+    let after = at + 17
+    if after > html.len() { return "" }
+    let rest = html[after..html.len()].clone()
+    let .Some(end) = tbt_find(rest, "</code>") else { return "" }
+    rest[0..end].clone()
+}
+
+priv fn tbt_header(reply: HttpReply, name: str) -> str {
+    let i: u64 = 0
+    while i < reply.extra_headers.len() {
+        let pair = reply.extra_headers[i]
+        if pair.0 == name { return pair.1.clone() }
+        i += 1
+    }
+    ""
+}
+
+priv fn tbt_headers_ok(reply: HttpReply, html: bool) -> bool {
+    let policy = if html { "same-origin" } else { "no-referrer" }
+    let csp = tbt_header(reply, "Content-Security-Policy")
+    tbt_header(reply, "Cache-Control") == "no-store" &&
+    tbt_header(reply, "X-Content-Type-Options") == "nosniff" &&
+    tbt_header(reply, "Referrer-Policy") == policy &&
+    csp.contains("default-src 'none'") &&
+    csp.contains("style-src 'unsafe-inline'") &&
+    csp.contains("form-action 'self'") &&
+    csp.contains("base-uri 'none'") &&
+    csp.contains("frame-ancestors 'none'")
+}
+
+priv fn tbt_key_not_in_meta(reply: HttpReply, key: str) -> bool {
+    if reply.file_rel.contains(key) { return false }
+    let i: u64 = 0
+    while i < reply.extra_headers.len() {
+        let pair = reply.extra_headers[i]
+        if pair.0.contains(key) || pair.1.contains(key) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tbt_plan_body(site: str, audience: str, channel: str) -> str {
+    tbt_form([("site", site.clone()), ("audience", audience.clone()), ("channel", channel.clone())])
+}
+
+priv fn tbt_render_plan_fields(plan: str) -> Vec<(str, str)> {
+    tbt_form_fields(plan, "", "/try/submit")
+}
+
+priv fn tbt_submit_from_plan(ws: cutfac.core.Workspace, plan: str, style: str, notes: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let fields = tbt_render_plan_fields(plan)
+    fields.push(("style", style.clone()))
+    fields.push(("notes", notes.clone()))
+    tbt_post(ws, "/try/submit", tbt_form(fields))
+}
+
+priv fn tbt_plan_and_submit(ws: cutfac.core.Workspace, site: str, audience: str, channel: str, style: str, notes: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let plan = tbt_post(ws, "/try/plan", tbt_plan_body(site, audience, channel))
+    assert plan.status == 200
+    let access = tbt_hidden(plan.body, "access")
+    let submitted = tbt_submit_from_plan(ws, plan.body, style, notes)
+    assert submitted.status == 200
+    access
+}
+
+priv fn tbt_order_dirs(ws: cutfac.core.Workspace) -> Vec<str> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let entries = ws.list_dir("orders")?
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].kind == .Dir { out.push(entries[i].name.clone()) }
+        i += 1
+    }
+    out
+}
+
+priv fn tbt_only_order_dir(ws: cutfac.core.Workspace) -> str needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let dirs = tbt_order_dirs(ws)?
+    assert dirs.len() == 1
+    dirs[0].clone()
+}
+
+priv fn tbt_new_order_dir(ws: cutfac.core.Workspace, before: Vec<str>) -> str needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let now = tbt_order_dirs(ws)?
+    let i: u64 = 0
+    while i < now.len() {
+        let candidate = now[i].clone()
+        if !before.contains(candidate.clone()) { return candidate }
+        i += 1
+    }
+    ""
+}
+
+priv fn tbt_deliver(ws: cutfac.core.Workspace, dir: str, round: i64, files: Vec<str>, contents: Vec<str>, caption: str) -> () needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    ws.mkdir("orders/$dir/v$round")?
+    let i: u64 = 0
+    while i < files.len() {
+        ws.write_text("orders/$dir/v$round/${files[i]}", contents[i].clone())?
+        i += 1
+    }
+    let list = std.text.join(files, ", ")
+    ws.write_text("orders/$dir/v$round/ready.yaml", "files: [$list]\ncaption: $caption")?
+    ()
+}
+
+priv fn tbt_media(ws: cutfac.core.Workspace, target: str, access: str, round: str, name: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    tbt_post(ws, target, tbt_form([("access", access.clone()), ("round", round.clone()), ("name", name.clone())]))
+}
+
+priv fn tbt_decoded_is(html: str, mime: str, expected: str) -> bool {
+    let marker = "src=\"data:$mime;base64,"
+    let .Some(at) = tbt_find(html, marker) else { return false }
+    let after = at + marker.len()
+    if after > html.len() { return false }
+    let rest = html[after..html.len()].clone()
+    let .Some(end) = tbt_find(rest, "\"") else { return false }
+    let b64 = rest[0..end].clone()
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(bytes) = decoded else { return false }
+    let text: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(value) = text else { return false }
+    let same = value == expected
+    same
+}
+
+priv fn tbt_revise(ws: cutfac.core.Workspace, page: str, message: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let form = tbt_form_slice(page, "", "/try/revise")
+    let fields = tbt_hidden_fields_in(form)
+    if form.contains("name=\"message\"") {
+        fields.push(("message", message.clone()))
+    }
+    tbt_post(ws, "/try/revise", tbt_form(fields))
+}
+
+test "trial entry and plan forms stay script-free, ordered and preserve editable choices" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new_in(tbt_temp_base()?, "cutfac-trial-entry-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = tbt_setup(std.path.join(std.test.TempDir.path(t), "studio"))?
+
+        let plain = tbt_get(ws, "/")
+        let alias = tbt_get(ws, "/try.html")
+        assert plain.status == 200 && alias.status == 200
+        assert plain.body == alias.body
+        assert tbt_headers_ok(plain, true)
+        assert tbt_has(plain.body, "type=\"password\"") && tbt_has(plain.body, "action=\"/try/plan\"") &&
+            tbt_has(plain.body, "action=\"/try/recover\"") && !tbt_has(plain.body, "<script") &&
+            !tbt_has(plain.body, "<img") && !tbt_has(plain.body, "<iframe") &&
+            !tbt_has(plain.body, "http://") && !tbt_has(plain.body, "https://")
+        let fake = tbt_fake_access(4)
+        let sneaky: Vec<(str, str)> = [("Host", "127.0.0.1:5188"), ("Cookie", "x-request-key=$fake"), ("X-Request-Key", fake.clone())]
+        let query_get = trial_route(ws, "GET", "/?x-request-key=$fake", sneaky, "")
+        let hash_get = trial_route(ws, "GET", "/try.html#$fake", sneaky, "")
+        assert query_get.status == 200 && hash_get.status == 200 &&
+            query_get.body == plain.body && hash_get.body == plain.body &&
+            !tbt_has(query_get.body, fake) && !tbt_has(hash_get.body, fake)
+        assert tbt_get(ws, "/try/submit").status == 404 && tbt_get(ws, "/try/status").status == 404 &&
+            tbt_get(ws, "/try/recover").status == 404
+
+        let not_https = tbt_post(ws, "/try/plan", tbt_plan_body("http://example.org", "", "Instagram"))
+        assert not_https.status == 400 &&
+            tbt_has(not_https.body, "로그인 정보나 물음표 뒤의 옵션이 없는 공개 HTTPS 주소를 입력해 주세요.") &&
+            !tbt_has(not_https.body, "type=\"hidden\" name=\"access\"")
+        let raw_site = "\"><script>alert(6)</script>"
+        let bad_site = tbt_post(ws, "/try/plan", tbt_plan_body(raw_site, "", "Instagram"))
+        assert bad_site.status == 400 && tbt_has(bad_site.body, "&quot;&gt;&lt;script&gt;alert(6)&lt;/script&gt;") &&
+            !tbt_has(bad_site.body, "<script") && !tbt_has(bad_site.body, "type=\"hidden\" name=\"access\"")
+        let long_aud = tbt_post(ws, "/try/plan", tbt_plan_body("example.org", tbt_repeat("가", 121), "Instagram"))
+        assert long_aud.status == 400 && tbt_has(long_aud.body, "주 고객은 120자 이내로 입력해 주세요.")
+        let bad_channel = tbt_post(ws, "/try/plan", tbt_plan_body("example.org", "", "Fax"))
+        assert bad_channel.status == 400 && tbt_has(bad_channel.body, "게시할 채널을 다시 선택해 주세요.")
+
+        let raw_audience = "  <<script>alert(1)</script> & \"q\" 's'  "
+        let plan = tbt_post(ws, "/try/plan", tbt_plan_body("example.org/shop", raw_audience, "TikTok"))
+        assert plan.status == 200
+        assert tbt_has(plan.body, "https://example.org/shop · TikTok") &&
+            tbt_ordered3(plan.body, "https://www.youtube.com/watch?v=P72wjbUuh9M", "https://www.youtube.com/watch?v=DGPs3MlFJwU", "https://www.youtube.com/watch?v=Byx-XAsonxs") &&
+            tbt_ordered3(plan.body, "전후 비교", "3초 퀴즈", "도구 추천") &&
+            tbt_has(plan.body, "결과를 먼저 보여주고 같은 장면에서 무엇이 달라졌는지 비교해요.") &&
+            tbt_has(plan.body, "답을 잠깐 숨겨서 보는 사람이 먼저 선택할 시간을 줘요.") &&
+            tbt_has(plan.body, "도구 이름보다 언제 꺼내 쓰는지를 먼저 보여줘요.") &&
+            tbt_has(plan.body, "포스터 리디자인 사례 보기") && tbt_has(plan.body, "체스 퍼즐 사례 보기") &&
+            tbt_has(plan.body, "자주 쓰는 웹사이트 사례 보기") &&
+            tbt_has(plan.body, "target=\"_blank\" rel=\"noreferrer noopener\"") &&
+            !tbt_has(plan.body, "<script") &&
+            tbt_has(plan.body, "&lt;&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;q&quot; &#39;s&#39;")
+        let access = tbt_hidden(plan.body, "access")
+        assert tbt_is_hex48(access)
+        let rendered_ok = tbt_hidden(plan.body, "product") == "https://example.org/shop" &&
+            tbt_hidden(plan.body, "audience") == "&lt;&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;q&quot; &#39;s&#39;" &&
+            tbt_hidden(plan.body, "channel") == "TikTok" && tbt_checked_radio(plan.body, "style") == "전후 비교"
+        assert rendered_ok
+
+        let edit = tbt_post(ws, "/try/edit", tbt_form([
+            ("access", access.clone()), ("product", "https://example.org/shop"), ("audience", "Chess beginners"),
+            ("channel", "TikTok"), ("style", "3초 퀴즈"), ("notes", "Keep the hook short"),
+        ]))
+        assert edit.status == 200 && tbt_hidden(edit.body, "access") == access &&
+            tbt_hidden(edit.body, "style") == "3초 퀴즈" && tbt_hidden(edit.body, "notes") == "Keep the hook short" &&
+            tbt_has(edit.body, "value=\"https://example.org/shop\"") && tbt_checked_radio(edit.body, "channel") == "TikTok"
+        let replan = tbt_post(ws, "/try/plan", tbt_form([
+            ("access", tbt_hidden(edit.body, "access")), ("site", "https://example.org/shop"),
+            ("audience", "Chess beginners"), ("channel", "TikTok"),
+            ("style", tbt_hidden(edit.body, "style")), ("notes", tbt_hidden(edit.body, "notes")),
+        ]))
+        assert replan.status == 200 && tbt_hidden(replan.body, "access") == access &&
+            tbt_checked_radio(replan.body, "style") == "3초 퀴즈" && tbt_has(replan.body, ">Keep the hook short</textarea>")
+        let bad_replan = tbt_post(ws, "/try/plan", tbt_form([
+            ("access", access.clone()), ("site", "http://bad.example"), ("audience", "Chess beginners"),
+            ("channel", "TikTok"), ("style", "3초 퀴즈"), ("notes", "Keep the hook short"),
+        ]))
+        assert bad_replan.status == 400 && tbt_hidden(bad_replan.body, "access") == access &&
+            tbt_hidden(bad_replan.body, "style") == "3초 퀴즈" && tbt_hidden(bad_replan.body, "notes") == "Keep the hook short"
+        let plan2 = tbt_post(ws, "/try/plan", tbt_plan_body("example.org/other", "", "Instagram"))
+        let access2 = tbt_hidden(plan2.body, "access")
+        assert plan2.status == 200 && tbt_is_hex48(access2) && access2 != access
+    }
+}
+
+test "trial submission keeps the code private, refreshes pending status and offers existing status on conflict" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new_in(tbt_temp_base()?, "cutfac-trial-submit-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = tbt_setup(std.path.join(std.test.TempDir.path(t), "studio"))?
+        let plan = tbt_post(ws, "/try/plan", tbt_plan_body("example.org/demo", "Small shops", "Instagram"))
+        assert plan.status == 200
+        let access = tbt_hidden(plan.body, "access")
+        assert tbt_is_hex48(access)
+        let notes = "\"><svg/onload=alert(3)>"
+        let submitted = tbt_submit_from_plan(ws, plan.body, "3초 퀴즈", notes)
+        assert submitted.status == 200 && tbt_headers_ok(submitted, true)
+        assert tbt_has(submitted.body, "제작 요청을 받았어요") && tbt_has(submitted.body, "https://example.org/demo") &&
+            tbt_has(submitted.body, "Instagram · 3초 퀴즈") && tbt_has(submitted.body, "<details class=\"save\" open>") &&
+            tbt_has(submitted.body, "action=\"/try/status\"") && tbt_has(submitted.body, "새로고침") &&
+            !tbt_has(submitted.body, "action=\"/try/revise\"") && !tbt_has(submitted.body, "<script")
+        let shown = tbt_code(submitted.body) == access
+        assert shown && tbt_key_not_in_meta(submitted, access)
+
+        let refreshed = tbt_post(ws, "/try/status", tbt_form([("access", access.clone())]))
+        assert refreshed.status == 200 && tbt_has(refreshed.body, "제작 요청을 받았어요")
+        let refreshed_code = tbt_code(refreshed.body) == access
+        assert refreshed_code
+        let unsafe: Vec<(str, str)> = [
+            ("Host", "127.0.0.1:5188"), ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Cookie", "access=$access"), ("X-Request-Key", access.clone()),
+        ]
+        let via_header = tbt_post_headers(ws, "/try/status", unsafe, "")
+        let via_query = tbt_post(ws, "/try/status?access=$access", "")
+        assert via_header.status == 400 && via_query.status == 400 &&
+            !tbt_has(via_header.body, access) && !tbt_has(via_query.body, access) &&
+            tbt_key_not_in_meta(via_header, access) && tbt_key_not_in_meta(via_query, access)
+
+        let submit_fields = tbt_render_plan_fields(plan.body)
+        submit_fields.push(("style", "3초 퀴즈"))
+        submit_fields.push(("notes", notes.clone()))
+        let retry = tbt_post(ws, "/try/submit", tbt_form(submit_fields))
+        assert retry.status == 200
+        let same_retry = tbt_code(retry.body) == access
+        assert same_retry
+        let conflict_fields = tbt_render_plan_fields(plan.body)
+        conflict_fields.push(("style", "도구 추천"))
+        conflict_fields.push(("notes", notes))
+        let conflict = tbt_post(ws, "/try/submit", tbt_form(conflict_fields))
+        assert conflict.status == 409 && tbt_headers_ok(conflict, true) &&
+            tbt_has(conflict.body, "이미 다른 요청으로 접수된 전용 코드예요") &&
+            tbt_has(conflict.body, "https://example.org/demo") && tbt_has(conflict.body, "Instagram · 3초 퀴즈") &&
+            tbt_has(conflict.body, "action=\"/try/status\"")
+        let conflict_code = tbt_code(conflict.body) == access
+        assert conflict_code
+
+        let missing = tbt_post(ws, "/try/submit", tbt_form([
+            ("product", "https://example.org/demo"), ("audience", "Small shops"), ("channel", "Instagram"), ("style", "3초 퀴즈"), ("notes", "x"),
+        ]))
+        assert missing.status == 400 && !tbt_has(missing.body, "type=\"hidden\" name=\"access\"")
+        let invalid_key = "not-a-valid-code"
+        let bad_access = tbt_post(ws, "/try/status", tbt_form([("access", invalid_key.clone())]))
+        assert bad_access.status == 400 && !tbt_has(bad_access.body, invalid_key)
+        let wrong_type = tbt_post_headers(ws, "/try/status", [("Host", "127.0.0.1:5188"), ("Content-Type", "application/json")], tbt_form([("access", access.clone())]))
+        assert wrong_type.status == 400 && !tbt_has(wrong_type.body, access)
+        let notes_error = tbt_submit_from_plan(ws, plan.body, "3초 퀴즈", tbt_repeat("a", 601))
+        assert notes_error.status == 400 && tbt_has(notes_error.body, "제작 요청 사항은 600자 이내로 입력해 주세요.") &&
+            tbt_checked_radio(notes_error.body, "style") == "3초 퀴즈" &&
+            tbt_hidden(notes_error.body, "access") == access && tbt_hidden(notes_error.body, "product") == "https://example.org/demo"
+    }
+}
+
+test "trial deliveries gate files and preview authorized media as data HTML while downloads stay attachments" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new_in(tbt_temp_base()?, "cutfac-trial-delivery-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = tbt_setup(std.path.join(std.test.TempDir.path(t), "studio"))?
+        let access = tbt_plan_and_submit(ws, "example.org/delivery", "Small shops", "Instagram", "전후 비교", "Show the change")
+        let dir = tbt_only_order_dir(ws)?
+
+        ws.mkdir("orders/$dir/v1")?
+        ws.write_text("orders/$dir/v1/draft.jpg", "draft")?
+        let draft_status = tbt_post(ws, "/try/status", tbt_form([("access", access.clone())]))
+        assert !tbt_has(draft_status.body, "완성본 v1") && tbt_has(draft_status.body, "제작팀 검수가 끝나면 이 페이지에 파일과 캡션이 표시돼요")
+        let draft_preview = tbt_media(ws, "/try/preview", access, "1", "draft.jpg")
+        assert draft_preview.status == 404 && draft_preview.body.is_empty() && draft_preview.file_rel.is_empty()
+
+        let png = "${tbt_repeat("a", 80)}.png"
+        ws.write_text("orders/$dir/v1/ready.yaml", "files: [final.jpg, clip.mp4, $png, big.jpg]\ncaption: <img src=x onerror=alert(5)> & caption")?
+        let manifest_only = tbt_post(ws, "/try/status", tbt_form([("access", access.clone())]))
+        assert !tbt_has(manifest_only.body, "완성본 v1")
+        ws.write_text("orders/$dir/v1/final.jpg", "jpg-bytes")?
+        ws.write_text("orders/$dir/v1/clip.mp4", "mp4-bytes")?
+        ws.write_text("orders/$dir/v1/$png", "png-bytes")?
+        let big = std.bytes.Bytes.with_capacity(8388609)
+        let n: u64 = 0
+        while n < 8388609 {
+            big.push_byte(65)
+            n += 1
+        }
+        ws.write_bytes("orders/$dir/v1/big.jpg", std.bytes.Bytes.into_vec(move big))?
+        ws.write_text("orders/$dir/v1/internal.jpg", "operator-only")?
+
+        let ready = tbt_post(ws, "/try/status", tbt_form([("access", access.clone())]))
+        assert ready.status == 200 && tbt_headers_ok(ready, true) &&
+            tbt_has(ready.body, "콘텐츠가 준비됐어요") && tbt_has(ready.body, "완성본 v1") &&
+            tbt_has(ready.body, "action=\"/try/preview\" target=\"_blank\"") && tbt_has(ready.body, "action=\"/try/download\"") &&
+            tbt_has(ready.body, "action=\"/try/revise\"") && tbt_has(ready.body, "주간 콘텐츠 유료 제작 문의") &&
+            tbt_has(ready.body, "rel=\"noreferrer noopener\"") && !tbt_has(ready.body, "<details class=\"save\" open>") &&
+            tbt_has(ready.body, "&lt;img src=x onerror=alert(5)&gt; &amp; caption") && !tbt_has(ready.body, "<img src=x") &&
+            tbt_ordered3(ready.body, "class=\"name\">final.jpg", "class=\"name\">clip.mp4", "class=\"name\">$png")
+        let ready_code = tbt_code(ready.body) == access
+        assert ready_code
+
+        let pv_jpg_fields = tbt_form_fields(ready.body, "class=\"name\">final.jpg", "/try/preview")
+        assert pv_jpg_fields.len() > 0
+        let pv_jpg = tbt_post(ws, "/try/preview", tbt_form(pv_jpg_fields))
+        assert pv_jpg.status == 200 && std.text.contains(pv_jpg.content_type, "text/html") && tbt_headers_ok(pv_jpg, true)
+        let jpg_ok = tbt_header(pv_jpg, "Content-Security-Policy").contains("img-src data:") &&
+            tbt_has(pv_jpg.body, "<img src=\"data:image/jpeg;base64,") &&
+            tbt_decoded_is(pv_jpg.body, "image/jpeg", "jpg-bytes") &&
+            tbt_has(pv_jpg.body, "action=\"/try/download\"") && tbt_hidden(pv_jpg.body, "name") == "final.jpg" &&
+            !tbt_has(pv_jpg.body, "orders/") && !tbt_has(pv_jpg.body, dir) && !tbt_has(pv_jpg.body, "<script")
+        assert jpg_ok
+        let pv_mp4_fields = tbt_form_fields(ready.body, "class=\"name\">clip.mp4", "/try/preview")
+        assert pv_mp4_fields.len() > 0
+        let pv_mp4 = tbt_post(ws, "/try/preview", tbt_form(pv_mp4_fields))
+        let mp4_ok = pv_mp4.status == 200 && std.text.contains(pv_mp4.content_type, "text/html") &&
+            tbt_header(pv_mp4, "Content-Security-Policy").contains("media-src data:") &&
+            tbt_has(pv_mp4.body, "<video controls playsinline muted") && tbt_has(pv_mp4.body, "src=\"data:video/mp4;base64,") &&
+            tbt_decoded_is(pv_mp4.body, "video/mp4", "mp4-bytes") &&
+            tbt_has(pv_mp4.body, "영상이 바로 재생되지 않으면 아래에서 저장한 뒤 재생해 주세요.") &&
+            tbt_has(pv_mp4.body, "action=\"/try/download\"") && !tbt_has(pv_mp4.body, "orders/") && !tbt_has(pv_mp4.body, dir)
+        assert mp4_ok
+        let pv_png_fields = tbt_form_fields(ready.body, "class=\"name\">$png", "/try/preview")
+        let pv_png = tbt_post(ws, "/try/preview", tbt_form(pv_png_fields))
+        assert pv_png.status == 200 && tbt_has(pv_png.body, "src=\"data:image/png;base64,") &&
+            tbt_decoded_is(pv_png.body, "image/png", "png-bytes")
+        let png_fields = tbt_form_fields(pv_png.body, "", "/try/download")
+        let png_dl = tbt_post(ws, "/try/download", tbt_form(png_fields))
+        assert png_dl.status == 200 && png_dl.file_rel == "orders/$dir/v1/$png" &&
+            tbt_key_not_in_meta(pv_png, access) && tbt_key_not_in_meta(png_dl, access) &&
+            tbt_header(png_dl, "Content-Disposition") == "attachment; filename=\"$png\""
+        let pv_big_fields = tbt_form_fields(ready.body, "class=\"name\">big.jpg", "/try/preview")
+        let pv_big = tbt_post(ws, "/try/preview", tbt_form(pv_big_fields))
+        assert pv_big.status == 200 && tbt_has(pv_big.body, "파일을 바로 열 수 없어요") &&
+            !tbt_has(pv_big.body, "data:image/jpeg;base64,") && tbt_has(pv_big.body, "action=\"/try/download\"") &&
+            tbt_hidden(pv_big.body, "name") == "big.jpg"
+
+        let dl_fields = tbt_form_fields(ready.body, "class=\"name\">final.jpg", "/try/download")
+        assert dl_fields.len() > 0
+        let dl = tbt_post(ws, "/try/download", tbt_form(dl_fields))
+        assert dl.status == 200 && tbt_headers_ok(dl, false) && dl.content_type == "application/octet-stream" &&
+            dl.file_rel == "orders/$dir/v1/final.jpg" &&
+            tbt_header(dl, "Content-Disposition") == "attachment; filename=\"final.jpg\"" && dl.body.is_empty()
+        let dl_mp4_fields = tbt_form_fields(ready.body, "class=\"name\">clip.mp4", "/try/download")
+        let dl_mp4 = tbt_post(ws, "/try/download", tbt_form(dl_mp4_fields))
+        assert dl_mp4.status == 200 && tbt_header(dl_mp4, "Content-Disposition") == "attachment; filename=\"clip.mp4\""
+        let big_dl_fields = tbt_form_fields(pv_big.body, "", "/try/download")
+        assert big_dl_fields.len() > 0
+        let big_dl = tbt_post(ws, "/try/download", tbt_form(big_dl_fields))
+        assert big_dl.status == 200 && big_dl.file_rel == "orders/$dir/v1/big.jpg"
+
+        let internal_pv = tbt_media(ws, "/try/preview", access, "1", "internal.jpg")
+        let internal_dl = tbt_media(ws, "/try/download", access, "1", "internal.jpg")
+        let bad_asset = tbt_media(ws, "/try/preview", access, "1", "request.yaml")
+        let traversal = tbt_media(ws, "/try/download", access, "1", "../request.yaml")
+        let bad_round = tbt_media(ws, "/try/preview", access, "abc", "final.jpg")
+        assert internal_pv.status == 404 && internal_pv.body.is_empty() && internal_pv.file_rel.is_empty()
+        assert internal_dl.status == 404 && internal_dl.body.is_empty()
+        assert bad_asset.status == 400 && bad_asset.body.is_empty()
+        assert traversal.status == 400 && traversal.body.is_empty()
+        assert bad_round.status == 400 && bad_round.body.is_empty()
+    }
+}
+
+test "trial revisions normalize newlines, preserve overlong drafts and order history and deliveries" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new_in(tbt_temp_base()?, "cutfac-trial-revise-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = tbt_setup(std.path.join(std.test.TempDir.path(t), "studio"))?
+        let access = tbt_plan_and_submit(ws, "example.org/rounds", "Small shops", "Instagram", "전후 비교", "Opening")
+        let dir = tbt_only_order_dir(ws)?
+        tbt_deliver(ws, dir, 1, ["one.jpg"], ["one-bytes"], "First caption")?
+
+        let ready = tbt_post(ws, "/try/status", tbt_form([("access", access.clone())]))
+        assert ready.status == 200 && tbt_has(ready.body, "콘텐츠가 준비됐어요") &&
+            tbt_has(ready.body, "action=\"/try/revise\"") && tbt_hidden(ready.body, "round") == "1" &&
+            tbt_has(ready.body, "주간 콘텐츠 유료 제작 문의")
+        let empty_rev = tbt_revise(ws, ready.body, " \r\n ")
+        assert empty_rev.status == 400 && tbt_has(empty_rev.body, "수정할 내용을 입력해 주세요.") &&
+            tbt_has(empty_rev.body, "완성본 v1") && !tbt_has(empty_rev.body, "수정 요청 기록")
+
+        let a600 = tbt_repeat("a", 600)
+        let overlong = "${a600}\r\n\"><script>alert(4)</script>"
+        let overlong_rev = tbt_revise(ws, ready.body, overlong)
+        let draft_escaped = "${a600}\n&quot;&gt;&lt;script&gt;alert(4)&lt;/script&gt;"
+        assert overlong_rev.status == 400 && tbt_has(overlong_rev.body, "수정 요청은 600자 이내로 입력해 주세요.") &&
+            tbt_has(overlong_rev.body, "<textarea") && tbt_has(overlong_rev.body, draft_escaped) &&
+            !tbt_has(overlong_rev.body, "<script") && !tbt_has(overlong_rev.body, "수정 요청 기록")
+
+        let a299 = tbt_repeat("a", 299)
+        let b300 = tbt_repeat("b", 300)
+        let crlf_message = "${a299}\r\n${b300}"
+        let revised = tbt_revise(ws, ready.body, crlf_message)
+        assert revised.status == 200 && tbt_headers_ok(revised, true) && tbt_key_not_in_meta(revised, access) &&
+            tbt_has(revised.body, "수정 요청을 받았어요") && tbt_has(revised.body, "수정 요청 기록") &&
+            tbt_has(revised.body, "v1 수정 요청") && tbt_has(revised.body, "v2 완성본을 준비하고 있어요") &&
+            tbt_has(revised.body, a299) && tbt_has(revised.body, b300) &&
+            !tbt_has(revised.body, "\r") && !tbt_has(revised.body, "action=\"/try/revise\"") &&
+            tbt_has(revised.body, "<details class=\"save\" open>")
+        let revised_code = tbt_code(revised.body) == access
+        assert revised_code
+        let duplicate = tbt_revise(ws, ready.body, crlf_message)
+        assert duplicate.status == 409 &&
+            tbt_has(duplicate.body, "수정 요청을 확인하지 못했어요. 새로고침 후 다시 확인해 주세요.") &&
+            tbt_count(duplicate.body, "v1 수정 요청") == 1 && tbt_count(duplicate.body, "수정 요청 기록") == 1
+
+        tbt_deliver(ws, dir, 2, ["second.mp4"], ["second-bytes"], "Second caption")?
+        let after2 = tbt_post(ws, "/try/status", tbt_form([("access", access.clone())]))
+        assert after2.status == 200 && tbt_has(after2.body, "콘텐츠가 준비됐어요") &&
+            tbt_before(after2.body, "완성본 v2", "완성본 v1") && tbt_before(after2.body, "v1 수정 요청", "완성본 v2") &&
+            tbt_hidden(after2.body, "round") == "2" && tbt_has(after2.body, "action=\"/try/revise\"")
+        let pv2 = tbt_media(ws, "/try/preview", access, "2", "second.mp4")
+        assert pv2.status == 200 && tbt_decoded_is(pv2.body, "video/mp4", "second-bytes") &&
+            tbt_has(pv2.body, "action=\"/try/download\"") && !tbt_has(pv2.body, "orders/")
+        let dl1 = tbt_media(ws, "/try/download", access, "1", "one.jpg")
+        assert dl1.status == 200 && dl1.file_rel == "orders/$dir/v1/one.jpg"
+
+        let rev2 = tbt_revise(ws, after2.body, "Subtitles & <b>ending</b>")
+        assert rev2.status == 200 && tbt_has(rev2.body, "수정 요청을 받았어요") &&
+            tbt_has(rev2.body, "v3 완성본을 준비하고 있어요") && tbt_before(rev2.body, "v1 수정 요청", "v2 수정 요청") &&
+            tbt_has(rev2.body, "Subtitles &amp; &lt;b&gt;ending&lt;/b&gt;") && !tbt_has(rev2.body, "<b>ending</b>") &&
+            !tbt_has(rev2.body, "action=\"/try/revise\"")
+        let stale = tbt_revise(ws, ready.body, "Stale attempt")
+        assert stale.status == 409 &&
+            tbt_has(stale.body, "수정 요청을 확인하지 못했어요. 새로고침 후 다시 확인해 주세요.") &&
+            !tbt_has(stale.body, "Stale attempt") && tbt_count(stale.body, "v1 수정 요청") == 1 &&
+            tbt_count(stale.body, "v2 수정 요청") == 1
+        let refreshed = tbt_post(ws, "/try/status", tbt_form([("access", access.clone())]))
+        assert refreshed.status == 200 && tbt_has(refreshed.body, "수정 요청을 받았어요") &&
+            tbt_has(refreshed.body, "v1 수정 요청") && tbt_has(refreshed.body, "v2 수정 요청") &&
+            tbt_has(refreshed.body, "수정 요청 기록")
+        let refreshed_code = tbt_code(refreshed.body) == access
+        assert refreshed_code
+    }
+}
+
+test "trial storage retries keep the access and accepted read failures expose the save-code affordance" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new_in(tbt_temp_base()?, "cutfac-trial-retry-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.test.TempDir.path(t).clone()
+
+        let ws_a = tbt_setup(std.path.join(root, "accepted"))?
+        let plan_a = tbt_post(ws_a, "/try/plan", tbt_plan_body("example.org/accepted", "", "Instagram"))
+        let access_a = tbt_hidden(plan_a.body, "access")
+        assert tbt_submit_from_plan(ws_a, plan_a.body, "전후 비교", "").status == 200
+        let dir_a = tbt_only_order_dir(ws_a)?
+        ws_a.write_text("orders/$dir_a/v1/ready.yaml", "files: [bad.txt]\ncaption: Not valid")?
+        let retry_fields = tbt_render_plan_fields(plan_a.body)
+        retry_fields.push(("style", "전후 비교"))
+        retry_fields.push(("notes", ""))
+        let accepted_fail = tbt_post(ws_a, "/try/submit", tbt_form(retry_fields))
+        assert accepted_fail.status == 500 && tbt_headers_ok(accepted_fail, true) &&
+            tbt_has(accepted_fail.body, "접수는 됐지만 결과를 불러오지 못했어요") &&
+            tbt_has(accepted_fail.body, "전용 코드를 먼저 저장해 두세요.") &&
+            tbt_has(accepted_fail.body, "action=\"/try/status\"")
+        let accepted_code = tbt_code(accepted_fail.body) == access_a
+        let accepted_hidden = tbt_hidden(accepted_fail.body, "access") == access_a
+        assert accepted_code && accepted_hidden
+        ws_a.remove_file("orders/$dir_a/v1/ready.yaml")?
+        let status_fields = tbt_form_fields(accepted_fail.body, "", "/try/status")
+        let retried_status = tbt_post(ws_a, "/try/status", tbt_form(status_fields))
+        assert retried_status.status == 200 && tbt_has(retried_status.body, "https://example.org/accepted")
+        let retried_code = tbt_code(retried_status.body) == access_a
+        assert retried_code
+
+        let ws_b = tbt_setup(std.path.join(root, "blocked"))?
+        let plan_b = tbt_post(ws_b, "/try/plan", tbt_plan_body("example.org/blocked", "", "Instagram"))
+        let access_b = tbt_hidden(plan_b.body, "access")
+        assert plan_b.status == 200 && tbt_is_hex48(access_b)
+        let blocked_fields = tbt_render_plan_fields(plan_b.body)
+        blocked_fields.push(("style", "전후 비교"))
+        blocked_fields.push(("notes", "Still here"))
+        let blocked_body = tbt_form(blocked_fields)
+        ws_b.write_text("orders", "blocker")?
+        let failed = tbt_post(ws_b, "/try/submit", blocked_body)
+        assert failed.status == 500 && tbt_headers_ok(failed, true) &&
+            tbt_has(failed.body, "접수 여부를 확인하지 못했어요. 같은 화면에서 다시 시도해 주세요.") &&
+            tbt_hidden(failed.body, "access") == access_b &&
+            tbt_hidden(failed.body, "product") == "https://example.org/blocked" &&
+            tbt_has(failed.body, ">Still here</textarea>") && tbt_checked_radio(failed.body, "style") == "전후 비교" &&
+            tbt_has(failed.body, "action=\"/try/submit\"")
+        ws_b.remove_file("orders")?
+        let retry_form = tbt_form_slice(failed.body, "", "/try/submit")
+        let fields = tbt_hidden_fields_in(retry_form)
+        fields.push(("style", tbt_checked_radio(retry_form, "style")))
+        let notes_control = "name=\"notes\""
+        let notes_at = tbt_find(retry_form, notes_control) ?? retry_form.len()
+        let textarea = retry_form[notes_at..retry_form.len()]
+        let start = (tbt_find(textarea, ">") ?? 0) + 1
+        let end = tbt_find(textarea, "</textarea>") ?? 0
+        assert start < end && textarea[start..end] == "Still here"
+        fields.push(("notes", textarea[start..end].clone()))
+        let retried = tbt_post(ws_b, "/try/submit", tbt_form(fields))
+        assert retried.status == 200 && tbt_has(retried.body, "제작 요청을 받았어요") &&
+            tbt_key_not_in_meta(retried, access_b)
+        let retried_ok = tbt_code(retried.body) == access_b
+        assert retried_ok
+    }
+}
+
+test "trial recovery accepts pasted fragments and raw codes while two visitors stay isolated" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new_in(tbt_temp_base()?, "cutfac-trial-isolation-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = tbt_setup(std.path.join(std.test.TempDir.path(t), "studio"))?
+        let access1 = tbt_plan_and_submit(ws, "example.org/one", "Audience one", "Instagram", "전후 비교", "Note one")
+        let dir1 = tbt_only_order_dir(ws)?
+        let before = tbt_order_dirs(ws)?
+        let access2 = tbt_plan_and_submit(ws, "example.org/two", "Audience two", "TikTok", "도구 추천", "Note two")
+        let dir2 = tbt_new_order_dir(ws, before)?
+        assert !dir2.is_empty() && dir1 != dir2
+        tbt_deliver(ws, dir1, 1, ["one.jpg"], ["one-bytes"], "Caption one")?
+        tbt_deliver(ws, dir2, 1, ["two.mp4"], ["two-bytes"], "Caption two")?
+
+        let st1 = tbt_post(ws, "/try/status", tbt_form([("access", access1.clone())]))
+        assert st1.status == 200 && tbt_headers_ok(st1, true) &&
+            tbt_has(st1.body, "https://example.org/one") && tbt_has(st1.body, "one.jpg") &&
+            tbt_has(st1.body, "Caption one") && !tbt_has(st1.body, "https://example.org/two") &&
+            !tbt_has(st1.body, "two.mp4") && !tbt_has(st1.body, "Caption two") &&
+            !tbt_has(st1.body, access2) && !tbt_has(st1.body, dir2)
+        let st2 = tbt_post(ws, "/try/status", tbt_form([("access", access2.clone())]))
+        assert st2.status == 200 && tbt_has(st2.body, "https://example.org/two") && tbt_has(st2.body, "two.mp4") &&
+            tbt_has(st2.body, "Caption two") && !tbt_has(st2.body, "https://example.org/one") &&
+            !tbt_has(st2.body, "one.jpg") && !tbt_has(st2.body, "Caption one") &&
+            !tbt_has(st2.body, access1) && !tbt_has(st2.body, dir1)
+
+        let cross_ab = tbt_media(ws, "/try/preview", access1, "1", "two.mp4")
+        let cross_ba = tbt_media(ws, "/try/preview", access2, "1", "one.jpg")
+        let cross_dl = tbt_media(ws, "/try/download", access1, "1", "two.mp4")
+        assert cross_ab.status == 404 && cross_ab.body.is_empty() && cross_ab.file_rel.is_empty() &&
+            !tbt_has(cross_ab.body, "data:video/mp4")
+        assert cross_ba.status == 404 && cross_ba.body.is_empty()
+        assert cross_dl.status == 404 && cross_dl.body.is_empty()
+        let own_pv1 = tbt_media(ws, "/try/preview", access1, "1", "one.jpg")
+        let own_pv2 = tbt_media(ws, "/try/preview", access2, "1", "two.mp4")
+        assert own_pv1.status == 200 && tbt_decoded_is(own_pv1.body, "image/jpeg", "one-bytes") &&
+            !tbt_has(own_pv1.body, "two-bytes") && !tbt_has(own_pv1.body, dir2)
+        assert own_pv2.status == 200 && tbt_decoded_is(own_pv2.body, "video/mp4", "two-bytes") &&
+            !tbt_has(own_pv2.body, "one-bytes") && !tbt_has(own_pv2.body, dir1)
+        let own_dl1 = tbt_media(ws, "/try/download", access1, "1", "one.jpg")
+        let own_dl2 = tbt_media(ws, "/try/download", access2, "1", "two.mp4")
+        assert own_dl1.status == 200 && own_dl1.file_rel == "orders/$dir1/v1/one.jpg"
+        assert own_dl2.status == 200 && own_dl2.file_rel == "orders/$dir2/v1/two.mp4"
+
+        let raw_code = tbt_post(ws, "/try/recover", tbt_form([("access", access1.clone())]))
+        assert raw_code.status == 200 && tbt_has(raw_code.body, "one.jpg") && tbt_has(raw_code.body, "Caption one") &&
+            !tbt_has(raw_code.body, access2) && !tbt_has(raw_code.body, "Caption two") &&
+            !tbt_has(raw_code.body, "https://example.org/two")
+        let raw_ok = tbt_code(raw_code.body) == access1
+        assert raw_ok
+        let from_fragment = tbt_post(ws, "/try/recover", tbt_form([("access", "#$access1")]))
+        let from_link = tbt_post(ws, "/try/recover", tbt_form([("access", "https://trial.example/try.html#$access1")]))
+        assert from_fragment.status == 200 && from_link.status == 200 &&
+            tbt_has(from_fragment.body, "Caption one") && tbt_has(from_link.body, "Caption one") &&
+            !tbt_has(from_fragment.body, access2) && !tbt_has(from_link.body, access2)
+        let fragment_ok = tbt_code(from_fragment.body) == access1
+        let link_ok = tbt_code(from_link.body) == access1
+        assert fragment_ok && link_ok
+        let trimmed = tbt_post(ws, "/try/recover", tbt_form([("access", "  $access1  ")]))
+        assert trimmed.status == 200
+        let trimmed_ok = tbt_code(trimmed.body) == access1
+        assert trimmed_ok
+
+        let bad_raw = "secret-looking-payload"
+        let bad_recover = tbt_post(ws, "/try/recover", tbt_form([("access", bad_raw.clone())]))
+        assert bad_recover.status == 400 && tbt_headers_ok(bad_recover, true) &&
+            tbt_has(bad_recover.body, "전용 코드를 다시 확인해 주세요.") && !tbt_has(bad_recover.body, bad_raw) &&
+            !tbt_has(bad_recover.body, access1) && !tbt_has(bad_recover.body, access2) &&
+            !tbt_has(bad_recover.body, "type=\"hidden\" name=\"access\"") && tbt_has(bad_recover.body, "type=\"password\"")
+        let unknown = tbt_fake_access(37)
+        let missing = tbt_post(ws, "/try/recover", tbt_form([("access", unknown.clone())]))
+        assert missing.status == 404 && tbt_headers_ok(missing, true) &&
+            tbt_has(missing.body, "전용 코드에 맞는 요청을 찾지 못했어요") && !tbt_has(missing.body, unknown) &&
+            !tbt_has(missing.body, access1) && !tbt_has(missing.body, access2) &&
+            !tbt_has(missing.body, "Caption one") && !tbt_has(missing.body, "Caption two") &&
+            !tbt_has(missing.body, "type=\"hidden\" name=\"access\"") && tbt_key_not_in_meta(missing, unknown)
+
+        let cookie_headers: Vec<(str, str)> = [
+            ("Host", "127.0.0.1:5188"), ("Content-Type", "application/x-www-form-urlencoded"), ("Cookie", "access=$access1"),
+        ]
+        let cookie_only = tbt_post_headers(ws, "/try/recover", cookie_headers, "")
+        let query_only = tbt_post(ws, "/try/recover?access=$access1", "")
+        assert cookie_only.status == 400 && query_only.status == 400 &&
+            !tbt_has(cookie_only.body, access1) && !tbt_has(query_only.body, access1)
+
+        let swapped = tbt_post_headers(ws, "/try/status?access=$access1", [
+            ("Host", "127.0.0.1:5188"), ("Content-Type", "application/x-www-form-urlencoded"),
+            ("X-Request-Key", access1.clone()), ("Cookie", "access=$access1"),
+        ], tbt_form([("access", access2.clone())]))
+        assert swapped.status == 200 && tbt_has(swapped.body, "https://example.org/two") &&
+            !tbt_has(swapped.body, "https://example.org/one") && !tbt_has(swapped.body, "Caption one")
+
+        let rev1 = tbt_revise(ws, st1.body, "Only for one")
+        assert rev1.status == 200 && tbt_has(rev1.body, "수정 요청을 받았어요")
+        let st2_again = tbt_post(ws, "/try/status", tbt_form([("access", access2.clone())]))
+        assert st2_again.status == 200 && tbt_has(st2_again.body, "콘텐츠가 준비됐어요") &&
+            !tbt_has(st2_again.body, "Only for one") && !tbt_has(st2_again.body, "v1 수정 요청")
+        let rec_again = tbt_post(ws, "/try/recover", tbt_form([("access", access1.clone())]))
+        assert rec_again.status == 200 && tbt_has(rec_again.body, "Only for one") &&
+            !tbt_has(rec_again.body, "Caption two") && !tbt_has(rec_again.body, access2)
+        let still_dl = tbt_media(ws, "/try/download", access1, "1", "one.jpg")
+        assert still_dl.status == 200
+    }
+}

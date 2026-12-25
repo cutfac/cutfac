@@ -1,0 +1,930 @@
+namespace cutfac.core
+
+// Native editable film v1 recipes for Cutfac's three official practice samples.
+// The localized preview is kept as the source for shot motion, background and audio while
+// copy-driven titles are recomposed as editable text/box layers with matching colors and cuts.
+// No filesystem, HTTP or UI access: the catalog owner stores the returned bare film JSON.
+
+const SF_INK: str = "#0b0b0c"
+const SF_RED: str = "#ff3a1f"
+const SF_PAPER: str = "#f3efe6"
+
+const SF_CALM_BG: str = "#05070f"
+const SF_CALM_CARD: str = "#0d1226"
+const SF_CALM_MASK: str = "#141930"
+const SF_IVORY: str = "#f4ede0"
+
+const SF_CREAM: str = "#fff6e9"
+const SF_PLAY_INK: str = "#25212c"
+const SF_CORAL: str = "#ff6b4a"
+const SF_MINT: str = "#33d1a0"
+const SF_SKY: str = "#5b8cff"
+const SF_SUN: str = "#ffc83d"
+const SF_DETAIL: str = "#6b6275"
+const SF_WHITE: str = "#ffffff"
+const SF_DARK_SCREEN: str = "#1d1a24"
+const SF_DARK_ROW: str = "#2c2836"
+const SF_DARK_BAR: str = "#4a4458"
+const SF_WIDGET_BAR: str = "#ffd9c9"
+const SF_RING_TRACK: str = "#f1e8da"
+
+@derive(Eq, Show, std.Json)
+priv struct SfBoldCopy {
+    title: str
+    tagline: str
+    pulse: str
+    marquee: str
+    ring: str
+    lines: Vec<str>
+    url: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SfCalmCopy {
+    title: str
+    eyebrow: str
+    tagline: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SfPlayfulFeature {
+    name: str
+    detail: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SfPlayfulCopy {
+    title: str
+    whatsNew: str
+    features: Vec<SfPlayfulFeature>
+    days: str
+    rest: str
+    version: str
+    tagline: str
+    cta: str
+}
+
+priv fn sf_bad(message: str) -> () fails { WorkspaceError } {
+    fail .InvalidConfig { message: message.clone() }
+}
+
+priv fn sf_need_text(text: str, field: str) -> () fails { WorkspaceError } {
+    if !fv_text_ok(text) {
+        sf_bad("Invalid sample copy field: $field")?
+    }
+    ()
+}
+
+priv fn sf_decode_bold(copy_json: str) -> SfBoldCopy fails { WorkspaceError } {
+    let copy = try {
+        std.json.decode<SfBoldCopy>(copy_json)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidConfig { message: "Sample copy JSON is malformed" }
+    }
+    sf_need_text(copy.title, "title")?
+    sf_need_text(copy.tagline, "tagline")?
+    sf_need_text(copy.pulse, "pulse")?
+    sf_need_text(copy.marquee, "marquee")?
+    sf_need_text(copy.ring, "ring")?
+    sf_need_text(copy.url, "url")?
+    if copy.lines.len() != 3 {
+        sf_bad("Sample copy field lines must have three entries")?
+    }
+    let i: u64 = 0
+    while i < copy.lines.len() {
+        sf_need_text(copy.lines[i], "lines")?
+        i += 1
+    }
+    copy
+}
+
+priv fn sf_decode_calm(copy_json: str) -> SfCalmCopy fails { WorkspaceError } {
+    let copy = try {
+        std.json.decode<SfCalmCopy>(copy_json)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidConfig { message: "Sample copy JSON is malformed" }
+    }
+    sf_need_text(copy.title, "title")?
+    sf_need_text(copy.eyebrow, "eyebrow")?
+    sf_need_text(copy.tagline, "tagline")?
+    copy
+}
+
+priv fn sf_decode_playful(copy_json: str) -> SfPlayfulCopy fails { WorkspaceError } {
+    let copy = try {
+        std.json.decode<SfPlayfulCopy>(copy_json)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidConfig { message: "Sample copy JSON is malformed" }
+    }
+    sf_need_text(copy.title, "title")?
+    sf_need_text(copy.whatsNew, "whatsNew")?
+    sf_need_text(copy.days, "days")?
+    sf_need_text(copy.rest, "rest")?
+    sf_need_text(copy.version, "version")?
+    sf_need_text(copy.tagline, "tagline")?
+    sf_need_text(copy.cta, "cta")?
+    if copy.features.len() != 3 {
+        sf_bad("Sample copy field features must have three entries")?
+    }
+    let i: u64 = 0
+    while i < copy.features.len() {
+        sf_need_text(copy.features[i].name, "features.name")?
+        sf_need_text(copy.features[i].detail, "features.detail")?
+        i += 1
+    }
+    copy
+}
+
+priv fn sf_film_open(mut w: std.json.Writer, output: str) {
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("output", output)
+    w.field_u64("width", 1080)
+    w.field_u64("height", 1920)
+    w.key("fps")
+    w.begin_object()
+    w.field_u64("num", 30)
+    w.field_u64("den", 1)
+    w.end_object()
+    w.key("scenes")
+    w.begin_array()
+}
+
+priv fn sf_film_close(mut w: std.json.Writer) {
+    w.end_array()
+    w.end_object()
+}
+
+priv fn sf_scene_open(
+    mut w: std.json.Writer,
+    id: str,
+    frames: u64,
+    background: str,
+    src: str,
+    offset: u64,
+) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_u64("frames", frames)
+    w.field_str("background", background)
+    w.key("clip")
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_u64("from", offset)
+    w.field_u64("until", offset + frames)
+    w.end_object()
+    w.key("video")
+    w.begin_object()
+    w.field_str("src", src)
+    w.field_u64("offset", offset)
+    w.end_object()
+    w.key("layers")
+    w.begin_array()
+}
+
+priv fn sf_scene_close(mut w: std.json.Writer) {
+    w.end_array()
+    w.end_object()
+}
+
+priv fn sf_text(
+    mut w: std.json.Writer,
+    id: str,
+    text: str,
+    x: i64,
+    y: i64,
+    size: u64,
+    color: str,
+    opacity: f64,
+    from: u64,
+    until: u64,
+) {
+    w.begin_object()
+    w.field_str("kind", "text")
+    w.field_str("id", id)
+    w.field_str("text", text)
+    w.field_u64("size", size)
+    w.field_str("color", color)
+    w.field_i64("x", x)
+    w.field_i64("y", y)
+    w.field_f64("opacity", opacity)
+    w.field_u64("from", from)
+    w.field_u64("until", until)
+    w.end_object()
+}
+
+priv fn sf_text_x(
+    mut w: std.json.Writer,
+    id: str,
+    text: str,
+    x: i64,
+    y: i64,
+    to_x: i64,
+    size: u64,
+    color: str,
+    opacity: f64,
+    easing: str,
+    from: u64,
+    until: u64,
+) {
+    w.begin_object()
+    w.field_str("kind", "text")
+    w.field_str("id", id)
+    w.field_str("text", text)
+    w.field_u64("size", size)
+    w.field_str("color", color)
+    w.field_i64("x", x)
+    w.field_i64("y", y)
+    w.field_i64("toX", to_x)
+    w.field_str("easing", easing)
+    w.field_f64("opacity", opacity)
+    w.field_u64("from", from)
+    w.field_u64("until", until)
+    w.end_object()
+}
+
+priv fn sf_text_scaled(
+    mut w: std.json.Writer,
+    id: str,
+    text: str,
+    x: i64,
+    y: i64,
+    size: u64,
+    color: str,
+    opacity: f64,
+    easing: str,
+    scale: f64,
+    to_scale: f64,
+    from: u64,
+    until: u64,
+) {
+    w.begin_object()
+    w.field_str("kind", "text")
+    w.field_str("id", id)
+    w.field_str("text", text)
+    w.field_u64("size", size)
+    w.field_str("color", color)
+    w.field_i64("x", x)
+    w.field_i64("y", y)
+    w.field_str("easing", easing)
+    w.field_f64("scaleX", scale)
+    w.field_f64("scaleY", scale)
+    w.field_f64("toScaleX", to_scale)
+    w.field_f64("toScaleY", to_scale)
+    w.field_f64("opacity", opacity)
+    w.field_u64("from", from)
+    w.field_u64("until", until)
+    w.end_object()
+}
+
+priv fn sf_box(
+    mut w: std.json.Writer,
+    id: str,
+    x: i64,
+    y: i64,
+    width: u64,
+    height: u64,
+    color: str,
+    radius: f64,
+    opacity: f64,
+    from: u64,
+    until: u64,
+) {
+    w.begin_object()
+    w.field_str("kind", "box")
+    w.field_str("id", id)
+    w.field_u64("width", width)
+    w.field_u64("height", height)
+    w.field_str("color", color)
+    w.field_f64("radius", radius)
+    w.field_i64("x", x)
+    w.field_i64("y", y)
+    w.field_f64("opacity", opacity)
+    w.field_u64("from", from)
+    w.field_u64("until", until)
+    w.end_object()
+}
+
+priv fn sf_ring_box(
+    mut w: std.json.Writer,
+    id: str,
+    x: i64,
+    y: i64,
+    width: u64,
+    height: u64,
+    color: str,
+    radius: f64,
+    border: str,
+    border_width: f64,
+    from: u64,
+    until: u64,
+) {
+    w.begin_object()
+    w.field_str("kind", "box")
+    w.field_str("id", id)
+    w.field_u64("width", width)
+    w.field_u64("height", height)
+    w.field_str("color", color)
+    w.field_f64("radius", radius)
+    w.field_i64("x", x)
+    w.field_i64("y", y)
+    w.field_f64("opacity", 1.0)
+    w.field_u64("from", from)
+    w.field_u64("until", until)
+    w.key("border")
+    w.begin_object()
+    w.field_str("color", border)
+    w.field_f64("width", border_width)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn sf_ring_box_scaled(
+    mut w: std.json.Writer,
+    id: str,
+    x: i64,
+    y: i64,
+    width: u64,
+    height: u64,
+    color: str,
+    radius: f64,
+    border: str,
+    border_width: f64,
+    easing: str,
+    scale: f64,
+    to_scale: f64,
+    from: u64,
+    until: u64,
+) {
+    w.begin_object()
+    w.field_str("kind", "box")
+    w.field_str("id", id)
+    w.field_u64("width", width)
+    w.field_u64("height", height)
+    w.field_str("color", color)
+    w.field_f64("radius", radius)
+    w.field_i64("x", x)
+    w.field_i64("y", y)
+    w.field_str("easing", easing)
+    w.field_f64("scaleX", scale)
+    w.field_f64("scaleY", scale)
+    w.field_f64("toScaleX", to_scale)
+    w.field_f64("toScaleY", to_scale)
+    w.field_f64("opacity", 1.0)
+    w.field_u64("from", from)
+    w.field_u64("until", until)
+    w.key("border")
+    w.begin_object()
+    w.field_str("color", border)
+    w.field_f64("width", border_width)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn sf_cover(
+    mut w: std.json.Writer,
+    id: str,
+    color: str,
+    until: u64,
+) {
+    sf_box(mut w, id, 540, 960, 1080, 1920, color, 0.0, 1.0, 0, until)
+}
+
+priv fn sf_corners(mut w: std.json.Writer, url: str, until: u64) {
+    sf_text(mut w, "corner-reel", "REEL 2026", 190, 110, 32, SF_PAPER, 0.8, 0, until)
+    sf_text(mut w, "corner-tempo", "120 BPM", 890, 110, 32, SF_PAPER, 0.8, 0, until)
+    sf_text(mut w, "corner-url", url, 200, 1810, 32, SF_PAPER, 0.8, 0, until)
+}
+
+priv fn sf_play_color(index: u64) -> str {
+    match index % 4 {
+        0 => SF_CORAL
+        1 => SF_MINT
+        2 => SF_SKY
+        _ => SF_SUN
+    }
+}
+
+priv fn sf_write_bold(
+    mut w: std.json.Writer,
+    src: str,
+    output: str,
+    copy: SfBoldCopy,
+) {
+    sf_film_open(mut w, output)
+
+    // Intro title card: 0.0-1.9s (composition 0.6-2.5s), INK / PAPER / RED.
+    sf_scene_open(mut w, "bold-intro", 57, SF_INK, src, 0)
+    sf_cover(mut w, "intro-cover", SF_INK, 57)
+    sf_text(mut w, "intro-title", copy.title, 540, 880, 360, SF_PAPER, 1.0, 0, 57)
+    sf_box(mut w, "intro-bar", 540, 1069, 720, 18, SF_RED, 0.0, 1.0, 5, 57)
+    sf_text(mut w, "intro-tagline", copy.tagline, 540, 1150, 60, SF_PAPER, 0.8, 10, 57)
+    sf_corners(mut w, copy.url, 57)
+    sf_scene_close(mut w)
+
+    // Pulse: 1.9-3.9s, four half-second colour-flipping cards with the editable word stacked.
+    sf_scene_open(mut w, "bold-pulse", 60, SF_INK, src, 57)
+    let beat: u64 = 0
+    while beat < 4 {
+        let at = beat * 15
+        let end = at + 15
+        let red = beat % 2 == 1
+        let bg = if red { SF_RED } else { SF_INK }
+        let fg = if red { SF_INK } else { SF_PAPER }
+        sf_box(
+            mut w,
+            "pulse-cover-$beat",
+            540,
+            960,
+            1080,
+            1920,
+            bg,
+            0.0,
+            1.0,
+            at,
+            end,
+        )
+        sf_text_scaled(
+            mut w,
+            "pulse-$beat-top",
+            copy.pulse,
+            540,
+            490,
+            300,
+            fg,
+            1.0,
+            "easeOut",
+            1.14,
+            1.0,
+            at,
+            end,
+        )
+        sf_text_scaled(
+            mut w,
+            "pulse-$beat-mid",
+            copy.pulse,
+            540,
+            960,
+            300,
+            fg,
+            1.0,
+            "easeOut",
+            1.14,
+            1.0,
+            at,
+            end,
+        )
+        sf_text_scaled(
+            mut w,
+            "pulse-$beat-low",
+            copy.pulse,
+            540,
+            1430,
+            300,
+            fg,
+            1.0,
+            "easeOut",
+            1.14,
+            1.0,
+            at,
+            end,
+        )
+        beat += 1
+    }
+    sf_scene_close(mut w)
+
+    // Grid: 3.9-5.9s, an original motion-only shot preserved from the preview.
+    sf_scene_open(mut w, "bold-grid", 60, SF_INK, src, 117)
+    sf_scene_close(mut w)
+
+    // Marquee: 5.9-8.4s, PAPER field with separately spaced editable single-word sprites.
+    // Text sprites are center-cropped to the canvas, so each layer holds one word; four
+    // sprites per row with 420px spacing at size 94 (MOTION advances ~377px) tile the row
+    // without overlap while native toX movement slides alternate rows in opposite directions.
+    sf_scene_open(mut w, "bold-marquee", 75, SF_PAPER, src, 177)
+    sf_cover(mut w, "marquee-cover", SF_PAPER, 75)
+    let row: i64 = -3
+    while row <= 3 {
+        let y = 960 + row * 210
+        let color = if row == -3 || row == 0 || row == 3 { SF_RED } else { SF_INK }
+        let odd = row == -3 || row == -1 || row == 1 || row == 3
+        let start_x = if odd { 0 } else { 180 }
+        let end_x = if odd { 180 } else { 0 }
+        let slot: i64 = 0
+        while slot < 4 {
+            let sx = start_x + slot * 420
+            let ex = end_x + slot * 420
+            let sprite_id = "marquee-r${row}-s${slot}"
+            sf_text_x(
+                mut w,
+                sprite_id,
+                copy.marquee,
+                sx,
+                y,
+                ex,
+                94,
+                color,
+                1.0,
+                "linear",
+                0,
+                75,
+            )
+            slot += 1
+        }
+        row += 1
+    }
+    sf_scene_close(mut w)
+
+    // Ring: 8.4-10.4s, opening red ring with editable title/ring words on native transforms.
+    sf_scene_open(mut w, "bold-ring", 60, SF_INK, src, 252)
+    sf_cover(mut w, "ring-cover", SF_INK, 60)
+    sf_ring_box_scaled(
+        mut w,
+        "ring-outline-open",
+        540,
+        960,
+        700,
+        700,
+        SF_INK,
+        350.0,
+        SF_RED,
+        6.0,
+        "easeOut",
+        0.05,
+        1.0,
+        0,
+        18,
+    )
+    sf_ring_box(mut w, "ring-outline", 540, 960, 700, 700, SF_INK, 350.0, SF_RED, 6.0, 18, 60)
+    sf_text_x(
+        mut w,
+        "ring-text-top",
+        copy.ring,
+        420,
+        430,
+        660,
+        48,
+        SF_PAPER,
+        0.9,
+        "linear",
+        0,
+        60,
+    )
+    sf_text_x(
+        mut w,
+        "ring-text-bottom",
+        copy.ring,
+        660,
+        1490,
+        420,
+        48,
+        SF_PAPER,
+        0.9,
+        "linear",
+        0,
+        60,
+    )
+    sf_text_scaled(
+        mut w,
+        "ring-title",
+        copy.title,
+        540,
+        960,
+        230,
+        SF_PAPER,
+        1.0,
+        "easeOut",
+        1.10,
+        1.0,
+        0,
+        60,
+    )
+    sf_corners(mut w, copy.url, 60)
+    sf_scene_close(mut w)
+
+    // Lines: 10.4-12.7667s, INK field with the editable three lines sliding on the red wipe.
+    sf_scene_open(mut w, "bold-lines", 71, SF_INK, src, 312)
+    sf_cover(mut w, "lines-cover", SF_INK, 71)
+    sf_box(mut w, "lines-red", 540, 960, 1080, 1920, SF_RED, 0.0, 1.0, 10, 71)
+    let line: u64 = 0
+    while line < 3 {
+        let at = 15 + line * 15
+        let y = 620 + (line.to_i64() * 300)
+        sf_text_x(
+            mut w,
+            "lines-${line}-in",
+            copy.lines[line],
+            -160,
+            y,
+            460,
+            200,
+            SF_INK,
+            1.0,
+            "easeOut",
+            at,
+            at + 11,
+        )
+        sf_text(mut w, "lines-$line", copy.lines[line], 460, y, 200, SF_INK, 1.0, at + 11, 71)
+        line += 1
+    }
+    sf_scene_close(mut w)
+
+    // Outro title card: 12.7667-14.4s, INK / PAPER / RED.
+    sf_scene_open(mut w, "bold-outro", 49, SF_INK, src, 383)
+    sf_cover(mut w, "outro-cover", SF_INK, 49)
+    sf_text(mut w, "outro-title", copy.title, 540, 880, 300, SF_PAPER, 1.0, 0, 49)
+    sf_box(mut w, "outro-bar", 540, 1058, 660, 16, SF_RED, 0.0, 1.0, 11, 49)
+    sf_text(mut w, "outro-tagline", copy.tagline, 540, 1140, 58, SF_PAPER, 0.85, 17, 49)
+    sf_corners(mut w, copy.url, 49)
+    sf_scene_close(mut w)
+
+    sf_film_close(mut w)
+}
+
+priv fn sf_write_calm(
+    mut w: std.json.Writer,
+    src: str,
+    output: str,
+    copy: SfCalmCopy,
+) {
+    sf_film_open(mut w, output)
+
+    // Intro title card: preview 0.0-2.2s (composition 1.0-3.2s). Hold the editable card on
+    // a full native cover through frame 65, when the preview opening wordmark is gone.
+    sf_scene_open(mut w, "calm-intro", 66, SF_CALM_BG, src, 0)
+    sf_cover(mut w, "calm-intro-cover", SF_CALM_CARD, 66)
+    sf_text(mut w, "calm-intro-title", copy.title, 540, 900, 150, SF_IVORY, 1.0, 0, 66)
+    sf_text(mut w, "calm-intro-eyebrow", copy.eyebrow, 540, 1020, 40, SF_IVORY, 0.6, 0, 66)
+    sf_scene_close(mut w)
+
+    // Shards: preview 2.2-8.8s starts untouched after the card ends, with no partial masks.
+    sf_scene_open(mut w, "calm-shards", 198, SF_CALM_BG, src, 66)
+    sf_scene_close(mut w)
+
+    // Ending: preview 8.8-14.0s. The lower title/line/tagline mask starts below the assembled
+    // mark bottom (y=1111 at frame 264); the eyebrow mask begins when eyebrow text emerges.
+    sf_scene_open(mut w, "calm-ending", 156, SF_CALM_BG, src, 264)
+    sf_box(mut w, "calm-ending-lower-mask", 540, 1292, 1080, 356, SF_CALM_MASK, 0.0, 1.0, 0, 156)
+    sf_box(mut w, "calm-ending-eyebrow-mask", 540, 1040, 1080, 100, SF_CALM_MASK, 0.0, 1.0, 18, 156)
+    sf_text(mut w, "calm-ending-eyebrow", copy.eyebrow, 540, 1040, 36, SF_IVORY, 0.55, 18, 156)
+    sf_text(mut w, "calm-ending-title", copy.title, 540, 1180, 130, SF_IVORY, 1.0, 0, 156)
+    sf_box(mut w, "calm-ending-line", 540, 1291, 180, 2, SF_IVORY, 0.0, 0.5, 33, 156)
+    sf_text(mut w, "calm-ending-tagline", copy.tagline, 540, 1370, 54, SF_IVORY, 0.85, 45, 156)
+    sf_scene_close(mut w)
+
+    sf_film_close(mut w)
+}
+
+priv fn sf_phone_shell(
+    mut w: std.json.Writer,
+    screen_color: str,
+    until: u64,
+) {
+    sf_cover(mut w, "phone-cover", SF_CREAM, until)
+    sf_box(mut w, "phone-body", 540, 1045, 624, 1194, SF_PLAY_INK, 108.0, 1.0, 0, until)
+    sf_box(mut w, "phone-screen", 540, 1045, 580, 1150, screen_color, 86.0, 1.0, 0, until)
+    sf_box(mut w, "phone-notch", 540, 518, 160, 44, SF_PLAY_INK, 22.0, 1.0, 0, until)
+}
+
+priv fn sf_phone_label(
+    mut w: std.json.Writer,
+    index: u64,
+    name: str,
+    detail: str,
+    from: u64,
+    until: u64,
+) {
+    let badge = match index {
+        0 => SF_MINT
+        1 => SF_SKY
+        _ => SF_SUN
+    }
+    sf_box(
+        mut w,
+        "phone-new-badge-$index",
+        540,
+        182,
+        160,
+        64,
+        badge,
+        32.0,
+        1.0,
+        from,
+        until,
+    )
+    sf_text(mut w, "phone-new-text-$index", "NEW", 540, 183, 38, SF_WHITE, 1.0, from, until)
+    sf_text(mut w, "phone-name-$index", name, 540, 310, 104, SF_PLAY_INK, 1.0, from, until)
+    sf_text(mut w, "phone-detail-$index", detail, 540, 1760, 54, SF_DETAIL, 1.0, from, until)
+}
+
+priv fn sf_write_playful(
+    mut w: std.json.Writer,
+    src: str,
+    output: str,
+    copy: SfPlayfulCopy,
+) {
+    sf_film_open(mut w, output)
+
+    // Intro: preview 0.0-1.4s (composition 1.0-2.4s), clean full background recomposition so
+    // the bounce/exit can never expose earlier baked title or chip words.
+    sf_scene_open(mut w, "playful-intro", 42, SF_CREAM, src, 0)
+    sf_cover(mut w, "play-intro-cover", SF_CREAM, 42)
+    sf_box(mut w, "play-intro-icon", 540, 620, 300, 300, SF_CORAL, 81.0, 1.0, 0, 42)
+    sf_text(mut w, "play-intro-icon-mark", "✓", 540, 620, 170, SF_WHITE, 1.0, 0, 42)
+    sf_text(mut w, "play-intro-title", copy.title, 540, 960, 230, SF_PLAY_INK, 1.0, 0, 42)
+    sf_box(mut w, "play-intro-chip", 540, 1170, 440, 100, SF_PLAY_INK, 50.0, 1.0, 0, 42)
+    sf_text(mut w, "play-intro-whats-new", copy.whatsNew, 540, 1174, 56, SF_CREAM, 1.0, 0, 42)
+    sf_scene_close(mut w)
+
+    // Widgets phone shot: preview 1.4-4.1s (composition 2.4-5.1s), recomposed clean screen.
+    sf_scene_open(mut w, "playful-phone-widgets", 81, SF_CREAM, src, 42)
+    sf_phone_shell(mut w, SF_CREAM, 81)
+    let tile: u64 = 0
+    while tile < 4 {
+        let col = tile % 2
+        let r = tile / 2
+        let tx = 405 + (col.to_i64() * 270)
+        let ty = 820 + (r.to_i64() * 270)
+        sf_box(mut w, "widgets-tile-$tile", tx, ty, 240, 240, SF_WHITE, 44.0, 1.0, 0, 81)
+        sf_ring_box(
+            mut w,
+            "widgets-ring-track-$tile",
+            tx,
+            ty,
+            132,
+            132,
+            SF_WHITE,
+            66.0,
+            SF_RING_TRACK,
+            22.0,
+            0,
+            81,
+        )
+        sf_ring_box(
+            mut w,
+            "widgets-ring-$tile",
+            tx,
+            ty,
+            132,
+            132,
+            SF_WHITE,
+            66.0,
+            sf_play_color(tile),
+            22.0,
+            0,
+            81,
+        )
+        tile += 1
+    }
+    sf_box(mut w, "widgets-wide", 540, 1390, 510, 300, SF_WHITE, 44.0, 1.0, 0, 81)
+    let bar: u64 = 0
+    while bar < 7 {
+        let heights: Vec<u64> = [85, 136, 60, 162, 102, 128, 77]
+        let bh = heights[bar]
+        let bx = 355 + (bar.to_i64() * 62)
+        let by = 1490 - (bh.to_i64() / 2)
+        let bar_color = if bar == 3 { SF_CORAL } else { SF_WIDGET_BAR }
+        sf_box(mut w, "widgets-bar-$bar", bx, by, 40, bh, bar_color, 14.0, 1.0, 0, 81)
+        bar += 1
+    }
+    sf_phone_label(
+        mut w,
+        0,
+        copy.features[0].name,
+        copy.features[0].detail,
+        6,
+        81,
+    )
+    sf_scene_close(mut w)
+
+    // Rest-streak phone shot: preview 4.1-6.6s (composition 5.1-7.6s), clean editable screen.
+    sf_scene_open(mut w, "playful-phone-streak", 75, SF_CREAM, src, 123)
+    sf_phone_shell(mut w, SF_CREAM, 75)
+    sf_box(mut w, "streak-circle", 540, 850, 300, 300, SF_SUN, 150.0, 1.0, 0, 75)
+    sf_text(mut w, "streak-count", "12", 540, 860, 170, SF_PLAY_INK, 1.0, 0, 75)
+    sf_text(mut w, "phone-days", copy.days, 540, 1070, 48, SF_PLAY_INK, 1.0, 0, 75)
+    let dot: u64 = 0
+    while dot < 7 {
+        let dx = 320 + (dot.to_i64() * 74)
+        let dot_color = if dot == 4 { SF_SKY } else { SF_MINT }
+        sf_box(mut w, "streak-dot-$dot", dx, 1230, 60, 60, dot_color, 30.0, 1.0, 0, 75)
+        dot += 1
+    }
+    // Original rest-day badge pops in at preview frame 180 (scene frame 57), not at 128.
+    sf_box(mut w, "phone-rest-badge", 540, 1388, 380, 96, SF_SKY, 48.0, 1.0, 57, 72)
+    sf_text(mut w, "phone-rest", copy.rest, 540, 1390, 44, SF_WHITE, 1.0, 57, 72)
+    sf_phone_label(
+        mut w,
+        1,
+        copy.features[1].name,
+        copy.features[1].detail,
+        0,
+        73,
+    )
+    sf_scene_close(mut w)
+
+    // Dark-mode phone shot: preview 6.6-9.2s (composition 7.6-10.2s), clean editable screen.
+    sf_scene_open(mut w, "playful-phone-dark", 78, SF_CREAM, src, 198)
+    sf_phone_shell(mut w, SF_DARK_SCREEN, 78)
+    let row_i: u64 = 0
+    while row_i < 6 {
+        let cy = 848 + (row_i.to_i64() * 120)
+        sf_box(mut w, "dark-row-$row_i", 540, cy, 500, 96, SF_DARK_ROW, 30.0, 1.0, 0, 78)
+        sf_box(mut w, "dark-dot-$row_i", 350, cy, 44, 44, sf_play_color(row_i), 22.0, 1.0, 0, 78)
+        sf_box(mut w, "dark-bar-$row_i", 600, cy, 200, 20, SF_DARK_BAR, 10.0, 1.0, 0, 78)
+        row_i += 1
+    }
+    sf_box(mut w, "dark-switch", 710, 660, 120, 68, SF_SUN, 34.0, 1.0, 0, 78)
+    sf_box(mut w, "dark-switch-knob", 736, 660, 52, 52, SF_WHITE, 26.0, 1.0, 0, 78)
+    sf_phone_label(
+        mut w,
+        2,
+        copy.features[2].name,
+        copy.features[2].detail,
+        0,
+        71,
+    )
+    sf_scene_close(mut w)
+
+    // Recap: preview 9.2-11.7s (composition 10.2-12.7s), native chips and version badge.
+    sf_scene_open(mut w, "playful-recap", 75, SF_CREAM, src, 276)
+    sf_cover(mut w, "recap-cover", SF_CREAM, 75)
+    let chip: u64 = 0
+    while chip < 3 {
+        let at = match chip {
+            0 => 3
+            1 => 10
+            _ => 18
+        }
+        let chip_color = match chip {
+            0 => SF_MINT
+            1 => SF_SKY
+            _ => SF_SUN
+        }
+        let cx = 540 + ((chip.to_i64() - 1) * 40)
+        let cy = 700 + (chip.to_i64() * 170)
+        sf_box(
+            mut w,
+            "recap-chip-$chip",
+            cx,
+            cy,
+            520,
+            128,
+            chip_color,
+            64.0,
+            1.0,
+            at,
+            75,
+        )
+        sf_text(
+            mut w,
+            "recap-chip-text-$chip",
+            copy.features[chip].name,
+            cx,
+            cy + 4,
+            70,
+            SF_WHITE,
+            1.0,
+            at,
+            75,
+        )
+        chip += 1
+    }
+    sf_box(mut w, "recap-badge", 540, 1320, 340, 200, SF_PLAY_INK, 100.0, 1.0, 36, 75)
+    sf_text(mut w, "recap-version", copy.version, 540, 1328, 120, SF_SUN, 1.0, 36, 75)
+    sf_scene_close(mut w)
+
+    // Outro: preview 11.7-14.0s (composition 12.7-15.0s), a distinct editable title card.
+    sf_scene_open(mut w, "playful-outro", 69, SF_CREAM, src, 351)
+    sf_cover(mut w, "outro-cover", SF_CREAM, 69)
+    sf_box(mut w, "outro-icon", 540, 640, 260, 260, SF_CORAL, 70.0, 1.0, 0, 69)
+    sf_text(mut w, "outro-icon-mark", "✓", 540, 640, 150, SF_WHITE, 1.0, 0, 69)
+    sf_text(mut w, "outro-title", copy.title, 540, 960, 200, SF_PLAY_INK, 1.0, 0, 69)
+    sf_text(mut w, "outro-tagline", copy.tagline, 540, 1120, 66, SF_PLAY_INK, 1.0, 18, 69)
+    sf_box(mut w, "outro-button", 540, 1400, 500, 140, SF_CORAL, 70.0, 1.0, 27, 69)
+    sf_text(mut w, "outro-cta", copy.cta, 540, 1405, 64, SF_WHITE, 1.0, 27, 69)
+    sf_scene_close(mut w)
+
+    sf_film_close(mut w)
+}
+
+/// Build the bare native film v1 JSON for sample `id` from its localized copy JSON.
+/// The source is the item-local `[9x16] <id>.mp4` preview; the output is a new `-edit.mp4`.
+pub fn sample_film(id: str, copy_json: str) -> str fails { WorkspaceError } {
+    let src = "[9x16] $id.mp4"
+    let output = "[9x16] $id-edit.mp4"
+    let w = std.json.Writer.new()
+    if id == "bold" {
+        let copy = sf_decode_bold(copy_json)?
+        sf_write_bold(mut w, src, output, copy)
+    } else if id == "calm" {
+        let copy = sf_decode_calm(copy_json)?
+        sf_write_calm(mut w, src, output, copy)
+    } else if id == "playful" {
+        let copy = sf_decode_playful(copy_json)?
+        sf_write_playful(mut w, src, output, copy)
+    } else {
+        fail .NotFound { message: "No sample named $id" }
+    }
+    w.finish()
+}

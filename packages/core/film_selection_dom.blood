@@ -1,0 +1,1108 @@
+namespace cutfac.core
+
+// Shared normalized-main-film DOM helpers, layer geometry, clip spans and selection anchors
+// for film_selection.blood and film_changes.blood.
+
+priv const FSEL_EPS: f64 = 1e-7
+
+@derive(Copy)
+priv struct FselRange {
+    from: u64
+    until: u64
+}
+
+@derive(Copy)
+priv struct FselRect {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+@derive(Copy)
+priv struct FselRegion {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    at: f64
+}
+
+priv struct FselClip {
+    id: str
+    from: f64
+    until: f64
+}
+
+priv struct FselAnchorSpan {
+    id: str
+    from: f64
+    until: f64
+}
+
+priv struct FselFocus {
+    id: str
+    kind: str
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    width_y: Option<f64>
+    height_x: Option<f64>
+}
+
+priv struct FselAnchor {
+    fps_num: u64
+    fps_den: u64
+    spans: Vec<FselAnchorSpan>
+    mark: Option<FselAnchorSpan>
+    layer: Option<FselFocus>
+}
+
+priv struct FselResolved {
+    range_from: f64
+    range_until: f64
+    mark: Option<f64>
+    r#region: Option<FselRect>
+}
+
+priv struct FselLayer {
+    raw: std.json.Value
+    id: str
+    kind: str
+    origin_id: Option<str>
+    linked: bool
+    x: f64
+    y: f64
+    to_x: Option<f64>
+    to_y: Option<f64>
+    opacity: f64
+    easing: str
+    from: Option<f64>
+    until: Option<f64>
+    scale_x: Option<f64>
+    scale_y: Option<f64>
+    to_scale_x: Option<f64>
+    to_scale_y: Option<f64>
+    rotation: Option<f64>
+    to_rotation: Option<f64>
+    anchor_x: Option<f64>
+    anchor_y: Option<f64>
+    motion_from: Option<f64>
+    motion_until: Option<f64>
+    width: f64
+    height: f64
+    text: str
+    size: f64
+    src: str
+}
+
+priv struct FselScene {
+    raw: std.json.Value
+    id: str
+    frames: f64
+    background: str
+    clip: Option<FselClip>
+    layers: Vec<FselLayer>
+    video: Option<std.json.Value>
+    audio: Option<std.json.Value>
+    clip_audio: Option<std.json.Value>
+    fade_in: Option<f64>
+    fade_out: Option<f64>
+    fade_in_offset: Option<f64>
+    fade_out_offset: Option<f64>
+    grade: Option<std.json.Value>
+    blur: Option<std.json.Value>
+}
+
+priv struct FselFilm {
+    width: f64
+    height: f64
+    fps_num: u64
+    fps_den: u64
+    music: Option<std.json.Value>
+    scenes: Vec<FselScene>
+}
+
+@derive(Copy)
+priv struct FselSpan {
+    origin: f64
+    from: f64
+    until: f64
+    dx: f64
+    dy: f64
+    steps: f64
+}
+
+priv struct FselBounds {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    scale_x: f64
+    scale_y: f64
+    rotation: f64
+    anchor_x: f64
+    anchor_y: f64
+    opacity: f64
+}
+
+priv struct FselBox {
+    scene_id: str
+    layer_id: str
+    origin: str
+    kind: str
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    cx: f64
+    cy: f64
+    width: f64
+    height: f64
+    cos: f64
+    sin: f64
+}
+
+priv struct FselLayerHit {
+    scene_id: str
+    layer_id: str
+    origin: str
+    kind: str
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON value helpers
+
+priv fn fsel_get(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn fsel_array_at(v: view std.json.Value, i: u64) -> Option<std.json.Value> {
+    if v.at_view(i) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn fsel_get_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    match found.as_str() {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
+}
+
+priv fn fsel_get_f64(v: view std.json.Value, key: str) -> Option<f64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    match found.as_f64() {
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+}
+
+priv fn fsel_get_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    match found.as_u64() {
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+}
+
+priv fn fsel_get_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    match found.as_bool() {
+        .Some(b) => .Some(b),
+        .None => .None,
+    }
+}
+
+priv fn fsel_opt_field(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() {
+        return .None
+    }
+    .Some(found.to_owned())
+}
+
+priv fn fsel_jstr(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn fsel_jnum(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+priv fn fsel_ju64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn fsel_jbool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+priv fn fsel_jobj2(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, k1.clone())
+    std.buf.push(mut values, v1.clone())
+    std.buf.push(mut keys, k2.clone())
+    std.buf.push(mut values, v2.clone())
+    .Object { keys, values }
+}
+
+priv fn fsel_jset(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = obj.clone() else { return obj.clone() }
+    let nk: buf<str> = std.buf.new<str>()
+    let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let placed = false
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys.get(i).clone()
+        let v = values.get(i).clone()
+        if k == key {
+            if !placed {
+                std.buf.push(mut nk, k.clone())
+                std.buf.push(mut nv, val.clone())
+                placed = true
+            }
+        } else {
+            std.buf.push(mut nk, k)
+            std.buf.push(mut nv, v)
+        }
+        i += 1
+    }
+    if !placed {
+        std.buf.push(mut nk, key.clone())
+        std.buf.push(mut nv, val.clone())
+    }
+    .Object { keys: nk, values: nv }
+}
+
+priv fn fsel_jremove(obj: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = obj.clone() else { return obj.clone() }
+    let nk: buf<str> = std.buf.new<str>()
+    let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys.get(i).clone()
+        if k != key {
+            std.buf.push(mut nk, k)
+            std.buf.push(mut nv, values.get(i).clone())
+        }
+        i += 1
+    }
+    .Object { keys: nk, values: nv }
+}
+
+priv fn fsel_jset_str(obj: std.json.Value, key: str, s: str) -> std.json.Value {
+    fsel_jset(obj, key, fsel_jstr(s))
+}
+
+priv fn fsel_jset_f64(obj: std.json.Value, key: str, n: f64) -> std.json.Value {
+    fsel_jset(obj, key, fsel_jnum(n))
+}
+
+priv fn fsel_jset_u64(obj: std.json.Value, key: str, n: u64) -> std.json.Value {
+    fsel_jset(obj, key, fsel_ju64(n))
+}
+
+priv fn fsel_jset_bool(obj: std.json.Value, key: str, b: bool) -> std.json.Value {
+    fsel_jset(obj, key, fsel_jbool(b))
+}
+
+priv fn fsel_val_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_object() && b.is_object() {
+        if a.len() != b.len() {
+            return false
+        }
+        let .Object { keys, .. } = a.clone() else { return false }
+        let i: u64 = 0
+        while i < keys.len() {
+            let key = keys.get(i).clone()
+            let .Some(av) = a.get_view(key) else { return false }
+            let .Some(bv) = b.get_view(key) else { return false }
+            if !fsel_val_eq(av.to_owned(), bv.to_owned()) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() {
+            return false
+        }
+        let i: u64 = 0
+        while i < a.len() {
+            let .Some(av) = a.at_view(i) else { return false }
+            let .Some(bv) = b.at_view(i) else { return false }
+            if !fsel_val_eq(av.to_owned(), bv.to_owned()) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if a.is_number() && b.is_number() {
+        let .Some(an) = a.as_f64() else { return std.json.Value.encode(a) == std.json.Value.encode(b) }
+        let .Some(bn) = b.as_f64() else { return std.json.Value.encode(a) == std.json.Value.encode(b) }
+        return an == bn
+    }
+    if a.is_str() && b.is_str() {
+        return (a.as_str() ?? "") == (b.as_str() ?? "")
+    }
+    if a.is_bool() && b.is_bool() {
+        return (a.as_bool() ?? false) == (b.as_bool() ?? false)
+    }
+    if a.is_null() && b.is_null() {
+        return true
+    }
+    false
+}
+
+priv fn fsel_opt_val_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => fsel_val_eq(x, y),
+        _ => false,
+    }
+}
+
+priv fn fsel_opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn fsel_json_value(text: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Film DOM parsing
+
+priv fn fsel_parse_clip(raw: view std.json.Value) -> Option<FselClip> {
+    if !raw.is_object() {
+        return .None
+    }
+    let .Some(id) = fsel_get_str(raw, "id") else { return .None }
+    let .Some(frm) = fsel_get_f64(raw, "from") else { return .None }
+    let .Some(unt) = fsel_get_f64(raw, "until") else { return .None }
+    .Some(FselClip { id, from: frm, until: unt })
+}
+
+priv fn fsel_layer_has_motion(raw: view std.json.Value) -> bool {
+    if raw.get_view("motion").is_some() {
+        return true
+    }
+    if raw.get_view("toX").is_some() || raw.get_view("toY").is_some() ||
+       raw.get_view("toRotation").is_some() || raw.get_view("toScaleX").is_some() ||
+       raw.get_view("toScaleY").is_some() {
+        return true
+    }
+    if (fsel_get_str(raw, "kind") ?? "") != "scene3d" {
+        return false
+    }
+    if raw.get_view("camera") is .Some(cam) {
+        if cam.is_object() {
+            if cam.get_view("toOrbit").is_some() || cam.get_view("toPosition").is_some() ||
+               cam.get_view("toTarget").is_some() {
+                return true
+            }
+        }
+    }
+    if raw.get_view("objects") is .Some(objs) {
+        if objs.is_array() {
+            let i: u64 = 0
+            while i < objs.len() {
+                if objs.at_view(i) is .Some(obj) {
+                    if obj.is_object() {
+                        if (fsel_get_str(obj, "kind") ?? "") == "glb" ||
+                           obj.get_view("toPosition").is_some() ||
+                           obj.get_view("toRotation").is_some() ||
+                           obj.get_view("toScale").is_some() {
+                            return true
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+priv fn fsel_parse_layer(v: std.json.Value) -> FselLayer {
+    let id = fsel_get_str(v, "id") ?? ""
+    let kind = fsel_get_str(v, "kind") ?? ""
+    let origin_id = fsel_get_str(v, "originId")
+    let linked = fsel_get_bool(v, "linked") ?? false
+    let x = fsel_get_f64(v, "x") ?? 0.0
+    let y = fsel_get_f64(v, "y") ?? 0.0
+    let to_x = fsel_get_f64(v, "toX")
+    let to_y = fsel_get_f64(v, "toY")
+    let opacity = fsel_get_f64(v, "opacity") ?? 1.0
+    let easing = fsel_get_str(v, "easing") ?? "linear"
+    let from = fsel_get_f64(v, "from")
+    let until = fsel_get_f64(v, "until")
+    let scale_x = fsel_get_f64(v, "scaleX")
+    let scale_y = fsel_get_f64(v, "scaleY")
+    let to_scale_x = fsel_get_f64(v, "toScaleX")
+    let to_scale_y = fsel_get_f64(v, "toScaleY")
+    let rotation = fsel_get_f64(v, "rotation")
+    let to_rotation = fsel_get_f64(v, "toRotation")
+    let anchor_x = fsel_get_f64(v, "anchorX")
+    let anchor_y = fsel_get_f64(v, "anchorY")
+    let motion_from: Option<f64> = .None
+    let motion_until: Option<f64> = .None
+    if fsel_opt_field(v, "motion") is .Some(mv) {
+        if mv.is_object() {
+            motion_from = fsel_get_f64(mv, "from")
+            motion_until = fsel_get_f64(mv, "until")
+        }
+    }
+    let width = fsel_get_f64(v, "width") ?? 0.0
+    let height = fsel_get_f64(v, "height") ?? 0.0
+    let text = fsel_get_str(v, "text") ?? ""
+    let size = fsel_get_f64(v, "size") ?? 0.0
+    let src = fsel_get_str(v, "src") ?? ""
+    FselLayer {
+        raw: v.clone(),
+        id,
+        kind,
+        origin_id,
+        linked,
+        x,
+        y,
+        to_x,
+        to_y,
+        opacity,
+        easing,
+        from,
+        until,
+        scale_x,
+        scale_y,
+        to_scale_x,
+        to_scale_y,
+        rotation,
+        to_rotation,
+        anchor_x,
+        anchor_y,
+        motion_from,
+        motion_until,
+        width,
+        height,
+        text,
+        size,
+        src,
+    }
+}
+
+priv fn fsel_parse_scene(v: std.json.Value) -> FselScene {
+    let id = fsel_get_str(v, "id") ?? ""
+    let frames = match fsel_get_f64(v, "frames") {
+        .Some(n) => n,
+        .None => 0.0,
+    }
+    let background = fsel_get_str(v, "background") ?? ""
+    let clip: Option<FselClip> = .None
+    if fsel_opt_field(v, "clip") is .Some(cv) {
+        clip = fsel_parse_clip(cv)
+    }
+    let layers: Vec<FselLayer> = []
+    if v.get_view("layers") is .Some(layers_v) {
+        if layers_v.is_array() {
+            let i: u64 = 0
+            while i < layers_v.len() {
+                if layers_v.at_view(i) is .Some(lv) {
+                    layers.push(fsel_parse_layer(lv.to_owned()))
+                }
+                i += 1
+            }
+        }
+    }
+    FselScene {
+        raw: v.clone(),
+        id,
+        frames,
+        background,
+        clip,
+        layers,
+        video: fsel_opt_field(v, "video"),
+        audio: fsel_opt_field(v, "audio"),
+        clip_audio: fsel_opt_field(v, "clipAudio"),
+        fade_in: fsel_get_f64(v, "fadeIn"),
+        fade_out: fsel_get_f64(v, "fadeOut"),
+        fade_in_offset: fsel_get_f64(v, "fadeInOffset"),
+        fade_out_offset: fsel_get_f64(v, "fadeOutOffset"),
+        grade: fsel_opt_field(v, "grade"),
+        blur: fsel_opt_field(v, "blur"),
+    }
+}
+
+priv fn fsel_parse_fps(raw: Option<std.json.Value>) -> (u64, u64) {
+    let num: u64 = 30
+    let den: u64 = 1
+    let .Some(fp) = raw else { return (num, den) }
+    if fp.is_object() {
+        if fsel_get_u64(fp, "num") is .Some(n) && n > 0 {
+            num = n
+        }
+        if fsel_get_u64(fp, "den") is .Some(d) && d > 0 {
+            den = d
+        }
+    } else {
+        if fsel_get_u64(fp, "num") is .Some(n) && n > 0 {
+            num = n
+        }
+    }
+    (num, den)
+}
+
+priv fn fsel_parse_film(raw: std.json.Value) -> FselFilm {
+    let width = fsel_get_f64(raw, "width") ?? 1080.0
+    let height = fsel_get_f64(raw, "height") ?? 1920.0
+    let (fps_num, fps_den) = fsel_parse_fps(fsel_opt_field(raw, "fps"))
+    let music = fsel_opt_field(raw, "music")
+    let scenes: Vec<FselScene> = []
+    if raw.get_view("scenes") is .Some(scenes_v) {
+        if scenes_v.is_array() {
+            let i: u64 = 0
+            while i < scenes_v.len() {
+                if scenes_v.at_view(i) is .Some(sv) {
+                    scenes.push(fsel_parse_scene(sv.to_owned()))
+                }
+                i += 1
+            }
+        }
+    }
+    FselFilm { width, height, fps_num, fps_den, music, scenes }
+}
+
+priv fn fsel_total_frames(film: FselFilm) -> f64 {
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < film.scenes.len() {
+        total += film.scenes[i].frames
+        i += 1
+    }
+    total
+}
+
+priv fn fsel_with_scenes(film: FselFilm, scenes: Vec<FselScene>) -> FselFilm {
+    FselFilm {
+        width: film.width,
+        height: film.height,
+        fps_num: film.fps_num,
+        fps_den: film.fps_den,
+        music: film.music.clone(),
+        scenes: scenes.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Timing, placement and layer geometry
+
+priv fn fsel_clip_span(scene: FselScene, from: f64, until: f64) -> FselClip {
+    let src_id = scene.id.clone()
+    let src_from: f64 = 0.0
+    let src_until = scene.frames
+    match scene.clip {
+        .Some(c) => {
+            src_id = c.id.clone()
+            src_from = c.from
+            src_until = c.until
+        }
+        .None => {}
+    }
+    FselClip {
+        id: src_id,
+        from: fsel_clip_point(scene, from, src_from, src_until),
+        until: fsel_clip_point(scene, until, src_from, src_until),
+    }
+}
+
+priv fn fsel_clip_point(scene: FselScene, frame: f64, src_from: f64, src_until: f64) -> f64 {
+    if frame == scene.frames {
+        src_until
+    } else if scene.frames == 0.0 {
+        src_from
+    } else {
+        src_from + (frame * (src_until - src_from)) / scene.frames
+    }
+}
+
+priv fn fsel_text_height(layer: FselLayer) -> f64 {
+    let lines: u64 = 1
+    let i: u64 = 0
+    while i < layer.text.len() {
+        if layer.text.byte(i) == '\n' {
+            lines += 1
+        }
+        i += 1
+    }
+    let h = std.f64.ceil(((lines.to_f64() * 1.25 + 0.5) * layer.size) / 2.0)
+    h * 2.0
+}
+
+priv fn fsel_placement(layer: FselLayer, frames: f64) -> FselSpan {
+    let from = layer.from ?? 0.0
+    let until_raw = layer.until ?? frames
+    let until = std.f64.min(until_raw, frames)
+    let origin = layer.motion_from ?? from
+    let dx = (layer.to_x ?? layer.x) - layer.x
+    let dy = (layer.to_y ?? layer.y) - layer.y
+    let steps_raw = (layer.motion_until ?? until) - origin - 1.0
+    let steps = std.f64.max(1.0, steps_raw)
+    FselSpan { origin, from, until, dx, dy, steps }
+}
+
+priv fn fsel_progress(layer: FselLayer, span: FselSpan, index: f64) -> f64 {
+    let raw = (index - span.origin) / span.steps
+    let t = std.f64.min(1.0, std.f64.max(0.0, raw))
+    match layer.easing {
+        "easeIn" => t * t,
+        "easeOut" => t * (2.0 - t),
+        "easeInOut" => t * t * (3.0 - 2.0 * t),
+        "spring" => {
+            if t == 0.0 || t == 1.0 {
+                t
+            } else {
+                1.0 - std.f64.exp(-7.0 * t) * (std.f64.cos(9.0 * t) + (7.0 / 9.0) * std.f64.sin(9.0 * t))
+            }
+        }
+        _ => t,
+    }
+}
+
+priv fn fsel_layer_transform(
+    layer: FselLayer,
+    span: FselSpan,
+    index: f64,
+    canvas_width: f64,
+) -> FselBounds {
+    let t = fsel_progress(layer, span, index)
+    let width = if layer.kind == "text" { canvas_width } else { layer.width }
+    let height = if layer.kind == "text" { fsel_text_height(layer) } else { layer.height }
+    let x = std.f64.floor(layer.x - width / 2.0 + span.dx * t + 0.5)
+    let y = std.f64.floor(layer.y - height / 2.0 + span.dy * t + 0.5)
+    let sx_start = layer.scale_x ?? 1.0
+    let sx = fsel_interp_scale(sx_start, layer.to_scale_x, t)
+    let sy_start = layer.scale_y ?? 1.0
+    let sy = fsel_interp_scale(sy_start, layer.to_scale_y, t)
+    let rot_start = layer.rotation ?? 0.0
+    let rot_end = layer.to_rotation ?? rot_start
+    let rot = fsel_interp(rot_start, rot_end, t) * (std.f64.PI / 180.0)
+    FselBounds {
+        x,
+        y,
+        width,
+        height,
+        scale_x: sx,
+        scale_y: sy,
+        rotation: rot,
+        anchor_x: layer.anchor_x ?? 0.5,
+        anchor_y: layer.anchor_y ?? 0.5,
+        opacity: layer.opacity,
+    }
+}
+
+priv fn fsel_interp(start: f64, end: f64, t: f64) -> f64 {
+    if t == 1.0 {
+        end
+    } else {
+        start + (end - start) * t
+    }
+}
+
+priv fn fsel_interp_scale(start: f64, end_opt: Option<f64>, t: f64) -> f64 {
+    let end = end_opt ?? start
+    if t > 1.0 {
+        std.f64.max(0.01, fsel_interp(start, end, t))
+    } else {
+        fsel_interp(start, end, t)
+    }
+}
+
+priv fn fsel_visible(film: FselFilm, frame: f64) -> Vec<FselBox> {
+    let boxes: Vec<FselBox> = []
+    let cursor: f64 = 0.0
+    let found = false
+    let shot_from: f64 = 0.0
+    let scene_index: u64 = 0
+    let scene_len = film.scenes.len()
+    while scene_index < scene_len {
+        let scene = film.scenes[scene_index]
+        let shot_until = cursor + scene.frames
+        if shot_until > frame {
+            shot_from = cursor
+            found = true
+            break
+        }
+        cursor = shot_until
+        scene_index += 1
+    }
+    if !found {
+        return boxes
+    }
+    let scene = film.scenes[scene_index].clone()
+    let index = frame - shot_from
+    let layer_count = scene.layers.len()
+    let j: u64 = layer_count
+    while j > 0 {
+        j -= 1
+        let layer = scene.layers[j].clone()
+        let span = fsel_placement(layer, scene.frames)
+        if layer.opacity == 0.0 || index < span.from || index >= span.until {
+            continue
+        }
+        let b = fsel_layer_transform(layer, span, index, film.width)
+        let width = b.width * b.scale_x
+        let height = b.height * b.scale_y
+        if width == 0.0 || height == 0.0 {
+            continue
+        }
+        let cos = std.f64.cos(b.rotation)
+        let sin = std.f64.sin(b.rotation)
+        let dx = (0.5 - b.anchor_x) * width
+        let dy = (0.5 - b.anchor_y) * height
+        let cx = b.x + b.anchor_x * b.width + cos * dx - sin * dy
+        let cy = b.y + b.anchor_y * b.height + sin * dx + cos * dy
+        let w = std.f64.abs(cos) * width + std.f64.abs(sin) * height
+        let h = std.f64.abs(sin) * width + std.f64.abs(cos) * height
+        boxes.push(FselBox {
+            scene_id: scene.id.clone(),
+            layer_id: layer.id.clone(),
+            origin: match layer.origin_id {
+                .Some(o) => o.clone(),
+                .None => layer.id.clone(),
+            },
+            kind: layer.kind.clone(),
+            x: (cx - w / 2.0) / film.width,
+            y: (cy - h / 2.0) / film.height,
+            w: w / film.width,
+            h: h / film.height,
+            cx,
+            cy,
+            width,
+            height,
+            cos,
+            sin,
+        })
+    }
+    boxes
+}
+
+priv fn fsel_hits(film: FselFilm, r#region: FselRegion, frame: f64) -> Vec<FselBox> {
+    let w = r#region.w * film.width
+    let h = r#region.h * film.height
+    let boxes = fsel_visible(film, frame)
+    let out: Vec<FselBox> = []
+    let i: u64 = 0
+    while i < boxes.len() {
+        let b = boxes[i]
+        let dx = r#region.x * film.width + w / 2.0 - b.cx
+        let dy = r#region.y * film.height + h / 2.0 - b.cy
+        if 2.0 * std.f64.abs(dx) < b.w * film.width + w &&
+           2.0 * std.f64.abs(dy) < b.h * film.height + h &&
+           2.0 * std.f64.abs(b.cos * dx + b.sin * dy) < b.width + std.f64.abs(b.cos) * w + std.f64.abs(b.sin) * h &&
+           2.0 * std.f64.abs(b.cos * dy - b.sin * dx) < b.height + std.f64.abs(b.sin) * w + std.f64.abs(b.cos) * h {
+            out.push(b.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn fsel_layers_in(film: FselFilm, r#region: FselRegion, frame: f64) -> Vec<FselLayerHit> {
+    let hits = fsel_hits(film, r#region, frame)
+    let out: Vec<FselLayerHit> = []
+    let i: u64 = 0
+    while i < hits.len() {
+        let b = hits[i]
+        out.push(FselLayerHit {
+            scene_id: b.scene_id.clone(),
+            layer_id: b.layer_id.clone(),
+            origin: b.origin.clone(),
+            kind: b.kind.clone(),
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn fsel_focus_layer(film: FselFilm, r#region: FselRegion, frame: f64) -> Option<FselFocus> {
+    let hits = fsel_hits(film, r#region, frame)
+    if hits.len() != 1 {
+        return .None
+    }
+    let box = hits[0]
+    let dx = r#region.x * film.width - box.cx
+    let dy = r#region.y * film.height - box.cy
+    let width = box.width
+    let height = box.height
+    if width == 0.0 || height == 0.0 {
+        return .None
+    }
+    let width_y: Option<f64> = if box.sin != 0.0 {
+        Option.Some((-box.sin * r#region.w * film.width) / height)
+    } else {
+        Option.None
+    }
+    let height_x: Option<f64> = if box.sin != 0.0 {
+        Option.Some((box.sin * r#region.h * film.height) / width)
+    } else {
+        Option.None
+    }
+    .Some(FselFocus {
+        id: box.origin,
+        kind: box.kind,
+        x: 0.5 + (box.cos * dx + box.sin * dy) / width,
+        y: 0.5 + (box.cos * dy - box.sin * dx) / height,
+        w: (box.cos * r#region.w * film.width) / width,
+        h: (box.cos * r#region.h * film.height) / height,
+        width_y,
+        height_x,
+    })
+}
+
+priv fn fsel_follow_layer(film: FselFilm, layer: FselFocus, frame: f64) -> Option<FselRect> {
+    let boxes = fsel_visible(film, frame)
+    let matches: Vec<FselBox> = []
+    let i: u64 = 0
+    while i < boxes.len() {
+        if boxes[i].origin == layer.id && boxes[i].kind == layer.kind {
+            matches.push(boxes[i].clone())
+        }
+        i += 1
+    }
+    if matches.len() != 1 {
+        return .None
+    }
+    let b = matches[0]
+    let pts: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+    let min_x = 1e300
+    let min_y = 1e300
+    let max_x = -1e300
+    let max_y = -1e300
+    let k: u64 = 0
+    while k < 4 {
+        let (u, v) = pts[k]
+        let dx = (layer.x - 0.5 + u * layer.w + v * (layer.height_x ?? 0.0)) * b.width
+        let dy = (layer.y - 0.5 + u * (layer.width_y ?? 0.0) + v * layer.h) * b.height
+        let px = (b.cx + b.cos * dx - b.sin * dy) / film.width
+        let py = (b.cy + b.sin * dx + b.cos * dy) / film.height
+        if px < min_x { min_x = px }
+        if px > max_x { max_x = px }
+        if py < min_y { min_y = py }
+        if py > max_y { max_y = py }
+        k += 1
+    }
+    let x = std.f64.max(0.0, min_x)
+    let y = std.f64.max(0.0, min_y)
+    let w = std.f64.min(1.0, max_x) - x
+    let h = std.f64.min(1.0, max_y) - y
+    if w > 0.0 && h > 0.0 {
+        .Some(FselRect { x, y, w, h })
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Selection anchors
+
+priv fn fsel_locate(film: FselFilm, spans: Vec<FselAnchorSpan>) -> Option<(f64, f64)> {
+    let start_opt: Option<f64> = .None
+    let end_opt: Option<f64> = .None
+    let si: u64 = 0
+    while si < spans.len() {
+        let span = spans[si]
+        let cursor: f64 = span.from
+        let shot_from: f64 = 0.0
+        let scene_index: u64 = 0
+        while scene_index < film.scenes.len() {
+            let scene = film.scenes[scene_index]
+            let shot_until = shot_from + scene.frames
+            let clip = fsel_clip_span(scene, 0.0, scene.frames)
+            if clip.id == span.id {
+                let frm = std.f64.max(span.from, clip.from)
+                let unt = std.f64.min(span.until, clip.until)
+                if unt - frm >= FSEL_EPS {
+                    let denom = clip.until - clip.from
+                    if denom != 0.0 {
+                        let next = shot_from + ((frm - clip.from) * scene.frames) / denom
+                        let next_end = shot_from + ((unt - clip.from) * scene.frames) / denom
+                        if std.f64.abs(cursor - frm) > FSEL_EPS {
+                            return .None
+                        }
+                        if end_opt is .Some(prev_end) && std.f64.abs(prev_end - next) > FSEL_EPS {
+                            return .None
+                        }
+                        if start_opt is .None {
+                            start_opt = .Some(next)
+                        }
+                        cursor = unt
+                        end_opt = .Some(next_end)
+                    }
+                }
+            }
+            shot_from = shot_until
+            scene_index += 1
+        }
+        if std.f64.abs(cursor - span.until) > FSEL_EPS {
+            return .None
+        }
+        si += 1
+    }
+    let .Some(start) = start_opt else { return .None }
+    let .Some(end) = end_opt else { return .None }
+    .Some((std.f64.floor(start + FSEL_EPS), std.f64.ceil(end - FSEL_EPS)))
+}
+
+priv fn fsel_anchor_selection(
+    film: FselFilm,
+    timecode: Option<f64>,
+    end: Option<f64>,
+    r#region: Option<FselRegion>,
+) -> Option<FselAnchor> {
+    let at_opt: Option<f64> = match timecode {
+        Option.Some(t) => Option.Some(t),
+        Option.None => match r#region {
+            Option.Some(r) => Option.Some(r.at),
+            Option.None => Option.None,
+        },
+    }
+    let .Some(at) = at_opt else { return .None }
+    if at < 0.0 {
+        return .None
+    }
+    let num = film.fps_num.to_f64()
+    let den = film.fps_den.to_f64()
+    if num <= 0.0 || den <= 0.0 {
+        return .None
+    }
+    let frames = fsel_total_frames(film)
+    if frames <= 0.0 {
+        return .None
+    }
+    let from_f = std.f64.floor((at * num) / den + FSEL_EPS)
+    if from_f >= frames {
+        return .None
+    }
+    let until_f = from_f + 1.0
+    if end is .Some(en) {
+        let end_f = std.f64.ceil((en * num) / den - FSEL_EPS)
+        let at_least = std.f64.max(from_f + 1.0, end_f)
+        until_f = std.f64.min(frames, at_least)
+    }
+    let mark_opt: Option<f64> = .None
+    match r#region {
+        .Some(r) => {
+            let m = std.f64.min(frames - 1.0, std.f64.floor((r.at * num) / den + FSEL_EPS))
+            mark_opt = .Some(m)
+        }
+        .None => {}
+    }
+    let spans: Vec<FselAnchorSpan> = []
+    let box_opt: Option<FselClip> = .None
+    let cursor: f64 = 0.0
+    let i: u64 = 0
+    while i < film.scenes.len() {
+        let scene = film.scenes[i]
+        let shot_from = cursor
+        let shot_until = cursor + scene.frames
+        if mark_opt is .Some(mark) {
+            if shot_from <= mark && mark < shot_until {
+                let local = mark - shot_from
+                box_opt = .Some(fsel_clip_span(scene, local, local + 1.0))
+            }
+        }
+        if from_f < shot_until && shot_from < until_f {
+            let local_from = std.f64.max(0.0, from_f - shot_from)
+            let local_until = std.f64.min(scene.frames, until_f - shot_from)
+            let clip = fsel_clip_span(scene, local_from, local_until)
+            spans.push(FselAnchorSpan { id: clip.id, from: clip.from, until: clip.until })
+        }
+        cursor = shot_until
+        i += 1
+    }
+    if spans.is_empty() {
+        return .None
+    }
+    let mark_span: Option<FselAnchorSpan> = .None
+    match box_opt {
+        .Some(b) => {
+            mark_span = .Some(FselAnchorSpan { id: b.id, from: b.from, until: b.until })
+        }
+        .None => {}
+    }
+    let layer: Option<FselFocus> = .None
+    if mark_opt is .Some(mark) && r#region is .Some(r) {
+        layer = fsel_focus_layer(film, r, mark)
+    }
+    .Some(FselAnchor {
+        fps_num: film.fps_num,
+        fps_den: film.fps_den,
+        spans,
+        mark: mark_span,
+        layer,
+    })
+}
+
+priv fn fsel_resolve_anchor(film: FselFilm, anchor: FselAnchor) -> Option<FselResolved> {
+    if film.fps_num * anchor.fps_den != anchor.fps_num * film.fps_den {
+        return .None
+    }
+    let .Some((range_from, range_until)) = fsel_locate(film, anchor.spans) else { return .None }
+    let mark: Option<f64> = .None
+    match anchor.mark {
+        .Some(ms) => {
+            let spans: Vec<FselAnchorSpan> = [ms.clone()]
+            let .Some((mfrom, _)) = fsel_locate(film, spans) else { return .None }
+            mark = .Some(mfrom)
+        }
+        .None => {}
+    }
+    let r#region: Option<FselRect> = .None
+    match anchor.layer {
+        .Some(layer) => {
+            if mark is .Some(m) {
+                let .Some(rect) = fsel_follow_layer(film, layer, m) else { return .None }
+                r#region = .Some(rect)
+            }
+        }
+        .None => {}
+    }
+    .Some(FselResolved { range_from, range_until, mark, r#region })
+}
+
+priv fn fsel_frame_u64(x: f64) -> u64 {
+    if x <= 0.0 {
+        0
+    } else {
+        std.f64.floor(x + 1e-9).to_u64()
+    }
+}
+
+priv fn fsel_seconds_at(film: FselFilm, frame: f64) -> f64 {
+    (frame * film.fps_den.to_f64()) / film.fps_num.to_f64()
+}

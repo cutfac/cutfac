@@ -1,0 +1,2181 @@
+namespace cutfac.core
+
+// Real process lifecycle for agent runs. Spawns only the trusted runner program (or a
+// trusted embedder override), drives the pure AgentProtocol over std.sys.IoChild pipes with
+// bounded nonblocking I/O, enforces trust_gate before every spawn, and terminates the whole
+// child process group on completion, cancellation, timeout, stop or close.
+
+const PROC_MAX_LINE_BYTES: u64 = 1048576u64
+const PROC_MAX_PENDING_INPUT: u64 = 4194304u64
+const PROC_WRITE_CHUNK: u64 = 16384u64
+const PROC_WRITE_BYTES_PER_PUMP: u64 = 131072u64
+const PROC_MAX_WRITES_PER_PUMP: u64 = 16u64
+const PROC_READ_CHUNK_CAP: u64 = 8192u64
+const PROC_MAX_READS_PER_PUMP: u64 = 16u64
+const PROC_STDERR_CHUNK_CAP: u64 = 4096u64
+const PROC_MAX_RUNTIME_NS: u64 = 1800000000000u64
+const PROC_CANCEL_GRACE_NS: u64 = 2000000000u64
+const PROC_EXIT_GRACE_NS: u64 = 3000000000u64
+const PROC_MAX_CLAIM_ATTEMPTS: u64 = 32u64
+const PROC_MAX_LISTING_BYTES: u64 = 1048576u64
+const PROC_PREFLIGHT_TIMEOUT_NS: u64 = 15000000000u64
+const PROC_CODEX_LIST_FAILURE: str = "Could not list Codex's MCP servers to switch off the ones this run must not reach"
+
+/// Live process runner for one workspace owner loop. Opaque and linear: it owns a bounded
+/// collection of active child processes so one blocked item cannot starve unrelated items.
+/// Configure it with `configure_runner` and optional trusted `set_runner_program` overrides,
+/// pump it with `pump_runs`, and consume it with `defer close_runner(ws, move runner)`.
+pub struct AgentRunner {
+    cli_bin: str = ""
+    settings: Option<Workspace> = .None
+    prog_claude: str = ""
+    prog_codex: str = ""
+    prog_opencode: str = ""
+    prog_antigravity: str = ""
+    auth_has_key: bool = false
+    auth_signed_in: bool = false
+    runs: Vec<ActiveRun>
+}
+
+/// One live run slot (linear through its child process handle).
+struct ActiveRun {
+    cli_bin: str = ""
+    settings: Option<Workspace> = .None
+    prog_claude: str = ""
+    prog_codex: str = ""
+    prog_opencode: str = ""
+    prog_antigravity: str = ""
+    auth_has_key: bool = false
+    auth_signed_in: bool = false
+    active: bool = false
+    item: str = ""
+    run_id: str = ""
+    job: Option<RunJob> = .None
+    proto: Option<AgentProtocol> = .None
+    child: Option<std.sys.IoChild> = .None
+    out_buf: Vec<u8> = []
+    out_pos: u64 = 0
+    line_buf: Vec<u8> = []
+    deferred_signals: Vec<AgentSignal> = []
+    deferred_bytes: Vec<u8> = []
+    started_ns: u64 = 0
+    deadline_ns: u64 = 0
+    canceling: bool = false
+    cancel_deadline_ns: u64 = 0
+    preflight: bool = false
+    preflight_eof: bool = false
+    preflight_started_ns: u64 = 0
+    preflight_deadline_ns: u64 = 0
+    preflight_out: Vec<u8> = []
+    preflight_program: str = ""
+    preflight_root: str = ""
+    terminal_pending: bool = false
+    terminal_kind: str = ""
+    terminal_text: str = ""
+    terminal_request_id: str = ""
+    terminal_capture_after: bool = false
+    terminal_wait_exit: bool = false
+    draining: bool = false
+    terminal_deadline_ns: u64 = 0
+    terminal_stdin_closed: bool = false
+    answered_pending: bool = false
+    answered_item: str = ""
+    answered_run: str = ""
+    answered_request_id: str = ""
+    pending_final: bool = false
+    final_item: str = ""
+    final_run: str = ""
+    final_kind: str = ""
+    final_text: str = ""
+    final_request_id: str = ""
+    store_error: Option<WorkspaceError> = .None
+}
+
+/// Create an idle runner. `cli_bin` is trusted app configuration passed to the agent protocol
+/// (for scoped MCP args); it is never read from workspace files.
+pub fn agent_runner(cli_bin: str) -> AgentRunner {
+    let bin = if cli_bin.trim().is_empty() { "cutfac" } else { cli_bin.clone() }
+    AgentRunner { cli_bin: bin, runs: std.Vec.new_linear<ActiveRun>() }
+}
+
+/// Set the app-owned settings workspace used for permissions and trust decisions. Never pass a
+/// project workspace here.
+pub fn configure_runner(mut runner: AgentRunner, settings: Workspace) {
+    runner.settings = .Some(settings.clone())
+}
+
+/// Trusted embedder auth hints for ACP agents (e.g. Antigravity). These are booleans, never
+/// secrets or paths, and default to false; workspace files can never set them.
+pub fn configure_runner_auth(mut runner: AgentRunner, has_key: bool, signed_in: bool) {
+    runner.auth_has_key = has_key
+    runner.auth_signed_in = signed_in
+}
+
+/// Trusted embedder override for one agent's executable. Workspace-controlled values are never
+/// loaded here; workspace requests only carry an agent name.
+pub fn set_runner_program(mut runner: AgentRunner, agent: AgentName, program: str) {
+    match agent {
+        .Claude => runner.prog_claude = program.clone()
+        .Codex => runner.prog_codex = program.clone()
+        .OpenCode => runner.prog_opencode = program.clone()
+        .Antigravity => runner.prog_antigravity = program.clone()
+    }
+}
+
+priv fn proc_error_text(err: WorkspaceError) -> str {
+    match err {
+        .NotFound { message } => message.clone()
+        .PathEscape { .. } => "Invalid workspace path"
+        .InvalidConfig { message } => message.clone()
+        .Io { message } => message.clone()
+    }
+}
+
+priv fn proc_spawn_error_text(err: std.sys.IoError) -> str {
+    match err.kind {
+        .NotFound => "Agent program was not found"
+        .Denied => "Permission denied starting the agent"
+        .TimedOut => "Starting the agent timed out"
+        .Invalid => "Agent program is not valid"
+        _ => "Could not start the agent: ${err.kind.message()}",
+    }
+}
+
+/// Store errors that mean this runner no longer owns the run (or its request/answer is stale).
+/// Everything else (I/O, corrupt store, lock failure) is retryable and must be surfaced, never
+/// treated as permission to drop ownership.
+priv fn proc_error_is_stale(err: WorkspaceError) -> bool {
+    match err {
+        .Io { .. } => false,
+        .PathEscape { .. } => false,
+        .NotFound { message } => message.contains("No such run") || message.contains("No such item") ||
+            message.contains("Unknown run"),
+        .InvalidConfig { message } => {
+            message.contains("Stale") ||
+            message.contains("stale") ||
+            message.contains("not the active owner") ||
+            message.contains("not the active") ||
+            message.contains("is not active") ||
+            message.contains("Run is not active") ||
+            message.contains("Run is not running") ||
+            message.contains("not authorized") ||
+            message.contains("host is no longer live") ||
+            message.contains("Run was canceled") ||
+            message.contains("Run is already finished") ||
+            message.contains("already finished") ||
+            message.contains("No pending request matches") ||
+            message.contains("Only queued runs") ||
+            message.contains("Run does not own") ||
+            message.contains("does not own this item") ||
+            message.contains("No such run")
+        }
+    }
+}
+
+priv fn proc_revoke(ws: Workspace, id: str) -> Option<WorkspaceError> needs { std.sys.Fs } {
+    if !id.is_empty() {
+        return try {
+            run_forget_authority(ws, id)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn proc_error_is_mismatch(err: WorkspaceError) -> bool {
+    match err {
+        .InvalidConfig { message } => message.contains("No pending request matches"),
+        _ => false,
+    }
+}
+
+priv fn proc_env_has(env: Vec<str>, key: str) -> bool {
+    let prefix = "$key="
+    let i: u64 = 0
+    while i < env.len() {
+        if env[i].starts_with(prefix) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn proc_append_env_args(
+    mut args: Vec<str>,
+    env: Vec<str>,
+    settings: Option<Workspace>,
+    opencode: bool,
+) {
+    if opencode {
+        // Never inherit a user/workspace OPENCODE_CONFIG* override into a managed ACP run.
+        let unsets: Vec<str> = [
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG_PROJECT_DISABLE",
+            "OPENCODE_DISABLE_AUTOUPDATE",
+        ]
+        let u: u64 = 0
+        while u < unsets.len() {
+            args.push("-u")
+            args.push(unsets[u].clone())
+            u += 1
+        }
+        if settings is .Some(app) {
+            args.push("OPENCODE_CONFIG_DIR=${app.root}/opencode")
+        }
+        if !proc_env_has(env.clone(), "OPENCODE_CONFIG_PROJECT_DISABLE") {
+            args.push("OPENCODE_CONFIG_PROJECT_DISABLE=1")
+        }
+        if !proc_env_has(env.clone(), "OPENCODE_DISABLE_AUTOUPDATE") {
+            args.push("OPENCODE_DISABLE_AUTOUPDATE=1")
+        }
+    }
+    let i: u64 = 0
+    while i < env.len() {
+        args.push(env[i].clone())
+        i += 1
+    }
+}
+
+priv fn proc_build_command(
+    program: str,
+    p: AgentProtocol,
+    settings: Option<Workspace>,
+    cwd: str,
+) -> std.sys.Command {
+    let opencode = p.input.agent is .OpenCode
+    let wrapped = opencode || !p.env.is_empty()
+    let prefix: Vec<str> = []
+    if wrapped {
+        proc_append_env_args(mut prefix, p.env.clone(), settings, opencode)
+    }
+    let real_program = if wrapped { "/usr/bin/env" } else { program.clone() }
+    let cmd = std.sys.command(real_program)
+    if wrapped {
+        let i: u64 = 0
+        while i < prefix.len() {
+            std.sys.arg(mut cmd, prefix[i].clone())
+            i += 1
+        }
+        // Passed as a separate argument to env: no shell and no interpolation, so a trusted
+        // executable override (including a local fake) is executed verbatim.
+        std.sys.arg(mut cmd, program.clone())
+    }
+    let j: u64 = 0
+    while j < p.args.len() {
+        std.sys.arg(mut cmd, p.args[j].clone())
+        j += 1
+    }
+    std.sys.in_dir(mut cmd, cwd.clone())
+    cmd
+}
+
+priv fn proc_clear_final(mut r: ActiveRun) {
+    r.pending_final = false
+    r.final_item = ""
+    r.final_run = ""
+    r.final_kind = ""
+    r.final_text = ""
+    r.final_request_id = ""
+}
+
+priv fn proc_clear_runtime(mut r: ActiveRun) {
+    r.active = false
+    r.item = ""
+    r.run_id = ""
+    r.job = .None
+    r.proto = .None
+    r.out_buf.clear()
+    r.out_pos = 0
+    r.line_buf.clear()
+    r.deferred_signals.clear()
+    r.deferred_bytes.clear()
+    r.started_ns = 0
+    r.deadline_ns = 0
+    r.canceling = false
+    r.cancel_deadline_ns = 0
+    r.preflight = false
+    r.preflight_eof = false
+    r.preflight_started_ns = 0
+    r.preflight_deadline_ns = 0
+    r.preflight_out.clear()
+    r.preflight_program = ""
+    r.preflight_root = ""
+    r.terminal_pending = false
+    r.terminal_kind = ""
+    r.terminal_text = ""
+    r.terminal_request_id = ""
+    r.terminal_capture_after = false
+    r.terminal_wait_exit = false
+    r.draining = false
+    r.terminal_deadline_ns = 0
+    r.terminal_stdin_closed = false
+    r.answered_pending = false
+    r.answered_item = ""
+    r.answered_run = ""
+    r.answered_request_id = ""
+}
+
+priv fn proc_clear_active(mut r: ActiveRun) {
+    proc_clear_runtime(mut r)
+    proc_clear_final(mut r)
+    r.store_error = .None
+}
+
+priv fn proc_store_child(mut r: ActiveRun, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut r.child, .Some(move child))
+    match move old {
+        .Some(previous) => std.sys.IoChild.abort(move previous),
+        .None => {}
+    }
+}
+
+priv fn proc_take_store_error(mut r: ActiveRun) -> Option<WorkspaceError> {
+    let err = move r.store_error
+    r.store_error = .None
+    err
+}
+
+priv fn proc_queue_wire(mut r: ActiveRun, wire: str) -> bool {
+    if wire.is_empty() {
+        return true
+    }
+    if r.out_pos >= r.out_buf.len() {
+        r.out_buf.clear()
+        r.out_pos = 0
+    }
+    let pending = r.out_buf.len() - r.out_pos
+    if pending + wire.len() > PROC_MAX_PENDING_INPUT {
+        return false
+    }
+    let i: u64 = 0
+    while i < wire.len() {
+        r.out_buf.push(wire.byte(i))
+        i += 1
+    }
+    true
+}
+
+priv fn proc_mark_terminal(
+    mut r: ActiveRun,
+    kind: str,
+    text: str,
+    request_id: str,
+    capture_after: bool,
+) {
+    r.terminal_pending = true
+    r.terminal_kind = kind.clone()
+    r.terminal_text = text.clone()
+    r.terminal_request_id = request_id.clone()
+    r.terminal_capture_after = capture_after
+    r.terminal_wait_exit = false
+    r.terminal_deadline_ns = 0
+    r.terminal_stdin_closed = false
+}
+
+/// Publish a terminal event. Successful or stale publication releases all runtime state.
+/// Retryable store failures keep the terminal record in `pending_final` so the next pump can
+/// retry it without ever resurrecting or orphaning an active owner; `store_error` surfaces it.
+priv fn proc_emit_terminal(
+    ws: Workspace,
+    mut r: ActiveRun,
+    item: str,
+    run_id: str,
+    kind: str,
+    text: str,
+    request_id: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if item.is_empty() || run_id.is_empty() {
+        proc_clear_active(mut r)
+        return
+    }
+    let res: Option<WorkspaceError> = try {
+        record_run_event(
+            ws,
+            item.clone(),
+            run_id.clone(),
+            kind.clone(),
+            text.clone(),
+            request_id.clone(),
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match res {
+        .None => proc_clear_active(mut r),
+        .Some(err) => {
+            if proc_error_is_stale(err) {
+                proc_clear_active(mut r)
+                r.store_error = proc_revoke(ws, run_id)
+            } else {
+                r.pending_final = true
+                r.final_item = item.clone()
+                r.final_run = run_id.clone()
+                r.final_kind = kind.clone()
+                r.final_text = text.clone()
+                r.final_request_id = request_id.clone()
+                r.store_error = .Some(err)
+                proc_clear_runtime(mut r)
+            }
+        }
+    }
+}
+
+priv fn proc_retry_final(
+    ws: Workspace,
+    mut r: ActiveRun,
+) -> Option<WorkspaceError> needs { std.sys.Fs, std.sys.Clock } {
+    if !r.pending_final {
+        return .None
+    }
+    let res: Option<WorkspaceError> = try {
+        record_run_event(
+            ws,
+            r.final_item.clone(),
+            r.final_run.clone(),
+            r.final_kind.clone(),
+            r.final_text.clone(),
+            r.final_request_id.clone(),
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match res {
+        .None => {
+            proc_clear_final(mut r)
+            .None
+        }
+        .Some(err) => {
+            if proc_error_is_stale(err) {
+                let revoked = proc_revoke(ws, r.final_run)
+                proc_clear_final(mut r)
+                revoked
+            } else {
+                .Some(err)
+            }
+        }
+    }
+}
+
+/// Record a terminal outcome after the child has been cleaned up. Never fails; retryable store
+/// errors are retained and surfaced on the next pump boundary.
+priv fn proc_finish(
+    ws: Workspace,
+    mut r: ActiveRun,
+    kind: str,
+    text: str,
+    request_id: str,
+    capture_after: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if !r.active && !r.terminal_pending {
+        return
+    }
+    if capture_after {
+        if r.job is .Some(job) {
+            let _captured: Option<WorkspaceError> = try {
+                capture_run_edit(ws, job.clone(), "after")?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+        }
+    }
+    let item = r.item.clone()
+    let run_id = r.run_id.clone()
+    proc_emit_terminal(ws, mut r, item, run_id, kind, text, request_id)
+}
+
+priv fn proc_fail_claimed(
+    ws: Workspace,
+    mut r: ActiveRun,
+    item: str,
+    run_id: str,
+    msg: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    proc_emit_terminal(ws, mut r, item, run_id, "failed", msg, "")
+}
+
+priv fn proc_record_nonterminal(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+    kind: str,
+    text: str,
+    request_id: str,
+) -> Option<WorkspaceError> needs { std.sys.Fs, std.sys.Clock } {
+    if item.is_empty() || run_id.is_empty() {
+        return .Some(.InvalidConfig { message: "Agent runner has no active run" })
+    }
+    try {
+        record_run_event(ws, item, run_id, kind, text, request_id)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn proc_apply_signals(
+    ws: Workspace,
+    mut r: ActiveRun,
+    signals: Vec<AgentSignal>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0
+    while i < signals.len() && r.active && !r.terminal_pending {
+        let sig = signals[i].clone()
+        let kind = sig.kind.trim().clone()
+        if kind == "send" {
+            if !proc_queue_wire(mut r, sig.text) {
+                proc_mark_terminal(mut r, "failed", "Agent input is too large", "", true)
+                return
+            }
+        } else if kind == "done" {
+            let now = std.sys.Clock.now()
+            proc_mark_terminal(mut r, "done", sig.text, sig.request_id, true)
+            r.terminal_wait_exit = true
+            r.terminal_deadline_ns = now + PROC_EXIT_GRACE_NS
+            return
+        } else if kind == "failed" {
+            let msg = if sig.text.trim().is_empty() {
+                "Agent run failed"
+            } else {
+                sig.text
+            }
+            proc_mark_terminal(mut r, "failed", msg, sig.request_id, true)
+            return
+        } else if kind == "stopped" {
+            proc_mark_terminal(mut r, "stopped", "", "", false)
+            return
+        } else {
+            let recorded = proc_record_nonterminal(
+                ws,
+                r.item.clone(),
+                r.run_id.clone(),
+                kind,
+                sig.text,
+                sig.request_id,
+            )
+            if recorded is .Some(err) {
+                if proc_error_is_mismatch(err) {
+                    // A stale protocol answer for an already-cleared request is harmless.
+                } else if proc_error_is_stale(err) {
+                    proc_mark_terminal(mut r, "stopped", "", "", false)
+                    return
+                } else {
+                    // The adapter has already advanced. Retry the uncommitted event and
+                    // subsequent signals, never parse the same line twice.
+                    while i < signals.len() {
+                        r.deferred_signals.push(signals[i].clone())
+                        i += 1
+                    }
+                    r.store_error = .Some(err)
+                    return
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn proc_handle_line(
+    ws: Workspace,
+    mut r: ActiveRun,
+    line: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let proto_opt = move r.proto
+    r.proto = .None
+    match move proto_opt {
+        .Some(p0) => {
+            let p = p0
+            let received: std.Result<Vec<AgentSignal>, WorkspaceError> = try {
+                .Ok(agent_receive(mut p, line)?)
+            } catch {
+                e => .Err(e)
+            }
+            r.proto = .Some(move p)
+            match received {
+                .Ok(signals) => proc_apply_signals(ws, mut r, signals)
+                .Err(_) => proc_mark_terminal(
+                    mut r,
+                    "failed",
+                    "Could not read the agent response",
+                    "",
+                    true,
+                ),
+            }
+        }
+        .None => proc_mark_terminal(
+            mut r,
+            "failed",
+            "Agent response had no protocol state",
+            "",
+            true,
+        ),
+    }
+}
+
+priv fn proc_feed_stdout(
+    ws: Workspace,
+    mut r: ActiveRun,
+    bytes: [u8],
+) needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0
+    while i < bytes.len() && r.active && !r.terminal_pending && r.store_error.is_none() {
+        let b = bytes[i]
+        if b == 10u8 {
+            let end = r.line_buf.len()
+            let cut = if end > 0 && r.line_buf[end - 1] == 13u8 { end - 1 } else { end }
+            let slice: [u8] = r.line_buf.view_of()[0..cut]
+            let line = try {
+                std.text.from_utf8_slice(slice)?
+            } catch {
+                std.Malformed { .. } => {
+                    r.line_buf.clear()
+                    proc_mark_terminal(mut r, "failed", "Agent produced unreadable output", "", true)
+                    return
+                }
+            }
+            r.line_buf.clear()
+            if !line.trim().is_empty() {
+                proc_handle_line(ws, mut r, line)
+            }
+            if !r.active || r.terminal_pending || r.store_error.is_some() {
+                if r.store_error.is_some() {
+                    i += 1
+                    while i < bytes.len() {
+                        r.deferred_bytes.push(bytes[i])
+                        i += 1
+                    }
+                }
+                return
+            }
+        } else {
+            if r.line_buf.len() >= PROC_MAX_LINE_BYTES {
+                proc_mark_terminal(mut r, "failed", "Agent response line is too long", "", true)
+                return
+            }
+            r.line_buf.push(b)
+        }
+        i += 1
+    }
+}
+
+priv fn proc_flush_partial_line(
+    ws: Workspace,
+    mut r: ActiveRun,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if r.line_buf.len() == 0 || !r.active || r.terminal_pending || r.store_error.is_some() {
+        return
+    }
+    let end = r.line_buf.len()
+    let cut = if end > 0 && r.line_buf[end - 1] == 13u8 { end - 1 } else { end }
+    let slice: [u8] = r.line_buf.view_of()[0..cut]
+    let line = try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => {
+            r.line_buf.clear()
+            proc_mark_terminal(mut r, "failed", "Agent produced unreadable output", "", true)
+            return
+        }
+    }
+    r.line_buf.clear()
+    if !line.trim().is_empty() {
+        proc_handle_line(ws, mut r, line)
+    }
+}
+
+priv fn proc_try_record_answered(
+    ws: Workspace,
+    mut r: ActiveRun,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !r.answered_pending {
+        return true
+    }
+    if r.out_buf.len() > r.out_pos {
+        return true
+    }
+    let res: Option<WorkspaceError> = try {
+        record_run_event(
+            ws,
+            r.answered_item.clone(),
+            r.answered_run.clone(),
+            "answered",
+            "",
+            r.answered_request_id.clone(),
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match res {
+        .None => {
+            r.answered_pending = false
+            r.answered_item = ""
+            r.answered_run = ""
+            r.answered_request_id = ""
+            true
+        }
+        .Some(err) => {
+            if proc_error_is_mismatch(err) {
+                r.answered_pending = false
+                r.answered_item = ""
+                r.answered_run = ""
+                r.answered_request_id = ""
+                true
+            } else if proc_error_is_stale(err) {
+                r.answered_pending = false
+                r.answered_item = ""
+                r.answered_run = ""
+                r.answered_request_id = ""
+                proc_mark_terminal(mut r, "stopped", "", "", false)
+                false
+            } else {
+                r.store_error = .Some(err)
+                false
+            }
+        }
+    }
+}
+
+priv fn proc_apply_actions(
+    ws: Workspace,
+    mut r: ActiveRun,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if !r.active || r.canceling {
+        return
+    }
+    let item = r.item.clone()
+    let run_id = r.run_id.clone()
+    if item.is_empty() || run_id.is_empty() {
+        return
+    }
+    let taken: std.Result<Vec<RunAction>, WorkspaceError> = try {
+        .Ok(take_actions(ws, item, run_id)?)
+    } catch {
+        e => .Err(e)
+    }
+    match taken {
+        .Err(err) => {
+            if proc_error_is_stale(err) {
+                // Stale or non-owner run: never write or record through it again.
+                proc_clear_active(mut r)
+                r.store_error = proc_revoke(ws, run_id)
+            } else {
+                r.store_error = .Some(err)
+            }
+        }
+        .Ok(actions) => {
+            let i: u64 = 0
+            while i < actions.len() && r.active && !r.canceling {
+                let act = actions[i].clone()
+                let kind = act.kind.trim().clone()
+
+                // A cancel during terminal wait wins immediately, without sending more work.
+                if r.terminal_pending && kind == "cancel" {
+                    proc_mark_terminal(mut r, "stopped", "", "", false)
+                    return
+                }
+                if r.terminal_pending {
+                    i += 1
+                    continue
+                }
+
+                if kind == "cancel" {
+                    if r.out_buf.len() > r.out_pos {
+                        // An unwritten initial prompt has no running turn to interrupt.
+                        // A partially written frame cannot be followed by a cancel frame.
+                        // In either case abort without writing another byte.
+                        proc_mark_terminal(mut r, "stopped", "", "", false)
+                        return
+                    }
+                    let proto_opt = move r.proto
+                    r.proto = .None
+                    let wire = ""
+                    match move proto_opt {
+                        .Some(p0) => {
+                            let p = p0
+                            let controlled: std.Result<str, WorkspaceError> = try {
+                                .Ok(agent_control(mut p, act.clone())?)
+                            } catch {
+                                e => .Err(e)
+                            }
+                            r.proto = .Some(move p)
+                            match controlled {
+                                .Ok(line) => wire = line
+                                .Err(_) => wire = ""
+                            }
+                        }
+                        .None => wire = ""
+                    }
+                    if wire.is_empty() {
+                        proc_mark_terminal(mut r, "stopped", "", "", false)
+                        return
+                    }
+                    if !proc_queue_wire(mut r, wire) {
+                        proc_mark_terminal(mut r, "stopped", "", "", false)
+                        return
+                    }
+                    r.canceling = true
+                    r.cancel_deadline_ns = std.sys.Clock.now() + PROC_CANCEL_GRACE_NS
+                    i += 1
+                    continue
+                }
+
+                let proto_opt = move r.proto
+                r.proto = .None
+                let wire = ""
+                let control_failed = false
+                match move proto_opt {
+                    .Some(p0) => {
+                        let p = p0
+                        let controlled: std.Result<str, WorkspaceError> = try {
+                            .Ok(agent_control(mut p, act.clone())?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        r.proto = .Some(move p)
+                        match controlled {
+                            .Ok(line) => wire = line
+                            .Err(_) => control_failed = true
+                        }
+                    }
+                    .None => control_failed = true,
+                }
+                if control_failed || (kind == "answer" && wire.is_empty()) {
+                    proc_mark_terminal(
+                        mut r,
+                        "failed",
+                        "Could not prepare the agent control",
+                        "",
+                        true,
+                    )
+                    return
+                }
+                if !wire.is_empty() && !proc_queue_wire(mut r, wire) {
+                    proc_mark_terminal(
+                        mut r,
+                        "failed",
+                        "Agent control message is too large",
+                        "",
+                        true,
+                    )
+                    return
+                }
+                if kind == "answer" {
+                    // Persist "answered" only after the answer wire is fully written, and
+                    // never persist the raw answer/approval text.
+                    r.answered_pending = true
+                    r.answered_item = r.item.clone()
+                    r.answered_run = r.run_id.clone()
+                    r.answered_request_id = act.request_id.clone()
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Returns false when the pending write failed (generic I/O error or broken pipe). WouldBlock
+/// leaves remaining bytes queued for the next pump.
+priv fn proc_write_pending(
+    mut r: ActiveRun,
+    mut child: std.sys.IoChild,
+) -> bool {
+    let writes: u64 = 0
+    let budget: u64 = PROC_WRITE_BYTES_PER_PUMP
+    while r.out_pos < r.out_buf.len() && writes < PROC_MAX_WRITES_PER_PUMP &&
+        budget > 0 {
+        let remaining = r.out_buf.len() - r.out_pos
+        let step = if remaining > PROC_WRITE_CHUNK {
+            PROC_WRITE_CHUNK
+        } else if remaining > budget {
+            budget
+        } else {
+            remaining
+        }
+        let start = r.out_pos
+        let end = start + step
+        let piece: [u8] = r.out_buf.view_of()[start..end]
+        let res: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.write_some(mut child, piece)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                r.out_pos += n
+                if n >= budget {
+                    budget = 0
+                } else {
+                    budget -= n
+                }
+                writes += 1
+                if r.out_pos >= r.out_buf.len() {
+                    r.out_buf.clear()
+                    r.out_pos = 0
+                }
+            }
+            .Err(err) => {
+                match err.kind {
+                    .WouldBlock => break,
+                    .BrokenPipe => {
+                        r.out_buf.clear()
+                        r.out_pos = 0
+                        return false
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn proc_drain_stderr(mut child: std.sys.IoChild) {
+    let sink = std.bytes.Bytes.with_capacity(PROC_STDERR_CHUNK_CAP)
+    let reads: u64 = 0
+    while reads < PROC_MAX_READS_PER_PUMP {
+        let res: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stderr_within(mut child, mut sink, 0)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(0) => return
+            .Ok(_) => {
+                sink.clear()
+                reads += 1
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn proc_try_exit(mut child: std.sys.IoChild) -> Option<std.sys.Exit> {
+    try {
+        std.sys.IoChild.try_wait(mut child)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn proc_exit_message(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "Agent exited with code $code without a result".clone()
+        .Signal { number } => "Agent process ended by signal $number without a result".clone()
+        .Unknown => "Agent ended without a result"
+    }
+}
+
+priv fn proc_exit_after_result_message(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "Agent exited with code $code after reporting a result".clone()
+        .Signal { number } => "Agent process ended by signal $number after reporting a result".clone()
+        .Unknown => "Agent ended after reporting a result"
+    }
+}
+
+priv fn proc_finalize_done_exit(
+    ws: Workspace,
+    mut r: ActiveRun,
+    exit: std.sys.Exit,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let req = r.terminal_request_id.clone()
+    let text = r.terminal_text.clone()
+    match exit {
+        .Code { code } => {
+            if code == 0u8 {
+                proc_finish(ws, mut r, "done", text, req, true)
+            } else {
+                let msg = proc_exit_after_result_message(exit)
+                proc_finish(ws, mut r, "failed", msg, req, true)
+            }
+        }
+        _ => {
+            let msg = proc_exit_after_result_message(exit)
+            proc_finish(ws, mut r, "failed", msg, req, true)
+        }
+    }
+}
+
+/// Wait for a child whose protocol already reported done: close its stdin, drain output, check
+/// exit status (a nonzero/signal exit fails the run), and only then publish the terminal event.
+priv fn proc_pump_terminal_wait(
+    ws: Workspace,
+    mut r: ActiveRun,
+    move child: std.sys.IoChild,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    if !r.draining {
+        let drain_err: Option<WorkspaceError> = try {
+            begin_run_drain(ws, r.item, r.run_id)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        if drain_err is .Some(err) {
+            if proc_error_is_stale(err) {
+                std.sys.IoChild.abort(move child)
+                proc_finish(ws, mut r, "stopped", "", "", false)
+            } else {
+                r.store_error = .Some(err)
+                proc_store_child(mut r, move child)
+            }
+            return
+        }
+        r.draining = true
+    }
+    proc_apply_actions(ws, mut r)
+    if r.store_error is .Some(_) {
+        proc_store_child(mut r, move child)
+        return
+    }
+    if !r.active {
+        std.sys.IoChild.abort(move child)
+        return
+    }
+    if !r.terminal_pending || !r.terminal_wait_exit {
+        std.sys.IoChild.abort(move child)
+        if r.terminal_pending {
+            proc_finish(
+                ws,
+                mut r,
+                r.terminal_kind.clone(),
+                r.terminal_text.clone(),
+                r.terminal_request_id.clone(),
+                r.terminal_capture_after,
+            )
+        } else {
+            proc_clear_active(mut r)
+        }
+        return
+    }
+    let now = std.sys.Clock.now()
+    if now >= r.terminal_deadline_ns {
+        std.sys.IoChild.abort(move child)
+        let req = r.terminal_request_id.clone()
+        proc_finish(ws, mut r, "failed", "Agent did not exit after finishing", req, true)
+        return
+    }
+    if !r.terminal_stdin_closed {
+        std.sys.IoChild.close_stdin(mut child)
+        r.terminal_stdin_closed = true
+    }
+    let reads: u64 = 0
+    let discard = std.bytes.Bytes.with_capacity(PROC_READ_CHUNK_CAP)
+    while reads < PROC_MAX_READS_PER_PUMP && std.sys.Clock.now() < r.terminal_deadline_ns {
+        discard.clear()
+        let res: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_within(mut child, mut discard, 0)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(0) => break
+            .Ok(_) => {
+                reads += 1
+            }
+            .Err(_) => break,
+        }
+    }
+    proc_drain_stderr(mut child)
+    let exit_opt = proc_try_exit(mut child)
+    if exit_opt is .Some(exit) {
+        std.sys.IoChild.abort(move child)
+        proc_finalize_done_exit(ws, mut r, exit)
+        return
+    }
+    let now_after = std.sys.Clock.now()
+    if now_after >= r.terminal_deadline_ns {
+        std.sys.IoChild.abort(move child)
+        let req = r.terminal_request_id.clone()
+        proc_finish(ws, mut r, "failed", "Agent did not exit after finishing", req, true)
+        return
+    }
+    proc_store_child(mut r, move child)
+}
+
+priv fn proc_pump_canceling(
+    ws: Workspace,
+    mut r: ActiveRun,
+    move child: std.sys.IoChild,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    if now >= r.cancel_deadline_ns {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "stopped", "", "", false)
+        return
+    }
+    let write_ok = proc_write_pending(mut r, mut child)
+    if !write_ok {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "stopped", "", "", false)
+        return
+    }
+    let eof = false
+    let reads: u64 = 0
+    let discard = std.bytes.Bytes.with_capacity(PROC_READ_CHUNK_CAP)
+    while reads < PROC_MAX_READS_PER_PUMP && std.sys.Clock.now() < r.cancel_deadline_ns {
+        discard.clear()
+        let res: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_within(mut child, mut discard, 0)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(0) => {
+                eof = true
+                break
+            }
+            .Ok(_) => {
+                reads += 1
+            }
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.BrokenPipe {
+                    eof = true
+                }
+                break
+            }
+        }
+    }
+    proc_drain_stderr(mut child)
+    let exited = proc_try_exit(mut child)
+    let now_after = std.sys.Clock.now()
+    if eof || exited is .Some(_) || now_after >= r.cancel_deadline_ns {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "stopped", "", "", false)
+        return
+    }
+    proc_store_child(mut r, move child)
+}
+
+priv fn proc_preflight_fail(
+    ws: Workspace,
+    mut r: ActiveRun,
+    move child: std.sys.IoChild,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    std.sys.IoChild.abort(move child)
+    proc_finish(
+        ws,
+        mut r,
+        "failed",
+        PROC_CODEX_LIST_FAILURE.clone(),
+        "",
+        false,
+    )
+}
+
+priv fn proc_pump_preflight(
+    ws: Workspace,
+    mut r: ActiveRun,
+    move child: std.sys.IoChild,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    proc_apply_actions(ws, mut r)
+    if r.store_error is .Some(_) {
+        proc_store_child(mut r, move child)
+        return
+    }
+    if !r.active {
+        std.sys.IoChild.abort(move child)
+        return
+    }
+    if r.terminal_pending {
+        std.sys.IoChild.abort(move child)
+        proc_finish(
+            ws,
+            mut r,
+            r.terminal_kind.clone(),
+            r.terminal_text.clone(),
+            r.terminal_request_id.clone(),
+            r.terminal_capture_after,
+        )
+        return
+    }
+    if r.canceling {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "stopped", "", "", false)
+        return
+    }
+
+    let pre_now = std.sys.Clock.now()
+    if r.preflight_deadline_ns > 0 && pre_now >= r.preflight_deadline_ns {
+        proc_preflight_fail(ws, mut r, move child)
+        return
+    }
+
+    let read_failed = false
+    let timed_out = false
+    let reads: u64 = 0
+    while reads < PROC_MAX_READS_PER_PUMP && !r.preflight_eof && r.active {
+        let tick = std.sys.Clock.now()
+        if r.preflight_deadline_ns > 0 && tick >= r.preflight_deadline_ns {
+            timed_out = true
+            break
+        }
+        let chunk = std.bytes.Bytes.with_capacity(PROC_READ_CHUNK_CAP)
+        let res: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, 0)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(0) => {
+                r.preflight_eof = true
+            }
+            .Ok(n) => {
+                if r.preflight_out.len() + n > PROC_MAX_LISTING_BYTES {
+                    read_failed = true
+                    break
+                }
+                let data: [u8] = chunk.view_of()
+                let j: u64 = 0
+                while j < data.len() {
+                    r.preflight_out.push(data[j])
+                    j += 1
+                }
+                reads += 1
+            }
+            .Err(err) => {
+                match err.kind {
+                    .TimedOut => break,
+                    .BrokenPipe => {
+                        r.preflight_eof = true
+                        reads += 1
+                    }
+                    _ => {
+                        read_failed = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    proc_drain_stderr(mut child)
+    if read_failed {
+        proc_preflight_fail(ws, mut r, move child)
+        return
+    }
+    let now = std.sys.Clock.now()
+    if timed_out ||
+        (r.preflight_deadline_ns > 0 && now >= r.preflight_deadline_ns) {
+        proc_preflight_fail(ws, mut r, move child)
+        return
+    }
+
+    let exit_opt = proc_try_exit(mut child)
+    if exit_opt is .Some(exit) && r.preflight_eof {
+        let code_ok = match exit {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+        if !code_ok {
+            proc_preflight_fail(ws, mut r, move child)
+            return
+        }
+        let listing_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(r.preflight_out.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        let .Some(listing) = listing_opt else {
+            proc_preflight_fail(ws, mut r, move child)
+            return
+        }
+        let proto_opt = move r.proto
+        r.proto = .None
+        let applied_ok = false
+        match move proto_opt {
+            .Some(p0) => {
+                let p = p0
+                let applied: Option<WorkspaceError> = try {
+                    codex_apply_listing(mut p, listing)?
+                    .None
+                } catch {
+                    e => .Some(e)
+                }
+                r.proto = .Some(move p)
+                if applied is .None {
+                    applied_ok = true
+                }
+            }
+            .None => {}
+        }
+        if !applied_ok {
+            proc_preflight_fail(ws, mut r, move child)
+            return
+        }
+
+        // Revalidate admission (new controls/cancellation since preflight started) and current
+        // trust before the real Codex app-server is allowed to spawn.
+        proc_apply_actions(ws, mut r)
+        if r.store_error is .Some(_) {
+            proc_store_child(mut r, move child)
+            return
+        }
+        if !r.active {
+            std.sys.IoChild.abort(move child)
+            return
+        }
+        if r.terminal_pending {
+            std.sys.IoChild.abort(move child)
+            proc_finish(
+                ws,
+                mut r,
+                r.terminal_kind.clone(),
+                r.terminal_text.clone(),
+                r.terminal_request_id.clone(),
+                r.terminal_capture_after,
+            )
+            return
+        }
+        if r.canceling {
+            std.sys.IoChild.abort(move child)
+            proc_finish(ws, mut r, "stopped", "", "", false)
+            return
+        }
+
+        let agent_opt: Option<AgentName> = if r.job is .Some(job) {
+            .Some(job.input.agent)
+        } else {
+            .None
+        }
+        let expected_opt: Option<str> = if r.proto is .Some(proto_view) {
+            .Some(proto_view.mode.clone())
+        } else {
+            .None
+        }
+        let trust_problem = ""
+        match agent_opt {
+            .Some(agent) => {
+                match expected_opt {
+                    .Some(expected) => {
+                        let gate: std.Result<str, WorkspaceError> = try {
+                            .Ok(trust_gate(ws, r.settings, agent)?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        match gate {
+                            .Ok(mode_now) => {
+                                if mode_now != expected {
+                                    trust_problem = "Workspace permissions changed while starting the agent"
+                                }
+                            }
+                            .Err(err) => {
+                                trust_problem = proc_error_text(err)
+                            }
+                        }
+                    }
+                    .None => {
+                        trust_problem = "Agent run state was lost while starting"
+                    }
+                }
+            }
+            .None => {
+                trust_problem = "Agent run state was lost while starting"
+            }
+        }
+        if !trust_problem.is_empty() {
+            std.sys.IoChild.abort(move child)
+            proc_finish(ws, mut r, "failed", trust_problem, "", false)
+            return
+        }
+
+        let job_opt = move r.job
+        r.job = .None
+        let proto_launch = move r.proto
+        r.proto = .None
+        let program = r.preflight_program.clone()
+        let root = r.preflight_root.clone()
+        proc_clear_active(mut r)
+        std.sys.IoChild.abort(move child)
+        match move job_opt {
+            .Some(job) => {
+                match move proto_launch {
+                    .Some(proto2) => {
+                        let _launched = proc_launch_agent(
+                            ws,
+                            mut r,
+                            move job,
+                            move proto2,
+                            program,
+                            root,
+                        )?
+                        return
+                    }
+                    .None => {
+                        proc_fail_claimed(
+                            ws,
+                            mut r,
+                            job.run.item.clone(),
+                            job.run.id.clone(),
+                            "Agent protocol state was lost while starting",
+                        )
+                        return
+                    }
+                }
+            }
+            .None => return,
+        }
+    }
+
+    proc_store_child(mut r, move child)
+}
+
+priv fn proc_pump_active(
+    ws: Workspace,
+    mut r: ActiveRun,
+    move child: std.sys.IoChild,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    // Every path below can yield on a contended nonblocking registry lock. Deadlines
+    // must still dispose the child even if no store operation can currently succeed.
+    let tick_start = std.sys.Clock.now()
+    if r.preflight && tick_start >= r.preflight_deadline_ns {
+        proc_preflight_fail(ws, mut r, move child)
+        return
+    }
+    if r.terminal_wait_exit && tick_start >= r.terminal_deadline_ns {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "failed", "Agent did not exit after finishing", "", true)
+        return
+    }
+    if !r.canceling && r.deadline_ns > 0 && tick_start >= r.deadline_ns {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "failed", "Agent run timed out", "", true)
+        return
+    }
+    if r.preflight {
+        proc_pump_preflight(ws, mut r, move child)?
+        return
+    }
+    if r.canceling {
+        proc_pump_canceling(ws, mut r, move child)
+        return
+    }
+    if r.terminal_pending {
+        if r.terminal_wait_exit {
+            proc_pump_terminal_wait(ws, mut r, move child)?
+        } else {
+            std.sys.IoChild.abort(move child)
+            proc_finish(
+                ws,
+                mut r,
+                r.terminal_kind.clone(),
+                r.terminal_text.clone(),
+                r.terminal_request_id.clone(),
+                r.terminal_capture_after,
+            )
+        }
+        return
+    }
+
+    if !r.deferred_signals.is_empty() {
+        let signals = std.mem.take(mut r.deferred_signals)
+        proc_apply_signals(ws, mut r, signals)
+        if r.store_error.is_none() && !r.terminal_pending && !r.deferred_bytes.is_empty() {
+            let bytes = std.mem.take(mut r.deferred_bytes)
+            proc_feed_stdout(ws, mut r, bytes.view_of())
+        }
+        if r.store_error.is_some() {
+            proc_store_child(mut r, move child)
+            return
+        }
+        if r.terminal_pending {
+            if r.terminal_wait_exit {
+                proc_pump_terminal_wait(ws, mut r, move child)?
+            } else {
+                std.sys.IoChild.abort(move child)
+                proc_finish(ws, mut r, r.terminal_kind.clone(), r.terminal_text.clone(), r.terminal_request_id.clone(), r.terminal_capture_after)
+            }
+            return
+        }
+    }
+
+    // Retry a previously sent answer's persisted state before taking new controls.
+    if r.answered_pending && r.out_buf.len() <= r.out_pos {
+        if !proc_try_record_answered(ws, mut r) {
+            if r.store_error is .Some(_) {
+                proc_store_child(mut r, move child)
+                return
+            }
+            if r.terminal_pending {
+                std.sys.IoChild.abort(move child)
+                proc_finish(
+                    ws,
+                    mut r,
+                    r.terminal_kind.clone(),
+                    r.terminal_text.clone(),
+                    r.terminal_request_id.clone(),
+                    r.terminal_capture_after,
+                )
+                return
+            }
+            std.sys.IoChild.abort(move child)
+            return
+        }
+    }
+
+    proc_apply_actions(ws, mut r)
+    if r.store_error is .Some(_) {
+        proc_store_child(mut r, move child)
+        return
+    }
+    if !r.active {
+        std.sys.IoChild.abort(move child)
+        return
+    }
+    if r.terminal_pending {
+        if r.terminal_wait_exit {
+            proc_pump_terminal_wait(ws, mut r, move child)?
+        } else {
+            std.sys.IoChild.abort(move child)
+            proc_finish(
+                ws,
+                mut r,
+                r.terminal_kind.clone(),
+                r.terminal_text.clone(),
+                r.terminal_request_id.clone(),
+                r.terminal_capture_after,
+            )
+        }
+        return
+    }
+
+    if r.canceling {
+        proc_pump_canceling(ws, mut r, move child)
+        return
+    }
+    let now = std.sys.Clock.now()
+    if r.deadline_ns > 0 && now >= r.deadline_ns {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "failed", "Agent run timed out", "", true)
+        return
+    }
+
+    let write_ok = proc_write_pending(mut r, mut child)
+    if !write_ok {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "failed", "Could not send input to the agent", "", true)
+        return
+    }
+    if r.answered_pending && r.out_buf.len() <= r.out_pos {
+        if !proc_try_record_answered(ws, mut r) {
+            if r.store_error is .Some(_) {
+                proc_store_child(mut r, move child)
+                return
+            }
+            std.sys.IoChild.abort(move child)
+            if r.terminal_pending {
+                proc_finish(
+                    ws,
+                    mut r,
+                    r.terminal_kind.clone(),
+                    r.terminal_text.clone(),
+                    r.terminal_request_id.clone(),
+                    r.terminal_capture_after,
+                )
+            } else {
+                proc_clear_active(mut r)
+            }
+            return
+        }
+    }
+
+    let eof = false
+    let read_error = false
+    let hit_timeout = false
+    let expired = false
+    let read_count: u64 = 0
+    while read_count < PROC_MAX_READS_PER_PUMP && r.active && !r.terminal_pending &&
+        r.store_error.is_none() {
+        let tick = std.sys.Clock.now()
+        if r.deadline_ns > 0 && tick >= r.deadline_ns {
+            expired = true
+            break
+        }
+        let chunk = std.bytes.Bytes.with_capacity(PROC_READ_CHUNK_CAP)
+        let res: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, 0)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(0) => {
+                eof = true
+                break
+            }
+            .Ok(_) => {
+                let bytes: [u8] = chunk.view_of()
+                proc_feed_stdout(ws, mut r, bytes)
+                read_count += 1
+                if !r.active || r.terminal_pending || r.store_error.is_some() {
+                    break
+                }
+            }
+            .Err(err) => {
+                match err.kind {
+                    .TimedOut => {
+                        hit_timeout = true
+                        break
+                    }
+                    .BrokenPipe => {
+                        eof = true
+                        break
+                    }
+                    _ => {
+                        read_error = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    proc_drain_stderr(mut child)
+
+    if read_error {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "failed", "Could not read agent output", "", true)
+        return
+    }
+    if r.store_error is .Some(_) {
+        proc_store_child(mut r, move child)
+        return
+    }
+    if expired {
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "failed", "Agent run timed out", "", true)
+        return
+    }
+    if r.terminal_pending {
+        if r.terminal_wait_exit {
+            proc_pump_terminal_wait(ws, mut r, move child)?
+        } else {
+            std.sys.IoChild.abort(move child)
+            proc_finish(
+                ws,
+                mut r,
+                r.terminal_kind.clone(),
+                r.terminal_text.clone(),
+                r.terminal_request_id.clone(),
+                r.terminal_capture_after,
+            )
+        }
+        return
+    }
+    if !r.active {
+        std.sys.IoChild.abort(move child)
+        return
+    }
+
+    let exit_opt = proc_try_exit(mut child)
+
+    if eof {
+        proc_flush_partial_line(ws, mut r)
+        if r.store_error is .Some(_) {
+            proc_store_child(mut r, move child)
+            return
+        }
+        if r.terminal_pending {
+            if r.terminal_wait_exit {
+                proc_pump_terminal_wait(ws, mut r, move child)?
+            } else {
+                std.sys.IoChild.abort(move child)
+                proc_finish(
+                    ws,
+                    mut r,
+                    r.terminal_kind.clone(),
+                    r.terminal_text.clone(),
+                    r.terminal_request_id.clone(),
+                    r.terminal_capture_after,
+                )
+            }
+            return
+        }
+        if !r.active {
+            std.sys.IoChild.abort(move child)
+            return
+        }
+        let msg = match exit_opt {
+            .Some(exit) => proc_exit_message(exit),
+            .None => "Agent closed its output without a result",
+        }
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "failed", msg, "", true)
+        return
+    }
+
+    if exit_opt is .Some(exit) && hit_timeout {
+        proc_flush_partial_line(ws, mut r)
+        if r.store_error is .Some(_) {
+            proc_store_child(mut r, move child)
+            return
+        }
+        if r.terminal_pending {
+            if r.terminal_wait_exit {
+                proc_pump_terminal_wait(ws, mut r, move child)?
+            } else {
+                std.sys.IoChild.abort(move child)
+                proc_finish(
+                    ws,
+                    mut r,
+                    r.terminal_kind.clone(),
+                    r.terminal_text.clone(),
+                    r.terminal_request_id.clone(),
+                    r.terminal_capture_after,
+                )
+            }
+            return
+        }
+        if !r.active {
+            std.sys.IoChild.abort(move child)
+            return
+        }
+        let msg = proc_exit_message(exit)
+        std.sys.IoChild.abort(move child)
+        proc_finish(ws, mut r, "failed", msg, "", true)
+        return
+    }
+
+    proc_store_child(mut r, move child)
+}
+
+priv fn proc_preflight_command(program: str, root: str) -> std.sys.Command {
+    let cmd = std.sys.command(program.clone())
+    std.sys.arg(mut cmd, "mcp")
+    std.sys.arg(mut cmd, "list")
+    std.sys.arg(mut cmd, "--json")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "features.apps=false")
+    std.sys.in_dir(mut cmd, root.clone())
+    cmd
+}
+
+priv fn proc_launch_agent(
+    ws: Workspace,
+    mut r: ActiveRun,
+    move job: RunJob,
+    move proto: AgentProtocol,
+    program: str,
+    root: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let item = job.run.item.clone()
+    let run_id = job.run.id.clone()
+    if proto.initial.len() > PROC_MAX_PENDING_INPUT {
+        proc_fail_claimed(ws, mut r, item, run_id, "Agent request is too large")
+        return false
+    }
+
+    // Capture the item's current media after trust/command preparation, immediately before spawn.
+    let capture_err: Option<WorkspaceError> = try {
+        capture_run_edit(ws, job.clone(), "before")?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if capture_err is .Some(err) {
+        let msg = "Could not save the before-edit snapshot: ${proc_error_text(err)}"
+        proc_fail_claimed(ws, mut r, item, run_id, msg)
+        return false
+    }
+
+    let settings_opt = r.settings.clone()
+    let cmd = proc_build_command(program.clone(), proto, settings_opt, root)
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        err => .Err(err)
+    }
+    match spawned {
+        .Err(err) => {
+            let msg = proc_spawn_error_text(err)
+            proc_fail_claimed(ws, mut r, item, run_id, msg)
+            false
+        }
+        .Ok(child) => {
+            proc_clear_active(mut r)
+            let now = std.sys.Clock.now()
+            let initial = proto.initial.clone()
+            let queued = proc_queue_wire(mut r, initial)
+            if !queued {
+                proc_clear_active(mut r)
+                proc_fail_claimed(ws, mut r, item, run_id, "Agent request is too large")
+                std.sys.IoChild.abort(move child)
+                return false
+            }
+            r.active = true
+            r.item = item
+            r.run_id = run_id
+            r.job = .Some(move job)
+            r.proto = .Some(move proto)
+            proc_store_child(mut r, move child)
+            r.started_ns = now
+            r.deadline_ns = now + PROC_MAX_RUNTIME_NS
+            true
+        }
+    }
+}
+
+priv fn proc_try_start(
+    ws: Workspace,
+    mut r: ActiveRun,
+    move job: RunJob,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let item = job.run.item.clone()
+    let run_id = job.run.id.clone()
+    let agent = job.input.agent
+
+    let mode: str = try {
+        trust_gate(ws, r.settings, agent)?
+    } catch {
+        err => {
+            let msg = proc_error_text(err)
+            proc_fail_claimed(ws, mut r, item, run_id, msg)
+            return false
+        }
+    }
+
+    let proto_res: std.Result<AgentProtocol, WorkspaceError> = try {
+        .Ok(agent_protocol_with_auth(
+            job.input.clone(),
+            ws.root.clone(),
+            r.cli_bin.clone(),
+            run_id.clone(),
+            mode,
+            r.auth_has_key,
+            r.auth_signed_in,
+        )?)
+    } catch {
+        err => .Err(err)
+    }
+    let proto = match proto_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            let msg = proc_error_text(err)
+            proc_fail_claimed(ws, mut r, item, run_id, msg)
+            return false
+        }
+    }
+    if proto.initial.len() > PROC_MAX_PENDING_INPUT {
+        proc_fail_claimed(ws, mut r, item, run_id, "Agent request is too large")
+        return false
+    }
+
+    let root = try {
+        ws.checked_path("")?
+    } catch {
+        err => {
+            proc_fail_claimed(ws, mut r, item, run_id, proc_error_text(err))
+            return false
+        }
+    }
+
+    let selected = match agent {
+        .Claude => r.prog_claude.clone()
+        .Codex => r.prog_codex.clone()
+        .OpenCode => r.prog_opencode.clone()
+        .Antigravity => r.prog_antigravity.clone()
+    }
+    let program = if selected.trim().is_empty() {
+        agent.binary().clone()
+    } else {
+        selected
+    }
+    if agent is .Codex {
+        let pre_cmd = proc_preflight_command(program.clone(), root.clone())
+        let pre_options = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let pre_spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(std.sys.spawn_io(pre_cmd, pre_options)?)
+        } catch {
+            err => .Err(err)
+        }
+        match pre_spawned {
+            .Err(_) => {
+                proc_fail_claimed(
+                    ws,
+                    mut r,
+                    item,
+                    run_id,
+                    PROC_CODEX_LIST_FAILURE.clone(),
+                )
+                return false
+            }
+            .Ok(child) => {
+                proc_clear_active(mut r)
+                let now = std.sys.Clock.now()
+                r.active = true
+                r.item = item
+                r.run_id = run_id
+                r.job = .Some(job)
+                r.proto = .Some(move proto)
+                proc_store_child(mut r, move child)
+                r.started_ns = now
+                r.deadline_ns = 0
+                r.preflight = true
+                r.preflight_eof = false
+                r.preflight_started_ns = now
+                r.preflight_deadline_ns = now + PROC_PREFLIGHT_TIMEOUT_NS
+                r.preflight_out.clear()
+                r.preflight_program = program.clone()
+                r.preflight_root = root.clone()
+                return true
+            }
+        }
+    }
+    proc_launch_agent(ws, mut r, move job, move proto, program, root)?
+}
+
+const PROC_MAX_RUNS: u64 = 4u64
+
+priv fn proc_dispose_run(move r: ActiveRun) needs { std.sys.Process } {
+    let ActiveRun { child, .. } = move r
+    match move child {
+        .Some(handle) => std.sys.IoChild.abort(move handle),
+        .None => {}
+    }
+}
+
+/// Advance the runner with bounded, nonblocking I/O across a bounded fair collection of
+/// active runs. Every active child gets a bounded nonblocking slice each tick, and new queued
+/// items are claimed while slots are free, so a blocked child cannot starve unrelated items.
+/// Returns the number of active child processes. Fails only when the run store itself cannot
+/// be read, claimed, or updated safely (retryable terminal records are retained per run and
+/// surfaced on the next pump boundary).
+pub fn pump_runs(
+    ws: Workspace,
+    mut runner: AgentRunner,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    proc_pump_runs(ws, mut runner, .None)?
+}
+
+/// Drive all owned children, but only launch runs explicitly admitted by this host.
+/// An empty list still delivers cancellation and settles already-running children.
+pub fn pump_authorized_runs(
+    ws: Workspace,
+    mut runner: AgentRunner,
+    authorized: Vec<str>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    proc_pump_runs(ws, mut runner, .Some(authorized.clone()))?
+}
+
+priv fn proc_pump_runs(
+    ws: Workspace,
+    mut runner: AgentRunner,
+    authorized: Option<Vec<str>>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let first_error: Option<WorkspaceError> = .None
+    let kept: Vec<ActiveRun> = std.Vec.new_linear<ActiveRun>()
+    let active_count = 0u64
+
+    let old_runs = move runner.runs
+    runner.runs = std.Vec.new_linear<ActiveRun>()
+    std.Vec.drain_with(move old_runs) { move item0 => {
+        let item = item0
+        if item.pending_final {
+            match proc_retry_final(ws, mut item) {
+                .Some(err) => {
+                    if first_error.is_none() {
+                        first_error = .Some(err)
+                    }
+                }
+                .None => {}
+            }
+        }
+        if item.active {
+            let child_opt = move item.child
+            item.child = .None
+            match move child_opt {
+                .Some(child) => {
+                    let failed: Option<WorkspaceError> = try {
+                        proc_pump_active(ws, mut item, move child)?
+                        .None
+                    } catch {
+                        e => .Some(e)
+                    }
+                    match move failed {
+                        .Some(err) => {
+                            if first_error.is_none() {
+                                first_error = .Some(err)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => proc_clear_active(mut item),
+            }
+        }
+        let stored_err = proc_take_store_error(mut item)
+        match move stored_err {
+            .Some(err) => {
+                if first_error.is_none() {
+                    first_error = .Some(err)
+                }
+            }
+            .None => {}
+        }
+        if item.active {
+            active_count += 1
+            std.Vec.push_linear(mut kept, move item)
+        } else if item.pending_final {
+            std.Vec.push_linear(mut kept, move item)
+        } else {
+            proc_dispose_run(move item)
+        }
+    }}
+    let empty_runs = move runner.runs
+    runner.runs = move kept
+    std.Vec.drain_with(move empty_runs) { move unused => proc_dispose_run(move unused) }
+
+    match move first_error {
+        .Some(err) => fail err,
+        .None => {}
+    }
+
+    // Fill free slots from the durable queue; a slow child leaves other items' runs claimable.
+    let attempts: u64 = 0
+    while runner.runs.len() < PROC_MAX_RUNS && attempts < PROC_MAX_CLAIM_ATTEMPTS {
+        let job_opt = match authorized {
+            .None => claim_run(ws)?
+            .Some(ids) => {
+                if ids.is_empty() {
+                    break
+                }
+                claim_authorized_run(ws, ids)?
+            }
+        }
+        let .Some(job) = job_opt else {
+            break
+        }
+        attempts += 1
+        let candidate = ActiveRun {
+            cli_bin: runner.cli_bin.clone(),
+            settings: runner.settings.clone(),
+            prog_claude: runner.prog_claude.clone(),
+            prog_codex: runner.prog_codex.clone(),
+            prog_opencode: runner.prog_opencode.clone(),
+            prog_antigravity: runner.prog_antigravity.clone(),
+            auth_has_key: runner.auth_has_key,
+            auth_signed_in: runner.auth_signed_in,
+        }
+        let start_err: Option<WorkspaceError> = try {
+            let _ = proc_try_start(ws, mut candidate, move job)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        match move start_err {
+            .Some(err) => {
+                proc_dispose_run(move candidate)
+                fail err
+            }
+            .None => {}
+        }
+        let candidate_err = proc_take_store_error(mut candidate)
+        let keep_candidate = candidate.active || candidate.pending_final ||
+            candidate_err is .Some(_)
+        if keep_candidate {
+            if candidate.active {
+                active_count += 1
+            }
+            std.Vec.push_linear(mut runner.runs, move candidate)
+            match move candidate_err {
+                .Some(err) => fail err,
+                .None => {}
+            }
+        } else {
+            proc_dispose_run(move candidate)
+        }
+    }
+    active_count
+}
+
+/// Stop every active child's process group and settle runs as stopped. Children are killed
+/// before any registry wait so shutdown never hangs behind the run lock; retryable store errors
+/// leave pending terminal records and are returned.
+pub fn stop_runs(
+    ws: Workspace,
+    mut runner: AgentRunner,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let first_error: Option<WorkspaceError> = .None
+    let kept: Vec<ActiveRun> = std.Vec.new_linear<ActiveRun>()
+    let old_runs = move runner.runs
+    runner.runs = std.Vec.new_linear<ActiveRun>()
+    std.Vec.drain_with(move old_runs) { move item0 => {
+        let item = item0
+        let child_opt = move item.child
+        item.child = .None
+        match move child_opt {
+            .Some(child) => std.sys.IoChild.abort(move child),
+            .None => {}
+        }
+        if item.active {
+            proc_finish(ws, mut item, "stopped", "", "", false)
+        } else if item.pending_final {
+            match proc_retry_final(ws, mut item) {
+                .Some(err) => {
+                    if first_error.is_none() {
+                        first_error = .Some(err)
+                    }
+                }
+                .None => {}
+            }
+        }
+        let stored_err = proc_take_store_error(mut item)
+        match move stored_err {
+            .Some(err) => {
+                if first_error.is_none() {
+                    first_error = .Some(err)
+                }
+            }
+            .None => {}
+        }
+        if item.pending_final {
+            std.Vec.push_linear(mut kept, move item)
+        } else {
+            proc_dispose_run(move item)
+        }
+    }}
+    let empty_runs = move runner.runs
+    runner.runs = move kept
+    std.Vec.drain_with(move empty_runs) { move unused => proc_dispose_run(move unused) }
+    match move first_error {
+        .Some(err) => fail err,
+        .None => {}
+    }
+    ()
+}
+
+/// Consume the runner on structured exit: stop every active run and terminate every child
+/// process group. Never fails.
+pub fn close_runner(
+    ws: Workspace,
+    move r: AgentRunner,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _stopped: Option<WorkspaceError> = try {
+        stop_runs(ws, mut r)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let AgentRunner { runs, .. } = move r
+    std.Vec.drain_with(move runs) { move item => {
+        if item.pending_final {
+            let _ = proc_revoke(ws, item.final_run)
+        }
+        proc_dispose_run(move item)
+    }}
+}

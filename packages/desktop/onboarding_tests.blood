@@ -1,0 +1,343 @@
+namespace cutfac.desktop
+
+// Onboarding tests use the in-memory filesystem, explicit isolated folders and a fixed clock.
+// No agent, permission, network or sharing call is reachable from these paths.
+
+test "prepare_setup requires answers, keeps p.workspace empty and skipping every question creates no brief" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        let library = "/isolated/library"
+        let p = Profile { dir: dir.clone(), library, locale: "en", step: "make" }
+
+        // No answers at all: refuse before making a workspace.
+        let refused = try {
+            prepare_setup(mut p)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => true,
+            other => fail other,
+        }
+        assert refused
+        assert p.workspace.is_empty() && p.prepared.is_empty()
+        assert list_workspaces(p).is_empty()
+
+        // "own" purpose without the user's own words is not ready either.
+        p.draft = Draft { purpose: "own" }
+        let refused_own = try {
+            prepare_setup(mut p)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => true,
+            other => fail other,
+        }
+        assert refused_own
+        assert p.prepared.is_empty()
+
+        // Explicitly skipping every question prepares "My videos" with no brief, about or sources.
+        p.draft = Draft { brief_skipped: true }
+        let ws = prepare_setup(mut p)?
+        assert ws.root == "/isolated/library/workspaces/My videos"
+        assert p.workspace.is_empty()
+        assert p.prepared == ws.root
+        assert p.step == "make"
+        assert !(ws.exists(cutfac.core.BRIEF_FILE)?)
+        assert !(ws.exists(cutfac.core.ABOUT_FILE)?)
+        assert cutfac.core.list_learned(ws)?.is_empty()
+
+        // Relaunch keeps the prepared workspace while p.workspace stays empty.
+        let loaded = load_profile(dir)?
+        assert loaded.workspace.is_empty()
+        assert loaded.prepared == ws.root
+        assert loaded.draft.brief_skipped
+        assert loaded.step == "make"
+    }
+}
+
+test "prepare_setup records brief fields and sources once, keeping skipped fields intact" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        let library = "/isolated/library"
+        let p = Profile { dir: dir.clone(), library: library.clone(), locale: "en", step: "access" }
+        p.draft = Draft {
+            agent: "codex",
+            purpose: "promote",
+            platforms: ["tiktok", "shorts"],
+            body: "  Short videos that promote my app.  ",
+            sources: ["https://example.com/a", " https://example.com/a ", " "],
+        }
+        let ws = prepare_setup(mut p)?
+        // Named for the website's address and kept separate from p.workspace until finish_setup.
+        assert ws.root == "/isolated/library/workspaces/example.com"
+        assert p.workspace.is_empty() && p.prepared == ws.root && p.step == "access"
+
+        let brief = ws.read_text(cutfac.core.BRIEF_FILE)?
+        assert brief.contains("purpose: promote")
+        assert brief.contains("platforms:")
+        assert brief.contains("  - tiktok")
+        assert brief.contains("  - shorts")
+        assert brief.contains("Short videos that promote my app.")
+        let learned1 = cutfac.core.list_learned(ws)?
+        assert learned1.len() == 1
+        assert learned1[0].unread
+        let doc1 = cutfac.core.learn_read_doc(ws, learned1[0].id.clone())?
+        assert doc1.source_url == "https://example.com/a"
+        let about = ws.read_text(cutfac.core.ABOUT_FILE)?
+        assert about.contains("https://example.com/a")
+        assert about.contains("<!-- learned:")
+
+        // A second answer adds only what is new: an own purpose left blank is skipped (explicit
+        // skip recorded), empty body keeps the old words, platforms are replaced, source a is not
+        // learned twice.
+        p.draft = Draft {
+            agent: "codex",
+            purpose: "own",
+            platforms: ["reels"],
+            body: "   ",
+            sources: ["https://example.com/a", "https://example.com/b"],
+            brief_skipped: true,
+        }
+        let ws2 = prepare_setup(mut p)?
+        assert ws2.root == ws.root
+        let brief2 = ws.read_text(cutfac.core.BRIEF_FILE)?
+        assert brief2.contains("purpose: promote")
+        assert brief2.contains("  - reels")
+        assert !brief2.contains("  - tiktok")
+        assert brief2.contains("Short videos that promote my app.")
+        let learned2 = cutfac.core.list_learned(ws)?
+        assert learned2.len() == 2
+        let about2 = ws.read_text(cutfac.core.ABOUT_FILE)?
+        assert about2.contains("https://example.com/b")
+
+        // Skipping every question again leaves the brief and learned entries untouched.
+        let before_brief = brief2.clone()
+        p.draft = Draft { brief_skipped: true }
+        let _ = prepare_setup(mut p)?
+        assert ws.read_text(cutfac.core.BRIEF_FILE)? == before_brief
+        assert cutfac.core.list_learned(ws)?.len() == 2
+
+        // A local folder source must exist plainly; it is recorded as a folder entry and listed.
+        std.sys.Fs.make_dir_all("/isolated/brand kit")?
+        p.draft = Draft { brief_skipped: true, sources: ["/isolated/brand kit"] }
+        let _ = prepare_setup(mut p)?
+        let learned3 = cutfac.core.list_learned(ws)?
+        assert learned3.len() == 3
+        let found_folder = false
+        let li: u64 = 0
+        while li < learned3.len() {
+            let d = cutfac.core.learn_read_doc(ws, learned3[li].id)?
+            if d.source_path == "/isolated/brand kit" && d.kind == "folder" {
+                found_folder = true
+            }
+            li += 1
+        }
+        assert found_folder
+        assert ws.read_text(cutfac.core.ABOUT_FILE)?.contains("/isolated/brand kit")
+
+        // Existing brief fields survive when only some answers are given again.
+        let q = Profile { dir: dir.clone(), library: library.clone(), locale: "en", step: "access", prepared: ws.root.clone() }
+        q.draft = Draft { purpose: "brand", platforms: ["tiktok"], body: "My existing words" }
+        let _ = prepare_setup(mut q)?
+        let framed = ws.read_text(cutfac.core.BRIEF_FILE)?
+        assert framed.contains("purpose: brand")
+        assert framed.contains("  - tiktok")
+        assert framed.contains("My existing words")
+        // Only purpose changes; the existing platforms/body stay when skipped.
+        q.draft = Draft { purpose: "tips" }
+        let _ = prepare_setup(mut q)?
+        let kept = ws.read_text(cutfac.core.BRIEF_FILE)?
+        assert kept.contains("purpose: tips")
+        assert kept.contains("  - tiktok")
+        assert kept.contains("My existing words")
+    }
+}
+
+test "prepare_setup reuses prepared work, advances on a colliding folder, repairs missing about and ignores foreign prepared paths" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        let library = "/isolated/library"
+        // An occupied non-workspace folder with the suggested name is left alone; " 2" follows.
+        std.sys.Fs.make_dir_all("/isolated/library/workspaces/brand.example")?
+        std.sys.write_text("/isolated/library/workspaces/brand.example/notes.txt", "mine")?
+        let p = Profile { dir, library: library.clone(), locale: "en", step: "access" }
+        p.draft = Draft { purpose: "brand", body: "Brand words", sources: ["https://brand.example"] }
+        let ws = prepare_setup(mut p)?
+        assert ws.root == "/isolated/library/workspaces/brand.example 2"
+        assert std.sys.Fs.read_text("/isolated/library/workspaces/brand.example/notes.txt")? == "mine"
+        assert cutfac.core.list_learned(ws)?.len() == 1
+
+        // Answering again on the same prepared profile never learns the source a second time.
+        let _ = prepare_setup(mut p)?
+        assert cutfac.core.list_learned(ws)?.len() == 1
+        assert p.prepared == ws.root && p.workspace.is_empty()
+
+        // A retry repairs a missing about.md section for a source already learned.
+        let about_path = "${ws.root}/about.md"
+        std.sys.Fs.remove(about_path.clone())?
+        let _ = prepare_setup(mut p)?
+        assert cutfac.core.list_learned(ws)?.len() == 1
+        let repaired = ws.read_text(cutfac.core.ABOUT_FILE)?
+        assert repaired.contains("https://brand.example")
+        assert repaired.contains("<!-- learned:")
+
+        // A prepared path outside the library is never reused as the first workspace.
+        let _ = cutfac.core.init_workspace("/isolated/external", "External", "claude")?
+        let dir2 = "/isolated/profile-ext"
+        let x = Profile { dir: dir2.clone(), library: library.clone(), locale: "en", step: "access" }
+        x.prepared = "/isolated/external"
+        x.draft = Draft { brief_skipped: true }
+        let made = prepare_setup(mut x)?
+        assert made.root == "/isolated/library/workspaces/My videos"
+        assert x.prepared == made.root && x.workspace.is_empty()
+        assert std.sys.Fs.exists("/isolated/external/cutfac.yaml")?
+        let loaded = load_profile(dir2)?
+        assert loaded.prepared == made.root && loaded.workspace.is_empty() && loaded.step == "access"
+    }
+}
+
+test "invalid links and missing or linked local sources are never learned or kept in drafts" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        let library = "/isolated/library"
+        std.sys.Fs.make_dir_all("/isolated/real-kit")?
+        std.sys.Fs.symlink("/isolated/real-kit", "/isolated/kit-link")?
+        let p = Profile { dir: dir.clone(), library, locale: "en", step: "make" }
+        p.draft = Draft {
+            brief_skipped: true,
+            sources: [
+                "https://user:pass@example.com/x",
+                "https://bad url",
+                "relative/kit",
+                "/isolated/missing",
+                "/isolated/kit-link",
+                "/isolated/real-kit",
+            ],
+        }
+        let ws = prepare_setup(mut p)?
+        // No valid website source: the default name is used (no host derived from a bad link).
+        assert ws.root == "/isolated/library/workspaces/My videos"
+        let learned = cutfac.core.list_learned(ws)?
+        assert learned.len() == 1
+        let doc = cutfac.core.learn_read_doc(ws, learned[0].id.clone())?
+        assert doc.source_path == "/isolated/real-kit" && doc.kind == "folder"
+        let about = ws.read_text(cutfac.core.ABOUT_FILE)?
+        assert about.contains("/isolated/real-kit")
+        assert !about.contains("user:pass") && !about.contains("kit-link")
+        assert !about.contains("relative/kit")
+        assert p.draft.sources == ["/isolated/real-kit"]
+        let saved = load_profile(dir)?
+        assert saved.draft.sources == ["/isolated/real-kit"]
+    }
+}
+
+test "finish_setup opens the prepared workspace, clears setup and writes no sharing or agent state" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        let library = "/isolated/library"
+
+        // Skip with unfinished answers creates "My videos", records none of them, uses the default
+        // agent and lands on #/new.
+        let p = Profile { dir: dir.clone(), library: library.clone(), locale: "en", step: "folder" }
+        p.draft = Draft {
+            agent: "opencode",
+            purpose: "promote",
+            platforms: ["tiktok"],
+            body: "unfinished words",
+            sources: ["https://unfinished.example"],
+            share_errors: .Some(true),
+        }
+        let ws = finish_setup(mut p, true)?
+        assert ws.root == "/isolated/library/workspaces/My videos"
+        assert ws.config.default_agent == "claude"
+        assert p.workspace == ws.root && p.prepared.is_empty() && p.step == "empty" && p.page == "#/new"
+        assert p.draft == Draft {}
+        assert !(ws.exists(cutfac.core.BRIEF_FILE)?)
+        assert cutfac.core.list_learned(ws)?.is_empty()
+        assert !(ws.exists(cutfac.core.ABOUT_FILE)?)
+        let saved = load_profile(dir)?
+        assert saved.workspace == ws.root && saved.prepared.is_empty()
+        assert saved.step == "empty" && saved.page == "#/new" && saved.draft == Draft {}
+        assert saved.draft.share_errors.is_none()
+
+        // Normal completion: the prepared workspace receives the answers, then setup is cleared.
+        let dir2 = "/isolated/profile2"
+        let q = Profile { dir: dir2.clone(), library: library.clone(), locale: "en", step: "folder" }
+        q.draft = Draft {
+            agent: "codex",
+            purpose: "tips",
+            platforms: ["shorts"],
+            body: "Garden tips",
+            sources: ["https://garden.example"],
+        }
+        let ws2 = finish_setup(mut q, false)?
+        assert ws2.root == "/isolated/library/workspaces/garden.example"
+        assert ws2.config.default_agent == "codex"
+        assert q.workspace == ws2.root && q.prepared.is_empty() && q.step == "empty" && q.page == "#/new"
+        assert q.draft == Draft {}
+        assert ws2.read_text(cutfac.core.BRIEF_FILE)?.contains("Garden tips")
+        assert cutfac.core.list_learned(ws2)?.len() == 1
+        let saved2 = load_profile(dir2)?
+        assert saved2.workspace == ws2.root && saved2.step == "empty" && saved2.prepared.is_empty()
+
+        // Finishing without ready answers or a prepared workspace fails and leaves the profile alone.
+        let dir3 = "/isolated/profile3"
+        let r = Profile { dir: dir3, library: library.clone(), locale: "en", step: "folder" }
+        let refused = try {
+            finish_setup(mut r, false)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => true,
+            other => fail other,
+        }
+        assert refused
+        assert r.workspace.is_empty() && r.prepared.is_empty() && r.step == "folder"
+
+        // Skip reuses an already prepared workspace (no new one, no unfinished answers recorded).
+        let dir4 = "/isolated/profile4"
+        let s = Profile { dir: dir4, library: library.clone(), locale: "en", step: "access" }
+        s.draft = Draft { purpose: "brand", body: "Prepared words" }
+        let prepared = prepare_setup(mut s)?
+        s.draft = Draft { purpose: "tips", body: "Changed later" }
+        let skipped = finish_setup(mut s, true)?
+        assert skipped.root == prepared.root
+        assert skipped.read_text(cutfac.core.BRIEF_FILE)?.contains("Prepared words")
+        assert !(skipped.read_text(cutfac.core.BRIEF_FILE)?.contains("Changed later"))
+        assert s.workspace == prepared.root && s.prepared.is_empty() && s.step == "empty"
+    }
+}
+
+test "a relaunch keeps prepared setup progress and remakes a vanished prepared workspace at finish" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        let library = "/isolated/library"
+        let p = Profile { dir: dir.clone(), library: library.clone(), locale: "en", step: "access" }
+        p.draft = Draft { purpose: "brand", body: "My brand", sources: ["https://brand.example/a"] }
+        let prepared_ws = prepare_setup(mut p)?
+        assert p.workspace.is_empty() && p.prepared == prepared_ws.root && p.step == "access"
+
+        // Relaunch: setup still leads (workspace empty), step and prepared workspace are kept.
+        let loaded = load_profile(dir)?
+        assert loaded.workspace.is_empty()
+        assert loaded.step == "access"
+        assert loaded.prepared == prepared_ws.root
+        assert loaded.draft.body == "My brand"
+        let done = finish_setup(mut loaded, false)?
+        assert done.root == prepared_ws.root
+        assert loaded.workspace == done.root && loaded.prepared.is_empty() && loaded.step == "empty"
+        assert loaded.page == "#/new" && loaded.draft == Draft {}
+        assert cutfac.core.list_learned(done)?.len() == 1
+
+        // A prepared workspace that vanished is remade at the last step from the kept answers.
+        let dir2 = "/isolated/profile2"
+        let q = Profile { dir: dir2.clone(), library: library.clone(), locale: "en", step: "folder" }
+        q.draft = Draft { purpose: "tips", body: "Three tips" }
+        let first = prepare_setup(mut q)?
+        std.sys.Fs.remove_tree(first.root.clone())?
+        let reloaded = load_profile(dir2)?
+        assert reloaded.prepared.is_empty() && reloaded.workspace.is_empty()
+        assert reloaded.step == "folder"
+        let remade = finish_setup(mut reloaded, false)?
+        assert remade.root == first.root
+        assert remade.read_text(cutfac.core.BRIEF_FILE)?.contains("Three tips")
+        assert reloaded.workspace == remade.root && reloaded.prepared.is_empty() && reloaded.step == "empty"
+    }
+}

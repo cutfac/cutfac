@@ -4,22 +4,45 @@ pub fn default_port() -> u16 { 4317 }
 
 pub fn default_host() -> str { "127.0.0.1" }
 
-priv const MAX_REQUEST_BYTES: u64 = 4194304
-
 priv fn reason_phrase(status: u16) -> str {
     match status {
+        100 => "Continue"
+        101 => "Switching Protocols"
         200 => "OK"
         201 => "Created"
+        202 => "Accepted"
         204 => "No Content"
         206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
         400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
         403 => "Forbidden"
         404 => "Not Found"
         405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        408 => "Request Timeout"
         409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
         413 => "Payload Too Large"
+        414 => "URI Too Long"
+        415 => "Unsupported Media Type"
         416 => "Range Not Satisfiable"
+        422 => "Unprocessable Entity"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
         500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
         _ => "OK"
     }
 }
@@ -59,21 +82,6 @@ pub fn format_http_response(reply: HttpReply) -> str {
     std.text.from_utf8(raw) ?? ""
 }
 
-priv fn ascii_lower_hdr(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b >= 65 && b <= 90 {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-        i += 1
-    }
-    out.to_str() ?? ""
-}
-
 priv fn find_header_end(raw: str) -> Option<(u64, u64)> {
     try {
         let idx = std.text.find(raw, "\r\n\r\n")?
@@ -86,82 +94,40 @@ priv fn find_header_end(raw: str) -> Option<(u64, u64)> {
     }
 }
 
-priv fn parse_content_length(header_block: str) -> Option<u64> {
-    let lines = header_block.split("\n")
-    let i: u64 = 1
-    while i < lines.len() {
-        let line = lines[i].trim()
-        if !line.is_empty() {
-            let colon = std.text.find(line, ":") ?? line.len()
-            if colon < line.len() {
-                let name = ascii_lower_hdr(line[0..colon].trim())
-                if name == "content-length" {
-                    let val = line[(colon + 1)..line.len()].trim()
-                    let parsed = try {
-                        std.text.parse_u64(val)?
-                    } catch {
-                        std.Malformed { .. } => return .None
-                        std.Overflow { .. } => return .None
-                    }
-                    return .Some(parsed)
-                }
-            }
-        }
-        i += 1
-    }
-    .None
-}
-
 pub fn parse_http_request_with_headers(raw: str) -> Option<(str, str, str, Vec<(str, str)>, str)> {
     let .Some((head_end, sep_len)) = find_header_end(raw) else {
         return .None
     }
-    let header_block = raw[0..head_end].clone()
-    let body_start = head_end + sep_len
-    let lines = header_block.split("\n")
-    if lines.is_empty() { return .None }
-    let req_line = lines[0].trim()
-    if req_line.is_empty() { return .None }
-
-    let sp1 = try { std.text.find(req_line, " ")? } catch { NotFound { .. } => return .None }
-    let method = req_line[0..sp1].trim()
-    let after_method = req_line[(sp1 + 1)..req_line.len()].trim()
-    let sp2 = try { std.text.find(after_method, " ")? } catch { NotFound { .. } => return .None }
-    let target = after_method[0..sp2].trim()
-    let version = after_method[(sp2 + 1)..after_method.len()].trim()
-    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
+    let header_text = raw[0..head_end].clone()
+    let .Ok(head) = transport_parse_head(header_text) else {
         return .None
     }
-
-    let host = ""
-    let headers: Vec<(str, str)> = []
-    let content_len: Option<u64> = .None
-    let i: u64 = 1
-    while i < lines.len() {
-        let line = lines[i].trim()
-        if !line.is_empty() {
-            let colon = std.text.find(line, ":") ?? line.len()
-            if colon < line.len() {
-                let name = ascii_lower_hdr(line[0..colon].trim())
-                let val = line[(colon + 1)..line.len()].trim()
-                headers.push((name.clone(), val.clone()))
-                if name == "host" {
-                    host = val
-                } else if name == "content-length" {
-                    let parsed = std.text.parse_u64(val) ?? 0
-                    content_len = .Some(parsed)
-                }
-            }
+    let raw_bytes = std.bytes.of_str(raw)
+    let all = std.bytes.Bytes.from_vec(move raw_bytes)
+    let body_start = head_end + sep_len
+    let available = if body_start < all.len() {
+        all.len() - body_start
+    } else {
+        0u64
+    }
+    let want = match head.content_length {
+        .Some(n) => if n < available { n } else { available },
+        .None => available,
+    }
+    let body_opt: Option<str> = if want == 0 {
+        .Some("")
+    } else {
+        try {
+            .Some(std.text.from_utf8_slice(all.view_range(body_start, body_start + want))?)
+        } catch {
+            _ => .None
         }
-        i += 1
     }
-
-    let rest = if body_start < raw.len() { raw[body_start..raw.len()].clone() } else { "" }
-    let body = match content_len {
-        .Some(n) => if n < rest.len() { rest[0..n].clone() } else { rest }
-        .None => rest
+    let .Some(body) = body_opt else {
+        return .None
     }
-    .Some((method, target, host, headers, body))
+    let host = transport_header_first(head.headers.clone(), "host") ?? ""
+    .Some((head.method, head.target, host, head.headers, body))
 }
 
 pub fn parse_http_request(raw: str) -> Option<(str, str, str, str)> {
@@ -171,94 +137,59 @@ pub fn parse_http_request(raw: str) -> Option<(str, str, str, str)> {
     .Some((method, target, host, body))
 }
 
-priv fn read_http_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    loop {
-        if buf.len() >= MAX_REQUEST_BYTES { break }
-        let spare = MAX_REQUEST_BYTES - buf.len()
-        let chunk = if spare < 8192 { spare } else { 8192 }
-        let n = try {
-            std.sys.Net.recv_upto(fd, mut buf, chunk)?
-        } catch {
-            std.sys.IoError { .. } => break
-        }
-        if n == 0 { break }
-        let text = buf.to_str() ?? ""
-        if find_header_end(text) is .Some((head_end, sep_len)) {
-            let header_block = text[0..head_end].clone()
-            let want = parse_content_length(header_block) ?? 0
-            if buf.len() >= head_end + sep_len + want {
-                break
-            }
-        }
+/// Serve the local API, built-in board, workspace files, and live streams.
+/// An empty `web_dir` serves the built-in native web board; a non-empty path serves that
+/// directory as static assets with an index.html SPA fallback.
+pub fn serve_http_with_web(
+    ws: cutfac.core.Workspace,
+    host: str,
+    port: u16,
+    web_dir: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Signals } {
+    let signals: Vec<std.sys.Signal> = [.Term, .Int]
+    let .Ok(watcher) = try std.sys.Signals.open(signals) else { return 1 }
+    defer transport_close_watcher(move watcher)
+    let raw_self = try { std.sys.Process.self_path()? } catch { _ => "" }
+    let cli_bin = if raw_self.starts_with("/") {
+        raw_self.clone()
+    } else {
+        "cutfac"
     }
-    buf.to_str() ?? ""
-}
-
-priv fn bind_socket_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
-    let h = host.trim()
-    if h.is_empty() || h == "localhost" {
-        return .Some(std.sys.SocketAddr.localhost(port))
-    }
-    let addr = try {
-        std.sys.SocketAddr.parse_ip(h, port)?
+    let runner = cutfac.core.agent_runner(cli_bin)
+    defer cutfac.core.close_runner(ws, move runner)
+    let recovered: Result<u64, cutfac.core.WorkspaceError> = try {
+        .Ok(transport_recover_runs(ws)?)
     } catch {
-        std.Malformed { .. } => return .None
+        e => .Err(e)
     }
-    .Some(addr)
+    match recovered {
+        .Err(err) => {
+            std.sys.Stdio.eprintln("Cutfac server: could not recover run state: ${std.text.show(err)}")
+            return 1
+        }
+        .Ok(_) => (),
+    }
+    cutfac.core.configure_runner(mut runner, agent_settings_workspace(ws))
+    transport_serve_board(ws, host, port, web_dir, mut runner, watcher)
 }
 
+/// Compatibility entry point: serve the workspace with the built-in board.
 pub fn serve_http(
     ws: cutfac.core.Workspace,
     host: str,
     port: u16,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
-    let .Some(addr) = bind_socket_addr(host, port) else {
-        std.sys.Stdio.eprintln("Invalid bind host: $host")
-        return 1
-    }
-    let listener = try {
-        std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 64 })?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("Failed to listen on $host:$port: ${std.text.show(err)}")
-            return 1
-        }
-    }
-    let bound_port = std.sys.Net.local_port(listener) ?? port
-    let display_host = if host.trim().is_empty() { default_host() } else { host.trim() }
-    std.sys.Stdio.eprintln("Cutfac local API listening on http://$display_host:$bound_port")
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Signals } {
+    serve_http_with_web(ws, host, port, "")
+}
 
-    loop {
-        let client = try {
-            std.sys.Net.accept(listener)?
-        } catch {
-            std.sys.IoError { .. } => break
-        }
-        let raw = read_http_request(client)
-        let reply = match parse_http_request_with_headers(raw) {
-            .None => HttpReply {
-                status: 400,
-                content_type: "application/json; charset=utf-8",
-                body: "{\"error\":\"Malformed HTTP request\"}",
-            }
-            .Some((method, target, req_host, req_headers, req_body)) => {
-                if !is_allowed_host(req_host, display_host) {
-                    HttpReply {
-                        status: 403,
-                        content_type: "application/json; charset=utf-8",
-                        body: "{\"error\":\"Forbidden host\"}",
-                    }
-                } else {
-                    dispatch_request_with_headers(ws, method, target, req_headers, req_body)
-                }
-            }
-        }
-        let wire = format_http_response_bytes(reply)
-        std.sys.Net.send(client, wire) ?? ()
-        std.sys.Net.close_quiet(move client)
-    }
-
-    std.sys.Net.close_quiet(move listener)
-    0
+/// Isolated trial listener: only trial_route, no board/API/SSE/files/upload/runner, no logging.
+pub fn serve_trial(
+    ws: cutfac.core.Workspace,
+    host: str,
+    port: u16,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Signals } {
+    let signals: Vec<std.sys.Signal> = [.Term, .Int]
+    let .Ok(watcher) = try std.sys.Signals.open(signals) else { return 1 }
+    defer transport_close_watcher(move watcher)
+    transport_serve_trial(ws, host, port, watcher)
 }

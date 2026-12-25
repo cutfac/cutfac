@@ -1,0 +1,614 @@
+namespace cutfac.server
+
+priv fn ws_icon(name: str) -> str {
+    let inner = if name == "plus" {
+        r"<path d='M8 3.2v9.6M3.2 8h9.6'/>"
+    } else if name == "videos" {
+        r"<rect x='2.4' y='2.4' width='4.6' height='4.6' rx='1.1'/><rect x='9' y='2.4' width='4.6' height='4.6' rx='1.1'/><rect x='2.4' y='9' width='4.6' height='4.6' rx='1.1'/><rect x='9' y='9' width='4.6' height='4.6' rx='1.1'/>"
+    } else if name == "brief" {
+        r"<circle cx='8' cy='8' r='5.3'/><circle cx='8' cy='8' r='1.6' fill='currentColor' stroke='none'/>"
+    } else if name == "templates" {
+        r"<rect x='2.4' y='2.6' width='11.2' height='10.8' rx='2'/><path d='M2.4 6.4h11.2M6.3 6.4v7'/>"
+    } else if name == "learn" {
+        r"<path d='M2.4 3.6h4a1.8 1.8 0 0 1 1.6 1v7.4a1.8 1.8 0 0 0-1.6-1H2.4V3.6zM13.6 3.6h-4a1.8 1.8 0 0 0-1.6 1v7.4a1.8 1.8 0 0 1 1.6-1h4V3.6z'/>"
+    } else if name == "setup" {
+        r"<path d='M2.6 5h4.2M9.2 5h4.2M2.6 11h5.6M10.6 11h2.8'/><circle cx='8' cy='5' r='1.5'/><circle cx='9.6' cy='11' r='1.5'/>"
+    } else if name == "arrow" {
+        r"<path d='M3 8h9.4M8.8 4.2 12.6 8l-3.8 3.8'/>"
+    } else if name == "globe" {
+        r"<circle cx='8' cy='8' r='5.6'/><path d='M2.4 8h11.2M8 2.4c1.9 1.6 2.9 3.5 2.9 5.6s-1 4-2.9 5.6C6.1 12 5.1 10.1 5.1 8s1-4 2.9-5.6z'/>"
+    } else if name == "menu" {
+        r"<path d='M2.5 4.5h11M2.5 8h11M2.5 11.5h11'/>"
+    } else {
+        r"<circle cx='8' cy='8' r='4'/>"
+    }
+    "<svg class=\"icon\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\">$inner</svg>"
+}
+
+priv fn ws_safe_path(path: str) -> str {
+    if path == "/new" || path == "/item" || path == "/brief" || path == "/templates" || path == "/learn" || path == "/setup" {
+        path.clone()
+    } else {
+        "/"
+    }
+}
+
+priv fn ws_view_label(ko: bool, safe: str) -> str {
+    if safe == "/new" {
+        web_t(ko, "New video", "새 영상")
+    } else if safe == "/item" {
+        web_t(ko, "Editor", "편집기")
+    } else if safe == "/brief" {
+        web_t(ko, "Brief", "브리프")
+    } else if safe == "/templates" {
+        web_t(ko, "Templates", "템플릿")
+    } else if safe == "/learn" {
+        web_t(ko, "Learn", "학습")
+    } else if safe == "/setup" {
+        web_t(ko, "Setup", "설정")
+    } else {
+        web_t(ko, "Videos", "영상")
+    }
+}
+
+priv fn ws_keep_view(v: str) -> bool {
+    v == "board" || v == "kanban" || v == "gallery"
+}
+
+priv fn ws_keep_status(v: str) -> bool {
+    v == "all" || v == "drafting" || v == "review" || v == "done" || v == "archived"
+}
+
+priv fn ws_keep_tab(v: str) -> bool {
+    v == "chat" || v == "checks" || v == "history" || v == "details" || v == "plan" || v == "film"
+}
+
+priv fn ws_keep_seconds(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 10 {
+        return false
+    }
+    let dot = false
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 48 && b <= 57 {
+            if dot { frac += 1 } else { whole += 1 }
+        } else if b == 46 && !dot && whole > 0 {
+            dot = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    whole > 0 && whole <= 6 && frac <= 3 && (!dot || frac > 0)
+}
+
+/// Validated id-like token (version ids, shot ids) allowed into the language switch URL.
+priv fn ws_keep_token(raw: str, max_len: u64) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > max_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 33 || b == 34 || b == 35 || b == 37 || b == 38 || b == 39 || b == 44 ||
+            b == 47 || b == 60 || b == 61 || b == 62 || b == 63 || b == 92 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Normalize a comma-separated, duplicate-free list of positive shot indices; "" rejects it.
+priv fn ws_clean_picks(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 2560 {
+        return ""
+    }
+    let parts = t.split(",")
+    if parts.len() > 256 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let seen: Vec<u64> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() || seg.len() > 9 {
+            return ""
+        }
+        let n: u64 = 0
+        let j: u64 = 0
+        while j < seg.len() {
+            let b = seg.byte(j)
+            if b < 48 || b > 57 {
+                return ""
+            }
+            n = n * 10 + (b - 48).to_u64()
+            j += 1
+        }
+        if n == 0 || seen.contains(n) {
+            return ""
+        }
+        seen.push(n)
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("$n")
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Workspace-relative file path validation (matches the film tab's rendered-file rule).
+priv fn ws_keep_rel_file(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 240 {
+        return false
+    }
+    let parts = s.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg.starts_with(".") {
+            return false
+        }
+        let j: u64 = 0
+        while j < seg.len() {
+            let b = seg.byte(j)
+            if b == 92 || b < 32 || b == 127 {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv const WS_STAMP_FLOOR: str = "0000-00-00T00:00:00.000Z"
+
+/// Fixed-width UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.mmmZ`) for lexicographic recency sort.
+priv fn ws_iso_ns(ns: i64) -> str {
+    let formatted = std.time.format_rfc3339(std.time.Timestamp { ns })
+    let end = formatted.len()
+    if end < 20 || formatted.byte(end - 1) != 90 {
+        return ""
+    }
+    let dot: Option<u64> = .None
+    let i: u64 = 19
+    while i < end - 1 {
+        let b = formatted.byte(i)
+        if b == 46 {
+            dot = .Some(i)
+            break
+        }
+        if b < 48 || b > 57 {
+            return ""
+        }
+        i += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(28)
+    match dot {
+        .Some(at) => out.push_str(formatted[0..at].clone()),
+        .None => out.push_str(formatted[0..end - 1].clone()),
+    }
+    out.push_byte(46)
+    let frac_start = match dot {
+        .Some(at) => at + 1,
+        .None => end,
+    }
+    let j: u64 = 0
+    while j < 3 {
+        let idx = frac_start + j
+        if dot is .Some(_) && idx + 1 < end {
+            let b = formatted.byte(idx)
+            if b < 48 || b > 57 {
+                return ""
+            }
+            out.push_byte(b)
+        } else {
+            out.push_byte(48)
+        }
+        j += 1
+    }
+    out.push_byte(90)
+    out.to_str() ?? ""
+}
+
+/// Normalize an item timestamp to canonical ISO for recency sorting; "" when missing/unusable.
+priv fn ws_stamp_canon(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return ""
+    }
+    let digits = t.len() <= 12
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48 || b > 57 {
+            digits = false
+            break
+        }
+        i += 1
+    }
+    if digits {
+        // Historical items stored Clock.now() epoch seconds.
+        let secs: i64 = try {
+            std.num.parse_i64(t)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => -1
+        }
+        if secs < 0 || secs > 9000000000 {
+            return ""
+        }
+        return ws_iso_ns(secs * 1000000000)
+    }
+    let parsed: Option<i64> = try {
+        .Some(std.time.parse_rfc3339(t)?.ns)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if parsed is .Some(ns) {
+        let canon = ws_iso_ns(ns)
+        if canon.is_empty() {
+            return t.clone()
+        }
+        return canon
+    }
+    ""
+}
+
+/// In-progress item candidate for the sidebar's recency-sorted list.
+priv struct WsRecent {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub stamp: str
+    pub attention: bool
+}
+
+priv fn ws_dot_class(status: str) -> str {
+    if status == "review" {
+        "dot dot-review"
+    } else if status == "done" {
+        "dot dot-done"
+    } else if status == "archived" {
+        "dot dot-archived"
+    } else {
+        "dot dot-drafting"
+    }
+}
+
+priv fn ws_status_label(ko: bool, status: str) -> str {
+    if status == "review" {
+        web_t(ko, "In review", "검토 중")
+    } else if status == "done" {
+        web_t(ko, "Done", "완료")
+    } else if status == "archived" {
+        web_t(ko, "Archived", "보관됨")
+    } else {
+        web_t(ko, "Drafting", "작성 중")
+    }
+}
+
+/// Full HTML document for a Cutfac web view: shared styles, sidebar chrome,
+/// skip link, active navigation, in-progress items, and language switch.
+pub fn web_shell(ws: cutfac.core.Workspace, path: str, p: Vec<(str, str)>, ko: bool, content: str) -> str needs { std.sys.Fs } {
+    let safe = ws_safe_path(path)
+    let cur_id = web_get(p, "id")
+    let lang = if ko { "ko" } else { "en" }
+    let target_lang = if ko { "en" } else { "ko" }
+
+    let l_new = web_t(ko, "New video", "새 영상")
+    let l_videos = web_t(ko, "Videos", "영상")
+    let l_brief = web_t(ko, "Brief", "브리프")
+    let l_templates = web_t(ko, "Templates", "템플릿")
+    let l_learn = web_t(ko, "Learn", "학습")
+    let l_setup = web_t(ko, "Setup", "설정")
+    let l_progress = web_t(ko, "In progress", "진행 중")
+    let l_all = web_t(ko, "All videos", "모든 영상")
+    let l_skip = web_t(ko, "Skip to content", "본문으로 건너뛰기")
+    let l_nav = web_t(ko, "Main navigation", "주요 메뉴")
+    let l_side = web_t(ko, "Workspace", "워크스페이스")
+    let l_home = web_t(ko, "Cutfac home", "Cutfac 홈")
+    let l_lang = web_t(ko, "Switch to Korean", "영어로 전환")
+    let l_note = web_t(ko, "Local-first. Files stay on this machine.", "로컬 우선. 파일은 이 기기에 저장됩니다.")
+    let l_empty = web_t(ko, "No items in progress", "진행 중인 영상이 없습니다")
+    let l_attn = web_t(ko, "needs attention", "확인 필요")
+    let l_menu = web_t(ko, "Menu", "메뉴")
+    let l_recent_error = web_t(ko, "Couldn't load in-progress items. Reload to try again.", "진행 중인 항목을 불러오지 못했습니다. 새로고침해 주세요.")
+    let l_lang_dest = if ko { "English" } else { "한국어" }
+
+    let u_new = web_h(web_url("/new", "", ko))
+    let u_videos = web_h(web_url("/", "", ko))
+    let u_brief = web_h(web_url("/brief", "", ko))
+    let u_templates = web_h(web_url("/templates", "", ko))
+    let u_learn = web_h(web_url("/learn", "", ko))
+    let u_setup = web_h(web_url("/setup", "", ko))
+
+    let a_new = if safe == "/new" { " aria-current=\"page\"" } else { "" }
+    let a_videos = if safe == "/" || safe == "/item" { " aria-current=\"page\"" } else { "" }
+    let a_brief = if safe == "/brief" { " aria-current=\"page\"" } else { "" }
+    let a_templates = if safe == "/templates" { " aria-current=\"page\"" } else { "" }
+    let a_learn = if safe == "/learn" { " aria-current=\"page\"" } else { "" }
+    let a_setup = if safe == "/setup" { " aria-current=\"page\"" } else { "" }
+
+    let i_new = ws_icon("plus")
+    let i_videos = ws_icon("videos")
+    let i_brief = ws_icon("brief")
+    let i_templates = ws_icon("templates")
+    let i_learn = ws_icon("learn")
+    let i_setup = ws_icon("setup")
+    let i_arrow = ws_icon("arrow")
+    let i_globe = ws_icon("globe")
+    let i_menu = ws_icon("menu")
+
+    let items_opt: Option<Vec<cutfac.core.ItemSummary>> = try {
+        .Some(cutfac.core.list_items(ws)?)
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
+    }
+    let load_failed = items_opt.is_none()
+    let attention_total: u64 = 0
+    let candidates: Vec<WsRecent> = []
+    if items_opt is .Some(items) {
+        // One timestamp read per in-progress item, then sort in memory (no repeated reads).
+        let i: u64 = 0
+        while i < items.len() {
+            let it = items[i].clone()
+            if it.status != "done" && it.status != "archived" {
+                let attention = it.awaiting_decision > 0 || it.open_feedback > 0
+                if attention {
+                    attention_total += 1
+                }
+                let stamp: str = try {
+                    let doc = cutfac.core.get_item(ws, it.id)?
+                    let mut_stamp = ws_stamp_canon(doc.updated)
+                    if mut_stamp.is_empty() {
+                        mut_stamp = ws_stamp_canon(doc.created)
+                    }
+                    if mut_stamp.is_empty() {
+                        let upd = doc.updated.trim()
+                        let cre = doc.created.trim()
+                        if !upd.is_empty() {
+                            mut_stamp = upd.clone()
+                        } else if !cre.is_empty() {
+                            mut_stamp = cre.clone()
+                        } else {
+                            mut_stamp = WS_STAMP_FLOOR.clone()
+                        }
+                    }
+                    mut_stamp
+                } catch {
+                    cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => WS_STAMP_FLOOR.clone()
+                }
+                candidates.push(WsRecent {
+                    id: it.id.clone(),
+                    title: it.title.clone(),
+                    status: it.status.clone(),
+                    stamp,
+                    attention,
+                })
+            }
+            i += 1
+        }
+        // Attention items first, then the rest; newest canonical ISO timestamp first
+        // inside each group (created fallback), then id for stable ties.
+        candidates.sort_by(|a: WsRecent, b: WsRecent| -> std.Ordering {
+            if a.attention != b.attention {
+                if a.attention { .Less } else { .Greater }
+            } else if a.stamp != b.stamp {
+                if a.stamp > b.stamp { .Less } else { .Greater }
+            } else {
+                std.text.cmp(a.id, b.id)
+            }
+        })
+    }
+
+    // Render only the capped visible rows; all reads already happened above.
+    let rows = std.bytes.Bytes.with_capacity(1536)
+    let shown: u64 = 0
+    let ci: u64 = 0
+    while ci < candidates.len() && shown < 8 {
+        let item = candidates[ci].clone()
+        rows.push_str("<li><a href=\"")
+        rows.push_str(web_h(web_url("/item", item.id, ko)))
+        rows.push_str("\"")
+        if safe == "/item" && cur_id == item.id {
+            rows.push_str(" aria-current=\"page\"")
+        }
+        rows.push_str(" title=\"")
+        rows.push_str(web_h(item.title))
+        rows.push_str("\"><span class=\"")
+        rows.push_str(ws_dot_class(item.status))
+        rows.push_str("\" aria-hidden=\"true\"></span><span class=\"title\">")
+        rows.push_str(web_h(item.title))
+        rows.push_str("</span><span class=\"sr-only\"> ")
+        rows.push_str(web_h(ws_status_label(ko, item.status)))
+        if item.attention {
+            rows.push_str(", ")
+            rows.push_str(web_h(l_attn))
+        }
+        rows.push_str("</span>")
+        if item.attention {
+            rows.push_str("<span class=\"attn\" aria-hidden=\"true\"></span>")
+        }
+        rows.push_str("</a></li>")
+        shown += 1
+        ci += 1
+    }
+    let rows_html = rows.to_str() ?? ""
+
+    let badge = if attention_total > 0 {
+        "<span class=\"count\">$attention_total<span class=\"sr-only\"> $l_attn</span></span>"
+    } else {
+        ""
+    }
+    let all_link = "<a class=\"side-all\" href=\"$u_videos\">$i_arrow<span>$l_all</span></a>"
+    let recent_html = if load_failed {
+        "<p class=\"side-empty\" role=\"status\">$l_recent_error</p>"
+    } else if shown == 0 {
+        "<p class=\"side-empty\">$l_empty</p>"
+    } else {
+        "<ul class=\"side-list\" role=\"list\">$rows_html</ul>$all_link"
+    }
+
+    // Language switch keeps the current view and its real allowlisted query parameters.
+    let switch_id = if safe == "/item" { cur_id.clone() } else { "" }
+    let switch_url = web_url(safe, switch_id, !ko)
+    if safe == "/" {
+        let view_raw = web_get(p, "view")
+        if ws_keep_view(view_raw) {
+            switch_url.push("&view=")
+            switch_url.push(web_u(view_raw))
+        }
+        let q_raw = web_get(p, "q")
+        if !q_raw.is_empty() {
+            switch_url.push("&q=")
+            switch_url.push(web_u(q_raw))
+        }
+        let status_raw = web_get(p, "status")
+        if ws_keep_status(status_raw) {
+            switch_url.push("&status=")
+            switch_url.push(web_u(status_raw))
+        }
+        let fmt_raw = web_get(p, "format")
+        if !fmt_raw.is_empty() {
+            switch_url.push("&format=")
+            switch_url.push(web_u(fmt_raw))
+        }
+    } else if safe == "/new" || safe == "/templates" {
+        let fmt_raw = web_get(p, "format")
+        if web_has(p, "format") {
+            switch_url.push("&format=")
+            switch_url.push(web_u(fmt_raw))
+        }
+    } else if safe == "/item" {
+        let tab_clean = web_get(p, "tab").trim()
+        if ws_keep_tab(tab_clean) {
+            switch_url.push("&tab=")
+            switch_url.push(web_u(tab_clean))
+        }
+        let media_raw = web_get(p, "media")
+        if !media_raw.is_empty() {
+            switch_url.push("&media=")
+            switch_url.push(web_u(media_raw))
+        }
+        let tc_raw = web_get(p, "timecode")
+        if ws_keep_seconds(tc_raw) {
+            switch_url.push("&timecode=")
+            switch_url.push(web_u(tc_raw.trim()))
+        }
+        let end_raw = web_get(p, "end")
+        if ws_keep_seconds(end_raw) {
+            switch_url.push("&end=")
+            switch_url.push(web_u(end_raw.trim()))
+        }
+        // Film tab adoption preview and render-result params, only when syntactically valid.
+        if tab_clean == "film" {
+            let adopt_base = web_get(p, "adopt_base").trim()
+            if ws_keep_token(adopt_base, 120) {
+                switch_url.push("&adopt_base=")
+                switch_url.push(web_u(adopt_base))
+            }
+            let adopt_rev = web_get(p, "adopt_rev").trim()
+            if ws_keep_token(adopt_rev, 128) {
+                switch_url.push("&adopt_rev=")
+                switch_url.push(web_u(adopt_rev))
+            }
+            let adopt_film = web_get(p, "adopt_film").trim()
+            if ws_keep_token(adopt_film, 128) {
+                switch_url.push("&adopt_film=")
+                switch_url.push(web_u(adopt_film))
+            }
+            let adopt_pick = ws_clean_picks(web_get(p, "adopt_pick"))
+            if !adopt_pick.is_empty() {
+                switch_url.push("&adopt_pick=")
+                switch_url.push(web_u(adopt_pick))
+            }
+            let rendered = web_get(p, "rendered").trim()
+            if ws_keep_rel_file(rendered) {
+                switch_url.push("&rendered=")
+                switch_url.push(web_u(rendered))
+            }
+        }
+    }
+    let u_switch = web_h(switch_url)
+
+    let ws_name = web_h(ws.config.name)
+    let page_label = ws_view_label(ko, safe)
+    let title = web_h("${page_label} — ${ws.config.name} — Cutfac")
+    let css = web_style_css()
+
+    let nav_links = """
+<a href="$u_new"$a_new>$i_new<span>$l_new</span></a>
+<a href="$u_videos"$a_videos>$i_videos<span>$l_videos</span>$badge</a>
+<a href="$u_brief"$a_brief>$i_brief<span>$l_brief</span></a>
+<a href="$u_templates"$a_templates>$i_templates<span>$l_templates</span></a>
+<a href="$u_learn"$a_learn>$i_learn<span>$l_learn</span></a>
+"""
+
+"""
+<!DOCTYPE html>
+<html lang="$lang">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#171717">
+<title>$title</title>
+<style>
+$css
+</style>
+</head>
+<body>
+<a class="skip" href="#main">$l_skip</a>
+<div class="shell">
+<aside class="sidebar" aria-label="$l_side">
+<a class="brand" href="$u_videos" aria-label="$l_home">
+<svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect width="32" height="32" rx="8" fill="#f5f5f5"/><path d="M12 8.5v11l9-5.5z" fill="#181715"/><rect x="6" y="23" width="20" height="2.5" rx="1.25" fill="#181715" fill-opacity="0.3"/><rect x="11" y="23" width="9" height="2.5" rx="1.25" fill="#edb417"/></svg>
+<span class="brand-text"><span class="brand-name">$ws_name</span><span class="brand-sub">Cutfac</span></span>
+</a>
+<div class="side-actions">
+<a class="side-lang-mobile" href="$u_switch" lang="$target_lang" hreflang="$target_lang" title="$l_lang" aria-label="$l_lang">$i_globe<span>$l_lang_dest</span></a>
+<details class="mnav">
+<summary class="mnav-btn" aria-label="$l_menu" title="$l_menu">$i_menu</summary>
+<div class="mnav-panel">
+<nav class="mnav-links" aria-label="$l_nav">
+$nav_links
+</nav>
+<div class="mnav-recent">
+<h2 class="side-label">$l_progress</h2>
+$recent_html
+</div>
+<a class="mnav-setup" href="$u_setup"$a_setup>$i_setup<span>$l_setup</span></a>
+</div>
+</details>
+</div>
+<nav class="nav" aria-label="$l_nav">
+$nav_links
+</nav>
+<section class="side-recent" aria-labelledby="side-recent-label">
+<h2 class="side-label" id="side-recent-label">$l_progress</h2>
+$recent_html
+</section>
+<div class="side-foot">
+<a href="$u_setup"$a_setup>$i_setup<span>$l_setup</span></a>
+<a class="side-lang" href="$u_switch" lang="$target_lang" hreflang="$target_lang" title="$l_lang" aria-label="$l_lang">$i_globe<span>$l_lang_dest</span></a>
+<p class="side-note">$l_note</p>
+</div>
+</aside>
+<main id="main" class="main" tabindex="-1">
+$content
+</main>
+</div>
+</body>
+</html>
+"""
+}

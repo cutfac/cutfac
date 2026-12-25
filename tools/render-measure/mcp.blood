@@ -1,0 +1,269 @@
+namespace render_measure;
+
+const FILM: str = r##"{"version":1,"output":"master.mp4","width":360,"height":640,"fps":{"num":24,"den":1},"music":{"src":"assets/tone.wav"},"scenes":[
+    {"id":"red","frames":48,"background":"#101010","layers":[
+        {"kind":"image","id":"plate","src":"assets/red.png","width":360,"height":640,"x":180,"y":320},
+        {"kind":"text","id":"caption","text":"HI","size":64,"color":"#FFFFFF","x":180,"y":320}]},
+    {"id":"blue","frames":48,"background":"#101010","layers":[
+        {"kind":"image","id":"plate","src":"assets/blue.png","width":360,"height":640,"x":180,"y":320}]}]}"##
+
+const ITEM_ARGS: str = r#"{"id":"film"}"#
+const INIT: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"render-measure","version":"1"}}}"#
+
+struct Session {
+    child: std.sys.IoChild
+    rx: std.bytes.Bytes
+    id: u64 = 1
+    phase: str = "initialize"
+    last_ns: u64 = 0
+}
+
+fn require_mcp(ok: bool, why: str) fails { Problem } {
+    if !ok { fail Problem { message: why.clone() } }
+}
+
+fn document(text: str) -> std.json.Cursor fails { std.json.Bad, Problem } {
+    let scan = std.json.Cursor.new(text)
+    scan.skip_value()?
+    require_mcp(scan.at_end(), "trailing JSON data")?
+    std.json.Cursor.new(text)
+}
+
+fn tick(mut s: Session) -> u64 needs { std.sys.Clock } fails { Problem } {
+    let now = std.sys.Clock.now()
+    require_mcp(now >= s.last_ns, "clock moved backwards")?
+    s.last_ns = now
+    now
+}
+
+fn line(mut s: Session, sent: u64) -> str needs { std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let n = 0u64
+    loop {
+        let elapsed = tick(mut s)? - sent
+        require_mcp(elapsed < 60000000000, "response timeout")?
+        while n < s.rx.len() {
+            if s.rx.byte(n) == 10 {
+                let text = s.rx.to_str_range(0, n) ?? ""
+                s.rx.consume(n + 1)
+                require_mcp(!text.is_empty(), "empty or invalid UTF-8 line")?
+                return text
+            }
+            n += 1
+            require_mcp(n <= 1048576, "response exceeds 1 MiB")?
+        }
+        let read = s.child.read_stdout_within(mut s.rx, 60000000000 - elapsed)?
+        require_mcp(read > 0, "unexpected EOF")?
+    }
+}
+
+fn exchange(mut s: Session, request: str) -> str needs { std.sys.Clock } fails { Problem, std.sys.IoError, std.json.Bad } {
+    let sent = tick(mut s)?
+    s.child.write_all(request)?
+    let skipped = 0u64
+    loop {
+        let raw = line(mut s, sent)?
+        let rpc = document(raw)?
+        require_mcp((rpc.str_or("jsonrpc", "") ?? "") == "2.0", "invalid JSON-RPC version")?
+        if rpc.get_field("error")? is .Some(error) {
+            let code = error.field("code")?.as_i64()?
+            fail Problem { message: "JSON-RPC error code=$code" }
+        }
+        if rpc.get_field("id")?.is_none() {
+            skipped += 1
+            require_mcp(skipped <= 32 && rpc.get_field("result")?.is_none() &&
+                rpc.field("method")?.as_str()?.starts_with("notifications/"), "unexpected unsolicited message")?
+            continue
+        }
+        require_mcp(rpc.field("id")?.as_u64()? == s.id && rpc.get_field("method")?.is_none(), "wrong response id or method")?
+        let result = rpc.field("result")?
+        if s.id == 1 {
+            require_mcp(result.field("protocolVersion")?.as_str()? == "2025-06-18" &&
+                result.field("serverInfo")?.field("name")?.as_str()? == "cutfac" &&
+                result.field("capabilities")?.field("tools")?.kind()? == .Object, "incompatible MCP server")?
+            return ""
+        }
+        if result.get_field("isError")? is .Some(flag) {
+            require_mcp(!flag.as_bool()?, "MCP tool error")?
+        }
+        let content = result.field("content")?
+        let .Some(block) = content.next_elem()? else { fail Problem { message: "empty tool result" } }
+        require_mcp(block.field("type")?.as_str()? == "text", "expected text result")?
+        let text = block.field("text")?.as_str()?
+        require_mcp(content.next_elem()?.is_none(), "extra tool result")?
+        return text
+    }
+}
+
+fn request(mut s: Session, name: str, args: str) -> str {
+    s.id += 1
+    "{\"jsonrpc\":\"2.0\",\"id\":${s.id},\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}\n"
+}
+
+// Require the complete fixture, including array lengths/order, but allow added defaults.
+fn matches_film(expected: std.json.Cursor, actual: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let it = expected
+    match expected.kind()? {
+        .Object => {
+            while it.next_field()? is .Some(field) {
+                let key = field.key_str()?
+                if !matches_film(expected.field(key)?, actual.field(key)?)? { return false }
+            }
+            true
+        }
+        .Array => {
+            let got = actual
+            while it.next_elem()? is .Some(value) {
+                let .Some(other) = got.next_elem()? else { return false }
+                if !matches_film(value, other)? { return false }
+            }
+            got.next_elem()?.is_none()
+        }
+        .Number => expected.as_f64()? == actual.as_f64()?
+        _ => expected.as_str()? == actual.as_str()?
+    }
+}
+
+fn live(text: str, film: str, published: bool) -> str fails { Problem, std.json.Bad } {
+    let comp = document(text)?.field("composition")?
+    let rev = comp.field("revision")?.as_str()?
+    require_mcp(rev.len() == 64, "invalid composition revision")?
+    for b in rev.chars() {
+        require_mcp((b >= 48 && b <= 57) || (b >= 97 && b <= 102), "non-hex revision")?
+    }
+    require_mcp(comp.field("published")?.as_bool()? == published, "unexpected publication state")?
+    require_mcp(matches_film(std.json.Cursor.new(film), comp.field("film")?)?, "fixture film mismatch")?
+    rev
+}
+
+fn evidence(report: std.json.Cursor, label: str) needs { std.sys.Stdio } fails { Problem, std.json.Bad } {
+    let stage = report.field("stage")?.as_str()?
+    require_mcp(stage == "preparing" || stage == "frames" || stage == "encoding", "unknown render stage")?
+    let info = "$label: done, revision and published master verified, stage=$stage"
+    if report.get_field("code")? is .Some(code) { require_mcp(code.as_u64()? == 0, "nonzero render code")? }
+    if report.get_field("mixed")? is .Some(mixed) {
+        info.push(if mixed.as_bool()? { ", mixed=true" } else { ", mixed=false" })
+    }
+    if report.get_field("reuse")? is .Some(reuse) {
+        let encoded = reuse.field("encoded")?.as_u64()?
+        let reused = reuse.field("reused")?.as_u64()?
+        require_mcp(encoded <= 96 && reused == 96 - encoded, "invalid frame accounting")?
+        info.push(", encoded=$encoded, reused=$reused")
+    }
+    std.sys.Stdio.eprintln(info)
+}
+
+fn verify_master(root: str, digest: str, cold: bool) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let master = "$root/ws/items/film/master.mp4"
+    require_mcp(std.sys.Fs.resolve(master)? == master, "master path is not canonical")?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(master, 16 * 1024 * 1024)?
+    require_mcp(!data.is_empty() && std.enc.hex_32(std.crypto.sha256(data.view_of())) == digest, "empty master or SHA-256 mismatch")?
+    if cold { std.sys.Fs.write("$root/cold.mp4", std.bytes.Bytes.into_vec(move data))? }
+}
+
+struct Pass { revision: str, save_ns: u64, render_ns: u64 }
+
+fn render_pass(mut s: Session, root: str, label: str, previous: str) -> Pass
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError, std.json.Bad } {
+    s.phase = "$label compose save"
+    let film = FILM.replace("\n", "")
+    let revision_arg = ""
+    if !previous.is_empty() {
+        film = film.replace("\"HI\"", "\"WAVE\"")
+        revision_arg = ",\"revision\":${std.json.encode(previous)}"
+    }
+    let save = request(mut s, "compose", "{\"id\":\"film\",\"film\":$film$revision_arg}")
+    let start = tick(mut s)?
+    let saved = exchange(mut s, save)?
+    let save_ns = tick(mut s)? - start
+    require_mcp(save_ns > 0, "zero save duration")?
+    let rev = live(saved, film, false)?
+    require_mcp(rev != previous, "revision unchanged")?
+
+    s.phase = "$label compose read"
+    let read = request(mut s, "compose", ITEM_ARGS)
+    let current = exchange(mut s, read)?
+    require_mcp(live(current, film, false)? == rev, "live revision mismatch")?
+    s.phase = "$label get_item"
+    let get = request(mut s, "get_item", ITEM_ARGS)
+    let item_text = exchange(mut s, get)?
+    let item = document(item_text)?
+    require_mcp(item.field("dir")?.as_str()? == "items/film" &&
+        item.field("revisions")?.field("film")?.as_str()? == rev, "wrong item directory or revision")?
+
+    s.phase = "$label render"
+    let call = request(mut s, "render", "{\"id\":\"film\",\"composition\":${std.json.encode(rev)},\"publish\":true}")
+    let waits = 0u64
+    let begin = tick(mut s)?
+    loop {
+        let reply = exchange(mut s, call)?
+        let elapsed = tick(mut s)? - begin
+        require_mcp(elapsed > 0, "zero render duration")?
+        let report = document(reply)?
+        let status = report.field("status")?.as_str()?
+        require_mcp(status != "stopped", "render stopped")?
+        require_mcp(status == "running" || status == "done", "failed or unknown render status")?
+        require_mcp(report.field("revision")?.as_str()? == rev, "render revision mismatch")?
+        require_mcp(report.field("output")?.as_str()? == "master.mp4", "not the requested master")?
+        if status == "running" {
+            waits += 1
+            require_mcp(waits <= 3, "render wait limit exceeded")?
+            call = request(mut s, "render", ITEM_ARGS)
+            continue
+        }
+        s.phase = "$label publication"
+        let check = request(mut s, "compose", ITEM_ARGS)
+        let published = exchange(mut s, check)?
+        require_mcp(live(published, film, true)? == rev, "published revision mismatch")?
+        s.phase = "$label master verification"
+        verify_master(root, report.field("digest")?.as_str()?, previous.is_empty())?
+        evidence(report, label)?
+        return Pass { revision: rev, save_ns, render_ns: elapsed }
+    }
+}
+
+fn session_times(mut s: Session, root: str) -> Times
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError, std.json.Bad } {
+    let _ = exchange(mut s, "$INIT\n")?
+    s.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+    let cold = render_pass(mut s, root, "cold", "")?
+    let warm = render_pass(mut s, root, "warm", cold.revision)?
+    s.phase = "MCP shutdown"
+    s.child.close_stdin()
+    require_mcp(s.rx.is_empty() && s.child.read_stdout_within(mut s.rx, 10000000000)? == 0, "unexpected trailing stdout")?
+    require_mcp(s.child.wait_within(10000000000)?.is_some(), "timeout after stdin EOF")?
+    Times { cold_ns: cold.render_ns, edit_ns: warm.save_ns, warm_ns: warm.render_ns }
+}
+
+fn measure(c: Ctx) -> Times needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let root = try { std.sys.Fs.resolve(c.root)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "cannot resolve fixture root" }
+    }
+    let cmd = command(c, c.exe, ["mcp", "--workspace", "${c.root}/ws", "--no-feedback"])
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "MCP spawn failed" }
+    }
+    let s = Session { child, rx: std.bytes.Bytes.new() }
+    let outcome: Result<Times, str> = try { .Ok(session_times(mut s, root)?) } catch {
+        Problem { message } => .Err(message.clone())
+        std.json.Bad { .. } => .Err("invalid JSON or response shape")
+        std.sys.IoError { kind, .. } => .Err(kind.message())
+    }
+    let times = match outcome {
+        .Ok(value) => value
+        .Err(why) => {
+            s.child.abort()
+            fail Problem { message: "${s.phase}: $why" }
+        }
+    }
+    let out = try { s.child.close()? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "MCP close failed" }
+    }
+    let allowed = match out.status {
+        .Code { code } => code == 0 || (c.legacy && code == 130)
+        _ => false
+    }
+    require_mcp(!out.timed_out && allowed, "MCP unsuccessful EOF exit")?
+    times
+}

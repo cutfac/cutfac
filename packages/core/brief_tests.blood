@@ -1,0 +1,893 @@
+namespace cutfac.core
+
+priv fn bt_tag_str(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    match doc.tag(id) {
+        .Some(t) => std.text.from_utf8_lossy(t)
+        .None => ""
+    }
+}
+
+priv fn bt_anchor_str(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    match doc.anchor(id) {
+        .Some(a) => std.text.from_utf8_lossy(a)
+        .None => ""
+    }
+}
+
+priv fn bt_alias_str(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    match doc.alias_name(id) {
+        .Some(a) => std.text.from_utf8_lossy(a)
+        .None => ""
+    }
+}
+
+test "brief front matter parses leniently and formats keeping unknown keys" {
+    let brief = parse_brief(
+        "---\npurpose: promote\nplatforms: [tiktok, shorts]\n---\n\nShort videos for my app.\n",
+    )
+    assert brief.purpose == .Some("promote")
+    assert brief.platforms.len() == 2
+    assert brief.platforms[0] == "tiktok" && brief.platforms[1] == "shorts"
+    assert brief.body == "Short videos for my app."
+
+    let lenient = parse_brief("---\npurpose: fame\nplatforms: [tiktok, myspace, tiktok]\n---\nHi")
+    assert lenient.purpose.is_none()
+    assert lenient.platforms.len() == 1 && lenient.platforms[0] == "tiktok"
+    assert lenient.body == "Hi"
+
+    let plain = parse_brief("Just words.")
+    assert plain.purpose.is_none() && plain.platforms.is_empty() && plain.body == "Just words."
+
+    let broken = parse_brief("---\nplatforms: [tiktok\n---\nWords")
+    assert broken.purpose.is_none() && broken.platforms.is_empty() && broken.body == "Words"
+
+    let inline = parse_brief(
+        "---\npurpose: tips\nnote: see you ---\nplatforms: [tiktok]\n---\nHi",
+    )
+    assert inline.purpose == .Some("tips")
+    assert inline.platforms.len() == 1 && inline.platforms[0] == "tiktok"
+    assert inline.body == "Hi"
+
+    let empty = parse_brief("---\n---\nHi")
+    assert empty.purpose.is_none() && empty.platforms.is_empty() && empty.body == "Hi"
+
+    let previous = "---\npurpose: tips\nplatforms: [reels]\nvoice: calm\nmaterial: [~/Brand]\nnested:\n  a: 1\n  list: [x, y]\n---\nOld words\n"
+    let next = Brief {
+        purpose: .Some("brand"),
+        platforms: ["shorts"],
+        body: "New",
+    }
+    let text = format_brief(next, previous)
+    let reparsed = parse_brief(text.clone())
+    assert reparsed.purpose == .Some("brand")
+    assert reparsed.platforms.len() == 1 && reparsed.platforms[0] == "shorts"
+    assert reparsed.body == "New"
+    assert text.contains("voice: calm")
+    assert text.contains("material:")
+    assert text.contains("~/Brand")
+    assert text.contains("a: 1")
+    assert !text.contains("Old words")
+
+    let lines = brief_lines(Brief {
+        purpose: .Some("promote"),
+        platforms: ["tiktok", "reels"],
+        body: "",
+    })
+    assert lines.len() == 2
+    assert lines[0] == "The videos promote the user's own product or service."
+    assert lines[1] == "They go on TikTok, Instagram Reels."
+
+    let other_lines = brief_lines(Brief {
+        purpose: .None,
+        platforms: ["shorts", "other"],
+        body: "Also LinkedIn.",
+    })
+    assert other_lines.len() == 1
+    assert other_lines[0] == "They go on YouTube Shorts, elsewhere, as the user's own words say."
+    assert brief_lines(Brief {}).is_empty()
+
+    let no_brief: Option<Brief> = .None
+    let notices = brief_notices(no_brief, "/w/brief.md")
+    assert notices.len() == 1
+    assert notices[0].starts_with("/w/brief.md doesn't exist yet")
+    assert brief_notices(.Some(Brief {}), "/w/brief.md").is_empty()
+}
+
+test "brief workspace lifecycle patches safely and preserves unknown front matter" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        let _ = patch_brief(ws, BriefPatch {
+            purpose: .Some("promote"),
+            platforms: .Some(["tiktok"]),
+            body: .Some("My app."),
+        })?
+        let .Some(doc) = read_brief_doc(ws)? else {
+            assert false
+            return
+        }
+        assert doc.purpose == .Some("promote")
+        assert doc.platforms.len() == 1 && doc.platforms[0] == "tiktok"
+        assert doc.body == "My app."
+
+        let view = read_brief_view(ws)?
+        assert view.exists && view.path.ends_with("brief.md")
+        assert view.purpose == .Some("promote") && view.body == "My app."
+
+        let changed = patch_brief(ws, BriefPatch {
+            platforms: .Some(["tiktok", "shorts", "tiktok"]),
+        })?
+        assert changed.platforms.len() == 2
+        assert changed.purpose == .Some("promote")
+        assert changed.body == "My app."
+
+        let before = ws.read_text(BRIEF_FILE)?
+        let refused = try {
+            let _ = patch_brief(ws, BriefPatch { platforms: .Some(["myspace"]) })?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert refused
+        assert ws.read_text(BRIEF_FILE)? == before
+
+        let stale = try {
+            let _ = patch_brief_checked(ws, BriefPatch { body: .Some("Changed") }, "wrong")?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert stale
+        assert ws.read_text(BRIEF_FILE)? == before
+
+        let touched = brief_revision(ws)?
+        let updated = patch_brief_checked(ws, BriefPatch { body: .Some("Changed") }, touched)?
+        assert updated.body == "Changed"
+        assert updated.purpose == .Some("promote")
+
+        ws.write_text(BRIEF_FILE, "---\nmaterial: [~/Brand]\n---\nMine\n")?
+        let _ = patch_brief(ws, BriefPatch { purpose: .Some("own") })?
+        let preserved = ws.read_text(BRIEF_FILE)?
+        assert preserved.contains("material:")
+        assert parse_brief(preserved).purpose == .Some("own")
+
+        let unsafe_yaml: Vec<str> = [
+            "platforms: [tiktok\nvoice: calm",
+            "purpose: &p tips\nvoice: *p",
+            "voice: &p calm\npurpose: &p tips\nextra: *p",
+            "voice: *undefined",
+            "purpose: brand\npurpose: tips",
+            "nested: {a: 1, a: 2}",
+            "!custom {purpose: tips, voice: calm}",
+            "!custom purpose: tips",
+            "name: &k purpose\n*k : tips",
+        ]
+        for front in unsafe_yaml {
+            let broken = "---\n$front\n---\nMine\n"
+            ws.write_text(BRIEF_FILE, broken)?
+            let refused_broken = try {
+                let _ = patch_brief(ws, BriefPatch { purpose: .Some("own") })?
+                false
+            } catch {
+                WorkspaceError.InvalidConfig { .. } => true
+                WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+            }
+            assert refused_broken
+            assert ws.read_text(BRIEF_FILE)? == broken
+            assert format_brief(Brief { purpose: .Some("own") }, broken) == broken
+        }
+
+        let raw_path = update_brief(ws, "# Raw\nWords\n")?
+        assert raw_path.ends_with("brief.md")
+        assert read_brief(ws) == "# Raw\nWords\n"
+
+        let raw_rev = brief_revision(ws)?
+        let refused_raw = try {
+            let _ = update_brief_checked(ws, "Other", "bad-rev")?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert refused_raw
+        assert read_brief(ws) == "# Raw\nWords\n"
+        let _ = update_brief_checked(ws, "Raw now", raw_rev)?
+        assert read_brief(ws) == "Raw now"
+        assert read_brief_view(ws)?.exists
+    }
+}
+
+test "about sections keep markers, unread state and removal isolated" {
+    let about = "# About\n\nIntro\n\n## First\n<!-- learned:first -->\n> Not read yet: read me\n\n- Link: x\n\n## Second\n<!-- learned:second -->\n\n### Deep\nbody\n\n## Manual\nhello\n"
+    let sections = about_sections(about)
+    assert sections.len() == 4
+    assert sections[0].id.is_none() && sections[0].start == 0
+    assert sections[1].id == .Some("first") && sections[1].unread
+    assert sections[2].id == .Some("second") && !sections[2].unread
+    assert sections[3].id.is_none() && !sections[3].unread
+    assert about_unread_ids(about).len() == 1
+    assert about_unread_ids(about)[0] == "first"
+
+    let kept = without_about_section(about, "first")
+    assert !kept.contains("## First")
+    assert !kept.contains("learned:first")
+    assert kept.contains("## Second") && kept.contains("## Manual")
+    assert without_about_section(about, "missing") == about
+
+    let escaped = "## Fernly\n<!-- learned:fernly -->\n> Not read yet: read\n\nWhat it does\n\\# Features\n"
+    let fern = about_sections(escaped)
+    assert fern.len() == 1
+    assert fern[0].id == .Some("fernly") && fern[0].unread
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        append_about_section(ws, "## Thing\n<!-- learned:thing -->\n> Not read yet: read\n\nnotes\n")?
+        assert read_about_unread_ids(ws)?.len() == 1
+        let .Some(doc) = read_about(ws)? else {
+            assert false
+            return
+        }
+        assert doc.path.ends_with("about.md")
+        assert doc.text.contains("## Thing")
+        remove_about_section(ws, "thing")?
+        assert read_about_unread_ids(ws)?.is_empty()
+        assert !read_about_text(ws).contains("## Thing")
+        remove_about_section(ws, "thing")?
+        assert about_marker("thing") == "<!-- learned:thing -->"
+    }
+}
+
+test "kept pointers keep whole videos, enforce limits, idempotency and stale guards" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        let (owner, _) = create_item(ws, "Owner", "", "", "")?
+        let (a, da) = create_item(ws, "A", "", "", "")?
+        let (b, db) = create_item(ws, "B", "", "", "")?
+        let (c, dc) = create_item(ws, "C", "", "", "")?
+        let (d, dd) = create_item(ws, "D", "", "", "")?
+        let (e, de) = create_item(ws, "E", "", "", "")?
+        let (f, df) = create_item(ws, "F", "", "", "")?
+
+        assert kept_revision(ws, owner)? == "none"
+        assert read_kept(ws, owner)?.kept.is_empty()
+        let loaded0 = load_kept(ws, owner)?
+        assert loaded0.revision == "none" && loaded0.kept.kept.is_empty()
+
+        let one = change_kept_checked(
+            ws,
+            owner.clone(),
+            KeptChange.Add { pointer: kept_pointer(a.clone(), "") },
+            "none",
+        )?
+        assert one.kept.len() == 1
+        assert one.kept[0].pointer.item.id == a
+        assert one.kept[0].pointer.item.created == da.created
+        assert one.kept[0].title == "A"
+        assert !one.kept[0].added.is_empty()
+
+        let rev1 = kept_revision(ws, owner)?
+        assert rev1.len() == 64 && rev1 != "none"
+        let raw1 = ws.read_text("items/$owner/pointers.json")?
+        assert raw1.contains("\"version\":1")
+        assert raw1.contains("\"kind\":\"item\"")
+
+        let same = change_kept_checked(
+            ws,
+            owner.clone(),
+            KeptChange.Add { pointer: kept_pointer(a.clone(), da.created.clone()) },
+            rev1.clone(),
+        )?
+        assert same.kept.len() == 1
+        assert kept_revision(ws, owner)? == rev1
+
+        let wrong = try {
+            let _ = change_kept(
+                ws,
+                owner.clone(),
+                KeptChange.Add { pointer: kept_pointer(a.clone(), "older-created") },
+            )?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert wrong
+        assert kept_revision(ws, owner)? == rev1
+
+        let stale = try {
+            let _ = change_kept_checked(
+                ws,
+                owner.clone(),
+                KeptChange.Add { pointer: kept_pointer(b.clone(), db.created.clone()) },
+                "wrong-rev",
+            )?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert stale
+        assert kept_revision(ws, owner)? == rev1
+
+        let two = change_kept_checked(
+            ws,
+            owner.clone(),
+            KeptChange.Add { pointer: kept_pointer(b.clone(), db.created.clone()) },
+            rev1.clone(),
+        )?
+        assert two.kept.len() == 2
+        assert two.kept[0].pointer.item.id == a && two.kept[1].pointer.item.id == b
+
+        let self_add = try {
+            let _ = change_kept(
+                ws,
+                owner.clone(),
+                KeptChange.Add { pointer: kept_pointer(owner.clone(), "") },
+            )?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert self_add
+        let escape = try {
+            let _ = change_kept(
+                ws,
+                owner.clone(),
+                KeptChange.Add { pointer: kept_pointer("../outside", "") },
+            )?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert escape
+        let missing = try {
+            let _ = change_kept(
+                ws,
+                owner.clone(),
+                KeptChange.Add { pointer: kept_pointer("no-such-video", "") },
+            )?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert missing
+
+        let _ = change_kept(ws, owner.clone(), KeptChange.Add { pointer: kept_pointer(c.clone(), dc.created.clone()) })?
+        let _ = change_kept(ws, owner.clone(), KeptChange.Add { pointer: kept_pointer(d.clone(), dd.created.clone()) })?
+        let five = change_kept(ws, owner.clone(), KeptChange.Add { pointer: kept_pointer(e.clone(), de.created.clone()) })?
+        assert five.kept.len() == 5
+        let too_many = try {
+            let _ = change_kept(ws, owner.clone(), KeptChange.Add { pointer: kept_pointer(f.clone(), df.created.clone()) })?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert too_many
+
+        let removed = change_kept(ws, owner.clone(), KeptChange.Remove { id: b.clone() })?
+        assert removed.kept.len() == 4
+        let rev_after_remove = kept_revision(ws, owner)?
+        let no_remove = change_kept(ws, owner.clone(), KeptChange.Remove { id: b.clone() })?
+        assert no_remove.kept.len() == 4
+        assert kept_revision(ws, owner)? == rev_after_remove
+
+        let relinked = change_kept(
+            ws,
+            owner.clone(),
+            KeptChange.Relink { from: a.clone(), to: kept_pointer(c.clone(), dc.created.clone()) },
+        )?
+        assert relinked.kept.len() == 3
+        assert relinked.kept[0].pointer.item.id == c
+        assert relinked.kept[1].pointer.item.id == d
+        assert relinked.kept[2].pointer.item.id == e
+
+        let rev_before_reset = kept_revision(ws, owner)?
+        let details = kept_detail(ws, owner)?
+        assert details.len() == 3 && details[0].state == "available"
+
+        let reset = change_kept_checked(ws, owner.clone(), KeptChange.Reset, rev_before_reset)?
+        assert reset.kept.is_empty()
+        assert kept_revision(ws, owner)? != "none"
+
+        ws.write_text("items/$owner/pointers.json", "{bad")?
+        let read_bad = try {
+            let _ = read_kept(ws, owner.clone())?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+        }
+        assert read_bad
+        let loaded_bad = load_kept(ws, owner)?
+        assert loaded_bad.kept.kept.is_empty()
+        assert loaded_bad.revision == text_revision("{bad")
+        let reset_corrupt = change_kept_checked(
+            ws,
+            owner.clone(),
+            KeptChange.Reset,
+            text_revision("{bad"),
+        )?
+        assert reset_corrupt.kept.is_empty()
+        assert read_kept(ws, owner)?.kept.is_empty()
+        assert kept_or_empty(ws, owner).kept.is_empty()
+    }
+}
+
+test "reference metadata reports top-level entries with recursive folder counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Refs", "", "", "")?
+
+        ws.write_text("items/$id/references/note.txt", "hello")?
+        ws.write_text("items/$id/references/logo.png", "png-bytes")?
+        ws.write_text("items/$id/references/banner.MP4", "video")?
+        ws.write_text("items/$id/references/.DS_Store", "junk")?
+        ws.mkdir("items/$id/references/.hidden")?
+        ws.write_text("items/$id/references/.hidden/x.txt", "hidden")?
+        ws.mkdir("items/$id/references/photos/2024")?
+        ws.write_text("items/$id/references/photos/a.jpg", "aa")?
+        ws.write_text("items/$id/references/photos/.keep", "keep")?
+        ws.write_text("items/$id/references/photos/2024/b.jpg", "bbb")?
+
+        let refs = list_reference_metadata(ws, id)?
+        assert refs.len() == 4
+        assert refs[0].path == "references/banner.MP4"
+        assert refs[0].name == "banner.MP4" && !refs[0].dir
+        assert refs[0].size == 5 && refs[0].kind == "video"
+        assert refs[0].files.is_none()
+        assert refs[1].path == "references/logo.png"
+        assert refs[1].size == 9 && refs[1].kind == "image"
+        assert refs[2].path == "references/note.txt"
+        assert refs[2].size == 5 && refs[2].kind.is_empty()
+        assert refs[3].path == "references/photos"
+        assert refs[3].dir && refs[3].files == .Some(2)
+        assert refs[3].size == 5 && refs[3].kind.is_empty()
+        assert brief_reference_kind("clip.mov") == "video"
+        assert brief_reference_kind("still.WEBP") == "image"
+        assert brief_reference_kind("script.md").is_empty()
+
+        let missing = try {
+            let _ = list_reference_metadata(ws, "missing-item")?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } => true
+            WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert missing
+    }
+}
+
+test "brief YAML metadata keeps tags, aliases, typed scalars and complex keys" {
+    let old_yaml = "purpose: tips\nplatforms: [reels]\ntyped: !!str true\ncustom: !acme thing\nnum: 010\nquoted: \"true\"\nanchor: &v calm\nalias: *v\ncomplex:\n  ? [a, b]\n  : value\nnested: !!seq [x, y]\nindirect:\n  *v : voice\n"
+    let previous = "---\n$old_yaml---\nOld\n"
+    let next = Brief { purpose: .Some("brand"), platforms: ["shorts"], body: "New" }
+    let text = format_brief(next, previous.clone())
+    assert parse_brief(text).purpose == .Some("brand")
+    let idx = text.find("\n---\n")?
+    let new_yaml = text[4..idx].clone()
+
+    let old_doc = yaml.Doc.parse(old_yaml)?
+    let .Some(old_root) = old_doc.doc_root(0) else { assert false; return }
+    let new_doc = yaml.Doc.parse(new_yaml)?
+    let .Some(new_root) = new_doc.doc_root(0) else { assert false; return }
+
+    let .Some(n_typed) = new_doc.get(new_root, "typed") else { assert false; return }
+    assert bt_tag_str(new_doc, n_typed) == "tag:yaml.org,2002:str"
+    assert new_doc.as_str(n_typed) == .Some("true")
+    assert new_doc.as_bool(n_typed).is_none()
+
+    let .Some(o_custom) = old_doc.get(old_root, "custom") else { assert false; return }
+    let .Some(n_custom) = new_doc.get(new_root, "custom") else { assert false; return }
+    assert bt_tag_str(new_doc, n_custom) == bt_tag_str(old_doc, o_custom)
+    assert bt_tag_str(new_doc, n_custom) == "!acme"
+    assert new_doc.as_str(n_custom) == .Some("thing")
+
+    let .Some(o_num) = old_doc.get(old_root, "num") else { assert false; return }
+    let .Some(n_num) = new_doc.get(new_root, "num") else { assert false; return }
+    assert new_doc.as_i64(n_num) == old_doc.as_i64(o_num)
+    assert new_doc.as_u64(n_num) == old_doc.as_u64(o_num)
+    assert new_doc.as_str(n_num) == old_doc.as_str(o_num)
+
+    let .Some(n_quoted) = new_doc.get(new_root, "quoted") else { assert false; return }
+    assert new_doc.as_str(n_quoted) == .Some("true")
+    assert new_doc.as_bool(n_quoted).is_none()
+
+    let .Some(n_anchor) = new_doc.get(new_root, "anchor") else { assert false; return }
+    assert bt_anchor_str(new_doc, n_anchor) == "v"
+    let .Some(n_alias) = new_doc.get(new_root, "alias") else { assert false; return }
+    assert new_doc.kind(n_alias) == .Alias
+    assert bt_alias_str(new_doc, n_alias) == "v"
+    assert new_doc.resolve(n_alias).is_some()
+    let .Some(indirect) = new_doc.get(new_root, "indirect") else { assert false; return }
+    let .Some(key) = new_doc.at(indirect, 0) else { assert false; return }
+    assert new_doc.kind(key) == .Alias && new_doc.resolve(key) == .Some(n_anchor)
+    let .Some(value) = new_doc.at(indirect, 1) else { assert false; return }
+    assert new_doc.as_str(value) == .Some("voice")
+
+    let .Some(n_complex) = new_doc.get(new_root, "complex") else { assert false; return }
+    assert new_doc.kind(n_complex) == .Map && new_doc.pair_count(n_complex) == 1
+    let .Some(ck) = new_doc.at(n_complex, 0) else { assert false; return }
+    let .Some(cv) = new_doc.at(n_complex, 1) else { assert false; return }
+    assert new_doc.kind(ck) == .Seq && new_doc.child_count(ck) == 2
+    let .Some(c0) = new_doc.at(ck, 0) else { assert false; return }
+    let .Some(c1) = new_doc.at(ck, 1) else { assert false; return }
+    assert new_doc.as_str(c0) == .Some("a") && new_doc.as_str(c1) == .Some("b")
+    assert new_doc.as_str(cv) == .Some("value")
+
+    let .Some(n_nested) = new_doc.get(new_root, "nested") else { assert false; return }
+    assert bt_tag_str(new_doc, n_nested) == "tag:yaml.org,2002:seq"
+    assert new_doc.kind(n_nested) == .Seq && new_doc.child_count(n_nested) == 2
+    let .Some(nx) = new_doc.at(n_nested, 0) else { assert false; return }
+    assert new_doc.as_str(nx) == .Some("x")
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.write_text(BRIEF_FILE, previous.clone())?
+        let patched = patch_brief(ws, BriefPatch { purpose: .Some("own") })?
+        assert patched.purpose == .Some("own")
+        let disk = ws.read_text(BRIEF_FILE)?
+        let didx = disk.find("\n---\n")?
+        let disk_yaml = disk[4..didx].clone()
+        let disk_doc = yaml.Doc.parse(disk_yaml)?
+        let .Some(disk_root) = disk_doc.doc_root(0) else { assert false; return }
+        let .Some(d_typed) = disk_doc.get(disk_root, "typed") else { assert false; return }
+        assert bt_tag_str(disk_doc, d_typed) == "tag:yaml.org,2002:str"
+        assert disk_doc.as_str(d_typed) == .Some("true")
+        let .Some(d_alias) = disk_doc.get(disk_root, "alias") else { assert false; return }
+        assert disk_doc.kind(d_alias) == .Alias
+        let .Some(d_complex) = disk_doc.get(disk_root, "complex") else { assert false; return }
+        assert disk_doc.pair_count(d_complex) == 1
+    }
+}
+
+test "kept pointers use actual folders, distinguish missing ids and guard owner recreation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (owner, _) = create_item(ws, "Owner", "", "", "")?
+        let (target, _) = create_item_full(ws, "Café", "", "", "", "caf\u{e9}", "")?
+        assert target == "caf\u{e9}"
+        let wrong_owner = try {
+            let _ = change_kept(ws, "cafe", KeptChange.Reset)?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } => true
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert wrong_owner
+        assert !ws.exists("items/$target/pointers.json")?
+        let entries: Vec<KeptEntry> = []
+        let ids: Vec<str> = [target.clone(), "cafe", "gone", "goné", "GONE"]
+        for id in ids {
+            entries.push(KeptEntry { pointer: kept_pointer(id, ""), title: "Saved", added: "t" })
+        }
+        ws.write_text("items/$owner/pointers.json", kept_json(KeptPointers { kept: entries }))?
+        let details = kept_detail(ws, owner)?
+        assert details.len() == 5
+        assert details[0].state == "available" && details[1].state == "missing"
+        let remaining = change_kept(ws, owner, KeptChange.Remove { id: "gone" })?
+        assert remaining.kept.len() == 4
+        assert remaining.kept[2].pointer.item.id == "goné"
+        assert remaining.kept[3].pointer.item.id == "GONE"
+        let created = get_item(ws, target)?.created
+        let before_reset = kept_revision(ws, owner)?
+        let _ = change_kept_checked(ws, owner.clone(), KeptChange.Reset, before_reset)?
+        let empty_rev = kept_revision(ws, owner)?
+        let old_owner_created = get_item(ws, owner.clone())?.created
+        ws.write_text("items/$owner/item.yaml", "title: Owner\nfeedback: broken\n")?
+        let bad_owner = try {
+            let _ = change_kept(ws, owner, KeptChange.Add { pointer: kept_pointer(target, "") })?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert bad_owner
+        assert kept_revision(ws, owner)? == empty_rev
+        let new_owner_created = "recreated-owner-created"
+        ws.write_text(
+            "items/$owner/item.yaml",
+            "title: \"Owner\"\nstatus: drafting\ncreated: \"$new_owner_created\"\n",
+        )?
+
+        let stale_owner = try {
+            let _ = change_kept_if_match(
+                ws,
+                owner.clone(),
+                KeptChange.Add { pointer: kept_pointer(target.clone(), created.clone()) },
+                old_owner_created.clone(),
+                empty_rev.clone(),
+            )?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:owner:$new_owner_created")
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert stale_owner
+        assert kept_revision(ws, owner)? == empty_rev
+
+        let valid_owner = change_kept_if_match(
+            ws,
+            owner.clone(),
+            KeptChange.Add { pointer: kept_pointer(target.clone(), created.clone()) },
+            new_owner_created.clone(),
+            empty_rev.clone(),
+        )?
+        assert valid_owner.kept.len() == 1
+
+        ws.remove_file("items/$owner/pointers.json")?
+        let stale_empty = try {
+            let _ = change_kept_if_match(
+                ws,
+                owner.clone(),
+                KeptChange.Reset,
+                old_owner_created.clone(),
+                "none",
+            )?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("STALE_REVISION:owner:")
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert stale_empty
+        assert !ws.exists("items/$owner/pointers.json")?
+        let reset_new = change_kept_if_match(
+            ws,
+            owner.clone(),
+            KeptChange.Reset,
+            new_owner_created,
+            "none",
+        )?
+        assert reset_new.kept.is_empty()
+        ws.write_text("items/$owner/item.yaml", "title: Owner\ncreated: \"\"\n")?
+        let legacy = change_kept_if_match(
+            ws, owner, KeptChange.Add { pointer: kept_pointer(target, created) },
+            "", kept_revision(ws, owner)?,
+        )?
+        assert legacy.kept.len() == 1
+    }
+}
+
+test "kept pointers reject scenes, project target metadata, and reset corrupt bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (owner, _) = create_item(ws, "Owner", "", "", "")?
+        let (src, _) = create_item(ws, "Source", "", "", "")?
+
+        let scene = "$owner/edits/scenes/abcdef12/1"
+        ws.write_text("items/$scene/item.yaml", "title: Scene\n")?
+        ws.write_text("items/$scene/pointers.json", "{}")?
+        assert kept_revision(ws, scene.clone())? == "none"
+        assert read_kept(ws, scene.clone())?.kept.is_empty()
+        assert kept_or_empty(ws, scene.clone()).kept.is_empty()
+        let scene_loaded = load_kept(ws, scene.clone())?
+        assert scene_loaded.revision == "none" && scene_loaded.kept.kept.is_empty()
+        assert kept_detail(ws, scene.clone())?.is_empty()
+        let scene_alias = "$owner/EDITS/scenes/abcdef12/1"
+        assert read_kept(ws, scene_alias.clone())?.kept.is_empty()
+        assert kept_detail(ws, scene_alias.clone())?.is_empty()
+        let scene_change = try {
+            let _ = change_kept(
+                ws,
+                scene.clone(),
+                KeptChange.Add { pointer: kept_pointer(src.clone(), "") },
+            )?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("scene has no videos kept")
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert scene_change
+        assert ws.read_text("items/$scene/pointers.json")? == "{}"
+
+        let target_scene = try {
+            let _ = change_kept(
+                ws,
+                owner.clone(),
+                KeptChange.Add { pointer: kept_pointer(scene.clone(), "") },
+            )?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert target_scene
+
+        let stored = KeptPointers { kept: [
+            KeptEntry { pointer: kept_pointer(owner, ""), title: "Saved owner", added: "a" },
+            KeptEntry { pointer: kept_pointer(scene, ""), title: "Saved scene", added: "b" },
+        ] }
+        ws.write_text("items/$owner/pointers.json", kept_json(stored))?
+        let unavailable = kept_detail(ws, owner)?
+        assert unavailable.len() == 2
+        assert unavailable[0].state == "missing" && unavailable[0].title == "Saved owner"
+        assert unavailable[1].state == "missing" && unavailable[1].title == "Saved scene"
+        let _ = change_kept(ws, owner, KeptChange.Reset)?
+
+        let src_created = "2020-01-01T00:00:00.000Z"
+        ws.write_text(
+            "items/$src/item.yaml",
+            "title: Target\ncreated: \"$src_created\"\nfeedback: not-a-list\nextra:\n  ? [x, y]\n  : value\n",
+        )?
+        let added = change_kept(
+            ws,
+            owner.clone(),
+            KeptChange.Add { pointer: kept_pointer(src.clone(), src_created.clone()) },
+        )?
+        assert added.kept[0].title == "Target"
+        assert added.kept[0].added == "1970-01-01T00:00:00.000Z"
+        let detail = kept_detail(ws, owner.clone())?
+        assert detail.len() == 1 && detail[0].state == "available" && detail[0].title == "Target"
+
+        let malformed: Vec<str> = [
+            "title: [broken",
+            "title: true\n",
+            "title: Target\ncreated: null\n",
+            "title: Target\ncreated: 123\n",
+            "title: Target\ntitle: Other\n",
+            "title: *missing\n",
+        ]
+        for raw in malformed {
+            ws.write_text("items/$src/item.yaml", raw)?
+            let corrupt_detail = kept_detail(ws, owner)?
+            assert corrupt_detail.len() == 1 && corrupt_detail[0].state == "missing"
+            assert corrupt_detail[0].title == "Target"
+        }
+        ws.write_text("items/$src/item.yaml", "title: Target\ncreated: \"2021-01-01T00:00:00.000Z\"\nfeedback: not-a-list\n")?
+        let replaced_detail = kept_detail(ws, owner.clone())?
+        assert replaced_detail[0].state == "replaced"
+
+        let null_raw = "{\"version\":1,\"kept\":[{\"pointer\":{\"kind\":\"item\",\"item\":{\"id\":\"$src\",\"created\":null}},\"title\":\"T\",\"added\":\"a\"}]}"
+        ws.write_text("items/$owner/pointers.json", null_raw.clone())?
+        let null_rejected = try {
+            let _ = read_kept(ws, owner.clone())?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert null_rejected
+        assert kept_or_empty(ws, owner.clone()).kept.is_empty()
+        let loaded_null = load_kept(ws, owner.clone())?
+        assert loaded_null.kept.kept.is_empty() && loaded_null.revision == text_revision(null_raw)
+        let reset_null = change_kept_checked(ws, owner.clone(), KeptChange.Reset, text_revision(null_raw))?
+        assert reset_null.kept.is_empty()
+
+        let empty_raw = "{\"version\":1,\"kept\":[{\"pointer\":{\"kind\":\"item\",\"item\":{\"id\":\"$src\",\"created\":\"\"}},\"title\":\"T\",\"added\":\"a\"},{\"pointer\":{\"kind\":\"item\",\"item\":{\"id\":\"other-missing\"}},\"title\":\"O\",\"added\":\"b\"}]}"
+        ws.write_text("items/$owner/pointers.json", empty_raw)?
+        let empty_read = read_kept(ws, owner.clone())?
+        assert empty_read.kept.len() == 2
+        assert empty_read.kept[0].pointer.item.created_present
+        assert empty_read.kept[1].pointer.item.created_present == false
+        let encoded = kept_json(empty_read)
+        assert encoded.contains("\"created\":\"\"")
+        assert encoded.contains("other-missing")
+
+        ws.write_text("items/$src/item.yaml", "title: New\n")?
+        assert kept_detail(ws, owner)?[0].state == "replaced"
+        ws.write_text("items/$src/item.yaml", "title: !!str true\ncreated: \"\"\n")?
+        let available = kept_detail(ws, owner)?
+        assert available[0].state == "available" && available[0].title == "true"
+
+        let bad = std.bytes.of_str(empty_raw)
+        let title_pos = empty_raw.find("\"T\"")?
+        bad[title_pos + 1] = 0xffu8
+        ws.write_bytes("items/$owner/pointers.json", bad.clone())?
+        let bad_rev = std.enc.hex_32(std.crypto.sha256(bad.view_of()))
+        let bad_read = try {
+            let _ = read_kept(ws, owner.clone())?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert bad_read
+        assert kept_or_empty(ws, owner.clone()).kept.is_empty()
+        let bad_load = load_kept(ws, owner.clone())?
+        assert bad_load.kept.kept.is_empty() && bad_load.revision == bad_rev
+        let bad_change = try {
+            let _ = change_kept(
+                ws,
+                owner.clone(),
+                KeptChange.Remove { id: src.clone() },
+            )?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("Make the list again")
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert bad_change
+        let stale_reset = try {
+            let _ = change_kept_checked(ws, owner, KeptChange.Reset, text_revision(empty_raw))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:kept:$bad_rev ")
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert stale_reset
+        assert ws.read_bytes("items/$owner/pointers.json")? == bad
+        let reset_bad = change_kept_checked(ws, owner.clone(), KeptChange.Reset, bad_rev)?
+        assert reset_bad.kept.is_empty()
+        assert read_kept(ws, owner)?.kept.is_empty()
+    }
+}
+
+test "kept guards reject traversal and symlinks without changing bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (owner, _) = create_item(ws, "Owner", "", "", "")?
+        let (src, _) = create_item(ws, "Source", "", "", "")?
+        let _ = change_kept(
+            ws,
+            owner.clone(),
+            KeptChange.Add { pointer: kept_pointer(src.clone(), "") },
+        )?
+        let before = ws.read_text("items/$owner/pointers.json")?
+
+        let owner_traversal = try {
+            let _ = change_kept(
+                ws,
+                "../outside",
+                KeptChange.Add { pointer: kept_pointer(src.clone(), "") },
+            )?
+            false
+        } catch {
+            WorkspaceError.PathEscape { path } => path.contains("..")
+            WorkspaceError.NotFound { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert owner_traversal
+        let target_traversal = try {
+            let _ = change_kept(
+                ws,
+                owner.clone(),
+                KeptChange.Add { pointer: kept_pointer("../outside", "") },
+            )?
+            false
+        } catch {
+            WorkspaceError.PathEscape { path } => path.contains("..")
+            WorkspaceError.NotFound { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert target_traversal
+        let remove_traversal = try {
+            let _ = change_kept(
+                ws,
+                owner.clone(),
+                KeptChange.Remove { id: "../outside" },
+            )?
+            false
+        } catch {
+            WorkspaceError.PathEscape { path } => path.contains("..")
+            WorkspaceError.NotFound { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert remove_traversal
+        assert ws.read_text("items/$owner/pointers.json")? == before
+
+        let (sym_owner, _) = create_item(ws, "Sym Owner", "", "", "")?
+        ws.write_text("other.json", "keep")?
+        std.sys.Fs.symlink("/studio/other.json", "/studio/items/$sym_owner/pointers.json")?
+        assert kept_or_empty(ws, sym_owner.clone()).kept.is_empty()
+        let sym_read = try {
+            let _ = read_kept(ws, sym_owner.clone())?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert sym_read
+        let sym_change = try {
+            let _ = change_kept(ws, sym_owner.clone(), KeptChange.Reset)?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            WorkspaceError.NotFound { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+        }
+        assert sym_change
+        assert ws.read_text("other.json")? == "keep"
+        assert std.sys.Fs.read_link("/studio/items/$sym_owner/pointers.json")? == "/studio/other.json"
+    }
+}

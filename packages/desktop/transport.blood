@@ -1,0 +1,266 @@
+namespace cutfac.desktop
+
+pub struct WebReply {
+    pub status: u64 = 0
+    pub body: str = ""
+}
+
+priv const WEB_LICENSE: str = "https://cutfac.com/api/license"
+priv const WEB_ACTIVATIONS: str = "https://cutfac.com/api/license/activations"
+priv const WEB_FEEDBACK: str = "https://cutfac.com/api/feedback"
+priv const WEB_UPDATES: str = "https://cutfac.com/api/updates/mac/"
+
+priv fn web_token(s: str, extra: str, max: u64) -> bool {
+    if s.is_empty() || s.len() > max || s == "." || s == ".." { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+            let j: u64 = 0
+            while j < extra.len() && extra.byte(j) != c { j += 1 }
+            if j == extra.len() { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn web_object(body: str) -> bool {
+    if body.is_empty() || body.len() > 262144 { return false }
+    let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+    parsed.is_object()
+}
+
+// Validate the entire route, method and credential shape before constructing headers.
+priv fn web_allowed(method: str, url: str, bearer: str, machine: str, activation: str, body: str) -> bool {
+    if url.len() > 1024 { return false }
+    if bearer.is_empty() {
+        if !machine.is_empty() || !activation.is_empty() { return false }
+        if method == "GET" { return url == "${WEB_UPDATES}latest-mac.yml" && body.is_empty() }
+        return method == "POST" && (url == WEB_FEEDBACK ||
+            url == "https://us.i.posthog.com/i/v0/e/" || url == "https://us.i.posthog.com/capture/") &&
+            web_object(body)
+    }
+    // Same printable ASCII contract as license_input. Quoting for the curl
+    // configuration is separate from header validation.
+    if bearer.len() > 128 { return false }
+    for ch in bearer.chars() {
+        if ch < 33 || ch > 126 { return false }
+    }
+    if method == "GET" && url == WEB_LICENSE && body.is_empty() {
+        if machine.is_empty() { return activation.is_empty() }
+        return web_token(machine, "-._", 256) && (activation.is_empty() || web_token(activation, "-._~", 256))
+    }
+    if !machine.is_empty() || !activation.is_empty() { return false }
+    if method == "DELETE" && url.starts_with("$WEB_ACTIVATIONS/") {
+        return body.is_empty() && web_token(url[WEB_ACTIVATIONS.len() + 1..url.len()], "-._~", 256)
+    }
+    if method != "POST" { return false }
+    if url == WEB_ACTIVATIONS { return web_object(body) }
+    body.is_empty() && (url == "$WEB_LICENSE/renewal?locale=en" || url == "$WEB_LICENSE/renewal?locale=ko")
+}
+
+priv fn web_form(url: str, content_type: str, body: std.bytes.Bytes) -> bool {
+    let prefix = "multipart/form-data; boundary="
+    if url != WEB_FEEDBACK || body.is_empty() || body.len() > 5242880 { return false }
+    if content_type == "application/x-www-form-urlencoded" {
+        if body.len() > 262144 { return false }
+        for c in body.view_of() {
+            if c < 33 || c > 126 { return false }
+        }
+        return true
+    }
+    if !content_type.starts_with(prefix) { return false }
+    let boundary = content_type[prefix.len()..content_type.len()].clone()
+    if !web_token(boundary, "-._", 70) { return false }
+    std.bytes.starts_with(body.view_of(), "--$boundary\r\n") &&
+        std.bytes.ends_with(body.view_of(), "--$boundary--\r\n")
+}
+
+priv fn web_archive(url: str) -> bool {
+    if !url.starts_with(WEB_UPDATES) { return false }
+    let file = url[WEB_UPDATES.len()..url.len()]
+    file.starts_with("cutfac-") && file.ends_with("-arm64.zip") && web_token(file, "-.+", 160)
+}
+
+// Only the authenticated update endpoint may nominate a distribution. Require
+// one distribution label and the identical artifact name, including version.
+priv fn web_redirect(url: str, file: str) -> bool {
+    if !url.starts_with("https://") || url.len() > 4096 { return false }
+    let rest = url[8..url.len()].clone()
+    let parts = rest.split("/")
+    let suffix = ".cloudfront.net"
+    if parts.len() < 2 || !parts[0].ends_with(suffix) { return false }
+    let label = parts[0][0..parts[0].len() - suffix.len()]
+    if !web_token(label, "", 63) || !label.starts_with("d") { return false }
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        if !web_token(parts[i], "-._+", 255) { return false }
+        i += 1
+    }
+    let tail = parts[i].split("?")
+    !tail.is_empty() && tail[0] == file && (tail.len() == 1 ||
+        (tail.len() == 2 && web_token(tail[1], "-._~%&=+", 4096)))
+}
+
+// The command is never interpreted by a shell. Disable curlrc before *any*
+// other option, clear the environment and explicitly disable proxy discovery.
+// Use a fixed trailer instead of trusting server-supplied HTTP header blocks.
+priv fn web_command(content_type: str, seconds: u64, limit: u64) -> std.sys.Command {
+    let args: Vec<str> = [
+        "-q", "--silent", "--globoff", "--proto", "=https", "--proxy", "", "--noproxy", "*",
+        "--no-location", "--max-redirs", "0", "--connect-timeout", "5", "--max-time", "$seconds",
+        "--max-filesize", "$limit", "--write-out", "\n%{redirect_url}\n%{http_code}"
+    ]
+    if content_type.is_empty() {
+        args.push("--config")
+        args.push("-")
+    } else {
+        // Binary multipart cannot be encoded in a curl config. This path has
+        // no auth headers, and only the validated MIME type varies on argv.
+        args.push("--header")
+        args.push("Content-Type: $content_type")
+        args.push("--data-binary")
+        args.push("@-")
+        args.push("--url")
+        args.push(WEB_FEEDBACK.clone())
+    }
+    std.sys.Command {
+        program: "/usr/bin/curl", args, cwd: "/", env: .Some([]),
+        stdout: .Capture, stderr: .Null, timeout_ns: (seconds + 2) * 1000000000
+    }
+}
+
+// Escape backslashes before quotes so literal escape sequences remain literal.
+priv fn web_quote(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+        .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+// URLs, methods, machine and activation have closed alphabets. Quote the
+// bearer and JSON for curl's config syntax. data-raw never opens files.
+priv fn web_config(method: str, url: str, bearer: str, machine: str, activation: str, body: str) -> str {
+    let config = "url = \"$url\"\nrequest = \"$method\"\n"
+    if !bearer.is_empty() { config.push("header = \"Authorization: Bearer ${web_quote(bearer)}\"\n") }
+    if !machine.is_empty() { config.push("header = \"Cutfac-Machine: $machine\"\n") }
+    if !activation.is_empty() { config.push("header = \"Cutfac-Activation: $activation\"\n") }
+    if method == "POST" {
+        config.push("header = \"Content-Type: application/json\"\ndata-raw = \"${web_quote(body)}\"\n")
+    }
+    config
+}
+
+priv fn web_read(mut child: std.sys.PipeChild, input: [u8], mut data: std.bytes.Bytes, limit: u64)
+    -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    child.write_all(input)?
+    child.close_stdin()
+    while child.read_some(mut data)? > 0 {
+        if data.len() > limit + 4101 { return false }
+    }
+    true
+}
+
+priv fn web_run(content_type: str, input: [u8], seconds: u64, limit: u64)
+    -> std.bytes.Bytes needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    // An early child exit must yield a write error, not terminate the GUI.
+    let guard = std.sys.ignore_sigpipe_scoped()?
+    defer std.sys.SigpipeGuard.restore(move guard)
+    let child = std.sys.spawn_stdin(web_command(content_type, seconds, limit))?
+    let data = std.bytes.Bytes.new()
+    if !(web_read(mut child, input, mut data, limit) ?? false) {
+        std.sys.PipeChild.abort(move child)
+        return std.bytes.Bytes.new()
+    }
+    if !(std.sys.PipeChild.close_exit(move child)? is .Code { code: 0 }) {
+        return std.bytes.Bytes.new()
+    }
+    data
+}
+
+// Separate curl's final two fields from arbitrary binary payload. Fail closed
+// on a missing trailer, over-limit body, malformed URL or unexpected status.
+priv fn web_decode(mut data: std.bytes.Bytes, limit: u64) -> (u64, str) {
+    let n = data.len()
+    if n < 5 || data.byte(n - 4) != 10 { return (0, "") }
+    let status = std.num.parse_u64(data.to_str_range(n - 3, n) ?? "") ?? 0
+    if status < 200 || status >= 600 { return (0, "") }
+    let i = n - 4
+    while i > 0 && data.byte(i - 1) != 10 && n - 4 - i <= 4096 { i -= 1 }
+    if i == 0 || n - 4 - i > 4096 || i - 1 > limit { return (0, "") }
+    let location = data.to_str_range(i, n - 4) ?? ""
+    data.truncate(i - 1)
+    (status, location)
+}
+
+priv fn web_send(content_type: str, input: [u8], seconds: u64) -> WebReply needs { std.sys.Process } {
+    let data = web_run(content_type, input, seconds, 262144) ?? std.bytes.Bytes.new()
+    let (status, _) = web_decode(mut data, 262144)
+    if status == 0 || (status >= 300 && status < 400) { return WebReply {} }
+    let size = data.len()
+    let body = std.bytes.Bytes.into_str(move data) ?? ""
+    if body.len() != size { return WebReply {} }
+    WebReply { status, body }
+}
+
+pub fn release_request(method: str, url: str, bearer: str, machine: str, activation: str,
+    body: str) -> WebReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative } {
+    if !is_release() || !web_allowed(method, url, bearer, machine, activation, body) { return WebReply {} }
+    let timeout = if url == WEB_FEEDBACK { 20u64 } else if !bearer.is_empty() { 8u64 } else { 10u64 }
+    web_send("", web_config(method, url, bearer, machine, activation, body), timeout)
+}
+
+pub fn release_multipart(url: str, content_type: str, body: std.bytes.Bytes) -> WebReply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative } {
+    if !is_release() || !web_form(url, content_type, body) { return WebReply {} }
+    web_send(content_type, body.view_of(), 20)
+}
+
+priv fn web_private_parent(st: std.sys.Stat) -> bool {
+    st.kind is .Dir && (st.mode & 63) == 0
+}
+
+priv fn web_destination(root: str, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !root.starts_with("/") || !path.starts_with("$root/") || path.len() > 1024 ||
+        !path.ends_with(".zip") { return false }
+    let relative = path[root.len() + 1..path.len()].clone()
+    for part in relative.split("/") {
+        if !web_token(part, "-._+", 200) { return false }
+    }
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 47 { i -= 1 }
+    let parent = path[0..i - 1].clone()
+    let st = std.sys.Fs.lstat(parent)?
+    web_private_parent(st) && std.sys.Fs.resolve(parent)? == parent
+}
+
+priv fn web_save(root: str, path: str, data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data.len == 0 || !web_destination(root, path)? { return false }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    errdefer { let _ = std.sys.Fs.remove(path) ?? () }
+    {
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    true
+}
+
+pub fn release_download(url: str, destination: str, limit: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative } {
+    if !is_release() || !web_archive(url) || limit == 0 || limit > 268435456 { return false }
+    let root = desktop_data()
+    if !(web_destination(root, destination) ?? false) { return false }
+    let target = url.clone()
+    let hop: u64 = 0
+    while hop < 2 {
+        let input = web_config("GET", target, "", "", "", "")
+        let data = web_run("", input, 180, limit) ?? std.bytes.Bytes.new()
+        let (status, location) = web_decode(mut data, limit)
+        if status == 200 { return web_save(root, destination, data.view_of()) ?? false }
+        if hop != 0 || !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) ||
+            !web_redirect(location, url[WEB_UPDATES.len()..url.len()]) { return false }
+        target = move location
+        hop += 1
+    }
+    false
+}

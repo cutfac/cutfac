@@ -1,0 +1,2791 @@
+namespace acceptance
+
+// Standalone acceptance for the native `cutfac render` CLI.
+//
+// Usage:
+//   blood run tools/acceptance/media.blood -- /absolute/path/to/cutfac
+//
+// All fixtures, child HOME, and temporary output live inside one private TempDir
+// and are removed before exit. Synthetic media is generated with FFmpeg lavfi;
+// output is measured independently with FFmpeg/ffprobe and raw pixels/PCM.
+
+const CONTRACT_W: u64 = 320
+const CONTRACT_H: u64 = 180
+
+priv struct Ctx {
+    pub root: str
+    pub home: str
+    pub desktop_data: str
+    pub path_env: str
+    pub bin: str
+}
+
+priv struct CaseReport {
+    pub name: str
+    pub problems: Vec<str>
+}
+
+priv struct BBox {
+    pub count: u64 = 0
+    pub sum_x: u64 = 0
+    pub sum_y: u64 = 0
+    pub min_x: u64 = 0
+    pub max_x: u64 = 0
+    pub min_y: u64 = 0
+    pub max_y: u64 = 0
+}
+
+priv struct Probe {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub fps_num: u64 = 0
+    pub fps_den: u64 = 1
+    pub video_codec: str = ""
+    pub pix_fmt: str = ""
+    pub video_duration: f64 = 0.0
+    pub format_duration: f64 = 0.0
+    pub nb_frames: u64 = 0
+    pub video_start_time: f64 = 0.0
+    pub video_start_present: bool = false
+    pub has_audio: bool = false
+    pub audio_codec: str = ""
+    pub audio_sample_rate: u64 = 0
+    pub audio_channels: u64 = 0
+    pub audio_duration: f64 = 0.0
+    pub audio_start_time: f64 = 0.0
+    pub audio_start_present: bool = false
+    pub color_space: str = ""
+    pub color_transfer: str = ""
+    pub color_primaries: str = ""
+    pub color_range: str = ""
+}
+
+priv fn ep(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn finish(name: str, problems: Vec<str>) -> CaseReport {
+    CaseReport { name: name.clone(), problems: problems.clone() }
+}
+
+priv fn add_problem(mut problems: Vec<str>, msg: str) {
+    problems.push(msg.clone())
+}
+
+priv fn expect(mut problems: Vec<str>, cond: bool, msg: str) {
+    if !cond {
+        problems.push(msg.clone())
+    }
+}
+
+priv fn fmt2(v: f64) -> str {
+    std.text.fmt_f64_fixed(v, 2)
+}
+
+// ---------------------------------------------------------------------------
+// Process, filesystem, and output helpers
+
+priv fn exit_code(out: std.sys.Output) -> i64 {
+    match out.status {
+        .Code { code } => code.to_i64()
+        _ => -1
+    }
+}
+
+priv fn out_ok(out: std.sys.Output) -> bool {
+    exit_code(out) == 0
+}
+
+priv fn run_in(c: Ctx, program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    std.sys.in_dir(mut cmd, c.root.clone())
+    let env: Vec<str> = [
+        "HOME=${c.home}",
+        "TMPDIR=${c.root}",
+        "CUTFAC_DESKTOP_DATA=${c.desktop_data}",
+        "PATH=${c.path_env}",
+        "LANG=C",
+        "LC_ALL=C",
+        "TZ=UTC",
+    ]
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    std.sys.Process.run_status(cmd) ?? std.sys.Output {
+        status: .Unknown,
+        stdout: "",
+        stderr: "process spawn failed",
+    }
+}
+
+priv fn gen_tool(c: Ctx, program: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let out = run_in(c, program, args)
+    if !out_ok(out) {
+        let detail = out.stderr.trim()
+        let code = exit_code(out)
+        ep("fixture tool $program failed exit=$code: $detail")
+        return false
+    }
+    true
+}
+
+priv fn mkdir_all(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_text_file(path: str, s: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_bytes_file(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn read_bytes_checked(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn read_bytes_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    read_bytes_checked(path) ?? []
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn remove_file_checked(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn symlink_checked(target: str, link: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.symlink(target.clone(), link.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn read_link_checked(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_link(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn list_names(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        names.push(entries[i].name.clone())
+        i += 1
+    }
+    .Some(names)
+}
+
+priv fn names_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if !b.contains(a[i].clone()) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn same_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn make_item_ws(c: Ctx, ws_name: str, item_id: str, comp_json: str) -> Option<str> needs { std.sys.Fs } {
+    let ws = "${c.root}/$ws_name"
+    if !mkdir_all(ws.clone()) { return .None }
+    if !mkdir_all("$ws/items") { return .None }
+    if !mkdir_all("$ws/formats") { return .None }
+    if !mkdir_all("$ws/learned") { return .None }
+    if !write_text_file("$ws/cutfac.yaml", "name: Media Acceptance\npaths:\n  formats: formats\n  items: items\n  learned: learned\nagent:\n  default: claude\n") { return .None }
+    if !write_text_file("$ws/brief.md", "# Media acceptance fixture\n") { return .None }
+    if !write_text_file("$ws/about.md", "# Media acceptance fixture\n") { return .None }
+    let item_dir = "$ws/items/$item_id"
+    if !mkdir_all(item_dir.clone()) { return .None }
+    if !mkdir_all("$item_dir/references") { return .None }
+    if !write_text_file("$item_dir/item.yaml", "title: \"Media Acceptance $item_id\"\nstatus: drafting\n") { return .None }
+    if !write_text_file("$item_dir/composition.json", comp_json) { return .None }
+    .Some(ws)
+}
+
+priv fn cli_render(c: Ctx, ws: str, item_id: str, output_name: str) -> std.sys.Output needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "render",
+        item_id.clone(),
+        "--workspace",
+        ws.clone(),
+        "--output",
+        output_name.clone(),
+    ]
+    run_in(c, c.bin.clone(), args)
+}
+
+priv fn report_cli_failure(mut problems: Vec<str>, label: str, out: std.sys.Output) {
+    let code = exit_code(out)
+    let detail = out.stderr.trim()
+    problems.push("$label: CLI render failed exit=$code stderr=$detail")
+}
+
+priv fn check_no_cwd_output(mut problems: Vec<str>, c: Ctx, label: str) needs { std.sys.Fs } {
+    expect(
+        mut problems,
+        !path_exists("${c.root}/out.mp4"),
+        "$label: child left stray out.mp4 in its cwd",
+    )
+    expect(
+        mut problems,
+        !path_exists("${c.root}/control.mp4"),
+        "$label: child left stray control.mp4 in its cwd",
+    )
+}
+
+priv fn check_tone_window(
+    mut problems: Vec<str>,
+    label: str,
+    pcm: Vec<u8>,
+    start: f64,
+    end: f64,
+    expect_hz: f64,
+    tolerance: f64,
+) {
+    let hz = estimate_hz(pcm, start, end)
+    expect(
+        mut problems,
+        hz >= expect_hz - tolerance && hz <= expect_hz + tolerance,
+        "$label tone=${fmt2(hz)}Hz want≈$expect_hz",
+    )
+    expect(
+        mut problems,
+        pcm_rms(pcm, start, end) > 0.02,
+        "$label audio silent rms=${fmt2(pcm_rms(pcm, start, end))}",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Probe parsing
+
+priv fn jstr(obj: view std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn ju64(obj: view std.json.Value, key: str) -> u64 {
+    let .Some(v) = obj.get_view(key) else { return 0 }
+    if v.as_u64() is .Some(n) { return n }
+    if v.as_i64() is .Some(n) {
+        if n >= 0 { return n.to_u64() }
+    }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 { return f.to_u64() }
+    }
+    if v.as_str() is .Some(s) {
+        return std.num.parse_u64(s.trim()) ?? 0
+    }
+    0
+}
+
+priv fn jf64(obj: view std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.as_f64() is .Some(f) { return .Some(f) }
+    if v.as_u64() is .Some(n) { return .Some(n.to_f64()) }
+    if v.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    if v.as_str() is .Some(s) {
+        return try { .Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed { .. } => .None }
+    }
+    .None
+}
+
+priv fn parse_rate_str(raw: str) -> (u64, u64) {
+    let t = raw.trim()
+    if t.is_empty() { return (0, 1) }
+    let parts = t.split("/")
+    if parts.len() == 2 {
+        let n = std.num.parse_u64(parts[0].trim()) ?? 0
+        let d = std.num.parse_u64(parts[1].trim()) ?? 0
+        if n > 0 && d > 0 { return (n, d) }
+    }
+    let n = std.num.parse_u64(t) ?? 0
+    (n, 1)
+}
+
+priv fn parse_probe_json(raw: str) -> Option<Probe> {
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let p = Probe {}
+    if root.get_view("streams") is .Some(streams) {
+        let i: u64 = 0
+        let saw_video = false
+        while i < streams.len() {
+            if streams.at_view(i) is .Some(st) {
+                let kind = jstr(st, "codec_type")
+                if kind == "video" && !saw_video {
+                    saw_video = true
+                    p.width = ju64(st, "width")
+                    p.height = ju64(st, "height")
+                    p.video_codec = jstr(st, "codec_name")
+                    p.pix_fmt = jstr(st, "pix_fmt")
+                    let avg_raw = jstr(st, "avg_frame_rate")
+                    let r_raw = jstr(st, "r_frame_rate")
+                    let avg = parse_rate_str(avg_raw)
+                    if avg.0 > 0 {
+                        p.fps_num = avg.0
+                        p.fps_den = avg.1
+                    } else {
+                        let r = parse_rate_str(r_raw)
+                        p.fps_num = r.0
+                        p.fps_den = r.1
+                    }
+                    p.nb_frames = ju64(st, "nb_frames")
+                    if jf64(st, "duration") is .Some(d) {
+                        p.video_duration = d
+                    }
+                    if jf64(st, "start_time") is .Some(d) {
+                        p.video_start_time = d
+                        p.video_start_present = true
+                    }
+                    p.color_space = jstr(st, "color_space")
+                    p.color_transfer = jstr(st, "color_transfer")
+                    p.color_primaries = jstr(st, "color_primaries")
+                    p.color_range = jstr(st, "color_range")
+                } else if kind == "audio" && !p.has_audio {
+                    p.has_audio = true
+                    p.audio_codec = jstr(st, "codec_name")
+                    p.audio_sample_rate = ju64(st, "sample_rate")
+                    p.audio_channels = ju64(st, "channels")
+                    if jf64(st, "duration") is .Some(d) {
+                        p.audio_duration = d
+                    }
+                    if jf64(st, "start_time") is .Some(d) {
+                        p.audio_start_time = d
+                        p.audio_start_present = true
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if root.get_view("format") is .Some(fmt) {
+        if jf64(fmt, "duration") is .Some(d) {
+            p.format_duration = d
+        }
+    }
+    if p.video_duration <= 0.0 {
+        p.video_duration = p.format_duration
+    }
+    .Some(p)
+}
+
+priv fn probe_path(c: Ctx, path: str) -> Option<Probe> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-show_format",
+        path.clone(),
+    ]
+    let out = run_in(c, "ffprobe", args)
+    if !out_ok(out) {
+        return .None
+    }
+    parse_probe_json(out.stdout)
+}
+
+priv fn check_shape(
+    mut problems: Vec<str>,
+    label: str,
+    p: Probe,
+    expect_w: u64,
+    expect_h: u64,
+    fps_num: u64,
+    fps_den: u64,
+    frames: u64,
+    duration_s: f64,
+) {
+    expect(mut problems, p.width == expect_w, "$label: width=${p.width} want=$expect_w")
+    expect(mut problems, p.height == expect_h, "$label: height=${p.height} want=$expect_h")
+    let fps_ok = p.fps_num * fps_den == fps_num * p.fps_den && p.fps_num > 0
+    expect(mut problems, fps_ok, "$label: fps=${p.fps_num}/${p.fps_den} want=$fps_num/$fps_den")
+    expect(mut problems, p.video_codec == "h264", "$label: video codec=${p.video_codec} want=h264")
+    expect(mut problems, p.pix_fmt == "yuv420p", "$label: pix_fmt=${p.pix_fmt} want=yuv420p")
+    expect(mut problems, p.color_space == "bt709", "$label: color_space=${p.color_space} want=bt709")
+    expect(mut problems, p.color_transfer == "bt709", "$label: color_transfer=${p.color_transfer} want=bt709")
+    expect(mut problems, p.color_primaries == "bt709", "$label: color_primaries=${p.color_primaries} want=bt709")
+    expect(mut problems, p.color_range == "tv", "$label: color_range=${p.color_range} want=tv")
+    let frame_seconds = fps_den.to_f64() / fps_num.to_f64()
+    expect(
+        mut problems,
+        std.f64.abs(p.video_duration - duration_s) <= 0.0001,
+        "$label: video duration=${p.video_duration} want=$duration_s (±0.0001)",
+    )
+    expect(
+        mut problems,
+        std.f64.abs(p.format_duration - duration_s) <= frame_seconds + 0.0001,
+        "$label: format duration=${fmt2(p.format_duration)} want≈$duration_s",
+    )
+    expect(mut problems, p.nb_frames == frames, "$label: ffprobe nb_frames=${p.nb_frames} want=$frames")
+    expect(
+        mut problems,
+        p.video_start_present,
+        "$label: video stream is missing start_time",
+    )
+    expect(
+        mut problems,
+        p.video_start_present && std.f64.abs(p.video_start_time) <= 0.000002,
+        "$label: video start_time=${p.video_start_time} want≈0",
+    )
+}
+
+priv fn check_audio(
+    mut problems: Vec<str>,
+    label: str,
+    p: Probe,
+    expect_duration: f64,
+    frame_seconds: f64,
+) {
+    expect(mut problems, p.has_audio, "$label: output has no audio stream")
+    expect(mut problems, p.audio_codec == "aac", "$label: audio codec=${p.audio_codec} want=aac")
+    expect(
+        mut problems,
+        p.audio_sample_rate == 48000,
+        "$label: audio sample rate=${p.audio_sample_rate} want=48000",
+    )
+    expect(mut problems, p.audio_channels == 2, "$label: audio channels=${p.audio_channels} want=2 (stereo)")
+    let tol = if frame_seconds > 0.001 { frame_seconds } else { 0.001 }
+    expect(
+        mut problems,
+        std.f64.abs(p.audio_duration - expect_duration) <= tol,
+        "$label: audio duration=${p.audio_duration} want=$expect_duration ±1 frame",
+    )
+    expect(
+        mut problems,
+        p.audio_start_present,
+        "$label: audio stream is missing start_time",
+    )
+    expect(
+        mut problems,
+        p.audio_start_present && std.f64.abs(p.audio_start_time) <= 0.000002,
+        "$label: audio start_time=${p.audio_start_time} want≈0",
+    )
+}
+
+priv fn check_silent_audio(
+    c: Ctx,
+    label: str,
+    out_path: str,
+    pcm_path: str,
+    frames: u64,
+    fps_num: u64,
+    fps_den: u64,
+    mut problems: Vec<str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(pcm) = decode_stereo_pcm(c, label, out_path, pcm_path, mut problems) else {
+        return
+    }
+    if pcm.len() % 4 != 0 {
+        problems.push("$label: stereo PCM byte count=${pcm.len()} is not a whole number of stereo frames")
+        return
+    }
+    let duration = frames.to_f64() * fps_den.to_f64() / fps_num.to_f64()
+    let expected_f = duration * 48000.0
+    let expected_samples = (expected_f + 0.5).to_u64()
+    let got = pcm.len() / 4
+    let frame_samples = (48000.0 * fps_den.to_f64() / fps_num.to_f64() + 0.5).to_u64()
+    let diff = if got >= expected_samples { got - expected_samples } else { expected_samples - got }
+    expect(
+        mut problems,
+        diff <= frame_samples,
+        "$label: silent stereo audio frames=$got want=$expected_samples ±1 frame ($frame_samples)",
+    )
+    let mut_peak_l: i64 = 0
+    let mut_peak_r: i64 = 0
+    let mut_i: u64 = 0
+    while mut_i < got {
+        let off = mut_i * 4
+        let l0 = pcm[off].to_i64()
+        let l1 = pcm[off + 1].to_i64()
+        let r0 = pcm[off + 2].to_i64()
+        let r1 = pcm[off + 3].to_i64()
+        let lv0 = l0 + l1 * 256
+        let lv = if lv0 >= 32768 { lv0 - 65536 } else { lv0 }
+        let rv0 = r0 + r1 * 256
+        let rv = if rv0 >= 32768 { rv0 - 65536 } else { rv0 }
+        let la = std.f64.abs(lv.to_f64()).to_i64()
+        let ra = std.f64.abs(rv.to_f64()).to_i64()
+        if la > mut_peak_l { mut_peak_l = la }
+        if ra > mut_peak_r { mut_peak_r = ra }
+        mut_i += 1
+    }
+    // Also inspect AAC-frame tail samples at [expected, expected+1023] when present.
+    let tail_end = expected_samples + 1024
+    let limit = if tail_end < got { tail_end } else { got }
+    let mut_t: u64 = expected_samples
+    while mut_t < limit {
+        let off = mut_t * 4
+        let l0 = pcm[off].to_i64()
+        let l1 = pcm[off + 1].to_i64()
+        let r0 = pcm[off + 2].to_i64()
+        let r1 = pcm[off + 3].to_i64()
+        let lv0 = l0 + l1 * 256
+        let lv = if lv0 >= 32768 { lv0 - 65536 } else { lv0 }
+        let rv0 = r0 + r1 * 256
+        let rv = if rv0 >= 32768 { rv0 - 65536 } else { rv0 }
+        let la = std.f64.abs(lv.to_f64()).to_i64()
+        let ra = std.f64.abs(rv.to_f64()).to_i64()
+        if la > mut_peak_l { mut_peak_l = la }
+        if ra > mut_peak_r { mut_peak_r = ra }
+        mut_t += 1
+    }
+    expect(
+        mut problems,
+        mut_peak_l < 300 && mut_peak_r < 300,
+        "$label: expected silent stereo AAC, peaks L=$mut_peak_l R=$mut_peak_r want<300",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Media extraction and pixel/audio measurements
+
+priv fn extract_raw(c: Ctx, input: str, raw_path: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input.clone(),
+        "-an",
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        raw_path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn extract_first_frame_rgb(c: Ctx, input: str, raw_path: str, matrix: str, range: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let vf = "scale=in_color_matrix=$matrix:in_range=$range:flags=bilinear+accurate_rnd+full_chroma_int,format=rgb24"
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input.clone(),
+        "-an",
+        "-frames:v",
+        "1",
+        "-vf",
+        vf,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        raw_path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn extract_pcm(c: Ctx, input: str, pcm_path: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input.clone(),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "48000",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        pcm_path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn extract_pcm_stereo(c: Ctx, input: str, pcm_path: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input.clone(),
+        "-vn",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        pcm_path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn decode_raw(
+    c: Ctx,
+    label: str,
+    input: str,
+    raw_path: str,
+    width: u64,
+    height: u64,
+    frames: u64,
+    mut problems: Vec<str>,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !extract_raw(c, input, raw_path) {
+        problems.push("$label: FFmpeg could not decode output video frames")
+        return .None
+    }
+    let data = read_bytes_file(raw_path)
+    let want = width * height * 3 * frames
+    if data.len() != want {
+        problems.push("$label: decoded raw frame bytes=${data.len()} want=$want for $frames frames")
+        return .None
+    }
+    .Some(data)
+}
+
+priv fn decode_pcm(
+    c: Ctx,
+    label: str,
+    input: str,
+    pcm_path: str,
+    mut problems: Vec<str>,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !extract_pcm(c, input, pcm_path) {
+        problems.push("$label: FFmpeg could not extract audio PCM")
+        return .None
+    }
+    let data = read_bytes_file(pcm_path)
+    if data.len() < 16 {
+        problems.push("$label: extracted PCM is empty (${data.len()} bytes)")
+        return .None
+    }
+    .Some(data)
+}
+
+priv fn decode_stereo_pcm(
+    c: Ctx,
+    label: str,
+    input: str,
+    pcm_path: str,
+    mut problems: Vec<str>,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !extract_pcm_stereo(c, input, pcm_path) {
+        problems.push("$label: FFmpeg could not extract stereo audio PCM")
+        return .None
+    }
+    let data = read_bytes_file(pcm_path)
+    if data.len() < 16 {
+        problems.push("$label: extracted stereo PCM is empty (${data.len()} bytes)")
+        return .None
+    }
+    .Some(data)
+}
+
+priv fn pixel_at(data: Vec<u8>, frame: u64, x: u64, y: u64, width: u64, height: u64) -> (u8, u8, u8) {
+    let fsize = width * height * 3
+    let at = frame * fsize + (y * width + x) * 3
+    (data[at], data[at + 1], data[at + 2])
+}
+
+priv fn mean_color_region(
+    data: Vec<u8>,
+    frame: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    width: u64,
+    height: u64,
+) -> (f64, f64, f64) {
+    let fsize = width * height * 3
+    if data.len() < (frame + 1) * fsize || x0 >= x1 || y0 >= y1 {
+        return (0.0, 0.0, 0.0)
+    }
+    let xe = if x1 > width { width } else { x1 }
+    let ye = if y1 > height { height } else { y1 }
+    let sr: f64 = 0.0
+    let sg: f64 = 0.0
+    let sb: f64 = 0.0
+    let n: f64 = 0.0
+    let base = frame * fsize
+    let y: u64 = y0
+    while y < ye {
+        let x: u64 = x0
+        while x < xe {
+            let at = base + (y * width + x) * 3
+            sr += data[at].to_f64()
+            sg += data[at + 1].to_f64()
+            sb += data[at + 2].to_f64()
+            n += 1.0
+            x += 1
+        }
+        y += 1
+    }
+    if n <= 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+    (sr / n, sg / n, sb / n)
+}
+
+priv fn mean_luma(data: Vec<u8>, frame: u64, width: u64, height: u64) -> f64 {
+    let (r, g, b) = mean_color_region(data, frame, 0, 0, width, height, width, height)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn match_color(r: u8, g: u8, b: u8, cid: u8) -> bool {
+    let ri = r.to_i64()
+    let gi = g.to_i64()
+    let bi = b.to_i64()
+    if cid == 0 {
+        ri >= 150 && ri - gi >= 80 && ri - bi >= 80
+    } else if cid == 1 {
+        gi >= 120 && gi - ri >= 70 && gi - bi >= 70
+    } else if cid == 2 {
+        bi >= 150 && bi - ri >= 80 && bi - gi >= 80
+    } else if cid == 3 {
+        ri >= 170 && gi >= 150 && bi <= 100
+    } else if cid == 4 {
+        gi >= 110 && bi >= 110 && ri <= 80
+    } else if cid == 5 {
+        ri >= 170 && gi >= 170 && bi >= 170
+    } else {
+        false
+    }
+}
+
+priv fn scan_bbox(
+    data: Vec<u8>,
+    frame: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    cid: u8,
+    width: u64,
+    height: u64,
+) -> BBox {
+    let out = BBox {}
+    let fsize = width * height * 3
+    if data.len() < (frame + 1) * fsize || x0 >= x1 || y0 >= y1 {
+        return out
+    }
+    let xe = if x1 > width { width } else { x1 }
+    let ye = if y1 > height { height } else { y1 }
+    let base = frame * fsize
+    let y: u64 = y0
+    while y < ye {
+        let x: u64 = x0
+        while x < xe {
+            let at = base + (y * width + x) * 3
+            if match_color(data[at], data[at + 1], data[at + 2], cid) {
+                if out.count == 0 {
+                    out.min_x = x
+                    out.max_x = x
+                    out.min_y = y
+                    out.max_y = y
+                } else {
+                    if x < out.min_x { out.min_x = x }
+                    if x > out.max_x { out.max_x = x }
+                    if y < out.min_y { out.min_y = y }
+                    if y > out.max_y { out.max_y = y }
+                }
+                out.count += 1
+                out.sum_x += x
+                out.sum_y += y
+            }
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+priv fn centroid_x(b: BBox) -> f64 {
+    if b.count == 0 { return -1.0 }
+    b.sum_x.to_f64() / b.count.to_f64()
+}
+
+priv fn centroid_y(b: BBox) -> f64 {
+    if b.count == 0 { return -1.0 }
+    b.sum_y.to_f64() / b.count.to_f64()
+}
+
+priv fn near(actual: f64, expected: f64, tolerance: f64) -> bool {
+    let d = actual - expected
+    let ad = if d < 0.0 { -d } else { d }
+    ad <= tolerance
+}
+
+priv fn pcm_sample(pcm: Vec<u8>, index: u64) -> i64 {
+    let off = index * 2
+    if off + 1 >= pcm.len() {
+        return 0
+    }
+    let lo = pcm[off].to_i64()
+    let hi = pcm[off + 1].to_i64()
+    let raw = lo + hi * 256
+    if raw >= 32768 { raw - 65536 } else { raw }
+}
+
+priv fn pcm_sample_count(pcm: Vec<u8>) -> u64 {
+    pcm.len() / 2
+}
+
+priv fn estimate_hz(pcm: Vec<u8>, start_sec: f64, end_sec: f64) -> f64 {
+    let rate: f64 = 48000.0
+    let total = pcm_sample_count(pcm)
+    if total < 8 { return 0.0 }
+    let start = (start_sec * rate).to_u64()
+    let end = (end_sec * rate).to_u64()
+    if end > total { end = total }
+    if start >= end || end - start < 8 { return 0.0 }
+    let n = end - start
+    let crossings: u64 = 0
+    let prev = pcm_sample(pcm, start)
+    let i = start + 1
+    while i < end {
+        let cur = pcm_sample(pcm, i)
+        if (prev <= 0 && cur > 0) || (prev >= 0 && cur < 0) {
+            crossings += 1
+        }
+        prev = cur
+        i += 1
+    }
+    crossings.to_f64() * rate / (2.0 * n.to_f64())
+}
+
+priv fn pcm_rms(pcm: Vec<u8>, start_sec: f64, end_sec: f64) -> f64 {
+    let rate: f64 = 48000.0
+    let total = pcm_sample_count(pcm)
+    let start = (start_sec * rate).to_u64()
+    let end = (end_sec * rate).to_u64()
+    if end > total { end = total }
+    if start >= end { return 0.0 }
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    let i = start
+    while i < end {
+        let v = pcm_sample(pcm, i).to_f64() / 32768.0
+        sum += v * v
+        n += 1.0
+        i += 1
+    }
+    if n <= 0.0 { return 0.0 }
+    std.f64.sqrt(sum / n)
+}
+
+priv fn pcm_peak(pcm: Vec<u8>, start_sec: f64, end_sec: f64) -> i64 {
+    let rate: f64 = 48000.0
+    let total = pcm_sample_count(pcm)
+    let start = (start_sec * rate).to_u64()
+    let end = (end_sec * rate).to_u64()
+    if end > total { end = total }
+    if start >= end { return 0 }
+    let peak: i64 = 0
+    let i = start
+    while i < end {
+        let v = pcm_sample(pcm, i)
+        if v < 0 { v = -v }
+        if v > peak { peak = v }
+        i += 1
+    }
+    peak
+}
+
+priv fn detect_burst_onsets(pcm: Vec<u8>, threshold: i64, gap_samples: u64) -> Vec<u64> {
+    let onsets: Vec<u64> = []
+    let total = pcm_sample_count(pcm)
+    let last_active: u64 = 0
+    let have_active = false
+    let mut_i: u64 = 0
+    while mut_i < total {
+        let v = pcm_sample(pcm, mut_i)
+        let av = if v < 0 { -v } else { v }
+        if av >= threshold {
+            if !have_active || mut_i - last_active > gap_samples {
+                onsets.push(mut_i)
+            }
+            last_active = mut_i
+            have_active = true
+        }
+        mut_i += 1
+    }
+    onsets
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic fixture generators (FFmpeg lavfi only, no zscale/drawtext)
+
+priv fn gen_solid_av(
+    c: Ctx,
+    path: str,
+    color: str,
+    secs: f64,
+    freq: u64,
+    width: u64,
+    height: u64,
+    fps: u64,
+) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=$color:s=${width}x$height:r=$fps:d=$secs",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=$freq:sample_rate=48000:duration=$secs",
+        "-vf",
+        "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn gen_barcode_av(
+    c: Ctx,
+    path: str,
+    fps: u64,
+    frames: u64,
+    secs: f64,
+    freq: u64,
+    width: u64,
+    height: u64,
+    landmarks: bool,
+) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let vf_raw = r#"geq=lum='if(lt(Y\,32)\,if(mod(floor(N/pow(2\,floor(X*10/W)))\,2)\,235\,16)\,lum(X\,Y))':cb=128:cr=128"#
+    let vf = "$vf_raw,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+    let landmark_audio = r#"aevalsrc=0.5*sin(2*PI*if(lt(t\,0.5)\,330\,if(lt(t\,1.0)\,440\,if(lt(t\,1.5)\,550\,if(lt(t\,2.0)\,660\,if(lt(t\,2.5)\,770\,if(lt(t\,3.0)\,880\,if(lt(t\,3.5)\,990\,1100)))))))*t):s=48000:d=4"#
+    let tone_audio = "sine=frequency=$freq:sample_rate=48000:duration=$secs"
+    let audio_in = if landmarks { landmark_audio } else { tone_audio }
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x202020:s=${width}x$height:r=$fps:d=$secs",
+        "-f",
+        "lavfi",
+        "-i",
+        audio_in,
+        "-vf",
+        vf,
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-frames:v",
+        "$frames",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "12",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn gen_solid_video(
+    c: Ctx,
+    path: str,
+    color: str,
+    secs: f64,
+    width: u64,
+    height: u64,
+    fps: u64,
+) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=$color:s=${width}x$height:r=$fps:d=$secs",
+        "-vf",
+        "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-movflags",
+        "+faststart",
+        path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn gen_sync_av(c: Ctx, path: str, width: u64, height: u64) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let audio_raw = r#"aevalsrc=if(lt(mod(t\,1)\,0.02)\,0.5*sin(2*PI*1000*t)\,0):s=48000:d=4"#
+    let vf = "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='eq(mod(n,30),0)',setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=${width}x$height:r=30:d=4",
+        "-f",
+        "lavfi",
+        "-i",
+        audio_raw,
+        "-vf",
+        vf,
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-frames:v",
+        "120",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn gen_png(c: Ctx, path: str, color: str, size: u64) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=$color:s=${size}x$size",
+        "-frames:v",
+        "1",
+        "-update",
+        "1",
+        path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn gen_hdr_source(c: Ctx, path: str, trc: str, width: u64, height: u64) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let tags = "setparams=range=limited:colorspace=bt2020nc:color_primaries=bt2020:color_trc=$trc"
+    let patches = "drawbox=x=10:y=10:w=60:h=40:color=0x808080:t=fill,drawbox=x=90:y=10:w=60:h=40:color=0x806040:t=fill,drawbox=x=170:y=10:w=60:h=40:color=0x4080c0:t=fill,drawbox=x=250:y=10:w=60:h=40:color=0xc08040:t=fill,drawbox=x=10:y=55:w=60:h=30:color=0x404040:t=fill,drawbox=x=90:y=55:w=60:h=30:color=0xc0c0c0:t=fill,drawbox=x=170:y=55:w=60:h=30:color=0x60a060:t=fill,drawbox=x=250:y=55:w=60:h=30:color=0xa060a0:t=fill"
+    let vf = "trim=end_frame=1,tpad=stop_mode=clone:stop=29,setpts=N/(30*TB),$patches,format=yuv420p10le,$tags"
+    let gradients = "gradients=s=${width}x$height:r=30:d=1:c0=0x101010:c1=0xf0f0f0:x0=0:y0=0:x1=$width:y1=$height:seed=42"
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        gradients,
+        "-vf",
+        vf,
+        "-frames:v",
+        "30",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p10le",
+        "-g",
+        "15",
+        "-bf",
+        "0",
+        "-movflags",
+        "+faststart",
+        path.clone(),
+    ]
+    gen_tool(c, "ffmpeg", args)
+}
+
+priv fn decode_barcode(data: Vec<u8>, frame: u64, width: u64, height: u64) -> i64 {
+    let fsize = width * height * 3
+    if width < 10 || height <= 16 || data.len() < (frame + 1) * fsize {
+        return -1
+    }
+    let y: u64 = 16
+    let base = frame * fsize
+    let value: u64 = 0
+    let weight: u64 = 1
+    let bit: u64 = 0
+    while bit < 10 {
+        let x = ((bit * 2 + 1) * width) / 20
+        if x >= width {
+            return -1
+        }
+        let at = base + (y * width + x) * 3
+        let luma = 0.2126 * data[at].to_f64() + 0.7152 * data[at + 1].to_f64() + 0.0722 * data[at + 2].to_f64()
+        if luma > 128.0 {
+            value += weight
+        }
+        weight *= 2
+        bit += 1
+    }
+    value.to_i64()
+}
+
+priv fn preflight_barcode_source(
+    c: Ctx,
+    label: str,
+    src: str,
+    raw_path: str,
+    fps: u64,
+    frames: u64,
+    width: u64,
+    height: u64,
+    mut problems: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(p) = probe_path(c, src.clone()) else {
+        problems.push("$label: preflight ffprobe failed for generated barcode source")
+        return false
+    }
+    let ok = true
+    if p.width != width || p.height != height {
+        problems.push("$label: preflight source size=${p.width}x${p.height} want=${width}x$height")
+        ok = false
+    }
+    if p.fps_num != fps || p.fps_den != 1 {
+        problems.push("$label: preflight source fps=${p.fps_num}/${p.fps_den} want=$fps/1")
+        ok = false
+    }
+    if p.nb_frames != frames {
+        problems.push("$label: preflight source nb_frames=${p.nb_frames} want=$frames")
+        ok = false
+    }
+    if p.video_codec != "h264" || p.pix_fmt != "yuv420p" {
+        problems.push("$label: preflight source codec=${p.video_codec}/${p.pix_fmt} want=h264/yuv420p")
+        ok = false
+    }
+    let expect_dur = frames.to_f64() / fps.to_f64()
+    if std.f64.abs(p.video_duration - expect_dur) > 0.0001 {
+        problems.push("$label: preflight source duration=${p.video_duration} want=$expect_dur")
+        ok = false
+    }
+    if !ok {
+        return false
+    }
+    let .Some(raw) = decode_raw(c, label, src, raw_path, width, height, frames, mut problems) else {
+        return false
+    }
+    let samples = [0u64, 1, 2, frames / 2, frames - 1]
+    let mut_i: u64 = 0
+    let mut_ok = true
+    while mut_i < samples.len() {
+        let f = samples[mut_i]
+        let got = decode_barcode(raw, f, width, height)
+        let want = f.to_i64()
+        if got != want {
+            problems.push("$label: preflight source barcode frame $f=$got want=$want")
+            mut_ok = false
+        }
+        mut_i += 1
+    }
+    mut_ok
+}
+
+priv fn probe_pts_list(
+    c: Ctx,
+    label: str,
+    path: str,
+    selector: str,
+    mut problems: Vec<str>,
+) -> Option<Vec<f64>> needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = [
+        "-v",
+        "error",
+        "-select_streams",
+        selector.clone(),
+        "-show_entries",
+        "frame=pts_time",
+        "-of",
+        "default=nw=1:nk=1",
+        path.clone(),
+    ]
+    let out = run_in(c, "ffprobe", args)
+    if !out_ok(out) {
+        let detail = out.stderr.trim()
+        problems.push("$label: ffprobe frame PTS ($selector) failed exit=${exit_code(out)} stderr=$detail")
+        return .None
+    }
+    let lines = out.stdout.lines()
+    let pts: Vec<f64> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() {
+            problems.push("$label: ffprobe ($selector) returned a missing PTS value")
+            return .None
+        }
+        let parsed = std.num.parse_f64(t) ?? -99999.0
+        if parsed <= -90000.0 {
+            problems.push("$label: ffprobe ($selector) returned invalid PTS '$t'")
+            return .None
+        }
+        pts.push(parsed)
+        i += 1
+    }
+    .Some(pts)
+}
+
+priv fn check_sync_timeline(
+    c: Ctx,
+    label: str,
+    out_path: str,
+    frames: u64,
+    fps_num: u64,
+    fps_den: u64,
+    mut problems: Vec<str>,
+) needs { std.sys.Process, std.sys.Stdio } {
+    let .Some(vpts) = probe_pts_list(c, label, out_path.clone(), "v:0", mut problems) else {
+        return
+    }
+    if vpts.len() != frames {
+        problems.push("$label: video PTS frame count=${vpts.len()} want=$frames")
+    }
+    let mut_vbad: u64 = 0
+    if vpts.len() > 0 && std.f64.abs(vpts[0]) > 0.000002 {
+        problems.push("$label: first video PTS=${vpts[0]} want≈0 (±1 µs)")
+    }
+    let mut_i: u64 = 0
+    while mut_i < vpts.len() {
+        let want = mut_i.to_f64() * fps_den.to_f64() / fps_num.to_f64()
+        if std.f64.abs(vpts[mut_i] - want) > 0.000002 {
+            mut_vbad += 1
+        }
+        mut_i += 1
+    }
+    if mut_vbad > 0 {
+        problems.push("$label: video PTS timeline has $mut_vbad frame(s) outside 1 µs of k/${fps_num}/${fps_den}")
+    }
+
+    let .Some(apts) = probe_pts_list(c, label, out_path.clone(), "a:0", mut problems) else {
+        return
+    }
+    if apts.len() < 2 {
+        problems.push("$label: audio PTS frame count=${apts.len()} want>=2")
+        return
+    }
+    if std.f64.abs(apts[0]) > 0.000002 {
+        problems.push("$label: first audio PTS=${apts[0]} want≈0 (±1 µs)")
+    }
+    let aac_frame_s = 1024.0 / 48000.0
+    let mut_abad: u64 = 0
+    mut_i = 1
+    while mut_i < apts.len() {
+        let delta = apts[mut_i] - apts[mut_i - 1]
+        if !near(delta, aac_frame_s, 0.000002) {
+            mut_abad += 1
+        }
+        mut_i += 1
+    }
+    if mut_abad > 0 {
+        problems.push("$label: audio PTS timeline has $mut_abad non-contiguous AAC frame gap(s)")
+    }
+    let duration = frames.to_f64() * fps_den.to_f64() / fps_num.to_f64()
+    let frame_seconds = fps_den.to_f64() / fps_num.to_f64()
+    let end_time = apts[apts.len() - 1] + aac_frame_s
+    let tol = if frame_seconds > 0.001 { frame_seconds } else { 0.001 }
+    if end_time < duration - tol || end_time > duration + tol {
+        problems.push("$label: audio PTS coverage ends ${fmt2(end_time)}s want≈${fmt2(duration)}s ±1 frame")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent HDR math (BT.2100 HLG/PQ BT.2020 limited -> BT.709 SDR sRGB)
+
+priv fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn inverse_hlg_oetf(v: f64) -> f64 {
+    let c = clamp01(v)
+    if c <= 0.5 {
+        (c * c) / 3.0
+    } else {
+        (std.f64.exp((c - 0.55991073) / 0.17883277) + 0.28466892) / 12.0
+    }
+}
+
+priv fn pq_eotf(v: f64) -> f64 {
+    let c = clamp01(v)
+    let p = std.f64.pow(c, 1.0 / ((2523.0 / 4096.0) * 128.0))
+    let c1 = 3424.0 / 4096.0
+    let c2 = (2413.0 / 4096.0) * 32.0
+    let c3 = (2392.0 / 4096.0) * 32.0
+    let m1 = 2610.0 / 4096.0 / 4.0
+    let num = std.f64.max(p - c1, 0.0)
+    let den = c2 - c3 * p
+    std.f64.pow(num / den, 1.0 / m1)
+}
+
+priv fn hdr_tone_gain(m: f64) -> f64 {
+    let x_max = 1000.0 / 203.0
+    let y_white = 0.5
+    let kappa = 0.65
+    let x_mid = 1.0 - kappa + kappa / y_white
+    let y_mid = (1.0 - kappa) * y_white + kappa
+    let a_x = 1.0 - 2.0 * x_mid + x_max
+    let a_y = y_white - 2.0 * y_mid + 1.0
+    let b_x = 2.0 * x_mid - 2.0
+    let b_y = 2.0 * y_mid - 2.0 * y_white
+    if m <= 1.0 { return y_white }
+    if m >= x_max { return 1.0 / m }
+    let disc = b_x * b_x - 4.0 * a_x * (1.0 - m)
+    let t = (-b_x + std.f64.sqrt(std.f64.max(disc, 0.0))) / (2.0 * a_x)
+    (y_white + t * (b_y + t * a_y)) / m
+}
+
+priv fn encode_srgb(v: f64) -> f64 {
+    let c = clamp01(v)
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+    }
+}
+
+priv fn hdr_expected(transfer_kind: u8, r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let rr = r.to_f64() / 255.0
+    let gg = g.to_f64() / 255.0
+    let bb = b.to_f64() / 255.0
+    let lr: f64 = 0.0
+    let lg: f64 = 0.0
+    let lb: f64 = 0.0
+    if transfer_kind == 2 {
+        // PQ
+        let scale = 10000.0 / 203.0
+        lr = pq_eotf(rr) * scale
+        lg = pq_eotf(gg) * scale
+        lb = pq_eotf(bb) * scale
+    } else {
+        // HLG, BT.2020 primaries
+        let er = inverse_hlg_oetf(rr)
+        let eg = inverse_hlg_oetf(gg)
+        let eb = inverse_hlg_oetf(bb)
+        let lum = 0.2627 * er + 0.678 * eg + 0.0593 * eb
+        let scale = if lum > 0.0 {
+            std.f64.pow(lum, 0.2) * (1000.0 / 203.0)
+        } else {
+            0.0
+        }
+        lr = er * scale
+        lg = eg * scale
+        lb = eb * scale
+    }
+    let peak = std.f64.max(lr, std.f64.max(lg, lb))
+    let gain = if peak > 0.0 { hdr_tone_gain(peak) } else { 0.0 }
+    let mr = lr * gain
+    let mg = lg * gain
+    let mb = lb * gain
+    let tr = 1.660491 * mr - 0.587641 * mg - 0.07285 * mb
+    let tg = -0.12455 * mr + 1.1329 * mg - 0.00835 * mb
+    let tb = -0.018151 * mr - 0.100579 * mg + 1.11873 * mb
+    (encode_srgb(tr) * 255.0, encode_srgb(tg) * 255.0, encode_srgb(tb) * 255.0)
+}
+
+// ---------------------------------------------------------------------------
+// Case: two synthetic scenes (red 440 Hz / blue 880 Hz)
+
+priv fn case_basic(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = "basic_two_scenes"
+    let problems: Vec<str> = []
+    let comp = "{\"version\":1,\"output\":\"out.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"red\",\"frames\":45,\"background\":\"#000000\",\"layers\":[],\"video\":{\"src\":\"red.mp4\"}},{\"id\":\"blue\",\"frames\":45,\"background\":\"#000000\",\"layers\":[],\"video\":{\"src\":\"blue.mp4\"}}]}"
+    let .Some(ws) = make_item_ws(c, "ws-basic", "basic", comp) else {
+        add_problem(mut problems, "$name: fixture workspace setup failed")
+        return finish(name, problems)
+    }
+    let idir = "$ws/items/basic"
+    let scratch = "${c.root}/analysis-basic"
+    if !mkdir_all(scratch.clone()) {
+        add_problem(mut problems, "$name: could not create analysis scratch directory")
+        return finish(name, problems)
+    }
+    let ok_red = gen_solid_av(c, "$idir/red.mp4", "red", 2.0, 440, CONTRACT_W, CONTRACT_H, 30)
+    let ok_blue = gen_solid_av(c, "$idir/blue.mp4", "blue", 2.0, 880, CONTRACT_W, CONTRACT_H, 30)
+    if !ok_red || !ok_blue {
+        add_problem(mut problems, "$name: fixture source generation failed")
+        return finish(name, problems)
+    }
+    let out = cli_render(c, ws.clone(), "basic", "out.mp4")
+    if !out_ok(out) {
+        report_cli_failure(mut problems, name, out)
+        return finish(name, problems)
+    }
+    check_no_cwd_output(mut problems, c, name)
+    let out_path = "$idir/out.mp4"
+    if !path_exists(out_path) {
+        add_problem(mut problems, "$name: CLI exited 0 but items/basic/out.mp4 is missing")
+        return finish(name, problems)
+    }
+    let .Some(p) = probe_path(c, out_path) else {
+        add_problem(mut problems, "$name: ffprobe could not read output")
+        return finish(name, problems)
+    }
+    check_shape(mut problems, name, p, CONTRACT_W, CONTRACT_H, 30, 1, 90, 3.0)
+    check_audio(mut problems, name, p, 3.0, 1.0 / 30.0)
+    check_sync_timeline(c, name, out_path, 90, 30, 1, mut problems)
+    let .Some(raw) = decode_raw(c, name, out_path, "$scratch/out.rgb", CONTRACT_W, CONTRACT_H, 90, mut problems) else {
+        return finish(name, problems)
+    }
+    let scene1_red = true
+    let first = record_frames_list()
+    let i = 0
+    while i < first.len() {
+        let f = first[i]
+        let (r, g, b) = mean_color_region(raw, f, 0, 0, CONTRACT_W, CONTRACT_H, CONTRACT_W, CONTRACT_H)
+        if !(r > 170.0 && g < 70.0 && b < 70.0) {
+            scene1_red = false
+        }
+        i += 1
+    }
+    expect(mut problems, scene1_red, "$name: scene1 frames are not red")
+    let second = record_frames_list2()
+    let scene2_blue = true
+    let j = 0
+    while j < second.len() {
+        let f = second[j]
+        let (r, g, b) = mean_color_region(raw, f, 0, 0, CONTRACT_W, CONTRACT_H, CONTRACT_W, CONTRACT_H)
+        if !(b > 170.0 && r < 70.0 && g < 70.0) {
+            scene2_blue = false
+        }
+        j += 1
+    }
+    expect(mut problems, scene2_blue, "$name: scene2 frames are not blue")
+    // Explicit boundary frame check (scene1 ends at 44, scene2 starts at 45).
+    let (r44, g44, b44) = mean_color_region(raw, 44, 0, 0, CONTRACT_W, CONTRACT_H, CONTRACT_W, CONTRACT_H)
+    expect(mut problems, r44 > 170.0 && g44 < 70.0 && b44 < 70.0, "$name: frame 44 expected red before scene cut")
+    let (r45, g45, b45) = mean_color_region(raw, 45, 0, 0, CONTRACT_W, CONTRACT_H, CONTRACT_W, CONTRACT_H)
+    expect(mut problems, b45 > 170.0 && r45 < 70.0 && g45 < 70.0, "$name: frame 45 expected blue at scene cut")
+
+    let .Some(pcm) = decode_pcm(c, name, out_path, "$scratch/out.pcm", mut problems) else {
+        return finish(name, problems)
+    }
+    let samples = pcm_sample_count(pcm)
+    expect(mut problems, samples >= 140000 && samples <= 148000, "$name: PCM sample count=$samples want≈144000")
+    let hz11 = estimate_hz(pcm, 0.25, 0.70)
+    let hz12 = estimate_hz(pcm, 1.00, 1.40)
+    let hz21 = estimate_hz(pcm, 1.60, 2.10)
+    let hz22 = estimate_hz(pcm, 2.40, 2.90)
+    expect(mut problems, hz11 >= 415.0 && hz11 <= 465.0, "$name: scene1 early tone=${fmt2(hz11)}Hz want≈440")
+    expect(mut problems, hz12 >= 415.0 && hz12 <= 465.0, "$name: scene1 late tone=${fmt2(hz12)}Hz want≈440")
+    expect(mut problems, hz21 >= 850.0 && hz21 <= 910.0, "$name: scene2 early tone=${fmt2(hz21)}Hz want≈880")
+    expect(mut problems, hz22 >= 850.0 && hz22 <= 910.0, "$name: scene2 late tone=${fmt2(hz22)}Hz want≈880")
+    expect(mut problems, pcm_rms(pcm, 0.25, 0.70) > 0.02, "$name: scene1 audio silent rms=${fmt2(pcm_rms(pcm, 0.25, 0.70))}")
+    expect(mut problems, pcm_rms(pcm, 1.60, 2.10) > 0.02, "$name: scene2 audio silent rms=${fmt2(pcm_rms(pcm, 1.60, 2.10))}")
+    finish(name, problems)
+}
+
+priv fn record_frames_list() -> Vec<u64> {
+    [0u64, 15, 30, 44]
+}
+
+priv fn record_frames_list2() -> Vec<u64> {
+    [45u64, 60, 75, 89]
+}
+
+// ---------------------------------------------------------------------------
+// Case: sync (frame markers, source flashes, audio bursts aligned)
+
+priv fn case_sync(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = "sync"
+    let problems: Vec<str> = []
+    let layers = "[{\"kind\":\"box\",\"id\":\"mark15\",\"color\":\"#ff0000\",\"width\":20,\"height\":20,\"x\":160,\"y\":90,\"from\":15,\"until\":16},{\"kind\":\"box\",\"id\":\"mark45\",\"color\":\"#ff0000\",\"width\":20,\"height\":20,\"x\":160,\"y\":90,\"from\":45,\"until\":46},{\"kind\":\"box\",\"id\":\"mark75\",\"color\":\"#ff0000\",\"width\":20,\"height\":20,\"x\":160,\"y\":90,\"from\":75,\"until\":76},{\"kind\":\"box\",\"id\":\"mark105\",\"color\":\"#ff0000\",\"width\":20,\"height\":20,\"x\":160,\"y\":90,\"from\":105,\"until\":106},{\"kind\":\"box\",\"id\":\"sweep\",\"color\":\"#0000ff\",\"width\":12,\"height\":12,\"x\":16,\"y\":20,\"toX\":304,\"easing\":\"linear\",\"from\":0,\"until\":60}]"
+    let comp = "{\"version\":1,\"output\":\"out.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"sync\",\"frames\":120,\"background\":\"#000000\",\"layers\":$layers,\"video\":{\"src\":\"sync30.mp4\"}}]}"
+    let .Some(ws) = make_item_ws(c, "ws-sync", "sync", comp) else {
+        add_problem(mut problems, "$name: fixture workspace setup failed")
+        return finish(name, problems)
+    }
+    let idir = "$ws/items/sync"
+    let scratch = "${c.root}/analysis-sync"
+    if !mkdir_all(scratch.clone()) {
+        add_problem(mut problems, "$name: could not create analysis scratch directory")
+        return finish(name, problems)
+    }
+    if !gen_sync_av(c, "$idir/sync30.mp4", CONTRACT_W, CONTRACT_H) {
+        add_problem(mut problems, "$name: fixture source generation failed")
+        return finish(name, problems)
+    }
+    let out = cli_render(c, ws.clone(), "sync", "out.mp4")
+    if !out_ok(out) {
+        report_cli_failure(mut problems, name, out)
+        return finish(name, problems)
+    }
+    check_no_cwd_output(mut problems, c, name)
+    let out_path = "$idir/out.mp4"
+    if !path_exists(out_path) {
+        add_problem(mut problems, "$name: output missing")
+        return finish(name, problems)
+    }
+    let .Some(p) = probe_path(c, out_path) else {
+        add_problem(mut problems, "$name: ffprobe could not read output")
+        return finish(name, problems)
+    }
+    check_shape(mut problems, name, p, CONTRACT_W, CONTRACT_H, 30, 1, 120, 4.0)
+    check_audio(mut problems, name, p, 4.0, 1.0 / 30.0)
+    check_sync_timeline(c, name, out_path, 120, 30, 1, mut problems)
+    let .Some(raw) = decode_raw(c, name, out_path, "$scratch/out.rgb", CONTRACT_W, CONTRACT_H, 120, mut problems) else {
+        return finish(name, problems)
+    }
+    let flashes = [0u64, 30, 60, 90]
+    let fi = 0
+    while fi < flashes.len() {
+        let f = flashes[fi]
+        let l = mean_luma(raw, f, CONTRACT_W, CONTRACT_H)
+        expect(mut problems, l > 180.0, "$name: source flash frame $f luma=${fmt2(l)} want>180")
+        let adj = flash_adjacent(f)
+        let ai = 0
+        while ai < adj.len() {
+            if adj[ai] < 120 {
+                let la = mean_luma(raw, adj[ai], CONTRACT_W, CONTRACT_H)
+                expect(mut problems, la < 40.0, "$name: frame ${adj[ai]} near flash $f luma=${fmt2(la)} want<40")
+            }
+            ai += 1
+        }
+        fi += 1
+    }
+    let marks = [15u64, 45, 75, 105]
+    let mi = 0
+    while mi < marks.len() {
+        let f = marks[mi]
+        let b = scan_bbox(raw, f, 0, 0, CONTRACT_W, CONTRACT_H, 0, CONTRACT_W, CONTRACT_H)
+        expect(mut problems, b.count > 150, "$name: red marker frame $f pixels=${b.count} want>150")
+        if b.count > 0 {
+            expect(mut problems, near(centroid_x(b), 160.0, 4.0), "$name: red marker frame $f centroidX=${fmt2(centroid_x(b))} want≈160")
+            expect(mut problems, near(centroid_y(b), 90.0, 4.0), "$name: red marker frame $f centroidY=${fmt2(centroid_y(b))} want≈90")
+        }
+        let absent = mark_absent_frames(f)
+        let ni = 0
+        while ni < absent.len() {
+            let af = absent[ni]
+            let ab = scan_bbox(raw, af, 0, 0, CONTRACT_W, CONTRACT_H, 0, CONTRACT_W, CONTRACT_H)
+            expect(mut problems, ab.count == 0, "$name: red marker frame $f leaks into frame $af pixels=${ab.count}")
+            ni += 1
+        }
+        mi += 1
+    }
+    let sweep_frames = [0u64, 15, 30, 45, 59]
+    let si = 0
+    while si < sweep_frames.len() {
+        let f = sweep_frames[si]
+        let t = f.to_f64() / 59.0
+        let expect_x = 16.0 + 288.0 * t
+        let b = scan_bbox(raw, f, 0, 0, CONTRACT_W, CONTRACT_H, 2, CONTRACT_W, CONTRACT_H)
+        expect(mut problems, b.count > 60, "$name: blue sweep frame $f pixels=${b.count} want>60")
+        if b.count > 0 {
+            expect(mut problems, near(centroid_x(b), expect_x, 4.0), "$name: blue sweep frame $f x=${fmt2(centroid_x(b))} want≈${fmt2(expect_x)}")
+            expect(mut problems, near(centroid_y(b), 20.0, 3.0), "$name: blue sweep frame $f y=${fmt2(centroid_y(b))} want≈20")
+        }
+        si += 1
+    }
+    let b60 = scan_bbox(raw, 60, 0, 0, CONTRACT_W, CONTRACT_H, 2, CONTRACT_W, CONTRACT_H)
+    expect(mut problems, b60.count == 0, "$name: blue sweep [0,60) still visible at frame 60 pixels=${b60.count}")
+
+    let .Some(pcm) = decode_pcm(c, name, out_path, "$scratch/out.pcm", mut problems) else {
+        return finish(name, problems)
+    }
+    let samples = pcm_sample_count(pcm)
+    expect(mut problems, samples >= 188000 && samples <= 196000, "$name: PCM sample count=$samples want≈192000")
+    let onsets = detect_burst_onsets(pcm, 2500, 12000)
+    expect(mut problems, onsets.len() == 4, "$name: expected exactly 4 audio bursts, detected ${onsets.len()}")
+    let bi: u64 = 0
+    while bi < 4 {
+        let k = bi.to_f64()
+        let active_rms = pcm_rms(pcm, k + 0.005, k + 0.015)
+        let quiet_peak = pcm_peak(pcm, k + 0.5, k + 0.6)
+        expect(mut problems, active_rms > 0.05, "$name: audio burst $bi active window rms=${fmt2(active_rms)} want>0.05")
+        expect(mut problems, quiet_peak < 2000, "$name: audio burst $bi quiet window peak=$quiet_peak want<2000")
+        if bi < onsets.len() {
+            let onset = onsets[bi]
+            let expected_sample = bi * 48000
+            let diff_i = if onset >= expected_sample {
+                (onset - expected_sample).to_i64()
+            } else {
+                -((expected_sample - onset).to_i64())
+            }
+            let ad = if diff_i < 0 { -diff_i } else { diff_i }
+            expect(
+                mut problems,
+                ad <= 240,
+                "$name: audio burst $bi onset=${fmt2(onset.to_f64() / 48.0)}ms offset=$diff_i samples (want±240 = 5 ms)",
+            )
+        }
+        bi += 1
+    }
+    finish(name, problems)
+}
+
+priv fn flash_adjacent(f: u64) -> Vec<u64> {
+    if f == 0 {
+        [1u64]
+    } else if f == 90 {
+        [89u64, 91]
+    } else {
+        [f - 1, f + 1]
+    }
+}
+
+priv fn mark_absent_frames(f: u64) -> Vec<u64> {
+    if f == 15 {
+        [14u64, 16]
+    } else if f == 45 {
+        [44u64, 46]
+    } else if f == 75 {
+        [74u64, 76]
+    } else {
+        [104u64, 106]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Case: fps24 (24 fps source played at 30 fps output frame mapping)
+
+priv fn case_fps24(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = "fps24"
+    let problems: Vec<str> = []
+    let comp = "{\"version\":1,\"output\":\"out.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"fps24\",\"frames\":90,\"background\":\"#000000\",\"layers\":[],\"video\":{\"src\":\"bar24.mp4\"}}]}"
+    let .Some(ws) = make_item_ws(c, "ws-fps24", "fps24", comp) else {
+        add_problem(mut problems, "$name: fixture workspace setup failed")
+        return finish(name, problems)
+    }
+    let idir = "$ws/items/fps24"
+    let scratch = "${c.root}/analysis-fps24"
+    if !mkdir_all(scratch.clone()) {
+        add_problem(mut problems, "$name: could not create analysis scratch directory")
+        return finish(name, problems)
+    }
+    let src_path = "$idir/bar24.mp4"
+    if !gen_barcode_av(c, src_path, 24, 96, 4.0, 440, CONTRACT_W, CONTRACT_H, false) {
+        add_problem(mut problems, "$name: fixture source generation failed")
+        return finish(name, problems)
+    }
+    if !preflight_barcode_source(c, name, src_path, "$scratch/src.rgb", 24, 96, CONTRACT_W, CONTRACT_H, mut problems) {
+        return finish(name, problems)
+    }
+    let out = cli_render(c, ws.clone(), "fps24", "out.mp4")
+    if !out_ok(out) {
+        report_cli_failure(mut problems, name, out)
+        return finish(name, problems)
+    }
+    check_no_cwd_output(mut problems, c, name)
+    let out_path = "$idir/out.mp4"
+    if !path_exists(out_path) {
+        add_problem(mut problems, "$name: output missing")
+        return finish(name, problems)
+    }
+    let .Some(p) = probe_path(c, out_path) else {
+        add_problem(mut problems, "$name: ffprobe could not read output")
+        return finish(name, problems)
+    }
+    check_shape(mut problems, name, p, CONTRACT_W, CONTRACT_H, 30, 1, 90, 3.0)
+    check_audio(mut problems, name, p, 3.0, 1.0 / 30.0)
+    check_sync_timeline(c, name, out_path, 90, 30, 1, mut problems)
+    let .Some(raw) = decode_raw(c, name, out_path, "$scratch/out.rgb", CONTRACT_W, CONTRACT_H, 90, mut problems) else {
+        return finish(name, problems)
+    }
+    let samples = fps24_sample_frames()
+    let i = 0
+    while i < samples.len() {
+        let f = samples[i]
+        let actual = decode_barcode(raw, f, CONTRACT_W, CONTRACT_H)
+        let expected = (f.to_f64() * 24.0 / 30.0 + 1e-6).to_u64().to_i64()
+        if actual != expected {
+            problems.push("$name: frame $f source index=$actual want=$expected")
+        }
+        i += 1
+    }
+    let .Some(pcm) = decode_pcm(c, name, out_path, "$scratch/out.pcm", mut problems) else {
+        return finish(name, problems)
+    }
+    let hz = estimate_hz(pcm, 0.5, 1.5)
+    expect(mut problems, hz >= 410.0 && hz <= 470.0, "$name: audio tone=${fmt2(hz)}Hz want≈440")
+    finish(name, problems)
+}
+
+priv fn fps24_sample_frames() -> Vec<u64> {
+    [0u64, 1, 2, 3, 4, 5, 6, 28, 29, 30, 31, 32, 58, 59, 60, 61, 62, 89]
+}
+
+// ---------------------------------------------------------------------------
+// Case: speed (1.5x, 0.5x with phase 0.5, 2x; pitch-preserving audio)
+
+priv fn speed_expected_source(frame: u64) -> u64 {
+    if frame < 60 {
+        (frame.to_f64() * 1.5 + 1e-7).to_u64()
+    } else if frame < 120 {
+        let local = frame - 60
+        (0.5 + local.to_f64() * 0.5 + 1e-7).to_u64()
+    } else {
+        let local = frame - 120
+        (local.to_f64() * 2.0 + 1e-7).to_u64()
+    }
+}
+
+priv fn case_speed(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = "speed"
+    let problems: Vec<str> = []
+    let comp = "{\"version\":1,\"output\":\"out.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"fast\",\"frames\":60,\"background\":\"#000000\",\"layers\":[],\"video\":{\"src\":\"bar30.mp4\",\"speed\":1.5}},{\"id\":\"slow\",\"frames\":60,\"background\":\"#000000\",\"layers\":[],\"video\":{\"src\":\"bar30.mp4\",\"speed\":0.5,\"phase\":0.5}},{\"id\":\"double\",\"frames\":45,\"background\":\"#000000\",\"layers\":[],\"video\":{\"src\":\"bar30.mp4\",\"speed\":2}}]}"
+    let .Some(ws) = make_item_ws(c, "ws-speed", "speed", comp) else {
+        add_problem(mut problems, "$name: fixture workspace setup failed")
+        return finish(name, problems)
+    }
+    let idir = "$ws/items/speed"
+    let scratch = "${c.root}/analysis-speed"
+    if !mkdir_all(scratch.clone()) {
+        add_problem(mut problems, "$name: could not create analysis scratch directory")
+        return finish(name, problems)
+    }
+    let src_path = "$idir/bar30.mp4"
+    if !gen_barcode_av(c, src_path, 30, 120, 4.0, 550, CONTRACT_W, CONTRACT_H, true) {
+        add_problem(mut problems, "$name: fixture source generation failed")
+        return finish(name, problems)
+    }
+    if !preflight_barcode_source(c, name, src_path, "$scratch/src.rgb", 30, 120, CONTRACT_W, CONTRACT_H, mut problems) {
+        return finish(name, problems)
+    }
+    let out = cli_render(c, ws.clone(), "speed", "out.mp4")
+    if !out_ok(out) {
+        report_cli_failure(mut problems, name, out)
+        return finish(name, problems)
+    }
+    check_no_cwd_output(mut problems, c, name)
+    let out_path = "$idir/out.mp4"
+    if !path_exists(out_path) {
+        add_problem(mut problems, "$name: output missing")
+        return finish(name, problems)
+    }
+    let .Some(p) = probe_path(c, out_path) else {
+        add_problem(mut problems, "$name: ffprobe could not read output")
+        return finish(name, problems)
+    }
+    check_shape(mut problems, name, p, CONTRACT_W, CONTRACT_H, 30, 1, 165, 5.5)
+    check_audio(mut problems, name, p, 5.5, 1.0 / 30.0)
+    check_sync_timeline(c, name, out_path, 165, 30, 1, mut problems)
+    let .Some(raw) = decode_raw(c, name, out_path, "$scratch/out.rgb", CONTRACT_W, CONTRACT_H, 165, mut problems) else {
+        return finish(name, problems)
+    }
+    let samples = speed_sample_frames()
+    let i = 0
+    while i < samples.len() {
+        let f = samples[i]
+        let actual = decode_barcode(raw, f, CONTRACT_W, CONTRACT_H)
+        let expected = speed_expected_source(f).to_i64()
+        if actual != expected {
+            problems.push("$name: frame $f source index=$actual want=$expected")
+        }
+        i += 1
+    }
+    let .Some(pcm) = decode_pcm(c, name, out_path, "$scratch/out.pcm", mut problems) else {
+        return finish(name, problems)
+    }
+    let samples_n = pcm_sample_count(pcm)
+    expect(mut problems, samples_n >= 258000 && samples_n <= 270000, "$name: PCM sample count=$samples_n want≈264000")
+    // Time-varying source landmarks: segment frequencies are 330/440/550/660/770/880/990/1100 Hz
+    // over 0.5 s each. These windows distinguish retimed audio from unchanged 1x playback.
+    check_tone_window(mut problems, "$name fast 550", pcm, 0.75, 0.90, 550.0, 35.0)
+    check_tone_window(mut problems, "$name fast 660", pcm, 1.05, 1.20, 660.0, 35.0)
+    check_tone_window(mut problems, "$name slow 330", pcm, 2.60, 2.80, 330.0, 35.0)
+    check_tone_window(mut problems, "$name slow 440", pcm, 3.20, 3.40, 440.0, 35.0)
+    check_tone_window(mut problems, "$name double 440", pcm, 4.35, 4.45, 440.0, 35.0)
+    check_tone_window(mut problems, "$name double 660", pcm, 4.85, 4.95, 660.0, 35.0)
+    finish(name, problems)
+}
+
+priv fn speed_sample_frames() -> Vec<u64> {
+    [0u64, 1, 15, 30, 45, 59, 60, 61, 75, 90, 105, 119, 120, 121, 135, 150, 164]
+}
+
+// ---------------------------------------------------------------------------
+// Case: fade (fadeIn 15 / fadeOut 15 applied by the renderer)
+
+priv fn fade_ratio(index: u64, frames: u64, fade_in: u64, fade_out: u64) -> f64 {
+    let r = 1.0
+    if fade_in > 0 {
+        let a = index.to_f64() / fade_in.to_f64()
+        if a < r { r = a }
+    }
+    if fade_out > 0 {
+        let b = (frames - index - 1).to_f64() / fade_out.to_f64()
+        if b < r { r = b }
+    }
+    r
+}
+
+priv fn case_fade(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = "fade"
+    let problems: Vec<str> = []
+    let comp = "{\"version\":1,\"output\":\"out.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"fade\",\"frames\":60,\"background\":\"#000000\",\"layers\":[],\"fadeIn\":15,\"fadeOut\":15,\"video\":{\"src\":\"fade_src.mp4\"}}]}"
+    let .Some(ws) = make_item_ws(c, "ws-fade", "fade", comp) else {
+        add_problem(mut problems, "$name: fixture workspace setup failed")
+        return finish(name, problems)
+    }
+    let idir = "$ws/items/fade"
+    let scratch = "${c.root}/analysis-fade"
+    if !mkdir_all(scratch.clone()) {
+        add_problem(mut problems, "$name: could not create analysis scratch directory")
+        return finish(name, problems)
+    }
+    if !gen_solid_video(c, "$idir/fade_src.mp4", "0xf0f0f0", 2.0, CONTRACT_W, CONTRACT_H, 30) {
+        add_problem(mut problems, "$name: fixture source generation failed")
+        return finish(name, problems)
+    }
+    let out = cli_render(c, ws.clone(), "fade", "out.mp4")
+    if !out_ok(out) {
+        report_cli_failure(mut problems, name, out)
+        return finish(name, problems)
+    }
+    check_no_cwd_output(mut problems, c, name)
+    let out_path = "$idir/out.mp4"
+    if !path_exists(out_path) {
+        add_problem(mut problems, "$name: output missing")
+        return finish(name, problems)
+    }
+    let .Some(p) = probe_path(c, out_path) else {
+        add_problem(mut problems, "$name: ffprobe could not read output")
+        return finish(name, problems)
+    }
+    check_shape(mut problems, name, p, CONTRACT_W, CONTRACT_H, 30, 1, 60, 2.0)
+    check_audio(mut problems, name, p, 2.0, 1.0 / 30.0)
+    check_silent_audio(c, name, out_path, "$scratch/silent.pcm", 60, 30, 1, mut problems)
+    check_sync_timeline(c, name, out_path, 60, 30, 1, mut problems)
+    let src_raw_path = "$scratch/src.rgb"
+    if !extract_first_frame_rgb(c, "$idir/fade_src.mp4", src_raw_path, "bt709", "tv") {
+        add_problem(mut problems, "$name: could not decode fixture source frame")
+        return finish(name, problems)
+    }
+    let src_bytes = read_bytes_file(src_raw_path)
+    let fsize = CONTRACT_W * CONTRACT_H * 3
+    if src_bytes.len() != fsize {
+        add_problem(mut problems, "$name: fixture source frame bytes=${src_bytes.len()} want=$fsize")
+        return finish(name, problems)
+    }
+    let src_luma = mean_luma(src_bytes, 0, CONTRACT_W, CONTRACT_H)
+    expect(mut problems, src_luma > 200.0, "$name: fixture source luma=${fmt2(src_luma)} want>200")
+    let .Some(raw) = decode_raw(c, name, out_path, "$scratch/out.rgb", CONTRACT_W, CONTRACT_H, 60, mut problems) else {
+        return finish(name, problems)
+    }
+    let frames = fade_sample_frames()
+    let i = 0
+    while i < frames.len() {
+        let f = frames[i]
+        let actual = mean_luma(raw, f, CONTRACT_W, CONTRACT_H)
+        let expected = src_luma * fade_ratio(f, 60, 15, 15)
+        let tol = 14.0
+        if !near(actual, expected, tol) {
+            problems.push("$name: frame $f luma=${fmt2(actual)} want≈${fmt2(expected)} (source=${fmt2(src_luma)})")
+        }
+        i += 1
+    }
+    finish(name, problems)
+}
+
+priv fn fade_sample_frames() -> Vec<u64> {
+    [0u64, 1, 7, 14, 15, 30, 44, 45, 52, 58, 59]
+}
+
+// ---------------------------------------------------------------------------
+// Case: motion (easing boxes, opacity, moving text, moving translucent image)
+
+priv fn easing_value(easing: u8, t: f64) -> f64 {
+    if easing == 1 {
+        t * t
+    } else if easing == 2 {
+        t * (2.0 - t)
+    } else if easing == 3 {
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        t
+    }
+}
+
+priv fn case_motion(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = "motion"
+    let problems: Vec<str> = []
+    let comp = "{\"version\":1,\"output\":\"out.mp4\",\"width\":360,\"height\":240,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"motion\",\"frames\":60,\"background\":\"#000000\",\"layers\":[{\"kind\":\"box\",\"id\":\"linear\",\"color\":\"#ff2020\",\"width\":20,\"height\":20,\"x\":40,\"y\":28,\"toX\":320,\"easing\":\"linear\"},{\"kind\":\"box\",\"id\":\"easeIn\",\"color\":\"#20c040\",\"width\":20,\"height\":20,\"x\":40,\"y\":60,\"toX\":320,\"easing\":\"easeIn\"},{\"kind\":\"box\",\"id\":\"easeOut\",\"color\":\"#2060ff\",\"width\":20,\"height\":20,\"x\":40,\"y\":92,\"toX\":320,\"easing\":\"easeOut\"},{\"kind\":\"box\",\"id\":\"easeInOut\",\"color\":\"#f0d020\",\"width\":20,\"height\":20,\"x\":40,\"y\":124,\"toX\":320,\"easing\":\"easeInOut\"},{\"kind\":\"box\",\"id\":\"fadebox\",\"color\":\"#ffffff\",\"width\":16,\"height\":20,\"x\":345,\"y\":28,\"opacity\":0.5},{\"kind\":\"text\",\"id\":\"label\",\"text\":\"parity\",\"size\":22,\"color\":\"#ffffff\",\"x\":180,\"y\":162,\"toY\":187,\"easing\":\"easeOut\"},{\"kind\":\"image\",\"id\":\"badge\",\"src\":\"badge.png\",\"width\":20,\"height\":20,\"x\":40,\"y\":222,\"toX\":320,\"opacity\":0.7,\"easing\":\"linear\"}]}]}"
+    let .Some(ws) = make_item_ws(c, "ws-motion", "motion", comp) else {
+        add_problem(mut problems, "$name: fixture workspace setup failed")
+        return finish(name, problems)
+    }
+    let idir = "$ws/items/motion"
+    let scratch = "${c.root}/analysis-motion"
+    if !mkdir_all(scratch.clone()) {
+        add_problem(mut problems, "$name: could not create analysis scratch directory")
+        return finish(name, problems)
+    }
+    if !gen_png(c, "$idir/badge.png", "0x00e0e0", 20) {
+        add_problem(mut problems, "$name: fixture badge.png generation failed")
+        return finish(name, problems)
+    }
+    let out = cli_render(c, ws.clone(), "motion", "out.mp4")
+    if !out_ok(out) {
+        report_cli_failure(mut problems, name, out)
+        return finish(name, problems)
+    }
+    check_no_cwd_output(mut problems, c, name)
+    let out_path = "$idir/out.mp4"
+    if !path_exists(out_path) {
+        add_problem(mut problems, "$name: output missing")
+        return finish(name, problems)
+    }
+    let .Some(p) = probe_path(c, out_path) else {
+        add_problem(mut problems, "$name: ffprobe could not read output")
+        return finish(name, problems)
+    }
+    check_shape(mut problems, name, p, 360, 240, 30, 1, 60, 2.0)
+    check_audio(mut problems, name, p, 2.0, 1.0 / 30.0)
+    check_silent_audio(c, name, out_path, "$scratch/silent.pcm", 60, 30, 1, mut problems)
+    check_sync_timeline(c, name, out_path, 60, 30, 1, mut problems)
+    let .Some(raw) = decode_raw(c, name, out_path, "$scratch/out.rgb", 360, 240, 60, mut problems) else {
+        return finish(name, problems)
+    }
+    let frames = motion_sample_frames()
+    let ys = [28u64, 60, 92, 124]
+    let fi = 0
+    while fi < frames.len() {
+        let f = frames[fi]
+        let t = f.to_f64() / 59.0
+        let cid: u8 = 0
+        while cid < 4 {
+            let ease = easing_value(cid, t)
+            let ex = 40.0 + 280.0 * ease
+            let b = scan_bbox(raw, f, 0, 0, 360, 240, cid, 360, 240)
+            if b.count <= 150 {
+                problems.push("$name: easing color $cid frame $f pixels=${b.count} want>150")
+            } else {
+                if !near(centroid_x(b), ex, 4.0) {
+                    problems.push("$name: easing color $cid frame $f x=${fmt2(centroid_x(b))} want≈${fmt2(ex)}")
+                }
+                if !near(centroid_y(b), ys[cid].to_f64(), 3.0) {
+                    problems.push("$name: easing color $cid frame $f y=${fmt2(centroid_y(b))} want≈${ys[cid].to_f64()}")
+                }
+            }
+            cid += 1
+        }
+        // Opacity 0.5 white box should be mid-gray, not full white and not black.
+        let (or, og, ob) = mean_color_region(raw, f, 340, 22, 350, 34, 360, 240)
+        let ol = 0.2126 * or + 0.7152 * og + 0.0722 * ob
+        if !(ol >= 90.0 && ol <= 165.0) {
+            problems.push("$name: opacity box frame $f luma=${fmt2(ol)} want≈128 (90..165)")
+        }
+        let wb = scan_bbox(raw, f, 330, 10, 360, 50, 5, 360, 240)
+        expect(mut problems, wb.count == 0, "$name: opacity box frame $f appears full white pixels=${wb.count}")
+        // Translucent moving image (cyan-ish).
+        let ex_img = 40.0 + 280.0 * t
+        let ib = scan_bbox(raw, f, 0, 205, 360, 240, 4, 360, 240)
+        if ib.count <= 100 {
+            problems.push("$name: image layer frame $f pixels=${ib.count} want>100")
+        } else {
+            if !near(centroid_x(ib), ex_img, 5.0) {
+                problems.push("$name: image layer frame $f x=${fmt2(centroid_x(ib))} want≈${fmt2(ex_img)}")
+            }
+            if !near(centroid_y(ib), 222.0, 3.0) {
+                problems.push("$name: image layer frame $f y=${fmt2(centroid_y(ib))} want≈222")
+            }
+        }
+        // Image interior intensity must reflect opacity 0.7 over black: ~0,157,157.
+        let ix0 = if ex_img > 4.0 { (ex_img - 4.0).to_u64() } else { 0 }
+        let ix1 = (ex_img + 4.0).to_u64() + 1
+        let (ir, ig, ib_int) = mean_color_region(raw, f, ix0, 218, ix1, 226, 360, 240)
+        if !(ig >= 115.0 && ig <= 195.0 && ib_int >= 115.0 && ib_int <= 195.0 && ir <= 60.0) {
+            problems.push("$name: image interior frame $f rgb=(${fmt2(ir)},${fmt2(ig)},${fmt2(ib_int)}) want≈(0,157,157) for 0.7 opacity")
+        }
+        fi += 1
+    }
+    let text_frames = [0u64, 10, 20, 30, 40, 50, 59]
+    let mut_text_y0: f64 = -1.0
+    let mut_have_y0 = false
+    let mut_ti: u64 = 0
+    while mut_ti < text_frames.len() {
+        let f = text_frames[mut_ti]
+        let tb = scan_bbox(raw, f, 40, 130, 320, 212, 5, 360, 240)
+        if tb.count <= 15 {
+            problems.push("$name: moving text frame $f white pixels=${tb.count} want>15")
+        } else {
+            let tx = centroid_x(tb)
+            let ty = centroid_y(tb)
+            expect(mut problems, near(tx, 180.0, 12.0), "$name: text frame $f centroidX=${fmt2(tx)} want≈180")
+            if !mut_have_y0 {
+                mut_text_y0 = ty
+                mut_have_y0 = true
+                expect(
+                    mut problems,
+                    near(ty, 162.0, 18.0),
+                    "$name: text frame $f centroidY=${fmt2(ty)} want≈162 (authored y)",
+                )
+            } else {
+                let t = f.to_f64() / 59.0
+                let expected_delta = 25.0 * easing_value(2, t)
+                expect(
+                    mut problems,
+                    near(ty, mut_text_y0 + expected_delta, 5.0),
+                    "$name: text frame $f centroidY=${fmt2(ty)} want≈${fmt2(mut_text_y0 + expected_delta)}",
+                )
+            }
+        }
+        mut_ti += 1
+    }
+    finish(name, problems)
+}
+
+priv fn motion_sample_frames() -> Vec<u64> {
+    [0u64, 10, 20, 30, 40, 50, 59]
+}
+
+// ---------------------------------------------------------------------------
+// Cases: hlg and pq (HDR BT.2020 sources converted to SDR BT.709)
+
+priv fn case_hdr(c: Ctx, name: str, filesrc: str, trc: str, transfer_kind: u8) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let problems: Vec<str> = []
+    let comp = "{\"version\":1,\"output\":\"out.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"hdr\",\"frames\":30,\"background\":\"#000000\",\"layers\":[],\"video\":{\"src\":\"$filesrc\"}}]}"
+    let ws_name = "ws-$name"
+    let .Some(ws) = make_item_ws(c, ws_name, name, comp) else {
+        add_problem(mut problems, "$name: fixture workspace setup failed")
+        return finish(name, problems)
+    }
+    let idir = "$ws/items/$name"
+    let scratch = "${c.root}/analysis-$name"
+    if !mkdir_all(scratch.clone()) {
+        add_problem(mut problems, "$name: could not create analysis scratch directory")
+        return finish(name, problems)
+    }
+    let src_path = "$idir/$filesrc"
+    if !gen_hdr_source(c, src_path, trc, CONTRACT_W, CONTRACT_H) {
+        add_problem(mut problems, "$name: HDR fixture source generation failed")
+        return finish(name, problems)
+    }
+    let .Some(sp) = probe_path(c, src_path) else {
+        add_problem(mut problems, "$name: fixture source ffprobe failed")
+        return finish(name, problems)
+    }
+    expect(mut problems, sp.pix_fmt == "yuv420p10le", "$name: fixture source pix_fmt=${sp.pix_fmt} want=yuv420p10le")
+    expect(mut problems, sp.color_primaries == "bt2020", "$name: fixture source primaries=${sp.color_primaries} want=bt2020")
+    let expect_trc = if transfer_kind == 2 { "smpte2084" } else { "arib-std-b67" }
+    expect(mut problems, sp.color_transfer == expect_trc, "$name: fixture source transfer=${sp.color_transfer} want=$expect_trc")
+    expect(mut problems, sp.nb_frames == 30, "$name: fixture source nb_frames=${sp.nb_frames} want=30")
+    expect(
+        mut problems,
+        std.f64.abs(sp.video_duration - 1.0) <= 0.0001,
+        "$name: fixture source duration=${sp.video_duration} want=1.0",
+    )
+    // Independent fixture preflight BEFORE launching the renderer: prove the HDR
+    // source contains discriminating gradients/midgray/color and enough retag distance.
+    let src_raw_path = "$scratch/src.rgb"
+    let out_raw_path = "$scratch/out.rgb"
+    if !extract_first_frame_rgb(c, src_path, src_raw_path, "bt2020", "tv") {
+        add_problem(mut problems, "$name: fixture preflight could not decode source HDR frame")
+        return finish(name, problems)
+    }
+    let .Some(src_bytes) = read_bytes_checked(src_raw_path) else {
+        add_problem(mut problems, "$name: fixture preflight could not read source frame")
+        return finish(name, problems)
+    }
+    let fsize = CONTRACT_W * CONTRACT_H * 3
+    if src_bytes.len() != fsize {
+        add_problem(mut problems, "$name: fixture preflight source bytes=${src_bytes.len()} want=$fsize")
+        return finish(name, problems)
+    }
+    let pre_discr: u64 = 0
+    let pre_midgray: u64 = 0
+    let pre_color: u64 = 0
+    let pre_n: f64 = 0.0
+    let pre_retag: f64 = 0.0
+    let pre_min_luma: f64 = 255.0
+    let pre_max_luma: f64 = 0.0
+    let pre_y: u64 = 4
+    while pre_y < 176 {
+        let pre_x: u64 = 4
+        while pre_x < 316 {
+            let (sr, sg, sb) = pixel_at(src_bytes, 0, pre_x, pre_y, CONTRACT_W, CONTRACT_H)
+            let (er, eg, eb) = hdr_expected(transfer_kind, sr, sg, sb)
+            let rdiff = std.f64.abs(sr.to_f64() - er) +
+                std.f64.abs(sg.to_f64() - eg) +
+                std.f64.abs(sb.to_f64() - eb)
+            pre_retag += rdiff
+            pre_n += 3.0
+            if rdiff > 45.0 {
+                pre_discr += 1
+                let rs = sr.to_i64()
+                let gs = sg.to_i64()
+                let bs = sb.to_i64()
+                let maxc = if rs > gs { if rs > bs { rs } else { bs } } else { if gs > bs { gs } else { bs } }
+                let minc = if rs < gs { if rs < bs { rs } else { bs } } else { if gs < bs { gs } else { bs } }
+                let sat = maxc - minc
+                let lum = 0.2126 * sr.to_f64() + 0.7152 * sg.to_f64() + 0.0722 * sb.to_f64()
+                if sat <= 24 && lum >= 60.0 && lum <= 200.0 { pre_midgray += 1 }
+                if sat >= 60 { pre_color += 1 }
+            }
+            pre_x += 8
+        }
+        pre_y += 8
+    }
+    // Luma span is measured exclusively below all patch rows (patches end at y=85).
+    let span_y: u64 = 92
+    while span_y < 176 {
+        let span_x: u64 = 4
+        while span_x < 316 {
+            let (sr, sg, sb) = pixel_at(src_bytes, 0, span_x, span_y, CONTRACT_W, CONTRACT_H)
+            let lum = 0.2126 * sr.to_f64() + 0.7152 * sg.to_f64() + 0.0722 * sb.to_f64()
+            if lum < pre_min_luma { pre_min_luma = lum }
+            if lum > pre_max_luma { pre_max_luma = lum }
+            span_x += 8
+        }
+        span_y += 8
+    }
+    let pre_mean_retag = if pre_n > 0.0 { pre_retag / pre_n } else { 0.0 }
+    let pre_span = pre_max_luma - pre_min_luma
+    let pre_ok = true
+    if pre_discr < 150 {
+        problems.push("$name: fixture preflight retag-discriminating samples=$pre_discr want>=150")
+        pre_ok = false
+    }
+    if pre_midgray < 30 {
+        problems.push("$name: fixture preflight midgray samples=$pre_midgray want>=30")
+        pre_ok = false
+    }
+    if pre_color < 30 {
+        problems.push("$name: fixture preflight color samples=$pre_color want>=30")
+        pre_ok = false
+    }
+    if pre_span < 120.0 {
+        problems.push("$name: fixture preflight gradient luma span=${fmt2(pre_span)} want>=120")
+        pre_ok = false
+    }
+    if pre_mean_retag < 12.0 {
+        problems.push("$name: fixture preflight mean retag distance=${fmt2(pre_mean_retag)} want>=12")
+        pre_ok = false
+    }
+    if !pre_ok {
+        return finish(name, problems)
+    }
+    let out = cli_render(c, ws.clone(), name.clone(), "out.mp4")
+    if !out_ok(out) {
+        report_cli_failure(mut problems, name, out)
+        return finish(name, problems)
+    }
+    check_no_cwd_output(mut problems, c, name)
+    let out_path = "$idir/out.mp4"
+    if !path_exists(out_path) {
+        add_problem(mut problems, "$name: output missing")
+        return finish(name, problems)
+    }
+    let .Some(p) = probe_path(c, out_path) else {
+        add_problem(mut problems, "$name: ffprobe could not read output")
+        return finish(name, problems)
+    }
+    check_shape(mut problems, name, p, CONTRACT_W, CONTRACT_H, 30, 1, 30, 1.0)
+    check_audio(mut problems, name, p, 1.0, 1.0 / 30.0)
+    check_silent_audio(c, name, out_path, "$scratch/silent.pcm", 30, 30, 1, mut problems)
+    check_sync_timeline(c, name, out_path, 30, 30, 1, mut problems)
+    let .Some(out_bytes) = decode_raw(c, name, out_path, out_raw_path, CONTRACT_W, CONTRACT_H, 30, mut problems) else {
+        return finish(name, problems)
+    }
+    let sample_frames = [0u64, 15, 29]
+    let mut_total_abs: f64 = 0.0
+    let mut_total_sq: f64 = 0.0
+    let mut_total_retag: f64 = 0.0
+    let mut_total_out_luma: f64 = 0.0
+    let mut_count: f64 = 0.0
+    let mut_discr: u64 = 0
+    let mut_discr_ok: u64 = 0
+    let mut_midgray: u64 = 0
+    let mut_color: u64 = 0
+    let mut_sf: u64 = 0
+    while mut_sf < sample_frames.len() {
+        let frame = sample_frames[mut_sf]
+        let mut_frame_abs: f64 = 0.0
+        let mut_frame_sq: f64 = 0.0
+        let mut_frame_n: f64 = 0.0
+        let mut_y: u64 = 4
+        while mut_y < 176 {
+            let mut_x: u64 = 4
+            while mut_x < 316 {
+                let (sr, sg, sb) = pixel_at(src_bytes, 0, mut_x, mut_y, CONTRACT_W, CONTRACT_H)
+                let (ar, ag, ab) = pixel_at(out_bytes, frame, mut_x, mut_y, CONTRACT_W, CONTRACT_H)
+                let (er, eg, eb) = hdr_expected(transfer_kind, sr, sg, sb)
+                let dr = std.f64.abs(ar.to_f64() - er)
+                let dg = std.f64.abs(ag.to_f64() - eg)
+                let db = std.f64.abs(ab.to_f64() - eb)
+                let frame_err = dr + dg + db
+                mut_total_abs += frame_err
+                mut_frame_abs += frame_err
+                let frame_sq = dr * dr + dg * dg + db * db
+                mut_total_sq += frame_sq
+                mut_frame_sq += frame_sq
+                mut_total_retag += std.f64.abs(ar.to_f64() - sr.to_f64()) +
+                    std.f64.abs(ag.to_f64() - sg.to_f64()) +
+                    std.f64.abs(ab.to_f64() - sb.to_f64())
+                mut_total_out_luma += 0.2126 * ar.to_f64() + 0.7152 * ag.to_f64() + 0.0722 * ab.to_f64()
+                mut_count += 3.0
+                mut_frame_n += 3.0
+                // Retag-only reference diff at this sample.
+                let retag_ref_diff = std.f64.abs(sr.to_f64() - er) +
+                    std.f64.abs(sg.to_f64() - eg) +
+                    std.f64.abs(sb.to_f64() - eb)
+                if retag_ref_diff > 45.0 {
+                    mut_discr += 1
+                    if frame_err <= 45.0 {
+                        mut_discr_ok += 1
+                    }
+                    let rs = sr.to_i64()
+                    let gs = sg.to_i64()
+                    let bs = sb.to_i64()
+                    let maxc = if rs > gs { if rs > bs { rs } else { bs } } else { if gs > bs { gs } else { bs } }
+                    let minc = if rs < gs { if rs < bs { rs } else { bs } } else { if gs < bs { gs } else { bs } }
+                    let sat = maxc - minc
+                    let lum = 0.2126 * sr.to_f64() + 0.7152 * sg.to_f64() + 0.0722 * sb.to_f64()
+                    if sat <= 24 && lum >= 60.0 && lum <= 200.0 {
+                        mut_midgray += 1
+                    }
+                    if sat >= 60 {
+                        mut_color += 1
+                    }
+                }
+                mut_x += 8
+            }
+            mut_y += 8
+        }
+        let frame_mean = if mut_frame_n > 0.0 { mut_frame_abs / mut_frame_n } else { 999.0 }
+        expect(mut problems, frame_mean <= 10.0, "$name: frame $frame HDR->SDR mean abs error=${fmt2(frame_mean)} want<=10")
+        let frame_mse = if mut_frame_n > 0.0 { mut_frame_sq / mut_frame_n } else { 999999.0 }
+        let frame_psnr = if frame_mse <= 0.000001 { 99.0 } else { 10.0 * std.f64.log10(65025.0 / frame_mse) }
+        expect(mut problems, frame_psnr >= 28.0, "$name: frame $frame HDR->SDR PSNR=${fmt2(frame_psnr)}dB want>=28")
+        mut_sf += 1
+    }
+    let mean_err = if mut_count > 0.0 { mut_total_abs / mut_count } else { 999.0 }
+    let mean_retag = if mut_count > 0.0 { mut_total_retag / mut_count } else { 0.0 }
+    let mean_out_luma = if mut_count > 0.0 { mut_total_out_luma / (mut_count / 3.0) } else { 0.0 }
+    let mse = if mut_count > 0.0 { mut_total_sq / mut_count } else { 999999.0 }
+    let psnr = if mse <= 0.000001 { 99.0 } else { 10.0 * std.f64.log10(65025.0 / mse) }
+    expect(mut problems, mean_out_luma > 25.0, "$name: output looks black mean luma=${fmt2(mean_out_luma)}")
+    expect(mut problems, mean_err <= 8.0, "$name: HDR->SDR mean abs error=${fmt2(mean_err)} want<=8")
+    expect(mut problems, psnr >= 28.0, "$name: HDR->SDR PSNR=${fmt2(psnr)}dB want>=28")
+    expect(mut problems, mut_discr >= 100, "$name: retag-discriminating samples=$mut_discr want>=100")
+    expect(mut problems, mut_midgray >= 15, "$name: discriminating midgray samples=$mut_midgray want>=15")
+    expect(mut problems, mut_color >= 30, "$name: discriminating color samples=$mut_color want>=30")
+    expect(
+        mut problems,
+        mut_discr_ok * 100 >= mut_discr * 90,
+        "$name: only $mut_discr_ok/$mut_discr discriminating samples match SDR expectation",
+    )
+    expect(
+        mut problems,
+        mean_retag >= mean_err + 10.0 && mean_retag >= 12.0,
+        "$name: retag-only mean error=${fmt2(mean_retag)} expected error=${fmt2(mean_err)} (must reject pass-through retag)",
+    )
+    finish(name, problems)
+}
+
+priv fn case_hlg(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    case_hdr(c, "hlg", "barhlg.mp4", "arib-std-b67", 1)
+}
+
+priv fn case_pq(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    case_hdr(c, "pq", "barpq.mp4", "smpte2084", 2)
+}
+
+// ---------------------------------------------------------------------------
+// Cases: out-of-workspace path rejection with an existing canary file
+
+priv fn negative_composition(src: str) -> str {
+    "{\"version\":1,\"output\":\"out.mp4\",\"width\":160,\"height\":90,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"bad\",\"frames\":15,\"background\":\"#000000\",\"layers\":[],\"video\":{\"src\":\"$src\"}}]}"
+}
+
+priv fn verify_same_item_overwrite(
+    c: Ctx,
+    name: str,
+    ws_path: str,
+    item_id: str,
+    out_path: str,
+    canary_bytes: Vec<u8>,
+    mut problems: Vec<str>,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(first_probe) = probe_path(c, out_path.clone()) else {
+        add_problem(mut problems, "$name: first positive control output is not readable media")
+        return .None
+    }
+    if first_probe.video_codec != "h264" || first_probe.width != 160 ||
+        first_probe.height != 90 || first_probe.nb_frames != 15 {
+        add_problem(mut problems, "$name: first positive control output is not valid 160x90/15-frame H.264")
+        return .None
+    }
+    // Replace the existing output with a DIFFERENT valid MP4 (the original 1 s,
+    // 30-frame canary bytes), then require a same-item valid rerender to succeed and
+    // replace it with the expected 15-frame output. This proves replacement is not a no-op.
+    if !write_bytes_file(out_path.clone(), canary_bytes.clone()) {
+        add_problem(mut problems, "$name: could not seed different valid MP4 into existing output")
+        return .None
+    }
+    let rerender = cli_render(c, ws_path.clone(), item_id, "out.mp4")
+    if !out_ok(rerender) || !path_exists(out_path.clone()) {
+        let detail = rerender.stderr.trim()
+        problems.push("$name: valid same-item rerender over seeded different valid MP4 failed exit=${exit_code(rerender)} stderr=$detail")
+        return .None
+    }
+    check_no_cwd_output(mut problems, c, "$name rerender")
+    let .Some(out_before) = read_bytes_checked(out_path.clone()) else {
+        add_problem(mut problems, "$name: could not read rerender output")
+        return .None
+    }
+    if out_before.len() < 1000 || same_bytes(canary_bytes.clone(), out_before.clone()) {
+        add_problem(mut problems, "$name: rerender did not replace seeded valid canary output with different media")
+        return .None
+    }
+    let .Some(control_probe) = probe_path(c, out_path.clone()) else {
+        add_problem(mut problems, "$name: rerender output is not readable media")
+        return .None
+    }
+    if control_probe.video_codec != "h264" || control_probe.width != 160 ||
+        control_probe.height != 90 || control_probe.nb_frames != 15 {
+        problems.push("$name: rerender over seeded valid canary did not restore 15-frame output (got ${control_probe.nb_frames} frames, ${control_probe.video_codec})")
+        return .None
+    }
+    .Some(out_before)
+}
+
+priv fn case_path_escape(c: Ctx, name: str, absolute: bool) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let problems: Vec<str> = []
+    let canary = "${c.root}/canary-$name.mp4"
+    let scratch = "${c.root}/analysis-$name"
+    if !mkdir_all(scratch) {
+        add_problem(mut problems, "$name: could not create analysis scratch directory")
+        return finish(name, problems)
+    }
+    if !gen_solid_av(c, canary.clone(), "red", 1.0, 440, 160, 90, 30) {
+        add_problem(mut problems, "$name: canary fixture generation failed")
+        return finish(name, problems)
+    }
+    let .Some(canary_before) = read_bytes_checked(canary.clone()) else {
+        add_problem(mut problems, "$name: could not read canary fixture")
+        return finish(name, problems)
+    }
+    if canary_before.len() < 1000 {
+        add_problem(mut problems, "$name: canary is empty (${canary_before.len()} bytes)")
+        return finish(name, problems)
+    }
+    let ws_name = "ws-$name"
+    let item_id = "neg"
+    let ws = "${c.root}/$ws_name"
+    let item_dir = "$ws/items/$item_id"
+    let good_comp = negative_composition("canary.mp4")
+    let .Some(ws_path) = make_item_ws(c, ws_name, item_id, good_comp) else {
+        add_problem(mut problems, "$name: fixture workspace setup failed")
+        return finish(name, problems)
+    }
+    let item_canary = "$item_dir/canary.mp4"
+    if !write_bytes_file(item_canary.clone(), canary_before.clone()) {
+        add_problem(mut problems, "$name: could not place item-local copy of canary")
+        return finish(name, problems)
+    }
+    let out_path = "$item_dir/out.mp4"
+    // First positive control writes the canonical output on this same item.
+    // Only `video.src` changes in the rejected composition below.
+    let control_out = cli_render(c, ws_path.clone(), item_id, "out.mp4")
+    let control_ok = out_ok(control_out) && path_exists(out_path.clone())
+    if !control_ok {
+        let detail = control_out.stderr.trim()
+        problems.push("$name: positive control on same item failed exit=${exit_code(control_out)} stderr=$detail")
+        return finish(name, problems)
+    }
+    check_no_cwd_output(mut problems, c, "$name control")
+    let .Some(out_before) = verify_same_item_overwrite(
+        c, name, ws_path.clone(), item_id, out_path.clone(), canary_before.clone(), mut problems,
+    ) else {
+        return finish(name, problems)
+    }
+    let .Some(names_before) = list_names(item_dir.clone()) else {
+        add_problem(mut problems, "$name: could not list item directory before negative render")
+        return finish(name, problems)
+    }
+    let bad_src = if absolute {
+        canary.clone()
+    } else {
+        "../../../canary-$name.mp4"
+    }
+    let bad_comp = negative_composition(bad_src)
+    if !write_text_file("$item_dir/composition.json", bad_comp) {
+        add_problem(mut problems, "$name: could not write negative composition.json")
+        return finish(name, problems)
+    }
+    let out = cli_render(c, ws_path.clone(), item_id, "out.mp4")
+    let code = exit_code(out)
+    if code <= 0 {
+        let detail = out.stderr.trim()
+        problems.push("$name: renderer did not reject out-of-workspace canary src (exit=$code stderr=$detail)")
+    }
+    check_no_cwd_output(mut problems, c, name)
+    expect(mut problems, path_exists(out_path.clone()), "$name: positive control out.mp4 disappeared after rejected render")
+    if path_exists(out_path.clone()) {
+        let .Some(out_after) = read_bytes_checked(out_path.clone()) else {
+            add_problem(mut problems, "$name: could not read out.mp4 after rejected render")
+            return finish(name, problems)
+        }
+        expect(mut problems, same_bytes(out_before, out_after), "$name: existing out.mp4 changed after rejected render")
+    }
+    expect(mut problems, !path_exists("$item_dir/[9x16] video.mp4"), "$name: rejection created default output name")
+    expect(mut problems, !path_exists("$ws/out.mp4"), "$name: rejection created workspace-root out.mp4")
+    let .Some(names_after) = list_names(item_dir.clone()) else {
+        add_problem(mut problems, "$name: could not list item directory after negative render")
+        return finish(name, problems)
+    }
+    expect(mut problems, names_equal(names_before, names_after), "$name: rejected render changed item directory entries")
+    let .Some(canary_after) = read_bytes_checked(canary.clone()) else {
+        add_problem(mut problems, "$name: canary source disappeared after negative render")
+        return finish(name, problems)
+    }
+    expect(mut problems, same_bytes(canary_before.clone(), canary_after), "$name: canary source bytes changed")
+    let .Some(item_canary_after) = read_bytes_checked(item_canary.clone()) else {
+        add_problem(mut problems, "$name: item-local canary disappeared")
+        return finish(name, problems)
+    }
+    expect(mut problems, same_bytes(canary_before, item_canary_after), "$name: item-local canary bytes changed")
+    finish(name, problems)
+}
+
+priv fn case_negative_symlink(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = "negative_path_symlink"
+    let problems: Vec<str> = []
+    let canary = "${c.root}/canary-$name.mp4"
+    let scratch = "${c.root}/analysis-$name"
+    if !mkdir_all(scratch) {
+        add_problem(mut problems, "$name: could not create analysis scratch directory")
+        return finish(name, problems)
+    }
+    if !gen_solid_av(c, canary.clone(), "red", 1.0, 440, 160, 90, 30) {
+        add_problem(mut problems, "$name: canary fixture generation failed")
+        return finish(name, problems)
+    }
+    let .Some(canary_before) = read_bytes_checked(canary.clone()) else {
+        add_problem(mut problems, "$name: could not read canary fixture")
+        return finish(name, problems)
+    }
+    // Prove symlink creation is available inside the private TempDir before relying on it.
+    let probe_link = "$scratch/symlink-probe"
+    if !symlink_checked(canary.clone(), probe_link.clone()) || read_link_checked(probe_link.clone()) is .None {
+        add_problem(mut problems, "$name: symlink probe failed inside TempDir")
+        return finish(name, problems)
+    }
+    if !remove_file_checked(probe_link) {
+        add_problem(mut problems, "$name: could not remove symlink probe")
+        return finish(name, problems)
+    }
+    let ws_name = "ws-$name"
+    let item_id = "neg"
+    let ws = "${c.root}/$ws_name"
+    let item_dir = "$ws/items/$item_id"
+    let comp = negative_composition("escape.mp4")
+    let .Some(ws_path) = make_item_ws(c, ws_name, item_id, comp) else {
+        add_problem(mut problems, "$name: fixture workspace setup failed")
+        return finish(name, problems)
+    }
+    let escape_path = "$item_dir/escape.mp4"
+    if !write_bytes_file(escape_path.clone(), canary_before.clone()) {
+        add_problem(mut problems, "$name: could not place item-local source")
+        return finish(name, problems)
+    }
+    let out_path = "$item_dir/out.mp4"
+    let control_out = cli_render(c, ws_path.clone(), item_id, "out.mp4")
+    let control_ok = out_ok(control_out) && path_exists(out_path.clone())
+    if !control_ok {
+        let detail = control_out.stderr.trim()
+        problems.push("$name: positive control on same item failed exit=${exit_code(control_out)} stderr=$detail")
+        return finish(name, problems)
+    }
+    check_no_cwd_output(mut problems, c, "$name control")
+    let .Some(out_before) = verify_same_item_overwrite(
+        c, name, ws_path.clone(), item_id, out_path.clone(), canary_before.clone(), mut problems,
+    ) else {
+        return finish(name, problems)
+    }
+    let .Some(names_before) = list_names(item_dir.clone()) else {
+        add_problem(mut problems, "$name: could not list item directory before symlink negative")
+        return finish(name, problems)
+    }
+    if !remove_file_checked(escape_path.clone()) {
+        add_problem(mut problems, "$name: could not remove item-local file before symlink setup")
+        return finish(name, problems)
+    }
+    if !symlink_checked(canary.clone(), escape_path.clone()) {
+        add_problem(mut problems, "$name: could not create symlink inside TempDir")
+        return finish(name, problems)
+    }
+    if read_link_checked(escape_path.clone()) is .None {
+        add_problem(mut problems, "$name: symlink fixture could not be read back")
+        return finish(name, problems)
+    }
+    let out = cli_render(c, ws_path.clone(), item_id, "out.mp4")
+    let code = exit_code(out)
+    if code <= 0 {
+        let detail = out.stderr.trim()
+        problems.push("$name: renderer followed schema-valid symlink outside workspace (exit=$code stderr=$detail)")
+    }
+    check_no_cwd_output(mut problems, c, name)
+    if path_exists(out_path.clone()) {
+        let .Some(out_after) = read_bytes_checked(out_path.clone()) else {
+            add_problem(mut problems, "$name: could not read out.mp4 after symlink negative render")
+            return finish(name, problems)
+        }
+        expect(mut problems, same_bytes(out_before, out_after), "$name: existing out.mp4 changed after symlink rejection")
+    }
+    let .Some(names_after) = list_names(item_dir.clone()) else {
+        add_problem(mut problems, "$name: could not list item directory after symlink negative render")
+        return finish(name, problems)
+    }
+    expect(mut problems, names_equal(names_before, names_after), "$name: rejected symlink render changed item directory entries")
+    expect(mut problems, !path_exists("$item_dir/[9x16] video.mp4"), "$name: symlink rejection created default output name")
+    expect(mut problems, !path_exists("$ws/out.mp4"), "$name: symlink rejection created workspace-root out.mp4")
+    let .Some(canary_after) = read_bytes_checked(canary.clone()) else {
+        add_problem(mut problems, "$name: canary disappeared after symlink negative render")
+        return finish(name, problems)
+    }
+    expect(mut problems, same_bytes(canary_before, canary_after), "$name: canary bytes changed after symlink negative render")
+    finish(name, problems)
+}
+
+priv fn case_negative_abs(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    case_path_escape(c, "negative_path_absolute", true)
+}
+
+priv fn case_negative_rel(c: Ctx) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    case_path_escape(c, "negative_path_traversal", false)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            ep("usage: blood run tools/acceptance/media.blood -- /absolute/path/to/cutfac")
+            return 2
+        }
+        let bin = args[0].clone()
+        if !bin.starts_with("/") {
+            ep("media acceptance: renderer path must be absolute: $bin")
+            return 2
+        }
+        let bin_lower = std.text.lower(bin.clone())
+        if bin_lower.contains(".app/") || bin_lower.ends_with(".app") ||
+            bin_lower.contains("/contents/macos") {
+            ep("media acceptance: refusing bundled .app/Contents renderer binary: $bin")
+            return 2
+        }
+        if !path_exists(bin.clone()) {
+            ep("media acceptance: renderer binary not found: $bin")
+            return 2
+        }
+        let t = std.r#test.TempDir.with_prefix("cutfac-media-") ?? {
+            ep("media acceptance: could not create private TempDir")
+            return 2
+        }
+        let root = t.path().clone()
+        let home = "$root/home"
+        if !mkdir_all(home.clone()) {
+            ep("media acceptance: could not create hidden HOME")
+            t.close_quiet()
+            return 2
+        }
+        let desktop_data = "$root/desktop-data"
+        if !mkdir_all(desktop_data.clone()) {
+            ep("media acceptance: could not create hidden CUTFAC_DESKTOP_DATA")
+            t.close_quiet()
+            return 2
+        }
+        let path_env = std.sys.Env.var("PATH") ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        let ctx = Ctx { root: root.clone(), home, desktop_data, path_env, bin: bin.clone() }
+        let reports: Vec<CaseReport> = []
+        reports.push(case_basic(ctx))
+        reports.push(case_sync(ctx))
+        reports.push(case_fps24(ctx))
+        reports.push(case_speed(ctx))
+        reports.push(case_fade(ctx))
+        reports.push(case_motion(ctx))
+        reports.push(case_hlg(ctx))
+        reports.push(case_pq(ctx))
+        reports.push(case_negative_abs(ctx))
+        reports.push(case_negative_rel(ctx))
+        reports.push(case_negative_symlink(ctx))
+        let failed: u64 = 0
+        ep("cutfac media acceptance: ${reports.len()} cases (root=$root)")
+        let i: u64 = 0
+        while i < reports.len() {
+            if reports[i].problems.is_empty() {
+                ep("PASS ${reports[i].name}")
+            } else {
+                failed += 1
+                ep("FAIL ${reports[i].name}")
+                let j: u64 = 0
+                while j < reports[i].problems.len() {
+                    ep("  - ${reports[i].problems[j]}")
+                    j += 1
+                }
+            }
+            i += 1
+        }
+        t.close_quiet()
+        if failed == 0 {
+            ep("MEDIA ACCEPTANCE PASS: ${reports.len()}/${reports.len()} cases")
+            0
+        } else {
+            ep("MEDIA ACCEPTANCE FAIL: $failed/${reports.len()} cases failed")
+            1
+        }
+    }
+}

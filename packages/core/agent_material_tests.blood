@@ -1,0 +1,567 @@
+namespace cutfac.core
+
+priv fn am_test_tool(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn am_test_stdout(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout.clone())
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+}
+
+priv fn am_test_ffmpeg_ready() -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["-version"]
+    am_test_tool("ffmpeg", args)
+}
+
+/// 6 second synthetic clip at 25fps, 160x120: blue 0-1s, green 1-2s, red 2-6s, all keyframes.
+priv fn am_test_make_video(path: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=160x120:r=25:d=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=lime:s=160x120:r=25:d=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=160x120:r=25:d=4",
+        "-filter_complex",
+        "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "1",
+        "-keyint_min",
+        "1",
+        "-movflags",
+        "+faststart",
+        path.clone(),
+    ]
+    am_test_tool("ffmpeg", args)
+}
+
+priv fn am_test_make_image(path: str, color: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=$color:s=160x120",
+        "-frames:v",
+        "1",
+        path.clone(),
+    ]
+    am_test_tool("ffmpeg", args)
+}
+
+/// Decode the first video stream (all frames for clips, one frame for stills) to raw rgb24 bytes.
+priv fn am_test_decode_rgb(input: str, raw_out: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input.clone(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        raw_out.clone(),
+    ]
+    am_test_tool("ffmpeg", args)
+}
+
+priv fn am_test_probe_duration(path: str) -> f64 needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        path.clone(),
+    ]
+    match am_test_stdout("ffprobe", args) {
+        .Some(out) => std.num.parse_f64(out.trim()) ?? -1.0,
+        .None => -1.0
+    }
+}
+
+priv fn am_test_pixel(bytes: Vec<u8>, width: u64, x: u64, y: u64) -> (u8, u8, u8) {
+    let offset = (y * width + x) * 3
+    (bytes[offset], bytes[offset + 1], bytes[offset + 2])
+}
+
+priv fn am_test_is_red(r: u8, g: u8, b: u8) -> bool {
+    r >= 150 && g <= 110 && b <= 110
+}
+
+priv fn am_test_is_green(r: u8, g: u8, b: u8) -> bool {
+    g >= 130 && r <= 110 && b <= 130
+}
+
+priv fn am_test_is_blue(r: u8, g: u8, b: u8) -> bool {
+    b >= 150 && r <= 110 && g <= 110
+}
+
+priv fn am_test_request(
+    ws: Workspace,
+    item: str,
+    media: str,
+    timecode: f64,
+    end: f64,
+    box: Option<Region>,
+) -> Feedback needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    add_feedback_full(ws, item.clone(), Feedback {
+        id: "",
+        at: "",
+        body: "Check this moment",
+        media: media.clone(),
+        timecode,
+        end,
+        r#region: box,
+    })?
+}
+
+test "prepare_edit_material makes a real clip and marked frame for a video range and region" {
+    provide { std.sys.Host } {
+        if !(am_test_ffmpeg_ready()) {
+            return
+        }
+        let t = std.test.TempDir.with_prefix("cutfac-material-range-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Material", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Range Item", "", "Hook", "")?
+        let item_rel = "items/$id"
+        let source_rel = "$item_rel/source.mp4"
+        assert am_test_make_video(ws.resolve(source_rel.clone())?)
+        let source_before = ws.read_bytes(source_rel.clone())?
+        ws.mkdir("scratch")?
+        ws.write_text("$item_rel/notes.txt", "keep me")?
+        // A root-level edits folder with a user file must stay exactly as it is.
+        ws.mkdir("edits")?
+        ws.write_text("edits/keep.txt", "root user file")?
+
+        let reg = Region { x: 0.25, y: 0.25, w: 0.5, h: 0.5, at: 1.2 }
+        let fb = am_test_request(ws, id.clone(), "source.mp4", 0.5, 1.5, .Some(reg))?
+        let made = prepare_edit_material(ws, id.clone(), fb.id.clone())?
+        assert made.warnings.is_empty()
+        assert made.clip == "edits/${fb.id}/clip.mp4"
+        assert made.frame == "edits/${fb.id}/frame.png"
+        assert ws.exists("$item_rel/${made.clip}")?
+        assert ws.exists("$item_rel/${made.frame}")?
+        assert ws.read_text("$item_rel/notes.txt")? == "keep me"
+        assert ws.read_bytes(source_rel.clone())? == source_before
+
+        // The two outputs share the folder with the immutable rollback baseline.
+        let entries = ws.list_dir("$item_rel/edits/${fb.id}")?
+        assert entries.len() == 3
+        assert ws.read_bytes("$item_rel/edits/${fb.id}/before.mp4")? == source_before
+        // Regression: publishing happens under items/<id>/edits/<feedback>, never at the workspace
+        // root, so unrelated root files and paths stay untouched.
+        assert ws.read_text("edits/keep.txt")? == "root user file"
+        assert ws.list_dir("edits")?.len() == 1
+        assert !(ws.exists("edits/${fb.id}")?)
+        assert !(ws.exists("edits/${fb.id}/clip.mp4")?)
+        assert !(ws.exists("edits/${fb.id}/frame.png")?)
+
+        // The prompt points at the real item-relative material that was actually published.
+        let prompt = edit_prompt(ws, id.clone(), fb.id.clone())?
+        assert prompt.contains(ws.resolve("$item_rel/${made.clip}")?)
+        assert prompt.contains(ws.resolve("$item_rel/${made.frame}")?)
+        assert prompt.contains("Frame (the red box marks the area)")
+        assert !prompt.contains("${root}/edits/${fb.id}")
+
+        // Clip boundaries: 0.5s to 1.5s is about one second, blue at the start and green at the end.
+        let clip_abs = ws.resolve("$item_rel/${made.clip}")?
+        let dur = am_test_probe_duration(clip_abs.clone())
+        assert dur >= 0.85 && dur <= 1.15
+        let raw_clip = ws.resolve("scratch/clip.rgb")?
+        assert am_test_decode_rgb(clip_abs, raw_clip)
+        let clip_bytes = ws.read_bytes("scratch/clip.rgb")?
+        let frame_size = 160 * 120 * 3
+        let frame_count = clip_bytes.len() / frame_size
+        assert frame_count >= 20 && frame_count <= 30
+        let first = am_test_pixel(clip_bytes.clone(), 160, 80, 60)
+        assert am_test_is_blue(first.0, first.1, first.2)
+        let last_off = (frame_count - 1) * frame_size
+        let last_px = (
+            clip_bytes[last_off + (60 * 160 + 80) * 3],
+            clip_bytes[last_off + (60 * 160 + 80) * 3 + 1],
+            clip_bytes[last_off + (60 * 160 + 80) * 3 + 2],
+        )
+        assert am_test_is_green(last_px.0, last_px.1, last_px.2)
+
+        // Frame: taken at region.at (1.2s, green), with the red box drawn on the saved region.
+        let frame_abs = ws.resolve("$item_rel/${made.frame}")?
+        let raw_frame = ws.resolve("scratch/frame.rgb")?
+        assert am_test_decode_rgb(frame_abs, raw_frame)
+        let frame_bytes = ws.read_bytes("scratch/frame.rgb")?
+        assert frame_bytes.len() == frame_size
+        let border = am_test_pixel(frame_bytes.clone(), 160, 80, 34)
+        assert am_test_is_red(border.0, border.1, border.2)
+        let center = am_test_pixel(frame_bytes.clone(), 160, 80, 60)
+        assert am_test_is_green(center.0, center.1, center.2)
+        let outside = am_test_pixel(frame_bytes.clone(), 160, 10, 10)
+        assert am_test_is_green(outside.0, outside.1, outside.2)
+
+        // Running again refreshes the same two material files and leaves user files alone.
+        let again = prepare_edit_material(ws, id.clone(), fb.id.clone())?
+        assert again.warnings.is_empty()
+        assert again.clip == made.clip && again.frame == made.frame
+        assert ws.read_bytes(source_rel.clone())? == source_before
+        assert ws.read_text("$item_rel/notes.txt")? == "keep me"
+        assert ws.list_dir("$item_rel/edits/${fb.id}")?.len() == 3
+        assert ws.read_bytes("$item_rel/edits/${fb.id}/before.mp4")? == source_before
+        assert ws.read_text("edits/keep.txt")? == "root user file"
+        assert ws.list_dir("edits")?.len() == 1
+    }
+}
+
+test "prepare_edit_material makes a three second point clip and a marked image frame" {
+    provide { std.sys.Host } {
+        if !(am_test_ffmpeg_ready()) {
+            return
+        }
+        let t = std.test.TempDir.with_prefix("cutfac-material-point-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Material", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Point Item", "", "Hook", "")?
+        let item_rel = "items/$id"
+        ws.mkdir("scratch")?
+        assert am_test_make_video(ws.resolve("$item_rel/source.mp4")?)
+
+        // A single timecode becomes a 3 second clip and its frame, with no box.
+        let fb = am_test_request(ws, id.clone(), "source.mp4", 1.2, -1.0, .None)?
+        let made = prepare_edit_material(ws, id.clone(), fb.id.clone())?
+        assert made.warnings.is_empty()
+        assert made.clip == "edits/${fb.id}/clip.mp4"
+        assert made.frame == "edits/${fb.id}/frame.png"
+        let clip_abs = ws.resolve("$item_rel/${made.clip}")?
+        let dur = am_test_probe_duration(clip_abs.clone())
+        assert dur >= 2.85 && dur <= 3.15
+        let raw_clip = ws.resolve("scratch/point.rgb")?
+        assert am_test_decode_rgb(clip_abs, raw_clip)
+        let clip_bytes = ws.read_bytes("scratch/point.rgb")?
+        let frame_size = 160 * 120 * 3
+        let frame_count = clip_bytes.len() / frame_size
+        assert frame_count >= 70 && frame_count <= 80
+        let first = am_test_pixel(clip_bytes.clone(), 160, 80, 60)
+        assert am_test_is_green(first.0, first.1, first.2)
+        let later_off = 25 * frame_size + (60 * 160 + 80) * 3
+        let later = (clip_bytes[later_off], clip_bytes[later_off + 1], clip_bytes[later_off + 2])
+        assert am_test_is_red(later.0, later.1, later.2)
+
+        let raw_frame = ws.resolve("scratch/point-frame.rgb")?
+        assert am_test_decode_rgb(ws.resolve("$item_rel/${made.frame}")?, raw_frame)
+        let frame_bytes = ws.read_bytes("scratch/point-frame.rgb")?
+        assert frame_bytes.len() == frame_size
+        let center = am_test_pixel(frame_bytes.clone(), 160, 80, 60)
+        assert am_test_is_green(center.0, center.1, center.2)
+        let corner = am_test_pixel(frame_bytes.clone(), 160, 10, 10)
+        assert am_test_is_green(corner.0, corner.1, corner.2)
+
+        // An image gets a marked frame and no clip.
+        assert am_test_make_image(ws.resolve("$item_rel/cover.png")?, "blue")
+        let img_reg = Region { x: 0.25, y: 0.25, w: 0.5, h: 0.5, at: 0.0 }
+        let img_fb = am_test_request(ws, id.clone(), "cover.png", -1.0, -1.0, .Some(img_reg))?
+        let img_made = prepare_edit_material(ws, id.clone(), img_fb.id.clone())?
+        assert img_made.warnings.is_empty()
+        assert img_made.clip.is_empty()
+        assert img_made.frame == "edits/${img_fb.id}/frame.png"
+        assert ws.exists("$item_rel/${img_made.frame}")?
+        assert !(ws.exists("$item_rel/edits/${img_fb.id}/clip.mp4")?)
+        let raw_img = ws.resolve("scratch/image-frame.rgb")?
+        assert am_test_decode_rgb(ws.resolve("$item_rel/${img_made.frame}")?, raw_img)
+        let img_bytes = ws.read_bytes("scratch/image-frame.rgb")?
+        assert img_bytes.len() == frame_size
+        let img_border = am_test_pixel(img_bytes.clone(), 160, 80, 34)
+        assert am_test_is_red(img_border.0, img_border.1, img_border.2)
+        let img_out = am_test_pixel(img_bytes.clone(), 160, 10, 10)
+        assert am_test_is_blue(img_out.0, img_out.1, img_out.2)
+    }
+}
+
+test "prepare_edit_material warns for unsupported, missing and unsafe media and rejects bad ids" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Material", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Warn Item", "", "Hook", "")?
+            let item_rel = "items/$id"
+            ws.write_text("$item_rel/voice.mp3", "not media")?
+
+            // New feedback rejects audio, but existing hand-written requests still load.
+            ws.write_text("$item_rel/item.yaml", "title: Warn\nfeedback:\n  - id: fb-audio\n    at: \"1\"\n    body: Check\n    media: voice.mp3\n    timecode: 0.5\n")?
+            let made_audio = prepare_edit_material(ws, id.clone(), "fb-audio")?
+            assert made_audio.clip.is_empty() && made_audio.frame.is_empty()
+            assert made_audio.warnings.len() == 1
+            assert made_audio.warnings[0].contains("voice.mp3")
+            assert made_audio.warnings[0].contains("not a supported")
+
+            // Missing file.
+            let gone = am_test_request(ws, id.clone(), "gone.mp4", 0.5, 1.5, .None)?
+            let made_gone = prepare_edit_material(ws, id.clone(), gone.id.clone())?
+            assert made_gone.clip.is_empty() && made_gone.frame.is_empty()
+            assert made_gone.warnings.len() == 1
+            assert made_gone.warnings[0].contains("gone.mp4")
+
+            // No media on the request.
+            let none_fb = am_test_request(ws, id.clone(), "", -1.0, -1.0, .None)?
+            let made_none = prepare_edit_material(ws, id.clone(), none_fb.id.clone())?
+            assert made_none.clip.is_empty() && made_none.frame.is_empty()
+            assert made_none.warnings.len() == 1
+            assert made_none.warnings[0].contains("no media")
+
+            // URL and traversal media in a hand-edited item.yaml never reach a file or process.
+            let raw_yaml = "title: \"Unsafe Media\"\nstatus: \"drafting\"\nfeedback:\n  - id: fb-url\n    at: \"2026-01-01T00:00:00Z\"\n    body: \"Remote\"\n    status: \"open\"\n    media: \"https://example.com/a.mp4\"\n    timecode: 0.5\n  - id: fb-up\n    at: \"2026-01-01T00:00:00Z\"\n    body: \"Escape\"\n    status: \"open\"\n    media: \"../outside.mp4\"\n    timecode: 0.5\n"
+            ws.write_text("$item_rel/item.yaml", raw_yaml)?
+            let made_url = prepare_edit_material(ws, id.clone(), "fb-url")?
+            assert made_url.clip.is_empty() && made_url.frame.is_empty()
+            assert made_url.warnings.len() == 1
+            assert made_url.warnings[0].contains("not a safe item-relative path")
+            let made_up = prepare_edit_material(ws, id.clone(), "fb-up")?
+            assert made_up.clip.is_empty() && made_up.frame.is_empty()
+            assert made_up.warnings.len() == 1
+            assert made_up.warnings[0].contains("not a safe item-relative path")
+            assert !(ws.exists("$item_rel/edits")?)
+
+            // Missing feedback and unsafe ids fail as WorkspaceError.
+            let missing = try {
+                let _ = prepare_edit_material(ws, id.clone(), "fb-absent")?
+                false
+            } catch {
+                WorkspaceError.NotFound { .. } => true
+                WorkspaceError.PathEscape { .. } |
+                WorkspaceError.InvalidConfig { .. } |
+                WorkspaceError.Io { .. } => false
+            }
+            assert missing
+            let bad_id = try {
+                let _ = prepare_edit_material(ws, id.clone(), "../escape")?
+                false
+            } catch {
+                WorkspaceError.PathEscape { .. } => true
+                WorkspaceError.NotFound { .. } |
+                WorkspaceError.InvalidConfig { .. } |
+                WorkspaceError.Io { .. } => false
+            }
+            assert bad_id
+            let slash_id = try {
+                let _ = prepare_edit_material(ws, id.clone(), "fb/child")?
+                false
+            } catch {
+                WorkspaceError.PathEscape { .. } => true
+                WorkspaceError.NotFound { .. } |
+                WorkspaceError.InvalidConfig { .. } |
+                WorkspaceError.Io { .. } => false
+            }
+            assert slash_id
+            let ghost_item = try {
+                let _ = prepare_edit_material(ws, "ghost-item", "fb-1")?
+                false
+            } catch {
+                WorkspaceError.NotFound { .. } => true
+                WorkspaceError.PathEscape { .. } |
+                WorkspaceError.InvalidConfig { .. } |
+                WorkspaceError.Io { .. } => false
+            }
+            assert ghost_item
+        }
+    }
+}
+
+test "prepare_edit_material refuses symlinked input and output paths without clobbering files" {
+    provide { std.sys.Host } {
+        if !(am_test_ffmpeg_ready()) {
+            return
+        }
+        let t = std.test.TempDir.with_prefix("cutfac-material-links-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let root = std.path.join(base, "studio")
+        let _ = init_workspace(root, "Material", "claude")?
+        let ws = open_workspace(root)?
+
+        let (id, _) = create_item(ws, "Links Item", "", "Hook", "")?
+        let item_rel = "items/$id"
+        assert am_test_make_video(ws.resolve("$item_rel/source.mp4")?)
+        let source_before = ws.read_bytes("$item_rel/source.mp4")?
+        let outside_abs = std.path.join(base, "outside.mp4")
+        std.sys.Fs.write(outside_abs.clone(), source_before.clone())?
+        let outside_before = std.sys.Fs.read(outside_abs.clone())?
+
+        // A symlinked media file is refused as input and never reaches ffmpeg.
+        let fb_link = am_test_request(ws, id.clone(), "link.mp4", 0.5, 1.5, .None)?
+        let link_abs = ws.resolve("$item_rel/link.mp4")?
+        let ln_args: Vec<str> = ["-s", outside_abs.clone(), link_abs]
+        assert am_test_tool("ln", ln_args)
+        let made_link = prepare_edit_material(ws, id.clone(), fb_link.id.clone())?
+        assert made_link.clip.is_empty() && made_link.frame.is_empty()
+        assert made_link.warnings.len() == 1
+        assert made_link.warnings[0].contains("link.mp4")
+        assert std.sys.Fs.read(outside_abs.clone())? == outside_before
+        assert !(ws.exists("$item_rel/edits/${fb_link.id}/clip.mp4")?)
+        assert !(ws.exists("$item_rel/edits/${fb_link.id}/frame.png")?)
+
+        // A symlinked output name is left exactly as it is (never followed), the other output is made.
+        let fb = am_test_request(ws, id.clone(), "source.mp4", 0.5, 1.5, .None)?
+        let edit_ws_rel = "$item_rel/edits/${fb.id}"
+        ws.mkdir(edit_ws_rel.clone())?
+        let clip_link = ws.resolve("$edit_ws_rel/clip.mp4")?
+        let ln_args2: Vec<str> = ["-s", ws.resolve("$item_rel/source.mp4")?, clip_link.clone()]
+        assert am_test_tool("ln", ln_args2)
+        let made = prepare_edit_material(ws, id.clone(), fb.id.clone())?
+        assert made.clip.is_empty()
+        assert made.frame == "edits/${fb.id}/frame.png"
+        assert made.warnings.len() == 1
+        assert made.warnings[0].starts_with("clip: ")
+        assert made.warnings[0].contains("symbolic link")
+        assert made.warnings[0].contains("edits/${fb.id}/clip.mp4")
+        assert ws.exists("$item_rel/${made.frame}")?
+        assert ws.read_bytes("$item_rel/source.mp4")? == source_before
+        let clip_st = std.sys.Fs.lstat(clip_link)?
+        assert clip_st.kind == .Symlink
+
+        // A symlinked edits folder is refused outright; nothing is written into the outside folder.
+        let (id2, _) = create_item(ws, "Escape Item", "", "Hook", "")?
+        let item2 = "items/$id2"
+        let fb2 = am_test_request(ws, id2.clone(), "source.mp4", 0.0, 1.0, .None)?
+        assert am_test_make_video(ws.resolve("$item2/source.mp4")?)
+        let escape_abs = std.path.join(base, "escape")
+        std.sys.Fs.make_dir_all(escape_abs.clone())?
+        let ln_args3: Vec<str> = ["-s", escape_abs.clone(), ws.resolve("$item2/edits")?]
+        assert am_test_tool("ln", ln_args3)
+        let escaped = try {
+            let _ = prepare_edit_material(ws, id2.clone(), fb2.id.clone())?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert escaped
+        let outside_entries = std.sys.Fs.list(escape_abs.clone())?
+        assert outside_entries.is_empty()
+        assert ws.read_bytes("$item2/source.mp4")?.len() > 0
+    }
+}
+
+test "prepare_edit_material turns ffmpeg failure on bad bytes into warnings without stray files" {
+    provide { std.sys.Host } {
+        if !(am_test_ffmpeg_ready()) {
+            return
+        }
+        let t = std.test.TempDir.with_prefix("cutfac-material-bad-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Material", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Bad Media", "", "Hook", "")?
+        let item_rel = "items/$id"
+        ws.write_text("$item_rel/broken.mp4", "not really a video")?
+        let fb = am_test_request(ws, id.clone(), "broken.mp4", 0.0, 1.0, .None)?
+        let made = prepare_edit_material(ws, id.clone(), fb.id.clone())?
+        assert made.clip.is_empty() && made.frame.is_empty()
+        assert made.warnings.len() == 2
+        assert made.warnings[0].starts_with("clip: ")
+        assert made.warnings[1].starts_with("frame: ")
+        assert ws.read_text("$item_rel/broken.mp4")? == "not really a video"
+        assert ws.list_dir("$item_rel/edits/${fb.id}")?.len() == 1
+        assert ws.read_text("$item_rel/edits/${fb.id}/before.mp4")? == "not really a video"
+    }
+}
+
+test "prepare_edit_material never lets an output overwrite request media that aliases it" {
+    provide { std.sys.Host } {
+        if !(am_test_ffmpeg_ready()) {
+            return
+        }
+        let t = std.test.TempDir.with_prefix("cutfac-material-alias-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Material", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Alias Item", "", "Hook", "")?
+        let item_rel = "items/$id"
+
+        // Hand-edited request whose media file lives exactly at the clip output name.
+        ws.mkdir("$item_rel/edits/fb-alias")?
+        assert am_test_make_video(ws.resolve("$item_rel/edits/fb-alias/clip.mp4")?)
+        let before = ws.read_bytes("$item_rel/edits/fb-alias/clip.mp4")?
+        let raw_yaml = "title: \"Alias Item\"\nstatus: \"drafting\"\nfeedback:\n  - id: fb-alias\n    at: \"2026-01-01T00:00:00Z\"\n    body: \"Self\"\n    status: \"open\"\n    media: \"edits/fb-alias/clip.mp4\"\n    timecode: 0.5\n    end: 1.5\n"
+        ws.write_text("$item_rel/item.yaml", raw_yaml)?
+        let made = prepare_edit_material(ws, id.clone(), "fb-alias")?
+        assert made.clip.is_empty()
+        assert made.frame == "edits/fb-alias/frame.png"
+        assert made.warnings.len() == 1
+        assert made.warnings[0].starts_with("clip: ")
+        assert made.warnings[0].contains("request's media")
+        assert ws.read_bytes("$item_rel/edits/fb-alias/clip.mp4")? == before
+        assert ws.exists("$item_rel/${made.frame}")?
+
+        // A hard link at the output name to the source media is refused the same way.
+        let (id2, _) = create_item(ws, "Hardlink Item", "", "Hook", "")?
+        let item2 = "items/$id2"
+        assert am_test_make_video(ws.resolve("$item2/source.mp4")?)
+        let source_bytes = ws.read_bytes("$item2/source.mp4")?
+        let fb2 = am_test_request(ws, id2.clone(), "source.mp4", 0.5, 1.5, .None)?
+        let edit2 = "$item2/edits/${fb2.id}"
+        ws.mkdir(edit2.clone())?
+        let ln_args: Vec<str> = [ws.resolve("$item2/source.mp4")?, ws.resolve("$edit2/clip.mp4")?]
+        assert am_test_tool("ln", ln_args)
+        let made2 = prepare_edit_material(ws, id2.clone(), fb2.id.clone())?
+        assert made2.clip.is_empty()
+        assert made2.frame == "edits/${fb2.id}/frame.png"
+        assert made2.warnings.len() == 1
+        assert made2.warnings[0].starts_with("clip: ")
+        assert made2.warnings[0].contains("linked")
+        assert ws.read_bytes("$item2/source.mp4")? == source_bytes
+    }
+}

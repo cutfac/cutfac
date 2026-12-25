@@ -1,0 +1,200 @@
+namespace cutfac.server
+
+/// HTML maxlength counts UTF-16 code units, not UTF-8 bytes.
+priv fn chatx_too_long(s: str, max: u64) -> bool {
+    if s.len() <= max { return false }
+    let units: u64 = 0
+    for cp in s.chars() {
+        units += if cp > 0xffff { 2 } else { 1 }
+        if units > max { return true }
+    }
+    false
+}
+
+/// Form submission normalizes textarea line breaks to CRLF. Keep workspace
+/// drafts and requests comparable to their original multi-line text.
+priv fn chatx_textarea_value(p: Vec<(str, str)>, field: str) -> str {
+    std.text.replace(web_get(p, field), "\r\n", "\n")
+}
+
+/// Item ids may be nested (`template/slug`); core.item_dir is the authority for validity and
+/// containment. Individual file names are still checked with chatx_segment_ok below.
+priv fn chatx_item_ok(ws: cutfac.core.Workspace, id: str) -> bool {
+    if id.is_empty() { return false }
+    let dir = try cutfac.core.item_dir(ws, id)
+    dir.is_ok()
+}
+
+/// An item-relative file path with no traversal or separators other than `/`.
+priv fn chatx_item_rel_ok(path: str) -> bool {
+    if path.is_empty() || path.len() > 300 { return false }
+    if path.starts_with("/") || path.contains("\\") { return false }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 { return false }
+        i += 1
+    }
+    let parts = path.split("/")
+    let k: u64 = 0
+    while k < parts.len() {
+        let seg = parts[k].clone()
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+        k += 1
+    }
+    true
+}
+
+/// A single safe path segment or file name: no separators, controls, dot-leads or dot-dot.
+priv fn chatx_segment_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 200 { return false }
+    if s.starts_with(".") || s.contains("..") { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 || b == 47 || b == 92 { return false }
+        i += 1
+    }
+    true
+}
+
+/// An opaque token from the workspace (feedback, run, request ids).
+priv fn chatx_token_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 160 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 || b == 34 || b == 38 || b == 39 || b == 47 || b == 60 || b == 62 || b == 92 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn chatx_hex64_ok(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn chatx_vec_has(v: Vec<str>, value: str) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == value { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn chatx_parse_f64(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(t)
+    parsed
+}
+
+priv fn chatx_parse_u64(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(t)
+    parsed
+}
+
+priv fn chatx_clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = cutfac.core.truncate_bytes(s, max)
+    "$cut…"
+}
+
+/// GET query time in seconds, if present and plausible.
+priv fn chatx_query_time(p: Vec<(str, str)>, key: str) -> Option<f64> {
+    let raw = web_get(p, key).trim().clone()
+    if raw.is_empty() { return .None }
+    let .Some(v) = chatx_parse_f64(raw) else { return .None }
+    if !(v >= 0.0 && v <= 86400.0) { return .None }
+    .Some(v)
+}
+
+priv fn chatx_time_value(opt: Option<f64>) -> str {
+    match opt {
+        .Some(v) => "${v}"
+        .None => ""
+    }
+}
+
+priv fn chatx_view_url(id: str, ko: bool, media: str, tc: Option<f64>, end: Option<f64>) -> str {
+    let base = web_url("/item", id, ko)
+    let url = "$base&tab=chat"
+    if !media.is_empty() {
+        let enc = web_u(media)
+        url = "$url&media=$enc"
+    }
+    if tc is .Some(t) {
+        let enc = web_u("${t}")
+        url = "$url&timecode=$enc"
+    }
+    if end is .Some(e) {
+        let enc = web_u("${e}")
+        url = "$url&end=$enc"
+    }
+    url
+}
+
+/// The selected media for the composer: `primary` (editor selection), else the query
+/// `media`, but only when it is a real direct child media file of the item.
+priv fn chatx_pick_media(primary: str, secondary: str, all: Vec<str>) -> str {
+    let candidate = if !primary.is_empty() { primary.clone() } else { secondary.trim().clone() }
+    if candidate.is_empty() { return "" }
+    if !chatx_vec_has(all, candidate) { return "" }
+    candidate
+}
+
+/// 0: revision present and matches the actual rendered document; 1: missing/blank; 2: stale.
+/// The expected value always comes from the ItemDoc passed to the view or handler (its raw_yaml).
+priv fn chatx_check_revision(doc: cutfac.core.ItemDoc, p: Vec<(str, str)>) -> u64 {
+    let rev = web_get(p, "revision")
+    if !chatx_hex64_ok(rev) { return 1 }
+    let current = cutfac.core.text_revision(doc.raw_yaml)
+    if rev != current { return 2 }
+    0
+}
+
+/// Add a length-prefixed field to a key seed so field boundaries cannot collide.
+priv fn chatx_seed_add(seed: str, tag: str, value: str) -> str {
+    "$seed|$tag:${value.len()}:$value"
+}
+
+/// Bounded 76-byte idempotency key for a browser form submission.
+priv fn chatx_form_key(prefix: str, seed: str) -> str {
+    let digest = cutfac.core.text_revision(seed)
+    "$prefix$digest"
+}
+
+/// Map a core failure to a truthful status without exposing its raw message.
+priv fn chatx_workspace_error(ko: bool, err: cutfac.core.WorkspaceError, en: str, kr: str) -> HttpReply {
+    match err {
+        .InvalidConfig { message } => {
+            if message.starts_with("STALE_REVISION") {
+                web_error(ko, 409, "This item changed since you loaded it. Reload and try again.", "항목이 변경되었습니다. 새로고침한 뒤 다시 시도하세요.")
+            } else {
+                web_error(ko, 409, en, kr)
+            }
+        }
+        .NotFound { .. } => web_error(ko, 404, "This item or request was no longer found.", "이 항목 또는 요청을 더 이상 찾을 수 없습니다."),
+        .PathEscape { .. } => web_error(ko, 400, "That path is not allowed.", "허용되지 않는 경로입니다."),
+        .Io { .. } => web_error(ko, 409, en, kr),
+    }
+}
+
+/// Redirect back to the item chat, retaining a still-valid selected media.
+priv fn chatx_redirect(ws: cutfac.core.Workspace, id: str, ko: bool, p: Vec<(str, str)>) -> HttpReply needs { std.sys.Fs } {
+    let media = web_get(p, "media")
+    let keep = if media.is_empty() { "" } else { chatx_pick_media(media, "", web_media(ws, id)) }
+    web_redirect(chatx_view_url(id, ko, keep, .None, .None))
+}

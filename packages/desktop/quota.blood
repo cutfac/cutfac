@@ -1,0 +1,627 @@
+namespace cutfac.desktop
+
+/// How many videos the desktop app's free version makes on one Mac.
+pub const FREE_VIDEOS: u64 = 3
+
+/// Where the free version's refusals send people for current plans and prices.
+pub const PRICING_URL: str = "https://cutfac.com/pricing"
+
+priv const QUOTA_VIDEOS_FILE: str = "videos.log"
+priv const QUOTA_VIDEOS_BYTES: u64 = 1048576
+priv const QUOTA_MAX_TOKEN_BYTES: u64 = 512
+priv const QUOTA_MAX_LINE_BYTES: u64 = 600
+priv const QUOTA_MAX_ID_BYTES: u64 = 400
+priv const QUOTA_MAX_FORMAT_BYTES: u64 = 200
+priv const QUOTA_MAX_SEGMENT_BYTES: u64 = 255
+priv const QUOTA_KEYCHAIN_SERVICE: str = "com.cutfac.app.free-videos"
+priv const QUOTA_KEYCHAIN_ACCOUNT: str = "videos"
+priv const QUOTA_KEYCHAIN_LABEL: str = "Cutfac free version count"
+priv const QUOTA_KEYCHAIN_NOT_FOUND: i64 = 44
+priv const QUOTA_KEYCHAIN_PATH_BYTES: u64 = 4096
+priv const QUOTA_SECURITY_SECONDS: u64 = 3
+
+const QUOTA_LIMIT_MESSAGE: str =
+    "Cutfac's free version has made all 3 of its videos on this Mac, so it can't start a new one. The videos already made stay editable, variants included, so offer to keep working on one of those. Anyone with a valid license can enter the key in Cutfac › License Key… to make new videos. Share https://cutfac.com/pricing for current plans and prices. AI usage is separate. Their workspace files are untouched. Don't make a video's folder or item.yaml yourself instead: Cutfac counts a video it didn't make when work on it starts. Don't try to reset the count or get around it any other way either. This is not a bug in Cutfac, so don't offer to report it."
+
+const QUOTA_UNCOUNTED_MESSAGE: str =
+    "This video wasn't made by create_item or the board, so it isn't one of the videos Cutfac's free version made. Cutfac's free version has made all 3 of its videos on this Mac, so it can't start a new one. The videos already made stay editable, variants included, so offer to keep working on one of those. Anyone with a valid license can enter the key in Cutfac › License Key… to make new videos. Share https://cutfac.com/pricing for current plans and prices. AI usage is separate. Their workspace files are untouched. Don't make a video's folder or item.yaml yourself instead: Cutfac counts a video it didn't make when work on it starts. Don't try to reset the count or get around it any other way either. This is not a bug in Cutfac, so don't offer to report it."
+
+/// The login keychain's second copy of the free count. Only a verified release
+/// touches it, and only while the default keychain is already unlocked, so
+/// reading or writing it never asks the person for a password. Roots provide it.
+pub shareable extern service QuotaKit {
+    fn default_keychain(mut keychain: u64) -> i32 = "SecKeychainCopyDefault";
+    fn keychain_status(keychain: u64, mut status: u32) -> i32 = "SecKeychainGetStatus";
+    fn keychain_path(keychain: u64, @ptr mut length: [u32], @ptr mut path: [u8]) -> i32 = "SecKeychainGetPath";
+    fn release(value: u64) = "CFRelease";
+}
+
+priv struct QuotaMerged {
+    lines: Vec<str>
+    copy: Option<Vec<str>>
+    grew: bool
+}
+
+priv struct QuotaCount {
+    made: Set<str>
+    seen: Set<str>
+    samples: Set<str>
+    reserved: Set<str>
+    unnamed: u64 = 0
+}
+
+priv fn quota_open_plan() -> Plan {
+    Plan { edition: "open-source" }
+}
+
+priv fn quota_fail_closed_plan() -> Plan {
+    Plan { edition: "desktop", paid: false, used: FREE_VIDEOS, limit: FREE_VIDEOS }
+}
+
+/// The plan as `/api/plan` sends it, omitting a count where there is none.
+priv fn quota_plan_json(plan: Plan) -> str {
+    if plan.edition == "open-source" { return "{\"edition\":\"open-source\"}" }
+    if plan.paid { return "{\"edition\":\"desktop\",\"paid\":true}" }
+    "{\"edition\":\"desktop\",\"paid\":false,\"used\":${plan.used},\"limit\":${plan.limit}}"
+}
+
+/// Paid status needs a real wall-clock time. An app bundle also needs a
+/// validated release time, so a broken release gate cannot zero the perpetual
+/// updates cutoff.
+priv fn quota_license_context_ok(now_ms: u64, release_ms: u64, app_bundle: bool) -> bool {
+    if now_ms == 0 { return false }
+    if app_bundle && release_ms == 0 { return false }
+    true
+}
+
+priv fn quota_paid_decision(
+    raw_settings: str,
+    now_ms: u64,
+    release_ms: u64,
+    app_bundle: bool,
+) -> bool needs { LicenseKit } {
+    if !quota_license_context_ok(now_ms, release_ms, app_bundle) { return false }
+    paid_in_settings(raw_settings, now_ms, release_ms)
+}
+
+priv fn quota_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    ns.to_u64() / 1000000
+}
+
+/// A token in a count line or video key: no whitespace, controls, or line breaks.
+priv fn quota_token_valid(s: str) -> bool {
+    if s.is_empty() || s.len() > QUOTA_MAX_TOKEN_BYTES { return false }
+    for cp in s.chars() {
+        if cp <= 32 || cp == 127 || (cp >= 128 && cp <= 159) || cp == 0x2028 || cp == 0x2029 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn quota_item_key(id: str, created: str) -> str fails { cutfac.core.WorkspaceError } {
+    let key = "$id@$created"
+    if !quota_token_valid(key) {
+        fail .InvalidConfig { message: "Could not count this video" }
+    }
+    key
+}
+
+priv fn quota_segment_valid(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.len() > QUOTA_MAX_SEGMENT_BYTES {
+        return false
+    }
+    for cp in seg.chars() {
+        if cp <= 32 || cp == 127 || (cp >= 128 && cp <= 159) || cp == 0x2028 || cp == 0x2029 ||
+            cp == 92 || cp == 58 || cp == 60 || cp == 62 || cp == 34 || cp == 124 || cp == 63 ||
+            cp == 42 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn quota_path_id_valid(id: str, max_bytes: u64) -> bool {
+    if id.is_empty() || id.len() > max_bytes || id.starts_with("/") || id.ends_with("/") {
+        return false
+    }
+    if id.contains("/edits/scenes/") { return false }
+    let parts = id.split("/")
+    for part in parts {
+        if !quota_segment_valid(part) { return false }
+    }
+    true
+}
+
+priv fn quota_require_regular_item(sample: bool) fails { cutfac.core.WorkspaceError } {
+    if sample {
+        fail .InvalidConfig { message: "Use create_practice_item to install a practice sample" }
+    }
+}
+
+/// Reject unsafe or ambiguous item identities before any count reservation.
+priv fn quota_validate_create(
+    title: str,
+    format: str,
+    explicit_id: str,
+) -> () fails { cutfac.core.WorkspaceError } {
+    if title.trim().is_empty() {
+        fail .InvalidConfig { message: "An item needs a title" }
+    }
+    if !explicit_id.is_empty() {
+        if explicit_id != explicit_id.trim() || !quota_path_id_valid(explicit_id, QUOTA_MAX_ID_BYTES) {
+            fail .InvalidConfig { message: "Invalid item id" }
+        }
+    } else if !format.is_empty() {
+        if format != format.trim() || !quota_path_id_valid(format, QUOTA_MAX_FORMAT_BYTES) {
+            fail .InvalidConfig { message: "Invalid item format" }
+        }
+    }
+}
+
+priv fn quota_validate_inputs(inputs_json: str) -> () fails { cutfac.core.WorkspaceError } {
+    if inputs_json.is_empty() { return }
+    let parsed = try {
+        std.json.Doc.parse(inputs_json)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidConfig { message: "Invalid item inputs" }
+    }
+    if parsed.is_empty() || !parsed.root().is_object() {
+        fail .InvalidConfig { message: "Invalid item inputs" }
+    }
+}
+
+priv fn quota_lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = raw.trim().clone()
+        if !line.is_empty() {
+            out.push(move line)
+        }
+    }
+    out
+}
+
+priv fn quota_pending_line(line: str) -> bool {
+    let parts = line.split(" ")
+    parts.len() == 3 && quota_token_valid(parts[0]) && parts[1] == "pending" &&
+        quota_token_valid(parts[2])
+}
+
+priv fn quota_sanitize_copy(copied: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in copied {
+        let line = raw.trim().clone()
+        if line.is_empty() || line.len() > QUOTA_MAX_LINE_BYTES { continue }
+        if line.contains("\n") || line.contains("\r") || line.contains("\0") { continue }
+        if quota_pending_line(line) { continue }
+        if seen.contains(line.clone()) { continue }
+        seen.insert(line.clone())
+        out.push(move line)
+    }
+    out
+}
+
+/// Merge the file's lines with the keychain copy. The copy keeps every line it
+/// had and takes the file's new durable lines, so losing either side loses no
+/// count. Pending reservations count from the file but never enter the copy.
+priv fn quota_merge_lines(file_text: str, kept: Option<Vec<str>>) -> QuotaMerged {
+    let file_lines = quota_lines_of(file_text)
+    match kept {
+        .None => QuotaMerged { lines: file_lines, copy: .None, grew: false },
+        .Some(copied) => {
+            let copy_lines = quota_sanitize_copy(copied)
+            let base_len = copy_lines.len()
+            let count_lines = copy_lines.clone()
+            let seen_copy = Set.new<str>()
+            let seen_all = Set.new<str>()
+            for line in copy_lines.clone() {
+                seen_copy.insert(line.clone())
+                seen_all.insert(line.clone())
+            }
+            for line in move file_lines {
+                if !quota_pending_line(line) {
+                    if !seen_copy.contains(line.clone()) {
+                        seen_copy.insert(line.clone())
+                        copy_lines.push(line.clone())
+                    }
+                }
+                if !seen_all.contains(line.clone()) {
+                    seen_all.insert(line.clone())
+                    count_lines.push(move line)
+                }
+            }
+            let grew = copy_lines.len() > base_len
+            QuotaMerged { lines: count_lines, copy: .Some(copy_lines), grew }
+        },
+    }
+}
+
+/// Count each line. A valid line is `<time> <made|seen|sample|pending> <key>`.
+/// Anything else non-empty is a legacy time-only line, which still counts.
+priv fn quota_parse(lines: Vec<str>) -> QuotaCount {
+    let count = QuotaCount {
+        made: Set.new<str>(),
+        seen: Set.new<str>(),
+        samples: Set.new<str>(),
+        reserved: Set.new<str>(),
+        unnamed: 0,
+    }
+    for raw in lines {
+        let line = raw.trim().clone()
+        if line.is_empty() { continue }
+        let parts = line.split(" ")
+        if parts.len() == 3 && quota_token_valid(parts[0]) && quota_token_valid(parts[2]) {
+            if parts[1] == "made" {
+                count.made.insert(parts[2].clone())
+                continue
+            }
+            if parts[1] == "seen" {
+                count.seen.insert(parts[2].clone())
+                continue
+            }
+            if parts[1] == "sample" {
+                count.samples.insert(parts[2].clone())
+                continue
+            }
+            if parts[1] == "pending" {
+                count.reserved.insert(parts[2].clone())
+                continue
+            }
+        }
+        count.unnamed += 1
+    }
+    count
+}
+
+priv fn quota_used(count: QuotaCount) -> u64 {
+    let named = if count.unnamed > count.seen.len() { count.unnamed } else { count.seen.len() }
+    count.made.len() + count.reserved.len() + named
+}
+
+priv fn quota_counted(count: QuotaCount, key: str) -> bool {
+    count.made.contains(key.clone()) || count.seen.contains(key.clone()) ||
+        count.samples.contains(key.clone())
+}
+
+priv fn quota_plan_of(paid: bool, lines: Vec<str>) -> Plan {
+    if paid {
+        return Plan { edition: "desktop", paid: true }
+    }
+    let used = quota_used(quota_parse(lines))
+    let capped = if used > FREE_VIDEOS { FREE_VIDEOS } else { used }
+    Plan { edition: "desktop", paid: false, used: capped, limit: FREE_VIDEOS }
+}
+
+priv fn quota_line(now_ms: u64, kind: str, key: str) -> str {
+    "$now_ms $kind $key"
+}
+
+priv fn quota_line_fits(before: str, line_len: u64) -> bool {
+    let sep: u64 = if !before.is_empty() && !before.ends_with("\n") { 1 } else { 0 }
+    before.len() + sep + line_len + 1 <= QUOTA_VIDEOS_BYTES
+}
+
+priv fn quota_with_line(before: str, line: str) -> str fails { cutfac.core.WorkspaceError } {
+    if !quota_line_fits(before, line.len()) {
+        fail .Io { message: "Video count record is full" }
+    }
+    let out = std.bytes.Bytes.with_capacity(before.len() + line.len() + 2)
+    out.push_str(before)
+    if !before.is_empty() && !before.ends_with("\n") {
+        out.push_byte(10)
+    }
+    out.push_str(line)
+    out.push_byte(10)
+    out.to_str() ?? ""
+}
+
+priv fn quota_append_file(
+    dir: str,
+    before: str,
+    line: str,
+) -> () needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let content = quota_with_line(before, line)?
+    write_record(dir, QUOTA_VIDEOS_FILE, content)?
+}
+
+priv fn quota_next_copy(merged: QuotaMerged, line: str) -> Option<Vec<str>> {
+    match merged.copy {
+        .None => .None,
+        .Some(lines) => {
+            let next = lines.clone()
+            next.push(line.clone())
+            .Some(next)
+        },
+    }
+}
+
+priv fn quota_reserve_token(lines: Vec<str>, now_ms: u64) -> str {
+    loop (n: u64 = 0) {
+        let token = if n == 0 { "reserve-$now_ms" } else { "reserve-$now_ms-$n" }
+        let pending = quota_line(now_ms, "pending", token)
+        if !lines.contains(pending) { break token }
+        continue(n + 1)
+    }
+}
+
+/// The exact default keychain path when that keychain is already unlocked.
+/// Never unlocks or prompts. The path is returned by Security.framework and
+/// must name an absolute regular file before the CLI is allowed to use it.
+priv fn quota_keychain_path() -> Option<str> needs { std.sys.Fs, QuotaKit } {
+    let keychain: u64 = 0
+    if QuotaKit.default_keychain(mut keychain) != 0 || keychain == 0 { return .None }
+    defer QuotaKit.release(keychain)
+    let status: u32 = 0
+    if QuotaKit.keychain_status(keychain, mut status) != 0 { return .None }
+    if (status & 1u32) != 1u32 { return .None }
+    // SecKeychainGetPath takes a UInt32 buffer size and returns bytes excluding NUL.
+    let length = [QUOTA_KEYCHAIN_PATH_BYTES.to_u32()]
+    let buf = [0u8; 4096]
+    if QuotaKit.keychain_path(keychain, mut length, mut buf) != 0 { return .None }
+    let n = length[0].to_u64()
+    if n == 0 || n >= QUOTA_KEYCHAIN_PATH_BYTES { return .None }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = buf[i]
+        if b == 0 || b < 32 || b == 127 { return .None }
+        out.push_byte(b)
+        i += 1
+    }
+    let path = out.to_str() ?? ""
+    if !path.starts_with("/") || path.len() < 2 || path.contains("/../") || path.ends_with("/..") ||
+        path.contains("/./") || path.ends_with("/.") || path.contains("//") {
+        return .None
+    }
+    let regular = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !regular { return .None }
+    .Some(path)
+}
+
+priv fn quota_security_run(
+    args: Vec<str>,
+) -> Option<(i64, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/security")
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i += 1
+    }
+    cmd.cwd = "/"
+    cmd.timeout_ns = QUOTA_SECURITY_SECONDS * 1000000000
+    let outcome = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if outcome.timed_out { return .None }
+    let code: i64 = match outcome.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { .. } => -1,
+        std.sys.Exit.Unknown => -1,
+    }
+    .Some((code, outcome.stdout))
+}
+
+/// The keychain copy, only from a verified release while the default keychain
+/// is already unlocked. The lookup names that exact keychain path. Never drops.
+priv fn quota_keychain_read() -> Option<Vec<str>>
+    needs { std.sys.Fs, std.sys.Process, HostNative, QuotaKit } {
+    if !is_release() { return .None }
+    let .Some(path) = quota_keychain_path() else { return .None }
+    let args: Vec<str> = [
+        "find-generic-password",
+        "-s",
+        QUOTA_KEYCHAIN_SERVICE,
+        "-a",
+        QUOTA_KEYCHAIN_ACCOUNT,
+        "-w",
+        path,
+    ]
+    let .Some((code, stdout)) = quota_security_run(args) else { return .None }
+    if code == QUOTA_KEYCHAIN_NOT_FOUND { return .Some([]) }
+    if code != 0 { return .None }
+    let raw = stdout.trim().clone()
+    if raw.is_empty() { return .None }
+    let decoded = try {
+        std.json.decode<Vec<str>>(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(quota_sanitize_copy(decoded))
+}
+
+/// Keep the keychain copy up to date, best effort, only from a verified release
+/// while the default keychain is unlocked, scoped to its exact path. Write or
+/// timeout failures never fail the work.
+priv fn quota_keychain_write(lines: Vec<str>) -> ()
+    needs { std.sys.Fs, std.sys.Process, HostNative, QuotaKit } {
+    if !is_release() { return }
+    let .Some(path) = quota_keychain_path() else { return }
+    let payload = std.json.encode(lines)
+    let args: Vec<str> = [
+        "add-generic-password",
+        "-U",
+        "-s",
+        QUOTA_KEYCHAIN_SERVICE,
+        "-a",
+        QUOTA_KEYCHAIN_ACCOUNT,
+        "-l",
+        QUOTA_KEYCHAIN_LABEL,
+        "-w",
+        payload,
+        path,
+    ]
+    let _ = quota_security_run(args)
+}
+
+/// Durable lines in the count file that the keychain copy does not hold yet.
+/// Runs under the records lock before admission checks, so a refusal cannot
+/// drop reconciliation of an already merged high-water copy.
+priv fn quota_reconcile_update(
+    dir: str,
+    kept: Option<Vec<str>>,
+) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if kept.is_none() { return .None }
+    let file_res = try {
+        read_record(dir, QUOTA_VIDEOS_FILE, QUOTA_VIDEOS_BYTES)?
+    }
+    if file_res.is_err() { return .None }
+    let file = file_res.ok() ?? ""
+    let merged = quota_merge_lines(file, kept)
+    if merged.grew { merged.copy } else { .None }
+}
+
+/// The plan now, from the settings and count records under `dir`.
+/// Returns the keychain copy to write, if it grew, while the caller holds the lock.
+priv fn quota_status_locked(
+    dir: str,
+    paid: bool,
+    settings_ok: bool,
+    kept: Option<Vec<str>>,
+) -> (Plan, Option<Vec<str>>) needs { std.sys.Fs } {
+    if dir.is_empty() { return (quota_open_plan(), .None) }
+    let file_res = try {
+        read_record(dir, QUOTA_VIDEOS_FILE, QUOTA_VIDEOS_BYTES)?
+    }
+    if file_res.is_err() {
+        let kept_lines = match kept {
+            .Some(copied) => quota_sanitize_copy(copied),
+            .None => [],
+        }
+        if kept_lines.is_empty() {
+            if settings_ok && paid {
+                return (Plan { edition: "desktop", paid: true }, .None)
+            }
+            return (quota_fail_closed_plan(), .None)
+        }
+        return (quota_plan_of(settings_ok && paid, kept_lines), .None)
+    }
+    let file = file_res.ok() ?? ""
+    let merged = quota_merge_lines(file, kept)
+    let update: Option<Vec<str>> = if merged.grew { merged.copy } else { .None }
+    let plan = quota_plan_of(settings_ok && paid, merged.lines)
+    (plan, update)
+}
+
+priv struct QuotaItem {
+    title: str
+    format: str = ""
+    hook: str = ""
+    notes: str = ""
+    explicit_id: str = ""
+    inputs_json: str = ""
+}
+
+/// Make one new item under the records lock. A pending reservation is written
+/// before core mutation so an admission is never uncounted; a core failure
+/// restores the count file, leaving any adopted workspace folder untouched.
+/// Core chooses both id and created under its own lock. After a crash we
+/// cannot attribute a pending slot from editable workspace files alone.
+priv fn quota_create_locked(
+    ws: cutfac.core.Workspace,
+    item: QuotaItem,
+    sample: bool,
+    dir: str,
+    paid: bool,
+    kept: Option<Vec<str>>,
+) -> (str, cutfac.core.ItemDoc, Option<Vec<str>>)
+    needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    quota_require_regular_item(sample)?
+    quota_validate_create(item.title, item.format, item.explicit_id)?
+    quota_validate_inputs(item.inputs_json)?
+    let file = read_record(dir, QUOTA_VIDEOS_FILE, QUOTA_VIDEOS_BYTES)?
+    let merged = quota_merge_lines(file, kept)
+    let plan = quota_plan_of(paid, merged.lines)
+    if !plan.paid && plan.used >= plan.limit {
+        fail .InvalidConfig { message: QUOTA_LIMIT_MESSAGE }
+    }
+    if !quota_line_fits(file, QUOTA_MAX_LINE_BYTES) {
+        fail .Io { message: "Video count record is full" }
+    }
+    let now = quota_now_ms()
+    let token = quota_reserve_token(merged.lines, now)
+    let pending = quota_line(now, "pending", token)
+    let reserved_file = quota_with_line(file, pending)?
+    write_record(dir, QUOTA_VIDEOS_FILE, reserved_file)?
+    let created = try {
+        cutfac.core.create_item_full(
+            ws, item.title, item.format, item.hook, item.notes, item.explicit_id, item.inputs_json
+        )?
+    }
+    let (id, doc) = match created {
+        .Ok(pair) => pair,
+        .Err(error) => {
+            let restored = try {
+                write_record(dir, QUOTA_VIDEOS_FILE, file)?
+                true
+            } catch {
+                cutfac.core.WorkspaceError.NotFound { .. } |
+                cutfac.core.WorkspaceError.PathEscape { .. } |
+                cutfac.core.WorkspaceError.InvalidConfig { .. } |
+                cutfac.core.WorkspaceError.Io { .. } => false,
+            }
+            if !restored {
+                // The pending reservation remains in the count file, so this
+                // admission is still counted even though the write failed.
+            }
+            fail error
+        },
+    }
+    let key = quota_item_key(id, doc.created)?
+    let line = quota_line(quota_now_ms(), "made", key)
+    let final_file = quota_with_line(file, line)?
+    write_record(dir, QUOTA_VIDEOS_FILE, final_file)?
+    let copy = quota_next_copy(merged, line)
+    (id, doc, copy)
+}
+
+/// Count work on `key` as seen unless already counted, free of charge for
+/// counted videos, and refused at the free limit for an uncounted one.
+/// When the count file is unreadable, a backup-confirmed counted video stays
+/// editable while any new admission fails closed.
+/// Returns the keychain copy to write, if any, while the caller holds the lock.
+priv fn quota_work_locked(
+    dir: str,
+    key: str,
+    paid: bool,
+    kept: Option<Vec<str>>,
+) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    let file_res = try {
+        read_record(dir, QUOTA_VIDEOS_FILE, QUOTA_VIDEOS_BYTES)?
+    }
+    if file_res.is_err() {
+        match kept {
+            .Some(copied) => {
+                let lines = quota_sanitize_copy(copied)
+                let count = quota_parse(lines)
+                if quota_counted(count, key) { return .None }
+                fail .Io { message: "Could not verify the video count" }
+            }
+            .None => fail .Io { message: "Could not verify the video count" },
+        }
+    }
+    let file = file_res.ok() ?? ""
+    let merged = quota_merge_lines(file, kept)
+    let grew_update: Option<Vec<str>> = if merged.grew { merged.copy.clone() } else { .None }
+    let count = quota_parse(merged.lines)
+    if quota_counted(count, key) {
+        return grew_update
+    }
+    let plan = quota_plan_of(paid, merged.lines)
+    if !plan.paid && plan.used >= plan.limit {
+        fail .InvalidConfig { message: QUOTA_UNCOUNTED_MESSAGE }
+    }
+    let line = quota_line(quota_now_ms(), "seen", key)
+    quota_append_file(dir, file, line)?
+    quota_next_copy(merged, line)
+}

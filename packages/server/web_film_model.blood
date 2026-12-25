@@ -1,0 +1,223 @@
+namespace cutfac.server
+
+// Editable film read model and scene timing.
+
+priv struct WpCaption {
+    pub id: str
+    pub text: str
+}
+
+priv struct WpScene {
+    pub id: str
+    pub frames: u64
+    pub start: u64
+    pub end: u64
+    pub background: str
+    pub source: str
+    pub layers: u64
+    pub captions: Vec<WpCaption>
+}
+
+priv struct WpFilm {
+    pub exists: bool
+    pub output: str
+    pub width: u64
+    pub height: u64
+    pub fps_num: u64
+    pub fps_den: u64
+    pub fps: f64
+    pub total_frames: u64
+    pub revision: str
+    pub published: bool
+    pub scenes: Vec<WpScene>
+}
+
+priv fn wp_empty_film() -> WpFilm {
+    WpFilm {
+        exists: false,
+        output: "",
+        width: 0,
+        height: 0,
+        fps_num: WP_FPS,
+        fps_den: 1,
+        fps: WP_FPS.to_f64(),
+        total_frames: 0,
+        revision: "",
+        published: false,
+        scenes: [],
+    }
+}
+
+priv fn wp_comp_read(ws: cutfac.core.Workspace, id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let raw = cutfac.core.compose_json(ws, id, "{}") ?? return .None
+    wp_json_parse(raw)
+}
+
+priv fn wp_film_from(root: view std.json.Value) -> WpFilm {
+    let film = wp_empty_film()
+    let .Some(comp) = root.get_view("composition") else { return film }
+    let .Some(film_doc) = comp.get_view("film") else { return film }
+    if !film_doc.is_object() {
+        return film
+    }
+    film.exists = true
+    film.revision = wp_jstr(comp, "revision")
+    film.published = wp_jbool(comp, "published")
+    film.output = wp_jstr(film_doc, "output")
+    film.width = wp_ju64(film_doc, "width")
+    film.height = wp_ju64(film_doc, "height")
+    if film_doc.get_view("fps") is .Some(fps_ref) {
+        let num = wp_ju64(fps_ref, "num")
+        let den = wp_ju64(fps_ref, "den")
+        if num == 0 {
+            num = wp_ju64(fps_ref, "fps")
+        }
+        if num == 0 {
+            num = wp_ju64(film_doc, "fps")
+        }
+        if den == 0 {
+            den = 1
+        }
+        film.fps_num = num
+        film.fps_den = den
+        film.fps = num.to_f64() / den.to_f64()
+    }
+    if film.fps <= 0.0 {
+        film.fps = WP_FPS.to_f64()
+        film.fps_num = WP_FPS
+        film.fps_den = 1
+    }
+    let .Some(scenes_doc) = film_doc.get_view("scenes") else {
+        return film
+    }
+    if !scenes_doc.is_array() {
+        return film
+    }
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < scenes_doc.len() {
+        if scenes_doc.at_view(i) is .Some(sc) {
+            let id = wp_jstr(sc, "id")
+            let frames = wp_ju64(sc, "frames")
+            let background = wp_valid_color(wp_jstr(sc, "background"), "#1a1a1a")
+            let source = ""
+            if sc.get_view("video") is .Some(video) {
+                source = wp_jstr(video, "src")
+            }
+            let layers: u64 = 0
+            let captions: Vec<WpCaption> = []
+            if sc.get_view("layers") is .Some(list) {
+                if list.is_array() {
+                    layers = list.len()
+                    let li: u64 = 0
+                    while li < list.len() {
+                        if list.at_view(li) is .Some(layer) {
+                            if wp_jstr(layer, "kind") == "text" {
+                                let lid = wp_jstr(layer, "id")
+                                if !lid.is_empty() {
+                                    captions.push(WpCaption { id: lid, text: wp_jstr(layer, "text") })
+                                }
+                            }
+                        }
+                        li += 1
+                    }
+                }
+            }
+            film.scenes.push(WpScene {
+                id,
+                frames,
+                start: cursor,
+                end: cursor + frames,
+                background,
+                source,
+                layers,
+                captions,
+            })
+            cursor += frames
+        }
+        i += 1
+    }
+    film.total_frames = cursor
+    film
+}
+
+priv fn wp_film_scene_text_bounds(comp_root: view std.json.Value, scene_id: str, layer_id: str) -> Option<(u64, u64, u64)> {
+    let .Some(comp) = comp_root.get_view("composition") else { return .None }
+    let .Some(film) = comp.get_view("film") else { return .None }
+    let .Some(scenes) = film.get_view("scenes") else { return .None }
+    let cursor: u64 = 0
+    for i in 0..scenes.len() {
+        let .Some(sc) = scenes.at_view(i) else { return .None }
+        let frames = wp_ju64(sc, "frames")
+        if wp_jstr(sc, "id") == scene_id {
+            let .Some(layers) = sc.get_view("layers") else { return .None }
+            for li in 0..layers.len() {
+                let .Some(layer) = layers.at_view(li) else { return .None }
+                if wp_jstr(layer, "id") == layer_id && wp_jstr(layer, "kind") == "text" {
+                    return .Some((cursor, cursor + frames, wp_ju64(layer, "size")))
+                }
+            }
+            return .None
+        }
+        cursor += frames
+    }
+    .None
+}
+
+priv fn wp_live_film_value(comp_root: view std.json.Value) -> Option<std.json.Value> {
+    let .Some(comp) = comp_root.get_view("composition") else {
+        return .None
+    }
+    wp_jval(comp, "film")
+}
+
+priv fn wp_file_base(path: str) -> str {
+    let pos = path.len()
+    while pos > 0 && path.byte(pos - 1) != 47 {
+        pos -= 1
+    }
+    path[pos..path.len()].clone()
+}
+
+/// Convert editor timecode/end seconds to film global frames using the rational rate helpers.
+/// When the selected media matches a clip scene, times are relative to that scene.
+priv fn wp_edit_prefill(film: WpFilm, p: Vec<(str, str)>) -> (Option<u64>, Option<u64>) {
+    let .Some(tc) = wp_parse_f64(web_get(p, "timecode")) else {
+        return (.None, .None)
+    }
+    if tc < 0.0 || film.total_frames == 0 || film.fps_num == 0 || film.fps_den == 0 {
+        return (.None, .None)
+    }
+    let media = web_get(p, "media")
+    let offset: u64 = 0
+    let limit: u64 = film.total_frames
+    if !media.is_empty() {
+        let si: u64 = 0
+        while si < film.scenes.len() {
+            let sc = film.scenes[si]
+            if !sc.source.is_empty() && (sc.source == media || wp_file_base(sc.source) == media) {
+                offset = sc.start
+                limit = sc.frames
+                break
+            }
+            si += 1
+        }
+    }
+    let local_raw = cutfac.core.frame_at_rate(film.fps_num, film.fps_den, tc)
+    let local_from = if local_raw > limit { limit } else { local_raw }
+    if local_from >= limit {
+        return (.None, .None)
+    }
+    let from_opt = offset + local_from
+    let until_opt: Option<u64> = .None
+    if wp_parse_f64(web_get(p, "end")) is .Some(end_secs) {
+        if end_secs > tc {
+            let local_until_raw = cutfac.core.frame_until_rate(film.fps_num, film.fps_den, end_secs)
+            let local_until = if local_until_raw > limit { limit } else { local_until_raw }
+            if local_until > local_from {
+                until_opt = .Some(offset + local_until)
+            }
+        }
+    }
+    (.Some(from_opt), until_opt)
+}

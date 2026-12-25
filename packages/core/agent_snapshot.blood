@@ -1,0 +1,280 @@
+namespace cutfac.core
+
+priv fn snap_find_version(doc: HistoryDoc, media: str, feedback_id: str, label: str) -> Option<HistoryVersion> {
+    let i: u64 = 0
+    while i < doc.versions.len() {
+        let version = doc.versions[i]
+        if version.media == media && version.feedback_id == feedback_id && version.label == label {
+            return .Some(version.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// A run can share the current head when it starts on unchanged media. In particular,
+/// recording another copy of that head would discard a user's redo branch.
+priv fn snap_prior_snapshot(doc: HistoryDoc, media: str, feedback_id: str, label: str) -> Option<str> {
+    if snap_find_version(doc, media, feedback_id, label) is .Some(before) {
+        return .Some(before.snapshot_path.clone())
+    }
+    if doc.heads.lookup(media.clone()) is .Some(head) {
+        let i: u64 = 0
+        while i < doc.versions.len() {
+            if doc.versions[i].id == head.version && doc.versions[i].media == media {
+                return .Some(doc.versions[i].snapshot_path.clone())
+            }
+            i += 1
+        }
+        return .None
+    }
+    let i = if doc.cursor > 0 && doc.cursor <= doc.versions.len() { doc.cursor } else { doc.versions.len() }
+    while i > 0 {
+        i -= 1
+        if doc.versions[i].media == media {
+            return .Some(doc.versions[i].snapshot_path.clone())
+        }
+    }
+    .None
+}
+
+/// Compare without loading both complete films into memory.
+priv fn snap_files_equal(ws: Workspace, a: str, b: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let sa = ws.stat(a)?
+    let sb = ws.stat(b)?
+    if sa.kind != .File || sb.kind != .File || sa.len != sb.len {
+        return false
+    }
+    let path_a = ws.checked_path(a)?
+    let path_b = ws.checked_path(b)?
+    try {
+        let fa = std.sys.Fs.open(path_a, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fa)
+        let fb = std.sys.Fs.open(path_b, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fb)
+        let offset: u64 = 0
+        while offset < sa.len {
+            let remaining = sa.len - offset
+            let take = if remaining > 65536 { 65536 } else { remaining }
+            let left = std.sys.Fs.read_exact_at(fa, offset, take)?
+            let right = std.sys.Fs.read_exact_at(fb, offset, take)?
+            if left.len() != take || left != right {
+                return false
+            }
+            offset += take
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not compare $a with $b" }
+    }
+}
+
+priv fn snap_media_exists(ws: Workspace, item: str, fb: Feedback) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if !fb_safe_component(fb.id) || !fb_safe_component(fb.media) || fb.media.starts_with(".") || !fb_is_media_name(fb.media) {
+        return false
+    }
+    let dir = item_dir(ws, item)?
+    let rel = "$dir/${fb.media}"
+    if !(ws.exists(rel)?) {
+        return false
+    }
+    let st = ws.stat(rel)?
+    st.kind == .File && st.len > 0
+}
+
+/// Set only the new evidence fields. The metadata owner merges this feedback into the
+/// original item tree, including flow-style YAML, variants, follow-ups and unknown keys.
+priv fn snap_with_context(fb: Feedback, phase: str, file: str, revision: str) -> Feedback {
+    let entry = fb.clone()
+    let root = meta_parse_object(entry.raw_json)
+    let ctx = meta_get(root, "context") ?? meta_empty_obj()
+    ctx = meta_set(ctx, phase, meta_str_value(file))
+    let key = "${phase}Revision"
+    if !revision.is_empty() && (phase == "after" || !meta_has(ctx, key)) {
+        ctx = meta_set(ctx, key, meta_str_value(revision))
+    }
+    entry.raw_json = std.json.Value.encode(meta_set(root, "context", ctx))
+    entry
+}
+
+priv fn snap_save_context(
+    ws: Workspace, item: str, fb: Feedback, updated: Feedback,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if updated.raw_json == fb.raw_json {
+        return
+    }
+    let doc = get_item(ws, item)?
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        let entry = doc.feedback[i].clone()
+        if entry.id == fb.id && entry.raw_json == fb.raw_json {
+            doc.feedback[i] = updated.clone()
+            save_item_unlocked(ws, item, doc)?
+            return
+        }
+        i += 1
+    }
+}
+
+/// Stage the immutable rollback file before committing a new request. Older board
+/// requests may already have a rollback file, even without a context pointer.
+priv fn snap_with_baseline(
+    ws: Workspace, item: str, fb: Feedback,
+) -> Feedback needs { std.sys.Fs } fails { WorkspaceError } {
+    if !(snap_media_exists(ws, item, fb)?) {
+        return fb.clone()
+    }
+    let ctx = meta_get(meta_parse_object(fb.raw_json), "context") ?? meta_empty_obj()
+    if (meta_get_str(ctx, "before") ?? "") != "" {
+        return fb.clone()
+    }
+    let revision = am_context_revision(fb.raw_json)
+    if !revision.is_empty() && !film_rev_is_published(ws, item, revision, fb.media) {
+        return fb.clone()
+    }
+    let dir = item_dir(ws, item)?
+    let file = "edits/${fb.id}/before.${fb_extension(fb.media)}"
+    let rel = "$dir/$file"
+    if !(ws.exists(rel)?) {
+        ws.mkdir("$dir/edits/${fb.id}")?
+        ws.copy_file("$dir/${fb.media}", rel)?
+    } else {
+        let st = ws.stat(rel)?
+        if st.kind != .File || st.len == 0 {
+            fail .InvalidConfig { message: "Invalid rollback file: $file" }
+        }
+    }
+    snap_with_context(fb, "before", file, revision)
+}
+
+/// Attach rollback evidence to a stored request. Caller holds the workspace edit lock.
+pub fn capture_feedback_baseline_unlocked(
+    ws: Workspace, item: str, fb: Feedback,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let updated = snap_with_baseline(ws, item, fb)?
+    snap_save_context(ws, item, fb, updated)?
+}
+
+priv fn snap_after_file(
+    ws: Workspace, item: str, fb: Feedback, source: str, identity: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item)?
+    let ext = fb_extension(fb.media)
+    let file = "edits/${fb.id}/after.$ext"
+    if ws.exists("$dir/$file")? && !(snap_files_equal(ws, "$dir/$file", source)?) {
+        file = "edits/${fb.id}/after-${file_key(identity)}.$ext"
+    }
+    if !(ws.exists("$dir/$file")?) {
+        ws.copy_file(source, "$dir/$file")?
+    } else if !(snap_files_equal(ws, "$dir/$file", source)?) {
+        fail .InvalidConfig { message: "Conflicting saved edit: $file" }
+    }
+    file
+}
+
+priv fn snap_after_context(
+    ws: Workspace, item: str, fb: Feedback, version: HistoryVersion,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if !fb.decision.is_empty() {
+        return
+    }
+    let file = snap_after_file(ws, item, fb, version.snapshot_path, version.id)?
+    snap_save_context(ws, item, fb, snap_with_context(fb, "after", file, ""))?
+}
+
+/// Film history stores the revision and a separately verified master. Never
+/// mix a raw-byte history head with a film head or infer a revision from a name.
+priv fn snap_exported_film(
+    ws: Workspace, item: str, fb: Feedback, history: HistoryDoc, phase: str, label: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let .Some(live) = film_store_load_live(ws, item) else { return }
+    let rev = live.revision.clone()
+    if live.output != fb.media || !film_rev_is_published(ws, item, rev, fb.media) {
+        return
+    }
+    let dir = item_dir(ws, item)?
+    let source = "$dir/${fb.media}"
+    if phase == "before" {
+        capture_feedback_baseline_unlocked(ws, item, fb)?
+        let baseline = "edits/${fb.id}/before.${fb_extension(fb.media)}"
+        let master = if ws.exists("$dir/$baseline")? && snap_files_equal(ws, source, "$dir/$baseline")? {
+            baseline.clone()
+        } else { "" }
+        let _ = record_film_unlocked(ws, item, fb.media, rev, master, "original", fb.id, label, -1.0, -1.0)?
+        return
+    }
+    let .Some(head) = history.heads.lookup(fb.media.clone()) else { return }
+    let .Some(prior) = hist_find_version(history.versions, head.version) else { return }
+    if prior.revision == rev || !fb.decision.is_empty() {
+        return
+    }
+    let file = snap_after_file(ws, item, fb, source, rev)?
+    let _ = record_film_unlocked(ws, item, fb.media, rev, file, "edit", fb.id, label, -1.0, -1.0)?
+    snap_save_context(ws, item, fb, snap_with_context(fb, "after", file, rev))?
+}
+
+/// Capture real media only. A draining owner can finish its terminal snapshot but
+/// does not regain general MCP write access. Always acquire the registry fence first.
+pub fn capture_run_edit(
+    ws: Workspace, job: RunJob, phase: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    if phase != "before" && phase != "after" {
+        fail .InvalidConfig { message: "capture_run_edit phase must be before or after" }
+    }
+    let item = job.run.item.clone()
+    let feedback_id = job.run.feedback.clone()
+    let run_id = job.run.id.clone()
+    if job.input.read_only || run_id.is_empty() || item.is_empty() || feedback_id.is_empty() ||
+        item != job.input.item || feedback_id != job.input.feedback || !fb_safe_component(feedback_id) {
+        return
+    }
+    let dir = item_dir(ws, item)?
+    if !(ws.exists("$dir/item.yaml")?) {
+        return
+    }
+    let .Some(initial) = fb_find_id(get_item(ws, item)?.feedback, feedback_id) else { return }
+    if !(snap_media_exists(ws, item, initial)?) {
+        return
+    }
+    let fence = lock_run_snapshot(ws, item, run_id, feedback_id)?
+    defer unlock_edit(move fence)
+    let edit_lock = ws.lock_edit()?
+    defer unlock_edit(move edit_lock)
+    let .Some(fb) = fb_find_id(get_item(ws, item)?.feedback, feedback_id) else { return }
+    if fb.media != initial.media || !(snap_media_exists(ws, item, fb)?) {
+        return
+    }
+    let media = fb.media.clone()
+    let history = load_history_checked(ws, item)?
+    let before_label = "Before agent edit ($run_id)"
+    let after_label = "After agent edit ($run_id)"
+    let label = if phase == "before" { before_label.clone() } else { after_label.clone() }
+    if !am_context_revision(fb.raw_json).is_empty() {
+        snap_exported_film(ws, item, fb, history, phase, label)?
+        return
+    }
+    if phase == "before" {
+        capture_feedback_baseline_unlocked(ws, item, fb)?
+        if snap_find_version(history, media, feedback_id, before_label).is_some() {
+            return
+        }
+    } else if snap_find_version(history, media, feedback_id, after_label) is .Some(saved) {
+        snap_after_context(ws, item, fb, saved)?
+        return
+    }
+    if snap_prior_snapshot(history, media, feedback_id, before_label) is .Some(prior) {
+        if ws.exists(prior)? {
+            if snap_files_equal(ws, "$dir/$media", prior)? {
+                return
+            }
+        } else if phase == "after" {
+            return
+        }
+    } else if phase == "after" {
+        return
+    }
+    let recorded = record_media_unlocked(ws, item, media, label, feedback_id)?
+    if phase == "after" {
+        snap_after_context(ws, item, fb, recorded)?
+    }
+}

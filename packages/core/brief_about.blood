@@ -1,0 +1,186 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// about.md: one section per learned source; agents read it before work, anyone may edit it.
+
+/// What about.md starts with before anything is learned or written.
+pub const ABOUT_HEADER: str = "# About\n\nWhat this workspace makes videos about. Agents read this file before they work; anyone can edit it.\n"
+
+/// Starts the line a new section carries until an agent has read its source.
+pub const UNREAD: str = "> Not read yet"
+
+pub const ABOUT_MARKER_PREFIX: str = "<!-- learned:"
+pub const ABOUT_MARKER_SUFFIX: str = " -->"
+
+@derive(Eq, Show, std.Json)
+pub struct AboutSection {
+    /// The learned entry it was written for, from its marker line; none for a section a person added.
+    pub id: Option<str> = .None
+    /// Line indexes: from the heading up to, not including, `end`.
+    pub start: u64
+    pub end: u64
+    pub unread: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct About {
+    pub path: str
+    pub text: str
+}
+
+/// The line under a section's heading that ties it to the learned entry it was written for.
+pub fn about_marker(id: str) -> str {
+    "$ABOUT_MARKER_PREFIX$id$ABOUT_MARKER_SUFFIX"
+}
+
+priv fn brief_marker_id(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(ABOUT_MARKER_PREFIX) || !trimmed.ends_with(ABOUT_MARKER_SUFFIX) {
+        return .None
+    }
+    let prefix_len = ABOUT_MARKER_PREFIX.len()
+    let suffix_len = ABOUT_MARKER_SUFFIX.len()
+    if trimmed.len() <= prefix_len + suffix_len {
+        return .None
+    }
+    let inner = trimmed[prefix_len..trimmed.len() - suffix_len].clone()
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12 {
+            return .None
+        }
+        i += 1
+    }
+    .Some(inner)
+}
+
+/// about.md's `#` and `##` sections; deeper headings belong to the section they are in.
+pub fn about_sections(about: str) -> Vec<AboutSection> {
+    let lines = about.split("\n")
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("# ") || line.starts_with("## ") {
+            starts.push(i)
+        }
+        i += 1
+    }
+    let sections: Vec<AboutSection> = []
+    let n: u64 = 0
+    while n < starts.len() {
+        let start = starts[n]
+        let end = if n + 1 < starts.len() { starts[n + 1] } else { lines.len() }
+        let id: Option<str> = .None
+        let unread = false
+        let j = start + 1
+        while j < end {
+            let line = lines[j].clone()
+            if id is .None {
+                if brief_marker_id(line.clone()) is .Some(found) {
+                    id = .Some(found)
+                }
+            }
+            if line.starts_with(UNREAD) {
+                unread = true
+            }
+            j += 1
+        }
+        sections.push(AboutSection { id, start, end, unread })
+        n += 1
+    }
+    sections
+}
+
+/// The ids of learned entries whose about.md section no agent has rewritten yet.
+pub fn about_unread_ids(about: str) -> Vec<str> {
+    let sections = about_sections(about)
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0
+    while i < sections.len() {
+        if sections[i].unread && sections[i].id is .Some(id) {
+            if !seen.contains(id.clone()) {
+                seen.insert(id.clone(), true)
+                out.push(id.clone())
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Remove the first section tied to `id`, keeping everything else in about.md as it was.
+pub fn without_about_section(about: str, id: str) -> str {
+    let sections = about_sections(about.clone())
+    let found: Option<AboutSection> = .None
+    let i: u64 = 0
+    while i < sections.len() {
+        if sections[i].id is .Some(found_id) && found_id == id {
+            found = .Some(sections[i].clone())
+            break
+        }
+        i += 1
+    }
+    let .Some(section) = found else {
+        return about.clone()
+    }
+    let lines = about.split("\n")
+    let kept: Vec<str> = []
+    let j: u64 = 0
+    while j < section.start {
+        kept.push(lines[j].clone())
+        j += 1
+    }
+    j = section.end
+    while j < lines.len() {
+        kept.push(lines[j].clone())
+        j += 1
+    }
+    let joined = std.text.join(kept, "\n")
+    "${joined.trim_end()}\n"
+}
+
+/// The about.md text, or empty when nobody wrote or learned one yet.
+pub fn read_about_text(ws: Workspace) -> str needs { std.sys.Fs } {
+    ws.read_text(ABOUT_FILE) ?? ""
+}
+
+/// about.md with its absolute path, for agents; none until something is learned or written.
+pub fn read_about(ws: Workspace) -> Option<About> needs { std.sys.Fs } fails { WorkspaceError } {
+    if !(ws.exists(ABOUT_FILE)?) {
+        return .None
+    }
+    let path = ws.resolve(ABOUT_FILE)?
+    let text = ws.read_text(ABOUT_FILE)?
+    .Some(About { path, text })
+}
+
+pub fn read_about_unread_ids(ws: Workspace) -> Vec<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let about = if ws.exists(ABOUT_FILE)? { ws.read_text(ABOUT_FILE)? } else { "" }
+    about_unread_ids(about)
+}
+
+/// Remove the section a learned entry wrote, if about.md and that section exist.
+pub fn remove_about_section(ws: Workspace, id: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    if !(ws.exists(ABOUT_FILE)?) {
+        return
+    }
+    let about = ws.read_text(ABOUT_FILE)?
+    let kept = without_about_section(about.clone(), id)
+    if kept != about {
+        ws.write_text(ABOUT_FILE, kept)?
+    }
+}
+
+/// Append a section to about.md, starting from ABOUT_HEADER when the file is new.
+pub fn append_about_section(ws: Workspace, section: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let about = if ws.exists(ABOUT_FILE)? { ws.read_text(ABOUT_FILE)? } else { ABOUT_HEADER.clone() }
+    let trimmed = about.trim_end().clone()
+    ws.write_text(ABOUT_FILE, "$trimmed\n\n$section\n")?
+}

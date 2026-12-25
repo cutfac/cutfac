@@ -1,0 +1,308 @@
+namespace cutfac.server
+
+// Shared form validation, numeric formatting and JSON access for the plan and film tabs.
+
+priv fn wp_lang_ok(p: Vec<(str, str)>) -> bool {
+    let raw = web_get(p, "lang")
+    raw.is_empty() || raw == "en" || raw == "ko"
+}
+
+priv fn wp_token_ok(s: str, limit: u64) -> bool {
+    if s.is_empty() || s.len() > limit {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn wp_plain_file_ok(s: str) -> bool {
+    s.len() <= 200 && !s.contains("/") && wp_rel_file_ok(s)
+}
+
+priv fn wp_rel_file_ok(s: str) -> bool {
+    if !wp_token_ok(s, 240) || s.contains("\\") {
+        return false
+    }
+    for seg in s.split("/") {
+        if seg.is_empty() || seg.starts_with(".") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wp_only_keys(p: Vec<(str, str)>, allowed: Vec<str>) -> bool {
+    wp_only_keys_shots(p, allowed, 0)
+}
+
+priv fn wp_only_keys_shots(p: Vec<(str, str)>, allowed: Vec<str>, shot_count: u64) -> bool {
+    for field in p {
+        let key = field.0
+        if allowed.contains(key) { continue }
+        if shot_count == 0 || !key.starts_with("shot-") { return false }
+        let tail = key[5..key.len()]
+        let n = wp_parse_u64(tail) ?? 0
+        if n == 0 || n > shot_count || tail != "$n" { return false }
+    }
+    true
+}
+
+priv fn wp_parse_u64(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 20 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        i += 1
+    }
+    try {
+        .Some(std.text.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn wp_parse_f64(raw: str) -> Option<f64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return .None
+    }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match parsed {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn wp_sv(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn wp_uv(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn wp_iv(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn wp_fv(n: f64) -> std.json.Value {
+    if std.f64.is_finite(n) {
+        std.json.Value.from_f64(n)
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn wp_bv(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn wp_empty_obj() -> std.json.Value {
+    let o = std.json.object()
+    o.finish()
+}
+
+priv fn wp_list(items: Vec<std.json.Value>) -> std.json.Value {
+    cutfac.core.fm_list(items)
+}
+
+priv fn wp_frame_range(from: u64, until: u64) -> std.json.Value {
+    let range = std.json.object()
+    range.push("from", wp_uv(from))
+    range.push("until", wp_uv(until))
+    range.finish()
+}
+
+priv fn wp_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wp_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for ch in s.chars() {
+        let _keep = ch
+        n += 1
+    }
+    n
+}
+
+/// Normalize allowed form text and reject control bytes that cannot be stored safely.
+priv fn wp_clean_text(raw: str, allow_newline: bool) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 13 {
+            if allow_newline {
+                if i + 1 < raw.len() && raw.byte(i + 1) == 10 {
+                    i += 1
+                }
+                out.push_byte(10)
+            } else {
+                out.push_byte(32)
+            }
+            i += 1
+        } else if b == 10 || b == 9 {
+            if allow_newline {
+                out.push_byte(b)
+            } else {
+                out.push_byte(32)
+            }
+            i += 1
+        } else if b < 32 || b == 127 {
+            return .None
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn wp_clean_line(raw: str, limit: u64) -> Option<str> {
+    wp_clean_limited(raw, limit, false)
+}
+
+priv fn wp_clean_multiline(raw: str, limit: u64) -> Option<str> {
+    wp_clean_limited(raw, limit, true)
+}
+
+priv fn wp_clean_limited(raw: str, limit: u64, allow_newline: bool) -> Option<str> {
+    let .Some(cleaned) = wp_clean_text(raw, allow_newline) else { return .None }
+    let trimmed = cleaned.trim()
+    if wp_char_count(trimmed) > limit {
+        return .None
+    }
+    .Some(trimmed.clone())
+}
+
+priv fn wp_secs(v: f64) -> str {
+    let positive = if v > 0.0 { v } else { 0.0 }
+    let cents = (positive * 100.0 + 0.5).to_u64()
+    let whole = cents / 100
+    let frac = cents % 100
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn wp_signed_secs(v: f64) -> str {
+    if v < 0.0 {
+        "-${wp_secs(-v)}"
+    } else if v > 0.0 {
+        "+${wp_secs(v)}"
+    } else {
+        "0.00"
+    }
+}
+
+priv fn wp_fps_text(num: u64, den: u64) -> str {
+    if den > 1 {
+        "$num/$den"
+    } else {
+        "$num"
+    }
+}
+
+priv fn wp_jstr(v: view std.json.Value, key: str) -> str {
+    cutfac.core.fm_get_str(v, key) ?? ""
+}
+
+priv fn wp_jbool(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        x.as_bool() ?? false
+    } else {
+        false
+    }
+}
+
+priv fn wp_jf64(v: view std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(n) {
+            return n
+        }
+        if x.as_u64() is .Some(n) {
+            return n.to_f64()
+        }
+    }
+    0.0
+}
+
+priv fn wp_ju64(v: view std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) {
+            return n
+        }
+        if x.as_f64() is .Some(n) {
+            if n > 0.0 {
+                return n.to_u64()
+            }
+        }
+    }
+    0
+}
+
+priv fn wp_jval(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    cutfac.core.fm_get(v, key)
+}
+
+priv fn wp_json_parse(raw: str) -> Option<std.json.Value> {
+    if raw.is_empty() {
+        return .None
+    }
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    .Some(root)
+}
+
+priv fn wp_valid_color(raw: str, fallback: str) -> str {
+    if cutfac.core.fv_color_ok(raw) { raw.clone() } else { fallback.clone() }
+}
+
+priv fn wp_list_items_copy(v: view std.json.Value) -> Vec<std.json.Value> {
+    cutfac.core.fm_array_items(v) ?? []
+}
+
+priv fn wp_list_has_numbers(list: Vec<u64>, needle: u64) -> bool {
+    list.contains(needle)
+}
+
+priv fn wp_list_has(list: Vec<str>, needle: str) -> bool {
+    list.contains(needle)
+}

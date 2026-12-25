@@ -1,5 +1,19 @@
 # Board UI
 
+## Current Blood port
+
+This checkout is a Blood 0.0.22 port in progress, not parity with the pre-port product. At snapshot `009339e7d4`,
+the native studio opens six tabs (Board, Editor, Storyboard, Timeline, Formats, Brief) in a desktop window, not a web
+board; controls may only update memory rather than workspace files. Package membership can vary; see
+[`packages/ui`](../packages/ui/) and [`packages/cli`](../packages/cli/). Build/run steps and snapshot caveats are in
+[`README.md` Quick start](../README.md#quick-start); use fresh workspaces or copies only. The pre-port workflows
+below are not implemented here yet.
+
+## Pre-port reference contract (680c47787e)
+
+Historical pre-port contract preserved for porting; not this port's behavior. Paths and implementation notes below
+refer only to the `680c47787e` tree.
+
 The board runs as a Mac app first, so it follows desktop conventions where the web's habits differ.
 
 ## Text selection

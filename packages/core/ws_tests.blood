@@ -1,0 +1,428 @@
+namespace cutfac.core
+
+test "item directories require normalized nested IDs, unlike relative file paths" {
+    let ws = Workspace {
+        root: "/ws",
+        config: WorkspaceConfig { name: "x", paths: WorkspacePaths { items: "library/clips" } },
+    }
+    assert item_dir(ws, "hooks/first-try")? == "library/clips/hooks/first-try"
+    assert item_dir(ws, "video-1")? == "library/clips/video-1"
+    let bad_ids: Vec<str> = ["", "/abs", "a/./b", "a//b", "a/", "a/../b", "a\\b", "a\u{0}b", "C:evil"]
+    for id in bad_ids {
+        let rejected = try item_dir(ws, id)
+        assert rejected is .Err(.PathEscape { .. })
+    }
+    assert ws.resolve("a//./b")? == "/ws/a/b"
+    let invalid: Vec<str> = ["a\\b", "a\u{0}b", "C:/outside", "a:b", "a/../../outside"]
+    for rel in invalid {
+        let rejected = try ws.resolve(rel)
+        assert rejected is .Err(.PathEscape { .. })
+    }
+    let long = ""
+    for _ in 0..85 { long.push("가") }
+    assert ws.resolve(long)? == "/ws/$long"
+    long.push("x")
+    let bad_id = try item_dir(ws, long)
+    let bad_file = try ws.resolve("$long/x")
+    let bad_config = try parse_workspace_config("name: Demo\npaths: {items: \"$long\"}\n")
+    assert bad_id is .Err(.Io { .. })
+    assert bad_file is .Err(.Io { .. })
+    assert bad_config is .Err(.InvalidConfig { message }) && message.contains("255")
+}
+
+test "text_revision hashes the exact bytes including Unicode and the final newline" {
+    assert text_revision("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert text_revision("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    // printf '제목\n' | shasum -a 256
+    assert text_revision("제목\n") == "b47c70df5a6e884d6c78fbdac446a12be754dfb9af1ec709ac00ef3d16f0749f"
+}
+
+test "workspace binary operations distinguish absence, invalid text, and invalid directories" {
+    provide { std.sys.MemFs } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        assert ws.list_dir("not-there")?.is_empty()
+        assert !ws.exists("not-there")?
+        let bytes: Vec<u8> = [0u8, 255u8, 65u8, 10u8, 128u8, 0u8, 1u8]
+        let src = "nested/deep/copy.bin"
+        ws.write_bytes(src, bytes)?
+        assert ws.read_bytes(src)? == bytes
+        assert ws.stat(src)?.len == bytes.len()
+        assert ws.stat("nested")?.kind == .Dir
+        let bad_utf8 = try ws.read_text(src)
+        assert bad_utf8 is .Err(.InvalidConfig { .. })
+        let not_dir = try ws.list_dir(src)
+        assert not_dir is .Err(.Io { .. })
+        let invalid_parent = try ws.checked_path("$src/child")
+        assert invalid_parent is .Err(.Io { .. })
+        ws.write_text("nested/.private", "dotfile")?
+        assert ws.list_dir("nested")?.len() == 2
+        ws.copy_file(src, "other/dest.bin")?
+        assert ws.read_bytes("other/dest.bin")? == bytes
+        ws.rename_file("other/dest.bin", "other/moved.bin")?
+        assert !ws.exists("other/dest.bin")?
+        assert ws.read_bytes("other/moved.bin")? == bytes
+        ws.remove_file("other/moved.bin")?
+        let gone = try ws.read_bytes("other/moved.bin")
+        let missing = try ws.stat("other/moved.bin")
+        assert gone is .Err(.NotFound { .. })
+        assert missing is .Err(.NotFound { .. })
+        ws.write_text("notes/a/brief.md", "안녕 \u{1F600}\n")?
+        assert ws.read_text("notes/a/brief.md")? == "안녕 \u{1F600}\n"
+    }
+}
+
+priv fn ws_test_exclusive_create(root: str) -> () needs { std.sys.Fs } fails { WorkspaceError, std.sys.IoError } {
+    assert init_workspace("$root/new/studio", "First", "")?
+    assert !init_workspace("$root/new/studio", "Second", "")?
+    let ws = open_workspace("$root/new/studio")?
+    assert ws.config.name == "First"
+    assert ws.claim_folder("items/projects/clip")?
+    assert !ws.claim_folder("items/projects//./clip")?
+    let rel = "items/projects/clip/item.yaml"
+    assert ws.publish_new_text(rel, "title: 첫번째\n")?
+    assert !ws.publish_new_text(rel, "title: replaced\n")?
+    assert ws.read_text(rel)? == "title: 첫번째\n"
+    assert ws.list_dir("items/projects/clip")?.len() == 1
+    assert ws.stat(rel)?.nlink == 1
+    assert (ws.stat(rel)?.mode & 63u16) == 0
+    ws.write_text(rel, "updated")?
+    assert ws.read_text(rel)? == "updated"
+    assert (ws.stat(rel)?.mode & 63u16) == 0
+    std.sys.Fs.symlink(root, ws.resolve("items/link")?)?
+    let escaped = try ws.claim_folder("items/link/unsafe")
+    assert escaped is .Err(.PathEscape { .. })
+    let redirected = try ws.publish_new_text("items/link/unsafe.yaml", "bad")
+    assert redirected is .Err(.PathEscape { .. })
+    assert !std.sys.Fs.exists("$root/unsafe")?
+    assert !std.sys.Fs.exists("$root/unsafe.yaml")?
+}
+
+test "exclusive item creation and private replacement in MemFs" {
+    provide { std.sys.MemFs } {
+        ws_test_exclusive_create("/parent")?
+    }
+}
+
+test "exclusive item creation and private replacement on disk" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-ws-create-")?
+        defer std.test.TempDir.close_quiet(move t)
+        ws_test_exclusive_create(std.sys.Fs.resolve(std.test.TempDir.path(t))?)?
+    }
+}
+
+test "workspace guards both endpoints against links and rejects unsafe ancestors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/target.txt", "outside")?
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        assert ws.checked_path("items/x/item.yaml")? == "/studio/items/x/item.yaml"
+        std.sys.Fs.symlink("/outside/target.txt", "/studio/escape.txt")?
+        std.sys.Fs.symlink("/outside", "/studio/escape-dir")?
+        std.sys.Fs.symlink("/studio/brief.md", "/studio/inside-link")?
+        let links: Vec<str> = ["escape.txt", "escape-dir/target.txt", "inside-link"]
+        for rel in links {
+            let path = try ws.checked_path(rel)
+            let metadata = try ws.stat(rel)
+            assert path is .Err(.PathEscape { .. })
+            assert metadata is .Err(.PathEscape { .. })
+            assert !ws.exists(rel)?
+        }
+        let escaped = try ws.stat("../outside")
+        let read = try ws.read_bytes("escape.txt")
+        let removed = try ws.remove_file("escape.txt")
+        let write = try ws.write_bytes("escape.txt", [65u8])
+        let nested = try ws.write_text("escape-dir/new.txt", "bad")
+        let made = try ws.mkdir("escape-dir/new-dir")
+        let copied = try ws.copy_file("escape.txt", "copied.txt")
+        let replaced = try ws.copy_file(CONFIG_FILE, "escape.txt")
+        let moved = try ws.rename_file(CONFIG_FILE, "escape-dir/new.txt")
+        assert escaped is .Err(.PathEscape { .. })
+        assert read is .Err(.PathEscape { .. })
+        assert removed is .Err(.PathEscape { .. })
+        assert write is .Err(.PathEscape { .. })
+        assert nested is .Err(.PathEscape { .. })
+        assert made is .Err(.PathEscape { .. })
+        assert copied is .Err(.PathEscape { .. })
+        assert replaced is .Err(.PathEscape { .. })
+        assert moved is .Err(.PathEscape { .. })
+        assert std.sys.Fs.read_text("/outside/target.txt")? == "outside"
+        assert std.sys.Fs.list("/outside")?.len() == 1
+        assert std.sys.Fs.lstat("/studio/escape.txt")?.kind == .Symlink
+    }
+}
+
+test "lock_edit fails closed for a symlinked or multiply linked lock" {
+    provide { std.sys.MemFs } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir(STATE_DIR)?
+        let path = ws.checked_path(EDIT_LOCK_FILE)?
+        std.sys.write_text("/outside-lock", "outside")?
+        std.sys.Fs.symlink("/outside-lock", path)?
+        for i in 0..2 {
+            if i == 1 {
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.link_os(std.path.OsPath.from_str("/outside-lock"), std.path.OsPath.from_str(path))?
+            }
+            let rejected = try {
+                let held = ws.lock_edit()?
+                unlock_edit(move held)
+                false
+            } catch {
+                WorkspaceError.PathEscape { .. } => true
+                _ => ?
+            }
+            assert rejected
+        }
+        assert std.sys.Fs.read_text("/outside-lock")? == "outside"
+    }
+}
+
+test "lock_edit would block a second descriptor until unlock_edit releases it" {
+    provide { std.sys.MemFs } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        ws.mkdir(STATE_DIR)?
+        let full = ws.checked_path(EDIT_LOCK_FILE)?
+        let probe = std.sys.Fs.open(full, .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move probe)
+        let held = ws.lock_edit()?
+        let blocked = try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)
+        unlock_edit(move held)
+        assert blocked is .Err(err) && err.kind == .WouldBlock
+        std.sys.Fs.lock(probe, .ExclusiveNonBlocking)?
+        std.sys.Fs.lock(probe, .Unlock)?
+        let reacquired = ws.lock_edit()?
+        unlock_edit(move reacquired)
+    }
+}
+
+test "workspace mutations cannot replace or unlink the active edit lock through aliases" {
+    provide { std.sys.MemFs } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let lock = ws.lock_edit()?
+        defer unlock_edit(move lock)
+        ws.write_text("other", "safe")?
+        let removed = try ws.remove_file(".cutfac//./edit.lock")
+        let moved = try ws.rename_file("./.cutfac/edit.lock", "moved")
+        let replaced = try ws.rename_file("other", ".cutfac/./edit.lock")
+        let alias = try ws.write_text(".CUTFAC/EDIT.LOCK", "bad")
+        assert removed is .Err(.InvalidConfig { .. })
+        assert moved is .Err(.InvalidConfig { .. })
+        assert replaced is .Err(.InvalidConfig { .. })
+        assert alias is .Err(.InvalidConfig { .. })
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/studio/.cutfac/edit.lock"),
+            std.path.OsPath.from_str("/studio/alias"))?
+        let copied = try ws.copy_file("other", "alias")
+        assert copied is .Err(.InvalidConfig { .. })
+        assert ws.read_text("other")? == "safe"
+        assert ws.stat(EDIT_LOCK_FILE)?.nlink == 2
+    }
+}
+
+test "invalid or oversized legacy config is not a missing workspace and never triggers migration" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/legacy/.factory")?
+        std.sys.Fs.write("/legacy/factory.yaml", [255u8])?
+        let invalid = try open_workspace("/legacy")
+        assert invalid is .Err(.InvalidConfig { .. })
+        assert std.sys.Fs.exists("/legacy/factory.yaml")?
+        std.sys.write_text("/legacy/factory.yaml", "name: Demo\npaths: [bad]\n")?
+        let malformed = try open_workspace("/legacy")
+        assert malformed is .Err(.InvalidConfig { .. })
+        assert std.sys.Fs.exists("/legacy/factory.yaml")?
+        // A large, otherwise valid YAML comment isolates the byte limit from syntax/UTF-8 errors.
+        let padding = "x"
+        while padding.len() < MAX_CONFIG_BYTES { padding = "$padding$padding" }
+        std.sys.write_text("/legacy/factory.yaml", "name: Demo\n#$padding\n")?
+        let too_big = try open_workspace("/legacy")
+        assert too_big is .Err(.InvalidConfig { .. })
+        assert std.sys.Fs.exists("/legacy/factory.yaml")?
+        assert std.sys.Fs.exists("/legacy/.factory")?
+        assert !std.sys.Fs.exists("/legacy/cutfac.yaml")?
+        assert !std.sys.Fs.exists("/legacy/.cutfac")?
+    }
+}
+
+test "legacy migrations preflight every directory and configured path before the first move" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/legacy/.factory")?
+        std.sys.write_text("/legacy/factory.yaml", "name: Demo\n")?
+        std.sys.Fs.make_dir_all("/legacy/.agents/skills/content-factory")?
+        std.sys.Fs.make_dir_all("/legacy/.claude/skills")?
+        std.sys.write_text("/legacy/.claude/skills/cutfac", "not a directory")?
+        let invalid = try open_workspace("/legacy")
+        assert invalid is .Err(.InvalidConfig { .. })
+        std.sys.Fs.remove("/legacy/.claude/skills/cutfac")?
+        std.sys.Fs.symlink("/outside", "/legacy/.claude/skills/content-factory")?
+        let unsafe = try open_workspace("/legacy")
+        assert unsafe is .Err(.PathEscape { .. })
+        std.sys.Fs.remove("/legacy/.claude/skills/content-factory")?
+        std.sys.Fs.symlink("/outside", "/legacy/library")?
+        std.sys.write_text("/legacy/factory.yaml", "name: Demo\npaths: {items: library/clips}\n")?
+        let linked = try open_workspace("/legacy")
+        assert linked is .Err(.PathEscape { .. })
+        assert std.sys.Fs.exists("/legacy/factory.yaml")?
+        assert std.sys.Fs.exists("/legacy/.factory")?
+        assert std.sys.Fs.exists("/legacy/.agents/skills/content-factory")?
+        assert !std.sys.Fs.exists("/legacy/cutfac.yaml")?
+        assert !std.sys.Fs.exists("/legacy/.cutfac")?
+    }
+}
+
+test "symlinked legacy ancestor cannot move outside files in an already modern workspace" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/studio")?
+        std.sys.write_text("/studio/cutfac.yaml", "name: Demo\n")?
+        std.sys.Fs.make_dir_all("/outside/.agents/skills/content-factory")?
+        std.sys.write_text("/outside/.agents/skills/content-factory/SKILL.md", "outside skill")?
+        std.sys.Fs.symlink("/outside/.agents", "/studio/.agents")?
+        let failed = try open_workspace("/studio")
+        assert failed is .Err(.PathEscape { .. })
+        assert std.sys.Fs.read_text("/outside/.agents/skills/content-factory/SKILL.md")? == "outside skill"
+        assert !std.sys.Fs.exists("/outside/.agents/skills/cutfac")?
+    }
+}
+
+test "root ancestors and symlinked config are rejected on open and init" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/safe")?
+        std.sys.Fs.make_dir_all("/outside/workspace")?
+        std.sys.write_text("/outside/workspace/cutfac.yaml", "name: Outside\n")?
+        std.sys.Fs.symlink("/outside", "/safe/link")?
+        let opened = try open_workspace("/safe/link/workspace")
+        let initialized = try init_workspace("/safe/link/new-ws", "Bad", "claude")
+        assert opened is .Err(.PathEscape { .. })
+        assert initialized is .Err(.PathEscape { .. })
+        assert !std.sys.Fs.exists("/outside/new-ws")?
+        assert !is_workspace_root("/safe/link/workspace")
+        std.sys.Fs.make_dir_all("/parent/sub")?
+        std.sys.write_text("/parent/cutfac.yaml", "name: Parent\n")?
+        std.sys.Fs.symlink("/outside/workspace/cutfac.yaml", "/parent/sub/cutfac.yaml")?
+        assert !is_workspace_root("/parent/sub")
+        assert find_root("/parent/sub") is .None
+        let sub_open = try open_workspace("/parent/sub")
+        assert sub_open is .Err(.PathEscape { .. })
+    }
+}
+
+test "workspace discovery honors relative roots and never leaks a parent across invalid starts" {
+    provide { std.sys.MemFs } {
+        assert init_workspace(".", "Parent", "")?
+        std.sys.Fs.make_dir_all("a/b")?
+        assert open_workspace("./a/b")?.config.name == "Parent"
+        std.sys.Fs.symlink("b", "a/link")?
+        let linked = try open_workspace("a/link")
+        assert linked is .Err(.PathEscape { .. })
+        assert find_root("a/link") is .None
+        let unsafe = try open_workspace("a/missing/../b")
+        let unsafe_init = try init_workspace("a/missing/../b", "Bad", "")
+        assert unsafe is .Err(.PathEscape { .. })
+        assert unsafe_init is .Err(.PathEscape { .. })
+        assert !std.sys.Fs.exists("a/missing")?
+        std.sys.write_text("a/file", "not a directory")?
+        let blocked = try open_workspace("a/file/child")
+        assert blocked is .Err(.Io { .. })
+        assert find_root("a/file/child") is .None
+        let missing = try open_workspace("a/missing")
+        assert missing is .Err(.NotFound { .. })
+    }
+}
+
+test "parse_workspace_config validates mapping keys, scalar types, paths and agents" {
+    let invalid: Vec<str> = [
+        "", "- a\n- b", "plain text", "paths: {}", "name: [x]", "name: x\npaths: nope",
+        "name: x\npaths: {items: '../evil'}", "name: x\npaths: {items: '/abs'}",
+        "name: x\npaths: {items: 'C:/evil'}", "name: x\npaths: {items: 'a\\b'}",
+        "name: x\npaths: {items: ''}", "name: x\npaths: {items: '.cutfac/edit.lock'}",
+        "name: 123", "name: true", "name: ~", "name: Demo\nname: Another",
+        "name: Demo\npaths: {items: one, items: two}", "name: !!int 'Demo'",
+        "name: Demo\npaths: {items: !custom 'clips'}", "name: x\nagent: {default: unknown}",
+        "name: Demo\n!custom name: Another", "name: x\n---\nname: y",
+    ]
+    for raw in invalid {
+        let rejected = try parse_workspace_config(raw)
+        assert rejected is .Err(.InvalidConfig { .. })
+    }
+    assert parse_workspace_config("name: !!str true\n")?.name == "true"
+    let cfg = parse_workspace_config(
+        "name: My Studio\npaths: {formats: presets, items: library/clips, learned: study}\nagent: {default: codex}\nextra: true\n",
+    )?
+    assert cfg.name == "My Studio" && cfg.default_agent == "codex"
+    assert cfg.paths.formats == "presets" && cfg.paths.items == "library/clips" && cfg.paths.learned == "study"
+    let defaulted = parse_workspace_config("name: Demo\n")?
+    assert defaulted.paths.formats == "formats" && defaulted.paths.items == "items"
+    assert defaulted.paths.learned == "learned" && defaulted.default_agent == "claude"
+    let formatted = format_workspace_config(cfg)
+    assert formatted.contains("name: My Studio")
+    assert formatted.contains("items: library/clips")
+    assert formatted.contains("agent:\n  default: codex")
+    assert parse_workspace_config(formatted)? == cfg
+}
+
+test "legacy migration preserves config identity and leaves existing destinations untouched on reopen" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/legacy/.factory")?
+        std.sys.write_text("/legacy/.factory/keep.txt", "state")?
+        let raw = "# preserve\nname: \"Legacy Studio\"\npaths:\n  items: \"clips\"\n"
+        std.sys.write_text("/legacy/factory.yaml", raw)?
+        let original = std.sys.Fs.lstat("/legacy/factory.yaml")?.file_id()
+        std.sys.Fs.make_dir_all("/legacy/.agents/skills/content-factory")?
+        std.sys.write_text("/legacy/.agents/skills/content-factory/SKILL.md", "old skill")?
+        std.sys.Fs.make_dir_all("/legacy/.claude/skills/cutfac")?
+        let empty_dir = std.sys.Fs.lstat("/legacy/.claude/skills/cutfac")?.file_id()
+        std.sys.Fs.make_dir_all("/legacy/.claude/skills/content-factory")?
+        std.sys.write_text("/legacy/.claude/skills/content-factory/SKILL.md", "legacy skill")?
+        assert !init_workspace("/legacy", "Second", "")?
+        for _ in 0..2 {
+            let ws = open_workspace("/legacy")?
+            assert ws.config.name == "Legacy Studio" && ws.config.paths.items == "clips"
+            assert ws.stat(CONFIG_FILE)?.file_id() == original
+            assert ws.read_text(CONFIG_FILE)? == raw
+            assert !ws.exists(LEGACY_CONFIG_FILE)?
+            assert ws.read_text(".cutfac/keep.txt")? == "state"
+            assert !ws.exists(".factory")?
+            assert ws.read_text(".agents/skills/cutfac/SKILL.md")? == "old skill"
+            assert !ws.exists(".agents/skills/content-factory")?
+            assert ws.stat(".claude/skills/cutfac")?.file_id() == empty_dir
+            assert ws.read_text(".claude/skills/content-factory/SKILL.md")? == "legacy skill"
+        }
+        std.sys.write_text("/legacy/factory.yaml", "name: Old\n")?
+        std.sys.write_text("/legacy/.claude/skills/cutfac/SKILL.md", "existing skill")?
+        let both = open_workspace("/legacy")?
+        assert both.config.name == "Legacy Studio"
+        assert both.read_text(LEGACY_CONFIG_FILE)? == "name: Old\n"
+        assert both.read_text(".claude/skills/cutfac/SKILL.md")? == "existing skill"
+    }
+}
+
+test "init_workspace preserves handwritten notes and validates inputs before creation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/studio")?
+        std.sys.write_text("/studio/brief.md", "hand written brief")?
+        std.sys.write_text("/studio/about.md", "hand written about")?
+        let name = "Studio: \"one\"\n# not a key\n---"
+        assert init_workspace("/studio", name, "codex")?
+        let ws = open_workspace("/studio")?
+        assert ws.config.name == name && ws.config.default_agent == "codex"
+        assert ws.read_text("brief.md")? == "hand written brief"
+        assert ws.read_text("about.md")? == "hand written about"
+        assert ws.list_dir("items")?.is_empty()
+        assert ws.list_dir("formats")?.is_empty()
+        assert ws.list_dir("learned")?.is_empty()
+        assert init_workspace("/fresh", "Fresh", "")?
+        let fresh = open_workspace("/fresh")?
+        assert fresh.config.default_agent == "claude"
+        assert !fresh.exists("brief.md")? && !fresh.exists("about.md")?
+        let bad_agent = try init_workspace("/never-created", "Bad", "not-an-agent")
+        assert bad_agent is .Err(.InvalidConfig { .. })
+        assert !std.sys.Fs.exists("/never-created")?
+        std.sys.Fs.symlink("/studio", "/linked-root")?
+        let failed = try init_workspace("/linked-root", "Bad", "claude")
+        assert failed is .Err(.PathEscape { .. })
+    }
+}

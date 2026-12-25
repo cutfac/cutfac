@@ -1,0 +1,254 @@
+namespace cutfac.desktop
+
+priv const LICENSE_URL: str = "https://cutfac.com/api/license"
+
+priv fn license_input(input: str) -> bool {
+    if input.is_empty() || input.len() > 128 { return false }
+    for ch in input.chars() {
+        if ch < 33 || ch > 126 { return false }
+    }
+    true
+}
+
+// Darwin's host UUID (the platform UUID), normalized just like the former
+// ioreg reader. Only the domain-separated hash goes over the wire.
+priv fn license_machine() -> str needs { LicenseKit } {
+    let uuid = [0u8; 16]
+    let timeout = [1i64, 0i64]
+    if LicenseKit.uuid(mut uuid, timeout) != 0 || uuid == [0u8; 16] { return "" }
+    let text = [0u8; 37]
+    LicenseKit.format_uuid(uuid, mut text)
+    let raw = std.text.from_utf8_slice(text[0..36]) ?? ""
+    if raw.len() != 36 { return "" }
+    let input = "cutfac-activation:$raw"
+    let hash = [0u8; 32]
+    if LicenseKit.sha256(input, input.len().to_u32(), mut hash) == 0 { return "" }
+    std.enc.hex_str(hash)
+}
+
+priv fn license_label() -> str needs { LicenseKit, HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    let name = LicenseKit.computer_name(0, 0)
+    if name.raw == 0 { return "Mac" }
+    defer LicenseKit.release(name.raw)
+    let label = LicenseKit.utf8(name) ?? ""
+    if label.trim().is_empty() { return "Mac" }
+    label.trim().clone()
+}
+
+priv struct LicenseAnswer {
+    status: str = "unavailable"
+    token: str = ""
+    held: str = ""
+    grant: Option<LicenseGrant> = .None
+}
+
+priv fn license_success(status: u64) -> bool {
+    status >= 200 && status < 300
+}
+
+// Match the transport's single path component and HTTP header constraints.
+priv fn license_activation(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 || id == "." || id == ".." { return false }
+    for c in id.chars() {
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+        if c != 45 && c != 46 && c != 95 && c != 126 { return false }
+    }
+    true
+}
+
+priv fn license_reply(key: str, held: str, reply: WebReply) -> LicenseAnswer needs { LicenseKit } {
+    let answer = LicenseAnswer { held: held.clone() }
+    if reply.status == 401 { answer.status = "invalid" }
+    if reply.status == 402 { answer.status = "ended" }
+    if reply.status == 428 { answer.status = "unactivated" }
+    if license_success(reply.status) {
+        let body = std.json.Value.parse(reply.body) ?? std.json.Value.Null
+        let token = license_text(body, "token")
+        if license_open(key, token, LICENSE_VERIFIER) is .Some(grant) {
+            answer.status = "granted"
+            answer.token = token
+            answer.grant = .Some(grant)
+        }
+    }
+    answer
+}
+
+priv fn license_first(move answer: LicenseAnswer, machine: str) -> LicenseAnswer {
+    if answer.status == "unactivated" {
+        answer.status = if machine.is_empty() { "unavailable" } else { "activate" }
+    }
+    answer
+}
+
+priv fn license_activated(held: str, reply: WebReply) -> LicenseAnswer {
+    if reply.status == 409 { return LicenseAnswer { status: "full" } }
+    if reply.status == 401 { return LicenseAnswer { status: "invalid" } }
+    if reply.status == 402 { return LicenseAnswer { status: "ended" } }
+    let offline = LicenseAnswer { held: held.clone() }
+    if !license_success(reply.status) { return offline }
+    let parsed = std.json.Value.parse(reply.body) ?? std.json.Value.Null
+    let .Some(value) = parsed.get_view("activation") else { return offline }
+    let id = value.as_str() ?? ""
+    if !value.is_null() && !license_activation(id) { return offline }
+    LicenseAnswer { status: "verify", held: id }
+}
+
+priv fn license_confirm(key: str, held: str) -> LicenseAnswer
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, LicenseKit, HostNative } {
+    let machine = license_machine()
+    let sent = if machine.is_empty() { "" } else { held.clone() }
+    let first = release_request("GET", LICENSE_URL, key, machine, sent, "")
+    let answer = license_reply(key, held, first)
+    let next = license_first(move answer, machine)
+    if next.status != "activate" { return next }
+    let label = std.json.encode(license_label())
+    let body = "{\"label\":$label,\"machine\":\"$machine\"}"
+    let activated = release_request("POST", "$LICENSE_URL/activations", key, "", "", body)
+    let result = license_activated(held, activated)
+    if result.status != "verify" { return result }
+    let second = release_request("GET", LICENSE_URL, key, machine, result.held, "")
+    license_reply(key, result.held, second)
+}
+
+priv fn license_can_clear(key: str, held: str, status: u64) -> bool {
+    // A partial settings record has no usable pair to release remotely.
+    key.is_empty() || held.is_empty() || status == 204 || status == 401
+}
+
+priv fn license_free(key: str, held: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative } {
+    if license_can_clear(key, held, 0) { return true }
+    if !license_input(key) || !license_activation(held) { return false }
+    let url = "$LICENSE_URL/activations/$held"
+    let reply = release_request("DELETE", url, key, "", "", "")
+    license_can_clear(key, held, reply.status)
+}
+
+priv fn license_can_replace(previous: Option<LicenseGrant>, answer: LicenseAnswer, now: u64, release: u64) -> bool {
+    let .Some(old) = previous else { return true }
+    if !license_holds(old, now, release) { return true }
+    let .Some(next) = answer.grant else { return false }
+    license_holds(next, now, release)
+}
+
+// A 401 may come from either GET. Only the second can carry a newly
+// allocated seat. Never roll back an activation already present on disk.
+priv fn license_set_rejection(same: bool, old: str, previous: Option<LicenseGrant>,
+    answer: LicenseAnswer, now: u64, release: u64) -> (str, str) {
+    let reason = if answer.status == "invalid" { "invalid" }
+        else if now == 0 { "unavailable" }
+        else if !same && !license_can_replace(previous, answer, now, release) { "unchanged" }
+        else { return ("", "") }
+    if answer.held == old { return (reason, "") }
+    (reason, answer.held.clone())
+}
+
+priv fn license_patch(key: str, same: bool, answer: LicenseAnswer, now: u64) -> str {
+    let saved = std.json.encode(key)
+    let held = if answer.held.is_empty() { "null" } else { std.json.encode(answer.held) }
+    let fields = "\"licenseKey\":$saved,\"licenseActivation\":$held"
+    if answer.status == "unavailable" && same {
+        // Keep the last signed record, including its original grace deadline.
+        return "{$fields}"
+    }
+    let record = "null"
+    if answer.status == "granted" {
+        let token = std.json.encode(answer.token)
+        record = "{\"token\":$token}"
+    } else if answer.status != "unavailable" {
+        let reason = std.json.encode(answer.status)
+        record = "{\"checkedAt\":$now,\"refusal\":$reason}"
+    }
+    "{$fields,\"license\":$record}"
+}
+
+// Serialize checks separately from the short settings merge lock. An offline
+// refresh must not race a replacement or restore a deactivated key.
+priv fn license_change(dir: str, action: str, input: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, LicenseKit, HostNative }
+    fails { cutfac.core.WorkspaceError } {
+    if dir.is_empty() { return "unavailable" }
+    let lock = lock_records("$dir/.license")?
+    defer unlock_records(move lock)
+    let raw = settings_text(dir)?
+    let settings = std.json.Value.parse(raw) ?? std.json.Value.Null
+    if !settings.is_object() { return "unavailable" }
+    let before = license_text(settings, "licenseKey")
+    let old = license_text(settings, "licenseActivation")
+    if action == "deactivate" {
+        if !license_free(before, old) { return "unavailable" }
+        merge_settings(dir, "{\"licenseKey\":null,\"license\":null,\"licenseActivation\":null}")?
+        return "deactivated"
+    }
+    let key = if action == "set" { input.clone() } else { before.clone() }
+    if !license_input(key) { return "unchanged" }
+    let same = key == before
+    let held = if same { old.clone() } else { "" }
+    let answer = license_confirm(key, held)
+    let ns = std.time.wall_ns()
+    let now = if ns <= 0 { 0u64 } else { ns.to_u64() / 1000000 }
+    let release = released_at()
+    if action == "set" {
+        let previous: Option<LicenseGrant> = if same { .None } else { license_saved(raw, LICENSE_VERIFIER) }
+        let (reason, retire) = license_set_rejection(same, old, previous, answer, now, release)
+        if !reason.is_empty() {
+            if !retire.is_empty() { let _ = license_free(key, retire) }
+            return reason
+        }
+    }
+    if now == 0 { return "unavailable" }
+    if !same || answer.status != "unavailable" || answer.held != old {
+        merge_settings(dir, license_patch(key, same, answer, now))?
+    }
+    // Never release the old activation before the replacement is durable.
+    if !same && !old.is_empty() { let _ = license_free(before, old) }
+    if answer.status == "unactivated" { return "unavailable" }
+    if answer.grant is .Some(grant) {
+        if !license_holds(grant, now, release) { return "unavailable" }
+    }
+    answer.status
+}
+
+pub fn set_license(input: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, LicenseKit, HostNative } {
+    let key = input.trim()
+    if !license_input(key) { return "invalid" }
+    if !is_release() { return "unavailable" }
+    license_change(desktop_data(), "set", key) ?? "unavailable"
+}
+
+pub fn refresh_license() -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, LicenseKit, HostNative } {
+    if !is_release() { return "unavailable" }
+    license_change(desktop_data(), "refresh", "") ?? "unavailable"
+}
+
+pub fn deactivate_license() -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, LicenseKit, HostNative } {
+    if !is_release() { return "unavailable" }
+    license_change(desktop_data(), "deactivate", "") ?? "unavailable"
+}
+
+pub fn renewal_url(locale: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative } {
+    if !is_release() || (locale != "en" && locale != "ko") { return "" }
+    let raw = settings_text(desktop_data()) ?? ""
+    let key = license_text(std.json.Value.parse(raw) ?? std.json.Value.Null, "licenseKey")
+    if !license_input(key) { return "" }
+    let reply = release_request("POST", "$LICENSE_URL/renewal?locale=$locale", key, "", "", "")
+    license_checkout(reply)
+}
+
+priv fn license_checkout(reply: WebReply) -> str {
+    if !license_success(reply.status) { return "" }
+    let url = license_text(std.json.Value.parse(reply.body) ?? std.json.Value.Null, "url")
+    if !url.starts_with("https://") || url.len() <= 8 || url.starts_with("https:///") { return "" }
+    for ch in url.chars() {
+        if ch <= 32 || ch == 92 || ch == 127 { return "" }
+    }
+    let parsed = try { std.url.parse(url)? } catch { std.Malformed { .. } => return "" }
+    if !parsed.userinfo.is_empty() || parsed.host.is_empty() { return "" }
+    url
+}

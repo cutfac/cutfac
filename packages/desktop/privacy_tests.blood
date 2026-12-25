@@ -1,0 +1,320 @@
+namespace cutfac.desktop
+
+const TEST_INSTALL_ID: str = "123e4567-e89b-42d3-a456-426614174000"
+const TEST_INSTALL_ID_2: str = "123e4567-e89b-42d3-b456-426614174001"
+
+test "telemetry choices round-trip and tolerate old field spellings" {
+    let initial = privacy_decode_settings("") ?? PrivacySettings {}
+    assert initial.error_reports.is_none()
+    assert initial.usage_stats.is_none()
+    assert initial.install_id.is_none()
+
+    let camel = privacy_decode_settings(
+        "{\"errorReports\":true,\"usageStats\":false,\"installId\":\"$TEST_INSTALL_ID\"}",
+    )
+    let .Some(c) = camel else { assert false; return }
+    assert c.error_reports == .Some(true)
+    assert c.usage_stats == .Some(false)
+    assert c.install_id == .Some(TEST_INSTALL_ID)
+
+    let snake = privacy_decode_settings(
+        "{\"error_reports\":false,\"usage_stats\":true,\"install_id\":\"$TEST_INSTALL_ID_2\"}",
+    )
+    let .Some(s) = snake else { assert false; return }
+    assert s.error_reports == .Some(false)
+    assert s.usage_stats == .Some(true)
+    assert s.install_id == .Some(TEST_INSTALL_ID_2)
+
+    let forged = privacy_decode_settings(
+        "{\"errorReports\":true,\"usageStats\":true,\"installId\":\"secret prompt\"}",
+    )
+    let .Some(f) = forged else { assert false; return }
+    assert f.install_id.is_none()
+    let wrong_version = privacy_decode_settings(
+        "{\"errorReports\":true,\"installId\":\"123e4567-e89b-12d3-a456-426614174000\"}",
+    )
+    let .Some(w) = wrong_version else { assert false; return }
+    assert w.install_id.is_none()
+    assert !privacy_valid_install_id("123e4567-e89b-12d3-a456-426614174000")
+    assert !privacy_valid_install_id("secret prompt")
+    assert !privacy_valid_install_id("")
+    assert privacy_valid_install_id(TEST_INSTALL_ID)
+
+    assert privacy_decode_settings("{oops").is_none()
+    assert privacy_decode_settings("[]").is_none()
+    assert privacy_decode_settings("\"text\"").is_none()
+
+    let saved = privacy_settings_json(PrivacySettings {
+        error_reports: .Some(true),
+        usage_stats: .None,
+        install_id: .Some(TEST_INSTALL_ID),
+    })
+    let cur = std.json.Cursor.new(saved.trim())
+    assert cur.bool_or("errorReports", false)? == true
+    assert std.json.Value.parse(saved.trim())?.get_view("usageStats").is_none()
+    assert cur.str_or("installId", "")? == TEST_INSTALL_ID
+    assert privacy_settings_json(PrivacySettings {}).trim() == "{}"
+}
+
+test "save_sharing creates and renews the random installation ID and keeps choices" {
+    provide { std.sys.MemFs, PrivacyKit, HostNative } {
+        let p = Profile { dir: "/isolated/profile" }
+        let start = sharing(p)
+        assert !start.available
+        assert start.error_reports.is_none()
+        assert start.usage_stats.is_none()
+        assert start.install_id.is_none()
+
+        save_sharing(p, .None, .None, false)?
+        let blank_raw = read_record(p.dir, "telemetry.json", 4096)?
+        let .Some(blank) = privacy_decode_settings(blank_raw) else {
+            assert false
+            return
+        }
+        assert blank.error_reports.is_none()
+        assert blank.usage_stats.is_none()
+        assert blank.install_id.is_none()
+
+        save_sharing(p, .Some(true), .None, false)?
+        let first = sharing(p)
+        let .Some(first_id) = first.install_id else { assert false; return }
+        assert privacy_valid_install_id(first_id)
+        assert first.error_reports == .Some(true)
+        assert first.usage_stats.is_none()
+
+        save_sharing(p, .None, .Some(false), false)?
+        let second = sharing(p)
+        assert second.error_reports == .Some(true)
+        assert second.usage_stats == .Some(false)
+        assert second.install_id == .Some(first_id.clone())
+
+        save_sharing(p, .Some(false), .Some(true), true)?
+        let renewed = sharing(p)
+        let .Some(next_id) = renewed.install_id else { assert false; return }
+        assert privacy_valid_install_id(next_id)
+        assert next_id != first_id.clone()
+        assert renewed.error_reports == .Some(false)
+        assert renewed.usage_stats == .Some(true)
+
+        save_sharing(p, .None, .None, false)?
+        let kept = sharing(p)
+        assert kept.install_id == .Some(next_id)
+        assert kept.error_reports == .Some(false)
+        assert kept.usage_stats == .Some(true)
+    }
+}
+
+test "save_sharing refuses malformed telemetry while sharing reads defaults" {
+    provide { std.sys.MemFs, PrivacyKit, HostNative } {
+        write_record("/isolated/bad", "telemetry.json", "{oops")?
+        let p = Profile { dir: "/isolated/bad" }
+        let refused = try {
+            save_sharing(p, .Some(true), .None, false)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => true
+            other => fail other
+        }
+        assert refused
+        assert read_record(p.dir, "telemetry.json", 4096)? == "{oops"
+        let fallback = sharing(p)
+        assert fallback.error_reports.is_none()
+        assert fallback.usage_stats.is_none()
+        assert fallback.install_id.is_none()
+    }
+}
+
+test "source builds never offer sharing or send telemetry" {
+    provide { HostNative } {
+        assert !privacy_available()
+    }
+    provide { std.sys.Host, HostNative } {
+        assert !privacy_available()
+        usage("not_an_event", true, true, 3)
+        usage("onboarding_finished", true, true, 0)
+    }
+}
+
+test "error report is a scrubbed PostHog exception with no profile" {
+    let cause = std.bytes.Bytes.with_capacity(5000)
+    cause.push_str("at /Users/someone/work/cut.mp4\n")
+    let i: u64 = 0
+    while i < 4500 {
+        cause.push_byte(120)
+        i += 1
+    }
+    let event = privacy_exception_event("phc_test", "install-1", "server", PrivacyException {
+        kind: "CommandFailed",
+        message: "ffmpeg could not read /Users/someone/work/cut.mp4",
+        operation: "render.run",
+        cause: cause.to_str() ?? "",
+        at_ms: 1793178000000,
+    }, "/Users/someone", "1.2.3")
+
+    let cur = std.json.Cursor.new(event)
+    assert cur.str_or("api_key", "")? == "phc_test"
+    assert cur.str_or("event", "")? == "$$exception"
+    assert cur.str_or("distinct_id", "")? == "install-1"
+    assert cur.str_or("timestamp", "")? == "2026-10-28T09:00:00Z"
+    let props = cur.field("properties")?
+    let list = props.field("$$exception_list")?
+    let first = list.index(0)?
+    assert first.str_or("type", "")? == "CommandFailed"
+    assert first.str_or("value", "")? == "ffmpeg could not read ~/work/cut.mp4"
+    let mechanism = first.field("mechanism")?
+    assert mechanism.bool_or("handled", false)? == true
+    assert mechanism.bool_or("synthetic", true)? == false
+    assert props.str_or("$$exception_level", "")? == "error"
+    assert props.str_or("$$exception_fingerprint", "")? == "server:render.run:CommandFailed"
+    assert props.str_or("$$issue_name", "")? == "CommandFailed in render.run (server)"
+    assert props.bool_or("$$process_person_profile", true)? == false
+    assert props.str_or("process", "")? == "server"
+    assert props.str_or("operation", "")? == "render.run"
+    assert props.str_or("app_version", "")? == "1.2.3"
+    assert props.str_or("platform", "")? == "darwin"
+    let scrubbed = props.str_or("cause", "")?
+    assert std.text.char_count(scrubbed) == 4000
+    assert scrubbed.starts_with("at ~/work/cut.mp4\n")
+    assert !event.contains("/Users/someone")
+
+    let rejected = privacy_exception_event("phc_test", "install-1", "server", PrivacyException {
+        kind: "Error",
+        message: "boom",
+        operation: "render.run secret prompt",
+        cause: "",
+        at_ms: 1793178000000,
+    }, "/Users/someone", "1.2.3")
+    assert !rejected.contains("secret")
+    assert std.json.Cursor.new(rejected).field("properties")?
+        .str_or("operation", "bad")? == ""
+}
+
+test "usage events count only allowed events with exact properties" {
+    let onboarding = privacy_usage_event(
+        "phc_test", "install-1", "onboarding_finished", true, false, 0, "1.2.3",
+    )
+    let c = std.json.Cursor.new(onboarding)
+    assert c.str_or("api_key", "")? == "phc_test"
+    assert c.str_or("event", "")? == "onboarding_finished"
+    assert c.str_or("distinct_id", "")? == "install-1"
+    let props = c.field("properties")?
+    assert props.bool_or("screen_recording", false)? == true
+    assert props.bool_or("accessibility", true)? == false
+    assert props.bool_or("$$process_person_profile", true)? == false
+    assert props.str_or("app_version", "")? == "1.2.3"
+    assert props.str_or("platform", "")? == "darwin"
+
+    let video = privacy_usage_event(
+        "phc_test", "install-1", "video_created", true, false, 0, "1.2.3",
+    )
+    assert std.json.Cursor.new(video).field("properties")?.bool_or("template", false)? == true
+
+    let edit = privacy_usage_event(
+        "phc_test", "install-1", "edit_requested", false, false, 3, "1.2.3",
+    )
+    assert std.json.Cursor.new(edit).field("properties")?.u64_or("versions", 0)? == 3
+
+    let kept = privacy_usage_event(
+        "phc_test", "install-1", "take_kept", true, true, 99, "1.2.3",
+    )
+    let kept_props = std.json.Value.parse(kept)?.get_view("properties") ?? std.json.Value.Null
+    assert kept_props.get_view("template").is_none()
+    assert kept_props.get_view("versions").is_none()
+    assert kept_props.get_view("screen_recording").is_none()
+    assert kept_props.get_view("accessibility").is_none()
+
+    assert privacy_usage_event("phc_test", "id", "prompt", true, false, 0, "1") == ""
+    assert privacy_usage_event("phc_test", "id", "edit_requested secret", false, false, 1, "1")
+        == ""
+}
+
+test "in-memory report state dedups and caps at twenty per process run" {
+    let first = privacy_failure_hash("server", "render.run", "OperationFailed", "render.run failed")
+    let other = privacy_failure_hash("server", "items.get", "OperationFailed", "items.get failed")
+    assert first != other
+    assert privacy_failure_hash("server", "render.run", "OperationFailed", "render.run failed")
+        == first
+    provide { PrivacyKit, HostNative } {
+        assert privacy_report_accept(first)
+        assert !privacy_report_accept(first)
+        let i: u64 = 0
+        while i < 19 {
+            let id = privacy_failure_hash("server", "render.run", "OperationFailed", "other-$i")
+            assert privacy_report_accept(id)
+            i += 1
+        }
+        let over = privacy_failure_hash("server", "render.run", "OperationFailed", "over")
+        assert !privacy_report_accept(over)
+        assert !privacy_report_accept(first)
+    }
+}
+
+test "purpose consent and withdrawal control error and usage delivery" {
+    provide { std.sys.MemFs, PrivacyKit } {
+        let p = Profile { dir: "/isolated/consent" }
+        save_sharing(p, .None, .None, false)?
+        let .Some(s0) = privacy_decode_settings(read_record(p.dir, "telemetry.json", 4096)?)
+        else { assert false; return }
+        assert privacy_error_install(true, s0).is_none()
+        assert privacy_usage_install(true, s0).is_none()
+        assert privacy_feedback_install_of(true, true, s0) == ""
+
+        save_sharing(p, .Some(true), .None, false)?
+        let .Some(s1) = privacy_decode_settings(read_record(p.dir, "telemetry.json", 4096)?)
+        else { assert false; return }
+        let .Some(id1) = privacy_error_install(true, s1) else { assert false; return }
+        assert privacy_valid_install_id(id1)
+        assert privacy_usage_install(true, s1).is_none()
+        assert privacy_error_install(false, s1).is_none()
+        assert privacy_usage_install(false, s1).is_none()
+
+        save_sharing(p, .Some(false), .Some(true), false)?
+        let .Some(s2) = privacy_decode_settings(read_record(p.dir, "telemetry.json", 4096)?)
+        else { assert false; return }
+        assert privacy_error_install(true, s2).is_none()
+        let .Some(id2) = privacy_usage_install(true, s2) else { assert false; return }
+        assert id2 == id1
+        assert privacy_feedback_install_of(true, true, s2) == ""
+
+        save_sharing(p, .None, .Some(false), false)?
+        let .Some(s3) = privacy_decode_settings(read_record(p.dir, "telemetry.json", 4096)?)
+        else { assert false; return }
+        assert privacy_usage_install(true, s3).is_none()
+        assert privacy_error_install(true, s3).is_none()
+    }
+}
+
+test "feedback install ID rides only with logs, availability, consent and a canonical ID" {
+    let with_id = PrivacySettings {
+        error_reports: .Some(true),
+        usage_stats: .None,
+        install_id: .Some(TEST_INSTALL_ID),
+    }
+    assert privacy_feedback_install_of(true, true, with_id) == TEST_INSTALL_ID
+    assert privacy_feedback_install_of(false, true, with_id) == ""
+    assert privacy_feedback_install_of(true, false, with_id) == ""
+    let off = PrivacySettings {
+        error_reports: .Some(false),
+        usage_stats: .Some(true),
+        install_id: .Some(TEST_INSTALL_ID),
+    }
+    assert privacy_feedback_install_of(true, true, off) == ""
+    let unasked = PrivacySettings {
+        error_reports: .None,
+        usage_stats: .None,
+        install_id: .Some(TEST_INSTALL_ID),
+    }
+    assert privacy_feedback_install_of(true, true, unasked) == ""
+    let no_id = PrivacySettings {
+        error_reports: .Some(true),
+        usage_stats: .None,
+        install_id: .None,
+    }
+    assert privacy_feedback_install_of(true, true, no_id) == ""
+    let forged = PrivacySettings {
+        error_reports: .Some(true),
+        usage_stats: .None,
+        install_id: .Some("secret prompt"),
+    }
+    assert privacy_feedback_install_of(true, true, forged) == ""
+}

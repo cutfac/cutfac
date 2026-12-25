@@ -1,0 +1,235 @@
+namespace cutfac.desktop
+
+@derive(Copy)
+@repr(transparent)
+pub struct ExportRef { priv raw: u64 }
+
+pub extern service ExportKit {
+    fn random() -> u32 = "arc4random"
+    fn uid() -> u32 = "geteuid"
+    fn copy_data(source: i32, dest: i32, state: u64, flags: u32) -> i32 = "fcopyfile"
+    fn sync(fd: i32) -> i32 = "fsync"
+    fn key(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName"
+    fn push() -> u64 = "objc_autoreleasePoolPush"
+    fn pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn get(owner: ExportRef, key: objc.ObjcSel) -> Option<ExportRef> = "objc_getAssociatedObject"
+    fn set(owner: ExportRef, key: objc.ObjcSel, value: ExportRef, policy: u64) = "objc_setAssociatedObject"
+    @objc_class("NSString") fn strings() -> ExportRef
+    @objc("alloc") fn alloc(cls: ExportRef) -> ExportRef
+    @objc("initWithBytes:length:encoding:") fn string(obj: ExportRef, @ptr bytes: [u8], len: u64, encoding: u64) -> ExportRef
+    @objc("release") fn release(obj: ExportRef)
+    @objc("UTF8String") fn utf8(obj: ExportRef) -> Option<str>
+    @objc("lengthOfBytesUsingEncoding:") fn bytes(obj: ExportRef, encoding: u64) -> u64
+    @objc_class("NSSavePanel") fn panels() -> ExportRef
+    @objc("savePanel") fn panel(cls: ExportRef) -> ExportRef
+    @objc("setMessage:") fn message(panel: ExportRef, text: ExportRef)
+    @objc("setNameFieldStringValue:") fn name(panel: ExportRef, value: ExportRef)
+    @objc("setExtensionHidden:") fn hide_extension(panel: ExportRef, hide: bool)
+    @objc("setCanCreateDirectories:") fn folders(panel: ExportRef, allow: bool)
+    @objc("runModal") fn run(panel: ExportRef) -> i64
+    @objc("URL") fn url(panel: ExportRef) -> ExportRef
+    @objc("isFileURL") fn local(url: ExportRef) -> bool
+    @objc("path") fn path(url: ExportRef) -> ExportRef
+    @objc_class("NSWorkspace") fn workspaces() -> ExportRef
+    @objc("sharedWorkspace") fn workspace(cls: ExportRef) -> ExportRef
+    @objc("selectFile:inFileViewerRootedAtPath:") fn select(ws: ExportRef, file: ExportRef, root: ExportRef) -> bool
+}
+
+priv fn export_string(s: str) -> ExportRef needs { ExportKit } {
+    ExportKit.string(ExportKit.alloc(ExportKit.strings()), s, s.len(), 4)
+}
+
+priv fn export_text(value: ExportRef) -> str needs { ExportKit } {
+    let .Some(text) = ExportKit.utf8(value) else { return "" }
+    if ExportKit.bytes(value, 4) != text.len() { return "" }
+    text
+}
+
+priv fn export_leaf(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn export_suffix(path: str) -> str {
+    let leaf = std.text.ascii_lower_str(export_leaf(path))
+    if leaf.starts_with(".") || leaf.contains("\\") || leaf.contains(":") || leaf.len() > 255 { return "" }
+    for i in 0..leaf.len() {
+        if leaf.byte(i) < 32 || leaf.byte(i) == 127 { return "" }
+    }
+    for ext in [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp3", ".m4a", ".wav", ".aac", ".flac", ".ogg"] {
+        if leaf.ends_with(ext) { return ext.clone() }
+    }
+    ""
+}
+
+priv fn export_choose(rel: str, suggested: str) -> str needs { ExportKit, HostNative } fails { cutfac.core.WorkspaceError } {
+    let name = if export_suffix(suggested) == export_suffix(rel) { export_leaf(suggested) } else { export_leaf(rel) }
+    let value = export_string(name)
+    defer ExportKit.release(value)
+    let panel = ExportKit.panel(ExportKit.panels())
+    let message = export_string(if preferred_locale() == "ko" {
+        "새 파일 이름을 선택하세요. 기존 파일은 덮어쓸 수 없습니다."
+    } else {
+        "Choose a new filename. Existing files can’t be replaced."
+    })
+    defer ExportKit.release(message)
+    ExportKit.message(panel, message)
+    ExportKit.name(panel, value)
+    ExportKit.hide_extension(panel, false)
+    ExportKit.folders(panel, true)
+    if ExportKit.run(panel) != 1 { return "" }
+    let url = ExportKit.url(panel)
+    let path = export_text(ExportKit.path(url))
+    if !ExportKit.local(url) || !path.starts_with("/") || path.contains("/../") || export_suffix(path) != export_suffix(rel) {
+        fail .Io { message: "Choose a local file with the original media extension" }
+    }
+    path
+}
+
+/// The main-thread action owns the source descriptor across the modal panel.
+/// No destination or pending write authority is handed to a renderer.
+pub fn save_export(ws: cutfac.core.Workspace, rel: str, suggested: str) -> str needs { std.sys.Fs, std.os.Libc, ExportKit, HostNative } fails { cutfac.core.WorkspaceError } {
+    let source = export_source(ws, rel)?
+    defer std.os.close_quiet(move source)
+    let snapshot = try { std.sys.stat_meta(source.fstat()?) } catch {
+        std.os.Errno { .. } => fail .Io { message: "Cannot inspect the exported media" }
+    }
+    let pool = ExportKit.push()
+    defer ExportKit.pop(pool)
+    let path = export_choose(rel, suggested)?
+    if path.is_empty() { return "" }
+    let current = try { std.sys.Fs.lstat(ws.checked_path(rel)?)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Media is no longer available" }
+        other => fail other
+    }
+    if current != snapshot { fail .Io { message: "Media changed while choosing a save location" } }
+    let receipt = export_publish(source, path)?
+    let value = export_string(receipt)
+    defer ExportKit.release(value)
+    ExportKit.set(ExportKit.panels(), ExportKit.key(c"cutfacLastExport"), value, 1)
+    path
+}
+
+/// Reveal only the last successful publication, not an arbitrary path or a
+/// symlink/replacement that has since taken its name.
+pub fn reveal_export(path: str) needs { std.os.Libc, ExportKit } {
+    let pool = ExportKit.push()
+    defer ExportKit.pop(pool)
+    let .Some(saved) = ExportKit.get(ExportKit.panels(), ExportKit.key(c"cutfacLastExport")) else { return }
+    if !export_matches(export_text(saved), path) { return }
+    let file = export_string(path)
+    defer ExportKit.release(file)
+    let root = export_string("")
+    defer ExportKit.release(root)
+    let _ = ExportKit.select(ExportKit.workspace(ExportKit.workspaces()), file, root)
+}
+
+// Darwin O_NOFOLLOW_ANY rejects even intermediate symlinks at open time,
+// including a component exchanged after checked_path walked the workspace.
+priv const EXPORT_NO_LINKS: i32 = 0x20000000
+
+priv fn export_source(ws: cutfac.core.Workspace, rel: str) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.os.Libc } fails { cutfac.core.WorkspaceError } {
+    let full = ws.resolve(rel)?
+    if full != ws.checked_path(rel)? || export_suffix(rel).is_empty() {
+        fail .Io { message: "Choose a workspace media file" }
+    }
+    try {
+        let before = std.sys.Fs.lstat(full)?
+        if before.kind != .File || before.nlink != 1 || before.len == 0 {
+            fail .Io { message: "Expected a nonempty regular media file" }
+        }
+        let fd = std.os.open_bytes(full, EXPORT_NO_LINKS | std.os.O_NONBLOCK, 0)?
+        errdefer std.os.close_quiet(move fd)
+        if std.sys.stat_meta(fd.fstat()?) != before {
+            fail .Io { message: "Media changed while opening" }
+        }
+        move fd
+    } catch {
+        std.os.Errno { .. } => fail .Io { message: "Cannot open the exported media" }
+        std.sys.IoError { .. } => fail .Io { message: "Cannot inspect the exported media" }
+        other => fail other
+    }
+}
+
+priv fn export_directory(parent: str) -> std.os.DirFd from {} needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open_bytes(parent, EXPORT_NO_LINKS | std.os.o_directory(), 0)?
+    std.os.DirFd.from_raw(std.os.into_raw(move fd))
+}
+
+priv fn export_receipt(path: str, st: std.sys.Stat) -> str {
+    "$path\n${st.dev}:${st.inode}:${st.changed.ns}:${st.modified.ns}:${st.len}"
+}
+
+priv fn export_matches(saved: str, path: str) -> bool needs { std.os.Libc } {
+    if path.is_empty() || !saved.starts_with("$path\n") { return false }
+    try {
+        let fd = std.os.open_bytes(path, EXPORT_NO_LINKS | std.os.O_NONBLOCK, 0)?
+        defer std.os.close_quiet(move fd)
+        let st = std.sys.stat_meta(fd.fstat()?)
+        st.kind == .File && st.nlink == 1 && saved == export_receipt(path, st)
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn export_cleanup(dir: std.os.DirFd, name: str, expected: std.sys.Stat, flags: i32) needs { std.os.Libc } {
+    let now = try { std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { std.os.Errno { .. } => return }
+    if expected.inode != 0 && expected.file_id() == now.file_id() {
+        let _ = dir.unlink_at(name, flags) ?? ()
+    }
+}
+
+// Darwin has no atomic compare-and-replace by inode/version. Require a new
+// name, even after a panel Replace response. linkat installs complete bytes
+// only if the destination is absent; never check-then-rename over a writer.
+priv fn export_publish(source: std.os.Fd, path: str) -> str
+    needs { std.os.Libc, ExportKit } fails { cutfac.core.WorkspaceError } {
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() { fail .Io { message: "Invalid save location" } }
+    let name = export_leaf(path)
+    try {
+        let dir = export_directory(parent)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let before = std.sys.stat_meta(source.fstat()?)
+        let temp = ".cutfac-${ExportKit.random()}-${ExportKit.random()}-${ExportKit.random()}"
+        dir.mkdir_at_bytes(temp, 448)? // 0700
+        let created = std.sys.stat_meta(dir.fstatat(temp, std.os.AT_SYMLINK_NOFOLLOW)?)
+        defer export_cleanup(dir, temp, created, std.os.AT_REMOVEDIR)
+        let stage = dir.open_dir_at_nofollow(temp)?
+        defer std.os.DirFd.close_quiet(move stage)
+        let stage_stat = stage.borrow().fstat()?
+        let owner = std.sys.stat_meta(stage_stat)
+        if created.file_id() != owner.file_id() || std.sys.stat_uid(stage_stat) != ExportKit.uid() ||
+            owner.inode == 0 || (owner.mode & 0o077) != 0 {
+            fail .Io { message: "Cannot create a private staging directory" }
+        }
+        let output = stage.open_at_bytes("media", std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY, 384)?
+        defer std.os.close_quiet(move output)
+        let initial = std.sys.stat_meta(output.fstat()?)
+        errdefer export_cleanup(stage, "media", initial, 0)
+        let raw = output.borrow().raw_fd()
+        if ExportKit.copy_data(source.borrow().raw_fd(), raw, 0, 8) != 0 || ExportKit.sync(raw) != 0 {
+            fail .Io { message: "Could not write the export; check free disk space" }
+        }
+        let ready = std.sys.stat_meta(output.fstat()?)
+        if ready.nlink != 1 || ready.inode == 0 || (ready.mode & 0o077) != 0 ||
+            ready.len != before.len || before != std.sys.stat_meta(source.fstat()?) ||
+            ready != std.sys.stat_meta(stage.fstatat("media", std.os.AT_SYMLINK_NOFOLLOW)?) {
+            fail .Io { message: "Media changed during export" }
+        }
+        let current = export_directory(parent)?
+        defer std.os.DirFd.close_quiet(move current)
+        if std.sys.stat_meta(current.borrow().fstat()?).file_id() != std.sys.stat_meta(dir.borrow().fstat()?).file_id() {
+            fail .Io { message: "Save location changed during export" }
+        }
+        stage.link_at_bytes("media", dir, name, 0)?
+        export_cleanup(stage, "media", initial, 0)
+        export_receipt(path, std.sys.stat_meta(output.fstat()?))
+    } catch {
+        std.os.Errno { code, .. } => {
+            if code == std.os.EEXIST { fail .Io { message: "File already exists; choose a new name" } }
+            fail .Io { message: "Cannot save to this location" }
+        }
+        other => fail other
+    }
+}

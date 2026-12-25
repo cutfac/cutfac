@@ -5,6 +5,8 @@ pub const LEGACY_CONFIG_FILE: str = "factory.yaml"
 pub const STATE_DIR: str = ".cutfac"
 pub const BRIEF_FILE: str = "brief.md"
 pub const ABOUT_FILE: str = "about.md"
+pub const EDIT_LOCK_FILE: str = ".cutfac/edit.lock"
+pub const MAX_CONFIG_BYTES: u64 = 1_048_576
 
 @derive(Show)
 pub enum WorkspaceError {
@@ -28,100 +30,809 @@ priv fn strip_trailing_slashes(p: str) -> str {
     p[0..end].clone()
 }
 
-/// Guard against path traversal outside the workspace root.
+priv fn join_full(base: str, seg: str) -> str {
+    if base == "/" {
+        "/$seg"
+    } else {
+        "$base/$seg"
+    }
+}
+
+/// Guard against path traversal, Windows separators, NUL bytes and overlong names outside the
+/// workspace root. Pure and lexical; `checked_path` adds filesystem symlink inspection.
 pub fn Workspace.resolve(ws: Workspace, rel: str) -> str fails { WorkspaceError } {
-    if rel.starts_with("/") {
-        fail .PathEscape { path: rel.clone() }
-    }
-    let parts = rel.split("/")
-    let clean: Vec<str> = []
-    let i: u64 = 0
-    while i < parts.len() {
-        let seg = parts[i].clone()
-        if seg == ".." {
-            fail .PathEscape { path: rel.clone() }
-        }
-        if !seg.is_empty() && seg != "." {
-            clean.push(move seg)
-        }
-        i += 1
-    }
+    let clean = validate_rel_path(rel)?
+    let _ = validate_root_lexical(ws.root)?
     let base = strip_trailing_slashes(ws.root)
     if clean.is_empty() {
         return base
     }
-    let suffix = std.text.join(clean, "/")
-    "$base/$suffix"
+    join_full(base, std.text.join(clean, "/"))
 }
 
-pub fn Workspace.read_text(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
-    let full = ws.resolve(rel)?
+// ---------------------------------------------------------------------------------------------
+// Path validation and root-constrained filesystem access
+
+/// Characters that are unsafe in file names on Windows or break path handling everywhere.
+priv fn is_invalid_path_byte(b: u8) -> bool {
+    b == 0 || b == 92 || b < 32 || b == 127 ||
+    b == 58 || b == 60 || b == 62 || b == 34 || b == 124 || b == 63 || b == 42
+}
+
+priv fn validate_rel_path(rel: str) -> Vec<str> fails { WorkspaceError } {
+    if rel.starts_with("/") {
+        fail .PathEscape { path: rel.clone() }
+    }
+    ws_segments(rel)?
+}
+
+priv fn ws_segments(rel: str) -> Vec<str> fails { WorkspaceError } {
+    let i: u64 = 0
+    while i < rel.len() {
+        if is_invalid_path_byte(rel.byte(i)) {
+            fail .PathEscape { path: rel.clone() }
+        }
+        i += 1
+    }
+    let parts = rel.split("/")
+    let segs: Vec<str> = []
+    let j: u64 = 0
+    while j < parts.len() {
+        let seg = parts[j].clone()
+        if seg == ".." {
+            fail .PathEscape { path: rel.clone() }
+        }
+        if !seg.is_empty() && seg != "." {
+            if seg.len() > MAX_FILE_NAME_BYTES {
+                fail .Io {
+                    message: "A name in $rel is longer than the 255 bytes a file name can have",
+                }
+            }
+            segs.push(move seg)
+        }
+        j += 1
+    }
+    segs
+}
+
+/// Lexically validate a workspace root or discovery start before any filesystem call.
+priv fn validate_root_lexical(root: str) -> Vec<str> fails { WorkspaceError } {
+    if root.is_empty() {
+        fail .PathEscape { path: root.clone() }
+    }
+    ws_segments(root)?
+}
+
+/// The edit lock is owned by lock_edit/unlock_edit; generic file operations may not touch it.
+priv fn reject_reserved_edit_lock(segs: Vec<str>, rel: str) -> () fails { WorkspaceError } {
+    if segs.len() >= 2 && std.text.ascii_lower_str(segs[0]) == STATE_DIR &&
+        std.text.ascii_lower_str(segs[1]) == "edit.lock" {
+        fail .InvalidConfig { message: "The workspace edit lock is reserved: $rel" }
+    }
+}
+
+priv fn validate_id(id: str) -> () fails { WorkspaceError } {
+    let segs = validate_rel_path(id)?
+    if segs.is_empty() || std.text.join(segs, "/") != id {
+        fail .PathEscape { path: id.clone() }
+    }
+}
+
+priv fn validate_config_path(value: str) -> () fails { WorkspaceError } {
     try {
-        std.sys.Fs.read_text(full)?
+        validate_id(value)?
     } catch {
-        std.sys.IoError { .. } => fail .Io { message: "Could not read $rel" }
+        WorkspaceError.Io { message } => fail .InvalidConfig { message }
+        _ => fail .InvalidConfig { message: "Invalid workspace-relative config path: $value" }
+    }
+    let parts = value.split("/")
+    let first = std.text.ascii_lower_str(parts[0])
+    if first == CONFIG_FILE || first == LEGACY_CONFIG_FILE || first == STATE_DIR ||
+        first == ".factory" || first == BRIEF_FILE || first == ABOUT_FILE {
+        fail .InvalidConfig { message: "Config folder collides with a workspace file or state: $value" }
+    }
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail .Io { message: "Could not inspect $path" }
+            }
+        }
+    }
+}
+
+/// Anchor a relative path against the real working directory without resolving links in the
+/// relative components themselves.
+priv fn anchor_absolute_path(path: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let segs = validate_root_lexical(path)?
+    if path.starts_with("/") {
+        if segs.is_empty() { return "/" }
+        let suffix = std.text.join(segs, "/")
+        "/$suffix"
+    } else {
+        let cwd = try {
+            std.sys.Fs.resolve(".")?
+        } catch {
+            std.sys.IoError { .. } => fail .Io { message: "Could not resolve the working directory" }
+        }
+        let clean = strip_trailing_slashes(cwd)
+        let _ = validate_root_lexical(clean)?
+        if segs.is_empty() {
+            return clean
+        }
+        let suffix = std.text.join(segs, "/")
+        if clean == "/" { "/$suffix" } else { "$clean/$suffix" }
+    }
+}
+
+/// Walk an already lexically validated path. Never call recursive mkdir on an unchecked
+/// suffix. If another creator wins a mkdir race, inspect its entry before descending.
+priv fn ws_walk_dirs(base: str, segs: Vec<str>, create: bool) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let cur = base.clone()
+    for seg in segs {
+        let next = join_full(cur, seg)
+        let existed = lstat_opt(next)?
+        let st = match existed {
+            .Some(found) => found
+            .None => {
+                if !create { fail .NotFound { message: "Missing directory: $next" } }
+                try {
+                    std.sys.Fs.create_dir(next)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind != .Exists { fail .Io { message: "Could not create directory $next" } }
+                    }
+                }
+                let .Some(made) = lstat_opt(next)? else {
+                    fail .Io { message: "Directory disappeared while creating $next" }
+                }
+                made
+            }
+        }
+        if st.kind == .Symlink { fail .PathEscape { path: next } }
+        if st.kind != .Dir { fail .Io { message: "Not a directory: $next" } }
+        if existed is .None { ws_sync_parent(next)? }
+        cur = next
+    }
+}
+
+priv fn ws_root_path(dir: str, create: bool) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let root = anchor_absolute_path(dir)?
+    // MemFs has separate "/" and "." directory trees. Host resolves "." to an absolute path.
+    let base = if root.starts_with("/") { "/" } else { "." }
+    ws_walk_dirs(base, validate_root_lexical(root)?, create)?
+    root
+}
+
+priv fn check_root(ws: Workspace) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    ws_root_path(ws.root, false)?
+}
+
+/// Resolve and inspect every existing path component under the workspace root. Existing symlinks,
+/// non-directory ancestors, invalid separators and lstat failures are refused. Missing trailing
+/// components are allowed, so the result is safe to use before creating a file or directory.
+pub fn Workspace.checked_path(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let segs = validate_rel_path(rel)?
+    let base = check_root(ws)?
+    let full = if segs.is_empty() {
+        base.clone()
+    } else {
+        join_full(base, std.text.join(segs, "/"))
+    }
+    let cur = base.clone()
+    let i: u64 = 0
+    while i < segs.len() {
+        let next = join_full(cur, segs[i])
+        match lstat_opt(next)? {
+            .None => break
+            .Some(st) => {
+                if st.kind == .Symlink {
+                    fail .PathEscape { path: rel.clone() }
+                }
+                if i + 1 < segs.len() && st.kind != .Dir {
+                    fail .Io { message: "Not a directory on the way to $rel" }
+                }
+            }
+        }
+        cur = next
+        i += 1
+    }
+    full
+}
+
+/// Create every missing directory under the workspace root one component at a time, refusing
+/// symlinks and non-directories at each step.
+priv fn ensure_dir_path(ws: Workspace, rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let segs = validate_rel_path(rel)?
+    reject_reserved_edit_lock(segs, rel)?
+    ws_walk_dirs(check_root(ws)?, segs, true)?
+}
+
+priv fn ws_mutation_target(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let segs = validate_rel_path(rel)?
+    reject_reserved_edit_lock(segs, rel)?
+    if segs.is_empty() {
+        fail .PathEscape { path: rel.clone() }
+    }
+    let parent = std.path.parent(std.text.join(segs, "/")) ?? ""
+    if !parent.is_empty() {
+        ensure_dir_path(ws, parent)?
+    }
+    ws.checked_path(rel)?
+}
+
+/// A second name for the lock (including a hard link or a filesystem-specific spelling)
+/// cannot be detected by lexical normalization alone.
+priv fn ws_mutable_file(ws: Workspace, rel: str, st: std.sys.Stat) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if st.kind == .Symlink {
+        fail .PathEscape { path: rel.clone() }
+    }
+    if st.kind != .File {
+        fail .Io { message: "Expected a regular file: $rel" }
+    }
+    if st.file_id() is .Some(id) {
+        let lock = ws.checked_path(EDIT_LOCK_FILE)?
+        if lstat_opt(lock)? is .Some(current) && current.file_id() == .Some(id) {
+            fail .InvalidConfig { message: "The workspace edit lock is reserved: $rel" }
+        }
+    } else if st.nlink > 1 {
+        fail .Io { message: "Cannot verify hard link identity: $rel" }
+    }
+}
+
+priv fn ensure_parent_and_leaf(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws_mutation_target(ws, rel)?
+    if lstat_opt(full)? is .Some(st) {
+        ws_mutable_file(ws, rel, st)?
+    }
+    full
+}
+
+priv fn ws_existing_file(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    reject_reserved_edit_lock(validate_rel_path(rel)?, rel)?
+    let full = ws.checked_path(rel)?
+    let .Some(st) = lstat_opt(full)? else {
+        fail .NotFound { message: "No such file: $rel" }
+    }
+    ws_mutable_file(ws, rel, st)?
+    full
+}
+
+priv fn ws_sync_parent(full: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let parent = std.path.parent(full) ?? "."
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not sync directory $parent" }
+    }
+}
+
+priv fn ws_claimed_folder(ws: Workspace, rel: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws_mutation_target(ws, rel)?
+    try {
+        std.sys.Fs.create_dir(full)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Exists { return .None }
+            fail .Io { message: "Could not create directory $rel" }
+        }
+    }
+    let created = ws.stat(rel)?
+    if created.kind != .Dir {
+        fail .Io { message: "Directory changed during creation: $rel" }
+    }
+    ws_sync_parent(full)?
+    .Some(created)
+}
+
+/// Create parents as needed, but claim the final component with one exclusive mkdir.
+pub fn Workspace.claim_folder(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    ws_claimed_folder(ws, rel)?.is_some()
+}
+
+/// Check the staged name against the descriptor before publishing or removing it. Check
+/// the sibling's parent, not the destination, which can independently have been claimed.
+priv fn ws_check_stage(ws: Workspace, parent: str, tmp: std.path.OsPath, id: std.sys.FileId) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = ws.checked_path(parent)?
+    let st = try {
+        std.sys.Fs.stat_os(tmp)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not inspect the temporary file" }
+    }
+    if st.kind != .File || st.file_id() != .Some(id) {
+        fail .Io { message: "Temporary file changed during publication" }
+    }
+}
+
+/// Publish complete, durable text only if the name is still unclaimed at link time.
+/// As with Fs.write, a directory flush error is reported without undoing a published name.
+pub fn Workspace.publish_new_text(ws: Workspace, rel: str, content: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws_mutation_target(ws, rel)?
+    if lstat_opt(full)? is .Some(_) { return false }
+    let parent = std.path.parent(std.text.join(validate_rel_path(rel)?, "/")) ?? ""
+    let staged = try {
+        std.sys.AtomicFile.create(full, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not stage $rel" }
+    }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    let identity = try {
+        std.sys.Fs.stat_fd(fd)?.file_id()
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(id) = identity else {
+        std.sys.Fs.close_quiet(move fd)
+        fail .Io { message: "Could not verify the temporary file for $rel" }
+    }
+    let written = try {
+        let bytes: [u8] = content
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    ws_check_stage(ws, parent, tmp, id)?
+    if !written || closed.is_err() {
+        try {
+            std.sys.Fs.remove_os(tmp)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io { message: "Could not write $rel or remove its temporary file" }
+        }
+        fail .Io { message: "Could not write $rel" }
+    }
+    let result = try std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(full))
+    ws_check_stage(ws, parent, tmp, id)?
+    try {
+        std.sys.Fs.remove_os(tmp)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not clean up the temporary file for $rel" }
+    }
+    if result is .Err(err) {
+        if err.kind == .Exists { return false }
+        fail .Io { message: "Could not publish $rel" }
+    }
+    ws_sync_parent(full)?
+    true
+}
+
+priv fn read_bounded_text(ws: Workspace, rel: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    let .Some(st) = lstat_opt(full)? else {
+        fail .NotFound { message: "No such file: $rel" }
+    }
+    if st.kind == .Symlink {
+        fail .PathEscape { path: rel.clone() }
+    }
+    if st.kind != .File {
+        fail .InvalidConfig { message: "$rel must be a regular file" }
+    }
+    if st.len > max_bytes {
+        fail .InvalidConfig { message: "$rel is too large" }
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "No such file: $rel" }
+            }
+            if kind == .Invalid || kind == .IsDir {
+                fail .InvalidConfig { message: "$rel must be a regular file no larger than $max_bytes bytes" }
+            }
+            fail .Io { message: "Could not read $rel" }
+        }
+    }
+    try {
+        std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes))?
+    } catch {
         std.Malformed { .. } => fail .InvalidConfig { message: "Invalid UTF-8 in $rel" }
     }
 }
 
-pub fn Workspace.write_text(ws: Workspace, rel: str, content: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
-    let full = ws.resolve(rel)?
+priv fn read_config_text(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    read_bounded_text(ws, rel, MAX_CONFIG_BYTES)?
+}
+
+pub fn Workspace.read_text(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let bytes = ws.read_bytes(rel)?
     try {
-        std.sys.write_text(full, content)?
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidConfig { message: "Invalid UTF-8 in $rel" }
+    }
+}
+
+pub fn Workspace.read_bytes(ws: Workspace, rel: str) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    let lstat = lstat_opt(full)?
+    match lstat {
+        .None => fail .NotFound { message: "No such file: $rel" }
+        .Some(st) => {
+            if st.kind == .Symlink {
+                fail .PathEscape { path: rel.clone() }
+            }
+            if st.kind != .File {
+                fail .Io { message: "Expected a regular file: $rel" }
+            }
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full, std.sys.MAX_FILE_LEN)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "No such file: $rel" }
+            }
+            fail .Io { message: "Could not read $rel" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn Workspace.write_text(ws: Workspace, rel: str, content: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let bytes = std.bytes.of_str(content)
+    ws.write_bytes(rel, bytes)?
+    ()
+}
+
+pub fn Workspace.write_bytes(ws: Workspace, rel: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ensure_parent_and_leaf(ws, rel)?
+    try {
+        std.sys.Fs.write(full, bytes)?
     } catch {
         std.sys.IoError { .. } => fail .Io { message: "Could not write $rel" }
     }
+    ()
+}
+
+pub fn Workspace.remove_file(ws: Workspace, rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws_existing_file(ws, rel)?
+    try {
+        std.sys.Fs.remove(full)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "No such file: $rel" }
+            }
+            fail .Io { message: "Could not remove $rel" }
+        }
+    }
+    ()
+}
+
+pub fn Workspace.copy_file(ws: Workspace, src_rel: str, dst_rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let src = ws_existing_file(ws, src_rel)?
+    let dst = ensure_parent_and_leaf(ws, dst_rel)?
+    if src == dst { return }
+    try {
+        let _ = std.sys.Fs.copy_file(src, dst)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { fail .NotFound { message: "No such file: $src_rel" } }
+            fail .Io { message: "Could not copy $src_rel to $dst_rel" }
+        }
+    }
+}
+
+pub fn Workspace.rename_file(ws: Workspace, src_rel: str, dst_rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let src_full = ws_existing_file(ws, src_rel)?
+    let dst_full = ensure_parent_and_leaf(ws, dst_rel)?
+    if src_full == dst_full {
+        return
+    }
+    try {
+        std.sys.Fs.rename(src_full, dst_full)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "No such file: $src_rel" }
+            }
+            fail .Io { message: "Could not rename $src_rel to $dst_rel" }
+        }
+    }
+    ()
 }
 
 pub fn Workspace.mkdir(ws: Workspace, rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
-    let full = ws.resolve(rel)?
-    try {
-        std.sys.Fs.make_dir_all(full)?
-    } catch {
-        std.sys.IoError { .. } => fail .Io { message: "Could not create directory $rel" }
+    ensure_dir_path(ws, rel)?;
+    ()
+}
+
+/// Metadata for an existing path inside the workspace, without reading file contents or following
+/// symlinks. Missing paths fail NotFound and unsafe paths fail PathEscape/Io.
+pub fn Workspace.stat(ws: Workspace, rel: str) -> std.sys.Stat needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    let .Some(st) = lstat_opt(full)? else {
+        fail .NotFound { message: "No such path: $rel" }
     }
+    if st.kind == .Symlink {
+        fail .PathEscape { path: rel.clone() }
+    }
+    st
 }
 
 pub fn Workspace.exists(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
-    let full = ws.resolve(rel)?
-    std.sys.Fs.exists(full) ?? false
+    let segs = validate_rel_path(rel)?
+    let base = check_root(ws)?
+    if segs.is_empty() {
+        return true
+    }
+    let cur = base
+    let i: u64 = 0
+    while i < segs.len() {
+        let next = join_full(cur, segs[i])
+        match lstat_opt(next)? {
+            .None => return false
+            .Some(st) => {
+                if st.kind == .Symlink {
+                    return false
+                }
+                if i + 1 < segs.len() && st.kind != .Dir {
+                    fail .Io { message: "Not a directory on the way to $rel" }
+                }
+            }
+        }
+        cur = next
+        i += 1
+    }
+    true
 }
 
 pub fn Workspace.list_dir(ws: Workspace, rel: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { WorkspaceError } {
-    let full = ws.resolve(rel)?
+    let full = ws.checked_path(rel)?
+    match lstat_opt(full)? {
+        .None => return []
+        .Some(st) => {
+            if st.kind == .Symlink {
+                fail .PathEscape { path: rel.clone() }
+            }
+            if st.kind != .Dir {
+                fail .Io { message: "Not a directory: $rel" }
+            }
+        }
+    }
     try {
         std.sys.Fs.list(full)?
     } catch {
-        std.sys.IoError { .. } => []
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                []
+            } else {
+                fail .Io { message: "Could not list directory $rel" }
+            }
+        }
     }
 }
 
-priv fn yaml_str(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: str) -> str {
+// ---------------------------------------------------------------------------------------------
+// Whole-workspace edit lock
+
+/// Open the workspace's edit lock file without following symlinks and hold an exclusive advisory
+/// lock. Release it with `defer unlock_edit(move lock)`.
+pub fn Workspace.lock_edit(ws: Workspace) -> std.os.Fd from {} needs { std.sys.Fs } fails { WorkspaceError } {
+    ensure_dir_path(ws, STATE_DIR)?
+    let full = ws.checked_path(EDIT_LOCK_FILE)?
+    if lstat_opt(full)? is .Some(st) && (st.kind != .File || st.nlink != 1) {
+        fail .PathEscape { path: EDIT_LOCK_FILE.clone() }
+    }
+    let fd = try {
+        std.sys.Fs.open(full, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not open the workspace lock" }
+    }
+    let regular = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Io { message: "Could not inspect the workspace lock" }
+        }
+    }
+    if regular.kind != .File || regular.nlink != 1 {
+        std.sys.Fs.close_quiet(move fd)
+        fail .PathEscape { path: EDIT_LOCK_FILE.clone() }
+    }
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Io { message: "Could not lock the workspace" }
+        }
+    }
+    // A waiter may have acquired a now-unlinked inode. Do not let it edit under a
+    // different lock from the one the next writer will open by name.
+    let held = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            unlock_edit(move fd)
+            fail .Io { message: "Could not verify the held workspace lock" }
+        }
+    }
+    let current = try {
+        ws.stat(EDIT_LOCK_FILE)?
+    } catch {
+        err => {
+            unlock_edit(move fd)
+            fail err
+        }
+    }
+    if held.kind != .File || held.nlink != 1 || current.kind != .File || current.nlink != 1 ||
+        held.file_id() != current.file_id() {
+        unlock_edit(move fd)
+        fail .PathEscape { path: EDIT_LOCK_FILE.clone() }
+    }
+    fd
+}
+
+/// Release a lock from `Workspace.lock_edit`. Deliberately infallible so it can be used with defer.
+pub fn unlock_edit(move lock: std.os.Fd) -> () needs { std.sys.Fs } fails {} {
+    let unlocked = try {
+        std.sys.Fs.lock(lock, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = unlocked
+    std.sys.Fs.close_quiet(move lock)
+    ()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure helpers and configuration
+
+/// A validated, nested, workspace-relative item directory.
+pub fn item_dir(ws: Workspace, id: str) -> str fails { WorkspaceError } {
+    let items = ws.config.paths.items
+    validate_config_path(items)?
+    validate_id(id)?
+    "$items/$id"
+}
+
+/// SHA-256 of the exact text, as lowercase hex.
+pub fn text_revision(raw: str) -> str {
+    let bytes: [u8] = raw
+    let digest = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < 32 {
+        let b = digest[i]
+        out.push_byte(ws_hex_lower((b >> 4) & 15))
+        out.push_byte(ws_hex_lower(b & 15))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ws_hex_lower(nibble: u8) -> u8 {
+    if nibble < 10 { 48 + nibble } else { 87 + nibble }
+}
+
+priv fn yaml_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 || b == 127 {
+            out.push_str("\\x")
+            out.push_byte(ws_hex_upper((b >> 4) & 15))
+            out.push_byte(ws_hex_upper(b & 15))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn ws_hex_upper(nibble: u8) -> u8 {
+    if nibble < 10 { 48 + nibble } else { 55 + nibble }
+}
+
+priv fn ws_yaml_string(doc: yaml.Doc, node: yaml.NodeId) -> bool {
+    if doc.kind(node) != .Scalar { return false }
+    if doc.tag(node) is .Some(tag) {
+        return std.bytes.eq(tag, "tag:yaml.org,2002:str")
+    }
+    doc.scalar_style(node) != .Plain || !(doc.is_null(node) || doc.as_bool(node).is_some() ||
+        doc.as_i64(node).is_some() || doc.as_u64(node).is_some() || doc.as_f64(node).is_some())
+}
+
+priv fn ws_yaml_mapping(doc: yaml.Doc, node: yaml.NodeId, name: str) -> () fails { WorkspaceError } {
+    if doc.kind(node) != .Map {
+        fail .InvalidConfig { message: "$name must be a mapping" }
+    }
+    if doc.tag(node) is .Some(tag) && !std.bytes.eq(tag, "tag:yaml.org,2002:map") {
+        fail .InvalidConfig { message: "$name must be a mapping" }
+    }
+    // `get` looks up decoded key text, whereas YAML duplicate validation includes the
+    // tag. Reject differently tagged keys that could shadow one another at lookup.
+    let key = doc.first_child(node)
+    while key is .Some(k) {
+        if !ws_yaml_string(doc, k) {
+            fail .InvalidConfig { message: "$name keys must be strings" }
+        }
+        let .Some(v) = doc.next_child(node, k) else {
+            fail .InvalidConfig { message: "Missing value in $name" }
+        }
+        key = doc.next_child(node, v)
+    }
+}
+
+priv fn ws_config_string(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: str) -> str fails { WorkspaceError } {
     let .Some(child) = doc.get(node, key) else { return fallback.clone() }
-    doc.as_str(child) ?? fallback.clone()
+    if !ws_yaml_string(doc, child) {
+        fail .InvalidConfig { message: "$key must be a string" }
+    }
+    let .Some(value) = doc.as_str(child) else {
+        fail .InvalidConfig { message: "$key must be a string" }
+    }
+    value
 }
 
 pub fn parse_workspace_config(raw: str) -> WorkspaceConfig fails { WorkspaceError } {
     let doc = try {
-        yaml.Doc.parse(raw)?
+        yaml.Doc.parse_with(raw, yaml.Options {
+            allow_duplicate_keys: false,
+            validate_aliases: true,
+            max_input_bytes: MAX_CONFIG_BYTES,
+        })?
     } catch {
         _ => fail .InvalidConfig { message: "cutfac.yaml is not valid YAML" }
     }
     let .Some(root) = doc.doc_root(0) else {
         fail .InvalidConfig { message: "cutfac.yaml is empty" }
     }
-    let name = yaml_str(doc, root, "name", "workspace")
+    ws_yaml_mapping(doc, root, CONFIG_FILE)?
+    let name = ws_config_string(doc, root, "name", "")?
+    if name.trim().is_empty() {
+        fail .InvalidConfig { message: "cutfac.yaml needs a workspace name" }
+    }
     let formats = "formats"
     let items = "items"
     let learned = "learned"
     if doc.get(root, "paths") is .Some(pnode) {
-        formats = yaml_str(doc, pnode, "formats", "formats")
-        items = yaml_str(doc, pnode, "items", "items")
-        learned = yaml_str(doc, pnode, "learned", "learned")
+        ws_yaml_mapping(doc, pnode, "cutfac.yaml paths")?
+        formats = ws_config_string(doc, pnode, "formats", "formats")?
+        items = ws_config_string(doc, pnode, "items", "items")?
+        learned = ws_config_string(doc, pnode, "learned", "learned")?
     }
+    validate_config_path(formats)?
+    validate_config_path(items)?
+    validate_config_path(learned)?
     let default_agent = "claude"
     if doc.get(root, "agent") is .Some(anode) {
-        default_agent = yaml_str(doc, anode, "default", "claude")
+        ws_yaml_mapping(doc, anode, "cutfac.yaml agent")?
+        default_agent = ws_config_string(doc, anode, "default", "claude")?
+    } else if doc.get(root, "default_agent") is .Some(_) {
+        default_agent = ws_config_string(doc, root, "default_agent", "claude")?
+    }
+    if default_agent != "claude" && default_agent != "codex" &&
+        default_agent != "opencode" && default_agent != "antigravity" &&
+        default_agent != "queue" {
+        fail .InvalidConfig { message: "cutfac.yaml has an unknown default agent: $default_agent" }
     }
     WorkspaceConfig {
         name,
@@ -130,89 +841,306 @@ pub fn parse_workspace_config(raw: str) -> WorkspaceConfig fails { WorkspaceErro
     }
 }
 
-pub fn format_workspace_config(cfg: WorkspaceConfig) -> str {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("name: ")
-    out.push_str(cfg.name)
-    out.push_str("\npaths:\n  formats: ")
-    out.push_str(cfg.paths.formats)
-    out.push_str("\n  items: ")
-    out.push_str(cfg.paths.items)
-    out.push_str("\n  learned: ")
-    out.push_str(cfg.paths.learned)
-    out.push_str("\nagent:\n  default: ")
-    out.push_str(cfg.default_agent)
-    out.push_str("\n")
-    out.to_str() ?? ""
-}
-
-pub fn is_workspace_root(dir: str) -> bool needs { std.sys.Fs } {
-    let base = strip_trailing_slashes(dir)
-    let has_new = std.sys.Fs.exists("$base/$CONFIG_FILE") ?? false
-    if has_new { return true }
-    std.sys.Fs.exists("$base/$LEGACY_CONFIG_FILE") ?? false
-}
-
-pub fn find_root(start: str) -> Option<str> needs { std.sys.Fs } {
-    let cur = strip_trailing_slashes(start)
-    loop (depth: u64 = 0) {
-        if depth > 64 { return .None }
-        if is_workspace_root(cur) {
-            return .Some(cur)
+priv fn yaml_plain_ok(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first == 32 || last == 32 || first == 9 || last == 9 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+        if b == 58 || b == 35 || b == 34 || b == 39 || b == 92 || b == 123 || b == 125 ||
+            b == 91 || b == 93 || b == 44 || b == 38 || b == 42 || b == 33 || b == 124 ||
+            b == 62 || b == 60 || b == 37 || b == 64 || b == 96 || b == 63 {
+            return false
         }
-        let next = std.path.parent(cur) ?? ""
-        if next == cur || next.is_empty() {
-            return .None
-        }
-        cur = next
-        continue(depth + 1)
+        i += 1
     }
-    .None
-}
-
-/// Initialize a Cutfac workspace on disk (or in MemFs). Returns true if newly created.
-pub fn init_workspace(dir: str, name: str, default_agent: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
-    let root = strip_trailing_slashes(dir)
-    if is_workspace_root(root) {
+    if first == 45 || first == 46 || first == 43 { return false }
+    if first >= 48 && first <= 57 { return false }
+    if s == "null" || s == "Null" || s == "NULL" || s == "~" ||
+        s == "true" || s == "True" || s == "TRUE" ||
+        s == "false" || s == "False" || s == "FALSE" {
         return false
-    }
-    try {
-        std.sys.Fs.make_dir_all(root)?
-        std.sys.Fs.make_dir_all("$root/items")?
-        std.sys.Fs.make_dir_all("$root/formats")?
-        std.sys.Fs.make_dir_all("$root/learned")?
-    } catch {
-        std.sys.IoError { .. } => fail .Io { message: "Could not create workspace folders at $root" }
-    }
-    let cfg = WorkspaceConfig {
-        name: if name.is_empty() { "cutfac" } else { name.clone() },
-        paths: WorkspacePaths {},
-        default_agent: if default_agent.is_empty() { "claude" } else { default_agent.clone() },
-    }
-    try {
-        std.sys.write_text("$root/$CONFIG_FILE", format_workspace_config(cfg))?
-        std.sys.write_text("$root/$BRIEF_FILE", "# Workspace Brief\n\nDescribe what your videos are for and where they go.\n")?
-        std.sys.write_text("$root/$ABOUT_FILE", "# About\n\nProduct, audience, and voice notes.\n")?
-    } catch {
-        std.sys.IoError { .. } => fail .Io { message: "Could not write workspace files at $root" }
     }
     true
 }
 
-pub fn open_workspace(dir: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
-    let .Some(root) = find_root(dir) else {
-        fail .NotFound { message: "No cutfac.yaml found at or above $dir" }
+priv fn yaml_scalar(s: str) -> str {
+    if yaml_plain_ok(s) {
+        s.clone()
+    } else {
+        yaml_quote(s)
     }
-    let cfg_path = "$root/$CONFIG_FILE"
-    let raw = try {
-        std.sys.Fs.read_text(cfg_path)?
+}
+
+pub fn format_workspace_config(cfg: WorkspaceConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("name: ")
+    out.push_str(yaml_scalar(cfg.name))
+    out.push_str("\npaths:\n  formats: ")
+    out.push_str(yaml_scalar(cfg.paths.formats))
+    out.push_str("\n  items: ")
+    out.push_str(yaml_scalar(cfg.paths.items))
+    out.push_str("\n  learned: ")
+    out.push_str(yaml_scalar(cfg.paths.learned))
+    out.push_str("\nagent:\n  default: ")
+    out.push_str(yaml_scalar(cfg.default_agent))
+    out.push_str("\n")
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workspace discovery, initialization, legacy migration
+
+priv fn ws_expected_path(full: str, expected: std.sys.FileKind) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { WorkspaceError } {
+    let st = lstat_opt(full)?
+    if st is .Some(found) {
+        if found.kind == .Symlink { fail .PathEscape { path: full.clone() } }
+        if found.kind != expected { fail .InvalidConfig { message: "Unexpected file type: $full" } }
+    }
+    st
+}
+
+/// `dir` has already been walked from its anchor. Only absence permits probing a parent.
+priv fn ws_config_file(dir: str) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    if ws_expected_path(join_full(dir, CONFIG_FILE), .File)? is .Some(_) { return .Some(CONFIG_FILE) }
+    if ws_expected_path(join_full(dir, LEGACY_CONFIG_FILE), .File)? is .Some(_) { return .Some(LEGACY_CONFIG_FILE) }
+    // A concurrent migration could have linked the new name and removed the old one
+    // between those two probes. Do not skip that workspace and open its parent.
+    if ws_expected_path(join_full(dir, CONFIG_FILE), .File)? is .Some(_) { return .Some(CONFIG_FILE) }
+    .None
+}
+
+priv fn ws_check_folders(ws: Workspace) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let paths = ws.config.paths
+    let _ = ws_expected_path(ws.checked_path(paths.items)?, .Dir)?
+    let _ = ws_expected_path(ws.checked_path(paths.formats)?, .Dir)?
+    let _ = ws_expected_path(ws.checked_path(paths.learned)?, .Dir)?
+}
+
+pub fn is_workspace_root(dir: str) -> bool needs { std.sys.Fs } {
+    let checked = try ws_root_path(dir, false)
+    let .Ok(root) = checked else { return false }
+    let config = try ws_config_file(root)
+    config is .Ok(.Some(_))
+}
+
+priv fn ws_discover(start: str) -> (str, str) needs { std.sys.Fs } fails { WorkspaceError } {
+    let cur = ws_root_path(start, false)?
+    loop {
+        if ws_config_file(cur)? is .Some(name) { return (cur, name) }
+        if cur == "/" || cur == "." { break }
+        let parent = std.path.parent(cur) ?? ""
+        if parent == cur { break }
+        cur = if parent.is_empty() { "." } else { parent }
+    }
+    fail .NotFound { message: "No cutfac.yaml found at or above $start" }
+}
+
+pub fn find_root(start: str) -> Option<str> needs { std.sys.Fs } {
+    let result = try ws_discover(start)
+    let .Ok(pair) = result else { return .None }
+    let (root, _) = pair
+    .Some(root)
+}
+
+priv struct WsLegacyFolder {
+    before: str
+    after: str
+    source: std.sys.Stat
+}
+
+/// Preflight both names, including destinations without an old sibling. No migration may
+/// start until every pair and the selected config have passed validation.
+priv fn ws_plan_folder(ws: Workspace, before: str, after: str, mut moves: Vec<WsLegacyFolder>) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let old = ws_expected_path(ws.checked_path(before)?, .Dir)?
+    let _ = ws_expected_path(ws.checked_path(after)?, .Dir)?
+    // Even if both names currently exist, another opener may have just reserved the
+    // destination. Re-evaluate the pair while holding the migration lock.
+    if old is .Some(source) {
+        moves.push(WsLegacyFolder { before: before.clone(), after: after.clone(), source })
+    }
+}
+
+priv fn ws_migration_plan(ws: Workspace) -> Vec<WsLegacyFolder> needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = ws_expected_path(ws.checked_path(LEGACY_CONFIG_FILE)?, .File)?
+    let moves: Vec<WsLegacyFolder> = []
+    ws_plan_folder(ws, ".factory", STATE_DIR, mut moves)?
+    ws_plan_folder(ws, ".agents/skills/content-factory", ".agents/skills/cutfac", mut moves)?
+    ws_plan_folder(ws, ".claude/skills/content-factory", ".claude/skills/cutfac", mut moves)?
+    moves
+}
+
+priv fn ws_migrate_folder(ws: Workspace, plan: WsLegacyFolder) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let before = plan.before
+    let after = plan.after
+    let src = ws.checked_path(before)?
+    let dst = ws.checked_path(after)?
+    if ws_expected_path(dst, .Dir)? is .Some(_) { return }
+    let .Some(st) = ws_expected_path(src, .Dir)? else {
+        if ws_expected_path(dst, .Dir)? is .Some(_) { return }
+        fail .Io { message: "Missing legacy directory: $before" }
+    }
+    if st.file_id() != plan.source.file_id() {
+        fail .Io { message: "Legacy directory changed: $before" }
+    }
+    // Fs.rename can replace an empty directory. Claim the destination exclusively first,
+    // so it can only replace our own empty reservation, never an existing workspace folder.
+    let .Some(reservation) = ws_claimed_folder(ws, after)? else {
+        if ws_expected_path(ws.checked_path(after)?, .Dir)? is .None {
+            fail .Io { message: "Directory disappeared while migrating $before" }
+        }
+        return
+    }
+    if ws.stat(before)?.file_id() != st.file_id() || ws.stat(after)?.file_id() != reservation.file_id() {
+        fail .Io { message: "Directory changed while migrating $before" }
+    }
+    try {
+        std.sys.Fs.rename(src, dst)?
     } catch {
-        _ => try {
-            std.sys.Fs.read_text("$root/$LEGACY_CONFIG_FILE")?
-        } catch {
-            _ => fail .NotFound { message: "Could not read cutfac.yaml in $root" }
+        std.sys.IoError { .. } => {
+            // remove() only unlinks an empty directory; never recursively delete user data.
+            if reservation.file_id() is .Some(id) {
+                let observed = try ws.stat(after)
+                if observed is .Ok(current) && current.kind == .Dir && current.file_id() == .Some(id) {
+                    try {
+                        std.sys.Fs.remove(dst)?
+                    } catch {
+                        std.sys.IoError { .. } => fail .Io { message: "Could not migrate $before or clear $after" }
+                    }
+                }
+            }
+            fail .Io { message: "Could not migrate $before to $after" }
         }
     }
-    let config = parse_workspace_config(raw)?
-    Workspace { root, config }
+    ws_sync_parent(dst)?
+}
+
+priv fn ws_checked_config(probe: Workspace, raw: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let ws = Workspace { root: probe.root.clone(), config: parse_workspace_config(raw)? }
+    ws_check_folders(ws)?
+    ws
+}
+
+/// Publish the existing config inode under its new name, never overwriting a competing
+/// config. Unsupported hard links fail closed: do not fall back to a replacing rename.
+priv fn ws_move_config(ws: Workspace, source: std.sys.FileId, raw: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let src = ws_existing_file(ws, LEGACY_CONFIG_FILE)?
+    let dst = ws.checked_path(CONFIG_FILE)?
+    if ws.stat(LEGACY_CONFIG_FILE)?.file_id() != .Some(source) {
+        return false
+    }
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Exists { return false }
+            fail .Io { message: "Could not link factory.yaml to cutfac.yaml without replacing it" }
+        }
+    }
+    ws_sync_parent(dst)?
+    if ws.stat(CONFIG_FILE)?.file_id() != .Some(source) ||
+        ws.stat(LEGACY_CONFIG_FILE)?.file_id() != .Some(source) ||
+        read_config_text(ws, CONFIG_FILE)? != raw || read_config_text(ws, LEGACY_CONFIG_FILE)? != raw {
+        fail .Io { message: "The legacy config changed during migration" }
+    }
+    ws.remove_file(LEGACY_CONFIG_FILE)?
+    ws_sync_parent(dst)?
+    true
+}
+
+/// Use the existing config inode, not `.cutfac/edit.lock`: creating that lock would
+/// mutate an unvalidated workspace and occupy the destination of `.factory`. Both names
+/// share the same inode across a migration. Recheck the entire plan after waiting.
+priv fn ws_open_migrating(probe: Workspace, name: str) -> Option<Workspace> needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = probe.checked_path(name)?
+    let fd = try {
+        std.sys.Fs.open(full, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .None }
+            fail .Io { message: "Could not open $name for migration" }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not inspect $name for migration" }
+    }
+    if opened.kind != .File { fail .InvalidConfig { message: "$name must be a regular file" } }
+    if opened.nlink > 1 { ws_mutable_file(probe, name, opened)? }
+    let held = try {
+        std.sys.Fs.lock(fd, .Exclusive)?
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not lock $name for migration" }
+    }
+    let .Some(id) = held.file_id() else {
+        fail .Io { message: "Cannot verify config identity for migration" }
+    }
+    let .Some(active) = ws_config_file(check_root(probe)?)? else { return .None }
+    if probe.stat(active)?.file_id() != .Some(id) { return .None }
+    let raw = read_config_text(probe, active)?
+    let ws = ws_checked_config(probe, raw)?
+    let moves = ws_migration_plan(ws)?
+    if ws.stat(active)?.file_id() != .Some(id) { return .None }
+    if active == LEGACY_CONFIG_FILE && !ws_move_config(ws, id, raw)? { return .None }
+    for plan in moves {
+        ws_migrate_folder(ws, plan)?
+    }
+    .Some(ws)
+}
+
+/// Initialize a Cutfac workspace on disk (or in MemFs). Returns true if newly created.
+/// Configuration and agent are validated before any filesystem mutation; the config is published
+/// atomically, existing files (including legacy config names and symlinks) are never replaced, and
+/// no placeholder brief/about files are written. Bootstrap folders are created so baseline Blood
+/// callers that expect them keep working; missing folders also list as empty.
+pub fn init_workspace(dir: str, name: str, default_agent: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let agent = if default_agent.is_empty() { "claude" } else { default_agent.clone() }
+    if agent != "claude" && agent != "codex" && agent != "opencode" &&
+        agent != "antigravity" && agent != "queue" {
+        fail .InvalidConfig { message: "Unknown default agent: $agent" }
+    }
+    let cfg = WorkspaceConfig {
+        name: if name.is_empty() { "cutfac" } else { name.clone() },
+        paths: WorkspacePaths {},
+        default_agent: agent,
+    }
+    let raw_cfg = format_workspace_config(cfg)
+    // Validate the complete config text before creating anything on disk.
+    let _ = parse_workspace_config(raw_cfg)?
+
+    let root = ws_root_path(dir, true)?
+    let ws = Workspace { root, config: cfg }
+    if ws_config_file(ws.root)? is .Some(_) { return false }
+    ws_check_folders(ws)?
+    let _ = ws_migration_plan(ws)?
+    ws.mkdir("items")?
+    ws.mkdir("formats")?
+    ws.mkdir("learned")?
+    if ws_config_file(ws.root)? is .Some(_) { return false }
+    ws.publish_new_text(CONFIG_FILE, raw_cfg)?
+}
+
+pub fn open_workspace(dir: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let (root, name) = ws_discover(dir)?
+    let probe = Workspace { root, config: WorkspaceConfig { name: "" } }
+    if name == CONFIG_FILE && ws_migration_plan(probe)?.is_empty() {
+        return ws_checked_config(probe, read_config_text(probe, name)?)?
+    }
+    // A different publisher may have won between discovery and opening the inode.
+    // Retry only at this root; never fall through to a parent workspace.
+    let candidate = name
+    for _ in 0..3 {
+        if ws_open_migrating(probe, candidate)? is .Some(ws) { return ws }
+        let .Some(next) = ws_config_file(check_root(probe)?)? else {
+            fail .NotFound { message: "Workspace config disappeared from ${probe.root}" }
+        }
+        candidate = next
+    }
+    fail .Io { message: "Workspace config kept changing during migration" }
 }

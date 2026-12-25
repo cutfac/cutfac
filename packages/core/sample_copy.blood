@@ -1,0 +1,327 @@
+namespace cutfac.core
+
+// Keep the creating descriptor open through commit or rollback. FileId alone
+// cannot rule out inode reuse once the last handle to an unlinked file closes.
+priv struct SampleOwnedWrite {
+    rel: str
+    fd: std.os.Fd
+    published: std.sys.Stat
+}
+
+@derive(Copy)
+priv enum SampleFileAction { Check, Remove }
+
+/// The Fs service has no conditional unlink. Under the edit lock, re-walk the
+/// guarded path and put the final no-follow stat immediately next to removal.
+/// The owning descriptor stays open across both calls; never rename over a
+/// competing writer or recursively remove an item directory.
+priv fn Workspace.sample_path_action(
+    ws: Workspace,
+    rel: str,
+    expected: std.sys.Stat,
+    action: SampleFileAction,
+) -> bool needs { std.sys.Fs } {
+    if expected.kind != .File || expected.file_id().is_none() {
+        return false
+    }
+    try {
+        let full = ws.checked_path(rel)?
+        if std.sys.Fs.lstat(full)? != expected {
+            return false
+        }
+        if action is .Remove {
+            std.sys.Fs.remove(full)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+    }
+}
+
+/// Bind the bytes to the expected descriptor identity, not just a path stat
+/// captured before opening it. Require stable metadata across the bounded read
+/// and check the path again even if every byte matches.
+priv fn Workspace.sample_verify_file(
+    ws: Workspace,
+    rel: str,
+    expected: std.sys.Stat,
+    bytes: [u8],
+    action: SampleFileAction,
+) -> bool needs { std.sys.Fs } {
+    if expected.kind != .File || expected.nlink != 1 ||
+        expected.file_id().is_none() || expected.len != bytes.len {
+        return false
+    }
+    try {
+        let full = ws.checked_path(rel)?
+        let fd = std.sys.Fs.open(full, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)? != expected {
+            return false
+        }
+        let actual = std.sys.Fs.read_regular_bounded_fd(fd, bytes.len)?
+        std.bytes.eq(actual.view_of(), bytes) &&
+            std.sys.Fs.stat_fd(fd)? == expected &&
+            ws.sample_path_action(rel, expected, action)
+    } catch {
+        std.sys.IoError { .. } => false
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+    }
+}
+
+/// A failed write can leave a partial temp. Only discard a proven prefix of
+/// our bytes on the same still-open, exclusively created file.
+priv fn Workspace.sample_discard_temp(
+    ws: Workspace,
+    rel: str,
+    fd: std.os.Fd,
+    bytes: [u8],
+) needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    if st.len <= bytes.len {
+        let _ = ws.sample_verify_file(rel, st, bytes[0..st.len], .Remove)
+    }
+}
+
+priv fn Workspace.sample_link_temp(
+    ws: Workspace,
+    rel: str,
+    tmp: str,
+    fd: std.os.Fd,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { WorkspaceError } {
+    errdefer ws.sample_discard_temp(tmp, fd, bytes)
+    let written = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not write $rel" }
+    }
+    let full = ws.checked_path(rel)?
+    let source = ws.checked_path(tmp)?
+    if written.nlink != 1 || written.len != bytes.len || !ws.sample_path_action(tmp, written, .Check) {
+        fail .Io { message: "Temporary sample file changed before publish: $rel" }
+    }
+    try {
+        // An exclusive link, not a check followed by an overwriting rename.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(full))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Exists {
+                fail .InvalidConfig { message: "Refusing to overwrite existing sample file: $rel" }
+            }
+            fail .Io { message: "Could not publish $rel" }
+        }
+    }
+}
+
+/// A successful link can still be followed by a failed stat, unlink or
+/// verification, before the caller receives its rollback record. Retry cleanup
+/// from the creating descriptor, never from the identity of a replacement.
+priv fn Workspace.sample_abort_publish(
+    ws: Workspace,
+    rel: str,
+    tmp: str,
+    fd: std.os.Fd,
+    bytes: [u8],
+) needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    if st.nlink == 2 && ws.sample_path_action(rel, st, .Check) {
+        if !ws.sample_path_action(tmp, st, .Remove) { return }
+        st = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            std.sys.IoError { .. } => return
+        }
+    }
+    if st.nlink == 1 && !ws.sample_verify_file(rel, st, bytes, .Remove) {
+        let _ = ws.sample_verify_file(tmp, st, bytes, .Remove)
+    }
+}
+
+/// Caller holds the workspace edit lock. The only two links allowed during
+/// publication are the exclusive temp and its newly published destination.
+priv fn Workspace.sample_publish_locked(
+    ws: Workspace,
+    rel: str,
+    bytes: Vec<u8>,
+) -> SampleOwnedWrite from {} needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = ws.checked_path(rel)?
+    let leaf = std.path.file_name(rel) ?? ""
+    if leaf.is_empty() {
+        fail .InvalidConfig { message: "Invalid sample destination: $rel" }
+    }
+    let parent = std.path.parent(rel) ?? ""
+    if !parent.is_empty() && parent != "." {
+        ws.mkdir(parent)?
+    }
+    loop (attempt: u64 = 0) {
+        if attempt >= 32 {
+            fail .Io { message: "Could not allocate a temporary file for $rel" }
+        }
+        let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+        let name = ".cutfac-sample-$pid-$seed-$attempt.tmp"
+        let tmp = if parent.is_empty() || parent == "." { name } else { "$parent/$name" }
+        let path = ws.checked_path(tmp)?
+        let opened: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(path, .CreateNew)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .Exists { .None } else {
+                    fail .Io { message: "Could not create a temporary file for $rel" }
+                }
+            }
+        }
+        let .Some(fd) = opened else {
+            continue(attempt + 1)
+        }
+        errdefer std.sys.Fs.close_quiet(move fd)
+        ws.sample_link_temp(rel, tmp, fd, bytes.view_of())?
+        errdefer ws.sample_abort_publish(rel, tmp, fd, bytes.view_of())
+        let linked = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io { message: "Could not inspect published file: $rel" }
+        }
+        if linked.nlink != 2 || !ws.sample_path_action(rel, linked, .Check) ||
+            !ws.sample_path_action(tmp, linked, .Remove) {
+            fail .Io { message: "Could not remove temporary sample file for $rel" }
+        }
+        let published = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io { message: "Could not inspect published file: $rel" }
+        }
+        if !ws.sample_verify_file(rel, published, bytes.view_of(), .Check) {
+            fail .Io { message: "Published sample file identity or bytes changed: $rel" }
+        }
+        return SampleOwnedWrite { rel: rel.clone(), fd: move fd, published }
+    }
+}
+
+/// Low-level exclusive single-file publication; never acquires ws.lock_edit().
+/// Transactional callers hold that lock across reservation and publication.
+pub fn Workspace.sample_write_new(
+    ws: Workspace,
+    rel: str,
+    bytes: Vec<u8>,
+) -> std.sys.FileId needs { std.sys.Fs } fails { WorkspaceError } {
+    let write = ws.sample_publish_locked(rel, bytes)?
+    defer std.sys.Fs.close_quiet(move write.fd)
+    let .Some(id) = write.published.file_id() else {
+        fail .Io { message: "Could not verify published file identity for $rel" }
+    }
+    id
+}
+
+priv fn sample_close_writes(move written: Vec<SampleOwnedWrite>) needs { std.sys.Fs } {
+    std.Vec.drain_with(move written) { move write => std.sys.Fs.close_quiet(move write.fd) }
+}
+
+priv fn sample_cleanup_written(
+    ws: Workspace,
+    written: Vec<SampleOwnedWrite>,
+    prepared: PreparedSample,
+) needs { std.sys.Fs } {
+    let i = written.len()
+    while i > 0 {
+        i -= 1
+        let write = written[i]
+        let _ = ws.sample_verify_file(write.rel, write.published, prepared.writes[i].bytes.view_of(), .Remove)
+    }
+}
+
+priv fn sample_install_inner(
+    ws: Workspace,
+    item_id: str,
+    prepared: PreparedSample,
+    expected_yaml: Option<str>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let item_rel = item_dir(ws, item_id)?
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    let yaml_rel = "$item_rel/item.yaml"
+    let yaml_stat = ws.stat(yaml_rel)?
+    if yaml_stat.kind != .File {
+        fail .NotFound { message: "No item named $item_id" }
+    }
+    if expected_yaml is .Some(expected) {
+        if !ws.sample_verify_file(yaml_rel, yaml_stat, expected, .Check) {
+            fail .InvalidConfig { message: "Item $item_id changed before sample install" }
+        }
+    }
+
+    // The prepared catalog owns all media bytes. Only the short destination
+    // paths and open handles need to be retained for rollback.
+    let targets: Vec<str> = []
+    for write in prepared.writes {
+        let rel = "$item_rel/${write.rel}"
+        let _ = ws.checked_path(rel)?
+        if ws.exists(rel)? {
+            fail .InvalidConfig { message: "Refusing to overwrite existing sample file: $rel" }
+        }
+        targets.push(move rel)
+    }
+    let written = std.Vec.new_linear<SampleOwnedWrite>()
+    defer sample_close_writes(move written)
+    errdefer sample_cleanup_written(ws, written, prepared)
+    let i: u64 = 0
+    while i < targets.len() {
+        let write = ws.sample_publish_locked(targets[i], prepared.writes[i].bytes)?
+        std.Vec.push_linear(mut written, move write)
+        i += 1
+    }
+    // Earlier files may have changed while later files were being published.
+    for write in written {
+        if !ws.sample_path_action(write.rel, write.published, .Check) {
+            fail .Io { message: "Published sample file identity or bytes changed: ${write.rel}" }
+        }
+    }
+    if expected_yaml.is_some() && !ws.sample_path_action(yaml_rel, yaml_stat, .Check) {
+        fail .InvalidConfig { message: "Item $item_id changed during sample install" }
+    }
+}
+
+/// Write a prepared sample into an already-created item. Never deletes directories or unrelated
+/// files; a failed write removes only files published unchanged by this operation.
+pub fn install_sample(
+    ws: Workspace,
+    item_id: str,
+    prepared: PreparedSample,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    sample_install_inner(ws, item_id, prepared, .None)?
+}
+
+/// Like `install_sample`, but requires the item.yaml raw bytes returned by creation to still be
+/// exact under the workspace lock, so changed or reused item ownership fails before any write.
+pub fn install_sample_checked(
+    ws: Workspace,
+    item_id: str,
+    prepared: PreparedSample,
+    expected_yaml: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    sample_install_inner(ws, item_id, prepared, .Some(expected_yaml.clone()))?
+}
+
+/// Convenience wrapper: prepare all bytes first, then install them into the created item.
+pub fn copy_sample(
+    ws: Workspace,
+    item_id: str,
+    id: str,
+    lang: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let prepared = prepare_sample("", id, lang)?
+    install_sample(ws, item_id, prepared)?
+}

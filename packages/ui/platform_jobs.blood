@@ -1,0 +1,149 @@
+namespace cutfac.ui
+
+// The session owns the bounded channels. Only serials and visible UI state
+// survive a turn; a late result cannot be applied to another form or draft.
+struct PlatformJobs {
+    serial: u64 = 0
+    release: Option<bool> = .None
+    schedule: cutfac.desktop.ServiceSchedule = cutfac.desktop.ServiceSchedule {}
+    license_due: bool = false
+    update_due: bool = false
+    license_serial: u64 = 0
+    update_serial: u64 = 0
+}
+
+priv fn platform_job_serial(mut s: StudioState) -> u64 {
+    s.platform.jobs.serial += 1
+    s.platform.jobs.serial
+}
+
+priv fn platform_requested_job(ws: cutfac.core.Workspace, mut s: StudioState) -> Option<DesktopJob>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if !s.platform.open || s.platform.queued.is_empty() || s.platform.queued == "renew_id" { return .None }
+    let kind = std.mem.replace(mut s.platform.queued, "")
+    let serial = platform_job_serial(mut s)
+    match kind {
+        "correct" => return platform_correction_job(ws, mut s, serial)
+        "feedback" => {
+            if s.platform.section != .Feedback || s.platform.feedback.serial != 0 { return .None }
+            let .Some(job) = std.mem.replace(mut s.platform.feedback.review, .None) else { return .None }
+            if job.via != s.platform.feedback.via || job.text != s.platform.feedback.message.trim() ||
+                job.email != s.platform.feedback.email.trim() { return .None }
+            job.logs = job.via == "board" && job.logs && s.platform.feedback.logs
+            if job.logs && (s.platform.feedback.preview.is_empty() || !cutfac.desktop.is_release() ||
+                s.platform.feedback.preview != cutfac.desktop.recent_logs()) {
+                s.platform.feedback.logs = false
+                s.platform.feedback.preview = ""
+                s.platform.error_text = tr(s.ko, "Logs changed. Review them again before attaching.", "로그가 변경되었습니다. 첨부하기 전에 다시 확인하세요.")
+                return .None
+            }
+            job.serial = serial
+            return .Some(move job)
+        }
+        "check_updates" => {
+            if s.platform.jobs.update_serial != 0 || s.platform.update.status == "ready" { return .None }
+            return .Some(DesktopJob { kind, serial, update: s.platform.update.clone() })
+        }
+        "activate" | "license_refresh" | "license_deactivate" | "license_renewal" => {
+            if s.platform.jobs.license_serial != 0 {
+                s.platform.error_text = tr(s.ko, "Wait for the current license request to finish.", "진행 중인 라이선스 요청이 끝날 때까지 기다리세요.")
+                return .None
+            }
+            let text = if kind == "activate" { std.mem.replace(mut s.platform.license_input, "") } else { "" }
+            return .Some(DesktopJob { kind, serial, text, locale: if s.ko { "ko" } else { "en" } })
+        }
+        _ => .None
+    }
+}
+
+priv fn platform_offer(ports: JobPorts, mut s: StudioState, job: DesktopJob) -> bool {
+    if !offer_job(ports, job) { return false }
+    match job.kind {
+        "check_updates" | "auto_updates" => {
+            s.platform.jobs.update_serial = job.serial
+            s.platform.jobs.update_due = false
+            s.platform.update.status = "checking"
+        }
+        "feedback" => s.platform.feedback.serial = job.serial
+        "correct" => ()
+        _ => {
+            s.platform.jobs.license_serial = job.serial
+            if job.kind == "license_refresh" { s.platform.jobs.license_due = false }
+        }
+    }
+    true
+}
+
+priv fn platform_reply(ws: cutfac.core.Workspace, mut s: StudioState, reply: DesktopReply) -> bool
+    needs { std.sys.Fs } {
+    if reply.serial == 0 { return false }
+    match reply.kind {
+        "correct" => return platform_apply_correction(ws, mut s, reply)
+        "feedback" => {
+            if s.platform.feedback.serial != reply.serial || !s.platform.open || s.platform.section != .Feedback { return false }
+            s.platform.feedback.serial = 0
+            if reply.ok {
+                let via = s.platform.feedback.via.clone()
+                s.platform.feedback = StudioFeedback { via }
+                s.platform.notice = tr(s.ko, "Thank you. Your feedback was sent.", "의견을 보냈습니다. 감사합니다.")
+            } else {
+                s.platform.error_text = tr(s.ko, "Not sent. Feedback needs a release build and a connection. Your message was kept.", "의견을 보내지 못했습니다. 정식 버전과 인터넷 연결이 필요합니다. 입력한 내용은 유지했습니다.")
+            }
+        }
+        "check_updates" | "auto_updates" => {
+            if s.platform.jobs.update_serial != reply.serial { return false }
+            s.platform.jobs.update_serial = 0
+            s.platform.update = reply.update.clone()
+        }
+        "activate" | "license_refresh" | "license_deactivate" | "license_renewal" => {
+            if s.platform.jobs.license_serial != reply.serial { return false }
+            s.platform.jobs.license_serial = 0
+            if reply.kind == "license_renewal" {
+                if !s.platform.open || s.platform.section != .Plan { return false }
+                s.platform.renewal_url = reply.text.clone()
+                if !reply.ok { s.platform.error_text = tr(s.ko, "The renewal page is unavailable.", "갱신 페이지를 사용할 수 없습니다.") }
+            } else {
+                s.platform.license_status = reply.text.clone()
+                if reply.ok { s.platform.plan_loaded = false }
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn pump_desktop_jobs(ws: cutfac.core.Workspace, mut s: StudioState, ports: JobPorts) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    if !platform_attached(s) || s.workspace_root != ws.root || !s.platform.switch_to.is_empty() { return false }
+    let changed = false
+    if !s.platform.correction.item.is_empty() && !platform_correction_current(s) {
+        s.platform.correction = PlatformCorrection {}
+        changed = true
+    }
+    while take_reply(ports) is .Some(reply) {
+        if platform_reply(ws, mut s, reply) { changed = true }
+    }
+    if !s.platform.queued.is_empty() && s.platform.queued != "renew_id" {
+        if platform_requested_job(ws, mut s) is .Some(job) && !platform_offer(ports, mut s, job) {
+            if job.kind == "correct" { s.platform.correction.edit = cutfac.desktop.CorrectionEdit {} }
+            s.platform.error_text = tr(s.ko, "The worker is busy. Try again in a moment.", "작업이 진행 중입니다. 잠시 후 다시 시도하세요.")
+        }
+        changed = true
+    }
+    if s.platform.jobs.release.is_none() { s.platform.jobs.release = .Some(cutfac.desktop.is_release()) }
+    if s.platform.jobs.release is .Some(true) {
+        let (license, updates) = cutfac.desktop.service_due(mut s.platform.jobs.schedule, std.sys.Clock.now())
+        if license { s.platform.jobs.license_due = true }
+        if updates { s.platform.jobs.update_due = true }
+        if s.platform.jobs.license_due && s.platform.jobs.license_serial == 0 {
+            let job = DesktopJob { kind: "license_refresh", serial: platform_job_serial(mut s) }
+            if platform_offer(ports, mut s, job) { changed = true }
+        }
+        if s.platform.jobs.update_due && s.platform.jobs.update_serial == 0 && s.platform.update.status != "ready" {
+            let serial = platform_job_serial(mut s)
+            let job = DesktopJob { kind: "auto_updates", serial, update: s.platform.update.clone() }
+            if platform_offer(ports, mut s, job) { changed = true }
+        }
+    }
+    changed
+}

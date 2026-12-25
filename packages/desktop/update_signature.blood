@@ -1,0 +1,100 @@
+namespace cutfac.desktop
+
+// A Developer ID certificate with the right bundle ID alone isn't enough.
+// Pin Apple's designated requirement for the running release (including
+// the signing team), not one supplied by the archive or the release feed.
+priv fn update_requirement() -> u64 needs { HostNative, UpdateKit } {
+    let current = 0u64
+    if HostNative.current(0, mut current) != 0 || current == 0 { return 0 }
+    defer HostNative.release(current)
+    let code = 0u64
+    if UpdateKit.static_code(current, 0, mut code) != 0 || code == 0 { return 0 }
+    defer HostNative.release(code)
+    let req = 0u64
+    if UpdateKit.requirement(code, 0, mut req) != 0 || req == 0 { return 0 }
+    if HostNative.check(current, 1u32 << 29, req) != 0 {
+        HostNative.release(req)
+        return 0
+    }
+    req
+}
+
+priv fn update_field(dict: HostObject, name: std.ffi.CStr) -> HostObject needs { HostNative } {
+    HostNative.get(dict, HostNative.string(HostNative.string_class(), name))
+}
+
+// Also enforce the pinned production rule independently: even a release
+// with a custom, overly broad designated requirement cannot relax this gate.
+priv fn update_team(code: u64) -> bool needs { HostNative, UpdateKit } {
+    let team = RELEASE_TEAM_ID
+    if !host_team_valid(team) { return false }
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    let expression = "identifier \"com.cutfac.app\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\""
+    let rule = provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(expression) ?? { return false }
+        HostNative.string(HostNative.string_class(), text)
+    }
+    let req = 0u64
+    if rule.raw == 0 || HostNative.requirement(rule, 0, mut req) != 0 || req == 0 { return false }
+    defer HostNative.release(req)
+    UpdateKit.valid(code, (1u32 << 29) | 1, req) == 0
+}
+
+priv fn update_metadata(path: str, version: str) -> u64 needs { HostNative, UpdateKit } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    let plist = provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str("$path/Contents/Info.plist") ?? c""
+        UpdateKit.plist(UpdateKit.dictionary(), HostNative.string(HostNative.string_class(), file))
+    }
+    if plist.raw == 0 || !host_version_valid(version) ||
+        host_text(update_field(plist, c"CFBundleIdentifier")) != "com.cutfac.app" ||
+        host_text(update_field(plist, c"CFBundleExecutable")) != "cutfac" ||
+        host_text(update_field(plist, c"CFBundlePackageType")) != "APPL" ||
+        host_text(update_field(plist, c"CFBundleShortVersionString")) != version { return 0 }
+    let build = host_text(update_field(plist, c"CFBundleVersion"))
+    let parts = build.split(".")
+    if build.is_empty() || parts.len() > 3 { return 0 }
+    for p in parts { if !update_digits(p) { return 0 } }
+    let official = update_field(plist, c"CutfacRelease")
+    let stamp = update_field(plist, c"CutfacReleasedAt")
+    if official.raw == 0 || HostNative.type_id(official) != HostNative.bool_id() ||
+        HostNative.boolean(official) != 1 || stamp.raw == 0 ||
+        HostNative.type_id(stamp) != HostNative.number_id() || HostNative.floating(stamp) != 0 { return 0 }
+    let ms = 0i64
+    if HostNative.number(stamp, 4, mut ms) != 1 || ms < 1000000000000 { return 0 }
+    ms.to_u64()
+}
+
+priv fn update_signed_ms(path: str, version: str, req: u64) -> u64
+    needs { HostNative, UpdateKit, std.sys.Fs } fails { std.sys.IoError } {
+    if req == 0 || std.sys.Fs.resolve(path)? != path { return 0 }
+    let exe = "$path/Contents/MacOS/cutfac"
+    let meta = "$path/Contents/Info.plist"
+    let bin = std.sys.Fs.lstat(exe)?
+    let info = std.sys.Fs.lstat(meta)?
+    if bin.kind != .File || bin.nlink != 1 || (bin.mode & 0o100) == 0 ||
+        info.kind != .File || info.nlink != 1 || info.len > 1048576 ||
+        std.sys.Fs.resolve(exe)? != exe || std.sys.Fs.resolve(meta)? != meta { return 0 }
+    let url = UpdateKit.url(0, path, 1)
+    if url == 0 { return 0 }
+    defer HostNative.release(url)
+    let code = 0u64
+    if UpdateKit.at_path(url, 0, mut code) != 0 || code == 0 { return 0 }
+    defer HostNative.release(code)
+    // All architectures, nested code, strict resource sealing, no network.
+    if UpdateKit.valid(code, (1u32 << 29) | 25, req) != 0 || !update_team(code) { return 0 }
+    update_metadata(path, version)
+}
+
+priv fn update_active(req: u64, released: u64) -> str
+    needs { HostNative, UpdateKit, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    let app = host_text(HostNative.path(HostNative.bundle(HostNative.bundle_class())))
+    if released == 0 || !app.starts_with("/") || !app.ends_with(".app") ||
+        std.sys.Process.self_path()? != "$app/Contents/MacOS/cutfac" ||
+        update_signed_ms(app, app_version(), req)? != released { return "" }
+    app
+}

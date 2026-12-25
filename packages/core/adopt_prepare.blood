@@ -1,0 +1,389 @@
+namespace cutfac.core
+
+// Store-facing production preparation. Runs under the film lock without calling compose_json
+// or planning_json and without writing lineage. For an eligible open production request it
+// validates the checked live revision, kept material/audio, applies approved style-frame artwork
+// (scene identity for adoption, clip identity for an ordinary production), and returns the
+// compose request with internal provenance fields for the store to commit under its lock.
+// Other requests pass through with any user-supplied internal provenance removed.
+
+@derive(Eq, Show)
+struct ProdProducer {
+    id: str
+    plan: std.json.Value
+    has_adopt: bool
+    shots: Vec<str>
+    revision: str
+    shots_error: str
+}
+
+fn pr_media_matches(fb: Feedback, output: str) -> bool {
+    if !fb.media.is_empty() && fb.media == output {
+        return true
+    }
+    if !fb.variants_media.is_empty() && fb.variants_media == output {
+        return true
+    }
+    fb.media.is_empty() && fb.variants_media.is_empty()
+}
+
+fn pr_read_producer(fb: Feedback, output: str) -> Option<ProdProducer> {
+    if fb.status != "open" || !pr_media_matches(fb, output) {
+        return .None
+    }
+    if fb.raw_json.trim().is_empty() {
+        return .None
+    }
+    let root = try {
+        std.json.Value.parse(fb.raw_json)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !root.is_object() || sj_present(root, "waiting") {
+        return .None
+    }
+    let .Some(creative) = sj_get(root, "creative") else {
+        return .None
+    }
+    if !creative.is_object() || sj_get_str(creative, "kind") != .Some("produce") {
+        return .None
+    }
+    let plan = sj_get(creative, "plan") ?? .Null
+    let has_adopt = false
+    let revision = ""
+    let mut_shots: Vec<str> = []
+    let mut_shots_error = ""
+    match sj_get(creative, "adopt") {
+        .Some(adopt) => {
+            if adopt.is_object() {
+                has_adopt = true
+                revision = sj_get_str(adopt, "revision") ?? ""
+                match sj_get(adopt, "shots") {
+                    .Some(shots_val) => {
+                        let valid: Option<Vec<str>> = try {
+                            .Some(sj_validate_shots(shots_val, "Adoption shots")?)
+                        } catch {
+                            PlanningError.Conflict { message } => {
+                                mut_shots_error = message.clone()
+                                .None
+                            }
+                            PlanningError.CanvasFull { .. } |
+                            PlanningError.ItemNotFound { .. } |
+                            PlanningError.OutOfSelection { .. } |
+                            PlanningError.CannotRemoveRow { .. } => {
+                                mut_shots_error = "Adoption shots are invalid."
+                                .None
+                            }
+                        }
+                        if valid is .Some(list) {
+                            let i: u64 = 0
+                            while i < list.len() {
+                                mut_shots.push(list[i].clone())
+                                i += 1
+                            }
+                        }
+                    }
+                    .None => {
+                        mut_shots_error = "Adoption shots are missing."
+                    }
+                }
+            } else if !adopt.is_null() {
+                has_adopt = true
+                mut_shots_error = "Adoption is invalid."
+            }
+        }
+        .None => {}
+    }
+    .Some(ProdProducer {
+        id: fb.id.clone(),
+        plan,
+        has_adopt,
+        shots: mut_shots,
+        revision,
+        shots_error: mut_shots_error,
+    })
+}
+
+fn pr_producer_by_id(ws: Workspace, item_id: str, output: str, feedback_id: str) -> Option<ProdProducer> needs { std.sys.Fs } fails { WorkspaceError } {
+    let item = get_item(ws, item_id)?
+    let i = item.feedback.len()
+    while i > 0 {
+        i -= 1
+        let fb = item.feedback[i].clone()
+        if fb.id == feedback_id {
+            return pr_read_producer(fb, output)
+        }
+    }
+    .None
+}
+
+fn pr_last_adoption(ws: Workspace, item_id: str, output: str) -> Option<ProdProducer> needs { std.sys.Fs } fails { WorkspaceError } {
+    let item = get_item(ws, item_id)?
+    let i = item.feedback.len()
+    while i > 0 {
+        i -= 1
+        let fb = item.feedback[i].clone()
+        if pr_read_producer(fb, output) is .Some(prod) {
+            if prod.has_adopt {
+                return .Some(prod)
+            }
+        }
+    }
+    .None
+}
+
+fn pr_shots_text(shots: Vec<str>) -> str {
+    std.text.join(shots, ", ")
+}
+
+fn pr_bypass_message(active: ProdProducer, is_film: bool, requested_feedback: str) -> str {
+    let what = if is_film {
+        if requested_feedback.is_empty() {
+            "a film without feedbackId"
+        } else {
+            "a request for $requested_feedback"
+        }
+    } else {
+        "a patch or command"
+    }
+    "This request applies only cuts ${pr_shots_text(active.shots)}. Compose the whole film with film and feedbackId ${active.id} instead of $what."
+}
+
+fn pr_strip_internal(request: std.json.Value) -> std.json.Value {
+    let out = request.clone()
+    out = pj_remove(out, PROD_PROVENANCE_KEY)
+    out = pj_remove(out, "adoptionProvenance")
+    out = pj_remove(out, "adoptionLineage")
+    out
+}
+
+fn pr_plan_error(plan: std.json.Value) -> Option<str> {
+    let problem: Option<str> = try {
+        sj_validate_plan(plan, "Production plan")?
+        .None
+    } catch {
+        PlanningError.Conflict { message } => .Some(message)
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } => .Some("The production plan is invalid.")
+    }
+    problem
+}
+
+fn pr_current_live_revision(ws: Workspace, item_id: str, current: std.json.Value) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    if !current.is_object() {
+        return .None
+    }
+    let text = std.json.Value.encode(current)
+    let comp = decode_composition(text)?
+    let norm = film_normalized(comp)?
+    let sources = film_sources(norm)
+    let base = item_dir(ws, item_id)?
+    let stamps: Vec<str> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let rel = "$base/${sources[i]}"
+        if ws.exists(rel.clone())? {
+            let bytes = ws.read_bytes(rel)?
+            stamps.push(style_sha256_hex(bytes.view_of()))
+        } else {
+            stamps.push("missing")
+        }
+        i += 1
+    }
+    let rev = film_rev_compute(comp, norm, stamps)
+    if rev.is_empty() {
+        return .None
+    }
+    .Some(rev)
+}
+
+fn pr_prepare_adoption_film(
+    ws: Workspace,
+    item_id: str,
+    current: std.json.Value,
+    request: std.json.Value,
+    film: std.json.Value,
+    prod: ProdProducer,
+) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    if !current.is_object() {
+        fail .SceneNotFound { id: "This item has no video to apply cuts to." }
+    }
+    let live_output = sj_get_str(current, "output") ?? ""
+    let req_rev = sj_get_str(request, "revision") ?? ""
+    if prod.revision.is_empty() {
+        fail .SceneNotFound { id: "The adoption has no checked revision." }
+    }
+    // The caller's revision must be the exact live revision.
+    let live_opt = pr_current_live_revision(ws, item_id, current.clone())?
+    if live_opt is .Some(live_rev) {
+        if req_rev != live_rev {
+            fail .StaleRevision { expected: req_rev, actual: live_rev }
+        }
+    } else {
+        fail .SceneNotFound { id: "This item has no video to apply cuts to." }
+    }
+    // Continue only along this feedback's verified previous-revision chain back to the
+    // revision the production originally checked.
+    if req_rev != prod.revision {
+        let chain = adopt_chain_reaches(ws, item_id, req_rev.clone(), prod.revision.clone(), prod.id.clone(), live_output.clone())
+        if !chain {
+            fail .StaleRevision { expected: prod.revision.clone(), actual: req_rev }
+        }
+    }
+    if !prod.shots_error.is_empty() {
+        fail .SceneNotFound { id: prod.shots_error.clone() }
+    }
+    let plan = prod.plan.clone()
+    if !plan.is_object() {
+        fail .SceneNotFound { id: "Adopt cuts of the production plan." }
+    }
+    match pr_plan_error(plan.clone()) {
+        .Some(message) => fail .SceneNotFound { id: message }
+        .None => {}
+    }
+    let submitted_output = sj_get_str(film, "output") ?? ""
+    if submitted_output != live_output {
+        fail .SceneNotFound { id: "Keep this composition's output name." }
+    }
+    match adopt_cuts_error(current.clone(), plan.clone(), prod.shots.clone())? {
+        .Some(message) => fail .SceneNotFound { id: message }
+        .None => {}
+    }
+    let submitted_norm = prod_normalize_film(film.clone())?
+    match adopt_kept_error(current.clone(), submitted_norm, prod.shots.clone()) {
+        .Some(message) => fail .SceneNotFound { id: message }
+        .None => {}
+    }
+    let applied = try {
+        adopt_apply_artwork(ws, item_id, film.clone(), plan.clone(), prod.shots.clone())?
+    } catch {
+        PlanningError.Conflict { message } => fail .SceneNotFound { id: message }
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } => fail .SceneNotFound { id: "Invalid production artwork." }
+        WorkspaceError.NotFound { message } => fail WorkspaceError.NotFound { message }
+        WorkspaceError.PathEscape { path } => fail WorkspaceError.PathEscape { path }
+        WorkspaceError.InvalidConfig { message } => fail WorkspaceError.InvalidConfig { message }
+        WorkspaceError.Io { message } => fail WorkspaceError.Io { message }
+    }
+    let (ready_film, resized) = applied
+    let ready_audio = adopt_preserve_audio(current.clone(), ready_film, prod.shots.clone(), false)
+
+    let adjusted = pj_set(request.clone(), "film", ready_audio)
+    let adjusted = pj_set(adjusted, "resizedArtwork", pj_list(resized))
+    let prov = std.json.object()
+    prov.push("feedbackId", sj_str_value(prod.id))
+    prov.push("checkedRevision", sj_str_value(prod.revision))
+    prov.push("previous", sj_str_value(req_rev))
+    prov.push("output", sj_str_value(live_output))
+    pj_set(adjusted, PROD_PROVENANCE_KEY, prov.finish())
+}
+
+fn pr_prepare_ordinary_film(
+    ws: Workspace,
+    item_id: str,
+    current: std.json.Value,
+    request: std.json.Value,
+    film: std.json.Value,
+    prod: ProdProducer,
+) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    if !prod.plan.is_object() {
+        return request.clone()
+    }
+    let plan = prod.plan.clone()
+    match pr_plan_error(plan.clone()) {
+        .Some(message) => fail .SceneNotFound { id: message }
+        .None => {}
+    }
+    let mut_ids: Vec<str> = []
+    let plan_shots = sj_plan_shots(plan)
+    let si: u64 = 0
+    while si < plan_shots.len() {
+        if sj_get_str(plan_shots[si], "id") is .Some(id) {
+            if !sj_contains(mut_ids, id) {
+                mut_ids.push(id.clone())
+            }
+        }
+        si += 1
+    }
+    let applied = try {
+        adopt_apply_artwork_mode(ws, item_id, film.clone(), plan.clone(), mut_ids.clone(), false, true)?
+    } catch {
+        PlanningError.Conflict { message } => fail .SceneNotFound { id: message }
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } => fail .SceneNotFound { id: "Invalid production artwork." }
+        WorkspaceError.NotFound { message } => fail WorkspaceError.NotFound { message }
+        WorkspaceError.PathEscape { path } => fail WorkspaceError.PathEscape { path }
+        WorkspaceError.InvalidConfig { message } => fail WorkspaceError.InvalidConfig { message }
+        WorkspaceError.Io { message } => fail WorkspaceError.Io { message }
+    }
+    let (ready_film, resized) = applied
+    let ready_audio = if current.is_object() {
+        adopt_preserve_audio(current.clone(), ready_film, mut_ids, true)
+    } else {
+        ready_film
+    }
+    let adjusted = pj_set(request.clone(), "film", ready_audio)
+    pj_set(adjusted, "resizedArtwork", pj_list(resized))
+}
+
+/// Prepare a compose_json request for the film store while it holds the workspace lock.
+pub fn prepare_production_film(
+    ws: Workspace,
+    item_id: str,
+    current: std.json.Value,
+    request: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let base = pr_strip_internal(request)
+    if !base.is_object() {
+        return base
+    }
+    let film_opt: Option<std.json.Value> = match sj_get(base, "film") {
+        .Some(f) => {
+            if f.is_object() {
+                .Some(f)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let command_on = sj_present(base, "command") || sj_present(base, "patch")
+    let undo_on = sj_get_bool(base, "undo") == .Some(true)
+    let redo_on = sj_get_bool(base, "redo") == .Some(true)
+    let restore_on = !(sj_get_str(base, "restore") ?? "").is_empty()
+    let is_film = film_opt.is_some()
+    if !is_film && !command_on && !undo_on && !redo_on && !restore_on {
+        return base
+    }
+    let output = if current.is_object() {
+        sj_get_str(current, "output") ?? ""
+    } else if film_opt is .Some(film) {
+        sj_get_str(film, "output") ?? ""
+    } else {
+        ""
+    }
+    let req_feedback = sj_get_str(base, "feedbackId") ?? ""
+    if pr_last_adoption(ws, item_id, output)? is .Some(pending) {
+        if pending.id == req_feedback && !req_feedback.is_empty() && !command_on && !undo_on && !redo_on && !restore_on {
+            if film_opt is .Some(film) {
+                return pr_prepare_adoption_film(ws, item_id, current, base, film, pending)?
+            }
+        }
+        fail .SceneNotFound { id: pr_bypass_message(pending, is_film, req_feedback) }
+    }
+    if !req_feedback.is_empty() {
+        let .Some(prod) = pr_producer_by_id(ws, item_id, output, req_feedback)? else {
+            fail .SceneNotFound { id: "Feedback $req_feedback is not an eligible open production request for $output." }
+        }
+        if film_opt is .Some(film) {
+            return pr_prepare_ordinary_film(ws, item_id, current, base, film, prod)?
+        }
+    }
+    base
+}

@@ -1,0 +1,106 @@
+Package {
+    name: "cutfac.desktop"
+    version: "2.0.0"
+    deps: [
+        Dep { name: "cutfac.core", allow_ffi: true }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "objc", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            // Native imports, global constants and Objective-C runtime.
+            "AXIsProcessTrusted", "AXIsProcessTrustedWithOptions", "CC_SHA256", "CC_SHA512",
+            "CFAbsoluteTimeGetCurrent", "CFBooleanGetTypeID", "CFBooleanGetValue",
+            "CFDataCreate", "CFDictionaryCreate", "CFGetTypeID", "CFNumberGetTypeID",
+            "CFNumberGetValue", "CFNumberIsFloatType", "CFRelease", "CFStringGetTypeID",
+            "CFURLCreateFromFileSystemRepresentation", "CGPreflightScreenCaptureAccess",
+            "CGRequestScreenCaptureAccess", "NSSelectorFromString", "SCDynamicStoreCopyComputerName",
+            "SecCodeCheckValidity",
+            "SecCodeCopyDesignatedRequirement", "SecCodeCopySelf", "SecCodeCopyStaticCode",
+            "SecKeyCreateWithData", "SecKeyIsAlgorithmSupported", "SecKeyVerifySignature",
+            "SecKeychainCopyDefault", "SecKeychainGetPath", "SecKeychainGetStatus",
+            "SecRequirementCreateWithString",
+            "SecStaticCodeCheckValidity", "SecStaticCodeCreateWithPath",
+            "UNNotificationDefaultActionIdentifier", "_Block_copy", "arc4random", "archive_entry_filetype",
+            "archive_entry_hardlink", "archive_entry_pathname", "archive_entry_size",
+            "archive_entry_symlink", "archive_read_data", "archive_read_free", "archive_read_new",
+            "archive_read_next_header", "archive_read_open_memory", "archive_read_set_options",
+            "archive_read_support_format_zip_seekable", "class_addMethod", "clock_gettime_nsec_np",
+            "dispatch_after", "dispatch_get_global_queue", "dispatch_time", "dlclose", "dlopen", "dlsym",
+            "execv", "fcopyfile", "fsync", "getentropy", "getenv", "geteuid", "gethostuuid", "getpwuid_r",
+            "getuid", "imp_implementationWithBlock", "imp_removeBlock", "kAXTrustedCheckOptionPrompt",
+            "kSecAttrKeyClass", "kSecAttrKeyClassPublic", "kSecAttrKeyType", "kSecAttrKeyTypeEd25519",
+            "kSecKeyAlgorithmEdDSASignatureMessageCurve25519SHA512", "memcpy", "objc_allocateClassPair",
+            "objc_autoreleasePoolPop", "objc_autoreleasePoolPush", "objc_disposeClassPair",
+            "objc_getAssociatedObject", "objc_registerClassPair", "objc_setAssociatedObject",
+            "objc_sync_enter", "objc_sync_exit", "sel_registerName", "uuid_unparse_upper",
+            // Objective-C classes, including test fixtures.
+            "AVAudioEngine", "AVCaptureDevice", "NSAlert", "NSAppleEventDescriptor", "NSAppleEventManager",
+            "NSApplication",
+            "NSBlockOperation", "NSBundle", "NSDictionary", "NSError", "NSLocale", "NSMenu",
+            "NSMenuItem", "NSMutableArray", "NSMutableSet", "NSNumber", "NSObject", "NSOpenPanel", "NSOperationQueue",
+            "NSPanel", "NSProcessInfo", "NSSavePanel", "NSScreen", "NSString", "NSTimer", "NSURL",
+            "NSUUID", "NSWorkspace", "SFSpeechAudioBufferRecognitionRequest", "SFSpeechRecognizer",
+            "UNMutableNotificationContent", "UNNotificationRequest", "UNUserNotificationCenter",
+            // Objective-C messages.
+            "URL", "URLWithString:", "UTF8String", "UUID", "UUIDString", "actionIdentifier",
+            "activateIgnoringOtherApps:", "addButtonWithTitle:", "addItem:",
+            "addItemWithTitle:action:keyEquivalent:", "addNotificationRequest:withCompletionHandler:",
+            "addObject:", "addOperationWithBlock:", "alloc", "appendAudioPCMBuffer:", "arguments",
+            "appleEventWithEventClass:eventID:targetDescriptor:returnID:transactionID:",
+            "authorizationStatus", "authorizationStatusForMediaType:", "autorelease", "bestTranscription",
+            "blockOperationWithBlock:", "bundlePath", "canBecomeMainWindow", "cancel", "cell",
+            "channelCount", "code", "containsObject:", "count", "currentNotificationCenter",
+            "delegate", "deminiaturize:", "descriptorWithInt32:",
+            "descriptorWithString:", "dictionaryWithContentsOfFile:",
+            "dictionaryWithObject:forKey:", "dockTile", "domain", "endAudio",
+            "errorWithDomain:code:userInfo:", "executablePath", "firstObject", "formattedString", "frame",
+            "getNotificationSettingsWithCompletionHandler:", "hasPrefix:", "identifier", "infoDictionary",
+            "initWithBytes:length:encoding:", "initWithLocale:", "initWithTitle:", "inputFormatForBus:",
+            "inputNode", "installTapOnBus:bufferSize:format:block:",
+            "installTapOnBus:bufferSize:format:error:block:", "integerValue", "invalidate", "isActive",
+            "isAvailable", "isEqualToString:", "isFileURL", "isFinal", "isKindOfClass:",
+            "isMiniaturized", "isZoomed", "keyWindow", "languageCode",
+            "length", "lengthOfBytesUsingEncoding:", "locale", "localeWithLocaleIdentifier:",
+            "mainBundle", "mainQueue", "mainWindow", "makeKeyAndOrderFront:", "new", "notification",
+            "numberWithBool:", "numberWithInteger:",
+            "numberWithUnsignedLongLong:", "objectAtIndex:", "objectForInfoDictionaryKey:",
+            "objectForKey:", "openPanel", "openURL:", "outputFormatForBus:", "paramDescriptorForKeyword:",
+            "path", "preferredLanguages", "prepare", "processInfo",
+            "recognitionTaskWithRequest:resultHandler:", "release",
+            "removeDeliveredNotificationsWithIdentifiers:", "removeObjectAtIndex:",
+            "removePendingNotificationRequestsWithIdentifiers:", "removeTapOnBus:", "representedObject",
+            "request", "requestAccessForMediaType:completionHandler:", "requestAuthorization:",
+            "requestAuthorizationWithOptions:completionHandler:", "requestWithIdentifier:content:trigger:",
+            "respondsToSelector:", "retain", "runModal", "sampleRate", "savePanel",
+            "scheduledTimerWithTimeInterval:repeats:block:", "screens",
+            "selectFile:inFileViewerRootedAtPath:", "separatorItem", "set", "setAddsPunctuation:",
+            "setAllowsMultipleSelection:", "setBadgeLabel:", "setBody:", "setCanChooseDirectories:",
+            "setCanChooseFiles:", "setCanCreateDirectories:", "setContextualStrings:",
+            "setDefaultButtonCell:", "setDelegate:",
+            "setEventHandler:andSelector:forEventClass:andEventID:", "setExtensionHidden:",
+            "setFrame:display:", "setHasDestructiveAction:", "setInformativeText:", "setKeyEquivalent:",
+            "setKeyEquivalentModifierMask:", "setMainMenu:", "setMessage:", "setMessageText:", "setNameFieldStringValue:",
+            "setParamDescriptor:forKeyword:", "setRepresentedObject:", "setRequiresOnDeviceRecognition:", "setServicesMenu:",
+            "setShouldReportPartialResults:", "setSubmenu:", "setSuspended:", "setTarget:", "setTaskHint:",
+            "setTitle:", "setWindowsMenu:", "sharedAppleEventManager", "sharedApplication",
+            "sharedWorkspace", "start", "startAndReturnError:", "stop", "stringValue",
+            "stringWithUTF8String:", "styleMask", "supportsOnDeviceRecognition", "unsignedLongLongValue",
+            "visibleFrame", "waitUntilAllOperationsAreFinished", "window", "windows", "zoom:",
+            // Dynamically registered handlers and native menu actions.
+            "CutfacOpenURLHandler", "CutfacNoticeDelegate", "cutfacOpenURL:reply:",
+            "userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:",
+            "arrangeInFront:", "copy:", "cut:", "delete:", "hide:", "hideOtherApplications:",
+            "orderFrontStandardAboutPanel:", "paste:", "pasteAsPlainText:", "performMiniaturize:",
+            "performZoom:", "selectAll:", "toggleFullScreen:", "unhideAllApplications:"
+        ]
+        macos: Link {
+            libs: ["archive"]
+            frameworks: [
+                "AppKit", "Foundation", "AVFoundation", "AVFAudio", "Speech",
+                "ApplicationServices", "CoreGraphics", "Security", "UserNotifications",
+                "CoreFoundation", "SystemConfiguration"
+            ]
+        }
+    }
+}

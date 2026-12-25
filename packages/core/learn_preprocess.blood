@@ -1,0 +1,853 @@
+namespace cutfac.core
+
+/// Trusted program overrides for the learn pipeline (tests and embedders only, never workspace data).
+@derive(Eq, Show, std.Json)
+pub struct LearnTools {
+    pub yt_dlp: str = ""
+    pub whisper: str = ""
+    pub ffmpeg: str = ""
+    pub ffprobe: str = ""
+    pub curl: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LearnFrame {
+    pub file: str
+    pub t: f64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LearnPreprocess {
+    pub cuts: Vec<f64> = []
+    pub frames: Vec<LearnFrame> = []
+    pub contact_sheet: Option<str> = .None
+    pub audio: Option<str> = .None
+    pub transcript: Option<str> = .None
+    pub notes: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json, Copy)
+pub struct LearnProbe {
+    pub duration: f64 = 0.0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub fps: f64 = 0.0
+    pub has_audio: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LearnDownload {
+    pub video: str
+    pub title: Option<str> = .None
+}
+
+pub struct LearnCommandResult {
+    pub ok: bool = false
+    pub code: i64 = -1
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub not_found: bool = false
+    pub error: str = ""
+}
+
+pub struct LearnProbeResult {
+    pub probe: Option<LearnProbe> = .None
+    pub error: str = ""
+}
+
+pub struct LearnLooked {
+    pub probe: Option<LearnProbe> = .None
+    pub preprocess: Option<LearnPreprocess> = .None
+}
+
+pub struct LearnFetch {
+    pub ok: bool = false
+    pub status: u64 = 0
+    pub content_type: str = ""
+    pub error: str = ""
+}
+
+const LEARN_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
+const LEARN_SAFE_INPUT_FORMATS: str = "mov,matroska,webm,wav,mp3,flac,aac,image2,png_pipe,jpeg_pipe,webp_pipe"
+
+pub fn learn_media_path_safe(path: str) -> bool {
+    if path.is_empty() || path.starts_with("-") || path.len() > 4096 {
+        return false
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == 58 {
+            return false
+        }
+        i += 1
+    }
+    if path.contains("://") { return false }
+    true
+}
+
+pub fn learn_tool_name(chosen: str, fallback: str) -> str {
+    if chosen.is_empty() {
+        fallback.clone()
+    } else {
+        chosen.clone()
+    }
+}
+
+/// The last `n` trimmed lines of `text`, with any URLs stripped of queries/credentials.
+pub fn learn_tail(text: str, n: u64) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lines = learn_split_lines(trimmed)
+    let total = lines.len()
+    let skip = if total > n { total - n } else { 0 }
+    let kept: Vec<str> = []
+    let i = skip
+    while i < total {
+        kept.push(lines[i].clone())
+        i += 1
+    }
+    learn_sanitize_log(std.text.join(kept, "\n"))
+}
+
+/// Allocate a new exclusive temporary directory under `parent_rel` and return its workspace path.
+pub fn learn_temp_dir(
+    ws: Workspace,
+    parent_rel: str,
+    prefix: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    learn_ws_mkdir(ws, parent_rel)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let attempt: u64 = 0
+    let chosen = ""
+    while attempt < 64 && chosen.is_empty() {
+        let key = fnv1a("$prefix|$pid|$nonce|$attempt")
+        let rel = "$parent_rel/$prefix-$key"
+        let abs = learn_abs(ws, rel.clone())?
+        let made = try {
+            std.sys.Fs.create_dir_mode(abs, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .Exists {
+                    false
+                } else {
+                    fail .Io { message: "Could not create a temporary folder" }
+                }
+            }
+        }
+        if made {
+            chosen = rel
+        }
+        attempt += 1
+    }
+    if chosen.is_empty() {
+        fail .Io { message: "Could not allocate a temporary folder" }
+    }
+    chosen
+}
+
+/// Allocate a new exclusive temporary file under `parent_rel` and return its workspace path.
+pub fn learn_temp_file(
+    ws: Workspace,
+    parent_rel: str,
+    prefix: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    learn_ws_mkdir(ws, parent_rel)?
+    let now = std.sys.Clock.now()
+    let attempt: u64 = 0
+    let chosen = ""
+    while attempt < 64 && chosen.is_empty() {
+        let key = fnv1a("$prefix|$now|$attempt")
+        let rel = "$parent_rel/$prefix-$key.tmp"
+        let abs = learn_abs(ws, rel.clone())?
+        let made = try {
+            let fd = std.sys.Fs.open(abs, std.sys.OpenHow.ReadWriteCreateNew)?
+            std.sys.Fs.close(fd)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .Exists {
+                    false
+                } else {
+                    fail .Io { message: "Could not create a temporary file" }
+                }
+            }
+        }
+        if made {
+            chosen = rel
+        }
+        attempt += 1
+    }
+    if chosen.is_empty() {
+        fail .Io { message: "Could not allocate a temporary file" }
+    }
+    chosen
+}
+
+pub fn learn_run_command(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+) -> LearnCommandResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let outcome = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return LearnCommandResult {
+                ok: false,
+                code: -1,
+                stdout: "",
+                stderr: "",
+                not_found: kind == std.sys.IoKind.NotFound,
+                error: kind.message(),
+            }
+        }
+    }
+    let code: i64 = match outcome.status {
+        std.sys.Exit.Code { code } => code.to_i64()
+        std.sys.Exit.Signal { number } => -(number.to_i64())
+        std.sys.Exit.Unknown => -1
+    }
+    let ok = code == 0 && !outcome.timed_out
+    LearnCommandResult {
+        ok,
+        code,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+        not_found: false,
+        error: "",
+    }
+}
+
+/// Probe a video with `ffprobe`, returning a structured result instead of failing.
+pub fn learn_probe_video(abs_path: str, tools: LearnTools) -> LearnProbeResult needs { std.sys.Process } {
+    if !learn_media_path_safe(abs_path.clone()) {
+        return LearnProbeResult { probe: .None, error: "Unsafe media path" }
+    }
+    let program = learn_tool_name(tools.ffprobe, "ffprobe")
+    let args: Vec<str> = [
+        "-v",
+        "quiet",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        LEARN_SAFE_INPUT_FORMATS.clone(),
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        abs_path.clone(),
+    ]
+    let run = learn_run_command(program, args, "")
+    if run.not_found {
+        return LearnProbeResult {
+            probe: .None,
+            error: "${program} is not installed or not on PATH",
+        }
+    }
+    if !run.ok {
+        let detail = learn_tail(run.stderr, 2)
+        let message = if detail.is_empty() {
+            "$program exited with code ${run.code}"
+        } else {
+            "$program exited with code ${run.code}: $detail"
+        }
+        return LearnProbeResult { probe: .None, error: message }
+    }
+    let parsed = try {
+        parse_ffprobe_json(run.stdout)?
+    } catch {
+        MediaError.ToolUnavailable { .. } => {
+            return LearnProbeResult { probe: .None, error: "ffprobe is not installed or not on PATH" }
+        }
+        MediaError.CommandFailed { message } => {
+            return LearnProbeResult { probe: .None, error: message }
+        }
+        MediaError.ParseFailed { message } => {
+            return LearnProbeResult { probe: .None, error: message }
+        }
+    }
+    LearnProbeResult {
+        probe: .Some(LearnProbe {
+            duration: parsed.duration_seconds,
+            width: parsed.width,
+            height: parsed.height,
+            fps: parsed.fps,
+            has_audio: parsed.has_audio,
+        }),
+        error: "",
+    }
+}
+
+pub fn learn_parse_showinfo_times(stderr: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_sub_in(stderr, from, stderr.len(), "pts_time:")
+        let .Some(pos) = at else { break }
+        let start = pos + 9
+        let mut_end = start
+        let seen_dot = false
+        while mut_end < stderr.len() {
+            let b = stderr.byte(mut_end)
+            if b >= 48 && b <= 57 {
+                mut_end += 1
+            } else if b == 46 && !seen_dot {
+                seen_dot = true
+                mut_end += 1
+            } else {
+                break
+            }
+        }
+        if mut_end > start {
+            let raw = stderr[start..mut_end].clone()
+            let value = std.num.parse_f64(raw) ?? -1.0
+            if value >= 0.0 {
+                let rounded = ((value * 100.0 + 0.5).to_u64()).to_f64() / 100.0
+                out.push(rounded)
+            }
+        }
+        from = if mut_end > pos { mut_end } else { pos + 9 }
+        if from >= stderr.len() { break }
+    }
+    out
+}
+
+pub fn learn_scene_cuts(abs_path: str, tools: LearnTools) -> Vec<f64> needs { std.sys.Process } {
+    if !learn_media_path_safe(abs_path.clone()) {
+        return []
+    }
+    let program = learn_tool_name(tools.ffmpeg, "ffmpeg")
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        LEARN_SAFE_INPUT_FORMATS.clone(),
+        "-i",
+        abs_path.clone(),
+        "-vf",
+        "select='gt(scene,0.3)',showinfo",
+        "-f",
+        "null",
+        "-",
+    ]
+    let run = learn_run_command(program, args, "")
+    if !run.ok {
+        return []
+    }
+    learn_parse_showinfo_times(run.stderr)
+}
+
+/// Hook frames every 0.5s for the first 3s, then one frame per second; none at or past the end.
+pub fn learn_frame_times(duration: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i <= 6 {
+        let t = i.to_f64() * 0.5
+        if t < duration {
+            out.push(t)
+        }
+        i += 1
+    }
+    let whole: u64 = 4
+    while whole.to_f64() < duration {
+        out.push(whole.to_f64())
+        whole += 1
+    }
+    out
+}
+
+pub fn learn_frame_file(t: f64) -> str {
+    let raw = std.text.fmt_f64_fixed(t, 1)
+    let padded = raw
+    while padded.len() < 5 {
+        padded = "0$padded"
+    }
+    "frames/t$padded.jpg"
+}
+
+pub fn learn_preprocess_video(
+    ws: Workspace,
+    dir_rel: str,
+    video: str,
+    tools: LearnTools,
+) -> LearnPreprocess needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let abs_dir = learn_abs(ws, dir_rel)?
+    if !learn_media_path_safe(abs_dir.clone()) {
+        fail .InvalidConfig { message: "Workspace path cannot be used with ffmpeg" }
+    }
+    let input = learn_abs(ws, "$dir_rel/$video")?
+    let probed = learn_probe_video(input.clone(), tools)
+    let .Some(info) = probed.probe else {
+        fail .Io { message: probed.error }
+    }
+    let notes: Vec<str> = []
+
+    let ffmpeg = learn_tool_name(tools.ffmpeg, "ffmpeg")
+    let cuts_args: Vec<str> = [
+        "-hide_banner",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        LEARN_SAFE_INPUT_FORMATS.clone(),
+        "-i",
+        input.clone(),
+        "-vf",
+        "select='gt(scene,0.3)',showinfo",
+        "-f",
+        "null",
+        "-",
+    ]
+    let cut_run = learn_run_command(ffmpeg.clone(), cuts_args, "")
+    let cuts: Vec<f64> = []
+    if cut_run.not_found {
+        notes.push("${ffmpeg} is not installed or not on PATH")
+    } else if !cut_run.ok {
+        let detail = learn_tail(cut_run.stderr, 2)
+        notes.push("Scene detection failed: $detail")
+    } else {
+        let found = learn_parse_showinfo_times(cut_run.stderr)
+        let i: u64 = 0
+        while i < found.len() {
+            cuts.push(found[i])
+            i += 1
+        }
+    }
+
+    learn_ws_mkdir(ws, "$dir_rel/frames")?
+
+    let times = learn_frame_times(info.duration)
+    let frames: Vec<LearnFrame> = []
+    let i: u64 = 0
+    while i < times.len() {
+        let t = times[i]
+        let file = learn_frame_file(t)
+        let out_path = learn_abs(ws, "$dir_rel/$file")?
+        if !learn_media_path_safe(out_path.clone()) {
+            i += 1
+            continue
+        }
+        let args: Vec<str> = [
+            "-y",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            LEARN_SAFE_INPUT_FORMATS.clone(),
+            "-ss",
+            "$t",
+            "-i",
+            input.clone(),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=360:-2",
+            "-q:v",
+            "4",
+            out_path,
+        ]
+        let run = learn_run_command(ffmpeg, args, "")
+        if run.ok && learn_ws_nonempty_file(ws, "$dir_rel/$file")? {
+            frames.push(LearnFrame { file, t })
+        }
+        i += 1
+    }
+
+    let capped = if info.duration < 60.0 { info.duration } else { 60.0 }
+    let rows_raw = ((capped + 5.999) / 6.0).to_u64()
+    let rows = if rows_raw == 0 { 1 } else { rows_raw }
+    let mut_filter = "fps=1,scale=240:-2,tile=6x$rows:padding=4:margin=4"
+    let contact_rel = "$dir_rel/contact.jpg"
+    let contact_abs = learn_abs(ws, contact_rel.clone())?
+    let contact_args: Vec<str> = [
+        "-y",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        LEARN_SAFE_INPUT_FORMATS.clone(),
+        "-i",
+        input.clone(),
+        "-vf",
+        mut_filter,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "4",
+        contact_abs,
+    ]
+    let sheet = learn_run_command(ffmpeg.clone(), contact_args, "")
+    let contact_sheet: Option<str> = .None
+    if sheet.ok && learn_ws_nonempty_file(ws, contact_rel.clone())? {
+        contact_sheet = .Some("contact.jpg")
+    } else {
+        let detail = if sheet.not_found {
+            "${ffmpeg} is not installed or not on PATH"
+        } else {
+            learn_tail(sheet.stderr, 2)
+        }
+        notes.push("Contact sheet failed: $detail")
+    }
+
+    let audio: Option<str> = .None
+    if info.has_audio {
+        let audio_rel = "$dir_rel/audio.wav"
+        let audio_abs = learn_abs(ws, audio_rel.clone())?
+        let audio_args: Vec<str> = [
+            "-y",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            LEARN_SAFE_INPUT_FORMATS.clone(),
+            "-i",
+            input,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            audio_abs,
+        ]
+        let run = learn_run_command(ffmpeg, audio_args, "")
+        if run.ok && learn_ws_nonempty_file(ws, audio_rel.clone())? {
+            audio = .Some("audio.wav")
+        }
+    }
+
+    let transcript: Option<str> = .None
+    if audio is .Some(audio_file) {
+        let program = learn_tool_name(tools.whisper, "whisper")
+        let wav_abs = learn_abs(ws, "$dir_rel/$audio_file")?
+        let stage = learn_temp_dir(ws, dir_rel, "transcript")?
+        defer learn_remove_dir_quiet(ws, stage.clone())
+        let whisper_args: Vec<str> = [
+            wav_abs,
+            "--output_format",
+            "srt",
+            "--output_dir",
+            learn_abs(ws, stage)?,
+        ]
+        let run = learn_run_command(program, whisper_args, "")
+        if run.ok && learn_ws_nonempty_file(ws, "$stage/audio.srt")? {
+            learn_publish_file(ws, "$stage/audio.srt", "$dir_rel/audio.srt")?
+            transcript = .Some("audio.srt")
+        } else {
+            notes.push(
+                "No local Whisper found (the `whisper` CLI); transcript skipped. The agent can transcribe audio.wav itself.",
+            )
+        }
+    }
+
+    let result = LearnPreprocess {
+        cuts,
+        frames,
+        contact_sheet,
+        audio,
+        transcript,
+        notes,
+    }
+    learn_write_preprocess(ws, dir_rel, result)?
+    result
+}
+
+/// Encode and write `preprocess.json` beside the video.
+pub fn learn_write_preprocess(
+    ws: Workspace,
+    dir_rel: str,
+    result: LearnPreprocess,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\n  \"cuts\": [")
+    let i: u64 = 0
+    while i < result.cuts.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(std.text.fmt_f64_fixed(result.cuts[i], 2))
+        i += 1
+    }
+    out.push_str("],\n  \"frames\": [")
+    let j: u64 = 0
+    while j < result.frames.len() {
+        if j > 0 { out.push_str(", ") }
+        out.push_str("{\"file\": ")
+        out.push_str(learn_json_str(result.frames[j].file.clone()))
+        out.push_str(", \"t\": ")
+        out.push_str(std.text.fmt_f64_fixed(result.frames[j].t, 1))
+        out.push_str("}")
+        j += 1
+    }
+    out.push_str("]")
+    if result.contact_sheet is .Some(contact) {
+        out.push_str(",\n  \"contactSheet\": ")
+        out.push_str(learn_json_str(contact))
+    }
+    if result.audio is .Some(audio_file) {
+        out.push_str(",\n  \"audio\": ")
+        out.push_str(learn_json_str(audio_file))
+    }
+    if result.transcript is .Some(transcript_file) {
+        out.push_str(",\n  \"transcript\": ")
+        out.push_str(learn_json_str(transcript_file))
+    }
+    out.push_str(",\n  \"notes\": [")
+    let k: u64 = 0
+    while k < result.notes.len() {
+        if k > 0 { out.push_str(", ") }
+        out.push_str(learn_json_str(result.notes[k].clone()))
+        k += 1
+    }
+    out.push_str("]\n}\n")
+    learn_ws_write_text(ws, "$dir_rel/preprocess.json", out.to_str() ?? "")?
+}
+
+/// Probe and preprocess a video; failures become warnings and leave the video in place.
+pub fn learn_look_at_video(
+    ws: Workspace,
+    dir_rel: str,
+    video: str,
+    tools: LearnTools,
+    mut warnings: Vec<str>,
+) -> LearnLooked needs { std.sys.Fs, std.sys.Process } {
+    let input = learn_abs(ws, "$dir_rel/$video") ?? ""
+    let probed = learn_probe_video(input, tools)
+    let .Some(probe) = probed.probe else {
+        warnings.push("Could not preprocess $video: ${probed.error}")
+        return LearnLooked { probe: .None, preprocess: .None }
+    }
+    let pre_opt: Option<LearnPreprocess> = try {
+        .Some(learn_preprocess_video(ws, dir_rel, video, tools)?)
+    } catch {
+        WorkspaceError.Io { message } => {
+            warnings.push("Could not preprocess $video: $message")
+            .None
+        }
+        WorkspaceError.NotFound { message } => {
+            warnings.push("Could not preprocess $video: $message")
+            .None
+        }
+        WorkspaceError.PathEscape { .. } => {
+            warnings.push("Could not preprocess $video: path leaves the workspace")
+            .None
+        }
+        WorkspaceError.InvalidConfig { message } => {
+            warnings.push("Could not preprocess $video: $message")
+            .None
+        }
+    }
+    match pre_opt {
+        .Some(pre) => LearnLooked { probe: .Some(probe), preprocess: .Some(pre) }
+        .None => LearnLooked { probe: .None, preprocess: .None }
+    }
+}
+
+pub fn learn_extension(name: str) -> str {
+    if !name.contains(".") { return "" }
+    let dot = name.rfind(".") ?? name.len()
+    if dot + 1 >= name.len() { return "" }
+    let raw = name[(dot + 1)..name.len()].clone()
+    std.text.ascii_lower_str(raw)
+}
+
+pub fn learn_is_video_name(name: str) -> bool {
+    let ext = learn_extension(name)
+    ext == "mp4" || ext == "mov" || ext == "webm" || ext == "m4v"
+}
+
+pub fn learn_is_image_name(name: str) -> bool {
+    let ext = learn_extension(name)
+    ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "gif"
+}
+
+priv fn learn_publish_file(ws: Workspace, staged: str, target: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    // Both paths share a volume. Link exclusively, then let the staging cleanup unlink its copy.
+    let src = ws.checked_path(staged)?
+    let dst = ws.checked_path(target)?
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not publish $target without overwriting an existing file" }
+    }
+}
+
+/// Download a video with yt-dlp into an owned temp folder, then promote complete outputs.
+pub fn learn_download_video(
+    ws: Workspace,
+    dir_rel: str,
+    url: str,
+    tools: LearnTools,
+) -> LearnDownload needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let clean = learn_clean_url(url)?
+    let temp_rel = learn_temp_dir(ws, dir_rel, "dl")?
+    defer learn_remove_dir_quiet(ws, temp_rel.clone())
+    let temp_abs = learn_abs(ws, temp_rel.clone())?
+    let program = learn_tool_name(tools.yt_dlp, "yt-dlp")
+    let args: Vec<str> = [
+        "--no-playlist",
+        "-f",
+        "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        "source.%(ext)s",
+        "--print",
+        "after_move:title",
+        clean,
+    ]
+    let run = learn_run_command(program, args, temp_abs.clone())
+    if run.not_found {
+        fail .Io { message: "yt-dlp is required to download videos from links (brew install yt-dlp)." }
+    }
+    if !run.ok {
+        let detail = learn_tail(run.stderr, 2)
+        let msg = if detail.is_empty() {
+            "yt-dlp failed"
+        } else {
+            "yt-dlp failed: $detail"
+        }
+        fail .Io { message: msg }
+    }
+    let entries = try {
+        std.sys.Fs.list(temp_abs)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not list the download folder" }
+    }
+    let video = ""
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        if entry.kind == .File && entry.name.starts_with("source.") &&
+            learn_is_video_name(entry.name.clone()) {
+            let candidate_rel = "$temp_rel/${entry.name}"
+            if learn_ws_nonempty_file(ws, candidate_rel)? {
+                video = entry.name.clone()
+                break
+            }
+        }
+        i += 1
+    }
+    if video.is_empty() {
+        fail .Io { message: "yt-dlp saved no video for ${learn_url_for_log(url)}" }
+    }
+    let target_rel = "$dir_rel/$video"
+    learn_publish_file(ws, "$temp_rel/$video", target_rel.clone())?
+    if !learn_ws_nonempty_file(ws, target_rel.clone())? {
+        fail .Io { message: "The downloaded video was empty" }
+    }
+    let stdout = run.stdout.trim().clone()
+    let title: Option<str> = .None
+    if !stdout.is_empty() {
+        let lines = learn_split_lines(stdout)
+        if lines.len() > 0 {
+            let last = lines[lines.len() - 1].trim().clone()
+            if !last.is_empty() {
+                title = .Some(last)
+            }
+        }
+    }
+    LearnDownload { video, title }
+}
+
+/// Fetch `url` with curl into an already-owned temp file `dest_rel`; the file stays on success.
+pub fn learn_fetch_to(
+    ws: Workspace,
+    url: str,
+    dest_rel: str,
+    tools: LearnTools,
+) -> LearnFetch needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let clean = learn_clean_url(url)?
+    let dest_abs = learn_abs(ws, dest_rel)?
+    let program = learn_tool_name(tools.curl, "curl")
+    let args: Vec<str> = [
+        "--disable",
+        "--globoff",
+        "-sS",
+        "-L",
+        "--fail",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-time",
+        "20",
+        "-A",
+        LEARN_UA.clone(),
+        "-o",
+        dest_abs.clone(),
+        "-w",
+        r#"%{http_code}\n%{content_type}"#,
+        clean,
+    ]
+    let run = learn_run_command(program.clone(), args, "")
+    if run.not_found {
+        return LearnFetch {
+            ok: false,
+            status: 0,
+            content_type: "",
+            error: "${program} is not installed or not on PATH",
+        }
+    }
+    if !run.ok {
+        let detail = learn_tail(run.stderr, 2)
+        let message = if detail.is_empty() {
+            "$program exited with code ${run.code}"
+        } else {
+            "$program exited with code ${run.code}: $detail"
+        }
+        let _ = learn_ws_remove_file_quiet(ws, dest_rel.clone())
+        return LearnFetch { ok: false, status: 0, content_type: "", error: message }
+    }
+    let out_lines = learn_split_lines(run.stdout.trim().clone())
+    let status_raw = if out_lines.len() > 0 { out_lines[0].trim().clone() } else { "" }
+    let status = try { std.num.parse_u64(status_raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0
+    }
+    if status < 200 || status >= 300 {
+        learn_ws_remove_file_quiet(ws, dest_rel.clone())
+        return LearnFetch {
+            ok: false,
+            status,
+            content_type: "",
+            error: "HTTP status $status",
+        }
+    }
+    let mut_type = if out_lines.len() > 1 { out_lines[1].trim().clone() } else { "" }
+    // Drop any charset parameter after ';'
+    if std.text.find_sub_in(mut_type, 0, mut_type.len(), ";") is .Some(semi) {
+        mut_type = mut_type[0..semi].trim().clone()
+    }
+    let content_type = std.text.ascii_lower_str(mut_type)
+    LearnFetch { ok: true, status, content_type, error: "" }
+}
+
+/// Fetch a text resource through curl using an owned unique temp file.
+pub fn learn_fetch_text(
+    ws: Workspace,
+    url: str,
+    tools: LearnTools,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let temp_rel = learn_temp_file(ws, "$STATE_DIR/learn", "fetch")?
+    defer learn_ws_remove_file_quiet(ws, temp_rel.clone())
+    let fetched = learn_fetch_to(ws, url.clone(), temp_rel.clone(), tools)?
+    if !fetched.ok {
+        let safe = learn_url_for_log(url)
+        let msg = if fetched.error.is_empty() { "could not read the page" } else { fetched.error }
+        fail .Io { message: "$safe: ${learn_sanitize_log(msg)}" }
+    }
+    learn_ws_read_text(ws, temp_rel)?
+}

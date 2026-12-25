@@ -15,11 +15,53 @@ priv fn extract_tool_text(resp: str) -> str fails { std.json.Bad } {
 
 priv fn extract_tool_is_error(resp: str) -> bool fails { std.json.Bad } {
     let c = std.json.Cursor.new(resp)
-    c.field("result")?.field("isError")?.as_bool()?
+    let res = c.field("result")?
+    res.field("isError")?.as_bool()?
 }
 
-test "initialize negotiates supported and fallback protocol versions and handles notifications/ping" {
-    provide { std.sys.Host } {
+priv fn has_structured_content(resp: str) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(resp)
+    let res = c.field("result")?
+    let f = res.opt_field("structuredContent")?
+    f.is_some()
+}
+
+priv fn error_code(resp: str) -> i64 fails { std.json.Bad } {
+    let c = std.json.Cursor.new(resp)
+    c.field("error")?.field("code")?.as_i64()?
+}
+
+priv fn error_message(resp: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(resp)
+    c.field("error")?.field("message")?.as_str()?
+}
+
+priv fn list_tool_names(resp: str) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    let c = std.json.Cursor.new(resp)
+    let tools = c.field("result")?.field("tools")?
+    while tools.next_elem()? is .Some(elem) {
+        names.push(elem.field("name")?.as_str()?)
+    }
+    names
+}
+
+priv fn nonempty_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            out.push(line.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+test "initialize negotiates protocol versions, advertises capabilities, and sends instructions" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let ws = setup_workspace()?
 
@@ -31,12 +73,28 @@ test "initialize negotiates supported and fallback protocol versions and handles
             let res = c.field("result")?
             assert res.field("protocolVersion")?.as_str()? == "2025-03-26"
             assert res.field("serverInfo")?.field("name")?.as_str()? == "cutfac"
+            assert res.field("serverInfo")?.field("version")?.as_str()? == "2.0.0"
+            assert !(res.field("capabilities")?.field("tools")?.field("listChanged")?.as_bool()?)
+            let prompts_cap = res.field("capabilities")?.opt_field("prompts")?
+            assert prompts_cap.is_some()
+            let instructions = res.field("instructions")?.as_str()?
+            assert instructions.contains("workspace_overview")
+            assert instructions.contains("send_feedback_to_cutfac")
+            assert instructions.contains("resolve_feedback")
 
             let fallback_req = "{\"jsonrpc\":\"2.0\",\"id\":\"init-2\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2020-01-01\"}}"
             let .Some(fb_resp) = handle_jsonrpc_line(ws, fallback_req) else { assert false; return }
             let fc = std.json.Cursor.new(fb_resp)
             assert fc.field("id")?.as_str()? == "init-2"
             assert fc.field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25"
+
+            let no_params = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}"
+            let .Some(np_resp) = handle_jsonrpc_line(ws, no_params) else { assert false; return }
+            assert std.json.Cursor.new(np_resp).field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25"
+
+            let latest_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}"
+            let .Some(latest_resp) = handle_jsonrpc_line(ws, latest_req) else { assert false; return }
+            assert std.json.Cursor.new(latest_resp).field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25"
 
             let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
             assert handle_jsonrpc_line(ws, notif).is_none()
@@ -46,344 +104,753 @@ test "initialize negotiates supported and fallback protocol versions and handles
             let pc = std.json.Cursor.new(ping_resp)
             assert pc.field("id")?.as_u64()? == 2
             assert pc.field("result")?.kind()? == .Object
+
+            // A no-feedback session omits the prompts capability entirely.
+            let no_feedback = McpSession.new("", false)
+            let nf_resp = handle_jsonrpc_line_session(ws, init_req, mut no_feedback) ?? ""
+            assert !nf_resp.is_empty()
+            let nf = std.json.Cursor.new(nf_resp)
+            let nf_caps = nf.field("result")?.field("capabilities")?
+            assert nf_caps.field("tools")?.field("listChanged")?.as_bool()? == false
+            assert nf_caps.opt_field("prompts")?.is_none()
         }
     }
 }
 
-test "tools/list advertises all nineteen Cutfac tools" {
-    provide { std.sys.Host } {
+test "tools/list advertises exactly 22 tools with annotations, and 21 without feedback" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let ws = setup_workspace()?
+            let session = McpSession.new("", true)
             let req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}"
-            let .Some(resp) = handle_jsonrpc_line(ws, req) else { assert false; return }
+            let .Some(resp) = handle_jsonrpc_line_session(ws, req, mut session) else { assert false; return }
+            let names = list_tool_names(resp)?
+
+            let expected: Vec<str> = [
+                "list_items",
+                "get_item",
+                "create_item",
+                "update_item",
+                "add_video_reference",
+                "list_open_feedback",
+                "resolve_feedback",
+                "save_variant",
+                "compose",
+                "render",
+                "verify_item",
+                "review_media",
+                "check_style_frames",
+                "workspace_overview",
+                "learn",
+                "list_formats",
+                "get_format",
+                "save_format",
+                "check_format",
+                "get_skill",
+                "update_brief",
+                "send_feedback_to_cutfac",
+            ]
+            assert names.len() == 22
+            let i: u64 = 0
+            while i < expected.len() {
+                assert names.contains(expected[i])
+                i += 1
+            }
+            assert !names.contains("check_line_timing")
+            assert !names.contains("list_learned")
+            assert !names.contains("learn_source")
+
             let c = std.json.Cursor.new(resp)
             let tools = c.field("result")?.field("tools")?
-            let count: u64 = 0
-            let found_overview = false
-            let found_timing = false
-            let found_save_variant = false
-            let found_compose = false
-            let found_render = false
-            let found_review_media = false
-            let found_verify_item = false
-            let found_get_format = false
-            let found_check_format = false
-            let found_list_learned = false
-            let found_learn_source = false
+            let seen_get_item = false
+            let seen_update_item = false
+            let seen_send_feedback = false
+            let seen_learn = false
+            let seen_verify = false
             while tools.next_elem()? is .Some(elem) {
                 let name = elem.field("name")?.as_str()?
-                if name == "workspace_overview" { found_overview = true }
-                if name == "check_line_timing" { found_timing = true }
-                if name == "save_variant" { found_save_variant = true }
-                if name == "compose" { found_compose = true }
-                if name == "render" { found_render = true }
-                if name == "review_media" { found_review_media = true }
-                if name == "verify_item" { found_verify_item = true }
-                if name == "get_format" { found_get_format = true }
-                if name == "check_format" { found_check_format = true }
-                if name == "list_learned" { found_list_learned = true }
-                if name == "learn_source" { found_learn_source = true }
+                assert elem.field("description")?.as_str()?.len() > 0
                 assert elem.field("inputSchema")?.kind()? == .Object
-                count += 1
+                let ann = elem.field("annotations")?
+                let ro = ann.field("readOnlyHint")?.as_bool()?
+                let destructive = ann.field("destructiveHint")?.as_bool()?
+                let idem = ann.field("idempotentHint")?.as_bool()?
+                let open = ann.field("openWorldHint")?.as_bool()?
+                if name == "get_item" {
+                    seen_get_item = true
+                    assert ro && !destructive && idem && !open
+                }
+                if name == "update_item" {
+                    seen_update_item = true
+                    assert !ro && destructive && idem && !open
+                }
+                if name == "send_feedback_to_cutfac" {
+                    seen_send_feedback = true
+                    assert !ro && !destructive && !idem && open
+                }
+                if name == "learn" {
+                    seen_learn = true
+                    assert !ro && open
+                }
+                if name == "verify_item" {
+                    seen_verify = true
+                    assert ro && idem && !open
+                }
+                if name == "compose" {
+                    assert !ro && destructive && !idem && !open
+                }
             }
-            assert count == 19
-            assert found_overview
-            assert found_timing
-            assert found_save_variant
-            assert found_compose
-            assert found_render
-            assert found_review_media
-            assert found_verify_item
-            assert found_get_format
-            assert found_check_format
-            assert found_list_learned
-            assert found_learn_source
+            assert seen_get_item
+            assert seen_update_item
+            assert seen_send_feedback
+            assert seen_learn
+            assert seen_verify
+
+            let off_session = McpSession.new("", false)
+            let .Some(off_resp) = handle_jsonrpc_line_session(ws, req, mut off_session) else { assert false; return }
+            let off_names = list_tool_names(off_resp)?
+            assert off_names.len() == 21
+            assert !off_names.contains("send_feedback_to_cutfac")
+            assert off_names.contains("workspace_overview")
         }
     }
 }
 
-test "workspace_overview, create_item, get_item, update_item, and list_items filters" {
-    provide { std.sys.Host } {
+test "feedback prompt drafts before sending and is hidden when feedback is off" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let ws = setup_workspace()?
+            let session = McpSession.new("", true)
 
-            let ov_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_overview\",\"arguments\":{}}}"
-            let .Some(ov_resp) = handle_jsonrpc_line(ws, ov_req) else { assert false; return }
+            let list_req = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"prompts/list\"}"
+            let .Some(list_resp) = handle_jsonrpc_line_session(ws, list_req, mut session) else { assert false; return }
+            let lc = std.json.Cursor.new(list_resp)
+            let prompts = lc.field("result")?.field("prompts")?
+            let p0 = prompts.index(0)?
+            assert p0.field("name")?.as_str()? == "feedback"
+            assert p0.field("title")?.as_str()? == "Send feedback to Cutfac"
+            assert p0.field("description")?.as_str()?.contains("bug")
+            let args = p0.field("arguments")?
+            assert args.index(0)?.field("name")?.as_str()? == "message"
+            assert args.index(0)?.field("required")?.as_bool()? == false
+
+            let cut_req = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"prompts/get\",\"params\":{\"name\":\"feedback\",\"arguments\":{\"message\":\"the\"}}}"
+            let .Some(cut_resp) = handle_jsonrpc_line_session(ws, cut_req, mut session) else { assert false; return }
+            let cc = std.json.Cursor.new(cut_resp)
+            let cut_text = cc.field("result")?.field("messages")?.index(0)?.field("content")?.field("text")?.as_str()?
+            assert cut_text.contains("What I typed: the\n")
+            assert cut_text.contains("take the rest from the command I typed")
+            assert cut_text.contains("show me the exact text")
+            assert cut_text.contains("send_feedback_to_cutfac")
+
+            let none_req = "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"prompts/get\",\"params\":{\"name\":\"feedback\"}}"
+            let .Some(none_resp) = handle_jsonrpc_line_session(ws, none_req, mut session) else { assert false; return }
+            let nc = std.json.Cursor.new(none_resp)
+            let none_text = nc.field("result")?.field("messages")?.index(0)?.field("content")?.field("text")?.as_str()?
+            assert none_text.contains("Ask me what I want to tell them.")
+            assert none_text.contains("show me the exact text")
+            assert none_text.contains("send_feedback_to_cutfac")
+
+            let bad_type = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"prompts/get\",\"params\":{\"name\":\"feedback\",\"arguments\":{\"message\":7}}}"
+            let .Some(bt_resp) = handle_jsonrpc_line_session(ws, bad_type, mut session) else { assert false; return }
+            assert error_code(bt_resp)? == ERR_INVALID_PARAMS
+
+            let unknown = "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"prompts/get\",\"params\":{\"name\":\"nope\"}}"
+            let .Some(un_resp) = handle_jsonrpc_line_session(ws, unknown, mut session) else { assert false; return }
+            assert error_code(un_resp)? == ERR_INVALID_PARAMS
+
+            let off = McpSession.new("", false)
+            let .Some(off_list) = handle_jsonrpc_line_session(ws, list_req, mut off) else { assert false; return }
+            let off_prompts = std.json.Cursor.new(off_list).field("result")?.field("prompts")?
+            assert off_prompts.next_elem()?.is_none()
+
+            let .Some(off_get) = handle_jsonrpc_line_session(ws, none_req, mut off) else { assert false; return }
+            assert error_code(off_get)? == ERR_INVALID_PARAMS
+
+            // The hidden feedback tool cannot be called either; it must not silently run or succeed.
+            let hidden_call = "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"send_feedback_to_cutfac\",\"arguments\":{\"message\":\"hi\"}}}"
+            let .Some(hidden_resp) = handle_jsonrpc_line_session(ws, hidden_call, mut off) else { assert false; return }
+            assert error_code(hidden_resp)? == ERR_INVALID_PARAMS
+            assert error_message(hidden_resp)?.contains("Unknown tool")
+        }
+    }
+}
+
+test "structuredContent mirrors JSON object results and tool errors stay text-only" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
+            let session = McpSession.new("", true)
+
+            let ov_req = "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_overview\",\"arguments\":{}}}"
+            let .Some(ov_resp) = handle_jsonrpc_line_session(ws, ov_req, mut session) else { assert false; return }
+            assert !extract_tool_is_error(ov_resp)?
+            assert has_structured_content(ov_resp)?
             let ov_text = extract_tool_text(ov_resp)?
             let ov_c = std.json.Cursor.new(ov_text)
-            assert ov_c.field("total_items")?.as_u64()? == 0
             assert ov_c.field("config")?.field("name")?.as_str()? == "Test Studio"
+            let rc = std.json.Cursor.new(ov_resp)
+            let sc = rc.field("result")?.field("structuredContent")?
+            assert sc.field("config")?.field("name")?.as_str()? == "Test Studio"
+            assert sc.field("root")?.as_str()? == "/studio"
 
-            let create_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"create_item\",\"arguments\":{\"title\":\"Launch Teaser\",\"format\":\"reel\",\"hook\":\"3s hook\",\"notes\":\"first cut\"}}}"
-            let .Some(create_resp) = handle_jsonrpc_line(ws, create_req) else { assert false; return }
-            let create_text = extract_tool_text(create_resp)?
-            let create_c = std.json.Cursor.new(create_text)
-            let item_id = create_c.field("id")?.as_str()?
-            assert item_id == "launch-teaser"
-            assert create_c.field("item")?.field("status")?.as_str()? == "drafting"
+            // A domain tool error arrives as an isError result whose text is the message, with no
+            // structured content and no false success.
+            let missing_req = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"get_item\",\"arguments\":{\"id\":\"nope\"}}}"
+            let .Some(missing_resp) = handle_jsonrpc_line_session(ws, missing_req, mut session) else { assert false; return }
+            assert extract_tool_is_error(missing_resp)?
+            assert !has_structured_content(missing_resp)?
+            assert extract_tool_text(missing_resp)?.len() > 0
 
-            let get_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_item\",\"arguments\":{\"id\":\"launch-teaser\"}}}"
-            let .Some(get_resp) = handle_jsonrpc_line(ws, get_req) else { assert false; return }
-            let get_c = std.json.Cursor.new(extract_tool_text(get_resp)?)
-            assert get_c.field("item")?.field("title")?.as_str()? == "Launch Teaser"
-            assert get_c.field("item")?.field("hook")?.as_str()? == "3s hook"
+            // Argument validation errors from domain tools use JSON-RPC invalid params.
+            let invalid_args = "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"get_item\",\"arguments\":{}}}"
+            let .Some(ia_resp) = handle_jsonrpc_line_session(ws, invalid_args, mut session) else { assert false; return }
+            assert error_code(ia_resp)? == ERR_INVALID_PARAMS
 
-            let upd_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_item\",\"arguments\":{\"id\":\"launch-teaser\",\"status\":\"review\"}}}"
-            let .Some(upd_resp) = handle_jsonrpc_line(ws, upd_req) else { assert false; return }
-            let upd_c = std.json.Cursor.new(extract_tool_text(upd_resp)?)
-            assert upd_c.field("item")?.field("status")?.as_str()? == "review"
+            let non_object = "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"get_item\",\"arguments\":[]}}"
+            let .Some(no_resp) = handle_jsonrpc_line_session(ws, non_object, mut session) else { assert false; return }
+            assert error_code(no_resp)? == ERR_INVALID_PARAMS
 
-            let list_match = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{\"status\":\"review\",\"format\":\"reel\"}}}"
-            let .Some(lm_resp) = handle_jsonrpc_line(ws, list_match) else { assert false; return }
-            let lm_c = std.json.Cursor.new(extract_tool_text(lm_resp)?)
-            assert lm_c.index(0)?.field("id")?.as_str()? == "launch-teaser"
+            // Explicit null arguments are rejected; an omitted arguments field still means {}.
+            let null_args = "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_overview\",\"arguments\":null}}"
+            let .Some(na_resp) = handle_jsonrpc_line_session(ws, null_args, mut session) else { assert false; return }
+            assert error_code(na_resp)? == ERR_INVALID_PARAMS
+            assert error_message(na_resp)?.contains("null")
+            let omitted_args = "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_overview\"}}"
+            let .Some(oa_resp) = handle_jsonrpc_line_session(ws, omitted_args, mut session) else { assert false; return }
+            assert !extract_tool_is_error(oa_resp)?
 
-            let list_miss = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{\"status\":\"done\"}}}"
-            let .Some(miss_resp) = handle_jsonrpc_line(ws, list_miss) else { assert false; return }
-            let miss_c = std.json.Cursor.new(extract_tool_text(miss_resp)?)
-            assert miss_c.next_elem()?.is_none()
-        }
-    }
-}
+            let unknown_tool = "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}"
+            let .Some(ut_resp) = handle_jsonrpc_line_session(ws, unknown_tool, mut session) else { assert false; return }
+            assert error_code(ut_resp)? == ERR_INVALID_PARAMS
+            assert error_message(ut_resp)?.contains("Unknown tool")
 
-test "list_open_feedback, resolve_feedback, update_brief, and list_formats" {
-    provide { std.sys.Host } {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-            let ws = setup_workspace()?
-            let (id, _) = cutfac.core.create_item(ws, "Demo Video", "", "", "")?
-            let fb = cutfac.core.add_feedback(ws, id, "Make captions larger", "v1.mp4", 0.0, 2.0, 2)?
+            let bad_params = "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":[]}"
+            let .Some(bp_resp) = handle_jsonrpc_line_session(ws, bad_params, mut session) else { assert false; return }
+            assert error_code(bp_resp)? == ERR_INVALID_PARAMS
 
-            let open_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_open_feedback\",\"arguments\":{}}}"
-            let .Some(open_resp) = handle_jsonrpc_line(ws, open_req) else { assert false; return }
-            let open_c = std.json.Cursor.new(extract_tool_text(open_resp)?)
-            assert open_c.index(0)?.field("item_id")?.as_str()? == id
-            assert open_c.index(0)?.field("feedback")?.field("id")?.as_str()? == fb.id
-
-            let fb_id = fb.id.clone()
-            let res_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"resolve_feedback\",\"arguments\":{\"item\":\"$id\",\"feedbackId\":\"$fb_id\",\"resolution\":\"Bumped caption size to 64px\"}}}"
-            let .Some(res_resp) = handle_jsonrpc_line(ws, res_req) else { assert false; return }
-            let res_c = std.json.Cursor.new(extract_tool_text(res_resp)?)
-            assert res_c.field("resolved")?.as_bool()?
-
-            let open_after = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_open_feedback\",\"arguments\":{}}}"
-            let .Some(after_resp) = handle_jsonrpc_line(ws, open_after) else { assert false; return }
-            let after_c = std.json.Cursor.new(extract_tool_text(after_resp)?)
-            assert after_c.next_elem()?.is_none()
-
-            let brief_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_brief\",\"arguments\":{\"body\":\"# Updated Brief\\nShort vertical tips.\"}}}"
-            let .Some(brief_resp) = handle_jsonrpc_line(ws, brief_req) else { assert false; return }
-            let brief_c = std.json.Cursor.new(extract_tool_text(brief_resp)?)
-            assert brief_c.field("updated")?.as_bool()?
-            assert cutfac.core.read_brief(ws).starts_with("# Updated Brief")
-
-            let fmts_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_formats\",\"arguments\":{}}}"
-            let .Some(fmts_resp) = handle_jsonrpc_line(ws, fmts_req) else { assert false; return }
-            let fmts_c = std.json.Cursor.new(extract_tool_text(fmts_resp)?)
-            assert fmts_c.kind()? == .Array
-        }
-    }
-}
-
-test "check_line_timing reports fit and overrun accurately" {
-    provide { std.sys.Host } {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-            let ws = setup_workspace()?
-
-            let short_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check_line_timing\",\"arguments\":{\"line\":\"Hello world\",\"seconds\":2.0}}}"
-            let .Some(short_resp) = handle_jsonrpc_line(ws, short_req) else { assert false; return }
-            let sc = std.json.Cursor.new(extract_tool_text(short_resp)?)
-            assert sc.field("fits")?.as_bool()?
-            assert sc.field("voice_rate")?.as_f64()? == 1.0
-
-            let long_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"check_line_timing\",\"arguments\":{\"line\":\"이 자막은 일 초 안에 절대 읽을 수 없을 정도로 아주 깁니다\",\"seconds\":1.0}}}"
-            let .Some(long_resp) = handle_jsonrpc_line(ws, long_req) else { assert false; return }
-            let lc = std.json.Cursor.new(extract_tool_text(long_resp)?)
-            assert !lc.field("fits")?.as_bool()?
-            assert lc.field("needed_seconds")?.as_f64()? > 1.65
-        }
-    }
-}
-
-test "unknown tool, unknown method, and malformed JSON return JSON-RPC errors" {
-    provide { std.sys.Host } {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-            let ws = setup_workspace()?
-
-            let unknown_tool = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}"
-            let .Some(ut_resp) = handle_jsonrpc_line(ws, unknown_tool) else { assert false; return }
-            let utc = std.json.Cursor.new(ut_resp)
-            assert utc.field("id")?.as_u64()? == 99
-            assert utc.field("error")?.field("code")?.as_i64()? == ERR_INVALID_PARAMS
-
-            let unknown_method = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"resources/list\"}"
-            let .Some(um_resp) = handle_jsonrpc_line(ws, unknown_method) else { assert false; return }
-            let umc = std.json.Cursor.new(um_resp)
-            assert umc.field("error")?.field("code")?.as_i64()? == ERR_METHOD_NOT_FOUND
+            let unknown_method = "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"resources/list\"}"
+            let .Some(um_resp) = handle_jsonrpc_line_session(ws, unknown_method, mut session) else { assert false; return }
+            assert error_code(um_resp)? == ERR_METHOD_NOT_FOUND
 
             let bad_json = "{not valid json"
-            let .Some(bj_resp) = handle_jsonrpc_line(ws, bad_json) else { assert false; return }
-            let bjc = std.json.Cursor.new(bj_resp)
-            assert bjc.field("error")?.field("code")?.as_i64()? == ERR_PARSE
+            let .Some(bj_resp) = handle_jsonrpc_line_session(ws, bad_json, mut session) else { assert false; return }
+            assert error_code(bj_resp)? == ERR_PARSE
+
+            // Only JSON objects become structuredContent; arrays and errors stay text-only, and
+            // pretty-printed JSON is compacted so one response stays on one stdio line.
+            let obj_fmt = format_tool_call_result("{\"a\":1}", false)
+            assert std.json.Cursor.new(obj_fmt).field("structuredContent")?.field("a")?.as_u64()? == 1
+            let pretty_fmt = format_tool_call_result("{\n  \"a\": 1,\n  \"b\": \"x y\"\n}", false)
+            assert !pretty_fmt.contains("\n")
+            assert std.json.Cursor.new(pretty_fmt).field("structuredContent")?.field("a")?.as_u64()? == 1
+            let arr_fmt = format_tool_call_result("[1,2]", false)
+            assert std.json.Cursor.new(arr_fmt).opt_field("structuredContent")?.is_none()
+            let err_fmt = format_tool_call_result("{\"a\":1}", true)
+            assert std.json.Cursor.new(err_fmt).opt_field("structuredContent")?.is_none()
         }
     }
 }
 
-test "save_variant attaches a variant snapshot to an item feedback entry" {
-    provide { std.sys.Host } {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-            let ws = setup_workspace()?
-            let (id, _) = cutfac.core.create_item(ws, "Variant Clip", "", "", "")?
-            ws.write_text("items/$id/cut.mp4", "mp4-data")?
-            let fb = cutfac.core.add_feedback(ws, id, "Try punchier hook", "cut.mp4", 0.0, 2.0, 2)?
-            let fb_id = fb.id.clone()
-
-            let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"save_variant\",\"arguments\":{\"item\":\"$id\",\"feedbackId\":\"$fb_id\",\"label\":\"Option A\",\"media\":\"cut.mp4\",\"revision\":\"rev-1\"}}}"
-            let .Some(resp) = handle_jsonrpc_line(ws, req) else { assert false; return }
-            assert !extract_tool_is_error(resp)?
-            let vc = std.json.Cursor.new(extract_tool_text(resp)?)
-            assert vc.field("label")?.as_str()? == "Option A"
-            assert vc.field("revision")?.as_str()? == "rev-1"
-            let saved_file = vc.field("file")?.as_str()?
-            assert saved_file.contains("option-a-cut.mp4")
-            assert ws.exists(saved_file)?
-        }
-    }
+test "valid_run_json accepts only well-formed, in-workspace board run tokens" {
+    assert valid_run_json("{\"item\":\"demo\",\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert valid_run_json("{\"item\":\"hooks/first-try\",\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert !valid_run_json("")
+    assert !valid_run_json("not json")
+    assert !valid_run_json("[]")
+    assert !valid_run_json("{\"item\":\"demo\",\"request\":\"fb-1\"}")
+    assert !valid_run_json("{\"item\":\"\",\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"demo\",\"request\":\"\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"demo\",\"request\":\"fb-1\",\"run\":\"\"}")
+    assert !valid_run_json("{\"item\":7,\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"../escape\",\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"a/../b\",\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"/abs\",\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"demo\",\"request\":\"fb-1\",\"run\":\"run-1\"} trailing")
+    assert !valid_run_json("{\"item\":\"demo\",\"request\":\"fb-1\",\"run\":\"run-1\"}{}")
+    assert !valid_run_json("{\"item\":\"import-abc123\",\"request\":\"\",\"run\":\"run-1\"}")
+    assert valid_run_json("{\"item\":\"import-deadbeef\",\"request\":\"\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"import-deadbeef\",\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"import-DEADBEEF\",\"request\":\"\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"import-deadbeeg\",\"request\":\"\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"import-deadbee\",\"request\":\"\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"import-deadbeef0\",\"request\":\"\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"import-foo\",\"request\":\"\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"demo\",\"request\":\"\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\" demo \",\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"demo\",\"request\":\"fb-1\",\"run\":\" run-1 \"}")
+    assert !valid_run_json("{\"item\":\"demo\",\"item\":\"other\",\"request\":\"fb-1\",\"run\":\"run-1\"}")
+    assert !valid_run_json("{\"item\":\"demo\",\"request\":\"fb-1\",\"request\":\"fb-2\",\"run\":\"run-1\"}")
+    let token = "{\"item\":\"demo\",\"request\":\"fb-1\",\"run\":\"run-1\"}"
+    let .Some(parsed) = parse_run_token(token) else { assert false; return }
+    assert parsed.item == "demo"
+    assert parsed.request == "fb-1"
+    assert parsed.run == "run-1"
 }
 
-test "compose saves, reads, and rejects stale revisions" {
-    provide { std.sys.Host } {
+test "run guard refuses stale, wrong-item, and standalone writes while a board run owns the item" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let ws = setup_workspace()?
-            let (id, _) = cutfac.core.create_item(ws, "Compose Clip", "", "", "")?
+            let (id, _) = cutfac.core.create_item(ws, "Guarded", "reel", "", "")?
+            let (other_id, _) = cutfac.core.create_item(ws, "Other", "reel", "", "")?
+            let stored_fb = cutfac.core.Feedback {
+                id: "fb-1",
+                at: "1",
+                body: "Edit",
+            }
+            let _ = cutfac.core.add_feedback_full(ws, id.clone(), stored_fb)?
+            let queued = cutfac.core.queue_run(
+                ws,
+                cutfac.core.RunRequest {
+                    item: id.clone(),
+                    prompt: "Edit",
+                    agent: .Claude,
+                    feedback: "fb-1",
+                },
+            )?
+            let .Some(job) = cutfac.core.claim_run(ws)? else { assert false; return }
+            let run_id = job.run.id.clone()
+            assert run_id == queued.id
+            let token = "{\"item\":\"$id\",\"request\":\"fb-1\",\"run\":\"$run_id\"}"
 
-            // Initial read with no composition saved yet
-            let read0_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\"}}}"
-            let .Some(read0_resp) = handle_jsonrpc_line(ws, read0_req) else { assert false; return }
-            assert !extract_tool_is_error(read0_resp)?
-            let r0c = std.json.Cursor.new(extract_tool_text(read0_resp)?)
-            assert r0c.field("revision")?.as_str()? == ""
+            // The live owner may write its own item (or global workspace state).
+            assert guard_before_mutation(ws, token, "update_brief", "{\"body\":\"ok\"}").is_none()
+            assert guard_before_mutation(ws, token, "update_item", "{\"id\":\"$id\",\"revision\":\"x\"}").is_none()
 
-            // Save first composition
-            let save1_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\",\"composition\":{\"fps\":30,\"width\":1080,\"height\":1920,\"scenes\":[{\"id\":\"s1\",\"frames\":90,\"source\":\"\",\"captions\":[]}]}}}}"
-            let .Some(save1_resp) = handle_jsonrpc_line(ws, save1_req) else { assert false; return }
-            assert !extract_tool_is_error(save1_resp)?
-            let s1c = std.json.Cursor.new(extract_tool_text(save1_resp)?)
-            let rev1 = s1c.field("revision")?.as_str()?
-            assert !rev1.is_empty()
+            // A queued/standalone server cannot write the item a board run owns.
+            let standalone = guard_before_mutation(ws, "", "update_item", "{\"id\":\"$id\"}")
+            let .Some(sa_out) = standalone else { assert false; return }
+            let sa_msg = match sa_out { .ToolError { message } => message, _ => "" }
+            assert sa_msg.contains("owns this item") || sa_msg.contains("standalone")
 
-            // Read back composition + revision
-            let read1_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\"}}}"
-            let .Some(read1_resp) = handle_jsonrpc_line(ws, read1_req) else { assert false; return }
-            assert !extract_tool_is_error(read1_resp)?
-            let r1c = std.json.Cursor.new(extract_tool_text(read1_resp)?)
-            assert r1c.field("revision")?.as_str()? == rev1
-            assert r1c.field("composition")?.field("fps")?.as_u64()? == 30
+            // A token for one item cannot write another item (stale-owner errors are sanitized).
+            let wrong_item = guard_before_mutation(ws, token, "update_item", "{\"id\":\"$other_id\"}")
+            let .Some(wi_out) = wrong_item else { assert false; return }
+            let wi_msg = match wi_out { .ToolError { message } => message, _ => "" }
+            assert wi_msg == ENDED_RUN_MESSAGE
 
-            // Stale expectedRevision fails with tool error
-            let stale_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\",\"expectedRevision\":\"stale-rev\",\"composition\":{\"fps\":60,\"width\":1080,\"height\":1920,\"scenes\":[{\"id\":\"s1\",\"frames\":120,\"source\":\"\",\"captions\":[]}]}}}}"
-            let .Some(stale_resp) = handle_jsonrpc_line(ws, stale_req) else { assert false; return }
+            // A read-only compose is not a mutation; a writing compose is.
+            assert guard_is_mutation("compose", "{\"id\":\"$id\"}") == false
+            assert guard_is_mutation("compose", "{\"id\":\"$id\",\"film\":null}") == false
+            assert guard_is_mutation("compose", "{\"id\":\"$id\",\"film\":{\"version\":1}}") == true
+            assert guard_is_mutation("compose", "{\"id\":\"$id\",\"command\":{\"feedbackId\":\"fb-1\"}}") == true
+            assert guard_is_mutation("send_feedback_to_cutfac", "{\"message\":\"hi\"}") == false
+            assert guard_needs_fence("update_item", "{}") == true
+            assert guard_needs_fence("save_format", "{}") == true
+            assert guard_needs_fence("compose", "{\"id\":\"$id\"}") == false
+            assert guard_needs_fence("render", "{\"id\":\"$id\"}") == false
+            assert guard_needs_fence("learn", "{\"source\":\"x\"}") == false
+
+            // save_format's id names a format, not an item.
+            assert guard_item_for_tool("save_format", "{\"id\":\"promo\"}") == ""
+            assert guard_target_item("save_format", token, "{\"id\":\"promo\"}") == id
+            assert guard_before_mutation(ws, "", "save_format", "{\"id\":\"$id\",\"title\":\"Promo\"}").is_none()
+
+            // Nested command/patch feedback ids are recognized; conflicting ids are refused, and
+            // noncanonical whitespace ids are rejected (including nested ones).
+            assert guard_feedback_from_args("{\"id\":\"x\",\"command\":{\"feedbackId\":\"fb-cmd\"}}") == "fb-cmd"
+            assert guard_feedback_from_args("{\"id\":\"x\",\"patch\":{\"feedbackId\":\"fb-patch\"}}") == "fb-patch"
+            let nested_ws = guard_conflict_error("{\"id\":\"x\",\"command\":{\"feedbackId\":\" fb-cmd \"}}")
+            let .Some(nested_ws_msg) = nested_ws else { assert false; return }
+            assert nested_ws_msg.contains("whitespace")
+            let item_ws = guard_conflict_error("{\"id\":\" demo \"}")
+            let .Some(item_ws_msg) = item_ws else { assert false; return }
+            assert item_ws_msg.contains("whitespace")
+            let conflict = guard_conflict_error("{\"id\":\"x\",\"command\":{\"feedbackId\":\"a\"},\"patch\":{\"feedbackId\":\"b\"}}")
+            let .Some(conflict_msg) = conflict else { assert false; return }
+            assert conflict_msg.contains("Conflicting feedback ids")
+            let item_conflict = guard_conflict_error("{\"id\":\"a\",\"item\":\"b\"}")
+            let .Some(item_conflict_msg) = item_conflict else { assert false; return }
+            assert item_conflict_msg.contains("Conflicting item ids")
+            let dup_top = guard_conflict_error("{\"id\":\"a\",\"id\":\"b\"}")
+            let .Some(dup_top_msg) = dup_top else { assert false; return }
+            assert dup_top_msg.contains("Duplicate keys")
+            let dup_nested = guard_conflict_error("{\"id\":\"a\",\"command\":{\"feedbackId\":\"fb-a\",\"feedbackId\":\"fb-b\"}}")
+            let .Some(dup_nested_msg) = dup_nested else { assert false; return }
+            assert dup_nested_msg.contains("Duplicate keys")
+
+            // Malformed run tokens are refused without writing.
+            let bad_token = guard_before_mutation(ws, "{bad", "update_brief", "{\"body\":\"no\"}")
+            let .Some(bt_out) = bad_token else { assert false; return }
+            let bt_msg = match bt_out { .ToolError { message } => message, _ => "" }
+            assert bt_msg.contains("Invalid run token")
+
+            // Canceling the board run makes the old token stale; the guard refuses and bytes stay.
+            cutfac.core.cancel_run(ws, id.clone(), run_id.clone())?
+            let raw_before = cutfac.core.read_item_raw(ws, id.clone())?
+            let stale_session = McpSession.new(token, true)
+            let call_req = "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"update_item\",\"arguments\":{\"id\":\"$id\",\"revision\":\"stale-rev\",\"status\":\"review\"}}}"
+            let .Some(stale_resp) = handle_jsonrpc_line_session(ws, call_req, mut stale_session) else { assert false; return }
             assert extract_tool_is_error(stale_resp)?
             let stale_msg = extract_tool_text(stale_resp)?
-            assert stale_msg.contains("Stale")
+            assert stale_msg == ENDED_RUN_MESSAGE
+            assert !stale_msg.contains("run-")
+            assert cutfac.core.read_item_raw(ws, id.clone())? == raw_before
 
-            // Matching expectedRevision succeeds
-            let save2_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\",\"expectedRevision\":\"$rev1\",\"composition\":{\"fps\":60,\"width\":1080,\"height\":1920,\"scenes\":[{\"id\":\"s1\",\"frames\":120,\"source\":\"\",\"captions\":[]}]}}}}"
-            let .Some(save2_resp) = handle_jsonrpc_line(ws, save2_req) else { assert false; return }
-            assert !extract_tool_is_error(save2_resp)?
-            let rev2 = std.json.Cursor.new(extract_tool_text(save2_resp)?).field("revision")?.as_str()?
-            assert rev2 != rev1
+            // A standalone server still cannot write while the canceled run's slot is held.
+            let standalone_session = McpSession.new("", true)
+            let .Some(sa_resp) = handle_jsonrpc_line_session(ws, call_req, mut standalone_session) else { assert false; return }
+            assert extract_tool_is_error(sa_resp)?
+            let sa_call_msg = extract_tool_text(sa_resp)?
+            assert sa_call_msg.contains("owns this item") || sa_call_msg.contains("standalone")
+            assert cutfac.core.read_item_raw(ws, id.clone())? == raw_before
         }
     }
 }
 
-test "verify_item, render missing-comp guard, and review_media missing-file guard" {
+test "tokens require persisted ordinary feedback and canonical stored import provenance" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
+            let (id, _) = cutfac.core.create_item(ws, "Unpersisted", "reel", "", "")?
+            let _missing_run = cutfac.core.queue_run(
+                ws,
+                cutfac.core.RunRequest {
+                    item: id.clone(),
+                    prompt: "Edit",
+                    agent: .Claude,
+                    feedback: "fb-missing",
+                },
+            )?
+            let .Some(missing_job) = cutfac.core.claim_run(ws)? else { assert false; return }
+            let missing_token = "{\"item\":\"$id\",\"request\":\"fb-missing\",\"run\":\"${missing_job.run.id}\"}"
+            let refused = guard_before_mutation(ws, missing_token.clone(), "update_brief", "{\"body\":\"x\"}")
+            let .Some(refused_out) = refused else { assert false; return }
+            let refused_msg = match refused_out { .ToolError { message } => message, _ => "" }
+            assert refused_msg == ENDED_RUN_MESSAGE
+
+            let missing_session = McpSession.new(missing_token, true)
+            let missing_req = "{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":{\"name\":\"update_brief\",\"arguments\":{\"body\":\"blocked\"}}}"
+            let .Some(m_resp) = handle_jsonrpc_line_session(ws, missing_req, mut missing_session) else { assert false; return }
+            assert extract_tool_is_error(m_resp)?
+            assert extract_tool_text(m_resp)? == ENDED_RUN_MESSAGE
+
+            // A canonical stored import run with matching provenance may write.
+            let _good_import = cutfac.core.queue_run(
+                ws,
+                cutfac.core.RunRequest {
+                    item: "import-deadbeef",
+                    prompt: "Import",
+                    agent: .Claude,
+                    request_key: "import:deadbeef:turn-1",
+                },
+            )?
+            let .Some(good_job) = cutfac.core.claim_run(ws)? else { assert false; return }
+            let good_token = "{\"item\":\"import-deadbeef\",\"request\":\"\",\"run\":\"${good_job.run.id}\"}"
+            assert guard_before_mutation(ws, good_token, "update_brief", "{\"body\":\"ok\"}").is_none()
+
+            // A stored run whose item only looks like an import subject is not import provenance.
+            let _bad_import = cutfac.core.queue_run(
+                ws,
+                cutfac.core.RunRequest {
+                    item: "import-feedface",
+                    prompt: "Import",
+                    agent: .Claude,
+                    request_key: "edit:1",
+                },
+            )?
+            let .Some(bad_job) = cutfac.core.claim_run(ws)? else { assert false; return }
+            let bad_token = "{\"item\":\"import-feedface\",\"request\":\"\",\"run\":\"${bad_job.run.id}\"}"
+            let forged = guard_before_mutation(ws, bad_token, "update_brief", "{\"body\":\"x\"}")
+            let .Some(forged_out) = forged else { assert false; return }
+            let forged_msg = match forged_out { .ToolError { message } => message, _ => "" }
+            assert forged_msg == ENDED_RUN_MESSAGE
+
+            let arbitrary = guard_before_mutation(ws, "{\"item\":\"import-abc123\",\"request\":\"\",\"run\":\"run-1\"}", "update_brief", "{\"body\":\"x\"}")
+            let .Some(arb_out) = arbitrary else { assert false; return }
+            let arb_msg = match arb_out { .ToolError { message } => message, _ => "" }
+            assert arb_msg.contains("Invalid run token")
+        }
+    }
+}
+
+test "board consent refuses writes to another queued or live board request" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let ws = setup_workspace()?
-            let (id, _) = cutfac.core.create_item(ws, "Verify Clip", "", "", "")?
-
-            // Without media, verify_item reports ok=false
-            let v1_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_item\",\"arguments\":{\"item\":\"$id\"}}}"
-            let .Some(v1_resp) = handle_jsonrpc_line(ws, v1_req) else { assert false; return }
-            assert !extract_tool_is_error(v1_resp)?
-            let v1c = std.json.Cursor.new(extract_tool_text(v1_resp)?)
-            assert !(v1c.field("ok")?.as_bool()?)
-
-            // Render without composition returns tool error (no ffmpeg spawned)
-            let render_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"render\",\"arguments\":{\"item\":\"$id\"}}}"
-            let .Some(render_resp) = handle_jsonrpc_line(ws, render_req) else { assert false; return }
-            assert extract_tool_is_error(render_resp)?
-
-            // review_media on missing file returns tool error (no ffmpeg spawned)
-            let rev_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"review_media\",\"arguments\":{\"item\":\"$id\",\"file\":\"missing.mp4\"}}}"
-            let .Some(rev_resp) = handle_jsonrpc_line(ws, rev_req) else { assert false; return }
-            assert extract_tool_is_error(rev_resp)?
-
-            // Add media + valid composition -> verify_item reports ok=true
-            ws.write_text("items/$id/final.mp4", "mp4-bytes")?
-            let comp = cutfac.core.Composition {
-                fps: 30,
-                scenes: [cutfac.core.Scene { id: "s1", frames: 60 }],
+            let (id, _) = cutfac.core.create_item(ws, "Shared Item", "reel", "", "")?
+            let shared_a = cutfac.core.Feedback {
+                id: "fb-a",
+                at: "1",
+                body: "Request A",
             }
-            let _ = cutfac.core.save_composition(ws, id, comp, .None)?
+            let _ = cutfac.core.add_feedback_full(ws, id.clone(), shared_a)?
+            let shared_b = cutfac.core.Feedback {
+                id: "fb-b",
+                at: "2",
+                body: "Request B",
+            }
+            let _ = cutfac.core.add_feedback_full(ws, id.clone(), shared_b)?
+            let run_a = cutfac.core.queue_run(
+                ws,
+                cutfac.core.RunRequest {
+                    item: id.clone(),
+                    prompt: "Edit A",
+                    agent: .Claude,
+                    feedback: "fb-a",
+                },
+            )?
+            let .Some(job_a) = cutfac.core.claim_run(ws)? else { assert false; return }
+            let run_a_id = job_a.run.id.clone()
+            assert run_a.id == run_a_id
+            let run_b = cutfac.core.queue_run(
+                ws,
+                cutfac.core.RunRequest {
+                    item: id.clone(),
+                    prompt: "Edit B",
+                    agent: .Claude,
+                    feedback: "fb-b",
+                },
+            )?
 
-            let v2_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_item\",\"arguments\":{\"item\":\"$id\"}}}"
-            let .Some(v2_resp) = handle_jsonrpc_line(ws, v2_req) else { assert false; return }
-            assert !extract_tool_is_error(v2_resp)?
-            let v2c = std.json.Cursor.new(extract_tool_text(v2_resp)?)
-            assert v2c.field("ok")?.as_bool()?
+            let resolve_a = "{\"item\":\"$id\",\"feedbackId\":\"fb-a\",\"resolution\":\"Done\"}"
+            let resolve_b = "{\"item\":\"$id\",\"feedbackId\":\"fb-b\",\"resolution\":\"Done\"}"
+            let token_a = "{\"item\":\"$id\",\"request\":\"fb-a\",\"run\":\"$run_a_id\"}"
+
+            // Standalone cannot touch either the live run's request or the queued one.
+            let live = guard_before_mutation(ws, "", "resolve_feedback", resolve_a)
+            let .Some(live_out) = live else { assert false; return }
+            let live_msg = match live_out { .ToolError { message } => message, _ => "" }
+            assert live_msg == WORKING_REQUEST_MESSAGE
+
+            let queued = guard_before_mutation(ws, "", "resolve_feedback", resolve_b)
+            let .Some(queued_out) = queued else { assert false; return }
+            let queued_msg = match queued_out { .ToolError { message } => message, _ => "" }
+            assert queued_msg == WAITING_REQUEST_MESSAGE
+
+            // The live run may write its own request, but not another queued request.
+            assert guard_before_mutation(ws, token_a, "resolve_feedback", resolve_a).is_none()
+            let cross = guard_before_mutation(ws, token_a, "resolve_feedback", resolve_b)
+            let .Some(cross_out) = cross else { assert false; return }
+            let cross_msg = match cross_out { .ToolError { message } => message, _ => "" }
+            assert cross_msg == WAITING_REQUEST_MESSAGE
+
+            // A token whose run is still queued, or whose request differs from the stored run,
+            // is refused as a stale board run.
+            let token_b_early = "{\"item\":\"$id\",\"request\":\"fb-b\",\"run\":\"${run_b.id}\"}"
+            let early = guard_before_mutation(ws, token_b_early, "update_brief", "{\"body\":\"x\"}")
+            let .Some(early_out) = early else { assert false; return }
+            let early_msg = match early_out { .ToolError { message } => message, _ => "" }
+            assert early_msg == ENDED_RUN_MESSAGE
+            let wrong_request = "{\"item\":\"$id\",\"request\":\"fb-other\",\"run\":\"$run_a_id\"}"
+            let mismatch = guard_before_mutation(ws, wrong_request, "update_brief", "{\"body\":\"x\"}")
+            let .Some(mismatch_out) = mismatch else { assert false; return }
+            let mismatch_msg = match mismatch_out { .ToolError { message } => message, _ => "" }
+            assert mismatch_msg == ENDED_RUN_MESSAGE
         }
     }
 }
 
-test "get_format, check_format, learn_source, and list_learned" {
-    provide { std.sys.Host } {
+test "MCP mutations fail closed on whitespace ids, conflicting ids, waiting ownership, and unreadable ownership state" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let ws = setup_workspace()?
+            let (id, _) = cutfac.core.create_item(ws, "Boundary", "reel", "", "")?
+            let fb_a = cutfac.core.Feedback {
+                id: "fb-a",
+                at: "1",
+                body: "Request A",
+            }
+            let _ = cutfac.core.add_feedback_full(ws, id.clone(), fb_a)?
+            let fb_b = cutfac.core.Feedback {
+                id: "fb-b",
+                at: "2",
+                body: "Request B",
+            }
+            let _ = cutfac.core.add_feedback_full(ws, id.clone(), fb_b)?
+            let raw_before = cutfac.core.read_item_raw(ws, id.clone())?
+            let rev_before = cutfac.core.text_revision(raw_before.clone())
 
-            // Create an incomplete format first
-            ws.mkdir("formats/reel-v1")?
-            ws.write_text("formats/reel-v1/format.yaml", "title: \"Reel V1\"\ndescription: \"\"\n")?
+            let _run_a = cutfac.core.queue_run(
+                ws,
+                cutfac.core.RunRequest {
+                    item: id.clone(),
+                    prompt: "Edit A",
+                    agent: .Claude,
+                    feedback: "fb-a",
+                },
+            )?
+            let .Some(job_a) = cutfac.core.claim_run(ws)? else { assert false; return }
+            let run_a_id = job_a.run.id.clone()
+            let _run_b = cutfac.core.queue_run(
+                ws,
+                cutfac.core.RunRequest {
+                    item: id.clone(),
+                    prompt: "Edit B",
+                    agent: .Claude,
+                    feedback: "fb-b",
+                },
+            )?
+            let token_a = "{\"item\":\"$id\",\"request\":\"fb-a\",\"run\":\"$run_a_id\"}"
 
-            let gf_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_format\",\"arguments\":{\"id\":\"reel-v1\"}}}"
-            let .Some(gf_resp) = handle_jsonrpc_line(ws, gf_req) else { assert false; return }
-            assert !extract_tool_is_error(gf_resp)?
-            let gfc = std.json.Cursor.new(extract_tool_text(gf_resp)?)
-            assert gfc.field("id")?.as_str()? == "reel-v1"
-            assert gfc.field("title")?.as_str()? == "Reel V1"
+            // Whitespace around the guarded id must not bypass ownership; the handler would trim it
+            // and save, so the guard must normalise identically before the real write.
+            let update_ws = "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"tools/call\",\"params\":{\"name\":\"update_item\",\"arguments\":{\"id\":\"  $id  \",\"revision\":\"$rev_before\",\"status\":\"review\"}}}"
+            let standalone = McpSession.new("", true)
+            let .Some(ws_resp) = handle_jsonrpc_line_session(ws, update_ws, mut standalone) else { assert false; return }
+            assert extract_tool_is_error(ws_resp)?
+            let ws_msg = extract_tool_text(ws_resp)?
+            assert ws_msg.contains("whitespace")
+            assert cutfac.core.read_item_raw(ws, id.clone())? == raw_before
 
-            let cf1_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"check_format\",\"arguments\":{\"id\":\"reel-v1\"}}}"
-            let .Some(cf1_resp) = handle_jsonrpc_line(ws, cf1_req) else { assert false; return }
-            assert !extract_tool_is_error(cf1_resp)?
-            let cf1c = std.json.Cursor.new(extract_tool_text(cf1_resp)?)
-            assert !(cf1c.field("ready")?.as_bool()?)
+            // Duplicate keys cannot make the guard and handler read different ids.
+            let dup_req = "{\"jsonrpc\":\"2.0\",\"id\":97,\"method\":\"tools/call\",\"params\":{\"name\":\"update_item\",\"arguments\":{\"id\":\"safe\",\"id\":\"$id\",\"revision\":\"$rev_before\",\"status\":\"review\"}}}"
+            let dup_session = McpSession.new("", true)
+            let .Some(d_resp) = handle_jsonrpc_line_session(ws, dup_req, mut dup_session) else { assert false; return }
+            assert extract_tool_is_error(d_resp)?
+            assert extract_tool_text(d_resp)?.contains("Duplicate keys")
+            assert cutfac.core.read_item_raw(ws, id.clone())? == raw_before
 
-            // Complete the format and re-check
-            ws.write_text("formats/reel-v1/format.yaml", "title: \"Reel V1\"\ndescription: \"9x16 vertical reel\"\n")?
-            ws.write_text("formats/reel-v1/README.md", "# Reel V1\n")?
-            ws.write_text("formats/reel-v1/template.yaml", "fps: 30\n")?
+            // Conflicting item ids are refused at the protocol boundary without writing.
+            let conflict_req = "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"tools/call\",\"params\":{\"name\":\"update_item\",\"arguments\":{\"id\":\"$id\",\"item\":\"other\",\"revision\":\"$rev_before\",\"status\":\"review\"}}}"
+            let conflict_session = McpSession.new("", true)
+            let .Some(c_resp) = handle_jsonrpc_line_session(ws, conflict_req, mut conflict_session) else { assert false; return }
+            assert extract_tool_is_error(c_resp)?
+            assert extract_tool_text(c_resp)?.contains("Conflicting item ids")
+            assert cutfac.core.read_item_raw(ws, id.clone())? == raw_before
 
-            let cf2_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"check_format\",\"arguments\":{\"id\":\"reel-v1\"}}}"
-            let .Some(cf2_resp) = handle_jsonrpc_line(ws, cf2_req) else { assert false; return }
-            assert !extract_tool_is_error(cf2_resp)?
-            let cf2c = std.json.Cursor.new(extract_tool_text(cf2_resp)?)
-            assert cf2c.field("ready")?.as_bool()?
+            // A live run token cannot resolve another queued request.
+            let resolve_b = "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"tools/call\",\"params\":{\"name\":\"resolve_feedback\",\"arguments\":{\"item\":\"$id\",\"feedbackId\":\"fb-b\",\"resolution\":\"Done\"}}}"
+            let token_session = McpSession.new(token_a, true)
+            let .Some(rb_resp) = handle_jsonrpc_line_session(ws, resolve_b, mut token_session) else { assert false; return }
+            assert extract_tool_is_error(rb_resp)?
+            assert extract_tool_text(rb_resp)? == WAITING_REQUEST_MESSAGE
+            assert cutfac.core.read_item_raw(ws, id.clone())? == raw_before
 
-            // learn_source + list_learned
-            let ls_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"learn_source\",\"arguments\":{\"id\":\"pacing-study\",\"kind\":\"video\",\"title\":\"Fast Pacing Study\",\"sourceUrl\":\"https://example.com/study\"}}}"
-            let .Some(ls_resp) = handle_jsonrpc_line(ws, ls_req) else { assert false; return }
-            assert !extract_tool_is_error(ls_resp)?
-            let lsc = std.json.Cursor.new(extract_tool_text(ls_resp)?)
-            assert lsc.field("id")?.as_str()? == "pacing-study"
-            assert lsc.field("kind")?.as_str()? == "video"
-            assert lsc.field("title")?.as_str()? == "Fast Pacing Study"
+            // A standalone server cannot resolve the active run's request either.
+            let resolve_a = "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"tools/call\",\"params\":{\"name\":\"resolve_feedback\",\"arguments\":{\"item\":\"$id\",\"feedbackId\":\"fb-a\",\"resolution\":\"Done\"}}}"
+            let standalone2 = McpSession.new("", true)
+            let .Some(ra_resp) = handle_jsonrpc_line_session(ws, resolve_a, mut standalone2) else { assert false; return }
+            assert extract_tool_is_error(ra_resp)?
+            assert extract_tool_text(ra_resp)? == WORKING_REQUEST_MESSAGE
+            assert cutfac.core.read_item_raw(ws, id.clone())? == raw_before
 
-            let ll_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_learned\",\"arguments\":{}}}"
-            let .Some(ll_resp) = handle_jsonrpc_line(ws, ll_req) else { assert false; return }
-            assert !extract_tool_is_error(ll_resp)?
-            let llc = std.json.Cursor.new(extract_tool_text(ll_resp)?)
-            assert llc.index(0)?.field("id")?.as_str()? == "pacing-study"
-            assert llc.index(0)?.field("title")?.as_str()? == "Fast Pacing Study"
+            // Persisted feedback waiting metadata also blocks a write that would otherwise resolve.
+            let (pid, _) = cutfac.core.create_item(ws, "Persisted", "reel", "", "")?
+            let wait_yaml = "title: \"Persisted\"\nstatus: drafting\nfeedback:\n  - id: fb-wait\n    at: \"1\"\n    body: \"Waiting\"\n    author: you\n    status: open\n    waiting: claude\n"
+            ws.write_text("items/$pid/item.yaml", wait_yaml)?
+            let wait_raw = cutfac.core.read_item_raw(ws, pid.clone())?
+            let wait_req = "{\"jsonrpc\":\"2.0\",\"id\":94,\"method\":\"tools/call\",\"params\":{\"name\":\"resolve_feedback\",\"arguments\":{\"item\":\"$pid\",\"feedbackId\":\"fb-wait\",\"resolution\":\"Done\"}}}"
+            let wait_session = McpSession.new("", true)
+            let .Some(w_resp) = handle_jsonrpc_line_session(ws, wait_req, mut wait_session) else { assert false; return }
+            assert extract_tool_is_error(w_resp)?
+            assert extract_tool_text(w_resp)? == WAITING_REQUEST_MESSAGE
+            assert cutfac.core.read_item_raw(ws, pid.clone())? == wait_raw
+
+            let owned_yaml = "title: \"Persisted\"\nstatus: drafting\nfeedback:\n  - id: fb-owned\n    at: \"1\"\n    body: \"Owned\"\n    author: you\n    status: open\n    run:\n      id: run-p\n      agent: claude\n      startedAt: \"2026-01-01T00:00:00Z\"\n      status: running\n      owned: true\n"
+            ws.write_text("items/$pid/item.yaml", owned_yaml)?
+            let owned_raw = cutfac.core.read_item_raw(ws, pid.clone())?
+            let owned_req = "{\"jsonrpc\":\"2.0\",\"id\":95,\"method\":\"tools/call\",\"params\":{\"name\":\"resolve_feedback\",\"arguments\":{\"item\":\"$pid\",\"feedbackId\":\"fb-owned\",\"resolution\":\"Done\"}}}"
+            let owned_session = McpSession.new("", true)
+            let .Some(o_resp) = handle_jsonrpc_line_session(ws, owned_req, mut owned_session) else { assert false; return }
+            assert extract_tool_is_error(o_resp)?
+            assert extract_tool_text(o_resp)? == WORKING_REQUEST_MESSAGE
+            assert cutfac.core.read_item_raw(ws, pid.clone())? == owned_raw
+
+            // Unreadable ownership metadata fails closed instead of allowing the write.
+            let bad_yaml = "feedback: [unterminated\n"
+            ws.write_text("items/$pid/item.yaml", bad_yaml)?
+            let bad_raw = cutfac.core.read_item_raw(ws, pid.clone())?
+            let bad_req = "{\"jsonrpc\":\"2.0\",\"id\":96,\"method\":\"tools/call\",\"params\":{\"name\":\"resolve_feedback\",\"arguments\":{\"item\":\"$pid\",\"feedbackId\":\"fb-x\",\"resolution\":\"Done\"}}}"
+            let bad_session = McpSession.new("", true)
+            let .Some(b_resp) = handle_jsonrpc_line_session(ws, bad_req, mut bad_session) else { assert false; return }
+            assert extract_tool_is_error(b_resp)?
+            assert extract_tool_text(b_resp)?.contains("Could not verify request ownership")
+            assert cutfac.core.read_item_raw(ws, pid.clone())? == bad_raw
+        }
+    }
+}
+
+test "compose revision is remembered per session and shared across stdio calls" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
+            let (id, _) = cutfac.core.create_item(ws, "Session Film", "", "", "")?
+            let session = McpSession.new("", true)
+            let save_req = "{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\",\"composition\":{\"fps\":30,\"width\":180,\"height\":320,\"scenes\":[{\"id\":\"s1\",\"frames\":30,\"source\":\"\",\"captions\":[]}]}}}}"
+            let .Some(save_resp) = handle_jsonrpc_line_session(ws, save_req, mut session) else { assert false; return }
+            assert !extract_tool_is_error(save_resp)?
+            let saved_text = extract_tool_text(save_resp)?
+            let saved_c = std.json.Cursor.new(saved_text)
+            let rev = saved_c.field("revision")?.as_str()?
+            assert !rev.is_empty()
+            let .Some(stored_rev) = session.revisions.lookup(id) else { assert false; return }
+            assert stored_rev == rev
+
+            // Another session starts empty, then learns the revision from its own compose read.
+            let fresh = McpSession.new("", true)
+            assert fresh.revisions.lookup(id).is_none()
+            let read_req = "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\"}}}"
+            let .Some(read_resp) = handle_jsonrpc_line_session(ws, read_req, mut fresh) else { assert false; return }
+            assert !extract_tool_is_error(read_resp)?
+            assert fresh.revisions.lookup(id).is_some()
+
+            let remembered = McpSession.new("", true)
+            remembered.remember_revision(id, "rev-a")
+            let .Some(ra) = remembered.last_revision(id) else { assert false; return }
+            assert ra == "rev-a"
+            remembered.remember_revision(id, "rev-b")
+            let .Some(rb) = remembered.last_revision(id) else { assert false; return }
+            assert rb == "rev-b"
+            assert remembered.last_revision("missing").is_none()
+        }
+    }
+}
+
+test "serve_stdio_options syncs the skill and handles framing, CRLF, blank lines, invalid frames, and EOF" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+            let ws = setup_workspace()?
+            let input = std.bytes.Bytes.with_capacity(512)
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\r\n")
+            input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            input.push_str("\n")
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+            input.push_str("{not json\n")
+            std.sys.Stdio.CaptureControl.feed_text(input.to_str() ?? "")
+            let bad = std.bytes.Bytes.with_capacity(2)
+            bad.push_byte(0xff)
+            bad.push_byte(10)
+            std.sys.Stdio.CaptureControl.feed(bad.view_of())
+            // No trailing newline: the ping is still handled when stdin reaches EOF.
+            std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")
+
+            serve_stdio_options(ws, "", false)?
+
+            let out = std.sys.Stdio.CaptureControl.stdout_text()?
+            let lines = nonempty_lines(out)
+            assert lines.len() == 5
+
+            let init_c = std.json.Cursor.new(lines[0])
+            assert init_c.field("id")?.as_u64()? == 1
+            let caps = init_c.field("result")?.field("capabilities")?
+            assert caps.opt_field("prompts")?.is_none()
+
+            let list_c = std.json.Cursor.new(lines[1])
+            assert list_c.field("id")?.as_u64()? == 2
+            let tools = list_c.field("result")?.field("tools")?
+            let count: u64 = 0
+            while tools.next_elem()? is .Some(_elem) {
+                count += 1
+            }
+            assert count == 21
+
+            assert error_code(lines[2])? == ERR_PARSE
+            assert error_code(lines[3])? == ERR_PARSE
+            let ping_c = std.json.Cursor.new(lines[4])
+            assert ping_c.field("id")?.as_u64()? == 3
+            assert ping_c.field("result")?.kind()? == .Object
+
+            // Startup sync installed both bundled skill copies.
+            assert ws.exists(".claude/skills/cutfac/SKILL.md")?
+            assert ws.exists(".agents/skills/cutfac/SKILL.md")?
+
+            // Invalid run JSON refuses to start the server rather than guessing a token.
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            serve_stdio_options(ws, "{bad", true)?
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.is_empty()
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("invalid --run")
         }
     }
 }

@@ -1,0 +1,114 @@
+namespace cutfac.desktop
+
+test "desktop records publish the replacement name durably before returning" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/profile")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+        std.sys.write_text("/profile/settings.json", "previous")?
+        for seed in 0..8 {
+            let value = "revision $seed"
+            write_record("/profile", "settings.json", value)?
+            std.sim.Disk.crash(seed)
+            assert std.sys.Fs.read_text("/profile/settings.json")? == value
+        }
+    }
+}
+
+test "desktop records migrate legacy settings, telemetry and video history to private files" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, PrivacyKit } {
+        std.sys.Fs.make_dir_all("target")?
+        let temp = std.test.TempDir.new_in(std.path.join(std.sys.cwd()?, "target"), "legacy-records-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.test.TempDir.path(temp)
+        let settings = "$dir/settings.json"
+        for name in ["settings.json", "videos.log", "telemetry.json"] {
+            let path = "$dir/$name"
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let data = match name {
+                "settings.json" => "{\"fixture\":42}",
+                "telemetry.json" => "{\"usageStats\":false}",
+                _ => "1 made sample\n",
+            }
+            std.sys.Fs.write_all(fd, data)?
+        }
+        let before = std.sys.Fs.lstat(settings)?
+        assert (before.mode & 0o777) == 0o644
+        // Exercise modes the process umask may strip without changing any
+        // permissions on disk. These metadata copies are not live files.
+        for mode in [0o664u16, 0o646u16, 0o744u16, 0o645u16, 0o4644u16] {
+            let metadata = before
+            metadata.mode = mode
+            assert !store_existing(metadata, "settings.json")
+            assert !store_existing(metadata, "telemetry.json")
+        }
+        let linked = before
+        linked.nlink = 2
+        assert !store_existing(linked, "settings.json")
+        assert !store_existing(linked, "telemetry.json")
+        assert !store_regular(before)
+        assert !store_existing(before, "other.json")
+        merge_settings(dir, "{\"locale\":\"ko\"}")?
+        let after = std.sys.Fs.lstat(settings)?
+        assert before.inode != after.inode
+        assert (after.mode & 0o777) == 0o600
+        assert (std.sys.Fs.lstat("$dir/.cutfac.lock")?.mode & 0o777) == 0o600
+        let merged = settings_text(dir)?
+        assert merged.contains("\"fixture\":42") && merged.contains("\"locale\":\"ko\"")
+        let history = read_record(dir, "videos.log", 100)?
+        assert history == "1 made sample\n"
+        write_record(dir, "videos.log", "${history}2 made next\n")?
+        assert (std.sys.Fs.lstat("$dir/videos.log")?.mode & 0o777) == 0o600
+        assert std.sys.Fs.read_text("$dir/videos.log")? == "1 made sample\n2 made next\n"
+        let telemetry = "$dir/telemetry.json"
+        let legacy = std.sys.Fs.lstat(telemetry)?
+        assert (legacy.mode & 0o777) == 0o644
+        save_sharing(Profile { dir }, .Some(true), .None, false)?
+        let migrated = std.sys.Fs.lstat(telemetry)?
+        assert legacy.inode != migrated.inode
+        assert (migrated.mode & 0o777) == 0o600
+        let choices = privacy_decode_settings(std.sys.Fs.read_text(telemetry)?) ?? PrivacySettings {}
+        assert choices.usage_stats == .Some(false) && choices.error_reports == .Some(true)
+    }
+}
+
+test "desktop records replace and never treat over-limit data as missing" {
+    provide { std.sys.MemFs } {
+        let dir = "/isolated/profile"
+        assert read_record(dir, "a", 3)? == ""
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        write_record(dir, "a", "first")?
+        write_record(dir, "a", "한")?
+        assert read_record(dir, "a", 3)? == "한"
+        assert (read_record(dir, "a", 2) ?? "refused") == "refused"
+        let refused = try {
+            write_record(dir, "../escaped", "bad")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.PathEscape { .. } => true
+            other => fail other
+        }
+        assert refused
+        assert !std.sys.Fs.exists("/isolated/escaped")?
+    }
+}
+
+test "desktop records refuse a linked file or linked profile directory" {
+    provide { std.sys.MemFs } {
+        write_record("/fixtures/outside", "record", "unchanged")?
+        std.sys.Fs.symlink("/fixtures/outside", "/fixtures/alias")?
+        std.sys.Fs.symlink("/fixtures/outside/record", "/fixtures/link")?
+        assert (read_record("/fixtures", "link", 100) ?? "refused") == "refused"
+        assert (read_record("/fixtures/alias", "record", 100) ?? "refused") == "refused"
+        let refused = try {
+            write_record("/fixtures/alias", "record", "changed")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.Io { .. } => true
+            other => fail other
+        }
+        assert refused
+        assert read_record("/fixtures/outside", "record", 100)? == "unchanged"
+    }
+}

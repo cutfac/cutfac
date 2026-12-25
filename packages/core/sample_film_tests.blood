@@ -1,0 +1,562 @@
+namespace cutfac.core
+
+priv fn sft_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) {
+        return found.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn sft_u64(v: view std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(found) {
+        if found.as_u64() is .Some(n) {
+            return n
+        }
+        if found.as_i64() is .Some(n) {
+            if n >= 0 {
+                return n.to_u64()
+            }
+        }
+    }
+    0
+}
+
+priv fn sft_i64(v: view std.json.Value, key: str) -> i64 {
+    if v.get_view(key) is .Some(found) {
+        return found.as_i64() ?? 0
+    }
+    0
+}
+
+/// Missing toX behaves like the layer's x, so motion requires an explicit different value.
+priv fn sft_to_x(v: view std.json.Value) -> i64 {
+    if v.get_view("toX") is .Some(found) {
+        if found.as_i64() is .Some(n) {
+            return n
+        }
+        if found.as_u64() is .Some(n) {
+            return n.to_i64()
+        }
+    }
+    sft_i64(v, "x")
+}
+
+priv fn sft_f64(v: view std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(found) {
+        return found.as_f64() ?? 0.0
+    }
+    0.0
+}
+
+priv fn sft_at(v: view std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(found) {
+        return found.to_owned()
+    }
+    .Null
+}
+
+priv fn sft_opt(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn sft_contains(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sft_has_text(items: Vec<str>, needle: str) -> bool {
+    if needle.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle || items[i].contains(needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sft_read_copy(id: str, lang: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("samples/$id/copy.$lang.json")?
+}
+
+priv fn sft_scene_texts(scene: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if sft_opt(scene, "layers") is .Some(layers) {
+        if layers.is_array() {
+            let i: u64 = 0
+            while i < layers.len() {
+                let layer = sft_at(layers, i)
+                if sft_str(layer, "kind") == "text" {
+                    out.push(sft_str(layer, "text"))
+                }
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn sft_film_texts(film: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if sft_opt(film, "scenes") is .Some(scenes) {
+        if scenes.is_array() {
+            let i: u64 = 0
+            while i < scenes.len() {
+                let scene = sft_at(scenes, i)
+                if sft_opt(scene, "layers") is .Some(layers) {
+                    if layers.is_array() {
+                        let j: u64 = 0
+                        while j < layers.len() {
+                            let layer = sft_at(layers, j)
+                            if sft_str(layer, "kind") == "text" {
+                                out.push(sft_str(layer, "text"))
+                            }
+                            j += 1
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn sft_find_scene(film: view std.json.Value, id: str) -> std.json.Value {
+    if sft_opt(film, "scenes") is .Some(scenes) {
+        if scenes.is_array() {
+            let i: u64 = 0
+            while i < scenes.len() {
+                let scene = sft_at(scenes, i)
+                if sft_str(scene, "id") == id {
+                    return scene
+                }
+                i += 1
+            }
+        }
+    }
+    .Null
+}
+
+priv fn sft_layer_of(film: view std.json.Value, scene_id: str, layer_id: str) -> std.json.Value {
+    let scene = sft_find_scene(film, scene_id)
+    if scene.is_null() {
+        return .Null
+    }
+    if sft_opt(scene, "layers") is .Some(layers) {
+        if layers.is_array() {
+            let i: u64 = 0
+            while i < layers.len() {
+                let layer = sft_at(layers, i)
+                if sft_str(layer, "id") == layer_id {
+                    return layer
+                }
+                i += 1
+            }
+        }
+    }
+    .Null
+}
+
+priv fn sft_expected_copy_texts(id: str, copy_json: str) -> Vec<str> fails { std.json.Bad } {
+    let parsed = std.json.Value.parse(copy_json)?
+    let out: Vec<str> = []
+    if id == "bold" {
+        out.push(sft_str(parsed, "title"))
+        out.push(sft_str(parsed, "tagline"))
+        out.push(sft_str(parsed, "pulse"))
+        out.push(sft_str(parsed, "marquee"))
+        out.push(sft_str(parsed, "ring"))
+        out.push(sft_str(parsed, "url"))
+        if sft_opt(parsed, "lines") is .Some(lines) {
+            let i: u64 = 0
+            while i < lines.len() {
+                out.push(sft_at(lines, i).as_str() ?? "")
+                i += 1
+            }
+        }
+    } else if id == "calm" {
+        out.push(sft_str(parsed, "title"))
+        out.push(sft_str(parsed, "eyebrow"))
+        out.push(sft_str(parsed, "tagline"))
+    } else {
+        out.push(sft_str(parsed, "title"))
+        out.push(sft_str(parsed, "whatsNew"))
+        out.push(sft_str(parsed, "days"))
+        out.push(sft_str(parsed, "rest"))
+        out.push(sft_str(parsed, "version"))
+        out.push(sft_str(parsed, "tagline"))
+        out.push(sft_str(parsed, "cta"))
+        if sft_opt(parsed, "features") is .Some(features) {
+            let i: u64 = 0
+            while i < features.len() {
+                let feature = sft_at(features, i)
+                out.push(sft_str(feature, "name"))
+                out.push(sft_str(feature, "detail"))
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn sft_scene_start(film: view std.json.Value, scene_id: str) -> u64 {
+    if sft_opt(film, "scenes") is .Some(scenes) {
+        if scenes.is_array() {
+            let cursor: u64 = 0
+            let i: u64 = 0
+            while i < scenes.len() {
+                let scene = sft_at(scenes, i)
+                if sft_str(scene, "id") == scene_id {
+                    return cursor
+                }
+                cursor += sft_u64(scene, "frames")
+                i += 1
+            }
+        }
+    }
+    999_999_999
+}
+
+priv fn sft_scene_at(film: view std.json.Value, frame: u64) -> std.json.Value {
+    if sft_opt(film, "scenes") is .Some(scenes) {
+        if scenes.is_array() {
+            let cursor: u64 = 0
+            let i: u64 = 0
+            while i < scenes.len() {
+                let scene = sft_at(scenes, i)
+                let frames = sft_u64(scene, "frames")
+                if frame >= cursor && frame < cursor + frames {
+                    return scene
+                }
+                cursor += frames
+                i += 1
+            }
+        }
+    }
+    .Null
+}
+
+/// True when an opaque, untransformed box active at global `frame` contains the whole rect.
+priv fn sft_bounds_cover(film: view std.json.Value, frame: u64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool {
+    let scene = sft_scene_at(film, frame)
+    if scene.is_null() {
+        return false
+    }
+    let scene_id = sft_str(scene, "id")
+    let start = sft_scene_start(film, scene_id)
+    if frame < start {
+        return false
+    }
+    let local = frame - start
+    if sft_opt(scene, "layers") is .Some(layers) {
+        if layers.is_array() {
+            let i: u64 = 0
+            while i < layers.len() {
+                let layer = sft_at(layers, i)
+                if sft_str(layer, "kind") == "box" {
+                    let from = sft_u64(layer, "from")
+                    let until = sft_u64(layer, "until")
+                    let opacity = sft_f64(layer, "opacity")
+                    if opacity >= 0.99 && from <= local && local < until {
+                        let bx = sft_i64(layer, "x")
+                        let by = sft_i64(layer, "y")
+                        let half_w = (sft_u64(layer, "width") / 2).to_i64()
+                        let half_h = (sft_u64(layer, "height") / 2).to_i64()
+                        if bx - half_w <= rx && bx + half_w >= rx + rw &&
+                            by - half_h <= ry && by + half_h >= ry + rh {
+                            return true
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+priv fn sft_full_cover_at(film: view std.json.Value, frame: u64) -> bool {
+    sft_bounds_cover(film, frame, 0, 0, 1080, 1920)
+}
+
+priv fn sft_layer_active_at(film: view std.json.Value, scene_id: str, layer_id: str, frame: u64) -> bool {
+    let scene = sft_find_scene(film, scene_id)
+    if scene.is_null() {
+        return false
+    }
+    let start = sft_scene_start(film, scene_id)
+    if frame < start {
+        return false
+    }
+    let layer = sft_layer_of(film, scene_id, layer_id)
+    if layer.is_null() {
+        return false
+    }
+    let local = frame - start
+    let from = sft_u64(layer, "from")
+    let until = sft_u64(layer, "until")
+    let opacity = sft_f64(layer, "opacity")
+    opacity > 0.0 && from <= local && local < until
+}
+
+priv fn sft_assert_film(id: str, copy_json: str, expected_frames: u64, expected_scenes: Vec<u64>) -> std.json.Value fails { WorkspaceError, CompositionError, std.json.Bad } {
+    let raw = sample_film(id, copy_json)?
+    let comp = decode_composition(raw)?
+    assert comp.fps == 30
+    assert comp.width == 1080 && comp.height == 1920
+    assert comp.total_frames() == expected_frames
+    assert comp.scenes.len() == expected_scenes.len()
+
+    let film = std.json.Value.parse(raw)?
+    assert sft_u64(film, "version") == 1
+    let output = sft_str(film, "output")
+    assert output == "[9x16] $id-edit.mp4"
+    assert output != "[9x16] $id.mp4"
+    if sft_opt(film, "fps") is .Some(fps) {
+        assert sft_u64(fps, "num") == 30
+        assert sft_u64(fps, "den") == 1
+    } else {
+        assert false
+    }
+
+    if sft_opt(film, "scenes") is .Some(scenes) {
+        let cursor: u64 = 0
+        let i: u64 = 0
+        while i < scenes.len() {
+            let scene = sft_at(scenes, i)
+            let frames = sft_u64(scene, "frames")
+            assert frames == expected_scenes[i]
+            assert frames == comp.scenes[i].frames
+            if sft_opt(scene, "video") is .Some(video) {
+                assert sft_str(video, "src") == "[9x16] $id.mp4"
+                assert sft_u64(video, "offset") == cursor
+            } else {
+                assert false
+            }
+            cursor += frames
+            i += 1
+        }
+        assert cursor == expected_frames
+    }
+
+    let expected_texts = sft_expected_copy_texts(id, copy_json)?
+    let texts = sft_film_texts(film)
+    let t: u64 = 0
+    while t < expected_texts.len() {
+        assert sft_has_text(texts, expected_texts[t])
+        t += 1
+    }
+    film
+}
+
+priv fn sft_rejects(id: str, copy_json: str) -> bool {
+    try {
+        let _ = sample_film(id, copy_json)?
+        false
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => true
+    }
+}
+
+test "sample_film covers transition frames and keeps editable motion for shipped copies" {
+    provide { std.sys.Host } {
+        let bold_en = sft_read_copy("bold", "en")?
+        let bold_ko = sft_read_copy("bold", "ko")?
+        let calm_en = sft_read_copy("calm", "en")?
+        let calm_ko = sft_read_copy("calm", "ko")?
+        let playful_en = sft_read_copy("playful", "en")?
+        let playful_ko = sft_read_copy("playful", "ko")?
+
+        let bold_frames: Vec<u64> = [57, 60, 60, 75, 60, 71, 49]
+        let calm_frames: Vec<u64> = [66, 198, 156]
+        let playful_frames: Vec<u64> = [42, 81, 75, 78, 75, 69]
+        let _ = sft_assert_film("bold", bold_en, 432, bold_frames)?
+        let _ = sft_assert_film("bold", bold_ko, 432, bold_frames)?
+        let _ = sft_assert_film("calm", calm_en, 420, calm_frames)?
+        let _ = sft_assert_film("calm", calm_ko, 420, calm_frames)?
+        let _ = sft_assert_film("playful", playful_en, 420, playful_frames)?
+        let playful_film = sft_assert_film("playful", playful_ko, 420, playful_frames)?
+
+        // Bold: every non-grid card is fully covered so no baked preview word can leak, and
+        // marquee/ring carry native transform motion instead of static replacement cards.
+        let bold_film = std.json.Value.parse(sample_film("bold", bold_en)?)?
+        let f: u64 = 0
+        while f < 432 {
+            if f < 117 || f >= 177 {
+                assert sft_full_cover_at(bold_film, f)
+            }
+            f += 1
+        }
+        let marquee = sft_find_scene(bold_film, "bold-marquee")
+        let marquee_word = sft_str(std.json.Value.parse(bold_en)?, "marquee")
+        let text_count: u64 = 0
+        if sft_opt(marquee, "layers") is .Some(marquee_layers) {
+            let m: u64 = 0
+            while m < marquee_layers.len() {
+                let layer = sft_at(marquee_layers, m)
+                if sft_str(layer, "kind") == "text" {
+                    text_count += 1
+                    assert sft_to_x(layer) != sft_i64(layer, "x")
+                    assert sft_str(layer, "easing") == "linear"
+                    assert sft_u64(layer, "size") <= 110
+                    assert sft_str(layer, "text") == marquee_word
+                }
+                m += 1
+            }
+        }
+        assert text_count == 28
+        if sft_opt(marquee, "layers") is .Some(marquee_layers_all) {
+            assert marquee_layers_all.len() <= 48
+        } else {
+            assert false
+        }
+        let ring_open = sft_layer_of(bold_film, "bold-ring", "ring-outline-open")
+        assert sft_str(ring_open, "kind") == "box"
+        assert sft_f64(ring_open, "scaleX") < 0.1
+        assert sft_f64(ring_open, "toScaleX") == 1.0
+        let ring_top = sft_layer_of(bold_film, "bold-ring", "ring-text-top")
+        assert sft_to_x(ring_top) != sft_i64(ring_top, "x")
+        let ring_bottom = sft_layer_of(bold_film, "bold-ring", "ring-text-bottom")
+        assert sft_to_x(ring_bottom) != sft_i64(ring_bottom, "x")
+        let ring_title = sft_layer_of(bold_film, "bold-ring", "ring-title")
+        assert sft_f64(ring_title, "toScaleX") == 1.0
+        assert sft_f64(ring_title, "scaleX") > 1.0
+
+        // Calm: old HALO/eyebrow stays covered through the opening fade (preview frames 42-65)
+        // and the ending masks do not clip the assembled mark bottom cut at y=1111.
+        let calm_film = std.json.Value.parse(sample_film("calm", calm_en)?)?
+        let cf: u64 = 0
+        while cf <= 65 {
+            assert sft_full_cover_at(calm_film, cf)
+            cf += 1
+        }
+        let shards = sft_find_scene(calm_film, "calm-shards")
+        if sft_opt(shards, "layers") is .Some(shards_layers) {
+            assert shards_layers.len() == 0
+        } else {
+            assert false
+        }
+        cf = 264
+        while cf < 420 {
+            assert sft_bounds_cover(calm_film, cf, 0, 1114, 1080, 356)
+            cf += 1
+        }
+        cf = 282
+        while cf < 420 {
+            assert sft_bounds_cover(calm_film, cf, 0, 990, 1080, 100)
+            cf += 1
+        }
+        assert !sft_bounds_cover(calm_film, 264, 540, 1111, 0, 0)
+        assert sft_bounds_cover(calm_film, 264, 540, 1120, 0, 0)
+
+        // Playful: the full film is recomposed over opaque backgrounds, and the rest-day badge
+        // begins at global frame 180 rather than during the earlier [128,188) overlay window.
+        let pf: u64 = 0
+        while pf < 420 {
+            assert sft_full_cover_at(playful_film, pf)
+            pf += 1
+        }
+        assert !sft_layer_active_at(playful_film, "playful-phone-streak", "phone-rest-badge", 179)
+        assert sft_layer_active_at(playful_film, "playful-phone-streak", "phone-rest-badge", 180)
+        assert sft_layer_active_at(playful_film, "playful-phone-streak", "phone-rest-badge", 194)
+        assert !sft_layer_active_at(playful_film, "playful-phone-streak", "phone-rest-badge", 195)
+        assert sft_layer_active_at(playful_film, "playful-phone-streak", "phone-rest", 180)
+        assert sft_layer_active_at(playful_film, "playful-phone-streak", "phone-days", 130)
+    }
+}
+
+test "sample_film localized title edits replace old words and malformed copy fails" {
+    provide { std.sys.Host } {
+        let bold_en = sft_read_copy("bold", "en")?
+        let bold_parsed = std.json.Value.parse(bold_en)?
+        let bold_title = sft_str(bold_parsed, "title")
+        let bold_tagline = sft_str(bold_parsed, "tagline")
+        let bold_edit = bold_en
+            .replace(bold_title, "NOVA")
+            .replace(bold_tagline, "새 태그라인")
+        let bold_raw = sample_film("bold", bold_edit)?
+        let _ = decode_composition(bold_raw)?
+        let bold_text = sft_film_texts(std.json.Value.parse(bold_raw)?)
+        assert !sft_contains(bold_text, bold_title)
+        assert !sft_contains(bold_text, bold_tagline)
+        assert sft_contains(bold_text, "NOVA")
+        assert sft_contains(bold_text, "새 태그라인")
+
+        let calm_en = sft_read_copy("calm", "en")?
+        let calm_parsed = std.json.Value.parse(calm_en)?
+        let calm_title = sft_str(calm_parsed, "title")
+        let calm_tagline = sft_str(calm_parsed, "tagline")
+        let calm_edit = calm_en
+            .replace(calm_title, "빛결")
+            .replace(calm_tagline, "빛이 쉬는 곳")
+        let calm_raw = sample_film("calm", calm_edit)?
+        let _ = decode_composition(calm_raw)?
+        let calm_text = sft_film_texts(std.json.Value.parse(calm_raw)?)
+        assert !sft_contains(calm_text, calm_title)
+        assert !sft_contains(calm_text, calm_tagline)
+        assert sft_contains(calm_text, "빛결")
+        assert sft_contains(calm_text, "빛이 쉬는 곳")
+
+        let playful_en = sft_read_copy("playful", "en")?
+        let playful_parsed = std.json.Value.parse(playful_en)?
+        let playful_title = sft_str(playful_parsed, "title")
+        let playful_whats_new = sft_str(playful_parsed, "whatsNew")
+        let playful_cta = sft_str(playful_parsed, "cta")
+        let first_feature = sft_at(sft_opt(playful_parsed, "features") ?? .Null, 0)
+        let first_name = sft_str(first_feature, "name")
+        let playful_edit = playful_en
+            .replace(playful_title, "꾸준히")
+            .replace(playful_whats_new, "새 소식")
+            .replace(first_name, "위젯")
+            .replace(playful_cta, "지금 받기")
+        let playful_raw = sample_film("playful", playful_edit)?
+        let _ = decode_composition(playful_raw)?
+        let playful_text = sft_film_texts(std.json.Value.parse(playful_raw)?)
+        assert !sft_contains(playful_text, playful_title)
+        assert !sft_contains(playful_text, first_name)
+        assert !sft_contains(playful_text, playful_cta)
+        assert sft_contains(playful_text, "꾸준히")
+        assert sft_contains(playful_text, "위젯")
+        assert sft_contains(playful_text, "지금 받기")
+
+        // Malformed copies, wrong ids, empty/oversized/control text and wrong entry counts fail.
+        assert sft_rejects("unknown", bold_en)
+        assert sft_rejects("../bold", bold_en)
+        assert sft_rejects("", bold_en)
+        assert sft_rejects("bold", "not json")
+        assert sft_rejects("bold", "[]")
+        assert sft_rejects("bold", "{}")
+        assert sft_rejects("bold", calm_en)
+        assert sft_rejects("calm", bold_en)
+        assert sft_rejects("playful", bold_en)
+        assert sft_rejects("calm", calm_en.replace(calm_title, ""))
+        assert sft_rejects("calm", calm_en.replace(calm_title, "x".repeat(601)))
+        let ctrl_copy = calm_en.replace(calm_title, r#"bad\u0001word"#)
+        let _ = std.json.Value.parse(ctrl_copy)?
+        assert sft_rejects("calm", ctrl_copy)
+        let bad_calm_type = r##"{"title":5,"eyebrow":"E","tagline":"T"}"##
+        assert sft_rejects("calm", bad_calm_type)
+        let bad_bold_lines = r##"{"title":"T","tagline":"G","pulse":"P","marquee":"M","ring":"R","lines":["ONE","TWO"],"url":"u"}"##
+        assert sft_rejects("bold", bad_bold_lines)
+        let bad_playful = r##"{"title":"T","whatsNew":"N","features":[{"name":"A","detail":"B"}],"days":"D","rest":"R","version":"V","tagline":"G","cta":"C"}"##
+        assert sft_rejects("playful", bad_playful)
+        let bad_feature = r##"{"title":"T","whatsNew":"N","features":[{"name":"A","detail":"B"},{"name":"C","detail":"D"},{"name":"E","detail":""}],"days":"D","rest":"R","version":"V","tagline":"G","cta":"C"}"##
+        assert sft_rejects("playful", bad_feature)
+    }
+}

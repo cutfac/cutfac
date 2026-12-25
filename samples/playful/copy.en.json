@@ -1,0 +1,14 @@
+{
+  "title": "Steady",
+  "whatsNew": "What's new",
+  "features": [
+    { "name": "Widgets", "detail": "Your habits, without opening the app" },
+    { "name": "Rest days", "detail": "Take a day off, keep your streak" },
+    { "name": "Dark mode", "detail": "Easy on the eyes at night" }
+  ],
+  "days": "days in a row",
+  "rest": "Rest day",
+  "version": "v2.0",
+  "tagline": "One more box today",
+  "cta": "Update now"
+}

@@ -1,0 +1,1070 @@
+namespace cutfac.core
+
+// Synthetic-only coverage for check_agent_program and connect_codex: workspace and settings
+// fixtures live in MemFs, while the only external programs are tiny
+// shell fakes in isolated TempDirs. No real agent CLI, user config or credentials are touched.
+
+priv fn ar_test_read(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "<unreadable>"
+        std.Malformed { .. } => "<unreadable>"
+    }
+}
+
+priv fn ar_test_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ar_test_count(path: str, needle: str) -> u64 needs { std.sys.Fs } {
+    let text = ar_test_read(path)
+    if text.is_empty() {
+        return 0
+    }
+    let lines = text.split("\n")
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].contains(needle) {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn ar_test_remove(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ar_test_write_exec(path: str, script: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        std.sys.write_text(path.clone(), script.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not write test fake $path" }
+    }
+    let fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWrite)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not open test fake $path" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, 448)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not mark test fake executable" }
+    }
+}
+
+/// A fake CLI that answers only `--version`, logging every argument list it is run with.
+priv fn ar_test_version_script(log: str, line: str, code: str) -> str {
+    let template = r#"#!/bin/sh
+printf '%s\n' "$*" >> '__LOG__'
+if [ "$#" -ne 1 ] || [ "$1" != "--version" ]; then
+  echo "unexpected arguments" >&2
+  exit 9
+fi
+printf '%s\n' '__LINE__'
+exit __CODE__
+"#
+    template
+        .replace("__LOG__", log.clone())
+        .replace("__LINE__", line.clone())
+        .replace("__CODE__", code.clone())
+}
+
+/// A fake Codex CLI keeping servers as files under `<fake dir>/codex-cfg`: enabled flag, command,
+/// then one argument per line so boundaries and spaces survive. `mcp add|remove|get|list --json`
+/// follows the oracle fake's JSON shape; markers inject failures, malformed and duplicate lists,
+/// disabled shapes and raw stderr to prove none of them are trusted or surfaced.
+priv fn ar_test_fake_codex() -> str {
+    r#"#!/bin/sh
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
+CFG="$SELF_DIR/codex-cfg"
+printf '%s\n' "$*" >> "$SELF_DIR/codex-calls.log"
+if [ "$1" != "mcp" ]; then
+  echo "fake codex: expected mcp" >&2
+  exit 2
+fi
+verb="$2"
+name="$3"
+if [ -f "$CFG/BROKEN" ]; then
+  echo "fake codex: could not parse config.toml at /secret" >&2
+  exit 1
+fi
+emit_entry() {
+  file="$1"
+  nm="$2"
+  enabled_flag=$(sed -n '1p' "$file")
+  cmd=$(sed -n '2p' "$file")
+  if [ "$enabled_flag" = "1" ]; then enabled_json="true"; else enabled_json="false"; fi
+  printf '{"name":"%s","enabled":%s,' "$nm" "$enabled_json"
+  if [ -f "$file.note" ]; then
+    note=$(cat "$file.note")
+    printf '"note":"%s",' "$note"
+  fi
+  printf '"transport":{"type":"stdio","command":"%s","args":[' "$cmd"
+  afirst=1
+  sed -n '3,$p' "$file" | while IFS= read -r a; do
+    if [ $afirst -eq 1 ]; then afirst=0; else printf ','; fi
+    printf '"%s"' "$a"
+  done
+  printf ']}}'
+}
+case "$verb" in
+  list)
+    if [ "$3" != "--json" ]; then
+      echo "fake codex: --json required" >&2
+      exit 2
+    fi
+    if [ -f "$CFG/BAD_LIST" ]; then
+      echo "not json"
+      exit 0
+    fi
+    if [ -f "$CFG/DUP_LIST" ]; then
+      echo '[{"name":"dup","enabled":true,"transport":{"type":"stdio","command":"/bin/x","args":[]}},{"name":"dup","enabled":true,"transport":{"type":"stdio","command":"/bin/x","args":[]}}]'
+      exit 0
+    fi
+    if [ -f "$CFG/BAD_TRANSPORT" ]; then
+      echo '[{"name":"cutfac-demo","enabled":true,"transport":{"type":"stdio","command":"/bin/x"}}]'
+      exit 0
+    fi
+    if [ -f "$CFG/UNKNOWN_TRANSPORT" ]; then
+      echo '[{"name":"cutfac-demo","enabled":true,"transport":{"type":"sse","url":"http://127.0.0.1:9"}}]'
+      exit 0
+    fi
+    if [ -f "$CFG/LIST_MISSES_FILES" ]; then
+      echo '[]'
+      exit 0
+    fi
+    printf '['
+    first=1
+    if [ -f "$CFG/HTTP_LIST" ]; then
+      printf '{"name":"cutfac-demo","enabled":true,"transport":{"type":"streamable_http","url":"http://127.0.0.1:9"}}'
+      first=0
+    fi
+    if [ -d "$CFG" ]; then
+      for f in "$CFG"/*; do
+        [ -f "$f" ] || continue
+        nm=$(basename "$f")
+        case "$nm" in
+          BROKEN|FAIL_ADD|FAIL_REMOVE|BAD_LIST|GET_ERROR|GET_BAD|DUP_LIST|BAD_TRANSPORT|UNKNOWN_TRANSPORT|LIST_MISSES_FILES|GET_WRONG_NAME|HTTP_LIST)
+            continue
+            ;;
+          *.note) continue ;;
+        esac
+        if [ $first -eq 1 ]; then first=0; else printf ','; fi
+        emit_entry "$f" "$nm"
+      done
+    fi
+    printf ']\n'
+    exit 0
+    ;;
+  get)
+    if [ "$4" != "--json" ]; then
+      echo "fake codex: --json required" >&2
+      exit 2
+    fi
+    if [ -f "$CFG/GET_ERROR" ]; then
+      echo "fake codex: permission denied reading /secret" >&2
+      exit 1
+    fi
+    if [ -f "$CFG/GET_BAD" ]; then
+      echo '{"name":"cutfac-demo","enabled":"yes","transport":{}}'
+      exit 0
+    fi
+    if [ -f "$CFG/GET_WRONG_NAME" ]; then
+      echo "No MCP server named 'someone-else' found." >&2
+      exit 1
+    fi
+    if [ -f "$CFG/$name" ]; then
+      emit_entry "$CFG/$name" "$name"
+      printf '\n'
+      exit 0
+    fi
+    echo "No MCP server named '$name' found." >&2
+    exit 1
+    ;;
+  add)
+    if [ -f "$CFG/FAIL_ADD" ]; then
+      echo "fake codex: could not add $name at /secret/path" >&2
+      exit 1
+    fi
+    mkdir -p "$CFG"
+    shift 3
+    if [ "$1" = "--" ]; then shift; fi
+    command="$1"
+    shift
+    {
+      printf '1\n'
+      printf '%s\n' "$command"
+      for a in "$@"; do printf '%s\n' "$a"; done
+    } > "$CFG/$name"
+    exit 0
+    ;;
+  remove)
+    if [ -f "$CFG/FAIL_REMOVE" ]; then
+      echo "fake codex: could not remove $name" >&2
+      exit 1
+    fi
+    if [ ! -f "$CFG/$name" ]; then
+      echo "No MCP server named '$name' found." >&2
+      exit 1
+    fi
+    rm -f "$CFG/$name"
+    exit 0
+    ;;
+esac
+echo "fake codex: unknown verb $verb" >&2
+exit 2
+"#
+}
+
+priv fn ar_test_seed(base: str, name: str, enabled: bool, command: str, args: Vec<str>) -> () needs { std.sys.Fs } {
+    let cfg = "$base/codex-cfg"
+    let made = try {
+        std.sys.Fs.make_dir_all(cfg.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = made
+    let flag = if enabled { "1" } else { "0" }
+    let lines: Vec<str> = [flag.clone(), command.clone()]
+    let i: u64 = 0
+    while i < args.len() {
+        lines.push(args[i].clone())
+        i += 1
+    }
+    let body = "${std.text.join(lines, "\n")}\n"
+    let wrote = try {
+        std.sys.write_text("$cfg/$name", body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = wrote
+}
+
+priv fn ar_test_seed_marker(base: str, marker: str) -> () needs { std.sys.Fs } {
+    let cfg = "$base/codex-cfg"
+    let made = try {
+        std.sys.Fs.make_dir_all(cfg.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = made
+    let wrote = try {
+        std.sys.write_text("$cfg/$marker", "marker\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = wrote
+}
+
+priv fn ar_test_note(base: str, name: str, note: str) -> () needs { std.sys.Fs } {
+    let wrote = try {
+        std.sys.write_text("$base/codex-cfg/$name.note", "${note}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = wrote
+}
+
+test "check_agent_program reports missing programs with each agent's installer" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-missing-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+
+        let empty = check_agent_program(.Claude, "   ")
+        assert empty.agent == "claude"
+        assert empty.state == "missing"
+        assert empty.version == ""
+        assert empty.fix == "curl -fsSL https://claude.ai/install.sh | bash"
+
+        let absent = check_agent_program(.Codex, "$base/not-here")
+        assert absent.agent == "codex"
+        assert absent.state == "missing"
+        assert absent.version == ""
+        assert absent.fix == "curl -fsSL https://chatgpt.com/codex/install.sh | sh"
+
+        let not_exec = "$base/plain-file"
+        let wrote = try {
+            std.sys.write_text(not_exec.clone(), "not a program\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert wrote
+        let denied = check_agent_program(.OpenCode, not_exec)
+        assert denied.agent == "opencode"
+        assert denied.state == "missing"
+        assert denied.fix == "curl -fsSL https://opencode.ai/v2/install | bash"
+
+        let agy = check_agent_program(.Antigravity, "")
+        assert agy.agent == "antigravity"
+        assert agy.state == "missing"
+        assert agy.fix == "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+    }
+}
+
+test "check_agent_program reads only --version and returns oracle readiness with actionable fixes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-version-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let log = "$base/version-calls.log"
+
+        let claude_old = "$base/claude-old"
+        ar_test_write_exec(claude_old.clone(), ar_test_version_script(log.clone(), "2.1.256 (Claude Code)", "0"))?
+        let r1 = check_agent_program(.Claude, claude_old.clone())
+        assert r1.agent == "claude"
+        assert r1.state == "outdated"
+        assert r1.version == "2.1.256"
+        assert r1.fix == "claude update"
+
+        let claude_new = "$base/claude-new"
+        ar_test_write_exec(claude_new.clone(), ar_test_version_script(log.clone(), "2.1.257 (Claude Code)", "0"))?
+        let r2 = check_agent_program(.Claude, claude_new)
+        assert r2.state == "ready"
+        assert r2.version == "2.1.257"
+        assert r2.fix == ""
+
+        let codex_old = "$base/codex-old"
+        ar_test_write_exec(codex_old.clone(), ar_test_version_script(log.clone(), "codex-cli 0.125.0", "0"))?
+        let r3 = check_agent_program(.Codex, codex_old)
+        assert r3.agent == "codex"
+        assert r3.state == "outdated"
+        assert r3.version == "0.125.0"
+        assert r3.fix == "npm install -g @openai/codex@latest"
+
+        let codex_pre = "$base/codex-pre"
+        ar_test_write_exec(codex_pre.clone(), ar_test_version_script(log.clone(), "codex-cli 0.164.0-alpha.2", "0"))?
+        let r4 = check_agent_program(.Codex, codex_pre)
+        assert r4.state == "ready"
+        assert r4.version == "0.164.0"
+        assert r4.fix == ""
+
+        let codex_bun = "$base/.bun/bin/codex"
+        let made = try {
+            std.sys.Fs.make_dir_all("$base/.bun/bin")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert made
+        ar_test_write_exec(codex_bun.clone(), ar_test_version_script(log.clone(), "codex-cli 0.125.0", "0"))?
+        let r5 = check_agent_program(.Codex, codex_bun)
+        assert r5.state == "outdated"
+        assert r5.fix == "bun install -g @openai/codex@latest"
+
+        let opencode_old = "$base/opencode-old"
+        ar_test_write_exec(opencode_old.clone(), ar_test_version_script(log.clone(), "opencode v2.4.4", "0"))?
+        let r6 = check_agent_program(.OpenCode, opencode_old)
+        assert r6.agent == "opencode"
+        assert r6.state == "outdated"
+        assert r6.version == "2.4.4"
+        assert r6.fix == "opencode upgrade"
+
+        let agy_old = "$base/agy-old"
+        ar_test_write_exec(agy_old.clone(), ar_test_version_script(log.clone(), "agy 1.5.29", "0"))?
+        let r7 = check_agent_program(.Antigravity, agy_old)
+        assert r7.agent == "antigravity"
+        assert r7.state == "outdated"
+        assert r7.version == "1.5.29"
+        assert r7.fix == "agy update"
+
+        // Non-zero exit, even with a release printed, says no version and holds nobody up.
+        let failing = "$base/claude-failing"
+        ar_test_write_exec(failing.clone(), ar_test_version_script(log.clone(), "2.1.1 (Claude Code)", "1"))?
+        let r8 = check_agent_program(.Claude, failing)
+        assert r8.state == "ready"
+        assert r8.version == ""
+        assert r8.fix == ""
+
+        // Output with no release number at all is installed and ready, with an empty version.
+        let mute = "$base/codex-mute"
+        ar_test_write_exec(mute.clone(), ar_test_version_script(log.clone(), "no release here", "0"))?
+        let r9 = check_agent_program(.Codex, mute)
+        assert r9.state == "ready"
+        assert r9.version == ""
+        assert r9.fix == ""
+
+        // Every call ran exactly `--version`: no auth, login, status or update command was invoked.
+        let calls = ar_test_read(log.clone()).trim().split("\n")
+        assert calls.len() == 9
+        let i: u64 = 0
+        while i < calls.len() {
+            assert calls[i] == "--version"
+            i += 1
+        }
+    }
+}
+
+test "connect_codex leaves Codex config alone for a temporary workspace or settings root" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-temp-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+        let temp_root = "/private/tmp/cutfac-studio"
+        ar_test_seed(base.clone(), "cutfac-demo", true, "cutfac", ["mcp", "--workspace", temp_root.clone()])
+        let before = ar_test_read("$base/codex-cfg/cutfac-demo")
+
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace(temp_root.clone(), "Demo", "claude")?
+            let ws = open_workspace(temp_root.clone())?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !res.ok
+        assert res.agent == "codex"
+        assert res.detail.contains("temporary")
+        assert !ar_test_exists("$base/codex-calls.log")
+
+        let temporary_settings = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/private/var/tmp/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/private/var/tmp/app-settings")?
+            connect_codex(ws, "cutfac", fake, settings)?
+        }
+        assert !ar_test_exists("$base/codex-calls.log")
+        assert !temporary_settings.ok
+        assert temporary_settings.detail.contains("temporary")
+        assert ar_test_read("$base/codex-cfg/cutfac-demo") == before
+    }
+}
+
+test "connect_codex registers once under the settings lock and stays idempotent" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        let first = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert first.ok
+        assert first.agent == "codex"
+        assert first.detail.contains("cutfac-demo")
+        let entry = ar_test_read("$base/codex-cfg/cutfac-demo")
+        assert entry.starts_with("1\ncutfac\n")
+        assert entry.contains("mcp\n--workspace\n/studio\n")
+
+        // A later edit the user made to the entry must survive reconnecting.
+        ar_test_note(base.clone(), "cutfac-demo", "user-kept")
+        let second = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            let r = connect_codex(ws, "cutfac", fake.clone(), settings)?
+            let lock_there = try {
+                std.sys.Fs.exists("/app-settings/.cutfac/edit.lock")?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let project_lock = try {
+                std.sys.Fs.exists("/studio/.cutfac/edit.lock")?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert lock_there
+            assert !project_lock
+            r
+        }
+        assert second.ok
+        assert second.detail.contains("already registered")
+        assert second.detail.contains("cutfac-demo")
+        assert ar_test_read("$base/codex-cfg/cutfac-demo") == entry
+        assert ar_test_read("$base/codex-cfg/cutfac-demo.note") == "user-kept\n"
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 1
+    }
+}
+
+test "connect_codex keeps a user or other-workspace entry under the preferred name and marks its own" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        ar_test_seed(base.clone(), "cutfac-demo", true, "node", ["/opt/user-mcp.js", "--workspace", "/elsewhere"])
+        ar_test_seed(base.clone(), "github", true, "gh-mcp", [])
+        let user_before = ar_test_read("$base/codex-cfg/cutfac-demo")
+        let github_before = ar_test_read("$base/codex-cfg/github")
+
+        let marked = "cutfac-demo-${text_revision("/studio")[0..6]}"
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert res.ok
+        assert res.detail.contains(marked.clone())
+        assert ar_test_read("$base/codex-cfg/cutfac-demo") == user_before
+        assert ar_test_read("$base/codex-cfg/github") == github_before
+        let ours = ar_test_read("$base/codex-cfg/$marked")
+        assert ours.starts_with("1\ncutfac\n")
+        assert ours.contains("mcp\n--workspace\n/studio\n")
+    }
+}
+
+test "connect_codex refuses without clobbering when both names already belong to other servers" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        let marked = "cutfac-demo-${text_revision("/studio")[0..6]}"
+        ar_test_seed(base.clone(), "cutfac-demo", true, "node", ["/opt/first-mcp.js", "--workspace", "/one"])
+        ar_test_seed(base.clone(), marked.clone(), true, "node", ["/opt/second-mcp.js", "--workspace", "/two"])
+        let first_before = ar_test_read("$base/codex-cfg/cutfac-demo")
+        let second_before = ar_test_read("$base/codex-cfg/$marked")
+
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !res.ok
+        assert res.detail.contains("already have the names")
+        assert ar_test_read("$base/codex-cfg/cutfac-demo") == first_before
+        assert ar_test_read("$base/codex-cfg/$marked") == second_before
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 0
+    }
+}
+
+test "connect_codex does not treat a disabled entry as already registered" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        ar_test_seed(base.clone(), "cutfac-demo", false, "cutfac", ["mcp", "--workspace", "/studio"])
+        let disabled_before = ar_test_read("$base/codex-cfg/cutfac-demo")
+
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert res.ok
+        assert !res.detail.contains("already registered")
+        assert ar_test_read("$base/codex-cfg/cutfac-demo") == disabled_before
+        let marked = "cutfac-demo-${text_revision("/studio")[0..6]}"
+        assert res.detail.contains(marked.clone())
+        assert ar_test_read("$base/codex-cfg/$marked").starts_with("1\ncutfac\n")
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 1
+    }
+}
+
+test "connect_codex refuses duplicate names and unvalidated list or get shapes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        ar_test_seed_marker(base.clone(), "DUP_LIST")
+        let dup = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !dup.ok
+        assert dup.detail.contains("Couldn't read Codex's config")
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 0
+
+        assert ar_test_remove("$base/codex-cfg/DUP_LIST")
+        ar_test_seed_marker(base.clone(), "BAD_TRANSPORT")
+        let bad_transport = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !bad_transport.ok
+        assert bad_transport.detail.contains("left it alone")
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 0
+
+        assert ar_test_remove("$base/codex-cfg/BAD_TRANSPORT")
+        ar_test_seed_marker(base.clone(), "UNKNOWN_TRANSPORT")
+        let unknown_transport = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !unknown_transport.ok
+        assert unknown_transport.detail.contains("left it alone")
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 0
+
+        assert ar_test_remove("$base/codex-cfg/UNKNOWN_TRANSPORT")
+        ar_test_seed_marker(base.clone(), "GET_BAD")
+        let bad_get = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !bad_get.ok
+        assert bad_get.detail.contains("unreadable")
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 0
+    }
+}
+
+test "connect_codex treats a non-stdio server as occupied rather than its own" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+        ar_test_seed_marker(base.clone(), "HTTP_LIST")
+
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        let marked = "cutfac-demo-${text_revision("/studio")[0..6]}"
+        assert res.ok
+        assert res.detail.contains(marked.clone())
+        assert ar_test_exists("$base/codex-cfg/$marked")
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 1
+    }
+}
+
+test "connect_codex refuses unreadable lists and unknown get errors without leaking output or writing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+        let calls = "$base/codex-calls.log"
+
+        // A config the CLI cannot parse must never read as an empty server list.
+        ar_test_seed_marker(base.clone(), "BROKEN")
+        let broken = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !broken.ok
+        assert broken.detail.contains("Couldn't read Codex's config")
+        assert broken.detail.contains("left it alone")
+        assert !broken.detail.contains("fake codex")
+        assert !broken.detail.contains("config.toml")
+        assert !broken.detail.contains("/secret")
+        assert ar_test_exists("$base/codex-cfg/BROKEN")
+        assert !ar_test_exists("$base/codex-cfg/cutfac-demo")
+        assert ar_test_count(calls.clone(), "mcp add") == 0
+
+        // A successful exit with JSON that isn't a server array is also unreadable, not empty.
+        assert ar_test_remove("$base/codex-cfg/BROKEN")
+        ar_test_seed_marker(base.clone(), "BAD_LIST")
+        let bad_list = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !bad_list.ok
+        assert bad_list.detail.contains("left it alone")
+        assert !bad_list.detail.contains("not json")
+        assert !ar_test_exists("$base/codex-cfg/cutfac-demo")
+        assert ar_test_count(calls.clone(), "mcp add") == 0
+
+        // A get that fails for any other reason is never taken as the name being free.
+        assert ar_test_remove("$base/codex-cfg/BAD_LIST")
+        ar_test_seed_marker(base.clone(), "GET_ERROR")
+        let get_error = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !get_error.ok
+        assert get_error.detail.contains("connect again")
+        assert !get_error.detail.contains("permission denied")
+        assert !get_error.detail.contains("/secret")
+        assert !get_error.detail.contains("fake codex")
+        assert !ar_test_exists("$base/codex-cfg/cutfac-demo")
+        assert ar_test_count(calls.clone(), "mcp add") == 0
+
+        // A rejected add reports a fixed message, not what the CLI wrote or the command it ran.
+        assert ar_test_remove("$base/codex-cfg/GET_ERROR")
+        ar_test_seed_marker(base.clone(), "FAIL_ADD")
+        let failed = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !failed.ok
+        assert failed.detail.contains("refused")
+        assert !failed.detail.contains("fake codex")
+        assert !failed.detail.contains("could not add")
+        assert !failed.detail.contains("/secret")
+        assert !ar_test_exists("$base/codex-cfg/cutfac-demo")
+        assert ar_test_count(calls, "mcp add") == 1
+    }
+}
+
+test "connect_codex conservatively keeps existing Cutfac-like and foreign entries" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        ar_test_seed(base.clone(), "cutfac-demo-old", true, "node", ["mcp", "--workspace", "/studio"])
+        ar_test_seed(base.clone(), "content-factory-old", true, "/opt/cutfac", ["mcp", "--workspace", "/studio"])
+        ar_test_seed(base.clone(), "cutfac-other", true, "cutfac", ["mcp", "--workspace", "/elsewhere/studio"])
+        ar_test_seed(base.clone(), "cutfac", true, "cutfac", ["mcp", "--workspace", "/studio"])
+        ar_test_seed(base.clone(), "github", true, "gh-mcp", [])
+        let old_before = ar_test_read("$base/codex-cfg/cutfac-demo-old")
+        let legacy_before = ar_test_read("$base/codex-cfg/content-factory-old")
+        let other_before = ar_test_read("$base/codex-cfg/cutfac-other")
+        let bare_before = ar_test_read("$base/codex-cfg/cutfac")
+        let github_before = ar_test_read("$base/codex-cfg/github")
+
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert res.ok
+        assert res.detail.contains("registered \"cutfac-demo\"")
+        assert ar_test_exists("$base/codex-cfg/cutfac-demo")
+        assert ar_test_read("$base/codex-cfg/cutfac-demo-old") == old_before
+        assert ar_test_read("$base/codex-cfg/content-factory-old") == legacy_before
+        assert ar_test_read("$base/codex-cfg/cutfac-other") == other_before
+        assert ar_test_read("$base/codex-cfg/cutfac") == bare_before
+        assert ar_test_read("$base/codex-cfg/github") == github_before
+        assert ar_test_count("$base/codex-calls.log", "mcp remove") == 0
+    }
+}
+
+test "connect_codex treats an existing matching Cutfac entry under an old name as already registered" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        ar_test_seed(base.clone(), "cutfac-demo-old", true, "cutfac", ["mcp", "--workspace", "/studio"])
+        ar_test_seed(base.clone(), "github", true, "gh-mcp", [])
+        let old_before = ar_test_read("$base/codex-cfg/cutfac-demo-old")
+        let github_before = ar_test_read("$base/codex-cfg/github")
+
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert res.ok
+        assert res.detail.contains("already registered")
+        assert res.detail.contains("cutfac-demo-old")
+        assert !ar_test_exists("$base/codex-cfg/cutfac-demo")
+        assert ar_test_read("$base/codex-cfg/cutfac-demo-old") == old_before
+        assert ar_test_read("$base/codex-cfg/github") == github_before
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 0
+        assert ar_test_count("$base/codex-calls.log", "mcp remove") == 0
+    }
+}
+
+test "connect_codex preserves argument boundaries for paths with spaces" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-space-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+        let cli_bin = "/opt/cut fac/cutfac"
+        let ws_root = "/My Studio's Cut"
+
+        let first = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace(ws_root.clone(), "My Studio", "claude")?
+            let ws = open_workspace(ws_root.clone())?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, cli_bin.clone(), fake.clone(), settings)?
+        }
+        assert first.ok
+        assert first.detail.contains("cutfac-my-studio")
+        let entry = ar_test_read("$base/codex-cfg/cutfac-my-studio")
+        assert entry == "1\n/opt/cut fac/cutfac\nmcp\n--workspace\n/My Studio's Cut\n"
+
+        let second = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace(ws_root.clone(), "My Studio", "claude")?
+            let ws = open_workspace(ws_root.clone())?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, cli_bin.clone(), fake.clone(), settings)?
+        }
+        assert second.ok
+        assert second.detail.contains("already registered")
+        assert ar_test_read("$base/codex-cfg/cutfac-my-studio") == entry
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 1
+    }
+}
+
+test "connect_codex refuses a symlink-aliased workspace at the path guard without touching Codex" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-alias-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        let rejected = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/real/studio", "Demo", "claude")?
+            let valid = open_workspace("/real/studio")?
+            let linked = try {
+                std.sys.Fs.symlink("/real", "/alias")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert linked
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            let aliased = Workspace {
+                root: "/alias/studio",
+                config: valid.config.clone(),
+            }
+            try {
+                let _ = connect_codex(aliased, "cutfac", fake.clone(), settings)?
+                false
+            } catch {
+                WorkspaceError.PathEscape { .. } => true
+                WorkspaceError.InvalidConfig { .. } => true
+                WorkspaceError.NotFound { .. } => false
+                WorkspaceError.Io { .. } => false
+            }
+        }
+        assert rejected
+        assert !ar_test_exists("$base/codex-cfg/cutfac-demo")
+        assert !ar_test_exists("$base/codex-calls.log")
+    }
+}
+
+test "connect_codex registers the canonical workspace root for a lexical workspace alias" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-lexical-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let valid = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            let aliased = Workspace {
+                root: "/studio/.",
+                config: valid.config.clone(),
+            }
+            connect_codex(aliased, "cutfac", fake.clone(), settings)?
+        }
+        assert res.ok
+        assert res.detail.contains("cutfac-demo")
+        let entry = ar_test_read("$base/codex-cfg/cutfac-demo")
+        assert entry == "1\ncutfac\nmcp\n--workspace\n/studio\n"
+    }
+}
+
+test "connect_codex guards the settings workspace, symlinked settings and malformed workspace paths" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-guard-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+
+        // Settings equal to, inside, and overlapping the workspace through aliases are refused.
+        let equal_rejected = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            try {
+                let _ = connect_codex(ws, "cutfac", fake.clone(), ws)?
+                false
+            } catch {
+                WorkspaceError.InvalidConfig { .. } => true
+                WorkspaceError.NotFound { .. } => false
+                WorkspaceError.PathEscape { .. } => false
+                WorkspaceError.Io { .. } => false
+            }
+        }
+        assert equal_rejected
+
+        let inside_rejected = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/studio/settings", "Settings", "claude")?
+            let settings = open_workspace("/studio/settings")?
+            try {
+                let _ = connect_codex(ws, "cutfac", fake.clone(), settings)?
+                false
+            } catch {
+                WorkspaceError.InvalidConfig { .. } => true
+                WorkspaceError.NotFound { .. } => false
+                WorkspaceError.PathEscape { .. } => false
+                WorkspaceError.Io { .. } => false
+            }
+        }
+        assert inside_rejected
+
+        let missing_rejected = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = Workspace {
+                root: "/not-a-workspace",
+                config: WorkspaceConfig { name: "Demo" },
+            }
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            try {
+                let _ = connect_codex(ws, "cutfac", fake.clone(), settings)?
+                false
+            } catch {
+                WorkspaceError.NotFound { .. } => true
+                WorkspaceError.InvalidConfig { .. } => false
+                WorkspaceError.PathEscape { .. } => false
+                WorkspaceError.Io { .. } => false
+            }
+        }
+        assert missing_rejected
+        assert !ar_test_exists("$base/codex-calls.log")
+
+        // A settings folder reached through a symlink is refused before any CLI call.
+        let symlink_rejected = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/real-settings", "Settings", "claude")?
+            let made_link = try {
+                std.sys.Fs.symlink("/real-settings", "/linked-settings")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert made_link
+            let settings = Workspace {
+                root: "/linked-settings",
+                config: WorkspaceConfig { name: "Settings" },
+            }
+            try {
+                let _ = connect_codex(ws, "cutfac", fake.clone(), settings)?
+                false
+            } catch {
+                WorkspaceError.InvalidConfig { .. } => true
+                WorkspaceError.PathEscape { .. } => true
+                WorkspaceError.NotFound { .. } => false
+                WorkspaceError.Io { .. } => false
+            }
+        }
+        assert symlink_rejected
+        assert !ar_test_exists("$base/codex-calls.log")
+    }
+}
+
+test "connect_codex only treats the exact name-specific missing diagnostic as free" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-diagnostic-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+        ar_test_seed_marker(base.clone(), "GET_WRONG_NAME")
+
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !res.ok
+        assert res.detail.contains("connect again")
+        assert !ar_test_exists("$base/codex-cfg/cutfac-demo")
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 0
+    }
+}
+
+test "connect_codex does not accept get alone when the post-add list misses the entry" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-agent-ready-missing-list-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let fake = "$base/fake-codex"
+        ar_test_write_exec(fake.clone(), ar_test_fake_codex())?
+        ar_test_seed_marker(base.clone(), "LIST_MISSES_FILES")
+
+        let res = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let _ = init_workspace("/app-settings", "Settings", "claude")?
+            let settings = open_workspace("/app-settings")?
+            connect_codex(ws, "cutfac", fake.clone(), settings)?
+        }
+        assert !res.ok
+        assert !res.detail.contains("registered")
+        assert res.detail.contains("disagree")
+        assert ar_test_count("$base/codex-calls.log", "mcp add") == 1
+    }
+}

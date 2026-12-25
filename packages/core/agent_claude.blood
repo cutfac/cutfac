@@ -1,0 +1,2206 @@
+namespace cutfac.core
+
+// Claude Code (`claude -p`) stream-json adapter. Synthetic JSONL in, AgentSignal events and
+// newline-terminated stdin wire lines out. Pure: no process, filesystem, clock or network.
+
+const CLAUDE_SERVER_NAME: str = "cutfac"
+const CLAUDE_MCP_TOOLS: str = "mcp__cutfac"
+const CLAUDE_REJECTED: str = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."
+const CLAUDE_IN_PERSON: str = "The user is following this run on the Cutfac board, which can't answer this tool. Go on without it, and say in your reply what you needed from the user."
+const CLAUDE_UNANSWERED: str = "The user closed your questions without answering them. Go on without the answers if you can; otherwise ask again in your reply."
+const CLAUDE_UNSUPPORTED: str = "The Cutfac board doesn't answer this kind of request."
+const CLAUDE_READ_ONLY_DENIED: str = "This run is read-only, so this tool cannot be used."
+const CLAUDE_IMPORT_DENIED: str = "This automated import run cannot wait for a tool approval."
+const CLAUDE_SECRET_QUESTION_DENIED: str = "Secret questions cannot be sent through Cutfac because answers are stored with the run."
+const CLAUDE_BUSY_DENIED: str = "Another request is already waiting for the user's answer."
+const CLAUDE_UNREVIEWABLE_GRANT: str = "This request cannot be granted permanently because its rule scope cannot be reviewed safely."
+const CLAUDE_UNDISCLOSED_DENIED: str = "This request cannot be approved here because its complete operation cannot be displayed."
+const CLAUDE_RULES_UNDISCLOSED_NOTE: str = "Always allow disabled: rule scope is too large to display fully."
+const CLAUDE_MAX_OPERATION_BYTES: u64 = 2000
+const CLAUDE_MAX_RULES_BYTES: u64 = 600
+const CLAUDE_MAX_APPROVAL_BYTES: u64 = 4000
+
+@derive(std.Json)
+priv struct ClaudePlan {
+    pub is_import: bool = false
+    pub read_only: bool = false
+    pub mode: str = "follow"
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ClaudeAsk {
+    pub id: str
+    pub kind: str = "approval"
+    pub tool: str = ""
+    pub input_raw: str = "{}"
+    pub suggestions_raw: str = "[]"
+    pub tool_use_id: str = ""
+    pub allow_always: bool = false
+    pub session_only: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ClaudeState {
+    pub asks: Vec<ClaudeAsk> = []
+    pub unread: Vec<str> = []
+    pub session_sent: bool = false
+}
+
+priv struct ClaudeAnswer {
+    pub qid: str
+    pub value: str
+}
+
+priv struct ClaudeAnswerSet {
+    pub valid: bool = false
+    pub entries: Vec<ClaudeAnswer> = []
+}
+
+priv fn claude_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn claude_hex_lower(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+priv fn claude_session_valid(raw: str) -> bool {
+    if raw.len() != 36 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 36 {
+        let b = raw.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 {
+                return false
+            }
+        } else if !claude_hex_lower(b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn claude_new_uuid(p: AgentProtocol, salt: str) -> str {
+    let seed = "${p.root}\n${p.run_id}\n${p.input.item}\n${p.input.request_key}\n$salt"
+    let h1 = fnv1a("claude-session-1:$seed")
+    let h2 = fnv1a("claude-session-2:$seed")
+    let raw = "$h1$h2"
+    let out = std.bytes.Bytes.with_capacity(36)
+    let i: u64 = 0
+    while i < raw.len() {
+        if i == 8 || i == 12 || i == 16 || i == 20 {
+            out.push_byte(45)
+        }
+        if i == 12 {
+            out.push_byte(52)
+        } else if i == 16 {
+            let b = raw.byte(i)
+            let nib = b & 3
+            if nib == 0 {
+                out.push_byte(56)
+            } else if nib == 1 {
+                out.push_byte(57)
+            } else if nib == 2 {
+                out.push_byte(97)
+            } else {
+                out.push_byte(98)
+            }
+        } else {
+            out.push_byte(raw.byte(i))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn claude_plan(p: AgentProtocol) -> ClaudePlan fails { WorkspaceError } {
+    let mode = claude_lower(p.mode.trim())
+    let known = mode.is_empty() || mode == "follow" || mode == "edit" || mode == "auto" ||
+        mode == "full" || mode == "read_only" || mode == "read-only" || mode == "readonly"
+    if !known {
+        fail .InvalidConfig { message: "Unsupported Claude permission mode" }
+    }
+    let is_import = agent_is_import(p.input)
+    let read_only = p.input.read_only || mode == "read_only" || mode == "read-only" ||
+        mode == "readonly"
+    let effective = if mode.is_empty() { "follow" } else { mode }
+    ClaudePlan { is_import, read_only, mode: effective }
+}
+
+priv fn claude_read_tools() -> Vec<str> {
+    let tools: Vec<str> = ["Read", "Glob", "Grep", "WebFetch", "WebSearch", "Skill", "ToolSearch"]
+    tools
+}
+
+priv fn claude_mcp_read_tools() -> Vec<str> {
+    let tools: Vec<str> = [
+        "workspace_overview",
+        "list_items",
+        "get_item",
+        "list_open_feedback",
+        "list_formats",
+        "check_line_timing",
+        "verify_item",
+        "get_format",
+        "check_format",
+        "list_learned",
+        "get_skill",
+    ]
+    tools
+}
+
+priv fn claude_mcp_write_tools() -> Vec<str> {
+    let tools: Vec<str> = [
+        "learn",
+        "learn_source",
+        "update_brief",
+        "create_item",
+        "update_item",
+        "add_video_reference",
+        "add_reference",
+        "review_media",
+        "check_style_frames",
+        "compose",
+        "render",
+        "resolve_feedback",
+        "save_variant",
+        "save_format",
+        "send_feedback_to_cutfac",
+    ]
+    tools
+}
+
+priv fn claude_user_only_tools() -> Vec<str> {
+    let tools: Vec<str> = ["send_feedback_to_cutfac"]
+    tools
+}
+
+priv fn claude_install_allowed() -> Vec<str> {
+    let tools: Vec<str> = [
+        "Read",
+        "Glob",
+        "Grep",
+        "WebFetch",
+        "WebSearch",
+        "Skill",
+        "ToolSearch",
+        "Edit(./**)",
+        "Bash(git clone:*)",
+        "Bash(curl:*)",
+        "Bash(mkdir:*)",
+        "Bash(cp:*)",
+        "Bash(mv:*)",
+        "Bash(ls:*)",
+        "Bash(unzip:*)",
+        "Bash(tar:*)",
+    ]
+    tools
+}
+
+priv fn claude_read_denied() -> Vec<str> {
+    let paths: Vec<str> = [
+        "~/.ssh/**",
+        "~/.aws/**",
+        "~/.config/gh/**",
+        "~/.config/gcloud/**",
+        "~/.gnupg/**",
+        "~/.docker/**",
+        "~/.kube/**",
+        "~/.netrc",
+        "~/.npmrc",
+        "./.env",
+        "./.env.*",
+        "./**/.env",
+        "./**/.env.*",
+    ]
+    let rules: Vec<str> = []
+    let i: u64 = 0
+    while i < paths.len() {
+        rules.push("Read(${paths[i]})")
+        i += 1
+    }
+    rules
+}
+
+priv fn claude_code_hosts() -> Vec<str> {
+    let hosts: Vec<str> = [
+        "github.com",
+        "*.github.com",
+        "*.githubusercontent.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "codeberg.org",
+        "huggingface.co",
+    ]
+    hosts
+}
+
+priv fn claude_contains(items: Vec<str>, value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn claude_remove_str(items: Vec<str>, value: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] != value {
+            kept.push(items[i].clone())
+        }
+        i += 1
+    }
+    kept
+}
+
+/// Built-in and Cutfac MCP tools a normal attended run may use without asking. Sending feedback
+/// to Cutfac's team stays user-only, so it is left out.
+priv fn claude_cutfac_tools() -> str {
+    let tools: Vec<str> = []
+    let mcp_read = claude_mcp_read_tools()
+    let i: u64 = 0
+    while i < mcp_read.len() {
+        tools.push("${CLAUDE_MCP_TOOLS}__${mcp_read[i]}")
+        i += 1
+    }
+    let mcp_write = claude_mcp_write_tools()
+    let j: u64 = 0
+    while j < mcp_write.len() {
+        if !claude_contains(claude_user_only_tools(), mcp_write[j].clone()) {
+            tools.push("${CLAUDE_MCP_TOOLS}__${mcp_write[j]}")
+        }
+        j += 1
+    }
+    std.text.join(tools, ",")
+}
+
+priv fn claude_mcp_prefixed(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < names.len() {
+        out.push("${CLAUDE_MCP_TOOLS}__${names[i]}")
+        i += 1
+    }
+    out
+}
+
+priv fn claude_append_all(mut out: Vec<str>, items: Vec<str>) {
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
+    }
+}
+
+priv fn claude_mcp_config(p: AgentProtocol) -> str {
+    let command = if p.cli_bin.trim().is_empty() { "cutfac" } else { p.cli_bin.clone() }
+    let args = agent_mcp_args(p)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("mcpServers")
+    w.begin_object()
+    w.key(CLAUDE_SERVER_NAME)
+    w.begin_object()
+    w.field_str("command", command)
+    w.key("args")
+    w.begin_array()
+    let i: u64 = 0
+    while i < args.len() {
+        w.str(args[i])
+        i += 1
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Find the first http(s) URL's host in an import prompt, normalized to lowercase.
+priv fn claude_url_host(text: str) -> str {
+    let lower = claude_lower(text)
+    let start = lower.len()
+    let https = try { std.text.find(lower, "https://")? } catch { NotFound { .. } => lower.len() }
+    let http = try { std.text.find(lower, "http://")? } catch { NotFound { .. } => lower.len() }
+    if https < http {
+        start = https + 8
+    } else if http < lower.len() {
+        start = http + 7
+    }
+    if start >= text.len() {
+        return ""
+    }
+    let end = start
+    while end < text.len() {
+        let b = text.byte(end)
+        if b <= 32 || b == 47 || b == 63 || b == 35 || b == 34 || b == 39 || b == 41 ||
+            b == 44 || b == 59 || b == 60 || b == 62 || b == 96 || b == 33 {
+            break
+        }
+        end += 1
+    }
+    if end <= start {
+        return ""
+    }
+    let authority = claude_lower(text[start..end].clone())
+    while authority.ends_with(".") {
+        authority = authority[0..authority.len() - 1].clone()
+    }
+    let at = try { std.text.find(authority, "@")? } catch { NotFound { .. } => authority.len() }
+    if at < authority.len() {
+        authority = authority[at + 1..].clone()
+    }
+    // Drop a :port suffix unless this is an IPv6 literal bracket.
+    if !authority.starts_with("[") {
+        let colon = try { std.text.find(authority, ":")? } catch { NotFound { .. } => authority.len() }
+        if colon < authority.len() {
+            authority = authority[0..colon].clone()
+        }
+    }
+    if authority.is_empty() || authority.len() > 253 {
+        return ""
+    }
+    let i: u64 = 0
+    while i < authority.len() {
+        let b = authority.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46
+        if !ok {
+            return ""
+        }
+        i += 1
+    }
+    if authority.starts_with(".") || authority.ends_with(".") || authority.contains("..") {
+        return ""
+    }
+    authority.clone()
+}
+
+priv fn claude_import_link_host(link: str) -> str {
+    let trimmed = link.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lower = claude_lower(trimmed)
+    if lower.contains("://") {
+        return claude_url_host(trimmed)
+    }
+    let with_scheme = "https://$trimmed"
+    claude_url_host(with_scheme)
+}
+
+priv fn claude_import_allowed_domains(host: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !host.is_empty() {
+        out.push(host.clone())
+    }
+    let base = claude_code_hosts()
+    let i: u64 = 0
+    while i < base.len() {
+        if base[i] != host {
+            out.push(base[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn claude_import_settings_text(plan: ClaudePlan, host: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("permissions")
+    w.begin_object()
+    w.field_bool("blockReadsOutsideWorkingDirectories", true)
+    w.end_object()
+    if !plan.read_only {
+        let domains = claude_import_allowed_domains(host)
+        w.key("sandbox")
+        w.begin_object()
+        w.field_bool("enabled", true)
+        w.field_bool("failIfUnavailable", true)
+        w.field_bool("allowUnsandboxedCommands", false)
+        w.field_bool("autoAllowBashIfSandboxed", false)
+        w.key("network")
+        w.begin_object()
+        w.key("allowedDomains")
+        w.begin_array()
+        let i: u64 = 0
+        while i < domains.len() {
+            w.str(domains[i])
+            i += 1
+        }
+        w.end_array()
+        w.field_bool("strictAllowlist", true)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn claude_wire_line(move w: std.json.Writer) -> str {
+    let body = w.finish()
+    "$body\n"
+}
+
+priv fn claude_message_line(prompt: str, uuid: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "user")
+    if !uuid.is_empty() {
+        w.field_str("uuid", uuid)
+    }
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "user")
+    w.field_str("content", prompt)
+    w.end_object()
+    w.end_object()
+    claude_wire_line(move w)
+}
+
+priv fn claude_import_flags(plan: ClaudePlan, p: AgentProtocol) -> Vec<str> {
+    let args: Vec<str> = []
+    if plan.read_only {
+        args.push("--tools")
+        args.push(std.text.join(claude_read_tools(), ","))
+        let allowed: Vec<str> = []
+        claude_append_all(mut allowed, claude_read_tools())
+        claude_append_all(mut allowed, claude_mcp_prefixed(claude_mcp_read_tools()))
+        args.push("--allowedTools")
+        args.push(std.text.join(allowed, ","))
+        let denied: Vec<str> = []
+        claude_append_all(mut denied, claude_read_denied())
+        claude_append_all(mut denied, claude_mcp_prefixed(claude_mcp_write_tools()))
+        args.push("--disallowedTools")
+        args.push(std.text.join(denied, ","))
+    } else {
+        let install_tools = claude_read_tools()
+        install_tools.push("Write")
+        install_tools.push("Edit")
+        install_tools.push("Bash")
+        args.push("--tools")
+        args.push(std.text.join(install_tools, ","))
+        let allowed: Vec<str> = []
+        claude_append_all(mut allowed, claude_install_allowed())
+        allowed.push(CLAUDE_MCP_TOOLS.clone())
+        args.push("--allowedTools")
+        args.push(std.text.join(allowed, ","))
+        let denied: Vec<str> = []
+        claude_append_all(mut denied, claude_read_denied())
+        claude_append_all(mut denied, claude_mcp_prefixed(claude_user_only_tools()))
+        args.push("--disallowedTools")
+        args.push(std.text.join(denied, ","))
+    }
+    args.push("--permission-mode")
+    args.push("acceptEdits")
+    let host = claude_import_link_host(p.input.import_link)
+    args.push("--settings")
+    args.push(claude_import_settings_text(plan, host))
+    args.push("--strict-mcp-config")
+    args.push("--mcp-config")
+    args.push(claude_mcp_config(p))
+    args
+}
+
+priv fn claude_read_only_flags(p: AgentProtocol) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("--tools")
+    args.push(std.text.join(claude_read_tools(), ","))
+    let allowed: Vec<str> = []
+    claude_append_all(mut allowed, claude_read_tools())
+    claude_append_all(mut allowed, claude_mcp_prefixed(claude_mcp_read_tools()))
+    args.push("--allowedTools")
+    args.push(std.text.join(allowed, ","))
+    let denied: Vec<str> = []
+    claude_append_all(mut denied, claude_read_denied())
+    claude_append_all(mut denied, claude_mcp_prefixed(claude_mcp_write_tools()))
+    claude_append_all(mut denied, claude_mcp_prefixed(claude_user_only_tools()))
+    args.push("--disallowedTools")
+    args.push(std.text.join(denied, ","))
+    args.push("--permission-mode")
+    args.push("default")
+    args.push("--strict-mcp-config")
+    if agent_mcp_mountable(p) {
+        args.push("--mcp-config")
+        args.push(claude_mcp_config(p))
+    }
+    args
+}
+
+priv fn claude_permission_flags(mode: str) -> Vec<str> {
+    let flags: Vec<str> = []
+    if mode == "edit" {
+        flags.push("--permission-mode")
+        flags.push("acceptEdits")
+    } else if mode == "auto" {
+        flags.push("--permission-mode")
+        flags.push("auto")
+    } else if mode == "full" {
+        flags.push("--permission-mode")
+        flags.push("bypassPermissions")
+    }
+    flags
+}
+
+pub fn claude_setup(mut p: AgentProtocol) -> () fails { WorkspaceError } {
+    let plan = claude_plan(p)?
+    let args: Vec<str> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+    ]
+
+    let stored = p.input.session.trim()
+    let resume = claude_session_valid(stored)
+    let session_arg = if resume {
+        p.session = stored.clone()
+        stored.clone()
+    } else {
+        p.session = ""
+        claude_new_uuid(p, "session")
+    }
+
+    if plan.is_import {
+        // Imports never inherit the user's edit mode: read-only until Allow, then a sandboxed
+        // install phase. No unrelated MCP server is loaded, and no interactive prompt is asked.
+        let import_flags = claude_import_flags(plan, p)
+        let i: u64 = 0
+        while i < import_flags.len() {
+            args.push(import_flags[i].clone())
+            i += 1
+        }
+        if !claude_contains(p.env, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1") {
+            p.env.push("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1")
+        }
+    } else if plan.read_only {
+        args.push("--permission-prompt-tool")
+        args.push("stdio")
+        let ro_flags = claude_read_only_flags(p)
+        let i: u64 = 0
+        while i < ro_flags.len() {
+            args.push(ro_flags[i].clone())
+            i += 1
+        }
+        args.push("--replay-user-messages")
+    } else {
+        args.push("--permission-prompt-tool")
+        args.push("stdio")
+        let perm_flags = claude_permission_flags(plan.mode)
+        let j: u64 = 0
+        while j < perm_flags.len() {
+            args.push(perm_flags[j].clone())
+            j += 1
+        }
+        args.push("--replay-user-messages")
+        args.push("--allowedTools")
+        args.push(claude_cutfac_tools())
+        args.push("--strict-mcp-config")
+        if agent_mcp_mountable(p) {
+            args.push("--mcp-config")
+            args.push(claude_mcp_config(p))
+        }
+    }
+
+    let model = p.input.model.trim()
+    if !model.is_empty() {
+        args.push("--model")
+        args.push(model.clone())
+    }
+    let effort = p.input.effort.trim()
+    if !effort.is_empty() {
+        args.push("--effort")
+        args.push(effort.clone())
+    }
+    if resume {
+        args.push("--resume")
+        args.push(session_arg)
+    } else {
+        args.push("--session-id")
+        args.push(session_arg)
+    }
+
+    p.args = args
+    p.initial = claude_message_line(p.input.prompt, "")
+    p.turn = ""
+    p.stage = "running"
+    p.counter = 0
+    p.pending = ""
+}
+
+priv fn claude_state(p: AgentProtocol) -> ClaudeState {
+    if p.pending.is_empty() {
+        return ClaudeState {}
+    }
+    std.json.decode<ClaudeState>(p.pending) ?? ClaudeState {}
+}
+
+priv fn claude_opt_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn claude_opt_bool(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    false
+}
+
+priv fn claude_empty_object() -> std.json.Value {
+    try {
+        std.json.Value.parse("{}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+priv fn claude_empty_array() -> std.json.Value {
+    try {
+        std.json.Value.parse("[]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+priv fn claude_parse_value(raw: str, array: bool) -> std.json.Value {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return if array { claude_empty_array() } else { claude_empty_object() }
+    }
+    try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => if array { claude_empty_array() } else { claude_empty_object() }
+    }
+}
+
+priv fn claude_show_path(text: str, root: str) -> str {
+    if root.is_empty() {
+        return text.clone()
+    }
+    if text == root {
+        return "."
+    }
+    let prefixed = "$root/"
+    text.replace(prefixed, "")
+}
+
+priv fn claude_clamp(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    if max <= 4 {
+        return truncate_bytes(text, max)
+    }
+    let head = truncate_bytes(text, max - 3)
+    let out = head.clone()
+    out.push("…")
+    out
+}
+
+
+priv fn claude_unescape_esc(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let len = text.len()
+    let i: u64 = 0
+    while i < len {
+        let b = text.byte(i)
+        if b == 92 {
+            // JSON may carry ESC as the literal escape \u001b or \x1b; turn it back into ESC
+            // so the control-sequence scrubber can remove the whole ANSI sequence.
+            if i + 5 < len && text.byte(i + 1) == 117 && text.byte(i + 2) == 48 &&
+                text.byte(i + 3) == 48 && text.byte(i + 4) == 49 &&
+                (text.byte(i + 5) == 98 || text.byte(i + 5) == 66) {
+                out.push_byte(27)
+                i += 6
+                continue
+            }
+            if i + 3 < len && text.byte(i + 1) == 120 && text.byte(i + 2) == 49 &&
+                (text.byte(i + 3) == 98 || text.byte(i + 3) == 66) {
+                out.push_byte(27)
+                i += 4
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn claude_clean(text: str, keep_newlines: bool) -> str {
+    let source = claude_unescape_esc(text)
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let len = source.len()
+    let i: u64 = 0
+    while i < len {
+        let b = source.byte(i)
+        if b == 27 {
+            // Drop ANSI CSI/OSC and two-byte escape sequences rather than persist them.
+            i += 1
+            if i < len {
+                let c = source.byte(i)
+                if c == 91 {
+                    i += 1
+                    let closed = false
+                    while i < len && !closed {
+                        let e = source.byte(i)
+                        i += 1
+                        if e >= 64 && e <= 126 {
+                            closed = true
+                        }
+                    }
+                } else if c == 93 {
+                    i += 1
+                    let closed = false
+                    while i < len && !closed {
+                        let e = source.byte(i)
+                        i += 1
+                        if e == 7 {
+                            closed = true
+                        } else if e == 27 && i < len && source.byte(i) == 92 {
+                            i += 1
+                            closed = true
+                        }
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if b == 13 {
+            if i + 1 < len && source.byte(i + 1) == 10 {
+                // CRLF: the LF on the next iteration keeps or spaces the break once.
+            } else if keep_newlines {
+                out.push_byte(10)
+            } else {
+                out.push_byte(32)
+            }
+            i += 1
+            continue
+        }
+        if b == 10 {
+            if keep_newlines {
+                out.push_byte(10)
+            } else {
+                out.push_byte(32)
+            }
+            i += 1
+            continue
+        }
+        if b == 9 {
+            out.push_byte(32)
+            i += 1
+            continue
+        }
+        if b < 32 || b == 127 {
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn claude_secret_name(lower_name: str) -> bool {
+    if lower_name.is_empty() {
+        return false
+    }
+    let words: Vec<str> = [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "apikey",
+        "api_key",
+        "api-key",
+        "access_key",
+        "access-key",
+        "private_key",
+        "private-key",
+        "credential",
+        "cookie",
+        "signature",
+        "auth",
+        "bearer",
+    ]
+    let i: u64 = 0
+    while i < words.len() {
+        if lower_name.contains(words[i]) {
+            return true
+        }
+        i += 1
+    }
+    lower_name == "key" || lower_name.ends_with("key")
+}
+
+priv fn claude_secret_prefixes() -> Vec<str> {
+    let prefixes: Vec<str> = [
+        "sk-",
+        "sk-ant-",
+        "sk-proj-",
+        "sk_live_",
+        "rk_live_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxa-",
+        "xoxb-",
+        "xoxp-",
+        "xoxo-",
+        "xoxs-",
+        "xoxr-",
+        "aiza",
+        "hf_",
+        "npm_",
+        "akia",
+        "aws_secret_access_key",
+        "private_key",
+    ]
+    prefixes
+}
+
+priv fn claude_has_secret_prefix(lower_text: str) -> bool {
+    let s = lower_text.clone()
+    if s.starts_with("\"") || s.starts_with("'") || s.starts_with("(") || s.starts_with("[") {
+        if s.len() > 1 {
+            s = lower_text[1..].clone()
+        }
+    }
+    let prefixes = claude_secret_prefixes()
+    let i: u64 = 0
+    while i < prefixes.len() {
+        let p = prefixes[i].clone()
+        if s.starts_with(p) || s.contains("=$p") || s.contains(":$p") ||
+            s.contains("\"$p") || s.contains("'$p") || s.contains("($p") || s.contains("[$p") ||
+            s.contains(",$p") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn claude_token_follow(lower: str) -> u64 {
+    if lower == "bearer" || lower == "basic" || lower == "digest" {
+        return 1
+    }
+    if lower.ends_with(":") {
+        if lower.contains("authorization") {
+            return 2
+        }
+        if claude_secret_name(lower) {
+            return 1
+        }
+    }
+    if lower.starts_with("-") && !lower.contains("=") && claude_secret_name(lower) {
+        return 1
+    }
+    if lower == "-u" || lower == "--user" || lower == "--proxy-user" {
+        return 1
+    }
+    0
+}
+
+priv fn claude_url_redacted(tok: str) -> str {
+    let scheme_end = try {
+        std.text.find(tok, "://")?
+    } catch {
+        NotFound { .. } => tok.len()
+    }
+    if scheme_end >= tok.len() {
+        return ""
+    }
+    let after = scheme_end + 3
+    let rest = tok[after..]
+    let at = try {
+        std.text.find(rest, "@")?
+    } catch {
+        NotFound { .. } => rest.len()
+    }
+    if at >= rest.len() {
+        return ""
+    }
+    let auth = rest[0..at]
+    let colon = try {
+        std.text.find(auth, ":")?
+    } catch {
+        NotFound { .. } => auth.len()
+    }
+    if colon >= auth.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(tok.len())
+    out.push_str(tok[0..after])
+    out.push_str("[redacted]")
+    out.push_byte(64)
+    out.push_str(rest[at + 1..])
+    out.to_str() ?? ""
+}
+
+priv fn claude_redact_secrets(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let len = text.len()
+    let i: u64 = 0
+    let redact_next: u64 = 0
+    while i < len {
+        let b = text.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let j = i
+        let scanning = true
+        while j < len && scanning {
+            let c = text.byte(j)
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                scanning = false
+            } else {
+                j += 1
+            }
+        }
+        let tok = text[i..j]
+        let handled = false
+        if redact_next > 0 {
+            out.push_str("[redacted]")
+            redact_next -= 1
+            handled = true
+        }
+        let lower = claude_lower(tok)
+        if !handled {
+            let eq = try {
+                std.text.find(tok, "=")?
+            } catch {
+                NotFound { .. } => tok.len()
+            }
+            if eq < tok.len() {
+                let key = claude_lower(tok[0..eq])
+                let val_lower = claude_lower(tok[eq + 1..])
+                if claude_secret_name(key) || claude_has_secret_prefix(val_lower) {
+                    out.push_str(tok[0..eq + 1])
+                    out.push_str("[redacted]")
+                    handled = true
+                }
+            }
+        }
+        if !handled {
+            if claude_has_secret_prefix(lower) {
+                out.push_str("[redacted]")
+                handled = true
+            } else {
+                let replaced = claude_url_redacted(tok)
+                if !replaced.is_empty() {
+                    out.push_str(replaced)
+                    handled = true
+                } else {
+                    let want = claude_token_follow(lower)
+                    if want > 0 {
+                        out.push_str(tok)
+                        redact_next = want
+                        handled = true
+                    }
+                }
+            }
+        }
+        if !handled {
+            out.push_str(tok)
+        }
+        i = j
+    }
+    out.to_str() ?? ""
+}
+
+priv fn claude_sanitize(text: str, keep_newlines: bool, max: u64) -> str {
+    let cleaned = claude_clean(text, keep_newlines)
+    let safe = claude_redact_secrets(cleaned)
+    if max == 0 {
+        return safe
+    }
+    claude_clamp(safe, max)
+}
+
+priv fn claude_main_argument(input: view std.json.Value, root: str) -> Option<str> {
+    let keys: Vec<str> = ["command", "file_path", "filePath", "path", "pattern", "url"]
+    let i: u64 = 0
+    while i < keys.len() {
+        if input.get_view(keys[i]) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                return .Some(claude_show_path(s, root))
+            }
+            if v.is_array() {
+                let parts: Vec<str> = []
+                let j: u64 = 0
+                while j < v.len() {
+                    if v.at_view(j) is .Some(e) {
+                        if e.as_str() is .Some(s) {
+                            parts.push(s)
+                        }
+                    }
+                    j += 1
+                }
+                if !parts.is_empty() {
+                    return .Some(claude_show_path(std.text.join(parts, " "), root))
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn claude_tool_detail(input: view std.json.Value, root: str) -> str {
+    let description = claude_opt_str(input, "description")
+    if !description.trim().is_empty() {
+        return claude_sanitize(description, false, 160)
+    }
+    if claude_main_argument(input, root) is .Some(arg) {
+        return claude_sanitize(arg, false, 160)
+    }
+    ""
+}
+
+priv fn claude_redact_json_secret_lines(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let len = text.len()
+    let i: u64 = 0
+    while i < len {
+        let j = i
+        let scanning = true
+        while j < len && scanning {
+            if text.byte(j) == 10 {
+                scanning = false
+            } else {
+                j += 1
+            }
+        }
+        let line = text[i..j]
+        let colon = try {
+            std.text.find(line, ":")?
+        } catch {
+            NotFound { .. } => line.len()
+        }
+        let replaced = false
+        if colon < line.len() {
+            let q = try {
+                std.text.find(line, "\"")?
+            } catch {
+                NotFound { .. } => line.len()
+            }
+            if q < colon {
+                let endq = colon
+                let seeking = true
+                while endq > q + 1 && seeking {
+                    if line.byte(endq - 1) == 34 {
+                        seeking = false
+                    } else {
+                        endq -= 1
+                    }
+                }
+                if seeking == false && endq > q + 1 {
+                    let key = claude_lower(line[q + 1..endq - 1])
+                    if claude_secret_name(key) {
+                        let vstart = colon + 1
+                        let skipping = true
+                        while vstart < line.len() && skipping {
+                            let vb = line.byte(vstart)
+                            if vb == 32 || vb == 9 {
+                                vstart += 1
+                            } else {
+                                skipping = false
+                            }
+                        }
+                        if vstart < line.len() && line.byte(vstart) != 123 && line.byte(vstart) != 91 {
+                            out.push_str(line[0..vstart])
+                            out.push_str("[redacted]")
+                            if line.byte(line.len() - 1) == 44 {
+                                out.push_byte(44)
+                            }
+                            replaced = true
+                        }
+                    }
+                }
+            }
+        }
+        if !replaced {
+            out.push_str(line)
+        }
+        if j < len {
+            out.push_byte(10)
+            i = j + 1
+        } else {
+            i = j
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn claude_pretty_json(v: view std.json.Value) -> str {
+    let raw = std.json.Value.encode(v.clone())
+    try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw
+    }
+}
+
+priv fn claude_tool_summary(request: view std.json.Value, input: view std.json.Value, tool: str, root: str) -> (str, bool, bool) {
+    let title = claude_opt_str(request, "title")
+    if title.trim().is_empty() {
+        title = claude_opt_str(request, "display_name")
+    }
+    let shown_title = claude_show_path(title, root)
+    let detail = ""
+    if claude_main_argument(input, root) is .Some(arg) {
+        detail = arg
+    }
+    if detail.is_empty() {
+        let blocked = claude_opt_str(request, "blocked_path")
+        if !blocked.is_empty() {
+            detail = claude_show_path(blocked, root)
+        }
+    }
+    let base = ""
+    if !detail.is_empty() {
+        if !shown_title.trim().is_empty() && shown_title != tool && shown_title != detail {
+            base = "$shown_title: $detail"
+        } else {
+            base = detail.clone()
+        }
+    } else if !shown_title.trim().is_empty() {
+        base = shown_title.clone()
+    } else {
+        base = tool.clone()
+    }
+    let reason = claude_opt_str(request, "description")
+    if reason.trim().is_empty() {
+        reason = claude_opt_str(request, "decision_reason")
+    }
+    let shown_reason = claude_show_path(reason, root)
+    let out = base.clone()
+    let full = true
+    let rules_disclosed = true
+    if !shown_reason.trim().is_empty() {
+        out.push("\n")
+        out.push(shown_reason)
+    }
+    if input.len() > 0 {
+        let operation_redacted = claude_redact_json_secret_lines(claude_pretty_json(input))
+        let operation = claude_sanitize(operation_redacted, true, 0)
+        if operation.len() > CLAUDE_MAX_OPERATION_BYTES {
+            full = false
+        } else if !operation.trim().is_empty() {
+            out.push("\nOperation:\n")
+            out.push(operation)
+        }
+    }
+    let rules = claude_suggestions_summary(request)
+    if !rules.trim().is_empty() {
+        if rules.len() > CLAUDE_MAX_RULES_BYTES {
+            rules_disclosed = false
+            out.push("\n")
+            out.push(CLAUDE_RULES_UNDISCLOSED_NOTE)
+        } else {
+            out.push("\n")
+            out.push(rules)
+        }
+    }
+    let final = claude_sanitize(out, true, 0)
+    if final.len() > CLAUDE_MAX_APPROVAL_BYTES {
+        full = false
+    }
+    (final, full, rules_disclosed)
+}
+
+priv fn claude_suggestions_summary(request: view std.json.Value) -> str {
+    if request.get_view("permission_suggestions") is .Some(arr) {
+        if !arr.is_array() || arr.len() == 0 {
+            return ""
+        }
+        let rules: Vec<str> = []
+        let destinations: Vec<str> = []
+        let valid = true
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                if item.is_object() {
+                    let stype = claude_opt_str(item, "type")
+                    let behavior = claude_opt_str(item, "behavior")
+                    let dest = claude_opt_str(item, "destination")
+                    let dest_shown = if dest.trim().is_empty() { "unrecognized" } else { claude_sanitize(dest, false, 60) }
+                    if !claude_contains(destinations, dest_shown) {
+                        destinations.push(dest_shown)
+                    }
+                    if (stype == "addRules" || stype == "replaceRules") && behavior == "allow" {
+                        let has_rules = false
+                        if item.get_view("rules") is .Some(rules_arr) {
+                            if rules_arr.is_array() && rules_arr.len() > 0 {
+                                has_rules = true
+                                let j: u64 = 0
+                                while j < rules_arr.len() {
+                                    if rules_arr.at_view(j) is .Some(rule) {
+                                        if rule.is_object() {
+                                            let tool_name = claude_opt_str(rule, "toolName")
+                                            if tool_name.trim().is_empty() {
+                                                valid = false
+                                            } else {
+                                                let rule_text = ""
+                                                if rule.get_view("ruleContent") is .Some(content) {
+                                                    if content.as_str() is .Some(content_text) {
+                                                        rule_text = "$tool_name($content_text)"
+                                                    } else {
+                                                        valid = false
+                                                    }
+                                                } else {
+                                                    rule_text = tool_name.clone()
+                                                }
+                                                if !rule_text.is_empty() {
+                                                    rules.push(rule_text)
+                                                }
+                                            }
+                                        } else {
+                                            valid = false
+                                        }
+                                    } else {
+                                        valid = false
+                                    }
+                                    j += 1
+                                }
+                            } else if rules_arr.len() > 0 {
+                                valid = false
+                            }
+                        }
+                        if !has_rules {
+                            valid = false
+                        }
+                    } else {
+                        valid = false
+                    }
+                } else {
+                    valid = false
+                }
+            } else {
+                valid = false
+            }
+            i += 1
+        }
+        let scope = std.text.join(destinations, ", ")
+        let out = ""
+        if !valid || rules.is_empty() {
+            if scope.is_empty() {
+                out = "Always allow unavailable: unrecognized permission scope"
+            } else {
+                out = "Always allow unavailable: unrecognized permission scope ($scope)"
+            }
+        } else if destinations.len() == 1 && destinations[0] == "session" {
+            let joined = std.text.join(rules, ", ")
+            out = "Always allow rules: $joined (this session only)"
+        } else {
+            let joined = std.text.join(rules, ", ")
+            out = "Always allow rules: $joined (scope: $scope; persistent changes are not granted here)"
+        }
+        return claude_sanitize(out, true, 0)
+    }
+    ""
+}
+
+priv fn claude_question_ids(input: view std.json.Value) -> Vec<str> {
+    let ids: Vec<str> = []
+    if input.get_view("questions") is .Some(arr) {
+        if arr.is_array() {
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(q) {
+                    if q.get_view("question") is .Some(text) {
+                        if text.as_str() is .Some(s) {
+                            ids.push(s)
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    ids
+}
+
+priv fn claude_question_summary(input: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    if input.get_view("questions") is .Some(arr) {
+        if arr.is_array() {
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(q) {
+                    let text = claude_opt_str(q, "question")
+                    if !text.trim().is_empty() {
+                        let line = text.clone()
+                        if q.get_view("options") is .Some(opts) {
+                            if opts.is_array() {
+                                let j: u64 = 0
+                                while j < opts.len() {
+                                    if opts.at_view(j) is .Some(opt) {
+                                        let label = claude_opt_str(opt, "label")
+                                        if !label.is_empty() {
+                                            line.push("\n- $label")
+                                        }
+                                    }
+                                    j += 1
+                                }
+                            }
+                        }
+                        lines.push(line)
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    if lines.is_empty() {
+        return "Question from Claude"
+    }
+    let joined = std.text.join(lines, "\n")
+    claude_sanitize(joined, true, 2000)
+}
+
+priv fn claude_suggestions_info(request: view std.json.Value) -> (bool, bool, str) {
+    let count: u64 = 0
+    let valid = true
+    let session_only = false
+    let normalized = "[]"
+    let suppress = claude_opt_bool(request, "suppress_always_allow_rule")
+    let always = false
+    if request.get_view("permission_suggestions") is .Some(arr) {
+        if arr.is_array() && arr.len() > 0 {
+            count = arr.len()
+            session_only = true
+            let rw = std.json.Writer.new()
+            rw.begin_array()
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(item) {
+                    if item.is_object() {
+                        let stype = claude_opt_str(item, "type")
+                        let behavior = claude_opt_str(item, "behavior")
+                        let dest = claude_opt_str(item, "destination")
+                        let known_type = stype == "addRules" || stype == "replaceRules"
+                        if !known_type || behavior != "allow" {
+                            valid = false
+                        }
+                        if dest != "session" {
+                            session_only = false
+                        }
+                        rw.begin_object()
+                        rw.field_str("type", stype)
+                        rw.field_str("behavior", behavior)
+                        rw.field_str("destination", dest)
+                        rw.key("rules")
+                        rw.begin_array()
+                        if item.get_view("rules") is .Some(rules_arr) {
+                            if rules_arr.is_array() && rules_arr.len() > 0 {
+                                let j: u64 = 0
+                                while j < rules_arr.len() {
+                                    if rules_arr.at_view(j) is .Some(rule) {
+                                        if rule.is_object() {
+                                            let tool_name = claude_opt_str(rule, "toolName")
+                                            if tool_name.trim().is_empty() ||
+                                                claude_sanitize(tool_name, false, 0) != tool_name {
+                                                valid = false
+                                            } else {
+                                                rw.begin_object()
+                                                rw.field_str("toolName", tool_name)
+                                                if rule.get_view("ruleContent") is .Some(content) {
+                                                    if content.as_str() is .Some(content_text) {
+                                                        if content_text.trim().is_empty() ||
+                                                            claude_sanitize(content_text, false, 0) != content_text {
+                                                            valid = false
+                                                        }
+                                                        rw.field_str("ruleContent", content_text)
+                                                    } else {
+                                                        valid = false
+                                                    }
+                                                }
+                                                rw.end_object()
+                                            }
+                                        } else {
+                                            valid = false
+                                        }
+                                    } else {
+                                        valid = false
+                                    }
+                                    j += 1
+                                }
+                            } else {
+                                valid = false
+                            }
+                        } else {
+                            valid = false
+                        }
+                        rw.end_array()
+                        rw.end_object()
+                    } else {
+                        valid = false
+                        session_only = false
+                    }
+                } else {
+                    valid = false
+                    session_only = false
+                }
+                i += 1
+            }
+            rw.end_array()
+            if valid {
+                normalized = rw.finish()
+            } else {
+                let _ = rw.finish()
+            }
+            if valid && session_only && count > 0 && !suppress {
+                always = true
+            }
+        }
+    }
+    (always, session_only, normalized)
+}
+
+priv fn claude_remove_ask(asks: Vec<ClaudeAsk>, id: str) -> Vec<ClaudeAsk> {
+    let kept: Vec<ClaudeAsk> = []
+    let i: u64 = 0
+    while i < asks.len() {
+        if asks[i].id != id {
+            kept.push(asks[i].clone())
+        }
+        i += 1
+    }
+    kept
+}
+
+priv fn claude_find_ask(asks: Vec<ClaudeAsk>, id: str) -> Option<ClaudeAsk> {
+    let i: u64 = 0
+    while i < asks.len() {
+        if asks[i].id == id {
+            return .Some(asks[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn claude_store_ask(mut state: ClaudeState, ask: ClaudeAsk) {
+    state.asks = claude_remove_ask(state.asks, ask.id)
+    state.asks.push(ask.clone())
+}
+
+priv fn claude_ask_busy(state: ClaudeState) -> bool {
+    !state.asks.is_empty()
+}
+
+priv fn claude_push_signal(
+    mut signals: Vec<AgentSignal>,
+    kind: str,
+    text: str,
+    request_id: str,
+) {
+    signals.push(AgentSignal { kind: kind.clone(), text: text.clone(), request_id: request_id.clone() })
+}
+
+priv fn claude_push_send(mut signals: Vec<AgentSignal>, wire: str) {
+    signals.push(AgentSignal { kind: "send", text: wire.clone(), request_id: "" })
+}
+
+priv fn claude_refusal_line(id: str, error: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "control_response")
+    w.key("response")
+    w.begin_object()
+    w.field_str("subtype", "error")
+    w.field_str("request_id", id)
+    w.field_str("error", error)
+    w.end_object()
+    w.end_object()
+    claude_wire_line(move w)
+}
+
+priv fn claude_deny_line(id: str, tool_use_id: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "control_response")
+    w.key("response")
+    w.begin_object()
+    w.field_str("subtype", "success")
+    w.field_str("request_id", id)
+    w.key("response")
+    w.begin_object()
+    w.field_str("behavior", "deny")
+    w.field_str("message", message)
+    if !tool_use_id.is_empty() {
+        w.field_str("toolUseID", tool_use_id)
+    }
+    w.field_str("decisionClassification", "user_reject")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    claude_wire_line(move w)
+}
+
+priv fn claude_allow_line(
+    id: str,
+    tool_use_id: str,
+    updated_input_raw: str,
+    include_perms: bool,
+    suggestions_raw: str,
+) -> str {
+    let input_val = claude_parse_value(updated_input_raw, false)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "control_response")
+    w.key("response")
+    w.begin_object()
+    w.field_str("subtype", "success")
+    w.field_str("request_id", id)
+    w.key("response")
+    w.begin_object()
+    w.field_str("behavior", "allow")
+    w.key("updatedInput")
+    w.value(input_val)
+    if include_perms {
+        let perms_val = claude_parse_value(suggestions_raw, true)
+        w.key("updatedPermissions")
+        w.value(perms_val)
+    }
+    if !tool_use_id.is_empty() {
+        w.field_str("toolUseID", tool_use_id)
+    }
+    w.field_str(
+        "decisionClassification",
+        if include_perms { "user_permanent" } else { "user_temporary" },
+    )
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    claude_wire_line(move w)
+}
+
+
+priv fn claude_questions_have_secret(input: view std.json.Value) -> bool {
+    if claude_opt_bool(input, "secret") || claude_opt_bool(input, "isSecret") {
+        return true
+    }
+    if input.get_view("questions") is .Some(arr) {
+        if arr.is_array() {
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(q) {
+                    if claude_opt_bool(q, "secret") || claude_opt_bool(q, "isSecret") {
+                        return true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+priv fn claude_handle_tool_request(
+    p: AgentProtocol,
+    id: str,
+    request: view std.json.Value,
+    mut state: ClaudeState,
+    mut signals: Vec<AgentSignal>,
+) {
+    let tool_use_id = claude_opt_str(request, "tool_use_id")
+    let is_import = agent_is_import(p.input)
+    let request_tool = claude_opt_str(request, "tool_name")
+    if request_tool.is_empty() {
+        request_tool = claude_opt_str(request, "display_name")
+    }
+    if request_tool.is_empty() {
+        request_tool = "tool"
+    }
+    let display_tool = claude_sanitize(request_tool, false, 100)
+
+    // Nobody answers controls for an automated import run; refuse rather than hang.
+    if is_import {
+        let message = if p.input.read_only { CLAUDE_READ_ONLY_DENIED.clone() } else { CLAUDE_IMPORT_DENIED.clone() }
+        claude_push_send(mut signals, claude_deny_line(id, tool_use_id, message))
+        return
+    }
+
+    let input_raw = "{}"
+    if request.get_view("input") is .Some(inp) {
+        input_raw = std.json.Value.encode(inp.clone())
+    }
+    let input = claude_parse_value(input_raw, false)
+
+    // The board holds one pending ask per run; decline any extra instead of overwriting it.
+    if claude_ask_busy(state) {
+        claude_push_send(mut signals, claude_deny_line(id, tool_use_id, CLAUDE_BUSY_DENIED.clone()))
+        return
+    }
+
+    if request_tool == "AskUserQuestion" {
+        let ids = claude_question_ids(input)
+        if !ids.is_empty() {
+            if claude_questions_have_secret(input) {
+                claude_push_send(
+                    mut signals,
+                    claude_deny_line(id, tool_use_id, CLAUDE_SECRET_QUESTION_DENIED.clone()),
+                )
+                return
+            }
+            let ask = ClaudeAsk {
+                id: id.clone(),
+                kind: "question",
+                tool: display_tool.clone(),
+                input_raw: input_raw.clone(),
+                suggestions_raw: "[]",
+                tool_use_id: tool_use_id.clone(),
+                allow_always: false,
+                session_only: false,
+            }
+            claude_store_ask(mut state, ask)
+            claude_push_signal(
+                mut signals,
+                "question",
+                claude_question_summary(input),
+                id,
+            )
+            return
+        }
+    }
+
+    if claude_opt_bool(request, "requires_user_interaction") {
+        claude_push_send(mut signals, claude_deny_line(id, tool_use_id, CLAUDE_IN_PERSON.clone()))
+        return
+    }
+
+    let (summary, full_disclosure, rules_disclosed) = claude_tool_summary(
+        request,
+        input,
+        display_tool,
+        p.root,
+    )
+    if !full_disclosure {
+        claude_push_send(
+            mut signals,
+            claude_deny_line(id, tool_use_id, CLAUDE_UNDISCLOSED_DENIED.clone()),
+        )
+        return
+    }
+    let (allow_always_raw, session_only_raw, suggestions_raw) = claude_suggestions_info(request)
+    let always_ok = allow_always_raw && rules_disclosed
+    let stored_suggestions = if always_ok { suggestions_raw } else { "[]" }
+    let ask = ClaudeAsk {
+        id: id.clone(),
+        kind: "approval",
+        tool: display_tool.clone(),
+        input_raw: input_raw.clone(),
+        suggestions_raw: stored_suggestions,
+        tool_use_id: tool_use_id.clone(),
+        allow_always: always_ok,
+        session_only: session_only_raw && always_ok,
+    }
+    claude_store_ask(mut state, ask)
+    claude_push_signal(
+        mut signals,
+        "approval",
+        summary,
+        id,
+    )
+}
+
+pub fn claude_receive(mut p: AgentProtocol, line: str) -> Vec<AgentSignal> fails { WorkspaceError } {
+    let trimmed = line.trim()
+    let signals: Vec<AgentSignal> = []
+    if trimmed.is_empty() {
+        return signals
+    }
+    if !trimmed.starts_with("{") {
+        return signals
+    }
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return signals
+    }
+    if !root.is_object() {
+        return signals
+    }
+    let msg_type = claude_opt_str(root, "type")
+    let state = claude_state(p)
+
+    // A finished, failed or stopped run never resurrects. A result arriving after a stop settles as
+    // stopped rather than done.
+    if p.stage == "done" || p.stage == "failed" || p.stage == "stopped" {
+        return signals
+    }
+    if p.stage == "cancelling" {
+        if msg_type == "result" {
+            p.stage = "stopped"
+            state.asks = []
+            claude_push_signal(mut signals, "stopped", "", "")
+        }
+        p.pending = std.json.encode(state)
+        return signals
+    }
+
+    if msg_type != "" {
+        if root.get_view("session_id") is .Some(sv) {
+            if sv.as_str() is .Some(sid) {
+                let clean_sid = claude_clean(sid, false)
+                if !clean_sid.is_empty() && (!state.session_sent || clean_sid != p.session) {
+                    p.session = clean_sid.clone()
+                    state.session_sent = true
+                    claude_push_signal(mut signals, "session", clean_sid, "")
+                }
+            }
+        }
+    }
+
+    if msg_type == "user" {
+        if claude_opt_bool(root, "isReplay") {
+            let uuid = claude_opt_str(root, "uuid")
+            if !uuid.is_empty() {
+                state.unread = claude_remove_str(state.unread, uuid)
+            }
+        }
+        p.pending = std.json.encode(state)
+        return signals
+    }
+
+    if msg_type == "control_cancel_request" {
+        let id = claude_opt_str(root, "request_id")
+        if !id.is_empty() {
+            state.asks = claude_remove_ask(state.asks, id)
+            claude_push_signal(mut signals, "answered", "", id)
+        }
+        p.pending = std.json.encode(state)
+        return signals
+    }
+
+    if msg_type == "control_request" {
+        let id = claude_opt_str(root, "request_id")
+        if id.is_empty() {
+            p.pending = std.json.encode(state)
+            return signals
+        }
+        if root.get_view("request") is .Some(request) {
+            if claude_opt_str(request, "subtype") == "can_use_tool" {
+                claude_handle_tool_request(p, id, request, mut state, mut signals)
+            } else {
+                claude_push_send(mut signals, claude_refusal_line(id, CLAUDE_UNSUPPORTED.clone()))
+            }
+        } else {
+            claude_push_send(mut signals, claude_refusal_line(id, CLAUDE_UNSUPPORTED.clone()))
+        }
+        p.pending = std.json.encode(state)
+        return signals
+    }
+
+    if msg_type == "assistant" {
+        if claude_opt_str(root, "error") == "authentication_failed" {
+            p.stage = "failed"
+            state.asks = []
+            claude_push_signal(mut signals, "failed", "Claude is not signed in", "")
+            p.pending = std.json.encode(state)
+            return signals
+        }
+        if root.get_view("message") is .Some(message) {
+            if message.get_view("content") is .Some(content) {
+                if content.is_array() {
+                    let i: u64 = 0
+                    while i < content.len() {
+                        if content.at_view(i) is .Some(block) {
+                            let btype = claude_opt_str(block, "type")
+                            if btype == "text" {
+                                let text = claude_clean(claude_opt_str(block, "text"), true)
+                                if !text.trim().is_empty() {
+                                    claude_push_signal(mut signals, "text", text, "")
+                                }
+                            } else if btype == "tool_use" {
+                                let name = claude_sanitize(claude_opt_str(block, "name"), false, 100)
+                                if !name.is_empty() {
+                                    let input_raw = if block.get_view("input") is .Some(inp) {
+                                        std.json.Value.encode(inp.clone())
+                                    } else {
+                                        "{}"
+                                    }
+                                    let input = claude_parse_value(input_raw, false)
+                                    let detail = claude_tool_detail(input, p.root)
+                                    let text = if detail.is_empty() {
+                                        "tool $name".clone()
+                                    } else {
+                                        "tool $name: $detail"
+                                    }
+                                    claude_push_signal(mut signals, "progress", text, "")
+                                }
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+        }
+        p.pending = std.json.encode(state)
+        return signals
+    }
+
+    if msg_type == "system" {
+        let subtype = claude_opt_str(root, "subtype")
+        if subtype == "compact_boundary" {
+            claude_push_signal(mut signals, "progress", "compaction: done", "")
+        } else if subtype == "status" {
+            let status = claude_opt_str(root, "status")
+            if status == "compacting" {
+                claude_push_signal(mut signals, "progress", "compaction: running", "")
+            } else if claude_opt_str(root, "compact_result") == "failed" {
+                claude_push_signal(mut signals, "progress", "compaction: failed", "")
+            }
+        }
+        p.pending = std.json.encode(state)
+        return signals
+    }
+
+    if msg_type == "result" {
+        let subtype = claude_opt_str(root, "subtype")
+        let failed = claude_opt_bool(root, "is_error") || subtype != "success"
+        // Only a prior success is held while a late steer is unread. A failure is the turn's
+        // outcome and must not be swallowed waiting for replay.
+        if !failed && !state.unread.is_empty() {
+            p.pending = std.json.encode(state)
+            return signals
+        }
+        state.asks = []
+        if failed {
+            let found = false
+            let message = ""
+            if root.get_view("result") is .Some(r) {
+                if r.as_str() is .Some(s) {
+                    message = s
+                    found = true
+                }
+            }
+            if !found {
+                if root.get_view("errors") is .Some(arr) {
+                    if arr.is_array() && arr.len() > 0 {
+                        if arr.at_view(0) is .Some(first) {
+                            if first.as_str() is .Some(s) {
+                                message = s
+                                found = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !found {
+                if root.get_view("subtype") is .Some(sub) {
+                    if sub.as_str() is .Some(s) {
+                        message = s
+                        found = true
+                    }
+                }
+            }
+            if !found || message.trim().is_empty() {
+                message = "Claude failed"
+            } else {
+                message = claude_sanitize(message, true, 2000)
+                if message.trim().is_empty() {
+                    message = "Claude failed"
+                }
+            }
+            p.stage = "failed"
+            claude_push_signal(mut signals, "failed", message, "")
+        } else {
+            let final = ""
+            if root.get_view("result") is .Some(r) {
+                if r.as_str() is .Some(s) {
+                    final = claude_clean(s, true)
+                }
+            }
+            p.stage = "done"
+            claude_push_signal(mut signals, "done", final, "")
+        }
+        p.pending = std.json.encode(state)
+        return signals
+    }
+
+    p.pending = std.json.encode(state)
+    signals
+}
+
+priv fn claude_answer_values(v: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.as_str() is .Some(s) {
+        if !s.trim().is_empty() {
+            out.push(s)
+        }
+        return out
+    }
+    if v.is_array() {
+        let i: u64 = 0
+        while i < v.len() {
+            if v.at_view(i) is .Some(e) {
+                if e.as_str() is .Some(s) {
+                    if !s.trim().is_empty() {
+                        out.push(s)
+                    }
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+    if v.is_object() {
+        if v.get_view("answers") is .Some(inner) {
+            return claude_answer_values(inner)
+        }
+    }
+    out
+}
+
+priv fn claude_collect_answers(map: view std.json.Value, ids: Vec<str>) -> Vec<ClaudeAnswer> {
+    let out: Vec<ClaudeAnswer> = []
+    let i: u64 = 0
+    while i < ids.len() {
+        let qid = ids[i].clone()
+        if map.get_view(qid) is .Some(val) {
+            let vals = claude_answer_values(val)
+            if !vals.is_empty() {
+                out.push(ClaudeAnswer { qid: qid.clone(), value: std.text.join(vals, ", ") })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn claude_answers_from_text(
+    input: view std.json.Value,
+    action_text: str,
+    allow: bool,
+) -> ClaudeAnswerSet {
+    let ids = claude_question_ids(input)
+    if !allow || ids.is_empty() {
+        return ClaudeAnswerSet {}
+    }
+    let trimmed = action_text.trim()
+    if trimmed.starts_with("{") {
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(root) {
+            if root.is_object() {
+                if root.get_view("answers") is .Some(inner) {
+                    if inner.is_object() {
+                        let entries = claude_collect_answers(inner, ids)
+                        return ClaudeAnswerSet { valid: true, entries }
+                    }
+                }
+                let entries = claude_collect_answers(root, ids)
+                if !entries.is_empty() {
+                    return ClaudeAnswerSet { valid: true, entries }
+                }
+                return ClaudeAnswerSet {}
+            }
+        }
+    }
+    if !trimmed.is_empty() && !ids.is_empty() {
+        let entries: Vec<ClaudeAnswer> = [
+            ClaudeAnswer { qid: ids[0].clone(), value: trimmed.clone() },
+        ]
+        return ClaudeAnswerSet { valid: false, entries }
+    }
+    ClaudeAnswerSet {}
+}
+
+priv fn claude_answers_json(entries: Vec<ClaudeAnswer>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let i: u64 = 0
+    while i < entries.len() {
+        w.key(entries[i].qid)
+        w.str(entries[i].value)
+        i += 1
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn claude_input_with_answers(input_raw: str, answers_json: str) -> str {
+    let trimmed = input_raw.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") || trimmed.len() < 2 {
+        let out = std.bytes.Bytes.with_capacity(answers_json.len() + 20)
+        out.push_str("{\"answers\":")
+        out.push_str(answers_json)
+        out.push_byte(125)
+        return out.to_str() ?? "{}"
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim()
+    let out = std.bytes.Bytes.with_capacity(input_raw.len() + answers_json.len() + 24)
+    out.push_str("{\"answers\":")
+    out.push_str(answers_json)
+    if !inner.is_empty() {
+        out.push_byte(44)
+        out.push_str(inner)
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn claude_read_only_tool_allowed(tool: str) -> bool {
+    if claude_contains(claude_read_tools(), tool) {
+        return true
+    }
+    let prefix = "${CLAUDE_MCP_TOOLS}__"
+    if tool.starts_with(prefix) {
+        let name = tool[prefix.len()..].clone()
+        return claude_contains(claude_mcp_read_tools(), name)
+    }
+    false
+}
+
+pub fn claude_control(mut p: AgentProtocol, action: RunAction) -> str fails { WorkspaceError } {
+    let kind = action.kind.trim()
+
+    if kind == "answer" {
+        if p.stage == "done" || p.stage == "failed" || p.stage == "stopped" ||
+            p.stage == "cancelling" {
+            return ""
+        }
+        let request_id = action.request_id.trim()
+        if request_id.is_empty() {
+            return ""
+        }
+        let .Some(ask) = claude_find_ask(claude_state(p).asks, request_id) else {
+            return ""
+        }
+        let state = claude_state(p)
+        state.asks = claude_remove_ask(state.asks, request_id)
+        p.pending = std.json.encode(state)
+
+        if ask.kind == "question" {
+            // Questions carry their answers in `text`; `allow` is the tool-approval flag, so a
+            // non-empty answer is accepted whether the board sets it or not. Empty text means the
+            // user closed the questions.
+            let answer_text = action.text.trim()
+            if answer_text.is_empty() || answer_text == "skip" || answer_text == "deny" ||
+                answer_text == "cancel" || answer_text == "allow" || answer_text == "always" {
+                return claude_deny_line(ask.id, ask.tool_use_id, CLAUDE_UNANSWERED.clone())
+            }
+            let input = claude_parse_value(ask.input_raw, false)
+            let given = claude_answers_from_text(input, action.text, true)
+            if !given.valid && given.entries.is_empty() {
+                return claude_deny_line(ask.id, ask.tool_use_id, CLAUDE_UNANSWERED.clone())
+            }
+            let answers_json = claude_answers_json(given.entries)
+            let updated = claude_input_with_answers(ask.input_raw, answers_json)
+            return claude_allow_line(ask.id, ask.tool_use_id, updated, false, "[]")
+        }
+
+        let plan = claude_plan(p)?
+        if plan.is_import {
+            return claude_deny_line(ask.id, ask.tool_use_id, CLAUDE_IMPORT_DENIED.clone())
+        }
+        let answer_text = action.text.trim()
+        let grant_text = answer_text.is_empty() || answer_text == "allow" || answer_text == "always"
+        if !action.allow || !grant_text {
+            return claude_deny_line(ask.id, ask.tool_use_id, CLAUDE_REJECTED.clone())
+        }
+        if plan.read_only && !claude_read_only_tool_allowed(ask.tool) {
+            return claude_deny_line(ask.id, ask.tool_use_id, CLAUDE_READ_ONLY_DENIED.clone())
+        }
+        if answer_text == "always" {
+            if ask.allow_always && ask.session_only && !plan.read_only {
+                return claude_allow_line(
+                    ask.id,
+                    ask.tool_use_id,
+                    ask.input_raw,
+                    true,
+                    ask.suggestions_raw,
+                )
+            }
+            return claude_deny_line(
+                ask.id,
+                ask.tool_use_id,
+                CLAUDE_UNREVIEWABLE_GRANT.clone(),
+            )
+        }
+        return claude_allow_line(ask.id, ask.tool_use_id, ask.input_raw, false, "[]")
+    }
+
+    if kind == "steer" {
+        // Imports have no replay/steer loop; refuse before touching pending state.
+        if agent_is_import(p.input) {
+            return ""
+        }
+        let terminal = p.stage == "done" || p.stage == "failed" || p.stage == "stopped" ||
+            p.stage == "cancelling"
+        if action.text.trim().is_empty() || terminal {
+            return ""
+        }
+        let state = claude_state(p)
+        let uuid = action.request_id.trim().clone()
+        if uuid.is_empty() {
+            p.counter = p.counter + 1
+            uuid = claude_new_uuid(p, "steer-${p.counter}")
+        }
+        if !claude_contains(state.unread, uuid) {
+            state.unread.push(uuid.clone())
+        }
+        p.pending = std.json.encode(state)
+        return claude_message_line(action.text, uuid)
+    }
+
+    if kind == "cancel" {
+        let terminal = p.stage == "done" || p.stage == "failed" || p.stage == "stopped" ||
+            p.stage == "cancelling"
+        if terminal {
+            return ""
+        }
+        p.stage = "cancelling"
+        let state = claude_state(p)
+        state.asks = []
+        state.unread = []
+        p.pending = std.json.encode(state)
+        return ""
+    }
+
+    fail .InvalidConfig { message: "Unknown run action kind" }
+}

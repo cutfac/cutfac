@@ -1,0 +1,401 @@
+namespace cutfac.server
+
+priv fn edt_load_history(ws: cutfac.core.Workspace, id: str) -> Option<cutfac.core.HistoryDoc> needs { std.sys.Fs } {
+    let .Ok(hist) = try cutfac.core.load_history_checked(ws, id) else { return .None }
+    .Some(hist)
+}
+
+// Use the same normalized film and source stamps as the locked history checks.
+// Only a missing file is "none"; an unreadable film must not enable a form.
+priv fn edt_film_token(ws: cutfac.core.Workspace, id: str) -> str needs { std.sys.Fs } {
+    let rel = cutfac.core.film_rev_live_rel(ws, id)
+    let .Ok(_) = try ws.checked_path(rel) else { return "" }
+    let .Ok(present) = try ws.exists(rel) else { return "" }
+    if !present { return "none" }
+    let .Some((_, revision)) = cutfac.core.prod_live_film(ws, id) ?? .None else { return "" }
+    revision
+}
+
+priv fn edt_history_rev(ws: cutfac.core.Workspace, id: str) -> str needs { std.sys.Fs } {
+    cutfac.core.history_revision(ws, id) ?? ""
+}
+
+// The submitted entry and the row to preflight are different for legacy undo:
+// consume cursor - 1 but place the previous version of that same media file.
+priv fn edt_step(hist: cutfac.core.HistoryDoc, undo: bool) -> (str, u64) {
+    if undo && hist.cursor == 0 { return ("", 0) }
+    let i = if undo { hist.cursor - 1 } else { hist.cursor }
+    if !hist.legacy {
+        if i >= hist.entries.len() { return ("", 0) }
+        return (hist.entries[i].id.clone(), i)
+    }
+    if i >= hist.versions.len() || (undo && i == 0) { return ("", 0) }
+    let earlier = i
+    while earlier > 0 {
+        earlier -= 1
+        if hist.versions[earlier].media == hist.versions[i].media {
+            return (hist.versions[i].id.clone(), if undo { earlier } else { i })
+        }
+    }
+    // Core converts mixed-media stacks to per-file changes. An original has
+    // no such change: don't allow a step to silently target a different file.
+    if i != 0 { return ("", 0) }
+    for version in hist.versions {
+        if version.media != hist.versions[0].media { return ("", 0) }
+    }
+    (hist.versions[0].id.clone(), 0)
+}
+
+priv fn edt_find_version(hist: cutfac.core.HistoryDoc, version: str) -> Option<cutfac.core.HistoryVersion> {
+    let i: u64 = 0
+    while i < hist.versions.len() {
+        if hist.versions[i].id == version {
+            return .Some(hist.versions[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn edt_snapshot_admissible(dir: str, v: cutfac.core.HistoryVersion) -> bool {
+    if !v.revision.is_empty() {
+        return false
+    }
+    if !edt_media_name_ok(v.media) {
+        return false
+    }
+    edt_snapshot_path_ok(dir, v.snapshot_path)
+}
+
+priv fn edt_snapshot_missing(ws: cutfac.core.Workspace, v: cutfac.core.HistoryVersion) -> bool needs { std.sys.Fs } {
+    !edt_regular(ws, v.snapshot_path)
+}
+
+priv fn edt_media_path_ok(ws: cutfac.core.Workspace, dir: str, media: str) -> bool needs { std.sys.Fs } {
+    let rel = "${dir}/${media}"
+    if !edt_media_name_ok(media) || !file_allowed(rel) { return false }
+    // Restoration can recreate a missing file, never follow a link or replace a folder.
+    let result = try ws.stat(rel)
+    match result {
+        .Ok(st) => st.kind == .File
+        .Err(cutfac.core.WorkspaceError.NotFound { .. }) => true
+        .Err(_) => false
+    }
+}
+
+priv fn edt_travel_form(id: str, ko: bool, tokens: str, selected: str, entry: str, undo: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(web_form(if undo { "undo" } else { "redo" }, id, ko))
+    out.push_str(tokens)
+    out.push_str(web_hidden("entry", entry))
+    if !selected.is_empty() {
+        out.push_str(web_hidden("media", selected))
+    }
+    out.push_str("<button class=\"button\" type=\"submit\">")
+    out.push_str(web_h(if undo { web_t(ko, "Undo", "실행 취소") } else { web_t(ko, "Redo", "다시 실행") }))
+    out.push_str("</button></form>")
+    out.to_str() ?? ""
+}
+
+priv fn edt_history_tab(
+    ws: cutfac.core.Workspace,
+    id: str,
+    dir: str,
+    ko: bool,
+    medias: Vec<str>,
+    selected: str,
+    owner: str,
+) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(6144)
+    out.push_str("<div class=\"spread\"><h2>")
+    out.push_str(web_h(web_t(ko, "History", "기록")))
+    out.push_str("</h2></div>")
+
+    let rev = edt_history_rev(ws, id)
+    let .Some(hist) = edt_load_history(ws, id) else {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "History could not be read. Check the item's history file and reload.", "기록을 읽을 수 없습니다. 항목의 기록 파일을 확인한 뒤 다시 불러오세요.")))
+        out.push_str("</p>")
+        return out.to_str() ?? ""
+    }
+
+    let film = edt_film_token(ws, id)
+    if rev.is_empty() || rev != edt_history_rev(ws, id) || film.is_empty() {
+        out.push_str(web_h(web_t(ko, "Cannot verify history or film. Check the workspace and reload.", "기록 또는 필름을 확인할 수 없습니다. 작업 공간을 확인한 뒤 다시 불러오세요.")))
+        return out.to_str() ?? ""
+    }
+    let is_legacy = hist.legacy
+    let len = hist.versions.len()
+    let mlen = hist.entries.len()
+    let tokens = "${web_hidden("revision", rev)}${web_hidden("owner", owner)}${web_hidden("film", film)}"
+    let (undo_entry, _) = edt_step(hist, true)
+    let (redo_entry, _) = edt_step(hist, false)
+
+    out.push_str("<div class=\"row\">")
+    if !undo_entry.is_empty() {
+        out.push_str(edt_travel_form(id, ko, tokens, selected, undo_entry, true))
+    }
+    if !redo_entry.is_empty() {
+        out.push_str(edt_travel_form(id, ko, tokens, selected, redo_entry, false))
+    }
+    if undo_entry.is_empty() && redo_entry.is_empty() && (len > 0 || mlen > 0) {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "Nothing to undo or redo.", "실행 취소하거나 다시 실행할 내용이 없습니다.")))
+        out.push_str("</p>")
+    }
+    out.push_str("</div>")
+
+    if mlen > 0 {
+        out.push_str("<h3>")
+        out.push_str(web_h(web_t(ko, "Changes", "변경 내역")))
+        out.push_str("</h3>")
+        out.push_str(edt_entries_html(ko, hist))
+    }
+
+    out.push_str("<h3>")
+    out.push_str(web_h(web_t(ko, "Snapshot", "스냅샷")))
+    out.push_str("</h3><p class=\"muted\">")
+    out.push_str(web_h(web_t(ko, "Save a copy of a media file now so you can bring it back later.", "나중에 되돌릴 수 있도록 지금 미디어 파일의 복사본을 저장합니다.")))
+    out.push_str("</p>")
+    if medias.len() == 0 {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "Add media before saving a snapshot.", "스냅샷을 저장하려면 먼저 미디어를 추가하세요.")))
+        out.push_str("</p>")
+    } else {
+        out.push_str(web_form("snapshot", id, ko))
+        out.push_str(tokens)
+        out.push_str("<div class=\"stack\"><label for=\"edt-snap-media\">")
+        out.push_str(web_h(web_t(ko, "Media file", "미디어 파일")))
+        out.push_str("</label><select id=\"edt-snap-media\" name=\"media\" required>")
+        let j: u64 = 0
+        while j < medias.len() {
+            let m = medias[j]
+            let esc = web_h(m)
+            if m == selected {
+                out.push_str("<option value=\"${esc}\" selected>${esc}</option>")
+            } else {
+                out.push_str("<option value=\"${esc}\">${esc}</option>")
+            }
+            j += 1
+        }
+        out.push_str("</select><label for=\"edt-snap-label\">")
+        out.push_str(web_h(web_t(ko, "Snapshot label", "스냅샷 이름")))
+        out.push_str("</label><input id=\"edt-snap-label\" name=\"label\" type=\"text\" maxlength=\"200\" required placeholder=\"")
+        out.push_str(web_h(web_t(ko, "Before color grade", "색 보정 전")))
+        out.push_str("\"><button class=\"primary\" type=\"submit\">")
+        out.push_str(web_h(web_t(ko, "Save snapshot", "스냅샷 저장")))
+        out.push_str("</button></div></form>")
+    }
+
+    out.push_str("<h3>")
+    out.push_str(web_h(web_t(ko, "Saved versions", "저장된 버전")))
+    out.push_str("</h3>")
+    if len == 0 {
+        out.push_str("<p class=\"empty\">")
+        out.push_str(web_h(web_t(ko, "No saved versions yet. Save a snapshot to keep a version you can restore later.", "아직 저장된 버전이 없습니다. 스냅샷을 저장하면 나중에 복원할 수 있는 버전이 생깁니다.")))
+        out.push_str("</p>")
+    } else {
+        out.push_str("<ol class=\"edt-list\">")
+        let i: u64 = 0
+        while i < len {
+            let v = hist.versions[i].clone()
+            let is_current = if is_legacy {
+                (i + 1) == hist.cursor
+            } else {
+                v.id == edt_head_version(hist, v.media)
+            }
+            let later = is_legacy && (i + 1) > hist.cursor
+            out.push_str("<li class=\"edt-version\" data-current=\"")
+            if is_current {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+            out.push_str("\"><div class=\"spread row\"><strong>")
+            let label_txt = if v.label.trim().is_empty() {
+                web_t(ko, "Untitled snapshot", "이름 없는 스냅샷")
+            } else {
+                v.label.trim().clone()
+            }
+            out.push_str(web_h(label_txt))
+            out.push_str("</strong>")
+            if is_current {
+                out.push_str("<span class=\"pill\" data-tone=\"gold\">")
+                out.push_str(web_h(web_t(ko, "Recorded head", "기록된 기준 버전")))
+                out.push_str("</span>")
+            } else if later {
+                out.push_str("<span class=\"pill\">")
+                out.push_str(web_h(web_t(ko, "Redo available", "다시 실행 가능")))
+                out.push_str("</span>")
+            }
+            out.push_str("</div><div class=\"row muted\"><span class=\"pill\">")
+            out.push_str(web_h(v.id))
+            out.push_str("</span>")
+            if !v.media.trim().is_empty() {
+                out.push_str("<span>")
+                out.push_str(web_h(v.media))
+                out.push_str("</span>")
+            }
+            if !v.at.trim().is_empty() {
+                out.push_str("<span>")
+                out.push_str(web_h(v.at))
+                out.push_str("</span>")
+            }
+            if !v.revision.is_empty() {
+                out.push_str("<span class=\"pill\">")
+                out.push_str(web_h(web_t(ko, "Composition", "구성")))
+                out.push_str("</span>")
+            }
+            out.push_str("</div><div class=\"row\">")
+            let available = edt_snapshot_admissible(dir, v) && !edt_snapshot_missing(ws, v)
+            if available {
+                let snap_url = web_file(v.snapshot_path)
+                if !snap_url.is_empty() {
+                    out.push_str("<a class=\"button\" href=\"")
+                    out.push_str(web_h(snap_url))
+                    out.push_str("\" download=\"")
+                    out.push_str(web_h(v.media))
+                    out.push_str("\">")
+                    out.push_str(web_h(web_t(ko, "Download snapshot", "스냅샷 다운로드")))
+                    out.push_str("</a>")
+                }
+            }
+            if available && edt_version_input_ok(v.id) && edt_media_path_ok(ws, dir, v.media) {
+                let confirm_id = "edt-confirm-${i}"
+                out.push_str("<details class=\"edt-restore\"><summary>")
+                out.push_str(web_h(web_t(ko, "Restore this version…", "이 버전 복원…")))
+                out.push_str("</summary>")
+                out.push_str(web_form("restore", id, ko))
+                out.push_str("<div class=\"stack\">")
+                out.push_str(web_hidden("version", v.id))
+                out.push_str(tokens)
+                if !selected.is_empty() {
+                    out.push_str(web_hidden("media", selected))
+                }
+                out.push_str("<label class=\"row\" for=\"${confirm_id}\"><input id=\"${confirm_id}\" type=\"checkbox\" name=\"confirm\" value=\"restore\" required><span>")
+                out.push_str(web_h(web_t(ko, "I understand this replaces the current media files.", "현재 미디어 파일이 이 버전으로 바뀌는 것을 확인합니다.")))
+                out.push_str("</span></label><button class=\"danger\" type=\"submit\">")
+                out.push_str(web_h(web_t(ko, "Restore version", "버전 복원")))
+                out.push_str("</button></div></form></details>")
+            }
+            out.push_str("</div></li>")
+            i += 1
+        }
+        out.push_str("</ol>")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn edt_entries_html(ko: bool, hist: cutfac.core.HistoryDoc) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("<ol class=\"edt-list\">")
+    let i: u64 = 0
+    while i < hist.entries.len() {
+        let e = hist.entries[i].clone()
+        let applied = (i + 1) <= hist.cursor
+        let tip = if (i + 1) == hist.cursor { "true" } else { "false" }
+        let heading = if e.kind == "details" {
+            web_t(ko, "Details edited", "상세 편집됨")
+        } else if e.kind == "media" {
+            web_t(ko, "Media changed", "미디어 변경")
+        } else {
+            web_t(ko, "Change", "변경")
+        }
+        out.push_str("<li class=\"edt-version\" data-current=\"${tip}\"><div class=\"spread row\"><strong>")
+        out.push_str(web_h(heading))
+        out.push_str("</strong>")
+        if applied {
+            out.push_str("<span class=\"pill\" data-tone=\"ok\">")
+            out.push_str(web_h(web_t(ko, "Applied", "적용됨")))
+            out.push_str("</span>")
+        } else {
+            out.push_str("<span class=\"pill\">")
+            out.push_str(web_h(web_t(ko, "Undone", "취소됨")))
+            out.push_str("</span>")
+        }
+        out.push_str("</div>")
+        if e.kind == "details" {
+            let fields = edt_detail_fields(ko, e.before, e.after)
+            if !fields.is_empty() {
+                out.push_str("<div class=\"row muted\"><span>")
+                out.push_str(web_h(web_t(ko, "Fields", "필드")))
+                out.push_str(": ")
+                out.push_str(fields)
+                out.push_str("</span></div>")
+            }
+        } else if !e.media.trim().is_empty() {
+            out.push_str("<div class=\"row muted\"><span class=\"pill\">")
+            out.push_str(web_h(e.media))
+            out.push_str("</span>")
+            if !e.from.is_empty() || !e.to.is_empty() {
+                out.push_str("<span>")
+                out.push_str(web_h(e.from))
+                out.push_str(" → ")
+                out.push_str(web_h(e.to))
+                out.push_str("</span>")
+            }
+            out.push_str("</div>")
+        }
+        if !e.at.trim().is_empty() {
+            out.push_str("<div class=\"row muted\"><span>")
+            out.push_str(web_h(e.at))
+            out.push_str("</span></div>")
+        }
+        out.push_str("</li>")
+        i += 1
+    }
+    out.push_str("</ol>")
+    out.to_str() ?? ""
+}
+
+priv fn edt_detail_fields(ko: bool, before: cutfac.core.DetailValues, after: cutfac.core.DetailValues) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let n: u64 = 0
+    if before.title != after.title {
+        if n > 0 { out.push_str(", ") }
+        out.push_str(web_h(web_t(ko, "Title", "제목")))
+        n += 1
+    }
+    if before.status != after.status {
+        if n > 0 { out.push_str(", ") }
+        out.push_str(web_h(web_t(ko, "Status", "상태")))
+        n += 1
+    }
+    if before.hook != after.hook {
+        if n > 0 { out.push_str(", ") }
+        out.push_str(web_h(web_t(ko, "Hook", "훅")))
+        n += 1
+    }
+    if before.notes != after.notes {
+        if n > 0 { out.push_str(", ") }
+        out.push_str(web_h(web_t(ko, "Notes", "메모")))
+        n += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn edt_head_version(hist: cutfac.core.HistoryDoc, media: str) -> str {
+    match hist.heads.lookup(media) {
+        .Some(h) => h.version.clone(),
+        .None => ""
+    }
+}
+
+priv fn edt_version_input_ok(version: str) -> bool {
+    if version.is_empty() || version.len() > 256 {
+        return false
+    }
+    edt_single_line(version)
+}
+
+priv fn edt_snapshot_path_ok(dir: str, rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") {
+        return false
+    }
+    let prefix = "${dir}/history/"
+    if !rel.starts_with(prefix) {
+        return false
+    }
+    let rest = rel[prefix.len()..rel.len()].clone()
+    edt_media_name_ok(rest) && file_allowed(rel)
+}

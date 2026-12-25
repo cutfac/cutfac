@@ -1,0 +1,479 @@
+namespace cutfac.mcp
+
+priv fn wt_test_setup() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Test Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn wt_test_call(
+    ws: cutfac.core.Workspace,
+    name: str,
+    args: str,
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let session = McpSession.new("", true)
+    workspace_call(ws, name, args, mut session)
+}
+
+priv fn wt_test_ok(o: ToolCallOutcome) -> Option<str> {
+    match o {
+        .Ok { text } => .Some(text.clone())
+        _ => .None
+    }
+}
+
+priv fn wt_test_tool_error(o: ToolCallOutcome) -> Option<str> {
+    match o {
+        .ToolError { message } => .Some(message.clone())
+        _ => .None
+    }
+}
+
+priv fn wt_test_invalid(o: ToolCallOutcome) -> Option<str> {
+    match o {
+        .InvalidArgs { message } => .Some(message.clone())
+        _ => .None
+    }
+}
+
+priv fn wt_test_unknown(o: ToolCallOutcome) -> Option<str> {
+    match o {
+        .UnknownTool { name } => .Some(name.clone())
+        _ => .None
+    }
+}
+
+priv fn wt_test_has(names: Vec<str>, want: str) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == want {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+
+priv fn wt_test_count(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let it = c
+    loop (n: u64 = 0) {
+        match it.next_elem()? {
+            .Some(_) => continue(n + 1)
+            .None => break n
+        }
+    }
+}
+
+test "workspace_defs exposes nine workspace tools with schemas and annotations" {
+    let defs = workspace_defs()
+    assert defs.len() == 9
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < defs.len() {
+        names.push(defs[i].name.clone())
+        let c = std.json.Cursor.new(defs[i].input_schema_json)
+        assert c.kind()? == .Object
+        assert c.field("type")?.as_str()? == "object"
+        i += 1
+    }
+    for want in [
+        "workspace_overview", "learn", "list_formats", "get_format", "save_format",
+        "check_format", "get_skill", "update_brief", "send_feedback_to_cutfac",
+    ] {
+        assert wt_test_has(names.clone(), want.clone())
+    }
+    assert defs[0].readonly
+    assert defs[1].network && !defs[1].readonly
+    assert defs[2].readonly && defs[3].readonly
+    assert defs[4].overwrites && !defs[4].readonly
+    assert defs[5].readonly && defs[6].readonly
+    assert defs[7].overwrites && defs[7].idempotent
+    assert defs[8].network && !defs[8].readonly && !defs[8].overwrites && !defs[8].idempotent
+}
+
+test "workspace_overview reports agent-first state, notices, and config.agent.default" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = wt_test_setup()?
+            let _ = sync_skills(ws, false)?
+            let (id, _) = cutfac.core.create_item(ws, "Draft", "", "", "")?
+            let _ = cutfac.core.update_item(ws, id.clone(), .None, .Some("review"), .None, .None)?
+            ws.mkdir("learned/demo")?
+            std.sys.Fs.symlink("/outside", "/studio/learned/escape")?
+            ws.write_text("learned/demo/learned.yaml", "kind: page\ntitle: Demo Page\n")?
+            ws.write_text(
+                cutfac.core.ABOUT_FILE,
+                "# About\n\n## Demo Page\n<!-- learned:demo -->\n> Not read yet: test\n",
+            )?
+            ws.mkdir("formats/broken")?
+            ws.write_text("formats/broken/format.yaml", "title: [\n")?
+
+            let outcome = wt_overview_response(ws, cutfac.desktop.Plan {})
+            let .Some(text) = wt_test_ok(outcome) else { assert false; return }
+            let c = std.json.Cursor.new(text)
+            assert c.field("root")?.as_str()? == "/studio"
+            assert c.field("config")?.field("name")?.as_str()? == "Test Studio"
+            assert c.field("config")?.field("agent")?.field("default")?.as_str()? == "claude"
+            assert c.field("config")?.field("paths")?.field("items")?.as_str()? == "items"
+            assert c.field("items")?.field("review")?.as_u64()? == 1
+            assert c.field("brief")?.as_str()? == "/studio/brief.md"
+            assert c.field("about")?.as_str()? == "/studio/about.md"
+            assert c.field("openFeedback")?.as_u64()? == 0
+            assert c.field("awaitingDecision")?.as_u64()? == 0
+            assert c.opt_field("freeVersion")?.is_none()
+            let learned = c.field("learned")?
+            assert wt_test_count(learned)? == 1
+            let entry = learned.index(0)?
+            assert entry.field("id")?.as_str()? == "demo"
+            assert entry.field("kind")?.as_str()? == "page"
+            assert entry.field("title")?.as_str()? == "Demo Page"
+            assert entry.field("absDir")?.as_str()? == "/studio/learned/demo"
+            assert entry.field("unread")?.as_bool()?
+            let notices = c.field("notices")?
+            let all_notices: Vec<str> = []
+            while notices.next_elem()? is .Some(n) {
+                all_notices.push(n.as_str()?.clone())
+            }
+            assert all_notices.len() == 3
+            let brief_notice = all_notices[0]
+            assert brief_notice.contains("/studio/brief.md")
+            assert brief_notice.contains("update_brief")
+            let learn_notice = all_notices[1]
+            assert learn_notice.contains("/studio/about.md")
+            assert learn_notice.contains("no agent has read yet (demo)")
+            let format_notice = all_notices[2]
+            assert format_notice.contains("broken")
+            assert format_notice.contains("check_format")
+            assert format_notice.contains("formats/broken/format.yaml")
+        }
+    }
+}
+
+test "get_skill reports markdown and copy states and overview notices an edited copy" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = wt_test_setup()?
+            let _ = sync_skills(ws, false)?
+            ws.write_text(cutfac.core.BRIEF_FILE, "A brief\n")?
+
+            let missing_skill = wt_test_call(ws, "get_skill", "{}")
+            let .Some(text0) = wt_test_ok(missing_skill) else { assert false; return }
+            let c0 = std.json.Cursor.new(text0)
+            assert c0.field("markdown")?.as_str()? == SKILL_MARKDOWN
+            let copies0 = c0.field("copies")?
+            assert wt_test_count(copies0)? == 2
+            let p0 = copies0.index(0)?
+            assert p0.field("path")?.as_str()?.starts_with("/")
+            assert p0.field("state")?.as_str()? == "current"
+            let p1 = copies0.index(1)?
+            assert p1.field("state")?.as_str()? == "current"
+
+            ws.write_text(".claude/skills/cutfac/SKILL.md", "# Edited\n")?
+            let skill = wt_test_call(ws, "get_skill", "{}")
+            let .Some(text) = wt_test_ok(skill) else { assert false; return }
+            let c = std.json.Cursor.new(text)
+            assert c.field("markdown")?.as_str()? == SKILL_MARKDOWN
+            let copies = c.field("copies")?
+            assert copies.index(0)?.field("state")?.as_str()? == "current"
+            assert copies.index(1)?.field("state")?.as_str()? == "edited"
+
+            let ov = wt_overview_response(ws, cutfac.desktop.Plan {})
+            let .Some(ov_text) = wt_test_ok(ov) else { assert false; return }
+            let oc = std.json.Cursor.new(ov_text)
+            let notices = oc.field("notices")?
+            assert wt_test_count(notices)? == 1
+            let notice = notices.index(0)?.as_str()?
+            assert notice.contains("/studio/.claude/skills/cutfac/SKILL.md")
+            assert notice.contains("differs from the cutfac skill")
+            assert notice.contains("get_skill")
+            assert notice.contains("consent")
+        }
+    }
+}
+
+test "list_formats omits unreadable formats with notices and get_format returns README and checked paths" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = wt_test_setup()?
+            let _ = cutfac.core.save_format(
+                ws,
+                "reel",
+                "title: Reel\nsummary: Fast reel\ninputs:\n  - id: cut\n    title: Cut\n    choices:\n      - id: jump\n        title: Jump\nmetadata:\n  count: 4\n  active: false\n",
+                "# Reel\nRead me\n",
+                "",
+            )?
+            ws.mkdir("formats/broken")?
+            ws.write_text("formats/broken/format.yaml", "title: [\n")?
+
+            let listed = wt_test_call(ws, "list_formats", "{}")
+            let .Some(text) = wt_test_ok(listed) else { assert false; return }
+            let c = std.json.Cursor.new(text)
+            let formats = c.field("formats")?
+            assert wt_test_count(formats)? == 1
+            let f = formats.index(0)?
+            assert f.field("id")?.as_str()? == "reel"
+            assert f.field("title")?.as_str()? == "Reel"
+            assert f.field("summary")?.as_str()? == "Fast reel"
+            assert f.field("aspects")?.index(0)?.as_str()? == "9x16"
+            assert f.field("requireAudio")?.as_bool()?
+            let input = f.field("inputs")?.index(0)?
+            assert !input.field("required")?.as_bool()?
+            assert wt_test_count(input.field("choices")?.index(0)?.field("files")?)? == 0
+            assert f.field("metadata")?.field("count")?.as_u64()? == 4
+            let notices = c.field("notices")?
+            assert wt_test_count(notices)? == 1
+            let notice = notices.index(0)?.as_str()?
+            assert notice.contains("Format \"broken\" is left out of formats")
+            assert notice.contains("formats/broken/format.yaml")
+            assert notice.contains("check_format with id \"broken\"")
+
+            let got = wt_test_call(ws, "get_format", "{\"id\":\"reel\"}")
+            let .Some(gtext) = wt_test_ok(got) else { assert false; return }
+            let gc = std.json.Cursor.new(gtext)
+            assert gc.field("id")?.as_str()? == "reel"
+            assert gc.field("dir")?.as_str()? == "formats/reel"
+            assert gc.field("absDir")?.as_str()? == "/studio/formats/reel"
+            let doc = gc.field("doc")?
+            assert doc.field("title")?.as_str()? == "Reel"
+            assert doc.field("summary")?.as_str()? == "Fast reel"
+            assert !doc.field("metadata")?.field("active")?.as_bool()?
+            assert doc.field("inputs")?.index(0)?.field("choices")?.index(0)?.field("id")?.as_str()? == "jump"
+            assert gc.field("readme")?.as_str()? == "# Reel\nRead me\n"
+
+            assert wt_test_tool_error(wt_test_call(ws, "get_format", "{\"id\":\"broken\"}")).is_some()
+            let .Some(broken) = wt_test_ok(wt_test_call(ws, "check_format", "{\"id\":\"broken\"}")) else { assert false; return }
+            let broken_check = std.json.Cursor.new(broken)
+            assert !broken_check.field("ready")?.as_bool()?
+            assert broken_check.field("problems")?.index(0)?.field("subject")?.as_str()? == "format.yaml"
+            let missing = wt_test_call(ws, "get_format", "{\"id\":\"nope\"}")
+            assert wt_test_tool_error(missing).is_some()
+            let blank = wt_test_call(ws, "get_format", "{\"id\":\"  \"}")
+            assert wt_test_invalid(blank).is_some()
+            let null_id = wt_test_call(ws, "get_format", "{\"id\":null}")
+            assert wt_test_invalid(null_id).is_some()
+        }
+    }
+}
+
+test "save_format validates structured fields, derives ids, and rejects bad input before writing" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = wt_test_setup()?
+            let body = "{\"id\":\"art\",\"title\":\"Art motion\",\"summary\":\"Still art\",\"aspects\":[\"9x16\"],\"duration\":{\"min\":5,\"max\":10},\"fps\":30,\"requireAudio\":false,\"hookRules\":[\"Hook\"],\"structure\":[\"Beat\"],\"render\":\"echo hi\",\"checklist\":[\"Check\"],\"source\":{\"url\":\"https://example.com/art\",\"author\":\"Ex\",\"license\":\"MIT\"},\"skills\":[{\"name\":\"art-motion\"}],\"requires\":[\"sh\"],\"inputs\":[{\"id\":\"style\",\"title\":\"Style\",\"default\":\"neon\",\"choices\":[{\"id\":\"neon\",\"title\":\"Neon\",\"files\":[\"styles/neon.md\"]}]}],\"metadata\":{\"model\":\"m1\"}}"
+            let saved = wt_test_call(ws, "save_format", body)
+            let .Some(text) = wt_test_ok(saved) else { assert false; return }
+            let c = std.json.Cursor.new(text)
+            assert c.field("id")?.as_str()? == "art"
+            assert c.field("absDir")?.as_str()? == "/studio/formats/art"
+            let yaml = ws.read_text("formats/art/format.yaml")?
+            assert yaml.contains("title: \"Art motion\"")
+            assert yaml.contains("summary: \"Still art\"")
+            assert yaml.contains("hookRules:")
+            assert yaml.contains("art-motion")
+            assert yaml.contains("styles/neon.md")
+            assert yaml.contains("model")
+            assert yaml.contains("m1")
+
+            let derived = wt_test_call(ws, "save_format", "{\"title\":\"Hook Reel\",\"summary\":\"Fast hook\"}")
+            let .Some(dtext) = wt_test_ok(derived) else { assert false; return }
+            let dc = std.json.Cursor.new(dtext)
+            assert dc.field("id")?.as_str()? == "hook-reel"
+
+            let bad_blank = wt_test_call(ws, "save_format", "{\"id\":\"   \",\"title\":\"Blank\"}")
+            assert wt_test_invalid(bad_blank).is_some()
+            assert !(ws.exists("formats/blank") ?? false)
+            let bad_dup = wt_test_call(ws, "save_format", "{\"title\":\"A\",\"title\":\"B\"}")
+            let dup_msg = wt_test_invalid(bad_dup)
+            assert dup_msg.is_some() && dup_msg.unwrap_or("").contains("duplicate")
+            assert wt_test_invalid(wt_test_call(ws, "save_format", "{\"title\":null}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "save_format", "{\"title\":\"Bad\",\"aspects\":[\"2x2\"]}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "save_format", "{\"title\":\"Bad\",\"bogus\":1}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "save_format", "{\"title\":\"Bad\",\"fps\":\"30\"}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "save_format", "{\"title\":\"Bad\",\"duration\":{\"min\":1}}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "save_format", "{\"title\":\"Bad\",\"skills\":[{\"source\":\"x\"}]}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "save_format", "{\"title\":\"Bad\",\"inputs\":[{\"id\":\"x\",\"title\":\"X\",\"choices\":[{\"id\":\"c\"}]}]}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "save_format", "{\"title\":\"Bad\",\"metadata\":[]}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "save_format", "{\"summary\":\"No title\"}")).is_some()
+            let secret = wt_test_call(ws, "save_format", "{\"title\":\"Secret\",\"source\":{\"url\":\"https://user:pass@example.com/x\"}}")
+            assert wt_test_tool_error(secret).is_some()
+            assert !(ws.exists("formats/secret") ?? false)
+            assert !(ws.exists("formats/bad") ?? false)
+        }
+    }
+}
+
+test "check_format reports skills, missing files, programs, and is ready only when all pass" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/fake/bin")
+            std.sys.Fs.make_dir_all("/fake/bin")?
+            std.sys.write_text("/fake/bin/tool", "#!/bin/sh\nexit 1\n")?
+            let ws = wt_test_setup()?
+            let yaml = "title: Art motion\nsummary: Still artwork\nskills:\n  - name: art-motion\n    source: https://github.com/example/art-motion\nrequires: [surely-not-on-path-cutfac]\ninputs:\n  - id: style\n    title: Style\n    choices:\n      - id: neon\n        title: Neon\n        preview: previews/neon.png\n        files: [styles/neon.md]\n"
+            let _ = cutfac.core.save_format(ws, "art", yaml, "# Art\n", "")?
+            ws.mkdir("formats/art/template")?
+
+            let checked = wt_test_call(ws, "check_format", "{\"id\":\"art\"}")
+            let .Some(text) = wt_test_ok(checked) else { assert false; return }
+            let c = std.json.Cursor.new(text)
+            assert !c.field("ready")?.as_bool()?
+            let problems = c.field("problems")?
+            let kinds: Vec<str> = []
+            let subjects: Vec<str> = []
+            while problems.next_elem()? is .Some(p) {
+                kinds.push(p.field("kind")?.as_str()?.clone())
+                subjects.push(p.field("subject")?.as_str()?.clone())
+            }
+            assert kinds.contains("skill")
+            assert subjects.contains("art-motion")
+            assert kinds.contains("program")
+            assert subjects.contains("surely-not-on-path-cutfac")
+            assert kinds.contains("file")
+            assert subjects.contains("previews/neon.png")
+            assert subjects.contains("styles/neon.md")
+
+            ws.mkdir(".agents/skills/art-motion")?
+            ws.write_text(".agents/skills/art-motion/SKILL.md", "---\nname: art-motion\n---\n")?
+            ws.mkdir("formats/art/previews")?
+            ws.write_text("formats/art/previews/neon.png", "png")?
+            ws.mkdir("formats/art/styles")?
+            ws.write_text("formats/art/styles/neon.md", "grid")?
+            let yaml2 = "title: Art motion\nskills:\n  - name: art-motion\nrequires: [tool]\ninputs:\n  - id: style\n    title: Style\n    choices:\n      - id: neon\n        title: Neon\n        preview: previews/neon.png\n        files: [styles/neon.md]\n"
+            let _ = cutfac.core.save_format(ws, "art", yaml2, "", "")?
+            let ready_res = wt_test_call(ws, "check_format", "{\"id\":\"art\"}")
+            let .Some(rtext) = wt_test_ok(ready_res) else { assert false; return }
+            let rc = std.json.Cursor.new(rtext)
+            assert rc.field("ready")?.as_bool()?
+            assert wt_test_count(rc.field("problems")?)? == 0
+            assert rc.field("skills")?.field("art-motion")?.as_str()? == "/studio/.agents/skills/art-motion/SKILL.md"
+            assert rc.field("programs")?.field("tool")?.field("path")?.as_str()? == "/fake/bin/tool"
+
+            let bad_yaml = "title: Bad program\nsummary: Bad\nrequires: [\"uv run deliver.py\"]\n"
+            let _ = cutfac.core.save_format(ws, "badprog", bad_yaml, "", "")?
+            let bad = wt_test_call(ws, "check_format", "{\"id\":\"badprog\"}")
+            let .Some(btext) = wt_test_ok(bad) else { assert false; return }
+            let bc = std.json.Cursor.new(btext)
+            assert !bc.field("ready")?.as_bool()?
+            assert btext.contains("is not a program name")
+        }
+    }
+}
+
+test "update_brief patches only named fields and rejects invalid or null input before writing" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = wt_test_setup()?
+            let first = wt_test_call(ws, "update_brief", "{\"purpose\":\"promote\",\"platforms\":[\"tiktok\"],\"body\":\"Videos for my app.\"}")
+            let .Some(text) = wt_test_ok(first) else { assert false; return }
+            let c = std.json.Cursor.new(text)
+            assert c.field("path")?.as_str()? == "/studio/brief.md"
+            assert c.field("purpose")?.as_str()? == "promote"
+            assert c.field("platforms")?.index(0)?.as_str()? == "tiktok"
+            assert c.field("body")?.as_str()? == "Videos for my app."
+            let file1 = ws.read_text(cutfac.core.BRIEF_FILE)?
+            assert file1.contains("purpose: promote")
+            assert file1.contains("- tiktok")
+            assert file1.contains("Videos for my app.")
+
+            let second = wt_test_call(ws, "update_brief", "{\"platforms\":[\"tiktok\",\"reels\"]}")
+            let .Some(text2) = wt_test_ok(second) else { assert false; return }
+            let c2 = std.json.Cursor.new(text2)
+            assert c2.field("purpose")?.as_str()? == "promote"
+            assert wt_test_count(c2.field("platforms")?)? == 2
+            assert c2.field("body")?.as_str()? == "Videos for my app."
+            let before_bad = ws.read_text(cutfac.core.BRIEF_FILE)?
+
+            assert wt_test_invalid(wt_test_call(ws, "update_brief", "{\"purpose\":\"fame\"}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "update_brief", "{\"platforms\":[\"myspace\"]}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "update_brief", "{\"purpose\":null}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "update_brief", "{\"body\":7}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "update_brief", "{\"body\":\"A\",\"body\":\"B\"}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "update_brief", "{\"unknown\":\"x\"}")).is_some()
+            assert ws.read_text(cutfac.core.BRIEF_FILE)? == before_bad
+        }
+    }
+}
+
+test "learn validates input, reads a workspace source through core, and refuses external paths" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = wt_test_setup()?
+            ws.mkdir("notes")?
+            ws.write_text("notes/guide.md", "# My Guide\n\nA tiny guide for testing.\n")?
+            let res = wt_test_call(ws, "learn", "{\"source\":\"notes/guide.md\"}")
+            let .Some(text) = wt_test_ok(res) else { assert false; return }
+            let c = std.json.Cursor.new(text)
+            assert c.field("id")?.as_str()? == "my-guide"
+            assert c.field("absDir")?.as_str()? == "/studio/learned/my-guide"
+            assert c.field("about")?.as_str()? == "/studio/about.md"
+            assert c.opt_field("preprocess")?.is_none()
+            let doc = c.field("doc")?
+            assert doc.field("kind")?.as_str()? == "file"
+            assert doc.field("title")?.as_str()? == "My Guide"
+            assert doc.field("description")?.as_str()? == "A tiny guide for testing."
+            assert doc.field("source")?.field("path")?.as_str()? == "notes/guide.md"
+            assert wt_test_count(c.field("warnings")?)? == 0
+            let about = ws.read_text(cutfac.core.ABOUT_FILE)?
+            assert about.contains("<!-- learned:my-guide -->")
+            assert about.contains("> Not read yet")
+
+            assert wt_test_invalid(wt_test_call(ws, "learn", "{\"source\":7}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "learn", "{\"source\":\"  \"}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "learn", "{\"source\":null}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "learn", "{\"source\":\"a\",\"source\":\"b\"}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "learn", "{\"source\":\"notes/guide.md\",\"extra\":1}")).is_some()
+            let external = wt_test_call(ws, "learn", "{\"source\":\"/outside/notes.md\"}")
+            let ext_msg = wt_test_tool_error(external)
+            assert ext_msg.is_some() && ext_msg.unwrap_or("").contains("External local paths")
+
+            // A custom learned path from cutfac.yaml is honored instead of a hardcoded folder.
+            ws.write_text(
+                "cutfac.yaml",
+                "name: Test Studio\npaths:\n  formats: formats\n  items: items\n  learned: library\nagent:\n  default: claude\n",
+            )?
+            let ws2 = cutfac.core.open_workspace("/studio")?
+            ws.write_text("notes/two.md", "# Second Note\n\nAnother note.\n")?
+            let custom = wt_test_call(ws2, "learn", "{\"source\":\"notes/two.md\"}")
+            let .Some(custom_text) = wt_test_ok(custom) else { assert false; return }
+            let cc = std.json.Cursor.new(custom_text)
+            assert cc.field("absDir")?.as_str()? == "/studio/library/second-note"
+            assert ws2.exists("library/second-note/learned.yaml")?
+        }
+    }
+}
+
+test "send_feedback_to_cutfac rejects bad or null input before any send" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = wt_test_setup()?
+            assert wt_test_invalid(wt_test_call(ws, "send_feedback_to_cutfac", "{}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "send_feedback_to_cutfac", "{\"message\":7}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "send_feedback_to_cutfac", "{\"message\":\"hi\",\"email\":7}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "send_feedback_to_cutfac", "{\"message\":\"hi\",\"email\":null}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "send_feedback_to_cutfac", "{\"message\":\"hi\",\"logs\":\"yes\"}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "send_feedback_to_cutfac", "{\"message\":\"hi\",\"logs\":null}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "send_feedback_to_cutfac", "{\"message\":\"hi\",\"extra\":1}")).is_some()
+            let dup = wt_test_invalid(wt_test_call(ws, "send_feedback_to_cutfac", "{\"message\":\"hi\",\"message\":\"bye\"}"))
+            assert dup.is_some() && dup.unwrap_or("").contains("duplicate")
+            let empty = wt_test_tool_error(wt_test_call(ws, "send_feedback_to_cutfac", "{\"message\":\"   \"}"))
+            assert empty.is_some() && empty.unwrap_or("") == "The feedback is empty."
+            let long_msg = "x".repeat(5001)
+            let too_long = wt_test_tool_error(wt_test_call(ws, "send_feedback_to_cutfac", "{\"message\":\"$long_msg\"}"))
+            assert too_long.is_some() && too_long.unwrap_or("").contains("at most 5000 characters")
+        }
+    }
+}
+
+test "workspace_call returns UnknownTool for other domains and InvalidArgs for non-object arguments" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = wt_test_setup()?
+            let unknown = wt_test_call(ws, "list_items", "{}")
+            assert wt_test_unknown(unknown).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "workspace_overview", "[]")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "workspace_overview", "{bad")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "workspace_overview", "{\"extra\":1}")).is_some()
+            assert wt_test_invalid(wt_test_call(ws, "workspace_overview", "{\"a\":1,\"a\":2}")).is_some()
+        }
+    }
+}

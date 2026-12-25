@@ -1,0 +1,134 @@
+namespace cutfac.core
+
+priv fn ve_contiguous(left: VePiece, right: VePiece) -> bool {
+    left.shot == right.shot && left.last == right.first
+}
+
+priv fn ve_endpoint(a: VeAlignment, piece: VePiece, doc: VeDoc, indices: Vec<u64>, last: bool) -> Option<VePiece> {
+    if a.shots[piece.shot].doc == doc { return .Some(piece) }
+    if indices.is_empty() { return .None }
+    let index = if last { indices[indices.len() - 1] } else { indices[0] }
+    .Some(a.pieces[index])
+}
+
+priv fn ve_join_in(
+    a: VeAlignment, left: VePiece, right: VePiece, doc: VeDoc, before: Vec<u64>, after: Vec<u64>,
+) -> Option<bool> {
+    let .Some(l) = ve_endpoint(a, left, doc, before, true) else { return .None }
+    let .Some(r) = ve_endpoint(a, right, doc, after, false) else { return .None }
+    .Some(ve_contiguous(l, r))
+}
+
+// A comparison boundary is not necessarily an edit. Take a new cut (or
+// removal of one) only when its point is selected and the current cut agrees
+// with the base. Otherwise keep current structure and its source clock.
+priv fn ve_join(mut ctx: VeContext, a: VeAlignment, left: VeSelected, right: VeSelected) -> bool {
+    let l = a.pieces[left.index]
+    let r = a.pieces[right.index]
+    if l.unit == r.unit { return ve_contiguous(l, r) }
+    let before = a.units[l.unit]
+    let after = a.units[r.unit]
+    let b = ve_join_in(a, l, r, .Base, before.base, after.base)
+    let c = ve_join_in(a, l, r, .Mine, before.mine, after.mine)
+    let v = ve_join_in(a, l, r, .Theirs, before.theirs, after.theirs)
+    if v.is_none() { return c ?? b ?? false }
+    if c.is_none() && b.is_none() { return v ?? false }
+    if v != b && c == b {
+        if ve_point(ve_current_end(a, left), ctx.range) {
+            ctx.taken += 1
+            return v ?? false
+        }
+        ctx.outside += 1
+    }
+    c ?? false
+}
+
+priv fn ve_match_source(a: VeAlignment, p: VePiece, doc: VeDoc, indices: Vec<u64>) -> Option<VePiece> {
+    if a.shots[p.shot].doc == doc { return .Some(p) }
+    let found: Option<VePiece> = .None
+    for index in indices {
+        if ve_same_span(p, a.pieces[index]) {
+            if found.is_some() { return .None }
+            found = .Some(a.pieces[index])
+        }
+    }
+    found
+}
+
+priv fn ve_start_id(a: VeAlignment, source: Option<VePiece>) -> str {
+    if source is .Some(p) && p.first == 0 { return a.shots[p.shot].id.clone() }
+    ""
+}
+
+priv struct VeBundle {
+    scene: std.json.Value
+    current: str = ""
+    variant: str = ""
+    id: str = ""
+}
+
+priv fn ve_bundle(
+    a: VeAlignment, first: VeSelected, last: VeSelected, range: VariantMergeRange,
+) -> VeBundle fails { CompositionError } {
+    let p = a.pieces[first.index]
+    let shot = a.shots[p.shot]
+    let unit = a.units[p.unit]
+    let scene = if first.detail.is_null() {
+        ve_slice(shot.raw, p.first, a.pieces[last.index].last, shot.id)?
+    } else { first.detail.clone() }
+    let base = ve_start_id(a, ve_match_source(a, p, .Base, unit.base))
+    let mine = ve_match_source(a, p, .Mine, unit.mine)
+    let current = ve_start_id(a, mine)
+    let other = ve_match_source(a, p, .Theirs, unit.theirs)
+    let variant = ve_start_id(a, other)
+    let at = match mine { .Some(piece) => piece.from, .None => first.point }
+    if !variant.is_empty() && variant != base && current == base && ve_point(at, range) {
+        return VeBundle { scene, variant }
+    }
+    if !unit.ambiguous && current.is_empty() && shot.doc == .Theirs && p.first == 0 {
+        return VeBundle { scene, variant: shot.id.clone() }
+    }
+    VeBundle { scene, current }
+}
+
+priv fn ve_assemble(
+    mut ctx: VeContext, a: VeAlignment, ordered: Vec<VeSelected>,
+) -> Vec<std.json.Value> fails { CompositionError } {
+    let bundles: Vec<VeBundle> = []
+    let first: u64 = 0
+    for i in 0..ordered.len() {
+        if i + 1 < ordered.len() {
+            let l = ordered[i]
+            let r = ordered[i + 1]
+            if ve_join(mut ctx, a, l, r) && l.detail.is_null() && r.detail.is_null() &&
+                ve_contiguous(a.pieces[l.index], a.pieces[r.index]) {
+                continue
+            }
+        }
+        bundles.push(ve_bundle(a, ordered[first], ordered[i], ctx.range)?)
+        first = i + 1
+    }
+    // Reserve surviving current ids before any new take id. Fresh names
+    // avoid all three documents' clip references as well as their scene ids.
+    let used: Vec<str> = []
+    let claimed: Vec<str> = []
+    for shot in a.shots {
+        used.push(shot.id.clone())
+        used.push(shot.clip.id.clone())
+    }
+    for current in [true, false] {
+        for i in 0..bundles.len() {
+            let id = if current { bundles[i].current.clone() } else { bundles[i].variant.clone() }
+            if bundles[i].id.is_empty() && !id.is_empty() && !claimed.contains(id) {
+                claimed.push(id.clone())
+                bundles[i].id = id
+            }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for bundle in move bundles {
+        let id = if bundle.id.is_empty() { tl_next_scene_id(mut used, bundle.scene) } else { bundle.id }
+        out.push(tl_dom_set_str(bundle.scene, "id", id))
+    }
+    out
+}

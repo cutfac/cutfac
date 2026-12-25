@@ -1,0 +1,62 @@
+namespace cutfac.desktop
+
+test "service claims launch once even at zero and keeps independent four-hour and daily clocks" {
+    let schedule = ServiceSchedule {}
+    let hour = 3_600_000_000_000u64
+    assert service_due(mut schedule, 0) == (true, true)
+    assert service_due(mut schedule, 0) == (false, false)
+    assert service_due(mut schedule, 4 * hour - 1) == (false, false)
+    assert service_due(mut schedule, 4 * hour) == (false, true)
+    assert service_due(mut schedule, 24 * hour - 1) == (false, true)
+    assert service_due(mut schedule, 24 * hour) == (true, false)
+}
+
+test "service coalesces missed checks after suspension without replay or clock rollback" {
+    let schedule = ServiceSchedule {}
+    let hour = 3_600_000_000_000u64
+    let wake = 97 * hour
+    assert service_due(mut schedule, 7) == (true, true)
+    assert service_due(mut schedule, wake) == (true, true)
+    assert service_due(mut schedule, wake - 1) == (false, false)
+    assert service_due(mut schedule, wake + 1) == (false, false)
+    assert service_due(mut schedule, wake + 4 * hour) == (false, true)
+    assert service_due(mut schedule, wake + 24 * hour) == (true, true)
+}
+
+test "source service routes disabled updates and license outcomes without echoing input" {
+    provide { std.sys.Host, DesktopWorker } {
+        assert !is_release()
+        let update = UpdateState {}
+        let check = DesktopRequest.CheckUpdates
+        let result = perform_desktop_job(17, move check, mut update) ?? DesktopReply {}
+        assert result.id == 17 && result.kind == "update" && result.status == "disabled"
+        assert result.update.status == "disabled" && update.status == "disabled"
+        let activate = DesktopRequest.SetLicense("synthetic-fixture")
+        let license = perform_desktop_job(18, move activate, mut update) ?? DesktopReply {}
+        assert license.id == 18 && license.kind == "license" && license.status == "unavailable"
+        assert license.text.is_empty() && license.update.version.is_empty()
+        let malformed = DesktopRequest.SetLicense("invalid input")
+        let denied = perform_desktop_job(19, move malformed, mut update) ?? DesktopReply {}
+        assert denied.status == "invalid" && denied.text.is_empty()
+        let refresh = DesktopRequest.RefreshLicense
+        let automatic = perform_desktop_job(0, move refresh, mut update) ?? DesktopReply {}
+        assert automatic.id == 0 && automatic.kind == "license" && automatic.status == "unavailable"
+        let deactivate = DesktopRequest.DeactivateLicense
+        let removed = perform_desktop_job(20, move deactivate, mut update) ?? DesktopReply {}
+        assert removed.id == 20 && removed.kind == "license" && removed.status == "unavailable"
+        let renew = DesktopRequest.Renewal("ko")
+        let checkout = perform_desktop_job(21, move renew, mut update) ?? DesktopReply {}
+        assert checkout.id == 21 && checkout.kind == "renewal" && checkout.text.is_empty()
+    }
+}
+
+test "service fire-and-forget events consume no reply slots" {
+    provide { std.sys.Host, DesktopWorker } {
+        assert !is_release()
+        let update = UpdateState {}
+        let event = DesktopRequest.Usage { event: "take_kept", first: false, second: false, versions: 1 }
+        assert perform_desktop_job(1, move event, mut update).is_none()
+        let log = DesktopRequest.Log { process: "app", operation: "render.run", elapsed_ms: 1, failed: false }
+        assert perform_desktop_job(2, move log, mut update).is_none()
+    }
+}

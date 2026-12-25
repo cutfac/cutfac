@@ -1,0 +1,4 @@
+namespace cutfac.core
+
+/// Most versions one request can hold for the user to compare.
+pub const MAX_VARIANTS: u64 = 4

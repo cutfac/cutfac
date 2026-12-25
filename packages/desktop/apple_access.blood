@@ -1,0 +1,189 @@
+namespace cutfac.desktop
+
+priv fn apple_string(s: std.ffi.CStr) -> AppleRef needs { Apple } {
+    Apple.string(Apple.strings(), s)
+}
+
+priv fn apple_has_info(key: std.ffi.CStr) -> bool needs { Apple } {
+    let .Some(value) = Apple.info(Apple.bundle(Apple.bundles()), apple_string(key)) else { return false }
+    Apple.length(value) > 0
+}
+
+priv fn apple_status(kind: str, code: i64) -> str {
+    if kind == "notifications" {
+        return match code {
+            0 => "undetermined"
+            1 => "denied"
+            2 | 3 | 4 => "authorized"
+            _ => "unavailable"
+        }
+    }
+    match code {
+        0 => "undetermined"
+        1 => if kind == "speech" { "denied" } else { "restricted" }
+        2 => if kind == "speech" { "restricted" } else { "denied" }
+        3 => "authorized"
+        _ => "unavailable"
+    }
+}
+
+// UNUserNotificationCenter reports settings asynchronously. Keep a snapshot
+// (atomic retained association) rather than blocking AppKit on a semaphore.
+priv fn apple_notices() -> str needs { Apple, objc.BlockRuntime } {
+    if !apple_has_info(c"CFBundleIdentifier") { return "unavailable" }
+    let center = Apple.center(Apple.centers())
+    let key = Apple.sel_register(c"cutfacNoticeSettings")
+    let last = Apple.sel_register(c"cutfacNoticeRefresh")
+    let now = (Apple.now(6) / 1000000).to_i64()
+    let stamp = match Apple.get(center, last) {
+        .Some(value) => Apple.integer(value)
+        .None => 0
+    }
+    if stamp == 0 || now - stamp >= 1000 {
+        Apple.set(center, last, Apple.number(Apple.numbers(), now), 1)
+        let callback = Apple.object_block() { settings =>
+            Apple.set(Apple.center(Apple.centers()), Apple.sel_register(c"cutfacNoticeSettings"), settings, 769)
+        }
+        defer objc.block_release(move callback)
+        Apple.settings(center, callback)
+    }
+    let .Some(settings) = Apple.get(center, key) else { return "unavailable" }
+    apple_status("notifications", Apple.status(settings))
+}
+
+priv fn apple_notice_finished() needs { Apple } {
+    let center = Apple.center(Apple.centers())
+    Apple.clear(center, Apple.sel_register(c"cutfacNoticeRequest"), 0, 769)
+}
+
+// Only a fresh, pre-request denial may send the user to Settings. Finishing
+// the first system prompt (including a refusal) merely releases the latch.
+priv fn apple_notice_action(status: i64) needs { Apple, objc.BlockRuntime } {
+    match apple_status("notifications", status) {
+        "undetermined" => {
+            let callback = Apple.notice_block() { _, _ => apple_notice_finished() }
+            defer objc.block_release(move callback)
+            Apple.ask_notices(Apple.center(Apple.centers()), 7, callback)
+        }
+        "denied" => {
+            apple_notice_finished()
+            apple_settings("notifications")
+        }
+        _ => apple_notice_finished()
+    }
+}
+
+priv fn apple_notice_reply(settings: AppleRef) needs { Apple, objc.BlockRuntime } {
+    Apple.set(Apple.center(Apple.centers()), Apple.sel_register(c"cutfacNoticeSettings"), settings, 769)
+    let status = Apple.status(settings)
+    let action = Apple.operation() { apple_notice_action(status) }
+    defer objc.block_release(move action)
+    Apple.post(Apple.main_queue(Apple.queues()), action)
+}
+
+// Distinct from the read-only polling callback. An empty or stale cache
+// must never decide whether this click should request access or open Settings.
+priv fn apple_request_notices() -> bool needs { Apple, objc.BlockRuntime } {
+    if !apple_has_info(c"CFBundleIdentifier") { return false }
+    let center = Apple.center(Apple.centers())
+    if Apple.get(center, Apple.sel_register(c"cutfacNoticeSettings")) is .Some(settings) {
+        if apple_status("notifications", Apple.status(settings)) == "authorized" { return true }
+    }
+    let pending = Apple.sel_register(c"cutfacNoticeRequest")
+    if Apple.get(center, pending).is_some() { return false }
+    Apple.set(center, pending, Apple.boolean(Apple.numbers(), true), 769)
+    let callback = Apple.object_block() { settings => apple_notice_reply(settings) }
+    defer objc.block_release(move callback)
+    Apple.settings(center, callback)
+    false
+}
+
+pub fn permission_status(kind: str) -> str needs { AppleKit } {
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    match kind {
+        "screen" => if Apple.screen() { "authorized" } else { "denied" }
+        "accessibility" => if Apple.trusted() { "authorized" } else { "denied" }
+        "microphone" => {
+            if !apple_has_info(c"NSMicrophoneUsageDescription") { return "unavailable" }
+            apple_status(kind, Apple.audio_status(Apple.devices(), apple_string(c"soun")))
+        }
+        "speech" => {
+            if !apple_has_info(c"NSSpeechRecognitionUsageDescription") { return "unavailable" }
+            apple_status(kind, Apple.status(Apple.recognizers()))
+        }
+        "notifications" => apple_notices()
+        _ => "unavailable"
+    }
+}
+
+pub fn permission_granted(kind: str) -> bool needs { AppleKit } {
+    permission_status(kind) == "authorized"
+}
+
+priv fn apple_settings(kind: str) needs { Apple } {
+    // Blood's supported macOS versions (15+) all use System Settings.
+    let address = match kind {
+        "screen" => c"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
+        "accessibility" => c"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+        "microphone" => c"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
+        "speech" => c"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_SpeechRecognition"
+        "notifications" => c"x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        _ => return
+    }
+    let url = Apple.make_url(Apple.urls(), apple_string(address))
+    let _ = Apple.open(Apple.workspace(Apple.workspaces()), url)
+}
+
+priv fn apple_watch(screen: bool) needs { Apple, objc.BlockRuntime } {
+    let key = Apple.sel_register(c"cutfacAccessWatch")
+    if Apple.get(Apple.timers(), key) is .Some(previous) { Apple.invalidate(previous) }
+    let start = Apple.now(6)
+    let callback = Apple.object_block() { timer =>
+        let granted = if screen { Apple.screen() } else { Apple.trusted() }
+        if granted || Apple.now(6).saturating_sub(start) >= 600000000000 {
+            Apple.invalidate(timer)
+            Apple.clear(Apple.timers(), Apple.sel_register(c"cutfacAccessWatch"), 0, 1)
+            if granted { apple_focus() }
+        }
+    }
+    defer objc.block_release(move callback)
+    Apple.set(Apple.timers(), key, Apple.schedule(Apple.timers(), 1.0, true, callback), 1)
+}
+
+// Requests are UI actions only. False includes pending: check status again on
+// tick/focus, never infer denial or start a second prompt from a false result.
+pub fn request_permission(kind: str) -> bool needs { AppleKit } {
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    if kind == "notifications" { return apple_request_notices() }
+    let state = permission_status(kind)
+    if state == "authorized" { return true }
+    if state == "unavailable" { return false }
+    if kind == "screen" || kind == "accessibility" {
+        if kind == "screen" {
+            let _ = Apple.ask_screen()
+        } else {
+            // The symbol is the address of a CFStringRef, not the string.
+            let raw = 0u64
+            let _ = Apple.load(mut raw, Apple.prompt_key(), 8)
+            let yes = Apple.boolean(Apple.numbers(), true)
+            let options = Apple.dictionary(Apple.dictionaries(), yes, AppleRef { raw })
+            let _ = Apple.ask_access(options)
+        }
+        if permission_granted(kind) { return true }
+        apple_watch(kind == "screen")
+        apple_settings(kind)
+    } else if state != "undetermined" {
+        apple_settings(kind)
+    } else if kind == "microphone" {
+        let callback = Apple.audio_block() { _ => () }
+        defer objc.block_release(move callback)
+        Apple.ask_audio(Apple.devices(), apple_string(c"soun"), callback)
+    } else if kind == "speech" {
+        let callback = Apple.speech_block() { _ => () }
+        defer objc.block_release(move callback)
+        Apple.ask_speech(Apple.recognizers(), callback)
+    }
+    false
+}

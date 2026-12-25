@@ -1,5 +1,36 @@
 # Templates
 
+## Snapshot (009339e7d4)
+
+Blood `0.0.22` port in progress, not parity with the pre-port contract below. For install, build,
+and run, see [Quick start](../README.md#quick-start); use a fresh copy or disposable workspace until proven.
+
+- `formats/<id>/format.yaml` is read for `title` (default: folder id) and `description` (default:
+  empty); `description` is the prototype field, not the pre-port `summary`.
+- `cutfac formats [--workspace DIR]` lists formats; `cutfac studio [--workspace DIR]` opens the
+  native GPU studio (its Formats tab lists formats and learned sources, with no import flow);
+  `cutfac mcp [--workspace DIR]` exposes `list_formats`, `get_format`, and `check_format` over
+  stdio (`save_format` is absent); `cutfac serve [--workspace DIR]` is a local HTTP API, not a board.
+- `get_format` returns `id`, `title`, `description`, `abs_dir`, `has_readme`, `has_template`, and
+  `previews`; `has_template` accepts `template`, `template.yaml`, `composition.json`, or `src`.
+- `check_format` returns `id`, `ready`, and `issues` and checks exactly four conditions:
+  `formats/<id>/format.yaml` exists (`"format.yaml is missing"`); trimmed `description` is
+  non-empty (`"format description is empty"`); `README.md` or `readme.md` exists
+  (`"README.md is missing"`); a template is present (`"template is missing"`). It does not check
+  paths, choice files, skills, or `PATH` programs.
+- `cutfac render <item_id> [--workspace DIR] [--output FILE]` ignores a format's `render` command
+  and runs `ffmpeg -y` with black `lavfi` (`color=c=black`) to write a placeholder H.264/MP4 from
+  `items/<id>/composition.json` at its `fps`. **It silently overwrites** the output (default
+  `[9x16] video.mp4`) with black frames and has no auto undo; pass a new, unused `--output`
+  filename in a disposable workspace copy. Zero width/height use 1080/1920 respectively;
+  nonpositive duration uses 1s. `ffmpeg` must be on `PATH` (this placeholder invokes only
+  `ffmpeg`; `ffprobe` is for probing); the pre-port preview and scene protocols are not
+  implemented.
+
+## Pre-port reference contract (680c47787e)
+
+This is the pre-port contract from commit `680c47787e`, not a description of the snapshot above.
+
 A template is a reusable way of making posts: a talking-head hook, a carousel layout, or a
 generated art clip that comes with its own Agent Skill. The board calls them templates; the files,
 the CLI and the MCP tools call them formats.
@@ -10,9 +41,7 @@ skill ("read this link and make it usable here"), it writes the folder, installs
 you allow it, and runs `check_format` until the template is ready. The board can run your agent on
 a link for you, but Cutfac itself never downloads or installs anything.
 
-<img alt="The Templates page: a template's source and license, and the styles an item can pick, each with a preview" src="../.github/assets/templates.png">
-
-## Folder
+### Folder
 
 ```
 formats/<id>/
@@ -26,7 +55,7 @@ formats/<id>/
 `<id>` is the folder name; `save_format` makes one from the title when it is not given. Every path
 in `format.yaml` is relative to the template folder and may not leave it.
 
-## format.yaml
+### format.yaml
 
 Only `title` is required.
 
@@ -95,7 +124,7 @@ Keys the spec does not know are dropped when the template is saved. Put your own
 for example `metadata: { model: flux-dev, seed: 7 }`, and read them from your skill or `render`
 command. New fields that more than one template needs belong in the spec instead; open an issue.
 
-## Checking
+### Checking
 
 `check_format` (MCP), `GET /api/formats/status` (HTTP) and the Templates page all report the same
 problems:
@@ -110,7 +139,7 @@ problems:
 A template is ready when there are no problems. The board still lists templates that are not
 ready, with a prompt to copy for your agent to finish them.
 
-## Example
+### Example
 
 A template built around a third-party skill that animates still artwork:
 
@@ -150,7 +179,7 @@ metadata:
   model: example-motion-v2
 ```
 
-## Rendering
+### Rendering
 
 `render` and the code in `template/` are up to the template. Agents review and fix the result one
 frame at a time, so a template works best when each frame depends only on what it is told:
@@ -165,7 +194,7 @@ frame at a time, so a template works best when each frame depends only on what i
 
 Then a fix in one beat changes only that beat, and the agent can check it by rendering a frame.
 
-### Live preview
+#### Live preview
 
 The editor shows the first video's `shotlist.md` as you work. Start each shot on a new line
 with its time, such as `0:03 The room fills with light`. If you have a still from the draft,
@@ -178,11 +207,20 @@ once per wall-clock second. Skip frames over 1 MiB and keep the original frame g
 encoder. The board uses the latest image and drops it when rendering ends. Renderers without
 images can still report progress with lines such as `Rendered 45/180` and `Encoded 90/180`.
 
-### Editing scenes during a render
+#### Editing scenes during a render
 
 For a video with independent shots, pass the final MP4 name as `output` to the `render` tool
-and give it 2–32 scenes in playback order. For example, a five-second video could use
-`"scenes": [{"title": "Opening", "duration": 2}, {"title": "Demo", "duration": 3}]`.
+and give it 2–32 scenes in playback order. Each scene has a `title` and a `duration` in seconds.
+For example, a five-second video could use this excerpt:
+
+```json
+{
+  "scenes": [
+    { "title": "Opening", "duration": 2 },
+    { "title": "Demo", "duration": 3 }
+  ]
+}
+```
 
 To reuse a browser or 3D scene, read `CUTFAC_SCENES` once. The JSON array lists the remaining
 shots with `index` (starting at 1), `title`, `start` and `duration` (seconds), and an absolute
@@ -201,7 +239,7 @@ cut from the original scenes. The user can apply their changes to the full video
 After a failure, retry the same scene list and output to keep completed work. For a request
 on a single scene, edit only its `clip.mp4` with the scene's own item ID and local times.
 
-## Style
+### Style
 
 A template with a look keeps it in files the agent reads, such as `styles/<choice>.md` for each
 choice or the README for one look:
@@ -216,7 +254,7 @@ choice or the README for one look:
 Put the checks that follow from the style in `checklist`; the agent goes through them when it
 reviews the frames.
 
-## Bringing one in from a link
+### Bringing one in from a link
 
 On the Templates page, "Add from link" takes a link and runs your agent on it, Claude Code or
 Codex. The import opens as a chat. You see what the agent does and answer its questions in Cutfac.
@@ -267,7 +305,7 @@ share a structure and differ only in look become one template with a choice per 
 differ in structure or aspects become one template each. A skill they share is installed
 once and listed in each template's `skills`, and each template's `source` points at the same link.
 
-## Rights
+### Rights
 
 Record where a template came from in `source`, and keep its license. A license on a skill or prompt
 does not cover the example media in the post that shared it: make previews with the template

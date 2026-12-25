@@ -1,0 +1,443 @@
+namespace cutfac.core
+
+/// Version of the generated BT.2100 -> BT.709 SDR cube; bump when the math changes.
+pub const HDR_LUT_VERSION: u64 = 1
+
+/// Cube grid size per axis (33^3 = 35937 points).
+pub const HDR_LUT_SIZE: u64 = 33
+
+const REFERENCE_WHITE_NITS: f64 = 203.0
+const PEAK_LUMINANCE_NITS: f64 = 1000.0
+
+const HLG_A: f64 = 0.17883277
+const HLG_B: f64 = 0.28466892
+const HLG_C: f64 = 0.55991073
+
+const PQ_C1: f64 = 3424.0 / 4096.0
+const PQ_C2: f64 = (2413.0 / 4096.0) * 32.0
+const PQ_C3: f64 = (2392.0 / 4096.0) * 32.0
+const PQ_M1: f64 = 2610.0 / 4096.0 / 4.0
+const PQ_M2: f64 = (2523.0 / 4096.0) * 128.0
+
+// Skia's Reference White Tone Mapping Operator (SkHdrAgtm.cpp PopulateUsingRwtmo):
+// a quadratic Bezier from the reference white knee (1, 0.5) to the peak (1000/203, 1),
+// unchanged below the knee.
+const X_MAX: f64 = PEAK_LUMINANCE_NITS / REFERENCE_WHITE_NITS
+const Y_WHITE: f64 = 0.5
+const KAPPA: f64 = 0.65
+const X_MID: f64 = 1.0 - KAPPA + KAPPA / Y_WHITE
+const Y_MID: f64 = (1.0 - KAPPA) * Y_WHITE + KAPPA
+const A_X: f64 = 1.0 - 2.0 * X_MID + X_MAX
+const A_Y: f64 = Y_WHITE - 2.0 * Y_MID + 1.0
+const B_X: f64 = 2.0 * X_MID - 2.0
+const B_Y: f64 = 2.0 * Y_MID - 2.0 * Y_WHITE
+
+@derive(Copy, Eq, Show)
+pub enum ColorTransfer {
+    Sdr
+    Hlg
+    Pq
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorPrimaries {
+    Bt709
+    Bt2020
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorMatrix {
+    Bt709
+    Bt2020
+    Bt601
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorRange {
+    Limited
+    Full
+}
+
+@derive(Copy, Eq, Show)
+pub struct SourceColor {
+    pub transfer: ColorTransfer
+    pub primaries: ColorPrimaries
+    pub matrix: ColorMatrix
+    pub range: ColorRange
+}
+
+@derive(Copy, Eq, Show)
+pub enum HdrTransfer {
+    Hlg
+    Pq
+}
+
+@derive(Copy, Eq, Show)
+pub enum HdrPrimaries {
+    Bt709
+    Bt2020
+}
+
+@derive(Copy, Eq, Show)
+pub enum HdrMatrix {
+    Bt709
+    Bt2020
+    Bt601
+}
+
+@derive(Copy, Eq, Show)
+pub enum HdrRange {
+    Limited
+    Full
+}
+
+@derive(Copy, Eq, Show)
+pub struct HdrSource {
+    pub transfer: HdrTransfer
+    pub primaries: HdrPrimaries
+    pub matrix: HdrMatrix
+    pub range: HdrRange
+}
+
+priv fn lower_tag(raw: str) -> str {
+    std.text.lower(raw.trim())
+}
+
+/// Decode the ffprobe color fields into a raw color description. For SDR or unknown transfer,
+/// absent/unknown primaries and matrix default to BT.709 and range to limited, matching the
+/// pre-port sourceColor behavior.
+pub fn source_color(probe: MediaProbe) -> SourceColor {
+    let transfer_raw = lower_tag(probe.color_transfer)
+    let transfer = if transfer_raw == "arib-std-b67" {
+        ColorTransfer.Hlg
+    } else if transfer_raw == "smpte2084" {
+        ColorTransfer.Pq
+    } else {
+        ColorTransfer.Sdr
+    }
+
+    let primaries_raw = lower_tag(probe.color_primaries)
+    let primaries = if primaries_raw == "bt709" {
+        ColorPrimaries.Bt709
+    } else if primaries_raw == "bt2020" {
+        ColorPrimaries.Bt2020
+    } else if primaries_raw.is_empty() || primaries_raw == "unknown" {
+        ColorPrimaries.Bt709
+    } else {
+        ColorPrimaries.Other
+    }
+
+    let space_raw = lower_tag(probe.color_space)
+    let matrix = if space_raw == "bt709" {
+        ColorMatrix.Bt709
+    } else if space_raw == "bt2020nc" || space_raw == "bt2020c" {
+        ColorMatrix.Bt2020
+    } else if space_raw == "smpte170m" || space_raw == "bt470bg" {
+        ColorMatrix.Bt601
+    } else if space_raw.is_empty() || space_raw == "unknown" {
+        ColorMatrix.Bt709
+    } else {
+        ColorMatrix.Other
+    }
+
+    // YUV video defaults to limited range when H.273 leaves it unspecified.
+    let range_raw = lower_tag(probe.color_range)
+    let range = if range_raw == "pc" {
+        ColorRange.Full
+    } else {
+        ColorRange.Limited
+    }
+
+    SourceColor { transfer, primaries, matrix, range }
+}
+
+/// Returns `.None` for SDR sources. For HLG/PQ, BT.2100 defaults apply: unspecified, unknown, or
+/// other non-BT.709 primaries select BT.2020, and unspecified/unknown/other matrices select the
+/// BT.2020 NCL matrix. Explicit BT.709 primaries/matrix and explicit BT.601 matrix are preserved.
+pub fn hdr_source(probe: MediaProbe) -> Option<HdrSource> {
+    let color = source_color(probe)
+    if color.transfer is .Sdr {
+        return .None
+    }
+    let transfer = match color.transfer {
+        .Hlg => HdrTransfer.Hlg
+        .Pq => HdrTransfer.Pq
+        .Sdr => HdrTransfer.Hlg
+    }
+
+    // Preserve explicit BT.709 primaries, but default unspecified/unknown tags to BT.2020 for HDR.
+    let primaries_raw = lower_tag(probe.color_primaries)
+    let primaries = if primaries_raw == "bt709" {
+        HdrPrimaries.Bt709
+    } else {
+        HdrPrimaries.Bt2020
+    }
+
+    // Explicit BT.709 and BT.601 matrices stay; unspecified, unknown, and other values use BT.2020.
+    let space_raw = lower_tag(probe.color_space)
+    let matrix = if space_raw == "bt709" {
+        HdrMatrix.Bt709
+    } else if space_raw == "smpte170m" || space_raw == "bt470bg" {
+        HdrMatrix.Bt601
+    } else {
+        HdrMatrix.Bt2020
+    }
+
+    let range = match color.range {
+        .Full => HdrRange.Full
+        .Limited => HdrRange.Limited
+    }
+    .Some(HdrSource { transfer, primaries, matrix, range })
+}
+
+pub fn hdr_lut_file(source: HdrSource) -> str {
+    let transfer = match source.transfer {
+        .Hlg => "hlg"
+        .Pq => "pq"
+    }
+    let primaries = match source.primaries {
+        .Bt709 => "bt709"
+        .Bt2020 => "bt2020"
+    }
+    "hdr-$transfer-$primaries-to-srgb-bt709-v$HDR_LUT_VERSION.cube"
+}
+
+priv fn cube_transfer_name(source: HdrSource) -> str {
+    match source.transfer {
+        .Hlg => "HLG"
+        .Pq => "PQ"
+    }
+}
+
+priv fn cube_primaries_name(source: HdrSource) -> str {
+    match source.primaries {
+        .Bt709 => "BT709"
+        .Bt2020 => "BT2020"
+    }
+}
+
+priv fn clamp01(value: f64) -> f64 {
+    if value < 0.0 {
+        0.0
+    } else if value > 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
+priv fn inverse_hlg_oetf(value: f64) -> f64 {
+    let v = clamp01(value)
+    if v <= 0.5 {
+        (v * v) / 3.0
+    } else {
+        (std.f64.exp((v - HLG_C) / HLG_A) + HLG_B) / 12.0
+    }
+}
+
+priv fn pq_eotf(value: f64) -> f64 {
+    let v = clamp01(value)
+    let p = std.f64.pow(v, 1.0 / PQ_M2)
+    let num = std.f64.max(p - PQ_C1, 0.0)
+    let den = PQ_C2 - PQ_C3 * p
+    std.f64.pow(num / den, 1.0 / PQ_M1)
+}
+
+priv fn to_reference_white(source: HdrSource, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let scale_pq = 10000.0 / REFERENCE_WHITE_NITS
+    if source.transfer is .Pq {
+        return (
+            pq_eotf(r) * scale_pq,
+            pq_eotf(g) * scale_pq,
+            pq_eotf(b) * scale_pq,
+        )
+    }
+
+    let er = inverse_hlg_oetf(r)
+    let eg = inverse_hlg_oetf(g)
+    let eb = inverse_hlg_oetf(b)
+
+    let luminance = if source.primaries is .Bt709 {
+        0.21263878 * er + 0.71517007 * eg + 0.07219115 * eb
+    } else {
+        0.2627 * er + 0.678 * eg + 0.0593 * eb
+    }
+    let scale = if luminance > 0.0 {
+        std.f64.pow(luminance, 0.2) * (PEAK_LUMINANCE_NITS / REFERENCE_WHITE_NITS)
+    } else {
+        0.0
+    }
+    (er * scale, eg * scale, eb * scale)
+}
+
+// BT.2020 linear RGB to BT.709 (sRGB) linear RGB, from the ITU primaries.
+priv fn to_bt709(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    (
+        1.660491 * r - 0.587641 * g - 0.07285 * b,
+        -0.12455 * r + 1.1329 * g - 0.00835 * b,
+        -0.018151 * r - 0.100579 * g + 1.11873 * b,
+    )
+}
+
+priv fn to_rec2020(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    (
+        0.6274038 * r + 0.32928291 * g + 0.04331329 * b,
+        0.06909702 * r + 0.9195402 * g + 0.01136278 * b,
+        0.01639155 * r + 0.08801342 * g + 0.89559504 * b,
+    )
+}
+
+priv fn tone_gain(m: f64) -> f64 {
+    if m <= 1.0 {
+        return Y_WHITE
+    }
+    if m >= X_MAX {
+        return 1.0 / m
+    }
+    let discriminant = B_X * B_X - 4.0 * A_X * (1.0 - m)
+    let t = (-B_X + std.f64.sqrt(std.f64.max(discriminant, 0.0))) / (2.0 * A_X)
+    (Y_WHITE + t * (B_Y + t * A_Y)) / m
+}
+
+priv fn encode_srgb(value: f64) -> f64 {
+    let v = clamp01(value)
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// Maps BT.2100 signal RGB in [0, 1] to SDR BT.709-encoded RGB in [0, 1], as Chromium shows it.
+pub fn hdr_to_sdr(source: HdrSource, rgb: (f64, f64, f64)) -> (f64, f64, f64) {
+    let (r, g, b) = rgb
+    let linear = to_reference_white(source, r, g, b)
+    let (lr, lg, lb) = linear
+
+    // Skia's RWTMO applies its gain in Rec2020 linear space, then returns to the output gamut.
+    let working = if source.primaries is .Bt709 {
+        to_rec2020(lr, lg, lb)
+    } else {
+        linear
+    }
+    let (wr, wg, wb) = working
+    let peak = std.f64.max(wr, std.f64.max(wg, wb))
+    let gain = if peak > 0.0 { tone_gain(peak) } else { 0.0 }
+    let mapped = (lr * gain, lg * gain, lb * gain)
+    let (mr, mg, mb) = mapped
+    let out = if source.primaries is .Bt709 {
+        mapped
+    } else {
+        to_bt709(mr, mg, mb)
+    }
+    let (orr, og, ob) = out
+    (encode_srgb(orr), encode_srgb(og), encode_srgb(ob))
+}
+
+/// Generate the `.cube` 3D LUT mapping decoded BT.2100 HLG/PQ RGB to BT.709 SDR RGB.
+pub fn hdr_lut_cube(source: HdrSource) -> str {
+    let size = HDR_LUT_SIZE
+    let step = 1.0 / (size - 1).to_f64()
+    let out = std.bytes.Bytes.with_capacity(1024 * 1024)
+    out.push_str("TITLE \"Cutfac ${cube_transfer_name(source)} ${cube_primaries_name(source)} BT.2100 to BT.709 SDR v$HDR_LUT_VERSION\"\n")
+    out.push_str("LUT_3D_SIZE $size\n")
+    out.push_str("DOMAIN_MIN 0 0 0\n")
+    out.push_str("DOMAIN_MAX 1 1 1\n")
+
+    let b: u64 = 0
+    while b < size {
+        let g: u64 = 0
+        while g < size {
+            let r: u64 = 0
+            while r < size {
+                let (or, og, ob) = hdr_to_sdr(
+                    source,
+                    (r.to_f64() * step, g.to_f64() * step, b.to_f64() * step),
+                )
+                out.push_str(std.text.fmt_f64_fixed(or, 6))
+                out.push_str(" ")
+                out.push_str(std.text.fmt_f64_fixed(og, 6))
+                out.push_str(" ")
+                out.push_str(std.text.fmt_f64_fixed(ob, 6))
+                out.push_str("\n")
+                r += 1
+            }
+            g += 1
+        }
+        b += 1
+    }
+    out.to_str() ?? ""
+}
+
+// FFmpeg splits filter options on ':' and the filter graph on ',' and ';'. Level 1 protects the
+// option value, level 2 the whole filter, and each level needs its own backslashes and quotes.
+priv fn escape_option(value: str) -> str {
+    let s = value.replace("\\", "\\\\")
+    let s = s.replace(":", "\\:")
+    s.replace("'", "\\'")
+}
+
+priv fn escape_graph(value: str) -> str {
+    let s = value.replace("\\", "\\\\")
+    let s = s.replace("'", "\\'")
+    let s = s.replace(",", "\\,")
+    let s = s.replace(";", "\\;")
+    let s = s.replace("[", "\\[")
+    s.replace("]", "\\]")
+}
+
+/// A file path as one value inside an FFmpeg filter graph, such as `lut3d=file=` or `sendcmd=f=`.
+pub fn filter_path(path: str) -> str {
+    escape_graph(escape_option(path))
+}
+
+/// FFmpeg filter chain fragment that maps decoded HLG/PQ video to RGB in BT.709 SDR.
+pub fn hdr_filter(lut_path: str, source: HdrSource) -> str {
+    let matrix = match source.matrix {
+        .Bt709 => "bt709"
+        .Bt2020 => "bt2020"
+        .Bt601 => "bt601"
+    }
+    let range = match source.range {
+        .Full => "pc"
+        .Limited => "tv"
+    }
+    "scale=in_color_matrix=$matrix:in_range=$range:flags=bilinear+accurate_rnd+full_chroma_int,format=gbrp16le,lut3d=file=${filter_path(lut_path)}:interp=tetrahedral"
+}
+
+/// Write a per-render BT.2100 -> BT.709 SDR LUT for `probe` when it describes HLG or PQ media.
+/// Returns an empty string for SDR, or an FFmpeg filter fragment with a trailing comma to place
+/// between the source clock and the output scale. Created temp paths are registered on `graph`;
+/// an unregistered path that already exists is refused rather than overwritten.
+pub fn media_hdr_filter(
+    ws: Workspace,
+    probe: MediaProbe,
+    mut graph: RenderGraph,
+) -> str needs { std.sys.Fs } fails { WorkspaceError, MediaError } {
+    let .Some(source) = hdr_source(probe) else { return "" }
+
+    let rel = "${graph.temp_prefix}-${hdr_lut_file(source)}"
+    let full = ws.checked_path(rel)?
+
+    let recorded = false
+    let i: u64 = 0
+    while i < graph.temps.len() {
+        if graph.temps[i] == rel {
+            recorded = true
+        }
+        i += 1
+    }
+    if !recorded {
+        if ws.exists(rel)? {
+            fail WorkspaceError.InvalidConfig {
+                message: "Refusing to overwrite an existing HDR LUT: $rel",
+            }
+        }
+        ws.write_text(rel, hdr_lut_cube(source))?
+        graph.temps.push(move rel)
+    }
+
+    "${hdr_filter(full, source)},"
+}

@@ -1,0 +1,216 @@
+namespace cutfac.server
+
+priv struct WbFmtChoice {
+    pub id: str = ""
+    pub title: str = ""
+}
+
+priv struct WbFmtInput {
+    pub id: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub has_default: bool = false
+    pub default_value: str = ""
+    pub required: bool = false
+    pub choices: Vec<WbFmtChoice> = []
+}
+
+priv struct WbFmtInputs {
+    pub state: str = "none"
+    pub items: Vec<WbFmtInput> = []
+}
+
+// ---------------------------------------------------------------------------
+// Template inputs (read via core.yaml_to_json + std.json.Value)
+// ---------------------------------------------------------------------------
+
+priv fn wb_unreadable_inputs() -> WbFmtInputs {
+    WbFmtInputs { state: "unreadable", items: [] }
+}
+
+priv fn wb_no_inputs() -> WbFmtInputs {
+    WbFmtInputs { state: "none", items: [] }
+}
+
+priv fn wb_simple_fmt_id(fmt: str) -> bool {
+    if fmt.is_empty() || fmt.len() > 200 || fmt == "." || fmt == ".." {
+        return false
+    }
+    if fmt.byte(0) == 46 {
+        return false
+    }
+    let i: u64 = 0
+    while i < fmt.len() {
+        let b = fmt.byte(i)
+        if b == 47 || b == 92 || b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn wb_input_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn wb_has_choice(choices: Vec<WbFmtChoice>, id: str) -> bool {
+    let i: u64 = 0
+    while i < choices.len() {
+        if choices[i].id == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wb_has_input(items: Vec<WbFmtInput>, id: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Read the template's inputs for the create form. Anything that cannot be
+/// modelled exactly is reported as unreadable, never silently dropped.
+priv fn wb_format_inputs(ws: cutfac.core.Workspace, fmt: str) -> WbFmtInputs needs { std.sys.Fs } {
+    if !wb_simple_fmt_id(fmt) {
+        return wb_no_inputs()
+    }
+    let formats_dir = ws.config.paths.formats
+    let rel = "$formats_dir/$fmt/format.yaml"
+    let exists = try {
+        ws.exists(rel)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => false
+    }
+    if !exists {
+        return wb_no_inputs()
+    }
+    let json_text = try {
+        let raw = ws.read_text(rel)?
+        cutfac.core.yaml_to_json(raw)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return wb_unreadable_inputs()
+    }
+    let root = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        std.json.Bad { .. } => return wb_unreadable_inputs()
+    }
+    if !root.is_object() {
+        return wb_unreadable_inputs()
+    }
+    let .Some(inputs_val) = cutfac.core.pj_get(root, "inputs") else {
+        return wb_no_inputs()
+    }
+    if inputs_val.is_null() {
+        return wb_no_inputs()
+    }
+    let .Some(raw_items) = cutfac.core.pj_array_items(inputs_val) else {
+        return wb_unreadable_inputs()
+    }
+    let items: Vec<WbFmtInput> = []
+    let i: u64 = 0
+    while i < raw_items.len() {
+        let item = raw_items[i]
+        if !item.is_object() {
+            return wb_unreadable_inputs()
+        }
+        let .Some(iid) = cutfac.core.pj_get_str(item, "id") else {
+            return wb_unreadable_inputs()
+        }
+        let .Some(ttl) = cutfac.core.pj_get_str(item, "title") else {
+            return wb_unreadable_inputs()
+        }
+        if !wb_input_id_ok(iid) || ttl.trim().is_empty() {
+            return wb_unreadable_inputs()
+        }
+        if wb_has_input(items, iid) {
+            return wb_unreadable_inputs()
+        }
+        let desc = cutfac.core.pj_get_str(item, "description") ?? ""
+        let has_default = false
+        let def_val = ""
+        if cutfac.core.pj_get(item, "default") is .Some(dv) {
+            if !dv.is_null() {
+                let .Some(ds) = dv.as_str() else {
+                    return wb_unreadable_inputs()
+                }
+                has_default = true
+                def_val = ds.clone()
+            }
+        }
+        let required = cutfac.core.pj_get_bool(item, "required") ?? false
+        let choices: Vec<WbFmtChoice> = []
+        if cutfac.core.pj_get(item, "choices") is .Some(cv) {
+            if !cv.is_null() {
+                let .Some(raw_choices) = cutfac.core.pj_array_items(cv) else {
+                    return wb_unreadable_inputs()
+                }
+                let ci: u64 = 0
+                while ci < raw_choices.len() {
+                    let ch = raw_choices[ci]
+                    if !ch.is_object() {
+                        return wb_unreadable_inputs()
+                    }
+                    let .Some(cid) = cutfac.core.pj_get_str(ch, "id") else {
+                        return wb_unreadable_inputs()
+                    }
+                    let .Some(cttl) = cutfac.core.pj_get_str(ch, "title") else {
+                        return wb_unreadable_inputs()
+                    }
+                    if cid.is_empty() || cttl.is_empty() {
+                        return wb_unreadable_inputs()
+                    }
+                    if wb_has_choice(choices, cid) {
+                        return wb_unreadable_inputs()
+                    }
+                    choices.push(WbFmtChoice { id: cid, title: cttl })
+                    ci += 1
+                }
+            }
+        }
+        // A default that is not one of the listed choices would be rejected by core later.
+        if has_default && !choices.is_empty() && !wb_has_choice(choices, def_val) {
+            return wb_unreadable_inputs()
+        }
+        items.push(WbFmtInput {
+            id: iid,
+            title: ttl,
+            description: desc,
+            has_default,
+            default_value: def_val,
+            required,
+            choices,
+        })
+        i += 1
+    }
+    if items.is_empty() {
+        return wb_no_inputs()
+    }
+    WbFmtInputs { state: "ok", items }
+}

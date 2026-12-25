@@ -1,0 +1,662 @@
+namespace cutfac.core
+
+// Official practice samples: a pinned, package-local static catalog. Resource discovery first
+// follows the explicit executable path supplied by trusted hosting code (app bundle Resources,
+// executable parent/target), then a verified source checkout. No request, workspace or other
+// untrusted path can become a fallback. Every byte is allowlisted and verified; symlinks fail.
+
+@derive(Eq, Show, std.Json)
+pub struct Sample {
+    pub id: str
+    pub title: str
+}
+
+/// Opaque verified sample bytes prepared before any item is created or counted.
+/// Install with `install_sample` after creating the practice item.
+pub struct PreparedSample {
+    priv catalog_id: str
+    priv writes: Vec<SampleWrite>
+}
+
+/// Match the exact catalog choice without exposing the verified payload or
+/// inferring its identity from a localized title or workspace item name.
+pub fn prepared_sample_matches(prepared: PreparedSample, id: str) -> bool {
+    prepared.catalog_id == id
+}
+
+priv struct SampleWrite {
+    rel: str
+    bytes: Vec<u8>
+}
+
+priv struct SampleAssetPin {
+    size: u64
+    sha256: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SampleEntry {
+    pub id: str
+    pub fonts: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SampleManifest {
+    pub samples: Vec<SampleEntry>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SampleCopy {
+    pub title: str
+}
+
+priv fn sample_asset_pin(rel: str) -> Option<SampleAssetPin> {
+    match rel {
+        "samples.json" => .Some(SampleAssetPin {
+            size: 479,
+            sha256: "41f34deed92ea6a2584c8569ae79e9ef98d05614ad01809e3c716f5bcce00738",
+        }),
+        "bold/copy.en.json" => .Some(SampleAssetPin {
+            size: 209,
+            sha256: "f681fc50382cb6e75cb7e1a9261d89507fe738952f484a9adc0c10b2fff869cd",
+        }),
+        "bold/copy.ko.json" => .Some(SampleAssetPin {
+            size: 236,
+            sha256: "ff3af9da53d5d3d6ad159750df6d4963705486aa8f036f0c8826ec129fc69087",
+        }),
+        "bold/preview.en.mp4" => .Some(SampleAssetPin {
+            size: 6781728,
+            sha256: "c5dad0d4815ad60e7b028ffdf64499cbea5ea98dd0a9a9f93cdef138c1a17679",
+        }),
+        "bold/preview.ko.mp4" => .Some(SampleAssetPin {
+            size: 6784884,
+            sha256: "b8d78d35479745ee804d915a20a9ca5daf86b90edeae19ebaa12f1079428d30b",
+        }),
+        "calm/copy.en.json" => .Some(SampleAssetPin {
+            size: 91,
+            sha256: "2ab02521d54d57e1c8e8d120d14e091746c92070400adfe0af9a17abc983e02d",
+        }),
+        "calm/copy.ko.json" => .Some(SampleAssetPin {
+            size: 89,
+            sha256: "d265af4e67bf003f3ec828cb6dad464007a461aef4761de4943c8bd47f07f4fb",
+        }),
+        "calm/preview.en.mp4" => .Some(SampleAssetPin {
+            size: 2348540,
+            sha256: "08026d818699f4c3dcfecea9d5c4ef14c5d5e34b8c3a24c8248a4e2427f25ee4",
+        }),
+        "calm/preview.ko.mp4" => .Some(SampleAssetPin {
+            size: 2314245,
+            sha256: "62a8bd370b18ac8d15b5dc85fa1c82f574b4073f3d54aa3c14093093bc079282",
+        }),
+        "playful/copy.en.json" => .Some(SampleAssetPin {
+            size: 420,
+            sha256: "a55eeeecf8e2ebdaf91b77841f653c9a25abd190ffec46be965d8606ca868f31",
+        }),
+        "playful/copy.ko.json" => .Some(SampleAssetPin {
+            size: 466,
+            sha256: "ea661d047df1c2037be51795135fdf8eca2191f244a673756ed624aee5a1f2f5",
+        }),
+        "playful/preview.en.mp4" => .Some(SampleAssetPin {
+            size: 2033986,
+            sha256: "aa13ea0016a31cf34343f0fcf3711bd4889e1793d1473f9ef2fad2da89cc3fe8",
+        }),
+        "playful/preview.ko.mp4" => .Some(SampleAssetPin {
+            size: 1931495,
+            sha256: "637b1fa1574c669668de3ec9e67908717ecd0d22208fb6448660b5cce6666f15",
+        }),
+        "fonts/Archivo.ttf" => .Some(SampleAssetPin {
+            size: 658596,
+            sha256: "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053",
+        }),
+        "fonts/GowunBatang-Regular.ttf" => .Some(SampleAssetPin {
+            size: 8433296,
+            sha256: "466c593e7147412e748af4856d5ad14709b5a860bdf62b9c2546f2c5874e9849",
+        }),
+        "fonts/Jua.ttf" => .Some(SampleAssetPin {
+            size: 2119352,
+            sha256: "769677aef240bfc3b9965f2b50748075bff885e6c6992fc591a3fb268279f898",
+        }),
+        "fonts/OFL-Archivo.txt" => .Some(SampleAssetPin {
+            size: 4388,
+            sha256: "108b4e57c9c796d3d38d0428ca7ee39de47ad93187302718d9b2d8864b9b716b",
+        }),
+        "fonts/OFL-GowunBatang.txt" => .Some(SampleAssetPin {
+            size: 4397,
+            sha256: "49a57cc769fa9affd6eefb9070a61e3d3f6b757c97cafb15848bc6d1c81acc78",
+        }),
+        "fonts/OFL-Jua.txt" => .Some(SampleAssetPin {
+            size: 4342,
+            sha256: "44a7c6e4c5572392ae122d3b1d8c6ba6fd640a7797e675384585d947f2773e3c",
+        }),
+        "fonts/OFL-Pretendard.txt" => .Some(SampleAssetPin {
+            size: 4418,
+            sha256: "d31ddd9f2bed32fd7e302a205cf2380ba0de6529152d239ef99cfb6f261bfc04",
+        }),
+        "fonts/Pretendard-Black.otf" => .Some(SampleAssetPin {
+            size: 1559552,
+            sha256: "94628b0bcea8936b6e5c30d98d685eb9bbaffb0fe2ed255542ecc656c248e021",
+        }),
+        "fonts/Pretendard-Bold.otf" => .Some(SampleAssetPin {
+            size: 1576660,
+            sha256: "2e91915fab54df71cc9598ebf608b2bdb54c6fe3c066ac61dff0bc44fca71cc7",
+        }),
+        "fonts/Pretendard-SemiBold.otf" => .Some(SampleAssetPin {
+            size: 1583704,
+            sha256: "c89bc43027dc7cde5726e96223376f8eec09302b2fc1f8147fd5b57cfc376118",
+        }),
+        _ => .None,
+    }
+}
+
+priv fn sample_join(base: str, seg: str) -> str {
+    if base == "/" {
+        "/$seg"
+    } else if base.ends_with("/") {
+        "$base$seg"
+    } else {
+        "$base/$seg"
+    }
+}
+
+priv fn sample_validate_lang(lang: str) -> () fails { WorkspaceError } {
+    if lang == "en" || lang == "ko" {
+        return
+    }
+    fail .InvalidConfig { message: "Unsupported sample language: $lang" }
+}
+
+priv fn sample_id_allowed(id: str) -> bool {
+    id == "bold" || id == "calm" || id == "playful"
+}
+
+priv fn sample_validate_manifest(manifest: SampleManifest) -> () fails { WorkspaceError } {
+    if manifest.samples.is_empty() {
+        fail .InvalidConfig { message: "Sample catalog is empty" }
+    }
+    for entry in manifest.samples {
+        if !sample_id_allowed(entry.id) {
+            fail .InvalidConfig { message: "Unknown sample in catalog: ${entry.id}" }
+        }
+        for font in entry.fonts {
+            if sample_asset_pin("fonts/$font").is_none() {
+                fail .InvalidConfig { message: "Unknown sample font in catalog: $font" }
+            }
+        }
+    }
+}
+
+priv fn sample_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail .Io { message: "Could not inspect sample resources" }
+            }
+        }
+    }
+}
+
+priv fn sample_utf8(bytes: Vec<u8>, label: str) -> str fails { WorkspaceError } {
+    try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail .InvalidConfig { message: "Sample resource is not UTF-8: $label" }
+    }
+}
+
+/// Read one allowlisted static sample resource and verify its exact size and SHA-256.
+/// Every path component is checked with lstat so symlinks are refused, never followed.
+priv fn read_pinned_asset(root: str, rel: str) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(pin) = sample_asset_pin(rel) else {
+        fail .InvalidConfig { message: "Unknown sample resource: $rel" }
+    }
+    let .Some(root_st) = sample_lstat(root)? else {
+        fail .NotFound { message: "Cutfac samples are not installed" }
+    }
+    if root_st.kind == .Symlink {
+        fail .PathEscape { path: rel.clone() }
+    }
+    if root_st.kind != .Dir {
+        fail .InvalidConfig { message: "Sample package root is not a directory" }
+    }
+    let parts = rel.split("/")
+    if parts.is_empty() {
+        fail .InvalidConfig { message: "Unknown sample resource: $rel" }
+    }
+    let cur = root.clone()
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail .PathEscape { path: rel.clone() }
+        }
+        cur = sample_join(cur, seg)
+        let .Some(st) = sample_lstat(cur)? else {
+            fail .NotFound { message: "Missing sample resource: $rel" }
+        }
+        if st.kind == .Symlink {
+            fail .PathEscape { path: rel.clone() }
+        }
+        if i + 1 < parts.len() {
+            if st.kind != .Dir {
+                fail .PathEscape { path: rel.clone() }
+            }
+        } else {
+            if st.kind != .File {
+                fail .PathEscape { path: rel.clone() }
+            }
+            if st.len != pin.size {
+                fail .InvalidConfig { message: "Sample resource size mismatch: $rel" }
+            }
+        }
+        i += 1
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(cur, pin.size + 1)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "Missing sample resource: $rel" }
+            }
+            fail .Io { message: "Could not read sample resource: $rel" }
+        }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    if bytes.len() != pin.size {
+        fail .InvalidConfig { message: "Sample resource size mismatch: $rel" }
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if digest != pin.sha256 {
+        fail .InvalidConfig { message: "Sample resource failed its integrity check: $rel" }
+    }
+    bytes
+}
+
+priv fn load_sample_manifest(root: str) -> SampleManifest needs { std.sys.Fs } fails { WorkspaceError } {
+    let raw = read_pinned_asset(root, "samples.json")?
+    let text = sample_utf8(raw, "samples.json")?
+    let manifest = try {
+        std.json.decode<SampleManifest>(text)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidConfig { message: "Sample catalog is not valid JSON" }
+    }
+    sample_validate_manifest(manifest)?
+    manifest
+}
+
+/// Probe a candidate `suffix` below `base`. `.None` means no component exists yet; a symlink or
+/// an existing non-directory is an invalid package candidate and fails closed.
+priv fn sample_probe_candidate(base: str, suffix: str) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let parts = suffix.split("/")
+    let cur = base.clone()
+    let i: u64 = 0
+    while i < parts.len() {
+        let next = sample_join(cur, parts[i])
+        let .Some(st) = sample_lstat(next)? else {
+            return .None
+        }
+        if st.kind == .Symlink {
+            fail .PathEscape { path: suffix.clone() }
+        }
+        if st.kind != .Dir {
+            fail .InvalidConfig { message: "Sample package path is not a directory: $suffix" }
+        }
+        if i + 1 == parts.len() {
+            return .Some(next)
+        }
+        cur = next
+        i += 1
+    }
+    .None
+}
+
+priv fn validate_sample_root(root: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(st) = sample_lstat(root)? else {
+        fail .NotFound { message: "Cutfac samples are not installed" }
+    }
+    if st.kind == .Symlink {
+        fail .PathEscape { path: "samples" }
+    }
+    if st.kind != .Dir {
+        fail .InvalidConfig { message: "Sample package root is not a directory" }
+    }
+    let _ = load_sample_manifest(root)?
+    ()
+}
+
+priv fn sample_exec_path_ok(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") {
+        return false
+    }
+    let parts = path.split("/")
+    let i: u64 = 1
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        let j: u64 = 0
+        while j < seg.len() {
+            if seg.byte(j) == 0 {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn sample_ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn sample_ends_with_app(path: str) -> bool {
+    if path.len() <= 4 {
+        return false
+    }
+    let n = path.len()
+    sample_ascii_lower(path.byte(n - 4)) == 46 &&
+    sample_ascii_lower(path.byte(n - 3)) == 97 &&
+    sample_ascii_lower(path.byte(n - 2)) == 112 &&
+    sample_ascii_lower(path.byte(n - 1)) == 112
+}
+
+/// Nearest enclosing `.app/Contents/MacOS` bundle, if the executable lives in one.
+priv fn sample_bundle_root(executable: str) -> Option<str> {
+    let cur = std.path.parent(executable) ?? ""
+    loop (depth: u64 = 0) {
+        if cur.ends_with("/Contents/MacOS") {
+            let prefix_end = cur.len() - "/Contents/MacOS".len()
+            let prefix = cur[0..prefix_end].clone()
+            if sample_ends_with_app(prefix) {
+                return .Some(prefix)
+            }
+        }
+        if cur == "/" || depth >= 8 {
+            break
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent
+        continue(depth + 1)
+    }
+    .None
+}
+
+/// Reject a symlink in any directory ancestor of an explicitly supplied executable path.
+priv fn sample_check_dir_chain(path: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if !path.starts_with("/") {
+        fail .InvalidConfig { message: "Sample executable parent must be absolute" }
+    }
+    let parts = path.split("/")
+    let cur = "/"
+    let i: u64 = 1
+    while i < parts.len() {
+        let seg = parts[i]
+        if !seg.is_empty() {
+            if seg == "." || seg == ".." {
+                fail .PathEscape { path: path.clone() }
+            }
+            cur = sample_join(cur, seg)
+            let .Some(st) = sample_lstat(cur)? else {
+                fail .NotFound { message: "Sample executable parent is missing" }
+            }
+            if st.kind == .Symlink {
+                fail .PathEscape { path: cur.clone() }
+            }
+            if st.kind != .Dir {
+                fail .InvalidConfig { message: "Sample executable parent is not a directory" }
+            }
+        }
+        i += 1
+    }
+    ()
+}
+
+priv fn sample_checkout_marker(base: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let marker = sample_join(base, "workspace.blood")
+    match sample_lstat(marker)? {
+        .Some(st) => st.kind == .File && st.len > 0,
+        .None => false,
+    }
+}
+
+/// Walk `start` and its parents, probing `suffixes` in order. The first existing candidate must
+/// validate completely, so a tampered package fails closed instead of falling back elsewhere.
+priv fn sample_find_above(start: str, suffixes: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let cur = start.clone()
+    loop (depth: u64 = 0) {
+        let i: u64 = 0
+        while i < suffixes.len() {
+            if sample_probe_candidate(cur, suffixes[i])? is .Some(root) {
+                validate_sample_root(root)?
+                return .Some(root)
+            }
+            i += 1
+        }
+        if cur == "/" || depth >= 24 {
+            break
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent
+        continue(depth + 1)
+    }
+    .None
+}
+
+/// Source checkout discovery: only an identified checkout (regular nonempty workspace.blood)
+/// is eligible, and its pinned sample package must validate completely.
+priv fn find_source_root() -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let start = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not locate sample resources" }
+    }
+    let cur = start
+    loop (depth: u64 = 0) {
+        if sample_checkout_marker(cur)? {
+            let suffixes: Vec<str> = ["samples", "target/samples"]
+            let i: u64 = 0
+            while i < suffixes.len() {
+                if sample_probe_candidate(cur, suffixes[i])? is .Some(root) {
+                    validate_sample_root(root)?
+                    return .Some(root)
+                }
+                i += 1
+            }
+            return .None
+        }
+        if cur == "/" || depth >= 24 {
+            break
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent
+        continue(depth + 1)
+    }
+    .None
+}
+
+/// Locate the installed sample package. A trusted executable path is checked first at its
+/// non-symlink parents (alongside the executable or target/../samples). A `.app` bundle may
+/// only use its own Contents/Resources/samples; when absent it fails without falling back to
+/// separate roots or the working directory. An empty executable uses verified source checkout
+/// discovery (workspace.blood marker plus pinned catalog bytes).
+priv fn find_sample_root(executable: str) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    if !executable.is_empty() {
+        if !sample_exec_path_ok(executable) {
+            fail .InvalidConfig { message: "Sample executable path must be absolute and normalized" }
+        }
+        let exe_dir = std.path.parent(executable) ?? ""
+        if exe_dir.is_empty() {
+            fail .InvalidConfig { message: "Sample executable path has no parent folder" }
+        }
+        sample_check_dir_chain(exe_dir)?
+        if sample_bundle_root(executable) is .Some(bundle) {
+            match sample_probe_candidate(bundle, "Contents/Resources/samples")? {
+                .Some(root) => {
+                    validate_sample_root(root)?
+                    return .Some(root)
+                }
+                .None => fail .NotFound {
+                    message: "Cutfac app bundle is missing Contents/Resources/samples",
+                }
+            }
+        }
+        let exe_suffixes: Vec<str> = ["samples", "Resources/samples"]
+        if sample_find_above(exe_dir, exe_suffixes)? is .Some(root) {
+            return .Some(root)
+        }
+    }
+    find_source_root()?
+}
+
+priv fn sample_root_or_fail(executable: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(root) = find_sample_root(executable)? else {
+        fail .NotFound { message: "Cutfac samples are not installed" }
+    }
+    root
+}
+
+priv fn sample_manifest_entry(manifest: SampleManifest, id: str) -> view SampleEntry from manifest fails { WorkspaceError } {
+    for entry in manifest.samples {
+        if entry.id == id {
+            return entry
+        }
+    }
+    fail .NotFound { message: "No sample named $id" }
+}
+
+priv fn sample_copy_title(copy_json: str, id: str) -> str fails { WorkspaceError } {
+    let copy = try {
+        std.json.decode<SampleCopy>(copy_json)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidConfig { message: "Sample copy is not valid JSON: $id" }
+    }
+    if copy.title.is_empty() {
+        fail .InvalidConfig { message: "Sample copy has no title: $id" }
+    }
+    copy.title
+}
+
+/// The official practice samples in their catalog order, titled in `lang`, anchored to a
+/// trusted executable path when one is supplied.
+pub fn list_samples_at(
+    executable: str,
+    lang: str,
+) -> Vec<Sample> needs { std.sys.Fs } fails { WorkspaceError } {
+    sample_validate_lang(lang)?
+    let .Some(root) = find_sample_root(executable)? else {
+        return []
+    }
+    let manifest = load_sample_manifest(root)?
+    let out: Vec<Sample> = []
+    for entry in manifest.samples {
+        let copy_rel = "${entry.id}/copy.$lang.json"
+        let raw = read_pinned_asset(root, copy_rel)?
+        let copy_json = sample_utf8(raw, copy_rel)?
+        let title = sample_copy_title(copy_json, entry.id)?
+        out.push(Sample { id: entry.id.clone(), title })
+    }
+    out
+}
+
+/// The official practice samples discovered from the verified source checkout.
+pub fn list_samples(lang: str) -> Vec<Sample> needs { std.sys.Fs } fails { WorkspaceError } {
+    list_samples_at("", lang)?
+}
+
+/// The exact restored preview MP4, anchored to a trusted executable path when supplied.
+pub fn sample_preview_at(
+    executable: str,
+    id: str,
+    lang: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    sample_validate_lang(lang)?
+    if !sample_id_allowed(id) {
+        fail .NotFound { message: "No sample named $id" }
+    }
+    let root = sample_root_or_fail(executable)?
+    let manifest = load_sample_manifest(root)?
+    let _ = sample_manifest_entry(manifest, id)?
+    read_pinned_asset(root, "$id/preview.$lang.mp4")?
+}
+
+/// The exact restored preview MP4 discovered from the verified source checkout.
+pub fn sample_preview(id: str, lang: str) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    sample_preview_at("", id, lang)?
+}
+
+/// Load and verify every byte needed for a practice item before it is created or counted:
+/// preview video, localized copy, fonts/licenses, and generated native film JSON.
+pub fn prepare_sample(
+    executable: str,
+    id: str,
+    lang: str,
+) -> PreparedSample needs { std.sys.Fs } fails { WorkspaceError } {
+    sample_validate_lang(lang)?
+    if !sample_id_allowed(id) {
+        fail .NotFound { message: "No sample named $id" }
+    }
+    let root = sample_root_or_fail(executable)?
+    let manifest = load_sample_manifest(root)?
+    let entry = sample_manifest_entry(manifest, id)?
+
+    let copy_rel = "$id/copy.$lang.json"
+    let copy_bytes = read_pinned_asset(root, copy_rel)?
+    let copy_text = sample_utf8(copy_bytes, copy_rel)?
+    let preview_bytes = read_pinned_asset(root, "$id/preview.$lang.mp4")?
+
+    let writes: Vec<SampleWrite> = [
+        SampleWrite {
+            rel: "[9x16] $id.mp4",
+            bytes: preview_bytes,
+        },
+        SampleWrite {
+            rel: "src/copy.json",
+            bytes: copy_bytes,
+        },
+    ]
+    for font in entry.fonts {
+        let font_bytes = read_pinned_asset(root, "fonts/$font")?
+        writes.push(SampleWrite {
+            rel: "src/fonts/$font",
+            bytes: font_bytes,
+        })
+    }
+    let film = sample_film(id, copy_text)?
+    if film.trim().is_empty() {
+        fail .InvalidConfig { message: "Sample film is empty" }
+    }
+    writes.push(SampleWrite {
+        rel: "src/film.json",
+        bytes: std.bytes.of_str(film),
+    })
+    PreparedSample { catalog_id: entry.id.clone(), writes }
+}
+
+/// Guidance stored on a copied practice item. It points at the native film and bundled assets,
+/// never the retired HTML/JavaScript renderer.
+pub fn sample_notes(id: str) -> str {
+    let media = "[9x16] $id.mp4"
+    let edited = "[9x16] $id-edit.mp4"
+    let lines: Vec<str> = [
+        "One of Cutfac's official practice samples. On this Mac only the first practice sample is free; each later sample copy counts like a new video.",
+        "This copy has its localized words in src/copy.json, its fonts and their licenses in src/fonts, and its native editable film in src/film.json.",
+        "Import src/film.json through the compose tool's film field to make it the item's live film, edit its scenes, text, timing and motion, then use the render tool to make an MP4 and verify_item to check it.",
+        "Keep the copied preview $media unchanged and render to a new, independent output such as $edited so the original preview stays available for comparison.",
+        "src/copy.json holds the localized wording used to build the film; update the film's text in src/film.json to change what renders.",
+    ]
+    std.text.join(lines, " ")
+}

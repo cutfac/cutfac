@@ -1,0 +1,727 @@
+namespace cutfac.core
+
+// Validation of the standard main film JSON and the compatible simplified native projection.
+
+pub fn fv_name_ok(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let count: u64 = 0
+    for c in s.chars() {
+        count += 1
+        if count > 96 {
+            return false
+        }
+        let ok = fp_is_letter_or_digit(c) || c == 45 || c == 95
+        if !ok {
+            return false
+        }
+    }
+    count > 0
+}
+
+pub fn fv_color_ok(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != 35 {
+        return false
+    }
+    let i: u64 = 1
+    while i < 7 {
+        let b = s.byte(i)
+        let hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if !hex {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn fv_text_ok(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let count: u64 = 0
+    let lines: u64 = 1
+    let line_len: u64 = 0
+    for c in s.chars() {
+        count += 1
+        if count > 600 {
+            return false
+        }
+        if c == 10 {
+            if line_len == 0 {
+                return false
+            }
+            lines += 1
+            if lines > 5 {
+                return false
+            }
+            line_len = 0
+        } else {
+            if c < 0x20 || (c >= 0x7F && c <= 0x9F) {
+                return false
+            }
+            line_len += 1
+        }
+    }
+    line_len > 0
+}
+
+pub fn fv_text_height_ok(text: str, size: u64, canvas_width: u64) -> bool {
+    let lines: u64 = 1
+    for c in text.chars() {
+        if c == 10 {
+            lines += 1
+        }
+    }
+    if lines == 0 || lines > 5 {
+        return false
+    }
+    // ceil(((lines * 1.25 + 0.5) * size) / 2) * 2  ==  ceil((5*lines + 2) * size / 8) * 2
+    let raw = (5 * lines + 2) * size
+    let height = ((raw + 7) / 8) * 2
+    height * canvas_width <= 9_000_000
+}
+
+priv fn fv_clip_id_ok(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let count: u64 = 0
+    for c in s.chars() {
+        count += 1
+        if count > 96 {
+            return false
+        }
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) {
+            return false
+        }
+    }
+    count > 0
+}
+
+priv fn fv_need(cond: bool) -> () fails { CompositionError } {
+    if !cond {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    ()
+}
+
+priv fn fv_req_str(obj: view std.json.Value, key: str) -> str fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let .Some(s) = field.as_str() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    s
+}
+
+priv fn fv_opt_u64(obj: view std.json.Value, key: str, lo: u64, hi: u64) -> Option<u64> fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else { return .None }
+    let .Some(n) = field.as_u64() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    if n < lo || n > hi {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    .Some(n)
+}
+
+priv fn fv_req_u64(obj: view std.json.Value, key: str, lo: u64, hi: u64) -> u64 fails { CompositionError } {
+    let .Some(n) = fv_opt_u64(obj, key, lo, hi)? else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    n
+}
+
+priv fn fv_opt_i64(obj: view std.json.Value, key: str, lo: i64, hi: i64) -> Option<i64> fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else { return .None }
+    let .Some(n) = field.as_i64() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    if n < lo || n > hi {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    .Some(n)
+}
+
+priv fn fv_req_i64(obj: view std.json.Value, key: str, lo: i64, hi: i64) -> i64 fails { CompositionError } {
+    let .Some(n) = fv_opt_i64(obj, key, lo, hi)? else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    n
+}
+
+priv fn fv_opt_f64(obj: view std.json.Value, key: str, lo: f64, hi: f64) -> Option<f64> fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else { return .None }
+    let .Some(x) = field.as_f64() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    if !std.f64.is_finite(x) || x < lo || x > hi {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    .Some(x)
+}
+
+priv fn fv_req_f64(obj: view std.json.Value, key: str, lo: f64, hi: f64) -> f64 fails { CompositionError } {
+    let .Some(x) = fv_opt_f64(obj, key, lo, hi)? else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    x
+}
+
+priv fn fv_opt_bool(obj: view std.json.Value, key: str) -> Option<bool> fails { CompositionError } {
+    let .Some(field) = obj.get_view(key) else { return .None }
+    let .Some(b) = field.as_bool() else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    .Some(b)
+}
+
+priv fn fv_req_color(obj: view std.json.Value, key: str) -> () fails { CompositionError } {
+    let s = fv_req_str(obj, key)?
+    fv_need(fv_color_ok(s))?
+}
+
+priv fn fv_contains(items: Vec<str>, value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fv_src_ok(src: str, kind: str) -> bool {
+    if !film_path_ok(src) {
+        return false
+    }
+    if kind == "voice" {
+        return fp_is_audio_path(src)
+    }
+    if kind == "footage" {
+        return fp_is_footage_path(src)
+    }
+    if kind == "image" {
+        return fp_is_image_path(src)
+    }
+    if kind == "model" {
+        return fp_is_model_path(src)
+    }
+    false
+}
+
+priv fn fv_validate_track(v: view std.json.Value, kind: str) -> () fails { CompositionError } {
+    fv_need(v.is_object())?
+    let src = fv_req_str(v, "src")?
+    fv_need(fv_src_ok(src, kind))?
+    let _ = fv_opt_u64(v, "offset", 0, 10_368_000)?
+    let _ = fv_opt_f64(v, "volume", 0.0, 1.0)?
+    let _ = fv_opt_f64(v, "speed", 0.25, 4.0)?
+    if v.get_view("phase") is .Some(field) {
+        let .Some(x) = field.as_f64() else {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        fv_need(std.f64.is_finite(x) && x >= 0.0 && x < 1.0)?
+    }
+    ()
+}
+
+priv fn fv_validate_grade(v: view std.json.Value) -> () fails { CompositionError } {
+    fv_need(v.is_object())?
+    let _ = fv_opt_f64(v, "exposure", -4.0, 4.0)?
+    let _ = fv_opt_f64(v, "contrast", 0.0, 3.0)?
+    let _ = fv_opt_f64(v, "saturation", 0.0, 3.0)?
+    let _ = fv_opt_f64(v, "temperature", -1.0, 1.0)?
+    let _ = fv_opt_f64(v, "tint", -1.0, 1.0)?
+    let _ = fv_opt_f64(v, "vignette", 0.0, 1.0)?
+    ()
+}
+
+priv fn fv_validate_blur(v: view std.json.Value) -> () fails { CompositionError } {
+    fv_need(v.is_object())?
+    let _ = fv_req_f64(v, "radius", 0.0, 64.0)?
+    ()
+}
+
+priv fn fv_scene3d_glb_paths_ok(layer: view std.json.Value) -> bool {
+    let .Some(objects) = layer.get_view("objects") else { return true }
+    if !objects.is_array() {
+        return false
+    }
+    let i: u64 = 0
+    while i < objects.len() {
+        if objects.at_view(i) is .Some(obj) {
+            if obj.is_object() {
+                let is_glb = false
+                if obj.get_view("kind") is .Some(kv) {
+                    if kv.as_str() is .Some(ks) {
+                        if ks == "glb" {
+                            is_glb = true
+                        }
+                    }
+                }
+                if is_glb {
+                    let src = ""
+                    if obj.get_view("src") is .Some(sv) {
+                        src = sv.as_str() ?? ""
+                    }
+                    if !film_path_ok(src) || !fp_is_model_path(src) {
+                        return false
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn fv_validate_scene3d(layer: view std.json.Value) -> () fails { CompositionError } {
+    if !fv_scene3d_glb_paths_ok(layer) {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    let encoded = std.json.Value.encode(layer)
+    try {
+        validate_spatial_panel(encoded)?
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => fail .InvalidRange { from: 0, until: 0 }
+    }
+    ()
+}
+
+priv fn fv_validate_layer(
+    layer: view std.json.Value,
+    scene_frames: u64,
+    has_clip: bool,
+    film_width: u64,
+) -> () fails { CompositionError } {
+    fv_need(layer.is_object())?
+    let kind = fv_req_str(layer, "kind")?
+    let id = fv_req_str(layer, "id")?
+    fv_need(fv_name_ok(id))?
+    let _ = fv_req_i64(layer, "x", -16_384, 16_384)?
+    let _ = fv_req_i64(layer, "y", -16_384, 16_384)?
+    if layer.get_view("originId") is .Some(field) {
+        let .Some(s) = field.as_str() else {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        fv_need(fv_name_ok(s))?
+    }
+    let _ = fv_opt_i64(layer, "toX", -16_384, 16_384)?
+    let _ = fv_opt_i64(layer, "toY", -16_384, 16_384)?
+    let _ = fv_opt_f64(layer, "opacity", 0.0, 1.0)?
+    if layer.get_view("easing") is .Some(field) {
+        let .Some(s) = field.as_str() else {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        let easing_ok = s == "linear" || s == "easeIn" || s == "easeOut" ||
+            s == "easeInOut" || s == "spring"
+        fv_need(easing_ok)?
+    }
+    let from_field = fv_opt_u64(layer, "from", 0, 10_368_000)?
+    let until_field = fv_opt_u64(layer, "until", 0, 10_368_000)?
+    let from_val = from_field ?? 0
+    let end = until_field ?? scene_frames
+    fv_need(from_val < end)?
+    fv_need(end <= scene_frames)?
+    let _ = fv_opt_f64(layer, "scaleX", 0.01, 16.0)?
+    let _ = fv_opt_f64(layer, "scaleY", 0.01, 16.0)?
+    let _ = fv_opt_f64(layer, "toScaleX", 0.01, 16.0)?
+    let _ = fv_opt_f64(layer, "toScaleY", 0.01, 16.0)?
+    let _ = fv_opt_f64(layer, "rotation", -3600.0, 3600.0)?
+    let _ = fv_opt_f64(layer, "toRotation", -3600.0, 3600.0)?
+    let _ = fv_opt_f64(layer, "anchorX", 0.0, 1.0)?
+    let _ = fv_opt_f64(layer, "anchorY", 0.0, 1.0)?
+
+    if layer.get_view("motion") is .Some(motion) {
+        fv_need(motion.is_object())?
+        let motion_from = fv_req_i64(motion, "from", -10_368_000, 10_368_000)?
+        let motion_until = fv_req_u64(motion, "until", 0, 10_368_000)?
+        fv_need(motion_from <= from_val.to_i64())?
+        fv_need(motion_until >= end)?
+        if !has_clip {
+            fv_need(motion_from >= 0 && motion_until <= scene_frames)?
+        }
+    }
+
+    if kind == "text" {
+        let text = fv_req_str(layer, "text")?
+        fv_need(fv_text_ok(text))?
+        let size = fv_req_u64(layer, "size", 4, 512)?
+        fv_req_color(layer, "color")?
+        let _ = fv_opt_bool(layer, "linked")?
+        fv_need(fv_text_height_ok(text, size, film_width))?
+    } else if kind == "box" {
+        let _ = fv_req_u64(layer, "width", 1, 4096)?
+        let _ = fv_req_u64(layer, "height", 1, 4096)?
+        fv_req_color(layer, "color")?
+        let _ = fv_opt_f64(layer, "radius", 0.0, 2048.0)?
+        if layer.get_view("gradient") is .Some(gradient) {
+            fv_need(gradient.is_object())?
+            fv_req_color(gradient, "to")?
+            let _ = fv_opt_f64(gradient, "angle", -360.0, 360.0)?
+        }
+        if layer.get_view("border") is .Some(border) {
+            fv_need(border.is_object())?
+            fv_req_color(border, "color")?
+            let _ = fv_req_f64(border, "width", 0.0, 128.0)?
+        }
+        if layer.get_view("shadow") is .Some(shadow) {
+            fv_need(shadow.is_object())?
+            fv_req_color(shadow, "color")?
+            let _ = fv_req_f64(shadow, "blur", 0.0, 256.0)?
+            let _ = fv_opt_f64(shadow, "offsetX", -512.0, 512.0)?
+            let _ = fv_opt_f64(shadow, "offsetY", -512.0, 512.0)?
+            let _ = fv_opt_f64(shadow, "opacity", 0.0, 1.0)?
+        }
+    } else if kind == "image" {
+        let _ = fv_req_u64(layer, "width", 1, 4096)?
+        let _ = fv_req_u64(layer, "height", 1, 4096)?
+        let src = fv_req_str(layer, "src")?
+        fv_need(fv_src_ok(src, "image"))?
+        let _ = fv_opt_f64(layer, "radius", 0.0, 2048.0)?
+        if layer.get_view("fit") is .Some(fit) {
+            let .Some(s) = fit.as_str() else {
+                fail .InvalidRange { from: 0, until: 0 }
+            }
+            fv_need(s == "stretch" || s == "cover" || s == "contain")?
+        }
+    } else if kind == "scene3d" {
+        fv_validate_scene3d(layer)?
+    } else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    ()
+}
+
+priv fn fv_layer_visible_3d(layer: view std.json.Value) -> bool {
+    let .Some(kind_view) = layer.get_view("kind") else { return false }
+    if (kind_view.as_str() ?? "") != "scene3d" {
+        return false
+    }
+    let opacity: f64 = 1.0
+    if layer.get_view("opacity") is .Some(field) {
+        opacity = field.as_f64() ?? 0.0
+    }
+    opacity != 0.0
+}
+
+priv fn fv_validate_layers(
+    scene: view std.json.Value,
+    scene_frames: u64,
+    has_clip: bool,
+    film_width: u64,
+) -> () fails { CompositionError } {
+    let .Some(layers) = scene.get_view("layers") else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    fv_need(layers.is_array())?
+    let count = layers.len()
+    fv_need(count <= 48)?
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+        let .Some(layer) = layers.at_view(i) else {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        fv_validate_layer(layer, scene_frames, has_clip, film_width)?
+        let id = fv_req_str(layer, "id")?
+        fv_need(!fv_contains(ids, id))?
+        ids.push(id)
+        i += 1
+    }
+
+    let visible_indexes: Vec<u64> = []
+    let starts: Vec<u64> = []
+    i = 0
+    while i < count {
+        let .Some(layer) = layers.at_view(i) else {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        if fv_layer_visible_3d(layer) {
+            visible_indexes.push(i)
+            let from_val: u64 = 0
+            if layer.get_view("from") is .Some(field) {
+                from_val = field.as_u64() ?? 0
+            }
+            let has = false
+            let s: u64 = 0
+            while s < starts.len() {
+                if starts[s] == from_val {
+                    has = true
+                }
+                s += 1
+            }
+            if !has {
+                starts.push(from_val)
+            }
+        }
+        i += 1
+    }
+
+    let b: u64 = 0
+    while b < starts.len() {
+        let begin = starts[b]
+        if begin < scene_frames {
+            let active: u64 = 0
+            let pixels: u64 = 0
+            let models: u64 = 0
+            let k: u64 = 0
+            while k < visible_indexes.len() {
+                let .Some(layer) = layers.at_view(visible_indexes[k]) else {
+                    fail .InvalidRange { from: 0, until: 0 }
+                }
+                let from_val: u64 = 0
+                if layer.get_view("from") is .Some(field) {
+                    from_val = field.as_u64() ?? 0
+                }
+                let until_val = scene_frames
+                if layer.get_view("until") is .Some(field) {
+                    until_val = field.as_u64() ?? scene_frames
+                }
+                if from_val <= begin && begin < until_val {
+                    active += 1
+                    let w = fm_get_u64(layer, "width") ?? 0
+                    let h = fm_get_u64(layer, "height") ?? 0
+                    pixels += w * h
+                    if layer.get_view("objects") is .Some(objects) {
+                        let j: u64 = 0
+                        while j < objects.len() {
+                            if objects.at_view(j) is .Some(obj) {
+                                if obj.get_view("kind") is .Some(kv) {
+                                    if (kv.as_str() ?? "") == "glb" {
+                                        models += 1
+                                    }
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                }
+                k += 1
+            }
+            fv_need(active <= 8)?
+            fv_need(pixels <= 4096 * 4096)?
+            fv_need(models <= 32)?
+        }
+        b += 1
+    }
+    ()
+}
+
+priv fn fv_validate_scene(scene: view std.json.Value, film_width: u64) -> (str, u64) fails { CompositionError } {
+    fv_need(scene.is_object())?
+    let id = fv_req_str(scene, "id")?
+    fv_need(fv_name_ok(id))?
+    let frames = fv_req_u64(scene, "frames", 1, 432_000)?
+    fv_req_color(scene, "background")?
+
+    let has_clip = false
+    if scene.get_view("clip") is .Some(clip) {
+        fv_need(clip.is_object())?
+        let clip_id = fv_req_str(clip, "id")?
+        fv_need(fv_clip_id_ok(clip_id))?
+        let clip_from = fv_req_f64(clip, "from", 0.0, 10_368_000.0)?
+        let clip_until = fv_req_f64(clip, "until", 0.0, 10_368_000.0)?
+        fv_need(clip_until > clip_from)?
+        has_clip = true
+    }
+
+    let fade_in = fv_opt_u64(scene, "fadeIn", 0, 10_368_000)? ?? 0
+    let fade_out = fv_opt_u64(scene, "fadeOut", 0, 10_368_000)? ?? 0
+    let fade_in_offset = fv_opt_u64(scene, "fadeInOffset", 0, 10_368_000)? ?? 0
+    let fade_out_offset = fv_opt_u64(scene, "fadeOutOffset", 0, 10_368_000)? ?? 0
+
+    if (fade_in_offset > 0 && fade_in_offset >= fade_in) ||
+        (fade_out_offset > 0 && fade_out_offset >= fade_out) {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    if !has_clip && (fade_in_offset > 0 || fade_out_offset > 0) {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    if !has_clip && fade_in + fade_out >= frames {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+
+    if scene.get_view("video") is .Some(track) {
+        fv_validate_track(track, "footage")?
+    }
+    if scene.get_view("audio") is .Some(track) {
+        fv_validate_track(track, "voice")?
+    }
+    if scene.get_view("clipAudio") is .Some(track) {
+        fv_validate_track(track, "footage")?
+    }
+    if scene.get_view("grade") is .Some(grade) {
+        fv_validate_grade(grade)?
+    }
+    if scene.get_view("blur") is .Some(blur) {
+        fv_validate_blur(blur)?
+    }
+
+    fv_validate_layers(scene, frames, has_clip, film_width)?
+    (id, frames)
+}
+
+priv fn fv_validate_fps(root: view std.json.Value) -> (u64, u64) fails { CompositionError } {
+    let .Some(fps) = root.get_view("fps") else {
+        fail .InvalidFps { fps: 0 }
+    }
+    if !fps.is_object() {
+        fail .InvalidFps { fps: 0 }
+    }
+    let .Some(num_field) = fps.get_view("num") else {
+        fail .InvalidFps { fps: 0 }
+    }
+    let .Some(num) = num_field.as_u64() else {
+        fail .InvalidFps { fps: 0 }
+    }
+    let .Some(den_field) = fps.get_view("den") else {
+        fail .InvalidFps { fps: num }
+    }
+    let .Some(den) = den_field.as_u64() else {
+        fail .InvalidFps { fps: num }
+    }
+    if num < 1 || num > 120_000 || den < 1 || den > 1001 || num < den || num > 120 * den {
+        fail .InvalidFps { fps: num }
+    }
+    (num, den)
+}
+
+pub fn fv_validate_main(root: std.json.Value) -> () fails { CompositionError } {
+    fv_need(root.is_object())?
+    let _ = fv_req_u64(root, "version", 1, 1)?
+    let output = fv_req_str(root, "output")?
+    fv_need(film_output_ok(output))?
+
+    let width = fv_req_u64(root, "width", 16, 4096)?
+    let height = fv_req_u64(root, "height", 16, 4096)?
+    fv_need(width % 2 == 0 && height % 2 == 0)?
+    fv_need(width * height <= 4096 * 2160)?
+
+    let (num, den) = fv_validate_fps(root)?
+
+    if root.get_view("music") is .Some(music) {
+        fv_validate_track(music, "voice")?
+    }
+
+    let .Some(scenes_view) = root.get_view("scenes") else {
+        fail .InvalidRange { from: 0, until: 0 }
+    }
+    fv_need(scenes_view.is_array())?
+    let count = scenes_view.len()
+    fv_need(count >= 1 && count <= 256)?
+
+    let scene_ids: Vec<str> = []
+    let total_frames: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let .Some(scene) = scenes_view.at_view(i) else {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        let (id, frames) = fv_validate_scene(scene, width)?
+        fv_need(!fv_contains(scene_ids, id))?
+        scene_ids.push(id)
+        total_frames += frames
+        i += 1
+    }
+
+    fv_need(total_frames * den <= 3600 * num)?
+
+    let sources = film_sources(root)
+    fv_need(sources.len() <= 128)?
+    let s: u64 = 0
+    while s < sources.len() {
+        fv_need(!fp_same_path_ci(sources[s], output))?
+        s += 1
+    }
+    ()
+}
+
+pub fn fv_validate_simplified(comp: Composition, allow_empty: bool) -> () fails { CompositionError } {
+    if comp.fps < 1 || comp.fps > 120 {
+        fail .InvalidFps { fps: comp.fps }
+    }
+    fv_need(comp.width >= 16 && comp.width <= 4096)?
+    fv_need(comp.height >= 16 && comp.height <= 4096)?
+    fv_need(comp.width % 2 == 0 && comp.height % 2 == 0)?
+    fv_need(comp.width * comp.height <= 4096 * 2160)?
+    let count = comp.scenes.len()
+    fv_need(count <= 256)?
+    if count == 0 {
+        if !allow_empty {
+            fail .InvalidRange { from: 0, until: 0 }
+        }
+        return ()
+    }
+
+    let ids: Vec<str> = []
+    let sources: Vec<str> = []
+    let total_frames: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let scene = comp.scenes[i].clone()
+        fv_need(fv_name_ok(scene.id))?
+        fv_need(scene.frames >= 1 && scene.frames <= 432_000)?
+        fv_need(!fv_contains(ids, scene.id))?
+        ids.push(scene.id.clone())
+
+        let has_image_source = false
+        if !scene.source.is_empty() {
+            fv_need(film_path_ok(scene.source))?
+            let video_ok = fp_is_footage_path(scene.source)
+            let image_ok = fp_is_image_path(scene.source)
+            if !video_ok && !image_ok {
+                fail .InvalidRange { from: 0, until: 0 }
+            }
+            if image_ok {
+                has_image_source = true
+            }
+            if !fv_contains(sources, scene.source) {
+                sources.push(scene.source.clone())
+            }
+        }
+
+        let cap_count = scene.captions.len()
+        if has_image_source {
+            fv_need(cap_count < 48)?
+        } else {
+            fv_need(cap_count <= 48)?
+        }
+        let cap_ids: Vec<str> = []
+        let c: u64 = 0
+        while c < cap_count {
+            let cap = scene.captions[c].clone()
+            fv_need(fv_name_ok(cap.id))?
+            fv_need(!fv_contains(cap_ids, cap.id))?
+            cap_ids.push(cap.id.clone())
+            fv_need(fv_text_ok(cap.text))?
+            fv_need(std.f64.is_finite(cap.x) && cap.x >= 0.0 && cap.x <= 1.0)?
+            fv_need(std.f64.is_finite(cap.y) && cap.y >= 0.0 && cap.y <= 1.0)?
+            fv_need(cap.font_size >= 4 && cap.font_size <= 512)?
+            fv_need(fv_color_ok(cap.color))?
+            fv_need(fv_text_height_ok(cap.text, cap.font_size, comp.width))?
+            c += 1
+        }
+
+        total_frames += scene.frames
+        i += 1
+    }
+
+    fv_need(total_frames <= 3600 * comp.fps)?
+    fv_need(sources.len() <= 128)?
+    let out = "render.mp4"
+    let s: u64 = 0
+    while s < sources.len() {
+        fv_need(!fp_same_path_ci(sources[s], out))?
+        s += 1
+    }
+    ()
+}

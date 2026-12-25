@@ -1,9 +1,18 @@
 # Editable films
 
-A Cutfac item can hold a `composition.json` next to its MP4. The editor plays the composition
-as soon as an agent saves it. Scrub, step with the arrows, drag a range to loop it, or draw
-a box and ask for an edit. The playhead and play/pause state survive a valid revision. During
-a broken save the editor keeps the last good frame and shows the problem.
+> **Pre-port reference contract — historical.** Preserves the editable-film behavior and
+> `composition.json` schema from commit `680c47787e`. Commit `009339e7d4` is a Blood `0.0.22`
+> port in progress with integer `fps` (canonical `{ "num": 30, "den": 1 }`), `captions`
+> instead of `layers`, and a black placeholder FFmpeg export (`packages/core/media.blood:299`),
+> incompatible with the JSON below. For current install/build/run and safe fresh-workspace or
+> copy setup, see [Quick start](../README.md#quick-start); current `render`/`review` in
+> `packages/cli/main.blood` call `ffmpeg` from `PATH`.
+
+In the pre-port implementation, a Cutfac item could hold a `composition.json` next to its MP4.
+The editor played the composition as soon as an agent saved it. Scrub, step with the arrows,
+drag a range to loop it, or draw a box and ask for an edit. The playhead and play/pause state
+survived a valid revision. During a broken save the editor kept the last good frame and showed
+the problem.
 
 ## Edit on the board
 
@@ -54,54 +63,68 @@ renderer commands and scene templates remain available.
 
 ## Author a film
 
-The public data model and helpers are in [composition.ts](../src/core/composition.ts).
-A trusted authoring script can assemble plain data with TypeScript functions. Only the JSON
-is loaded by the editor. Cutfac does not execute scripts, JSX, shaders or markup from that file.
+The pre-port public data model and helpers were in `src/core/composition.ts` (commit
+`680c47787e`; that TypeScript file is not present in the native Blood tree). A trusted
+authoring script could assemble plain data with TypeScript functions. Only the JSON was
+loaded by the editor. Cutfac did not execute scripts, JSX, shaders or markup from that file.
 
-```ts
-import { defineScene, defineVideo, type Visual } from "./src/core/composition.ts";
+All examples in this document are plain, strict JSON using the canonical pre-port field names
+and values. The pre-port reader decoded with `onExcessProperty: "error"` and encoded with
+2-space indentation. The film below is a two-scene editable film with text layers:
 
-function title(text: string, size: number): Visual {
-  return {
-    kind: "text",
-    id: "title",
-    text,
-    size,
-    color: "#faf2e0",
-    x: 540,
-    y: 880,
-    toY: 800,
-    easing: "easeOut",
-  };
+```json
+{
+  "version": 1,
+  "output": "[9x16] Study.mp4",
+  "width": 1080,
+  "height": 1920,
+  "fps": { "num": 30, "den": 1 },
+  "scenes": [
+    {
+      "id": "opening",
+      "frames": 360,
+      "background": "#101f3b",
+      "layers": [
+        {
+          "kind": "text",
+          "id": "title",
+          "text": "첫 장면",
+          "size": 95,
+          "color": "#faf2e0",
+          "x": 540,
+          "y": 880,
+          "toY": 800,
+          "easing": "easeOut"
+        }
+      ]
+    },
+    {
+      "id": "middle",
+      "frames": 90,
+      "background": "#18314b",
+      "layers": [
+        {
+          "kind": "text",
+          "id": "title",
+          "text": "지금 이 순간",
+          "size": 128,
+          "color": "#faf2e0",
+          "x": 540,
+          "y": 880,
+          "toY": 800,
+          "easing": "easeOut"
+        }
+      ]
+    }
+  ]
 }
-
-const film = defineVideo({
-  version: 1,
-  output: "[9x16] Study.mp4",
-  width: 1080,
-  height: 1920,
-  fps: { num: 30, den: 1 },
-  scenes: [
-    defineScene({
-      id: "opening",
-      frames: 360,
-      background: "#101f3b",
-      layers: [title("첫 장면", 95)],
-    }),
-    defineScene({
-      id: "middle",
-      frames: 90,
-      background: "#18314b",
-      layers: [title("지금 이 순간", 128)],
-    }),
-  ],
-});
 ```
 
-Pass `film` to `compose`. For local scripts in the repository, use `saveFilm(item, film, revision)`
-from [compositionStore.ts](../src/core/compositionStore.ts) inside the workspace Effect layer.
-On creation pass `undefined` for the revision. An agent can also write the same JSON in the item
-folder and call `compose` to validate the saved document. Use the tool for concurrent edits.
+In the pre-port workflow, this parsed object was passed as `film` to `compose`. For local
+scripts in the repository, the pre-port `saveFilm` helper from `src/core/compositionStore.ts`
+took the item, film and revision and saved the film inside the workspace Effect layer; on
+creation `revision` was `undefined`. An agent could also write the same JSON in the item folder
+and call `compose` to validate the saved document. Concurrent edits used the tool.
 
 ### Timing and placement
 
@@ -110,10 +133,11 @@ folder and call `compose` to validate the saved document. Use the tool for concu
   own scene. A one-frame range is `{ "from": 360, "until": 361 }`.
 - Use `{ "num": 30000, "den": 1001 }` for the common fractional rate. `frameAt` floors
   seconds, `frameUntil` rounds the exclusive end up, `secondsAt` converts a frame boundary and
-  `sampleAt` rounds an absolute boundary at 48 kHz. Compute sample counts by subtracting two boundaries. The conversion results carry
-  distinct TypeScript units for scene, timeline and source frames, lengths, seconds and samples.
-  Numeric literals in a film still follow the field's unit. Arithmetic on numbers can discard a
-  unit, so use the boundary helpers in [compositionTime.ts](../src/core/compositionTime.ts).
+  `sampleAt` rounds an absolute boundary at 48 kHz. Compute sample counts by subtracting two
+  boundaries. In the pre-port TypeScript helpers (`src/core/compositionTime.ts`; not present in
+  the native Blood tree), conversion results carried distinct units for scene, timeline and
+  source frames, lengths, seconds and samples. Numeric literals in a film still follow the
+  field's unit. Arithmetic on numbers could discard a unit, so boundary helpers were used.
 - Each scene has a stable `id`, frame count, `#RRGGBB` background and back-to-front `layers`.
   Layer IDs are unique within their scene. Position `x` and `y` give the center in canvas pixels.
   A layer can move to `toX` and `toY` between the first and last visible frames. The default
@@ -123,8 +147,8 @@ folder and call `compose` to validate the saved document. Use the tool for concu
 - `text` uses `text`, `size` in pixels and `color`. Use explicit newlines for up to five lines.
   The centered text surface is one canvas wide. Long lines can clip. The bundled Pretendard Bold
   face works for Korean and Latin text. Verify other scripts or supply a transparent PNG.
-  For a partial edit, `motion: {from, until}` keeps the original easing interval while
-  `from` and `until` limit visibility. A cut can leave the beginning or end of that motion
+  For a partial edit, a `motion` object with `from` and `until` keeps the original easing interval
+  while `from` and `until` limit visibility. A cut can leave the beginning or end of that motion
   outside the clip. Adjacent captions with `linked: true`, the same ID and the same text form one cue
   across a cut.
 - `box` uses `width`, `height` and `color`. `image` uses `width`, `height` and `src`.
@@ -143,6 +167,59 @@ folder and call `compose` to validate the saved document. Use the tool for concu
   goes missing, selecting an older draft can relink to those bytes. The editor leaves the
   newer file alone. A large asset's first save includes copying and hashing it.
 
+### Pre-port schema limits
+
+These limits come from the pre-port schemas in `src/core/composition.ts`,
+`compositionScene.ts`, `compositionScene3d.ts`, `compositionFields.ts` and
+`compositionTime.ts` (commit `680c47787e`). They are recorded as historical reference; the
+Blood model at commit `009339e7d4` is different.
+
+- Files and decoding: `composition.json` is capped at 512 KiB. Unknown keys are rejected.
+  `version` must be `1`.
+- Canvas and rate: `width` and `height` are even integers from 16 to 4096, with
+  `width × height` at most 4096 × 2160 (8,847,360 pixels). `fps` has integer `num` 1–120,000
+  and `den` 1–1001 and must give 1–120 frames per second (`num >= den` and
+  `num <= 120 * den`).
+- Scenes: 1–256 scenes, each 1–432,000 frames; total duration at most one hour. Scene IDs are
+  unique and use the name rule: 1–96 characters of Unicode letters, numbers, `_` or `-`.
+  `background` matches `#RRGGBB` (six hex digits). Each scene has at most 48 layers; layer IDs
+  follow the same name rule and are unique within the scene.
+- Frame fields: frame counts and offsets are integers from 0 to 10,368,000. `motion.from` may
+  be as low as -10,368,000; `motion.until` is 0–10,368,000. Motion must include the layer's
+  visible range and stay inside an unclipped scene. A layer's range must be non-empty and inside
+  the scene.
+- Fades: `fadeInOffset` and `fadeOutOffset` must each be less than their corresponding fade
+  length when greater than 0. Positive fade offsets (`> 0`) are valid only on a clipped shot;
+  explicit `0` is allowed. On an unclipped scene, `fadeIn + fadeOut` must be less than `frames`.
+- Paths and colors: local file paths are item-relative, non-empty, at most 512 characters,
+  and must match `^(?:[^\s./\\:\p{Cc}][^/\\:\p{Cc}]*\/)*[^\s./\\:\p{Cc}][^/\\:\p{Cc}]*$`.
+  Colors are `#RRGGBB`. The output is an item-relative `.mp4` file matching `^[^/]+\.mp4$`
+  (case-insensitive).
+- Assets: at most 128 distinct source paths per composition (`music`, scene `video`, `audio`,
+  `clipAudio`, image `src` and `glb` object `src`). The output cannot equal a source path
+  (case-insensitive). Video and `clipAudio` sources end in `.mp4`, `.m4v`, `.webm` or `.mov`;
+  `music` and scene `audio` sources end in `.mp3`, `.m4a`, `.wav`, `.mp4`, `.webm` or `.mov`;
+  images end in `.png`, `.webp`, `.jpg` or `.jpeg` (case-insensitive).
+- Track fields: `offset` is an integer frame 0–10,368,000, `volume` is 0–1, `speed` is 0.25–4
+  (scene video, `clipAudio` and `audio`), and `phase` is 0–1, exclusive of 1. `music` uses the
+  audio track fields without `speed` or `phase`.
+- Generated shot fields: `clip` has a non-empty `id` up to 96 characters and finite `from` and
+  `until` values from 0 to 10,368,000 where `until > from`.
+- Layer geometry and motion: `x`, `y`, `toX`, `toY` are integers from -16,384 to 16,384.
+  `width` and `height` are integers from 1 to 4,096 in pixels and are required on `box`,
+  `image` and `scene3d` layers. `opacity` is 0–1; `scaleX`, `scaleY`, `toScaleX` and
+  `toScaleY` are 0.01–16; `rotation` and `toRotation` are -3600 to 3600 degrees; `anchorX`
+  and `anchorY` are 0–1; optional `linked` is only on text layers. Layers also accept optional
+  `originId`, which follows the name rule.
+- Text: `size` is an integer 4–512. `text` is 1–600 characters with 1–5 newline-separated,
+  non-empty lines and no control characters other than the newline separators. The text-height
+  check uses `textHeight = ceil(((lines × 1.25 + 0.5) × size) / 2) × 2`; `textHeight × width`
+  must not exceed 9,000,000.
+- Styled and 3D fields: box `radius` 0–2048; gradient `angle` -360 to 360; border `width`
+  0–128; shadow `blur` 0–256, offsets -512 to 512, opacity 0–1; image `radius` 0–2048 and
+  `fit` `"stretch"`, `"cover"` or `"contain"`. Scene `grade` and `blur` and all 3D fields are
+  specified in [Look, transforms and 3D](composition-look.md).
+
 ### Look, transforms and 3D
 
 See the [field reference and examples](composition-look.md) for scene grading, layer transforms,
@@ -150,30 +227,37 @@ box and image styling, and 3D panels. These optional fields use the [GPU rendere
 
 ## Agent workflow
 
-1. Read `compose({ id })`. It returns the film, revision, published status and review ranges in `changes`.
-   When there is a previous export, `sinceExport` covers all changes since that export.
-   `selections` maps open requests to current scene IDs, global frame ranges and any normalized box.
-   Each layer hit gives a `sceneId` and `layerId`. If the user marked one layer, the box follows
-   it as it moves. A removed or ambiguous selection can appear in `unavailableSelections`.
-   Ask the user to mark that part again before editing it.
-2. For a clip edit send `compose({ id, revision, command })` with the current selection.
-   The board uses the same [typed commands](../src/core/clipCommands.ts). For other local
-   changes send `compose({ id, revision, patch })`. The patch carries a global
-   frame range and the changed scenes in full. Keep their IDs and durations. Include
-   `feedbackId` to bind the edit to an open request and its latest selection. The tool
-   checks for changes outside the interval and returns `updated.revision` and `updated.changes`.
-   For a new film, a global rearrangement or new project settings, send the complete `film`.
-   Use `composition.revision` from that response. Saves leave the last MP4 alone.
-   After a conflict, read again before modifying the film.
+The pre-port MCP workflow is recorded below. Tool and field references here are pre-port field
+shorthand for call arguments, not JSON or TypeScript.
+
+1. Read `compose` with the item id. It returns the film, revision, published status and review
+   ranges in `changes`. When there is a previous export, `sinceExport` covers all changes since
+   that export. `selections` maps open requests to current scene IDs, global frame ranges and
+   any normalized box. Each layer hit gives a `sceneId` and `layerId`. If the user marked one
+   layer, the box follows it as it moves. A removed or ambiguous selection can appear in
+   `unavailableSelections`. Ask the user to mark that part again before editing it.
+2. For a clip edit send `compose` with the item id, the current `revision` and a `command`
+   with the current selection. The board uses the same typed commands (pre-port
+   `src/core/clipCommands.ts`; see [Clip commands](#clip-commands)). For other local changes
+   send `compose` with the item id, `revision` and a `patch`. The patch carries a global frame
+   range and the changed scenes in full. Keep their IDs and durations. Include `feedbackId`
+   inside the command or patch to bind the edit to an open request and its latest selection;
+   a top-level `feedbackId` is only for a whole-film `film` production request. The tool checks
+   for changes outside the interval and returns `updated.revision` and `updated.changes`. For a
+   new film, a global rearrangement or new project settings, send the complete `film`; include
+   the current `revision` when the film already exists, and omit it on creation. Use
+   `composition.revision` from that response. Saves leave the last MP4 alone. After a conflict,
+   read again before modifying the film.
 3. Use the exact **live** revision for `render`, including for [GPU films](#gpu-films).
-   `render({ id, composition: revision, range: { from: 360, until: 361 }, focus: 360 })`
-   makes a one-frame review MP4. Extend `until` for a clip. The range is in global frames
-   `[from, until)`; `focus` is an optional frame. While `status` is `running`, repeat
-   `render({ id })` to wait up to 40 seconds per call. On success report `revision`, `digest`,
-   `mixed`, `reuse.encoded` and `reuse.reused` when available. Inspect the returned `output`
-   with `review_media({ id, file: output, times: [0], transitions: [] })` for a still or use
-   clip-relative seconds for a longer range. These files under `review/ranges/` never replace
-   the master. Don't call `verify_item` on a range or count it as delivery.
+   Calling `render` with the item id, `composition` set to `revision`, `range`
+   `{ "from": 360, "until": 361 }` and `focus` `360` makes a one-frame review MP4. Extend
+   `until` for a clip. The range is in global frames `[from, until)`; `focus` is an optional
+   frame. While `status` is `running`, repeat `render` with just the item id to wait up to 40
+   seconds per call. On success report `revision`, `digest`, `mixed`, `reuse.encoded` and
+   `reuse.reused` when available. Inspect the returned `output` with `review_media` using the
+   required item `id`, `file` set to that `output`, `times` `[0]` and `transitions` `[]` for a
+   still, or use clip-relative seconds for a longer range. These files under `review/ranges/`
+   never replace the master. Don't call `verify_item` on a range or count it as delivery.
 4. For alternatives, derive each take from the same original using the latest revision.
    Call `save_variant` before the next edit; its optional `revision` defaults to this session's
    last `compose` revision. On conflict read again. Review matching clips while each take is
@@ -181,12 +265,12 @@ box and image styling, and 3D panels. These optional fields use the [GPU rendere
    the comparison once after all takes; the board shows the original until the user picks.
    Picking or restoring a take makes it live. Read `compose` again before rendering it; a
    saved revision alone isn't a render target. File renderers still supply rendered versions.
-5. Only for a user-requested final MP4, call `render({ id, composition: revision, publish: true })`.
-   `publish: true` writes the local master; it is required for full GPU renders and must never
-   accompany `range`. Older CPU calls may omit it. Wait as above. After success, call
-   `check_style_frames` with the production `feedbackId` for approved artwork, `verify_item`
-   and `review_media` on the master, including the changed material and neighboring frames.
-   Fix any problems and repeat before reporting completion.
+5. Only for a user-requested final MP4, call `render` with the item id, `composition` set to
+   `revision` and `publish` `true`. `publish: true` writes the local master; it is required for
+   full GPU renders and must never accompany `range`. Older CPU calls may omit it. Wait as
+   above. After success, call `check_style_frames` with the production `feedbackId` for approved
+   artwork, `verify_item` and `review_media` on the master, including the changed material and
+   neighboring frames. Fix any problems and repeat before reporting completion.
 
 For a live request the attached still and up to six seconds of video come from the selected
 revision. The box can refer to a frame outside that clip. Use the complete range in `selections`
@@ -197,20 +281,20 @@ clip through a cut or speed change. Comparing takes plays the corresponding rang
 ### Clip commands
 
 For a request to replace the picture, take `feedbackId` and `range` from the same entry in
-`selections`. At 30 fps an offset of 540 starts at second 18 in the replacement.
+`selections`. At 30 fps an offset of 540 starts at second 18 in the replacement. The values
+`request-1` and frames 360–419 below are placeholders for those copied values; pass this
+object as `command` to the pre-port `compose`.
 
-```ts
-import type { ClipCommand } from "./src/core/clipCommands.ts";
-
-const command = {
-  kind: "replace",
-  feedbackId: selection.feedbackId,
-  range: selection.range,
-  src: "references/cutaway.mp4",
-  offset: 540,
-  keepAudio: true,
-  keepLayers: true,
-} satisfies ClipCommand;
+```json
+{
+  "kind": "replace",
+  "feedbackId": "request-1",
+  "range": { "from": 360, "until": 420 },
+  "src": "references/cutaway.mp4",
+  "offset": 540,
+  "keepAudio": true,
+  "keepLayers": true
+}
 ```
 
 | Command                                 | Fields and behavior                                                                                                                         |
@@ -229,32 +313,40 @@ For example, the following patch places an image over just the first second of t
 scene from the example above. The revision comes from the latest read. Keep the source image
 in the item's references folder.
 
-```ts
-import type { ScenePatch } from "./src/core/compositionPatch.ts";
-
-const patch = {
-  range: { from: 360, until: 390 },
-  scenes: [
+```json
+{
+  "range": { "from": 360, "until": 390 },
+  "scenes": [
     {
-      id: "middle",
-      frames: 90,
-      background: "#18314b",
-      layers: [
-        title("지금 이 순간", 128),
+      "id": "middle",
+      "frames": 90,
+      "background": "#18314b",
+      "layers": [
         {
-          kind: "image",
-          id: "cutaway",
-          src: "references/detail.png",
-          width: 1080,
-          height: 1920,
-          x: 540,
-          y: 960,
-          until: 30,
+          "kind": "text",
+          "id": "title",
+          "text": "지금 이 순간",
+          "size": 128,
+          "color": "#faf2e0",
+          "x": 540,
+          "y": 880,
+          "toY": 800,
+          "easing": "easeOut"
         },
-      ],
-    },
-  ],
-} satisfies ScenePatch;
+        {
+          "kind": "image",
+          "id": "cutaway",
+          "src": "references/detail.png",
+          "width": 1080,
+          "height": 1920,
+          "x": 540,
+          "y": 960,
+          "until": 30
+        }
+      ]
+    }
+  ]
+}
 ```
 
 Global frames 360–389 correspond to local frames 0–29. For a change across a cut, send both
@@ -268,6 +360,10 @@ starts the board encodes the requested excerpt. It checks the stream and frame c
 back to rendering from the revision if the master or extract fails verification.
 
 ## How it works
+
+The following describes the pre-port implementation at commit `680c47787e`; the Blood port at
+commit `009339e7d4` does not implement these caches, playback workers, GPU budgets, Desktop
+bridge or export pipeline.
 
 The board, MCP server and exporter decode the same Effect Schema. Under sustained load the
 board may render a large preview at lower resolution during playback. Positions, sizes and
@@ -290,11 +386,13 @@ seeks. The workspace shares up to 48 MiB of decoded sheets across its editors. T
 two extractions and retains up to twelve compressed sheets of at most 2 MiB each for a minute.
 
 Playback and seeking can use AVC (H.264) in MP4, M4V or MOV and VP9 in WebM up to
-3840 × 2160 or 2160 × 3840. [Mediabunny](../web/public/third-party-notices.txt) demuxes
-the actual track. WebCodecs must support its validated configuration. The preview matches
-source presentation timestamps to the playhead after applying clip offset and speed.
-Not every transform or variable-frame-rate source supports exact matching. Unsupported or
-too costly sources use native playback where playable. This isn't a WebGPU failure.
+3840 × 2160 or 2160 × 3840. In the pre-port web client, Mediabunny demuxed the actual track
+(the third-party notice then shipped at `web/public/third-party-notices.txt`, commit
+`680c47787e`; that file is not present in the native Blood tree). WebCodecs must support its
+validated configuration. The preview matches source presentation timestamps to the playhead
+after applying clip offset and speed. Not every transform or variable-frame-rate source
+supports exact matching. Unsupported or too costly sources use native playback where playable.
+This isn't a WebGPU failure.
 
 The main playhead takes priority. Each renderer shares two playback workers (including
 standby and probing) and one scrub worker, each with at most one decoder. Posters and
@@ -332,7 +430,8 @@ agent messages. A reconnect refreshes the active view. The editor rejects late r
 superseded by a newer update.
 
 Only the local service rasterizes the escaped caption text with the bundled font and
-[resvg-wasm](../web/public/third-party-notices.txt). The preview and encoder use the same
+resvg-wasm (the third-party notice then shipped at `web/public/third-party-notices.txt`,
+commit `680c47787e`). The preview and encoder use the same
 transparent PNG geometry. Video decoding, color conversion and image resampling can introduce
 small pixel differences. Check the exported MP4 for the final colors. Cutfac exports
 limited-range BT.709 SDR YUV 4:2:0. It converts supported HLG and PQ footage tagged as such
@@ -382,24 +481,26 @@ only removes reusable work. Retain `history/`, `edits/` and the item files.
 
 ### GPU films
 
-A film uses the GPU renderer when any scene has `grade` or `blur`, or when any layer uses `spring`,
-transforms, styled box or image fields, or `scene3d`. Presence selects the path for the whole film,
-including ordinary scenes; remove those fields to return to the FFmpeg pipeline above.
+A film used the GPU renderer when any scene had `grade` or `blur`, or when any layer used
+`spring`, layer transform fields (`scaleX`, `scaleY`, `toScaleX`, `toScaleY`, `rotation`,
+`toRotation`, `anchorX`, `anchorY`), styled box or image fields, or `scene3d`. Presence
+selected the path for the whole film, including ordinary scenes; removing those fields returned
+to the FFmpeg pipeline above.
 
-The preview draws those scenes with WebGPU. Cutfac Desktop's GPU renderer renders every segment of
-a GPU film, including ordinary scenes, with WebGPU and encodes H.264 with WebCodecs. Sound stays on
-the existing audio path as one continuous AAC track. Full exports and requested ranges are split
-at scene and visible-layer boundaries and about three seconds at the normal rate; single-frame
-stills are not split. Each encoded chunk stays within a strict 32 MiB limit, retrying in smaller
-chunks if it would exceed that. Stills follow the same compatibility and reuse checks. The board's
-render state reports `mixed` when a new AAC track was mixed rather than reused. Browsers without
-WebGPU cannot preview GPU scenes.
+The preview drew those scenes with WebGPU. Cutfac Desktop's GPU renderer rendered every segment
+of a GPU film, including ordinary scenes, with WebGPU and encoded H.264 with WebCodecs. Sound
+stayed on the existing audio path as one continuous AAC track. Full exports and requested
+ranges were split at scene and visible-layer boundaries and about three seconds at the normal
+rate; single-frame stills were not split. Each encoded chunk stayed within a strict 32 MiB
+limit, retrying in smaller chunks if it would exceed that. Stills follow the same compatibility
+and reuse checks. The board's render state reports `mixed` when a new AAC track was mixed rather
+than reused. Browsers without WebGPU cannot preview GPU scenes.
 
 GPU exports reuse only verified compatible pictures whose dependencies match, across edits,
 reorders and variants, within the same cache budget as the FFmpeg path. They use the existing
 render and export flows; there is no separate GPU command or agent path.
 
-On macOS, `compose` can report `desktopRender` for a GPU film. `true` means a live Desktop
+On macOS, `compose` could report `desktopRender` for a GPU film. `true` means a live Desktop
 bridge is authorized for this item, not that the hardware can encode it. Desktop must have the
 same canonical workspace open under the same OS user. The owning agent can use MCP `render`
 during its run; a terminal agent can use it when no conflicting run is live. Only public board
@@ -412,81 +513,59 @@ If WebGPU or H.264 encoding is unavailable, use a compatible Mac or ask before c
 look to avoid GPU features. Keep the draft and report the blocker, not a completed render.
 
 A frame fits at most 8 visible 3D layers, whose panels cover at most 4096 × 4096 pixels in total and hold
-at most 32 GLB models combined, within the per-layer limits above.
+at most 32 GLB models combined, within the per-layer limits in
+[Look, transforms and 3D](composition-look.md).
 
-## Reproduce locally
+## Pre-port verification notes (historical)
 
-Use a fresh folder per command. The demo uses the repository's sample footage. The final
-comparison also uses the existing `samples/` Playwright installation and its Chromium.
+The pre-port checkout used Bun scripts and tests for these checks; those scripts are not part
+of the native Blood tree, so their commands are not reproduced or runnable here. For current
+install, build, run, and safe fresh-workspace or copy setup, see
+[Quick start](../README.md#quick-start). Current FFmpeg-backed CLI commands verified in
+`packages/cli/main.blood` invoke `ffmpeg` from `PATH` (and media helpers probe with `ffprobe`
+on `PATH`).
 
-```sh
-bun tools/composition-demo.ts /tmp/cutfac-drafts --drafts
-bun tools/composition-demo.ts /tmp/cutfac-study --versions
-bun tools/composition-demo.ts /tmp/cutfac-matrix --matrix
-bun tools/composition-demo.ts /tmp/cutfac-repeat --repeat
-bun tools/composition-demo.ts /tmp/cutfac-clips --clips
-bun tools/composition-demo.ts /tmp/cutfac-paired --paired
-bun test test/composition*.test.ts test/clip*.test.ts
-```
-
-Open the first workspace in Cutfac. Compare the three 12–15 second titles in **여름 일기**.
-Switch to **자막과 원본** to add a caption over a regular MP4 and back to check the selection.
-The demo uses the local prompt queue so you can try it without calling an agent.
-The `--drafts` run leaves the three takes ready to choose without making a master. Its CSV
-separates the original save, context preparation, individual saves and comparison setup.
-The `--versions` run also renders each take and selects one. Omit the flag for a single cut. The matrix covers mixed footage and graphics
-at 1080 × 1920 at 30 and 60 fps, 2160 × 3840 at 30 fps, and a 60-second footage edit.
-The repeated study runs twenty new captions and identical reruns. CSV output separates
-saving and exporting, video frames encoded and reused, cache bytes and audio work. Cases
-in one workspace can share audio. The clip study starts from a 14-second source. It measures
-direct commands, a request bound to the selected frames, and explicit exports. Command times
-include persistence and reading the live revision. UI drawing and model inference are excluded.
-The paired study feeds the same titles and timing to the
-sample browser renderer and this engine. They use different rasterizers and encoder presets.
-The sample's clip-only row omits final assembly. Timings exclude agent response time.
-
-Check mixed 4K playback on macOS with real Metal hardware and FFmpeg built with `libx264`
-and `libvpx` (both VP8 and VP9):
-
-```sh
-bun tools/webgpu-milestone6-verify.ts
-```
-
-The strict default run uses an isolated synthetic 4K30 film with UHD AVC MP4 and 720p
-MOV and WebM footage. The AVC MOV has B-frames and a variable frame rate and plays at
-1.25×. The VP9 WebM starts at presentation timestamp (PTS) zero and plays at 0.75×.
-
-Two separate 240 × 160 fixtures check metadata only at packet read, not at export:
-`matrix-turn.mov` has 90° rotation and a 4:3 pixel aspect ratio, and `matrix-delay.webm`
-starts VP9 at +250 ms. VP8 WebM exercises native playback in the GPU `CompositionPreview`,
-not exact frame matching. These cases don't establish support for every profile or size.
-
-Playback measurements count distinct canvas paints verified against source stamps and PTS,
-not display scanout. An edit's held paint is the first canvas paint after the edit. It shows
-the optimistic draft or the saved revision, whichever reaches the canvas first. The run reports
-which one it was and whether it came before or after the save committed.
-
-The three-pane check starts with matching clips, then shifts the in-points by one and two
-seconds. It switches sound between panes, loops the selection and checks every submitted
-picture against its source stamp, even before the player confirms it. Timing includes startup.
-
-The run also checks history and full and range exports through Desktop. Add `--preview` to
-skip exports or `--baseline` for diagnostics only on this checkout, not a legacy engine.
-
-Check the MCP `render` loop through Desktop on macOS:
-
-```sh
-bun tools/webgpu-milestone5-verify.ts
-bun tools/webgpu-milestone5-verify.ts --dev
-```
-
-The GPU chunk and cache check runs on macOS in a fresh isolated temporary workspace and app bundle:
-
-```sh
-bun tools/webgpu-milestone4-verify.ts
-bun tools/webgpu-milestone4-verify.ts --dev
-bun tools/webgpu-milestone4-verify.ts --large
-```
-
-`--dev` uses the development sidecar and Vite server. `--large` includes an export over 512 MiB
-checked in a scoped temporary workspace.
+- Each pre-port check ran in a fresh folder because it wrote a workspace. The demo used the
+  repository's sample footage; the final comparison also used the then-existing `samples/`
+  Playwright installation and its Chromium.
+- The pre-port manual check opened the first workspace in Cutfac and compared the three
+  12–15 second titles in **여름 일기**. The `--drafts` run built those takes ready to choose
+  without making a master; its CSV separated the original save, context preparation,
+  individual saves and comparison setup. The `--versions` run also rendered each take and
+  selected one; omitting that flag produced a single cut. Switching to **자막과 원본** added a
+  caption over a regular MP4 and switched back to check the selection. The demo used the local
+  prompt queue so it could be tried without calling an agent.
+- The matrix study covered mixed footage and graphics at 1080 × 1920 at 30 and 60 fps,
+  2160 × 3840 at 30 fps, and a 60-second footage edit. The repeated study ran twenty new
+  captions and identical reruns; its CSV separated saving and exporting, video frames encoded
+  and reused, cache bytes and audio work. Cases in one workspace could share audio.
+- The clip study started from a 14-second source and measured direct commands, a request bound
+  to the selected frames, and explicit exports. Command times included persistence and reading
+  the live revision. UI drawing and model inference were excluded.
+- The paired study fed the same titles and timing to the sample browser renderer and this
+  engine. They used different rasterizers and encoder presets. The sample's clip-only row
+  omitted final assembly. Timings excluded agent response time.
+- The mixed 4K playback check required macOS with real Metal hardware and FFmpeg built with
+  `libx264` and `libvpx` (both VP8 and VP9). The strict default run used an isolated synthetic
+  4K30 film with UHD AVC MP4 and 720p MOV and WebM footage. The AVC MOV had B-frames and a
+  variable frame rate and played at 1.25×. The VP9 WebM started at presentation timestamp
+  (PTS) zero and played at 0.75×.
+- Two separate 240 × 160 fixtures checked metadata only at packet read, not at export:
+  `matrix-turn.mov` had 90° rotation and a 4:3 pixel aspect ratio, and `matrix-delay.webm`
+  started VP9 at +250 ms. VP8 WebM exercised native playback in the GPU `CompositionPreview`,
+  not exact frame matching. These cases did not establish support for every profile or size.
+- Playback measurements counted distinct canvas paints verified against source stamps and PTS,
+  not display scanout. An edit's held paint was the first canvas paint after the edit; it
+  showed the optimistic draft or the saved revision, whichever reached the canvas first. The
+  run reported which one it was and whether it came before or after the save committed.
+- The three-pane check started with matching clips, then shifted the in-points by one and two
+  seconds. It switched sound between panes, looped the selection and checked every submitted
+  picture against its source stamp, even before the player confirmed it. Timing included
+  startup. The run also checked history and full and range exports through Desktop. A
+  `--preview` option skipped exports and `--baseline` limited diagnostics to that checkout,
+  not a legacy engine.
+- A separate macOS check exercised the MCP `render` loop through Desktop, with a `--dev`
+  option for the development sidecar and Vite server.
+- A further macOS check exercised GPU chunk and cache behavior in a fresh isolated temporary
+  workspace and app bundle. Its `--dev` option used the development sidecar and Vite server;
+  its `--large` option included an export over 512 MiB checked in a scoped temporary workspace.

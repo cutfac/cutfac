@@ -1,0 +1,697 @@
+namespace cutfac.core
+
+// External launch/control admission for runs and import links.
+//
+// The workspace is not trusted: `.cutfac/runs.json` and import files can be copied or edited by
+// anyone who can write the project. Authorization receipts therefore live outside the project in
+// an app-owned 0700 directory under the operating system temp mount, guarded by the same Workspace
+// path/symlink checks used for project files.
+//
+// A receipt stores only the SHA-256 digest of the authority binding, never prompts, answers,
+// pending request text, import sources or other raw workspace text. The receipt path itself is
+// derived from hashes of the canonical workspace root and run/import id, so copied records from
+// another workspace (or through an alias) do not match. Missing, malformed, symlinked or
+// permissive receipts fail closed.
+//
+/// App-owned private receipt directory inside the operating system temp directory.
+pub const AUTHORITY_DIR_NAME: str = "cutfac-agent-authority"
+const AUTH_VIRTUAL_TEMP: str = "/cutfac-private-temp"
+const AUTH_VIRTUAL_IDENTITY_DIR: str = "cutfac-agent-identity"
+const AUTH_VIRTUAL_IDENTITY_FILE: str = "next"
+const AUTH_DIR_MODE: u32 = 448
+const AUTH_FILE_MODE: u32 = 384
+const AUTH_RECEIPT_MAX_BYTES: u64 = 128
+const AUTH_MODE_MASK: u16 = 511
+const AUTH_GROUP_OTHER_BITS: u16 = 63
+const AUTH_OWNER_RWX: u16 = 448
+const AUTH_OWNER_RW: u16 = 384
+
+const AUTH_RUN_DOMAIN: str = "cutfac.run-authority.v1"
+const AUTH_IMPORT_DOMAIN: str = "cutfac.import-grant.v1"
+const AUTH_KEY_DOMAIN: str = "cutfac.authority-receipt-key.v1"
+const AUTH_IDENTITY_PREFIX: str = "run-"
+const AUTH_IDENTITY_BYTES: u64 = 32
+
+priv fn auth_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail .Io { message: "Could not inspect an authority path" }
+            }
+        }
+    }
+}
+
+priv fn auth_join(base: str, leaf: str) -> str {
+    if base == "/" {
+        "/$leaf"
+    } else {
+        "$base/$leaf"
+    }
+}
+
+/// Whether `child` is `parent` or lies beneath it (both are canonical absolute paths).
+priv fn auth_path_within(parent: str, child: str) -> bool {
+    if parent == "/" {
+        return child.starts_with("/")
+    }
+    if child == parent {
+        return true
+    }
+    child.starts_with("$parent/")
+}
+
+priv fn auth_enc_text(text: str) -> str {
+    "s${text.len()}:$text"
+}
+
+/// Whether the Fs service is the deterministic in-memory/simulated filesystem (temp_seed reports
+/// (0, 0)) instead of a real host filesystem (pid is non-zero).
+priv fn auth_is_virtual_fs() -> bool needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("authority")
+    pid == 0 && nonce == 0
+}
+
+/// Canonical, validated workspace root. Refuses missing roots, symlink roots/ancestors and the
+/// filesystem root itself (the private receipt directory would otherwise be inside the project).
+priv fn auth_canonical_root(ws: Workspace) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let base = ws.checked_path("")?
+    if base.is_empty() || base == "/" {
+        fail .PathEscape { path: ws.root.clone() }
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(base.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not canonicalize the workspace root" }
+    }
+    if resolved.is_empty() || resolved == "/" || !resolved.starts_with("/") {
+        fail .PathEscape { path: ws.root.clone() }
+    }
+    match auth_lstat_opt(resolved.clone())? {
+        .None => fail .NotFound { message: "Workspace root does not exist" }
+        .Some(st) => {
+            if st.kind == .Symlink {
+                fail .PathEscape { path: ws.root.clone() }
+            }
+            if st.kind != .Dir {
+                fail .NotFound { message: "Workspace root is not a directory" }
+            }
+        }
+    }
+    resolved
+}
+
+/// Fs-only APIs cannot read Env. Resolve the system temp mount, not an environment
+/// override. Only the private directory checked below may contain receipts.
+priv fn auth_temp_base() -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    if auth_is_virtual_fs() {
+        try {
+            std.sys.Fs.make_dir_all(AUTH_VIRTUAL_TEMP)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io { message: "Cannot create virtual authority mount" }
+        }
+        return AUTH_VIRTUAL_TEMP.clone()
+    }
+    let mount = try {
+        std.sys.Fs.resolve("/tmp")?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Cannot resolve the system temp mount" }
+    }
+    let .Some(st) = auth_lstat_opt(mount.clone())? else {
+        fail .Io { message: "Missing system temp mount" }
+    }
+    if st.kind != .Dir || (st.mode & 512u16) == 0 || (mount != "/private/tmp" && mount != "/tmp") {
+        fail .PathEscape { path: mount.clone() }
+    }
+    mount
+}
+
+/// POSIX requires ownership (not just write access) to set an explicit timestamp.
+/// Verify that permission on the open directory, not a replaceable path. A privileged
+/// process could pass this check for another user, so never accept uid zero here.
+priv fn auth_verify_private_dir(dir: str, st: std.sys.Stat) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if auth_is_virtual_fs() { return () }
+    let fd = try {
+        std.sys.Fs.open(dir.clone(), .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => fail .PathEscape { path: dir.clone() }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let opened = std.sys.Fs.stat_fd(fd)?
+        if opened.kind != .Dir || opened.file_id().is_none() || opened.file_id() != st.file_id() {
+            fail WorkspaceError.PathEscape { path: dir.clone() }
+        }
+        auth_check_dir_mode(opened, dir.clone())?
+        std.sys.Fs.set_times_fd(fd, .Omit, .At { value: opened.modified })?
+    } catch {
+        std.sys.IoError { .. } => fail .PathEscape { path: dir.clone() }
+        e => fail e
+    }
+}
+
+/// Real filesystems report permission bits; virtual/in-memory filesystems used by tests report 0,
+/// which grants nothing and is accepted only for that representation. On a real filesystem a
+/// private directory must be owner-only and a receipt file owner-private.
+priv fn auth_check_dir_mode(st: std.sys.Stat, path: str) -> () fails { WorkspaceError } {
+    if st.mode == 0 {
+        return ()
+    }
+    let perm = st.mode & AUTH_MODE_MASK
+    if (perm & AUTH_GROUP_OTHER_BITS) != 0 || (perm & AUTH_OWNER_RWX) != AUTH_OWNER_RWX {
+        fail .PathEscape { path: path.clone() }
+    }
+}
+
+priv fn auth_check_file_mode(st: std.sys.Stat, path: str) -> () fails { WorkspaceError } {
+    if st.mode == 0 {
+        return ()
+    }
+    let perm = st.mode & AUTH_MODE_MASK
+    if (perm & AUTH_GROUP_OTHER_BITS) != 0 || (perm & AUTH_OWNER_RW) != AUTH_OWNER_RW {
+        fail .PathEscape { path: path.clone() }
+    }
+}
+
+/// Resolve and validate the private receipt directory. `create` is true only for grant/authorize
+/// operations; reads and forgets never create directories or files. Returns None when the
+/// directory does not exist and `create` is false.
+priv fn auth_receipt_dir(
+    root: str,
+    create: bool,
+) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let tmp = auth_temp_base()?
+    let uid = std.os.current_euid() ?? 0u32
+    if uid == 0 && !auth_is_virtual_fs() {
+        fail .Io { message: "Agent receipts require an unprivileged POSIX user" }
+    }
+    let dir = auth_join(tmp.clone(), "$AUTHORITY_DIR_NAME-$uid-${text_revision(root)}")
+    // The receipt directory must stay outside the project in both directions so a workspace that
+    // happens to be the temp mount (or an ancestor/descendant of the receipts) cannot overlap.
+    if auth_path_within(root.clone(), dir.clone()) || auth_path_within(dir.clone(), root.clone()) {
+        fail .PathEscape { path: dir.clone() }
+    }
+    match auth_lstat_opt(dir.clone())? {
+        .None => {
+            if !create {
+                return .None
+            }
+            let created = try {
+                std.sys.Fs.create_dir_mode(dir.clone(), AUTH_DIR_MODE)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.Exists {
+                        false
+                    } else {
+                        fail .Io { message: "Could not create the authority receipt directory" }
+                    }
+                }
+            }
+            let _ = created
+        }
+        .Some(st) => {
+            if st.kind == .Symlink {
+                fail .PathEscape { path: dir.clone() }
+            }
+            if st.kind != .Dir {
+                fail .PathEscape { path: dir.clone() }
+            }
+        }
+    }
+    let .Some(st) = auth_lstat_opt(dir.clone())? else {
+        fail .Io { message: "The authority receipt directory is missing" }
+    }
+    if st.kind != .Dir {
+        fail .PathEscape { path: dir.clone() }
+    }
+    auth_check_dir_mode(st, dir.clone())?
+    auth_verify_private_dir(dir.clone(), st)?
+    let canonical = try {
+        std.sys.Fs.resolve(dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not canonicalize the authority receipt directory" }
+    }
+    if canonical != dir {
+        fail .PathEscape { path: dir.clone() }
+    }
+    .Some(dir)
+}
+
+priv fn auth_dir_workspace(dir: str) -> Workspace {
+    Workspace {
+        root: dir.clone(),
+        config: WorkspaceConfig { name: "cutfac-authority" },
+    }
+}
+
+/// Receipt file name: a hash of the receipt kind, canonical workspace root and id. No raw root
+/// or id text is stored on disk.
+priv fn auth_receipt_name(kind: str, root: str, id: str) -> str {
+    let parts: Vec<str> = [
+        AUTH_KEY_DOMAIN.clone(),
+        auth_enc_text(kind.clone()),
+        auth_enc_text(root.clone()),
+        auth_enc_text(id.clone()),
+    ]
+    let digest = text_revision(std.text.join(parts, ""))
+    "$kind-$digest"
+}
+
+/// Bind the entire record, including consumed answer IDs, action freshness and drain state.
+priv fn auth_run_digest(root: str, rec: RunRecord) -> str {
+    text_revision("$AUTH_RUN_DOMAIN${auth_enc_text(root)}${std.json.encode(rec)}")
+}
+
+/// Digest binding a user-approved import id to its opaque original source. The source itself is
+/// never stored outside the workspace.
+priv fn auth_import_digest(root: str, id: str, source: str) -> str {
+    let parts: Vec<str> = [
+        AUTH_IMPORT_DOMAIN.clone(),
+        auth_enc_text(root.clone()),
+        auth_enc_text(id.clone()),
+        auth_enc_text(source.clone()),
+    ]
+    text_revision(std.text.join(parts, ""))
+}
+
+priv fn auth_read_receipt(
+    dir: str,
+    name: str,
+) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let rws = auth_dir_workspace(dir)
+    let full = rws.checked_path(name.clone())?
+    match auth_lstat_opt(full.clone())? {
+        .None => return .None,
+        .Some(st) => {
+            if st.kind == .Symlink {
+                fail .PathEscape { path: name.clone() }
+            }
+            if st.kind != .File || st.nlink > 1 {
+                fail .PathEscape { path: name.clone() }
+            }
+            auth_check_file_mode(st, name.clone())?
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full.clone(), AUTH_RECEIPT_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                return .None
+            }
+            fail .Io { message: "Could not read an authority receipt" }
+        }
+    }
+    let text = try {
+        std.bytes.Bytes.into_str(move bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn auth_receipt_matches(
+    dir: str,
+    name: str,
+    expected: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(stored) = auth_read_receipt(dir, name)? else {
+        return false
+    }
+    if stored.len() != expected.len() {
+        return false
+    }
+    let a: [u8] = stored
+    let b: [u8] = expected
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn auth_write_receipt(
+    dir: str,
+    name: str,
+    digest: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let rws = auth_dir_workspace(dir)
+    let full = rws.checked_path(name.clone())?
+    match auth_lstat_opt(full.clone())? {
+        .None => {}
+        .Some(st) => {
+            if st.kind == .Symlink || st.kind != .File || st.nlink > 1 {
+                fail .PathEscape { path: name.clone() }
+            }
+            auth_check_file_mode(st, name.clone())?
+        }
+    }
+    let af = try {
+        std.sys.AtomicFile.create(full.clone(), AUTH_FILE_MODE)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not stage an authority receipt" }
+    }
+    let wrote = try {
+        std.sys.AtomicFile.write_all(af, std.bytes.of_str(digest.clone()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        std.sys.AtomicFile.abort(move af)
+        fail .Io { message: "Could not write an authority receipt" }
+    }
+    let committed = try {
+        std.sys.AtomicFile.commit(move af)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !committed {
+        fail .Io { message: "Could not commit an authority receipt" }
+    }
+    let .Some(st) = auth_lstat_opt(full.clone())? else {
+        fail .Io { message: "The authority receipt disappeared after commit" }
+    }
+    if st.kind != .File || st.nlink > 1 {
+        fail .PathEscape { path: name.clone() }
+    }
+    auth_check_file_mode(st, name.clone())?
+    ()
+}
+
+priv fn auth_remove_receipt(
+    dir: str,
+    name: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let rws = auth_dir_workspace(dir)
+    let full = rws.checked_path(name.clone())?
+    match auth_lstat_opt(full.clone())? {
+        .None => return (),
+        .Some(st) => {
+            if st.kind == .Symlink {
+                fail .PathEscape { path: name.clone() }
+            }
+            if st.kind != .File {
+                fail .PathEscape { path: name.clone() }
+            }
+        }
+    }
+    try {
+        std.sys.Fs.remove(full)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                return ()
+            }
+            fail .Io { message: "Could not remove an authority receipt" }
+        }
+    }
+    ()
+}
+
+/// Called under the registry lock after run_commit authenticates the old records.
+/// Keep only original receipt bytes in the undo log. An unauthorized stopped record
+/// must never become the source of a newly minted receipt, even on rollback.
+pub fn run_publish_changes(
+    ws: Workspace,
+    prev: RunStore,
+    next: RunStore,
+    changed: Vec<RunRecord>,
+    released: Vec<str>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let root = auth_canonical_root(ws)?
+    let directory = auth_receipt_dir(root, !changed.is_empty())?
+    let undo: Vec<(str, Option<str>)> = []
+    try {
+        if directory is .Some(dir) {
+            let i: u64 = 0
+            while i < changed.len() + released.len() {
+                let grant = i < changed.len()
+                let id = if grant { changed[i].run.id.clone() } else { released[i - changed.len()].clone() }
+                let name = auth_receipt_name("run", root, id)
+                let original = auth_read_receipt(dir, name)?
+                undo.push((name.clone(), original))
+                if grant {
+                    auth_write_receipt(dir, name, auth_run_digest(root, changed[i]))?
+                } else {
+                    auth_remove_receipt(dir, name)?
+                }
+                i += 1
+            }
+        }
+        if run_load(ws)? != prev {
+            fail WorkspaceError.Io { message: "Run registry changed; retry" }
+        }
+        run_save(ws, next)?
+    } catch {
+        err => {
+            let failed = false
+            if directory is .Some(dir) {
+                let i = undo.len()
+                while i > 0 {
+                    i -= 1
+                    let (name, old) = undo[i].clone()
+                    let restored = try {
+                        match old {
+                            .Some(digest) => auth_write_receipt(dir, name, digest)?,
+                            .None => auth_remove_receipt(dir, name)?,
+                        }
+                    }
+                    if restored.is_err() { failed = true }
+                }
+            }
+            if failed {
+                fail .Io { message: "Run publication and authority rollback failed" }
+            }
+            fail err
+        }
+    }
+}
+
+/// Record the trusted external decision that `rec` may be launched or receive controls. Call only
+/// from an app-owned action (queueing, explicit user control or an authorized state transition),
+/// while the run-registry lock serializes the corresponding store mutation.
+pub fn run_authorize(ws: Workspace, rec: RunRecord) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if rec.run.id.is_empty() {
+        fail .InvalidConfig { message: "Run id is empty" }
+    }
+    let root = auth_canonical_root(ws)?
+    let .Some(dir) = auth_receipt_dir(root.clone(), true)? else {
+        fail .Io { message: "The authority receipt directory is unavailable" }
+    }
+    let name = auth_receipt_name("run", root.clone(), rec.run.id.clone())
+    let digest = auth_run_digest(root, rec)
+    auth_write_receipt(dir, name, digest)?
+    ()
+}
+
+/// Whether a receipt in the private external directory exactly binds this workspace root and
+/// record. Missing or mismatched receipts return false; unsafe paths or invalid temp/private
+/// directories fail closed. Never creates files or directories.
+pub fn run_authorized(ws: Workspace, rec: RunRecord) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if rec.run.id.is_empty() {
+        return false
+    }
+    let root = auth_canonical_root(ws)?
+    let .Some(dir) = auth_receipt_dir(root.clone(), false)? else {
+        return false
+    }
+    let name = auth_receipt_name("run", root.clone(), rec.run.id.clone())
+    let digest = auth_run_digest(root, rec)
+    auth_receipt_matches(dir, name, digest)?
+}
+
+/// Revoke every external receipt bound to `id` for this workspace (run launch/control and import
+/// grant). Missing receipts are ignored; unsafe receipt entries fail closed.
+pub fn run_forget_authority(ws: Workspace, id: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if id.is_empty() {
+        fail .InvalidConfig { message: "Run id is empty" }
+    }
+    let root = auth_canonical_root(ws)?
+    let .Some(dir) = auth_receipt_dir(root.clone(), false)? else {
+        return ()
+    }
+    auth_remove_receipt(dir.clone(), auth_receipt_name("run", root.clone(), id.clone()))?
+    auth_remove_receipt(dir, auth_receipt_name("import", root, id))?
+    ()
+}
+
+/// Grant user-approved import access for `id`, bound to the opaque original `source` only through
+/// its digest. The source is never written outside the workspace.
+pub fn run_grant_import(ws: Workspace, id: str, source: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if id.is_empty() {
+        fail .InvalidConfig { message: "Import id is empty" }
+    }
+    let root = auth_canonical_root(ws)?
+    let .Some(dir) = auth_receipt_dir(root.clone(), true)? else {
+        fail .Io { message: "The authority receipt directory is unavailable" }
+    }
+    let name = auth_receipt_name("import", root.clone(), id.clone())
+    let digest = auth_import_digest(root, id, source)
+    auth_write_receipt(dir, name, digest)?
+    ()
+}
+
+/// Whether the exact import id and original source were granted for this workspace. Any change to
+/// the root, id or source makes the stored digest miss; a missing receipt returns false.
+pub fn run_import_granted(ws: Workspace, id: str, source: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if id.is_empty() {
+        return false
+    }
+    let root = auth_canonical_root(ws)?
+    let .Some(dir) = auth_receipt_dir(root.clone(), false)? else {
+        return false
+    }
+    let name = auth_receipt_name("import", root.clone(), id.clone())
+    let digest = auth_import_digest(root, id, source)
+    auth_receipt_matches(dir, name, digest)?
+}
+
+/// Deterministic unique identities for in-memory test filesystems only, which have no
+/// `/dev/urandom`. A real host without the random device fails closed.
+priv fn auth_virtual_identity() -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("identity")
+    if pid != 0 || nonce != 0 {
+        fail .Io { message: "Could not read the system random source" }
+    }
+    let base = auth_temp_base()?
+    let dir = auth_join(base, AUTH_VIRTUAL_IDENTITY_DIR)
+    match auth_lstat_opt(dir.clone())? {
+        .None => {
+            let created = try {
+                std.sys.Fs.create_dir_mode(dir.clone(), AUTH_DIR_MODE)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.Exists {
+                        false
+                    } else {
+                        fail .Io { message: "Could not prepare the virtual identity store" }
+                    }
+                }
+            }
+            let _ = created
+        }
+        .Some(st) => {
+            if st.kind != .Dir {
+                fail .PathEscape { path: dir.clone() }
+            }
+        }
+    }
+    let state_path = auth_join(dir, AUTH_VIRTUAL_IDENTITY_FILE)
+    let current = match auth_lstat_opt(state_path.clone())? {
+        .None => 0
+        .Some(st) => {
+            if st.kind != .File {
+                fail .PathEscape { path: state_path.clone() }
+            }
+            let text = try {
+                std.sys.Fs.read_text(state_path.clone())?
+            } catch {
+                std.sys.IoError { .. } => fail .Io { message: "Could not read the virtual identity counter" }
+                std.Malformed { .. } => fail .Io { message: "Could not read the virtual identity counter" }
+            }
+            try {
+                std.num.parse_u64(text.trim())?
+            } catch {
+                std.Malformed { .. } => fail .Io { message: "The virtual identity counter is invalid" }
+                std.Overflow { .. } => fail .Io { message: "The virtual identity counter is invalid" }
+            }
+        }
+    }
+    if current >= 18446744073709551615 {
+        fail .Io { message: "The virtual identity counter is exhausted" }
+    }
+    let next = current + 1
+    let next_text = "$next"
+    try {
+        std.sys.Fs.write_atomic(state_path.clone(), std.bytes.of_str(next_text))?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not update the virtual identity counter" }
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str("cutfac.virtual-run-identity.v1:$next").view_of())
+    "$AUTH_IDENTITY_PREFIX${std.enc.hex_32(digest)}"
+}
+
+/// Read `n` bytes from the OS cryptographic random device using the Fs handle. Returns None only
+/// when the device is absent; other I/O errors fail closed.
+priv fn auth_read_urandom(n: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { WorkspaceError } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open("/dev/urandom", std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail .Io { message: "Could not open the system random source" }
+            }
+        }
+    }
+    let .Some(fd) = fd_opt else {
+        return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        let more = try {
+            std.sys.Fs.read_some_max(fd, mut out, n - out.len())?
+        } catch {
+            std.sys.IoError { .. } => fail .Io { message: "Could not read the system random source" }
+        }
+        if more == 0 {
+            fail .Io { message: "Could not read the system random source" }
+        }
+    }
+    let view = out.view_of()
+    let chosen: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        chosen.push(view[i])
+        i += 1
+    }
+    .Some(chosen)
+}
+
+pub fn new_run_identity() -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    if auth_is_virtual_fs() {
+        return auth_virtual_identity()?
+    }
+    let .Some(bytes) = auth_read_urandom(AUTH_IDENTITY_BYTES)? else {
+        fail .Io { message: "Cannot generate a run identity" }
+    }
+    let hex = std.enc.hex_str(bytes.view_of())
+    "$AUTH_IDENTITY_PREFIX$hex"
+}
+
+test "native receipt fences drain, preserves snapshot access and revokes settled cancellation" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-run-drain")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/project"
+        let _ = init_workspace(root, "Drain", "claude")?
+        let ws = open_workspace(root)?
+        let run = queue_run(ws, RunRequest { item: "clip", feedback: "f", prompt: "edit", agent: .Claude })?
+        let .Some(dir) = auth_receipt_dir(auth_canonical_root(ws)?, false)? else { assert false; return }
+        let .Some(job) = claim_run(ws)? else { assert false; return }
+        assert job.run.id == run.id
+        record_run_event(ws, "clip", run.id, "question", "Q?", "q")?
+        guard_run_write(ws, "clip", run.id)?
+        begin_run_drain(ws, "clip", run.id)?
+        let write = try guard_run_write(ws, "clip", run.id)
+        let steer = try steer_run(ws, "clip", run.id, "more")
+        let answer = try answer_run(ws, "clip", run.id, "q", "yes", false)
+        assert write.is_err() && steer.is_err() && answer.is_err()
+        let fence = lock_run_snapshot(ws, "clip", run.id, "f")?
+        let busy = try cancel_run(ws, "clip", run.id)
+        unlock_edit(move fence)
+        assert busy is .Err(WorkspaceError.Io { .. })
+        cancel_run(ws, "clip", run.id)?
+        assert take_actions(ws, "clip", run.id)?[0].kind == "cancel"
+        record_run_event(ws, "clip", run.id, "stopped", "", "")?
+        guard_run_write(ws, "clip", "")?
+        // Only an empty authority directory can be removed by this non-recursive operation.
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(dir))?
+    }
+}

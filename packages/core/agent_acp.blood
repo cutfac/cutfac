@@ -1,0 +1,669 @@
+namespace cutfac.core
+
+// ACP adapter for OpenCode and Antigravity. Wire-only: no provider CLI, network, filesystem or
+// user config/session access happens here. All state lives in AgentProtocol.pending (in memory)
+// and raw ask payloads never leave it.
+
+priv fn acpx_load_state(p: AgentProtocol) -> AcpState {
+    if p.pending.is_empty() {
+        return acpx_default_state()
+    }
+    std.json.decode<AcpState>(p.pending) ?? acpx_default_state()
+}
+
+pub fn acp_setup(mut p: AgentProtocol) -> () fails { WorkspaceError } {
+    let plan = acpx_plan(p)?
+    // Trusted embedder hints are nonsecret booleans; consumed before env is replaced.
+    let hints = acpx_default_state()
+    let hi: u64 = 0
+    while hi < p.env.len() {
+        let entry = p.env[hi].clone()
+        if entry == "CUTFAC_ANTIGRAVITY_HAS_API_KEY=1" ||
+            entry == "CUTFAC_ANTIGRAVITY_HAS_API_KEY=true"
+        {
+            hints.has_key_hint = true
+        } else if entry == "CUTFAC_ANTIGRAVITY_SIGNED_IN=1" ||
+            entry == "CUTFAC_ANTIGRAVITY_SIGNED_IN=true"
+        {
+            hints.signed_in_hint = true
+        }
+        hi += 1
+    }
+    p.args = ["acp"]
+    p.initial = acpx_initialize_line()
+    p.env = acpx_env(p, plan)
+    p.session = p.input.session.clone()
+    p.turn = ""
+    p.stage = "handshake"
+    p.counter = 1
+    if hints.has_key_hint || hints.signed_in_hint {
+        p.pending = std.json.encode(hints)
+    } else {
+        p.pending = ""
+    }
+}
+
+priv fn acpx_send_pending_cancels(mut state: AcpState, mut signals: Vec<AgentSignal>) {
+    let i: u64 = 0
+    while i < state.asks.len() {
+        acpx_push_send(mut signals, state.asks[i].cancel_line.clone())
+        i += 1
+    }
+    state.asks = []
+}
+
+priv fn acpx_finish(
+    mut p: AgentProtocol,
+    mut state: AcpState,
+    mut signals: Vec<AgentSignal>,
+    kind: str,
+    message: str,
+    drain: bool,
+) {
+    if drain {
+        acpx_drain_tools(p, mut state, mut signals)
+        acpx_flush_text(mut state, mut signals)
+    }
+    acpx_send_pending_cancels(mut state, mut signals)
+    state.expected = 0
+    if kind == "done" {
+        p.stage = "done"
+        let reply = state.reply.clone()
+        acpx_push_signal(mut signals, "done", reply, "")
+    } else if kind == "stopped" {
+        p.stage = "stopped"
+        acpx_push_signal(mut signals, "stopped", "", "")
+    } else {
+        p.stage = "failed"
+        acpx_push_signal(mut signals, "failed", message, "")
+    }
+}
+
+priv fn acpx_go_next(
+    mut p: AgentProtocol,
+    mut state: AcpState,
+    mut signals: Vec<AgentSignal>,
+) {
+    state.pending_setting = ""
+    state.pending_config = ""
+    let step = acpx_next_step(p, mut state)
+    match step {
+        .Prompt => {
+            let wire = acpx_prompt_line(p, p.session.clone())
+            acpx_push_send(mut signals, wire)
+            state.expected = ACP_PROMPT_ID
+            p.stage = "prompt"
+        }
+        .Send { id, method, has_config, config_id, value_key, value } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("jsonrpc", "2.0")
+            w.field_u64("id", id)
+            w.field_str("method", method)
+            w.key("params")
+            w.begin_object()
+            w.field_str("sessionId", p.session)
+            if has_config {
+                w.field_str("configId", config_id)
+            }
+            w.field_str(value_key, value)
+            w.end_object()
+            w.end_object()
+            acpx_push_send(mut signals, acpx_wire_line(w))
+            state.expected = id
+            p.stage = "config"
+        }
+        .Error { message } => {
+            acpx_finish(mut p, mut state, mut signals, "failed", message, false)
+        }
+    }
+}
+
+priv fn acpx_safe_stop_reason(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if !((b >= 97 && b <= 122) || b == 95) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn acpx_lower_has_any(text_lower: str, needles: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < needles.len() {
+        if acpx_has(text_lower, needles[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn acpx_leaky_diagnostic(text: str) -> bool {
+    let low = acpx_lower(text)
+    if acpx_has(low.clone(), "bearer ") || acpx_has(low.clone(), "authorization:") ||
+        acpx_has(low.clone(), "password") || acpx_has(low.clone(), "passwd") ||
+        acpx_has(low.clone(), "secret=") || acpx_has(low.clone(), "token=") ||
+        acpx_has(low.clone(), "api_key=") || acpx_has(low.clone(), "apikey=") ||
+        acpx_has(low.clone(), "x-api-key") || acpx_has(low.clone(), "cookie:")
+    {
+        return true
+    }
+    false
+}
+
+priv fn acpx_failure_message(p: AgentProtocol, expected: u64, error: view std.json.Value, state: AcpState) -> str {
+    let title = acpx_agent_title(p)
+    let raw_message = acpx_opt_str(error, "message") ?? ""
+    let trimmed = raw_message.trim_start()
+    let valid = !raw_message.is_empty() && !trimmed.starts_with("[") &&
+        !trimmed.starts_with("{") && !acpx_has(raw_message.clone(), "\r") &&
+        !acpx_has(raw_message.clone(), "\n")
+    let reason = if valid && !acpx_leaky_diagnostic(raw_message) &&
+        !acpx_sensitive(raw_message) && !acpx_has_control(raw_message) &&
+        !acpx_has_url_like(raw_message)
+    {
+        acpx_clamp(raw_message.clone(), ACP_MAX_DETAIL)
+    } else {
+        "$title request failed"
+    }
+    let code = acpx_opt_i64(error, "code") ?? 0
+    let low = acpx_lower(raw_message.clone())
+    let auth_words: Vec<str> = [
+        "auth required", "authentication required", "unauthorized", "unauthenticated",
+        "sign in", "login required", "not logged in",
+    ]
+    let signed_out = expected == ACP_AUTH_ID || code == -32000 ||
+        (expected == ACP_SESSION_ID && p.input.agent is .Antigravity && code == -32603 &&
+            !state.has_key_hint && !state.signed_in_hint &&
+            raw_message == "Failed to start Antigravity conversation") ||
+        acpx_lower_has_any(low.clone(), auth_words)
+    if signed_out {
+        if p.input.agent is .Antigravity {
+            if state.has_key_hint {
+                return "Antigravity could not use the configured API key. Check GEMINI_API_KEY and update agy before trying again."
+            }
+            return "$title needs you to sign in. Run agy login and try again."
+        }
+        return reason
+    }
+    if expected == ACP_SESSION_ID && !p.session.is_empty() {
+        let missing_words: Vec<str> = [
+            "session not found", "does not belong to cwd", "unknown session",
+            "no such session", "invalid session",
+        ]
+        if code == -32002 || acpx_lower_has_any(low, missing_words) {
+            return reason
+        }
+    }
+    reason
+}
+
+priv fn acpx_invalid_message(p: AgentProtocol) -> str {
+    let title = acpx_agent_title(p)
+    "$title returned an invalid ACP response. Try again."
+}
+
+struct AcpAuthPick {
+    pub ok: bool = true
+    pub method: str = ""
+    pub required_error: bool = false
+}
+
+priv fn acpx_decode_auth_methods(result: view std.json.Value) -> Option<Vec<std.json.Value>> {
+    let out: Vec<std.json.Value> = []
+    if result.get_view("authMethods") is .Some(av) {
+        if av.is_null() {
+            return .Some(out)
+        }
+        if !av.is_array() {
+            return .None
+        }
+        let i: u64 = 0
+        while i < av.len() {
+            if av.at_view(i) is .Some(m) {
+                if !m.is_object() {
+                    return .None
+                }
+                if acpx_opt_str(m, "id") is .None {
+                    return .None
+                }
+                if m.get_view("type") is .Some(tv) {
+                    if !tv.is_null() && tv.as_str() is .None {
+                        return .None
+                    }
+                }
+                if m.get_view("name") is .Some(nv) {
+                    if !nv.is_null() && nv.as_str() is .None {
+                        return .None
+                    }
+                }
+                if m.get_view("description") is .Some(dv) {
+                    if !dv.is_null() && dv.as_str() is .None {
+                        return .None
+                    }
+                }
+                out.push(m.to_owned())
+            } else {
+                return .None
+            }
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+priv fn acpx_choose_auth(
+    p: AgentProtocol,
+    state: AcpState,
+    advertised: Vec<std.json.Value>,
+) -> AcpAuthPick {
+    let pick = AcpAuthPick {}
+    if p.input.agent is .Antigravity {
+        if !state.has_key_hint && !state.signed_in_hint {
+            return pick
+        }
+    } else {
+        return pick
+    }
+    let methods: Vec<str> = []
+    let i: u64 = 0
+    while i < advertised.len() {
+        let id = acpx_str_or(advertised[i], "id", "")
+        let type_ok = match advertised[i].get_view("type") {
+            .Some(tv) => tv.as_str() == .Some("agent"),
+            .None => true,
+        }
+        let dup = false
+        let j: u64 = 0
+        while j < advertised.len() {
+            if j != i && acpx_str_or(advertised[j], "id", "") == id {
+                dup = true
+            }
+            j += 1
+        }
+        if type_ok && !dup {
+            methods.push(id)
+        }
+        i += 1
+    }
+    if state.has_key_hint {
+        if acpx_contains_str(methods, "gemini-api-key") {
+            pick.method = "gemini-api-key"
+            return pick
+        }
+        pick.required_error = true
+        return pick
+    }
+    if state.signed_in_hint && acpx_contains_str(methods, "oauth-personal") {
+        pick.method = "oauth-personal"
+    }
+    pick
+}
+
+priv fn acpx_handle_response(
+    mut p: AgentProtocol,
+    root: view std.json.Value,
+    mut state: AcpState,
+    mut signals: Vec<AgentSignal>,
+) {
+    let expected = state.expected
+    let title = acpx_agent_title(p)
+    let has_error = root.get_view("error") is .Some(_)
+    let has_result = root.get_view("result") is .Some(_)
+    if has_error {
+        if has_result {
+            let msg = acpx_invalid_message(p)
+            acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+            return
+        }
+        let .Some(err) = root.get_view("error") else { return }
+        if err.is_object() {
+            let message = acpx_failure_message(p, expected, err, state.clone())
+            acpx_finish(mut p, mut state, mut signals, "failed", message, false)
+        } else {
+            let message = acpx_failure_message(p, expected, root, state.clone())
+            acpx_finish(mut p, mut state, mut signals, "failed", message, false)
+        }
+        return
+    }
+    if !has_result {
+        let msg = acpx_invalid_message(p)
+        acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+        return
+    }
+    let .Some(result_view) = root.get_view("result") else { return }
+    if !result_view.is_object() {
+        let msg = acpx_invalid_message(p)
+        acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+        return
+    }
+    let result = result_view.to_owned()
+
+    if expected == ACP_INIT_ID {
+        let protocol_ok = match acpx_opt_u64(result, "protocolVersion") {
+            .Some(v) => v == ACP_PROTOCOL_VERSION,
+            .None => false,
+        }
+        if !protocol_ok || p.root.trim().is_empty() {
+            let msg = "$title could not start ACP. Update $title and try again."
+            acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+            return
+        }
+        let advertised = match acpx_decode_auth_methods(result) {
+            .Some(list) => list,
+            .None => {
+                let msg = "$title could not start ACP. Update $title and try again."
+                acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+                return
+            }
+        }
+        let resume = false
+        let load = false
+        if acpx_opt_obj(result, "agentCapabilities") is .Some(caps) {
+            if acpx_opt_obj(caps, "sessionCapabilities") is .Some(sc) {
+                if sc.get_view("resume") is .Some(rv) {
+                    if !rv.is_null() {
+                        resume = true
+                    }
+                }
+            }
+            if acpx_opt_bool(caps, "loadSession") is .Some(ls) {
+                load = ls
+            }
+            if acpx_opt_obj(caps, "promptCapabilities") is .Some(pc) {
+                if pc.get_view("image") is .Some(iv) {
+                    if iv.as_bool() is .Some(true) {
+                        state.inline = true
+                    }
+                }
+            }
+        }
+        let stored = !p.session.trim().is_empty()
+        if stored {
+            if resume {
+                state.start_method = "session/resume"
+            } else if load {
+                state.start_method = "session/load"
+            } else {
+                let msg = "$title does not support resuming sessions."
+                acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+                return
+            }
+        } else {
+            state.start_method = "session/new"
+        }
+        let pick = acpx_choose_auth(p, state, advertised)
+        if pick.required_error {
+            let msg = "Antigravity could not use the configured API key. Check GEMINI_API_KEY and update agy before trying again."
+            acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+            return
+        }
+        if !pick.method.is_empty() {
+            acpx_push_send(mut signals, acpx_authenticate_line(pick.method.clone()))
+            state.expected = ACP_AUTH_ID
+            p.stage = "auth"
+            return
+        }
+        let wire = acpx_session_line(p, state)
+        acpx_push_send(mut signals, wire)
+        state.expected = ACP_SESSION_ID
+        p.stage = "session"
+        return
+    }
+
+    // Every later response may carry a session id; it must match the active one.
+    if !p.session.is_empty() && result.get_view("sessionId") is .Some(sv) {
+        let same = match sv.as_str() {
+            .Some(s) => s == p.session,
+            .None => false,
+        }
+        if !same {
+            let msg = "$title returned a different session."
+            acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+            return
+        }
+    }
+
+    if expected == ACP_AUTH_ID {
+        let wire = acpx_session_line(p, state)
+        acpx_push_send(mut signals, wire)
+        state.expected = ACP_SESSION_ID
+        p.stage = "session"
+        return
+    }
+
+    if expected == ACP_SESSION_ID || expected == ACP_MODEL_ID || expected == ACP_EFFORT_ID ||
+        expected == ACP_MODE_ID
+    {
+        let info = acpx_session_result_info(result)
+        if !info.ok {
+            let msg = acpx_invalid_message(p)
+            acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+            return
+        }
+        if expected == ACP_SESSION_ID {
+            if p.session.is_empty() {
+                if info.has_session_id && !info.session_id.trim().is_empty() {
+                    p.session = info.session_id.clone()
+                } else {
+                    let msg = "$title returned no session."
+                    acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+                    return
+                }
+            }
+            acpx_push_signal(mut signals, "session", p.session.clone(), "")
+        }
+        let mismatch = acpx_refresh(mut state, info)
+        if !mismatch.is_empty() {
+            let msg = acpx_step_error_message(acpx_unavailable(p, mismatch))
+            acpx_finish(mut p, mut state, mut signals, "failed", msg, false)
+            return
+        }
+        acpx_go_next(mut p, mut state, mut signals)
+        return
+    }
+
+    if expected == ACP_PROMPT_ID {
+        let stop = acpx_opt_str(result, "stopReason")
+        if stop is .Some("end_turn") {
+            acpx_finish(mut p, mut state, mut signals, "done", "", true)
+            return
+        }
+        if stop is .Some("cancelled") {
+            acpx_finish(mut p, mut state, mut signals, "stopped", "", true)
+            return
+        }
+        if stop is .Some("max_tokens") {
+            acpx_finish(
+                mut p,
+                mut state,
+                mut signals,
+                "failed",
+                "$title reached its token limit before finishing.",
+                true,
+            )
+            return
+        }
+        if stop is .Some("max_turn_requests") {
+            acpx_finish(
+                mut p,
+                mut state,
+                mut signals,
+                "failed",
+                "$title reached its turn limit before finishing.",
+                true,
+            )
+            return
+        }
+        if stop is .Some("refusal") {
+            acpx_finish(
+                mut p,
+                mut state,
+                mut signals,
+                "failed",
+                "$title refused to complete the request.",
+                true,
+            )
+            return
+        }
+        let raw = stop ?? ""
+        let reason = if acpx_safe_stop_reason(raw.clone()) { raw } else { "unknown reason" }
+        acpx_finish(
+            mut p,
+            mut state,
+            mut signals,
+            "failed",
+            "$title stopped: $reason",
+            true,
+        )
+        return
+    }
+}
+
+pub fn acp_receive(mut p: AgentProtocol, line: str) -> Vec<AgentSignal> fails { WorkspaceError } {
+    let signals: Vec<AgentSignal> = []
+    if p.stage == "done" || p.stage == "failed" || p.stage == "stopped" ||
+        p.stage == "cancelling"
+    {
+        return signals
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return signals
+    }
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return signals
+    }
+    if !root.is_object() {
+        return signals
+    }
+    if root.get_view("jsonrpc") is .Some(v) {
+        if v.as_str() is .Some(js) {
+            if js != "2.0" {
+                return signals
+            }
+        }
+    }
+    let state = acpx_load_state(p)
+    let method_opt = acpx_opt_str(root, "method")
+    let id_opt = acpx_parse_id(root)
+    if method_opt is .Some(method) {
+        let params: std.json.Value = if root.get_view("params") is .Some(pv) {
+            if pv.is_object() {
+                pv.to_owned()
+            } else {
+                std.json.Value.parse("{}") ?? std.json.Value.Null
+            }
+        } else {
+            std.json.Value.parse("{}") ?? std.json.Value.Null
+        }
+        if id_opt is .Some(id) {
+            acpx_handle_server_request(
+                p,
+                id,
+                method,
+                params,
+                mut state,
+                mut signals,
+            )
+        } else if method == "$/cancel_request" {
+            acpx_handle_cancel_request(params, mut state, mut signals)
+        } else if method == "session/update" {
+            if (p.stage == "prompt" || p.stage == "config") && !p.session.is_empty() {
+                let session_id = acpx_opt_str(params, "sessionId") ?? ""
+                if session_id == p.session && !session_id.trim().is_empty() {
+                    if acpx_opt_obj(params, "update") is .Some(update) {
+                        let child = if acpx_opt_obj(update, "_meta") is .Some(meta) {
+                            meta.get_view("opencode/child-session") is .Some(_)
+                        } else {
+                            false
+                        }
+                        if !child {
+                            let more: Vec<AgentSignal> = []
+                            if p.stage == "prompt" {
+                                more = acpx_receive_update(mut p, update, mut state)?
+                            } else {
+                                more = acpx_receive_config_update(mut p, update, mut state)?
+                            }
+                            let i: u64 = 0
+                            while i < more.len() {
+                                signals.push(more[i].clone())
+                                i += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if id_opt is .Some(id) {
+        if id.is_num && id.num == state.expected && state.expected != 0 {
+            acpx_handle_response(mut p, root, mut state, mut signals)
+        }
+    }
+    p.pending = std.json.encode(state)
+    signals
+}
+
+pub fn acp_control(mut p: AgentProtocol, action: RunAction) -> str fails { WorkspaceError } {
+    let kind = action.kind.trim()
+    let state = acpx_load_state(p)
+    if kind == "answer" {
+        let request_id = action.request_id.trim()
+        let .Some(ask) = acpx_ask_find(state.asks.clone(), request_id) else {
+            p.pending = std.json.encode(state)
+            return ""
+        }
+        state.asks = acpx_ask_remove(state.asks, ask.request_id.clone())
+        p.pending = std.json.encode(state)
+        if acpx_run_restricted(p) {
+            // Read-only and import runs can never receive a live answer.
+            if ask.kind == "question" {
+                let qid = AcpId {
+                    is_num: ask.is_num,
+                    num: ask.id_num,
+                    text: ask.id_text.clone(),
+                    key: ask.wire_key.clone(),
+                }
+                return acpx_form_cancel_line(qid)
+            }
+            return acpx_permission_reply(ask, "cancel", false)
+        }
+        if ask.kind == "question" {
+            return acpx_question_reply(ask, action.text, action.allow)
+        }
+        return acpx_permission_reply(ask, action.text, action.allow)
+    }
+    if kind == "steer" {
+        // ACP has no mid-turn steering request; keep the state unchanged.
+        p.pending = std.json.encode(state)
+        return ""
+    }
+    if kind == "cancel" {
+        if p.stage != "prompt" {
+            p.pending = std.json.encode(state)
+            return ""
+        }
+        p.stage = "cancelling"
+        let lines: Vec<str> = []
+        lines.push(acpx_cancel_line(p.session.clone()))
+        let i: u64 = 0
+        while i < state.asks.len() {
+            lines.push(state.asks[i].cancel_line.clone())
+            i += 1
+        }
+        state.asks = []
+        p.pending = std.json.encode(state)
+        return std.text.join(lines, "")
+    }
+    p.pending = std.json.encode(state)
+    fail .InvalidConfig { message: "Unknown run action kind" }
+}

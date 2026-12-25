@@ -13,254 +13,213 @@ priv fn y_str(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: str) -> str 
     doc.as_str(child) ?? fallback.clone()
 }
 
-priv fn y_f64(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: f64) -> f64 {
-    let .Some(child) = doc.get(node, key) else { return fallback }
-    let raw = doc.as_str(child) ?? ""
-    std.num.parse_f64(raw.trim()) ?? fallback
+// ---------------------------------------------------------------------------------------------
+// Small pure helpers
+
+priv fn it_safe_rel(rel: str) -> bool {
+    (try validate_id(rel)).is_ok()
 }
 
-priv fn y_u64(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: u64) -> u64 {
-    let .Some(child) = doc.get(node, key) else { return fallback }
-    let raw = doc.as_str(child) ?? ""
-    std.num.parse_u64(raw.trim()) ?? fallback
-}
-
-priv fn yaml_escape(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
-    out.push_byte(34)
+priv fn it_iso_fraction_ms(raw: str) -> str {
+    let end = raw.len()
+    if end == 0 || raw.byte(end - 1) != 90 {
+        return raw.clone()
+    }
+    let dot: Option<u64> = .None
     let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == 34 {
-            out.push_str("\\\"")
-        } else if b == 92 {
-            out.push_str("\\\\")
-        } else if b == 10 {
-            out.push_str("\\n")
+    while i < end {
+        if raw.byte(i) == 46 {
+            dot = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end + 5)
+    match dot {
+        .None => {
+            out.push_str(raw[0..end - 1].clone())
+        }
+        .Some(at) => {
+            out.push_str(raw[0..at].clone())
+        }
+    }
+    out.push_byte(46)
+    let frac_start = match dot {
+        .Some(at) => at + 1,
+        .None => end,
+    }
+    let j: u64 = 0
+    while j < 3 {
+        let idx = frac_start + j
+        if dot is .Some(_) && idx + 1 < end {
+            out.push_byte(raw.byte(idx))
         } else {
-            out.push_byte(b)
+            out.push_byte(48)
         }
-        i += 1
+        j += 1
     }
-    out.push_byte(34)
-    out.to_str() ?? "\"\""
+    out.push_byte(90)
+    out.to_str() ?? raw.clone()
 }
 
-pub fn parse_item_yaml(raw: str) -> ItemDoc fails { WorkspaceError } {
-    let doc = try {
-        yaml.Doc.parse(raw)?
-    } catch {
-        _ => fail .InvalidConfig { message: "item.yaml is not valid YAML" }
-    }
-    let .Some(root) = doc.doc_root(0) else {
-        fail .InvalidConfig { message: "item.yaml is empty" }
-    }
-    let title = y_str(doc, root, "title", "Untitled")
-    let raw_status = y_str(doc, root, "status", "drafting")
-    let status = match parse_item_status(raw_status) {
-        .Some(st) => st.as_str()
-        .None => "drafting"
-    }
-    let format = y_str(doc, root, "format", "")
-    let hook = y_str(doc, root, "hook", "")
-    let notes = y_str(doc, root, "notes", "")
-    let created = y_str(doc, root, "created", "")
-    let updated = y_str(doc, root, "updated", "")
-
-    let feedback: Vec<Feedback> = []
-    if doc.get(root, "feedback") is .Some(fb_list) {
-        let count = doc.child_count(fb_list)
-        let i: u64 = 0
-        while i < count {
-            if doc.at(fb_list, i) is .Some(entry) {
-                let fb = Feedback {
-                    id: y_str(doc, entry, "id", "fb-$i"),
-                    at: y_str(doc, entry, "at", ""),
-                    body: y_str(doc, entry, "body", ""),
-                    author: y_str(doc, entry, "author", "you"),
-                    status: y_str(doc, entry, "status", "open"),
-                    media: y_str(doc, entry, "media", ""),
-                    timecode: y_f64(doc, entry, "timecode", -1.0),
-                    end: y_f64(doc, entry, "end", -1.0),
-                    resolution: y_str(doc, entry, "resolution", ""),
-                    resolved_at: y_str(doc, entry, "resolvedAt", ""),
-                    decision: y_str(doc, entry, "decision", ""),
-                    variants_wanted: y_u64(doc, entry, "variantsWanted", 1),
-                    variants_saved: [],
-                }
-                feedback.push(move fb)
-            }
-            i += 1
-        }
-    }
-
-    ItemDoc { title, status, format, hook, notes, created, updated, feedback }
+/// Current UTC wall time as ISO-8601 with exactly three millisecond digits.
+/// `Clock.now()` is monotonic and may start at any epoch, so persisted dates use `wall()`.
+pub fn persistence_now_iso() -> str needs { std.sys.Clock } {
+    let raw = std.time.format_rfc3339(std.sys.Clock.wall())
+    it_iso_fraction_ms(raw)
 }
 
-pub fn format_item_yaml(doc: ItemDoc) -> str {
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("title: ")
-    out.push_str(yaml_escape(doc.title))
-    out.push_str("\nstatus: ")
-    out.push_str(doc.status)
-    out.push_byte(10)
-    if !doc.format.is_empty() {
-        out.push_str("format: ")
-        out.push_str(yaml_escape(doc.format))
-        out.push_byte(10)
-    }
-    if !doc.hook.is_empty() {
-        out.push_str("hook: ")
-        out.push_str(yaml_escape(doc.hook))
-        out.push_byte(10)
-    }
-    if !doc.notes.is_empty() {
-        out.push_str("notes: ")
-        out.push_str(yaml_escape(doc.notes))
-        out.push_byte(10)
-    }
-    if !doc.created.is_empty() {
-        out.push_str("created: ")
-        out.push_str(yaml_escape(doc.created))
-        out.push_byte(10)
-    }
-    if !doc.updated.is_empty() {
-        out.push_str("updated: ")
-        out.push_str(yaml_escape(doc.updated))
-        out.push_byte(10)
-    }
-    if !doc.feedback.is_empty() {
-        out.push_str("feedback:\n")
-        let i: u64 = 0
-        while i < doc.feedback.len() {
-            let fb = doc.feedback[i].clone()
-            out.push_str("  - id: ")
-            out.push_str(yaml_escape(fb.id))
-            out.push_str("\n    at: ")
-            out.push_str(yaml_escape(fb.at))
-            out.push_str("\n    body: ")
-            out.push_str(yaml_escape(fb.body))
-            out.push_str("\n    author: ")
-            out.push_str(yaml_escape(fb.author))
-            out.push_str("\n    status: ")
-            out.push_str(fb.status)
-            out.push_byte(10)
-            if !fb.media.is_empty() {
-                out.push_str("    media: ")
-                out.push_str(yaml_escape(fb.media))
-                out.push_byte(10)
-            }
-            if !fb.resolution.is_empty() {
-                out.push_str("    resolution: ")
-                out.push_str(yaml_escape(fb.resolution))
-                out.push_byte(10)
-            }
-            if !fb.resolved_at.is_empty() {
-                out.push_str("    resolvedAt: ")
-                out.push_str(yaml_escape(fb.resolved_at))
-                out.push_byte(10)
-            }
-            if !fb.decision.is_empty() {
-                out.push_str("    decision: ")
-                out.push_str(fb.decision)
-                out.push_byte(10)
-            }
-            i += 1
-        }
-    }
-    out.to_str() ?? ""
+priv fn it_now() -> str needs { std.sys.Clock } {
+    persistence_now_iso()
 }
 
-priv fn is_media_file(name: str) -> bool {
-    name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
-    name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") || name.ends_with(".webp")
+// ---------------------------------------------------------------------------------------------
+// Guarded low-level reads and writes
+
+priv fn it_read_checked(ws: Workspace, rel: str, missing: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = ws.checked_path(rel)?
+    if !(ws.exists(rel)?) {
+        fail .NotFound { message: missing.clone() }
+    }
+    ws.read_text(rel)?
 }
 
+priv fn it_item_raw(ws: Workspace, id: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, id)?
+    it_read_checked(ws, "$dir/item.yaml", "Item not found: $id")?
+}
+
+priv fn it_write_atomic(ws: Workspace, rel: str, raw: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.write_bytes(rel, std.bytes.of_str(raw))?
+    ()
+}
+
+/// Write a validated item document atomically. The caller already holds the workspace lock.
+pub fn save_item_unlocked(ws: Workspace, id: str, doc: ItemDoc) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = save_item_doc_unlocked(ws, id, doc)?
+    ()
+}
+
+priv fn save_item_doc_unlocked(ws: Workspace, id: str, doc: ItemDoc) -> ItemDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, id)?
+    if !(ws.exists(dir)?) {
+        ws.mkdir(dir)?
+    }
+    let raw = format_item_yaml(doc)
+    let checked = parse_item_yaml(raw)?
+    if checked.title.trim().is_empty() {
+        fail .InvalidConfig { message: "An item needs a title" }
+    }
+    it_write_atomic(ws, "$dir/item.yaml", raw)?
+    checked
+}
+
+/// Read the exact item.yaml text, losslessly.
+pub fn read_item_raw(ws: Workspace, id: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    it_item_raw(ws, id)?
+}
+
+/// Parse the exact item.yaml text; missing or corrupt items fail without guessing.
 pub fn get_item(ws: Workspace, id: str) -> ItemDoc needs { std.sys.Fs } fails { WorkspaceError } {
-    let items_dir = ws.config.paths.items
-    let raw = ws.read_text("$items_dir/$id/item.yaml")?
-    parse_item_yaml(raw)?
+    parse_item_yaml(it_item_raw(ws, id)?)?
 }
 
-pub fn list_items(ws: Workspace) -> Vec<ItemSummary> needs { std.sys.Fs } fails { WorkspaceError } {
-    let items_dir = ws.config.paths.items
-    let entries = ws.list_dir(items_dir)?
-    let summaries: Vec<ItemSummary> = []
-    let i: u64 = 0
-    while i < entries.len() {
-        let name = entries[i].name.clone()
-        if !name.starts_with(".") {
-            let rel_yaml = "$items_dir/$name/item.yaml"
-            if ws.exists(rel_yaml) ?? false {
-                let raw = ws.read_text(rel_yaml) ?? ""
-                if !raw.is_empty() {
-                    let doc = parse_item_yaml(raw) ?? ItemDoc { title: "" }
-                    if !doc.title.is_empty() {
-                        let open_fb: u64 = 0
-                        let awaiting: u64 = 0
-                        let j: u64 = 0
-                        while j < doc.feedback.len() {
-                            if doc.feedback[j].is_open() { open_fb += 1 }
-                            if doc.feedback[j].awaits_decision() { awaiting += 1 }
-                            j += 1
-                        }
-                        let media_count: u64 = 0
-                        let sub = ws.list_dir("$items_dir/$name") ?? []
-                        let k: u64 = 0
-                        while k < sub.len() {
-                            if is_media_file(sub[k].name) {
-                                media_count += 1
-                            }
-                            k += 1
-                        }
-                        summaries.push(ItemSummary {
-                            id: name,
-                            title: doc.title,
-                            status: doc.status,
-                            format: doc.format,
-                            media_count,
-                            open_feedback: open_fb,
-                            awaiting_decision: awaiting,
-                        })
-                    }
-                }
-            }
-        }
-        i += 1
-    }
-    summaries
-}
+// ---------------------------------------------------------------------------------------------
+// Checked item writes
 
-pub fn create_item(
+/// Replace item.yaml with `raw` only while the on-disk text still hashes to `expected_rev`.
+pub fn write_item_checked(
     ws: Workspace,
-    title: str,
-    format: str,
-    hook: str,
-    notes: str,
-) -> (str, ItemDoc) needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
-    let now = std.sys.Clock.now()
-    let id = slugify(title)
-    let items_dir = ws.config.paths.items
-    let rel_dir = "$items_dir/$id"
-    if ws.exists("$rel_dir/item.yaml")? {
-        id = "$id-$now"
-        rel_dir = "$items_dir/$id"
+    id: str,
+    raw: str,
+    expected_rev: str,
+) -> ItemDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, id)?
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let current_raw = it_item_raw(ws, id)?
+    let current = text_revision(current_raw)
+    if expected_rev.is_empty() || expected_rev != current {
+        fail .InvalidConfig { message: "STALE_REVISION:item:$current Read the item again and retry." }
     }
-    ws.mkdir(rel_dir)?
-    ws.mkdir("$rel_dir/references")?
-    let ts = "$now"
-    let doc = ItemDoc {
-        title: title.clone(),
-        status: "drafting",
-        format: format.clone(),
-        hook: hook.clone(),
-        notes: notes.clone(),
-        created: ts.clone(),
-        updated: ts,
-        feedback: [],
+    let saved = parse_item_yaml(raw)?
+    if saved.title.trim().is_empty() {
+        fail .InvalidConfig { message: "An item needs a title" }
     }
-    ws.write_text("$rel_dir/item.yaml", format_item_yaml(doc))?
-    (id, doc)
+    it_write_atomic(ws, "$dir/item.yaml", raw)?
+    saved
+}
+
+priv fn it_update_locked(
+    ws: Workspace,
+    id: str,
+    title: Option<str>,
+    status: Option<str>,
+    hook: Option<str>,
+    notes: Option<str>,
+    format_opt: Option<str>,
+    sources_json: Option<str>,
+    expected_rev: Option<str>,
+) -> ItemDoc needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let dir = item_dir(ws, id)?
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    let before_raw = it_item_raw(ws, id)?
+    if expected_rev is .Some(expected) {
+        let current = text_revision(before_raw)
+        if expected.is_empty() || expected != current {
+            fail .InvalidConfig { message: "STALE_REVISION:item:$current Read the item again and retry." }
+        }
+    }
+
+    let before = parse_item_yaml(before_raw)?
+    let doc = before.clone()
+    if title is .Some(t) { doc.title = t.clone() }
+    if status is .Some(s) {
+        if s != "drafting" && s != "review" && s != "done" && s != "archived" {
+            fail .InvalidConfig { message: "Item status must be drafting, review, done or archived" }
+        }
+        doc.status = s.clone()
+    }
+    if hook is .Some(h) { doc.hook = h.clone() }
+    if notes is .Some(n) { doc.notes = n.clone() }
+    if format_opt is .Some(f) {
+        if !f.is_empty() && !fl_is_simple_id(f) {
+            fail .InvalidConfig { message: "Format must be a single folder name" }
+        }
+        doc.format = f.clone()
+    }
+    let final_doc = if sources_json is .Some(sources) {
+        with_item_sources(ws, doc, sources)?
+    } else {
+        doc
+    }
+    if final_doc.title.trim().is_empty() {
+        fail .InvalidConfig { message: "An item needs a title" }
+    }
+    let now = it_now()
+    final_doc.updated = now.clone()
+
+    let after = save_item_doc_unlocked(ws, id, final_doc)?
+    let rec_err: Option<WorkspaceError> = try {
+        record_details_unlocked(ws, id, before, after)?
+        .None
+    } catch {
+        WorkspaceError.NotFound { message } => .Some(.NotFound { message })
+        WorkspaceError.PathEscape { path } => .Some(.PathEscape { path })
+        WorkspaceError.InvalidConfig { message } => .Some(.InvalidConfig { message })
+        WorkspaceError.Io { message } => .Some(.Io { message })
+    }
+    if rec_err is .Some(err) {
+        try {
+            it_write_atomic(ws, "$dir/item.yaml", before_raw)?
+        } catch {
+            _ => fail .Io { message: "Could not record history or roll back $dir/item.yaml. Read the item and history again." }
+        }
+        fail err
+    }
+    after
 }
 
 pub fn update_item(
@@ -271,20 +230,480 @@ pub fn update_item(
     hook: Option<str>,
     notes: Option<str>,
 ) -> ItemDoc needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
-    let doc = get_item(ws, id)?
-    if title is .Some(t) { doc.title = t.clone() }
-    if status is .Some(s) {
-        if parse_item_status(s) is .Some(valid) {
-            doc.status = valid.as_str()
+    it_update_locked(ws, id, title, status, hook, notes, .None, .None, .None)?
+}
+
+pub fn update_item_checked(
+    ws: Workspace,
+    id: str,
+    title: Option<str>,
+    status: Option<str>,
+    hook: Option<str>,
+    notes: Option<str>,
+    expected_rev: str,
+) -> ItemDoc needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    it_update_locked(ws, id, title, status, hook, notes, .None, .None, .Some(expected_rev.clone()))?
+}
+
+pub fn patch_item_checked(
+    ws: Workspace,
+    id: str,
+    title: Option<str>,
+    status: Option<str>,
+    hook: Option<str>,
+    notes: Option<str>,
+    format: Option<str>,
+    sources_json: Option<str>,
+    expected_rev: str,
+) -> ItemDoc needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    it_update_locked(ws, id, title, status, hook, notes, format, sources_json, .Some(expected_rev.clone()))?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Discovery and listings
+
+priv fn it_skip_dir(name: str) -> bool {
+    name.starts_with(".") ||
+    name == "node_modules" ||
+    name == "review" ||
+    name == "frames" ||
+    name == "raw" ||
+    name == "edits" ||
+    name == "history"
+}
+
+priv fn it_walk(
+    ws: Workspace,
+    root: str,
+    rel: str,
+    id: str,
+    depth: u64,
+    mut out: Vec<str>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if rel != root && (ws.exists("$rel/item.yaml")?) {
+        out.push(id.clone())
+        return
+    }
+    if depth > 4 {
+        return
+    }
+    let entries = ws.list_dir(rel)?
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if entries[i].kind is std.sys.FileKind.Dir && !it_skip_dir(name) {
+            let child_rel = "$rel/$name"
+            let child_id = if id.is_empty() { name.clone() } else { "$id/$name" }
+            it_walk(ws, root, child_rel, child_id, depth + 1, mut out)?
+        }
+        i += 1
+    }
+    ()
+}
+
+priv fn discover_item_ids(ws: Workspace) -> Vec<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let root = ws.config.paths.items
+    let out: Vec<str> = []
+    if ws.exists(root)? {
+        it_walk(ws, root, root, "", 0, mut out)?
+    }
+    out.sort()
+    out
+}
+
+pub fn list_items(ws: Workspace) -> Vec<ItemSummary> needs { std.sys.Fs } fails { WorkspaceError } {
+    let items_dir = ws.config.paths.items
+    let ids = discover_item_ids(ws)?
+    let summaries: Vec<ItemSummary> = []
+    let i: u64 = 0
+    while i < ids.len() {
+        let id = ids[i].clone()
+        let doc = get_item(ws, id)?
+        let open_fb: u64 = 0
+        let awaiting: u64 = 0
+        let j: u64 = 0
+        while j < doc.feedback.len() {
+            if doc.feedback[j].is_open() { open_fb += 1 }
+            if doc.feedback[j].awaits_decision() { awaiting += 1 }
+            j += 1
+        }
+        let media_count: u64 = 0
+        let rel_dir = "$items_dir/$id"
+        let sub = ws.list_dir(rel_dir)?
+        let k: u64 = 0
+        while k < sub.len() {
+            if sub[k].kind is std.sys.FileKind.File && is_media_file(sub[k].name) {
+                media_count += 1
+            }
+            k += 1
+        }
+        summaries.push(ItemSummary {
+            id: id.clone(),
+            title: doc.title.clone(),
+            status: doc.status.clone(),
+            format: doc.format.clone(),
+            media_count,
+            open_feedback: open_fb,
+            awaiting_decision: awaiting,
+            revision: text_revision(doc.raw_yaml),
+        })
+        i += 1
+    }
+    summaries
+}
+
+priv fn is_media_file(name: str) -> bool {
+    !name.starts_with(".") && fb_is_media_name(name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Creation
+
+priv fn it_is_adoptable(ws: Workspace, dir: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if !(ws.exists(dir)?) || ws.stat(dir)?.kind != .Dir {
+        return false
+    }
+    // Walk this actual subtree, not a case-sensitive prefix of the global listing.
+    let ids: Vec<str> = []
+    it_walk(ws, ws.config.paths.items, dir, "", 0, mut ids)?
+    ids.is_empty()
+}
+
+priv fn it_publish_item(
+    ws: Workspace,
+    base: str,
+    explicit: bool,
+    raw: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let parts = base.split("/")
+    let leaf = parts[parts.len() - 1].clone()
+    if parts.len() > 5 || (explicit && it_skip_dir(leaf)) {
+        fail .InvalidConfig { message: "Item id is outside item discovery: $base" }
+    }
+    let prefix = ""
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let group = parts[i].clone()
+        if it_skip_dir(group) {
+            fail .InvalidConfig { message: "Item group is reserved: $group" }
+        }
+        prefix = "$prefix$group/"
+        let ancestor = "${ws.config.paths.items}/${prefix}item.yaml"
+        let _ = ws.checked_path(ancestor)?
+        if ws.exists(ancestor)? {
+            fail .InvalidConfig { message: "Cannot create an item under another item: $base" }
+        }
+        i += 1
+    }
+    let n: u64 = if it_skip_dir(leaf) { 2 } else { 1 }
+    while n <= 100000 {
+        let suffix = if n == 1 { "" } else { "-$n" }
+        let stem = truncate_bytes(leaf, MAX_FILE_NAME_BYTES - suffix.len())
+        let candidate = "$prefix$stem$suffix"
+        let dir = item_dir(ws, candidate)?
+        let claimed = ws.claim_folder(dir)?
+        if claimed || (explicit && n == 1 && it_is_adoptable(ws, dir)?) {
+            ws.mkdir("$dir/references")?
+            if ws.publish_new_text("$dir/item.yaml", raw)? {
+                return candidate
+            }
+        }
+        n += 1
+    }
+    fail .Io { message: "Could not allocate an item id for $base" }
+}
+
+pub fn create_item(
+    ws: Workspace,
+    title: str,
+    format: str,
+    hook: str,
+    notes: str,
+) -> (str, ItemDoc) needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    create_item_full(ws, title, format, hook, notes, "", "")?
+}
+
+/// Create an item (or adopt an empty explicit-id folder), filling format input defaults.
+pub fn create_item_full(
+    ws: Workspace,
+    title: str,
+    format: str,
+    hook: str,
+    notes: str,
+    explicit_id: str,
+    inputs_json: str,
+) -> (str, ItemDoc) needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let trimmed = title.trim().clone()
+    if trimmed.is_empty() {
+        fail .InvalidConfig { message: "An item needs a title" }
+    }
+    if !format.is_empty() && !fl_is_simple_id(format) {
+        fail .InvalidConfig { message: "Format must be a single folder name" }
+    }
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    let explicit = explicit_id.trim().clone()
+    let has_explicit = !explicit.is_empty()
+    let base = if has_explicit {
+        explicit.clone()
+    } else if !format.is_empty() {
+        "$format/${slugify(trimmed)}"
+    } else {
+        slugify(trimmed)
+    }
+    let _ = item_dir(ws, base)?
+
+    let now = it_now()
+    let base_doc = ItemDoc {
+        title: trimmed.clone(),
+        status: "drafting",
+        format: format.clone(),
+        hook: hook.clone(),
+        notes: notes.clone(),
+        created: now.clone(),
+        updated: now,
+        feedback: [],
+    }
+    let with_inputs = with_item_inputs(ws, base_doc, inputs_json)?
+    let raw = format_item_yaml(with_inputs)
+    let saved = parse_item_yaml(raw)?
+    let id = it_publish_item(ws, base, has_explicit, raw)?
+    (id, saved)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feedback
+
+/// Find the feedback entry a repeated request key already produced, including inside followUps.
+priv fn it_key_owner(doc: ItemDoc, _raw_yaml: str, key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if doc.feedback[i].request_key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    // Consult the already-decoded row, including aliases and flow-style mappings.
+    let k: u64 = 0
+    while k < doc.feedback.len() {
+        let entry = meta_parse_object(doc.feedback[k].raw_json)
+        if entry.get_view("followUps") is .Some(follows) {
+            let j: u64 = 0
+            while j < follows.len() {
+                if follows.at_view(j) is .Some(fu) {
+                    if (meta_get_str(fu, "requestKey") ?? "") == key { return .Some(k) }
+                }
+                j += 1
+            }
+        }
+        k += 1
+    }
+    .None
+}
+
+priv fn it_validate_feedback(fb: Feedback) -> () fails { WorkspaceError } {
+    if fb.body.is_empty() {
+        fail .InvalidConfig { message: "Feedback needs a message" }
+    }
+    if meta_utf16_len(fb.request_key) > 96 {
+        fail .InvalidConfig { message: "A request key can be at most 96 UTF-16 code units" }
+    }
+    if fb.variants_wanted == 0 || fb.variants_wanted > MAX_VARIANTS {
+        fail .InvalidConfig { message: "Variants wanted must be between 1 and $MAX_VARIANTS" }
+    }
+    if fb.variants_saved.len() > MAX_VARIANTS {
+        fail .InvalidConfig { message: "A request holds at most $MAX_VARIANTS versions" }
+    }
+    if !fb.media.is_empty() && (!it_safe_rel(fb.media) || fb.media.starts_with(".") || !fb_is_media_name(fb.media)) {
+        fail .InvalidConfig { message: "Feedback media must be a relative path inside the item" }
+    }
+    if !fb.variants_media.is_empty() && !it_safe_rel(fb.variants_media) {
+        fail .InvalidConfig { message: "Variants media must be a relative path inside the item" }
+    }
+    if fb.status != "open" && fb.status != "resolved" {
+        fail .InvalidConfig { message: "Feedback status must be open or resolved" }
+    }
+    if !fb.decision.is_empty() && fb.decision != "approved" && fb.decision != "restored" {
+        fail .InvalidConfig { message: "Feedback decision must be approved or restored" }
+    }
+    if !fb.timecode.is_finite() || !fb.end.is_finite() ||
+        (fb.timecode < 0.0 && fb.timecode != -1.0) || (fb.end < 0.0 && fb.end != -1.0) {
+        fail .InvalidConfig { message: "Feedback times must be finite and nonnegative when supplied" }
+    }
+    if fb.end >= 0.0 && !(fb.timecode >= 0.0 && fb.end > fb.timecode) {
+        fail .InvalidConfig { message: "Range end must come after its start" }
+    }
+    if fb.r#region is .Some(reg) {
+        if !reg.at.is_finite() || !(reg.is_valid()) {
+            fail .InvalidConfig { message: "Region is out of bounds" }
         }
     }
-    if hook is .Some(h) { doc.hook = h.clone() }
-    if notes is .Some(n) { doc.notes = n.clone() }
-    let now = std.sys.Clock.now()
-    doc.updated = "$now"
-    let items_dir = ws.config.paths.items
-    ws.write_text("$items_dir/$id/item.yaml", format_item_yaml(doc))?
-    doc
+    let i: u64 = 0
+    while i < fb.variants_saved.len() {
+        let v = fb.variants_saved[i].clone()
+        if v.label.trim().is_empty() {
+            fail .InvalidConfig { message: "A version needs a label" }
+        }
+        if !v.file.is_empty() && !it_safe_rel(v.file) {
+            fail .InvalidConfig { message: "A version file must be a relative path inside the workspace" }
+        }
+        i += 1
+    }
+}
+
+/// Add a feedback entry with full metadata, request-key idempotency and safe validation.
+pub fn add_feedback_full(
+    ws: Workspace,
+    id: str,
+    feedback: Feedback,
+) -> Feedback needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    add_feedback_outcome(ws, id, feedback, .None, .None)?.feedback
+}
+
+/// Retry-safe mutation for callers with only the item revision.
+pub fn add_feedback_checked(
+    ws: Workspace, id: str, feedback: Feedback, expected_rev: str,
+) -> Feedback needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    add_feedback_outcome(ws, id, feedback, .None, .Some(expected_rev.clone()))?.feedback
+}
+
+/// Retry-safe item mutation. An empty owner names a legacy item without `created`.
+pub fn add_feedback_full_checked(
+    ws: Workspace, id: str, feedback: Feedback, expected_owner: str, expected_rev: str,
+) -> Feedback needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    add_feedback_outcome(ws, id, feedback, .Some(expected_owner.clone()), .Some(expected_rev.clone()))?.feedback
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedbackAddOutcome {
+    pub feedback: Feedback
+    pub duplicate: bool
+    pub steered: bool
+}
+
+priv fn it_check_match(doc: ItemDoc, expected_owner: Option<str>, expected_rev: Option<str>) -> () fails { WorkspaceError } {
+    if expected_owner is .Some(owner) && owner != doc.created {
+        fail .InvalidConfig { message: "STALE_REVISION:owner:${doc.created} The video was replaced by another with the same name." }
+    }
+    if expected_rev is .Some(expected) {
+        let current = text_revision(doc.raw_yaml)
+        if expected != current {
+            fail .InvalidConfig { message: "STALE_REVISION:item:$current Read the item again and retry." }
+        }
+    }
+}
+
+/// Report the outcome from the same locked read as admission. A follow-up retry
+/// returns the parent request, not a new request or the last entry on the item.
+pub fn add_feedback_outcome(
+    ws: Workspace, id: str, feedback: Feedback, expected_owner: Option<str>, expected_rev: Option<str>,
+) -> FeedbackAddOutcome needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let dir = item_dir(ws, id)?
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    let raw_before = it_item_raw(ws, id)?
+    let doc = parse_item_yaml(raw_before)?
+    if it_key_owner(doc, raw_before, feedback.request_key) is .Some(idx) {
+        let prior = doc.feedback[idx].clone()
+        let steered = prior.request_key != feedback.request_key
+        return FeedbackAddOutcome { feedback: prior, duplicate: true, steered }
+    }
+    it_check_match(doc, expected_owner, expected_rev)?
+
+    let mut_fb = feedback.clone()
+    mut_fb.body = mut_fb.body.trim().clone()
+    if mut_fb.author.trim().is_empty() {
+        mut_fb.author = "you"
+    }
+    if mut_fb.status.trim().is_empty() {
+        mut_fb.status = "open"
+    }
+    it_validate_feedback(mut_fb)?
+
+    let now = it_now()
+    if mut_fb.at.trim().is_empty() {
+        mut_fb.at = now.clone()
+    }
+    if mut_fb.id.trim().is_empty() {
+        mut_fb.id = fb_new_id(ws, doc, id, mut_fb.request_key, mut_fb.body, std.sys.Clock.now())?
+    } else {
+        let given = mut_fb.id.trim().clone()
+        if !it_safe_rel(given) || given.contains("/") || given.starts_with(".") {
+            fail .InvalidConfig { message: "Feedback id is not valid" }
+        }
+        if fb_has_id(doc.feedback, given) || ws.exists("$dir/edits/$given")? {
+            fail .InvalidConfig { message: "Feedback $given already exists on $id" }
+        }
+        mut_fb.id = given
+    }
+
+    if !mut_fb.media.is_empty() {
+        let _ = ws.checked_path("$dir/${mut_fb.media}")?
+    }
+    if !mut_fb.raw_json.is_empty() {
+        let .Some(extra) = fb_parse_json_obj(mut_fb.raw_json) else {
+            fail .InvalidConfig { message: "Feedback metadata must be an object" }
+        }
+        if extra.get_view("context") is .Some(ctx) {
+            for key in ["master", "clip", "frame", "before", "after"] {
+                if meta_get_str(ctx, key) is .Some(path) && !path.is_empty() {
+                    if !it_safe_rel(path) {
+                        fail .InvalidConfig { message: "Feedback context path must stay inside the item" }
+                    }
+                    let _ = ws.checked_path("$dir/$path")?
+                }
+            }
+        }
+        if extra.get_view("attachments") is .Some(arr) {
+            let files: Vec<str> = []
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(v) && v.as_str() is .Some(path) {
+                    files.push(path.clone())
+                }
+                i += 1
+            }
+            let _ = fb_clean_attachments(ws, id, files)?
+        }
+    }
+    // New ids own no pre-existing edits directory. Only clean up evidence staged by this call.
+    let staged = snap_with_baseline(ws, id, mut_fb)?
+    doc.feedback.push(staged.clone())
+    if doc.status == "done" {
+        doc.status = "review"
+    }
+    doc.updated = now.clone()
+
+    try {
+        let saved = save_item_doc_unlocked(ws, id, doc)?
+        let .Some(out) = fb_find_id(saved.feedback, staged.id) else {
+            fail .Io { message: "Feedback was not persisted on $id" }
+        }
+        FeedbackAddOutcome { feedback: out, duplicate: false, steered: false }
+    } catch {
+        err => {
+            if staged.raw_json != mut_fb.raw_json {
+                // Durable writes can report a directory flush failure *after* publication.
+                // Never delete a rollback file that might already be referenced.
+                let disk = try {
+                    it_item_raw(ws, id)?
+                } catch {
+                    _ => fail .Io { message: "Could not verify the failed feedback write on $id. Check the item and its rollback file." }
+                }
+                if disk != raw_before { fail err }
+                let file = "$dir/edits/${staged.id}/before.${fb_extension(staged.media)}"
+                try {
+                    ws.remove_file(file)?
+                } catch {
+                    _ => fail .Io { message: "Could not save feedback or remove its rollback file: $file" }
+                }
+            }
+            fail err
+        }
+    }
 }
 
 pub fn add_feedback(
@@ -296,25 +715,19 @@ pub fn add_feedback(
     end: f64,
     variants_wanted: u64,
 ) -> Feedback needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
-    let doc = get_item(ws, id)?
-    let now = std.sys.Clock.now()
-    let idx = doc.feedback.len() + 1
     let fb = Feedback {
-        id: "fb-$now-$idx",
-        at: "$now",
+        id: "",
+        at: "",
         body: body.clone(),
         author: "you",
         status: "open",
         media: media.clone(),
         timecode,
         end,
-        variants_wanted: if variants_wanted == 0 { 1 } else { variants_wanted },
+        variants_wanted,
+        variants_saved: [],
     }
-    doc.feedback.push(fb.clone())
-    doc.updated = "$now"
-    let items_dir = ws.config.paths.items
-    ws.write_text("$items_dir/$id/item.yaml", format_item_yaml(doc))?
-    fb
+    add_feedback_full(ws, id, fb)?
 }
 
 pub fn resolve_feedback(
@@ -323,54 +736,114 @@ pub fn resolve_feedback(
     feedback_id: str,
     resolution: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    resolve_feedback_checked(ws, id, feedback_id, resolution, .None, .None, .None, .None)?
+}
+
+// editReply.ts: ECMAScript Trim, then a single non-command line of at most
+// 120 UTF-16 units. Never turn an invalid draft into a failed resolution.
+priv fn it_suggested_prompt(text: str) -> Option<str> {
+    let start = text.len()
+    let end: u64 = 0
+    let pos: u64 = 0
+    for cp in text.chars() {
+        let width: u64 = if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
+        if !tr_is_trim_space(cp) {
+            if start == text.len() { start = pos }
+            end = pos + width
+        }
+        pos += width
+    }
+    if start >= end { return .None }
+    let prompt = text[start..end]
+    if prompt.starts_with("/") || meta_utf16_len(prompt) > 120 { return .None }
+    for cp in prompt.chars() {
+        if cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) || cp == 0x061C ||
+            cp == 0x200E || cp == 0x200F || (cp >= 0x2028 && cp <= 0x202E) ||
+            (cp >= 0x2066 && cp <= 0x2069) {
+            return .None
+        }
+    }
+    .Some(prompt.clone())
+}
+
+/// True means the entry exists, including a harmless late completion. An
+/// identity guard must never allow an older run to close a replacement run.
+pub fn resolve_feedback_checked(
+    ws: Workspace, id: str, feedback_id: str, resolution: str,
+    suggestion: Option<str>, expected_run_id: Option<str>,
+    expected_owner: Option<str>, expected_rev: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
     let doc = get_item(ws, id)?
-    let now = std.sys.Clock.now()
-    let found = false
+    it_check_match(doc, expected_owner, expected_rev)?
     let i: u64 = 0
     while i < doc.feedback.len() {
-        if doc.feedback[i].id == feedback_id {
-            doc.feedback[i].status = "resolved"
-            doc.feedback[i].resolution = resolution.clone()
-            doc.feedback[i].resolved_at = "$now"
-            found = true
-            break
+        if doc.feedback[i].id != feedback_id {
+            i += 1
+            continue
         }
-        i += 1
+        let entry = doc.feedback[i].clone()
+        let extra = meta_parse_object(entry.raw_json)
+        let run = meta_get(extra, "run") ?? meta_empty_obj()
+        let running = (meta_get_str(run, "status") ?? "") == "running"
+        if expected_run_id is .Some(expected) {
+            if !running || meta_get_str(run, "id") != .Some(expected.clone()) { return true }
+        }
+        let changed_extra = false
+        if running && suggestion is .Some(text) {
+            if it_suggested_prompt(text) is .Some(prompt) {
+                if (meta_get_str(run, "suggestion") ?? "") != prompt {
+                    let next = meta_set(run, "suggestion", meta_str_value(prompt))
+                    extra = meta_set(extra, "run", next)
+                    changed_extra = true
+                }
+            }
+        }
+        let close = entry.status == "open" && entry.decision.is_empty()
+        if !close && !changed_extra { return true }
+        let now = it_now()
+        if close {
+            entry.status = "resolved"
+            entry.resolution = resolution.clone()
+            entry.resolved_at = now.clone()
+            for key in ["waiting", "model", "effort"] {
+                if meta_has(extra, key) {
+                    extra = meta_remove(extra, key)
+                    changed_extra = true
+                }
+            }
+        }
+        if changed_extra { entry.raw_json = std.json.Value.encode(extra) }
+        doc.feedback[i] = entry
+        doc.updated = now
+        let _ = save_item_doc_unlocked(ws, id, doc)?
+        return true
     }
-    if !found { return false }
-    doc.updated = "$now"
-    let items_dir = ws.config.paths.items
-    ws.write_text("$items_dir/$id/item.yaml", format_item_yaml(doc))?
-    true
+    false
 }
 
 pub fn open_feedback(ws: Workspace) -> Vec<OpenFeedbackItem> needs { std.sys.Fs } fails { WorkspaceError } {
     let items_dir = ws.config.paths.items
-    let entries = ws.list_dir(items_dir)?
+    let ids = discover_item_ids(ws)?
     let out: Vec<OpenFeedbackItem> = []
     let i: u64 = 0
-    while i < entries.len() {
-        let name = entries[i].name.clone()
-        if !name.starts_with(".") {
-            let rel_yaml = "$items_dir/$name/item.yaml"
-            if ws.exists(rel_yaml) ?? false {
-                let doc = get_item(ws, name) ?? ItemDoc { title: "" }
-                if !doc.title.is_empty() {
-                    let abs_dir = ws.resolve("$items_dir/$name") ?? ""
-                    let j: u64 = 0
-                    while j < doc.feedback.len() {
-                        if doc.feedback[j].is_open() {
-                            out.push(OpenFeedbackItem {
-                                item_id: name.clone(),
-                                title: doc.title.clone(),
-                                abs_dir: abs_dir.clone(),
-                                feedback: doc.feedback[j].clone(),
-                            })
-                        }
-                        j += 1
-                    }
-                }
+    while i < ids.len() {
+        let id = ids[i].clone()
+        let doc = get_item(ws, id)?
+        let abs_dir = ws.checked_path("$items_dir/$id")?
+        let j: u64 = 0
+        while j < doc.feedback.len() {
+            if doc.feedback[j].is_open() {
+                out.push(OpenFeedbackItem {
+                    item_id: id.clone(),
+                    title: doc.title.clone(),
+                    abs_dir: abs_dir.clone(),
+                    feedback: doc.feedback[j].clone(),
+                })
             }
+            j += 1
         }
         i += 1
     }
@@ -384,37 +857,51 @@ pub fn list_formats(ws: Workspace) -> Vec<FormatSummary> needs { std.sys.Fs } fa
     let i: u64 = 0
     while i < entries.len() {
         let name = entries[i].name.clone()
-        if !name.starts_with(".") {
+        if entries[i].kind is std.sys.FileKind.Dir && !name.starts_with(".") &&
+            fl_is_simple_id(name) {
             let rel = "$dir/$name/format.yaml"
-            let title = name.clone()
-            let desc = ""
-            if ws.exists(rel) ?? false {
-                let raw = ws.read_text(rel) ?? ""
-                let ydoc = yaml.Doc.parse(raw) ?? yaml.Doc.new()
-                if ydoc.doc_root(0) is .Some(root) {
-                    title = y_str(ydoc, root, "title", name)
-                    desc = y_str(ydoc, root, "description", "")
+            if ws.exists(rel)? {
+                let decoded: Option<FormatSummary> = try {
+                    let (summary, _) = if_decode_format(ws.read_text(rel)?, name)?
+                    .Some(summary)
+                } catch {
+                    WorkspaceError.PathEscape { path } => fail .PathEscape { path }
+                    WorkspaceError.NotFound { .. } | WorkspaceError.Io { .. } |
+                    WorkspaceError.InvalidConfig { .. } => .None
                 }
+                if decoded is .Some(summary) { out.push(summary) }
             }
-            out.push(FormatSummary { id: name, title, description: desc })
         }
         i += 1
     }
     out
 }
 
-pub fn read_brief(ws: Workspace) -> str needs { std.sys.Fs } {
-    ws.read_text(BRIEF_FILE) ?? ""
-}
-
-pub fn update_brief(ws: Workspace, body: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
-    ws.write_text(BRIEF_FILE, body)?
-    ws.resolve(BRIEF_FILE)?
+// An unrelated folder or incomplete learned.yaml must not acquire a fabricated
+// "reference" kind or folder-name title through the legacy library fallback.
+priv fn it_learned_entries(ws: Workspace) -> Vec<LearnedSummary> needs { std.sys.Fs } fails { WorkspaceError } {
+    let learned: Vec<LearnedSummary> = []
+    for entry in ws.list_dir(ws.config.paths.learned)? {
+        if entry.kind != .Dir || entry.name.starts_with(".") || !fl_is_simple_id(entry.name) { continue }
+        let rel = "${ws.config.paths.learned}/${entry.name}/learned.yaml"
+        if !(ws.exists(rel)?) || ws.stat(rel)?.kind != .File { continue }
+        let raw = ws.read_text(rel)?
+        let parsed = yaml.Doc.parse(raw) ?? yaml.Doc.new()
+        let .Some(root) = parsed.doc_root(0) else { continue }
+        if parsed.kind(root) != .Map { continue }
+        let .Some(title) = parsed.get(root, "title") else { continue }
+        let .Some(kind) = parsed.get(root, "kind") else { continue }
+        if (if_strict_str(parsed, title) ?? "").trim().is_empty() ||
+            (if_strict_str(parsed, kind) ?? "").trim().is_empty() { continue }
+        learned.push(get_learned(ws, entry.name)?)
+    }
+    learned
 }
 
 pub fn workspace_overview(ws: Workspace) -> WorkspaceOverview needs { std.sys.Fs } fails { WorkspaceError } {
     let items = list_items(ws)?
     let formats = list_formats(ws)?
+    let learned = it_learned_entries(ws)?
     let drafting: u64 = 0
     let review: u64 = 0
     let done: u64 = 0
@@ -434,12 +921,10 @@ pub fn workspace_overview(ws: Workspace) -> WorkspaceOverview needs { std.sys.Fs
         awaiting += items[i].awaiting_decision
         i += 1
     }
-    let brief_path = ws.resolve(BRIEF_FILE)?
-    let about_path = ws.resolve(ABOUT_FILE)?
-    let notices: Vec<str> = []
-    if !(ws.exists(BRIEF_FILE) ?? false) {
-        notices.push("brief.md is missing; call update_brief to describe what the videos are for.")
-    }
+    let brief_path = ws.checked_path(BRIEF_FILE)?
+    let about_path = ws.checked_path(ABOUT_FILE)?
+    let brief_doc = read_brief_doc(ws)?
+    let notices = brief_notices(brief_doc, brief_path)
     WorkspaceOverview {
         root: ws.root.clone(),
         config: ws.config.clone(),
@@ -449,7 +934,7 @@ pub fn workspace_overview(ws: Workspace) -> WorkspaceOverview needs { std.sys.Fs
         done_count: done,
         archived_count: archived,
         formats,
-        learned: [],
+        learned,
         brief_path,
         about_path,
         open_feedback: open_fb,

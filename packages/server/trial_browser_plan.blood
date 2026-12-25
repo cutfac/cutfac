@@ -1,0 +1,116 @@
+namespace cutfac.server
+
+priv const TB_ACCESS_BYTES: u64 = 24
+priv const TB_HEX_DIGITS: str = "0123456789abcdef"
+
+fn tb_style_valid(style: str) -> bool {
+    let formats = tb_formats()
+    let i: u64 = 0
+    while i < formats.len() {
+        if formats[i].title == style {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn tb_channel_valid(channel: str) -> bool {
+    let channels = tb_channels()
+    let i: u64 = 0
+    while i < channels.len() {
+        if channels[i] == channel {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn tb_mint_access() -> Option<str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open("/dev/urandom", std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(TB_ACCESS_BYTES)
+    while buf.len() < TB_ACCESS_BYTES {
+        let need = TB_ACCESS_BYTES - buf.len()
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buf, need)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0 || got > need {
+            return .None
+        }
+    }
+    if buf.len() != TB_ACCESS_BYTES {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(TB_ACCESS_BYTES * 2)
+    for b in buf.view_of() {
+        out.push_byte(TB_HEX_DIGITS.byte(((b >> 4) & 15).to_u64()))
+        out.push_byte(TB_HEX_DIGITS.byte((b & 15).to_u64()))
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+fn tb_extract_code(raw: str) -> str {
+    let text = raw.trim()
+    let last_hash: Option<u64> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 35 {
+            last_hash = .Some(i)
+        }
+        i += 1
+    }
+    match last_hash {
+        .Some(at) => text[(at + 1)..text.len()].trim()
+        .None => text
+    }
+}
+
+fn tb_compile_product(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.contains("://") {
+        trimmed
+    } else {
+        "https://$trimmed"
+    }
+}
+
+fn tb_product_ok(product: str, channel: str) -> bool {
+    if product.is_empty() {
+        return false
+    }
+    let probe = cutfac.core.TrialOrder {
+        product: product.clone(),
+        audience: "",
+        notes: "",
+        style: "전후 비교",
+        channel: channel.clone(),
+    }
+    cutfac.core.valid_trial_order(probe)
+}
+
+priv fn tb_utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() {
+        if c > 0xFFFF { n += 2 } else { n += 1 }
+    }
+    n
+}
+
+fn tb_valid_text_len(text: str, max: u64) -> bool {
+    tb_utf16_len(text) <= max
+}

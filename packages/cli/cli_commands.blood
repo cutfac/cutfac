@@ -1,0 +1,568 @@
+namespace cutfac
+
+@derive(Eq, Show)
+pub enum WorkspacePlan {
+    Run { workspace: str }
+    Usage { message: str }
+}
+
+@derive(Eq, Show)
+pub enum ItemPlan {
+    Run { workspace: str, item_id: str }
+    Usage { message: str }
+}
+
+@derive(Eq, Show)
+pub enum RenderPlan {
+    Run { workspace: str, item_id: str, output_name: str }
+    Usage { message: str }
+}
+
+@derive(Eq, Show)
+pub enum ReviewPlan {
+    Run { workspace: str, item_id: str, file_name: str }
+    Usage { message: str }
+}
+
+@derive(Eq, Show)
+pub enum LearnPlan {
+    Run { workspace: str, source: str }
+    Usage { message: str }
+}
+
+@derive(Eq, Show)
+pub enum BenchPlan {
+    Run
+    Usage { message: str }
+}
+
+fn plan_workspace(parsed: ParsedCli) -> Option<str> {
+    if parsed.value("--workspace") is .Some(raw) {
+        let clean = raw.trim().clone()
+        if clean.is_empty() {
+            return .None
+        }
+        return .Some(clean)
+    }
+    .Some(".")
+}
+
+/// Shared `--workspace DIR` only commands: `overview`, `items`, `formats`, `learned`.
+pub fn plan_workspace_only(args: Vec<str>) -> WorkspacePlan {
+    let spec = OptSpec { value_flags: ["--workspace"], bool_flags: [] }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return WorkspacePlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 0 {
+        return WorkspacePlan.Usage { message: "unexpected argument" }
+    }
+    let .Some(workspace) = plan_workspace(parsed) else {
+        return WorkspacePlan.Usage {
+            message: "option --workspace requires a non-empty value",
+        }
+    }
+    WorkspacePlan.Run { workspace }
+}
+
+/// Commands taking one item id: `verify`, `undo`, `redo`.
+pub fn plan_item_arg(args: Vec<str>, usage: str) -> ItemPlan {
+    let spec = OptSpec { value_flags: ["--workspace"], bool_flags: [] }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return ItemPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 1 {
+        return ItemPlan.Usage { message: "unexpected argument" }
+    }
+    if parsed.positionals.len() == 0 {
+        return ItemPlan.Usage { message: "missing <item_id> (usage: $usage)" }
+    }
+    let item_id = parsed.positionals[0].trim().clone()
+    if item_id.is_empty() {
+        return ItemPlan.Usage { message: "missing <item_id> (usage: $usage)" }
+    }
+    let .Some(workspace) = plan_workspace(parsed) else {
+        return ItemPlan.Usage {
+            message: "option --workspace requires a non-empty value",
+        }
+    }
+    ItemPlan.Run { workspace, item_id }
+}
+
+pub fn plan_render(args: Vec<str>) -> RenderPlan {
+    let spec = OptSpec { value_flags: ["--workspace", "--output"], bool_flags: [] }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return RenderPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 1 {
+        return RenderPlan.Usage { message: "unexpected argument" }
+    }
+    if parsed.positionals.len() == 0 {
+        return RenderPlan.Usage {
+            message: "missing <item_id> (usage: cutfac render <item_id> [--workspace DIR] [--output FILE])",
+        }
+    }
+    let item_id = parsed.positionals[0].trim().clone()
+    if item_id.is_empty() {
+        return RenderPlan.Usage {
+            message: "missing <item_id> (usage: cutfac render <item_id> [--workspace DIR] [--output FILE])",
+        }
+    }
+    let .Some(workspace) = plan_workspace(parsed) else {
+        return RenderPlan.Usage {
+            message: "option --workspace requires a non-empty value",
+        }
+    }
+    let output_name = match parsed.value("--output") {
+        .Some(raw) => raw,
+        .None => "[9x16] video.mp4",
+    }
+    if output_name.trim().is_empty() {
+        return RenderPlan.Usage { message: "option --output requires a non-empty value" }
+    }
+    RenderPlan.Run { workspace, item_id, output_name }
+}
+
+pub fn plan_review(args: Vec<str>) -> ReviewPlan {
+    let spec = OptSpec { value_flags: ["--workspace"], bool_flags: [] }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return ReviewPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 2 {
+        return ReviewPlan.Usage { message: "unexpected argument" }
+    }
+    if parsed.positionals.len() < 2 {
+        return ReviewPlan.Usage {
+            message: "missing <item_id> <file> (usage: cutfac review <item_id> <file> [--workspace DIR])",
+        }
+    }
+    let item_id = parsed.positionals[0].trim().clone()
+    let file_name = parsed.positionals[1].trim().clone()
+    if item_id.is_empty() || file_name.is_empty() {
+        return ReviewPlan.Usage {
+            message: "missing <item_id> <file> (usage: cutfac review <item_id> <file> [--workspace DIR])",
+        }
+    }
+    let .Some(workspace) = plan_workspace(parsed) else {
+        return ReviewPlan.Usage {
+            message: "option --workspace requires a non-empty value",
+        }
+    }
+    ReviewPlan.Run { workspace, item_id, file_name }
+}
+
+pub fn plan_learn(args: Vec<str>) -> LearnPlan {
+    let spec = OptSpec { value_flags: ["--workspace"], bool_flags: [] }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return LearnPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 1 {
+        return LearnPlan.Usage { message: "unexpected argument" }
+    }
+    if parsed.positionals.len() == 0 {
+        return LearnPlan.Usage {
+            message: "missing <source> (usage: cutfac learn <source> [--workspace DIR])",
+        }
+    }
+    let source = parsed.positionals[0].trim().clone()
+    if source.is_empty() {
+        return LearnPlan.Usage {
+            message: "missing <source> (usage: cutfac learn <source> [--workspace DIR])",
+        }
+    }
+    let .Some(workspace) = plan_workspace(parsed) else {
+        return LearnPlan.Usage {
+            message: "option --workspace requires a non-empty value",
+        }
+    }
+    LearnPlan.Run { workspace, source }
+}
+
+pub fn plan_bench(args: Vec<str>) -> BenchPlan {
+    let spec = OptSpec { value_flags: [], bool_flags: [] }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return BenchPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 0 {
+        return BenchPlan.Usage { message: "unexpected argument" }
+    }
+    BenchPlan.Run
+}
+
+fn learn_is_url(source: str) -> bool {
+    source.starts_with("http://") || source.starts_with("https://") ||
+    source.starts_with("www.")
+}
+
+/// Resolve a local learn source against the process working directory, like the original CLI;
+/// links are passed through unchanged.
+pub fn resolve_learn_source(source: str) -> str needs { std.sys.Fs } {
+    let s = source.trim().clone()
+    if s.starts_with("www.") {
+        return "https://$s"
+    }
+    if learn_is_url(s.clone()) || s.starts_with("/") {
+        return s
+    }
+    let resolved = std.sys.Fs.resolve(s.clone()) ?? ""
+    if !resolved.is_empty() {
+        return resolved
+    }
+    let cwd = std.sys.Fs.resolve(".") ?? ""
+    if !cwd.is_empty() {
+        return "$cwd/$s"
+    }
+    s
+}
+
+/// `cutfac learn <source> [--workspace DIR]`. The source itself is never echoed (it may carry
+/// credentials), and failures use fixed diagnostics without raw source or core error text.
+pub fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("learn"))
+        return 0
+    }
+    match plan_learn(args) {
+        .Usage { message } => usage_error("learn", message)
+        .Run { workspace, source } => {
+            let ws = try {
+                cutfac.core.open_workspace(workspace)?
+            } catch {
+                e => return report_open_ws_error("cutfac learn", e)
+            }
+            let resolved = resolve_learn_source(source)
+            let _ = print_line("Reading source …")
+            let learned = try {
+                cutfac.core.learn_source(ws, resolved)?
+            } catch {
+                cutfac.core.WorkspaceError.NotFound { .. }
+                | cutfac.core.WorkspaceError.PathEscape { .. }
+                | cutfac.core.WorkspaceError.InvalidConfig { .. }
+                | cutfac.core.WorkspaceError.Io { .. } => {
+                    return runtime_error("learn", "could not learn the source")
+                }
+            }
+            let title = sanitize_text(learned.title.clone(), 160)
+            let line = "Learned $title → ${learned.abs_dir}"
+            if !print_line(line) {
+                return 1
+            }
+            0
+        }
+    }
+}
+
+fn open_ws_or_report(workspace: str, prefix: str) -> Option<cutfac.core.Workspace> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(cutfac.core.open_workspace(workspace)?)
+    } catch {
+        e => {
+            let _ = report_open_ws_error(prefix, e)
+            .None
+        }
+    }
+}
+
+pub fn cmd_overview(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("overview"))
+        return 0
+    }
+    match plan_workspace_only(args) {
+        .Usage { message } => usage_error("overview", message)
+        .Run { workspace } => {
+            let .Some(ws) = open_ws_or_report(workspace, "cutfac overview") else { return 1 }
+            let ov = try {
+                cutfac.core.workspace_overview(ws)?
+            } catch {
+                e => return report_ws_error("cutfac overview", e)
+            }
+            if print_line(std.json.encode(ov)) { 0 } else { 1 }
+        }
+    }
+}
+
+pub fn cmd_items(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("items"))
+        return 0
+    }
+    match plan_workspace_only(args) {
+        .Usage { message } => usage_error("items", message)
+        .Run { workspace } => {
+            let .Some(ws) = open_ws_or_report(workspace, "cutfac items") else { return 1 }
+            let items = try {
+                cutfac.core.list_items(ws)?
+            } catch {
+                e => return report_ws_error("cutfac items", e)
+            }
+            if print_line(std.json.encode(items)) { 0 } else { 1 }
+        }
+    }
+}
+
+pub fn cmd_formats(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("formats"))
+        return 0
+    }
+    match plan_workspace_only(args) {
+        .Usage { message } => usage_error("formats", message)
+        .Run { workspace } => {
+            let .Some(ws) = open_ws_or_report(workspace, "cutfac formats") else { return 1 }
+            let formats = try {
+                cutfac.core.list_formats(ws)?
+            } catch {
+                e => return report_ws_error("cutfac formats", e)
+            }
+            if print_line(std.json.encode(formats)) { 0 } else { 1 }
+        }
+    }
+}
+
+pub fn cmd_learned(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("learned"))
+        return 0
+    }
+    match plan_workspace_only(args) {
+        .Usage { message } => usage_error("learned", message)
+        .Run { workspace } => {
+            let .Some(ws) = open_ws_or_report(workspace, "cutfac learned") else { return 1 }
+            let learned = try {
+                cutfac.core.list_learned(ws)?
+            } catch {
+                e => return report_ws_error("cutfac learned", e)
+            }
+            if print_line(std.json.encode(learned)) { 0 } else { 1 }
+        }
+    }
+}
+
+pub fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("verify"))
+        return 0
+    }
+    match plan_item_arg(args, command_usage("verify")) {
+        .Usage { message } => usage_error("verify", message)
+        .Run { workspace, item_id } => {
+            let .Some(ws) = open_ws_or_report(workspace, "cutfac verify") else { return 1 }
+            let report = try {
+                cutfac.core.verify_item_media(ws, item_id)?
+            } catch {
+                e => return report_ws_error("cutfac verify", e)
+            }
+            let _ = print_line(std.json.encode(report.clone()))
+            if report.ok { 0 } else { 1 }
+        }
+    }
+}
+
+pub fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("render"))
+        return 0
+    }
+    match plan_render(args) {
+        .Usage { message } => usage_error("render", message)
+        .Run { workspace, item_id, output_name } => {
+            let .Some(ws) = open_ws_or_report(workspace, "cutfac render") else { return 1 }
+            let comp_opt = cutfac.core.load_composition(ws.clone(), item_id.clone())
+            let .Some(comp) = comp_opt else {
+                std.sys.Stdio.eprintln("cutfac render: no composition found for the item")
+                return 1
+            }
+            let out_path = try {
+                cutfac.core.render_composition_mp4(ws, item_id, comp, output_name)?
+            } catch {
+                cutfac.core.WorkspaceError.NotFound { .. } => {
+                    std.sys.Stdio.eprintln("cutfac render: not found")
+                    return 1
+                }
+                cutfac.core.WorkspaceError.InvalidConfig { .. } => {
+                    std.sys.Stdio.eprintln("cutfac render: invalid configuration")
+                    return 1
+                }
+                cutfac.core.WorkspaceError.Io { .. } => {
+                    std.sys.Stdio.eprintln("cutfac render: I/O error")
+                    return 1
+                }
+                cutfac.core.WorkspaceError.PathEscape { .. } => {
+                    std.sys.Stdio.eprintln("cutfac render: path escape blocked")
+                    return 1
+                }
+                cutfac.core.CompositionError.InvalidFps { .. }
+                | cutfac.core.CompositionError.InvalidRange { .. }
+                | cutfac.core.CompositionError.SceneNotFound { .. }
+                | cutfac.core.CompositionError.StaleRevision { .. } => {
+                    std.sys.Stdio.eprintln("cutfac render: invalid composition")
+                    return 1
+                }
+                cutfac.core.MediaError.ToolUnavailable { tool } => {
+                    std.sys.Stdio.eprintln("cutfac render: missing tool $tool")
+                    return 1
+                }
+                cutfac.core.MediaError.CommandFailed { tool, .. } => {
+                    std.sys.Stdio.eprintln("cutfac render: $tool failed")
+                    return 1
+                }
+                cutfac.core.MediaError.ParseFailed { .. } => {
+                    std.sys.Stdio.eprintln("cutfac render: parse error")
+                    return 1
+                }
+            }
+            if !print_line("Rendered $out_path") {
+                return 1
+            }
+            0
+        }
+    }
+}
+
+pub fn cmd_review(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("review"))
+        return 0
+    }
+    match plan_review(args) {
+        .Usage { message } => usage_error("review", message)
+        .Run { workspace, item_id, file_name } => {
+            let .Some(ws) = open_ws_or_report(workspace, "cutfac review") else { return 1 }
+            let items_dir = ws.config.paths.items.clone()
+            try {
+                let input_path = ws.resolve("$items_dir/$item_id/$file_name")?
+                ws.mkdir("$items_dir/$item_id/review")?
+                let out_path = ws.resolve("$items_dir/$item_id/review/contact.jpg")?
+                cutfac.core.build_contact_sheet(input_path, out_path.clone(), 4, 4)?
+                let _ = print_line("Contact sheet written to $out_path")
+                0
+            } catch {
+                cutfac.core.WorkspaceError.NotFound { .. } => {
+                    std.sys.Stdio.eprintln("cutfac review: not found")
+                    1
+                }
+                cutfac.core.WorkspaceError.InvalidConfig { .. } => {
+                    std.sys.Stdio.eprintln("cutfac review: invalid configuration")
+                    1
+                }
+                cutfac.core.WorkspaceError.Io { .. } => {
+                    std.sys.Stdio.eprintln("cutfac review: I/O error")
+                    1
+                }
+                cutfac.core.WorkspaceError.PathEscape { .. } => {
+                    std.sys.Stdio.eprintln("cutfac review: path escape blocked")
+                    1
+                }
+                cutfac.core.MediaError.ToolUnavailable { tool } => {
+                    std.sys.Stdio.eprintln("cutfac review: missing tool $tool")
+                    1
+                }
+                cutfac.core.MediaError.CommandFailed { tool, .. } => {
+                    std.sys.Stdio.eprintln("cutfac review: $tool failed")
+                    1
+                }
+                cutfac.core.MediaError.ParseFailed { .. } => {
+                    std.sys.Stdio.eprintln("cutfac review: parse error")
+                    1
+                }
+            }
+        }
+    }
+}
+
+pub fn cmd_undo(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("undo"))
+        return 0
+    }
+    match plan_item_arg(args, command_usage("undo")) {
+        .Usage { message } => usage_error("undo", message)
+        .Run { workspace, item_id } => {
+            let .Some(ws) = open_ws_or_report(workspace, "cutfac undo") else { return 1 }
+            let undone = try {
+                cutfac.core.undo_media(ws, item_id)?
+            } catch {
+                e => return report_ws_error("cutfac undo", e)
+            }
+            match undone {
+                .Some(v) => {
+                    if print_line(std.json.encode(v)) { 0 } else { 1 }
+                }
+                .None => {
+                    let _ = print_line("Nothing to undo")
+                    0
+                }
+            }
+        }
+    }
+}
+
+pub fn cmd_redo(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("redo"))
+        return 0
+    }
+    match plan_item_arg(args, command_usage("redo")) {
+        .Usage { message } => usage_error("redo", message)
+        .Run { workspace, item_id } => {
+            let .Some(ws) = open_ws_or_report(workspace, "cutfac redo") else { return 1 }
+            let redone = try {
+                cutfac.core.redo_media(ws, item_id)?
+            } catch {
+                e => return report_ws_error("cutfac redo", e)
+            }
+            match redone {
+                .Some(v) => {
+                    if print_line(std.json.encode(v)) { 0 } else { 1 }
+                }
+                .None => {
+                    let _ = print_line("Nothing to redo")
+                    0
+                }
+            }
+        }
+    }
+}
+
+pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("bench"))
+        return 0
+    }
+    match plan_bench(args) {
+        .Usage { message } => usage_error("bench", message)
+        .Run => {
+            try {
+                run_benchmarks()?
+                0
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("cutfac bench I/O error")
+                    1
+                }
+                cutfac.core.WorkspaceError.NotFound { .. } => {
+                    std.sys.Stdio.eprintln("cutfac bench: not found")
+                    1
+                }
+                cutfac.core.WorkspaceError.InvalidConfig { .. } => {
+                    std.sys.Stdio.eprintln("cutfac bench: invalid configuration")
+                    1
+                }
+                cutfac.core.WorkspaceError.Io { .. } => {
+                    std.sys.Stdio.eprintln("cutfac bench: I/O error")
+                    1
+                }
+                cutfac.core.WorkspaceError.PathEscape { .. } => {
+                    std.sys.Stdio.eprintln("cutfac bench: path escape blocked")
+                    1
+                }
+            }
+        }
+    }
+}

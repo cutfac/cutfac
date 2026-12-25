@@ -1,5 +1,6 @@
 namespace cutfac.ui
 
+/// Primary studio destinations, in navigation order.
 @derive(Copy, Eq, Show)
 pub enum StudioTab {
     Board
@@ -8,88 +9,131 @@ pub enum StudioTab {
     Timeline
     Formats
     Brief
+    Learn
+    Settings
 }
+
+pub const STUDIO_TAB_COUNT: u8 = 8u8
 
 pub fn StudioTab.index(t: StudioTab) -> u64 {
     match t {
-        .Board => 0
-        .Editor => 1
-        .Storyboard => 2
-        .Timeline => 3
-        .Formats => 4
-        .Brief => 5
+        .Board => 0u64
+        .Editor => 1u64
+        .Storyboard => 2u64
+        .Timeline => 3u64
+        .Formats => 4u64
+        .Brief => 5u64
+        .Learn => 6u64
+        .Settings => 7u64
     }
 }
 
 pub fn StudioTab.from_index(ix: u8) -> StudioTab {
     match ix {
-        0 => .Board
-        1 => .Editor
-        2 => .Storyboard
-        3 => .Timeline
-        4 => .Formats
-        5 => .Brief
+        0u8 => .Board
+        1u8 => .Editor
+        2u8 => .Storyboard
+        3u8 => .Timeline
+        4u8 => .Formats
+        5u8 => .Brief
+        6u8 => .Learn
+        7u8 => .Settings
         _ => .Board
     }
 }
 
-pub fn StudioTab.label(t: StudioTab) -> str {
+pub fn StudioTab.label(t: StudioTab, ko: bool) -> str {
     match t {
-        .Board => "Board"
-        .Editor => "Editor"
-        .Storyboard => "Storyboard"
-        .Timeline => "Timeline"
-        .Formats => "Formats"
-        .Brief => "Brief"
+        .Board => tr(ko, "Board", "보드")
+        .Editor => tr(ko, "Editor", "에디터")
+        .Storyboard => tr(ko, "Storyboard", "스토리보드")
+        .Timeline => tr(ko, "Timeline", "타임라인")
+        .Formats => tr(ko, "Formats", "포맷")
+        .Brief => tr(ko, "Brief", "브리프")
+        .Learn => tr(ko, "Learn", "학습")
+        .Settings => tr(ko, "Settings", "설정")
     }
 }
 
-@derive(Copy, Eq, Show)
+pub fn StudioTab.is_video_workspace(t: StudioTab) -> bool {
+    t is .Editor || t is .Timeline
+}
+
+/// Shell and feature messages. Enums are cloning automatically; no Copy/Eq requirement.
 pub enum StudioMsg {
     SelectItem(u64)
     SetTab(u8)
-    CycleStatus
-    AddQuickCut
-    ResolveFirstFeedback
-    PreviewAdopt
-    ApproveFirstFeedback
-    RestoreFirstFeedback
-    AddSampleScene
-    StepUndo
-    StepRedo
+    Refresh
     Quit
+    Board(BoardMsg)
+    Edit(EditMsg)
+    Story(StoryMsg)
+    Chat(ChatMsg)
+    Platform(PlatformMsg)
+    Menu(str)
+    NewPrompt(str)
+    ReviewTrust
+    TrustSettings(str)
+    ClosePanel
+    /// Internal shell timer ticks (never sent by user controls).
+    PlayerTick
+    ChatTick
+    RefreshTick
+    PlatformTick
+    GalleryTick
 }
 
-@derive(Eq, Show)
+/// Studio UI state. Substates are owned by feature modules and default-constructed here.
 pub struct StudioState {
     pub workspace_name: str
     pub workspace_root: str
     pub items: Vec<cutfac.core.ItemSummary> = []
-    pub item_docs: Vec<cutfac.core.ItemDoc> = []
-    pub item_cuts: Vec<Vec<cutfac.core.StoryCut>> = []
-    pub item_compositions: Vec<Option<cutfac.core.Composition>> = []
-    pub item_histories: Vec<cutfac.core.HistoryDoc> = []
     pub selected_index: u64 = 0
     pub selected_doc: Option<cutfac.core.ItemDoc> = .None
     pub selected_composition: Option<cutfac.core.Composition> = .None
     pub selected_history: cutfac.core.HistoryDoc = cutfac.core.HistoryDoc {}
-    pub adopt_preview: Option<cutfac.core.AdoptPreview> = .None
     pub formats: Vec<cutfac.core.FormatSummary> = []
     pub learned: Vec<cutfac.core.LearnedSummary> = []
     pub active_tab: StudioTab = .Board
-    pub cuts: Vec<cutfac.core.StoryCut> = []
     pub brief: str = ""
     pub status_banner: str = ""
+    pub ko: bool = false
+    pub sidebar_hidden: bool = false
+    pub commands_open: bool = false
+    pub reviewing_trust: bool = false
+    pub trust: Option<cutfac.core.TrustStatus> = .None
+    pub previous_pages: Vec<str> = []
+    pub next_pages: Vec<str> = []
+    pub board: BoardState = BoardState {}
+    pub edit: EditState = EditState {}
+    pub story: StoryState = StoryState {}
+    pub chat: ChatState = ChatState {}
+    pub player: PlayerState = PlayerState {}
+    pub platform: PlatformState = PlatformState {}
+    pub resume: ResumeState = ResumeState {}
+    pub gallery: GalleryState = GalleryState {}
+    pub media_files: Vec<str> = []
+    pub media: str = ""
+    pub playhead: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub playing: bool = false
+    pub seek_serial: u64 = 0
+    pub media_serial: u64 = 0
+    pub media_sig: str = ""
+    pub media_sig_name: str = ""
+    pub pending_media_release: Vec<ui.ImageId> = []
+    pub range_start: f64 = -1.0
+    pub range_end: f64 = -1.0
+    pub r#region: Option<cutfac.core.Region> = .None
 }
 
-pub fn StudioState.open_feedback_count(s: StudioState) -> u64 {
-    let total: u64 = 0
-    let i: u64 = 0
-    while i < s.items.len() {
-        total += s.items[i].open_feedback
-        i += 1
+/// Selected workspace item id, or empty when the workspace has no items.
+pub fn StudioState.selected_id(s: StudioState) -> str {
+    if s.selected_index < s.items.len() {
+        s.items[s.selected_index].id.clone()
+    } else {
+        ""
     }
-    total
 }
 
 pub fn StudioState.selected_summary(s: StudioState) -> Option<cutfac.core.ItemSummary> {
@@ -100,377 +144,661 @@ pub fn StudioState.selected_summary(s: StudioState) -> Option<cutfac.core.ItemSu
     }
 }
 
-pub fn StudioState.can_undo(s: StudioState) -> bool {
-    !s.selected_history.versions.is_empty() && s.selected_history.cursor > 1
+pub fn StudioState.open_feedback_count(s: StudioState) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        total += s.items[i].open_feedback
+        i += 1u64
+    }
+    total
 }
 
-pub fn StudioState.can_redo(s: StudioState) -> bool {
-    s.selected_history.cursor < s.selected_history.versions.len()
+/// Pick the Korean or English string.
+pub fn tr(ko: bool, en: str, kr: str) -> str {
+    if ko { kr.clone() } else { en.clone() }
 }
 
-priv fn next_status(raw: str) -> str {
-    match raw {
-        "drafting" => "review"
-        "review" => "done"
-        "done" => "archived"
-        _ => "drafting"
+pub fn describe_workspace_error(err: cutfac.core.WorkspaceError) -> str {
+    match err {
+        cutfac.core.WorkspaceError.NotFound { message } => message.clone()
+        cutfac.core.WorkspaceError.InvalidConfig { message } => message.clone()
+        cutfac.core.WorkspaceError.Io { message } => message.clone()
+        cutfac.core.WorkspaceError.PathEscape { path } => "Path blocked: $path"
     }
 }
 
-priv fn default_sample_cuts() -> Vec<cutfac.core.StoryCut> {
-    [
-        cutfac.core.StoryCut {
-            id: "cut-1"
-            seconds: 2.5
-            line: "Stop editing short-form clips by hand"
-            visual: "Hook title over workspace timeline"
-        },
-        cutfac.core.StoryCut {
-            id: "cut-2"
-            seconds: 2.0
-            line: "Point at any moment in your video, leave one note, and let your agent render three variations side by side"
-            visual: "Split-screen variation picker"
-        },
-        cutfac.core.StoryCut {
-            id: "cut-3"
-            seconds: 3.0
-            line: "Pick the winner and ship."
-            visual: "Export confirmation card"
-        },
-    ]
+priv fn media_is_video(name: str) -> bool {
+    name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
+    name.ends_with(".m4v") || name.ends_with(".mkv")
 }
 
-priv fn doc_for_index(s: StudioState, idx: u64) -> Option<cutfac.core.ItemDoc> {
-    if idx < s.item_docs.len() {
-        return .Some(s.item_docs[idx].clone())
-    }
-    if idx < s.items.len() {
-        let item = s.items[idx].clone()
-        return .Some(cutfac.core.ItemDoc {
-            title: item.title
-            status: item.status
-            format: item.format
-        })
-    }
-    .None
+priv fn media_is_image(name: str) -> bool {
+    name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") ||
+    name.ends_with(".webp") || name.ends_with(".gif")
 }
 
-priv fn find_feedback_to_decide(doc: cutfac.core.ItemDoc, target_decision: str) -> Option<u64> {
-    let i: u64 = 0
-    while i < doc.feedback.len() {
-        if !doc.feedback[i].is_open() && doc.feedback[i].decision.is_empty() {
-            return .Some(i)
+priv fn media_safe(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") {
+        return false
+    }
+    let parts = rel.split("/")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == ".." || seg == "." {
+            return false
         }
-        i += 1
+        i += 1u64
     }
-    let j: u64 = 0
-    while j < doc.feedback.len() {
-        if doc.feedback[j].decision != target_decision {
-            return .Some(j)
+    true
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
         }
-        j += 1
+        i += 1u64
     }
-    .None
+    false
+}
+
+/// Keep filesystem enumeration order out of the default selection. Top-level output comes
+/// before reference media; within each group, prefer video to stills.
+pub fn list_item_media(ws: cutfac.core.Workspace, item_id: str, keep: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = cutfac.core.item_dir(ws, item_id) ?? return out
+    for prefix in ["", "references/"] {
+        let entries = ws.list_dir("$dir/$prefix") ?? []
+        let videos: Vec<str> = []
+        let stills: Vec<str> = []
+        for entry in entries {
+            if !(entry.kind is .File) || entry.name.starts_with(".") || !media_safe(entry.name) {
+                continue
+            }
+            let name = std.text.ascii_lower_str(entry.name)
+            if media_is_video(name) {
+                videos.push("$prefix${entry.name}")
+            } else if media_is_image(name) {
+                stills.push("$prefix${entry.name}")
+            }
+        }
+        videos.sort()
+        stills.sort()
+        for path in videos { out.push(path.clone()) }
+        for path in stills { out.push(path.clone()) }
+    }
+    if !vec_contains_str(out, keep) && media_signature(ws, item_id, keep).starts_with("f") {
+        out.push(keep.clone())
+    }
+    out
+}
+
+priv fn initial_banner(s: StudioState) -> str {
+    let item_count = s.items.len()
+    let fmt_count = s.formats.len()
+    if item_count == 0u64 {
+        tr(
+            s.ko,
+            "Workspace ready — no items yet ($fmt_count formats)",
+            "작업공간 준비됨 — 아직 항목 없음 ($fmt_count개 포맷)",
+        )
+    } else {
+        tr(
+            s.ko,
+            "Loaded $item_count items · $fmt_count formats",
+            "$item_count개 항목 · $fmt_count개 포맷 불러옴",
+        )
+    }
+}
+
+fn path_signature(ws: cutfac.core.Workspace, rel: str) -> str needs { std.sys.Fs } {
+    let st = ws.stat(rel) ?? return "!"
+    match st.kind {
+        .File => "f${st.len}:${st.modified.ns}"
+        .Dir => "d${st.modified.ns}"
+        _ => "o"
+    }
+}
+
+fn media_signature(ws: cutfac.core.Workspace, item_id: str, media: str) -> str needs { std.sys.Fs } {
+    if item_id.is_empty() || media.is_empty() {
+        return ""
+    }
+    let dir = cutfac.core.item_dir(ws, item_id) ?? return ""
+    if !media_safe(media) { return "" }
+    path_signature(ws, "$dir/$media")
+}
+
+/// Cheap stat-only fingerprint of workspace files and media. No file contents are read or hashed,
+/// so periodic checks stay inexpensive during playback.
+pub fn workspace_quick_signature(ws: cutfac.core.Workspace, s: StudioState) -> str needs { std.sys.Fs } {
+    let items_dir = ws.config.paths.items
+    let sel = s.selected_id()
+    let out = std.text.Builder.new()
+    out.push_str("r:${path_signature(ws, "")}|c:${path_signature(ws, cutfac.core.CONFIG_FILE)}|b:${path_signature(ws, cutfac.core.BRIEF_FILE)}|f:${path_signature(ws, ws.config.paths.formats)}|l:${path_signature(ws, ws.config.paths.learned)}|i:${path_signature(ws, items_dir)}")
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        let id = s.items[i].id.clone()
+        let rel = cutfac.core.item_dir(ws, id) ?? continue
+        out.push_str("|$rel:${path_signature(ws, rel)}:${path_signature(ws, "$rel/item.yaml")}")
+        // Ancestor folders catch nested siblings (for example items/story/city beside items/story/new).
+        let parts = id.split("/")
+        if parts.len() > 1u64 {
+            let prefix = items_dir.clone()
+            let k: u64 = 0u64
+            while k + 1u64 < parts.len() {
+                prefix = "$prefix/${parts[k]}"
+                out.push_str("|d:${path_signature(ws, prefix)}")
+                k += 1u64
+            }
+        }
+        if id == sel {
+            for name in ["composition.json", "planning.json", "history", "history/history.json", "history/history.yaml", "references", ".chat-draft"] {
+                out.push_str("|$name:${path_signature(ws, "$rel/$name")}")
+            }
+            let m: u64 = 0u64
+            while m < s.media_files.len() {
+                out.push_str("|mf:$m:${media_signature(ws, id, s.media_files[m])}")
+                m += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < s.formats.len() {
+        let fid = s.formats[fi].id.clone()
+        let fdir = "${ws.config.paths.formats}/$fid"
+        out.push_str("|fmt:$fid:${path_signature(ws, fdir)}:${path_signature(ws, "$fdir/format.yaml")}:${path_signature(ws, "$fdir/README.md")}:${path_signature(ws, "$fdir/readme.md")}:${path_signature(ws, "$fdir/template.yaml")}:${path_signature(ws, "$fdir/template")}:${path_signature(ws, "$fdir/previews")}")
+        fi += 1u64
+    }
+    let li: u64 = 0u64
+    while li < s.learned.len() {
+        let lid = s.learned[li].id.clone()
+        let ldir = "${ws.config.paths.learned}/$lid"
+        out.push_str("|ln:$lid:${path_signature(ws, ldir)}:${path_signature(ws, "$ldir/learned.yaml")}:${path_signature(ws, "$ldir/notes.md")}")
+        li += 1u64
+    }
+    if !sel.is_empty() && !s.media.is_empty() {
+        out.push_str("|m:${media_signature(ws, sel, s.media)}")
+    }
+    std.text.Builder.finish(move out)
+}
+
+pub fn refresh_media_signature(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs } {
+    s.media_sig = media_signature(ws, s.selected_id(), s.media)
+    s.media_sig_name = s.media.clone()
+}
+
+priv fn preferred_item(
+    ws: cutfac.core.Workspace,
+    items: Vec<cutfac.core.ItemSummary>,
+    preferred: str,
+    previous: str,
+) -> u64 needs { std.sys.Fs } {
+    for id in [preferred.clone(), previous.clone()] {
+        if !id.is_empty() {
+            for ix in 0..items.len() {
+                if items[ix].id == id { return ix }
+            }
+        }
+    }
+    let first: Option<u64> = .None
+    for ix in 0..items.len() {
+        if items[ix].status == "archived" { continue }
+        if first.is_none() { first = .Some(ix) }
+        if items[ix].media_count > 0 && !list_item_media(ws, items[ix].id, "").is_empty() {
+            return ix
+        }
+    }
+    first ?? items.len()
+}
+
+/// Stage all fallible reads before publishing a new selection. The revision on a
+/// summary is for the bytes that produced that card, not a later item.yaml read.
+priv fn read_studio_snapshot(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    preferred: str,
+) needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    if ws.root != s.workspace_root || !(ws.exists(cutfac.core.CONFIG_FILE)?) {
+        fail .NotFound { message: "Workspace folder unavailable: ${ws.root}" }
+    }
+    let items = cutfac.core.list_items(ws)?
+    let ix = preferred_item(ws, items, preferred, s.selected_id())
+    let doc: Option<cutfac.core.ItemDoc> = .None
+    if ix < items.len() {
+        let selected = cutfac.core.get_item(ws, items[ix].id)?
+        if items[ix].revision != cutfac.core.text_revision(selected.raw_yaml) {
+            fail .Io { message: "item.yaml changed during refresh. Refresh again." }
+        }
+        doc = .Some(move selected)
+    }
+    let brief = if ws.exists(cutfac.core.BRIEF_FILE)? { ws.read_text(cutfac.core.BRIEF_FILE)? } else { "" }
+    let formats = cutfac.core.list_formats(ws)?
+    let learned = cutfac.core.list_learned(ws)?
+    s.brief = move brief
+    s.items = move items
+    s.formats = move formats
+    s.learned = move learned
+    s.selected_index = ix
+    s.selected_doc = move doc
+}
+
+fn load_studio(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    preferred_id: str,
+    initial: bool,
+) -> bool needs { std.sys.Fs } {
+    let old_id = s.selected_id()
+    let old_created = match s.selected_doc {
+        .Some(doc) => doc.created.clone()
+        .None => ""
+    }
+    let old_media = s.media.clone()
+    let failed = false
+    let last_error = ""
+
+    try {
+        read_studio_snapshot(ws, mut s, preferred_id)?
+    } catch {
+        err => {
+            let reason = describe_workspace_error(err)
+            s.status_banner = tr(s.ko, "Refresh failed: $reason", "새로고침 실패: $reason")
+            return false
+        }
+    }
+    let new_id = s.selected_id()
+    let created = match s.selected_doc {
+        .Some(doc) => doc.created.clone()
+        .None => ""
+    }
+    let changed = initial || new_id != old_id || old_created != created
+    if changed {
+        // Never draw the previous item's frame on the newly selected item; queue old GPU images
+        // for release by the event loop (close_player releases native handles separately).
+        if !s.player.frame.is_none() {
+            s.pending_media_release.push(s.player.frame)
+            s.player.frame = ui.ImageId.none()
+        }
+        let ti: u64 = 0u64
+        while ti < s.player.thumbs.len() {
+            if !s.player.thumbs[ti].is_none() {
+                s.pending_media_release.push(s.player.thumbs[ti])
+            }
+            ti += 1u64
+        }
+        s.player.thumbs.clear()
+        s.player.width = 0u64
+        s.player.height = 0u64
+    }
+
+    if changed {
+        s.selected_history = cutfac.core.HistoryDoc {}
+        s.selected_composition = .None
+    }
+    if !new_id.is_empty() {
+        try {
+            s.selected_history = cutfac.core.load_history_checked(ws, new_id)?
+        } catch {
+            err => {
+                last_error = describe_workspace_error(err)
+                failed = true
+            }
+        }
+    }
+
+    // Media list and selection. A content change with the same filename is detected through
+    // the checked-path size/mtime signature and bumps media_serial like any content replacement.
+    let old_media_sig = s.media_sig.clone()
+    let old_media_sig_name = s.media_sig_name.clone()
+    let media_files = cutfac.ui.list_item_media(ws, new_id, if changed { "" } else { old_media.clone() })
+    let media = ""
+    if !changed && vec_contains_str(media_files, old_media) {
+        media = old_media.clone()
+    } else if !media_files.is_empty() {
+        media = media_files[0].clone()
+    }
+    let new_sig = media_signature(ws, new_id, media)
+    let same_media_content_changed = media == old_media && old_media_sig_name == media &&
+        !media.is_empty() && new_sig != old_media_sig
+    let media_changed = changed || media != old_media || same_media_content_changed
+    s.media_files = move media_files
+    s.media_sig = new_sig
+    s.media_sig_name = media.clone()
+    if media_changed {
+        s.media = move media
+        s.playhead = 0.0
+        s.duration = 0.0
+        s.playing = false
+        s.range_start = -1.0
+        s.range_end = -1.0
+        s.r#region = .None
+        s.seek_serial += 1u64
+        s.media_serial += 1u64
+    }
+
+    // Let feature modules refresh their derived state (changed only for item switch/initial load).
+    cutfac.ui.load_board(ws, mut s, changed)
+    cutfac.ui.load_edit(ws, mut s, changed)
+    cutfac.ui.load_story(ws, mut s, changed)
+    cutfac.ui.load_chat(ws, mut s, changed)
+
+    if changed && !initial && !failed {
+        cutfac.ui.restore_editor(mut s)
+        s.media_sig = media_signature(ws, s.selected_id(), s.media)
+        s.media_sig_name = s.media.clone()
+    }
+
+    if failed {
+        s.status_banner = tr(s.ko, "Refresh failed: $last_error", "새로고침 실패: $last_error")
+    } else if !s.edit.load_error.is_empty() {
+        s.status_banner = "composition.json: ${s.edit.load_error}"
+    } else if s.status_banner.starts_with("composition.json: ") {
+        s.status_banner = ""
+    } else if initial {
+        s.status_banner = initial_banner(s)
+    }
+    !failed
 }
 
 pub fn build_initial_state(ws: cutfac.core.Workspace) -> StudioState needs { std.sys.Fs } {
-    let items = cutfac.core.list_items(ws) ?? []
-    let formats = cutfac.core.list_formats(ws) ?? []
-    let learned = cutfac.core.list_learned(ws) ?? []
-
-    let item_docs: Vec<cutfac.core.ItemDoc> = []
-    let item_cuts: Vec<Vec<cutfac.core.StoryCut>> = []
-    let item_compositions: Vec<Option<cutfac.core.Composition>> = []
-    let item_histories: Vec<cutfac.core.HistoryDoc> = []
-
-    let i: u64 = 0
-    while i < items.len() {
-        let id = items[i].id.clone()
-        let loaded = cutfac.core.get_item(ws, id) ?? cutfac.core.ItemDoc {
-            title: items[i].title.clone()
-            status: items[i].status.clone()
-            format: items[i].format.clone()
-        }
-        item_docs.push(move loaded)
-
-        let plan = cutfac.core.load_planning(ws, id)
-        let cuts_for_item = if plan.cuts.is_empty() {
-            default_sample_cuts()
-        } else {
-            plan.cuts
-        }
-        item_cuts.push(move cuts_for_item)
-
-        let comp = cutfac.core.load_composition(ws, id)
-        item_compositions.push(move comp)
-
-        let hist = cutfac.core.load_history(ws, id)
-        item_histories.push(move hist)
-
-        i += 1
-    }
-
-    let selected_doc: Option<cutfac.core.ItemDoc> = if !item_docs.is_empty() {
-        .Some(item_docs[0].clone())
-    } else {
-        .None
-    }
-    let cuts = if !item_cuts.is_empty() {
-        item_cuts[0].clone()
-    } else {
-        default_sample_cuts()
-    }
-    let selected_composition: Option<cutfac.core.Composition> = if !item_compositions.is_empty() {
-        item_compositions[0].clone()
-    } else {
-        .None
-    }
-    let selected_history = if !item_histories.is_empty() {
-        item_histories[0].clone()
-    } else {
-        cutfac.core.HistoryDoc {}
-    }
-
-    let brief = cutfac.core.read_brief(ws)
-    let count = items.len()
-    let fmt_count = formats.len()
-    let status_banner = if count == 0 {
-        "Workspace ready — no items yet ($fmt_count formats)"
-    } else {
-        "Loaded $count items · $fmt_count formats"
-    }
-
-    StudioState {
+    let s = StudioState {
         workspace_name: ws.config.name.clone()
         workspace_root: ws.root.clone()
-        items
-        item_docs
-        item_cuts
-        item_compositions
-        item_histories
-        selected_index: 0
-        selected_doc
-        selected_composition
-        selected_history
-        adopt_preview: .None
-        formats
-        learned
-        active_tab: .Board
-        cuts
-        brief
-        status_banner
+    }
+    let _ = load_studio(ws, mut s, "", true)
+    cutfac.ui.load_platform(ws, mut s)
+    s
+}
+
+pub fn refresh_studio(ws: cutfac.core.Workspace, mut s: StudioState, preferred_id: str) needs { std.sys.Fs } {
+    let _ = load_studio(ws, mut s, preferred_id, false)
+}
+
+/// The hash is an identifier, never a path to open. Only resolve a saved item page
+/// against the current workspace's enumerated, non-archived items.
+pub fn studio_page(s: StudioState) -> str {
+    match s.active_tab {
+        .Board => "#/new"
+        .Brief => "#/brief"
+        .Formats => "#/templates"
+        .Learn => "#/learn"
+        .Settings => "#/settings"
+        .Editor => "#/item/${cutfac.core.encode_uri_component(s.selected_id())}"
+        .Storyboard => "#/storyboard/${cutfac.core.encode_uri_component(s.selected_id())}"
+        .Timeline => "#/timeline/${cutfac.core.encode_uri_component(s.selected_id())}"
     }
 }
 
-pub fn update_state(mut s: StudioState, move msg: StudioMsg) {
-    match move msg {
-        .SelectItem(idx) => {
-            if idx < s.items.len() {
-                s.selected_index = idx
-                s.selected_doc = doc_for_index(s, idx)
-                if idx < s.item_cuts.len() {
-                    s.cuts = s.item_cuts[idx].clone()
-                }
-                if idx < s.item_compositions.len() {
-                    s.selected_composition = s.item_compositions[idx].clone()
-                }
-                if idx < s.item_histories.len() {
-                    s.selected_history = s.item_histories[idx].clone()
-                }
-                s.adopt_preview = .None
-                let title = s.items[idx].title.clone()
-                s.status_banner = "Selected: $title"
+pub fn restore_studio_page(ws: cutfac.core.Workspace, mut s: StudioState, page: str) needs { std.sys.Fs } {
+    let tab: StudioTab = match page {
+        "#/brief" => .Brief
+        "#/templates" | "#/formats" => .Formats
+        "#/learn" => .Learn
+        "#/settings" => .Settings
+        _ => .Board
+    }
+    if page.starts_with("#/item/") || page.starts_with("#/timeline/") || page.starts_with("#/storyboard/") {
+        for ix in 0..s.items.len() {
+            if s.items[ix].status == "archived" { continue }
+            let key = cutfac.core.encode_uri_component(s.items[ix].id)
+            if page == "#/item/$key" || page == "#/timeline/$key" || page == "#/storyboard/$key" {
+                let target = s.items[ix].id.clone()
+                if target != s.selected_id() && !load_studio(ws, mut s, target, false) { return }
+                if s.selected_id() != target { break }
+                tab = if page == "#/timeline/$key" { .Timeline } else if page == "#/storyboard/$key" { .Storyboard } else { .Editor }
+                break
             }
-        }
-        .SetTab(ix) => {
-            let tab = StudioTab.from_index(ix)
-            s.active_tab = tab
-            let label = tab.label()
-            s.status_banner = "Viewing $label"
-        }
-        .CycleStatus => {
-            if s.selected_index < s.items.len() {
-                let next = next_status(s.items[s.selected_index].status)
-                s.items[s.selected_index].status = next.clone()
-                if s.selected_index < s.item_docs.len() {
-                    s.item_docs[s.selected_index].status = next.clone()
-                }
-                if s.selected_doc is .Some(doc) {
-                    let updated = doc.clone()
-                    updated.status = next.clone()
-                    s.selected_doc = .Some(move updated)
-                }
-                let title = s.items[s.selected_index].title.clone()
-                s.status_banner = "$title -> $next"
-            }
-        }
-        .AddQuickCut => {
-            let next_num = s.cuts.len() + 1
-            let cut = cutfac.core.StoryCut {
-                id: "cut-$next_num"
-                seconds: 2.5
-                line: "Scene beat #$next_num"
-                visual: "B-roll clip"
-            }
-            s.cuts.push(move cut)
-            if s.selected_index < s.item_cuts.len() {
-                s.item_cuts[s.selected_index] = s.cuts.clone()
-            }
-            s.adopt_preview = .None
-            s.status_banner = "Added cut-$next_num"
-        }
-        .ResolveFirstFeedback => {
-            let .Some(doc) = s.selected_doc.clone() else {
-                s.status_banner = "No item selected"
-                return
-            }
-            let resolved_id = ""
-            let i: u64 = 0
-            while i < doc.feedback.len() {
-                if doc.feedback[i].is_open() {
-                    doc.feedback[i].status = "resolved"
-                    doc.feedback[i].resolution = "Resolved in Studio"
-                    resolved_id = doc.feedback[i].id.clone()
-                    break
-                }
-                i += 1
-            }
-            if resolved_id.is_empty() {
-                s.status_banner = "No open feedback to resolve"
-                return
-            }
-            s.selected_doc = .Some(doc.clone())
-            if s.selected_index < s.item_docs.len() {
-                s.item_docs[s.selected_index] = move doc
-            }
-            if s.selected_index < s.items.len() && s.items[s.selected_index].open_feedback > 0 {
-                s.items[s.selected_index].open_feedback -= 1
-            }
-            s.status_banner = "Resolved feedback $resolved_id"
-        }
-        .PreviewAdopt => {
-            let comp = s.selected_composition.clone() ?? cutfac.core.Composition {}
-            let preview = cutfac.core.preview_adopt(comp, s.cuts)
-            let repl = preview.replaceable_scenes.len()
-            let miss = preview.missing_cuts.len()
-            s.adopt_preview = .Some(move preview)
-            s.status_banner = "Adopt preview: $repl replaceable, $miss new cuts"
-        }
-        .ApproveFirstFeedback => {
-            let .Some(doc) = s.selected_doc.clone() else {
-                s.status_banner = "No item selected"
-                return
-            }
-            let .Some(fb_idx) = find_feedback_to_decide(doc, "approved") else {
-                s.status_banner = "No feedback to approve"
-                return
-            }
-            let was_open = doc.feedback[fb_idx].is_open()
-            let was_awaiting = doc.feedback[fb_idx].awaits_decision()
-            if was_open {
-                doc.feedback[fb_idx].status = "resolved"
-                doc.feedback[fb_idx].resolution = "Approved in Studio"
-            }
-            doc.feedback[fb_idx].decision = "approved"
-            let fb_id = doc.feedback[fb_idx].id.clone()
-            s.selected_doc = .Some(doc.clone())
-            if s.selected_index < s.item_docs.len() {
-                s.item_docs[s.selected_index] = move doc
-            }
-            if s.selected_index < s.items.len() {
-                if was_open && s.items[s.selected_index].open_feedback > 0 {
-                    s.items[s.selected_index].open_feedback -= 1
-                }
-                if was_awaiting && s.items[s.selected_index].awaiting_decision > 0 {
-                    s.items[s.selected_index].awaiting_decision -= 1
-                }
-            }
-            s.status_banner = "Approved feedback $fb_id"
-        }
-        .RestoreFirstFeedback => {
-            let .Some(doc) = s.selected_doc.clone() else {
-                s.status_banner = "No item selected"
-                return
-            }
-            let .Some(fb_idx) = find_feedback_to_decide(doc, "restored") else {
-                s.status_banner = "No feedback to restore"
-                return
-            }
-            let was_awaiting = doc.feedback[fb_idx].awaits_decision()
-            doc.feedback[fb_idx].decision = "restored"
-            let fb_id = doc.feedback[fb_idx].id.clone()
-            s.selected_doc = .Some(doc.clone())
-            if s.selected_index < s.item_docs.len() {
-                s.item_docs[s.selected_index] = move doc
-            }
-            if was_awaiting && s.selected_index < s.items.len() && s.items[s.selected_index].awaiting_decision > 0 {
-                s.items[s.selected_index].awaiting_decision -= 1
-            }
-            s.status_banner = "Restored feedback $fb_id"
-        }
-        .AddSampleScene => {
-            let comp = s.selected_composition.clone() ?? cutfac.core.Composition {}
-            let next_num = comp.scenes.len() + 1
-            let fps = if comp.fps == 0 { 30 } else { comp.fps }
-            let frames = cutfac.core.seconds_to_frames(2.5, fps)
-            let scene = cutfac.core.Scene {
-                id: "scene-$next_num"
-                frames
-                source: "clip-$next_num.mp4"
-                captions: [
-                    cutfac.core.CaptionLayer {
-                        id: "cap-$next_num"
-                        text: "Scene $next_num caption"
-                    },
-                ]
-            }
-            comp.scenes.push(move scene)
-            s.selected_composition = .Some(comp.clone())
-            if s.selected_index < s.item_compositions.len() {
-                s.item_compositions[s.selected_index] = .Some(move comp)
-            }
-            s.adopt_preview = .None
-            s.status_banner = "Added scene-$next_num"
-        }
-        .StepUndo => {
-            let total = s.selected_history.versions.len()
-            if total == 0 {
-                s.status_banner = "No history versions to undo"
-                return
-            }
-            let cur = if s.selected_history.cursor > total { total } else { s.selected_history.cursor }
-            if cur <= 1 {
-                s.status_banner = "Already at earliest version"
-                return
-            }
-            let next_cursor = cur - 1
-            s.selected_history.cursor = next_cursor
-            if s.selected_index < s.item_histories.len() {
-                s.item_histories[s.selected_index].cursor = next_cursor
-            }
-            let ver = s.selected_history.versions[next_cursor - 1].clone()
-            let vid = ver.id
-            let vlabel = ver.label
-            s.status_banner = "Undid to $vid ($vlabel)"
-        }
-        .StepRedo => {
-            let total = s.selected_history.versions.len()
-            if s.selected_history.cursor >= total {
-                s.status_banner = "Already at latest version"
-                return
-            }
-            let next_cursor = s.selected_history.cursor + 1
-            s.selected_history.cursor = next_cursor
-            if s.selected_index < s.item_histories.len() {
-                s.item_histories[s.selected_index].cursor = next_cursor
-            }
-            let ver = s.selected_history.versions[next_cursor - 1].clone()
-            let vid = ver.id
-            let vlabel = ver.label
-            s.status_banner = "Redid to $vid ($vlabel)"
-        }
-        .Quit => {
-            s.status_banner = "Closing Cutfac Studio"
         }
     }
+    s.active_tab = tab
+    s.playing = false
+}
+
+priv fn close_studio_panels(mut s: StudioState) needs { cutfac.desktop.DesktopHost } {
+    s.commands_open = false
+    s.reviewing_trust = false
+    if s.platform.open { close_platform(mut s) }
+}
+
+priv fn select_studio_item(ws: cutfac.core.Workspace, mut s: StudioState, ix: u64, editor: bool)
+    needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    if ix >= s.items.len() { return }
+    let id = s.items[ix].id.clone()
+    if ix != s.selected_index {
+        if s.chat.draft_conflict {
+            s.status_banner = tr(s.ko, "Resolve the unsaved chat draft before switching videos.", "영상을 전환하기 전에 저장되지 않은 채팅 초안을 확인하세요.")
+            return
+        }
+        remember_editor(mut s)
+    }
+    let title = s.items[ix].title.clone()
+    s.status_banner = tr(s.ko, "Selected: $title", "선택: $title")
+    if !load_studio(ws, mut s, id, false) { return }
+    if s.selected_id() != id {
+        s.status_banner = tr(s.ko, "That video is no longer in this workspace.", "이 작업공간에 해당 영상이 더 이상 없습니다.")
+        return
+    }
+    close_studio_panels(mut s)
+    s.playing = false
+    if editor || (!s.active_tab.is_video_workspace() && s.active_tab != .Storyboard) {
+        s.active_tab = .Editor
+    }
+    if s.edit.load_error.is_empty() && s.selected_doc is .Some(doc) {
+        s.status_banner = tr(s.ko, "Selected: ${doc.title}", "선택: ${doc.title}")
+    }
+}
+
+priv fn studio_new_video(mut s: StudioState, prompt: str) needs { cutfac.desktop.DesktopHost } {
+    if !s.board.editing_id.is_empty() || (!prompt.is_empty() && !s.board.hook.is_empty()) {
+        s.status_banner = tr(s.ko, "Finish your current draft before opening a new video.", "새 영상을 열기 전에 작성 중인 초안을 마무리하세요.")
+        return
+    }
+    close_studio_panels(mut s)
+    s.playing = false
+    s.active_tab = .Board
+    s.board.show_create = true
+    s.board.create_format_open = false
+    s.board.error = ""
+    if !prompt.is_empty() {
+        s.board.hook = prompt.clone()
+        s.status_banner = tr(s.ko, "Review the prompt before creating a video.", "영상을 만들기 전에 프롬프트를 확인하세요.")
+    }
+}
+
+priv fn remember_page(mut pages: Vec<str>, page: str) {
+    if pages.len() == 48 { let _ = pages.remove(0) ?? "" }
+    pages.push(page.clone())
+}
+
+priv fn studio_menu(ws: cutfac.core.Workspace, mut s: StudioState, action: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    if action == "feedback" {
+        if s.platform.open && s.platform.section == .Feedback { return }
+        close_studio_panels(mut s)
+        open_studio_feedback(mut s, "board", "")
+        return
+    }
+    if action == "dictate" {
+        if s.chat.draft_conflict {
+            s.status_banner = tr(s.ko, "Resolve the unsaved chat draft before dictating.", "받아쓰기 전에 저장되지 않은 채팅 초안을 확인하세요.")
+            return
+        }
+        if !s.platform.open || s.platform.section != .Dictation {
+            close_studio_panels(mut s)
+            s.playing = false
+            s.platform.open = true
+            s.platform.section = .Dictation
+        }
+        // Only a deliberate press can start recording; opening the section,
+        // restoring a page or following a link never routes through this arm.
+        on_platform(ws, mut s, .DictationStart)
+        return
+    }
+    if action == "sidebar" {
+        s.sidebar_hidden = !s.sidebar_hidden
+        s.commands_open = false
+        return
+    }
+    if action == "palette" {
+        let show = !s.commands_open
+        close_studio_panels(mut s)
+        s.commands_open = show
+        s.playing = false
+        return
+    }
+    if action == "undo" || action == "redo" {
+        if s.active_tab.is_video_workspace() && !s.platform.open && !s.reviewing_trust {
+            s.commands_open = false
+            if action == "undo" { on_edit(ws, mut s, .Undo) } else { on_edit(ws, mut s, .Redo) }
+        }
+        return
+    }
+    if action == "new" {
+        studio_new_video(mut s, "")
+        return
+    }
+    if action == "back" || action == "forward" {
+        if s.platform.open || s.commands_open || s.reviewing_trust {
+            close_studio_panels(mut s)
+            return
+        }
+        if s.chat.draft_conflict { return }
+        let old = studio_page(s)
+        let target = if action == "back" { s.previous_pages.pop() ?? "" } else { s.next_pages.pop() ?? "" }
+        if !target.is_empty() {
+            remember_editor(mut s)
+            restore_studio_page(ws, mut s, target)
+            if action == "back" { remember_page(mut s.next_pages, old) }
+            else { remember_page(mut s.previous_pages, old) }
+        }
+        return
+    }
+    close_studio_panels(mut s)
+    s.playing = false
+    match action {
+        "settings" => s.active_tab = .Settings
+        "board" => s.active_tab = .Board
+        "learn" => s.active_tab = .Brief
+        "templates" => s.active_tab = .Formats
+        "open" | "updates" | "license" | "deactivate" => {
+            s.platform.section = if action == "open" { .Library } else if action == "updates" { .Update } else { .Plan }
+            on_platform(ws, mut s, .Open)
+            if action == "deactivate" { on_platform(ws, mut s, .LicenseDeactivate) }
+        }
+        _ => ()
+    }
+}
+
+/// No grant is made by opening a workspace, following a link, or refreshing a
+/// review. Confirmations carry the exact fingerprint displayed by the button.
+priv fn studio_trust(ws: cutfac.core.Workspace, mut s: StudioState, fingerprint: str) needs { std.sys.Fs } {
+    if !s.reviewing_trust { return }
+    if !fingerprint.is_empty() {
+        let .Some(shown) = s.trust.clone() else { return }
+        if !shown.needed || shown.fingerprint != fingerprint { return }
+    }
+    s.trust = .None
+    try {
+        let settings = studio_settings(ws, s.platform.profile)?
+        if !fingerprint.is_empty() {
+            cutfac.core.trust_workspace(ws, settings, fingerprint)?
+        }
+        s.trust = .Some(cutfac.core.trust_status(ws, settings)?)
+        s.status_banner = ""
+    } catch {
+        err => {
+            let detail = describe_workspace_error(err)
+            s.status_banner = tr(s.ko, "Trust check failed: $detail", "신뢰 확인 실패: $detail")
+        }
+    }
+}
+
+/// Route one studio message. All actions are user-initiated; no agent is spawned implicitly.
+pub fn update_studio(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    move msg: StudioMsg,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    if !s.platform.switch_to.is_empty() { return }
+    let before = studio_page(s)
+    let history = false
+    match move msg {
+        .SelectItem(ix) => select_studio_item(ws, mut s, ix, false)
+        .SetTab(ix) => {
+            let tab = StudioTab.from_index(ix)
+            close_studio_panels(mut s)
+            if s.active_tab != tab {
+                if s.active_tab.is_video_workspace() && !tab.is_video_workspace() {
+                    s.playing = false
+                }
+                s.active_tab = tab
+                let label = tab.label(s.ko)
+                s.status_banner = tr(s.ko, "Viewing $label", "$label 보기")
+            }
+        }
+        .Refresh => {
+            s.status_banner = tr(s.ko, "Workspace refreshed", "작업공간을 새로고침했습니다")
+            let id = s.selected_id()
+            refresh_studio(ws, mut s, id)
+            if s.reviewing_trust { studio_trust(ws, mut s, "") }
+        }
+        .Quit => {
+            s.playing = false
+            s.status_banner = tr(s.ko, "Closing Cutfac Studio", "Cutfac Studio를 닫는 중")
+        }
+        .Menu(action) => {
+            history = action == "back" || action == "forward"
+            studio_menu(ws, mut s, action)
+        }
+        .NewPrompt(prompt) => studio_new_video(mut s, prompt)
+        .ReviewTrust => {
+            close_studio_panels(mut s)
+            s.playing = false
+            s.reviewing_trust = true
+            studio_trust(ws, mut s, "")
+        }
+        .TrustSettings(fingerprint) => studio_trust(ws, mut s, fingerprint)
+        .ClosePanel => {
+            if s.platform.open && !s.platform.confirm.is_empty() {
+                on_platform(ws, mut s, .Cancel)
+            } else {
+                close_studio_panels(mut s)
+            }
+        }
+        .Board(m) => {
+            if m is .OpenVideo(ix) {
+                select_studio_item(ws, mut s, ix, true)
+            } else {
+                cutfac.ui.on_board(ws, mut s, move m)
+            }
+        }
+        .Edit(m) => cutfac.ui.on_edit(ws, mut s, move m)
+        .Story(m) => cutfac.ui.on_story(ws, mut s, move m)
+        .Chat(m) => cutfac.ui.on_chat(ws, mut s, move m)
+        .Platform(m) => {
+            s.reviewing_trust = false
+            s.commands_open = false
+            cutfac.ui.on_platform(ws, mut s, move m)
+            if s.platform.open { s.playing = false }
+        }
+        .PlayerTick => (),
+        .ChatTick => (),
+        .RefreshTick => (),
+        .PlatformTick => (),
+        .GalleryTick => (),
+    }
+    let after = studio_page(s)
+    if before != after && !history {
+        remember_page(mut s.previous_pages, before)
+        s.next_pages.clear()
+    }
+    if s.platform.profile.workspace == s.workspace_root {
+        s.platform.profile.page = after
+    }
+    if s.media_sig_name != s.media { refresh_media_signature(ws, mut s) }
 }

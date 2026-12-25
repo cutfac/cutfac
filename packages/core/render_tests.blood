@@ -1,0 +1,762 @@
+namespace cutfac.core
+
+// Real FFmpeg/ffprobe integration coverage for the Blood render engine.
+// Fixtures are generated in unique, self-cleaning temporary directories.
+// Every test owns its workspace and never reads user or repository media.
+
+priv fn rt_run_tool(program: str, args: Vec<str>) -> () needs { std.sys.Process } fails { MediaError } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail MediaError.ToolUnavailable { tool: program.clone() }
+        std.sys.Nonzero { output } => {
+            let detail = output.stderr.trim()
+            fail MediaError.CommandFailed {
+                tool: program.clone(),
+                message: if detail.is_empty() { "tool failed" } else { detail.clone() },
+            }
+        }
+    }
+}
+
+priv fn rt_gen_solid_mp4(path: str, color: str, seconds: f64, freq: u64) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=$color:s=320x240:r=24:d=$seconds",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=$freq:sample_rate=48000:duration=$seconds",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        path.clone(),
+    ]
+    rt_run_tool("ffmpeg", args)?
+}
+
+priv fn rt_find_mdat(data: Vec<u8>) -> Option<u64> {
+    let p: u64 = 4
+    while p + 4 <= data.len() {
+        if data[p] == 109 && data[p + 1] == 100 && data[p + 2] == 97 && data[p + 3] == 116 {
+            return .Some(p)
+        }
+        p += 1
+    }
+    .None
+}
+
+/// Copy an MP4 and corrupt its mdat payload while preserving ftyp/moov metadata for probing.
+priv fn rt_corrupt_mdat_payload(data: Vec<u8>) -> Vec<u8> {
+    let .Some(mpos) = rt_find_mdat(data) else {
+        return data.clone()
+    }
+    let box_start = mpos - 4
+    let b0: u64 = data[box_start].to_u64()
+    let b1: u64 = data[box_start + 1].to_u64()
+    let b2: u64 = data[box_start + 2].to_u64()
+    let b3: u64 = data[box_start + 3].to_u64()
+    let box_size = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+    let payload_start = mpos + 4
+    let box_end = box_start + box_size
+    let payload_end = if box_size >= 8 && box_end <= data.len() { box_end } else { data.len() }
+    if payload_end <= payload_start {
+        return data.clone()
+    }
+    let from = payload_start + (payload_end - payload_start) / 10
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        if i >= from && i < payload_end {
+            out.push(255)
+        } else {
+            out.push(data[i])
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn rt_gen_sequential_mp4(path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=320x240:r=24:d=0.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=lime:s=320x240:r=24:d=0.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=320x240:r=24:d=0.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:sample_rate=48000:duration=0.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:sample_rate=48000:duration=0.5",
+        "-filter_complex",
+        "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v];[3:a][4:a][5:a]concat=n=3:v=0:a=1[a]",
+        "-map",
+        "[v]",
+        "-map",
+        "[a]",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        path.clone(),
+    ]
+    rt_run_tool("ffmpeg", args)?
+}
+
+priv fn rt_gen_still_png(path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x22AA44:s=80x80",
+        "-frames:v",
+        "1",
+        path.clone(),
+    ]
+    rt_run_tool("ffmpeg", args)?
+}
+
+priv fn rt_decode_frames(input_path: str, raw_path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input_path.clone(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        raw_path.clone(),
+    ]
+    rt_run_tool("ffmpeg", args)?
+}
+
+priv fn rt_extract_pcm(input_path: str, pcm_path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input_path.clone(),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "48000",
+        "-f",
+        "s16le",
+        pcm_path.clone(),
+    ]
+    rt_run_tool("ffmpeg", args)?
+}
+
+priv fn rt_sample_i16(pcm: Vec<u8>, index: u64) -> i64 {
+    let lo: i64 = pcm[index * 2].to_i64()
+    let hi: i64 = pcm[index * 2 + 1].to_i64()
+    let raw = lo + hi * 256
+    if raw >= 32768 { raw - 65536 } else { raw }
+}
+
+priv fn rt_estimate_hz(pcm: Vec<u8>, start_sec: f64, end_sec: f64) -> f64 {
+    let rate: f64 = 48000.0
+    let total: u64 = pcm.len() / 2
+    if total < 8 {
+        return 0.0
+    }
+    let start = (start_sec * rate).to_u64()
+    let end = (end_sec * rate).to_u64()
+    if end > total {
+        end = total
+    }
+    if start >= end || end - start < 8 {
+        return 0.0
+    }
+    let n = end - start
+    let crossings: u64 = 0
+    let prev = rt_sample_i16(pcm, start)
+    let i: u64 = start + 1
+    while i < end {
+        let cur = rt_sample_i16(pcm, i)
+        if (prev <= 0 && cur > 0) || (prev >= 0 && cur < 0) {
+            crossings += 1
+        }
+        prev = cur
+        i += 1
+    }
+    crossings.to_f64() * rate / (2.0 * n.to_f64())
+}
+
+priv fn rt_pixel_rgb(bytes: Vec<u8>, width: u64, height: u64, frame: u64, x: u64, y: u64) -> (u8, u8, u8) {
+    let offset = frame * width * height * 3 + (y * width + x) * 3
+    (bytes[offset], bytes[offset + 1], bytes[offset + 2])
+}
+
+priv fn rt_is_red(r: u8, g: u8, b: u8) -> bool {
+    r >= 150 && g <= 110 && b <= 110
+}
+
+priv fn rt_is_green(r: u8, g: u8, b: u8) -> bool {
+    g >= 130 && r <= 110 && b <= 130
+}
+
+priv fn rt_is_blue(r: u8, g: u8, b: u8) -> bool {
+    b >= 150 && r <= 110 && g <= 110
+}
+
+priv fn rt_is_dark(r: u8, g: u8, b: u8) -> bool {
+    r <= 80 && g <= 90 && b <= 120
+}
+
+priv fn rt_count_white(bytes: Vec<u8>, width: u64, height: u64, frame: u64, x0: u64, y0: u64, x1: u64, y1: u64) -> u64 {
+    let count: u64 = 0
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let (r, g, b) = rt_pixel_rgb(bytes, width, height, frame, x, y)
+            if r >= 190 && g >= 190 && b >= 190 {
+                count += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    count
+}
+
+priv fn rt_same_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn rt_names_include(names: Vec<str>, name: str) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn rt_check_probe(probe: MediaProbe, width: u64, height: u64, secs: f64) -> () {
+    assert probe.width == width
+    assert probe.height == height
+    assert probe.video_codec == "h264"
+    assert probe.fps >= 23.5 && probe.fps <= 24.5
+    assert probe.duration_seconds >= secs - 0.12 && probe.duration_seconds <= secs + 0.12
+}
+
+test "render_composition_mp4 renders simplified source pixels, caption input, and tone" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-render-direct-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Render Direct", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Direct Clip", "", "Hook", "")?
+
+        let refs_rel = "items/$id/references"
+        ws.mkdir(refs_rel)?
+        let src_rel = "$refs_rel/red.mp4"
+        rt_gen_solid_mp4(ws.resolve(src_rel)?, "red", 1.0, 440)?
+
+        let comp = Composition {
+            fps: 24,
+            width: 320,
+            height: 240,
+            scenes: [
+                Scene {
+                    id: "real",
+                    frames: 24,
+                    source: "references/red.mp4",
+                    captions: [
+                        CaptionLayer {
+                            id: "title",
+                            text: "RED",
+                            x: 0.5,
+                            y: 0.5,
+                            font_size: 24,
+                            color: "#ffffff",
+                        },
+                    ],
+                },
+            ],
+        }
+
+        let out_path = render_composition_mp4(ws, id, comp, "direct.mp4")?
+        assert ws.exists("items/$id/direct.mp4")?
+        let direct_probe = probe_media(out_path.clone())?
+        assert direct_probe.has_audio
+        rt_check_probe(direct_probe, 320, 240, 1.0)
+
+        let scratch = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(scratch)?
+        let raw_path = std.path.join(scratch, "direct.rgb")
+        rt_decode_frames(out_path.clone(), raw_path.clone())?
+        let frames = std.sys.Fs.read(raw_path)?
+        let frame_size: u64 = 320 * 240 * 3
+        assert frames.len() == frame_size * 24
+
+        let (r0, g0, b0) = rt_pixel_rgb(frames, 320, 240, 0, 312, 232)
+        assert rt_is_red(r0, g0, b0)
+        let (r1, g1, b1) = rt_pixel_rgb(frames, 320, 240, 23, 312, 232)
+        assert rt_is_red(r1, g1, b1)
+        // Simplified caption projects to a centered white text layer.
+        assert rt_count_white(frames, 320, 240, 0, 120, 100, 200, 140) > 10
+        let pcm_path = std.path.join(scratch, "direct.pcm")
+        rt_extract_pcm(out_path.clone(), pcm_path.clone())?
+        let pcm = std.sys.Fs.read(pcm_path)?
+        assert pcm.len() > 80000
+        let hz = rt_estimate_hz(pcm, 0.2, 0.8)
+        assert hz >= 380.0 && hz <= 500.0
+
+        // Half-open range on a sequential simplified source: [6, 18) crosses red->lime at frame 12.
+        let seq_rel = "$refs_rel/seq.mp4"
+        rt_gen_sequential_mp4(ws.resolve(seq_rel)?)?
+        let range_comp = Composition {
+            fps: 24,
+            width: 320,
+            height: 240,
+            scenes: [
+                Scene {
+                    id: "seq",
+                    frames: 36,
+                    source: "references/seq.mp4",
+                },
+            ],
+        }
+        let range_path = render_composition_range_mp4(ws, id, range_comp, "range.mp4", 6, 18)?
+        assert ws.exists("items/$id/range.mp4")?
+        let range_probe = probe_media(range_path.clone())?
+        assert range_probe.has_audio
+        rt_check_probe(range_probe, 320, 240, 0.5)
+        let range_raw = std.path.join(scratch, "range.rgb")
+        rt_decode_frames(range_path.clone(), range_raw.clone())?
+        let range_frames = std.sys.Fs.read(range_raw)?
+        assert range_frames.len() == frame_size * 12
+        let (rr0, rg0, rb0) = rt_pixel_rgb(range_frames, 320, 240, 0, 312, 232)
+        assert rt_is_red(rr0, rg0, rb0)
+        let (rr5, rg5, rb5) = rt_pixel_rgb(range_frames, 320, 240, 5, 312, 232)
+        assert rt_is_red(rr5, rg5, rb5)
+        let (gr6, gg6, gb6) = rt_pixel_rgb(range_frames, 320, 240, 6, 312, 232)
+        assert rt_is_green(gr6, gg6, gb6)
+        let (gr11, gg11, gb11) = rt_pixel_rgb(range_frames, 320, 240, 11, 312, 232)
+        assert rt_is_green(gr11, gg11, gb11)
+        let range_pcm_path = std.path.join(scratch, "range.pcm")
+        rt_extract_pcm(range_path.clone(), range_pcm_path.clone())?
+        let range_pcm = std.sys.Fs.read(range_pcm_path)?
+        assert range_pcm.len() > 35000
+        let range_hz_a = rt_estimate_hz(range_pcm, 0.05, 0.20)
+        assert range_hz_a >= 380.0 && range_hz_a <= 500.0
+        let range_hz_b = rt_estimate_hz(range_pcm, 0.30, 0.43)
+        assert range_hz_b >= 580.0 && range_hz_b <= 740.0
+    }
+}
+
+test "compose_json lifecycle, reopen, and render_json full and half-open ranges" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-render-main-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Render Main", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Main Film", "", "Hook", "")?
+
+        let refs_rel = "items/$id/references"
+        ws.mkdir(refs_rel)?
+        rt_gen_solid_mp4(ws.resolve("$refs_rel/red.mp4")?, "red", 1.0, 440)?
+        rt_gen_solid_mp4(ws.resolve("$refs_rel/blue.mp4")?, "blue", 1.0, 660)?
+
+        let empty_resp = compose_json(ws, id, "{}")?
+        let ec = std.json.Cursor.new(empty_resp)
+        assert ec.field("composition")?.kind()? == .Null
+
+        let film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":24,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":24,\"background\":\"#101010\",\"layers\":[],\"video\":{\"src\":\"references/red.mp4\"}},{\"id\":\"b\",\"frames\":24,\"background\":\"#101010\",\"layers\":[],\"video\":{\"src\":\"references/blue.mp4\"}}]}"
+        let create_req = "{\"film\":$film}"
+        let created = compose_json(ws, id, create_req)?
+        let cc = std.json.Cursor.new(created)
+        let rev1 = cc.field("composition")?.field("revision")?.as_str()?
+        let upd1 = cc.field("updated")?.field("revision")?.as_str()?
+        assert !rev1.is_empty()
+        assert rev1 == upd1
+        assert cc.field("updated")?.field("changes")?.kind()? == .Array
+
+        let read1 = compose_json(ws, id, "{}")?
+        let r1c = std.json.Cursor.new(read1)
+        assert r1c.field("composition")?.field("revision")?.as_str()? == rev1
+        let read_scenes = r1c.field("composition")?.field("film")?.field("scenes")?
+        assert read_scenes.index(0)?.field("id")?.as_str()? == "a"
+        assert read_scenes.index(1)?.field("id")?.as_str()? == "b"
+
+        // Edit the film with a real clip command: split scene a at frame 12.
+        let split_req = "{\"revision\":\"$rev1\",\"command\":{\"kind\":\"split\",\"at\":12}}"
+        let updated = compose_json(ws, id, split_req)?
+        let uc = std.json.Cursor.new(updated)
+        let rev2 = uc.field("updated")?.field("revision")?.as_str()?
+        assert rev2 != rev1
+        assert uc.field("composition")?.field("revision")?.as_str()? == rev2
+        assert uc.field("composition")?.field("film")?.field("scenes")?.index(2)?.field("id")?.as_str()? == "b"
+
+        // Reopen the workspace and verify the edit persisted.
+        let ws2 = open_workspace(root)?
+        let reopened = compose_json(ws2, id, "{}")?
+        let rc = std.json.Cursor.new(reopened)
+        assert rc.field("composition")?.field("revision")?.as_str()? == rev2
+        assert rc.field("composition")?.field("film")?.field("scenes")?.index(1)?.field("frames")?.as_u64()? == 12
+
+        let scratch = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(scratch)?
+        let frame_size: u64 = 320 * 240 * 3
+
+        // Full export after edit/reopen: 48 frames, red then blue, 440 Hz then 660 Hz.
+        let full_req = "{\"composition\":\"$rev2\"}"
+        let full_resp = render_json(ws2, id, full_req)?
+        let fc = std.json.Cursor.new(full_resp)
+        let full_path = fc.field("path")?.as_str()?
+        assert full_path.ends_with("film.mp4")
+        assert fc.field("revision")?.as_str()? == rev2
+        assert fc.field("file")?.as_str()?.ends_with(".mp4")
+        assert ws2.exists("items/$id/film.mp4")?
+        let full_probe = probe_media(full_path.clone())?
+        assert full_probe.has_audio
+        rt_check_probe(full_probe, 320, 240, 2.0)
+        let master_before = ws2.read_bytes("items/$id/film.mp4")?
+
+        let full_raw = std.path.join(scratch, "full.rgb")
+        rt_decode_frames(full_path.clone(), full_raw.clone())?
+        let full_frames = std.sys.Fs.read(full_raw)?
+        assert full_frames.len() == frame_size * 48
+        let (fr0, fg0, fb0) = rt_pixel_rgb(full_frames, 320, 240, 0, 8, 8)
+        assert rt_is_red(fr0, fg0, fb0)
+        let (fr23, fg23, fb23) = rt_pixel_rgb(full_frames, 320, 240, 23, 8, 8)
+        assert rt_is_red(fr23, fg23, fb23)
+        let (fr24, fg24, fb24) = rt_pixel_rgb(full_frames, 320, 240, 24, 8, 8)
+        assert rt_is_blue(fr24, fg24, fb24)
+        let (fr47, fg47, fb47) = rt_pixel_rgb(full_frames, 320, 240, 47, 8, 8)
+        assert rt_is_blue(fr47, fg47, fb47)
+
+        let full_pcm_path = std.path.join(scratch, "full.pcm")
+        rt_extract_pcm(full_path.clone(), full_pcm_path.clone())?
+        let full_pcm = std.sys.Fs.read(full_pcm_path)?
+        assert full_pcm.len() > 170000
+        let hz_a = rt_estimate_hz(full_pcm, 0.1, 0.4)
+        assert hz_a >= 380.0 && hz_a <= 500.0
+        let hz_b = rt_estimate_hz(full_pcm, 1.1, 1.4)
+        assert hz_b >= 580.0 && hz_b <= 740.0
+
+        // Half-open range [12, 36): 12 red frames then 12 blue frames.
+        let range_req = "{\"composition\":\"$rev2\",\"range\":{\"from\":12,\"until\":36},\"focus\":12}"
+        let range_resp = render_json(ws2, id, range_req)?
+        let rrc = std.json.Cursor.new(range_resp)
+        let range_path = rrc.field("path")?.as_str()?
+        assert range_path.ends_with(".mp4")
+        assert rrc.field("revision")?.as_str()? == rev2
+        assert rrc.field("file")?.as_str()? != "film.mp4"
+        assert std.sys.Fs.exists(range_path.clone())?
+        let range_probe = probe_media(range_path.clone())?
+        assert range_probe.has_audio
+        rt_check_probe(range_probe, 320, 240, 1.0)
+        assert rt_same_bytes(master_before, ws2.read_bytes("items/$id/film.mp4")?)
+
+        let range_raw = std.path.join(scratch, "range.rgb")
+        rt_decode_frames(range_path.clone(), range_raw.clone())?
+        let range_frames = std.sys.Fs.read(range_raw)?
+        assert range_frames.len() == frame_size * 24
+        let (ar, ag, ab) = rt_pixel_rgb(range_frames, 320, 240, 0, 8, 8)
+        assert rt_is_red(ar, ag, ab)
+        let (br, bg, bb) = rt_pixel_rgb(range_frames, 320, 240, 11, 8, 8)
+        assert rt_is_red(br, bg, bb)
+        let (cr, cg, cb) = rt_pixel_rgb(range_frames, 320, 240, 12, 8, 8)
+        assert rt_is_blue(cr, cg, cb)
+        let (dr, dg, db) = rt_pixel_rgb(range_frames, 320, 240, 23, 8, 8)
+        assert rt_is_blue(dr, dg, db)
+
+        let range_pcm_path = std.path.join(scratch, "range.pcm")
+        rt_extract_pcm(range_path.clone(), range_pcm_path.clone())?
+        let range_pcm = std.sys.Fs.read(range_pcm_path)?
+        assert range_pcm.len() > 80000
+        let rhz_a = rt_estimate_hz(range_pcm, 0.1, 0.4)
+        assert rhz_a >= 380.0 && rhz_a <= 500.0
+        let rhz_b = rt_estimate_hz(range_pcm, 0.6, 0.9)
+        assert rhz_b >= 580.0 && rhz_b <= 740.0
+    }
+}
+
+test "timed Korean text and still image layers honor half-open visibility" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-render-layers-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Render Layers", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Layer Film", "", "Hook", "")?
+
+        let refs_rel = "items/$id/references"
+        ws.mkdir(refs_rel)?
+        let still_tmp = std.path.join(std.test.TempDir.path(t), "still.png")
+        rt_gen_still_png(still_tmp.clone())?
+        let still_bytes = std.sys.Fs.read(still_tmp)?
+        ws.write_bytes("items/$id/references/still.png", still_bytes)?
+
+        let film = "{\"version\":1,\"output\":\"layers.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":24,\"den\":1},\"scenes\":[{\"id\":\"title\",\"frames\":24,\"background\":\"#102040\",\"layers\":[{\"kind\":\"image\",\"id\":\"photo\",\"src\":\"references/still.png\",\"x\":70,\"y\":60,\"width\":80,\"height\":80},{\"kind\":\"text\",\"id\":\"ko\",\"text\":\"지금 이 순간\",\"size\":28,\"color\":\"#ffffff\",\"x\":160,\"y\":120,\"from\":6,\"until\":18}]}]}"
+        let created = compose_json(ws, id, "{\"film\":$film}")?
+        let cc = std.json.Cursor.new(created)
+        let rev = cc.field("composition")?.field("revision")?.as_str()?
+        let resp = render_json(ws, id, "{\"composition\":\"$rev\"}")?
+        let out_path = std.json.Cursor.new(resp).field("path")?.as_str()?
+        rt_check_probe(probe_media(out_path.clone())?, 320, 240, 1.0)
+
+        let scratch = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(scratch)?
+        let raw_path = std.path.join(scratch, "layers.rgb")
+        rt_decode_frames(out_path.clone(), raw_path.clone())?
+        let frames = std.sys.Fs.read(raw_path)?
+        let frame_size: u64 = 320 * 240 * 3
+        assert frames.len() == frame_size * 24
+
+        // Background, still image, and half-open layer timing [6, 18).
+        let (bg_r, bg_g, bg_b) = rt_pixel_rgb(frames, 320, 240, 0, 300, 220)
+        assert rt_is_dark(bg_r, bg_g, bg_b)
+        let (im_r, im_g, im_b) = rt_pixel_rgb(frames, 320, 240, 0, 60, 50)
+        assert rt_is_green(im_r, im_g, im_b)
+        assert rt_count_white(frames, 320, 240, 0, 60, 80, 260, 160) == 0
+        assert rt_count_white(frames, 320, 240, 5, 60, 80, 260, 160) == 0
+        // First visible frame is 6; frame 17 is the last visible frame.
+        assert rt_count_white(frames, 320, 240, 6, 60, 80, 260, 160) > 10
+        assert rt_count_white(frames, 320, 240, 12, 60, 80, 260, 160) > 10
+        assert rt_count_white(frames, 320, 240, 17, 60, 80, 260, 160) > 10
+        assert rt_count_white(frames, 320, 240, 18, 60, 80, 260, 160) == 0
+        let (im2_r, im2_g, im2_b) = rt_pixel_rgb(frames, 320, 240, 23, 60, 50)
+        assert rt_is_green(im2_r, im2_g, im2_b)
+    }
+}
+
+test "video offset and speed render ordered colors and retimed tone" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-render-retime-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Render Retime", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Retimed Film", "", "Hook", "")?
+
+        let refs_rel = "items/$id/references"
+        ws.mkdir(refs_rel)?
+        rt_gen_sequential_mp4(ws.resolve("$refs_rel/seq.mp4")?)?
+
+        // 0.5 s red/440, 0.5 s lime/660, 0.5 s blue/880.
+        // Start at source frame 12 (lime/660) and play at 2x for 12 output frames.
+        let film = "{\"version\":1,\"output\":\"retimed.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":24,\"den\":1},\"scenes\":[{\"id\":\"retime\",\"frames\":12,\"background\":\"#000000\",\"layers\":[],\"video\":{\"src\":\"references/seq.mp4\",\"offset\":12,\"speed\":2}}]}"
+        let created = compose_json(ws, id, "{\"film\":$film}")?
+        let cc = std.json.Cursor.new(created)
+        let rev = cc.field("composition")?.field("revision")?.as_str()?
+        let resp = render_json(ws, id, "{\"composition\":\"$rev\"}")?
+        let out_path = std.json.Cursor.new(resp).field("path")?.as_str()?
+        let retime_probe = probe_media(out_path.clone())?
+        assert retime_probe.has_audio
+        rt_check_probe(retime_probe, 320, 240, 0.5)
+
+        let scratch = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(scratch)?
+        let raw_path = std.path.join(scratch, "retime.rgb")
+        rt_decode_frames(out_path.clone(), raw_path.clone())?
+        let frames = std.sys.Fs.read(raw_path)?
+        let frame_size: u64 = 320 * 240 * 3
+        assert frames.len() == frame_size * 12
+
+        let (g0r, g0g, g0b) = rt_pixel_rgb(frames, 320, 240, 0, 10, 10)
+        assert rt_is_green(g0r, g0g, g0b)
+        let (g5r, g5g, g5b) = rt_pixel_rgb(frames, 320, 240, 5, 10, 10)
+        assert rt_is_green(g5r, g5g, g5b)
+        let (b6r, b6g, b6b) = rt_pixel_rgb(frames, 320, 240, 6, 10, 10)
+        assert rt_is_blue(b6r, b6g, b6b)
+        let (b11r, b11g, b11b) = rt_pixel_rgb(frames, 320, 240, 11, 10, 10)
+        assert rt_is_blue(b11r, b11g, b11b)
+
+        let pcm_path = std.path.join(scratch, "retime.pcm")
+        rt_extract_pcm(out_path.clone(), pcm_path.clone())?
+        let pcm = std.sys.Fs.read(pcm_path)?
+        assert pcm.len() > 38000 && pcm.len() < 54000
+        // atempo keeps pitch: first 0.25 s is 660 Hz, next 0.25 s is 880 Hz.
+        let early_hz = rt_estimate_hz(pcm, 0.07, 0.20)
+        assert early_hz >= 580.0 && early_hz <= 760.0
+        let late_hz = rt_estimate_hz(pcm, 0.30, 0.43)
+        assert late_hz >= 780.0 && late_hz <= 980.0
+    }
+}
+
+test "failed render preserves existing output and valid retry succeeds" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-render-retry-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Render Retry", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Retry Film", "", "Hook", "")?
+
+        let refs_rel = "items/$id/references"
+        ws.mkdir(refs_rel)?
+        rt_gen_solid_mp4(ws.resolve("$refs_rel/red.mp4")?, "red", 1.0, 440)?
+        rt_gen_solid_mp4(ws.resolve("$refs_rel/initial.mp4")?, "blue", 1.0, 660)?
+
+        let film_initial = "{\"version\":1,\"output\":\"retry.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":24,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":24,\"background\":\"#101010\",\"layers\":[],\"video\":{\"src\":\"references/initial.mp4\"}}]}"
+        let created = compose_json(ws, id, "{\"film\":$film_initial}")?
+        let cc = std.json.Cursor.new(created)
+        let rev1 = cc.field("composition")?.field("revision")?.as_str()?
+
+        let first_resp = render_json(ws, id, "{\"composition\":\"$rev1\"}")?
+        let first_path = std.json.Cursor.new(first_resp).field("path")?.as_str()?
+        let first_probe = probe_media(first_path.clone())?
+        assert first_probe.has_audio
+        rt_check_probe(first_probe, 320, 240, 1.0)
+        let before_bytes = ws.read_bytes("items/$id/retry.mp4")?
+        let scratch = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(scratch)?
+        let frame_size: u64 = 320 * 240 * 3
+        let first_raw = std.path.join(scratch, "first.rgb")
+        rt_decode_frames(first_path.clone(), first_raw.clone())?
+        let first_frames = std.sys.Fs.read(first_raw)?
+        assert first_frames.len() == frame_size * 24
+        let (blue_r, blue_g, blue_b) = rt_pixel_rgb(first_frames, 320, 240, 0, 8, 8)
+        assert rt_is_blue(blue_r, blue_g, blue_b)
+
+        // Pin a probe-valid but decode-invalid source in a new revision.
+        let valid_source = ws.read_bytes("items/$id/references/initial.mp4")?
+        let damaged = rt_corrupt_mdat_payload(valid_source)
+        assert damaged.len() == valid_source.len()
+        assert !rt_same_bytes(damaged, valid_source)
+        ws.write_bytes("items/$id/references/broken.mp4", damaged)?
+        let broken_full = ws.resolve("items/$id/references/broken.mp4")?
+        let broken_probe = probe_media(broken_full)?
+        assert broken_probe.has_audio
+        rt_check_probe(broken_probe, 320, 240, 1.0)
+        let film_broken = "{\"version\":1,\"output\":\"retry.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":24,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":24,\"background\":\"#101010\",\"layers\":[],\"video\":{\"src\":\"references/broken.mp4\"}}]}"
+        let updated = compose_json(ws, id, "{\"revision\":\"$rev1\",\"film\":$film_broken}")?
+        let rev2 = std.json.Cursor.new(updated).field("updated")?.field("revision")?.as_str()?
+        assert rev2 != rev1
+
+        let dir_before = ws.list_dir("items/$id")?
+        let names_before: Vec<str> = []
+        let j: u64 = 0
+        while j < dir_before.len() {
+            names_before.push(dir_before[j].name.clone())
+            j += 1
+        }
+
+        let failed = try {
+            let _ = render_json(ws, id, "{\"composition\":\"$rev2\"}")?
+            false
+        } catch {
+            MediaError.CommandFailed { tool, .. } => tool == "ffmpeg"
+            err => fail err
+        }
+        assert failed
+
+        // Existing output is byte-for-byte intact and no partial file was left behind.
+        let after_bytes = ws.read_bytes("items/$id/retry.mp4")?
+        assert rt_same_bytes(before_bytes, after_bytes)
+        let dir_after = ws.list_dir("items/$id")?
+        assert dir_after.len() == names_before.len()
+        let k: u64 = 0
+        while k < dir_after.len() {
+            let name = dir_after[k].name.clone()
+            assert rt_names_include(names_before, name)
+            assert !name.ends_with(".tmp") && !name.ends_with(".part") && !name.ends_with(".partial")
+            k += 1
+        }
+
+        // Repair the source, publish the repaired content revision, and retry the same output.
+        ws.copy_file("items/$id/references/red.mp4", "items/$id/references/broken.mp4")?
+        assert rt_same_bytes(ws.read_bytes("items/$id/references/red.mp4")?, ws.read_bytes("items/$id/references/broken.mp4")?)
+        let live_resp = compose_json(ws, id, "{}")?
+        let rev_live = std.json.Cursor.new(live_resp).field("composition")?.field("revision")?.as_str()?
+        let repaired = compose_json(ws, id, "{\"revision\":\"$rev_live\",\"film\":$film_broken}")?
+        let rev3 = std.json.Cursor.new(repaired).field("updated")?.field("revision")?.as_str()?
+
+        let retry_resp = render_json(ws, id, "{\"composition\":\"$rev3\"}")?
+        let retry_path = std.json.Cursor.new(retry_resp).field("path")?.as_str()?
+        let retry_probe = probe_media(retry_path.clone())?
+        assert retry_probe.has_audio
+        rt_check_probe(retry_probe, 320, 240, 1.0)
+        let raw_path = std.path.join(scratch, "retry.rgb")
+        rt_decode_frames(retry_path.clone(), raw_path.clone())?
+        let frames = std.sys.Fs.read(raw_path)?
+        assert frames.len() == frame_size * 24
+        let (r0, g0, b0) = rt_pixel_rgb(frames, 320, 240, 0, 8, 8)
+        assert rt_is_red(r0, g0, b0)
+        let (r1, g1, b1) = rt_pixel_rgb(frames, 320, 240, 23, 8, 8)
+        assert rt_is_red(r1, g1, b1)
+        let pcm_path = std.path.join(scratch, "retry.pcm")
+        rt_extract_pcm(retry_path.clone(), pcm_path.clone())?
+        let pcm = std.sys.Fs.read(pcm_path)?
+        let hz = rt_estimate_hz(pcm, 0.05, 0.45)
+        assert hz >= 380.0 && hz <= 500.0
+    }
+}

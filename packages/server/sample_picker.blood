@@ -1,0 +1,199 @@
+namespace cutfac.server
+
+priv fn sample_html_reply(status: u16, body: str) -> HttpReply {
+    HttpReply {
+        status,
+        content_type: "text/html; charset=utf-8",
+        body: body.clone(),
+        extra_headers: [
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "same-origin"),
+            (
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; media-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+        ],
+    }
+}
+
+priv fn sample_picker_style() -> str {
+    r#"<style>
+.cutfac-samples{font-family:system-ui,-apple-system,"Apple SD Gothic Neo",sans-serif;color:#f4f1ea;background:#12110f;padding:clamp(18px,4vw,40px);border-radius:20px;line-height:1.5;box-sizing:border-box}
+.cutfac-samples *{box-sizing:border-box}
+.cutfac-samples h1{font-size:clamp(24px,4vw,36px);line-height:1.15;margin:.2em 0 .3em;letter-spacing:-.02em}
+.cutfac-samples h2{font-size:clamp(17px,2vw,21px);margin:0 0 .5em}
+.cutfac-samples p{margin:0 0 1em;color:#c9c2b4}
+.cutfac-samples-kicker{color:#d9b45b!important;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.12em}
+.cutfac-samples-note{font-size:12px;color:#b9b1a2!important;background:#1a1815;border:1px solid #35312b;border-radius:10px;padding:10px 12px;margin:0 0 18px}
+.cutfac-samples-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:22px 0 26px}
+.cutfac-samples-card{margin:0;background:#1d1b18;border:1px solid #35312b;border-radius:16px;padding:10px;display:flex;flex-direction:column;gap:10px}
+.cutfac-samples-video{width:100%;aspect-ratio:9/16;object-fit:cover;background:#000;border-radius:11px;display:block}
+.cutfac-samples-meta{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 8px;padding:0 2px}
+.cutfac-samples-mood{font-weight:650;font-size:14px}
+.cutfac-samples-title{color:#b9b1a2;font-size:12px}
+.cutfac-samples-card form{margin:0}
+.cutfac-samples-pick{width:100%;appearance:none;border:0;border-radius:10px;background:#d9b45b;color:#191610;font-weight:700;font-size:14px;padding:10px 12px;cursor:pointer;font-family:inherit;min-height:42px}
+.cutfac-samples-pick:hover{background:#e6c470}
+.cutfac-samples-pick:focus-visible,.cutfac-samples-skip:focus-visible,.cutfac-samples-video:focus-visible{outline:3px solid #f6e2a8;outline-offset:2px}
+.cutfac-samples-guide{background:#1a1815;border:1px solid #35312b;border-radius:16px;padding:18px;margin:0 0 20px}
+.cutfac-samples-guide ol{margin:0;padding-left:1.3em;display:grid;gap:10px}
+.cutfac-samples-guide li{color:#c9c2b4;font-size:14px}
+.cutfac-samples-guide strong{color:#f4f1ea;display:block;font-size:14px}
+.cutfac-samples-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.cutfac-samples-skip{display:inline-block;color:#d9b45b;font-weight:600;text-decoration:underline;text-underline-offset:3px;padding:10px 4px;border-radius:8px}
+.cutfac-samples-skip:hover{color:#f6e2a8}
+.cutfac-samples-empty{background:#1a1815;border:1px dashed #4a443b;border-radius:14px;padding:18px;margin:0 0 20px}
+@media (prefers-reduced-motion:no-preference){.cutfac-samples-pick{transition:background-color .15s ease}}
+</style>"#
+}
+
+priv fn sample_picker_card(mut out: std.bytes.Bytes, ko: bool, lang: str, sample: cutfac.core.Sample) {
+    let mood = match sample.id {
+        "bold" => web_t(ko, "Bold", "강렬함")
+        "calm" => web_t(ko, "Calm", "차분함")
+        "playful" => web_t(ko, "Playful", "발랄함")
+        _ => sample.id.clone()
+    }
+    let title = sample.title
+    let video_title = web_t(ko, "Sample: $title", "샘플: $title")
+    let video_label = web_t(ko, "$mood sample preview: $title", "$mood 샘플 미리보기: $title")
+    let button_label = web_t(ko, "Use the $mood sample: $title", "$mood 샘플로 시작: $title")
+    out.push_str("<article class=\"cutfac-samples-card\">")
+    out.push_str("<video class=\"cutfac-samples-video\" src=\"/api/samples/preview?id=${web_u(sample.id)}&amp;lang=$lang\" controls muted playsinline preload=\"metadata\" loop aria-label=\"${web_h(video_label)}\"></video>")
+    out.push_str("<div class=\"cutfac-samples-meta\"><span class=\"cutfac-samples-mood\">${web_h(mood)}</span><span class=\"cutfac-samples-title\">${web_h(title)}</span></div>")
+    out.push_str("<form method=\"post\" action=\"/api/samples/pick\">")
+    out.push_str(web_hidden("id", sample.id))
+    out.push_str(web_hidden("lang", lang))
+    out.push_str(web_hidden("title", video_title))
+    out.push_str("<button type=\"submit\" class=\"cutfac-samples-pick\" aria-label=\"${web_h(button_label)}\">")
+    out.push_str(web_t(ko, "Use this sample", "이 샘플로 시작"))
+    out.push_str("</button></form></article>")
+}
+
+priv fn sample_guide_step(mut out: std.bytes.Bytes, heading: str, body: str) {
+    out.push_str("<li><strong>${web_h(heading)}</strong>${web_h(body)}</li>")
+}
+
+priv fn sample_picker_guide(mut out: std.bytes.Bytes, ko: bool) {
+    out.push_str("<div class=\"cutfac-samples-guide\" role=\"region\" aria-labelledby=\"cutfac-samples-guide-title\">")
+    out.push_str("<h2 id=\"cutfac-samples-guide-title\">")
+    out.push_str(web_t(ko, "Try editing the sample", "샘플 고쳐 보기"))
+    out.push_str("</h2><ol>")
+    sample_guide_step(mut out,
+        web_t(ko, "Play the sample", "샘플을 재생해 보세요"),
+        web_t(ko, "Press play on the video and watch it through.", "영상의 재생 버튼을 눌러 끝까지 봐요."),
+    )
+    sample_guide_step(mut out,
+        web_t(ko, "Describe a change with a request", "바꿀 내용을 요청으로 적어 보세요"),
+        web_t(
+            ko,
+            "Under New request, write what should change. To target an area, fill the Region fields (Left, Top, Width, Height as 0–1 fractions) and the start and end seconds, then press Add request. Adding a request does not start an agent.",
+            "새 요청에서 바꿀 내용을 적어요. 영역을 지정하려면 프레임 영역(왼쪽·위·너비·높이, 0–1 비율)과 시작·끝 초를 채운 뒤 요청 추가를 눌러요. 요청을 추가해도 에이전트는 자동으로 시작되지 않아요.",
+        ),
+    )
+    sample_guide_step(mut out,
+        web_t(ko, "Start a run yourself", "실행을 직접 시작하세요"),
+        web_t(
+            ko,
+            "In Start a run, choose an agent. Under Linked request (optional), select the request you just saved instead of New prompt. Tick the confirmation box and press Start run. The result appears on this page.",
+            "실행 시작에서 에이전트를 고르세요. 연결할 요청(선택)에서 새 프롬프트 대신 방금 저장한 요청을 선택하세요. 확인란을 체크하고 실행 시작을 누르면 이 화면에서 결과를 볼 수 있어요.",
+        ),
+    )
+    sample_guide_step(mut out,
+        web_t(ko, "Ask for a few versions", "여러 버전으로 비교해 보세요"),
+        web_t(
+            ko,
+            "Choose 2 or 3 under Versions when adding another request. Select that request under Linked request (optional) before starting the run. Compare the versions in the thread and pick the one you like.",
+            "요청을 하나 더 추가할 때 버전 수를 2개나 3개로 고르세요. 연결할 요청(선택)에서 그 요청을 고른 뒤 실행을 시작하세요. 스레드에서 버전을 나란히 비교하고 마음에 드는 걸 고를 수 있어요.",
+        ),
+    )
+    out.push_str("</ol></div>")
+}
+
+priv fn sample_picker_render(ko: bool, samples: Vec<cutfac.core.Sample>, unavailable: bool) -> str {
+    let lang = web_t(ko, "en", "ko")
+    let out = std.bytes.Bytes.with_capacity(8192 + samples.len() * 1024)
+    out.push_str("<section class=\"cutfac-samples\" lang=\"$lang\" aria-labelledby=\"cutfac-samples-title\">")
+    out.push_str(sample_picker_style())
+    out.push_str("<p class=\"cutfac-samples-kicker\">")
+    out.push_str(web_t(ko, "Try a sample first", "먼저 샘플을 만져 보세요"))
+    out.push_str("</p><h1 id=\"cutfac-samples-title\">")
+    out.push_str(web_t(ko, "Play with a sample first", "먼저 샘플을 만져 보세요"))
+    out.push_str("</h1>")
+    if samples.is_empty() {
+        out.push_str("<p class=\"cutfac-samples-empty\">")
+        if unavailable {
+            out.push_str(web_t(
+                ko,
+                "Samples are unavailable right now. You can start your own video instead.",
+                "지금은 샘플을 사용할 수 없어요. 바로 내 영상을 시작할 수 있어요.",
+            ))
+        } else {
+            out.push_str(web_t(
+                ko,
+                "Sample videos are not included in this build. You can start your own video instead.",
+                "이 빌드에는 샘플 영상이 들어 있지 않아요. 바로 내 영상을 시작할 수 있어요.",
+            ))
+        }
+        out.push_str("</p>")
+    } else {
+        out.push_str("<p>")
+        out.push_str(web_t(ko, "Change a short sample video by asking for it.", "짧은 샘플 영상을 말로 고쳐 보세요."))
+        out.push_str("</p><p class=\"cutfac-samples-note\">")
+        out.push_str(web_t(
+            ko,
+            "The first sample you try on this Mac is free; later samples count as new videos.",
+            "이 Mac에서 처음 시도하는 샘플 하나는 무료이고, 그다음 샘플부터는 새 영상으로 셉니다.",
+        ))
+        out.push_str("</p><div class=\"cutfac-samples-grid\">")
+        for sample in samples {
+            sample_picker_card(mut out, ko, lang, sample)
+        }
+        out.push_str("</div>")
+        sample_picker_guide(mut out, ko)
+    }
+    out.push_str("<div class=\"cutfac-samples-actions\"><a class=\"cutfac-samples-skip\" href=\"/new?lang=$lang\">")
+    out.push_str(web_t(ko, "Skip, make my own", "건너뛰고 바로 만들기"))
+    out.push_str("</a></div></section>")
+    out.to_str() ?? ""
+}
+
+/// The onboarding page may also embed the picker without the surrounding document.
+pub fn sample_picker(ko: bool) -> str needs { std.sys.Fs, cutfac.desktop.DesktopWorker } {
+    let lang = web_t(ko, "en", "ko")
+    let samples = try {
+        cutfac.core.list_samples_at(sample_trusted_executable(), lang)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return sample_picker_render(ko, [], true)
+    }
+    sample_picker_render(ko, samples, false)
+}
+
+priv fn sample_pick_page(ko: bool, samples: Vec<cutfac.core.Sample>) -> HttpReply {
+    let lang = web_t(ko, "en", "ko")
+    let page_title = web_t(ko, "Play with a sample first · Cutfac", "먼저 샘플을 만져 보세요 · 컷팩")
+    let out = std.bytes.Bytes.with_capacity(9000)
+    out.push_str("<!doctype html><html lang=\"$lang\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
+    out.push_str(web_h(page_title))
+    out.push_str("</title><style>html,body{margin:0;min-height:100%;background:#0c0b0a;color:#f4f1ea}body{padding:clamp(12px,3vw,32px);box-sizing:border-box}main{max-width:1040px;margin:0 auto}</style></head><body><main>")
+    out.push_str(sample_picker_render(ko, samples, false))
+    out.push_str("</main></body></html>")
+    sample_html_reply(200, out.to_str() ?? "")
+}
+
+priv fn sample_pick_error_page(ko: bool, status: u16, message: str) -> HttpReply {
+    let lang = web_t(ko, "en", "ko")
+    let heading = if status == 500 {
+        web_t(ko, "Samples are unavailable", "지금은 샘플을 사용할 수 없어요")
+    } else {
+        web_t(ko, "Couldn't open that sample", "그 샘플을 열지 못했어요")
+    }
+    let back = web_t(ko, "Back to the samples", "샘플 목록으로 돌아가기")
+    let skip = web_t(ko, "Skip, make my own", "건너뛰고 바로 만들기")
+    let body = "<!doctype html><html lang=\"$lang\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${web_h(heading)}</title><style>body{margin:0;background:#12110f;color:#f4f1ea;font-family:system-ui,-apple-system,\"Apple SD Gothic Neo\",sans-serif;line-height:1.5}main{max-width:640px;margin:0 auto;padding:clamp(20px,5vw,48px)}p{color:#c9c2b4}a{color:#d9b45b;font-weight:600;margin-right:18px;display:inline-block;padding:8px 0}h1{font-size:clamp(24px,4vw,32px)}</style></head><body><main><h1>${web_h(heading)}</h1><p>${web_h(message)}</p><p><a href=\"/api/samples/pick?lang=$lang\">${web_h(back)}</a><a href=\"/new?lang=$lang\">${web_h(skip)}</a></p></main></body></html>"
+    sample_html_reply(status, body)
+}

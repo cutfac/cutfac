@@ -1,0 +1,576 @@
+namespace cutfac.ui
+
+pub const PLAYER_THUMB_COUNT: u64 = 12
+pub const PLAYER_THUMB_MAX_DIM: u64 = 160
+pub const PLAYER_FRAME_MAX_DIM: u64 = 1280
+
+// Bound both metadata and the actual decoder output. A packed frame may have
+// padded scanlines; never infer its copy length from the file's dimensions.
+priv const PLAYER_MAX_DIM: u64 = 8192
+priv const PLAYER_MAX_PIXELS: u64 = 16_777_216
+priv const PLAYER_MAX_BYTES: u64 = 80 * 1024 * 1024
+priv const PLAYER_MAX_SECONDS: f64 = 86400.0
+
+@derive(Copy, Eq, Show)
+pub struct PlayerMedia {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub display_width: u64 = 0
+    pub display_height: u64 = 0
+    pub rotation: u64 = 0
+    pub duration: f64 = 0.0
+    pub fps: f64 = 30.0
+    pub has_audio: bool = false
+    pub has_video: bool = true
+    pub is_still: bool = false
+}
+
+pub struct PlayerFrame {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub rgba: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub digest: u64 = 0
+}
+
+pub struct PlayerState {
+    pub frame: ui.ImageId = ui.ImageId.none()
+    pub thumbs: Vec<ui.ImageId> = []
+    pub width: u64 = 0
+    pub height: u64 = 0
+    priv item_id: str = ""
+    priv media_rel: str = ""
+    priv media_serial: u64 = 0
+    priv loaded: bool = false
+    priv retries: u8 = 0
+    priv retry_at: f64 = 0.0
+    priv meta: PlayerMedia = PlayerMedia {}
+    priv stage: PlayerSession = PlayerSession {}
+    priv sampler: PlayerSession = PlayerSession {}
+    priv ready: bool = false
+    priv last_seek: u64 = 0
+    priv fetch_pending: bool = false
+    priv seek_target: f64 = 0.0
+    priv was_playing: bool = false
+    priv frame_time: f64 = -1.0
+    priv frame_w: u64 = 0
+    priv frame_h: u64 = 0
+    priv frame_digest: u64 = 0
+    priv frame_serial: u64 = 0
+    priv thumb_w: u64 = 0
+    priv thumb_h: u64 = 0
+    priv thumb_digest: u64 = 0
+    priv raw_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv error_banner: str = ""
+}
+
+priv fn player_dimensions_ok(w: u64, h: u64) -> bool {
+    w > 0 && h > 0 && w <= PLAYER_MAX_DIM && h <= PLAYER_MAX_DIM && w * h <= PLAYER_MAX_PIXELS
+}
+
+priv fn player_layout_ok(w: u64, h: u64, stride: u64) -> bool {
+    player_dimensions_ok(w, h) && stride >= w * 4 && stride <= PLAYER_MAX_BYTES / h
+}
+
+/// Display dimensions after applying rotation metadata and fitting inside `max_dim`.
+pub fn player_scaled_dims(src_w: u64, src_h: u64, rotation: u64, max_dim: u64) -> (u64, u64) {
+    if !player_dimensions_ok(src_w, src_h) || max_dim == 0 { return (0u64, 0u64) }
+    let swap = rotation % 180 == 90
+    let w = if swap { src_h } else { src_w }
+    let h = if swap { src_w } else { src_h }
+    let longest = if w > h { w } else { h }
+    if longest <= max_dim { return (w, h) }
+    let tw = (w * max_dim + longest / 2) / longest
+    let th = (h * max_dim + longest / 2) / longest
+    (if tw == 0 { 1u64 } else { tw }, if th == 0 { 1u64 } else { th })
+}
+
+/// Convert a packed BGRA8 video frame into opaque, oriented RGBA8.
+pub fn player_orient_bgra(
+    raw: [u8], src_w: u64, src_h: u64, bytes_per_row: u64, rotation: u64, max_dim: u64,
+) -> PlayerFrame {
+    player_resize(raw, src_w, src_h, bytes_per_row, rotation, max_dim, true)
+}
+
+priv fn player_resize(
+    raw: [u8], src_w: u64, src_h: u64, bytes_per_row: u64, rotation: u64, max_dim: u64, bgra_video: bool,
+) -> PlayerFrame {
+    if !player_layout_ok(src_w, src_h, bytes_per_row) || raw.len() < bytes_per_row * src_h {
+        return PlayerFrame {}
+    }
+    let (tw, th) = player_scaled_dims(src_w, src_h, rotation, max_dim)
+    if tw == 0 || th == 0 { return PlayerFrame {} }
+    let frame = PlayerFrame { width: tw, height: th }
+    let rot = rotation % 360
+    let disp_w = if rot == 90 || rot == 270 { src_h } else { src_w }
+    let disp_h = if rot == 90 || rot == 270 { src_w } else { src_h }
+    let total = tw * th * 4
+    frame.rgba.resize(total, 0)
+    let out = frame.rgba.slice_mut(0, total)
+    for y in 0..th {
+        let oy = y * disp_h / th
+        for x in 0..tw {
+            let ox = x * disp_w / tw
+            let rx = if rot == 90 { src_w - 1 - oy } else if rot == 180 { src_w - 1 - ox }
+                else if rot == 270 { oy } else { ox }
+            let ry = if rot == 90 { ox } else if rot == 180 { src_h - 1 - oy }
+                else if rot == 270 { src_h - 1 - ox } else { oy }
+            let si = ry * bytes_per_row + rx * 4
+            let di = (y * tw + x) * 4
+            out[di] = if bgra_video { raw[si + 2] } else { raw[si] }
+            out[di + 1] = raw[si + 1]
+            out[di + 2] = if bgra_video { raw[si] } else { raw[si + 2] }
+            out[di + 3] = if bgra_video { 255u8 } else { raw[si + 3] }
+        }
+    }
+    frame.digest = std.hash.fnv1a(out)
+    frame
+}
+
+priv fn player_is_still_path(path: str) -> bool {
+    let lower = std.text.lower(path)
+    lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") ||
+        lower.ends_with(".webp") || lower.ends_with(".gif") || lower.ends_with(".bmp") ||
+        lower.ends_with(".heic")
+}
+
+// Never accept a playlist, sequence (image2 patterns), stdin or nested network
+// protocol. Only bounded metadata or a single still frame crosses the pipe.
+priv fn player_tool(program: str, path: str, args: Vec<str>, limit: u64) -> Option<Vec<u8>> needs { std.sys.Process } {
+    if !path.starts_with("/") || path.contains(":") || path.len() > 4096 || limit == 0 {
+        return .None
+    }
+    let cmd = std.sys.command(program)
+    std.sys.timeout(mut cmd, 250_000_000)
+    let input: Vec<str> = [
+        "-v", "error", "-max_alloc", "100663296", "-max_pixels", "$PLAYER_MAX_PIXELS",
+        "-probesize", "4194304", "-analyzeduration", "1000000", "-max_streams", "32",
+        "-protocol_whitelist", "file", "-format_whitelist",
+        "mov,matroska,webm,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,gif",
+        "-threads", "1", "-i", path.clone(),
+    ]
+    if program == "ffmpeg" { std.sys.arg(mut cmd, "-nostdin") }
+    for arg in input { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = try { std.sys.run_bytes(cmd, limit)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.timed_out || out.truncated || out.spawn.is_some() || out.status != (std.sys.Exit.Code { code: 0 }) {
+        return .None
+    }
+    .Some(move out.stdout)
+}
+
+priv fn player_field(node: std.json.DocNode, key: str) -> str {
+    let .Some(v) = node.get(key) else { return "" }
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.as_i64() is .Some(n) { return "$n" }
+    ""
+}
+
+priv fn player_fps(raw: str) -> f64 {
+    let parts = raw.split("/")
+    if parts.len() != 2 { return 0.0 }
+    let num = std.num.parse_f64(parts[0]) ?? 0.0
+    let den = std.num.parse_f64(parts[1]) ?? 0.0
+    if den > 0.0 && num > 0.0 { num / den } else { 0.0 }
+}
+
+/// `path` must be a regular local file supplied by Workspace.checked_path.
+pub fn probe_player_media(path: str) -> Option<PlayerMedia> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-print_format", "json", "-show_entries",
+        "format=duration:stream=codec_type,width,height,duration,r_frame_rate,avg_frame_rate:stream_tags=rotate:stream_side_data=rotation",
+    ]
+    let .Some(bytes) = player_tool("ffprobe", path, args, 65536) else { return .None }
+    let doc = try { std.json.Doc.parse_bytes(bytes)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    let .Some(streams) = root.get("streams") else { return .None }
+    let meta = PlayerMedia { has_video: false, is_still: player_is_still_path(path) }
+    for i in 0..streams.len() {
+        let .Some(stream) = streams.at(i) else { continue }
+        let kind = player_field(stream, "codec_type")
+        if kind == "audio" { meta.has_audio = true }
+        if kind != "video" || meta.has_video { continue }
+        meta.has_video = true
+        if stream.get("width") is .Some(w) { meta.width = w.as_u64() ?? 0 }
+        if stream.get("height") is .Some(h) { meta.height = h.as_u64() ?? 0 }
+        if !player_dimensions_ok(meta.width, meta.height) { return .None }
+        meta.fps = player_fps(player_field(stream, "avg_frame_rate"))
+        if meta.fps <= 0.0 { meta.fps = player_fps(player_field(stream, "r_frame_rate")) }
+        if !meta.fps.is_finite() || meta.fps <= 0.0 || meta.fps > 1000.0 { meta.fps = 30.0 }
+        meta.duration = std.num.parse_f64(player_field(stream, "duration")) ?? 0.0
+        let rotation = 0i64
+        if stream.get("tags") is .Some(tags) {
+            rotation = std.num.parse_i64(player_field(tags, "rotate")) ?? 0
+        }
+        if stream.get("side_data_list") is .Some(side) {
+            for j in 0..side.len() {
+                if side.at(j) is .Some(sd) {
+                    rotation = std.num.parse_i64(player_field(sd, "rotation")) ?? rotation
+                }
+            }
+        }
+        meta.rotation = (((rotation % 360) + 360) % 360).to_u64()
+    }
+    if !meta.has_video { return .None }
+    if root.get("format") is .Some(fmt) {
+        meta.duration = std.num.parse_f64(player_field(fmt, "duration")) ?? meta.duration
+    }
+    if meta.is_still { meta.duration = 0.0 }
+    if !meta.duration.is_finite() || meta.duration < 0.0 || meta.duration > PLAYER_MAX_SECONDS {
+        return .None
+    }
+    let (w, h) = player_scaled_dims(meta.width, meta.height, meta.rotation, PLAYER_MAX_DIM)
+    meta.display_width = w
+    meta.display_height = h
+    .Some(meta)
+}
+
+priv fn player_media_path(ws: cutfac.core.Workspace, id: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if rel.is_empty() || rel.starts_with("/") { return .None }
+    try {
+        let dir = cutfac.core.item_dir(ws, id)?
+        let file = "$dir/$rel"
+        let st = ws.stat(file)?
+        if st.kind != .File || st.len == 0 { return .None }
+        .Some(ws.checked_path(file)?)
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => .None
+        cutfac.core.WorkspaceError.PathEscape { .. } => .None
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => .None
+        cutfac.core.WorkspaceError.Io { .. } => .None
+    }
+}
+
+priv fn player_error(mut s: StudioState, en: str, kr: str) -> bool {
+    s.player.error_banner = tr(s.ko, "Player: $en", "플레이어: $kr")
+    s.status_banner = s.player.error_banner.clone()
+    true
+}
+
+priv fn player_failed(mut s: StudioState, en: str, kr: str) -> bool needs { PlayerNative } {
+    native_release(mut s.player.stage)
+    native_release(mut s.player.sampler)
+    s.playing = false
+    s.player.was_playing = false
+    s.player.ready = false
+    s.player.loaded = false
+    s.player.retry_at = 0.0
+    s.player.fetch_pending = false
+    player_error(mut s, en, kr)
+}
+
+// A freshly replaced preview may not be readable yet, or spawning the tool
+// may exhaust its short time slice on a busy host. Retry on later ticks only,
+// rechecking the workspace path and the media key before every attempt.
+priv fn player_tool_failed(mut s: StudioState, en: str, kr: str) -> bool needs { PlayerNative } {
+    if s.player.retries >= 2 { return player_failed(mut s, en, kr) }
+    s.player.retries += 1
+    s.player.retry_at = PlayerNative.host_time() + 0.2 * s.player.retries.to_f64()
+    true
+}
+
+priv fn upload_player_frame(
+    mut s: StudioState, mut window: ui.Window, frame: PlayerFrame, pts: f64,
+) -> bool needs { ui.WindowHost } {
+    if !player_dimensions_ok(frame.width, frame.height) || frame.rgba.len() != frame.width * frame.height * 4 {
+        return false
+    }
+    let id = window.replace_image(s.player.frame, frame.rgba.view_of(), frame.width, frame.height)
+    if id.is_none() { return false }
+    s.player.frame = id
+    s.player.frame_w = frame.width
+    s.player.frame_h = frame.height
+    s.player.frame_digest = frame.digest
+    s.player.frame_time = pts
+    s.player.frame_serial += 1
+    true
+}
+
+priv fn upload_player_thumb(
+    mut s: StudioState, mut window: ui.Window, frame: PlayerFrame,
+) -> bool needs { ui.WindowHost } {
+    let id = window.upload_image(frame.rgba.view_of(), frame.width, frame.height)
+    if id.is_none() { return false }
+    s.player.thumbs.push(id)
+    s.player.thumb_w = frame.width
+    s.player.thumb_h = frame.height
+    s.player.thumb_digest = frame.digest
+    true
+}
+
+priv fn player_still(
+    ws: cutfac.core.Workspace, mut s: StudioState, mut window: ui.Window,
+) -> bool needs { std.sys.Fs, std.sys.Process, ui.WindowHost, PlayerNative } {
+    let .Some(path) = player_media_path(ws, s.player.item_id, s.player.media_rel) else {
+        return player_failed(mut s, "image unavailable", "이미지를 찾을 수 없습니다")
+    }
+    let (w, h) = player_scaled_dims(s.player.width, s.player.height, 0, PLAYER_FRAME_MAX_DIM)
+    let args: Vec<str> = [
+        "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-vf", "scale=$w:$h",
+        "-pix_fmt", "rgba", "-threads", "1", "-f", "rawvideo", "pipe:1",
+    ]
+    let need = w * h * 4
+    let .Some(bytes) = player_tool("ffmpeg", path, args, need) else {
+        return player_tool_failed(mut s, "could not decode image", "이미지를 디코딩할 수 없습니다")
+    }
+    if bytes.len() != need {
+        return player_failed(mut s, "incomplete image", "이미지 데이터가 부족합니다")
+    }
+    let rgba = std.bytes.Bytes.from_vec(move bytes)
+    let digest = std.hash.fnv1a(rgba.view_of())
+    let frame = PlayerFrame { width: w, height: h, rgba, digest }
+    if !upload_player_frame(mut s, mut window, frame, 0.0) {
+        return player_failed(mut s, "could not upload image", "이미지를 GPU에 올릴 수 없습니다")
+    }
+    let thumb = player_resize(frame.rgba.view_of(), w, h, w * 4, 0, PLAYER_THUMB_MAX_DIM, false)
+    if !upload_player_thumb(mut s, mut window, thumb) {
+        return player_error(mut s, "could not upload thumbnail", "썸네일을 GPU에 올릴 수 없습니다")
+    }
+    true
+}
+
+// Sample a fixed number of paused seeks on a separate clock instead of
+// decoding an entire movie in a synchronous ffmpeg invocation. The sampler
+// never plays, and is closed on completion, timeout, replacement or tab exit.
+priv fn player_thumbs(
+    ws: cutfac.core.Workspace, mut s: StudioState, mut window: ui.Window,
+) -> bool needs { std.sys.Fs, ui.WindowHost, PlayerNative } {
+    let index = s.player.thumbs.len()
+    if index >= PLAYER_THUMB_COUNT || !s.player.error_banner.is_empty() { return false }
+    if s.player.sampler.player.raw == 0 {
+        let .Some(path) = player_media_path(ws, s.player.item_id, s.player.media_rel) else {
+            return player_error(mut s, "thumbnail source unavailable", "썸네일 원본을 찾을 수 없습니다")
+        }
+        if !native_open(mut s.player.sampler, path) {
+            return player_error(mut s, "could not open thumbnail source", "썸네일 원본을 열 수 없습니다")
+        }
+        return false
+    }
+    let status = native_status(s.player.sampler)
+    if status == 2 || PlayerNative.host_time() > s.player.sampler.deadline {
+        native_release(mut s.player.sampler)
+        return player_error(mut s, "could not load thumbnails", "썸네일을 불러올 수 없습니다")
+    }
+    if status != 1 { return false }
+    let target = s.player.meta.duration * (index.to_f64() + 0.5) / PLAYER_THUMB_COUNT.to_f64()
+    if !s.player.sampler.issued {
+        native_seek(mut s.player.sampler, target)
+        return false
+    }
+    match native_grab_frame(s.player.sampler, mut s.player.raw_buf, s.player.meta, target, false, PLAYER_THUMB_MAX_DIM) {
+        .Waiting => false
+        .BadBuffer => {
+            native_release(mut s.player.sampler)
+            player_error(mut s, "invalid thumbnail buffer", "썸네일 버퍼가 잘못되었습니다")
+        }
+        .Frame(frame, _) => {
+            if !upload_player_thumb(mut s, mut window, frame) {
+                native_release(mut s.player.sampler)
+                return player_error(mut s, "could not upload thumbnail", "썸네일을 GPU에 올릴 수 없습니다")
+            }
+            s.player.sampler.issued = false
+            if s.player.thumbs.len() >= PLAYER_THUMB_COUNT { native_release(mut s.player.sampler) }
+            true
+        }
+    }
+}
+
+pub fn close_player(mut s: StudioState, mut window: ui.Window)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    let pool = PlayerNative.pool_push()
+    defer PlayerNative.pool_pop(pool)
+    native_release(mut s.player.stage)
+    native_release(mut s.player.sampler)
+    if !s.player.frame.is_none() { window.release_image(s.player.frame) }
+    for id in s.player.thumbs { window.release_image(id) }
+    if !s.player.error_banner.is_empty() && s.status_banner == s.player.error_banner {
+        s.status_banner = ""
+    }
+    s.player = PlayerState {}
+    s.playing = false
+}
+
+priv fn load_player_media(ws: cutfac.core.Workspace, mut s: StudioState) -> bool
+    needs { std.sys.Fs, std.sys.Process, PlayerNative } {
+    let rel = s.media.clone()
+    let .Some(path) = player_media_path(ws, s.player.item_id, rel) else {
+        return player_failed(mut s, "media path is blocked or invalid", "미디어 경로가 안전하지 않습니다")
+    }
+    let .Some(meta) = probe_player_media(path) else {
+        return player_tool_failed(mut s, "could not read media ($rel)", "미디어를 읽을 수 없습니다 ($rel)")
+    }
+    s.player.retries = 0
+    s.player.meta = meta
+    s.player.loaded = true
+    s.player.width = meta.display_width
+    s.player.height = meta.display_height
+    s.duration = meta.duration
+    if meta.is_still {
+        s.playing = false
+        s.playhead = 0.0
+    } else if !native_open(mut s.player.stage, path) {
+        return player_failed(mut s, "could not open video ($rel)", "영상을 열 수 없습니다 ($rel)")
+    }
+    true
+}
+
+priv fn clamp_player_time(t: f64, duration: f64) -> f64 {
+    if !t.is_finite() || t < 0.0 { 0.0 } else if t > duration { duration } else { t }
+}
+
+priv fn player_begin_seek(mut s: StudioState, target: f64) needs { PlayerNative } {
+    let dur = s.player.meta.duration
+    s.playhead = clamp_player_time(target, dur)
+    // The UI can rest on the end boundary; no sample begins at that boundary.
+    let sample = if s.playhead >= dur { clamp_player_time(dur - 0.001, dur) } else { s.playhead }
+    native_seek(mut s.player.stage, sample)
+    s.player.was_playing = false
+    s.player.last_seek = s.seek_serial
+    s.player.seek_target = sample
+    s.player.fetch_pending = true
+}
+
+priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { ui.WindowHost, PlayerNative } {
+    let status = native_status(s.player.stage)
+    let now = PlayerNative.host_time()
+    if status == 2 {
+        return player_failed(mut s, "video playback failed", "영상을 재생할 수 없습니다")
+    }
+    if status != 1 {
+        if now > s.player.stage.deadline {
+            return player_failed(mut s, "video loading timed out", "영상 로딩 시간이 초과되었습니다")
+        }
+        return false
+    }
+    if !s.player.ready {
+        // The native duration includes the actual edit list and controls EOF.
+        let duration = cm_seconds(PlayerNative.duration(s.player.stage.item))
+        if duration > 0.0 && duration <= PLAYER_MAX_SECONDS { s.player.meta.duration = duration }
+        if s.player.meta.duration <= 0.0 || duration > PLAYER_MAX_SECONDS {
+            return player_failed(mut s, "invalid video duration", "영상 길이가 잘못되었습니다")
+        }
+        s.duration = s.player.meta.duration
+    }
+    let dur = s.player.meta.duration
+    let start = clamp_player_time(s.range_start, dur)
+    let end = clamp_player_time(s.range_end, dur)
+    let looping = s.range_start >= 0.0 && end > start
+    let explicit_seek = !s.player.ready || s.seek_serial != s.player.last_seek
+    let starting = s.playing && !s.player.was_playing
+    let outside = looping && (s.playhead < start || s.playhead >= end)
+    if explicit_seek || (starting && (outside || s.playhead >= dur)) {
+        s.player.ready = true
+        let requested = if s.playing && outside { start }
+            else if s.playing && s.playhead >= dur { 0.0 } else { s.playhead }
+        player_begin_seek(mut s, requested)
+        return true
+    }
+    if s.player.fetch_pending {
+        if now > s.player.stage.deadline {
+            return player_failed(mut s, "video seek timed out", "영상 탐색 시간이 초과되었습니다")
+        }
+        match native_grab_frame(s.player.stage, mut s.player.raw_buf, s.player.meta, s.player.seek_target, false, PLAYER_FRAME_MAX_DIM) {
+            .Waiting => return false
+            .BadBuffer => return player_failed(mut s, "invalid video buffer", "영상 버퍼가 잘못되었습니다")
+            .Frame(frame, pts) => {
+                if !upload_player_frame(mut s, mut window, frame, pts) {
+                    return player_failed(mut s, "could not upload video frame", "영상 프레임을 GPU에 올릴 수 없습니다")
+                }
+                s.player.fetch_pending = false
+                if !s.playing { return true }
+            }
+        }
+    }
+    let player = s.player.stage.player
+    if !s.playing {
+        if !s.player.was_playing { return false }
+        PlayerNative.player_pause(player)
+        let current = native_current_seconds(s)
+        let paused = if current >= 0.0 { current } else { s.playhead }
+        player_begin_seek(mut s, paused)
+        return true
+    }
+    if !s.player.was_playing {
+        PlayerNative.player_play(player)
+        s.player.was_playing = true
+        s.player.stage.deadline = now + 3.0
+        return true
+    }
+    let current = native_current_seconds(s)
+    let stopped = PlayerNative.player_rate(player) == 0.0
+    let eof = current >= dur || (stopped && current >= dur - 0.005)
+    if looping && (current >= end || eof) {
+        player_begin_seek(mut s, start)
+        return true
+    }
+    if eof {
+        s.playing = false
+        player_begin_seek(mut s, dur)
+        return true
+    }
+    // A failed/interrupted player must not leave the Play button latched.
+    if now > s.player.stage.deadline {
+        return player_failed(mut s, "video playback stalled", "영상 재생이 멈췄습니다")
+    }
+    if stopped || current < 0.0 { return false }
+    let moved = current != s.playhead
+    if moved {
+        s.playhead = current
+        s.player.stage.deadline = now + 3.0
+    }
+    match native_grab_frame(s.player.stage, mut s.player.raw_buf, s.player.meta, current, true, PLAYER_FRAME_MAX_DIM) {
+        .Waiting => moved
+        .BadBuffer => player_failed(mut s, "invalid video buffer", "영상 버퍼가 잘못되었습니다")
+        .Frame(frame, pts) => {
+            if !upload_player_frame(mut s, mut window, frame, pts) {
+                return player_failed(mut s, "could not upload video frame", "영상 프레임을 GPU에 올릴 수 없습니다")
+            }
+            true
+        }
+    }
+}
+
+pub fn pump_player(ws: cutfac.core.Workspace, mut s: StudioState, mut window: ui.Window) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    if !(s.active_tab is .Editor || s.active_tab is .Timeline) {
+        if s.player.item_id.is_empty() && !s.playing { return false }
+        close_player(mut s, mut window)
+        return true
+    }
+    let pool = PlayerNative.pool_push()
+    defer PlayerNative.pool_pop(pool)
+    let id = s.selected_id()
+    if id != s.player.item_id || s.media != s.player.media_rel || s.media_serial != s.player.media_serial {
+        // TogglePlay may have just rendered a same-item preview. Teardown stops
+        // the old AVPlayer but must not consume the user's new play request.
+        let play = s.playing && (s.player.item_id.is_empty() || id == s.player.item_id)
+        close_player(mut s, mut window)
+        s.player.item_id = id.clone()
+        s.player.media_rel = s.media.clone()
+        s.player.media_serial = s.media_serial
+        if id.is_empty() || s.media.is_empty() { return true }
+        s.playing = play
+        s.duration = 0.0
+        return load_player_media(ws, mut s)
+    }
+    if s.player.retry_at > 0.0 {
+        if PlayerNative.host_time() < s.player.retry_at { return false }
+        s.player.retry_at = 0.0
+        if !s.player.loaded { return load_player_media(ws, mut s) }
+    }
+    if !s.player.loaded || s.player.meta.is_still {
+        let changed = s.playing
+        s.playing = false
+        if s.player.loaded && s.player.frame.is_none() {
+            return player_still(ws, mut s, mut window)
+        }
+        return changed
+    }
+    let changed = player_video(mut s, mut window)
+    if !s.player.loaded || s.player.fetch_pending || s.player.frame.is_none() { return changed }
+    let sampled = player_thumbs(ws, mut s, mut window)
+    changed || sampled
+}

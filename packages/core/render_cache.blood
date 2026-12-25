@@ -1,0 +1,235 @@
+namespace cutfac.core
+
+// One flat, workspace-bounded cache. The key includes the item identity; the
+// second hash seals the exact encoded bytes. No mutable manifest, hard link
+// to a master or user-supplied name is ever passed to the concat demuxer.
+priv const RE_CACHE_DIR: str = ".cutfac/segments/blood-v1"
+priv const RE_CACHE_LIMIT: u64 = 128 * 1024 * 1024
+priv const RE_CACHE_PART_LIMIT: u64 = 64 * 1024 * 1024
+priv const RE_CACHE_ENTRIES: u64 = 512
+
+priv struct ReCacheFile {
+    name: str
+    size: u64
+    modified: i64
+}
+
+priv struct ReCachePending {
+    key: str
+    rel: str
+    size: u64
+}
+
+priv struct ReCache {
+    engine: str
+    files: Vec<ReCacheFile>
+    pending: Vec<ReCachePending> = []
+    pending_size: u64 = 0
+    fonts: Option<str> = .None
+    magick: Option<str> = .None
+}
+
+priv fn re_cache_owned(name: str) -> bool {
+    name.len() == 133 && name.byte(64) == 45 &&
+        (name.ends_with(".mp4") || name.ends_with(".m4a")) &&
+        film_hist_digest_hex64_ok(name[0..64]) && film_hist_digest_hex64_ok(name[65..129])
+}
+
+priv fn re_cache_files(ws: Workspace) -> Vec<ReCacheFile> needs { std.sys.Fs } fails { WorkspaceError } {
+    let files: Vec<ReCacheFile> = []
+    let entries = ws.list_dir(RE_CACHE_DIR)?
+    for entry in entries {
+        if entry.kind != .File || !re_cache_owned(entry.name) { continue }
+        let stat = try ws.stat("$RE_CACHE_DIR/${entry.name}")
+        if stat is .Ok(st) && st.kind == .File {
+            files.push(ReCacheFile { name: entry.name.clone(), size: st.len, modified: st.modified.ns })
+        }
+    }
+    files
+}
+
+// Write only complete, validated products. The lock serializes eviction and
+// admission, not encoding; concurrent readers have already copied their bytes.
+priv fn re_cache_commit(ws: Workspace, cache: ReCache) needs { std.sys.Fs } fails { WorkspaceError } {
+    if cache.pending.is_empty() { return }
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    ws.mkdir(RE_CACHE_DIR)?
+    let existing = re_cache_files(ws)?
+    existing.sort_by(|a: ReCacheFile, b: ReCacheFile| -> std.Ordering {
+        if a.modified > b.modified { .Less }
+        else if a.modified < b.modified { .Greater }
+        else { std.text.cmp(a.name, b.name) }
+    })
+    let remaining = RE_CACHE_LIMIT - cache.pending_size
+    let slots = RE_CACHE_ENTRIES - cache.pending.len()
+    for entry in existing {
+        let replaced = false
+        for part in cache.pending {
+            if entry.name.starts_with(part.key) {
+                replaced = true
+                break
+            }
+        }
+        if replaced || entry.size > remaining || slots == 0 {
+            ws.remove_file("$RE_CACHE_DIR/${entry.name}")?
+        } else {
+            remaining -= entry.size
+            slots -= 1
+        }
+    }
+    for part in cache.pending {
+        let bytes = ws.read_bytes(part.rel)?
+        if bytes.len() != part.size {
+            fail WorkspaceError.Io { message: "Rendered segment changed before cache admission" }
+        }
+        let digest = film_rev_sha256_vec(bytes)
+        let ext = fp_ext_lower(part.rel)
+        ws.write_bytes("$RE_CACHE_DIR/${part.key}-$digest.$ext", bytes)?
+    }
+}
+
+priv fn re_cache_admit(ws: Workspace, mut cache: ReCache, key: str, rel: str)
+    needs { std.sys.Fs } fails { WorkspaceError } {
+    let st = ws.stat(rel)?
+    if st.len == 0 || st.len > RE_CACHE_PART_LIMIT || st.len > RE_CACHE_LIMIT - cache.pending_size ||
+        cache.pending.len() >= RE_CACHE_ENTRIES {
+        return
+    }
+    for part in cache.pending {
+        if part.key == key { return }
+    }
+    cache.pending.push(ReCachePending { key: key.clone(), rel: rel.clone(), size: st.len })
+    cache.pending_size += st.len
+}
+
+priv fn Workspace.re_cache_bytes(ws: Workspace, file: ReCacheFile) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if file.size == 0 || file.size > RE_CACHE_PART_LIMIT { return .None }
+    let path = try ws.checked_path("$RE_CACHE_DIR/${file.name}")
+    let .Ok(full) = path else { return .None }
+    let read = try std.sys.Fs.read_regular_bounded_nofollow(full, file.size)
+    let .Ok(bytes) = move read else { return .None }
+    if bytes.len() != file.size || film_rev_sha256_slice(bytes.view_of()) != file.name[65..129] {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn re_verify_part(path: str, key: str, info: ReFilmInfo, frames: u64)
+    needs { std.sys.Process } fails { MediaError } {
+    let probe = probe_media(path)?
+    if probe.stream_count != 1 || probe.comment != "Cutfac segment $key" {
+        fail MediaError.ParseFailed { message: "Wrong segment identity or stream count" }
+    }
+    if frames == 0 {
+        re_verify_sound(sample_at_rate(info.num, info.den, info.total), probe)?
+    } else {
+        re_verify_picture(info, frames, probe)?
+    }
+}
+
+priv fn re_cache_hit(ws: Workspace, cache: ReCache, key: str, rel: str, info: ReFilmInfo, frames: u64)
+    -> bool needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let suffix = if frames == 0 { ".m4a" } else { ".mp4" }
+    for file in cache.files {
+        if !file.name.starts_with(key) || !file.name.ends_with(suffix) { continue }
+        let .Some(bytes) = ws.re_cache_bytes(file) else { continue }
+        // Never probe or mux the mutable cache path, even after a successful hash.
+        ws.write_bytes(rel, bytes)?
+        let path = ws.checked_path(rel)?
+        let valid = try {
+            re_verify_part(path, key, info, frames)?
+            true
+        } catch {
+            MediaError.ParseFailed { .. } | MediaError.CommandFailed { .. } => false
+            err => fail err
+        }
+        if valid { return true }
+        ws.remove_file(rel)?
+    }
+    false
+}
+
+priv fn re_cache_open(ws: Workspace, item_id: str)
+    -> ReCache needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let build = run_tool("ffmpeg", ["-version"])?
+    let scope = std.json.encode(item_id)
+    // Bump the graph compiler revision when a change can alter rendered pixels
+    // or samples without changing the film, dependencies, or generated graph.
+    let engine = film_rev_sha256_text("Blood-0.0.22:render-graph-1:$scope:${build.stdout}")
+    ReCache { engine, files: re_cache_files(ws)? }
+}
+
+priv fn re_cache_picture_key(
+    mut cache: ReCache, scene: view std.json.Value, info: ReFilmInfo, assets: Vec<FilmAsset>,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let visual = fm_remove(fm_remove(scene.to_owned(), "audio"), "clipAudio")
+    if fm_get(visual, "video") is .Some(track) {
+        visual = fm_set(visual, "video", fm_remove(track, "volume"))
+    }
+    let payload = "${cache.engine}:picture-v1:lut=$HDR_LUT_VERSION:${info.width}x${info.height}:${info.num}/${info.den}\n"
+    payload.push(std.json.Value.encode(visual))
+    let has_text = false
+    let has_image = false
+    if visual.get_view("layers") is .Some(layers) {
+        for i in 0u64..layers.len() {
+            if layers.at_view(i) is .Some(layer) {
+                let kind = fm_get_str(layer, "kind") ?? ""
+                if kind == "text" { has_text = true }
+                if kind == "image" { has_image = true }
+            }
+        }
+    }
+    if has_image || has_text {
+        if cache.magick.is_none() {
+            let version = run_tool("magick", ["-version"])?
+            cache.magick = .Some(film_rev_sha256_text(version.stdout))
+        }
+        if cache.magick is .Some(version) { payload.push("\nmagick:$version") }
+    }
+    if has_text {
+        if cache.fonts.is_none() { cache.fonts = .Some(layer_text_fingerprint()?) }
+        if cache.fonts is .Some(fonts) { payload.push("\nfonts:$fonts") }
+    }
+    let picture = std.json.object()
+    picture.push("scenes", fm_list([visual]))
+    let sources = film_sources(picture.finish())
+    for src in sources {
+        let .Some(digest) = film_rev_asset_digest(assets, src) else {
+            fail WorkspaceError.InvalidConfig { message: "Unpinned picture source: $src" }
+        }
+        payload.push("\n$digest")
+    }
+    film_rev_sha256_text(payload)
+}
+
+// The actual audio graph is the cue plan: it already omits muted/silent
+// sources and includes gain, tempo, channel layout, sample trims and delays.
+// Replace only -i arguments with their content identity, never the random
+// scratch path; there are no visual inputs or labels in this graph.
+priv fn re_cache_audio_key(
+    ws: Workspace, dir: str, engine: str, graph: RenderGraph, assets: Vec<FilmAsset>,
+) -> str fails { WorkspaceError } {
+    let args: Vec<str> = []
+    let input = false
+    for arg in graph.args {
+        if input {
+            let digest = ""
+            for asset in assets {
+                if arg == ws.resolve("$dir/${asset.src}")? {
+                    digest = asset.digest.clone()
+                    break
+                }
+            }
+            if !film_hist_digest_hex64_ok(digest) {
+                fail WorkspaceError.InvalidConfig { message: "Unpinned audio input" }
+            }
+            args.push(move digest)
+            input = false
+        } else {
+            input = arg == "-i"
+            args.push(arg.clone())
+        }
+    }
+    film_rev_sha256_text("$engine:audio-48k-v1:${std.json.encode(args)}:${std.json.encode(graph.filters)}")
+}

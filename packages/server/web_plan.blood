@@ -1,0 +1,207 @@
+namespace cutfac.server
+
+// Plan and film tabs: public entry points, navigation, form errors and shared styles.
+
+// Web entry: plan and film fragments for /item?tab=plan|film.
+pub fn web_plan_view(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> str needs { std.sys.Fs } {
+    let id = web_get(p, "id")
+    if id.is_empty() {
+        return "<p class=\"muted\">${web_h(web_t(ko, "Missing item id.", "항목 ID가 없습니다."))}</p>"
+    }
+    let tab_raw = web_get(p, "tab").trim()
+    if tab_raw == "film" {
+        return wp_film_tab(ws, id, p, ko)
+    }
+    wp_plan_tab(ws, id, ko)
+}
+
+// Web entry: POST actions plan | compose | produce | render.
+pub fn web_plan_post(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WebAdmission } {
+    let action = web_get(p, "action").trim().clone()
+    let id = web_get(p, "id")
+    if wp_item_gate(ws, id, ko) is .Some(err) {
+        return err
+    }
+    if !wp_lang_ok(p) {
+        return web_error(ko, 400, "Unsupported language selection.", "지원하지 않는 언어 설정입니다.")
+    }
+    match action {
+        "plan" => wp_post_plan(ws, p, ko)
+        "compose" => wp_post_compose(ws, p, ko)
+        "render" => wp_post_render(ws, p, ko)
+        "produce" => wp_post_produce(ws, p, ko)
+        _ => web_error(ko, 400, "This action is not supported by the plan view.", "기획 화면에서 지원하지 않는 작업입니다.")
+    }
+}
+
+priv struct WpCall {
+    pub status: u16
+    pub body: str
+}
+
+priv fn wp_item_gate(ws: cutfac.core.Workspace, id: str, ko: bool) -> Option<HttpReply> needs { std.sys.Fs } {
+    if id.is_empty() {
+        return .Some(web_error(ko, 400, "Missing item id.", "항목 ID가 없습니다."))
+    }
+    if wp_item_dir(ws, id).is_empty() {
+        return .Some(web_error(ko, 400, "Invalid item id.", "잘못된 항목 ID입니다."))
+    }
+    let _doc = try {
+        cutfac.core.get_item(ws, id)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.Io { .. } =>
+            return .Some(web_error(ko, 404, "Video not found.", "영상을 찾을 수 없습니다.")),
+        cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } =>
+            return .Some(web_error(ko, 400, "Invalid item id.", "잘못된 항목 ID입니다.")),
+    }
+    .None
+}
+
+priv fn wp_item_dir(ws: cutfac.core.Workspace, id: str) -> str {
+    cutfac.core.item_dir(ws, id) ?? ""
+}
+
+priv fn wp_tab_url(id: str, tab: str, ko: bool) -> str {
+    wp_append_query(web_url("/item", id, ko), "tab", tab)
+}
+
+priv fn wp_chat_url(id: str, ko: bool) -> str {
+    wp_tab_url(id, "chat", ko)
+}
+
+priv fn wp_append_query(base: str, key: str, value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(base.len() + key.len() + value.len() * 3 + 2)
+    out.push_str(base)
+    out.push_str("&")
+    out.push_str(key)
+    out.push_str("=")
+    out.push_str(web_u(value))
+    out.to_str() ?? base.clone()
+}
+
+priv fn wp_tab_value(p: Vec<(str, str)>, fallback: str) -> Option<str> {
+    let raw = web_get(p, "tab").trim()
+    if raw.is_empty() {
+        return .Some(fallback.clone())
+    }
+    if raw == "plan" || raw == "film" {
+        return .Some(raw.clone())
+    }
+    .None
+}
+
+// Every changing form carries the exact revision shown in the corresponding tab.
+// Range edits supply their operation on the clicked submit button instead.
+priv fn wp_open_form(
+    mut out: std.bytes.Bytes,
+    css: str,
+    action: str,
+    op: str,
+    ko: bool,
+    id: str,
+    revision: str,
+) {
+    if css.is_empty() {
+        out.push_str(web_form(action, id, ko))
+    } else {
+        out.push_str("<form method=\"post\" action=\"/action\" class=\"${web_h(css)}\">")
+        out.push_str(web_hidden("action", action))
+        out.push_str(web_hidden("id", id))
+        out.push_str(web_hidden("lang", web_t(ko, "en", "ko")))
+    }
+    out.push_str(web_hidden("tab", if action == "plan" { "plan" } else { "film" }))
+    if !op.is_empty() { out.push_str(web_hidden("op", op)) }
+    out.push_str(web_hidden("revision", revision))
+}
+
+priv fn wp_stale_plan_error(ko: bool) -> HttpReply {
+    web_error(
+        ko,
+        409,
+        "The plan changed since this page was opened, so nothing was saved. Reload the plan and try again.",
+        "기획이 바뀌어 저장하지 않았습니다. 기획을 다시 불러온 뒤 시도하세요.",
+    )
+}
+
+priv fn wp_stale_film_error(ko: bool) -> HttpReply {
+    web_error(
+        ko,
+        409,
+        "The film changed since this page was opened, so nothing was saved. Reload the film and try again.",
+        "필름이 바뀌어 저장하지 않았습니다. 필름을 다시 불러온 뒤 시도하세요.",
+    )
+}
+
+priv fn wp_plan_error(ko: bool, status: u16) -> HttpReply {
+    if status == 404 {
+        return web_error(ko, 404, "Video not found.", "영상을 찾을 수 없습니다.")
+    }
+    if status == 409 {
+        return wp_stale_plan_error(ko)
+    }
+    if status == 500 {
+        return web_error(ko, 500, "Could not save the plan. Check the workspace and try again.", "기획을 저장하지 못했습니다. 워크스페이스를 확인한 뒤 다시 시도하세요.")
+    }
+    web_error(ko, 400, "The plan change was not accepted. Reload the plan and try again.", "기획 변경을 적용하지 못했습니다. 기획을 다시 불러온 뒤 시도하세요.")
+}
+
+priv fn wp_film_error(ko: bool, status: u16) -> HttpReply {
+    if status == 404 {
+        return web_error(ko, 404, "Video not found.", "영상을 찾을 수 없습니다.")
+    }
+    if status == 409 {
+        return wp_stale_film_error(ko)
+    }
+    if status == 500 {
+        return web_error(ko, 500, "The film could not be saved. Check the workspace and try again.", "필름을 저장하지 못했습니다. 워크스페이스를 확인한 뒤 다시 시도하세요.")
+    }
+    web_error(ko, 400, "That film edit was not accepted. Check the shots and range, then try again.", "필름 편집을 적용하지 못했습니다. 컷과 구간을 확인한 뒤 다시 시도하세요.")
+}
+
+priv fn wp_unexpected_field(ko: bool) -> HttpReply {
+    web_error(ko, 400, "Unexpected form field. Reload the page and try again.", "알 수 없는 양식 필드입니다. 페이지를 새로고침한 뒤 다시 시도하세요.")
+}
+
+priv fn wp_missing_revision(ko: bool) -> HttpReply {
+    web_error(ko, 400, "The form is missing its revision. Reload the page and try again.", "양식에 버전 정보가 없습니다. 페이지를 새로고침한 뒤 다시 시도하세요.")
+}
+
+priv fn wp_style() -> str {
+    let out = std.bytes.Bytes.with_capacity(5200)
+    out.push_str("<style>")
+    out.push_str(".wp-sec{display:grid;gap:10px;min-width:0}.wp-sec>h2,.wp-sec>h3{margin:0}.wp-sub{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}")
+    out.push_str(".wp-canvas-wrap{overflow:auto;border:1px solid var(--line-soft);border-radius:var(--r);background-color:#151515;background-image:radial-gradient(#262626 1px,transparent 1px);background-size:18px 18px;max-height:72vh}")
+    out.push_str(".wp-canvas{position:relative;margin:0 auto}")
+    out.push_str(".wp-node{position:absolute;display:flex;flex-direction:column;gap:4px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:#202020;overflow:hidden;color:var(--text);font-size:12px;line-height:1.35}")
+    out.push_str(".wp-node[data-kind=\"note\"]{background:#2a2517;border-color:var(--gold-line)}")
+    out.push_str(".wp-node[data-kind=\"row\"]{background:#1c2028;border-color:#3b4760;gap:6px}")
+    out.push_str(".wp-node[data-kind=\"cut\"]{background:#1f241f;border-color:#3a4a3a}")
+    out.push_str(".wp-node[data-kind=\"reference\"]{background:#1d1d26;border-color:#3a3a55}")
+    out.push_str(".wp-node-id{overflow:hidden;color:var(--faint);font-family:var(--mono);font-size:10px;text-overflow:ellipsis;white-space:nowrap}")
+    out.push_str(".wp-node-text{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}")
+    out.push_str(".wp-node strong{font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}")
+    out.push_str(".wp-rowcuts{display:flex;gap:4px;overflow:hidden}")
+    out.push_str(".wp-rowcut{flex:none;max-width:120px;overflow:hidden;padding:2px 6px;border:1px solid var(--line);border-radius:6px;background:#262626;color:#d8d5ce;font-size:10.5px;text-overflow:ellipsis;white-space:nowrap}")
+    out.push_str(".wp-shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:10px;margin:0;padding:0;list-style:none}")
+    out.push_str(".wp-shot{display:grid;gap:5px;align-content:start;min-width:0;padding:10px 12px;border:1px solid var(--line-soft);border-radius:10px;background:#1c1c1c}")
+    out.push_str(".wp-shot-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}")
+    out.push_str(".wp-shot-line{margin:0;font-weight:600;overflow-wrap:anywhere;white-space:pre-wrap}.wp-shot-meta{margin:0;color:var(--muted);font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap}")
+    out.push_str(".wp-track{display:flex;gap:5px;min-height:82px;padding:7px;border:1px solid var(--line-soft);border-radius:10px;background:#141414;overflow-x:auto}")
+    out.push_str(".wp-seg{flex:1 1 0;min-width:104px;display:flex;flex-direction:column;justify-content:space-between;gap:4px;padding:8px 9px;border:1px solid var(--line);border-left:5px solid var(--gold);border-radius:8px;background:#232323}")
+    out.push_str(".wp-seg-id{font-size:12px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wp-seg-meta{color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}")
+    out.push_str(".wp-edit-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px;align-items:start}")
+    out.push_str(".wp-edit-card{display:grid;gap:8px;align-content:start;min-width:0;padding:12px 14px;border:1px solid var(--line-soft);border-radius:10px;background:#1c1c1c}")
+    out.push_str(".wp-edit-card h3{margin:0;font-size:13.5px}.wp-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end}")
+    out.push_str(".wp-inline{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}")
+    out.push_str(".wp-checklist{display:grid;gap:6px;margin:0;padding:0;list-style:none;min-width:0}")
+    out.push_str(".wp-checklist li{margin:0;min-width:0}.wp-checklist label{display:flex;align-items:flex-start;gap:8px;margin:0;color:var(--text);font-size:13px;font-weight:500;cursor:pointer;overflow-wrap:anywhere}")
+    out.push_str(".wp-checklist input[type=\"checkbox\"]{margin-top:3px}.wp-check-text{display:grid;gap:1px;min-width:0}.wp-check-text small{color:var(--muted)}")
+    out.push_str(".wp-notice{margin:0;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:#1c1c1c;color:var(--text);font-size:12.5px;overflow-wrap:anywhere}")
+    out.push_str(".wp-notice.ok{border-color:rgba(127,219,143,.35);background:var(--ok-soft);color:var(--ok)}.wp-notice.warn{border-color:rgba(245,197,51,.38);background:var(--gold-soft);color:var(--gold-bright)}.wp-notice.danger{border-color:rgba(255,117,104,.38);background:var(--danger-soft);color:#ff9d94}")
+    out.push_str(".wp-preview-list{display:grid;gap:4px;margin:0;padding-left:18px}.wp-preview-list li{margin:0;overflow-wrap:anywhere}")
+    out.push_str(".wp-version-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}.wp-version-head h3{margin:0}.wp-nowrap{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}")
+    out.push_str(".wp-danger{border-color:rgba(255,117,104,.38)}")
+    out.push_str("@media (max-width:640px){.wp-shots{grid-template-columns:minmax(0,1fr)}.wp-edit-grid{grid-template-columns:minmax(0,1fr)}.wp-canvas-wrap{max-height:60vh}}")
+    out.push_str("</style>")
+    out.to_str() ?? ""
+}

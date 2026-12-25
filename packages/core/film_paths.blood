@@ -1,0 +1,255 @@
+namespace cutfac.core
+
+// Strict, local-only item file paths, item ids and output names shared by the film model.
+
+pub const FILM_PATH_MAX_BYTES: u64 = 512
+pub const FILM_SEGMENT_MAX_BYTES: u64 = 255
+pub const FILM_ITEM_MAX_BYTES: u64 = 4096
+pub const FILM_ITEM_SEGMENT_MAX_BYTES: u64 = 255
+
+pub fn fp_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn fp_is_letter_or_digit(c: u32) -> bool {
+    std.text.is_alphanumeric(std.text.Char(c))
+}
+
+priv fn fp_is_control(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F)
+}
+
+priv fn fp_is_space(c: u32) -> bool {
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D ||
+    c == 0x85 || c == 0xA0 || c == 0x1680 ||
+    (c >= 0x2000 && c <= 0x200A) ||
+    c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn fp_first_char(s: str) -> u32 {
+    for c in s.chars() {
+        return c
+    }
+    0
+}
+
+priv fn fp_last_char(s: str) -> u32 {
+    let last: u32 = 0
+    for c in s.chars() {
+        let cu: u32 = c
+        last = cu
+    }
+    last
+}
+
+/// True only for a plain item-relative path that stays inside the item directory.
+/// Rejects absolute paths, hidden segments, dot segments, traversal, backslashes, URI
+/// markers/escapes, control characters, empty segments and overlong names.
+pub fn film_path_ok(path: str) -> bool {
+    if path.is_empty() || path.len() > FILM_PATH_MAX_BYTES {
+        return false
+    }
+    let first = path.byte(0)
+    if first == 47 || first == 126 {
+        return false
+    }
+    if path.contains("\\") || path.contains(":") || path.contains("%") ||
+        path.contains("?") || path.contains("#") || path.contains("<") ||
+        path.contains(">") || path.contains("\"") || path.contains("|") || path.contains("*") {
+        return false
+    }
+    for c in path.chars() {
+        if fp_is_control(c) || c == 0x2028 || c == 0x2029 || c == 0x202A || c == 0x202B ||
+            c == 0x202C || c == 0x202D || c == 0x202E || c == 0x2066 || c == 0x2067 ||
+            c == 0x2068 || c == 0x2069 {
+            return false
+        }
+    }
+    let parts = path.split("/")
+    if parts.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with(".") {
+            return false
+        }
+        if seg.len() > FILM_SEGMENT_MAX_BYTES {
+            return false
+        }
+        if fp_is_space(fp_first_char(seg)) || fp_is_space(fp_last_char(seg)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// True for a safe item id: a `/`-separated relative path under the items folder.
+/// Allows Unicode, spaces and folder groups (`hooks/first-try`); rejects empty, absolute,
+/// hidden/dot, traversal, control, URI/escape and backslash forms.
+pub fn film_item_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > FILM_ITEM_MAX_BYTES {
+        return false
+    }
+    let first = id.byte(0)
+    if first == 47 || first == 126 {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        if b == 0 || b == 92 || b < 32 || b == 127 ||
+            b == 58 || b == 60 || b == 62 || b == 34 || b == 124 || b == 63 ||
+            b == 42 || b == 37 || b == 35 {
+            return false
+        }
+        i += 1
+    }
+    for c in id.chars() {
+        if fp_is_control(c) || c == 0x2028 || c == 0x2029 || c == 0x202A || c == 0x202B ||
+            c == 0x202C || c == 0x202D || c == 0x202E || c == 0x2066 || c == 0x2067 ||
+            c == 0x2068 || c == 0x2069 {
+            return false
+        }
+    }
+    let parts = id.split("/")
+    if parts.is_empty() {
+        return false
+    }
+    let j: u64 = 0
+    while j < parts.len() {
+        let seg = parts[j]
+        if seg.is_empty() || seg.starts_with(".") {
+            return false
+        }
+        if seg.len() > FILM_ITEM_SEGMENT_MAX_BYTES {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+/// True for a plain MP4 output filename in the item folder (no path syntax).
+pub fn film_output_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > FILM_SEGMENT_MAX_BYTES {
+        return false
+    }
+    let first = name.byte(0)
+    if first == 46 || first == 47 || first == 92 || first == 58 || first == 126 {
+        return false
+    }
+    if name.contains("/") || name.contains("\\") || name.contains(":") ||
+        name.contains("%") || name.contains("?") || name.contains("#") ||
+        name.contains("<") || name.contains(">") || name.contains("\"") ||
+        name.contains("|") || name.contains("*") {
+        return false
+    }
+    for c in name.chars() {
+        if fp_is_control(c) || c == 0x2028 || c == 0x2029 || c == 0x202A || c == 0x202B ||
+            c == 0x202C || c == 0x202D || c == 0x202E || c == 0x2066 || c == 0x2067 ||
+            c == 0x2068 || c == 0x2069 {
+            return false
+        }
+    }
+    if fp_is_space(fp_first_char(name)) || fp_is_space(fp_last_char(name)) {
+        return false
+    }
+    if name.len() <= 4 {
+        return false
+    }
+    let lower = std.text.lower(name)
+    lower.ends_with(".mp4")
+}
+
+priv fn fp_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Case-folded canonical-NFD key for filesystem collision checks; combining marks are kept.
+priv fn fp_fold_key(s: str) -> str {
+    let lowered = std.text.lower(s)
+    let cps: Vec<u32> = []
+    for raw in lowered.chars() {
+        let cp: u32 = raw
+        fpu_nfd_push(mut cps, cp)
+    }
+    let out = std.bytes.Bytes.with_capacity(lowered.len())
+    let i: u64 = 0
+    while i < cps.len() {
+        fp_push_utf8(mut out, cps[i])
+        i += 1
+    }
+    out.to_str() ?? lowered
+}
+
+pub fn fp_ext_lower(path: str) -> str {
+    let dot: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 46 {
+            dot = i
+            found = true
+        } else if path.byte(i) == 47 {
+            found = false
+        }
+        i += 1
+    }
+    if !found || dot + 1 >= path.len() {
+        return ""
+    }
+    std.text.lower(path[(dot + 1)..path.len()].clone())
+}
+
+pub fn fp_is_footage_path(path: str) -> bool {
+    let ext = fp_ext_lower(path)
+    ext == "mp4" || ext == "m4v" || ext == "webm" || ext == "mov"
+}
+
+pub fn fp_is_audio_path(path: str) -> bool {
+    let ext = fp_ext_lower(path)
+    ext == "mp3" || ext == "m4a" || ext == "wav" || ext == "mp4" || ext == "webm" || ext == "mov"
+}
+
+pub fn fp_is_image_path(path: str) -> bool {
+    let ext = fp_ext_lower(path)
+    ext == "png" || ext == "webp" || ext == "jpg" || ext == "jpeg"
+}
+
+pub fn fp_is_model_path(path: str) -> bool {
+    let ext = fp_ext_lower(path)
+    ext == "glb" || ext == "gltf"
+}
+
+/// Case- and Unicode-normalization-insensitive comparison of two item-relative paths.
+pub fn fp_same_path_ci(a: str, b: str) -> bool {
+    fp_fold_key(a) == fp_fold_key(b)
+}

@@ -1,0 +1,187 @@
+namespace cutfac
+
+pub const DEFAULT_HOST: str = "127.0.0.1"
+pub const DEFAULT_PORT: u16 = 4317
+
+@derive(Eq, Show)
+pub enum ServerPlan {
+    Run { workspace: str, host: str, port: u16, web_dir: str }
+    Usage { message: str }
+}
+
+priv enum HostCheck {
+    Value { value: str }
+    Error { message: str }
+}
+
+priv enum PortCheck {
+    Value { value: u16 }
+    Error { message: str }
+}
+
+priv fn plan_host(parsed: ParsedCli) -> HostCheck {
+    let host = DEFAULT_HOST.clone()
+    if parsed.value("--host") is .Some(raw) {
+        let clean = raw.trim().clone()
+        if clean.is_empty() {
+            return HostCheck.Error { message: "option --host requires a non-empty value" }
+        }
+        if clean != "localhost" {
+            let valid = try {
+                let _ = std.sys.SocketAddr.parse_ip(clean.clone(), 0)?
+                true
+            } catch {
+                _ => false
+            }
+            if !valid {
+                return HostCheck.Error { message: "invalid bind host (expected localhost or an IP address)" }
+            }
+        }
+        host = clean
+    }
+    HostCheck.Value { value: host }
+}
+
+priv fn plan_port(parsed: ParsedCli) -> PortCheck {
+    let port = DEFAULT_PORT
+    let i: u64 = 0
+    while i < parsed.values.len() {
+        let (name, raw) = parsed.values[i].clone()
+        i += 1
+        if name != "--port" { continue }
+        let .Some(parsed_port) = parse_port(raw) else {
+            return PortCheck.Error { message: "invalid port (expected 0-65535)" }
+        }
+        port = parsed_port
+    }
+    PortCheck.Value { value: port }
+}
+
+/// Flags for `serve`: `--workspace`, `--host`, `--port`, `--web-dir`.
+pub fn plan_serve(args: Vec<str>) -> ServerPlan {
+    let spec = OptSpec {
+        value_flags: ["--workspace", "--host", "--port", "--web-dir"],
+        bool_flags: [],
+    }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return ServerPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 0 {
+        return ServerPlan.Usage { message: "unexpected argument" }
+    }
+    let workspace = "."
+    if parsed.value("--workspace") is .Some(raw) {
+        let clean = raw.trim().clone()
+        if clean.is_empty() {
+            return ServerPlan.Usage {
+                message: "option --workspace requires a non-empty value",
+            }
+        }
+        workspace = clean
+    }
+    let host = match plan_host(parsed) {
+        .Value { value } => value
+        .Error { message } => return ServerPlan.Usage { message }
+    }
+    let port = match plan_port(parsed) {
+        .Value { value } => value
+        .Error { message } => return ServerPlan.Usage { message }
+    }
+    let web_dir = ""
+    if parsed.value("--web-dir") is .Some(raw) {
+        if raw.trim().is_empty() {
+            return ServerPlan.Usage {
+                message: "option --web-dir requires a non-empty value",
+            }
+        }
+        web_dir = raw
+    }
+    ServerPlan.Run { workspace, host, port, web_dir }
+}
+
+/// Flags for the isolated `trial` listener: `--workspace` is required and explicit.
+pub fn plan_trial(args: Vec<str>) -> ServerPlan {
+    let spec = OptSpec {
+        value_flags: ["--workspace", "--host", "--port"],
+        bool_flags: [],
+    }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return ServerPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 0 {
+        return ServerPlan.Usage { message: "unexpected argument" }
+    }
+    let .Some(raw_ws) = parsed.value("--workspace") else {
+        return ServerPlan.Usage { message: "trial requires --workspace <dir>" }
+    }
+    let workspace = raw_ws.trim().clone()
+    if workspace.is_empty() {
+        return ServerPlan.Usage { message: "trial requires --workspace <dir>" }
+    }
+    let host = match plan_host(parsed) {
+        .Value { value } => value
+        .Error { message } => return ServerPlan.Usage { message }
+    }
+    let port = match plan_port(parsed) {
+        .Value { value } => value
+        .Error { message } => return ServerPlan.Usage { message }
+    }
+    ServerPlan.Run { workspace, host, port, web_dir: "" }
+}
+
+/// `cutfac serve` — board + API listener with workspace skill sync.
+pub fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("serve"))
+        return 0
+    }
+    match plan_serve(args) {
+        .Usage { message } => usage_error("serve", message)
+        .Run { workspace, host, port, web_dir } => {
+            let ws = try {
+                cutfac.core.open_workspace(workspace)?
+            } catch {
+                e => return report_open_ws_error("cutfac serve", e)
+            }
+            let skill_lines: Vec<str> = try {
+                sync_workspace_skills(ws.clone(), false)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("cutfac serve: ${ws_error_message(e)}")
+                    []
+                }
+            }
+            let i: u64 = 0
+            while i < skill_lines.len() {
+                let line = skill_lines[i].clone()
+                if !line.trim().is_empty() {
+                    let _ = print_line(line)
+                }
+                i += 1
+            }
+            cutfac.server.serve_http_with_web(ws, host, port, web_dir)
+        }
+    }
+}
+
+/// `cutfac trial` — isolated trial listener for an explicit workspace; no board setup or skill sync.
+pub fn cmd_trial(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Signals, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("trial"))
+        return 0
+    }
+    match plan_trial(args) {
+        .Usage { message } => usage_error("trial", message)
+        .Run { workspace, host, port, web_dir } => {
+            let _ = web_dir
+            let ws = try {
+                cutfac.core.open_workspace(workspace)?
+            } catch {
+                e => return report_open_ws_error("cutfac trial", e)
+            }
+            cutfac.server.serve_trial(ws, host, port)
+        }
+    }
+}

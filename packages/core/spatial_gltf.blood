@@ -1,0 +1,526 @@
+namespace cutfac.core
+
+// Self-contained glTF 2.0 (JSON) and GLB ingestion for `scene3d` model objects.
+//
+// Only the item-relative model is read from disk. Bound JSON before DOM
+// allocation, inspect every decoded property (including extras), then charge
+// views and accessors before decoding binary resources.
+
+const SPGL_MAX_JSON_DEPTH: u64 = 64
+const SPGL_MAX_JSON_NODES: u64 = 1_000_000
+
+struct SpDocument {
+    root: std.json.Value
+    buffers: Vec<Vec<u8>> = []
+    views: Vec<SpBufferView> = []
+    accessors: Vec<SpAccessor> = []
+}
+
+// ---- Budget accounting -----------------------------------------------------
+
+/// Add `amount` to `asset.cost`, refusing overflow or any total beyond the
+/// caller's unchanged `remaining` budget. `remaining` itself is never mutated.
+fn sp_charge(mut asset: SpAsset, amount: u64, remaining: u64) -> () fails { WorkspaceError } {
+    if amount > remaining || amount > SPP_MODEL_BUDGET_BYTES {
+        fail spa_err("3D model exceeds the available live model memory budget")
+    }
+    if asset.cost > remaining - amount || asset.cost > SPP_MODEL_BUDGET_BYTES - amount {
+        fail spa_err("3D model exceeds the shared live model memory budget")
+    }
+    asset.cost += amount
+    ()
+}
+
+// ---- Bounded workspace model read -----------------------------------------
+
+/// Read a model file inside the workspace with a hard byte cap and no symlink
+/// following. The cap is enforced by the bounded read itself, not just a
+/// pre-read metadata check.
+fn Workspace.spatial_bytes(ws: Workspace, rel: str, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    let st = ws.stat(rel)?
+    if st.kind == .Dir {
+        fail .Io { message: "Expected a file, not a directory: $rel" }
+    }
+    if st.kind != .File {
+        fail .Io { message: "3D model is not a regular file: $rel" }
+    }
+    if st.len > cap {
+        fail spa_err("3D model file exceeds the file size or live model budget")
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full, cap)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "No such 3D model: $rel" }
+            }
+            if kind == std.sys.IoKind.Invalid {
+                fail spa_err("3D model file exceeds the file size or live model budget")
+            }
+            fail .Io { message: "Could not read 3D model: $rel" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+// ---- Bounded JSON complexity scan (before DOM allocation) ------------------
+
+fn spgl_scan_value(
+    mut p: std.json.Pull,
+    kind: std.json.Kind,
+    depth: u64,
+    mut nodes: u64,
+) -> () fails { std.json.Bad, WorkspaceError } {
+    if depth > SPGL_MAX_JSON_DEPTH {
+        fail spa_err("glTF JSON exceeds maximum nesting depth 64")
+    }
+    nodes += 1
+    if nodes > SPGL_MAX_JSON_NODES {
+        fail spa_err("glTF JSON contains too many values")
+    }
+    if kind == .Object {
+        p.enter_object()?
+        loop () {
+            let key = p.next_field_key()?
+            if key is .None {
+                break
+            }
+            let vk = p.peek_kind()?
+            spgl_scan_value(mut p, vk, depth + 1, mut nodes)?
+            continue()
+        }
+    } else if kind == .Array {
+        p.enter_array()?
+        loop () {
+            let ek = p.next_elem_kind()?
+            if ek is .Some(vk) {
+                spgl_scan_value(mut p, vk, depth + 1, mut nodes)?
+                continue()
+            }
+            break
+        }
+    } else {
+        p.skip_value()?
+    }
+    ()
+}
+
+fn spgl_scan_json(json: [u8]) -> u64 fails { WorkspaceError } {
+    let nodes: u64 = 0
+    try {
+        std.bytes.validate_utf8(json)?
+        let p = std.json.Pull.new(json)
+        let .Some(root_kind) = p.next_doc()? else {
+            fail spa_err("glTF JSON is empty")
+        }
+        spgl_scan_value(mut p, root_kind, 0, mut nodes)?
+        if !p.at_end() {
+            fail spa_err("glTF JSON has trailing content")
+        }
+    } catch {
+        std.json.Bad { .. } => fail spa_err("glTF JSON is malformed")
+        std.Malformed { .. } => fail spa_err("glTF JSON must be UTF-8")
+        e => fail e
+    }
+    nodes
+}
+
+// ---- Safe field tree traversal ---------------------------------------------
+
+fn spgl_ci_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+// JSON escapes can put Unicode whitespace or a BOM before a URL or around
+// a key. Match those as well as ASCII space without copying long strings.
+fn spgl_trim(raw: str) -> view str {
+    let s = std.text.trim_view(raw)
+    if s.is_empty() || (s.byte(0) < 128 && s.byte(s.len() - 1) < 128) { return s }
+    let start: u64 = 0
+    let end: u64 = 0
+    let i: u64 = 0
+    for c in s.chars() {
+        let next = i + (std.bytes.utf8_step(s, i) ?? 1)
+        if !std.text.is_whitespace(std.text.Char(c)) && c != 0xfeff {
+            if end == 0 { start = i }
+            end = next
+        }
+        i = next
+    }
+    s[start..end]
+}
+
+fn spgl_ci_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let base = s.len() - suffix.len()
+    let i: u64 = 0
+    while i < suffix.len() {
+        if spgl_ci_lower_byte(s.byte(base + i)) != spgl_ci_lower_byte(suffix.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn spgl_ci_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if spgl_ci_lower_byte(s.byte(i)) != spgl_ci_lower_byte(prefix.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn spgl_is_attribution_key(raw: str) -> bool {
+    std.text.eq_ignore_ascii_case(raw, "copyright") ||
+    std.text.eq_ignore_ascii_case(raw, "generator") ||
+    std.text.eq_ignore_ascii_case(raw, "author") ||
+    std.text.eq_ignore_ascii_case(raw, "license") ||
+    std.text.eq_ignore_ascii_case(raw, "attribution") ||
+    std.text.eq_ignore_ascii_case(raw, "description") ||
+    std.text.eq_ignore_ascii_case(raw, "note") ||
+    std.text.eq_ignore_ascii_case(raw, "notes")
+}
+
+fn spgl_is_http_url(raw: str) -> bool {
+    let s = spgl_trim(raw)
+    spgl_ci_starts_with(s, "http://") || spgl_ci_starts_with(s, "https://")
+}
+
+fn spgl_bad_key(raw: str) -> bool {
+    let k = spgl_trim(raw)
+    if std.text.eq_ignore_ascii_case(k, "__proto__") || std.text.eq_ignore_ascii_case(k, "prototype") || std.text.eq_ignore_ascii_case(k, "constructor") {
+        return true
+    }
+    if spgl_ci_ends_with(k, "uri") || spgl_ci_ends_with(k, "uris") ||
+        spgl_ci_ends_with(k, "url") || spgl_ci_ends_with(k, "urls") ||
+        spgl_ci_ends_with(k, "href") || spgl_ci_ends_with(k, "hrefs") ||
+        spgl_ci_ends_with(k, "src") || spgl_ci_ends_with(k, "srcs") {
+        return true
+    }
+    false
+}
+
+fn spgl_bad_string_key(raw: str) -> bool {
+    std.text.eq_ignore_ascii_case(raw, "file") || std.text.eq_ignore_ascii_case(raw, "source") ||
+    std.text.eq_ignore_ascii_case(raw, "filename") || std.text.eq_ignore_ascii_case(raw, "resource")
+}
+
+fn spgl_is_path_key(raw: str) -> bool {
+    spgl_ci_ends_with(raw, "path")
+}
+
+fn spgl_allowed_path_value(raw: str) -> bool {
+    raw == "translation" || raw == "rotation" || raw == "scale" ||
+    raw == "weights" || raw == "pointer"
+}
+
+/// Detect external/unsafe strings anywhere a keyed string value appears.
+fn spgl_external_text(raw: str) -> bool {
+    let s = spgl_trim(raw)
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    if n >= 2 {
+        let b0 = s.byte(0)
+        let b1 = s.byte(1)
+        if (b0 == 47 || b0 == 92) && (b1 == 47 || b1 == 92) {
+            return true
+        }
+    }
+    if n >= 3 && s.byte(0) == 46 && s.byte(1) == 46 {
+        let b2 = s.byte(2)
+        if b2 == 47 || b2 == 92 {
+            return true
+        }
+    }
+    // scheme:// (case-insensitive scheme letters, digits, +, ., -)
+    let c0 = spgl_ci_lower_byte(s.byte(0))
+    if c0 >= 97 && c0 <= 122 {
+        let i: u64 = 1
+        while i < n {
+            let c = s.byte(i)
+            if c == 58 {
+                if i + 2 < n && s.byte(i + 1) == 47 && s.byte(i + 2) == 47 {
+                    return true
+                }
+                break
+            }
+            let lower = spgl_ci_lower_byte(c)
+            let ok = (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57) ||
+                c == 43 || c == 45 || c == 46
+            if !ok {
+                break
+            }
+            i += 1
+        }
+    }
+    if spgl_ci_starts_with(s, "http:") || spgl_ci_starts_with(s, "https:") ||
+        spgl_ci_starts_with(s, "data:") || spgl_ci_starts_with(s, "file:") ||
+        spgl_ci_starts_with(s, "blob:") || spgl_ci_starts_with(s, "javascript:") {
+        return true
+    }
+    false
+}
+
+fn spgl_check_duplicate_keys(keys_view: [str]) -> () fails { WorkspaceError } {
+    let n = keys_view.len()
+    if n <= 1 {
+        return ()
+    }
+    if n <= 64 {
+        let i: u64 = 0
+        while i < n {
+            let j = i + 1
+            while j < n {
+                if keys_view[i] == keys_view[j] {
+                    fail spa_err("glTF JSON object has duplicate properties")
+                }
+                j += 1
+            }
+            i += 1
+        }
+        return ()
+    }
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < n {
+        let key = keys_view[i].clone()
+        if !seen.insert(move key) {
+            fail spa_err("glTF JSON object has duplicate properties")
+        }
+        i += 1
+    }
+    ()
+}
+
+// Only the immediate objects of root.buffers and root.images can have a uri.
+// Use decoded keys, not Pull's raw slices: JSON escapes must not hide a URI.
+@derive(Copy)
+enum SpglContext { Root, Buffers, Images, Buffer, Image, Other }
+
+fn spgl_safe_node(v: view std.json.Value, context: SpglContext, mut decoded: u64) fails { WorkspaceError } {
+    match v {
+        .Object { keys, values } => {
+            let names = std.buf.view_of(keys)
+            spgl_check_duplicate_keys(names)?
+            let i: u64 = 0
+            while i < names.len() {
+                let key = names[i]
+                let child = std.buf.view_of(values)[i]
+                if (context is .Buffer || context is .Image) && key == "uri" {
+                    let .Some(uri) = child.as_str_view() else {
+                        fail spa_err("glTF: resource uri must be a string")
+                    }
+                    let info = spb_embedded_info(uri, context is .Image)?
+                    spb_check_payload(uri)?
+                    decoded += info.len
+                } else {
+                    if spgl_bad_key(key) {
+                        fail spa_err("glTF: forbidden resource property")
+                    }
+                    if child.as_str_view() is .Some(text) {
+                        let trimmed = spgl_trim(key)
+                        let attribution = spgl_is_attribution_key(key) && spgl_is_http_url(text)
+                        if !attribution && (spgl_external_text(text) || spgl_bad_string_key(trimmed) ||
+                            (spgl_is_path_key(trimmed) && !spgl_allowed_path_value(text))) {
+                            fail spa_err("glTF: external resource reference is not allowed")
+                        }
+                    } else {
+                        let next: SpglContext = if context is .Root && key == "buffers" {
+                            .Buffers
+                        } else if context is .Root && key == "images" {
+                            .Images
+                        } else { .Other }
+                        spgl_safe_node(child, next, mut decoded)?
+                    }
+                }
+                i += 1
+            }
+        }
+        .List { items } => {
+            let child_context: SpglContext = match context {
+                .Buffers => .Buffer,
+                .Images => .Image,
+                _ => .Other,
+            }
+            let i: u64 = 0
+            while i < std.buf.len(items) {
+                spgl_safe_node(std.buf.view_of(items)[i], child_context, mut decoded)?
+                i += 1
+            }
+        }
+        .Str { value } => {
+            if spgl_external_text(value) {
+                fail spa_err("glTF: external reference in array")
+            }
+        }
+        _ => {}
+    }
+}
+
+fn spgl_validate_root(root: view std.json.Value) fails { WorkspaceError } {
+    // Bound repeated lookups on the root; custom metadata belongs in extras.
+    spj_check_keys(root, [
+        "asset", "scene", "scenes", "nodes", "meshes", "accessors", "bufferViews",
+        "buffers", "materials", "textures", "images", "samplers", "animations",
+        "skins", "cameras", "extensionsUsed", "extensionsRequired", "extensions", "extras",
+    ], "glTF root")?
+    let .Some(asset) = root.get_view("asset") else {
+        fail spa_err("glTF: missing asset object")
+    }
+    if spa_opt_str(asset, "version", "glTF asset")? != .Some("2.0") {
+        fail spa_err("glTF: asset.version must be 2.0")
+    }
+    if spa_opt_str(asset, "minVersion", "glTF asset")? is .Some(version) {
+        if version != "2.0" {
+            fail spa_err("glTF: unsupported asset.minVersion")
+        }
+    }
+    let _ = spa_opt_str(asset, "generator", "glTF asset")?
+    let _ = spa_opt_str(asset, "copyright", "glTF asset")?
+    spgl_metadata(asset)?
+    spgl_metadata(root)?
+    spmesh_check_ext_list(root, "extensionsUsed")?
+    spmesh_check_ext_list(root, "extensionsRequired")?
+    if root.get_view("skins") is .Some(skins) {
+        if !skins.is_array() || skins.len() > 0 {
+            fail spa_err("glTF: skins are not supported")
+        }
+    }
+    if root.get_view("cameras") is .Some(cameras) {
+        if !cameras.is_array() {
+            fail spa_err("glTF: cameras must be an array")
+        }
+    }
+}
+
+// Inspect the original tree before accepting optional attribution metadata.
+fn spgl_metadata(obj: view std.json.Value) fails { WorkspaceError } {
+    if obj.get_view("extensions") is .Some(ext) {
+        if !ext.is_object() { fail spa_err("glTF: extensions must be an object") }
+        if ext.len() == 0 { return }
+        let .Some(metadata) = ext.get_view("EXT_metadata") else {
+            fail spa_err("glTF: unsupported metadata extension")
+        }
+        if ext.len() != 1 || !metadata.is_object() {
+            fail spa_err("glTF: unsupported metadata extension")
+        }
+    }
+}
+
+fn spgl_build_buffers(root: view std.json.Value, lengths: Vec<u64>, file_bytes: [u8], layout: SpLayout) -> Vec<Vec<u8>> fails { WorkspaceError } {
+    let out: Vec<Vec<u8>> = []
+    let .Some(buffers) = root.get_view("buffers") else {
+        return out
+    }
+    let i: u64 = 0
+    while i < buffers.len() {
+        let .Some(item) = buffers.at_view(i) else {
+            fail spa_err("glTF: buffer $i is malformed")
+        }
+        let declared = lengths[i]
+        if item.get_view("uri") is .Some(uri_v) {
+            let .Some(uri) = uri_v.as_str_view() else { fail spa_err("glTF: expected uri string") }
+            let data = sp_embedded(uri, false)?
+            if data.len() != declared {
+                fail spa_err("glTF: buffer $i length changed after validation")
+            }
+            out.push(move data)
+        } else {
+            if i != 0 || layout.bin_len == 0 {
+                fail spa_err("glTF: buffer $i has no embedded data")
+            }
+            let start = layout.bin_start
+            let end = start + declared
+            if end > file_bytes.len() {
+                fail spa_err("glTF: buffer 0 exceeds the GLB binary chunk")
+            }
+            let b = std.bytes.Bytes.with_capacity(declared)
+            b.push_bytes(file_bytes[start..end])
+            out.push(std.bytes.Bytes.into_vec(move b))
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- Public model loader ---------------------------------------------------
+
+/// Load and validate one self-contained glTF 2.0 / GLB model for `scene3d`.
+/// Only `obj.src` is used as a path, always inside the item's workspace folder.
+/// Budgets are charged before allocations; `remaining` is forwarded unchanged
+/// to every worker builder.
+fn sp_load_model(
+    ws: Workspace,
+    item_id: str,
+    obj: SpObject,
+    remaining: u64,
+) -> SpAsset needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let src = obj.src.clone()
+    if !film_item_ok(item_id) {
+        fail .PathEscape { path: item_id.clone() }
+    }
+    if !film_path_ok(src) || !fp_is_model_path(src) {
+        fail spa_err("3D model src must be a plain item-relative .glb or .gltf path")
+    }
+    let dir = item_dir(ws, item_id)?
+    if dir.is_empty() {
+        fail spa_err("3D model item directory is invalid")
+    }
+    let rel = "$dir/$src"
+    let cap = std.num.min<u64>(remaining, SPB_MAX_MODEL_BYTES)
+    let bytes = ws.spatial_bytes(rel, cap)?
+    let file_size = bytes.len()
+    let file_bytes = bytes.view_of()
+    let layout = spb_layout(file_bytes)?
+    let json_slice = file_bytes[layout.json_start..layout.json_start + layout.json_len]
+    let nodes = spgl_scan_json(json_slice)?
+    let asset = SpAsset {}
+    sp_charge(mut asset, file_size, remaining)?
+    // Reserve DOM payload and transient strings, plus container capacity,
+    // duplicate-key sets and parsed tables. Counts are capped by the scanner.
+    let dom = 2 * layout.json_len + 512 * nodes
+    sp_charge(mut asset, dom, remaining)?
+    let root = try {
+        std.json.decode_value_bytes(json_slice, SPGL_MAX_JSON_DEPTH + 1)?
+    } catch {
+        std.json.Bad { .. } => fail spa_err("glTF JSON is malformed")
+    }
+    let decoded = layout.bin_len
+    spgl_safe_node(root, .Root, mut decoded)?
+    // Includes all inline image payloads, even if unused, and the padded BIN.
+    sp_charge(mut asset, decoded, remaining)?
+    spgl_validate_root(root)?
+    let lengths = spb_validate_buffers(root, layout.bin_len)?
+    let views = spb_build_views(root, lengths, mut asset, remaining)?
+    let accessors = spacc_build(root, views, mut asset, remaining)?
+    let buffers = spgl_build_buffers(root, lengths, file_bytes, layout)?
+    let doc = SpDocument {
+        root: root
+        buffers: buffers
+        views: views
+        accessors: accessors
+    }
+
+    sp_images(doc, mut asset, remaining)?
+    let offsets = sp_meshes(doc, mut asset, remaining)?
+    sp_animate_setup(doc, obj, offsets, mut asset, remaining)?
+    // Scratch dies with this document; do not bill it to subsequent models.
+    asset.cost -= dom + decoded
+    asset
+}

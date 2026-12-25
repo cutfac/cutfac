@@ -1,0 +1,185 @@
+namespace cutfac.server
+
+/// Derive identity from the form the browser actually sent. A successful save
+/// advances the item revision and can clear a draft, so check for the winner
+/// before treating the old form as stale or re-admitting any work.
+priv fn chatx_request_key(p: Vec<(str, str)>, id: str, token: str, body: str) -> str {
+    let seed = chatx_seed_add("web-request-v3", "item", id)
+    seed = chatx_seed_add(seed, "token", token)
+    seed = chatx_seed_add(seed, "body", body)
+    let fields: Vec<str> = ["media", "timecode", "end", "x", "y", "w", "h", "at", "variants"]
+    for name in fields {
+        seed = chatx_seed_add(seed, name, web_get(p, name))
+    }
+    // Only selected attachments belong to the request. The browser sends
+    // hidden stamps even for unchecked boxes.
+    let attachments = std.bytes.Bytes.with_capacity(256)
+    for field in p {
+        if field.0.starts_with("att_") {
+            let k = field.0
+            let idx = k[4..]
+            let entry = chatx_seed_add("", "index", idx)
+            entry = chatx_seed_add(entry, "path", field.1)
+            entry = chatx_seed_add(entry, "stamp", web_get(p, "astamp_path_${idx}"))
+            entry = chatx_seed_add(entry, "size", web_get(p, "astamp_size_${idx}"))
+            entry = chatx_seed_add(entry, "mtime", web_get(p, "astamp_mtime_${idx}"))
+            attachments.push_str(entry)
+        }
+    }
+    seed = chatx_seed_add(seed, "attachments", attachments.to_str() ?? "")
+    chatx_form_key("web-request-", seed)
+}
+
+priv fn chatx_post_request(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let body = chatx_textarea_value(p, "body").trim().clone()
+    if body.is_empty() {
+        return web_error(ko, 400, "Enter what should change.", "바꿀 내용을 입력하세요.")
+    }
+    if chatx_too_long(body, 8000) {
+        return web_error(ko, 400, "The request is too long. Keep it under 8000 characters.", "요청이 너무 깁니다. 8000자 이내로 줄이세요.")
+    }
+
+    // A displayed form token, bound to the exact item document the page was rendered from.
+    let form_token = web_get(p, "form_token")
+    if !chatx_hex64_ok(form_token) {
+        return web_error(ko, 400, "Reload the page before adding this request.", "요청을 추가하기 전에 페이지를 새로고침하세요.")
+    }
+    if web_has(p, "attachment") || web_has(p, "attachments") {
+        return web_error(ko, 400, "Reload and select a stamped reference from this item.", "새로고침 후 이 항목의 레퍼런스 목록에서 첨부 파일을 선택하세요.")
+    }
+    let request_key = chatx_request_key(p, id, form_token, body)
+    for fb in doc.feedback {
+        if fb.request_key == request_key { return chatx_redirect(ws, id, ko, p) }
+    }
+    if form_token != cutfac.core.text_revision(doc.raw_yaml) {
+        return web_error(ko, 409, "This item changed since you loaded the page. Reload before adding a request.", "페이지를 불러온 뒤 항목이 변경되었습니다. 새로고침 후 요청을 추가하세요.")
+    }
+
+    let media = web_get(p, "media")
+    if !media.is_empty() && !chatx_vec_has(web_media(ws, id), media) {
+        return web_error(ko, 400, "Choose a clip that belongs to this item.", "이 항목에 있는 클립을 선택하세요.")
+    }
+
+    let timecode: f64 = -1.0
+    if !web_get(p, "timecode").trim().is_empty() {
+        let .Some(v) = chatx_query_time(p, "timecode") else {
+            return web_error(ko, 400, "Enter a start time of 0 or more seconds.", "시작 시간은 0초 이상으로 입력하세요.")
+        }
+        timecode = v
+    }
+
+    let end: f64 = -1.0
+    if !web_get(p, "end").trim().is_empty() {
+        let .Some(v) = chatx_query_time(p, "end") else {
+            return web_error(ko, 400, "Enter an end time after the start time.", "끝 시간은 시작 시간보다 뒤로 입력하세요.")
+        }
+        if timecode < 0.0 || v <= timecode {
+            return web_error(ko, 400, "Enter an end time after the start time.", "끝 시간은 시작 시간보다 뒤로 입력하세요.")
+        }
+        end = v
+    }
+
+    let rx_raw = web_get(p, "x").trim().clone()
+    let ry_raw = web_get(p, "y").trim().clone()
+    let rw_raw = web_get(p, "w").trim().clone()
+    let rh_raw = web_get(p, "h").trim().clone()
+    let ra_raw = web_get(p, "at").trim().clone()
+    let any_region = !rx_raw.is_empty() || !ry_raw.is_empty() || !rw_raw.is_empty() || !rh_raw.is_empty() || !ra_raw.is_empty()
+    let rgn: Option<cutfac.core.Region> = .None
+    if any_region {
+        let bad_en = "Enter a valid region inside the frame (0 to 1) with a positive width and height."
+        let bad_kr = "프레임 안의 올바른 영역(0~1, 양수 너비·높이)을 입력하세요."
+        let .Some(x) = chatx_parse_f64(rx_raw) else { return web_error(ko, 400, bad_en, bad_kr) }
+        let .Some(y) = chatx_parse_f64(ry_raw) else { return web_error(ko, 400, bad_en, bad_kr) }
+        let .Some(w) = chatx_parse_f64(rw_raw) else { return web_error(ko, 400, bad_en, bad_kr) }
+        let .Some(h) = chatx_parse_f64(rh_raw) else { return web_error(ko, 400, bad_en, bad_kr) }
+        let at: f64 = 0.0
+        if ra_raw.is_empty() {
+            if timecode >= 0.0 { at = timecode }
+        } else {
+            let .Some(av) = chatx_parse_f64(ra_raw) else { return web_error(ko, 400, bad_en, bad_kr) }
+            at = av
+        }
+        let reg = cutfac.core.Region { x, y, w, h, at }
+        if !reg.is_valid() || at > 86400.0 {
+            return web_error(ko, 400, bad_en, bad_kr)
+        }
+        rgn = .Some(reg)
+    }
+    if timecode >= 0.0 && media.is_empty() {
+        return web_error(ko, 400, "Choose a clip before setting a start time.", "시작 시간을 정하려면 클립을 선택하세요.")
+    }
+    if any_region && media.is_empty() {
+        return web_error(ko, 400, "Choose a clip before marking a region.", "영역을 표시하려면 클립을 선택하세요.")
+    }
+
+    let limit = cutfac.core.MAX_VARIANTS
+    let variants_raw = web_get(p, "variants")
+    let variants_wanted: u64 = if variants_raw.is_empty() { 1 } else { chatx_parse_u64(variants_raw) ?? 0 }
+    if variants_wanted < 1 || variants_wanted > limit {
+        return web_error(ko, 400, "Choose between 1 and ${limit} versions.", "버전 수는 1개에서 ${limit}개 사이로 선택하세요.")
+    }
+
+    let attachments = match chatx_request_attachments(ws, id, p, ko) {
+        .Ok(paths) => paths,
+        .Err(reply) => return reply,
+    }
+
+    if web_admit(ws, id, ko) is .Some(err) { return err }
+    let req = cutfac.core.EditRequest {
+        body,
+        media,
+        timecode,
+        end,
+        r#region: rgn,
+        variants_wanted,
+        request_key,
+        attachments,
+    }
+    let _ = try {
+        cutfac.core.request_edit(ws, id, req)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, "The request could not be saved. Reload the page and try again.", "요청을 저장하지 못했습니다. 페이지를 새로고침한 뒤 다시 시도하세요.")
+    }
+    chatx_redirect(ws, id, ko, p)
+}
+
+priv fn chatx_post_draft(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+) -> HttpReply needs { std.sys.Fs } {
+    if !web_has(p, "body") {
+        return web_error(ko, 400, "The draft body is missing. Reload the page and try again.", "초안 내용이 없습니다. 페이지를 새로고침한 뒤 다시 시도하세요.")
+    }
+    let body = chatx_textarea_value(p, "body")
+    if chatx_too_long(body, 8000) {
+        return web_error(ko, 400, "The draft is too long. Keep it under 8000 characters.", "초안이 너무 깁니다. 8000자 이내로 줄이세요.")
+    }
+    let posted_rev = web_get(p, "draft_rev")
+    if !chatx_hex64_ok(posted_rev) {
+        return web_error(ko, 400, "Reload the page before saving the draft.", "초안을 저장하기 전에 페이지를 새로고침하세요.")
+    }
+    let current = try {
+        cutfac.core.load_chat_draft(ws, id)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, "The draft could not be checked. Reload and try again.", "초안을 확인하지 못했습니다. 새로고침 후 다시 시도하세요.")
+    }
+    if current == body { return chatx_redirect(ws, id, ko, p) }
+    if posted_rev != cutfac.core.text_revision(current) {
+        return web_error(ko, 409, "The draft changed since you loaded it. Reload before saving.", "페이지를 불러온 뒤 초안이 변경되었습니다. 새로고침 후 저장하세요.")
+    }
+    let _ = try {
+        cutfac.core.save_chat_draft(ws, id, body)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, "The draft could not be saved. Try again.", "초안을 저장하지 못했습니다. 다시 시도하세요.")
+    }
+    chatx_redirect(ws, id, ko, p)
+}

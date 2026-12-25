@@ -1,0 +1,881 @@
+namespace cutfac.core
+
+// Process-runner tests: isolated TempDir workspaces and harmless local /bin/sh fixtures only.
+// No installed provider CLI is ever invoked.
+
+priv fn proc_test_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn proc_test_write_script(
+    dir: str,
+    name: str,
+    content: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let path = "$dir/$name"
+    try {
+        std.sys.write_text(path.clone(), content)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not write $name" }
+    }
+    let fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWrite)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not open $name" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, 448)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not mark $name executable" }
+    }
+    path
+}
+
+priv fn proc_test_setup(
+    base: str,
+    agent: AgentName,
+) -> (Workspace, Workspace) needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = init_workspace("$base/ws", "Process Test Studio", agent.as_str())?
+    let ws = open_workspace("$base/ws")?
+    let _ = init_workspace("$base/settings", "App Settings", agent.as_str())?
+    let settings = open_workspace("$base/settings")?
+    set_agent_permission(settings, agent, "edit")?
+    (ws, settings)
+}
+
+priv fn proc_test_find_run(
+    ws: Workspace,
+    item: str,
+    run_id: str,
+) -> Option<AgentRun> needs { std.sys.Fs } fails { WorkspaceError } {
+    let hist = run_history(ws, item)?
+    let i: u64 = 0
+    while i < hist.len() {
+        if hist[i].id == run_id {
+            return .Some(hist[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn proc_test_terminal(run: AgentRun) -> bool {
+    run.status == "done" || run.status == "failed" || run.status == "stopped"
+}
+
+priv fn proc_test_pid_of(path: str) -> u64 needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return 0
+    }
+    if raw.trim().is_empty() {
+        return 0
+    }
+    try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0
+    }
+}
+
+// These tests drive real children, so a deterministic clock cannot advance them.
+// Yield between unsuccessful polls and bound the wait by elapsed time, not loop count.
+priv fn proc_test_poll(deadline: u64) -> bool needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= deadline {
+        return false
+    }
+    std.sys.Clock.sleep(std.time.nanos(5_000_000))
+    true
+}
+
+priv fn proc_test_wait_terminal(
+    ws: Workspace, mut runner: AgentRunner, item: str, id: str,
+) -> AgentRun needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let deadline = std.sys.Clock.now() + 6_000_000_000
+    while proc_test_poll(deadline) {
+        let _ = pump_runs(ws, mut runner)?
+        if proc_test_find_run(ws, item, id)? is .Some(current) && proc_test_terminal(current) {
+            return current.clone()
+        }
+    }
+    fail .Io { message: "Fake child failed to settle" }
+}
+
+priv fn proc_test_wait_idle(ws: Workspace, mut runner: AgentRunner)
+    -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let deadline = std.sys.Clock.now() + 4_000_000_000
+    while proc_test_poll(deadline) {
+        if pump_runs(ws, mut runner)? == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proc_test_exited(pid: u64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let deadline = std.sys.Clock.now() + 1_000_000_000
+    while run_host_alive(pid) && proc_test_poll(deadline) {}
+    !run_host_alive(pid)
+}
+
+test "process trust gate refuses risky Claude settings before any spawn" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-trust")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        ws.write_text(
+            ".claude/settings.json",
+            "{\"permissions\":{\"allow\":[\"Bash(*)\"]}}\n",
+        )?
+        let (item, _) = create_item(ws, "Trust Clip", "", "Hook", "")?
+        let marker = "$base/should-not-spawn"
+        let template = r#"#!/bin/sh
+printf 'spawned' > '__MARKER__'
+exit 0
+"#
+        let script = template.replace("__MARKER__", marker.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-trust.sh", script)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Do work.",
+                agent: .Claude,
+                request_key: "proc-trust-1",
+            },
+        )?
+        let _ = pump_runs(ws, mut r)?
+        let .Some(current) = proc_test_find_run(ws, item.clone(), run.id.clone())? else {
+            assert false
+            return
+        }
+        assert current.status == "failed"
+        assert current.error.contains("trust")
+        assert !proc_test_exists(marker)
+        let events = run_events(ws, item, 0)?
+        assert events.len() >= 2
+        assert events[events.len() - 1].kind == "failed"
+    }
+}
+
+test "process runs a real Claude fake with split output and records session, text, done" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-claude")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (item, _) = create_item(ws, "Claude Clip", "", "Hook", "")?
+        let template = r#"#!/bin/sh
+IFS= read -r first
+printf '{"type":"assistant","session_id":"sess-claude-1","message":{"content":[{"type":"text","text":"Hel'
+/bin/sleep 0.05
+printf 'lo."}]}}\n'
+printf '{"type":"result","subtype":"success","session_id":"sess-claude-1","result":"Final reply."}\n'
+exit 0
+"#
+        let fake = proc_test_write_script(base.clone(), "fake-claude.sh", template)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Say hello.",
+                agent: .Claude,
+                model: "claude-test",
+                request_key: "proc-claude-1",
+            },
+        )?
+        let finished = proc_test_wait_terminal(ws, mut r, item, run.id)?
+        assert finished.status == "done"
+        assert finished.session == "sess-claude-1"
+        assert finished.reply == "Final reply."
+        assert finished.pending_id.is_empty()
+        let events = run_events(ws, item.clone(), 0)?
+        let kinds: Vec<str> = []
+        let i: u64 = 0
+        while i < events.len() {
+            kinds.push(events[i].kind.clone())
+            i += 1
+        }
+        assert kinds.contains("started")
+        assert kinds.contains("session")
+        assert kinds.contains("text")
+        assert kinds.contains("done")
+        assert kinds.contains("failed") == false
+    }
+}
+
+test "process delivers a large prompt through bounded partial writes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-partial")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (item, _) = create_item(ws, "Partial Clip", "", "Hook", "")?
+        let length_log = "$base/input-length.txt"
+        let template = r#"#!/bin/sh
+IFS= read -r first
+printf '%s' "${#first}" > '__LEN__'
+printf '{"type":"result","subtype":"success","result":"ok"}\n'
+exit 0
+"#
+        let script = template.replace("__LEN__", length_log.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-partial.sh", script)?
+
+        let big = std.bytes.Bytes.with_capacity(300000)
+        let n: u64 = 0
+        while n < 300000 {
+            big.push_byte(97u8)
+            n += 1
+        }
+        let prompt = big.to_str() ?? ""
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt,
+                agent: .Claude,
+                request_key: "proc-partial-1",
+            },
+        )?
+        let finished = proc_test_wait_terminal(ws, mut r, item, run.id)?
+        assert finished.status == "done"
+        assert finished.reply == "ok"
+        let len_text = std.sys.Fs.read_text(length_log)?
+        let got_len = std.num.parse_u64(len_text.trim())?
+        assert got_len > 250000
+    }
+}
+
+test "process child failure reports exit code without leaking stderr" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-fail")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (item, _) = create_item(ws, "Fail Clip", "", "Hook", "")?
+        let template = r#"#!/bin/sh
+printf 'super-secret-stderr-token-42\n' >&2
+exit 3
+"#
+        let fake = proc_test_write_script(base.clone(), "fake-fail.sh", template)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Fail.",
+                agent: .Claude,
+                request_key: "proc-fail-1",
+            },
+        )?
+        let finished = proc_test_wait_terminal(ws, mut r, item, run.id)?
+        assert finished.status == "failed"
+        assert finished.error.contains("code 3")
+        assert !finished.error.contains("super-secret-stderr-token-42")
+        let events = run_events(ws, item, 0)?
+        let text = std.json.encode(events)
+        assert !text.contains("super-secret-stderr-token-42")
+    }
+}
+
+test "process cancellation after store stopped kills the process group" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-cancel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (item, _) = create_item(ws, "Cancel Group", "", "Hook", "")?
+        let pid_file = "$base/group-pid.txt"
+        let child_file = "$base/group-child.txt"
+        let template = r#"#!/bin/sh
+echo $$ > '__PID__'
+/bin/sleep 30 &
+echo $! > '__CHILD__'
+wait
+"#
+        let script = template.replace("__PID__", pid_file.clone()).replace("__CHILD__", child_file.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-group.sh", script)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Hang around.",
+                agent: .Claude,
+                request_key: "proc-cancel-1",
+            },
+        )?
+        let started = false
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        let child_pid: u64 = 0
+        while !started && proc_test_poll(deadline) {
+            let _ = pump_runs(ws, mut r)?
+            child_pid = proc_test_pid_of(child_file)
+            started = proc_test_pid_of(pid_file) > 0 && child_pid > 0
+        }
+        assert started
+        let leader_pid = proc_test_pid_of(pid_file.clone())
+        assert leader_pid > 0
+        assert child_pid > 0
+
+        cancel_run(ws, item.clone(), run.id.clone())?
+        let .Some(after_cancel) = proc_test_find_run(ws, item.clone(), run.id.clone())? else {
+            assert false
+            return
+        }
+        assert after_cancel.status == "stopped"
+        let guard_failed = try {
+            guard_run_write(ws, item.clone(), run.id.clone())?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            e => fail e
+        }
+        assert guard_failed
+
+        assert proc_test_wait_idle(ws, mut r)?
+        assert proc_test_exited(leader_pid)
+        assert proc_test_exited(child_pid)
+        let events = run_events(ws, item, 0)?
+        assert events.len() > 0
+        assert events[events.len() - 1].kind == "stopped"
+    }
+}
+
+test "process stop_runs terminates the child and records stopped" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-stop")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (item, _) = create_item(ws, "Stop Clip", "", "Hook", "")?
+        let pid_file = "$base/stop-pid.txt"
+        let template = r#"#!/bin/sh
+echo $$ > '__PID__'
+/bin/sleep 30
+"#
+        let script = template.replace("__PID__", pid_file.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-stop.sh", script)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Wait.",
+                agent: .Claude,
+                request_key: "proc-stop-1",
+            },
+        )?
+        let started = false
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while !started && proc_test_poll(deadline) {
+            let _ = pump_runs(ws, mut r)?
+            started = proc_test_pid_of(pid_file) > 0
+        }
+        assert started
+        let pid = proc_test_pid_of(pid_file.clone())
+        stop_runs(ws, mut r)?
+        let .Some(finished) = proc_test_find_run(ws, item, run.id.clone())? else {
+            assert false
+            return
+        }
+        assert finished.status == "stopped"
+        assert proc_test_exited(pid)
+        assert pump_runs(ws, mut r)? == 0
+    }
+}
+
+test "process codex preflight runs with trusted override and fails closed on invalid listing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-preflight")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Codex)?
+        let (item, _) = create_item(ws, "Preflight Clip", "", "Hook", "")?
+        let preflight_log = "$base/preflight-args.txt"
+        let app_marker = "$base/appserver-started"
+        let template = r#"#!/bin/sh
+if [ "$1" = "mcp" ] && [ "$2" = "list" ]; then
+  printf '%s\n' "$@" > '__PRE__'
+  printf 'not-json\n'
+  exit 0
+fi
+printf 'started' > '__MARKER__'
+printf '%s\n' "$@" > '__PRE__'
+exit 0
+"#
+        let script = template.replace("__PRE__", preflight_log.clone()).replace("__MARKER__", app_marker.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-preflight.sh", script)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Codex, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Edit.",
+                agent: .Codex,
+                request_key: "proc-preflight-1",
+            },
+        )?
+        let finished = proc_test_wait_terminal(ws, mut r, item, run.id)?
+        assert finished.status == "failed"
+        assert finished.error.contains("MCP servers")
+        assert !proc_test_exists(app_marker)
+        let logged = std.sys.Fs.read_text(preflight_log)?
+        assert logged.contains("mcp")
+        assert logged.contains("list")
+        assert logged.contains("--json")
+        assert logged.contains("-c")
+        assert logged.contains("features.apps=false")
+    }
+}
+
+test "process codex preflight rejects an oversized listing and never launches app-server" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-prelimit")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Codex)?
+        let (item, _) = create_item(ws, "Preflight Limit", "", "Hook", "")?
+        let app_marker = "$base/appserver-started-2"
+        let template = r#"#!/bin/sh
+if [ "$1" = "mcp" ] && [ "$2" = "list" ]; then
+  /usr/bin/awk 'BEGIN { printf "["; printf "{\"name\":\""; for (i = 0; i < 1060000; i++) printf "a"; printf "\",\"enabled\":false}]" }'
+  exit 0
+fi
+printf 'started' > '__MARKER__'
+exit 0
+"#
+        let script = template.replace("__MARKER__", app_marker.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-prelimit.sh", script)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Codex, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Edit.",
+                agent: .Codex,
+                request_key: "proc-prelimit-1",
+            },
+        )?
+        let finished = proc_test_wait_terminal(ws, mut r, item, run.id)?
+        assert finished.status == "failed"
+        assert finished.error.contains("MCP servers")
+        assert !proc_test_exists(app_marker)
+    }
+}
+
+test "process waits for exit after result and fails when the agent exits nonzero" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-result-exit")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (item, _) = create_item(ws, "Result Exit Clip", "", "Hook", "")?
+        let drained = "$base/stdin-closed"
+        let release = "$base/release"
+        let template = r#"#!/bin/sh
+IFS= read -r first
+printf '{"type":"result","subtype":"success","result":"Looks fine."}\n'
+while IFS= read -r ignored; do :; done
+: > '__DRAINED__'
+while [ ! -f '__RELEASE__' ]; do /bin/sleep 0.01; done
+exit 7
+"#
+        let script = template.replace("__DRAINED__", drained).replace("__RELEASE__", release)
+        let fake = proc_test_write_script(base.clone(), "fake-result-exit.sh", script)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Result then fail.",
+                agent: .Claude,
+                request_key: "proc-result-exit-1",
+            },
+        )?
+        let fenced = false
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while !fenced && proc_test_poll(deadline) {
+            let _ = pump_runs(ws, mut r)?
+            if !fenced && proc_test_exists(drained) {
+                let refused = try {
+                    steer_run(ws, item, run.id, "too late")?
+                    false
+                } catch {
+                    WorkspaceError.InvalidConfig { .. } => true
+                    e => fail e
+                }
+                assert refused
+                let .Some(draining) = proc_test_find_run(ws, item, run.id)? else {
+                    assert false
+                    return
+                }
+                assert !proc_test_terminal(draining)
+                std.sys.write_text(release, "")?
+                fenced = true
+            }
+        }
+        assert fenced
+        let finished = proc_test_wait_terminal(ws, mut r, item, run.id)?
+        assert finished.status == "failed"
+        assert finished.error.contains("code 7")
+        let events = run_events(ws, item, 0)?
+        let kinds: Vec<str> = []
+        let i: u64 = 0
+        while i < events.len() {
+            kinds.push(events[i].kind.clone())
+            i += 1
+        }
+        assert kinds.contains("failed")
+        assert kinds.contains("done") == false
+    }
+}
+
+test "process cancel discards unsent prompt bytes before any write" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-cancel-unsent")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (item, _) = create_item(ws, "Cancel Unsent", "", "Hook", "")?
+        let got_file = "$base/received-input.txt"
+        let template = r#"#!/bin/sh
+IFS= read -r first
+printf '%s' "$first" > '__GOT__'
+exit 0
+"#
+        let script = template.replace("__GOT__", got_file.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-cancel-unsent.sh", script)?
+
+        let big = std.bytes.Bytes.with_capacity(300000)
+        let n: u64 = 0
+        while n < 300000 {
+            big.push_byte(109u8)
+            n += 1
+        }
+        let prompt = big.to_str() ?? ""
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt,
+                agent: .Claude,
+                request_key: "proc-cancel-unsent-1",
+            },
+        )?
+        let active = pump_runs(ws, mut r)?
+        assert active == 1
+        cancel_run(ws, item.clone(), run.id.clone())?
+        assert proc_test_wait_idle(ws, mut r)?
+        let .Some(finished) = proc_test_find_run(ws, item.clone(), run.id.clone())? else {
+            assert false
+            return
+        }
+        assert finished.status == "stopped"
+        assert !proc_test_exists(got_file)
+        let events = run_events(ws, item, 0)?
+        assert events.len() > 0
+        assert events[events.len() - 1].kind == "stopped"
+    }
+}
+
+test "process cancel aborts immediately when a prompt write is partial" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-cancel-partial")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (item, _) = create_item(ws, "Cancel Partial", "", "Hook", "")?
+        let pid_file = "$base/cancel-partial-pid.txt"
+        let template = r#"#!/bin/sh
+printf '%s\n' "$$" > '__PID__'
+/bin/sleep 30
+"#
+        let script = template.replace("__PID__", pid_file.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-cancel-partial.sh", script)?
+
+        let big = std.bytes.Bytes.with_capacity(400000)
+        let n: u64 = 0
+        while n < 400000 {
+            big.push_byte(122u8)
+            n += 1
+        }
+        let prompt = big.to_str() ?? ""
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt,
+                agent: .Claude,
+                request_key: "proc-cancel-partial-1",
+            },
+        )?
+        // First pump claims/spawns; second pump writes one bounded chunk, which is partial
+        // because the child never reads stdin.
+        let _ = pump_runs(ws, mut r)?
+        let _ = pump_runs(ws, mut r)?
+        let started = false
+        let deadline = std.sys.Clock.now() + 1_000_000_000
+        while !started && proc_test_poll(deadline) {
+            started = proc_test_pid_of(pid_file) > 0
+        }
+        assert started
+        let pid = proc_test_pid_of(pid_file.clone())
+        cancel_run(ws, item.clone(), run.id.clone())?
+        assert pump_runs(ws, mut r)? == 0
+        let .Some(finished) = proc_test_find_run(ws, item.clone(), run.id.clone())? else {
+            assert false
+            return
+        }
+        assert finished.status == "stopped"
+        assert proc_test_exited(pid)
+    }
+}
+
+test "process codex preflight accepts valid listing just below the byte limit" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-prelimit-ok")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Codex)?
+        let (item, _) = create_item(ws, "Preflight Limit OK", "", "Hook", "")?
+        let app_marker = "$base/appserver-started-ok"
+        let template = r#"#!/bin/sh
+if [ "$1" = "mcp" ] && [ "$2" = "list" ]; then
+  /usr/bin/awk 'BEGIN { printf "["; printf "{\"name\":\""; for (i = 0; i < 1040000; i++) printf "a"; printf "\",\"enabled\":false}]" }'
+  exit 0
+fi
+printf 'started' > '__MARKER__'
+exit 0
+"#
+        let script = template.replace("__MARKER__", app_marker.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-prelimit-ok.sh", script)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Codex, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Edit.",
+                agent: .Codex,
+                request_key: "proc-prelimit-ok-1",
+            },
+        )?
+        let finished = proc_test_wait_terminal(ws, mut r, item, run.id)?
+        assert proc_test_exists(app_marker)
+        assert finished.status == "failed"
+        assert finished.error.contains("MCP servers") == false
+    }
+}
+
+test "process detects an exited leader while a descendant still holds the output pipe" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-leader-exit")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (item, _) = create_item(ws, "Leader Exit", "", "Hook", "")?
+        let child_file = "$base/descendant-pid.txt"
+        let template = r#"#!/bin/sh
+/bin/sleep 30 &
+echo $! > '__CHILD__'
+exit 4
+"#
+        let script = template.replace("__CHILD__", child_file.clone())
+        let fake = proc_test_write_script(base.clone(), "fake-leader-exit.sh", script)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let run = queue_run(
+            ws,
+            RunRequest {
+                item: item.clone(),
+                prompt: "Exit while a descendant holds stdout.",
+                agent: .Claude,
+                request_key: "proc-leader-exit-1",
+            },
+        )?
+        let finished = proc_test_wait_terminal(ws, mut r, item, run.id)?
+        assert finished.status == "failed"
+        assert finished.error.contains("code 4")
+        let child_pid = proc_test_pid_of(child_file.clone())
+        assert child_pid > 0
+        assert proc_test_exited(child_pid)
+    }
+}
+
+test "process scoped admission skips older unlisted jobs and empty admission still pumps cancellation" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-scoped")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base, .Claude)?
+        let (older, _) = create_item(ws, "Unlisted", "", "Hook", "")?
+        let (allowed, _) = create_item(ws, "Admitted", "", "Hook", "")?
+        let marker = "$base/input"
+        let pid_file = "$base/pid"
+        let script = r#"#!/bin/sh
+IFS= read -r first
+echo $$ > '__PID__'
+printf '%s\n' "$first" > '__MARKER__'
+/bin/sleep 30
+"#
+        let fake = proc_test_write_script(base, "fake-scoped.sh", script.replace("__MARKER__", marker).replace("__PID__", pid_file))?
+        let runner = agent_runner("/opt/cutfac")
+        defer close_runner(ws, move runner)
+        configure_runner(mut runner, settings)
+        set_runner_program(mut runner, .Claude, fake)
+        let excluded = queue_run(ws, RunRequest { item: older.clone(), prompt: "unlisted", agent: .Claude })?
+        let run = queue_run(ws, RunRequest { item: allowed.clone(), prompt: "selected", agent: .Claude })?
+        assert pump_authorized_runs(ws, mut runner, [])? == 0
+        assert pump_authorized_runs(ws, mut runner, [run.id.clone()])? == 1
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while !proc_test_exists(marker) && proc_test_poll(deadline) {
+            assert pump_authorized_runs(ws, mut runner, [])? == 1
+        }
+        assert proc_test_exists(marker)
+        let pid = proc_test_pid_of(pid_file)
+        assert pid > 0 && run_host_alive(pid)
+        cancel_run(ws, allowed, run.id)?
+        let idle = false
+        let stop_deadline = std.sys.Clock.now() + 3_000_000_000
+        while !idle && proc_test_poll(stop_deadline) {
+            idle = pump_authorized_runs(ws, mut runner, [])? == 0
+        }
+        assert idle
+        let received = std.sys.Fs.read_text(marker)?
+        assert proc_test_exited(pid)
+        assert received.contains("selected")
+        assert !received.contains("unlisted")
+        assert proc_test_find_run(ws, older, excluded.id)? is .Some(waiting) && waiting.status == "queued"
+        assert proc_test_find_run(ws, allowed, run.id)? is .Some(stopped) && stopped.status == "stopped"
+        cancel_run(ws, older, excluded.id)?
+    }
+}
+
+test "process blocked child does not starve another item's queued run" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-proc-fair")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let (ws, settings) = proc_test_setup(base.clone(), .Claude)?
+        let (slow_item, _) = create_item(ws, "Slow Clip", "", "Hook", "")?
+        let (fast_item, _) = create_item(ws, "Fast Clip", "", "Hook", "")?
+        let template = r#"#!/bin/sh
+IFS= read -r first
+case "$first" in
+  *HANG*) /bin/sleep 30 ;;
+  *RUN*) printf '{"type":"result","subtype":"success","result":"finished"}\n' ;;
+esac
+"#
+        let fake = proc_test_write_script(base.clone(), "fake-fair.sh", template)?
+
+        let r = agent_runner("cutfac")
+        defer close_runner(ws, move r)
+        configure_runner(mut r, settings)
+        set_runner_program(mut r, .Claude, fake)
+
+        let slow_run = queue_run(
+            ws,
+            RunRequest {
+                item: slow_item.clone(),
+                prompt: "HANG",
+                agent: .Claude,
+                request_key: "proc-fair-slow",
+            },
+        )?
+        let fast_run = queue_run(
+            ws,
+            RunRequest {
+                item: fast_item.clone(),
+                prompt: "RUN",
+                agent: .Claude,
+                request_key: "proc-fair-fast",
+            },
+        )?
+        let fast_finished = proc_test_wait_terminal(ws, mut r, fast_item, fast_run.id)?
+        assert fast_finished.status == "done"
+        assert fast_finished.reply == "finished"
+        let .Some(slow_current) = proc_test_find_run(ws, slow_item.clone(), slow_run.id.clone())? else {
+            assert false
+            return
+        }
+        assert slow_current.status == "running"
+        cancel_run(ws, slow_item, slow_run.id)?
+        assert proc_test_wait_idle(ws, mut r)?
+    }
+}

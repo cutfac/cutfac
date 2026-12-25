@@ -5,6 +5,8 @@ Workspace {
         "packages/mcp"
         "packages/server"
         "packages/ui"
+        "packages/objc"
+        "packages/desktop"
         "packages/cli"
     ]
     grants: [

@@ -1,0 +1,380 @@
+namespace cutfac.core
+
+// x/y are homogeneous pixel offsets until projection. incoming distinguishes
+// original mesh edges from new edges introduced by the clipper.
+@derive(Copy)
+priv struct SprCorner {
+    vertex: SpVertex
+    h: SpV
+    incoming: bool = true
+}
+
+@derive(Copy)
+priv struct SprOrder {
+    draw: u64
+    index: u64
+    depth: f64
+}
+
+priv struct SprFrame {
+    pixels: Vec<u8>
+    depth: Vec<f64>
+    remaining: u64 = 268_435_456
+}
+
+priv fn spr_corner(camera: SpView, matrix: SpMatrix, src: SpVertex) -> SprCorner {
+    let v = src
+    v.p = sp_point(matrix, src.p)
+    let p = sp_sub(v.p, camera.eye)
+    SprCorner {
+        vertex: v
+        h: sp_v(camera.focal * sp_dot(p, camera.right), -camera.focal * sp_dot(p, camera.up), sp_dot(p, camera.fwd))
+    }
+}
+
+priv fn spr_mix(a: SprCorner, b: SprCorner, t: f64, incoming: bool) -> SprCorner {
+    let u = a.vertex
+    let v = b.vertex
+    SprCorner {
+        vertex: SpVertex {
+            p: sp_lerp(u.p, v.p, t)
+            n: sp_lerp(u.n, v.n, t)
+            color: sp_lerp(u.color, v.color, t)
+            alpha: u.alpha + (v.alpha - u.alpha) * t
+            u: u.u + (v.u - u.u) * t
+            v: u.v + (v.v - u.v) * t
+        }
+        h: sp_lerp(a.h, b.h, t)
+        incoming
+    }
+}
+
+priv fn spr_distance(h: SpV, plane: u64, camera: SpView, center: SpV) -> f64 {
+    match plane {
+        0 => h.z - camera.near,
+        1 => camera.far - h.z,
+        2 => center.x * h.z + h.x,
+        3 => center.x * h.z - h.x,
+        4 => center.y * h.z + h.y,
+        _ => center.y * h.z - h.y,
+    }
+}
+
+// A convex triangle gains at most one vertex for each of six planes.
+// Always intersect from inside to outside so adjacent faces agree exactly.
+priv fn spr_clip(
+    mut corners: [SprCorner; 9], camera: SpView, center: SpV,
+) -> u64 {
+    let tmp = corners
+    let count: u64 = 3
+    let plane: u64 = 0
+    while plane < 6 {
+        let n: u64 = 0
+        let a = corners[count - 1]
+        let da = spr_distance(a.h, plane, camera, center)
+        let i: u64 = 0
+        while i < count {
+            let b = corners[i]
+            let db = spr_distance(b.h, plane, camera, center)
+            if da > 0.0 && db < 0.0 {
+                tmp[n] = spr_mix(a, b, da / (da - db), b.incoming)
+                n += 1
+            } else if da < 0.0 && db > 0.0 {
+                tmp[n] = spr_mix(b, a, db / (db - da), false)
+                n += 1
+            }
+            if db >= 0.0 {
+                tmp[n] = b
+                if da < 0.0 && db == 0.0 {
+                    tmp[n].incoming = false
+                }
+                n += 1
+            }
+            a = b
+            da = db
+            i += 1
+        }
+        if n < 3 { return 0 }
+        count = n
+        corners = tmp
+        plane += 1
+    }
+    count
+}
+
+priv fn spr_inside(p: SpV, camera: SpView, center: SpV) -> bool {
+    p.z >= camera.near && p.z <= camera.far &&
+        std.f64.abs(p.x) <= center.x * p.z && std.f64.abs(p.y) <= center.y * p.z
+}
+
+// Snap to an eight-bit subpixel grid. With <=4096px panels the edge
+// determinants and their one-pixel increments are exact in binary64.
+priv fn spr_project(p: SpV, center: SpV) -> SpV {
+    let iz = 1.0 / p.z
+    sp_v(
+        std.f64.floor((center.x + p.x * iz) * 256.0 + 0.5) / 256.0,
+        std.f64.floor((center.y + p.y * iz) * 256.0 + 0.5) / 256.0,
+        iz,
+    )
+}
+
+priv fn spr_byte(value: f64) -> u8 {
+    if !(value > 0.0) { return 0 }
+    if value >= 1.0 { return 255 }
+    (value * 255.0 + 0.5).to_u64().to_u8()
+}
+
+priv fn spr_store(mut pixels: Vec<u8>, i: u64, rgb: SpV, alpha: f64) -> () {
+    let color = rgb
+    let out = alpha
+    if alpha < 1.0 && pixels[i + 3] != 0 {
+        let dst = (1.0 - alpha) * (pixels[i + 3].to_u64().to_f64() / 255.0)
+        out += dst
+        let prev = sp_v(pixels[i].to_u64().to_f64(), pixels[i + 1].to_u64().to_f64(), pixels[i + 2].to_u64().to_f64())
+        color = sp_add(sp_scale(rgb, alpha / out), sp_scale(prev, dst / (255.0 * out)))
+    }
+    pixels[i] = spr_byte(color.x)
+    pixels[i + 1] = spr_byte(color.y)
+    pixels[i + 2] = spr_byte(color.z)
+    pixels[i + 3] = spr_byte(out)
+}
+
+priv fn spr_weight(a: SpV, b: SpV, c: SpV, x: f64, y: f64, z: f64) -> SpV {
+    sp_v(a.x * x + b.x * y + c.x * z, a.y * x + b.y * y + c.y * z, a.z * x + b.z * y + c.z * z)
+}
+
+priv fn spr_sample(a: SpVertex, b: SpVertex, c: SpVertex, x: f64, y: f64, z: f64) -> SpVertex {
+    SpVertex {
+        p: spr_weight(a.p, b.p, c.p, x, y, z)
+        n: sp_norm(spr_weight(a.n, b.n, c.n, x, y, z))
+        color: spr_weight(a.color, b.color, c.color, x, y, z)
+        alpha: a.alpha * x + b.alpha * y + c.alpha * z
+        u: a.u * x + b.u * y + c.u * z
+        v: a.v * x + b.v * y + c.v * z
+    }
+}
+
+// Positive edge functions point inward. The z component is the minimum
+// inclusive coverage value; non-top-left edges exclude exactly zero.
+priv fn spr_edge(a: SpV, b: SpV, sign: f64) -> SpV {
+    let dx = (a.y - b.y) * sign
+    let dy = (b.x - a.x) * sign
+    sp_v(dx, dy, if dx > 0.0 || (dx == 0.0 && dy > 0.0) { 0.0 } else { 1.0 / 65536.0 })
+}
+
+priv fn spr_wire(edge: SpV, enabled: bool) -> f64 {
+    if !enabled { return -1.0 }
+    0.75 * std.f64.sqrt(edge.x * edge.x + edge.y * edge.y)
+}
+
+priv fn spr_fill(
+    scene: SpScene, camera: SpView, asset: SpAsset, mat: SpMaterial, receive: bool,
+    shadows: Vec<SpShadow>, mut frame: SprFrame,
+    ca: SprCorner, cb: SprCorner, cc: SprCorner, tangent: SpV, bitangent: SpV,
+) -> () fails { WorkspaceError } {
+    let a = ca.h
+    let b = cb.h
+    let c = cc.h
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area == 0.0 || !std.f64.is_finite(area) { return }
+    let x0 = sp_clamp(std.f64.min(a.x, std.f64.min(b.x, c.x)), 0.0, scene.width.to_f64()).to_u64()
+    let x1 = sp_clamp(std.f64.max(a.x, std.f64.max(b.x, c.x)) + 0.5, 0.0, scene.width.to_f64()).to_u64()
+    let y0 = sp_clamp(std.f64.min(a.y, std.f64.min(b.y, c.y)), 0.0, scene.height.to_f64()).to_u64()
+    let y1 = sp_clamp(std.f64.max(a.y, std.f64.max(b.y, c.y)) + 0.5, 0.0, scene.height.to_f64()).to_u64()
+    if x0 >= x1 || y0 >= y1 { return }
+    let work = (x1 - x0) * (y1 - y0)
+    if work > frame.remaining {
+        fail .InvalidConfig { message: "scene3d exceeds the raster overdraw budget" }
+    }
+    frame.remaining -= work
+    let sign = if area < 0.0 { -1.0 } else { 1.0 }
+    let ea = spr_edge(b, c, sign)
+    let eb = spr_edge(c, a, sign)
+    let ec = spr_edge(a, b, sign)
+    let wa = spr_wire(ea, mat.wire && cc.incoming)
+    let wb = spr_wire(eb, mat.wire && ca.incoming)
+    let wc = spr_wire(ec, mat.wire && cb.incoming)
+    let px = x0.to_f64() + 0.5
+    let scale = 1.0 / std.f64.abs(area)
+    let y = y0
+    while y < y1 {
+        let py = y.to_f64() + 0.5
+        let e0 = ea.x * (px - b.x) + ea.y * (py - b.y)
+        let e1 = eb.x * (px - c.x) + eb.y * (py - c.y)
+        let e2 = ec.x * (px - a.x) + ec.y * (py - a.y)
+        let i = y * scene.width + x0
+        let end = i + (x1 - x0)
+        while i < end {
+            if e0 >= ea.z && e1 >= eb.z && e2 >= ec.z &&
+                (!mat.wire || e0 <= wa || e1 <= wb || e2 <= wc) {
+                let u = e0 * a.z
+                let v = e1 * b.z
+                let w = e2 * c.z
+                let sum = u + v + w
+                let depth = sum * scale
+                if depth > frame.depth[i] {
+                    let inv = 1.0 / sum
+                    let sample = spr_sample(ca.vertex, cb.vertex, cc.vertex, u * inv, v * inv, w * inv)
+                    let (rgb, alpha) = sp_shade(scene, camera, asset, mat, sample, tangent, bitangent, receive, shadows)
+                    if alpha > 0.0 {
+                        if mat.alpha_mode != 2 { frame.depth[i] = depth }
+                        spr_store(mut frame.pixels, i * 4, rgb, alpha)
+                    }
+                }
+            }
+            e0 += ea.x
+            e1 += eb.x
+            e2 += ec.x
+            i += 1
+        }
+        y += 1
+    }
+}
+
+priv fn spr_basis(a: SpVertex, b: SpVertex, c: SpVertex, ab: SpV, ac: SpV) -> (SpV, SpV) {
+    let du = b.u - a.u
+    let dv = b.v - a.v
+    let eu = c.u - a.u
+    let ev = c.v - a.v
+    let det = du * ev - eu * dv
+    if det == 0.0 || !std.f64.is_finite(det) { return (SpV {}, SpV {}) }
+    let t = sp_scale(sp_sub(sp_scale(ab, ev), sp_scale(ac, dv)), 1.0 / det)
+    let bt = sp_scale(sp_sub(sp_scale(ac, du), sp_scale(ab, eu)), 1.0 / det)
+    (t, bt)
+}
+
+priv fn spr_triangle(
+    scene: SpScene, camera: SpView, asset: SpAsset, draw: SpDraw, index: u64,
+    shadows: Vec<SpShadow>, mut frame: SprFrame,
+) -> () fails { WorkspaceError } {
+    let mesh = asset.meshes[draw.mesh_index]
+    let mat = mesh.mat
+    let m = draw.matrix
+    let a = spr_corner(camera, m, mesh.vertices[mesh.indices[index]])
+    let b = spr_corner(camera, m, mesh.vertices[mesh.indices[index + 1]])
+    let c = spr_corner(camera, m, mesh.vertices[mesh.indices[index + 2]])
+    if (a.h.z < camera.near && b.h.z < camera.near && c.h.z < camera.near) ||
+        (a.h.z > camera.far && b.h.z > camera.far && c.h.z > camera.far) {
+        return
+    }
+    let ab = sp_sub(b.vertex.p, a.vertex.p)
+    let ac = sp_sub(c.vertex.p, a.vertex.p)
+    let facing = sp_dot(sp_cross(ab, ac), sp_sub(camera.eye, a.vertex.p))
+    let mirrored = sp_dot(m.x, sp_cross(m.y, m.z)) < 0.0
+    let back = (facing < 0.0) != mirrored
+    if facing == 0.0 || !std.f64.is_finite(facing) || (back && !mat.double_sided) { return }
+    let flip = if back { -1.0 } else { 1.0 }
+    a.vertex.n = sp_scale(sp_normal(m, a.vertex.n), flip)
+    b.vertex.n = sp_scale(sp_normal(m, b.vertex.n), flip)
+    c.vertex.n = sp_scale(sp_normal(m, c.vertex.n), flip)
+    let (tangent, bitangent) = spr_basis(a.vertex, b.vertex, c.vertex, ab, ac)
+    let center = sp_v(scene.width.to_f64() * 0.5, scene.height.to_f64() * 0.5, 0.0)
+    if spr_inside(a.h, camera, center) && spr_inside(b.h, camera, center) && spr_inside(c.h, camera, center) {
+        a.h = spr_project(a.h, center)
+        b.h = spr_project(b.h, center)
+        c.h = spr_project(c.h, center)
+        spr_fill(scene, camera, asset, mat, draw.receive, shadows, mut frame, a, b, c, tangent, bitangent)?
+        return
+    }
+    let poly: [SprCorner; 9] = [a, b, c, a, a, a, a, a, a]
+    let n = spr_clip(mut poly, camera, center)
+    let i: u64 = 0
+    while i < n {
+        let h = poly[i].h
+        if !(h.z > 0.0) { return }
+        poly[i].h = spr_project(h, center)
+        i += 1
+    }
+    i = 1
+    while i + 1 < n {
+        let root = poly[0]
+        let next = poly[i]
+        if i + 1 != n - 1 { root.incoming = false }
+        if i != 1 { next.incoming = false }
+        spr_fill(scene, camera, asset, mat, draw.receive, shadows, mut frame, root, next, poly[i + 1], tangent, bitangent)?
+        i += 1
+    }
+}
+
+priv fn spr_frame(scene: SpScene) -> SprFrame {
+    let count = scene.width * scene.height
+    let pixels = Vec.with_capacity<u8>(count * 4)
+    let depth = Vec.with_capacity<f64>(count)
+    let bg = if scene.transparent { SpV {} } else { scene.bg }
+    let r = spr_byte(bg.x)
+    let g = spr_byte(bg.y)
+    let b = spr_byte(bg.z)
+    let alpha: u8 = if scene.transparent { 0 } else { 255 }
+    let i: u64 = 0
+    while i < count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(alpha)
+        depth.push(0.0)
+        i += 1
+    }
+    SprFrame { pixels, depth }
+}
+
+fn sp_raster(
+    scene: SpScene, camera: SpView, assets: Vec<SpAsset>, draws: Vec<SpDraw>,
+) -> Vec<u8> fails { WorkspaceError } {
+    let total: u64 = 0
+    let d: u64 = 0
+    while d < draws.len() {
+        let draw = draws[d]
+        let mesh = assets[draw.object_index].meshes[draw.mesh_index]
+        total += mesh.indices.len() / 3
+        if total > 4_194_304 {
+            fail .InvalidConfig { message: "scene3d exceeds the raster triangle budget" }
+        }
+        d += 1
+    }
+    let shadows = sp_shadows(scene, assets, draws)?
+    let frame = spr_frame(scene)
+    let blend: Vec<SprOrder> = []
+    d = 0
+    while d < draws.len() {
+        let draw = draws[d]
+        let asset = assets[draw.object_index]
+        let mesh = asset.meshes[draw.mesh_index]
+        let i: u64 = 0
+        while i + 2 < mesh.indices.len() {
+            if mesh.mat.alpha_mode == 2 {
+                let a = mesh.vertices[mesh.indices[i]].p
+                let b = mesh.vertices[mesh.indices[i + 1]].p
+                let c = mesh.vertices[mesh.indices[i + 2]].p
+                let center = sp_point(draw.matrix, sp_scale(sp_add(a, sp_add(b, c)), 1.0 / 3.0))
+                let depth = sp_dot(sp_sub(center, camera.eye), camera.fwd)
+                if std.f64.is_finite(depth) { blend.push(SprOrder { draw: d, index: i, depth }) }
+            } else {
+                spr_triangle(scene, camera, asset, draw, i, shadows, mut frame)?
+            }
+            i += 3
+        }
+        d += 1
+    }
+    // Sort compact references, not geometry. Ties follow submission order.
+    blend.sort_by(|a: SprOrder, b: SprOrder| -> std.Ordering {
+        if a.depth != b.depth {
+            if a.depth > b.depth { .Less } else { .Greater }
+        } else if a.draw != b.draw {
+            if a.draw < b.draw { .Less } else { .Greater }
+        } else if a.index < b.index {
+            .Less
+        } else if a.index > b.index {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let j: u64 = 0
+    while j < blend.len() {
+        let item = blend[j]
+        let draw = draws[item.draw]
+        spr_triangle(scene, camera, assets[draw.object_index], draw, item.index, shadows, mut frame)?
+        j += 1
+    }
+    frame.pixels
+}

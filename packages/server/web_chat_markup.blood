@@ -1,0 +1,234 @@
+namespace cutfac.server
+
+// --- HTML building helpers -------------------------------------------------
+
+priv fn chatx_push_style(mut out: std.bytes.Bytes) {
+    out.push_str(r#"<style>
+.chatx{--cx-panel:#1b1b1b;--cx-line:#303030;--cx-text:#ececec;--cx-mut:#a3a3a3;--cx-gold:#f3bd55;--cx-ok:#7ddc9a;--cx-bad:#ff9b9b;display:grid;gap:.9rem;color:var(--cx-text);min-width:0}
+.chatx *{box-sizing:border-box}
+.chatx h2,.chatx h3,.chatx h4,.chatx p{margin:0}
+.chatx h2{font-size:1.05rem;letter-spacing:-.01em}
+.chatx h3{font-size:.95rem;letter-spacing:-.01em}
+.chatx h4{font-size:.88rem}
+.chatx .chatx-stack{display:grid;gap:.55rem;min-width:0}
+.chatx .chatx-row{display:flex;flex-wrap:wrap;gap:.4rem .5rem;align-items:center;min-width:0}
+.chatx .chatx-meta{display:flex;flex-wrap:wrap;gap:.35rem .5rem;align-items:center;justify-content:space-between}
+.chatx .chatx-mut{color:var(--cx-mut)}
+.chatx .chatx-small{font-size:.78rem;line-height:1.4}
+.chatx .chatx-sub{font-size:.78rem;font-weight:600;color:var(--cx-mut)}
+.chatx .chatx-panel{background:var(--cx-panel);border:1px solid var(--cx-line);border-radius:12px;padding:.8rem .85rem;min-width:0}
+.chatx .chatx-head{align-items:flex-start}
+.chatx .chatx-thread{display:grid;gap:.95rem;min-width:0}
+.chatx .chatx-fb{gap:.4rem;padding-bottom:.95rem;border-bottom:1px solid var(--cx-line)}
+.chatx .chatx-fb:last-child{border-bottom:0;padding-bottom:0}
+.chatx .chatx-num{color:var(--cx-mut);font-weight:600;font-size:.85rem}
+.chatx .chatx-when{color:var(--cx-mut);font-size:.74rem;overflow-wrap:anywhere}
+.chatx .chatx-msg{background:#252525;border:1px solid var(--cx-line);border-radius:12px 12px 12px 4px;padding:.55rem .65rem;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;min-width:0}
+.chatx .chatx-reply{background:transparent;border:0;border-left:2px solid var(--cx-line);border-radius:0;padding:.1rem 0 .1rem .65rem}
+.chatx .chatx-pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.chatx .chatx-pill-ok{background:var(--cx-ok);color:#0d1a12}
+.chatx .chatx-pill-gold{background:var(--cx-gold);color:#1b1506}
+.chatx .chatx-pill-bad{background:var(--cx-bad);color:#200c0c}
+.chatx .chatx-pill-mut{border:1px solid var(--cx-line);color:var(--cx-mut);background:transparent}
+.chatx .chatx-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr));gap:.5rem .65rem;align-items:end;min-width:0}
+.chatx .chatx-field{display:grid;gap:.22rem;min-width:0}
+.chatx .chatx-field>label{font-size:.78rem;color:var(--cx-mut)}
+.chatx .chatx-grow{flex:1 1 9rem;min-width:0}
+.chatx input:not([type=checkbox]):not([type=radio]),.chatx select,.chatx textarea{width:100%;min-width:0;background:#111;color:var(--cx-text);border:1px solid var(--cx-line);border-radius:9px;padding:.45rem .55rem;font:inherit;font-size:.9rem;line-height:1.4}
+.chatx textarea{resize:vertical;min-height:4rem}
+.chatx input:focus-visible,.chatx select:focus-visible,.chatx textarea:focus-visible,.chatx button:focus-visible,.chatx a:focus-visible,.chatx summary:focus-visible{outline:2px solid var(--cx-gold);outline-offset:1px}
+.chatx input[type=checkbox],.chatx input[type=radio]{accent-color:var(--cx-gold);width:1.05rem;height:1.05rem;margin:0;flex:none}
+.chatx .chatx-check{display:flex;gap:.45rem;align-items:flex-start;font-size:.8rem;line-height:1.35;color:var(--cx-text);min-width:0}
+.chatx .chatx-check input{margin-top:.12rem}
+.chatx fieldset{border:1px solid var(--cx-line);border-radius:10px;margin:0;padding:.45rem .6rem .55rem;min-width:0}
+.chatx legend{font-size:.78rem;color:var(--cx-mut);padding:0 .25rem}
+.chatx details{border:1px solid var(--cx-line);border-radius:10px;padding:.4rem .6rem;background:rgba(255,255,255,.015);min-width:0}
+.chatx summary{cursor:pointer;font-size:.84rem;font-weight:600;color:var(--cx-text)}
+.chatx details[open]>summary{margin-bottom:.5rem}
+.chatx .chatx-radio-row{display:flex;flex-wrap:wrap;gap:.4rem 1rem}
+.chatx .chatx-radio-row label{display:flex;gap:.35rem;align-items:center;font-size:.85rem}
+.chatx .chatx-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr));gap:.55rem;min-width:0}
+.chatx .chatx-variant{display:grid;gap:.4rem;margin:0;padding:.45rem;background:#171717}
+.chatx .chatx-variant-media{aspect-ratio:9/16;max-height:12rem;background:#0a0a0a;border-radius:8px;overflow:hidden;display:grid;place-items:center}
+.chatx .chatx-variant-media video,.chatx .chatx-variant-media img{width:100%;height:100%;object-fit:contain;background:#0a0a0a}
+.chatx .chatx-variant-media audio{width:100%}
+.chatx .chatx-variant-cap{display:grid;gap:.3rem;min-width:0}
+.chatx .chatx-variant-label{font-size:.8rem;font-weight:600;overflow-wrap:anywhere}
+.chatx .chatx-refs{list-style:none;margin:0;padding:0;display:grid;gap:.4rem}
+.chatx .chatx-ref{display:flex;flex-wrap:wrap;gap:.4rem .6rem;align-items:center;justify-content:space-between;border:1px solid var(--cx-line);border-radius:10px;padding:.45rem .55rem;min-width:0}
+.chatx .chatx-ref-main{display:grid;gap:.1rem;min-width:0}
+.chatx .chatx-ref-name{font-size:.85rem;overflow-wrap:anywhere;color:var(--cx-text)}
+.chatx .chatx-rm{display:flex;flex-wrap:wrap;gap:.4rem .55rem;align-items:center}
+.chatx .chatx-events{margin:.25rem 0 0;padding-left:1.1rem;display:grid;gap:.22rem;font-size:.78rem;color:var(--cx-mut)}
+.chatx .chatx-events li{overflow-wrap:anywhere;white-space:pre-wrap}
+.chatx .chatx-captions{margin:0;padding-left:1.1rem;display:grid;gap:.2rem;font-size:.84rem}
+.chatx .chatx-caption{border-left:2px solid var(--cx-gold);border-radius:0 10px 10px 0}
+.chatx .chatx-pending{background:#231e13;border:1px solid #4a3d1e;border-radius:10px;padding:.55rem .65rem;display:grid;gap:.45rem;min-width:0}
+.chatx .chatx-run{display:grid;gap:.55rem;min-width:0}
+.chatx .chatx-run-title{font-size:.84rem;color:var(--cx-text)}
+.chatx .chatx-section{display:grid;gap:.55rem;min-width:0}
+.chatx .chatx-empty{color:var(--cx-mut);font-size:.84rem;border:1px dashed var(--cx-line);border-radius:10px;padding:.65rem}
+.chatx .chatx-att-list{display:grid;gap:.35rem}
+.chatx .chatx-resolve{align-items:flex-end}
+.chatx .chatx-submit{align-items:center;justify-content:space-between}
+@media (max-width:640px){.chatx input:not([type=checkbox]):not([type=radio]),.chatx select,.chatx textarea{font-size:1rem}.chatx .chatx-grid{grid-template-columns:1fr 1fr}.chatx .chatx-cards{grid-template-columns:1fr 1fr}}
+@media (max-width:400px){.chatx .chatx-grid,.chatx .chatx-cards{grid-template-columns:1fr}}
+</style>"#)
+}
+
+priv fn chatx_push_pill(mut out: std.bytes.Bytes, tone: str, text: str) {
+    out.push_str("<span class=\"pill chatx-pill-")
+    out.push_str(tone)
+    out.push_str("\">")
+    out.push_str(web_h(text))
+    out.push_str("</span>")
+}
+
+/// The HTML id connects a control to its label; the name is the POST key.
+priv struct ChatxField {
+    id: str
+    name: str
+    label: str
+}
+
+priv fn chatx_field_label(mut out: std.bytes.Bytes, field: ChatxField) {
+    out.push_str("<div class=\"chatx-field\"><label for=\"${field.id}\">")
+    out.push_str(web_h(field.label))
+    out.push_str("</label>")
+}
+
+priv fn chatx_open_select(mut out: std.bytes.Bytes, field: ChatxField, required: bool) {
+    chatx_field_label(mut out, field)
+    out.push_str("<select id=\"${field.id}\" name=\"${field.name}\"")
+    if required { out.push_str(" required") }
+    out.push_str(">")
+}
+
+priv fn chatx_option(mut out: std.bytes.Bytes, value: str, label: str, selected: bool) {
+    out.push_str("<option value=\"")
+    out.push_str(web_h(value))
+    out.push_str("\"")
+    if selected { out.push_str(" selected") }
+    out.push_str(">")
+    out.push_str(web_h(label))
+    out.push_str("</option>")
+}
+
+priv fn chatx_labeled_input(
+    mut out: std.bytes.Bytes,
+    field: ChatxField,
+    value: str,
+    input_type: str,
+    extra: str,
+) {
+    chatx_field_label(mut out, field)
+    out.push_str("<input id=\"${field.id}\" name=\"${field.name}\" type=\"$input_type\" value=\"")
+    out.push_str(web_h(value))
+    out.push_str("\" $extra></div>")
+}
+
+priv fn chatx_labeled_textarea(
+    mut out: std.bytes.Bytes,
+    field: ChatxField,
+    value: str,
+    placeholder: str,
+    extra: str,
+) {
+    chatx_field_label(mut out, field)
+    out.push_str("<textarea id=\"${field.id}\" name=\"${field.name}\" placeholder=\"")
+    out.push_str(web_h(placeholder))
+    // HTML discards one initial newline after the opening textarea tag.
+    out.push_str("\" $extra>\n")
+    out.push_str(web_h(value))
+    out.push_str("</textarea></div>")
+}
+
+/// Confirmation is always an explicit, initially unchecked choice.
+priv fn chatx_checkbox(mut out: std.bytes.Bytes, fid: str, value: str, label: str) {
+    out.push_str("<label class=\"chatx-check\" for=\"$fid\"><input type=\"checkbox\" id=\"$fid\" name=\"confirm\" value=\"")
+    out.push_str(web_h(value))
+    out.push_str("\"><span>")
+    out.push_str(web_h(label))
+    out.push_str("</span></label>")
+}
+
+priv fn chatx_radio(mut out: std.bytes.Bytes, fid: str, value: str, label: str) {
+    out.push_str("<label for=\"$fid\"><input type=\"radio\" id=\"$fid\" name=\"allow\" value=\"")
+    out.push_str(web_h(value))
+    out.push_str("\"><span>")
+    out.push_str(web_h(label))
+    out.push_str("</span></label>")
+}
+
+// --- view pieces -----------------------------------------------------------
+
+priv fn chatx_push_caption_context(
+    mut out: std.bytes.Bytes,
+    ws: cutfac.core.Workspace,
+    id: str,
+    ko: bool,
+    tc_opt: Option<f64>,
+) needs { std.sys.Fs } {
+    let .Some(comp) = cutfac.core.load_composition(ws, id) else { return }
+    let want_scene: Option<u64> = .None
+    if tc_opt is .Some(t) {
+        if comp.fps > 0 {
+            let frame = (t * comp.fps.to_f64()).to_u64()
+            let cursor: u64 = 0
+            let si: u64 = 0
+            while si < comp.scenes.len() {
+                let next = cursor + comp.scenes[si].frames
+                if frame >= cursor && frame < next {
+                    want_scene = .Some(si)
+                    break
+                }
+                cursor = next
+                si += 1
+            }
+        }
+    }
+    let lines: Vec<str> = []
+    let si: u64 = 0
+    while si < comp.scenes.len() {
+        let take = match want_scene {
+            .Some(w) => w == si
+            .None => true
+        }
+        if take {
+            let ci: u64 = 0
+            while ci < comp.scenes[si].captions.len() {
+                lines.push(comp.scenes[si].captions[ci].text.clone())
+                ci += 1
+            }
+        }
+        si += 1
+    }
+    if lines.is_empty() { return }
+    out.push_str("<aside class=\"chatx-caption panel\" aria-label=\"")
+    out.push_str(web_h(web_t(ko, "Caption context", "캡션 문맥")))
+    out.push_str("\"><p class=\"chatx-sub\">")
+    out.push_str(web_h(web_t(ko, "Caption context", "캡션 문맥")))
+    out.push_str("</p><p class=\"chatx-mut chatx-small\">")
+    let lead = ""
+    if want_scene is .Some(_) && tc_opt is .Some(t) {
+        lead = web_t(ko, "Current cut captions at ${t}s.", "현재 컷의 ${t}초 시점 캡션입니다.")
+    } else {
+        lead = web_t(ko, "Captions in the current cut.", "현재 컷의 캡션입니다.")
+    }
+    out.push_str(web_h(lead))
+    out.push_str("</p><ul class=\"chatx-captions\">")
+    let ci: u64 = 0
+    while ci < lines.len() && ci < 8 {
+        out.push_str("<li>")
+        out.push_str(web_h(chatx_clip(lines[ci], 200)))
+        out.push_str("</li>")
+        ci += 1
+    }
+    if lines.len() > 8 {
+        let more = lines.len() - 8
+        out.push_str("<li class=\"chatx-mut\">")
+        out.push_str(web_h(web_t(ko, "and ${more} more", "외 ${more}개")))
+        out.push_str("</li>")
+    }
+    out.push_str("</ul></aside>")
+}

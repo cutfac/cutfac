@@ -1,0 +1,688 @@
+namespace cutfac.server
+
+priv const WEB_ROUTE_MAX_QUERY: u64 = 8192
+priv const WEB_ROUTE_MAX_BODY: u64 = 1048576
+priv const WEB_ROUTE_MAX_FIELDS: u64 = 768
+priv const WEB_ROUTE_MAX_FIELD_NAME: u64 = 768
+priv const WEB_ROUTE_FREE_VERSION_EN: str = "The free version limit has been reached. Enter a license key in Cutfac or keep editing existing videos."
+priv const WEB_ROUTE_FREE_VERSION_KR: str = "무료 버전 한도에 도달했습니다. Cutfac에서 라이선스 키를 입력하거나 기존 영상을 계속 편집하세요."
+priv const WEB_ROUTE_BLOCKED_EN: str = "This action is not available right now. Nothing was changed."
+priv const WEB_ROUTE_BLOCKED_KR: str = "지금은 이 작업을 할 수 없습니다. 아무것도 변경되지 않았습니다."
+priv const WEB_ROUTE_BUSY_EN: str = "An agent is working on this item; wait for it or stop it first."
+priv const WEB_ROUTE_BUSY_KR: str = "에이전트가 이 항목에서 작업 중입니다. 기다리거나 먼저 중지하세요."
+
+priv fn web_route_html_reply(status: u16, body: str) -> HttpReply {
+    HttpReply {
+        status,
+        content_type: "text/html; charset=utf-8",
+        body: body.clone(),
+        extra_headers: web_helpers_security_headers(),
+    }
+}
+
+priv fn web_route_valid_utf8(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    std.bytes.is_valid_utf8(bytes.view_of())
+}
+
+priv fn web_route_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn web_route_target_ok(target: str) -> bool {
+    if target.is_empty() || target.byte(0) != 47 {
+        return false
+    }
+    if target.len() >= 2 && target.byte(1) == 47 {
+        return false
+    }
+    if !web_route_valid_utf8(target) {
+        return false
+    }
+    let i: u64 = 0
+    while i < target.len() {
+        let b = target.byte(i)
+        if b <= 32 || b == 127 || b == 92 || b == 35 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn web_route_hex(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        return .Some(b - 48)
+    }
+    if b >= 65 && b <= 70 {
+        return .Some(b - 55)
+    }
+    if b >= 97 && b <= 102 {
+        return .Some(b - 87)
+    }
+    .None
+}
+
+priv fn web_route_decode_part(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let out_b: u8 = 0
+        let step: u64 = 1
+        if b == 43 {
+            out_b = 32
+        } else if b == 37 {
+            if i + 2 >= raw.len() {
+                return .None
+            }
+            let .Some(hi) = web_route_hex(raw.byte(i + 1)) else {
+                return .None
+            }
+            let .Some(lo) = web_route_hex(raw.byte(i + 2)) else {
+                return .None
+            }
+            out_b = hi * 16 + lo
+            step = 3
+        } else {
+            out_b = b
+        }
+        if out_b == 0 {
+            return .None
+        }
+        out.push_byte(out_b)
+        i += step
+    }
+    let s = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+priv fn web_route_decode_field(field: str) -> Option<(str, str)> {
+    let eq = try {
+        std.text.find(field, "=")?
+    } catch {
+        NotFound { .. } => field.len()
+    }
+    let key = web_route_decode_part(field[0..eq])?
+    if key.is_empty() || key.len() > WEB_ROUTE_MAX_FIELD_NAME {
+        return .None
+    }
+    let start = if eq < field.len() { eq + 1 } else { eq }
+    let val = web_route_decode_part(field[start..field.len()])?
+    .Some((key, val))
+}
+
+priv fn web_route_parse_form(raw: str) -> Option<Vec<(str, str)>> {
+    if !web_route_valid_utf8(raw) {
+        return .None
+    }
+    let out: Vec<(str, str)> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let end = try {
+            std.text.find_from(raw, "&", pos)?
+        } catch {
+            NotFound { .. } => raw.len()
+        }
+        if end > pos {
+            if out.len() >= WEB_ROUTE_MAX_FIELDS {
+                return .None
+            }
+            let (k, v) = web_route_decode_field(raw[pos..end])?
+            if web_has(out, k) {
+                return .None
+            }
+            out.push((k, v))
+        }
+        pos = if end < raw.len() { end + 1 } else { end }
+    }
+    .Some(move out)
+}
+
+priv fn web_route_ci_eq(a: str, b: str) -> bool {
+    cutfac.core.fp_same_path_ci(a, b)
+}
+
+priv fn web_route_item_dir_exact(ws: cutfac.core.Workspace, id: str) -> Result<str, u16> needs { std.sys.Fs } {
+    if id.is_empty() || id != id.trim() {
+        return .Err(400)
+    }
+    let parts = id.split("/")
+    let q: u64 = 0
+    while q < parts.len() {
+        let seg = parts[q].clone()
+        if seg.is_empty() || seg.starts_with(".") {
+            return .Err(400)
+        }
+        q += 1
+    }
+    let dir = try {
+        cutfac.core.item_dir(ws, id)?
+    } catch {
+        _ => return .Err(400)
+    }
+    let parent = ws.config.paths.items.clone()
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        let entries = try {
+            ws.list_dir(parent)?
+        } catch {
+            cutfac.core.WorkspaceError.NotFound { .. } => return .Err(404),
+            _ => return .Err(400),
+        }
+        let found = false
+        let bad_kind = false
+        let alias = false
+        let j: u64 = 0
+        while j < entries.len() {
+            let name = entries[j].name.clone()
+            if name == seg {
+                found = true
+                if entries[j].kind != std.sys.FileKind.Dir {
+                    bad_kind = true
+                }
+            } else if web_route_ci_eq(name, seg) {
+                alias = true
+            }
+            j += 1
+        }
+        if !found {
+            if alias {
+                return .Err(400)
+            }
+            return .Err(404)
+        }
+        if bad_kind {
+            return .Err(400)
+        }
+        parent = "$parent/$seg"
+        i += 1
+    }
+    let contents = try {
+        ws.list_dir(parent)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => return .Err(404),
+        _ => return .Err(400),
+    }
+    let yaml_found = false
+    let yaml_bad = false
+    let yaml_alias = false
+    let k: u64 = 0
+    while k < contents.len() {
+        let name = contents[k].name.clone()
+        if name == "item.yaml" {
+            yaml_found = true
+            if contents[k].kind != std.sys.FileKind.File {
+                yaml_bad = true
+            }
+        } else if web_route_ci_eq(name, "item.yaml") {
+            yaml_alias = true
+        }
+        k += 1
+    }
+    if !yaml_found {
+        if yaml_alias {
+            return .Err(400)
+        }
+        return .Err(404)
+    }
+    if yaml_bad {
+        return .Err(400)
+    }
+    .Ok(dir)
+}
+
+priv fn web_route_item_exists(ws: cutfac.core.Workspace, id: str, ko: bool) -> Option<HttpReply> needs { std.sys.Fs } {
+    if id.is_empty() {
+        return .Some(web_error(ko, 400, "Missing item id.", "항목 ID가 없습니다."))
+    }
+    match web_route_item_dir_exact(ws, id) {
+        .Ok(_) => (),
+        .Err(400) => return .Some(web_error(ko, 400, "Invalid item id.", "잘못된 항목 ID입니다.")),
+        .Err(_) => return .Some(web_error(ko, 404, "Item not found.", "항목을 찾을 수 없습니다.")),
+    }
+    let _doc = try {
+        cutfac.core.get_item(ws, id)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => return .Some(web_error(ko, 404, "Item not found.", "항목을 찾을 수 없습니다.")),
+        cutfac.core.WorkspaceError.Io { .. } => return .Some(web_error(ko, 404, "Item not found.", "항목을 찾을 수 없습니다.")),
+        cutfac.core.WorkspaceError.PathEscape { .. } => return .Some(web_error(ko, 400, "Invalid item id.", "잘못된 항목 ID입니다.")),
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => return .Some(web_error(ko, 400, "Item could not be loaded.", "항목을 불러올 수 없습니다.")),
+    }
+    .None
+}
+
+priv fn web_route_write_error(ko: bool, err: cutfac.core.WorkspaceError) -> HttpReply {
+    match err {
+        cutfac.core.WorkspaceError.NotFound { .. } => web_error(ko, 404, "Item not found.", "항목을 찾을 수 없습니다."),
+        cutfac.core.WorkspaceError.PathEscape { .. } => web_error(ko, 400, "Invalid item id.", "잘못된 항목 ID입니다."),
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => web_error(ko, 409, "This item is busy with an agent run. Stop the run, then try again.", "이 항목은 에이전트 실행 중입니다. 실행을 중지한 뒤 다시 시도하세요."),
+        cutfac.core.WorkspaceError.Io { .. } => web_error(ko, 409, "This item is busy with an agent run. Stop the run, then try again.", "이 항목은 에이전트 실행 중입니다. 실행을 중지한 뒤 다시 시도하세요."),
+    }
+}
+
+priv fn web_route_run_busy(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
+    // run_load returns an empty store for a missing registry. Any error blocks work.
+    let .Ok(store) = try cutfac.core.run_load(ws) else {
+        return true
+    }
+    web_route_store_busy(store, id)
+}
+
+priv fn web_route_store_busy(store: cutfac.core.RunStore, id: str) -> bool {
+    let i: u64 = 0
+    while i < store.items.len() {
+        let st = store.items[i]
+        if web_route_ci_eq(st.item, id) {
+            // Cancellation does not release the worker's slot until it has stopped.
+            if !st.active.is_empty() {
+                return true
+            }
+            let j: u64 = 0
+            while j < st.runs.len() {
+                let status = st.runs[j].run.status
+                if status == "queued" || status == "running" || status == "waiting" {
+                    return true
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn web_route_valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 {
+        return false
+    }
+    let i: u64 = 0
+    let value: u64 = 0
+    while i < port.len() {
+        let b = port.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        value = value * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    value >= 1 && value <= 65535
+}
+
+priv fn web_route_normalize_host(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lower = web_route_lower(trimmed)
+    if lower.starts_with("[") {
+        if !lower.starts_with("[::1]") {
+            return .None
+        }
+        if lower.len() == 5 {
+            return .Some("[::1]")
+        }
+        if lower.byte(5) != 58 {
+            return .None
+        }
+        let port = lower[6..lower.len()].clone()
+        if !web_route_valid_port(port) {
+            return .None
+        }
+        return .Some(lower)
+    }
+    let colon = try {
+        std.text.find(lower, ":")?
+    } catch {
+        NotFound { .. } => {
+            if lower == "localhost" || lower == "127.0.0.1" {
+                return .Some(lower)
+            }
+            return .None
+        }
+    }
+    let hostpart = lower[0..colon].clone()
+    let port = lower[(colon + 1)..lower.len()].clone()
+    if !web_route_valid_port(port) {
+        return .None
+    }
+    if hostpart == "localhost" || hostpart == "127.0.0.1" {
+        return .Some(lower)
+    }
+    .None
+}
+
+priv fn web_route_content_type_ok(raw: str) -> bool {
+    let lower = web_route_lower(raw.trim())
+    if lower == "application/x-www-form-urlencoded" {
+        return true
+    }
+    let semi = try {
+        std.text.find(lower, ";")?
+    } catch {
+        NotFound { .. } => return false
+    }
+    let base = lower[0..semi].trim()
+    if base != "application/x-www-form-urlencoded" {
+        return false
+    }
+    let rest = lower[(semi + 1)..lower.len()].trim()
+    if rest == "charset=utf-8" {
+        return true
+    }
+    if rest.starts_with("charset=") {
+        let cs = rest[8..rest.len()].trim()
+        return cs == "utf-8"
+    }
+    false
+}
+
+priv fn web_route_post_guard(headers: Vec<(str, str)>) -> Option<HttpReply> {
+    let host_opt: Option<str> = .None
+    let origin_opt: Option<str> = .None
+    let ctype_opt: Option<str> = .None
+    let site_opt: Option<str> = .None
+    let duplicated = false
+    let i: u64 = 0
+    while i < headers.len() {
+        let (k, v) = headers[i].clone()
+        let name = web_route_lower(k)
+        if name == "host" {
+            if host_opt.is_some() {
+                duplicated = true
+            } else {
+                host_opt = .Some(v)
+            }
+        } else if name == "origin" {
+            if origin_opt.is_some() {
+                duplicated = true
+            } else {
+                origin_opt = .Some(v)
+            }
+        } else if name == "content-type" {
+            if ctype_opt.is_some() {
+                duplicated = true
+            } else {
+                ctype_opt = .Some(v)
+            }
+        } else if name == "sec-fetch-site" {
+            if site_opt.is_some() {
+                duplicated = true
+            } else {
+                site_opt = .Some(v)
+            }
+        }
+        i += 1
+    }
+    if duplicated {
+        return .Some(web_error(false, 403, "Duplicate security header.", "보안 헤더가 중복되었습니다."))
+    }
+    let .Some(host_raw) = host_opt else {
+        return .Some(web_error(false, 403, "Missing Host header.", "Host 헤더가 없습니다."))
+    }
+    let .Some(origin_raw) = origin_opt else {
+        return .Some(web_error(false, 403, "Missing Origin header.", "Origin 헤더가 없습니다."))
+    }
+    let .Some(ctype_raw) = ctype_opt else {
+        return .Some(web_error(false, 400, "Missing Content-Type header.", "Content-Type 헤더가 없습니다."))
+    }
+    let .Some(host) = web_route_normalize_host(host_raw) else {
+        return .Some(web_error(false, 403, "Host must be a local loopback address.", "Host는 로컬 루프백 주소여야 합니다."))
+    }
+    let origin = web_route_lower(origin_raw.trim())
+    if origin != "http://$host" {
+        return .Some(web_error(false, 403, "Origin does not match this local server.", "Origin이 이 로컬 서버와 일치하지 않습니다."))
+    }
+    if site_opt is .Some(site_raw) {
+        if web_route_lower(site_raw.trim()) != "same-origin" {
+            return .Some(web_error(false, 403, "Cross-site requests are not allowed.", "교차 사이트 요청은 허용되지 않습니다."))
+        }
+    }
+    if !web_route_content_type_ok(ctype_raw) {
+        return .Some(web_error(false, 400, "Expected an application/x-www-form-urlencoded form.", "application/x-www-form-urlencoded 양식이 필요합니다."))
+    }
+    .None
+}
+
+priv fn web_route_get(
+    ws: cutfac.core.Workspace,
+    target: str,
+) -> Option<HttpReply> needs { std.sys.Fs } {
+    if !web_route_target_ok(target) {
+        return .None
+    }
+    let qpos = try {
+        std.text.find(target, "?")?
+    } catch {
+        NotFound { .. } => target.len()
+    }
+    let path = target[0..qpos].clone()
+    let raw_query = if qpos < target.len() {
+        target[(qpos + 1)..target.len()].clone()
+    } else {
+        ""
+    }
+    let known = path == "/" || path == "/new" || path == "/item" ||
+        path == "/brief" || path == "/templates" || path == "/learn" || path == "/setup"
+    if !known {
+        return .None
+    }
+    if raw_query.len() > WEB_ROUTE_MAX_QUERY {
+        return .Some(web_error(false, 400, "Request is too long.", "요청이 너무 깁니다."))
+    }
+    let .Some(p) = web_route_parse_form(raw_query) else {
+        return .Some(web_error(false, 400, "Invalid request parameters.", "잘못된 요청 매개변수입니다."))
+    }
+    let ko = web_get(p, "lang") == "ko"
+    let fragment = if path == "/item" {
+        let id = web_get(p, "id")
+        if web_route_item_exists(ws, id, ko) is .Some(err) {
+            return .Some(err)
+        }
+        web_editor_view(ws, p, ko)
+    } else if path == "/" || path == "/new" {
+        web_board_view(ws, p, ko, path)
+    } else {
+        web_library_view(ws, p, ko, path)
+    }
+    let html = web_shell(ws, path, p, ko, fragment)
+    .Some(web_route_html_reply(200, html))
+}
+
+priv fn web_route_library_action(action: str) -> bool {
+    action == "brief" || action == "template" || action == "learn" ||
+        action == "forget" || action == "connect"
+}
+
+priv fn web_route_guarded_action(action: str) -> bool {
+    action == "update" || action == "snapshot" || action == "restore" ||
+        action == "undo" || action == "redo" || action == "plan" ||
+        action == "compose" || action == "produce" || action == "render" ||
+        action == "pick" || action == "resolve" || action == "decide" ||
+        action == "remove-ref"
+}
+
+priv fn web_route_lock_feedback(action: str, p: Vec<(str, str)>) -> str {
+    if action == "resolve" || action == "decide" || action == "pick" {
+        return web_get(p, "feedback").trim().clone()
+    }
+    ""
+}
+
+priv fn web_route_dispatch_item_post(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    action: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WebAdmission } {
+    if action == "update" {
+        return web_board_post(ws, p, ko)
+    }
+    if action == "snapshot" || action == "restore" || action == "undo" || action == "redo" {
+        return web_editor_post(ws, p, ko)
+    }
+    if action == "plan" || action == "compose" || action == "render" || action == "produce" {
+        return web_plan_post(ws, p, ko)
+    }
+    web_chat_post(ws, p, ko)
+}
+
+priv fn web_route_post(
+    ws: cutfac.core.Workspace,
+    target: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WebAdmission } {
+    if target != "/action" {
+        if web_route_target_ok(target) {
+            let qpos = try {
+                std.text.find(target, "?")?
+            } catch {
+                NotFound { .. } => target.len()
+            }
+            if target[0..qpos].clone() == "/action" {
+                return .Some(web_error(false, 400, "Invalid action target.", "잘못된 작업 대상입니다."))
+            }
+        }
+        return .None
+    }
+    if web_route_post_guard(headers) is .Some(err) {
+        return .Some(err)
+    }
+    if body.len() > WEB_ROUTE_MAX_BODY {
+        return .Some(web_error(false, 413, "Request body is too large.", "요청 본문이 너무 큽니다."))
+    }
+    let .Some(p) = web_route_parse_form(body) else {
+        return .Some(web_error(false, 400, "Invalid form data.", "잘못된 양식 데이터입니다."))
+    }
+    let action = web_get(p, "action")
+    let id = web_get(p, "id")
+    let lang = web_get(p, "lang")
+    if !lang.is_empty() && lang != "en" && lang != "ko" {
+        return .Some(web_error(false, 400, "Invalid language.", "잘못된 언어입니다."))
+    }
+    let ko = lang == "ko"
+    if action == "create" {
+        return .Some(web_board_post(ws, p, ko))
+    }
+    if web_route_library_action(action) {
+        return .Some(web_library_post(ws, p, ko))
+    }
+    let guarded = web_route_guarded_action(action)
+    let known_action = guarded || action == "request" || action == "draft" ||
+        action == "run" || action == "cancel" || action == "resume" ||
+        action == "steer" || action == "answer"
+    if !known_action {
+        return .Some(web_error(ko, 400, "Unknown action.", "알 수 없는 작업입니다."))
+    }
+    if web_route_item_exists(ws, id, ko) is .Some(err) {
+        return .Some(err)
+    }
+    if guarded {
+        // Check ownership and queued activity against the same locked snapshot.
+        let fence = try {
+            cutfac.core.run_lock_acquire(ws)?
+        } catch {
+            err => return .Some(web_route_write_error(ko, err))
+        }
+        defer cutfac.core.unlock_edit(move fence)
+        let busy = try {
+            let store = cutfac.core.run_load(ws)?
+            cutfac.core.run_check_owner(ws, store, id, "", web_route_lock_feedback(action, p))?
+            web_route_store_busy(store, id)
+        } catch {
+            err => return .Some(web_route_write_error(ko, err))
+        }
+        if busy {
+            return .Some(web_error(ko, 409, WEB_ROUTE_BUSY_EN, WEB_ROUTE_BUSY_KR))
+        }
+        // Only short mutations keep the fence. Render releases it before spawning;
+        // core revalidates the film revision at publication.
+        if action != "render" {
+            return .Some(web_route_dispatch_item_post(ws, p, ko, action))
+        }
+    }
+    .Some(web_route_dispatch_item_post(ws, p, ko, action))
+}
+
+/// Admit confirmed work on an existing item through the host's policy.
+pub fn web_admit(
+    ws: cutfac.core.Workspace,
+    id: str,
+    ko: bool,
+) -> Option<HttpReply> needs { WebAdmission } {
+    let failure: Option<cutfac.core.WorkspaceError> = try {
+        WebAdmission.work(ws, id)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if failure is .Some(err) {
+        match err {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => {
+                if web_route_lower(message).contains("free version") {
+                    return .Some(web_error(ko, 402, WEB_ROUTE_FREE_VERSION_EN, WEB_ROUTE_FREE_VERSION_KR))
+                }
+                return .Some(web_error(ko, 403, WEB_ROUTE_BLOCKED_EN, WEB_ROUTE_BLOCKED_KR))
+            }
+            cutfac.core.WorkspaceError.NotFound { .. } => return .Some(web_error(ko, 404, "Item not found.", "항목을 찾을 수 없습니다.")),
+            cutfac.core.WorkspaceError.PathEscape { .. } => return .Some(web_error(ko, 400, "Invalid item id.", "잘못된 항목 ID입니다.")),
+            cutfac.core.WorkspaceError.Io { .. } => return .Some(web_error(ko, 500, WEB_ROUTE_BLOCKED_EN, WEB_ROUTE_BLOCKED_KR)),
+        }
+    }
+    .None
+}
+
+/// Standalone entry for unbundled callers without desktop capabilities.
+pub fn web_route(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if method == "GET" {
+        return web_route_get(ws, target)
+    }
+    if method == "POST" {
+        return provide { WebAdmission.Standalone } {
+            web_route_post(ws, target, headers, body)
+        }
+    }
+    .None
+}
+
+/// Desktop transport entry after the global guard. Only POST installs admission.
+pub fn web_route_live(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    if method == "GET" {
+        return web_route_get(ws, target)
+    }
+    if method == "POST" {
+        return provide { WebAdmission.Desktop } {
+            web_route_post(ws, target, headers, body)
+        }
+    }
+    .None
+}

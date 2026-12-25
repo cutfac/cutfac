@@ -1,0 +1,471 @@
+namespace cutfac.mcp
+
+priv fn it_test_setup() -> cutfac.core.Workspace needs { std.sys.Fs, cutfac.desktop.DesktopWorker } fails { cutfac.core.WorkspaceError } {
+    if !cutfac.desktop.desktop_data().is_empty() {
+        fail .InvalidConfig { message: "Item tests require an isolated CLI without desktop data." }
+    }
+    let _ = cutfac.core.init_workspace("/studio", "Items Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn it_test_ok(o: ToolCallOutcome) -> Option<str> {
+    match o {
+        .Ok { text } => .Some(text.clone())
+        _ => .None
+    }
+}
+
+priv fn it_test_err(o: ToolCallOutcome) -> Option<str> {
+    match o {
+        .ToolError { message } => .Some(message.clone())
+        _ => .None
+    }
+}
+
+priv fn it_test_has(names: Vec<str>, want: str) -> bool {
+    let j: u64 = 0
+    while j < names.len() {
+        if names[j] == want {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn it_test_is_empty_array(c: std.json.Cursor) -> bool {
+    try {
+        let _ = c.index(0)?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+}
+
+const IT_TEST_READ_FIRST: str = "Pass the item's revision: call get_item and send its revisions.item as revision, then retry."
+const IT_TEST_NEVER_COMPOSED: str = "Call compose with the item id first, make the take, then save it."
+const IT_TEST_NEXT_ACTION: str = "The video changed after your compose. Call compose with the item id, make this take again on the latest revision, then save it."
+
+const IT_SEED_YAML: str = "title: \"Harbor\"\nstatus: drafting\ncreated: \"2026-01-02T03:04:05Z\"\nsources:\n  - path: notes.md\nsessions:\n  claude: sess-1\ninputs:\n  tone: bold\ncustomTop:\n  keep: \"yes\"\nfeedback:\n  - id: fb-seed\n    at: \"2026-01-02T03:04:06Z\"\n    body: seed\n    author: you\n    status: open\n    requestKey: seed-key\n    region:\n      x: 0.1\n      y: 0.2\n      w: 0.3\n      h: 0.4\n      at: 1.5\n    context:\n      clip: edits/fb-seed/clip.mp4\n    customNested:\n      - 1\n      - 2\n"
+
+test "items_defs exposes the eight item and feedback tools with expected annotations" {
+    let defs = items_defs()
+    assert defs.len() == 8
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < defs.len() {
+        names.push(defs[i].name.clone())
+        let c = std.json.Cursor.new(defs[i].input_schema_json)
+        assert c.kind()? == .Object
+        assert c.field("type")?.as_str()? == "object"
+        i += 1
+    }
+    assert it_test_has(names.clone(), "list_items")
+    assert it_test_has(names.clone(), "get_item")
+    assert it_test_has(names.clone(), "create_item")
+    assert it_test_has(names.clone(), "update_item")
+    assert it_test_has(names.clone(), "add_video_reference")
+    assert it_test_has(names.clone(), "list_open_feedback")
+    assert it_test_has(names.clone(), "resolve_feedback")
+    assert it_test_has(names.clone(), "save_variant")
+    assert defs[0].readonly
+    assert defs[1].readonly
+    assert !defs[2].readonly
+    assert defs[3].overwrites && defs[3].idempotent
+    assert defs[4].network
+    assert defs[5].readonly
+    assert defs[3].input_schema_json.contains("\"revision\"")
+    assert defs[3].input_schema_json.contains("\"sources\"")
+}
+
+test "create, get, and guarded flat update preserve raw fields and return item revision" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = it_test_setup()?
+            ws.mkdir("formats/demo")?
+            ws.write_text("formats/demo/format.yaml", "title: Demo\ninputs:\n  - id: tone\n    title: Tone\n")?
+            let session = McpSession.new("", true)
+
+            let created = items_call(
+                ws,
+                "create_item",
+                "{\"title\":\"Harbor\",\"id\":\"demo/custom\",\"inputs\":{\"tone\":\"bold\"},\"format\":\"demo\",\"hook\":\"One move wins\",\"notes\":\"first cut\"}",
+                mut session,
+            )
+            let .Ok { text: created_text } = created else { assert false; return }
+            let cc = std.json.Cursor.new(created_text)
+            let id = cc.field("id")?.as_str()?
+            assert id == "demo/custom"
+            assert !cc.field("absDir")?.as_str()?.is_empty()
+            assert ws.exists("items/$id/item.yaml")?
+            let initial = items_call(ws, "get_item", "{\"id\":\"$id\"}", mut session)
+            let .Ok { text: initial_text } = initial else { assert false; return }
+            assert std.json.Cursor.new(initial_text).field("doc")?.field("inputs")?.field("tone")?.as_str()? == "bold"
+
+            ws.write_text("items/$id/item.yaml", IT_SEED_YAML)?
+            let rev = cutfac.core.text_revision(IT_SEED_YAML)
+
+            let got = items_call(ws, "get_item", "{\"id\":\"$id\"}", mut session)
+            let .Ok { text: got_text } = got else { assert false; return }
+            let gc = std.json.Cursor.new(got_text)
+            assert gc.field("revisions")?.field("item")?.as_str()? == rev
+            assert gc.field("dir")?.as_str()? == "items/$id"
+            let doc = gc.field("doc")?
+            assert doc.field("title")?.as_str()? == "Harbor"
+            assert doc.field("sources")?.index(0)?.field("path")?.as_str()? == "notes.md"
+            assert doc.field("sessions")?.field("claude")?.as_str()? == "sess-1"
+            assert doc.field("inputs")?.field("tone")?.as_str()? == "bold"
+            assert doc.field("customTop")?.field("keep")?.as_str()? == "yes"
+            assert doc.field("feedback")?.index(0)?.field("requestKey")?.as_str()? == "seed-key"
+            assert doc.field("feedback")?.index(0)?.field("region")?.field("x")?.as_f64()? == 0.1
+            assert doc.field("feedback")?.index(0)?.field("customNested")?.index(1)?.as_u64()? == 2
+            assert gc.field("revisions")?.field("film")?.as_str()? == "none"
+            assert it_test_is_empty_array(gc.field("media")?)
+            assert gc.field("canvas")?.kind()? == .Object
+            assert gc.field("planning")?.kind()? == .Object
+
+            let before = ws.read_text("items/$id/item.yaml")?
+
+            // Missing, blank, nested-patch, and stale requests all fail before writing.
+            let missing = items_call(ws, "update_item", "{\"id\":\"$id\",\"title\":\"Lost\"}", mut session)
+            let missing_msg = it_test_err(missing)
+            let .Some(mm) = missing_msg else { assert false; return }
+            assert mm == IT_TEST_READ_FIRST
+            assert ws.read_text("items/$id/item.yaml")? == before
+
+            let blank = items_call(ws, "update_item", "{\"id\":\"$id\",\"revision\":\"   \",\"title\":\"Lost\"}", mut session)
+            let blank_msg = it_test_err(blank)
+            let .Some(bm) = blank_msg else { assert false; return }
+            assert bm == IT_TEST_READ_FIRST
+            assert ws.read_text("items/$id/item.yaml")? == before
+
+            let nested = items_call(
+                ws,
+                "update_item",
+                "{\"id\":\"$id\",\"revision\":\"$rev\",\"patch\":{\"title\":\"Lost\"}}",
+                mut session,
+            )
+            let nested_msg = match nested {
+                .InvalidArgs { message } => message.clone()
+                _ => ""
+            }
+            assert nested_msg.contains("Unknown update_item argument")
+            assert ws.read_text("items/$id/item.yaml")? == before
+
+            let stale = items_call(
+                ws,
+                "update_item",
+                "{\"id\":\"$id\",\"revision\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"title\":\"Lost\"}",
+                mut session,
+            )
+            let stale_msg = it_test_err(stale)
+            let .Some(sm) = stale_msg else { assert false; return }
+            assert sm == "This video's details changed since they were read. Read them again and retry."
+            assert ws.read_text("items/$id/item.yaml")? == before
+
+            let legacy_status = items_call(
+                ws,
+                "update_item",
+                "{\"id\":\"$id\",\"revision\":\"$rev\",\"status\":\"idea\"}",
+                mut session,
+            )
+            let legacy_msg = match legacy_status {
+                .InvalidArgs { message } => message.clone()
+                _ => ""
+            }
+            assert legacy_msg.contains("Invalid status")
+            assert ws.read_text("items/$id/item.yaml")? == before
+
+            let updated = items_call(
+                ws,
+                "update_item",
+                "{\"id\":\"$id\",\"revision\":\"$rev\",\"title\":\"Harbor Two\",\"status\":\"review\",\"format\":\"shorts\",\"sources\":[{\"path\":\"notes.md\"},{\"url\":\"https://example.com/page\"}],\"hook\":\"New hook\",\"notes\":\"New notes\"}",
+                mut session,
+            )
+            let .Ok { text: updated_text } = updated else { assert false; return }
+            let uc = std.json.Cursor.new(updated_text)
+            assert uc.field("id")?.as_str()? == id
+            assert uc.field("status")?.as_str()? == "review"
+            assert !uc.field("updated")?.as_str()?.is_empty()
+
+            let disk = ws.read_text("items/$id/item.yaml")?
+            assert disk.contains("Harbor Two")
+            assert disk.contains("shorts")
+            assert disk.contains("https://example.com/page")
+            assert disk.contains("sessions")
+            assert disk.contains("sess-1")
+            assert disk.contains("tone")
+            assert disk.contains("bold")
+            assert disk.contains("customTop")
+            assert disk.contains("seed-key")
+            assert disk.contains("customNested")
+            assert disk.contains("edits/fb-seed/clip.mp4")
+
+            let got2 = items_call(ws, "get_item", "{\"id\":\"$id\"}", mut session)
+            let .Ok { text: got2_text } = got2 else { assert false; return }
+            let gc2 = std.json.Cursor.new(got2_text)
+            assert gc2.field("revisions")?.field("item")?.as_str()? == cutfac.core.text_revision(disk)
+            let doc2 = gc2.field("doc")?
+            assert doc2.field("title")?.as_str()? == "Harbor Two"
+            assert doc2.field("sources")?.index(1)?.field("url")?.as_str()? == "https://example.com/page"
+            assert doc2.field("feedback")?.index(0)?.field("region")?.field("y")?.as_f64()? == 0.2
+
+            let listed = items_call(ws, "list_items", "{\"status\":\"review\",\"format\":\"shorts\"}", mut session)
+            let .Ok { text: listed_text } = listed else { assert false; return }
+            let lc = std.json.Cursor.new(listed_text)
+            assert lc.field("items")?.index(0)?.field("id")?.as_str()? == id
+            assert lc.field("items")?.index(0)?.field("openFeedback")?.as_u64()? == 1
+
+            let none = items_call(ws, "list_items", "{\"format\":\"demo\"}", mut session)
+            let .Ok { text: none_text } = none else { assert false; return }
+            assert it_test_is_empty_array(std.json.Cursor.new(none_text).field("items")?)
+        }
+    }
+}
+
+test "list_open_feedback, resolve_feedback, and save_variant use actual item state" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = it_test_setup()?
+            ws.mkdir("formats/demo")?
+            ws.write_text("formats/demo/format.yaml", "title: Demo\ninputs:\n  - id: tone\n    title: Tone\n")?
+            let session = McpSession.new("", true)
+            let (id, _) = cutfac.core.create_item(ws, "Clip", "", "", "")?
+            ws.write_text("items/$id/clip.mp4", "before")?
+            let fb = cutfac.core.request_edit(
+                ws,
+                id.clone(),
+                cutfac.core.EditRequest {
+                    body: "Try bigger captions",
+                    media: "clip.mp4",
+                    variants_wanted: 2,
+                },
+            )?
+            let fid = fb.id.clone()
+            ws.write_text("items/$id/clip.mp4", "take-one")?
+
+            let open = items_call(ws, "list_open_feedback", "{}", mut session)
+            let .Ok { text: open_text } = open else { assert false; return }
+            let oc = std.json.Cursor.new(open_text)
+            let ocf = oc.field("feedback")?.index(0)?
+            assert ocf.field("item")?.as_str()? == id
+            assert ocf.field("feedback")?.field("id")?.as_str()? == fb.id
+            assert !ocf.field("absDir")?.as_str()?.is_empty()
+
+            let first = items_call(
+                ws,
+                "save_variant",
+                "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"label\":\"big captions\"}",
+                mut session,
+            )
+            let .Ok { text: first_text } = first else { assert false; return }
+            let fc = std.json.Cursor.new(first_text)
+            assert fc.field("variant")?.field("label")?.as_str()? == "big captions"
+            let has_rev = try {
+                let _ = fc.field("variant")?.field("revision")?.as_str()?
+                true
+            } catch {
+                _ => false
+            }
+            assert !has_rev
+            let first_file = fc.field("variant")?.field("file")?.as_str()?
+            assert first_file.contains("edits/$fid/variants/")
+            assert ws.exists("items/$id/$first_file")?
+            assert ws.read_text("items/$id/$first_file")? == "take-one"
+            assert fc.field("saved")?.as_u64()? == 1
+            assert fc.field("wanted")?.as_u64()? == 2
+            let first_id = fc.field("variant")?.field("id")?.as_str()?
+
+            ws.write_text("items/$id/clip.mp4", "take-two")?
+            let second = items_call(
+                ws,
+                "save_variant",
+                "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"label\":\"big captions\"}",
+                mut session,
+            )
+            let .Ok { text: second_text } = second else { assert false; return }
+            let sc = std.json.Cursor.new(second_text)
+            assert sc.field("saved")?.as_u64()? == 1
+            let second_id = sc.field("variant")?.field("id")?.as_str()?
+            assert second_id != first_id
+            let second_file = sc.field("variant")?.field("file")?.as_str()?
+            assert ws.read_text("items/$id/$second_file")? == "take-two"
+
+            let before = cutfac.core.read_item_raw(ws, id)?
+            let incomplete = items_call(ws, "resolve_feedback", "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"resolution\":\"Done\"}", mut session)
+            let .Some(problem) = it_test_err(incomplete) else { assert false; return }
+            assert problem.contains("distinct labels")
+            assert cutfac.core.read_item_raw(ws, id)? == before
+            ws.write_text("items/$id/clip.mp4", "take-three")?
+            let other = items_call(ws, "save_variant", "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"label\":\"small captions\"}", mut session)
+            assert it_test_ok(other).is_some()
+            let resolved = items_call(
+                ws,
+                "resolve_feedback",
+                "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"resolution\":\"Bigger captions\"}",
+                mut session,
+            )
+            let .Ok { text: resolved_text } = resolved else { assert false; return }
+            assert std.json.Cursor.new(resolved_text).field("ok")?.as_bool()?
+            let after = cutfac.core.get_item(ws, id.clone())?
+            assert after.feedback[0].status == "resolved"
+            assert after.feedback[0].resolution == "Bigger captions"
+
+            // Resolving again keeps the user's/first resolution.
+            let again = items_call(
+                ws,
+                "resolve_feedback",
+                "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"resolution\":\"Other\"}",
+                mut session,
+            )
+            assert it_test_ok(again).is_some()
+            assert cutfac.core.get_item(ws, id.clone())?.feedback[0].resolution == "Bigger captions"
+
+            let after_open = items_call(ws, "list_open_feedback", "{}", mut session)
+            let .Ok { text: after_open_text } = after_open else { assert false; return }
+            assert it_test_is_empty_array(std.json.Cursor.new(after_open_text).field("feedback")?)
+        }
+    }
+}
+
+test "save_variant checks session compose memory against the live film" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = it_test_setup()?
+            ws.mkdir("formats/demo")?
+            ws.write_text("formats/demo/format.yaml", "title: Demo\ninputs:\n  - id: tone\n    title: Tone\n")?
+            let session = McpSession.new("", true)
+            let (id, _) = cutfac.core.create_item(ws, "Take", "", "", "")?
+            let base = cutfac.core.save_composition(ws, id, cutfac.core.Composition {
+                scenes: [cutfac.core.Scene { id: "s1", frames: 20 }],
+            }, .None)?
+            let fb = cutfac.core.request_edit(ws, id, cutfac.core.EditRequest {
+                body: "Two takes", media: "render.mp4", variants_wanted: 2,
+            })?
+            let fid = fb.id.clone()
+            ws.write_text("items/$id/take.mp4", "original source")?
+            let film1 = r##"{"version":1,"output":"render.mp4","fps":{"num":30,"den":1},"width":320,"height":180,"scenes":[{"id":"s1","frames":30,"background":"#111111","video":{"src":"take.mp4","offset":0},"layers":[]}]}"##
+            let composed = media_call(ws, "compose", "{\"id\":\"$id\",\"revision\":\"$base\",\"film\":$film1}", mut session)
+            let .Ok { text: composed_text } = composed else { assert false; return }
+            let cc = std.json.Cursor.new(composed_text)
+            let rev1 = cc.field("updated")?.field("revision")?.as_str()?
+            assert session.revisions.lookup(id.clone()) == .Some(rev1.clone())
+
+            // A fresh session that never composed asks for compose first.
+            let fresh = McpSession.new("", true)
+            let never = items_call(
+                ws,
+                "save_variant",
+                "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"label\":\"take\"}",
+                mut fresh,
+            )
+            assert it_test_err(never) == .Some(IT_TEST_NEVER_COMPOSED.clone())
+            assert cutfac.core.get_item(ws, id.clone())?.feedback[0].variants_saved.is_empty()
+
+            // Session memory from the real compose supplies the source-aware revision.
+            let first = items_call(
+                ws,
+                "save_variant",
+                "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"label\":\"first\"}",
+                mut session,
+            )
+            let .Ok { text: first_text } = first else { assert false; return }
+            let fc = std.json.Cursor.new(first_text)
+            assert fc.field("variant")?.field("revision")?.as_str()? == rev1
+            assert fc.field("variant")?.field("file")?.as_str()? == "history/compositions/$rev1.json"
+            assert !(ws.exists("items/$id/render.mp4")?)
+            assert cutfac.core.get_item(ws, id.clone())?.feedback[0].variants_saved.len() == 1
+
+            // Replacing only the source must stale the session's remembered take.
+            ws.write_text("items/$id/take.mp4", "replacement source")?
+            ws.write_text("items/$id/render.mp4", "unpublished old output")?
+            let stale = items_call(
+                ws,
+                "save_variant",
+                "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"label\":\"stale\"}",
+                mut session,
+            )
+            assert it_test_err(stale) == .Some(IT_TEST_NEXT_ACTION.clone())
+            assert cutfac.core.get_item(ws, id.clone())?.feedback[0].variants_saved.len() == 1
+
+            let other = McpSession.new("", true)
+            let read = media_call(ws, "compose", "{\"id\":\"$id\"}", mut other)
+            let .Ok { text: read_text } = read else { assert false; return }
+            let live = std.json.Cursor.new(read_text).field("composition")?.field("revision")?.as_str()?
+            assert live != rev1
+            let film2 = std.text.replace(film1, "\"frames\":30", "\"frames\":60")
+            let recomposed = media_call(ws, "compose", "{\"id\":\"$id\",\"revision\":\"$live\",\"film\":$film2}", mut other)
+            let .Ok { text: recomposed_text } = recomposed else { assert false; return }
+            let rev2 = std.json.Cursor.new(recomposed_text).field("updated")?.field("revision")?.as_str()?
+            let explicit = items_call(
+                ws,
+                "save_variant",
+                "{\"item\":\"$id\",\"feedbackId\":\"$fid\",\"label\":\"second\",\"revision\":\"$rev2\"}",
+                mut session,
+            )
+            let .Ok { text: explicit_text } = explicit else { assert false; return }
+            let ec = std.json.Cursor.new(explicit_text)
+            assert ec.field("variant")?.field("revision")?.as_str()? == rev2
+            assert ec.field("variant")?.field("file")?.as_str()? == "history/compositions/$rev2.json"
+            assert ec.field("saved")?.as_u64()? == 2
+        }
+    }
+}
+
+test "tools reject malformed arguments before side effects" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = it_test_setup()?
+            ws.mkdir("formats/demo")?
+            ws.write_text("formats/demo/format.yaml", "title: Demo\ninputs:\n  - id: tone\n    title: Tone\n")?
+            let session = McpSession.new("", true)
+            let (id, _) = cutfac.core.create_item(ws, "Guard", "", "", "")?
+
+            match items_call(ws, "get_item", "[]", mut session) {
+                .InvalidArgs { message } => assert message.contains("JSON object")
+                _ => assert false
+            }
+            match items_call(ws, "get_item", "{}", mut session) {
+                .InvalidArgs { message } => assert message.contains("non-empty string 'id'")
+                _ => assert false
+            }
+            match items_call(ws, "resolve_feedback", "{\"item\":\"$id\",\"feedbackId\":\"missing\",\"resolution\":\"Done\"}", mut session) {
+                .ToolError { message } => assert message.contains("Feedback missing not found")
+                _ => assert false
+            }
+            match items_call(ws, "save_variant", "{\"item\":\"$id\",\"feedbackId\":\"missing\",\"label\":\"x\"}", mut session) {
+                .ToolError { message } => assert message.contains("Feedback missing not found")
+                _ => assert false
+            }
+            match items_call(ws, "add_video_reference", "{\"id\":\"$id\"}", mut session) {
+                .InvalidArgs { message } => assert message.contains("non-empty string 'url'")
+                _ => assert false
+            }
+            let _ = cutfac.core.add_feedback_full(
+                ws,
+                id.clone(),
+                cutfac.core.Feedback {
+                    id: "fb-bad",
+                    at: "2026-01-01T00:00:00Z",
+                    body: "Try a style",
+                },
+            )?
+            let invalid_planning = items_call(ws, "resolve_feedback", "{\"item\":\"$id\",\"feedbackId\":\"fb-bad\",\"resolution\":\"x\",\"planning\":{\"frames\":[]}}", mut session)
+            assert it_test_err(invalid_planning) is .Some(_)
+            assert cutfac.core.get_item(ws, id.clone())?.feedback[0].status == "open"
+            ws.write_text("items/$id/clip.mp4", "existing media")?
+            let planning = cutfac.core.add_feedback_full(ws, id, cutfac.core.Feedback {
+                id: "fb-plan", at: "2026-01-01T00:00:01Z", body: "/storyboard two options",
+            })?
+            let before = cutfac.core.read_item_raw(ws, id)?
+            let denied = items_call(ws, "save_variant", "{\"item\":\"$id\",\"feedbackId\":\"${planning.id}\",\"label\":\"one\",\"media\":\"clip.mp4\"}", mut session)
+            let .Some(reason) = it_test_err(denied) else { assert false; return }
+            assert reason.contains("planning request")
+            assert cutfac.core.read_item_raw(ws, id)? == before
+            match items_call(ws, "not_a_tool", "{}", mut session) {
+                .UnknownTool { name } => assert name == "not_a_tool"
+                _ => assert false
+            }
+        }
+    }
+}

@@ -1,0 +1,3303 @@
+namespace cutfac.core
+
+// Lossless item.yaml metadata parsing, formatting and JSON projection.
+// Unknown fields and scalar spellings stay in the raw YAML tree; raw_json keeps
+// nested feedback/variant metadata the tip structs do not model directly.
+
+// ---------------------------------------------------------------------------------------------
+// JSON value helpers
+
+priv fn meta_str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn meta_bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn meta_f64_value(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+priv fn meta_u64_value(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn meta_number_text(text: str) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: text.clone() } }
+}
+
+priv fn meta_empty_obj() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.json.Value.Object { keys, values }
+}
+
+priv fn meta_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut b, items[i].clone())
+        i += 1
+    }
+    std.json.Value.List { items: b }
+}
+
+priv fn meta_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    match v.clone() {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let found: u64 = n
+            let i: u64 = 0
+            while i < n {
+                if std.buf.view_of(keys)[i] == key {
+                    found = i
+                    break
+                }
+                i += 1
+            }
+            if found < n {
+                std.buf.set(mut values, found, val.clone())
+            } else {
+                std.buf.push(mut keys, key.clone())
+                std.buf.push(mut values, val.clone())
+            }
+            .Object { keys, values }
+        }
+        _ => {
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            std.buf.push(mut keys, key.clone())
+            std.buf.push(mut values, val.clone())
+            .Object { keys, values }
+        }
+    }
+}
+
+priv fn meta_remove(v: std.json.Value, key: str) -> std.json.Value {
+    match v.clone() {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i]
+                if k != key {
+                    std.buf.push(mut nk, k.clone())
+                    std.buf.push(mut nv, std.buf.view_of(values)[i].clone())
+                }
+                i += 1
+            }
+            .Object { keys: nk, values: nv }
+        }
+        other => other,
+    }
+}
+
+priv fn meta_merge(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
+    if meta_equal(base, overlay) { return base.clone() }
+    match overlay.clone() {
+        .Object { keys, values } => {
+            let out = base.clone()
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i].clone()
+                let val = std.buf.view_of(values)[i].clone()
+                if val.is_object() && meta_get(base, k) is .Some(old) && old.is_object() {
+                    val = meta_merge(old, val)
+                }
+                out = meta_set(out, k, val)
+                i += 1
+            }
+            out
+        }
+        _ => base,
+    }
+}
+
+// A parsed feedback record always has all three required keys. Only a complete
+// record can intentionally clear lifecycle state; a partial overlay (for example
+// just context.after) must not clear the queue or the running agent. Extensions
+// and nested metadata survive either kind of overlay.
+priv fn meta_feedback_overlay(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
+    if meta_equal(base, overlay) { return base.clone() }
+    let merged = meta_merge(base, overlay)
+    if meta_has(overlay, "id") && meta_has(overlay, "at") && meta_has(overlay, "body") {
+        let fields: Vec<str> = ["run", "waiting", "model", "effort", "baseline", "answers"]
+        for field in fields {
+            if meta_has(base, field) && !meta_has(overlay, field) {
+                merged = meta_remove(merged, field)
+            }
+        }
+        // A saved-file pick intentionally replaces a revision-backed "after"
+        // and a whole-version landing removes the previous partial range.
+        if meta_get(overlay, "context") is .Some(ctx) && meta_has(ctx, "after") &&
+            !meta_has(ctx, "afterRevision") && meta_get(merged, "context") is .Some(current)
+        {
+            merged = meta_set(merged, "context", meta_remove(current, "afterRevision"))
+        }
+        if meta_get(overlay, "variants") is .Some(variants) && meta_has(variants, "saved") &&
+            !meta_has(variants, "part") && meta_get(merged, "variants") is .Some(current)
+        {
+            merged = meta_set(merged, "variants", meta_remove(current, "part"))
+        }
+        if meta_get(overlay, "run") is .Some(run) && meta_get(merged, "run") is .Some(current) {
+            let next = current.clone()
+            let keys: Vec<str> = ["finishedAt", "id", "reply", "suggestion", "error", "signedOut",
+                "failedInARow", "compacted", "effortKeepsCache", "host", "owned", "interrupted", "model", "effort"]
+            for key in keys {
+                if !meta_has(run, key) && meta_has(next, key) { next = meta_remove(next, key) }
+            }
+            merged = meta_set(merged, "run", next)
+        }
+    }
+    merged
+}
+
+// A reordered or newly inserted row must never inherit an unrelated row's extras.
+priv fn meta_matching_row(rows: Option<std.json.Value>, id: str, index: u64) -> std.json.Value {
+    let .Some(list) = rows else { return meta_empty_obj() }
+    if meta_array_at(list, index) is .Some(row) && (meta_get_str(row, "id") ?? "") == id { return row }
+    if id.is_empty() { return meta_empty_obj() }
+    let i: u64 = 0
+    while i < meta_array_len(list) {
+        if meta_array_at(list, i) is .Some(row) {
+            if meta_get_str(row, "id") == .Some(id.clone()) { return row }
+        }
+        i += 1
+    }
+    meta_empty_obj()
+}
+
+priv fn meta_parse_object(raw: str) -> std.json.Value {
+    if raw.trim().is_empty() {
+        return meta_empty_obj()
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match parsed {
+        .Some(v) => {
+            if v.is_object() { v } else { meta_empty_obj() }
+        }
+        .None => meta_empty_obj(),
+    }
+}
+
+priv fn meta_get(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn meta_has(v: view std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+priv fn meta_get_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn meta_get_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_u64() is .Some(n) {
+            return .Some(n)
+        }
+        if found.as_i64() is .Some(i) && i >= 0i64 {
+            return .Some(i.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn meta_get_f64(v: view std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_f64() is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+priv fn meta_is_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(found) {
+        if found.as_bool() is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+priv fn meta_array_at(v: view std.json.Value, i: u64) -> Option<std.json.Value> {
+    match v {
+        .List { items } => {
+            if i < std.buf.len(items) {
+                .Some(std.buf.view_of(items)[i].clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn meta_array_len(v: view std.json.Value) -> u64 {
+    match v {
+        .List { items } => std.buf.len(items),
+        _ => 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// YAML scalar typing and yaml_to_json
+
+priv fn meta_bytes_to_str(bs: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bs.len)
+    b.push_bytes(bs)
+    b.to_str() ?? ""
+}
+
+priv fn meta_is_null_text(s: str) -> bool {
+    if s.is_empty() { return true }
+    if s == "~" { return true }
+    s == "null" || s == "Null" || s == "NULL"
+}
+
+priv fn meta_is_bool_text(s: str) -> Option<bool> {
+    if s == "true" || s == "True" || s == "TRUE" { return .Some(true) }
+    if s == "false" || s == "False" || s == "FALSE" { return .Some(false) }
+    .None
+}
+
+priv fn meta_digits_to_decimal(s: str) -> str {
+    let start: u64 = 0
+    let n = s.len()
+    while start + 1 < n && s.byte(start) == 48 {
+        start += 1
+    }
+    if start >= n { return "0" }
+    s[start..n].clone()
+}
+
+priv fn meta_u64_digits(s: str, start: u64, radix: u64) -> Option<str> {
+    let acc: u64 = 0
+    let i: u64 = start
+    if i >= s.len() { return .None }
+    while i < s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 97 + 10).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 65 + 10).to_u64()
+        } else {
+            99u64
+        }
+        if d >= radix { return .None }
+        if acc > (18446744073709551615u64 - d) / radix { return .None }
+        acc = acc * radix + d
+        i += 1
+    }
+    .Some("$acc")
+}
+
+/// Normalizes a YAML 1.2 Core Schema integer to a JSON integer token.
+/// Returns None when `s` is not integer syntax.
+priv fn meta_yaml_int_token(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0 { return .None }
+    if n >= 3 && s.byte(0) == 48 && (s.byte(1) == 120 || s.byte(1) == 111) {
+        let radix: u64 = if s.byte(1) == 120 { 16u64 } else { 8u64 }
+        return meta_u64_digits(s, 2u64, radix)
+    }
+    let neg = false
+    let i: u64 = 0
+    let b0 = s.byte(0)
+    if b0 == 43 {
+        i = 1
+    } else if b0 == 45 {
+        neg = true
+        i = 1
+    }
+    if i >= n { return .None }
+    let j: u64 = i
+    while j < n {
+        let b = s.byte(j)
+        if b < 48 || b > 57 { return .None }
+        j += 1
+    }
+    let mag = meta_digits_to_decimal(s[i..n])
+    if neg && mag != "0" {
+        return .Some("-$mag")
+    }
+    .Some(mag)
+}
+
+priv fn meta_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+/// Normalizes a YAML 1.2 Core Schema float to a JSON number token.
+/// Non-finite values return `Some("null")`.
+priv fn meta_yaml_float_token(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let neg = false
+    let t = s.clone()
+    if s.byte(0) == 43 {
+        t = s[1..n].clone()
+    } else if s.byte(0) == 45 {
+        neg = true
+        t = s[1..n].clone()
+    }
+    if t.is_empty() { return .None }
+    let body = t.clone()
+    if body == ".inf" || body == ".Inf" || body == ".INF" {
+        return .Some("null")
+    }
+    if body == ".nan" || body == ".NaN" || body == ".NAN" {
+        return .Some("null")
+    }
+    // Validate mantissa/exponent and normalize to RFC 8259 number syntax.
+    let i: u64 = 0
+    let int_digits: u64 = 0
+    while i < body.len() && meta_is_digit(body.byte(i)) {
+        int_digits += 1
+        i += 1
+    }
+    let frac_digits: u64 = 0
+    let dot_at: u64 = body.len()
+    if i < body.len() && body.byte(i) == 46 {
+        dot_at = i
+        i += 1
+        while i < body.len() && meta_is_digit(body.byte(i)) {
+            frac_digits += 1
+            i += 1
+        }
+    }
+    let exp_part: str = ""
+    if i < body.len() && (body.byte(i) == 101 || body.byte(i) == 69) {
+        let e_start = i
+        i += 1
+        let exp_digits: u64 = 0
+        if i < body.len() && (body.byte(i) == 43 || body.byte(i) == 45) {
+            i += 1
+        }
+        while i < body.len() && meta_is_digit(body.byte(i)) {
+            exp_digits += 1
+            i += 1
+        }
+        if exp_digits == 0 { return .None }
+        exp_part = body[e_start..body.len()].clone()
+    }
+    if i != body.len() { return .None }
+    if int_digits == 0 && frac_digits == 0 { return .None }
+    let int_part = if int_digits > 0 {
+        meta_digits_to_decimal(body[0..int_digits])
+    } else {
+        "0"
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 4u64)
+    if neg {
+        out.push_byte(45)
+    }
+    out.push_str(int_part)
+    if dot_at < body.len() {
+        if frac_digits == 0 {
+            out.push_str(".0")
+        } else {
+            let fs = dot_at + 1
+            let fe = fs + frac_digits
+            out.push_byte(46)
+            let fi = fs
+            while fi < fe {
+                out.push_byte(body.byte(fi))
+                fi += 1
+            }
+        }
+    }
+    out.push_str(exp_part)
+    .Some(out.to_str() ?? "null")
+}
+
+priv fn meta_plain_scalar_value(text: str) -> std.json.Value {
+    if meta_is_null_text(text) {
+        return std.json.Value.Null
+    }
+    if meta_is_bool_text(text) is .Some(b) {
+        return meta_bool_value(b)
+    }
+    if meta_yaml_int_token(text) is .Some(tok) {
+        return meta_number_text(tok)
+    }
+    if meta_yaml_float_token(text) is .Some(tok) {
+        if tok == "null" { return std.json.Value.Null }
+        return meta_number_text(tok)
+    }
+    meta_str_value(text)
+}
+
+priv fn meta_scalar_value(doc: yaml.Doc, node: yaml.NodeId) -> std.json.Value fails { WorkspaceError } {
+    let text = doc.as_str(node) ?? ""
+    if doc.tag(node) is .Some(tag_bs) {
+        let tag = meta_bytes_to_str(tag_bs)
+        if tag == "!" || tag == "tag:yaml.org,2002:str" {
+            return meta_str_value(text)
+        }
+        if tag == "tag:yaml.org,2002:null" {
+            if meta_is_null_text(text) {
+                return std.json.Value.Null
+            }
+            fail .InvalidConfig { message: "Invalid YAML null scalar" }
+        }
+        if tag == "tag:yaml.org,2002:bool" {
+            if meta_is_bool_text(text) is .Some(b) {
+                return meta_bool_value(b)
+            }
+            fail .InvalidConfig { message: "Invalid YAML bool scalar" }
+        }
+        if tag == "tag:yaml.org,2002:int" {
+            if meta_yaml_int_token(text) is .Some(tok) {
+                return meta_number_text(tok)
+            }
+            fail .InvalidConfig { message: "Invalid YAML int scalar" }
+        }
+        if tag == "tag:yaml.org,2002:float" {
+            if meta_yaml_float_token(text) is .Some(tok) {
+                if tok == "null" { return std.json.Value.Null }
+                return meta_number_text(tok)
+            }
+            fail .InvalidConfig { message: "Invalid YAML float scalar" }
+        }
+        return meta_str_value(text)
+    }
+    match doc.scalar_style(node) {
+        .Plain => meta_plain_scalar_value(text),
+        _ => meta_str_value(text),
+    }
+}
+
+priv fn meta_yaml_node_value(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    depth: u64,
+) -> std.json.Value fails { WorkspaceError } {
+    if depth > 128u64 {
+        fail .InvalidConfig { message: "YAML nesting is too deep" }
+    }
+    let node = match doc.kind(id) {
+        .Alias => match doc.resolve(id) {
+            .Some(target) => target,
+            .None => fail .InvalidConfig { message: "YAML alias could not be resolved" },
+        },
+        _ => id,
+    }
+    match doc.kind(node) {
+        .Map => {
+            let out = meta_empty_obj()
+            let n = doc.pair_count(node)
+            let i: u64 = 0
+            while i < n {
+                let kslot = doc.at(node, i * 2)
+                let vslot = doc.at(node, i * 2 + 1)
+                match kslot {
+                    .Some(kn) => {
+                        let kres = match doc.kind(kn) {
+                            .Alias => doc.resolve(kn) ?? kn,
+                            _ => kn,
+                        }
+                        if doc.kind(kres) != .Scalar {
+                            fail .InvalidConfig { message: "YAML mapping keys must be scalars" }
+                        }
+                        let key = doc.as_str(kres) ?? ""
+                        match vslot {
+                            .Some(vn) => {
+                                let val = meta_yaml_node_value(doc, vn, depth + 1)?
+                                out = meta_set(out, key, val)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+            out
+        }
+        .Seq => {
+            let items: Vec<std.json.Value> = []
+            let n = doc.child_count(node)
+            let i: u64 = 0
+            while i < n {
+                match doc.at(node, i) {
+                    .Some(child) => {
+                        items.push(meta_yaml_node_value(doc, child, depth + 1)?)
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+            meta_list(items)
+        }
+        .Scalar => meta_scalar_value(doc, node)?,
+        .Doc => match doc.at(node, 0) {
+            .Some(child) => meta_yaml_node_value(doc, child, depth + 1)?,
+            .None => std.json.Value.Null,
+        },
+        .Alias => std.json.Value.Null,
+    }
+}
+
+// Validate the entire graph before a reader projects even one subtree. A fresh
+// per-node alias budget would allow exponential expansion through nested lists.
+@derive(Copy)
+priv struct MetaYamlBudget {
+    aliases: u64 = 100
+    visits: u64 = 1_000_000
+    bytes: u64 = 67_108_864
+}
+
+priv fn meta_check_graph(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut budget: MetaYamlBudget) -> () fails { WorkspaceError } {
+    if depth > 128 || budget.visits == 0 {
+        fail .InvalidConfig { message: "YAML expansion limit exceeded" }
+    }
+    budget.visits -= 1
+    let .Some(node) = doc.resolve_with_budget(id, mut budget.aliases) else {
+        fail .InvalidConfig { message: "Invalid or excessive YAML aliases" }
+    }
+    if node != id && doc.subtree_end(node) > id.idx {
+        fail .InvalidConfig { message: "Recursive YAML alias" }
+    }
+    if doc.kind(node) == .Scalar {
+        let size = doc.as_bytes(node).len
+        if size > budget.bytes { fail .InvalidConfig { message: "YAML scalar expansion limit exceeded" } }
+        budget.bytes -= size
+        return
+    }
+    let child = doc.first_child(node)
+    let key_slot = true
+    let keys: Vec<str> = []
+    while child is .Some(slot) {
+        if doc.kind(node) == .Map && key_slot {
+            let .Some(key) = doc.resolve(slot) else { fail .InvalidConfig { message: "Invalid YAML key alias" } }
+            let .Some(text) = doc.as_str(key) else { fail .InvalidConfig { message: "YAML mapping keys must be scalars" } }
+            // Different scalar tags and quoting can still produce the same JSON key.
+            if keys.contains(text) { fail .InvalidConfig { message: "Duplicate YAML mapping key" } }
+            keys.push(text)
+        }
+        key_slot = !key_slot
+        meta_check_graph(doc, slot, depth + 1, mut budget)?
+        child = doc.next_child(node, slot)
+    }
+}
+
+priv fn meta_yaml_doc(raw: str) -> yaml.Doc fails { WorkspaceError } {
+    let doc = try {
+        yaml.Doc.parse_with(raw, yaml.Options { allow_duplicate_keys: false, validate_aliases: true })?
+    } catch {
+        _ => fail .InvalidConfig { message: "Invalid YAML" }
+    }
+    if doc.doc_root(0) is .Some(root) {
+        let budget = MetaYamlBudget {}
+        meta_check_graph(doc, root, 0, mut budget)?
+    }
+    doc
+}
+
+/// Converts any YAML 1.2 document to compact main-style JSON, preserving scalar types
+/// (quoted strings, null, booleans, numbers and exact large integer digits).
+pub fn yaml_to_json(raw: str) -> str fails { WorkspaceError } {
+    let doc = meta_yaml_doc(raw)?
+    let .Some(root) = doc.doc_root(0) else {
+        return "null"
+    }
+    let value = meta_yaml_node_value(doc, root, 0)?
+    std.json.Value.encode(value)
+}
+
+// ---------------------------------------------------------------------------------------------
+// YAML shape helpers for item metadata
+
+priv fn meta_resolve(doc: yaml.Doc, node: yaml.NodeId) -> yaml.NodeId {
+    match doc.kind(node) {
+        .Alias => doc.resolve(node) ?? node,
+        _ => node,
+    }
+}
+
+priv fn meta_require_scalar(doc: yaml.Doc, node: yaml.NodeId, label: str) -> yaml.NodeId fails { WorkspaceError } {
+    let resolved = meta_resolve(doc, node)
+    match doc.kind(resolved) {
+        .Scalar => resolved,
+        _ => fail .InvalidConfig { message: "$label must be a scalar" },
+    }
+}
+
+priv fn meta_as_str_value(doc: yaml.Doc, node: yaml.NodeId, label: str) -> str fails { WorkspaceError } {
+    let resolved = meta_require_scalar(doc, node, label)?
+    match meta_scalar_value(doc, resolved)? {
+        .Str { value } => value,
+        _ => fail .InvalidConfig { message: "$label must be a string" },
+    }
+}
+
+priv fn meta_as_num_value(doc: yaml.Doc, node: yaml.NodeId, label: str) -> f64 fails { WorkspaceError } {
+    let resolved = meta_require_scalar(doc, node, label)?
+    match meta_scalar_value(doc, resolved)? {
+        .Number { value } => {
+            let n = try {
+                std.num.parse_f64(value.text)?
+            } catch {
+                _ => fail .InvalidConfig { message: "$label must be a number" }
+            }
+            if n != n || n == std.f64.INFINITY || n == std.f64.NEG_INFINITY {
+                fail .InvalidConfig { message: "$label must be finite" }
+            }
+            n
+        }
+        _ => fail .InvalidConfig { message: "$label must be a number" },
+    }
+}
+
+priv fn meta_as_u64_value(doc: yaml.Doc, node: yaml.NodeId, label: str) -> u64 fails { WorkspaceError } {
+    let resolved = meta_require_scalar(doc, node, label)?
+    match meta_scalar_value(doc, resolved)? {
+        .Number { value } => {
+            let n = try {
+                std.num.parse_u64(value.text)?
+            } catch {
+                _ => fail .InvalidConfig { message: "$label must be a non-negative integer" }
+            }
+            n
+        }
+        _ => fail .InvalidConfig { message: "$label must be a non-negative integer" },
+    }
+}
+
+priv fn meta_field(doc: yaml.Doc, map_node: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    doc.get(map_node, key)
+}
+
+priv fn meta_opt_str(
+    doc: yaml.Doc,
+    map_node: yaml.NodeId,
+    key: str,
+    label: str,
+) -> Option<str> fails { WorkspaceError } {
+    match meta_field(doc, map_node, key) {
+        .Some(child) => .Some(meta_as_str_value(doc, child, "$label.$key")?),
+        .None => .None,
+    }
+}
+
+priv fn meta_req_str(
+    doc: yaml.Doc,
+    map_node: yaml.NodeId,
+    key: str,
+    label: str,
+) -> str fails { WorkspaceError } {
+    match meta_field(doc, map_node, key) {
+        .Some(child) => meta_as_str_value(doc, child, "$label.$key")?,
+        .None => fail .InvalidConfig { message: "$label.$key is required" },
+    }
+}
+
+priv fn meta_map_node(doc: yaml.Doc, node: yaml.NodeId, label: str) -> yaml.NodeId fails { WorkspaceError } {
+    let resolved = meta_resolve(doc, node)
+    match doc.kind(resolved) {
+        .Map => resolved,
+        _ => fail .InvalidConfig { message: "$label must be a mapping" },
+    }
+}
+
+priv fn meta_seq_node(doc: yaml.Doc, node: yaml.NodeId, label: str) -> yaml.NodeId fails { WorkspaceError } {
+    let resolved = meta_resolve(doc, node)
+    match doc.kind(resolved) {
+        .Seq => resolved,
+        _ => fail .InvalidConfig { message: "$label must be a sequence" },
+    }
+}
+
+priv fn meta_node_json(doc: yaml.Doc, node: yaml.NodeId) -> str fails { WorkspaceError } {
+    let v = meta_yaml_node_value(doc, node, 0)?
+    std.json.Value.encode(v)
+}
+
+priv fn meta_node_json_value(doc: yaml.Doc, node: yaml.NodeId) -> std.json.Value fails { WorkspaceError } {
+    meta_yaml_node_value(doc, node, 0)?
+}
+
+priv fn meta_require_map_field(doc: yaml.Doc, map_node: yaml.NodeId, key: str, label: str) -> yaml.NodeId fails { WorkspaceError } {
+    match meta_field(doc, map_node, key) {
+        .Some(child) => meta_map_node(doc, child, "$label.$key")?,
+        .None => fail .InvalidConfig { message: "$label.$key is required" },
+    }
+}
+
+priv fn meta_require_num_field(
+    doc: yaml.Doc,
+    map_node: yaml.NodeId,
+    key: str,
+    label: str,
+) -> f64 fails { WorkspaceError } {
+    match meta_field(doc, map_node, key) {
+        .Some(child) => meta_as_num_value(doc, child, "$label.$key")?,
+        .None => fail .InvalidConfig { message: "$label.$key is required" },
+    }
+}
+
+priv fn meta_parse_region(doc: yaml.Doc, node: yaml.NodeId, label: str) -> Region fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let r = Region {
+        x: meta_require_num_field(doc, m, "x", label)?,
+        y: meta_require_num_field(doc, m, "y", label)?,
+        w: meta_require_num_field(doc, m, "w", label)?,
+        h: meta_require_num_field(doc, m, "h", label)?,
+        at: meta_require_num_field(doc, m, "at", label)?,
+    }
+    if !r.is_valid() {
+        fail .InvalidConfig { message: "$label is out of bounds" }
+    }
+    r
+}
+
+priv fn meta_parse_variant(doc: yaml.Doc, node: yaml.NodeId, label: str) -> Variant fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let vlabel = meta_req_str(doc, m, "label", label)?
+    let file = meta_req_str(doc, m, "file", label)?
+    let revision = meta_opt_str(doc, m, "revision", label)? ?? ""
+    let id = meta_opt_str(doc, m, "id", label)? ?? ""
+    let base = meta_opt_str(doc, m, "base", label)? ?? ""
+    let at_opt = meta_opt_str(doc, m, "at", label)?
+    let saved_at = match at_opt {
+        .Some(at) => at,
+        .None => match meta_opt_str(doc, m, "savedAt", label)? {
+            .Some(at) => at,
+            .None => "",
+        },
+    }
+    let raw_json = meta_node_json(doc, node)?
+    Variant { label: vlabel, file, revision, saved_at, id, base, raw_json }
+}
+
+priv fn meta_parse_variant_seq(doc: yaml.Doc, node: yaml.NodeId, label: str) -> Vec<Variant> fails { WorkspaceError } {
+    let seq = meta_seq_node(doc, node, label)?
+    let out: Vec<Variant> = []
+    let n = doc.child_count(seq)
+    let i: u64 = 0
+    while i < n {
+        match doc.at(seq, i) {
+            .Some(item) => {
+                out.push(meta_parse_variant(doc, item, "$label[$i]")?)
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn meta_validate_attachments(doc: yaml.Doc, map_node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    match meta_field(doc, map_node, "attachments") {
+        .Some(child) => {
+            let seq = meta_seq_node(doc, child, "$label.attachments")?
+            let n = doc.child_count(seq)
+            let i: u64 = 0
+            while i < n {
+                if doc.at(seq, i) is .Some(item) {
+                    let _ = meta_as_str_value(doc, item, "$label.attachments[$i]")?
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn meta_validate_range(doc: yaml.Doc, map_node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let timecode: f64 = -1.0
+    let end: f64 = -1.0
+    if meta_field(doc, map_node, "timecode") is .Some(child) {
+        timecode = meta_as_num_value(doc, child, "$label.timecode")?
+        if timecode < 0.0 {
+            fail .InvalidConfig { message: "$label.timecode must not be negative" }
+        }
+    }
+    if meta_field(doc, map_node, "end") is .Some(child) {
+        end = meta_as_num_value(doc, child, "$label.end")?
+        if end < 0.0 {
+            fail .InvalidConfig { message: "$label.end must not be negative" }
+        }
+    }
+    if end >= 0.0 {
+        if timecode < 0.0 || !(end > timecode) {
+            fail .InvalidConfig { message: "$label range end must come after its start" }
+        }
+    }
+}
+
+priv fn meta_validate_optional_map(doc: yaml.Doc, map_node: yaml.NodeId, key: str, label: str) -> () fails { WorkspaceError } {
+    match meta_field(doc, map_node, key) {
+        .Some(child) => {
+            let _ = meta_map_node(doc, child, "$label.$key")?
+        }
+        .None => {}
+    }
+}
+
+priv fn meta_validate_optional_seq(doc: yaml.Doc, map_node: yaml.NodeId, key: str, label: str) -> () fails { WorkspaceError } {
+    match meta_field(doc, map_node, key) {
+        .Some(child) => {
+            let _ = meta_seq_node(doc, child, "$label.$key")?
+        }
+        .None => {}
+    }
+}
+
+priv fn meta_validate_request_key(doc: yaml.Doc, map_node: yaml.NodeId, label: str) -> str fails { WorkspaceError } {
+    match meta_field(doc, map_node, "requestKey") {
+        .Some(child) => {
+            let key = meta_as_str_value(doc, child, "$label.requestKey")?
+            if key.is_empty() {
+                fail .InvalidConfig { message: "$label.requestKey must not be empty" }
+            }
+            if meta_utf16_len(key) > 96u64 {
+                fail .InvalidConfig { message: "$label.requestKey is too long" }
+            }
+            key
+        }
+        .None => "",
+    }
+}
+
+priv fn meta_utf16_len(s: str) -> u64 {
+    let count: u64 = 0
+    for cp in s.chars() {
+        if cp > 0xFFFF { count += 2 } else { count += 1 }
+    }
+    count
+}
+
+priv fn meta_validate_context(doc: yaml.Doc, node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let keys: Vec<str> = ["revision", "beforeRevision", "afterRevision", "master", "clip", "frame", "before", "after"]
+    let i: u64 = 0
+    while i < keys.len() {
+        let _ = meta_opt_str(doc, m, keys[i], label)?
+        i += 1
+    }
+    if meta_field(doc, m, "preparing") is .Some(child) {
+        let resolved = meta_require_scalar(doc, child, "$label.preparing")?
+        match meta_scalar_value(doc, resolved)? {
+            .Bool { .. } => {}
+            _ => fail .InvalidConfig { message: "$label.preparing must be a boolean" },
+        }
+    }
+    if meta_field(doc, m, "warnings") is .Some(child) {
+        let seq = meta_seq_node(doc, child, "$label.warnings")?
+        let n = doc.child_count(seq)
+        let j: u64 = 0
+        while j < n {
+            if doc.at(seq, j) is .Some(item) {
+                let _ = meta_as_str_value(doc, item, "$label.warnings[$j]")?
+            }
+            j += 1
+        }
+    }
+    match meta_field(doc, m, "anchor") {
+        .Some(child) => {
+            meta_validate_anchor(doc, child, "$label.anchor")?
+        }
+        .None => {}
+    }
+}
+
+priv fn meta_validate_follow_up(doc: yaml.Doc, node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let _ = meta_req_str(doc, m, "id", label)?
+    let _ = meta_req_str(doc, m, "at", label)?
+    let _ = meta_req_str(doc, m, "body", label)?
+    let _ = meta_opt_str(doc, m, "author", label)?
+    let _ = meta_opt_str(doc, m, "media", label)?
+    let _ = meta_opt_str(doc, m, "question", label)?
+    let _ = meta_validate_request_key(doc, m, label)?
+    meta_validate_range(doc, m, label)?
+    meta_validate_attachments(doc, m, label)?
+    meta_validate_pointers(doc, m, label)?
+    match meta_field(doc, m, "region") {
+        .Some(child) => {
+            let _ = meta_parse_region(doc, child, "$label.region")?
+        }
+        .None => {}
+    }
+    match meta_field(doc, m, "context") {
+        .Some(child) => meta_validate_context(doc, child, "$label.context")?,
+        .None => {}
+    }
+}
+
+priv fn meta_validate_pointers(doc: yaml.Doc, map_node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let keys: Vec<str> = ["pointers", "pointerObservations", "keptObservations"]
+    let i: u64 = 0
+    while i < keys.len() {
+        match meta_field(doc, map_node, keys[i]) {
+            .Some(child) => {
+                let seq = meta_seq_node(doc, child, "$label.${keys[i]}")?
+                let n = doc.child_count(seq)
+                let j: u64 = 0
+                while j < n {
+                    if doc.at(seq, j) is .Some(item) {
+                        let path = "$label.${keys[i]}[$j]"
+                        let m = meta_map_node(doc, item, path)?
+                        if keys[i] == "pointers" {
+                            meta_validate_pointer(doc, m, path)?
+                        } else {
+                            meta_validate_observation(doc, m, path)?
+                        }
+                    }
+                    j += 1
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+priv fn meta_parse_variants_nested(
+    doc: yaml.Doc,
+    node: yaml.NodeId,
+    label: str,
+) -> (u64, str, Vec<Variant>, str, str) fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let wanted = match meta_field(doc, m, "wanted") {
+        .Some(child) => meta_as_u64_value(doc, child, "$label.wanted")?,
+        .None => 1u64,
+    }
+    let media = meta_opt_str(doc, m, "media", label)? ?? ""
+    let saved = match meta_field(doc, m, "saved") {
+        .Some(child) => {
+            let seq = meta_seq_node(doc, child, "$label.saved")?
+            let i: u64 = 0
+            while i < doc.child_count(seq) {
+                if doc.at(seq, i) is .Some(item) {
+                    let v = meta_map_node(doc, item, "$label.saved[$i]")?
+                    let _ = meta_req_str(doc, v, "id", "$label.saved[$i]")?
+                    let _ = meta_req_str(doc, v, "at", "$label.saved[$i]")?
+                }
+                i += 1
+            }
+            meta_parse_variant_seq(doc, seq, "$label.saved")?
+        }
+        .None => [],
+    }
+    let picked = meta_opt_str(doc, m, "picked", label)? ?? ""
+    let combined = meta_opt_str(doc, m, "combined", label)? ?? ""
+    match meta_field(doc, m, "part") {
+        .Some(child) => {
+            let pm = meta_map_node(doc, child, "$label.part")?
+            let _ = meta_require_num_field(doc, pm, "start", "$label.part")?
+            let _ = meta_require_num_field(doc, pm, "end", "$label.part")?
+        }
+        .None => {}
+    }
+    (wanted, media, saved, picked, combined)
+}
+
+priv fn meta_alpha_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn meta_valid_model_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 100u64 { return false }
+    if !meta_alpha_digit(s.byte(0)) { return false }
+    let i: u64 = 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 47u8 {
+            if i + 1u64 >= s.len() || !meta_alpha_digit(s.byte(i + 1u64)) {
+                return false
+            }
+        } else if !(meta_alpha_digit(b) || b == 95u8 || b == 46u8 || b == 58u8 || b == 91u8 || b == 93u8 || b == 45u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn meta_valid_effort(s: str) -> bool {
+    if s.is_empty() || s.len() > 20u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 97u8 || b > 122u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn meta_parse_feedback(doc: yaml.Doc, node: yaml.NodeId, label: str) -> Feedback fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let id = meta_req_str(doc, m, "id", label)?
+    let at = meta_req_str(doc, m, "at", label)?
+    let body = meta_req_str(doc, m, "body", label)?
+    let author = meta_opt_str(doc, m, "author", label)? ?? "you"
+    let status = meta_opt_str(doc, m, "status", label)? ?? "open"
+    if status != "open" && status != "resolved" {
+        fail .InvalidConfig { message: "$label.status must be open or resolved" }
+    }
+    let media = meta_opt_str(doc, m, "media", label)? ?? ""
+    let resolution = meta_opt_str(doc, m, "resolution", label)? ?? ""
+    let resolved_at = meta_opt_str(doc, m, "resolvedAt", label)? ?? ""
+    let decision = meta_opt_str(doc, m, "decision", label)? ?? ""
+    if meta_field(doc, m, "decision").is_some() && decision != "approved" && decision != "restored" {
+        fail .InvalidConfig { message: "$label.decision must be approved or restored" }
+    }
+    let times = meta_parse_timecode_fields(doc, m, label)?
+    let tc_value = times.0
+    let end_value = times.1
+    meta_validate_attachments(doc, m, label)?
+    meta_validate_pointers(doc, m, label)?
+    let request_key = meta_validate_request_key(doc, m, label)?
+
+    let reg: Option<Region> = .None
+    match meta_field(doc, m, "region") {
+        .Some(child) => {
+            reg = .Some(meta_parse_region(doc, child, "$label.region")?)
+        }
+        .None => {}
+    }
+    match meta_field(doc, m, "context") {
+        .Some(child) => meta_validate_context(doc, child, "$label.context")?,
+        .None => {}
+    }
+    if meta_field(doc, m, "run") is .Some(run) {
+        meta_validate_run(doc, run, "$label.run")?
+    }
+    let map_keys: Vec<str> = ["creative", "storyboard", "canvas", "shot"]
+    let ki: u64 = 0
+    while ki < map_keys.len() {
+        meta_validate_optional_map(doc, m, map_keys[ki], label)?
+        ki += 1
+    }
+    if meta_opt_str(doc, m, "locale", label)? is .Some(locale) {
+        if locale.is_empty() {
+            fail .InvalidConfig { message: "$label.locale must not be empty" }
+        }
+    }
+    if meta_opt_str(doc, m, "model", label)? is .Some(model_name) {
+        if !meta_valid_model_name(model_name) {
+            fail .InvalidConfig { message: "$label.model is not a valid model name" }
+        }
+    }
+    if meta_opt_str(doc, m, "effort", label)? is .Some(effort) {
+        if !meta_valid_effort(effort) {
+            fail .InvalidConfig { message: "$label.effort is not valid" }
+        }
+    }
+    let _ = meta_opt_str(doc, m, "baseline", label)?
+    let _ = meta_opt_str(doc, m, "answers", label)?
+    let waiting_opt = meta_opt_str(doc, m, "waiting", label)?
+    if waiting_opt is .Some(waiting) {
+        if waiting != "claude" && waiting != "codex" && waiting != "opencode" && waiting != "antigravity" {
+            fail .InvalidConfig { message: "$label.waiting must name an agent" }
+        }
+    }
+    match meta_field(doc, m, "followUps") {
+        .Some(child) => {
+            let seq = meta_seq_node(doc, child, "$label.followUps")?
+            let n = doc.child_count(seq)
+            let i: u64 = 0
+            while i < n {
+                if doc.at(seq, i) is .Some(item) {
+                    meta_validate_follow_up(doc, item, "$label.followUps[$i]")?
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+
+    let wanted: u64 = 1
+    let variants_media = ""
+    let saved: Vec<Variant> = []
+    let picked = ""
+    let combined = ""
+    let has_nested = meta_field(doc, m, "variants") is .Some(_)
+    if meta_field(doc, m, "variants") is .Some(child) {
+        let parsed = meta_parse_variants_nested(doc, child, "$label.variants")?
+        wanted = parsed.0
+        variants_media = parsed.1
+        saved = parsed.2
+        picked = parsed.3
+        combined = parsed.4
+    }
+    if !has_nested {
+        if meta_field(doc, m, "variantsWanted") is .Some(child) {
+            wanted = meta_as_u64_value(doc, child, "$label.variantsWanted")?
+        }
+        if meta_field(doc, m, "variantsSaved") is .Some(child) {
+            saved = meta_parse_variant_seq(doc, child, "$label.variantsSaved")?
+        }
+    }
+    let raw_json = meta_node_json(doc, node)?
+    Feedback {
+        id,
+        at,
+        body,
+        author,
+        status,
+        media,
+        timecode: tc_value,
+        end: end_value,
+        resolution,
+        resolved_at,
+        decision,
+        variants_wanted: wanted,
+        variants_saved: saved,
+        r#region: reg,
+        request_key,
+        variants_media,
+        variants_picked: picked,
+        variants_combined: combined,
+        raw_json,
+    }
+}
+
+priv fn meta_parse_timecode_fields(doc: yaml.Doc, m: yaml.NodeId, label: str) -> (f64, f64) fails { WorkspaceError } {
+    let tc: f64 = -1.0
+    let en: f64 = -1.0
+    if meta_field(doc, m, "timecode") is .Some(child) {
+        tc = meta_as_num_value(doc, child, "$label.timecode")?
+        if tc < 0.0 {
+            fail .InvalidConfig { message: "$label.timecode must not be negative" }
+        }
+    }
+    if meta_field(doc, m, "end") is .Some(child) {
+        en = meta_as_num_value(doc, child, "$label.end")?
+        if en < 0.0 {
+            fail .InvalidConfig { message: "$label.end must not be negative" }
+        }
+    }
+    if en >= 0.0 {
+        if tc < 0.0 || !(en > tc) {
+            fail .InvalidConfig { message: "$label range end must come after its start" }
+        }
+    }
+    (tc, en)
+}
+
+priv fn meta_validate_sources(doc: yaml.Doc, node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let seq = meta_seq_node(doc, node, label)?
+    let n = doc.child_count(seq)
+    let i: u64 = 0
+    while i < n {
+        if doc.at(seq, i) is .Some(item) {
+            let m = meta_map_node(doc, item, "$label[$i]")?
+            let has_path = meta_field(doc, m, "path") is .Some(_)
+            let has_url = meta_field(doc, m, "url") is .Some(_)
+            if !has_path && !has_url {
+                fail .InvalidConfig { message: "$label[$i] needs a path or url" }
+            }
+            if has_path {
+                let _ = meta_opt_str(doc, m, "path", "$label[$i]")?
+            }
+            if has_url {
+                let url = meta_opt_str(doc, m, "url", "$label[$i]")? ?? ""
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    fail .InvalidConfig { message: "$label[$i].url must be an http or https URL" }
+                }
+                if url.len() <= 8u64 {
+                    fail .InvalidConfig { message: "$label[$i].url must be an http or https URL" }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn meta_validate_sessions(doc: yaml.Doc, node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let count = doc.pair_count(m)
+    let i: u64 = 0
+    while i < count {
+        if doc.at(m, i * 2) is .Some(knode) {
+            let key = meta_as_str_value(doc, knode, "$label key")?
+            if key != "claude" && key != "codex" && key != "opencode" && key != "antigravity" {
+                fail .InvalidConfig { message: "$label.$key is not an agent name" }
+            }
+            if doc.at(m, i * 2 + 1) is .Some(vnode) {
+                let _ = meta_as_str_value(doc, vnode, "$label.$key")?
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn meta_validate_inputs(doc: yaml.Doc, node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let count = doc.pair_count(m)
+    let i: u64 = 0
+    while i < count {
+        if doc.at(m, i * 2) is .Some(knode) {
+            let key = meta_as_str_value(doc, knode, "$label key")?
+            if doc.at(m, i * 2 + 1) is .Some(vnode) {
+                let _ = meta_as_str_value(doc, vnode, "$label.$key")?
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn meta_parse_item_doc(raw: str) -> ItemDoc fails { WorkspaceError } {
+    let doc = meta_yaml_doc(raw)?
+    let .Some(root_id) = doc.doc_root(0) else {
+        fail .InvalidConfig { message: "item.yaml is empty" }
+    }
+    let root = meta_map_node(doc, root_id, "item.yaml")?
+    let title = meta_req_str(doc, root, "title", "item")?
+    let status = "drafting"
+    if meta_field(doc, root, "status") is .Some(child) {
+        let raw_status = meta_as_str_value(doc, child, "item.status")?
+        match parse_item_status(raw_status) {
+            .Some(st) => status = st.as_str(),
+            .None => fail .InvalidConfig { message: "item.status is not a known status" },
+        }
+    }
+    let format = meta_opt_str(doc, root, "format", "item")? ?? ""
+    let hook = meta_opt_str(doc, root, "hook", "item")? ?? ""
+    let notes = meta_opt_str(doc, root, "notes", "item")? ?? ""
+    let created = meta_opt_str(doc, root, "created", "item")? ?? ""
+    let updated = meta_opt_str(doc, root, "updated", "item")? ?? ""
+    let notes_out = notes.clone()
+    if meta_field(doc, root, "caption") is .Some(child) {
+        let caption = meta_as_str_value(doc, child, "item.caption")?
+        let kept = caption.trim()
+        if !kept.is_empty() {
+            let moved = "Caption: $kept"
+            if notes_out.is_empty() {
+                notes_out = moved
+            } else if notes_out != moved && !notes_out.ends_with(moved) {
+                notes_out = "$notes_out\n\n$moved"
+            }
+        }
+    }
+
+    let feedback: Vec<Feedback> = []
+    if meta_field(doc, root, "feedback") is .Some(child) {
+        let seq = meta_seq_node(doc, child, "item.feedback")?
+        let n = doc.child_count(seq)
+        let i: u64 = 0
+        while i < n {
+            match doc.at(seq, i) {
+                .Some(item) => {
+                    feedback.push(meta_parse_feedback(doc, item, "item.feedback[$i]")?)
+                }
+                .None => {}
+            }
+            i += 1
+        }
+    }
+    if meta_field(doc, root, "sources") is .Some(child) {
+        meta_validate_sources(doc, child, "item.sources")?
+    }
+    if meta_field(doc, root, "sessions") is .Some(child) {
+        meta_validate_sessions(doc, child, "item.sessions")?
+    }
+    if meta_field(doc, root, "inputs") is .Some(child) {
+        meta_validate_inputs(doc, child, "item.inputs")?
+    }
+    ItemDoc {
+        title,
+        status,
+        format,
+        hook,
+        notes: notes_out,
+        created,
+        updated,
+        feedback,
+        raw_yaml: raw.clone(),
+    }
+}
+
+/// Parses item.yaml strictly, retaining the exact original text and nested unknown metadata.
+pub fn parse_item_yaml(raw: str) -> ItemDoc fails { WorkspaceError } {
+    meta_parse_item_doc(raw)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Main-style JSON projection with retained unknowns
+
+priv fn meta_sync_optional_str(out: std.json.Value, base: view std.json.Value, key: str, value: str) -> std.json.Value {
+    if !value.is_empty() {
+        return meta_set(out, key, meta_str_value(value))
+    }
+    if base.get_view(key) is .Some(prev) {
+        if prev.is_str() {
+            if prev.as_str() is .Some(s) && s.is_empty() {
+                return out.clone()
+            }
+        }
+        return meta_remove(out, key)
+    }
+    out.clone()
+}
+
+priv fn meta_region_value(reg: Region) -> std.json.Value {
+    let o = meta_empty_obj()
+    o = meta_set(o, "x", meta_f64_value(reg.x))
+    o = meta_set(o, "y", meta_f64_value(reg.y))
+    o = meta_set(o, "w", meta_f64_value(reg.w))
+    o = meta_set(o, "h", meta_f64_value(reg.h))
+    o = meta_set(o, "at", meta_f64_value(reg.at))
+    o
+}
+
+priv fn meta_variant_value(v: Variant, base: std.json.Value) -> std.json.Value {
+    let source = base.clone()
+    if !v.raw_json.trim().is_empty() {
+        source = meta_merge(base, meta_parse_object(v.raw_json))
+    }
+    let base_obj = source.clone()
+    let out = source
+    out = meta_remove(out, "savedAt")
+    // Nested variants always carry both string fields, including when migrating
+    // an older variantsSaved entry that never had an id or timestamp.
+    out = meta_set(out, "id", meta_str_value(v.id))
+    out = meta_set(out, "label", meta_str_value(v.label))
+    out = meta_set(out, "file", meta_str_value(v.file))
+    out = meta_sync_optional_str(out, base_obj, "revision", v.revision)
+    out = meta_sync_optional_str(out, base_obj, "base", v.base)
+    out = meta_set(out, "at", meta_str_value(v.saved_at))
+    out
+}
+
+priv fn meta_feedback_value(fb: Feedback, base: std.json.Value) -> std.json.Value {
+    let source = base.clone()
+    if !fb.raw_json.trim().is_empty() {
+        source = meta_feedback_overlay(base, meta_parse_object(fb.raw_json))
+    }
+    let base_obj = source.clone()
+    let out = source
+    out = meta_remove(out, "variantsSaved")
+    out = meta_remove(out, "variantsWanted")
+    out = meta_set(out, "id", meta_str_value(fb.id))
+    out = meta_set(out, "at", meta_str_value(fb.at))
+    out = meta_set(out, "body", meta_str_value(fb.body))
+    out = meta_set(out, "author", meta_str_value(fb.author))
+    out = meta_set(out, "status", meta_str_value(fb.status))
+    out = meta_sync_optional_str(out, base_obj, "media", fb.media)
+    if fb.timecode >= 0.0 {
+        out = meta_set(out, "timecode", meta_f64_value(fb.timecode))
+    } else if meta_has(base_obj, "timecode") {
+        out = meta_remove(out, "timecode")
+    }
+    if fb.end >= 0.0 {
+        out = meta_set(out, "end", meta_f64_value(fb.end))
+    } else if meta_has(base_obj, "end") {
+        out = meta_remove(out, "end")
+    }
+    if fb.r#region is .Some(reg) {
+        let prior = meta_get(base_obj, "region") ?? meta_empty_obj()
+        out = meta_set(out, "region", meta_merge(prior, meta_region_value(reg)))
+    } else if meta_has(base_obj, "region") {
+        out = meta_remove(out, "region")
+    }
+    out = meta_sync_optional_str(out, base_obj, "resolution", fb.resolution)
+    out = meta_sync_optional_str(out, base_obj, "resolvedAt", fb.resolved_at)
+    if !fb.decision.is_empty() {
+        out = meta_set(out, "decision", meta_str_value(fb.decision))
+    } else if meta_has(base_obj, "decision") {
+        if meta_get_str(base_obj, "decision") is .Some(s) && s.is_empty() {
+            out = meta_set(out, "decision", meta_str_value(""))
+        } else {
+            out = meta_remove(out, "decision")
+        }
+    }
+    if !fb.request_key.is_empty() {
+        out = meta_set(out, "requestKey", meta_str_value(fb.request_key))
+    } else if meta_has(base_obj, "requestKey") {
+        out = meta_remove(out, "requestKey")
+    }
+
+    let base_variants: Option<std.json.Value> = if meta_get(base_obj, "variants") is .Some(v) { .Some(v) } else { .None }
+    let has_variants = base_variants.is_some() ||
+        fb.variants_wanted != 1u64 ||
+        !fb.variants_media.is_empty() ||
+        !fb.variants_saved.is_empty() ||
+        !fb.variants_picked.is_empty() ||
+        !fb.variants_combined.is_empty()
+    if has_variants {
+        let vb = match base_variants {
+            .Some(v) => if v.is_object() { v } else { meta_empty_obj() },
+            .None => meta_empty_obj(),
+        }
+        let vbase = vb.clone()
+        let vcur = vb
+        if meta_has(vbase, "wanted") || fb.variants_wanted != 1u64 {
+            vcur = meta_set(vcur, "wanted", meta_u64_value(fb.variants_wanted))
+        }
+        vcur = meta_sync_optional_str(vcur, vbase, "media", fb.variants_media)
+        let base_saved: Option<std.json.Value> = if meta_get(vbase, "saved") is .Some(s) { .Some(s) } else { .None }
+        let saved_list: Vec<std.json.Value> = []
+        let i: u64 = 0
+        while i < fb.variants_saved.len() {
+            let vbase_item = meta_matching_row(base_saved, fb.variants_saved[i].id, i)
+            saved_list.push(meta_variant_value(fb.variants_saved[i].clone(), vbase_item))
+            i += 1
+        }
+        vcur = meta_set(vcur, "saved", meta_list(saved_list))
+        vcur = meta_sync_optional_str(vcur, vbase, "picked", fb.variants_picked)
+        vcur = meta_sync_optional_str(vcur, vbase, "combined", fb.variants_combined)
+        let old_combined = match base_variants {
+            .Some(v) => meta_get_str(v, "combined") ?? "",
+            .None => "",
+        }
+        if !old_combined.is_empty() && fb.variants_combined.is_empty() {
+            vcur = meta_remove(vcur, "part")
+        }
+        out = meta_set(out, "variants", vcur)
+    } else if meta_has(base_obj, "variants") {
+        out = meta_remove(out, "variants")
+    }
+    out
+}
+
+/// Complete main-style JSON for one feedback entry, retaining nested metadata.
+pub fn feedback_json(fb: Feedback) -> str {
+    let base = meta_empty_obj()
+    if !meta_overlays_valid(fb, base) { return "" }
+    let out = meta_feedback_value(fb, base)
+    std.json.Value.encode(out)
+}
+
+priv fn meta_item_base(raw: str) -> Option<std.json.Value> {
+    if raw.trim().is_empty() { return .Some(meta_empty_obj()) }
+    try {
+        let doc = meta_yaml_doc(raw)?
+        let .Some(root) = doc.doc_root(0) else { return .None }
+        let value = meta_yaml_node_value(doc, root, 0)?
+        if value.is_object() { .Some(value) } else { .None }
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => .None
+    }
+}
+
+/// Complete main-style JSON for an item and all its feedback, retaining unknown fields.
+pub fn item_json(doc: ItemDoc) -> str {
+    let .Some(base) = meta_item_base(doc.raw_yaml) else { return "" }
+    let out = base.clone()
+    out = meta_set(out, "title", meta_str_value(doc.title))
+    out = meta_set(out, "status", meta_str_value(doc.status))
+    out = meta_sync_optional_str(out, base, "format", doc.format)
+    out = meta_sync_optional_str(out, base, "hook", doc.hook)
+    out = meta_sync_optional_str(out, base, "notes", doc.notes)
+    out = meta_sync_optional_str(out, base, "created", doc.created)
+    out = meta_sync_optional_str(out, base, "updated", doc.updated)
+    // Legacy caption migrated into notes; never expose caption in main-style JSON.
+    if meta_has(base, "caption") {
+        out = meta_remove(out, "caption")
+    }
+    if !meta_has(base, "sources") {
+        out = meta_set(out, "sources", meta_list([]))
+    }
+    if !meta_has(base, "sessions") {
+        out = meta_set(out, "sessions", meta_empty_obj())
+    }
+    let base_feedback = meta_get(base, "feedback")
+    let feedback: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        let fb = doc.feedback[i].clone()
+        let fbase = meta_matching_row(base_feedback, fb.id, i)
+        if !meta_overlays_valid(fb, fbase) { return "" }
+        feedback.push(meta_feedback_value(fb, fbase))
+        i += 1
+    }
+    out = meta_set(out, "feedback", meta_list(feedback))
+    std.json.Value.encode(out)
+}
+
+// Mapping order is presentation; sequence order and exact numeric tokens are data.
+priv fn meta_equal(a: view std.json.Value, b: view std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            let .Object { keys: other_keys, .. } = b else { return false }
+            if std.buf.len(keys) != std.buf.len(other_keys) { return false }
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                let .Some(other) = b.get_view(std.buf.view_of(keys)[i]) else { return false }
+                if !meta_equal(std.buf.view_of(values)[i], other) { return false }
+                i += 1
+            }
+            true
+        }
+        .List { items } => {
+            let .List { items: other } = b else { return false }
+            if std.buf.len(items) != std.buf.len(other) { return false }
+            let i: u64 = 0
+            while i < std.buf.len(items) {
+                if !meta_equal(std.buf.view_of(items)[i], std.buf.view_of(other)[i]) { return false }
+                i += 1
+            }
+            true
+        }
+        _ => std.json.Value.encode(a) == std.json.Value.encode(b),
+    }
+}
+
+/// Commit pending typed edits before patching the unmodeled inputs or sources.
+/// Refuse edits when a safe span or a matching round trip cannot be established.
+pub fn patch_item_field_yaml(
+    doc: ItemDoc, key: str, value: Option<std.json.Value>,
+) -> ItemDoc fails { WorkspaceError } {
+    if key != "sources" && key != "inputs" {
+        fail .InvalidConfig { message: "Unsupported item field" }
+    }
+    let raw = format_item_yaml(doc)
+    let current = parse_item_yaml(raw)?
+    let expected = meta_parse_object(item_json(doc))
+    if !meta_equal(expected, meta_parse_object(item_json(current))) {
+        fail .InvalidConfig { message: "Cannot preserve pending item edits" }
+    }
+    let ast = meta_new_ast()
+    let root = meta_ast_parse_root(raw, mut ast)
+    let original = meta_get(expected, key)
+    match value {
+        .Some(v) => {
+            let patched = false
+            if original is .Some(old) && meta_ast_find_entry(ast, root, key) is .Some(entry) {
+                if std.json.Value.encode(old) == std.json.Value.encode(v) { return current }
+                let node = ast.entries[entry].node
+                patched = meta_ast_patch_field(mut ast, node, key, old, v)
+            }
+            if !patched { meta_ast_set_key_json(mut ast, root, key, std.json.Value.encode(v)) }
+            expected = meta_set(expected, key, v)
+        }
+        .None => {
+            if original.is_none() { return current }
+            meta_ast_remove_key(mut ast, root, key)
+            expected = meta_remove(expected, key)
+            if key == "sources" { expected = meta_set(expected, key, meta_list([])) }
+        }
+    }
+    let candidate = meta_ast_emit(raw, ast, root)
+    let result = parse_item_yaml(candidate)?
+    if !meta_equal(expected, meta_parse_object(item_json(result))) || !meta_keeps_trivia(raw, candidate) {
+        fail .InvalidConfig { message: "Cannot safely edit item.$key without changing other metadata" }
+    }
+    result
+}
+
+// Preserve the field order chosen by the format, even when it differs from
+// the order in the document. Existing source rows keep their own comments.
+priv fn meta_ast_patch_field(mut ast: MetaAst, node: u64, key: str, old: std.json.Value, value: std.json.Value) -> bool {
+    let n = ast.nodes[node].clone()
+    if key == "inputs" && n.kind == 0 && value is .Object { keys, .. } {
+        if std.buf.len(keys) == 0 { return false }
+        meta_ast_sync_map(mut ast, node, old, value)
+        let ordered: Vec<u64> = []
+        for idx in n.children {
+            if ast.entries[idx].removed { ordered.push(idx) }
+        }
+        let i: u64 = 0
+        while i < std.buf.len(keys) {
+            let .Some(ei) = meta_ast_find_entry(ast, node, std.buf.view_of(keys)[i]) else { return false }
+            ordered.push(ei)
+            i += 1
+        }
+        ast.nodes[node].reordered = ordered != n.children
+        ast.nodes[node].children = ordered
+        return true
+    }
+    if key == "sources" && n.kind == 1 && n.children.len() == meta_array_len(value) {
+        let i: u64 = 0
+        while i < n.children.len() {
+            let row = ast.items[n.children[i]].node
+            let .Some(before) = meta_array_at(old, i) else { return false }
+            let .Some(after) = meta_array_at(value, i) else { return false }
+            if ast.nodes[row].kind != 0 || !after.is_object() { return false }
+            meta_ast_sync_map(mut ast, row, before, after)
+            i += 1
+        }
+        return true
+    }
+    false
+}
+
+// The semantic projection cannot see YAML comments or presentation properties.
+// Conservatively refuse an unsupported rewrite that would erase one of them.
+// Quoted text and literal/folded scalar bodies are content, not comments.
+priv fn meta_trivia(raw: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let i: u64 = 0
+    let indent: u64 = 0
+    let at_start = true
+    let block = false
+    while i < raw.len() {
+        if i == 0 || raw.byte(i - 1) == 10 {
+            let line = meta_ln_end(raw, i)
+            let cs = meta_cstart(raw, i, meta_ln_ce(raw, i, line))
+            if block && (cs - i > indent || cs == meta_ln_ce(raw, i, line)) {
+                i = line
+                continue
+            }
+            block = false
+            indent = cs - i
+            at_start = true
+        }
+        let c = raw.byte(i)
+        if c == 35 && (i == 0 || meta_flow_space(raw.byte(i - 1))) {
+            let line = meta_ln_end(raw, i)
+            found.push(meta_slice(raw, i, meta_ln_ce(raw, i, line)))
+            i = line
+            continue
+        }
+        if at_start && (c == 34 || c == 39) {
+            if meta_flow_end(raw, i, false, 0) is .Some(end) {
+                i = end
+                at_start = false
+                continue
+            }
+        }
+        if at_start && (c == 33 || c == 38 || c == 42) {
+            let p = i + 1
+            while p < raw.len() && !meta_flow_space(raw.byte(p)) &&
+                raw.byte(p) != 44 && raw.byte(p) != 93 && raw.byte(p) != 125 { p += 1 }
+            found.push(meta_slice(raw, i, p))
+            i = p
+            continue
+        }
+        if at_start && (c == 124 || c == 62) { block = true }
+        if !meta_flow_space(c) {
+            at_start = c == 58 || c == 44 || c == 91 || c == 123 ||
+                (at_start && c == 45 && i + 1 < raw.len() && meta_flow_space(raw.byte(i + 1)))
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn meta_keeps_trivia(raw: str, candidate: str) -> bool {
+    if !raw.contains("#") && !raw.contains("!") && !raw.contains("&") && !raw.contains("*") { return true }
+    let original = meta_trivia(raw)
+    if original.is_empty() { return true }
+    let next = meta_trivia(candidate)
+    if original.len() > next.len() { return false }
+    for token in original {
+        let i: u64 = 0
+        while i < next.len() && next[i] != token { i += 1 }
+        if i == next.len() { return false }
+        next[i] = ""
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lossless YAML block tree (spans into raw_yaml; unchanged spans copy original text)
+
+priv struct MetaNode {
+    kind: u8,
+    start: u64,
+    end: u64,
+    indent: u64,
+    children: Vec<u64>,
+    dirty: bool,
+    reordered: bool = false,
+    new_json: str,
+}
+
+priv struct MetaEntry {
+    key: str,
+    key_raw: str,
+    node: u64,
+    line_start: u64,
+    line_end: u64,
+    colon_end: u64,
+    end: u64,
+    indent: u64,
+    compact_prefix: bool,
+    dash_indent: u64,
+    is_new: bool,
+    removed: bool,
+}
+
+priv struct MetaItem {
+    node: u64,
+    line_start: u64,
+    dash_line_end: u64,
+    end: u64,
+    indent: u64,
+    inline_value: bool,
+    is_new: bool,
+    removed: bool,
+    dirty: bool,
+    new_json: str,
+}
+
+priv struct MetaAst {
+    nodes: Vec<MetaNode>,
+    entries: Vec<MetaEntry>,
+    items: Vec<MetaItem>,
+}
+
+priv fn meta_new_ast() -> MetaAst {
+    let nodes: Vec<MetaNode> = []
+    let entries: Vec<MetaEntry> = []
+    let items: Vec<MetaItem> = []
+    MetaAst { nodes, entries, items }
+}
+
+priv fn meta_ast_push_node(mut ast: MetaAst, kind: u8, start: u64, end: u64, indent: u64) -> u64 {
+    let children: Vec<u64> = []
+    ast.nodes.push(MetaNode {
+        kind, start, end, indent, children, dirty: false, new_json: "",
+    })
+    ast.nodes.len() - 1
+}
+
+priv fn meta_ast_push_raw(mut ast: MetaAst, start: u64, end: u64, indent: u64) -> u64 {
+    meta_ast_push_node(mut ast, 2, start, end, indent)
+}
+
+priv fn meta_ast_push_raw_dirty(mut ast: MetaAst, json: str, indent: u64) -> u64 {
+    let idx = meta_ast_push_node(mut ast, 2, 0, 0, indent)
+    ast.nodes[idx].dirty = true
+    ast.nodes[idx].new_json = json.clone()
+    idx
+}
+
+priv fn meta_ln_end(raw: str, pos: u64) -> u64 {
+    let i = pos
+    while i < raw.len() && raw.byte(i) != 10 {
+        i += 1
+    }
+    if i < raw.len() { i + 1 } else { i }
+}
+
+priv fn meta_ln_ce(raw: str, start: u64, end: u64) -> u64 {
+    let e = end
+    if e > start && raw.byte(e - 1) == 10 { e -= 1 }
+    if e > start && raw.byte(e - 1) == 13 { e -= 1 }
+    e
+}
+
+priv fn meta_is_sp(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+priv fn meta_skip_sp(raw: str, pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && meta_is_sp(raw.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn meta_cstart(raw: str, line_start: u64, ce: u64) -> u64 {
+    let i = line_start
+    while i < ce && raw.byte(i) == 32 {
+        i += 1
+    }
+    i
+}
+
+priv fn meta_ignorable(raw: str, line_start: u64, ce: u64) -> bool {
+    let i = line_start
+    while i < ce && meta_is_sp(raw.byte(i)) {
+        i += 1
+    }
+    if i >= ce { return true }
+    raw.byte(i) == 35
+}
+
+priv fn meta_next_meaningful(raw: str, pos: u64) -> u64 {
+    let p = pos
+    while p < raw.len() {
+        let le = meta_ln_end(raw, p)
+        let ce = meta_ln_ce(raw, p, le)
+        if !meta_ignorable(raw, p, ce) {
+            return p
+        }
+        p = le
+    }
+    raw.len()
+}
+
+priv fn meta_starts_seq(raw: str, cs: u64, ce: u64) -> bool {
+    if cs >= ce || raw.byte(cs) != 45 { return false }
+    cs + 1 >= ce || raw.byte(cs + 1) == 32 || raw.byte(cs + 1) == 9
+}
+
+priv fn meta_key_colon(raw: str, cs: u64, ce: u64) -> Option<u64> {
+    if cs >= ce { return .None }
+    let b0 = raw.byte(cs)
+    if b0 == 123 || b0 == 91 { return .None }
+    if b0 == 39 || b0 == 34 {
+        let quote = b0
+        let i = cs + 1
+        while i < ce {
+            let b = raw.byte(i)
+            if quote == 39 {
+                if b == 39 {
+                    if i + 1 < ce && raw.byte(i + 1) == 39 {
+                        i += 2
+                        continue
+                    }
+                    let j = meta_skip_sp(raw, i + 1, ce)
+                    if j < ce && raw.byte(j) == 58 { return .Some(j) }
+                    return .None
+                }
+            } else {
+                if b == 92 { i += 2; continue }
+                if b == 34 {
+                    let j = meta_skip_sp(raw, i + 1, ce)
+                    if j < ce && raw.byte(j) == 58 { return .Some(j) }
+                    return .None
+                }
+            }
+            i += 1
+        }
+        return .None
+    }
+    let i = cs
+    while i < ce {
+        let b = raw.byte(i)
+        if b == 58 {
+            if i + 1 >= ce || raw.byte(i + 1) == 32 || raw.byte(i + 1) == 9 {
+                return .Some(i)
+            }
+        }
+        if b == 35 && (i == cs || meta_is_sp(raw.byte(i - 1))) {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn meta_trim_right_sp(raw: str, start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && meta_is_sp(raw.byte(e - 1)) {
+        e -= 1
+    }
+    e
+}
+
+priv fn meta_slice(raw: str, start: u64, end: u64) -> str {
+    if end <= start || end > raw.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn meta_decode_key(raw: str, start: u64, end: u64) -> str {
+    let s = meta_skip_sp(raw, start, end)
+    let e = meta_trim_right_sp(raw, s, end)
+    if e <= s { return "" }
+    let b0 = raw.byte(s)
+    if b0 == 39 && e - s >= 2 && raw.byte(e - 1) == 39 {
+        let out = std.bytes.Bytes.with_capacity(e - s)
+        let i = s + 1
+        let stop = e - 1
+        while i < stop {
+            let b = raw.byte(i)
+            if b == 39 && i + 1 < stop && raw.byte(i + 1) == 39 {
+                out.push_byte(39)
+                i += 2
+                continue
+            }
+            out.push_byte(b)
+            i += 1
+        }
+        return out.to_str() ?? ""
+    }
+    if b0 == 34 && e - s >= 2 && raw.byte(e - 1) == 34 {
+        // Use the same escape decoder as Doc.get, including \x, \u and \U.
+        let text = meta_slice(raw, s, e)
+        if !text.contains("\\") { return meta_slice(raw, s + 1, e - 1) }
+        let parsed = try { yaml.Doc.parse(text)? } catch { yaml.Error { .. } => return text }
+        let .Some(node) = parsed.doc_root(0) else { return text }
+        return parsed.as_str(node) ?? text
+    }
+    meta_slice(raw, s, e)
+}
+
+priv fn meta_ast_parse_inline_value(
+    raw: str,
+    mut ast: MetaAst,
+    vstart: u64,
+    ce: u64,
+    le: u64,
+    owner_indent: u64,
+    depth: u64,
+) -> (u64, u64) {
+    if depth > 64u64 {
+        return (meta_ast_push_raw(mut ast, vstart, ce, owner_indent), le)
+    }
+    let b = raw.byte(vstart)
+    if b == 33 || b == 38 {
+        // The property is not part of the scalar token being changed.
+        let p = vstart + 1
+        while p < ce && !meta_is_sp(raw.byte(p)) { p += 1 }
+        p = meta_skip_sp(raw, p, ce)
+        if p < ce && raw.byte(p) != 35 {
+            return meta_ast_parse_inline_value(raw, mut ast, p, ce, le, owner_indent, depth + 1)
+        }
+    }
+    if b == 124 || b == 62 {
+        // Block scalar: consume body lines indented deeper than the owning key.
+        let last = le
+        let p = le
+        while p < raw.len() {
+            let nle = meta_ln_end(raw, p)
+            let nce = meta_ln_ce(raw, p, nle)
+            let ncs = meta_cstart(raw, p, nce)
+            if ncs >= nce {
+                last = nle
+                p = nle
+                continue
+            }
+            let ni = ncs - p
+            if ni <= owner_indent { break }
+            last = nle
+            p = nle
+        }
+        return (meta_ast_push_raw(mut ast, vstart, last, owner_indent), last)
+    }
+    if b == 91 || b == 123 {
+        // If scanning fails, never claim the remainder as part of this value.
+        let end_pos = meta_flow_end(raw, vstart, false, depth) ?? ce
+        let item_end = meta_ln_end(raw, end_pos)
+        return (meta_ast_push_raw(mut ast, vstart, end_pos, owner_indent), item_end)
+    }
+    if b == 39 || b == 34 {
+        // Quoted scalar: scan to matching closing quote, possibly across lines.
+        let quote = b
+        let i = vstart + 1
+        let end_pos = ce
+        let found = false
+        while i < raw.len() {
+            let c = raw.byte(i)
+            if quote == 39 {
+                if c == 39 {
+                    if i + 1 < raw.len() && raw.byte(i + 1) == 39 { i += 2; continue }
+                    end_pos = i + 1
+                    found = true
+                    break
+                }
+            } else {
+                if c == 92 { i += 2; continue }
+                if c == 34 {
+                    end_pos = i + 1
+                    found = true
+                    break
+                }
+            }
+            i += 1
+        }
+        if !found { end_pos = ce }
+        let item_end = meta_ln_end(raw, end_pos)
+        return (meta_ast_push_raw(mut ast, vstart, end_pos, owner_indent), item_end)
+    }
+    // Plain scalar (possibly multiline continuation).
+    let send = meta_trim_right_sp(raw, vstart, ce)
+    let j = vstart
+    while j < ce {
+        if raw.byte(j) == 35 && j > vstart && meta_is_sp(raw.byte(j - 1)) {
+            send = meta_trim_right_sp(raw, vstart, j)
+            break
+        }
+        j += 1
+    }
+    let last = le
+    let p = le
+    while p < raw.len() {
+        // Skip blank lines only when a deeper continuation follows.
+        let nl = p
+        while nl < raw.len() {
+            let nle = meta_ln_end(raw, nl)
+            let nce = meta_ln_ce(raw, nl, nle)
+            if meta_cstart(raw, nl, nce) < nce { break }
+            nl = nle
+        }
+        if nl >= raw.len() { break }
+        let nle = meta_ln_end(raw, nl)
+        let nce = meta_ln_ce(raw, nl, nle)
+        let ncs = meta_cstart(raw, nl, nce)
+        let ni = ncs - nl
+        if ni <= owner_indent { break }
+        if raw.byte(ncs) == 35 { break }
+        last = nle
+        p = nle
+    }
+    (meta_ast_push_raw(mut ast, vstart, send, owner_indent), last)
+}
+
+priv fn meta_ast_parse_entry(
+    raw: str,
+    mut ast: MetaAst,
+    scan_start: u64,
+    key_line: u64,
+    key_start: u64,
+    map_indent: u64,
+    compact_prefix: bool,
+    dash_indent: u64,
+    depth: u64,
+) -> (u64, u64) {
+    let le = meta_ln_end(raw, key_line)
+    let ce = meta_ln_ce(raw, key_line, le)
+    let colon = meta_key_colon(raw, key_start, ce) ?? key_start
+    let key_raw_end = meta_trim_right_sp(raw, key_start, colon)
+    let key_raw = meta_slice(raw, key_start, key_raw_end)
+    let key = meta_decode_key(raw, key_start, colon)
+    let after = meta_skip_sp(raw, colon + 1, ce)
+    let node: u64 = 0
+    let entry_end: u64 = 0
+    if after < ce && raw.byte(after) != 35 {
+        let parsed = meta_ast_parse_inline_value(raw, mut ast, after, ce, le, map_indent, depth + 1)
+        node = parsed.0
+        entry_end = parsed.1
+    } else {
+        let nxt = meta_next_meaningful(raw, le)
+        if nxt < raw.len() {
+            let nle = meta_ln_end(raw, nxt)
+            let nce = meta_ln_ce(raw, nxt, nle)
+            let ncs = meta_cstart(raw, nxt, nce)
+            let ni = ncs - nxt
+            if ni > map_indent {
+                node = meta_ast_parse_node_at(raw, mut ast, nxt, ni, depth + 1)
+                entry_end = ast.nodes[node].end
+            } else if ni == map_indent && meta_starts_seq(raw, ncs, nce) {
+                node = meta_ast_parse_seq(raw, mut ast, nxt, ni, depth + 1)
+                entry_end = ast.nodes[node].end
+            } else {
+                node = meta_ast_push_raw(mut ast, le, le, map_indent)
+                entry_end = le
+            }
+        } else {
+            node = meta_ast_push_raw(mut ast, le, le, map_indent)
+            entry_end = le
+        }
+    }
+    ast.entries.push(MetaEntry {
+        key,
+        key_raw,
+        node,
+        line_start: scan_start,
+        line_end: le,
+        colon_end: colon + 1,
+        end: entry_end,
+        indent: map_indent,
+        compact_prefix,
+        dash_indent,
+        is_new: false,
+        removed: false,
+    })
+    (ast.entries.len() - 1, entry_end)
+}
+
+priv fn meta_ast_extend_map(
+    raw: str,
+    mut ast: MetaAst,
+    map_node: u64,
+    from_pos: u64,
+    map_indent: u64,
+    depth: u64,
+) -> u64 {
+    let pos = from_pos
+    let last = from_pos
+    while pos < raw.len() {
+        let scan = pos
+        let cur = meta_next_meaningful(raw, pos)
+        if cur >= raw.len() { break }
+        let le = meta_ln_end(raw, cur)
+        let ce = meta_ln_ce(raw, cur, le)
+        let cs = meta_cstart(raw, cur, ce)
+        let indent = cs - cur
+        if indent != map_indent { break }
+        if meta_starts_seq(raw, cs, ce) { break }
+        if meta_key_colon(raw, cs, ce) is .None { break }
+        let parsed = meta_ast_parse_entry(raw, mut ast, scan, cur, cs, map_indent, false, 0u64, depth)
+        let entry_idx = parsed.0
+        let entry_end = parsed.1
+        ast.nodes[map_node].children.push(entry_idx)
+        last = entry_end
+        pos = entry_end
+    }
+    ast.nodes[map_node].end = last
+    last
+}
+
+priv fn meta_ast_parse_map(
+    raw: str,
+    mut ast: MetaAst,
+    first_line: u64,
+    map_indent: u64,
+    depth: u64,
+) -> u64 {
+    let node = meta_ast_push_node(mut ast, 0, first_line, first_line, map_indent)
+    let _ = meta_ast_extend_map(raw, mut ast, node, first_line, map_indent, depth)
+    node
+}
+
+priv fn meta_ast_parse_seq(
+    raw: str,
+    mut ast: MetaAst,
+    first_line: u64,
+    seq_indent: u64,
+    depth: u64,
+) -> u64 {
+    let node = meta_ast_push_node(mut ast, 1, first_line, first_line, seq_indent)
+    let pos = first_line
+    let last = first_line
+    while pos < raw.len() {
+        let scan = pos
+        let cur = meta_next_meaningful(raw, pos)
+        if cur >= raw.len() { break }
+        let le = meta_ln_end(raw, cur)
+        let ce = meta_ln_ce(raw, cur, le)
+        let cs = meta_cstart(raw, cur, ce)
+        let indent = cs - cur
+        if indent != seq_indent || !meta_starts_seq(raw, cs, ce) { break }
+        let dash = cs
+        let dash_end = dash + 1
+        let after = meta_skip_sp(raw, dash_end, ce)
+        let item_node: u64 = 0
+        let item_end: u64 = 0
+        let inline_value: bool = false
+        if after >= ce || raw.byte(after) == 35 {
+            let nxt = meta_next_meaningful(raw, le)
+            if nxt < raw.len() {
+                let nle = meta_ln_end(raw, nxt)
+                let nce = meta_ln_ce(raw, nxt, nle)
+                let ncs = meta_cstart(raw, nxt, nce)
+                let ni = ncs - nxt
+                if ni > seq_indent {
+                    item_node = meta_ast_parse_node_at(raw, mut ast, nxt, ni, depth + 1)
+                    item_end = ast.nodes[item_node].end
+                } else {
+                    item_node = meta_ast_push_raw(mut ast, le, le, seq_indent)
+                    item_end = le
+                }
+            } else {
+                item_node = meta_ast_push_raw(mut ast, le, le, seq_indent)
+                item_end = le
+            }
+            inline_value = false
+        } else if meta_key_colon(raw, after, ce) is .Some(colon) {
+            // Compact mapping starting on the dash line.
+            let key_col = after - cur
+            let map_node = meta_ast_push_node(mut ast, 0, cur, cur, key_col)
+            let parsed = meta_ast_parse_entry(raw, mut ast, cur, cur, after, key_col, true, indent, depth)
+            ast.nodes[map_node].children.push(parsed.0)
+            ast.nodes[map_node].end = parsed.1
+            let last_end = meta_ast_extend_map(raw, mut ast, map_node, parsed.1, key_col, depth)
+            item_node = map_node
+            item_end = last_end
+            inline_value = true
+        } else {
+            let parsed = meta_ast_parse_inline_value(raw, mut ast, after, ce, le, seq_indent, depth + 1)
+            item_node = parsed.0
+            item_end = parsed.1
+            inline_value = true
+        }
+        ast.items.push(MetaItem {
+            node: item_node,
+            line_start: scan,
+            dash_line_end: le,
+            end: item_end,
+            indent: seq_indent,
+            inline_value,
+            is_new: false,
+            removed: false,
+            dirty: false,
+            new_json: "",
+        })
+        ast.nodes[node].children.push(ast.items.len() - 1)
+        last = item_end
+        pos = item_end
+    }
+    ast.nodes[node].end = last
+    node
+}
+
+priv fn meta_ast_parse_node_at(
+    raw: str,
+    mut ast: MetaAst,
+    line_start: u64,
+    node_indent: u64,
+    depth: u64,
+) -> u64 {
+    if depth > 64u64 {
+        return meta_ast_push_raw(mut ast, 0, raw.len(), node_indent)
+    }
+    let le = meta_ln_end(raw, line_start)
+    let ce = meta_ln_ce(raw, line_start, le)
+    let cs = meta_cstart(raw, line_start, ce)
+    if meta_starts_seq(raw, cs, ce) {
+        return meta_ast_parse_seq(raw, mut ast, line_start, node_indent, depth)
+    }
+    if meta_key_colon(raw, cs, ce) is .Some(_) {
+        return meta_ast_parse_map(raw, mut ast, line_start, node_indent, depth)
+    }
+    let parsed = meta_ast_parse_inline_value(raw, mut ast, cs, ce, le, node_indent, depth)
+    parsed.0
+}
+
+priv fn meta_ast_parse_root(raw: str, mut ast: MetaAst) -> u64 {
+    let mut_start = meta_next_meaningful(raw, 0u64)
+    let skipping = true
+    while skipping && mut_start < raw.len() {
+        let mle = meta_ln_end(raw, mut_start)
+        let mce = meta_ln_ce(raw, mut_start, mle)
+        let mcs = meta_cstart(raw, mut_start, mce)
+        let trimmed = meta_slice(raw, mcs, mce).trim()
+        if trimmed == "---" || trimmed == "..." {
+            mut_start = meta_next_meaningful(raw, mle)
+        } else {
+            skipping = false
+        }
+    }
+    let start = mut_start
+    if start >= raw.len() {
+        return meta_ast_push_raw(mut ast, 0, 0, 0u64)
+    }
+    let le = meta_ln_end(raw, start)
+    let ce = meta_ln_ce(raw, start, le)
+    let cs = meta_cstart(raw, start, ce)
+    let indent = cs - start
+    let root = meta_ast_parse_node_at(raw, mut ast, start, indent, 0u64)
+    // History uses these same key mutation helpers to distinguish absence from
+    // an explicit empty string. Retain a flow root's actual keys, not defaults.
+    if ast.nodes[root].kind == 2 && cs < ce && raw.byte(cs) == 123 {
+        if meta_item_base(raw) is .Some(value) {
+            ast.nodes[root].new_json = std.json.Value.encode(value)
+        }
+    }
+    root
+}
+
+// ---------------------------------------------------------------------------------------------
+// YAML emission from JSON for new/changed subtrees
+
+priv fn meta_push_spaces(mut out: std.bytes.Bytes, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(32)
+        i += 1
+    }
+}
+
+priv fn meta_hex_upper(b: u8) -> u8 {
+    if b < 10u8 { 48u8 + b } else { 65u8 + (b - 10u8) }
+}
+
+priv fn meta_safe_plain(s: str) -> bool {
+    if s.is_empty() { return false }
+    if s.trim() != s { return false }
+    if meta_is_null_text(s) { return false }
+    if meta_is_bool_text(s) is .Some(_) { return false }
+    if s == "yes" || s == "Yes" || s == "YES" || s == "no" || s == "No" || s == "NO" ||
+       s == "on" || s == "On" || s == "ON" || s == "off" || s == "Off" || s == "OFF" ||
+       s == "y" || s == "Y" || s == "n" || s == "N"
+    {
+        return false
+    }
+    if meta_yaml_int_token(s) is .Some(_) { return false }
+    if meta_yaml_float_token(s) is .Some(_) { return false }
+    let b0 = s.byte(0)
+    if b0 >= 48u8 && b0 <= 57u8 { return false }
+    if b0 == 45 || b0 == 63 || b0 == 58 || b0 == 44 || b0 == 91 || b0 == 93 ||
+       b0 == 123 || b0 == 125 || b0 == 35 || b0 == 38 || b0 == 42 || b0 == 33 ||
+       b0 == 124 || b0 == 62 || b0 == 39 || b0 == 34 || b0 == 37 || b0 == 64 || b0 == 96
+    {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == 58 || b == 35 || b == 34 || b == 39 ||
+           b == 92 || b == 91 || b == 93 || b == 123 || b == 125 || b == 44 ||
+           b == 38 || b == 42 || b == 33 || b == 124 || b == 62 || b == 37 ||
+           b == 64 || b == 96
+        {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn meta_quote_yaml(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32u8 || b == 127u8 {
+            out.push_str("\\x")
+            out.push_byte(meta_hex_upper(b >> 4u8))
+            out.push_byte(meta_hex_upper(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn meta_yaml_scalar_text(s: str) -> str {
+    if meta_safe_plain(s) {
+        return s.clone()
+    }
+    meta_quote_yaml(s)
+}
+
+priv fn meta_yaml_key_text(k: str) -> str {
+    if meta_safe_plain(k) {
+        return k.clone()
+    }
+    meta_quote_yaml(k)
+}
+
+priv fn meta_inline_json(v: std.json.Value) -> Option<str> {
+    match v {
+        .Null => .Some("null"),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .Number { value } => .Some(value.text.clone()),
+        .Str { value } => .Some(meta_yaml_scalar_text(value)),
+        .List { items } => {
+            if std.buf.len(items) == 0u64 { .Some("[]") } else { .None }
+        }
+        .Object { keys, values } => {
+            if std.buf.len(keys) == 0u64 { .Some("{}") } else { .None }
+        }
+    }
+}
+
+priv fn meta_emit_after_colon(mut out: std.bytes.Bytes, v: std.json.Value, child_indent: u64) {
+    if meta_inline_json(v) is .Some(text) {
+        out.push_byte(32)
+        out.push_str(text)
+        out.push_byte(10)
+    } else {
+        out.push_byte(10)
+        meta_emit_json_block(mut out, v, child_indent)
+    }
+}
+
+priv fn meta_emit_json_block(mut out: std.bytes.Bytes, v: std.json.Value, indent: u64) {
+    match v {
+        .Null => {
+            meta_push_spaces(mut out, indent)
+            out.push_str("null\n")
+        }
+        .Bool { value } => {
+            meta_push_spaces(mut out, indent)
+            out.push_str(if value { "true\n" } else { "false\n" })
+        }
+        .Number { value } => {
+            meta_push_spaces(mut out, indent)
+            out.push_str(value.text)
+            out.push_byte(10)
+        }
+        .Str { value } => {
+            meta_push_spaces(mut out, indent)
+            out.push_str(meta_yaml_scalar_text(value))
+            out.push_byte(10)
+        }
+        .List { items } => {
+            let n = std.buf.len(items)
+            if n == 0u64 {
+                meta_push_spaces(mut out, indent)
+                out.push_str("[]\n")
+            } else {
+                let i: u64 = 0
+                while i < n {
+                    meta_emit_seq_item_json(mut out, std.buf.view_of(items)[i], indent)
+                    i += 1
+                }
+            }
+        }
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            if n == 0u64 {
+                meta_push_spaces(mut out, indent)
+                out.push_str("{}\n")
+            } else {
+                meta_emit_map_members_json(mut out, v, indent, false, indent)
+            }
+        }
+    }
+}
+
+priv fn meta_emit_seq_item_json(mut out: std.bytes.Bytes, v: std.json.Value, indent: u64) {
+    match v {
+        .Object { keys, values } => {
+            if std.buf.len(keys) == 0u64 {
+                meta_push_spaces(mut out, indent)
+                out.push_str("- {}\n")
+            } else {
+                meta_emit_map_members_json(mut out, v, indent + 2u64, true, indent)
+            }
+        }
+        .List { items } => {
+            if std.buf.len(items) == 0u64 {
+                meta_push_spaces(mut out, indent)
+                out.push_str("- []\n")
+            } else {
+                meta_push_spaces(mut out, indent)
+                out.push_str("-\n")
+                meta_emit_json_block(mut out, v, indent + 2u64)
+            }
+        }
+        _ => {
+            let text = match meta_inline_json(v) {
+                .Some(t) => t,
+                .None => "null",
+            }
+            meta_push_spaces(mut out, indent)
+            out.push_str("- ")
+            out.push_str(text)
+            out.push_byte(10)
+        }
+    }
+}
+
+priv fn meta_emit_map_members_json(
+    mut out: std.bytes.Bytes,
+    v: std.json.Value,
+    key_col: u64,
+    first_inline_dash: bool,
+    dash_indent: u64,
+) {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                if i == 0u64 && first_inline_dash {
+                    meta_push_spaces(mut out, dash_indent)
+                    out.push_str("- ")
+                } else {
+                    meta_push_spaces(mut out, key_col)
+                }
+                out.push_str(meta_yaml_key_text(std.buf.view_of(keys)[i]))
+                out.push_byte(58)
+                meta_emit_after_colon(mut out, std.buf.view_of(values)[i].clone(), key_col + 2u64)
+                i += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn meta_json_value_or_text(json: str) -> std.json.Value {
+    if json.trim().is_empty() { return std.json.Value.Null }
+    let parsed = try {
+        std.json.Value.parse(json)?
+    } catch {
+        std.json.Bad { .. } => return meta_str_value(json)
+    }
+    parsed
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lossless AST emission
+
+priv fn meta_ast_node_clean(ast: MetaAst, node: u64) -> bool {
+    let n = ast.nodes[node].clone()
+    if n.dirty || n.reordered { return false }
+    if n.kind == 2u8 { return true }
+    let ch = n.children.clone()
+    let i: u64 = 0
+    while i < ch.len() {
+        if n.kind == 0u8 {
+            let e = ast.entries[ch[i]].clone()
+            if e.removed || e.is_new || !meta_ast_node_clean(ast, e.node) {
+                return false
+            }
+        } else {
+            let it = ast.items[ch[i]].clone()
+            if it.removed || it.is_new || it.dirty || !meta_ast_node_clean(ast, it.node) {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn meta_push_raw_slice(mut out: std.bytes.Bytes, raw: str, start: u64, end: u64) {
+    if end <= start || end > raw.len() { return }
+    let i = start
+    while i < end {
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+}
+
+priv fn meta_ast_emit_children(raw: str, ast: MetaAst, node: u64, mut out: std.bytes.Bytes) {
+    let n = ast.nodes[node].clone()
+    if n.kind == 2u8 {
+        if n.dirty {
+            meta_emit_json_block(mut out, meta_json_value_or_text(n.new_json), n.indent)
+        }
+        return
+    }
+    let ch = n.children.clone()
+    let i: u64 = 0
+    while i < ch.len() {
+        // A retained last entry may have had no terminating newline and now
+        // have a sibling (after a reorder or append).
+        if out.len() > 0 && out.view_of()[out.len() - 1] != 10 {
+            out.push_byte(10)
+        }
+        if n.kind == 0u8 {
+            meta_ast_emit_entry(raw, ast, ch[i], mut out)
+        } else {
+            meta_ast_emit_item(raw, ast, ch[i], mut out)
+        }
+        i += 1
+    }
+}
+
+// Preserve the gap before a key, the key spelling, properties (e.g. !!str),
+// and the inline comment independently of the edited value. Never treat a '#'
+// inside a quoted scalar as an inline comment.
+priv fn meta_ast_emit_replacement(raw: str, e: MetaEntry, n: MetaNode, mut out: std.bytes.Bytes) {
+    let line = meta_next_meaningful(raw, e.line_start)
+    let ce = meta_ln_ce(raw, line, e.line_end)
+    let token = meta_skip_sp(raw, e.colon_end, ce)
+    let start = if n.start >= token && n.start < ce { n.start } else { token }
+    let comment = ce
+    let end = ce
+    if token < ce && raw.byte(token) == 35 {
+        comment = e.colon_end
+    } else if n.kind == 2 && n.end >= start && n.end <= e.end {
+        if n.end <= ce || (n.end < e.end && meta_ln_end(raw, n.end) == e.end) {
+            comment = n.end
+            end = meta_ln_ce(raw, comment, e.end)
+        } else if start < ce && (raw.byte(start) == 124 || raw.byte(start) == 62) {
+            let p = start
+            while p < ce && raw.byte(p) != 35 { p += 1 }
+            comment = meta_trim_right_sp(raw, start, p)
+        }
+    }
+    if e.removed {
+        meta_push_raw_slice(mut out, raw, e.line_start, line)
+        if e.compact_prefix {
+            meta_push_spaces(mut out, e.dash_indent)
+            out.push_byte(45)
+        }
+        let marker = meta_skip_sp(raw, comment, end)
+        if marker < end && raw.byte(marker) == 35 {
+            if e.compact_prefix { out.push_byte(32) } else { meta_push_spaces(mut out, e.indent) }
+            meta_push_raw_slice(mut out, raw, marker, end)
+            out.push_byte(10)
+        } else if e.compact_prefix {
+            out.push_byte(10)
+        }
+        return
+    }
+    let value = meta_json_value_or_text(n.new_json)
+    if n.kind == 2 && n.start < n.end && (raw.byte(n.start) == 91 || raw.byte(n.start) == 123) &&
+        n.end > n.start + 2 && meta_flow_patch(raw, n.start, n.end, value) is .Some(patched)
+    {
+        meta_push_raw_slice(mut out, raw, e.line_start, n.start)
+        out.push_str(patched)
+        meta_push_raw_slice(mut out, raw, n.end, e.end)
+        return
+    }
+    let inline = meta_inline_json(value)
+    meta_push_raw_slice(mut out, raw, e.line_start, e.colon_end)
+    if inline is .Some(text) {
+        if start > token || (start > e.colon_end && start < ce && raw.byte(start) != 35) {
+            meta_push_raw_slice(mut out, raw, e.colon_end, start)
+        } else {
+            out.push_byte(32)
+        }
+        out.push_str(text)
+    }
+    meta_push_raw_slice(mut out, raw, comment, end)
+    if e.end > 0 && raw.byte(e.end - 1) == 10 {
+        if e.end > 1 && raw.byte(e.end - 2) == 13 { out.push_byte(13) }
+        out.push_byte(10)
+    } else if inline.is_none() {
+        out.push_byte(10)
+    }
+    if inline.is_none() {
+        meta_emit_json_block(mut out, value, e.indent + 2)
+    }
+}
+
+priv fn meta_ast_emit_entry(raw: str, ast: MetaAst, entry_idx: u64, mut out: std.bytes.Bytes) {
+    let e = ast.entries[entry_idx].clone()
+    let n = ast.nodes[e.node].clone()
+    if e.removed || (!e.is_new && n.dirty) {
+        meta_ast_emit_replacement(raw, e, n, mut out)
+        return
+    }
+    if !e.is_new && !n.dirty && meta_ast_node_clean(ast, e.node) {
+        meta_push_raw_slice(mut out, raw, e.line_start, e.end)
+        return
+    }
+    if e.is_new || n.dirty || n.kind == 2u8 {
+        if e.compact_prefix {
+            meta_push_spaces(mut out, e.dash_indent)
+            out.push_str("- ")
+        } else {
+            meta_push_spaces(mut out, e.indent)
+        }
+        let ktext = if e.key_raw.is_empty() {
+            meta_yaml_key_text(e.key)
+        } else {
+            e.key_raw.clone()
+        }
+        out.push_str(ktext)
+        out.push_byte(58)
+        let json = if n.new_json.is_empty() { "null" } else { n.new_json.clone() }
+        meta_emit_after_colon(mut out, meta_json_value_or_text(json), e.indent + 2u64)
+        return
+    }
+    // Nested container with dirty descendants: keep its original header line(s).
+    meta_push_raw_slice(mut out, raw, e.line_start, n.start)
+    meta_ast_emit_children(raw, ast, e.node, mut out)
+}
+
+priv fn meta_ast_emit_item(raw: str, ast: MetaAst, item_idx: u64, mut out: std.bytes.Bytes) {
+    let it = ast.items[item_idx].clone()
+    if it.removed { return }
+    if it.is_new || it.dirty {
+        let json = if it.new_json.is_empty() { "null" } else { it.new_json.clone() }
+        if !it.is_new {
+            let n = ast.nodes[it.node].clone()
+            if n.kind == 2 && n.start < n.end && n.end <= it.end {
+                meta_push_raw_slice(mut out, raw, it.line_start, n.start)
+                out.push_str(meta_flow_patch(raw, n.start, n.end, meta_json_value_or_text(json)) ?? json)
+                meta_push_raw_slice(mut out, raw, n.end, it.end)
+                return
+            }
+            meta_push_raw_slice(mut out, raw, it.line_start, meta_next_meaningful(raw, it.line_start))
+        }
+        meta_emit_seq_item_json(mut out, meta_json_value_or_text(json), it.indent)
+        return
+    }
+    let n = ast.nodes[it.node].clone()
+    if meta_ast_node_clean(ast, it.node) {
+        meta_push_raw_slice(mut out, raw, it.line_start, it.end)
+        return
+    }
+    if n.kind == 0u8 || n.kind == 1u8 {
+        meta_push_raw_slice(mut out, raw, it.line_start, n.start)
+        meta_ast_emit_children(raw, ast, it.node, mut out)
+    } else if n.dirty {
+        meta_emit_seq_item_json(mut out, meta_json_value_or_text(n.new_json), it.indent)
+    }
+}
+
+priv fn meta_ast_emit(raw: str, ast: MetaAst, root: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 128u64)
+    let n = ast.nodes[root].clone()
+    if n.kind == 2u8 && n.dirty {
+        return meta_flow_root(raw, n, meta_json_value_or_text(n.new_json))
+    } else if n.kind == 2u8 {
+        meta_push_raw_slice(mut out, raw, 0u64, raw.len())
+    } else {
+        // Keep comment and blank lines before the first entry and after the last one.
+        meta_push_raw_slice(mut out, raw, 0u64, n.start)
+        meta_ast_emit_children(raw, ast, root, mut out)
+        meta_push_raw_slice(mut out, raw, n.end, raw.len())
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// AST mutation helpers
+
+priv fn meta_ast_find_entry(ast: MetaAst, map_node: u64, key: str) -> Option<u64> {
+    let n = ast.nodes[map_node].clone()
+    if n.kind != 0u8 { return .None }
+    let ch = n.children.clone()
+    let i: u64 = 0
+    while i < ch.len() {
+        let e = ast.entries[ch[i]].clone()
+        if !e.removed && e.key == key {
+            return .Some(ch[i])
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn meta_ast_set_key_json(mut ast: MetaAst, map_node: u64, key: str, json: str) {
+    if ast.nodes[map_node].kind == 2 {
+        let root = meta_parse_object(ast.nodes[map_node].new_json)
+        ast.nodes[map_node].new_json = std.json.Value.encode(meta_set(root, key, meta_json_value_or_text(json)))
+        ast.nodes[map_node].dirty = true
+        return
+    }
+    match meta_ast_find_entry(ast, map_node, key) {
+        .Some(ei) => {
+            let ni = ast.entries[ei].node
+            ast.nodes[ni].dirty = true
+            ast.nodes[ni].new_json = json.clone()
+        }
+        .None => {
+            let indent = ast.nodes[map_node].indent
+            let ni = meta_ast_push_raw_dirty(mut ast, json, indent + 2u64)
+            ast.entries.push(MetaEntry {
+                key: key.clone(),
+                key_raw: "",
+                node: ni,
+                line_start: 0u64,
+                line_end: 0u64,
+                colon_end: 0u64,
+                end: 0u64,
+                indent,
+                compact_prefix: false,
+                dash_indent: 0u64,
+                is_new: true,
+                removed: false,
+            })
+            let ei = ast.entries.len() - 1u64
+            ast.nodes[map_node].children.push(ei)
+        }
+    }
+}
+
+priv fn meta_ast_remove_key(mut ast: MetaAst, map_node: u64, key: str) {
+    if ast.nodes[map_node].kind == 2 {
+        let root = meta_parse_object(ast.nodes[map_node].new_json)
+        ast.nodes[map_node].new_json = std.json.Value.encode(meta_remove(root, key))
+        ast.nodes[map_node].dirty = true
+        return
+    }
+    match meta_ast_find_entry(ast, map_node, key) {
+        .Some(ei) => {
+            ast.entries[ei].removed = true
+        }
+        .None => {}
+    }
+}
+
+priv fn meta_ast_set_key_str(mut ast: MetaAst, map_node: u64, key: str, value: str) {
+    meta_ast_set_key_json(mut ast, map_node, key, std.json.Value.encode(meta_str_value(value)))
+}
+
+priv fn meta_ast_set_key_f64(mut ast: MetaAst, map_node: u64, key: str, value: f64) {
+    meta_ast_set_key_json(mut ast, map_node, key, std.json.Value.encode(meta_f64_value(value)))
+}
+
+priv fn meta_ast_sync_str(
+    mut ast: MetaAst,
+    map_node: u64,
+    key: str,
+    old_value: str,
+    new_value: str,
+    keep_empty: bool,
+) {
+    if old_value == new_value { return }
+    if new_value.is_empty() && !keep_empty {
+        meta_ast_remove_key(mut ast, map_node, key)
+    } else {
+        meta_ast_set_key_str(mut ast, map_node, key, new_value)
+    }
+}
+
+priv fn meta_region_same_opt(a: Option<Region>, b: Option<Region>) -> bool {
+    match a {
+        .None => match b { .None => true, .Some(_) => false },
+        .Some(ra) => match b {
+            .Some(rb) => ra.x == rb.x && ra.y == rb.y && ra.w == rb.w && ra.h == rb.h && ra.at == rb.at,
+            .None => false,
+        },
+    }
+}
+
+priv fn meta_variant_same(a: Variant, b: Variant) -> bool {
+    a.id == b.id && a.label == b.label && a.file == b.file &&
+    a.revision == b.revision && a.base == b.base && a.saved_at == b.saved_at &&
+    a.raw_json == b.raw_json
+}
+
+priv fn meta_variant_vec_same(a: Vec<Variant>, b: Vec<Variant>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if !meta_variant_same(a[i].clone(), b[i].clone()) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn meta_variants_changed(old: Feedback, new: Feedback) -> bool {
+    old.variants_wanted != new.variants_wanted ||
+    old.variants_media != new.variants_media ||
+    old.variants_picked != new.variants_picked ||
+    old.variants_combined != new.variants_combined ||
+    !meta_variant_vec_same(old.variants_saved, new.variants_saved)
+}
+
+priv fn meta_feedback_same(old: Feedback, new: Feedback) -> bool {
+    old.id == new.id && old.at == new.at && old.body == new.body &&
+    old.author == new.author && old.status == new.status &&
+    old.media == new.media && old.timecode == new.timecode && old.end == new.end &&
+    old.resolution == new.resolution && old.resolved_at == new.resolved_at &&
+    old.decision == new.decision && old.request_key == new.request_key &&
+    old.raw_json == new.raw_json &&
+    meta_region_same_opt(old.r#region, new.r#region) &&
+    !meta_variants_changed(old, new)
+}
+
+priv fn meta_feedback_vec_same(old: Vec<Feedback>, new: Vec<Feedback>) -> bool {
+    if old.len() != new.len() { return false }
+    let i: u64 = 0
+    while i < old.len() {
+        if !meta_feedback_same(old[i].clone(), new[i].clone()) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn meta_variant_json(v: Variant) -> str {
+    std.json.Value.encode(meta_variant_value(v, meta_empty_obj()))
+}
+
+// Apply only the changed members of a raw metadata object. Going through this
+// path instead of re-emitting an entire feedback preserves comments, tags and
+// unknown subtrees adjacent to a context or run edit.
+priv fn meta_ast_sync_map(mut ast: MetaAst, map_node: u64, before: std.json.Value, after: std.json.Value) {
+    if before is .Object { keys, .. } {
+        let i: u64 = 0
+        while i < std.buf.len(keys) {
+            let key = std.buf.view_of(keys)[i].clone()
+            if !meta_has(after, key) { meta_ast_remove_key(mut ast, map_node, key) }
+            i += 1
+        }
+    }
+    if after is .Object { keys, values } {
+        let i: u64 = 0
+        while i < std.buf.len(keys) {
+            let key = std.buf.view_of(keys)[i].clone()
+            let value = std.buf.view_of(values)[i].clone()
+            i += 1
+            if meta_get(before, key) is .Some(prior) {
+                if meta_equal(prior, value) { continue }
+                if prior.is_object() && value.is_object() && meta_ast_find_entry(ast, map_node, key) is .Some(ei) {
+                    let child = ast.entries[ei].node
+                    if ast.nodes[child].kind == 0 && meta_inline_json(value).is_none() {
+                        meta_ast_sync_map(mut ast, child, prior, value)
+                        continue
+                    }
+                }
+            }
+            meta_ast_set_key_json(mut ast, map_node, key, std.json.Value.encode(value))
+        }
+    }
+}
+
+priv fn meta_ast_update_variant_map(mut ast: MetaAst, map_node: u64, old: Variant, new: Variant) -> bool {
+    if ast.nodes[map_node].kind != 0u8 { return false }
+    let base = meta_parse_object(old.raw_json)
+    meta_ast_sync_map(mut ast, map_node, base, meta_variant_value(new, base))
+    true
+}
+
+priv fn meta_variants_list_json(saved: Vec<Variant>) -> str {
+    let vals: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < saved.len() {
+        vals.push(meta_variant_value(saved[i].clone(), meta_empty_obj()))
+        i += 1
+    }
+    std.json.Value.encode(meta_list(vals))
+}
+
+priv fn meta_ast_update_variants_map(mut ast: MetaAst, map_node: u64, old: Feedback, new: Feedback) -> bool {
+    if ast.nodes[map_node].kind != 0u8 { return false }
+    let base = meta_parse_object(old.raw_json)
+    let before = meta_get(base, "variants") ?? meta_empty_obj()
+    let after = meta_get(meta_feedback_value(new, base), "variants") ?? meta_empty_obj()
+    meta_ast_sync_map(mut ast, map_node, meta_remove(before, "saved"), meta_remove(after, "saved"))
+    if meta_variant_vec_same(old.variants_saved, new.variants_saved) {
+        return true
+    }
+    match meta_ast_find_entry(ast, map_node, "saved") {
+        .Some(se) => {
+            let snode = ast.entries[se].node
+            let sn = ast.nodes[snode].clone()
+            let old_saved = old.variants_saved.clone()
+            let new_saved = new.variants_saved.clone()
+            if sn.kind == 1u8 && sn.children.len() == old_saved.len() {
+                let orig_items = sn.children.clone()
+                let new_children: Vec<u64> = []
+                let j: u64 = 0
+                while j < new_saved.len() {
+                    let k: u64 = 0
+                    while k < old_saved.len() {
+                        if old_saved[k].id == new_saved[j].id && !new_children.contains(orig_items[k]) { break }
+                        k += 1
+                    }
+                    if k < old_saved.len() && meta_variant_same(old_saved[k], new_saved[j]) {
+                        new_children.push(orig_items[k])
+                    } else if k < old_saved.len() {
+                        let item_idx = orig_items[k]
+                        let it = ast.items[item_idx].clone()
+                        if !meta_ast_update_variant_map(mut ast, it.node, old_saved[k], new_saved[j]) {
+                            ast.items[item_idx].dirty = true
+                            ast.items[item_idx].new_json = std.json.Value.encode(meta_variant_value(new_saved[j], meta_parse_object(old_saved[k].raw_json)))
+                        }
+                        new_children.push(item_idx)
+                    } else {
+                        let vjson = meta_variant_json(new_saved[j].clone())
+                        let seq_indent = sn.indent
+                        let ni = meta_ast_push_raw_dirty(mut ast, vjson, seq_indent + 2u64)
+                        ast.items.push(MetaItem {
+                            node: ni,
+                            line_start: 0u64,
+                            dash_line_end: 0u64,
+                            end: 0u64,
+                            indent: seq_indent,
+                            inline_value: false,
+                            is_new: true,
+                            removed: false,
+                            dirty: true,
+                            new_json: vjson.clone(),
+                        })
+                        new_children.push(ast.items.len() - 1u64)
+                    }
+                    j += 1
+                }
+                if new_children.len() == 0u64 {
+                    ast.nodes[snode].dirty = true
+                    ast.nodes[snode].new_json = "[]"
+                } else {
+                    ast.nodes[snode].reordered = orig_items != new_children
+                    ast.nodes[snode].children = new_children
+                }
+                true
+            } else {
+                let saved = meta_get(after, "saved") ?? meta_list([])
+                meta_ast_set_key_json(mut ast, map_node, "saved", std.json.Value.encode(saved))
+                true
+            }
+        }
+        .None => {
+            meta_ast_set_key_json(mut ast, map_node, "saved", meta_variants_list_json(new.variants_saved))
+            true
+        }
+    }
+}
+
+priv fn meta_ast_map_has_members(ast: MetaAst, map_node: u64) -> bool {
+    let n = ast.nodes[map_node].clone()
+    let ch = n.children.clone()
+    let i: u64 = 0
+    while i < ch.len() {
+        if !ast.entries[ch[i]].removed { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn meta_ast_update_feedback_map(mut ast: MetaAst, map_node: u64, old: Feedback, new: Feedback) -> bool {
+    if ast.nodes[map_node].kind != 0u8 { return false }
+    let base = meta_parse_object(old.raw_json)
+    let previous = meta_feedback_value(old, base)
+    let merged = meta_feedback_value(new, base)
+    meta_ast_sync_map(mut ast, map_node, meta_remove(previous, "variants"), meta_remove(merged, "variants"))
+    let prev_variants = meta_get(previous, "variants") ?? meta_empty_obj()
+    let next_variants = meta_get(merged, "variants") ?? meta_empty_obj()
+    if !meta_equal(prev_variants, next_variants) {
+        match meta_ast_find_entry(ast, map_node, "variants") {
+            .Some(ve) => {
+                let vnode = ast.entries[ve].node
+                if !meta_ast_update_variants_map(mut ast, vnode, old, new) {
+                    meta_ast_set_key_json(mut ast, map_node, "variants", std.json.Value.encode(next_variants))
+                } else if !meta_ast_map_has_members(ast, vnode) {
+                    meta_ast_set_key_json(mut ast, map_node, "variants", "{}")
+                }
+            }
+            .None => {
+                let has_legacy = meta_ast_find_entry(ast, map_node, "variantsSaved").is_some() ||
+                    meta_ast_find_entry(ast, map_node, "variantsWanted").is_some()
+                if has_legacy {
+                    meta_ast_remove_key(mut ast, map_node, "variantsSaved")
+                    meta_ast_remove_key(mut ast, map_node, "variantsWanted")
+                }
+                if meta_get(merged, "variants") is .Some(v) {
+                    if v.is_object() {
+                        meta_ast_set_key_json(mut ast, map_node, "variants", std.json.Value.encode(v))
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feedback list rebuild and format_item_yaml
+
+priv fn meta_feedback_list_json(feedbacks: Vec<Feedback>) -> str {
+    let vals: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < feedbacks.len() {
+        let fb = feedbacks[i].clone()
+        let base = if !fb.raw_json.trim().is_empty() {
+            meta_parse_object(fb.raw_json)
+        } else {
+            meta_empty_obj()
+        }
+        vals.push(meta_feedback_value(fb, base))
+        i += 1
+    }
+    std.json.Value.encode(meta_list(vals))
+}
+
+priv fn meta_ast_rebuild_feedback(
+    mut ast: MetaAst,
+    root: u64,
+    old_list: Vec<Feedback>,
+    new_list: Vec<Feedback>,
+) -> () {
+    match meta_ast_find_entry(ast, root, "feedback") {
+        .None => {
+            meta_ast_set_key_json(mut ast, root, "feedback", meta_feedback_list_json(new_list))
+        }
+        .Some(fe) => {
+            let ni = ast.entries[fe].node
+            let n = ast.nodes[ni].clone()
+            if n.kind != 1u8 || n.children.len() != old_list.len() {
+                let original: Vec<std.json.Value> = []
+                for old in old_list { original.push(meta_parse_object(old.raw_json)) }
+                let rows: Option<std.json.Value> = .Some(meta_list(original))
+                let next: Vec<std.json.Value> = []
+                for fb in new_list {
+                    let base = meta_matching_row(rows, fb.id, next.len())
+                    next.push(meta_feedback_value(fb, base))
+                }
+                ast.nodes[ni].dirty = true
+                ast.nodes[ni].new_json = std.json.Value.encode(meta_list(next))
+                return
+            }
+            let orig_items = n.children.clone()
+            let used: Vec<bool> = []
+            let i: u64 = 0
+            while i < old_list.len() {
+                used.push(false)
+                i += 1
+            }
+            let new_children: Vec<u64> = []
+            let seq_indent = n.indent
+            let j: u64 = 0
+            while j < new_list.len() {
+                let fb = new_list[j].clone()
+                let fb_id = fb.id.clone()
+                let found: Option<u64> = .None
+                if j < old_list.len() && !used[j] && old_list[j].id == fb_id {
+                    found = .Some(j)
+                } else {
+                    let k: u64 = 0
+                    while k < old_list.len() {
+                        if !used[k] && old_list[k].id == fb_id {
+                            found = .Some(k)
+                            break
+                        }
+                        k += 1
+                    }
+                }
+                match found {
+                    .Some(m) => {
+                        used[m] = true
+                        let item_idx = orig_items[m]
+                        let old_fb = old_list[m].clone()
+                        if !meta_feedback_same(old_fb, fb) {
+                            let it = ast.items[item_idx].clone()
+                            if !meta_ast_update_feedback_map(mut ast, it.node, old_fb, fb) {
+                                ast.items[item_idx].dirty = true
+                                let merged = meta_feedback_value(fb, meta_parse_object(old_fb.raw_json))
+                                ast.items[item_idx].new_json = std.json.Value.encode(merged)
+                            }
+                        }
+                        new_children.push(item_idx)
+                    }
+                    .None => {
+                        let fjson = feedback_json(fb)
+                        let ni2 = meta_ast_push_raw_dirty(mut ast, fjson, seq_indent + 2u64)
+                        ast.items.push(MetaItem {
+                            node: ni2,
+                            line_start: 0u64,
+                            dash_line_end: 0u64,
+                            end: 0u64,
+                            indent: seq_indent,
+                            inline_value: false,
+                            is_new: true,
+                            removed: false,
+                            dirty: true,
+                            new_json: fjson,
+                        })
+                        new_children.push(ast.items.len() - 1u64)
+                    }
+                }
+                j += 1
+            }
+            if new_children.len() == 0u64 {
+                ast.nodes[ni].dirty = true
+                ast.nodes[ni].new_json = "[]"
+            } else {
+                ast.nodes[ni].reordered = orig_items != new_children
+                ast.nodes[ni].children = new_children
+            }
+        }
+    }
+}
+
+priv fn meta_raw_status_retired(raw: str) -> bool {
+    let doc = try {
+        yaml.Doc.parse(raw)?
+    } catch {
+        yaml.Error { .. } => return false
+    }
+    let .Some(root) = doc.doc_root(0) else { return false }
+    let .Some(child) = doc.get(root, "status") else { return false }
+    let s = doc.as_str(child) ?? ""
+    s == "idea" || s == "approved" || s == "scheduled" || s == "published"
+}
+
+priv fn meta_render_fresh_item(doc: ItemDoc) -> str {
+    let json = item_json(doc)
+    let val = meta_json_value_or_text(json)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    meta_emit_json_block(mut out, val, 0u64)
+    out.to_str() ?? ""
+}
+
+priv fn meta_matches_item(raw: str, expected: std.json.Value) -> bool {
+    let back = try { parse_item_yaml(raw)? } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => return false
+    }
+    let json = item_json(back)
+    !json.is_empty() && meta_equal(expected, meta_parse_object(json))
+}
+
+// format_item_yaml is an infallible-string API. The checked writer parses its
+// result before committing. An empty document is intentionally unparseable as
+// an item: never report success with stale bytes or a partially applied edit.
+pub fn format_item_yaml(doc: ItemDoc) -> str {
+    let raw = doc.raw_yaml.clone()
+    let json = item_json(doc)
+    if json.is_empty() { return "" }
+    let intended = meta_parse_object(json)
+    if raw.trim().is_empty() {
+        let fresh = meta_render_fresh_item(doc)
+        return if meta_matches_item(fresh, intended) { fresh } else { "" }
+    }
+    let parsed_orig: Option<ItemDoc> = try {
+        .Some(parse_item_yaml(raw)?)
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => .None
+    }
+    let .Some(orig) = parsed_orig else {
+        return ""
+    }
+    let ast = meta_new_ast()
+    let root = meta_ast_parse_root(raw, mut ast)
+    let cap_entry = meta_ast_find_entry(ast, root, "caption")
+    let cap_nonempty = false
+    if cap_entry is .Some(cei) {
+        let e = ast.entries[cei].clone()
+        let n = ast.nodes[e.node].clone()
+        let text = meta_slice(raw, n.start, n.end).trim()
+        if !text.is_empty() && text != "\"\"" && text != "''" {
+            cap_nonempty = true
+        }
+    }
+    let retired = meta_raw_status_retired(raw)
+    let fb_changed = !meta_feedback_vec_same(orig.feedback, doc.feedback)
+    let has_caption = if ast.nodes[root].kind == 0 {
+        cap_entry.is_some()
+    } else {
+        meta_has(meta_parse_object(ast.nodes[root].new_json), "caption")
+    }
+    let changed = has_caption || retired || fb_changed ||
+        doc.title != orig.title || doc.status != orig.status ||
+        doc.format != orig.format || doc.hook != orig.hook || doc.notes != orig.notes ||
+        doc.created != orig.created || doc.updated != orig.updated
+    if !changed {
+        return raw.clone()
+    }
+    if ast.nodes[root].kind != 0u8 {
+        let before = meta_parse_object(item_json(orig))
+        meta_ast_sync_map(mut ast, root, before, intended)
+        if retired { meta_ast_set_key_str(mut ast, root, "status", doc.status) }
+        if has_caption {
+            meta_ast_remove_key(mut ast, root, "caption")
+            if !doc.notes.is_empty() { meta_ast_set_key_str(mut ast, root, "notes", doc.notes) }
+        }
+        let flow = meta_ast_emit(raw, ast, root)
+        return if meta_matches_item(flow, intended) && meta_keeps_trivia(raw, flow) { flow } else { "" }
+    }
+    if cap_entry is .Some(cei) {
+        ast.entries[cei].removed = true
+    }
+    if cap_entry.is_some() && cap_nonempty || doc.notes != orig.notes {
+        if doc.notes.is_empty() {
+            meta_ast_remove_key(mut ast, root, "notes")
+        } else {
+            meta_ast_set_key_str(mut ast, root, "notes", doc.notes)
+        }
+    }
+    meta_ast_sync_str(mut ast, root, "title", orig.title, doc.title, true)
+    if doc.status != orig.status || retired {
+        meta_ast_set_key_str(mut ast, root, "status", doc.status)
+    }
+    meta_ast_sync_str(mut ast, root, "format", orig.format, doc.format, false)
+    meta_ast_sync_str(mut ast, root, "hook", orig.hook, doc.hook, false)
+    meta_ast_sync_str(mut ast, root, "created", orig.created, doc.created, false)
+    meta_ast_sync_str(mut ast, root, "updated", orig.updated, doc.updated, false)
+    if fb_changed {
+        meta_ast_rebuild_feedback(mut ast, root, orig.feedback, doc.feedback)
+    }
+    let candidate = meta_ast_emit(raw, ast, root)
+    if meta_matches_item(candidate, intended) && meta_keeps_trivia(raw, candidate) { return candidate }
+    // A plain document without presentation-only metadata can safely fall back
+    // to full projection. Never discard comments, aliases, anchors or tags.
+    if !raw.contains("#") && !raw.contains("!") && !raw.contains("&") && !raw.contains("*") {
+        let fallback = meta_render_fresh_item(doc)
+        if meta_matches_item(fallback, intended) { return fallback }
+    }
+    ""
+}

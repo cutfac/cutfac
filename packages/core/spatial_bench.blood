@@ -1,0 +1,109 @@
+namespace cutfac.core
+
+// Reproducible native benchmark for the warm prepared spatial panel path.
+// The prepared scene is built once and every measured iteration renders a new
+// frame through `render_prepared_spatial_panel` with no filesystem I/O.
+// `blood bench packages/core/spatial_bench.blood -k bench_spatial_panel`.
+
+priv fn spar_bench_fatal() -> () {
+    assert false
+}
+
+priv fn spar_bench_frame(panel: SpatialPanel, progress: f64, elapsed: f64) -> Vec<u8> {
+    try {
+        render_prepared_spatial_panel(panel, progress, elapsed)?
+    } catch {
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => {
+            spar_bench_fatal()
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn spar_bench_verify(panel: SpatialPanel) {
+    let a = spar_bench_frame(panel, 0.0, 0.0)
+    let b = spar_bench_frame(panel, 1.0, 0.92)
+    let changed: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        // Count changed pixels that are foreground in both frames.
+        if (a[i] != a[0] || a[i + 1] != a[1] || a[i + 2] != a[2]) &&
+            (b[i] != b[0] || b[i + 1] != b[1] || b[i + 2] != b[2]) &&
+            (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) {
+            changed += 1
+        }
+        i += 4
+    }
+    assert changed > 100
+}
+
+pub fn bench_spatial_panel(mut b: std.perf.Bencher) -> u64 {
+    let layer = r##"{
+      "kind": "scene3d", "id": "stage", "width": 192, "height": 192,
+      "background": "#101820", "environment": "studio", "toneMappingExposure": 1.15,
+      "camera": { "fov": 42, "position": [0, 2.2, 5], "target": [0, 0.4, 0], "near": 0.1, "far": 100 },
+      "lights": [
+        { "kind": "ambient", "intensity": 0.4 },
+        { "kind": "directional", "position": [3, 5, 4], "target": [0, 0.4, 0], "intensity": 2.2, "castShadow": true, "shadowMapSize": 256, "shadowBounds": 6 },
+        { "kind": "point", "position": [-2, 2, 2], "intensity": 1.2, "distance": 20, "decay": 2 }
+      ],
+      "objects": [
+        { "kind": "primitive", "id": "ground", "shape": "plane", "size": [6, 6, 1], "rotation": [-1.5707963, 0, 0], "receiveShadow": true, "material": { "color": "#d8d2c4", "roughness": 0.9, "metalness": 0.0 } },
+        { "kind": "primitive", "id": "ring", "shape": "torus", "size": [1.8, 0.55, 1.8], "position": [0, 0.7, 0], "rotation": [0.35, 0, 0], "toRotation": [0.35, 3.1415927, 0], "castShadow": true, "receiveShadow": true, "material": { "color": "#f23012", "roughness": 0.35, "metalness": 0.3 } },
+        { "kind": "primitive", "id": "orb", "shape": "sphere", "size": [0.9, 0.9, 0.9], "position": [-1.3, 0.45, 0.4], "toPosition": [1.3, 0.45, 0.4], "castShadow": true, "receiveShadow": true, "material": { "color": "#3ba7ff", "roughness": 0.4, "metalness": 0.2 } },
+        { "kind": "primitive", "id": "column", "shape": "cylinder", "size": [0.5, 1.5, 0.5], "position": [1.25, 0.75, -0.9], "castShadow": true, "receiveShadow": true, "material": { "color": "#f5c542", "roughness": 0.5, "metalness": 0.1 } }
+      ]
+    }"##
+    let panel_opt: Option<SpatialPanel> = provide { std.sys.MemFs, std.sys.Process.Test } {
+        try {
+            let _ = init_workspace("/spatial-bench", "Spatial Bench", "claude")?
+            let ws = open_workspace("/spatial-bench")?
+            let panel = prepare_spatial_panel(ws, "bench-1", layer)?
+            .Some(panel)
+        } catch {
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => {
+                spar_bench_fatal()
+                .None
+            }
+        }
+    }
+    let .Some(panel) = panel_opt else {
+        spar_bench_fatal()
+        return 0
+    }
+    let frame_bytes: u64 = 192 * 192 * 4
+    spar_bench_verify(panel)
+    b.set_bytes_per_iter(frame_bytes)
+    let checksum: u64 = 0
+    let rendered: u64 = 0
+    let i: u64 = 0
+    while b.step() {
+        let progress = (i % 24).to_f64() / 23.0
+        let elapsed = i.to_f64() * 0.04
+        let px = spar_bench_frame(panel, progress, elapsed)
+        if px.len() != frame_bytes {
+            spar_bench_fatal()
+        }
+        // The panel background is opaque #101820, so a valid frame cannot be a zeroed no-op.
+        if px[3] != 255 {
+            spar_bench_fatal()
+        }
+        let center = (96 * 192 + 96) * 4
+        checksum = checksum.wrapping_add(px[0].to_u64())
+        checksum = checksum.wrapping_add(px[center].to_u64())
+        checksum = checksum.wrapping_add(px[center + 1].to_u64())
+        checksum = checksum.wrapping_add(px[frame_bytes - 1].to_u64())
+        rendered += 1
+        i += 1
+    }
+    if rendered == 0 {
+        spar_bench_fatal()
+    }
+    checksum
+}

@@ -26,34 +26,195 @@ pub struct Scene {
     pub captions: Vec<CaptionLayer> = []
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Show, std.Json)
 pub struct Composition {
     pub fps: u64 = 30
     pub width: u64 = 1080
     pub height: u64 = 1920
     pub scenes: Vec<Scene> = []
+    /// Original validated main film DOM when decoded from main JSON; `.Null` for simplified native films.
+    pub film: std.json.Value = .Null
+}
+
+impl std.Eq for Composition {
+    fn eq(a: Composition, b: Composition) -> bool {
+        if a.fps != b.fps || a.width != b.width || a.height != b.height {
+            return false
+        }
+        if a.scenes != b.scenes {
+            return false
+        }
+        // Compare normalized main JSON from both sides; invalid films normalize to "".
+        encode_composition(a) == encode_composition(b)
+    }
 }
 
 pub fn Composition.total_frames(c: Composition) -> u64 {
     let total: u64 = 0
     let i: u64 = 0
     while i < c.scenes.len() {
-        total += c.scenes[i].frames
+        total = total.saturating_add(c.scenes[i].frames)
         i += 1
     }
     total
 }
 
-pub fn Composition.duration_seconds(c: Composition) -> f64 {
-    if c.fps == 0 {
-        0.0
+pub const COMPOSITION_MAX_FRAME: u64 = 10_368_000
+pub const COMPOSITION_SAMPLE_RATE: u64 = 48_000
+
+/// Exact main-film frame rate as `(num, den)`, honoring a native integer fps override.
+pub fn composition_rate(c: Composition) -> (u64, u64) {
+    let num: u64 = c.fps
+    let den: u64 = 1
+    let held = c.film.clone()
+    match held {
+        .Object { .. } => {
+            if held.get_view("fps") is .Some(fps) {
+                if fps.is_object() {
+                    if fps.get_view("num") is .Some(nv) {
+                        if nv.as_u64() is .Some(n) && n > 0 && n <= 120_000 {
+                            num = n
+                        }
+                    }
+                    if fps.get_view("den") is .Some(dv) {
+                        if dv.as_u64() is .Some(d) && d > 0 && d <= 1001 {
+                            den = d
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if num > 120_000 || den > 1001 {
+        return (num, 1)
+    }
+    let projected = if den == 0 { num } else { (num * 2 + den) / (2 * den) }
+    if c.fps != projected && c.fps > 0 {
+        (c.fps, 1)
     } else {
-        c.total_frames().to_f64() / c.fps.to_f64()
+        (num, den)
     }
 }
 
+pub fn Composition.duration_seconds(c: Composition) -> f64 {
+    let (num, den) = composition_rate(c)
+    if num == 0 {
+        0.0
+    } else {
+        c.total_frames().to_f64() * den.to_f64() / num.to_f64()
+    }
+}
+
+pub fn seconds_at_rate(num: u64, den: u64, frame: u64) -> f64 {
+    if num == 0 {
+        0.0
+    } else {
+        frame.to_f64() * den.to_f64() / num.to_f64()
+    }
+}
+
+pub fn seconds_at(c: Composition, frame: u64) -> f64 {
+    let (num, den) = composition_rate(c)
+    seconds_at_rate(num, den, frame)
+}
+
+/// Floor of the absolute timeline frame at `seconds` (exclusive range start).
+pub fn frame_at_rate(num: u64, den: u64, seconds: f64) -> u64 {
+    if num == 0 || den == 0 {
+        return 0
+    }
+    if !std.f64.is_finite(seconds) {
+        if seconds > 0.0 {
+            return COMPOSITION_MAX_FRAME
+        }
+        return 0
+    }
+    if !(seconds > 0.0) {
+        return 0
+    }
+    let scaled = seconds * num.to_f64() / den.to_f64() + 1e-7
+    if !std.f64.is_finite(scaled) || scaled >= COMPOSITION_MAX_FRAME.to_f64() {
+        return COMPOSITION_MAX_FRAME
+    }
+    if scaled <= 0.0 {
+        return 0
+    }
+    scaled.floor().to_u64()
+}
+
+pub fn frame_at(c: Composition, seconds: f64) -> u64 {
+    let (num, den) = composition_rate(c)
+    frame_at_rate(num, den, seconds)
+}
+
+/// Alias naming the floor start boundary explicitly.
+pub fn frame_start(c: Composition, seconds: f64) -> u64 {
+    frame_at(c, seconds)
+}
+
+/// Ceil of the absolute timeline frame at `seconds` (exclusive range end).
+pub fn frame_until_rate(num: u64, den: u64, seconds: f64) -> u64 {
+    if num == 0 || den == 0 {
+        return 0
+    }
+    if !std.f64.is_finite(seconds) {
+        if seconds > 0.0 {
+            return COMPOSITION_MAX_FRAME
+        }
+        return 0
+    }
+    if !(seconds > 0.0) {
+        return 0
+    }
+    let scaled = seconds * num.to_f64() / den.to_f64() - 1e-7
+    if !std.f64.is_finite(scaled) || scaled >= COMPOSITION_MAX_FRAME.to_f64() {
+        return COMPOSITION_MAX_FRAME
+    }
+    if scaled <= 0.0 {
+        return 0
+    }
+    let rounded = scaled.ceil().to_u64()
+    if rounded > COMPOSITION_MAX_FRAME {
+        COMPOSITION_MAX_FRAME
+    } else {
+        rounded
+    }
+}
+
+pub fn frame_until(c: Composition, seconds: f64) -> u64 {
+    let (num, den) = composition_rate(c)
+    frame_until_rate(num, den, seconds)
+}
+
+/// Absolute 48 kHz sample boundary at a timeline frame, rounded half up with integer math.
+pub fn sample_at_rate(num: u64, den: u64, frame: u64) -> u64 {
+    if num == 0 || den == 0 || den > 1_000_000 {
+        return 0
+    }
+    let f = if frame > COMPOSITION_MAX_FRAME { COMPOSITION_MAX_FRAME } else { frame }
+    let n = f * den * COMPOSITION_SAMPLE_RATE
+    let q = n / num
+    let r = n % num
+    if r >= num - r {
+        q + 1
+    } else {
+        q
+    }
+}
+
+pub fn sample_at(c: Composition, frame: u64) -> u64 {
+    let (num, den) = composition_rate(c)
+    sample_at_rate(num, den, frame)
+}
+
+/// Alias naming the absolute 48 kHz boundary explicitly.
+pub fn sample_boundary(c: Composition, frame: u64) -> u64 {
+    sample_at(c, frame)
+}
+
 pub fn Composition.revision_digest(c: Composition) -> str {
-    let encoded = std.json.encode(c)
+    let encoded = encode_composition(c)
     fnv1a(encoded)
 }
 
@@ -62,10 +223,11 @@ pub fn Composition.scene_range(c: Composition, scene_id: str) -> Option<(u64, u6
     let i: u64 = 0
     while i < c.scenes.len() {
         let len = c.scenes[i].frames
+        let next = cursor.saturating_add(len)
         if c.scenes[i].id == scene_id {
-            return .Some((cursor, cursor + len))
+            return .Some((cursor, next))
         }
-        cursor += len
+        cursor = next
         i += 1
     }
     .None
@@ -79,8 +241,6 @@ pub fn seconds_to_frames(seconds: f64, fps: u64) -> u64 {
 }
 
 pub fn validate_composition(comp: Composition) -> () fails { CompositionError } {
-    if comp.fps == 0 || comp.fps > 240 {
-        fail .InvalidFps { fps: comp.fps }
-    }
+    let _ = film_normalized(comp)?
     ()
 }

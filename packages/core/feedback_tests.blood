@@ -1,0 +1,301 @@
+namespace cutfac.core
+
+priv fn fbt_rejects(ws: Workspace, item: str, input: EditRequest) -> bool needs { std.sys.Fs, std.sys.Clock } fails {} {
+    let result = try request_edit(ws, item, input)
+    result.is_err()
+}
+
+test "request_edit validates every target, variant and attachment before touching item.yaml" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Targeted", "", "3초 훅", "keep this note")?
+        let base = "items/$id"
+        ws.write_text("$base/video.mp4", "v1")?
+        ws.write_text("$base/notes.txt", "not media")?
+        ws.write_text("$base/references/logo.png", "png")?
+        let before = ws.read_text("$base/item.yaml")?
+
+        assert fbt_rejects(ws, id, EditRequest { body: "   " })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", media: "missing.mp4" })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", media: "notes.txt" })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", media: "../video.mp4" })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", timecode: 1.0 })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", media: "video.mp4", timecode: 1.0, end: 1.0 })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", media: "video.mp4", end: 2.0 })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", media: "video.mp4", timecode: -2.0 })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", media: "video.mp4", timecode: 2.0, end: 1.0 })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", media: "video.mp4", r#region: .Some(Region { x: -0.1, y: 0.0, w: 0.5, h: 0.5, at: 0.0 }) })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", media: "video.mp4", r#region: .Some(Region { x: 0.8, y: 0.0, w: 0.5, h: 0.5, at: 0.0 }) })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", r#region: .Some(Region { x: 0.0, y: 0.0, w: 0.5, h: 0.5, at: 0.0 }) })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", variants_wanted: 0 })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", variants_wanted: 5 })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", request_key: "   " })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", attachments: ["item.yaml"] })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", attachments: ["edits/frame.png"] })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", attachments: ["references/../item.yaml"] })
+        assert fbt_rejects(ws, id, EditRequest { body: "x", attachments: ["references/gone.png"] })
+
+        // Failed validation never wrote item.yaml or created request sidecars.
+        assert ws.read_text("$base/item.yaml")? == before
+        assert !(ws.exists("$base/.feedback")?)
+    }
+}
+
+test "request_edit stores target, variants and attachments and builds an immutable prompt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Targeted", "", "Wait for it", "Keep notes")?
+        let base = "items/$id"
+        ws.write_text("$base/video.mp4", "v1")?
+        ws.write_text("$base/references/logo.png", "png")?
+
+        let fb = request_edit(ws, id, EditRequest {
+            body: "  Frame the red part  ",
+            media: "video.mp4",
+            timecode: 0.5,
+            end: 2.0,
+            r#region: .Some(Region { x: 0.1, y: 0.2, w: 0.5, h: 0.3, at: 1.0 }),
+            variants_wanted: 3,
+            request_key: "req-1",
+            attachments: ["references/./logo.png"],
+        })?
+        assert fb.body == "Frame the red part"
+        assert fb.id.starts_with("fb-")
+        assert !fb.at.is_empty()
+        assert fb.media == "video.mp4"
+        assert fb.timecode == 0.5
+        assert fb.end == 2.0
+        assert fb.r#region is .Some(reg) && reg.x == 0.1 && reg.at == 1.0
+        assert fb.variants_wanted == 3
+        assert fb.variants_media == "video.mp4"
+        assert fb.request_key == "req-1"
+
+        let stored = get_item(ws, id)?
+        assert stored.feedback.len() == 1
+        assert stored.feedback[0].id == fb.id
+        assert stored.feedback[0].r#region is .Some(_)
+        assert stored.feedback[0].variants_wanted == 3
+        assert stored.feedback[0].request_key == "req-1"
+        assert stored.feedback[0].raw_json.contains("attachments")
+        assert stored.feedback[0].raw_json.contains("references/logo.png")
+        assert ws.read_text("$base/edits/${fb.id}/before.mp4")? == "v1"
+
+        let prompt = edit_prompt(ws, id, fb.id.clone())?
+        assert prompt.contains("Request ${fb.id} on content item \"$id\" (Targeted)")
+        assert prompt.contains("Request: Frame the red part")
+        assert prompt.contains("- Hook: Wait for it")
+        assert prompt.contains("- Notes: Keep notes")
+        assert prompt.contains("Files the user attached to this request")
+        assert prompt.contains("/studio/items/$id/references/logo.png")
+        assert prompt.contains("- Media: /studio/items/$id/video.mp4")
+        assert prompt.contains("0:00.5–0:02.0 (0.5s to 2s)")
+        assert prompt.contains("region x 10%, y 20%, 50% wide, 30% tall of the frame at 1s")
+        assert prompt.contains("3 versions to compare")
+        assert prompt.contains("save_variant")
+        assert !prompt.contains("clip.mp4")
+        assert !prompt.contains("frame.png")
+
+        // Material appears only once the material worker has written it, and stays guarded.
+        ws.write_text("$base/edits/${fb.id}/clip.mp4", "clip")?
+        ws.write_text("$base/edits/${fb.id}/frame.png", "frame")?
+        let with_material = edit_prompt(ws, id, fb.id.clone())?
+        assert with_material.contains("/studio/items/$id/edits/${fb.id}/clip.mp4")
+        assert with_material.contains("Frame (the red box marks the area)")
+        assert with_material.contains("/studio/items/$id/edits/${fb.id}/frame.png")
+
+        // Target text is the same on a later rebuild even after material exists.
+        assert with_material.contains("region x 10%, y 20%, 50% wide, 30% tall of the frame at 1s")
+        assert with_material.contains("0:00.5–0:02.0 (0.5s to 2s)")
+
+        // An attached reference that was removed is left out of the prompt.
+        remove_reference(ws, id, "references/logo.png")?
+        let after_removal = edit_prompt(ws, id, fb.id.clone())?
+        assert !after_removal.contains("references/logo.png")
+        assert after_removal.contains("Request: Frame the red part")
+
+        // Prompt building never rewrites the item.
+        assert get_item(ws, id)?.feedback.len() == 1
+    }
+}
+
+test "request_edit is idempotent by request_key, even when the replay would fail validation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Once", "", "", "")?
+        let base = "items/$id"
+        ws.write_text("$base/video.mp4", "v1")?
+        ws.write_text("$base/references/logo.png", "png")?
+
+        let first = request_edit(ws, id, EditRequest {
+            body: "First take",
+            media: "video.mp4",
+            timecode: 0.0,
+            end: 1.0,
+            request_key: "key-1",
+            attachments: ["references/logo.png"],
+        })?
+        let before = ws.read_text("$base/item.yaml")?
+
+        // Different body and attachments under the same key return the first request.
+        let again = request_edit(ws, id, EditRequest {
+            body: "Second body",
+            request_key: "key-1",
+            attachments: ["references/gone.png"],
+        })?
+        assert again.id == first.id
+        assert again.body == "First take"
+        assert ws.read_text("$base/item.yaml")? == before
+        assert get_item(ws, id)?.feedback.len() == 1
+        // The first request's immutable snapshot still lists its own attachment.
+        assert edit_prompt(ws, id, first.id.clone())?.contains("references/logo.png")
+
+        // Even after the referenced file and media are gone, a replay returns the stored one.
+        remove_reference(ws, id, "references/logo.png")?
+        ws.remove_file("$base/video.mp4")?
+        let replay = request_edit(ws, id, EditRequest {
+            body: "   ",
+            media: "missing.mp4",
+            timecode: 1.0,
+            request_key: "key-1",
+            attachments: ["references/gone.png"],
+        })?
+        assert replay.id == first.id
+        assert get_item(ws, id)?.feedback.len() == 1
+    }
+}
+
+test "request_edit without media targets the whole item and asks for no variants" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Fresh", "", "Wait for it", "")?
+
+        let fb = request_edit(ws, id, EditRequest { body: "Make the first video" })?
+        assert fb.variants_wanted == 1
+        assert fb.variants_media == ""
+        assert fb.media == ""
+        let prompt = edit_prompt(ws, id, fb.id.clone())?
+        assert prompt.contains("Request: Make the first video")
+        assert prompt.contains("- The item as a whole. Its media:")
+        assert prompt.contains("The item has no video yet.")
+        assert prompt.contains("- Hook: Wait for it")
+        assert !prompt.contains("save_variant")
+        assert !prompt.contains("versions to compare")
+
+        ws.write_text("items/$id/video.mp4", "v1")?
+        ws.write_text("items/$id/cover.png", "img")?
+        let with_media = edit_prompt(ws, id, fb.id.clone())?
+        assert with_media.contains("/studio/items/$id/video.mp4")
+        assert with_media.contains("/studio/items/$id/cover.png")
+    }
+}
+
+test "linked-video style references can be attached regardless of how they were created" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Links", "", "", "")?
+        let ref = add_reference(ws, id, "how-to-cook-rice.mp4", std.bytes.of_str("video-bytes"))?
+
+        // A file that appeared directly under references/ (as a learn worker download would) also works.
+        ws.write_text("items/$id/references/notes.md", "notes")?
+
+        let fb = request_edit(ws, id, EditRequest {
+            body: "Follow this video",
+            attachments: [ref.path.clone(), "references/notes.md"],
+        })?
+        let prompt = edit_prompt(ws, id, fb.id.clone())?
+        assert prompt.contains("/studio/items/$id/references/how-to-cook-rice.mp4")
+        assert prompt.contains("/studio/items/$id/references/notes.md")
+    }
+}
+
+test "edit_prompt fails for a missing request and builds plain targets without material" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Plain", "", "", "")?
+        ws.write_text("items/$id/video.mp4", "v1")?
+
+        let fb = request_edit(ws, id, EditRequest { body: "Bigger captions", media: "video.mp4" })?
+        let prompt = edit_prompt(ws, id, fb.id.clone())?
+        assert prompt.contains("- Where: the whole file")
+        assert !prompt.contains("Frame")
+        assert !prompt.contains("Clip of the range")
+
+        let missing = try {
+            let _ = edit_prompt(ws, id, "fb-missing")?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } => true
+            err => fail err
+        }
+        assert missing
+
+        // A simple point target formats like the oracle: at 0:04.0 (4s).
+        let point = request_edit(ws, id, EditRequest { body: "Zoom here", media: "video.mp4", timecode: 4.0 })?
+        let point_prompt = edit_prompt(ws, id, point.id.clone())?
+        assert point_prompt.contains("- Where: at 0:04.0 (4s)")
+    }
+}
+
+
+test "request_edit pins live composition revision and anchor even without an exported master" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Live", "", "", "")?
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/one.mp4", "source-v1")?
+        let film = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let _ = compose_json(ws, id, "{\"film\":${film}}")?
+        let .Some(before_comp) = load_composition(ws, id) else {
+            assert false
+            return
+        }
+        let rev = film_live_revision(ws, id, before_comp)?
+        assert !(ws.exists("items/$id/film.mp4")?)
+
+        let fb = request_edit(ws, id, EditRequest {
+            body: "Frame the shot",
+            timecode: 0.0,
+            end: 0.5,
+            r#region: .Some(Region { x: 0.1, y: 0.2, w: 0.5, h: 0.3, at: 0.25 }),
+        })?
+        assert fb.media == "film.mp4"
+        assert fb.raw_json.contains("\"revision\"")
+        assert fb.raw_json.contains(rev.clone())
+        assert fb.raw_json.contains("\"anchor\"")
+        assert fb.raw_json.contains("\"spans\"")
+        assert fb.raw_json.contains("\"fps\"")
+
+        let prompt = edit_prompt(ws, id, fb.id.clone())?
+        assert prompt.contains("- Media: live edit $rev for film.mp4")
+        assert prompt.contains("Selection anchor")
+        assert prompt.contains("0:00.0–0:00.5 (0s to 0.5s)")
+
+        // A previously prepared frame must not be offered once the master stops
+        // matching the verified export, even if preparation has not run again.
+        ws.write_text("items/$id/film.mp4", "export")?
+        film_mark_published(ws, id, rev.clone(), "film.mp4")?
+        let pinned = request_edit(ws, id, EditRequest { body: "Zoom", timecode: 0.25 })?
+        let evidence = "items/$id/edits/${pinned.id}"
+        assert ws.read_text("$evidence/before.mp4")? == "export"
+        assert pinned.raw_json.contains("\"anchor\"")
+        assert pinned.raw_json.contains("\"beforeRevision\"")
+        ws.write_text("$evidence/frame.png", "frame")?
+        assert edit_prompt(ws, id, pinned.id)?.contains("frame.png")
+        ws.write_text("items/$id/film.mp4", "unrelated edit")?
+        assert !edit_prompt(ws, id, pinned.id)?.contains("frame.png")
+
+        // Pinning never rewrote the live composition.
+        let .Some(after_comp) = load_composition(ws, id) else {
+            assert false
+            return
+        }
+        assert film_live_revision(ws, id, after_comp)? == rev
+    }
+}

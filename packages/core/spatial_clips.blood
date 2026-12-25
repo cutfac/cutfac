@@ -1,0 +1,623 @@
+namespace cutfac.core
+
+// glTF 2.0 animation clips: sampler validation, baked keyframe storage,
+// interpolation (STEP, LINEAR, CUBICSPLINE) and clip-time wrapping.
+//
+// All keyframe data is decoded once in `sp_animate_setup`; per-frame sampling
+// only reads the baked `SpAnimClip.times` / `SpAnimClip.values` arrays.
+
+const SPC_FLOAT: u64 = 5126
+const SPC_MAX_KEYS_PER_CHANNEL: u64 = 4_194_304
+const SPC_MAX_TOTAL_KEYS: u64 = 16_777_216
+const SPC_MAX_TOTAL_VALUES: u64 = 67_108_864
+const SPC_MAX_ANIMATIONS: u64 = 16_384
+const SPC_MAX_CHANNELS: u64 = 262_144
+
+@derive(Copy)
+struct SpQuat {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    w: f64 = 1.0
+}
+
+@derive(Copy)
+struct SpAnimChannel {
+    node: u64 = 0
+    path: u64 = 0
+    interp: u64 = 0
+    count: u64 = 0
+    time_offset: u64 = 0
+    value_offset: u64 = 0
+}
+
+struct SpAnimClip {
+    name: str = ""
+    duration: f64 = 0.0
+    channels: Vec<SpAnimChannel> = []
+    times: Vec<f64> = []
+    values: Vec<f64> = []
+}
+
+@derive(Copy)
+struct SpcSamplerInfo {
+    interp: u64 = 0
+    count: u64 = 0
+    stride: u64 = 0
+    input: u64 = 0
+    output: u64 = 0
+}
+
+@derive(Copy)
+struct SpcMeasure {
+    selected_clip: u64 = 0
+    clips: u64 = 0
+    channels: u64 = 0
+    time_count: u64 = 0
+    value_count: u64 = 0
+    name_bytes: u64 = 0
+}
+
+fn spc_accessor(doc: SpDocument, index: u64, what: str) -> SpAccessor fails { WorkspaceError } {
+    if index >= doc.accessors.len() {
+        fail spa_err("$what: accessor $index is out of range (accessors: ${doc.accessors.len()})")
+    }
+    let acc = doc.accessors[index]
+    if acc.has_view && (acc.view >= doc.views.len() || doc.views[acc.view].stride != 0 || doc.views[acc.view].has_extensions) {
+        fail spa_err("$what: animation buffer views cannot have byteStride or extensions")
+    }
+    acc
+}
+
+fn spc_parse_interp(sampler: view std.json.Value, what: str) -> u64 fails { WorkspaceError } {
+    if sampler.get_view("interpolation") is .Some(iv) {
+        if iv.as_str() is .Some(name) {
+            if name == "LINEAR" {
+                return 0
+            }
+            if name == "STEP" {
+                return 1
+            }
+            if name == "CUBICSPLINE" {
+                return 2
+            }
+            fail spa_err("$what: animation interpolation '$name' is not supported")
+        }
+        fail spa_err("$what: interpolation must be a string")
+    }
+    0
+}
+
+fn spc_check_sampler(
+    doc: SpDocument,
+    sampler: view std.json.Value,
+    path_kind: u64,
+    what: str,
+) -> SpcSamplerInfo fails { WorkspaceError } {
+    if !sampler.is_object() {
+        fail spa_err("$what must be an object")
+    }
+    let interp = spc_parse_interp(sampler, what)?
+    let stride: u64 = if path_kind == 1 { 4 } else { 3 }
+    let input_idx = spa_req_u64(sampler, "input", what)?
+    let output_idx = spa_req_u64(sampler, "output", what)?
+    let input = spc_accessor(doc, input_idx, "$what input")?
+    if input.components != 1 {
+        fail spa_err("$what input: animation times must be SCALAR")
+    }
+    if input.component_type != SPC_FLOAT {
+        fail spa_err("$what input: animation times must use FLOAT components")
+    }
+    if input.normalized {
+        fail spa_err("$what input: animation times must not be normalized")
+    }
+    if input.count == 0 {
+        fail spa_err("$what input: animation sampler needs at least one keyframe")
+    }
+    if interp == 2 && input.count < 2 {
+        fail spa_err("$what input: CUBICSPLINE requires at least two keyframes")
+    }
+    if input.count > SPC_MAX_KEYS_PER_CHANNEL {
+        fail spa_err("$what input: keyframe count ${input.count} exceeds the channel cap")
+    }
+    let output = spc_accessor(doc, output_idx, "$what output")?
+    if output.components != stride || output.matrix_dim != 0 {
+        let kind = if stride == 4 { "VEC4" } else { "VEC3" }
+        fail spa_err("$what output: $kind output is required for this path")
+    }
+    let ct = output.component_type
+    let packed_rotation = path_kind == 1 && output.normalized &&
+        (ct == SPACC_BYTE || ct == SPACC_UBYTE || ct == SPACC_SHORT || ct == SPACC_USHORT)
+    if !packed_rotation && (ct != SPC_FLOAT || output.normalized) {
+        fail spa_err("$what output: expected FLOAT or a normalized integer rotation")
+    }
+    let factor: u64 = if interp == 2 { 3 } else { 1 }
+    let expected = spa_checked_mul(input.count, factor, "$what output keyframes")?
+    if output.count != expected {
+        fail spa_err(
+            "$what output: accessor count ${output.count} does not match input count ${input.count} * $factor"
+        )
+    }
+    SpcSamplerInfo {
+        interp,
+        count: input.count,
+        stride,
+        input: input_idx,
+        output: output_idx,
+    }
+}
+
+fn spc_clip_name(anim: view std.json.Value, index: u64) -> str fails { WorkspaceError } {
+    if spa_opt_str(anim, "name", "animation $index")? is .Some(name) {
+        if !name.is_empty() { return name }
+    }
+    "animation_$index"
+}
+
+fn spc_parse_path(target: view std.json.Value, what: str) -> u64 fails { WorkspaceError } {
+    let path_opt = spa_opt_str(target, "path", what)?
+    if path_opt is .None {
+        fail spa_err("$what: missing path")
+    }
+    let path = path_opt ?? ""
+    if path == "translation" {
+        return 0
+    }
+    if path == "rotation" {
+        return 1
+    }
+    if path == "scale" {
+        return 2
+    }
+    if path == "weights" {
+        fail spa_err("$what: morph target weights animation is not supported")
+    }
+    fail spa_err("$what: animation path '$path' is not supported")
+}
+
+/// Pass-one measurement: validate every animation channel/sampler structure and
+/// accessor metadata, and count baked storage so setup can charge before
+/// allocating. Does not read any keyframe data.
+fn spc_measure(doc: SpDocument, node_count: u64, wanted_name: str) -> SpcMeasure fails { WorkspaceError } {
+    let result = SpcMeasure {}
+    let .Some(anims) = doc.root.get_view("animations") else {
+        if wanted_name.len() > 0 {
+            fail spa_err("glTF: animation clip '$wanted_name' not found")
+        }
+        return result
+    }
+    if !anims.is_array() {
+        fail spa_err("glTF: animations must be an array")
+    }
+    let anim_count = anims.len()
+    if anim_count > SPC_MAX_ANIMATIONS {
+        fail spa_err("glTF: animation count $anim_count exceeds the cap")
+    }
+    result.clips = anim_count
+    let named_found = false
+    let ai: u64 = 0
+    while ai < anim_count {
+        let .Some(anim) = anims.at_view(ai) else {
+            fail spa_err("glTF: animation $ai is malformed")
+        }
+        if !anim.is_object() {
+            fail spa_err("glTF: animation $ai must be an object")
+        }
+        let label = "animation $ai"
+        spa_fields(anim, ["name", "samplers", "channels", "extensions", "extras"], label)?
+        let name = spc_clip_name(anim, ai)?
+        result.name_bytes = spa_checked_add(result.name_bytes, name.len(), "animation names")?
+        if !named_found && name == wanted_name {
+            named_found = true
+            result.selected_clip = ai
+        }
+        let .Some(samplers) = anim.get_view("samplers") else {
+            fail spa_err("$label: missing samplers")
+        }
+        if !samplers.is_array() || samplers.len() == 0 || samplers.len() > SPC_MAX_CHANNELS {
+            fail spa_err("$label: expected a bounded non-empty samplers array")
+        }
+        let si: u64 = 0
+        while si < samplers.len() {
+            let .Some(sampler) = samplers.at_view(si) else { fail spa_err("$label: missing sampler") }
+            let slabel = "$label sampler $si"
+            spa_fields(sampler, ["input", "output", "interpolation", "extras", "extensions"], slabel)?
+            let output = spc_accessor(doc, spa_req_u64(sampler, "output", slabel)?, slabel)?
+            let kind: u64 = if output.components == 4 { 1 } else { 0 }
+            let _ = spc_check_sampler(doc, sampler, kind, slabel)?
+            si += 1
+        }
+        let .Some(channels) = anim.get_view("channels") else {
+            fail spa_err("$label: missing channels")
+        }
+        if !channels.is_array() || channels.len() == 0 {
+            fail spa_err("$label: channels must be a non-empty array")
+        }
+        let ci: u64 = 0
+        while ci < channels.len() {
+            let .Some(ch) = channels.at_view(ci) else {
+                fail spa_err("$label: channel $ci is malformed")
+            }
+            if !ch.is_object() {
+                fail spa_err("$label: channel $ci must be an object")
+            }
+            let clabel = "$label channel $ci"
+            spa_fields(ch, ["target", "sampler", "extras", "extensions"], clabel)?
+            let .Some(target) = ch.get_view("target") else {
+                fail spa_err("$clabel: missing target")
+            }
+            if !target.is_object() {
+                fail spa_err("$clabel: target must be an object")
+            }
+            spa_fields(target, ["node", "path", "extras", "extensions"], "$clabel.target")?
+            let path_kind = spc_parse_path(target, "$clabel.target")?
+            let node_opt = spa_opt_u64(target, "node", "$clabel.target")?
+            if node_opt is .Some(tnode) {
+                if tnode >= node_count {
+                    fail spa_err("$clabel: target node $tnode is out of range (nodes: $node_count)")
+                }
+                let sampler_idx = spa_req_u64(ch, "sampler", clabel)?
+                if sampler_idx >= samplers.len() {
+                    fail spa_err(
+                        "$clabel: sampler $sampler_idx is out of range (samplers: ${samplers.len()})"
+                    )
+                }
+                let .Some(sampler) = samplers.at_view(sampler_idx) else {
+                    fail spa_err("$clabel: sampler $sampler_idx is malformed")
+                }
+                let info = spc_check_sampler(doc, sampler, path_kind, "$clabel sampler $sampler_idx")?
+                result.channels = spa_checked_add(result.channels, 1, "animation channels")?
+                if result.channels > SPC_MAX_CHANNELS {
+                    fail spa_err("glTF: animation channel count exceeds the cap")
+                }
+                result.time_count = spa_checked_add(result.time_count, info.count, "animation keys")?
+                if result.time_count > SPC_MAX_TOTAL_KEYS {
+                    fail spa_err("glTF: aggregate animation keyframe count exceeds the cap")
+                }
+                let factor: u64 = if info.interp == 2 { 3 } else { 1 }
+                let rows = spa_checked_mul(info.count, factor, "animation output rows")?
+                let components = spa_checked_mul(rows, info.stride, "animation values")?
+                result.value_count = spa_checked_add(result.value_count, components, "animation values")?
+                if result.value_count > SPC_MAX_TOTAL_VALUES {
+                    fail spa_err("glTF: aggregate animation value count exceeds the cap")
+                }
+            } else {
+                fail spa_err("$clabel: missing target node")
+            }
+            ci += 1
+        }
+        ai += 1
+    }
+    if wanted_name.len() > 0 && !named_found {
+        fail spa_err("glTF: animation clip '$wanted_name' not found")
+    }
+    result
+}
+
+fn spc_build_clips(doc: SpDocument, anim: SpAnimation) -> Vec<SpAnimClip> fails { WorkspaceError } {
+    let clips: Vec<SpAnimClip> = []
+    let .Some(anims) = doc.root.get_view("animations") else {
+        return clips
+    }
+    if !anims.is_array() {
+        fail spa_err("glTF: animations must be an array")
+    }
+    let node_count = anim.node_count
+    let stamp_len = spa_checked_mul(node_count, 3, "node channel stamps")?
+    let stamps: Vec<u64> = Vec.with_capacity<u64>(stamp_len)
+    let si: u64 = 0
+    while si < stamp_len {
+        stamps.push(0)
+        si += 1
+    }
+    let ai: u64 = 0
+    while ai < anims.len() {
+        let .Some(anim_json) = anims.at_view(ai) else {
+            fail spa_err("glTF: animation $ai is malformed")
+        }
+        if !anim_json.is_object() {
+            fail spa_err("glTF: animation $ai must be an object")
+        }
+        let label = "animation $ai"
+        let clip = SpAnimClip {}
+        clip.name = spc_clip_name(anim_json, ai)?
+        let .Some(samplers) = anim_json.get_view("samplers") else {
+            fail spa_err("$label: missing samplers")
+        }
+        if !samplers.is_array() {
+            fail spa_err("$label: samplers must be an array")
+        }
+        let .Some(channels) = anim_json.get_view("channels") else {
+            fail spa_err("$label: missing channels")
+        }
+        if !channels.is_array() {
+            fail spa_err("$label: channels must be an array")
+        }
+        let gen = ai + 1
+        let ci: u64 = 0
+        while ci < channels.len() {
+            let .Some(ch) = channels.at_view(ci) else {
+                fail spa_err("$label: channel $ci is malformed")
+            }
+            if !ch.is_object() {
+                fail spa_err("$label: channel $ci must be an object")
+            }
+            let clabel = "$label channel $ci"
+            let .Some(target) = ch.get_view("target") else {
+                fail spa_err("$clabel: missing target")
+            }
+            if !target.is_object() {
+                fail spa_err("$clabel: target must be an object")
+            }
+            let path_kind = spc_parse_path(target, "$clabel.target")?
+            let node_opt = spa_opt_u64(target, "node", "$clabel.target")?
+            if node_opt is .Some(tnode) {
+                if tnode >= node_count {
+                    fail spa_err("$clabel: target node $tnode is out of range (nodes: $node_count)")
+                }
+                if anim.has_matrix[tnode] {
+                    fail spa_err("$clabel: node $tnode uses a matrix and cannot carry TRS animation")
+                }
+                let sampler_idx = spa_req_u64(ch, "sampler", clabel)?
+                if sampler_idx >= samplers.len() {
+                    fail spa_err(
+                        "$clabel: sampler $sampler_idx is out of range (samplers: ${samplers.len()})"
+                    )
+                }
+                let .Some(sampler) = samplers.at_view(sampler_idx) else {
+                    fail spa_err("$clabel: sampler $sampler_idx is malformed")
+                }
+                let info = spc_check_sampler(doc, sampler, path_kind, "$clabel sampler $sampler_idx")?
+                let stamp_key = tnode * 3 + path_kind
+                if stamps[stamp_key] == gen {
+                    fail spa_err("$clabel: duplicate channel target for node $tnode")
+                }
+                stamps[stamp_key] = gen
+                let time_offset = clip.times.len()
+                let value_offset = clip.values.len()
+                let mut_prev: f64 = 0.0
+                let k: u64 = 0
+                while k < info.count {
+                    let t = sp_component(doc, info.input, k, 0)?
+                    if !std.f64.is_finite(t) || t < 0.0 {
+                        fail spa_err("$clabel: keyframe time must be finite and non-negative")
+                    }
+                    if k > 0 && !(t > mut_prev) {
+                        fail spa_err("$clabel: keyframe times must be strictly increasing")
+                    }
+                    clip.times.push(t)
+                    mut_prev = t
+                    k += 1
+                }
+                let factor: u64 = if info.interp == 2 { 3 } else { 1 }
+                let rows = spa_checked_mul(info.count, factor, "$clabel output rows")?
+                let row: u64 = 0
+                while row < rows {
+                    let col: u64 = 0
+                    while col < info.stride {
+                        let value = sp_component(doc, info.output, row, col)?
+                        if !std.f64.is_finite(value) {
+                            fail spa_err("$clabel: keyframe value is not finite")
+                        }
+                        clip.values.push(value)
+                        col += 1
+                    }
+                    row += 1
+                }
+                if path_kind == 1 {
+                    // Rotations must be unit quaternions; reject degenerate keys
+                    // and normalize stored key values once.
+                    let out = doc.accessors[info.output]
+                    let tolerance = if out.component_size == 1 { 0.01 } else { 0.001 }
+                    let qk: u64 = 0
+                    while qk < info.count {
+                        let value_row = if info.interp == 2 { qk * 3 + 1 } else { qk }
+                        let base = value_offset + value_row * 4
+                        let qx = clip.values[base]
+                        let qy = clip.values[base + 1]
+                        let qz = clip.values[base + 2]
+                        let qw = clip.values[base + 3]
+                        let len = std.f64.sqrt(
+                            qx * qx + qy * qy + qz * qz + qw * qw
+                        )
+                        if !std.f64.is_finite(len) || std.f64.abs(len - 1.0) > tolerance {
+                            fail spa_err("$clabel: expected a finite unit quaternion")
+                        }
+                        clip.values[base] = qx / len
+                        clip.values[base + 1] = qy / len
+                        clip.values[base + 2] = qz / len
+                        clip.values[base + 3] = qw / len
+                        qk += 1
+                    }
+                }
+                // Validate all channels and include them in duration, but
+                // never revisit disconnected targets when sampling frames.
+                if anim.slot[tnode] < anim.order.len() {
+                    clip.channels.push(SpAnimChannel {
+                        node: tnode,
+                        path: path_kind,
+                        interp: info.interp,
+                        count: info.count,
+                        time_offset,
+                        value_offset,
+                    })
+                }
+                if mut_prev > clip.duration {
+                    clip.duration = mut_prev
+                }
+            }
+            ci += 1
+        }
+        clips.push(move clip)
+        ai += 1
+    }
+    clips
+}
+
+// ---- Clip time ------------------------------------------------------------
+
+/// Mirror of the web `resolveClipTime` oracle: loop wraps into [0, duration),
+/// clamp pins to [0, duration]; non-finite clocks or empty clips resolve to 0.
+fn spc_resolve_time(time_seconds: f64, duration: f64, is_loop: bool) -> f64 {
+    if !std.f64.is_finite(time_seconds) || !std.f64.is_finite(duration) || duration <= 0.0 {
+        return 0.0
+    }
+    if is_loop {
+        let wrapped = std.f64.rem_euclid(time_seconds, duration)
+        if wrapped < 0.0 || wrapped == 0.0 || wrapped >= duration {
+            return 0.0
+        }
+        return wrapped
+    }
+    let clamped = if time_seconds < 0.0 {
+        0.0
+    } else if time_seconds > duration {
+        duration
+    } else {
+        time_seconds
+    }
+    if clamped == 0.0 {
+        0.0
+    } else {
+        clamped
+    }
+}
+
+// ---- Keyframe sampling ----------------------------------------------------
+
+fn spc_vec_key(clip: view SpAnimClip, ch: SpAnimChannel, key: u64) -> SpV {
+    let vrow = if ch.interp == 2 { key * 3 + 1 } else { key }
+    let base = ch.value_offset + vrow * 3
+    sp_v(clip.values[base], clip.values[base + 1], clip.values[base + 2])
+}
+
+fn spc_quat_key(clip: view SpAnimClip, ch: SpAnimChannel, key: u64) -> SpQuat {
+    let vrow = if ch.interp == 2 { key * 3 + 1 } else { key }
+    let base = ch.value_offset + vrow * 4
+    SpQuat {
+        x: clip.values[base],
+        y: clip.values[base + 1],
+        z: clip.values[base + 2],
+        w: clip.values[base + 3],
+    }
+}
+
+fn spc_eval_vec3(clip: view SpAnimClip, ch: SpAnimChannel, time: f64) -> SpV {
+    let n = ch.count
+    if n == 0 {
+        return sp_v(0.0, 0.0, 0.0)
+    }
+    let first_t = clip.times[ch.time_offset]
+    let last_t = clip.times[ch.time_offset + n - 1]
+    if n == 1 || time <= first_t {
+        return spc_vec_key(clip, ch, 0)
+    }
+    if time >= last_t {
+        return spc_vec_key(clip, ch, n - 1)
+    }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if clip.times[ch.time_offset + mid] <= time {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    if ch.interp == 1 {
+        return spc_vec_key(clip, ch, lo)
+    }
+    let t0 = clip.times[ch.time_offset + lo]
+    let t1 = clip.times[ch.time_offset + hi]
+    let dt = t1 - t0
+    if dt <= 0.0 {
+        return spc_vec_key(clip, ch, lo)
+    }
+    let s = (time - t0) / dt
+    if ch.interp == 0 {
+        let a = spc_vec_key(clip, ch, lo)
+        let b = spc_vec_key(clip, ch, hi)
+        return sp_v(
+            a.x + (b.x - a.x) * s,
+            a.y + (b.y - a.y) * s,
+            a.z + (b.z - a.z) * s,
+        )
+    }
+    let s2 = s * s
+    let s3 = s2 * s
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0
+    let h10 = s3 - 2.0 * s2 + s
+    let h01 = -2.0 * s3 + 3.0 * s2
+    let h11 = s3 - s2
+    let p0 = spc_vec_key(clip, ch, lo)
+    let p1 = spc_vec_key(clip, ch, hi)
+    let m0 = ch.value_offset + (lo * 3 + 2) * 3
+    let m1 = ch.value_offset + (hi * 3) * 3
+    sp_v(
+        h00 * p0.x + h10 * dt * clip.values[m0] + h01 * p1.x + h11 * dt * clip.values[m1],
+        h00 * p0.y + h10 * dt * clip.values[m0 + 1] + h01 * p1.y + h11 * dt * clip.values[m1 + 1],
+        h00 * p0.z + h10 * dt * clip.values[m0 + 2] + h01 * p1.z + h11 * dt * clip.values[m1 + 2],
+    )
+}
+
+fn spc_eval_quat(clip: view SpAnimClip, ch: SpAnimChannel, time: f64) -> SpQuat fails { WorkspaceError } {
+    let n = ch.count
+    if n == 0 {
+        return SpQuat {}
+    }
+    let first_t = clip.times[ch.time_offset]
+    let last_t = clip.times[ch.time_offset + n - 1]
+    if n == 1 || time <= first_t {
+        return spn_quat_norm_safe(spc_quat_key(clip, ch, 0))
+    }
+    if time >= last_t {
+        return spn_quat_norm_safe(spc_quat_key(clip, ch, n - 1))
+    }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if clip.times[ch.time_offset + mid] <= time {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    if ch.interp == 1 {
+        return spn_quat_norm_safe(spc_quat_key(clip, ch, lo))
+    }
+    let t0 = clip.times[ch.time_offset + lo]
+    let t1 = clip.times[ch.time_offset + hi]
+    let dt = t1 - t0
+    if dt <= 0.0 {
+        return spn_quat_norm_safe(spc_quat_key(clip, ch, lo))
+    }
+    let s = (time - t0) / dt
+    if ch.interp == 0 {
+        let a = spc_quat_key(clip, ch, lo)
+        let b = spc_quat_key(clip, ch, hi)
+        return spn_slerp(a, b, s)
+    }
+    let s2 = s * s
+    let s3 = s2 * s
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0
+    let h10 = s3 - 2.0 * s2 + s
+    let h01 = -2.0 * s3 + 3.0 * s2
+    let h11 = s3 - s2
+    let p0 = spc_quat_key(clip, ch, lo)
+    let p1 = spc_quat_key(clip, ch, hi)
+    let m0 = ch.value_offset + (lo * 3 + 2) * 4
+    let m1 = ch.value_offset + (hi * 3) * 4
+    let q = SpQuat {
+        x: h00 * p0.x + h10 * dt * clip.values[m0] + h01 * p1.x + h11 * dt * clip.values[m1],
+        y: h00 * p0.y + h10 * dt * clip.values[m0 + 1] + h01 * p1.y + h11 * dt * clip.values[m1 + 1],
+        z: h00 * p0.z + h10 * dt * clip.values[m0 + 2] + h01 * p1.z + h11 * dt * clip.values[m1 + 2],
+        w: h00 * p0.w + h10 * dt * clip.values[m0 + 3] + h01 * p1.w + h11 * dt * clip.values[m1 + 3],
+    }
+    let length2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if !std.f64.is_finite(length2) || length2 <= 1e-24 {
+        fail spa_err("glTF: degenerate interpolated rotation")
+    }
+    spn_quat_norm_safe(q)
+}

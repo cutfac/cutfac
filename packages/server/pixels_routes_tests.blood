@@ -1,0 +1,385 @@
+namespace cutfac.server
+
+// Route-level tests for pixels_routes.blood: caption PNG bytes, tiled scrub JPEGs, editable
+// source film descriptors and replacement metadata over real synthetic media only.
+
+priv fn px_t_setup() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Pixels Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn px_t_setup_disk(root: str) -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace(root, "Pixels Studio", "claude")?
+    cutfac.core.open_workspace(root)?
+}
+
+priv fn px_t_run(tool: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command(tool)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i += 1
+    }
+    std.sys.timeout(mut cmd, 15_000_000_000)
+    let ok = try {
+        let out = std.sys.run_bytes(cmd, 65_536)?
+        match out.status {
+            std.sys.Exit.Code { code } => code == 0 && !out.timed_out && !out.truncated && out.spawn.is_none()
+            _ => false
+        }
+    } catch {
+        _ => false
+    }
+    assert ok
+}
+
+priv fn px_t_be32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() * 16_777_216 + bytes[at + 1].to_u64() * 65536 +
+    bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+}
+
+priv fn px_t_png_dims(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 33 || bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71 ||
+        bytes[4] != 13 || bytes[5] != 10 || bytes[6] != 26 || bytes[7] != 10 {
+        return .None
+    }
+    if bytes[12] != 73 || bytes[13] != 72 || bytes[14] != 68 || bytes[15] != 82 {
+        return .None
+    }
+    .Some((px_t_be32(bytes, 16), px_t_be32(bytes, 20)))
+}
+
+priv fn px_t_jpeg_ok(bytes: [u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 255 || bytes[1] != 216 {
+        return false
+    }
+    let n = bytes.len()
+    bytes[n - 2] == 255 && bytes[n - 1] == 217
+}
+
+priv fn px_t_get(ws: cutfac.core.Workspace, method: str, path: str, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match route_pixels(ws, method, path, query, body) {
+        .Some(reply) => reply
+        .None => {
+            assert false
+            HttpReply { status: 0, content_type: "", body: "" }
+        }
+    }
+}
+
+test "caption routes validate text surfaces and return real PNG headers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = px_t_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Caption Item", "", "", "")?
+
+        assert px_t_get(ws, "GET", "/api/item/composition/source", "", "").status == 400
+        assert px_t_get(ws, "GET", "/api/item/composition/replacement", "", "").status == 400
+        assert route_pixels(ws, "POST", "/api/item/composition/source", "", "").is_none()
+        assert route_pixels(ws, "GET", "/api/item/composition/scrub", "", "").is_none()
+        assert route_pixels(ws, "DELETE", "/api/item/caption", "", "").is_none()
+
+        let body = "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"hello\",\"size\":24,\"color\":\"#ff0000\",\"x\":80,\"y\":45},\"width\":320}"
+        let reply = px_t_get(ws, "POST", "/api/item/caption", "", body)
+        assert reply.status == 200
+        assert reply.content_type == "image/png"
+        assert reply.extra_headers.contains(("cache-control", "no-store"))
+        assert px_t_png_dims(reply.body_bytes.view_of()) == .Some((320, 42))
+
+        let bad_cases: Vec<str> = [
+            "not json",
+            "[]",
+            "{\"width\":320}",
+            "{\"caption\":{\"text\":\"hello\",\"size\":24,\"color\":\"#ffffff\"},\"width\":320}",
+            "{\"caption\":{\"kind\":\"text\",\"text\":\"hello\",\"size\":24,\"color\":\"#ffffff\",\"x\":80,\"y\":45},\"width\":320}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"hello\",\"size\":24,\"color\":\"#ffffff\",\"y\":45},\"width\":320}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"hello\",\"size\":24,\"color\":\"#ffffff\",\"x\":20000,\"y\":45},\"width\":320}",
+            "{\"caption\":{\"kind\":\"box\",\"id\":\"title\",\"text\":\"hello\",\"size\":24,\"color\":\"#ffffff\",\"x\":80,\"y\":45},\"width\":320}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"hello\",\"size\":24,\"color\":\"white\",\"x\":80,\"y\":45},\"width\":320}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"\",\"size\":24,\"color\":\"#ffffff\",\"x\":80,\"y\":45},\"width\":320}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"hello\",\"size\":3,\"color\":\"#ffffff\",\"x\":80,\"y\":45},\"width\":320}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"hello\",\"size\":24,\"color\":\"#ffffff\",\"x\":80,\"y\":45},\"width\":321}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"a\\nb\\nc\\nd\\ne\\nf\",\"size\":24,\"color\":\"#ffffff\",\"x\":80,\"y\":45},\"width\":320}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"a\\nb\\nc\\nd\\ne\",\"size\":512,\"color\":\"#ffffff\",\"x\":80,\"y\":45},\"width\":4096}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"hello\",\"size\":24,\"color\":\"#ffffff\",\"x\":80,\"y\":45,\"opacity\":2},\"width\":320}",
+            "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"hello\",\"size\":24,\"color\":\"#ffffff\",\"x\":80,\"y\":45,\"motion\":{\"from\":0}},\"width\":320}",
+        ]
+        let i: u64 = 0
+        while i < bad_cases.len() {
+            let bad = px_t_get(ws, "POST", "/api/item/caption", "", bad_cases[i].clone())
+            assert bad.status == 400
+            assert !bad.body.is_empty()
+            i += 1
+        }
+
+        // GET requires a live film and the exact current revision.
+        let no_comp = px_t_get(ws, "GET", "/api/item/caption", "id=$id&scene=source&layer=title&revision=x", "")
+        assert no_comp.status == 404
+
+        let film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"source\",\"frames\":30,\"background\":\"#000000\",\"layers\":[{\"kind\":\"text\",\"id\":\"title\",\"text\":\"Hello\\nworld\",\"size\":24,\"color\":\"#ffffff\",\"x\":160,\"y\":90}],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/one.mp4", "source")?
+        let created = cutfac.core.compose_json(ws, id.clone(), "{\"film\":$film}")?
+        let cc = std.json.Cursor.new(created)
+        let rev = cc.field("composition")?.field("revision")?.as_str()?
+
+        let ok = px_t_get(ws, "GET", "/api/item/caption", "id=$id&scene=source&layer=title&revision=$rev", "")
+        assert ok.status == 200
+        assert ok.content_type == "image/png"
+        // "Hello\nworld" at size 24: ceil(((2*1.25+0.5)*24)/2)*2 = 72.
+        assert px_t_png_dims(ok.body_bytes.view_of()) == .Some((320, 72))
+
+        let stale = px_t_get(ws, "GET", "/api/item/caption", "id=$id&scene=source&layer=title&revision=old", "")
+        assert stale.status == 409
+        assert stale.body.contains("This caption has changed.")
+        assert px_t_get(ws, "GET", "/api/item/caption", "id=$id&scene=source&layer=missing&revision=$rev", "").status == 404
+        assert px_t_get(ws, "GET", "/api/item/caption", "id=$id&scene=missing&layer=title&revision=$rev", "").status == 404
+        assert px_t_get(ws, "GET", "/api/item/caption", "id=$id&scene=source&layer=title", "").status == 400
+        assert px_t_get(ws, "GET", "/api/item/caption", "scene=source&layer=title&revision=$rev", "").status == 400
+        assert px_t_get(ws, "GET", "/api/item/caption", "id=missing&scene=source&layer=title&revision=$rev", "").status == 404
+    }
+}
+
+test "scrub renders real tiled JPEG frames and rejects changed footage" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-pixels-scrub-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let ws = px_t_setup_disk(root)?
+        let (id, _) = cutfac.core.create_item(ws, "Scrub Item", "", "", "")?
+        let clip_abs = ws.checked_path("items/$id/clip.mp4")?
+        let ff: Vec<str> = [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x90:r=30:d=4",
+            "-vf",
+            "drawbox=color=white:t=fill:enable='gte(t,3)'",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            clip_abs,
+        ]
+        px_t_run("ffmpeg", ff)
+        let info = px_t_get(ws, "GET", "/api/item/composition/replacement", "id=$id&media=clip.mp4", "")
+        assert info.status == 200
+        let stamp = std.json.Cursor.new(info.body).field("stamp")?.as_str()?
+        assert stamp.len() == 64
+
+        let request = "{\"src\":\"clip.mp4\",\"page\":1,\"stamp\":\"$stamp\"}"
+        let sheet = px_t_get(ws, "POST", "/api/item/composition/scrub", "id=$id", request)
+        assert sheet.status == 200
+        assert sheet.content_type == "image/jpeg"
+        assert sheet.extra_headers.contains(("cache-control", "no-store"))
+        assert px_t_jpeg_ok(sheet.body_bytes.view_of())
+        assert sheet.body_bytes.len() <= 2 * 1024 * 1024
+
+        ws.write_bytes("items/$id/sheet.jpg", sheet.body_bytes.clone())?
+        let levels_abs = ws.checked_path("items/$id/levels.raw")?
+        let decode: Vec<str> = [
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            ws.checked_path("items/$id/sheet.jpg")?,
+            "-vf",
+            "scale=6:5:flags=neighbor",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            levels_abs.clone(),
+        ]
+        px_t_run("ffmpeg", decode)
+        let signal = ws.read_bytes("items/$id/levels.raw")?
+        assert signal[4] < 20 && signal[24] > 235
+
+        let overview_req = "{\"src\":\"clip.mp4\",\"page\":0,\"stamp\":\"$stamp\",\"overview\":true}"
+        let overview = px_t_get(ws, "POST", "/api/item/composition/scrub", "id=$id", overview_req)
+        assert overview.status == 200
+        assert px_t_jpeg_ok(overview.body_bytes.view_of())
+        ws.write_bytes("items/$id/overview.jpg", overview.body_bytes.clone())?
+        let coarse_abs = ws.checked_path("items/$id/coarse.raw")?
+        let coarse_args: Vec<str> = [
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            ws.checked_path("items/$id/overview.jpg")?,
+            "-vf",
+            "scale=12:10:flags=neighbor",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            coarse_abs.clone(),
+        ]
+        px_t_run("ffmpeg", coarse_args)
+        let coarse = ws.read_bytes("items/$id/coarse.raw")?
+        assert coarse[29] < 20 && coarse[30] > 235
+
+        // Any changed bytes or a stale caller stamp conflict instead of serving cached frames.
+        let stale_stamp = px_t_get(ws, "POST", "/api/item/composition/scrub", "id=$id", "{\"src\":\"clip.mp4\",\"page\":0,\"stamp\":\"wrong\"}")
+        assert stale_stamp.status == 409
+        assert stale_stamp.body.contains("The footage changed.")
+        ws.write_text("items/$id/clip.mp4", "replacement")?
+        let changed = px_t_get(ws, "POST", "/api/item/composition/scrub", "id=$id", request)
+        assert changed.status == 409
+        assert changed.body.contains("The footage changed.")
+
+        let bads: Vec<str> = [
+            "not json",
+            "{\"page\":0,\"stamp\":\"$stamp\"}",
+            "{\"src\":\"clip.mp4\",\"stamp\":\"$stamp\"}",
+            "{\"src\":\"clip.mp4\",\"page\":-1,\"stamp\":\"$stamp\"}",
+            "{\"src\":\"clip.mp4\",\"page\":86401,\"stamp\":\"$stamp\"}",
+            "{\"src\":\"clip.mp4\",\"page\":0,\"stamp\":\"$stamp\",\"overview\":false}",
+            "{\"src\":\"../escape.mp4\",\"page\":0,\"stamp\":\"$stamp\"}",
+        ]
+        let i: u64 = 0
+        while i < bads.len() {
+            assert px_t_get(ws, "POST", "/api/item/composition/scrub", "id=$id", bads[i].clone()).status == 400
+            i += 1
+        }
+        assert px_t_get(ws, "POST", "/api/item/composition/scrub", "id=$id", "{\"src\":\"missing.mp4\",\"page\":0,\"stamp\":\"$stamp\"}").status == 404
+        assert px_t_get(ws, "POST", "/api/item/composition/scrub", "", request).status == 400
+        assert px_t_get(ws, "POST", "/api/item/composition/scrub", "id=missing", request).status == 404
+    }
+}
+
+test "composition source and replacement describe real videos without writing a film" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-pixels-source-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let ws = px_t_setup_disk(root)?
+        let (id, _) = cutfac.core.create_item(ws, "Source Item", "", "", "")?
+        let clip_abs = ws.checked_path("items/$id/Phone.mp4")?
+        let ff: Vec<str> = [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=30000/1001:duration=3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            clip_abs,
+        ]
+        px_t_run("ffmpeg", ff)
+
+        let info = px_t_get(ws, "GET", "/api/item/composition/replacement", "id=$id&media=Phone.mp4", "")
+        assert info.status == 200
+        let ir = std.json.Cursor.new(info.body)
+        let original_stamp = ir.field("stamp")?.as_str()?
+        assert original_stamp.len() == 64
+        let dur = ir.field("duration")?.as_f64()?
+        assert dur > 2.8 && dur < 3.3
+        assert !ws.exists("items/$id/composition.json")?
+
+        // Existing output-like file forces a fresh output name, never overwrite it.
+        ws.write_text("items/$id/phone-edit.mp4", "occupied")?
+        let source = px_t_get(ws, "GET", "/api/item/composition/source", "id=$id&media=Phone.mp4", "")
+        assert source.status == 200
+        let sr = std.json.Cursor.new(source.body)
+        let film = sr.field("film")?
+        assert film.field("version")?.as_u64()? == 1
+        let output = film.field("output")?.as_str()?
+        assert output == "phone-edit-2.mp4"
+        assert film.field("width")?.as_u64()? == 160
+        assert film.field("height")?.as_u64()? == 90
+        let fps = film.field("fps")?
+        assert fps.field("num")?.as_u64()? == 30000
+        assert fps.field("den")?.as_u64()? == 1001
+        let scenes = film.field("scenes")?
+        assert scenes.index(0)?.field("id")?.as_str()? == "source"
+        assert scenes.index(0)?.field("video")?.field("src")?.as_str()? == "Phone.mp4"
+        let frames = scenes.index(0)?.field("frames")?.as_u64()?
+        assert frames >= 88 && frames <= 92
+        let rev = sr.field("revision")?.as_str()?
+        assert rev.len() == 64
+        assert sr.field("assets")?.field("Phone.mp4")?.as_str()? == original_stamp
+        assert sr.field("changes")?.kind()? == .Array
+        assert sr.field("published")?.as_bool()? == false
+        assert !ws.exists("items/$id/composition.json")?
+        let info_after = px_t_get(ws, "GET", "/api/item/composition/replacement", "id=$id&media=Phone.mp4", "")
+        assert info_after.status == 200
+        assert std.json.Cursor.new(info_after.body).field("stamp")?.as_str()? == original_stamp
+
+        // A saved editable film changes source into a conflict.
+        let film_val = film.decode<std.json.Value>()?
+        let film_text = std.json.Value.encode(film_val)
+        let _ = cutfac.core.compose_json(ws, id.clone(), "{\"film\":${film_text}}")?
+        assert ws.exists("items/$id/composition.json")?
+        let conflict = px_t_get(ws, "GET", "/api/item/composition/source", "id=$id&media=Phone.mp4", "")
+        assert conflict.status == 409
+        assert conflict.body.contains("This item already has an editable film.")
+
+        ws.write_text("items/$id/notes.txt", "not a video")?
+        let bad_cases: Vec<str> = [
+            "id=$id",
+            "media=Phone.mp4",
+            "id=$id&media=../escape.mp4",
+            "id=$id&media=/abs.mp4",
+            "id=$id&media=notes.txt",
+        ]
+        let i: u64 = 0
+        while i < bad_cases.len() {
+            let bad = px_t_get(ws, "GET", "/api/item/composition/replacement", bad_cases[i].clone(), "")
+            assert bad.status == 400
+            i += 1
+        }
+        assert px_t_get(ws, "GET", "/api/item/composition/replacement", "id=$id&media=missing.mp4", "").status == 404
+        assert px_t_get(ws, "GET", "/api/item/composition/replacement", "id=missing&media=Phone.mp4", "").status == 404
+        assert px_t_get(ws, "GET", "/api/item/composition/source", "id=missing&media=Phone.mp4", "").status == 404
+    }
+}
+
+test "caption rendering draws colored pixels from the live text layer" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-pixels-caption-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let ws = px_t_setup_disk(root)?
+        let body = "{\"caption\":{\"kind\":\"text\",\"id\":\"title\",\"text\":\"hello\",\"size\":24,\"color\":\"#ff0000\",\"x\":80,\"y\":45},\"width\":320}"
+        let reply = px_t_get(ws, "POST", "/api/item/caption", "", body)
+        assert reply.status == 200
+        assert px_t_png_dims(reply.body_bytes.view_of()) == .Some((320, 42))
+        // Decode the PNG and prove colored text pixels were rasterized, not a blank canvas.
+        std.sys.Fs.make_dir_all(std.path.join(std.test.TempDir.path(t), "check"))?
+        let check_dir = std.path.join(std.test.TempDir.path(t), "check")
+        let raw_abs = std.path.join(check_dir.clone(), "caption.rgba")
+        let png_abs = std.path.join(check_dir, "caption.png")
+        let bytes = reply.body_bytes.clone()
+        std.sys.Fs.write(png_abs.clone(), bytes)?
+        let args: Vec<str> = [
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            png_abs,
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            raw_abs.clone(),
+        ]
+        px_t_run("ffmpeg", args)
+        let pixels = std.sys.Fs.read(raw_abs)?
+        let red: u64 = 0
+        let i: u64 = 0
+        while i + 3 < pixels.len() {
+            if pixels[i] > 200 && pixels[i + 1] < 40 && pixels[i + 2] < 40 && pixels[i + 3] > 200 {
+                red += 1
+            }
+            i += 4
+        }
+        assert red > 40
+    }
+}

@@ -1,0 +1,580 @@
+namespace cutfac.core
+
+priv fn tlt_req_command(cmd_json: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"command\":${cmd_json}}")?
+}
+
+priv fn tlt_film() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"version\":1,\"output\":\"out.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"music\":{\"src\":\"score.wav\",\"offset\":3},\"scenes\":[{\"id\":\"first\",\"frames\":300,\"video\":{\"src\":\"one.mp4\",\"offset\":10},\"audio\":{\"src\":\"voice.wav\",\"offset\":5},\"background\":\"#330011\",\"fadeIn\":30,\"fadeOut\":30,\"layers\":[{\"kind\":\"box\",\"id\":\"square\",\"width\":20,\"height\":20,\"color\":\"#112233\",\"x\":20,\"y\":10,\"toX\":210,\"easing\":\"easeInOut\"}]},{\"id\":\"second\",\"frames\":120,\"background\":\"#ff0000\",\"video\":{\"src\":\"two.mp4\",\"offset\":8},\"layers\":[]}]}")?
+}
+
+
+priv fn tlt_fails(film: std.json.Value, req: std.json.Value) -> bool {
+    try {
+        let _ = edit_film(film, req)?
+        false
+    } catch {
+        CompositionError.InvalidFps { .. } | CompositionError.InvalidRange { .. } | CompositionError.SceneNotFound { .. } | CompositionError.StaleRevision { .. } => true
+    }
+}
+
+priv fn tlt_frames_of(v: view std.json.Value) -> Vec<u64> fails { CompositionError } {
+    let scenes = tl_list_items(tl_dom_get_req(v, "scenes")?)
+    let out = Vec.new<u64>()
+    let i: u64 = 0
+    while i < scenes.len() {
+        out.push(tl_scene_frames(scenes[i])?)
+        i += 1
+    }
+    out
+}
+
+test "edit_film splits inside a fade and keeps timing, clip, tracks and motion" {
+    let film = tlt_film()?
+    let cmd = tlt_req_command("{\"kind\":\"split\",\"at\":9}")?
+    let out = edit_film(film, cmd)?
+    let frames = tlt_frames_of(out)?
+    assert frames.len() == 3
+    assert frames[0] == 9
+    assert frames[1] == 291
+    assert frames[2] == 120
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let left = scenes[0]
+    let right = scenes[1]
+    assert tl_scene_id(left)? == "first"
+    assert tl_scene_id(right)? == "first-2"
+    let lclip = tl_dom_get_req(left, "clip")?
+    assert tl_dom_req_f64(lclip, "from")? == 0.0
+    assert tl_dom_req_f64(lclip, "until")? == 9.0
+    let rclip = tl_dom_get_req(right, "clip")?
+    assert tl_dom_req_f64(rclip, "from")? == 9.0
+    assert tl_dom_req_f64(rclip, "until")? == 300.0
+    let lv = tl_dom_get_req(left, "video")?
+    assert tl_dom_req_u64(lv, "offset")? == 10
+    let rv = tl_dom_get_req(right, "video")?
+    assert tl_dom_req_u64(rv, "offset")? == 19
+    let la = tl_dom_get_req(left, "audio")?
+    assert tl_dom_req_u64(la, "offset")? == 5
+    let ra = tl_dom_get_req(right, "audio")?
+    assert tl_dom_req_u64(ra, "offset")? == 14
+    assert tl_dom_req_u64(left, "fadeIn")? == 30
+    assert tl_dom_opt_u64(left, "fadeOut") is .None
+    let rfade = tl_dom_opt_u64(right, "fadeIn") ?? 0
+    let roff = tl_dom_opt_u64(right, "fadeInOffset") ?? 0
+    assert rfade == 30
+    assert roff == 9
+    assert tl_dom_req_u64(right, "fadeOut")? == 30
+    let rlayers = tl_list_items(tl_dom_get_req(right, "layers")?)
+    assert rlayers.len() == 1
+    let rl = rlayers[0]
+    assert tl_dom_req_u64(rl, "from")? == 0
+    assert tl_dom_req_u64(rl, "until")? == 291
+    let rm = tl_dom_get_req(rl, "motion")?
+    assert tl_dom_req_i64(rm, "from")? == -9
+    assert tl_dom_req_i64(rm, "until")? == 291
+    assert tl_dom_req_str(rl, "color")? == "#112233"
+    let music = tl_dom_get_req(out, "music")?
+    assert tl_dom_req_u64(music, "offset")? == 3
+}
+
+test "edit_film rejects a split at a cut or the ends" {
+    let film = tlt_film()?
+    let at0 = tlt_req_command("{\"kind\":\"split\",\"at\":0}")?
+    let bad0 = tlt_fails(tlt_film()?, at0)
+    assert bad0
+    let at300 = tlt_req_command("{\"kind\":\"split\",\"at\":300}")?
+    let bad300 = tlt_fails(film, at300)
+    assert bad300
+    let simple = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":10,\"background\":\"#000000\",\"layers\":[]}]}")?
+    let hit = tlt_fails(simple, tlt_req_command("{\"kind\":\"split\",\"at\":5}")?)
+    assert !hit
+    let same = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":10,\"background\":\"#000000\",\"layers\":[]}]}")?
+    let again = tlt_fails(same, tlt_req_command("{\"kind\":\"split\",\"at\":0}")?)
+    assert again
+}
+
+test "edit_film replaces across a cut preserving both original audio tracks" {
+    let film = tlt_film()?
+    let cmd = tlt_req_command("{\"kind\":\"replace\",\"range\":{\"from\":270,\"until\":360},\"src\":\"new.mp4\",\"offset\":77}")?
+    let out = edit_film(film, cmd)?
+    let frames = tlt_frames_of(out)?
+    assert frames.len() == 4
+    assert frames[0] == 270
+    assert frames[1] == 30
+    assert frames[2] == 60
+    assert frames[3] == 60
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let rep1 = scenes[1]
+    let v1 = tl_dom_get_req(rep1, "video")?
+    assert tl_dom_req_str(v1, "src")? == "new.mp4"
+    assert tl_dom_req_u64(v1, "offset")? == 77
+    let ca1 = tl_dom_get_req(rep1, "clipAudio")?
+    assert tl_dom_req_str(ca1, "src")? == "one.mp4"
+    assert tl_dom_req_u64(ca1, "offset")? == 280
+    let a1 = tl_dom_get_req(rep1, "audio")?
+    assert tl_dom_req_str(a1, "src")? == "voice.wav"
+    let rep2 = scenes[2]
+    let v2 = tl_dom_get_req(rep2, "video")?
+    assert tl_dom_req_u64(v2, "offset")? == 107
+    let ca2 = tl_dom_get_req(rep2, "clipAudio")?
+    assert tl_dom_req_str(ca2, "src")? == "two.mp4"
+    let untouched_last = scenes[3]
+    let v3 = tl_dom_get_req(untouched_last, "video")?
+    assert tl_dom_req_str(v3, "src")? == "two.mp4"
+    assert tl_dom_req_u64(v3, "offset")? == 68
+    let music = tl_dom_get_req(out, "music")?
+    assert tl_dom_req_u64(music, "offset")? == 3
+    let cmd2 = tlt_req_command("{\"kind\":\"replace\",\"range\":{\"from\":0,\"until\":10},\"src\":\"n.mp4\",\"keepAudio\":false,\"keepLayers\":false}")?
+    let out2 = edit_film(tlt_film()?, cmd2)?
+    let sc2 = tl_list_items(tl_dom_get_req(out2, "scenes")?)
+    let mid = sc2[0]
+    assert !tl_dom_has(mid, "clipAudio")
+    let layers = tl_list_items(tl_dom_get_req(mid, "layers")?)
+    assert layers.is_empty()
+}
+
+test "edit_film trims, deletes, inserts and shifts music on trim" {
+    let cmd = tlt_req_command("{\"kind\":\"trim\",\"range\":{\"from\":30,\"until\":200}}")?
+    let out = edit_film(tlt_film()?, cmd)?
+    let frames = tlt_frames_of(out)?
+    assert frames.len() == 1
+    assert frames[0] == 170
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let sc = scenes[0]
+    assert tl_scene_id(sc)? == "first"
+    let clip = tl_dom_get_req(sc, "clip")?
+    assert tl_dom_req_f64(clip, "from")? == 30.0
+    assert tl_dom_req_f64(clip, "until")? == 200.0
+    let v = tl_dom_get_req(sc, "video")?
+    assert tl_dom_req_u64(v, "offset")? == 40
+    let a = tl_dom_get_req(sc, "audio")?
+    assert tl_dom_req_u64(a, "offset")? == 35
+    let music = tl_dom_get_req(out, "music")?
+    assert tl_dom_req_u64(music, "offset")? == 33
+    let layers = tl_list_items(tl_dom_get_req(sc, "layers")?)
+    let box = layers[0]
+    assert tl_dom_req_u64(box, "until")? == 170
+    let m = tl_dom_get_req(box, "motion")?
+    assert tl_dom_req_i64(m, "from")? == -30
+    assert tl_dom_req_i64(m, "until")? == 270
+    // delete a middle range keeps the rest
+    let dcmd = tlt_req_command("{\"kind\":\"delete\",\"range\":{\"from\":300,\"until\":360}}")?
+    let dout = edit_film(tlt_film()?, dcmd)?
+    let dframes = tlt_frames_of(dout)?
+    assert dframes.len() == 2
+    assert dframes[0] == 300
+    assert dframes[1] == 60
+    let dscenes = tl_list_items(tl_dom_get_req(dout, "scenes")?)
+    assert tl_scene_id(dscenes[1])? == "second-2"
+    // insert inside and at the end/start
+    let icmd = tlt_req_command("{\"kind\":\"insert\",\"at\":60,\"scene\":{\"id\":\"ad\",\"frames\":10,\"background\":\"#121212\",\"layers\":[]}}")?
+    let iout = edit_film(tlt_film()?, icmd)?
+    let iframes = tlt_frames_of(iout)?
+    assert iframes.len() == 4
+    assert iframes[0] == 60
+    assert iframes[1] == 10
+    assert iframes[2] == 240
+    assert iframes[3] == 120
+    let iscenes = tl_list_items(tl_dom_get_req(iout, "scenes")?)
+    assert tl_scene_id(iscenes[1])? == "ad"
+    assert tl_scene_id(iscenes[2])? == "first-2"
+    // duplicates rejected
+    let dup = tlt_req_command("{\"kind\":\"insert\",\"at\":0,\"scene\":{\"id\":\"first\",\"frames\":10,\"background\":\"#121212\",\"layers\":[]}}")?
+    let dup_bad = tlt_fails(tlt_film()?, dup)
+    assert dup_bad
+    // delete whole rejected
+    let del_all = tlt_req_command("{\"kind\":\"delete\",\"range\":{\"from\":0,\"until\":420}}")?
+    let del_bad = tlt_fails(tlt_film()?, del_all)
+    assert del_bad
+}
+
+test "edit_film retimes a range with clipped identity and scaled tracks/layers" {
+    let cmd = tlt_req_command("{\"kind\":\"speed\",\"range\":{\"from\":60,\"until\":240},\"rate\":2}")?
+    let out = edit_film(tlt_film()?, cmd)?
+    let frames = tlt_frames_of(out)?
+    assert frames.len() == 4
+    assert frames[0] == 60
+    assert frames[1] == 90
+    assert frames[2] == 60
+    assert frames[3] == 120
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let mid = scenes[1]
+    assert tl_scene_id(mid)? == "first-2"
+    let clip = tl_dom_get_req(mid, "clip")?
+    assert tl_dom_req_f64(clip, "from")? == 60.0
+    assert tl_dom_req_f64(clip, "until")? == 240.0
+    let v = tl_dom_get_req(mid, "video")?
+    let sp = tl_dom_opt_f64(v, "speed") ?? 1.0
+    assert sp > 1.999 && sp < 2.001
+    assert tl_dom_req_u64(v, "offset")? == 70
+    let layers = tl_list_items(tl_dom_get_req(mid, "layers")?)
+    let box = layers[0]
+    assert tl_dom_req_u64(box, "from")? == 0
+    assert tl_dom_req_u64(box, "until")? == 90
+    let m = tl_dom_get_req(box, "motion")?
+    assert tl_dom_req_i64(m, "from")? == -30
+    assert tl_dom_req_i64(m, "until")? == 120
+    let bad = tlt_req_command("{\"kind\":\"speed\",\"range\":{\"from\":0,\"until\":10},\"rate\":5}")?
+    let bad_out = tlt_fails(tlt_film()?, bad)
+    assert bad_out
+}
+
+test "edit_film volume edits the matching track and rejects a no-op" {
+    let cmd = tlt_req_command("{\"kind\":\"volume\",\"range\":{\"from\":0,\"until\":10},\"track\":\"voice\",\"level\":0.25}")?
+    let out = edit_film(tlt_film()?, cmd)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let a = tl_dom_get_req(scenes[0], "audio")?
+    assert tl_dom_req_f64(a, "volume")? == 0.25
+    let v = tl_dom_get_req(scenes[0], "video")?
+    assert tl_dom_opt_f64(v, "volume") is .None
+    let noop = tlt_req_command("{\"kind\":\"volume\",\"range\":{\"from\":0,\"until\":10},\"level\":1.0}")?
+    let noop_bad = tlt_fails(tlt_film()?, noop)
+    assert noop_bad
+    let missing = tlt_req_command("{\"kind\":\"volume\",\"range\":{\"from\":0,\"until\":10},\"track\":\"voice\",\"level\":0.5}")?
+    let simple = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":10,\"background\":\"#000000\",\"layers\":[]}]}")?
+    let missing_bad = tlt_fails(simple, missing)
+    assert missing_bad
+}
+
+test "edit_film moves a layer over a subrange keeping animation and anchored slices" {
+    let cmd = tlt_req_command("{\"kind\":\"move\",\"range\":{\"from\":80,\"until\":130},\"sceneId\":\"first\",\"layerId\":\"square\",\"dx\":20,\"dy\":-2}")?
+    let out = edit_film(tlt_film()?, cmd)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let layers = tl_list_items(tl_dom_get_req(scenes[0], "layers")?)
+    assert layers.len() == 3
+    let left = layers[0]
+    let mid = layers[1]
+    let right = layers[2]
+    assert tl_dom_req_str(left, "id")? == "caption-1"
+    assert tl_dom_req_str(left, "originId")? == "square"
+    assert tl_dom_req_u64(left, "until")? == 80
+    assert tl_dom_req_i64(left, "x")? == 20
+    assert tl_dom_req_str(mid, "id")? == "square"
+    assert tl_dom_req_u64(mid, "from")? == 80
+    assert tl_dom_req_u64(mid, "until")? == 130
+    assert tl_dom_req_i64(mid, "x")? == 40
+    assert tl_dom_req_i64(mid, "y")? == 8
+    assert tl_dom_req_i64(mid, "toX")? == 230
+    let m = tl_dom_get_req(mid, "motion")?
+    assert tl_dom_req_i64(m, "from")? == 0
+    assert tl_dom_req_i64(m, "until")? == 300
+    assert !tl_dom_has(mid, "originId")
+    assert tl_dom_req_str(right, "id")? == "caption-2"
+    assert tl_dom_req_str(right, "originId")? == "square"
+    assert tl_dom_req_u64(right, "from")? == 130
+    assert tl_dom_opt_u64(right, "until") is .None
+    // removeLayer on a subrange splits into two anchored pieces
+    let rcmd = tlt_req_command("{\"kind\":\"removeLayer\",\"range\":{\"from\":80,\"until\":130},\"sceneId\":\"first\",\"layerId\":\"square\"}")?
+    let rout = edit_film(tlt_film()?, rcmd)?
+    let rscenes = tl_list_items(tl_dom_get_req(rout, "scenes")?)
+    let rlayers = tl_list_items(tl_dom_get_req(rscenes[0], "layers")?)
+    assert rlayers.len() == 2
+    assert tl_dom_req_str(rlayers[0], "id")? == "caption-1"
+    assert tl_dom_req_u64(rlayers[0], "until")? == 80
+    assert tl_dom_req_str(rlayers[1], "id")? == "caption-2"
+    assert tl_dom_req_u64(rlayers[1], "from")? == 130
+    // type mismatch
+    let bad = tlt_req_command("{\"kind\":\"resize\",\"range\":{\"from\":0,\"until\":10},\"sceneId\":\"second\",\"layerId\":\"nope\",\"width\":10,\"height\":10}")?
+    let bad_out = tlt_fails(tlt_film()?, bad)
+    assert bad_out
+}
+
+test "edit_film isolates generated layer IDs with different origins across a split" {
+    let base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#101010\",\"layers\":[{\"id\":\"one\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\"},{\"id\":\"two\",\"kind\":\"box\",\"x\":40,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\"}]}]}")?
+    let split = edit_film(base, tlt_req_command("{\"kind\":\"split\",\"at\":30}")?)?
+    let pieces = tl_film_scenes(split)?
+    let left = tl_scene_id(pieces[0])?
+    let right = tl_scene_id(pieces[1])?
+    // Each scene allocates caption-1 independently for the remainder touching the cut.
+    let cut_left = tlt_req_command("{\"kind\":\"removeLayer\",\"sceneId\":\"${left}\",\"layerId\":\"one\",\"range\":{\"from\":0,\"until\":10}}")?
+    let cut_right = tlt_req_command("{\"kind\":\"removeLayer\",\"sceneId\":\"${right}\",\"layerId\":\"two\",\"range\":{\"from\":50,\"until\":60}}")?
+    let sliced = edit_film(edit_film(split, cut_left)?, cut_right)?
+    let move_left = tlt_req_command("{\"kind\":\"move\",\"sceneId\":\"${left}\",\"layerId\":\"caption-1\",\"range\":{\"from\":10,\"until\":50},\"dx\":5,\"dy\":0}")?
+    let move_right = tlt_req_command("{\"kind\":\"move\",\"sceneId\":\"${right}\",\"layerId\":\"caption-1\",\"range\":{\"from\":10,\"until\":50},\"dx\":7,\"dy\":0}")?
+    let moved = tl_film_scenes(edit_film(edit_film(sliced, move_left)?, move_right)?)?
+    assert tl_dom_req_i64(tl_scene_layers(moved[0])[0], "x")? == 15
+    assert tl_dom_req_i64(tl_scene_layers(moved[1])[1], "x")? == 47
+}
+
+test "edit_film inserts, edits and removes captions with linked pieces across a cut" {
+    let cap = "{\"id\":\"cap\",\"kind\":\"text\",\"x\":10,\"y\":20,\"size\":24,\"text\":\"hi\",\"color\":\"#ffffff\"}"
+    let cmd = tlt_req_command("{\"kind\":\"caption\",\"range\":{\"from\":250,\"until\":350},\"caption\":${cap}}")?
+    let out = edit_film(tlt_film()?, cmd)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let l1 = tl_scene_layers(scenes[0])
+    assert l1.len() == 2
+    let c1 = l1[1]
+    assert tl_dom_req_u64(c1, "from")? == 250
+    assert tl_dom_req_u64(c1, "until")? == 300
+    assert tl_dom_opt_bool(c1, "linked") ?? false
+    let l2 = tl_scene_layers(scenes[1])
+    assert l2.len() == 1
+    let c2 = l2[0]
+    assert tl_dom_req_u64(c2, "from")? == 0
+    assert tl_dom_req_u64(c2, "until")? == 50
+    assert tl_dom_opt_bool(c2, "linked") ?? false
+    // edit the linked caption across the cut
+    let ecmd = tlt_req_command("{\"kind\":\"text\",\"range\":{\"from\":250,\"until\":350},\"sceneId\":\"first\",\"layerId\":\"cap\",\"text\":\"bye\"}")?
+    let edited = edit_film(out, ecmd)?
+    let escenes = tl_list_items(tl_dom_get_req(edited, "scenes")?)
+    let e1layers = tl_scene_layers(escenes[0])
+    let e2layers = tl_scene_layers(escenes[1])
+    let .Some(ei) = tl_find_layer_index(escenes[0], "cap") else {
+        assert false
+        return
+    }
+    let ec1 = e1layers[ei]
+    let ec2 = e2layers[0]
+    assert tl_dom_req_str(ec1, "text")? == "bye"
+    assert tl_dom_req_str(ec2, "text")? == "bye"
+    assert tl_dom_opt_bool(ec1, "linked") ?? false
+    assert tl_dom_opt_bool(ec2, "linked") ?? false
+    // remove both linked caption pieces
+    let rcmd2 = tlt_req_command("{\"kind\":\"removeLayer\",\"range\":{\"from\":250,\"until\":350},\"sceneId\":\"first\",\"layerId\":\"cap\"}")?
+    let removed = edit_film(edited, rcmd2)?
+    let rscenes2 = tl_list_items(tl_dom_get_req(removed, "scenes")?)
+    assert tl_scene_layers(rscenes2[0]).len() == 1
+    assert tl_scene_layers(rscenes2[1]).is_empty()
+    // text command on a non-text layer is rejected
+    let tcmd = tlt_req_command("{\"kind\":\"text\",\"range\":{\"from\":0,\"until\":10},\"sceneId\":\"first\",\"layerId\":\"square\",\"text\":\"no\"}")?
+    let tbad = tlt_fails(tlt_film()?, tcmd)
+    assert tbad
+}
+
+test "edit_film patch accepts in-range scene edits and rejects out-of-scope changes" {
+    let base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50}]}]}")?
+    let good_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":25,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50}]}"
+    let good_req = std.json.Value.parse("{\"revision\":\"r\",\"patch\":{\"range\":{\"from\":10,\"until\":50},\"scenes\":[${good_scene}]}}")?
+    let out = edit_film(base, good_req)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let layers = tl_scene_layers(scenes[0])
+    assert tl_dom_req_i64(layers[0], "x")? == 25
+    // same change outside selection -> reject
+    let base2 = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50}]}]}")?
+    let bad_req = std.json.Value.parse("{\"revision\":\"r\",\"patch\":{\"range\":{\"from\":20,\"until\":30},\"scenes\":[${good_scene}]}}")?
+    let bad = tlt_fails(base2, bad_req)
+    assert bad
+    // background change needs whole shot selection
+    let bg_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#000000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50}]}"
+    let base3 = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50}]}]}")?
+    let bg_bad = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":10,\"until\":50},\"scenes\":[${bg_scene}]}}")?
+    let bg_bad_out = tlt_fails(base3, bg_bad)
+    assert bg_bad_out
+    let base4 = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"clip\":{\"id\":\"src\",\"from\":0,\"until\":100},\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50}]}]}")?
+    let clip_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#000000\",\"clip\":{\"id\":\"other\",\"from\":0,\"until\":100},\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50}]}"
+    let clip_bad = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":0,\"until\":100},\"scenes\":[${clip_scene}]}}")?
+    let clip_bad_out = tlt_fails(base4, clip_bad)
+    assert clip_bad_out
+}
+
+test "edit_film supports fade commands and rejects unsupported or ambiguous requests" {
+    let fcmd = tlt_req_command("{\"kind\":\"fadeIn\",\"sceneId\":\"second\",\"frames\":12}")?
+    let out = edit_film(tlt_film()?, fcmd)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    assert tl_dom_req_u64(scenes[1], "fadeIn")? == 12
+    let rcmd = tlt_req_command("{\"kind\":\"fadeOut\",\"range\":{\"from\":310,\"until\":420}}")?
+    let rout = edit_film(tlt_film()?, rcmd)?
+    let rscenes = tl_list_items(tl_dom_get_req(rout, "scenes")?)
+    assert tl_dom_req_u64(rscenes[1], "fadeOut")? == 110
+    let clear = tlt_req_command("{\"kind\":\"fadeIn\",\"sceneId\":\"first\",\"frames\":0}")?
+    let cout = edit_film(tlt_film()?, clear)?
+    let cscenes = tl_list_items(tl_dom_get_req(cout, "scenes")?)
+    assert tl_dom_opt_u64(cscenes[0], "fadeIn") is .None
+    assert tl_dom_req_u64(cscenes[0], "fadeOut")? == 30
+    let clear2 = tlt_req_command("{\"kind\":\"fadeOut\",\"sceneId\":\"first\",\"frames\":0}")?
+    let cout2 = edit_film(tlt_film()?, clear2)?
+    let c2scenes = tl_list_items(tl_dom_get_req(cout2, "scenes")?)
+    assert tl_dom_opt_u64(c2scenes[0], "fadeOut") is .None
+    assert tl_dom_req_u64(c2scenes[0], "fadeIn")? == 30
+    // shrinking an existing fade with a range that misses its old footprint is rejected
+    let shrink_in = tlt_req_command("{\"kind\":\"fadeIn\",\"range\":{\"from\":0,\"until\":10}}")?
+    assert tlt_fails(tlt_film()?, shrink_in)
+    let shrink_out = tlt_req_command("{\"kind\":\"fadeOut\",\"range\":{\"from\":290,\"until\":300}}")?
+    assert tlt_fails(tlt_film()?, shrink_out)
+    let grow = tlt_req_command("{\"kind\":\"fadeIn\",\"range\":{\"from\":0,\"until\":40}}")?
+    let gout = edit_film(tlt_film()?, grow)?
+    let gscenes = tl_list_items(tl_dom_get_req(gout, "scenes")?)
+    assert tl_dom_req_u64(gscenes[0], "fadeIn")? == 40
+    let unsupported = tlt_req_command("{\"kind\":\"rotate\",\"range\":{\"from\":0,\"until\":10}}")?
+    let ubad = tlt_fails(tlt_film()?, unsupported)
+    assert ubad
+    let neither = std.json.Value.parse("{\"revision\":\"r\"}")?
+    let nbad = tlt_fails(tlt_film()?, neither)
+    assert nbad
+    let both = std.json.Value.parse("{\"command\":{\"kind\":\"split\",\"at\":5},\"patch\":{\"range\":{\"from\":0,\"until\":10},\"scenes\":[]}}")?
+    let bbad = tlt_fails(tlt_film()?, both)
+    assert bbad
+}
+
+test "edit_film splits a retimed clip at fractional source boundaries" {
+    let base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"one.mp4\",\"offset\":3},\"layers\":[]}]}")?
+    let speed_req = tlt_req_command("{\"kind\":\"speed\",\"range\":{\"from\":0,\"until\":30},\"rate\":0.5}")?
+    let retimed = edit_film(base, speed_req)?
+    assert tlt_frames_of(retimed)?[0] == 60
+    let split_req = tlt_req_command("{\"kind\":\"split\",\"at\":1}")?
+    let out = edit_film(retimed, split_req)?
+    let frames = tlt_frames_of(out)?
+    assert frames.len() == 2
+    assert frames[0] == 1
+    assert frames[1] == 59
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    assert tl_scene_id(scenes[0])? == "a"
+    assert tl_scene_id(scenes[1])? == "a-2"
+    let lclip = tl_dom_get_req(scenes[0], "clip")?
+    let rclip = tl_dom_get_req(scenes[1], "clip")?
+    assert tl_dom_req_f64(lclip, "from")? == 0.0
+    assert tl_dom_req_f64(lclip, "until")? == 0.5
+    assert tl_dom_req_f64(rclip, "from")? == 0.5
+    assert tl_dom_req_f64(rclip, "until")? == 30.0
+    let lv = tl_dom_get_req(scenes[0], "video")?
+    let rv = tl_dom_get_req(scenes[1], "video")?
+    assert tl_dom_req_u64(lv, "offset")? == 3
+    assert tl_dom_req_u64(rv, "offset")? == 3
+    let phase = tl_dom_opt_f64(rv, "phase") ?? 0.0
+    assert phase > 0.499 && phase < 0.501
+    let speed_l = tl_dom_opt_f64(lv, "speed") ?? 1.0
+    let speed_r = tl_dom_opt_f64(rv, "speed") ?? 1.0
+    assert speed_l > 0.499 && speed_l < 0.501
+    assert speed_r > 0.499 && speed_r < 0.501
+}
+
+test "edit_film rejects malformed baseline films before arithmetic" {
+    let broken = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"fadeOut\":9223372036854775807,\"layers\":[]}]}")?
+    assert tlt_fails(broken, tlt_req_command("{\"kind\":\"split\",\"at\":1}")?)
+    let good = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[]}]}")?
+    let huge_range = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":0,\"until\":18446744073709551615},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[]}]}}")?
+    assert tlt_fails(good, huge_range)
+}
+
+test "edit_film patch preserves layer identity and hidden layers outside the selection" {
+    let base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"ghost\",\"kind\":\"text\",\"x\":20,\"y\":20,\"size\":16,\"text\":\"hi\",\"color\":\"#ffffff\",\"from\":70,\"until\":90},{\"id\":\"cover\",\"kind\":\"text\",\"x\":30,\"y\":30,\"size\":16,\"text\":\"yo\",\"color\":\"#ffffff\",\"from\":40,\"until\":80}]}]}")?
+    let ok_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":22,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"ghost\",\"kind\":\"text\",\"x\":20,\"y\":20,\"size\":16,\"text\":\"hi\",\"color\":\"#ffffff\",\"from\":70,\"until\":90},{\"id\":\"cover\",\"kind\":\"text\",\"x\":30,\"y\":30,\"size\":16,\"text\":\"yo\",\"color\":\"#ffffff\",\"from\":40,\"until\":80}]}"
+    let ok_req = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":10,\"until\":50},\"scenes\":[${ok_scene}]}}")?
+    let out = edit_film(base, ok_req)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let layers = tl_scene_layers(scenes[0])
+    assert layers.len() == 3
+    assert tl_dom_req_i64(layers[0], "x")? == 22
+    let rename_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":22,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"ghost2\",\"kind\":\"text\",\"x\":20,\"y\":20,\"size\":16,\"text\":\"hi\",\"color\":\"#ffffff\",\"from\":70,\"until\":90},{\"id\":\"cover\",\"kind\":\"text\",\"x\":30,\"y\":30,\"size\":16,\"text\":\"yo\",\"color\":\"#ffffff\",\"from\":40,\"until\":80}]}"
+    let rename_req = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":10,\"until\":50},\"scenes\":[${rename_scene}]}}")?
+    assert tlt_fails(std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"ghost\",\"kind\":\"text\",\"x\":20,\"y\":20,\"size\":16,\"text\":\"hi\",\"color\":\"#ffffff\",\"from\":70,\"until\":90},{\"id\":\"cover\",\"kind\":\"text\",\"x\":30,\"y\":30,\"size\":16,\"text\":\"yo\",\"color\":\"#ffffff\",\"from\":40,\"until\":80}]}]}")?, rename_req)
+    let delete_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":22,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"cover\",\"kind\":\"text\",\"x\":30,\"y\":30,\"size\":16,\"text\":\"yo\",\"color\":\"#ffffff\",\"from\":40,\"until\":80}]}"
+    let delete_req = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":10,\"until\":50},\"scenes\":[${delete_scene}]}}")?
+    assert tlt_fails(std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"ghost\",\"kind\":\"text\",\"x\":20,\"y\":20,\"size\":16,\"text\":\"hi\",\"color\":\"#ffffff\",\"from\":70,\"until\":90},{\"id\":\"cover\",\"kind\":\"text\",\"x\":30,\"y\":30,\"size\":16,\"text\":\"yo\",\"color\":\"#ffffff\",\"from\":40,\"until\":80}]}]}")?, delete_req)
+    let cover_rename_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":22,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"ghost\",\"kind\":\"text\",\"x\":20,\"y\":20,\"size\":16,\"text\":\"hi\",\"color\":\"#ffffff\",\"from\":70,\"until\":90},{\"id\":\"cover2\",\"kind\":\"text\",\"x\":30,\"y\":30,\"size\":16,\"text\":\"yo\",\"color\":\"#ffffff\",\"from\":40,\"until\":80}]}"
+    let cover_rename_req = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":10,\"until\":50},\"scenes\":[${cover_rename_scene}]}}")?
+    assert tlt_fails(std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"ghost\",\"kind\":\"text\",\"x\":20,\"y\":20,\"size\":16,\"text\":\"hi\",\"color\":\"#ffffff\",\"from\":70,\"until\":90},{\"id\":\"cover\",\"kind\":\"text\",\"x\":30,\"y\":30,\"size\":16,\"text\":\"yo\",\"color\":\"#ffffff\",\"from\":40,\"until\":80}]}]}")?, cover_rename_req)
+}
+
+test "edit_film rejects caption objects of the wrong layer kind" {
+    let cap = "{\"id\":\"cap\",\"kind\":\"box\",\"x\":10,\"y\":20,\"width\":24,\"height\":24,\"text\":\"hi\",\"size\":24,\"color\":\"#ffffff\"}"
+    let cmd = tlt_req_command("{\"kind\":\"caption\",\"range\":{\"from\":0,\"until\":10},\"caption\":${cap}}")?
+    assert tlt_fails(tlt_film()?, cmd)
+}
+
+test "edit_film fade ranges must align to the target scene edge and match counts" {
+    let bad_scene = tlt_req_command("{\"kind\":\"fadeIn\",\"sceneId\":\"first\",\"range\":{\"from\":300,\"until\":310}}")?
+    assert tlt_fails(tlt_film()?, bad_scene)
+    let bad_cross = tlt_req_command("{\"kind\":\"fadeIn\",\"range\":{\"from\":290,\"until\":310}}")?
+    assert tlt_fails(tlt_film()?, bad_cross)
+    let bad_edge = tlt_req_command("{\"kind\":\"fadeOut\",\"range\":{\"from\":300,\"until\":410}}")?
+    assert tlt_fails(tlt_film()?, bad_edge)
+    let bad_count = tlt_req_command("{\"kind\":\"fadeIn\",\"range\":{\"from\":300,\"until\":315},\"frames\":14}")?
+    assert tlt_fails(tlt_film()?, bad_count)
+    let good = tlt_req_command("{\"kind\":\"fadeIn\",\"range\":{\"from\":300,\"until\":315}}")?
+    let out = edit_film(tlt_film()?, good)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    assert tl_dom_req_u64(scenes[1], "fadeIn")? == 15
+}
+
+test "edit_film edits stay isolated to the target layer and scene" {
+    let base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#101010\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\"},{\"id\":\"title\",\"kind\":\"text\",\"x\":40,\"y\":20,\"size\":16,\"text\":\"keep\",\"color\":\"#ffffff\"}]},{\"id\":\"b\",\"frames\":30,\"background\":\"#202020\",\"layers\":[{\"id\":\"other\",\"kind\":\"box\",\"x\":5,\"y\":5,\"width\":6,\"height\":6,\"color\":\"#000000\"}]}]}")?
+    let original = base.clone()
+    let mv = tlt_req_command("{\"kind\":\"move\",\"range\":{\"from\":10,\"until\":20},\"sceneId\":\"a\",\"layerId\":\"box\",\"dx\":5,\"dy\":4}")?
+    let out = edit_film(base, mv)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    let layers = tl_scene_layers(scenes[0])
+    let title = layers[layers.len() - 1]
+    assert tl_dom_req_str(title, "text")? == "keep"
+    assert tl_dom_req_i64(title, "x")? == 40
+    let orig_scenes = tl_list_items(tl_dom_get_req(original, "scenes")?)
+    let orig_layers = tl_scene_layers(orig_scenes[0])
+    assert tl_canon(tl_clone(title)) == tl_canon(tl_clone(orig_layers[1]))
+    assert tl_canon(tl_clone(scenes[1])) == tl_canon(tl_clone(orig_scenes[1]))
+    let cap = "{\"id\":\"cap\",\"kind\":\"text\",\"x\":10,\"y\":20,\"size\":16,\"text\":\"hi\",\"color\":\"#ffffff\"}"
+    let cap_req = tlt_req_command("{\"kind\":\"caption\",\"range\":{\"from\":0,\"until\":10},\"caption\":${cap}}")?
+    let orig2 = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#101010\",\"layers\":[]},{\"id\":\"b\",\"frames\":30,\"background\":\"#202020\",\"layers\":[]}]}")?
+    let cap_out = edit_film(orig2, cap_req)?
+    let cap_scenes = tl_list_items(tl_dom_get_req(cap_out, "scenes")?)
+    let orig_cap_scenes = tl_list_items(tl_dom_get_req(orig2, "scenes")?)
+    assert tl_canon(tl_clone(cap_scenes[1])) == tl_canon(tl_clone(orig_cap_scenes[1]))
+}
+
+test "edit_film rejects malformed replacements on a valid range" {
+    let bad_escape = tlt_req_command("{\"kind\":\"replace\",\"range\":{\"from\":0,\"until\":10},\"src\":\"../escape.mp4\"}")?
+    assert tlt_fails(tlt_film()?, bad_escape)
+    let bad_ext = tlt_req_command("{\"kind\":\"replace\",\"range\":{\"from\":0,\"until\":10},\"src\":\"notes.txt\"}")?
+    assert tlt_fails(tlt_film()?, bad_ext)
+    let bad_keep = tlt_req_command("{\"kind\":\"replace\",\"range\":{\"from\":0,\"until\":10},\"src\":\"new.mp4\",\"keepAudio\":\"yes\"}")?
+    assert tlt_fails(tlt_film()?, bad_keep)
+}
+
+test "edit_film patch guards hidden visibility changes and ID swaps outside the selection" {
+    let hidden_base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"veil\",\"kind\":\"box\",\"x\":30,\"y\":30,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"opacity\":0,\"from\":10,\"until\":50}]}]}")?
+    let extend_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":22,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"veil\",\"kind\":\"box\",\"x\":30,\"y\":30,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"opacity\":0,\"from\":10,\"until\":80}]}"
+    let extend_req = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":10,\"until\":50},\"scenes\":[${extend_scene}]}}")?
+    assert tlt_fails(hidden_base, extend_req)
+    let reuse_base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50}]}]}")?
+    let reuse_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":22,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":10,\"until\":50},{\"id\":\"new-hidden\",\"originId\":\"box\",\"kind\":\"box\",\"x\":30,\"y\":30,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"opacity\":0,\"from\":60,\"until\":80}]}"
+    let reuse_req = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":10,\"until\":50},\"scenes\":[${reuse_scene}]}}")?
+    assert tlt_fails(reuse_base, reuse_req)
+    let swap_base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"left\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":0,\"until\":100},{\"id\":\"right\",\"kind\":\"box\",\"x\":30,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":0,\"until\":100}]}]}")?
+    let swap_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"right\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":0,\"until\":100},{\"id\":\"left\",\"kind\":\"box\",\"x\":30,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":0,\"until\":100}]}"
+    let swap_req = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":10,\"until\":20},\"scenes\":[${swap_scene}]}}")?
+    assert tlt_fails(swap_base, swap_req)
+}
+
+test "edit_film patch allows anchored layer slices with preserved effective identity" {
+    let base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":0,\"until\":100}]}]}")?
+    let sliced_scene = "{\"id\":\"a\",\"frames\":100,\"background\":\"#100000\",\"layers\":[{\"id\":\"caption-1\",\"originId\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":0,\"until\":40},{\"id\":\"box\",\"kind\":\"box\",\"x\":20,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":40,\"until\":60},{\"id\":\"caption-2\",\"originId\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"color\":\"#ffffff\",\"from\":60,\"until\":100}]}"
+    let req = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":40,\"until\":60},\"scenes\":[${sliced_scene}]}}")?
+    let out = edit_film(base, req)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    assert tl_scene_layers(scenes[0]).len() == 3
+}
+
+test "edit_film fade guard uses remaining scene-clamped footprint after split" {
+    let split_req = tlt_req_command("{\"kind\":\"split\",\"at\":9}")?
+    let split_film = edit_film(tlt_film()?, split_req)?
+    let split_scenes = tl_list_items(tl_dom_get_req(split_film, "scenes")?)
+    assert tl_dom_req_u64(split_scenes[1], "fadeIn")? == 30
+    assert tl_dom_req_u64(split_scenes[1], "fadeInOffset")? == 9
+    let retarget_in = tlt_req_command("{\"kind\":\"fadeIn\",\"range\":{\"from\":9,\"until\":30}}")?
+    let out = edit_film(split_film, retarget_in)?
+    let scenes = tl_list_items(tl_dom_get_req(out, "scenes")?)
+    assert tl_dom_req_u64(scenes[1], "fadeIn")? == 21
+    assert tl_dom_opt_u64(scenes[1], "fadeInOffset") is .None
+    let too_short = tlt_req_command("{\"kind\":\"fadeIn\",\"range\":{\"from\":9,\"until\":20}}")?
+    assert tlt_fails(split_film, too_short)
+    // Symmetric fade-out after cutting before the old fade window.
+    let split_out_req = tlt_req_command("{\"kind\":\"split\",\"at\":291}")?
+    let split_out_film = edit_film(tlt_film()?, split_out_req)?
+    let out_scenes = tl_list_items(tl_dom_get_req(split_out_film, "scenes")?)
+    assert tl_dom_req_u64(out_scenes[0], "fadeOut")? == 30
+    assert tl_dom_req_u64(out_scenes[0], "fadeOutOffset")? == 9
+    let retarget_out = tlt_req_command("{\"kind\":\"fadeOut\",\"range\":{\"from\":270,\"until\":291}}")?
+    let out2 = edit_film(split_out_film, retarget_out)?
+    let scenes2 = tl_list_items(tl_dom_get_req(out2, "scenes")?)
+    assert tl_dom_req_u64(scenes2[0], "fadeOut")? == 21
+    assert tl_dom_opt_u64(scenes2[0], "fadeOutOffset") is .None
+    let out_short = tlt_req_command("{\"kind\":\"fadeOut\",\"range\":{\"from\":280,\"until\":291}}")?
+    assert tlt_fails(split_out_film, out_short)
+}
+
+test "edit_film patch rejects malformed replacement scenes on a valid range" {
+    let base = std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[]}]}")?
+    let missing_layers = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":0,\"until\":30},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\"}]}}")?
+    assert tlt_fails(base, missing_layers)
+    let bad_layer = std.json.Value.parse("{\"patch\":{\"range\":{\"from\":0,\"until\":30},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[{\"id\":\"box\",\"kind\":\"box\",\"x\":10,\"y\":10,\"width\":10,\"height\":10}]}]}}")?
+    assert tlt_fails(std.json.Value.parse("{\"version\":1,\"output\":\"o.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[]}]}")?, bad_layer)
+}

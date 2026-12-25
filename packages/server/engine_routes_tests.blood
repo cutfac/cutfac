@@ -1,0 +1,464 @@
+namespace cutfac.server
+
+// Behavior tests at the real route_engine/render_tick boundary with MemFs + fixed clock.
+// Synthetic workspaces only; no network, real providers, settings or user files.
+
+priv fn er_setup() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Engine Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn er_route(
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    route_engine(ws, method, path, query, body)
+}
+
+priv fn er_status(ws: cutfac.core.Workspace, method: str, path: str, query: str, body: str) -> u16 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    match er_route(ws, method, path, query, body) {
+        .Some(reply) => reply.status
+        .None => 0
+    }
+}
+
+priv fn er_reply(ws: cutfac.core.Workspace, method: str, path: str, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    match er_route(ws, method, path, query, body) {
+        .Some(reply) => reply
+        .None => HttpReply { status: 0, content_type: "", body: "" }
+    }
+}
+
+priv fn er_json_field(raw: str, key: str) -> str {
+    let .Some(cur) = eng_json_object(raw) else { return "" }
+    let s = eng_get_str(cur, key.clone())
+    if !s.is_empty() { return s }
+    let b = try {
+        let v = cur.field(key)?.as_bool()?
+        if v { "true" } else { "false" }
+    } catch {
+        _ => ""
+    }
+    b
+}
+
+priv fn er_json_has(raw: str, key: str) -> bool {
+    let .Some(cur) = eng_json_object(raw) else { return false }
+    eng_has_field(cur, key)
+}
+
+priv fn er_film(background: str) -> str {
+    "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":24,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":24,\"background\":\"$background\",\"layers\":[],\"video\":{\"src\":\"references/red.mp4\"}}]}"
+}
+
+priv fn er_preview_json(frames_count: u64, poster: str) -> str {
+    let frames = std.bytes.Bytes.with_capacity(64 + frames_count * 34)
+    frames.push_byte(91)
+    let i: u64 = 0
+    while i < frames_count {
+        if i > 0 { frames.push_byte(44) }
+        frames.push_str("\"data:image/jpeg;base64,/9j/2Q==\"")
+        i += 1
+    }
+    frames.push_byte(93)
+    let out = std.bytes.Bytes.with_capacity(128 + frames.len() + poster.len())
+    out.push_str("{\"width\":1,\"height\":1,\"duration\":1.0,\"poster\":")
+    out.push_str(std.json.encode(poster))
+    out.push_str(",\"frames\":")
+    out.push_str(frames.to_str() ?? "[]")
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+test "unhandled routes and old Blood projection payloads decline with None" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = er_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Clip", "", "", "")?
+
+        assert er_route(ws, "GET", "/api/unknown", "", "").is_none()
+        assert er_route(ws, "GET", "/api/item/render", "id=$id", "").is_none()
+        assert er_route(ws, "POST", "/api/item/composition", "", "{\"id\":\"$id\",\"composition\":{\"fps\":30,\"width\":1080,\"height\":1920,\"scenes\":[]},\"expectedRevision\":null}").is_none()
+        assert er_route(ws, "POST", "/api/item/composition", "id=$id", "{\"id\":\"$id\",\"composition\":{\"fps\":30,\"width\":1080,\"height\":1920,\"scenes\":[]},\"expectedRevision\":null}").is_none()
+        assert er_route(ws, "POST", "/api/item/planning", "", "{\"id\":\"$id\",\"planning\":{\"rev\":1,\"cuts\":[],\"canvas\":[]}}").is_none()
+        assert er_route(ws, "POST", "/api/item/adopt/preview", "", "{\"id\":\"$id\"}").is_none()
+    }
+}
+
+test "composition GET is unwrapped live data, supports historical revisions, and POST validates arguments" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = er_setup()?
+        let (id, doc) = cutfac.core.create_item(ws, "Film", "", "", "")?
+        let owner = doc.created.clone()
+
+        let .Some(empty) = er_route(ws, "GET", "/api/item/composition", "id=$id", "") else {
+            assert false
+            return
+        }
+        assert empty.status == 200
+        assert empty.body == "null"
+
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/red.mp4", "red")?
+        let film = er_film("#101010")
+        let _ = cutfac.core.compose_json(ws, id.clone(), "{\"film\":$film}")?
+
+        let .Some(live) = er_route(ws, "GET", "/api/item/composition", "id=$id", "") else {
+            assert false
+            return
+        }
+        assert live.status == 200
+        assert !er_json_has(live.body, "composition")
+        assert er_json_has(live.body, "film")
+        let rev = er_json_field(live.body, "revision")
+        assert rev.len() == 64
+
+        // Missing revision, missing film, and wrong source are refused with 400.
+        let film2 = er_film("#202020")
+        assert er_status(ws, "POST", "/api/item/composition", "id=$id", "{\"film\":$film2}") == 400
+        assert er_status(ws, "POST", "/api/item/composition", "id=$id", "{\"revision\":\"$rev\"}") == 400
+        assert er_status(ws, "POST", "/api/item/composition", "id=$id", "{\"revision\":\"$rev\",\"film\":$film2,\"source\":\"\"}") == 400
+        assert er_status(ws, "POST", "/api/item/composition", "id=$id", "{\"revision\":\"$rev\",\"film\":$film2,\"source\":5}") == 400
+        let busy_source = er_reply(ws, "POST", "/api/item/composition", "id=$id", "{\"revision\":\"$rev\",\"film\":$film2,\"source\":\"raw.mp4\"}")
+        assert busy_source.status == 409
+        assert busy_source.body.contains("This item already has an editable film.")
+
+        // A fresh item without that media cannot open a source film.
+        let (fresh_id, fresh_doc) = cutfac.core.create_item(ws, "Fresh Source", "", "", "")?
+        let fresh_owner = fresh_doc.created.clone()
+        let no_media = er_reply(ws, "POST", "/api/item/composition", "id=$fresh_id", "{\"revision\":\"$rev\",\"film\":$film2,\"source\":\"missing.mp4\"}")
+        assert no_media.status == 404
+        assert !ws.exists("items/$fresh_id/composition.json")?
+        assert er_status(ws, "POST", "/api/item/composition/command", "id=$fresh_id", "{\"revision\":\"$rev\",\"command\":{\"kind\":\"split\",\"at\":12},\"source\":\"missing.mp4\"}") == 404
+        assert er_status(ws, "POST", "/api/item/composition/command", "id=$fresh_id", "{\"revision\":\"$rev\",\"command\":{\"kind\":\"split\",\"at\":12},\"source\":5}") == 400
+        let _ = fresh_owner
+
+        // A stale revision answers 409 with the film token.
+        let stale = er_reply(ws, "POST", "/api/item/composition", "id=$id", "{\"revision\":\"wrong\",\"film\":$film2}")
+        assert stale.status == 409
+        assert stale.body.contains("\"part\":\"film\"")
+        assert stale.body.contains("\"current\":\"$rev\"")
+
+        // Owner mismatch refuses before writing.
+        let wrong_owner = er_reply(ws, "POST", "/api/item/composition", "id=$id", "{\"revision\":\"$rev\",\"film\":$film2,\"ifMatch\":{\"owner\":\"old-owner\"}}")
+        assert wrong_owner.status == 409
+        assert wrong_owner.body.contains("\"part\":\"owner\"")
+        assert wrong_owner.body.contains("\"current\":\"$owner\"")
+
+        let post = er_reply(ws, "POST", "/api/item/composition", "id=$id", "{\"revision\":\"$rev\",\"film\":$film2,\"ifMatch\":{\"owner\":\"$owner\"}}")
+        assert post.status == 200
+        assert !er_json_has(post.body, "composition")
+        let rev2 = er_json_field(post.body, "revision")
+        assert rev2 != rev
+        assert post.body.contains("#202020")
+
+        // Historical revision reads the saved film without the envelope.
+        let old = er_reply(ws, "GET", "/api/item/composition", "id=$id&revision=$rev", "")
+        assert old.status == 200
+        assert er_json_field(old.body, "revision") == rev
+        assert old.body.contains("#101010")
+        assert er_json_field(old.body, "published") == "false"
+        assert er_status(ws, "GET", "/api/item/composition", "id=$id&revision=abc", "") == 400
+        assert er_status(ws, "GET", "/api/item/composition", "id=$id&revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "") == 404
+
+        // Command route preserves the film path distinction and revision/owner guards.
+        assert er_status(ws, "POST", "/api/item/composition/command", "id=$id", "{\"revision\":\"$rev2\"}") == 400
+        assert er_status(ws, "POST", "/api/item/composition/command", "id=$id", "{\"command\":{\"kind\":\"split\",\"at\":12}}") == 400
+        let cmd_stale = er_reply(ws, "POST", "/api/item/composition/command", "id=$id", "{\"revision\":\"wrong\",\"command\":{\"kind\":\"split\",\"at\":12}}")
+        assert cmd_stale.status == 409
+        assert cmd_stale.body.contains("\"part\":\"film\"")
+        let cmd_owner = er_reply(ws, "POST", "/api/item/composition/command", "id=$id", "{\"revision\":\"$rev2\",\"command\":{\"kind\":\"split\",\"at\":12},\"ifMatch\":{\"owner\":\"other\"}}")
+        assert cmd_owner.status == 409
+        assert cmd_owner.body.contains("\"part\":\"owner\"")
+        let cmd = er_reply(ws, "POST", "/api/item/composition/command", "id=$id", "{\"revision\":\"$rev2\",\"command\":{\"kind\":\"split\",\"at\":12},\"ifMatch\":{\"owner\":\"$owner\"}}")
+        assert cmd.status == 200
+        assert !er_json_has(cmd.body, "composition")
+        let rev3 = er_json_field(cmd.body, "revision")
+        assert rev3 != rev2
+
+        assert er_status(ws, "GET", "/api/item/composition", "", "") == 400
+        assert er_status(ws, "GET", "/api/item/composition", "id=missing", "") == 404
+    }
+}
+
+test "planning reads core envelope, declines legacy, and enforces original owner and planning tokens" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = er_setup()?
+        let (id, doc) = cutfac.core.create_item(ws, "Plan", "", "", "")?
+        let owner = doc.created.clone()
+
+        let .Some(read) = er_route(ws, "GET", "/api/item/planning", "id=$id", "") else {
+            assert false
+            return
+        }
+        assert read.status == 200
+        assert read.body.contains("\"planning\"")
+        let token = er_json_field(read.body, "revision")
+        assert !token.is_empty()
+
+        assert er_route(ws, "POST", "/api/item/planning", "id=$id", "{\"id\":\"$id\",\"planning\":{\"rev\":1,\"cuts\":[],\"canvas\":[]}}").is_none()
+        let change = "{\"kind\":\"discard\",\"base\":\"v1\",\"expected\":null}"
+        assert er_status(ws, "POST", "/api/item/planning", "", "{\"change\":$change,\"ifMatch\":{\"owner\":\"$owner\"}}") == 400
+        assert er_status(ws, "POST", "/api/item/planning", "id=$id", "{\"change\":$change,\"ifMatch\":{}}") == 400
+        let wrong_owner = er_reply(ws, "POST", "/api/item/planning", "id=$id", "{\"change\":$change,\"ifMatch\":{\"owner\":\"wrong\"}}")
+        assert wrong_owner.status == 409
+        assert wrong_owner.body.contains("\"part\":\"owner\"")
+        assert wrong_owner.body.contains("\"current\":\"$owner\"")
+        let wrong_plan = er_reply(ws, "POST", "/api/item/planning", "id=$id", "{\"change\":$change,\"ifMatch\":{\"owner\":\"$owner\",\"planning\":\"wrong\"}}")
+        assert wrong_plan.status == 409
+        assert wrong_plan.body.contains("\"part\":\"planning\"")
+        assert wrong_plan.body.contains("\"current\":\"$token\"")
+
+        assert er_status(ws, "GET", "/api/item/planning", "", "") == 400
+        assert er_status(ws, "GET", "/api/item/planning", "id=missing", "") == 404
+    }
+}
+
+test "render_tick verifies item identity and owner liveness, and stop propagates marker failures" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = er_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Render Clip", "", "", "")?
+        let state_rel = ".cutfac/renders/${cutfac.core.file_key(id)}.json"
+
+        let (next0, wire0, done0) = render_tick(ws, "/api/item/render", "id=$id", "")
+        assert next0 == "null"
+        assert wire0 == "event: render\ndata: null\n\n"
+        assert !done0
+
+        let (next1, wire1, done1) = render_tick(ws, "/api/item/render", "id=$id", "null")
+        assert next1 == "null"
+        assert wire1.is_empty()
+        assert !done1
+
+        ws.mkdir(".cutfac/renders")?
+        let running = "{\"item\":\"$id\",\"jobId\":\"job-1\",\"command\":\"ffmpeg\",\"cwd\":\"\",\"status\":\"running\",\"progress\":{\"stage\":\"frames\",\"done\":12,\"total\":60},\"startedAt\":1,\"log\":[\"Rendered 12/60\"]}"
+        ws.write_text(state_rel, running)?
+
+        let (next2, wire2, done2) = render_tick(ws, "/api/item/render", "id=$id", "null")
+        assert next2.contains("\"status\":\"running\"")
+        assert wire2 == "event: render\ndata: $next2\n\n"
+        assert !done2
+        let (_, wire3, _) = render_tick(ws, "/api/item/render", "id=$id", next2.clone())
+        assert wire3.is_empty()
+
+        // State naming another item is not this item's render.
+        ws.write_text(state_rel, "{\"item\":\"other\",\"status\":\"running\"}")?
+        let (other_next, other_wire, _) = render_tick(ws, "/api/item/render", "id=$id", next2.clone())
+        assert other_next == "null"
+        assert other_wire == "event: render\ndata: null\n\n"
+
+        // A running state whose owner process is gone reads as stopped and drops its preview.
+        ws.write_text(state_rel.clone(), "{\"item\":\"$id\",\"jobId\":\"job-dead\",\"status\":\"running\",\"owner\":99999999,\"preview\":{\"file\":\"x.jpg\"},\"startedAt\":1}")?
+        let (dead_next, _, _) = render_tick(ws, "/api/item/render", "id=$id", "null")
+        assert dead_next.contains("\"status\":\"stopped\"")
+        assert dead_next.contains("\"endedAt\"")
+        assert !dead_next.contains("\"preview\"")
+
+        // Stop ignores a dead running state and writes no marker.
+        let dead_stop = er_reply(ws, "POST", "/api/item/render/stop", "id=$id", "")
+        assert dead_stop.status == 200
+        assert dead_stop.body.contains("\"status\":\"stopped\"")
+        assert !ws.exists(".cutfac/renders/${cutfac.core.file_key(id)}-job-dead.stop")?
+
+        // A live running state gets the job-specific stop marker.
+        ws.write_text(state_rel, running)?
+        let stop = er_reply(ws, "POST", "/api/item/render/stop", "id=$id", "")
+        assert stop.status == 200
+        assert stop.body == next2
+        let marker = ".cutfac/renders/${cutfac.core.file_key(id)}-${cutfac.core.file_key("job-1")}.stop"
+        assert ws.exists(marker.clone())?
+
+        // Legacy state without a job id gets the unsuffixed marker.
+        let (legacy_id, _) = cutfac.core.create_item(ws, "Legacy Render", "", "", "")?
+        let legacy_state = ".cutfac/renders/${cutfac.core.file_key(legacy_id)}.json"
+        ws.write_text(legacy_state, "{\"item\":\"$legacy_id\",\"status\":\"running\",\"startedAt\":1}")?
+        let legacy_stop = er_reply(ws, "POST", "/api/item/render/stop", "id=$legacy_id", "")
+        assert legacy_stop.status == 200
+        assert ws.exists(".cutfac/renders/${cutfac.core.file_key(legacy_id)}.stop")?
+
+        // Finished states are left alone.
+        let (done_id, _) = cutfac.core.create_item(ws, "Done Render", "", "", "")?
+        let done_state = ".cutfac/renders/${cutfac.core.file_key(done_id)}.json"
+        ws.write_text(done_state, "{\"item\":\"$done_id\",\"jobId\":\"job-done\",\"status\":\"done\",\"startedAt\":1}")?
+        let done_stop = er_reply(ws, "POST", "/api/item/render/stop", "id=$done_id", "")
+        assert done_stop.status == 200
+        assert !ws.exists(".cutfac/renders/${cutfac.core.file_key(done_id)}-job-done.stop")?
+
+        // A marker that cannot be written is reported, not swallowed.
+        let (bad_id, _) = cutfac.core.create_item(ws, "Bad Marker", "", "", "")?
+        let bad_state = ".cutfac/renders/${cutfac.core.file_key(bad_id)}.json"
+        ws.write_text(bad_state, "{\"item\":\"$bad_id\",\"jobId\":\"job-bad\",\"status\":\"running\",\"startedAt\":1}")?
+        let bad_marker = ".cutfac/renders/${cutfac.core.file_key(bad_id)}-${cutfac.core.file_key("job-bad")}.stop"
+        ws.mkdir(bad_marker)?
+        let failed_stop = er_reply(ws, "POST", "/api/item/render/stop", "id=$bad_id", "")
+        assert failed_stop.status != 200
+        assert !failed_stop.body.is_empty()
+
+        let (missing_next, _, missing_done) = render_tick(ws, "/api/item/render", "id=missing", "")
+        assert missing_next.is_empty()
+        assert missing_done
+        assert er_status(ws, "POST", "/api/item/render/stop", "", "") == 400
+    }
+}
+
+test "preview rejects arbitrary input and caches only a strict 16-frame JPEG payload" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = er_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Preview", "", "", "")?
+        ws.write_text("items/$id/clip.mp4", "first")?
+        let full = ws.checked_path("items/$id/clip.mp4")?
+        let st = std.sys.Fs.stat(full)?
+        let mtime = st.modified.ns.to_f64() / 1000000.0
+        let size = st.len.to_f64()
+        let jpeg = "data:image/jpeg;base64,/9j/2Q=="
+        let preview = er_preview_json(16, jpeg)
+
+        let body = "{\"id\":\"$id\",\"file\":\"clip.mp4\",\"mtime\":$mtime,\"size\":$size,\"preview\":$preview}"
+        let .Some(saved) = er_route(ws, "POST", "/api/item/preview", "", body) else {
+            assert false
+            return
+        }
+        assert saved.status == 200
+        assert saved.body == "{\"saved\":true}"
+
+        let query = "id=$id&file=clip.mp4&mtime=$mtime&size=$size"
+        let .Some(found) = er_route(ws, "GET", "/api/item/preview", query.clone(), "") else {
+            assert false
+            return
+        }
+        assert found.status == 200
+        assert found.body == preview
+
+        // Invalid shapes, external poster URLs, wrong frame counts, and extra fields are refused.
+        let external = er_preview_json(16, "https://evil.example/poster.jpg")
+        let external_body = "{\"id\":\"$id\",\"file\":\"clip.mp4\",\"mtime\":$mtime,\"size\":$size,\"preview\":$external}"
+        assert er_status(ws, "POST", "/api/item/preview", "", external_body) == 400
+
+        let short = er_preview_json(15, jpeg)
+        let short_body = "{\"id\":\"$id\",\"file\":\"clip.mp4\",\"mtime\":$mtime,\"size\":$size,\"preview\":$short}"
+        assert er_status(ws, "POST", "/api/item/preview", "", short_body) == 400
+
+        let wrong_key = "{\"id\":\"$id\",\"file\":\"clip.mp4\",\"mtime\":$mtime,\"size\":$size,\"preview\":$preview,\"extra\":1}"
+        assert er_status(ws, "POST", "/api/item/preview", "", wrong_key) == 400
+
+        // Cache version must be exact; stale entries read as null.
+        let cache_rel = ".cutfac/previews/${cutfac.core.file_key("items/$id/clip.mp4")}.json"
+        let cache_raw = ws.read_text(cache_rel.clone())?
+        ws.write_text(cache_rel.clone(), std.text.replace(cache_raw, "\"version\":1", "\"version\":2"))?
+        let .Some(stale_version) = er_route(ws, "GET", "/api/item/preview", query.clone(), "") else {
+            assert false
+            return
+        }
+        assert stale_version.status == 200
+        assert stale_version.body == "null"
+
+        // Changing media invalidates the old key.
+        ws.write_text("items/$id/clip.mp4", "second-take")?
+        let .Some(changed) = er_route(ws, "GET", "/api/item/preview", query.clone(), "") else {
+            assert false
+            return
+        }
+        assert changed.status == 200
+        assert changed.body == "null"
+
+        assert er_status(ws, "POST", "/api/item/preview", "", "{\"id\":\"$id\"}") == 400
+        assert er_status(ws, "GET", "/api/item/preview", "id=$id&file=../secret.mp4&mtime=1&size=1", "") == 404
+        assert er_status(ws, "GET", "/api/item/preview", "id=$id&file=clip.mp4", "") == 400
+    }
+}
+
+test "references enforce expect stamps and owner identity and reject replaced files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = er_setup()?
+        let (id, doc) = cutfac.core.create_item(ws, "Refs", "", "", "")?
+        let owner = doc.created.clone()
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/note.txt", "old")?
+        let meta = cutfac.core.list_reference_metadata(ws, id.clone())?
+        assert meta.len() == 1
+        let size = meta[0].size.to_f64()
+        let mtime = meta[0].mtime.to_f64()
+
+        assert er_status(ws, "POST", "/api/item/references/remove", "id=$id", "{\"path\":\"references/note.txt\"}") == 400
+        assert er_status(ws, "POST", "/api/item/references/remove", "id=$id", "{\"path\":\"item.yaml\",\"expect\":{\"size\":0,\"mtime\":0}}") == 400
+
+        let stale_owner = er_reply(ws, "POST", "/api/item/references/remove", "id=$id", "{\"path\":\"references/note.txt\",\"expect\":{\"size\":$size,\"mtime\":$mtime},\"ifMatch\":{\"owner\":\"wrong\"}}")
+        assert stale_owner.status == 409
+        assert stale_owner.body.contains("\"part\":\"owner\"")
+        assert ws.exists("items/$id/references/note.txt")?
+
+        // A file replaced after listing is not deleted.
+        ws.write_text("items/$id/references/note.txt", "new-content")?
+        let replaced = er_reply(ws, "POST", "/api/item/references/remove", "id=$id", "{\"path\":\"references/note.txt\",\"expect\":{\"size\":$size,\"mtime\":$mtime},\"ifMatch\":{\"owner\":\"$owner\"}}")
+        assert replaced.status == 409
+        assert replaced.body.contains("was replaced since it was listed")
+        assert ws.read_text("items/$id/references/note.txt")? == "new-content"
+
+        let meta2 = cutfac.core.list_reference_metadata(ws, id.clone())?
+        let size2 = meta2[0].size.to_f64()
+        let mtime2 = meta2[0].mtime.to_f64()
+        let removed = er_reply(ws, "POST", "/api/item/references/remove", "id=$id", "{\"path\":\"references/note.txt\",\"expect\":{\"size\":$size2,\"mtime\":$mtime2},\"ifMatch\":{\"owner\":\"$owner\"}}")
+        assert removed.status == 200
+        assert !ws.exists("items/$id/references/note.txt")?
+
+        // Link validation refuses empty URLs and stale owners before any download.
+        assert er_status(ws, "POST", "/api/item/references/link", "id=$id", "{\"url\":\"\"}") == 400
+        assert er_status(ws, "POST", "/api/item/references/link", "id=$id", "{\"url\":\"not-a-link\"}") == 400
+        let link_owner = er_reply(ws, "POST", "/api/item/references/link", "id=$id", "{\"url\":\"https://youtu.be/abc\",\"ifMatch\":{\"owner\":\"wrong\"}}")
+        assert link_owner.status == 409
+        assert link_owner.body.contains("\"part\":\"owner\"")
+    }
+}
+
+test "verify shares the MCP report, pointer rejects JSON, and export/download guard arguments and active work" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = er_setup()?
+        let (id, _doc) = cutfac.core.create_item(ws, "Checks", "", "", "")?
+
+        let .Some(pointer) = er_route(ws, "POST", "/api/pointer-frame", "", "{}") else {
+            assert false
+            return
+        }
+        assert pointer.status == 400
+        assert pointer.body == "{\"error\":\"Send one JPEG frame of at most 256 KB\"}"
+
+        assert er_status(ws, "GET", "/api/item/verify", "", "") == 400
+        assert er_status(ws, "GET", "/api/item/verify", "id=missing", "") == 404
+        let verify = er_reply(ws, "GET", "/api/item/verify", "id=$id", "")
+        assert verify.status == 200
+        assert verify.body.contains("\"media\"")
+
+        assert er_status(ws, "GET", "/api/item/frame-rate", "id=$id", "") == 400
+        assert er_status(ws, "GET", "/api/item/frame-rate", "id=missing&file=clip.mp4", "") == 404
+        assert er_status(ws, "GET", "/api/item/frame-rate", "id=$id&file=missing.mp4", "") == 404
+
+        let rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let export = "/api/item/composition/export"
+        let download = "/api/item/composition/download"
+        assert er_status(ws, "POST", export, "id=$id", "{\"revision\":\"$rev\"}") == 400
+        assert er_status(ws, "POST", export, "id=$id", "{\"revision\":\"$rev\",\"focus\":0,\"output\":\"x.mp4\"}") == 400
+        assert er_status(ws, "POST", export, "id=$id", "{\"revision\":\"$rev\",\"focus\":0,\"publish\":true}") == 400
+        assert er_status(ws, "POST", export, "id=$id", "{\"revision\":\"$rev\",\"focus\":0,\"range\":{\"from\":5,\"until\":5}}") == 400
+        assert er_status(ws, "POST", export, "id=$id", "{\"revision\":\"$rev\",\"focus\":0,\"range\":{\"from\":0,\"until\":24,\"x\":1}}") == 400
+        assert er_status(ws, "POST", export, "id=missing", "{\"revision\":\"$rev\",\"focus\":0}") == 404
+
+        assert er_status(ws, "POST", download, "id=$id", "{\"revision\":\"$rev\"}") == 400
+        assert er_status(ws, "POST", download, "id=$id", "{\"revision\":\"$rev\",\"focus\":0,\"range\":{\"from\":0,\"until\":24}}") == 400
+        assert er_status(ws, "POST", download, "id=$id", "{\"revision\":\"$rev\",\"focus\":0,\"output\":\"x.mp4\"}") == 400
+        assert er_status(ws, "POST", download, "id=missing", "{\"revision\":\"$rev\",\"focus\":0}") == 404
+
+        // An active agent run blocks export and download.
+        let run = cutfac.core.queue_run(ws, cutfac.core.RunRequest { item: id.clone(), prompt: "Work", agent: .Claude })?
+        let _ = run
+        let claimed = cutfac.core.claim_run(ws)?
+        assert claimed.is_some()
+        let export_busy = er_reply(ws, "POST", export, "id=$id", "{\"revision\":\"$rev\",\"focus\":0}")
+        assert export_busy.status == 409
+        assert export_busy.body.contains("Wait for the current edit")
+        let download_busy = er_reply(ws, "POST", download, "id=$id", "{\"revision\":\"$rev\",\"focus\":0}")
+        assert download_busy.status == 409
+        assert download_busy.body.contains("Wait for the current edit")
+    }
+}

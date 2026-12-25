@@ -1,0 +1,403 @@
+namespace cutfac.core
+
+// Storyboard frame updates and planning-version lineage for production_json.
+
+priv fn sf_plan_with_shot(plan: std.json.Value, shot_id: str, frame: std.json.Value, visual: str) -> std.json.Value fails { PlanningError } {
+    let shots = sj_plan_shots(plan)
+    let out: Vec<std.json.Value> = []
+    let found = false
+    let i: u64 = 0
+    while i < shots.len() {
+        let shot = shots[i].clone()
+        if sj_str_is(shot, "id", shot_id) {
+            found = true
+            let next = pj_remove(shot, "still")
+            let next2 = pj_set(next, "frame", frame)
+            let next3 = if visual.trim().is_empty() { next2 } else { pj_set(next2, "visual", sj_str_value(visual)) }
+            out.push(next3)
+        } else {
+            out.push(shot)
+        }
+        i += 1
+    }
+    if !found {
+        fail .Conflict { message: "This storyboard has no cut $shot_id." }
+    }
+    pj_set(plan, "shots", pj_list(out))
+}
+
+/// Build a validated style frame from a production_json style-frame request.
+pub fn story_build_frame(info: ProdImageInfo, request: std.json.Value, src: str) -> std.json.Value fails { PlanningError } {
+    let frame_src: Option<std.json.Value> = sj_get(request, "frame")
+    let source_obj = if frame_src is .Some(f) { f } else { request.clone() }
+
+    let width = sj_get_u64(source_obj, "width") ?? sj_get_u64(request, "width") ?? info.width
+    let height = sj_get_u64(source_obj, "height") ?? sj_get_u64(request, "height") ?? info.height
+    let background = sj_get_str(source_obj, "background") ?? sj_get_str(request, "background") ?? "#000000"
+    let background = if background.is_empty() { "#000000" } else { background }
+    let layers: Vec<std.json.Value> = []
+
+    let raw_layers: Option<Vec<std.json.Value>> = .None
+    if sj_get(source_obj, "layers") is .Some(layers_val) {
+        raw_layers = pj_array_items(layers_val)
+    } else if sj_get(request, "layers") is .Some(layers_val) {
+        raw_layers = pj_array_items(layers_val)
+    }
+
+    if raw_layers is .Some(list) {
+        let j: u64 = 0
+        while j < list.len() {
+            let raw = list[j].clone()
+            let id = sj_get_str(raw, "id") ?? "layer-$j"
+            let raw_src = sj_get_str(raw, "src") ?? ""
+            let layer_src = if raw_src.is_empty() || raw_src == src || raw_src == info.painted_src {
+                info.painted_src
+            } else {
+                raw_src
+            }
+            let x = sj_get_f64(raw, "x") ?? (width.to_f64() / 2.0)
+            let y = sj_get_f64(raw, "y") ?? (height.to_f64() / 2.0)
+            let w = sj_get_f64(raw, "width") ?? width.to_f64()
+            let h = sj_get_f64(raw, "height") ?? height.to_f64()
+            let base = pj_set(raw, "kind", sj_str_value("image"))
+            let base = pj_set(base, "id", sj_str_value(id))
+            let base = pj_set(base, "src", sj_str_value(layer_src))
+            let base = pj_set(base, "x", sj_num_value(x))
+            let base = pj_set(base, "y", sj_num_value(y))
+            let base = pj_set(base, "width", sj_num_value(w))
+            let base = pj_set(base, "height", sj_num_value(h))
+            layers.push(base)
+            j += 1
+        }
+    }
+
+    if layers.is_empty() {
+        let id = sj_get_str(request, "layerId") ?? "art"
+        let x = sj_get_f64(request, "x") ?? (width.to_f64() / 2.0)
+        let y = sj_get_f64(request, "y") ?? (height.to_f64() / 2.0)
+        let w = sj_get_f64(request, "layerWidth") ?? sj_get_f64(request, "w") ?? width.to_f64()
+        let h = sj_get_f64(request, "layerHeight") ?? sj_get_f64(request, "h") ?? height.to_f64()
+        let o = std.json.object()
+        o.push("kind", sj_str_value("image"))
+        o.push("id", sj_str_value(id))
+        o.push("src", sj_str_value(info.painted_src))
+        o.push("x", sj_num_value(x))
+        o.push("y", sj_num_value(y))
+        o.push("width", sj_num_value(w))
+        o.push("height", sj_num_value(h))
+        layers.push(o.finish())
+    }
+
+    let o = std.json.object()
+    o.push("width", sj_u64_value(width))
+    o.push("height", sj_u64_value(height))
+    o.push("background", sj_str_value(background))
+    o.push("layers", pj_list(layers))
+    let frame = o.finish()
+    sj_validate_style_frame(frame, "Style frame")?
+    frame
+}
+
+pub fn story_frame_visual(request: std.json.Value) -> str {
+    if sj_get_str(request, "visual") is .Some(v) {
+        return v
+    }
+    if sj_get(request, "frame") is .Some(frame_val) {
+        if sj_get_str(frame_val, "visual") is .Some(v) {
+            return v
+        }
+    }
+    ""
+}
+
+/// A unique board version id derived from the request without wall-clock randomness.
+pub fn story_new_version_id(book: std.json.Value, request: std.json.Value, base: str) -> str {
+    let candidate = sj_get_str(request, "version") ?? sj_get_str(request, "id") ?? ""
+    let feedback = sj_get_str(request, "feedbackId") ?? ""
+    let seed = if !candidate.trim().is_empty() {
+        candidate.trim().clone()
+    } else if !feedback.trim().is_empty() {
+        "${slugify(feedback)}-frame"
+    } else {
+        "${slugify(base)}-frame"
+    }
+    let root = if seed.is_empty() { "frame" } else { seed }
+    let id = root.clone()
+    let n: u64 = 2
+    while sj_find_version(book, id).is_some() {
+        id = "$root-$n"
+        n += 1
+    }
+    id
+}
+
+/// Append a board version to the planning book and write it through planning_json.
+/// Returns (versionId, planningRevision).
+pub fn story_append_version(
+    ws: Workspace,
+    item_id: str,
+    base: str,
+    plan: std.json.Value,
+    request: std.json.Value,
+    original_feedback: str,
+) -> (str, str) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let read_raw = planning_json(ws, item_id, "{}")?
+    let root = sj_parse_object(read_raw, "Planning response")?
+    let book = if sj_get(root, "planning") is .Some(found) { found.clone() } else { root.clone() }
+    let old_revision = sj_get_str(root, "revision") ?? ""
+    sf_revision_guard(request, book, old_revision)?
+    let (version_id, next_book) = sf_next_book(book, base, plan, request, original_feedback)?
+    sf_save_book(ws, item_id, version_id, next_book, old_revision)?
+}
+
+fn sf_next_book(book: std.json.Value, base: str, plan: std.json.Value, request: std.json.Value, original_feedback: str) -> (str, std.json.Value) fails { PlanningError } {
+    let .Some(base_version) = sj_find_version(book, base) else {
+        fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+    }
+    if sj_version_kind(base_version) != "board" {
+        fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+    }
+    let version_id = story_new_version_id(book, request, base)
+    let feedback_id = sj_get_str(request, "feedbackId") ?? original_feedback
+    let at = sj_get_str(request, "at") ?? sj_get_str(base_version, "at") ?? ""
+    let origin = sj_get_str(request, "origin") ?? "edit"
+    let manual = if sj_get_bool(request, "manual") is .Some(b) { b } else { true }
+    let index = sj_get_u64(base_version, "index") ?? 0
+
+    let version_obj = {
+        let o = std.json.object()
+        o.push("id", sj_str_value(version_id))
+        o.push("feedbackId", sj_str_value(feedback_id))
+        o.push("index", sj_u64_value(index))
+        o.push("at", sj_str_value(at))
+        o.push("parent", sj_str_value(base))
+        if manual {
+            o.push("manual", sj_bool_value(true))
+        }
+        o.push("origin", sj_str_value(origin))
+        let value = std.json.object()
+        value.push("kind", sj_str_value("board"))
+        value.push("plan", plan.clone())
+        o.push("value", value.finish())
+        o.finish()
+    }
+
+    let versions = sj_book_versions(book)
+    let next_versions: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < versions.len() {
+        let existing = versions[i].clone()
+        if sj_str_is(request, "kind", "style-frame") && sj_str_is(existing, "parent", base) && sj_str_is(existing, "feedbackId", feedback_id) &&
+            sj_version_plan(existing) == .Some(plan.clone()) {
+            return (sj_get_str(existing, "id") ?? "", .Null)
+        }
+        next_versions.push(versions[i].clone())
+        i += 1
+    }
+    next_versions.push(version_obj)
+
+    // A style-frame save never resolves a draft, so every existing draft stays untouched.
+    let next_book = pj_set(book, "versions", pj_list(next_versions))
+    let next_book = pj_set(next_book, "current", sj_str_value(version_id))
+    (version_id, next_book)
+}
+
+fn sf_save_book(ws: Workspace, item_id: str, version_id: str, next_book: std.json.Value, old_revision: str) -> (str, str) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    if next_book.is_null() { return (version_id.clone(), old_revision.clone()) }
+    let req = std.json.object()
+    req.push("revision", sj_str_value(old_revision))
+    req.push("planning", next_book.clone())
+    let raw = planning_json(ws, item_id, std.json.Value.encode(req.finish()))?
+    let reply = sj_parse_object(raw, "Planning response")?
+    let revision = sj_get_str(reply, "revision") ?? old_revision.clone()
+    (version_id.clone(), revision)
+}
+
+fn sf_plan_pins(plan: std.json.Value) -> Vec<str> {
+    let pins: Vec<str> = []
+    let shots = sj_plan_shots(plan)
+    let i: u64 = 0
+    while i < shots.len() {
+        if sj_present(shots[i], "frame") {
+            let frame = sj_get(shots[i], "frame") ?? .Null
+            if sj_get(frame, "layers") is .Some(layers) {
+                let list = pj_array_items(layers) ?? []
+                let j: u64 = 0
+                while j < list.len() {
+                    if sj_get_str(list[j], "src") is .Some(src) {
+                        if !sj_contains(pins, src) {
+                            pins.push(src.clone())
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    pins
+}
+
+fn sf_frame_pins(frame: std.json.Value) -> Vec<str> {
+    let pins: Vec<str> = []
+    if sj_get(frame, "layers") is .Some(layers) {
+        let list = pj_array_items(layers) ?? []
+        let i: u64 = 0
+        while i < list.len() {
+            if sj_get_str(list[i], "src") is .Some(src) {
+                if !sj_contains(pins, src) {
+                    pins.push(src.clone())
+                }
+            }
+            i += 1
+        }
+    }
+    pins
+}
+
+fn sf_authorized(item: ItemDoc, feedback: str, base: str, plan: std.json.Value, shot: str) -> bool {
+    for fb in item.feedback {
+        if fb.id != feedback || fb.status != "open" { continue }
+        let raw = std.json.Value.parse(fb.raw_json) ?? .Null
+        let edit = sj_get(raw, "storyboard") ?? .Null
+        if sj_present(raw, "waiting") || !sj_str_is(edit, "base", base) ||
+            sj_get_bool(edit, "styleFrames") != .Some(true) ||
+            sj_canonical_value(sj_get(edit, "plan") ?? .Null) != sj_canonical_value(plan) {
+            return false
+        }
+        let shots = sj_plan_shots(plan)
+        let selected = pj_array_items(sj_get(edit, "selected") ?? .Null) ?? []
+        for value in selected {
+            let n = value.as_u64() ?? 0
+            if n > 0 && n <= shots.len() && sj_str_is(shots[n - 1], "id", shot) { return true }
+        }
+    }
+    false
+}
+
+fn sf_revision_guard(request: std.json.Value, book: std.json.Value, token: str) fails { PlanningError } {
+    let expected: Vec<str> = []
+    let fields = ["revision", "baseRevision", "planRevision", "plan_revision"]
+    let i: u64 = 0
+    while i < fields.len() {
+        if pj_has(request, fields[i]) {
+            expected.push(sj_get_str(request, fields[i]) ?? "")
+        }
+        i += 1
+    }
+    if expected.is_empty() {
+        return
+    }
+    let book_rev = sj_get_u64(book, "revision") ?? 0
+    let rev_text = "$book_rev"
+    let k: u64 = 0
+    while k < expected.len() {
+        let want = expected[k]
+        if want != token && want != rev_text {
+            fail .Conflict { message: "The plan changed elsewhere. Open the latest version or save your edits separately." }
+        }
+        k += 1
+    }
+}
+
+/// Handle kind "style-frame": check/pin the real image, attach it to the cut and save a board version.
+pub fn style_frame_request(ws: Workspace, item_id: str, request: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError, PlanningError, CompositionError } {
+    let base = sj_required_str(request, "base", "Style frame request")?
+    let shot = sj_required_str(request, "shot", "Style frame request")?
+    let src = sj_required_str(request, "src", "Style frame request")?
+    if !sj_local_file_ok(src) || !film_path_ok(src) {
+        fail .Conflict { message: "Invalid style frame source $src." }
+    }
+    let read_raw = planning_json(ws, item_id, "{}")?
+    let root = sj_parse_object(read_raw, "Planning response")?
+    let token = sj_get_str(root, "revision") ?? ""
+    let book = if sj_get(root, "planning") is .Some(found) { found.clone() } else { root.clone() }
+    sf_revision_guard(request, book.clone(), token)?
+    let .Some(base_version) = sj_find_version(book.clone(), base) else {
+        fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+    }
+    if sj_version_kind(base_version) != "board" {
+        fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+    }
+    let .Some(base_plan) = sj_version_plan(base_version) else {
+        fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+    }
+    let .Some(shot_obj) = sj_find_plan_shot(base_plan, shot) else {
+        fail .Conflict { message: "This storyboard has no cut $shot." }
+    }
+    let _ = shot_obj
+
+    let feedback_ref = sj_get_str(request, "feedbackId") ?? sj_get_str(request, "requestId") ?? sj_get_str(base_version, "feedbackId") ?? ""
+    let item = get_item(ws, item_id)?
+    if pj_has(request, "requestId") && !sj_str_is(request, "requestId", feedback_ref) {
+        fail .Conflict { message: "Use a single style frame feedbackId." }
+    }
+    let folder_name = if feedback_ref.trim().is_empty() { "" } else { file_key(feedback_ref.trim()) }
+    let approved = sf_plan_pins(base_plan.clone())
+    let reuse = sj_style_asset_src_ok(src) && sj_contains(approved, src)
+    let new_allowed = !folder_name.is_empty() && src.starts_with("artwork/${folder_name}/")
+    if !reuse && !new_allowed {
+        fail .Conflict { message: "Put new artwork in artwork/$folder_name/ and use item-relative paths." }
+    }
+    if !reuse && !sf_authorized(item, feedback_ref, base, base_plan, shot) {
+        fail .Conflict { message: "Use an open style frame request for the selected shot." }
+    }
+    if reuse {
+        style_check_asset(ws, item_id, src)?
+    }
+    let (info, bytes) = style_load_new_image(ws, item_id, src)?
+    let frame = story_build_frame(info.clone(), request, src)?
+    // Reused pins must come from the approved frame artwork; only the new pin may be added.
+    let frame_pins = sf_frame_pins(frame.clone())
+    let fp: u64 = 0
+    while fp < frame_pins.len() {
+        let pin = frame_pins[fp].clone()
+        if pin != info.painted_src && !sj_contains(approved, pin) {
+            fail .Conflict { message: "Use approved artwork pins or new artwork under artwork/$folder_name/." }
+        }
+        fp += 1
+    }
+    let visual = story_frame_visual(request)
+    let plan = sf_plan_with_shot(base_plan, shot, frame.clone(), visual)?
+    sj_validate_plan(plan, "Storyboard plan")?
+
+    // Every legacy pinned layer in the resulting plan must still exist and match its digest.
+    style_check_plan_artwork_except(ws, item_id, plan.clone(), info.painted_src.clone())?
+
+    // Validate before publishing. A concurrent writer may share the digest immediately;
+    // never unlink a pin if the original planning token loses the compare-and-save.
+    let (next_id, next_book) = sf_next_book(book, base, plan, request, feedback_ref)?
+    if !next_book.is_null() {
+        planning_validate_book(next_book, item.created)?
+    }
+    style_store_image(ws, item_id, info.clone(), bytes)?
+    let (version_id, revision) = sf_save_book(ws, item_id, next_id, next_book, token)?
+    let number = {
+        let shots = sj_plan_shots(plan)
+        let n: u64 = 1
+        let i: u64 = 0
+        let found: u64 = 1
+        while i < shots.len() {
+            if sj_str_is(shots[i], "id", shot) {
+                found = n
+                break
+            }
+            n += 1
+            i += 1
+        }
+        found
+    }
+
+    let o = std.json.object()
+    o.push("version", sj_str_value(version_id))
+    o.push("revision", sj_str_value(revision))
+    o.push("shot", sj_str_value(shot))
+    o.push("number", sj_u64_value(number))
+    o.push("src", sj_str_value(info.painted_src))
+    o.push("digest", sj_str_value(info.digest))
+    o.push("width", sj_u64_value(info.width))
+    o.push("height", sj_u64_value(info.height))
+    o.push("frame", frame)
+    o.push("plan", plan)
+    o.finish()
+}

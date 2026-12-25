@@ -1,0 +1,1270 @@
+namespace cutfac.desktop
+
+// Profile owns the app's own records: preferences, setup progress, remembered pages, the prepared
+// workspace and per-workspace editor drafts, plus the settings set-aside/restore used by dev builds.
+// The typed Profile never holds secrets; saves patch settings.json so license fields and any field
+// another owner writes (window geometry, future keys) stay exactly as they were.
+
+const PROF_SETTINGS_FILE: str = "settings.json"
+const PROF_BACKUP_FILE: str = "settings.dev-backup.json"
+const PROF_SETTINGS_BYTES: u64 = 1048576
+const PROF_EDITORS_BYTES: u64 = 8388608
+const PROF_MAX_OTHER_PAGES: u64 = 20
+const PROF_MAX_PAGES: u64 = 21
+const PROF_MAX_PAGE_HASH: u64 = 2048
+const PROF_MAX_SOURCES: u64 = 64
+const PROF_MAX_SOURCE_BYTES: u64 = 2048
+const PROF_DEFAULT_BRIEF_PLACEHOLDER: str = "# Workspace Brief\n\nDescribe what your videos are for and where they go.\n"
+
+/// What the first launch asked and the board still needs to make the first workspace.
+@derive(Eq, Show, std.Json)
+pub struct Draft {
+    pub agent: str = ""
+    pub purpose: str = ""
+    pub platforms: Vec<str> = []
+    pub body: str = ""
+    pub sources: Vec<str> = []
+    pub brief_skipped: bool = false
+    pub share_errors: Option<bool> = .None
+    pub share_usage: Option<bool> = .None
+}
+
+/// Where the window was, at its normal size even while maximized, in screen points.
+/// The placement owner writes these f64 fields through merge_settings; Profile only reads them.
+@derive(Eq, Show, std.Json, Copy)
+pub struct WindowPlace {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 1280.0
+    pub height: f64 = 860.0
+    pub maximized: bool = false
+}
+
+/// Everything the app remembers between launches except secrets. Every field has a default.
+/// `prepared` is the setup-created workspace before finish_setup; `workspace` stays empty until
+/// the editor opens, so a shell that only checks `workspace` keeps showing setup until done.
+@derive(Eq, Show, std.Json)
+pub struct Profile {
+    pub dir: str = ""
+    pub library: str = ""
+    pub workspace: str = ""
+    pub locale: str = "en"
+    pub follow_up: str = "steer"
+    pub auto_correct: bool = true
+    pub port: u64 = 0
+    pub page: str = ""
+    pub step: str = "welcome"
+    pub draft: Draft = Draft {}
+    pub window: WindowPlace = WindowPlace {}
+    pub prepared: str = ""
+}
+
+@derive(Eq, Show)
+priv struct ProfPageRef {
+    workspace: str,
+    hash: str,
+}
+
+priv struct ProfStored {
+    library_raw: str,
+    workspace_raw: str,
+    prepared_raw: str,
+    locale: str,
+    follow_up: str,
+    auto_correct: bool,
+    port: u64,
+    step: str,
+    draft: Draft,
+    window: WindowPlace,
+    pages: Vec<ProfPageRef>,
+    unreadable: bool,
+}
+
+// --------------------------------------------------------------------------------------------
+// Small string and shape helpers
+
+priv fn prof_strip_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+/// An absolute, normalized-looking path: no relative parts or NUL.
+priv fn prof_absolute(p: str) -> bool {
+    p.starts_with("/") && p.len() > 1 && !p.contains("\0") && !p.contains("/../") && !p.ends_with("/..") &&
+    !p.ends_with("/.") && !p.contains("/./")
+}
+
+priv fn prof_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn prof_valid_hash(hash: str) -> bool {
+    hash.starts_with("#/") && hash.len() >= 2 && hash.len() <= PROF_MAX_PAGE_HASH && !hash.contains("\0") &&
+    !hash.contains("\n") && !hash.contains("\r")
+}
+
+priv fn prof_is_step(s: str) -> bool {
+    match s {
+        "welcome" | "agent" | "make" | "access" | "folder" | "empty" => true,
+        _ => false,
+    }
+}
+
+priv fn prof_locale(raw: str) -> str {
+    match raw.trim() {
+        "ko" => "ko",
+        "en" => "en",
+        _ => "",
+    }
+}
+
+priv fn prof_agent(raw: str) -> str {
+    match raw.trim() {
+        "claude" => "claude",
+        "codex" => "codex",
+        "opencode" => "opencode",
+        "antigravity" => "antigravity",
+        _ => "",
+    }
+}
+
+priv fn prof_platform_clean(raw: str) -> str {
+    let t = raw.trim()
+    if cutfac.core.is_brief_platform(t) { t.clone() } else { "" }
+}
+
+priv fn prof_purpose_clean(raw: str) -> str {
+    let t = raw.trim()
+    if cutfac.core.is_brief_purpose(t) { t.clone() } else { "" }
+}
+
+priv fn prof_brief_ready(purpose: str, body: str) -> bool {
+    if purpose == "promote" || purpose == "tips" || purpose == "brand" {
+        return true
+    }
+    purpose == "own" && !body.trim().is_empty()
+}
+
+priv fn prof_draft_ready(d: Draft) -> bool {
+    d.brief_skipped || prof_brief_ready(d.purpose, d.body)
+}
+
+priv fn prof_draft_empty(d: Draft) -> bool {
+    d.agent.is_empty() && d.purpose.is_empty() && d.platforms.is_empty() && d.body.is_empty() &&
+    d.sources.is_empty() && !d.brief_skipped && d.share_errors.is_none() && d.share_usage.is_none()
+}
+
+/// A workspace folder name: one plain path segment, no hidden dot, controls or separators.
+priv fn prof_valid_workspace_name(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 200 || raw.byte(0) == 46 { return false }
+    if raw.trim() != raw { return false }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 32 || b == 127 || b == 47 || b == 92 || b == 58 { return false }
+        i += 1
+    }
+    let chars: u64 = 0
+    for _ in raw.chars() {
+        chars += 1
+        if chars > 64 { return false }
+    }
+    true
+}
+
+// --------------------------------------------------------------------------------------------
+// Source strings: canonical http(s) URLs or absolute plain local paths only
+
+priv fn prof_clean_url(candidate: str) -> Option<str> {
+    try {
+        .Some(cutfac.core.learn_clean_url(candidate)?)
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => .None,
+        cutfac.core.WorkspaceError.NotFound { .. } => .None,
+        cutfac.core.WorkspaceError.PathEscape { .. } => .None,
+        cutfac.core.WorkspaceError.Io { .. } => .None,
+    }
+}
+
+/// A source ready to store or learn: a canonical http(s) link (no credentials/bad syntax), or an
+/// absolute path with no relative parts. Anything else (relative paths, `~`, malformed links,
+/// links carrying a login or token) is refused, never turned into a local path or saved.
+pub fn clean_source(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > PROF_MAX_SOURCE_BYTES { return .None }
+    if t.contains("://") {
+        return prof_clean_url(t.clone())
+    }
+    if t.starts_with("/") {
+        let p = prof_strip_slashes(t)
+        if !prof_absolute(p) { return .None }
+        return .Some(p)
+    }
+    if t.starts_with("~") || t.starts_with(".") || t.starts_with("-") { return .None }
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) <= 32 { return .None }
+        i += 1
+    }
+    let .Some(url) = cutfac.core.learn_parse_url("https://$t") else { return .None }
+    if !url.host.contains(".") || url.host.ends_with(".") || url.host.contains("..") || url.host.contains("\\") { return .None }
+    prof_clean_url("https://$t")
+}
+
+priv fn prof_clean_sources(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() && out.len() < PROF_MAX_SOURCES {
+        let raw = items[i].clone()
+        i += 1
+        let .Some(clean) = clean_source(raw) else { continue }
+        if !out.contains(clean.clone()) {
+            out.push(clean)
+        }
+    }
+    out
+}
+
+priv fn prof_clean_draft(d: Draft) -> Draft {
+    Draft {
+        agent: prof_agent(d.agent.clone()),
+        purpose: prof_purpose_clean(d.purpose.clone()),
+        platforms: prof_clean_platforms(d.platforms.clone()),
+        body: d.body.clone(),
+        sources: prof_clean_sources(d.sources.clone()),
+        brief_skipped: d.brief_skipped,
+        share_errors: d.share_errors,
+        share_usage: d.share_usage,
+    }
+}
+
+priv fn prof_clean_platforms(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let p = items[i].trim()
+        i += 1
+        if cutfac.core.is_brief_platform(p) && !out.contains(p.clone()) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Every existing component of `path` is a plain directory (never a symlink or file).
+/// Missing trailing components are allowed, so the answer says whether it is safe to create below.
+priv fn prof_plain_chain(path: str) -> bool needs { std.sys.Fs } {
+    if !prof_absolute(path) { return false }
+    let parts = path.split("/")
+    let cur = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone()
+        i += 1
+        if part.is_empty() { continue }
+        cur = "$cur/$part"
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur.clone())?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound { return true }
+                return false
+            }
+        }
+        let .Some(stat) = st else { return true }
+        if stat.kind is .Symlink { return false }
+        if !(stat.kind is .Dir) { return false }
+    }
+    true
+}
+
+/// A prepared workspace must be a direct, plain child folder of `<library>/workspaces`.
+priv fn prof_workspace_child(library: str, path: str) -> bool {
+    let lib = prof_strip_slashes(library)
+    let p = prof_strip_slashes(path)
+    if !prof_absolute(lib) || !prof_absolute(p) { return false }
+    let workspaces = std.path.join(lib, "workspaces")
+    let prefix = "$workspaces/"
+    if !p.starts_with(prefix) { return false }
+    let name = p[prefix.len()..p.len()].clone()
+    prof_valid_workspace_name(name)
+}
+
+priv fn prof_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail .Io { message: "Could not inspect $path" }
+            }
+        }
+    }
+}
+
+/// A workspace root on disk: a plain directory (never a symlink) holding cutfac.yaml or the legacy name.
+priv fn prof_workspace_dir(path: str) -> bool needs { std.sys.Fs } {
+    if !prof_plain_chain(path) { return false }
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .Dir) { return false }
+    cutfac.core.is_workspace_root(path)
+}
+
+/// Whether settings.json exists at all (an empty existing file is unreadable, not absent).
+priv fn prof_settings_existed(dir: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(dir, PROF_SETTINGS_FILE)
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    !(st.kind is .Dir)
+}
+
+/// The folder a profile keeps its records in; it must be explicit and absolute.
+priv fn prof_dir_of(dir: str) -> str fails { cutfac.core.WorkspaceError } {
+    let t = dir.trim()
+    if t.is_empty() {
+        fail .InvalidConfig { message: "No profile directory is set" }
+    }
+    if !prof_absolute(t) {
+        fail .PathEscape { path: dir.clone() }
+    }
+    prof_strip_slashes(t)
+}
+
+/// An absolute folder usable as the workspace library, or empty when the value is invalid.
+priv fn prof_library_dir(raw: str) -> str {
+    if raw.trim().is_empty() { return "" }
+    let t = prof_strip_slashes(raw.trim())
+    if prof_absolute(t) { t } else { "" }
+}
+
+/// The app's default library: ~/Movies/Cutfac for a release, ~/Movies/Cutfac Dev otherwise.
+priv fn prof_default_library(dir: str) -> str needs { HostNative } {
+    let home = account_home()
+    if prof_absolute(home) {
+        let name = if is_release() { "Cutfac" } else { "Cutfac Dev" }
+        return std.path.join(std.path.join(home, "Movies"), name)
+    }
+    if prof_absolute(dir) {
+        return std.path.join(dir, "library")
+    }
+    ""
+}
+
+/// The library a profile uses: its own absolute folder, or the default when it carries none.
+priv fn prof_effective_library(p: Profile) -> str needs { HostNative } {
+    if p.library.trim().is_empty() {
+        return prof_default_library(prof_library_dir(p.dir))
+    }
+    prof_library_dir(p.library)
+}
+
+// --------------------------------------------------------------------------------------------
+// Decoding settings into a typed profile
+
+priv fn prof_json_str(root: std.json.DocNode, key: str) -> str {
+    let .Some(n) = root.get(key) else { return "" }
+    n.as_str() ?? ""
+}
+
+priv fn prof_json_bool(root: std.json.DocNode, key: str) -> Option<bool> {
+    let .Some(n) = root.get(key) else { return .None }
+    n.as_bool()
+}
+
+priv fn prof_json_u64(root: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(n) = root.get(key) else { return .None }
+    n.as_u64()
+}
+
+priv fn prof_json_f64(root: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(n) = root.get(key) else { return .None }
+    n.as_f64()
+}
+
+priv fn prof_parse_platform_array(arr: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        if out.len() >= 4 { break }
+        let .Some(raw) = el.as_str() else { continue }
+        let value = prof_platform_clean(raw)
+        if value.is_empty() || out.contains(value.clone()) { continue }
+        out.push(value)
+    }
+    out
+}
+
+priv fn prof_parse_sources_array(arr: std.json.DocNode) -> Vec<str> {
+    let raw: Vec<str> = []
+    if !arr.is_array() { return raw }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        if raw.len() >= PROF_MAX_SOURCES + 32 { break }
+        let .Some(value) = el.as_str() else { continue }
+        raw.push(value.clone())
+    }
+    prof_clean_sources(raw)
+}
+
+/// Reads both the saved nested `brief` shape and a flat draft shape; unknown keys are ignored.
+/// Invalid sources (bad links, relative paths) never survive in memory.
+priv fn prof_parse_draft(node: std.json.DocNode) -> Draft {
+    let d = Draft {}
+    if !node.is_object() { return d }
+
+    if node.get("agent") is .Some(n) {
+        if n.as_str() is .Some(raw) { d.agent = prof_agent(raw) }
+    }
+
+    if node.get("purpose") is .Some(n) {
+        if n.as_str() is .Some(raw) { d.purpose = prof_purpose_clean(raw) }
+    } else if node.get("brief") is .Some(brief) {
+        if brief.get("purpose") is .Some(n) {
+            if n.as_str() is .Some(raw) { d.purpose = prof_purpose_clean(raw) }
+        }
+    }
+
+    if node.get("platforms") is .Some(arr) {
+        d.platforms = prof_parse_platform_array(arr)
+    } else if node.get("brief") is .Some(brief) {
+        if brief.get("platforms") is .Some(arr) {
+            d.platforms = prof_parse_platform_array(arr)
+        }
+    }
+
+    if node.get("body") is .Some(n) {
+        if n.as_str() is .Some(raw) { d.body = raw.clone() }
+    } else if node.get("brief") is .Some(brief) {
+        if brief.get("body") is .Some(n) {
+            if n.as_str() is .Some(raw) { d.body = raw.clone() }
+        }
+    }
+
+    if node.get("sources") is .Some(arr) {
+        d.sources = prof_parse_sources_array(arr)
+    }
+
+    if node.get("brief_skipped") is .Some(n) {
+        if n.as_bool() is .Some(v) { d.brief_skipped = v }
+    } else if node.get("briefSkipped") is .Some(n) {
+        if n.as_bool() is .Some(v) { d.brief_skipped = v }
+    }
+
+    if node.get("share_errors") is .Some(n) {
+        if n.as_bool() is .Some(v) { d.share_errors = .Some(v) }
+    }
+    if node.get("share_usage") is .Some(n) {
+        if n.as_bool() is .Some(v) { d.share_usage = .Some(v) }
+    }
+    if node.get("sharing") is .Some(sharing) {
+        if node.get("share_errors") is .None {
+            if sharing.get("errorReports") is .Some(n) {
+                if n.as_bool() is .Some(v) { d.share_errors = .Some(v) }
+            }
+        }
+        if node.get("share_usage") is .None {
+            if sharing.get("usageStats") is .Some(n) {
+                if n.as_bool() is .Some(v) { d.share_usage = .Some(v) }
+            }
+        }
+    }
+
+    d
+}
+
+priv fn prof_parse_window(node: std.json.DocNode) -> WindowPlace {
+    let w = WindowPlace {}
+    if !node.is_object() { return w }
+    let .Some(x) = prof_json_f64(node, "x") else { return w }
+    let .Some(y) = prof_json_f64(node, "y") else { return w }
+    let .Some(width) = prof_json_f64(node, "width") else { return w }
+    let .Some(height) = prof_json_f64(node, "height") else { return w }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(width) || !std.f64.is_finite(height) {
+        return w
+    }
+    if width <= 0.0 || height <= 0.0 || width > 100000.0 || height > 100000.0 { return w }
+    if x < -1000000.0 || x > 1000000.0 || y < -1000000.0 || y > 1000000.0 { return w }
+    w.x = x
+    w.y = y
+    w.width = width
+    w.height = height
+    w.maximized = prof_json_bool(node, "maximized") ?? false
+    w
+}
+
+priv fn prof_parse_page(node: std.json.DocNode) -> Option<ProfPageRef> {
+    if !node.is_object() { return .None }
+    let workspace = prof_json_str(node, "workspace")
+    let hash = prof_json_str(node, "hash")
+    if workspace.is_empty() || !prof_absolute(workspace) || !prof_valid_hash(hash) {
+        return .None
+    }
+    .Some(ProfPageRef { workspace: prof_strip_slashes(workspace), hash })
+}
+
+priv fn prof_page_list_has(pages: Vec<ProfPageRef>, workspace: str) -> bool {
+    let i: u64 = 0
+    while i < pages.len() {
+        if pages[i].workspace == workspace { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn prof_parse_page_array(arr: std.json.DocNode, mut pages: Vec<ProfPageRef>) {
+    if !arr.is_array() { return }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        if pages.len() >= PROF_MAX_PAGES { break }
+        let .Some(page) = prof_parse_page(el) else { continue }
+        if prof_page_list_has(pages, page.workspace) { continue }
+        pages.push(page)
+    }
+}
+
+priv fn prof_parse_pages(root: std.json.DocNode) -> Vec<ProfPageRef> {
+    let pages: Vec<ProfPageRef> = []
+    if root.get("page") is .Some(node) {
+        if prof_parse_page(node) is .Some(page) {
+            pages.push(page)
+        }
+    }
+    if root.get("otherPages") is .Some(arr) {
+        prof_parse_page_array(arr, mut pages)
+    }
+    if root.get("other_pages") is .Some(arr) {
+        prof_parse_page_array(arr, mut pages)
+    }
+    pages
+}
+
+priv fn prof_page_for(pages: Vec<ProfPageRef>, workspace: str) -> Option<str> {
+    let i: u64 = 0
+    while i < pages.len() {
+        if pages[i].workspace == workspace {
+            return .Some(pages[i].hash.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn prof_decode_stored(raw: str, existed: bool) -> ProfStored {
+    let s = ProfStored {
+        library_raw: "",
+        workspace_raw: "",
+        prepared_raw: "",
+        locale: "",
+        follow_up: "steer",
+        auto_correct: true,
+        port: 0,
+        step: "",
+        draft: Draft {},
+        window: WindowPlace {},
+        pages: [],
+        unreadable: false,
+    }
+    if raw.trim().is_empty() {
+        // An existing but empty/unreadable file must not be treated like a fresh install.
+        if existed {
+            s.unreadable = true
+            s.auto_correct = false
+        }
+        return s
+    }
+    let parsed = try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            // Recover as if there were settings, but never silently turn auto-correct back on.
+            s.unreadable = true
+            s.auto_correct = false
+            return s
+        }
+    }
+    if parsed.is_empty() || !parsed.root().is_object() {
+        s.unreadable = true
+        s.auto_correct = false
+        return s
+    }
+    let root = parsed.root()
+
+    let library = prof_json_str(root, "library")
+    if prof_absolute(library) { s.library_raw = prof_strip_slashes(library) }
+
+    let stored_workspace = prof_json_str(root, "workspace")
+    if prof_absolute(stored_workspace) { s.workspace_raw = prof_strip_slashes(stored_workspace) }
+
+    let stored_prepared = prof_json_str(root, "prepared")
+    if prof_absolute(stored_prepared) { s.prepared_raw = prof_strip_slashes(stored_prepared) }
+
+    s.locale = prof_locale(prof_json_str(root, "locale"))
+
+    let follow_new = prof_json_str(root, "followUp")
+    let follow_alt = prof_json_str(root, "follow_up")
+    if follow_new == "queue" || follow_new == "steer" {
+        s.follow_up = follow_new
+    } else if follow_alt == "queue" || follow_alt == "steer" {
+        s.follow_up = follow_alt
+    }
+
+    // Only a missing preference may default to on. A present non-boolean or null value disables.
+    if root.get("autoCorrectDictation") is .Some(n) {
+        s.auto_correct = n.as_bool() ?? false
+    }
+    if root.get("auto_correct") is .Some(n) {
+        s.auto_correct = s.auto_correct && (n.as_bool() ?? false)
+    }
+
+    if prof_json_u64(root, "port") is .Some(port) {
+        if port >= 1025 && port <= 65535 { s.port = port }
+    }
+
+    let onboarding = prof_json_str(root, "onboarding")
+    let step_alt = prof_json_str(root, "step")
+    if prof_is_step(onboarding) {
+        s.step = onboarding
+    } else if prof_is_step(step_alt) {
+        s.step = step_alt
+    }
+
+    if root.get("window") is .Some(node) {
+        s.window = prof_parse_window(node)
+    }
+
+    if root.get("onboardingDraft") is .Some(node) {
+        s.draft = prof_parse_draft(node)
+    } else if root.get("draft") is .Some(node) {
+        s.draft = prof_parse_draft(node)
+    }
+
+    s.pages = prof_parse_pages(root)
+    s
+}
+
+// --------------------------------------------------------------------------------------------
+// Loading and saving the profile
+
+/// Load the profile from `profile_dir` (empty = the app's default data folder).
+/// The requested folder always goes through the host's data_dir gate, so a release app rejects
+/// arbitrary overrides; an explicit dev override with no saved library uses `<dir>/library`
+/// without touching account data. A missing saved workspace leads to the folder step, an active
+/// setup step hides an already-open workspace, and only a verified library child is kept prepared.
+pub fn load_profile(profile_dir: str) -> Profile needs { std.sys.Fs, HostNative } fails { cutfac.core.WorkspaceError } {
+    let requested = profile_dir.trim().clone()
+    let resolved = data_dir(requested.clone())
+    if resolved.is_empty() || !prof_absolute(resolved) {
+        fail .Io { message: "No app data folder is available" }
+    }
+    let dir = prof_strip_slashes(resolved)
+    let explicit_override = !requested.is_empty()
+
+    let raw = read_record(dir.clone(), PROF_SETTINGS_FILE, PROF_SETTINGS_BYTES)?
+    let existed = prof_settings_existed(dir.clone())
+    let stored = prof_decode_stored(raw, existed)
+
+    let library = if !stored.library_raw.is_empty() {
+        stored.library_raw
+    } else if explicit_override {
+        std.path.join(dir.clone(), "library")
+    } else {
+        prof_default_library(dir.clone())
+    }
+
+    let locale = if !stored.locale.is_empty() {
+        stored.locale
+    } else if stored.unreadable {
+        "en"
+    } else {
+        let preferred = prof_locale(preferred_locale())
+        if preferred.is_empty() { "en" } else { preferred }
+    }
+
+    let workspace_valid = !stored.workspace_raw.is_empty() && prof_workspace_dir(stored.workspace_raw)
+    let workspace_found = if workspace_valid { stored.workspace_raw } else { "" }
+    let prepared_ok = !stored.prepared_raw.is_empty() && prof_workspace_child(library, stored.prepared_raw) &&
+    prof_workspace_dir(stored.prepared_raw)
+    let prepared_found = if prepared_ok { stored.prepared_raw } else { "" }
+
+    let stored_workspace_missing = !stored.workspace_raw.is_empty() && !workspace_valid
+    let stored_prepared_missing = !stored.prepared_raw.is_empty() && prepared_found.is_empty()
+
+    let step = stored.step
+    if step.is_empty() {
+        if !workspace_found.is_empty() {
+            step = "empty"
+        } else if stored_workspace_missing || !prepared_found.is_empty() || stored_prepared_missing {
+            step = "folder"
+        } else {
+            step = "welcome"
+        }
+    }
+    if step == "empty" && workspace_found.is_empty() {
+        if stored_workspace_missing {
+            step = "folder"
+        } else {
+            step = "welcome"
+        }
+    }
+    if (step == "access" || step == "folder") && workspace_found.is_empty() && prepared_found.is_empty() {
+        if stored_workspace_missing {
+            // A workspace that was opened before is gone: the folder step is where it is chosen again.
+            step = "folder"
+        } else if !prof_draft_ready(stored.draft) {
+            // No answers survived and nothing was prepared: go back to the questions.
+            step = "make"
+        }
+    }
+
+    // A setup step hides any active editor workspace, and a finished setup keeps no prepared one.
+    let setup_active = step != "empty"
+    let workspace = if setup_active { "" } else { workspace_found.clone() }
+    let prepared = if setup_active { prepared_found.clone() } else { "" }
+    let page = if workspace.is_empty() {
+        ""
+    } else {
+        prof_page_for(stored.pages, workspace.clone()) ?? "#/new"
+    }
+
+    Profile {
+        dir,
+        library,
+        workspace,
+        locale,
+        follow_up: stored.follow_up,
+        auto_correct: stored.auto_correct,
+        port: stored.port,
+        page,
+        step,
+        draft: stored.draft,
+        window: stored.window,
+        prepared,
+    }
+}
+
+/// The live page of `p` as a page record, when both workspace and hash are valid.
+priv fn prof_live_page_refs(p: Profile) -> Vec<ProfPageRef> {
+    let out: Vec<ProfPageRef> = []
+    if prof_absolute(p.workspace) && prof_valid_hash(p.page) {
+        out.push(ProfPageRef { workspace: prof_strip_slashes(p.workspace), hash: p.page.clone() })
+    }
+    out
+}
+
+priv fn prof_jkey(mut out: std.bytes.Bytes, first: bool, key: str) -> bool {
+    if !first { out.push_byte(44) }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    false
+}
+
+priv fn prof_jstr_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte(91)
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out.push_byte(44) }
+        std.json.push_str(mut out, items[i])
+        i += 1
+    }
+    out.push_byte(93)
+}
+
+priv fn prof_jpage(mut out: std.bytes.Bytes, page: ProfPageRef) {
+    out.push_byte(123)
+    std.json.push_str(mut out, "workspace")
+    out.push_byte(58)
+    std.json.push_str(mut out, page.workspace)
+    out.push_byte(44)
+    std.json.push_str(mut out, "hash")
+    out.push_byte(58)
+    std.json.push_str(mut out, page.hash)
+    out.push_byte(125)
+}
+
+/// The draft in the original Electron-era shape (`brief` nested, camelCase flags) so existing
+/// onboardingDraft readers keep working; the loader also accepts the flat form.
+priv fn prof_jdraft(mut out: std.bytes.Bytes, d: Draft) {
+    out.push_byte(123)
+    let first = if d.agent.is_empty() {
+        true
+    } else {
+        let after = prof_jkey(mut out, true, "agent")
+        std.json.push_str(mut out, d.agent)
+        after
+    }
+    let after_brief = prof_jkey(mut out, first, "brief")
+    out.push_byte(123)
+    let bfirst = true
+    bfirst = prof_jkey(mut out, bfirst, "purpose")
+    if d.purpose.is_empty() { out.push_str("null") } else { std.json.push_str(mut out, d.purpose) }
+    bfirst = prof_jkey(mut out, bfirst, "platforms")
+    prof_jstr_array(mut out, d.platforms.clone())
+    bfirst = prof_jkey(mut out, bfirst, "body")
+    std.json.push_str(mut out, d.body)
+    out.push_byte(125)
+    first = prof_jkey(mut out, after_brief, "sources")
+    prof_jstr_array(mut out, d.sources.clone())
+    first = prof_jkey(mut out, first, "briefSkipped")
+    out.push_str(if d.brief_skipped { "true" } else { "false" })
+    if !(d.share_errors.is_none() && d.share_usage.is_none()) {
+        first = prof_jkey(mut out, first, "sharing")
+        out.push_byte(123)
+        let sfirst = true
+        if d.share_errors is .Some(v) {
+            sfirst = prof_jkey(mut out, sfirst, "errorReports")
+            out.push_str(if v { "true" } else { "false" })
+        }
+        if d.share_usage is .Some(v) {
+            sfirst = prof_jkey(mut out, sfirst, "usageStats")
+            out.push_str(if v { "true" } else { "false" })
+        }
+        out.push_byte(125)
+    }
+    out.push_byte(125)
+}
+
+/// Build the top-level patch for `p`. Window geometry is deliberately absent: placement.blood owns
+/// it through merge_settings. Old camelCase names stay on disk, with `step`/`prepared` added; the
+/// old flat `draft` alias is cleared so completion never leaves a stale draft behind.
+priv fn prof_profile_patch(p: Profile, prior: Vec<ProfPageRef>) -> str {
+    let draft = prof_clean_draft(p.draft)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte(123)
+    let first = true
+    first = prof_jkey(mut out, first, "library")
+    std.json.push_str(mut out, p.library)
+    first = prof_jkey(mut out, first, "workspace")
+    std.json.push_str(mut out, p.workspace)
+    first = prof_jkey(mut out, first, "prepared")
+    if prof_absolute(p.prepared) { std.json.push_str(mut out, p.prepared) } else { out.push_str("null") }
+    first = prof_jkey(mut out, first, "locale")
+    std.json.push_str(mut out, p.locale)
+    first = prof_jkey(mut out, first, "followUp")
+    std.json.push_str(mut out, p.follow_up)
+    first = prof_jkey(mut out, first, "autoCorrectDictation")
+    out.push_str(if p.auto_correct { "true" } else { "false" })
+    first = prof_jkey(mut out, first, "port")
+    out.push_u64(p.port)
+    first = prof_jkey(mut out, first, "step")
+    std.json.push_str(mut out, p.step)
+    first = prof_jkey(mut out, first, "onboarding")
+    if p.step == "empty" { out.push_str("null") } else { std.json.push_str(mut out, p.step) }
+
+    // Current page plus up to 20 other remembered workspace pages.
+    let page_ws = if prof_absolute(p.workspace) && prof_valid_hash(p.page) { prof_strip_slashes(p.workspace) } else { "" }
+    let others: Vec<ProfPageRef> = []
+    let i: u64 = 0
+    while i < prior.len() && others.len() < PROF_MAX_OTHER_PAGES {
+        let ws = prior[i].workspace.clone()
+        if prof_absolute(ws) && prof_valid_hash(prior[i].hash) && ws != page_ws && !prof_page_list_has(others, ws.clone()) {
+            others.push(ProfPageRef { workspace: ws, hash: prior[i].hash.clone() })
+        }
+        i += 1
+    }
+    first = prof_jkey(mut out, first, "page")
+    if page_ws.is_empty() {
+        out.push_str("null")
+    } else {
+        prof_jpage(mut out, ProfPageRef { workspace: page_ws, hash: p.page.clone() })
+    }
+    first = prof_jkey(mut out, first, "otherPages")
+    if others.is_empty() {
+        out.push_str("null")
+    } else {
+        out.push_byte(91)
+        let j: u64 = 0
+        while j < others.len() {
+            if j > 0 { out.push_byte(44) }
+            prof_jpage(mut out, ProfPageRef { workspace: others[j].workspace.clone(), hash: others[j].hash.clone() })
+            j += 1
+        }
+        out.push_byte(93)
+    }
+
+    first = prof_jkey(mut out, first, "onboardingDraft")
+    if prof_draft_empty(draft.clone()) {
+        out.push_str("null")
+    } else {
+        prof_jdraft(mut out, draft)
+    }
+    first = prof_jkey(mut out, first, "draft")
+    out.push_str("null")
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+/// Merge a JSON object patch into existing settings text, returning the compact JSON (no newline).
+/// `null` deletes keys; unknown keys (license, window, future fields) stay as written. Malformed
+/// or existing-but-empty settings are replaced like before, but with autoCorrectDictation=false
+/// unless the patch itself says otherwise, so an unrelated patch never re-enables correction.
+priv fn prof_merge_into(raw: str, existed: bool, patch: str) -> str fails { cutfac.core.WorkspaceError } {
+    let parsed_patch = try {
+        std.json.Doc.parse(patch)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidConfig { message: "Settings patch is not valid JSON" }
+    }
+    if parsed_patch.is_empty() || !parsed_patch.root().is_object() {
+        fail .InvalidConfig { message: "Settings patch must be a JSON object" }
+    }
+    let proot = parsed_patch.root()
+    let pkeys: Vec<str> = []
+    let pvals: Vec<Option<str>> = []
+    let pit = proot.fields()
+    while pit.next(proot) is .Some(f) {
+        let raw_key = f.key_str()
+        let key = if raw_key == "auto_correct" { "autoCorrectDictation" } else { raw_key }
+        let value: Option<str> = if f.value.is_null() { .None } else { .Some(f.value.encode()) }
+        match prof_find_key(pkeys.clone(), key.clone()) {
+            .Some(at) => {
+                // A conflicting alias must not override a refusal in the same patch.
+                if key == "autoCorrectDictation" && (pvals[at] != .Some("true") || value != .Some("true")) {
+                    pvals[at] = .Some("false")
+                } else {
+                    pvals[at] = value
+                }
+            }
+            .None => {
+                pkeys.push(key.clone())
+                pvals.push(value)
+            }
+        }
+    }
+
+    let edoc: Option<std.json.Doc> = if raw.trim().is_empty() {
+        .None
+    } else {
+        let parsed = try {
+            std.json.Doc.parse(raw)?
+        } catch {
+            std.json.Bad { .. } => std.json.Doc.new()
+        }
+        if parsed.is_empty() || !parsed.root().is_object() {
+            .None
+        } else {
+            .Some(parsed)
+        }
+    }
+    let unreadable = edoc is .None && (existed || !raw.trim().is_empty())
+
+    let out = std.bytes.Bytes.with_capacity(raw.len() + patch.len() + 96)
+    out.push_byte(123)
+    let first = true
+    // Preserve everything already in a readable file.
+    if edoc is .Some(doc) {
+        let root = doc.root()
+        let it = root.fields()
+        while it.next(root) is .Some(f) {
+            let key = f.key_str()
+            if key == "auto_correct" && prof_find_key(pkeys, "autoCorrectDictation") is .Some(_) {
+                continue
+            }
+            if prof_find_key(pkeys.clone(), key.clone()) is .Some(_) {
+                continue
+            }
+            if !first { out.push_byte(44) }
+            first = false
+            std.json.push_str(mut out, key)
+            out.push_byte(58)
+            out.push_str(f.value.encode())
+        }
+    } else if unreadable && prof_find_key(pkeys, "autoCorrectDictation") is .None {
+        // Recovered settings keep automatic correction off unless the caller sets it explicitly.
+        first = prof_jkey(mut out, first, "autoCorrectDictation")
+        out.push_str("false")
+    }
+    let i: u64 = 0
+    while i < pkeys.len() {
+        let entry = pvals[i].clone()
+        if entry is .Some(encoded) {
+            if !first { out.push_byte(44) }
+            first = false
+            std.json.push_str(mut out, pkeys[i].clone())
+            out.push_byte(58)
+            out.push_str(encoded)
+        }
+        i += 1
+    }
+    out.push_byte(125)
+    let text = out.to_str() ?? "{}"
+    if text.len() + 1 > PROF_SETTINGS_BYTES {
+        fail .Io { message: "Settings are too large to save" }
+    }
+    text
+}
+
+priv fn prof_find_key(keys: Vec<str>, want: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == want { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Persist profile `p` as one locked read-merge-write. `extra_pages` carries the caller's live
+/// page (for workspace switches) ahead of the history saved on disk, so page history never loses
+/// an entry to a concurrent save. `p` itself is not modified here.
+priv fn prof_persist(p: Profile, extra_pages: Vec<ProfPageRef>) needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let dir = prof_dir_of(p.dir)?
+    let lock = lock_records(dir.clone())?
+    defer unlock_records(move lock)
+    let raw = read_record(dir.clone(), PROF_SETTINGS_FILE, PROF_SETTINGS_BYTES)?
+    let existed = prof_settings_existed(dir.clone())
+    let stored = prof_decode_stored(raw.clone(), existed)
+    let prior: Vec<ProfPageRef> = []
+    let ei: u64 = 0
+    while ei < extra_pages.len() && prior.len() < PROF_MAX_PAGES {
+        let page = ProfPageRef { workspace: extra_pages[ei].workspace.clone(), hash: extra_pages[ei].hash.clone() }
+        if prof_absolute(page.workspace.clone()) && prof_valid_hash(page.hash.clone()) && !prof_page_list_has(prior.clone(), page.workspace.clone()) {
+            prior.push(page)
+        }
+        ei += 1
+    }
+    let si: u64 = 0
+    while si < stored.pages.len() && prior.len() < PROF_MAX_PAGES {
+        let page = ProfPageRef { workspace: stored.pages[si].workspace.clone(), hash: stored.pages[si].hash.clone() }
+        if prof_absolute(page.workspace.clone()) && prof_valid_hash(page.hash.clone()) && !prof_page_list_has(prior.clone(), page.workspace.clone()) {
+            prior.push(page)
+        }
+        si += 1
+    }
+    let patch = prof_profile_patch(p, prior)
+    let text = prof_merge_into(raw, existed, patch)?
+    write_record(dir, PROF_SETTINGS_FILE, "$text\n")?
+}
+
+/// The remembered page hash for `workspace` from the saved settings, if any.
+priv fn prof_saved_page(dir: str, workspace: str) -> Option<str> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let raw = read_record(dir.clone(), PROF_SETTINGS_FILE, PROF_SETTINGS_BYTES)?
+    let existed = prof_settings_existed(dir)
+    let stored = prof_decode_stored(raw, existed)
+    prof_page_for(stored.pages, workspace)
+}
+
+/// Save the profile. Directories, locale, setup progress, prepared workspace, pages and draft are
+/// persisted; unknown fields, license fields and placement's window geometry are preserved.
+pub fn save_profile(p: Profile) -> () needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    prof_persist(p, [])?
+}
+
+// --------------------------------------------------------------------------------------------
+// Shared settings record: bounded, atomic, preserving JSON object patches
+
+/// Merge a top-level JSON object patch into settings.json under the records lock.
+/// `null` deletes a key; every other existing key (license, window, future fields) is kept.
+pub fn merge_settings(dir: str, patch: str) -> () needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let d = prof_dir_of(dir)?
+    let lock = lock_records(d.clone())?
+    defer unlock_records(move lock)
+    let raw = read_record(d.clone(), PROF_SETTINGS_FILE, PROF_SETTINGS_BYTES)?
+    let existed = prof_settings_existed(d.clone())
+    let text = prof_merge_into(raw, existed, patch)?
+    write_record(d, PROF_SETTINGS_FILE, "$text\n")?
+}
+
+/// The raw settings text, or `{}` when absent. Malformed text is returned as-is for its readers.
+pub fn settings_text(dir: str) -> str needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let d = prof_dir_of(dir)?
+    let raw = read_record(d, PROF_SETTINGS_FILE, PROF_SETTINGS_BYTES)?
+    if raw.trim().is_empty() { return "{}" }
+    raw
+}
+
+// --------------------------------------------------------------------------------------------
+// Settings set aside and restored (development builds)
+
+/// Move settings out of the way so the app starts like a new Mac; the first backup is kept.
+pub fn set_settings_aside(dir: str) -> () needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let d = prof_dir_of(dir)?
+    let lock = lock_records(d.clone())?
+    defer unlock_records(move lock)
+    let backup = std.path.join(d.clone(), PROF_BACKUP_FILE)
+    let settings = std.path.join(d.clone(), PROF_SETTINGS_FILE)
+
+    let bst = prof_lstat(backup.clone())?
+    if bst is .Some(b) {
+        if !(b.kind is .File) || b.nlink > 1 {
+            fail .Io { message: "Settings backup is unsafe" }
+        }
+        let sst = prof_lstat(settings.clone())?
+        if sst is .Some(s) {
+            if s.kind is .Dir {
+                fail .Io { message: "Settings path is a folder" }
+            }
+            try {
+                std.sys.Fs.remove(settings)?
+            } catch {
+                std.sys.IoError { .. } => fail .Io { message: "Could not set settings aside" }
+            }
+        }
+        return
+    }
+
+    let sst = prof_lstat(settings.clone())?
+    if sst is .Some(s) {
+        if !(s.kind is .File) || s.nlink > 1 {
+            fail .Io { message: "Settings file is unsafe" }
+        }
+        try {
+            std.sys.Fs.rename(settings, backup)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io { message: "Could not set settings aside" }
+        }
+    } else {
+        write_record(d, PROF_BACKUP_FILE, "{}\n")?
+    }
+}
+
+/// Put set-aside settings back; false when none were set aside.
+pub fn restore_settings(dir: str) -> bool needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let d = prof_dir_of(dir)?
+    let lock = lock_records(d.clone())?
+    defer unlock_records(move lock)
+    let backup = std.path.join(d.clone(), PROF_BACKUP_FILE)
+    let settings = std.path.join(d.clone(), PROF_SETTINGS_FILE)
+    let bst = prof_lstat(backup.clone())?
+    let .Some(b) = bst else { return false }
+    if !(b.kind is .File) || b.nlink > 1 {
+        fail .Io { message: "Settings backup is unsafe" }
+    }
+    try {
+        std.sys.Fs.rename(backup, settings)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not restore settings" }
+    }
+    true
+}
+
+/// Whether settings are currently set aside.
+pub fn settings_set_aside(dir: str) -> bool needs { std.sys.Fs } {
+    let t = dir.trim()
+    if !prof_absolute(t) { return false }
+    let backup = std.path.join(prof_strip_slashes(t), PROF_BACKUP_FILE)
+    let st = try { std.sys.Fs.lstat(backup)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+// --------------------------------------------------------------------------------------------
+// Per-workspace editor drafts (own subfolder, private modes, no linked ancestors)
+
+priv fn prof_editor_record(p: Profile) -> (str, str) needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    if p.workspace.trim().is_empty() {
+        fail .InvalidConfig { message: "No workspace is open" }
+    }
+    let dir = prof_dir_of(p.dir)?
+    if !prof_plain_chain(dir) { fail .PathEscape { path: dir } }
+    let editors = std.path.join(dir, "editors")
+    if !prof_plain_chain(editors) { fail .PathEscape { path: editors } }
+    let key = cutfac.core.file_key(prof_strip_slashes(p.workspace.trim()))
+    (editors, "$key.json")
+}
+
+/// Save the editor draft for the current workspace using the private atomic record store.
+pub fn save_editors(p: Profile, data: str) -> () needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let (editors, name) = prof_editor_record(p)?
+    if data.len() > PROF_EDITORS_BYTES {
+        fail .Io { message: "Editor drafts are too large to save" }
+    }
+    write_record(editors, name, data)?
+}
+
+/// Load the editor draft for the profile's current workspace; empty when none was saved.
+pub fn load_editors(p: Profile) -> str needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    if p.workspace.trim().is_empty() { return "" }
+    let (editors, name) = prof_editor_record(p)?
+    // Reject special files before opening; the store rechecks the descriptor after open.
+    let .Some(st) = prof_lstat(std.path.join(editors, name))? else { return "" }
+    if !(st.kind is .File) || st.nlink > 1 {
+        fail .Io { message: "Editor drafts file is unsafe" }
+    }
+    if st.len > PROF_EDITORS_BYTES {
+        fail .Io { message: "Editor drafts are too large to read" }
+    }
+    read_record(editors, name, PROF_EDITORS_BYTES)?
+}
+
+// --------------------------------------------------------------------------------------------
+// Onboarding page helpers (hash routes on the board or before it)
+
+/// The board page a first-launch step is on.
+pub fn onboarding_page(step: str) -> str {
+    match step {
+        "welcome" => "#/welcome",
+        "agent" => "#/welcome/agent",
+        "make" => "#/welcome/make",
+        "access" => "#/welcome/access",
+        "folder" => "#/welcome/folder",
+        _ => "#/welcome",
+    }
+}
+
+/// The first-launch step a hash route names, or none for any other page.
+pub fn onboarding_step(hash: str) -> Option<str> {
+    match hash {
+        "#/welcome" => .Some("welcome"),
+        "#/welcome/make" => .Some("make"),
+        "#/welcome/agent" => .Some("agent"),
+        "#/welcome/access" => .Some("access"),
+        "#/welcome/folder" => .Some("folder"),
+        _ => .None,
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// Keyboard shortcut classification
+
+/// What a key press asks the board to do: open, shortcuts, settings, palette, new, dictate, cancel, undo, redo or empty.
+pub fn shortcut(key: str, command: bool, control: bool, shift: bool, editing: bool) -> str {
+    let k = prof_ascii_lower(key.trim())
+    if k.is_empty() { return "empty" }
+
+    if k == "escape" || k == "esc" {
+        if command || control { return "empty" }
+        return "cancel"
+    }
+
+    // Control-Shift-M dictates while a text box has the focus.
+    if control && shift && !command && k == "m" {
+        if editing { return "dictate" }
+        return "empty"
+    }
+
+    let mod = command || control
+    if mod {
+        if !shift && k == "o" { return "open" }
+        if !shift && k == "k" { return "palette" }
+        if !shift && k == "," { return "settings" }
+        if !shift && k == "n" { return "new" }
+        if k == "z" {
+            // In a text box the field keeps its own typing undo.
+            if editing { return "empty" }
+            if shift { return "redo" }
+            return "undo"
+        }
+        if k == "y" && !shift && !command {
+            if editing { return "empty" }
+            return "redo"
+        }
+        return "empty"
+    }
+
+    // `?` opens the shortcut list outside text fields.
+    if k == "?" {
+        if editing { return "empty" }
+        return "shortcuts"
+    }
+
+    "empty"
+}

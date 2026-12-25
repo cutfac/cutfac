@@ -1,0 +1,194 @@
+namespace cutfac.desktop
+
+pub extern service LifecycleKit {
+    @objc("isActive") fn active(app: AppleRef) -> bool
+    @objc("keyWindow") fn key_window(app: AppleRef) -> Option<AppleRef>
+    @objc("dockTile") fn tile(app: AppleRef) -> AppleRef
+    @objc("setBadgeLabel:") fn badge(tile: AppleRef, label: Option<AppleRef>)
+    @objc_class("NSUUID") fn uuids() -> AppleRef
+    @objc("UUID") fn uuid(cls: AppleRef) -> AppleRef
+    @objc("UUIDString") fn token(uuid: AppleRef) -> AppleRef
+    @objc_class("UNMutableNotificationContent") fn contents() -> AppleRef
+    @objc("setTitle:") fn title(content: AppleRef, title: AppleRef)
+    @objc("setBody:") fn body(content: AppleRef, text: AppleRef)
+    @objc_class("UNNotificationRequest") fn requests() -> AppleRef
+    @objc("requestWithIdentifier:content:trigger:")
+    fn make(cls: AppleRef, id: AppleRef, content: AppleRef, trigger: Option<AppleRef>) -> AppleRef
+    @objc("addNotificationRequest:withCompletionHandler:")
+    fn send(center: AppleRef, request: AppleRef, completion: Option<AppleRef>)
+    @objc("removePendingNotificationRequestsWithIdentifiers:") fn cancel(center: AppleRef, ids: AppleRef)
+    @objc("removeDeliveredNotificationsWithIdentifiers:") fn clear(center: AppleRef, ids: AppleRef)
+    @objc("setDelegate:") fn listen(center: AppleRef, delegate: AppleRef)
+    @objc("delegate") fn delegate(center: AppleRef) -> Option<AppleRef>
+    @objc("actionIdentifier") fn action(response: AppleRef) -> Option<AppleRef>
+    @objc("notification") fn notification(response: AppleRef) -> Option<AppleRef>
+    @objc("request") fn request(notification: AppleRef) -> Option<AppleRef>
+    @objc("identifier") fn identifier(request: AppleRef) -> Option<AppleRef>
+    @objc("isEqualToString:") fn equal(a: AppleRef, b: AppleRef) -> bool
+    @c_symbol("UNNotificationDefaultActionIdentifier") fn clicked() -> std.ffi.Ptr<AppleRef>
+    @objc_class("NSBlockOperation") fn operations() -> AppleRef
+    @objc("blockOperationWithBlock:") fn operation(cls: AppleRef, block: u64) -> AppleRef
+    @objc("start") fn run(operation: AppleRef)
+    @objc_class("NSMutableArray") fn arrays() -> AppleRef
+    @objc("addObject:") fn append(queue: AppleRef, value: AppleRef)
+    @objc("firstObject") fn first(queue: AppleRef) -> Option<AppleRef>
+    @objc("removeObjectAtIndex:") fn drop(queue: AppleRef, index: u64)
+    fn enter(queue: AppleRef) -> i32 = "objc_sync_enter"
+    fn leave(queue: AppleRef) -> i32 = "objc_sync_exit"
+    @objc_block("repeatable")
+    fn callback(f: (AppleRef, AppleRef, AppleRef, u64) -> ()) -> objc.ObjcBlock<fn(AppleRef, AppleRef, AppleRef, u64) -> ()>
+    fn implementation(block: objc.ObjcBlock<fn(AppleRef, AppleRef, AppleRef, u64) -> ()>) -> Option<AppleRef> = "imp_implementationWithBlock"
+}
+
+// The system can deliver responses off-main. Only opaque UUIDs enter the
+// synchronized queue; the callback never captures application state.
+priv fn life_receive(handler: AppleRef, reply: AppleRef, completion: u64) needs { Apple, LifecycleKit } {
+    if completion == 0 { return }
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    // Run the system's void (^)(void) completion exactly once, including on
+    // dismissals. NSBlockOperation.start invokes this single block synchronously.
+    defer LifecycleKit.run(LifecycleKit.operation(LifecycleKit.operations(), completion))
+    let .Some(clicked) = LifecycleKit.action(reply) else { return }
+    let action = 0u64
+    let _ = Apple.load(mut action, LifecycleKit.clicked(), 8)
+    if action == 0 || !LifecycleKit.equal(clicked, AppleRef { raw: action }) { return }
+    let .Some(notice) = LifecycleKit.notification(reply) else { return }
+    let .Some(request) = LifecycleKit.request(notice) else { return }
+    let .Some(token) = LifecycleKit.identifier(request) else { return }
+    if Apple.length(token) != 36 { return }
+    let .Some(queue) = Apple.get(handler, Apple.sel_register(c"cutfacClickQueue")) else { return }
+    if LifecycleKit.enter(queue) != 0 { return }
+    defer { let _ = LifecycleKit.leave(queue) }
+    LifecycleKit.append(queue, token)
+}
+
+priv fn life_listen(center: AppleRef) -> bool needs { AppleKit, LifecycleKit } {
+    let key = Apple.sel_register(c"cutfacNoticeDelegate")
+    let delegate = LifecycleKit.delegate(center)
+    if Apple.get(center, key) is .Some(existing) {
+        let .Some(current) = delegate else { return false }
+        return current.raw == existing.raw
+    }
+    if delegate.is_some() { return false }
+    let .Some(cls) = Apple.try_subclass(Apple.objects(), c"CutfacNoticeDelegate", 0) else { return false }
+    let selector = Apple.sel_register(c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:")
+    let block = LifecycleKit.callback() { handler, _center, response, completion =>
+        life_receive(handler, response, completion)
+    }
+    defer objc.block_release(move block)
+    let .Some(imp) = LifecycleKit.implementation(block) else {
+        Apple.dispose(cls)
+        return false
+    }
+    if !Apple.add(cls, selector, imp, c"v@:@@@?") {
+        let _ = Apple.remove(imp)
+        Apple.dispose(cls)
+        return false
+    }
+    Apple.register(cls)
+    let handler = Apple.create(cls)
+    defer Apple.release(handler)
+    let queue = Apple.create(LifecycleKit.arrays())
+    defer Apple.release(queue)
+    Apple.set(handler, Apple.sel_register(c"cutfacClickQueue"), queue, 1)
+    Apple.set(center, key, handler, 1) // UNUserNotificationCenter.delegate is weak.
+    LifecycleKit.listen(center, handler)
+    true
+}
+
+priv fn life_badge(app: AppleRef, waiting: u64) needs { AppleKit, LifecycleKit } {
+    let tile = LifecycleKit.tile(app)
+    if waiting == 0 {
+        LifecycleKit.badge(tile, .None)
+        return
+    }
+    let text = "$waiting"
+    let label = Apple.init_text(Apple.alloc(Apple.strings()), text, text.len(), 4)
+    defer Apple.release(label)
+    LifecycleKit.badge(tile, .Some(label))
+}
+
+priv fn life_send(center: AppleRef, locale: str, about: str, body: str) -> str needs { AppleKit, LifecycleKit } {
+    let content = Apple.create(LifecycleKit.contents())
+    defer Apple.release(content)
+    let title = if about == "approval" {
+        if locale == "ko" { c"에이전트가 허락을 기다려요" } else { c"An agent is waiting for your OK" }
+    } else {
+        if locale == "ko" { c"에이전트가 답을 기다려요" } else { c"An agent is waiting for your answer" }
+    }
+    LifecycleKit.title(content, Apple.string(Apple.strings(), title))
+    if !body.is_empty() {
+        let text = Apple.init_text(Apple.alloc(Apple.strings()), body, body.len(), 4)
+        defer Apple.release(text)
+        LifecycleKit.body(content, text)
+    }
+    let token = LifecycleKit.token(LifecycleKit.uuid(LifecycleKit.uuids()))
+    let request = LifecycleKit.make(LifecycleKit.requests(), token, content, .None)
+    LifecycleKit.send(center, request, .None)
+    apple_read(token)
+}
+
+priv fn life_remove(center: AppleRef, tokens: Vec<str>) needs { AppleKit, LifecycleKit } {
+    if tokens.is_empty() { return }
+    let ids = Apple.create(LifecycleKit.arrays())
+    defer Apple.release(ids)
+    for token in tokens {
+        let value = Apple.init_text(Apple.alloc(Apple.strings()), token, token.len(), 4)
+        LifecycleKit.append(ids, value)
+        Apple.release(value)
+    }
+    LifecycleKit.cancel(center, ids)
+    LifecycleKit.clear(center, ids)
+}
+
+pub fn update_attention(mut a: Attention, workspace: str, locale: str, waiting: u64, asking: Vec<Ask>)
+    needs { AppleKit, LifecycleKit, HostNative } {
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    let app = Apple.app(Apple.applications())
+    life_badge(app, waiting)
+    if !a.inner.listening && is_app_bundle() {
+        a.inner.listening = life_listen(Apple.center(Apple.centers()))
+    }
+    // Refresh the read-only permission snapshot even in foreground.
+    let enabled = a.inner.listening && permission_granted("notifications")
+    let away = !LifecycleKit.active(app) || LifecycleKit.key_window(app).is_none()
+    let changes = life_changes(mut a, workspace, asking, enabled && away)
+    if !a.inner.listening { return }
+    let center = Apple.center(Apple.centers())
+    life_remove(center, changes.remove)
+    for delivery in changes.notify {
+        let token = life_send(center, locale, a.inner.active[delivery.index].about, delivery.body)
+        a.inner.active[delivery.index].token = move token
+    }
+}
+
+priv fn life_take_token() -> str needs { Apple, LifecycleKit } {
+    let center = Apple.center(Apple.centers())
+    let .Some(handler) = Apple.get(center, Apple.sel_register(c"cutfacNoticeDelegate")) else { return "" }
+    let .Some(queue) = Apple.get(handler, Apple.sel_register(c"cutfacClickQueue")) else { return "" }
+    if LifecycleKit.enter(queue) != 0 { return "" }
+    defer { let _ = LifecycleKit.leave(queue) }
+    let .Some(value) = LifecycleKit.first(queue) else { return "" }
+    let token = apple_read(value)
+    LifecycleKit.drop(queue, 0)
+    token
+}
+
+pub fn take_attention(mut a: Attention, workspace: str) -> str needs { AppleKit, LifecycleKit } {
+    if !a.inner.listening { return "" }
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    let id = life_route(mut a, workspace, life_take_token())
+    if !id.is_empty() { apple_focus() }
+    id
+}
+
+pub fn clear_attention(mut a: Attention) needs { AppleKit, LifecycleKit } {
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    life_badge(Apple.app(Apple.applications()), 0)
+    let changes = life_changes(mut a, "", [], false)
+    if a.inner.listening { life_remove(Apple.center(Apple.centers()), changes.remove) }
+}

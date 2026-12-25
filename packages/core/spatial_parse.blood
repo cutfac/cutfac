@@ -1,0 +1,1129 @@
+namespace cutfac.core
+
+// Strict JSON validation and parsing for `scene3d` layer panels.
+//
+// Mirrors `src/core/compositionScene3d.ts` and `compositionFields.ts` at
+// 680c47787e: required and optional field types, numeric bounds, color syntax,
+// object IDs, model paths (via film_path_ok), camera/orbit pose rules, light
+// shapes, and unknown-key/duplicate-key rejection. Optional fields resolve to
+// their documented defaults; nothing is guessed or substituted.
+
+const SPJ_MAX_LAYER_BYTES: u64 = 65_536
+const SPJ_MAX_OBJECTS: u64 = 32
+const SPJ_MAX_LIGHTS: u64 = 8
+const SPJ_FRAME_MAX: i64 = 10_368_000
+const SPJ_MOTION_FROM_MIN: i64 = -10_368_000
+const SPJ_COORD_BOUND: f64 = 16_384.0
+const SPJ_ROT_BOUND: f64 = 3_600.0
+const SPJ_SCALE_MIN: f64 = 0.001
+const SPJ_SCALE_MAX: f64 = 1_000.0
+const SPJ_NAME_MAX_CHARS: u64 = 96
+const SPJ_CLIP_NAME_MAX_UNITS: u64 = 256
+
+// ---- Scalar and container helpers -----------------------------------------
+
+fn spj_f64(v: view std.json.Value, what: str) -> f64 fails { WorkspaceError } {
+    if v.is_number() {
+        if v.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) {
+                return n
+            }
+        }
+        if v.as_u64() is .Some(n) {
+            return n.to_f64()
+        }
+        if v.as_i64() is .Some(n) {
+            return n.to_f64()
+        }
+    }
+    fail .InvalidConfig { message: "$what must be a finite number" }
+}
+
+fn spj_f64_in(v: view std.json.Value, what: str, lo: f64, hi: f64) -> f64 fails { WorkspaceError } {
+    let x = spj_f64(v, what)?
+    if x < lo || x > hi {
+        fail .InvalidConfig { message: "$what must be between $lo and $hi" }
+    }
+    x
+}
+
+fn spj_u64_in(v: view std.json.Value, what: str, lo: u64, hi: u64) -> u64 fails { WorkspaceError } {
+    let x = spj_f64(v, what)?
+    if x < lo.to_f64() || x > hi.to_f64() || std.f64.floor(x) != x {
+        fail .InvalidConfig { message: "$what must be an integer between $lo and $hi" }
+    }
+    x.to_u64()
+}
+
+fn spj_i64_in(v: view std.json.Value, what: str, lo: i64, hi: i64) -> i64 fails { WorkspaceError } {
+    let x = spj_f64(v, what)?
+    if x < lo.to_f64() || x > hi.to_f64() || std.f64.floor(x) != x {
+        fail .InvalidConfig { message: "$what must be an integer between $lo and $hi" }
+    }
+    x.to_i64()
+}
+
+fn spj_bool(v: view std.json.Value, what: str) -> bool fails { WorkspaceError } {
+    if v.as_bool() is .Some(b) {
+        return b
+    }
+    fail .InvalidConfig { message: "$what must be a boolean" }
+}
+
+fn spj_owned_str(v: view std.json.Value, what: str) -> str fails { WorkspaceError } {
+    if v.as_str() is .Some(s) {
+        return s.clone()
+    }
+    fail .InvalidConfig { message: "$what must be a string" }
+}
+
+fn spj_req_str(obj: view std.json.Value, key: str, what: str) -> str fails { WorkspaceError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail .InvalidConfig { message: "$what is missing $key" }
+    }
+    spj_owned_str(v, "$what.$key")?
+}
+
+fn spj_req_f64(obj: view std.json.Value, key: str, what: str, lo: f64, hi: f64) -> f64 fails { WorkspaceError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail .InvalidConfig { message: "$what is missing $key" }
+    }
+    spj_f64_in(v, "$what.$key", lo, hi)?
+}
+
+fn spj_req_u64(obj: view std.json.Value, key: str, what: str, lo: u64, hi: u64) -> u64 fails { WorkspaceError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail .InvalidConfig { message: "$what is missing $key" }
+    }
+    spj_u64_in(v, "$what.$key", lo, hi)?
+}
+
+/// Reject non-objects, duplicate members, and any key outside `allowed`.
+fn spj_check_keys(v: view std.json.Value, allowed: Vec<str>, what: str) -> () fails { WorkspaceError } {
+    if !v.is_object() {
+        fail .InvalidConfig { message: "$what must be a JSON object" }
+    }
+    match v {
+        .Object { keys, .. } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i]
+                let j: u64 = 0
+                while j < i {
+                    if std.buf.view_of(keys)[j] == k {
+                        fail .InvalidConfig { message: "$what has duplicate property $k" }
+                    }
+                    j += 1
+                }
+                let ok = false
+                let a: u64 = 0
+                while a < allowed.len() {
+                    if allowed[a] == k {
+                        ok = true
+                        break
+                    }
+                    a += 1
+                }
+                if !ok {
+                    fail .InvalidConfig { message: "$what has unknown property $k" }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+fn spj_vec3(
+    v: view std.json.Value,
+    what: str,
+    lo: f64,
+    hi: f64,
+) -> SpV fails { WorkspaceError } {
+    if !v.is_array() || v.len() != 3 {
+        fail .InvalidConfig { message: "$what must be an array of 3 numbers" }
+    }
+    let .Some(xv) = v.at_view(0) else {
+        fail .InvalidConfig { message: "$what is malformed" }
+    }
+    let .Some(yv) = v.at_view(1) else {
+        fail .InvalidConfig { message: "$what is malformed" }
+    }
+    let .Some(zv) = v.at_view(2) else {
+        fail .InvalidConfig { message: "$what is malformed" }
+    }
+    SpV {
+        x: spj_f64_in(xv, "${what}[0]", lo, hi)?
+        y: spj_f64_in(yv, "${what}[1]", lo, hi)?
+        z: spj_f64_in(zv, "${what}[2]", lo, hi)?
+    }
+}
+
+fn spj_req_vec3(
+    obj: view std.json.Value,
+    key: str,
+    what: str,
+    lo: f64,
+    hi: f64,
+) -> SpV fails { WorkspaceError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail .InvalidConfig { message: "$what is missing $key" }
+    }
+    spj_vec3(v, "$what.$key", lo, hi)?
+}
+
+fn spj_scale_comp(v: view std.json.Value, what: str) -> f64 fails { WorkspaceError } {
+    let x = spj_f64(v, what)?
+    if (x >= SPJ_SCALE_MIN && x <= SPJ_SCALE_MAX) ||
+        (x <= -SPJ_SCALE_MIN && x >= -SPJ_SCALE_MAX) {
+        return x
+    }
+    fail .InvalidConfig { message: "$what must have magnitude between 0.001 and 1000" }
+}
+
+fn spj_scale(v: view std.json.Value, what: str) -> SpV fails { WorkspaceError } {
+    if v.is_number() {
+        let s = spj_scale_comp(v, what)?
+        return sp_v(s, s, s)
+    }
+    if v.is_array() {
+        if v.len() != 3 {
+            fail .InvalidConfig { message: "$what must be a number or an array of 3 numbers" }
+        }
+        let .Some(xv) = v.at_view(0) else {
+            fail .InvalidConfig { message: "$what is malformed" }
+        }
+        let .Some(yv) = v.at_view(1) else {
+            fail .InvalidConfig { message: "$what is malformed" }
+        }
+        let .Some(zv) = v.at_view(2) else {
+            fail .InvalidConfig { message: "$what is malformed" }
+        }
+        return SpV {
+            x: spj_scale_comp(xv, "${what}[0]")?
+            y: spj_scale_comp(yv, "${what}[1]")?
+            z: spj_scale_comp(zv, "${what}[2]")?
+        }
+    }
+    fail .InvalidConfig { message: "$what must be a number or an array of 3 numbers" }
+}
+
+// ---- Names and colors ------------------------------------------------------
+
+fn spj_utf16_units(raw: str) -> u64 {
+    let units: u64 = 0
+    for c in raw.chars() {
+        if c > 0xFFFF {
+            units += 2
+        } else {
+            units += 1
+        }
+    }
+    units
+}
+
+/// Name IDs allow Unicode Letter/Number categories plus `_` and `-`, matching
+/// `/^[\p{L}\p{N}_-]+$/u`; the 96 length limit counts UTF-16 code units.
+fn spj_name_ok(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    for c in raw.chars() {
+        if !(c == 95 || c == 45 || spu_is_ln(c)) {
+            return false
+        }
+    }
+    spj_utf16_units(raw) <= SPJ_NAME_MAX_CHARS
+}
+
+fn spj_check_name(v: view std.json.Value, what: str) -> () fails { WorkspaceError } {
+    let raw = spj_owned_str(v, what)?
+    if !spj_name_ok(raw) {
+        fail .InvalidConfig { message: "$what must match letters, numbers, '_' or '-' up to 96 characters" }
+    }
+}
+
+fn spj_hex_nibble(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        return (b - 48).to_i64()
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55).to_i64()
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87).to_i64()
+    }
+    -1
+}
+
+/// Parse `#RRGGBB` into sRGB 0..1 components.
+fn spj_hex_srgb(raw: str, what: str) -> SpV fails { WorkspaceError } {
+    if raw.len() == 7 && raw.byte(0) == 35 {
+        let n1 = spj_hex_nibble(raw.byte(1))
+        let n2 = spj_hex_nibble(raw.byte(2))
+        let n3 = spj_hex_nibble(raw.byte(3))
+        let n4 = spj_hex_nibble(raw.byte(4))
+        let n5 = spj_hex_nibble(raw.byte(5))
+        let n6 = spj_hex_nibble(raw.byte(6))
+        if n1 >= 0 && n2 >= 0 && n3 >= 0 && n4 >= 0 && n5 >= 0 && n6 >= 0 {
+            let r = (n1 * 16 + n2).to_f64() / 255.0
+            let g = (n3 * 16 + n4).to_f64() / 255.0
+            let b = (n5 * 16 + n6).to_f64() / 255.0
+            return sp_v(r, g, b)
+        }
+    }
+    fail .InvalidConfig { message: "$what must be a #RRGGBB color" }
+}
+
+fn spj_srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+fn spj_linear_from_srgb(srgb: SpV) -> SpV {
+    sp_v(
+        spj_srgb_to_linear(srgb.x),
+        spj_srgb_to_linear(srgb.y),
+        spj_srgb_to_linear(srgb.z),
+    )
+}
+
+fn spj_json_color_srgb(v: view std.json.Value, what: str) -> SpV fails { WorkspaceError } {
+    if v.as_str() is .Some(s) {
+        return spj_hex_srgb(s, what)?
+    }
+    fail .InvalidConfig { message: "$what must be a #RRGGBB color" }
+}
+
+fn spj_json_color_linear(v: view std.json.Value, what: str) -> SpV fails { WorkspaceError } {
+    let srgb = spj_json_color_srgb(v, what)?
+    spj_linear_from_srgb(srgb)
+}
+
+// ---- Materials -------------------------------------------------------------
+
+fn spj_parse_material(v: view std.json.Value, what: str) -> SpMaterial fails { WorkspaceError } {
+    let allowed: Vec<str> = [
+        "color", "metalness", "roughness", "emissive", "emissiveIntensity", "opacity",
+        "wireframe",
+    ]
+    spj_check_keys(v, allowed, what)?
+    let base = sp_v(1.0, 1.0, 1.0)
+    if v.get_view("color") is .Some(cv) {
+        base = spj_json_color_linear(cv, "$what.color")?
+    }
+    let metal = 0.1
+    if v.get_view("metalness") is .Some(mv) {
+        metal = spj_f64_in(mv, "$what.metalness", 0.0, 1.0)?
+    }
+    let rough = 0.5
+    if v.get_view("roughness") is .Some(rv) {
+        rough = spj_f64_in(rv, "$what.roughness", 0.0, 1.0)?
+    }
+    let opacity = 1.0
+    if v.get_view("opacity") is .Some(ov) {
+        opacity = spj_f64_in(ov, "$what.opacity", 0.0, 1.0)?
+    }
+    let wire = false
+    if v.get_view("wireframe") is .Some(wv) {
+        wire = spj_bool(wv, "$what.wireframe")?
+    }
+    let emissive = sp_v(0.0, 0.0, 0.0)
+    if v.get_view("emissive") is .Some(ev) {
+        emissive = spj_json_color_linear(ev, "$what.emissive")?
+    }
+    let emissive_intensity = 1.0
+    if v.get_view("emissiveIntensity") is .Some(iv) {
+        emissive_intensity = spj_f64_in(iv, "$what.emissiveIntensity", 0.0, 100.0)?
+    }
+    let alpha_mode: u64 = if opacity < 1.0 { 2 } else { 0 }
+    SpMaterial {
+        base: base
+        emission: sp_scale(emissive, emissive_intensity)
+        metal: metal
+        rough: rough
+        opacity: opacity
+        wire: wire
+        alpha_mode: alpha_mode
+    }
+}
+
+// ---- Lights ----------------------------------------------------------------
+
+fn spj_light_color_default(hex: str) -> SpV fails { WorkspaceError } {
+    let srgb = spj_hex_srgb(hex, "default light color")?
+    spj_linear_from_srgb(srgb)
+}
+
+fn spj_light_color(obj: view std.json.Value, key: str, what: str, fallback: SpV) -> SpV fails { WorkspaceError } {
+    if obj.get_view(key) is .Some(cv) {
+        return spj_json_color_linear(cv, "$what.$key")?
+    }
+    fallback
+}
+
+fn spj_req_position(obj: view std.json.Value, what: str) -> SpV fails { WorkspaceError } {
+    spj_req_vec3(obj, "position", what, -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+}
+
+fn spj_opt_target(obj: view std.json.Value, what: str) -> SpV fails { WorkspaceError } {
+    if obj.get_view("target") is .Some(tv) {
+        return spj_vec3(tv, "$what.target", -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+    }
+    sp_v(0.0, 0.0, 0.0)
+}
+
+fn spj_parse_light(v: view std.json.Value, what: str) -> SpLight fails { WorkspaceError } {
+    if !v.is_object() {
+        fail .InvalidConfig { message: "$what must be a JSON object" }
+    }
+    let kind_raw = spj_req_str(v, "kind", what)?
+    let white = sp_v(1.0, 1.0, 1.0)
+    if kind_raw == "ambient" {
+        let allowed: Vec<str> = ["kind", "color", "intensity"]
+        spj_check_keys(v, allowed, what)?
+        let color = spj_light_color(v, "color", what, white)?
+        let intensity = 0.4
+        if v.get_view("intensity") is .Some(iv) {
+            intensity = spj_f64_in(iv, "$what.intensity", 0.0, 100.0)?
+        }
+        return SpLight { kind: 0, color: color, ground: white, intensity: intensity }
+    }
+    if kind_raw == "hemisphere" {
+        let allowed: Vec<str> = ["kind", "skyColor", "groundColor", "intensity", "position"]
+        spj_check_keys(v, allowed, what)?
+        let sky_default = spj_light_color_default("#e2e8f0")?
+        let ground_default = spj_light_color_default("#1e293b")?
+        let sky = spj_light_color(v, "skyColor", what, sky_default)?
+        let ground = spj_light_color(v, "groundColor", what, ground_default)?
+        let intensity = 0.6
+        if v.get_view("intensity") is .Some(iv) {
+            intensity = spj_f64_in(iv, "$what.intensity", 0.0, 100.0)?
+        }
+        let pos = sp_v(0.0, 1.0, 0.0)
+        if v.get_view("position") is .Some(pv) {
+            pos = spj_vec3(pv, "$what.position", -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+        }
+        return SpLight {
+            kind: 1
+            pos: pos
+            color: sky
+            ground: ground
+            intensity: intensity
+        }
+    }
+    if kind_raw == "directional" {
+        let allowed: Vec<str> = [
+            "kind", "color", "intensity", "position", "target", "castShadow",
+            "shadowMapSize", "shadowBounds", "shadowBias",
+        ]
+        spj_check_keys(v, allowed, what)?
+        let pos = spj_req_position(v, what)?
+        let target = spj_opt_target(v, what)?
+        let color = spj_light_color(v, "color", what, white)?
+        let intensity = 2.2
+        if v.get_view("intensity") is .Some(iv) {
+            intensity = spj_f64_in(iv, "$what.intensity", 0.0, 100.0)?
+        }
+        let cast = false
+        if v.get_view("castShadow") is .Some(cv) {
+            cast = spj_bool(cv, "$what.castShadow")?
+        }
+        let shadow_size: u64 = 1024
+        if v.get_view("shadowMapSize") is .Some(sv) {
+            shadow_size = spj_u64_in(sv, "$what.shadowMapSize", 64, 4096)?
+        }
+        let shadow_bounds = 6.0
+        if v.get_view("shadowBounds") is .Some(bv) {
+            shadow_bounds = spj_f64_in(bv, "$what.shadowBounds", 0.01, 1000.0)?
+        }
+        let shadow_bias = -0.0005
+        if v.get_view("shadowBias") is .Some(bv) {
+            shadow_bias = spj_f64_in(bv, "$what.shadowBias", -1.0, 1.0)?
+        }
+        return SpLight {
+            kind: 2
+            pos: pos
+            target: target
+            color: color
+            intensity: intensity
+            cast: cast
+            shadow_size: shadow_size
+            shadow_bounds: shadow_bounds
+            shadow_bias: shadow_bias
+        }
+    }
+    if kind_raw == "point" {
+        let allowed: Vec<str> = [
+            "kind", "color", "intensity", "position", "distance", "decay", "castShadow",
+        ]
+        spj_check_keys(v, allowed, what)?
+        let pos = spj_req_position(v, what)?
+        let color = spj_light_color(v, "color", what, white)?
+        let intensity = 1.5
+        if v.get_view("intensity") is .Some(iv) {
+            intensity = spj_f64_in(iv, "$what.intensity", 0.0, 100.0)?
+        }
+        let distance = 0.0
+        if v.get_view("distance") is .Some(dv) {
+            distance = spj_f64_in(dv, "$what.distance", 0.0, 100_000.0)?
+        }
+        let decay = 2.0
+        if v.get_view("decay") is .Some(dv) {
+            decay = spj_f64_in(dv, "$what.decay", 0.0, 10.0)?
+        }
+        let cast = false
+        if v.get_view("castShadow") is .Some(cv) {
+            cast = spj_bool(cv, "$what.castShadow")?
+        }
+        return SpLight {
+            kind: 3
+            pos: pos
+            color: color
+            intensity: intensity
+            distance: distance
+            decay: decay
+            cast: cast
+            shadow_size: 512
+        }
+    }
+    if kind_raw == "spot" {
+        let allowed: Vec<str> = [
+            "kind", "color", "intensity", "position", "target", "angle", "penumbra",
+            "distance", "decay", "castShadow",
+        ]
+        spj_check_keys(v, allowed, what)?
+        let pos = spj_req_position(v, what)?
+        let target = spj_opt_target(v, what)?
+        let color = spj_light_color(v, "color", what, white)?
+        let intensity = 2.0
+        if v.get_view("intensity") is .Some(iv) {
+            intensity = spj_f64_in(iv, "$what.intensity", 0.0, 100.0)?
+        }
+        let angle = SPP_PI / 6.0
+        if v.get_view("angle") is .Some(av) {
+            angle = spj_f64_in(av, "$what.angle", 0.001, SPP_PI / 2.0)?
+        }
+        let penumbra = 0.2
+        if v.get_view("penumbra") is .Some(pv) {
+            penumbra = spj_f64_in(pv, "$what.penumbra", 0.0, 1.0)?
+        }
+        let distance = 0.0
+        if v.get_view("distance") is .Some(dv) {
+            distance = spj_f64_in(dv, "$what.distance", 0.0, 100_000.0)?
+        }
+        let decay = 2.0
+        if v.get_view("decay") is .Some(dv) {
+            decay = spj_f64_in(dv, "$what.decay", 0.0, 10.0)?
+        }
+        let cast = false
+        if v.get_view("castShadow") is .Some(cv) {
+            cast = spj_bool(cv, "$what.castShadow")?
+        }
+        return SpLight {
+            kind: 4
+            pos: pos
+            target: target
+            color: color
+            intensity: intensity
+            angle: angle
+            penumbra: penumbra
+            distance: distance
+            decay: decay
+            cast: cast
+            shadow_size: 512
+        }
+    }
+    fail .InvalidConfig { message: "$what has unsupported kind '$kind_raw'" }
+}
+
+fn spj_parse_lights(v: view std.json.Value, what: str) -> Vec<SpLight> fails { WorkspaceError } {
+    if !v.is_array() {
+        fail .InvalidConfig { message: "$what must be an array" }
+    }
+    if v.len() > SPJ_MAX_LIGHTS {
+        fail .InvalidConfig { message: "$what allows at most 8 lights" }
+    }
+    let out: Vec<SpLight> = Vec.with_capacity<SpLight>(v.len())
+    let i: u64 = 0
+    while i < v.len() {
+        let .Some(item) = v.at_view(i) else {
+            fail .InvalidConfig { message: "$what is malformed" }
+        }
+        out.push(spj_parse_light(item, "${what}[$i]")?)
+        i += 1
+    }
+    out
+}
+
+// ---- Camera ----------------------------------------------------------------
+
+@derive(Copy)
+struct SpjOrbit {
+    target: SpV = SpV {}
+    radius: f64 = 1.0
+    azimuth_deg: f64 = 0.0
+    elevation_deg: f64 = 0.0
+}
+
+fn spj_parse_orbit(v: view std.json.Value, what: str) -> SpjOrbit fails { WorkspaceError } {
+    let allowed: Vec<str> = ["target", "radius", "azimuthDeg", "elevationDeg"]
+    spj_check_keys(v, allowed, what)?
+    SpjOrbit {
+        target: spj_req_vec3(v, "target", what, -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+        radius: spj_req_f64(v, "radius", what, 0.001, 100_000.0)?
+        azimuth_deg: spj_req_f64(v, "azimuthDeg", what, -3600.0, 3600.0)?
+        elevation_deg: spj_req_f64(v, "elevationDeg", what, -89.9, 89.9)?
+    }
+}
+
+fn spj_parse_camera(v: view std.json.Value, what: str) -> SpCamera fails { WorkspaceError } {
+    let allowed: Vec<str> = [
+        "fov", "position", "target", "up", "near", "far", "orbit", "toOrbit",
+        "toPosition", "toTarget",
+    ]
+    spj_check_keys(v, allowed, what)?
+    let fov = spj_req_f64(v, "fov", what, 1.0, 175.0)?
+    let pos = spj_req_vec3(v, "position", what, -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+    let target = spj_req_vec3(v, "target", what, -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+    let up = sp_v(0.0, 1.0, 0.0)
+    if v.get_view("up") is .Some(uv) {
+        up = spj_vec3(uv, "$what.up", -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+    }
+    let near = 0.1
+    if v.get_view("near") is .Some(nv) {
+        near = spj_f64_in(nv, "$what.near", 0.001, 100_000.0)?
+    }
+    let far = 1000.0
+    if v.get_view("far") is .Some(fv) {
+        far = spj_f64_in(fv, "$what.far", 0.001, 100_000.0)?
+        if far <= near {
+            fail .InvalidConfig { message: "Camera far must exceed near" }
+        }
+    } else {
+        // Omitted far follows resolveFar: max(near + 0.1, 1000), even above 1000.
+        far = spp_max_f64(near + 0.1, 1000.0)
+    }
+
+    let has_orbit = false
+    let orbit = SpjOrbit {}
+    if v.get_view("orbit") is .Some(ov) {
+        orbit = spj_parse_orbit(ov, "$what.orbit")?
+        has_orbit = true
+    }
+    let has_to_orbit = false
+    let to_orbit = SpjOrbit {}
+    if v.get_view("toOrbit") is .Some(tv) {
+        if !has_orbit {
+            fail .InvalidConfig { message: "Camera toOrbit requires orbit" }
+        }
+        to_orbit = spj_parse_orbit(tv, "$what.toOrbit")?
+        has_to_orbit = true
+    }
+    if has_orbit && (v.get_view("toPosition").is_some() || v.get_view("toTarget").is_some()) {
+        fail .InvalidConfig { message: "Camera orbit cannot combine with toPosition or toTarget" }
+    }
+
+    let to_pos = pos
+    if v.get_view("toPosition") is .Some(tv) {
+        to_pos = spj_vec3(tv, "$what.toPosition", -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+    }
+    let to_target = target
+    if v.get_view("toTarget") is .Some(tv) {
+        to_target = spj_vec3(tv, "$what.toTarget", -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+    }
+    let to_orbit_target = orbit.target
+    let to_orbit_radius = orbit.radius
+    let to_orbit_azimuth = orbit.azimuth_deg
+    let to_orbit_elevation = orbit.elevation_deg
+    if has_to_orbit {
+        to_orbit_target = to_orbit.target
+        to_orbit_radius = to_orbit.radius
+        to_orbit_azimuth = to_orbit.azimuth_deg
+        to_orbit_elevation = to_orbit.elevation_deg
+    }
+
+    let cam = SpCamera {
+        fov: fov
+        pos: pos
+        target: target
+        up: up
+        near: near
+        far: far
+        has_orbit: has_orbit
+        orbit_target: orbit.target
+        orbit_radius: orbit.radius
+        orbit_azimuth_deg: orbit.azimuth_deg
+        orbit_elevation_deg: orbit.elevation_deg
+        has_to_orbit: has_to_orbit
+        to_orbit_target: to_orbit_target
+        to_orbit_radius: to_orbit_radius
+        to_orbit_azimuth_deg: to_orbit_azimuth
+        to_orbit_elevation_deg: to_orbit_elevation
+        to_pos: to_pos
+        to_target: to_target
+    }
+
+    let initial_problem = if has_orbit {
+        spp_pose_problem(
+            spp_orbit_position(orbit.target, orbit.radius, orbit.azimuth_deg, orbit.elevation_deg),
+            orbit.target,
+            up,
+        )
+    } else {
+        spp_pose_problem(pos, target, up)
+    }
+    if !initial_problem.is_empty() {
+        fail .InvalidConfig { message: initial_problem.clone() }
+    }
+    let final_problem = if has_orbit {
+        spp_pose_problem(
+            spp_orbit_position(
+                to_orbit_target,
+                to_orbit_radius,
+                to_orbit_azimuth,
+                to_orbit_elevation,
+            ),
+            to_orbit_target,
+            up,
+        )
+    } else {
+        spp_pose_problem(to_pos, to_target, up)
+    }
+    if !final_problem.is_empty() {
+        fail .InvalidConfig { message: final_problem.clone() }
+    }
+    cam
+}
+
+// ---- Objects ---------------------------------------------------------------
+
+struct SpjTransform {
+    id: str = ""
+    pos: SpV = SpV {}
+    rot: SpV = SpV {}
+    scale: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    to_pos: SpV = SpV {}
+    to_rot: SpV = SpV {}
+    to_scale: SpV = SpV { x: 1.0, y: 1.0, z: 1.0 }
+    visible: bool = true
+    cast: bool = false
+    receive: bool = false
+}
+
+fn spj_parse_transform(v: view std.json.Value, what: str) -> SpjTransform fails { WorkspaceError } {
+    let .Some(idv) = v.get_view("id") else {
+        fail .InvalidConfig { message: "$what is missing id" }
+    }
+    let .Some(id_raw) = idv.as_str() else {
+        fail .InvalidConfig { message: "$what.id must be a string" }
+    }
+    if !spj_name_ok(id_raw) {
+        fail .InvalidConfig { message: "$what.id must match letters, numbers, '_' or '-' up to 96 characters" }
+    }
+    let id = id_raw.clone()
+    let pos = sp_v(0.0, 0.0, 0.0)
+    if v.get_view("position") is .Some(pv) {
+        pos = spj_vec3(pv, "$what.position", -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+    }
+    let rot = sp_v(0.0, 0.0, 0.0)
+    if v.get_view("rotation") is .Some(rv) {
+        rot = spj_vec3(rv, "$what.rotation", -SPJ_ROT_BOUND, SPJ_ROT_BOUND)?
+    }
+    let scale = sp_v(1.0, 1.0, 1.0)
+    if v.get_view("scale") is .Some(sv) {
+        scale = spj_scale(sv, "$what.scale")?
+    }
+    let to_pos = pos
+    if v.get_view("toPosition") is .Some(pv) {
+        to_pos = spj_vec3(pv, "$what.toPosition", -SPJ_COORD_BOUND, SPJ_COORD_BOUND)?
+    }
+    let to_rot = rot
+    if v.get_view("toRotation") is .Some(rv) {
+        to_rot = spj_vec3(rv, "$what.toRotation", -SPJ_ROT_BOUND, SPJ_ROT_BOUND)?
+    }
+    let to_scale = scale
+    if v.get_view("toScale") is .Some(sv) {
+        to_scale = spj_scale(sv, "$what.toScale")?
+    }
+    let visible = true
+    if v.get_view("visible") is .Some(vv) {
+        visible = spj_bool(vv, "$what.visible")?
+    }
+    let cast = false
+    if v.get_view("castShadow") is .Some(cv) {
+        cast = spj_bool(cv, "$what.castShadow")?
+    }
+    let receive = false
+    if v.get_view("receiveShadow") is .Some(rv) {
+        receive = spj_bool(rv, "$what.receiveShadow")?
+    }
+    SpjTransform {
+        id: id
+        pos: pos
+        rot: rot
+        scale: scale
+        to_pos: to_pos
+        to_rot: to_rot
+        to_scale: to_scale
+        visible: visible
+        cast: cast
+        receive: receive
+    }
+}
+
+fn spj_parse_object(
+    v: view std.json.Value,
+    index: u64,
+) -> (SpObject, str) fails { WorkspaceError } {
+    let what = "object $index"
+    if !v.is_object() {
+        fail .InvalidConfig { message: "$what must be a JSON object" }
+    }
+    let .Some(kv) = v.get_view("kind") else {
+        fail .InvalidConfig { message: "$what is missing kind" }
+    }
+    let .Some(kind) = kv.as_str() else {
+        fail .InvalidConfig { message: "$what.kind must be a string" }
+    }
+    if kind == "primitive" {
+        let allowed: Vec<str> = [
+            "kind", "id", "shape", "size", "material", "castShadow", "receiveShadow",
+            "position", "rotation", "scale", "visible", "toPosition", "toRotation", "toScale",
+        ]
+        spj_check_keys(v, allowed, what)?
+        let shape = spj_req_str(v, "shape", what)?
+        if !(shape == "box" || shape == "sphere" || shape == "cylinder" || shape == "torus" ||
+            shape == "plane") {
+            fail .InvalidConfig { message: "$what.shape must be box, sphere, cylinder, torus or plane" }
+        }
+        let size = sp_v(1.0, 1.0, 1.0)
+        if v.get_view("size") is .Some(sv) {
+            if !sv.is_array() || sv.len() != 3 {
+                fail .InvalidConfig { message: "$what.size must be an array of 3 numbers" }
+            }
+            let .Some(xv) = sv.at_view(0) else {
+                fail .InvalidConfig { message: "$what.size is malformed" }
+            }
+            let .Some(yv) = sv.at_view(1) else {
+                fail .InvalidConfig { message: "$what.size is malformed" }
+            }
+            let .Some(zv) = sv.at_view(2) else {
+                fail .InvalidConfig { message: "$what.size is malformed" }
+            }
+            size = SpV {
+                x: spj_f64_in(xv, "$what.size[0]", 0.001, 1000.0)?
+                y: spj_f64_in(yv, "$what.size[1]", 0.001, 1000.0)?
+                z: spj_f64_in(zv, "$what.size[2]", 0.001, 1000.0)?
+            }
+        }
+        let mat = SpMaterial {}
+        if v.get_view("material") is .Some(mv) {
+            mat = spj_parse_material(mv, "$what.material")?
+        }
+        let tf = spj_parse_transform(v, what)?
+        let obj = SpObject {
+            src: ""
+            clip_name: ""
+            clip_speed: 1.0
+            clip_offset: 0.0
+            normalize_height: 0.0
+            clip_loop: true
+            shape: shape
+            size: size
+            mat: mat
+            pos: tf.pos
+            rot: tf.rot
+            scale: tf.scale
+            to_pos: tf.to_pos
+            to_rot: tf.to_rot
+            to_scale: tf.to_scale
+            visible: tf.visible
+            cast: tf.cast
+            receive: tf.receive
+        }
+        return (obj, tf.id)
+    }
+    if kind == "glb" {
+        let allowed: Vec<str> = [
+            "kind", "id", "src", "clipName", "clipSpeed", "clipOffset", "clipLoop",
+            "normalizeHeight", "castShadow", "receiveShadow", "position", "rotation", "scale",
+            "visible", "toPosition", "toRotation", "toScale",
+        ]
+        spj_check_keys(v, allowed, what)?
+        let src = spj_req_str(v, "src", what)?
+        if !film_path_ok(src) {
+            fail .InvalidConfig { message: "$what.src must be a plain item-relative path" }
+        }
+        if !fp_is_model_path(src) {
+            fail .InvalidConfig { message: "$what.src must end in .glb or .gltf" }
+        }
+        let clip_name = ""
+        if v.get_view("clipName") is .Some(cv) {
+            let raw = spj_owned_str(cv, "$what.clipName")?
+            if raw.is_empty() || spj_utf16_units(raw) > SPJ_CLIP_NAME_MAX_UNITS {
+                fail .InvalidConfig { message: "$what.clipName must be a non-empty name up to 256 UTF-16 code units" }
+            }
+            clip_name = raw
+        }
+        let clip_speed = 1.0
+        if v.get_view("clipSpeed") is .Some(cv) {
+            clip_speed = spj_f64_in(cv, "$what.clipSpeed", -16.0, 16.0)?
+        }
+        let clip_offset = 0.0
+        if v.get_view("clipOffset") is .Some(cv) {
+            clip_offset = spj_f64_in(cv, "$what.clipOffset", -3600.0, 3600.0)?
+        }
+        let clip_loop = true
+        if v.get_view("clipLoop") is .Some(cv) {
+            clip_loop = spj_bool(cv, "$what.clipLoop")?
+        }
+        let normalize_height = 0.0
+        if v.get_view("normalizeHeight") is .Some(nv) {
+            normalize_height = spj_f64_in(nv, "$what.normalizeHeight", 0.001, 1000.0)?
+        }
+        let tf = spj_parse_transform(v, what)?
+        let obj = SpObject {
+            src: src
+            clip_name: clip_name
+            clip_speed: clip_speed
+            clip_offset: clip_offset
+            normalize_height: normalize_height
+            clip_loop: clip_loop
+            shape: ""
+            size: sp_v(1.0, 1.0, 1.0)
+            mat: SpMaterial {}
+            pos: tf.pos
+            rot: tf.rot
+            scale: tf.scale
+            to_pos: tf.to_pos
+            to_rot: tf.to_rot
+            to_scale: tf.to_scale
+            visible: tf.visible
+            cast: tf.cast
+            receive: tf.receive
+        }
+        return (obj, tf.id)
+    }
+    fail .InvalidConfig { message: "$what.kind must be primitive or glb" }
+}
+
+fn spj_ids_contain(ids: Vec<str>, id: str) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn spj_parse_objects(v: view std.json.Value, what: str) -> Vec<SpObject> fails { WorkspaceError } {
+    if !v.is_array() {
+        fail .InvalidConfig { message: "$what must be an array" }
+    }
+    if v.len() > SPJ_MAX_OBJECTS {
+        fail .InvalidConfig { message: "$what allows at most 32 objects" }
+    }
+    let out: Vec<SpObject> = Vec.with_capacity<SpObject>(v.len())
+    let ids: Vec<str> = Vec.with_capacity<str>(v.len())
+    let i: u64 = 0
+    while i < v.len() {
+        let .Some(item) = v.at_view(i) else {
+            fail .InvalidConfig { message: "$what is malformed" }
+        }
+        let (obj, id) = spj_parse_object(item, i)?
+        if spj_ids_contain(ids, id) {
+            fail .InvalidConfig { message: "Duplicate 3D object $id" }
+        }
+        ids.push(move id)
+        out.push(move obj)
+        i += 1
+    }
+    out
+}
+
+// ---- Root layer ------------------------------------------------------------
+
+fn spj_optional_int(
+    root: view std.json.Value,
+    key: str,
+    what: str,
+    lo: i64,
+    hi: i64,
+) -> () fails { WorkspaceError } {
+    if root.get_view(key) is .Some(v) {
+        let _ = spj_i64_in(v, "$what.$key", lo, hi)?
+    }
+    ()
+}
+
+fn spj_optional_unit(
+    root: view std.json.Value,
+    key: str,
+    what: str,
+    lo: f64,
+    hi: f64,
+) -> () fails { WorkspaceError } {
+    if root.get_view(key) is .Some(v) {
+        let _ = spj_f64_in(v, "$what.$key", lo, hi)?
+    }
+    ()
+}
+
+fn spj_parse_motion(root: view std.json.Value) -> () fails { WorkspaceError } {
+    let .Some(mv) = root.get_view("motion") else {
+        return
+    }
+    let allowed: Vec<str> = ["from", "until"]
+    spj_check_keys(mv, allowed, "scene3d layer.motion")?
+    let .Some(fv) = mv.get_view("from") else {
+        fail .InvalidConfig { message: "motion is missing from" }
+    }
+    let _ = spj_i64_in(fv, "motion.from", SPJ_MOTION_FROM_MIN, SPJ_FRAME_MAX)?
+    let .Some(uv) = mv.get_view("until") else {
+        fail .InvalidConfig { message: "motion is missing until" }
+    }
+    let _ = spj_i64_in(uv, "motion.until", 0, SPJ_FRAME_MAX)?
+    ()
+}
+
+fn spj_parse_outer(root: view std.json.Value, what: str) -> () fails { WorkspaceError } {
+    if root.get_view("easing") is .Some(ev) {
+        let .Some(raw) = ev.as_str() else {
+            fail .InvalidConfig { message: "$what.easing must be a string" }
+        }
+        if !(raw == "linear" || raw == "easeIn" || raw == "easeOut" || raw == "easeInOut" ||
+            raw == "spring") {
+            fail .InvalidConfig { message: "$what.easing must be linear, easeIn, easeOut, easeInOut or spring" }
+        }
+    }
+    if root.get_view("id") is .Some(v) {
+        spj_check_name(v, "$what.id")?
+    }
+    if root.get_view("originId") is .Some(v) {
+        spj_check_name(v, "$what.originId")?
+    }
+    spj_optional_int(root, "x", what, -16384, 16384)?
+    spj_optional_int(root, "y", what, -16384, 16384)?
+    spj_optional_int(root, "toX", what, -16384, 16384)?
+    spj_optional_int(root, "toY", what, -16384, 16384)?
+    spj_optional_unit(root, "opacity", what, 0.0, 1.0)?
+    spj_optional_int(root, "from", what, 0, SPJ_FRAME_MAX)?
+    spj_optional_int(root, "until", what, 0, SPJ_FRAME_MAX)?
+    spj_optional_unit(root, "scaleX", what, 0.01, 16.0)?
+    spj_optional_unit(root, "scaleY", what, 0.01, 16.0)?
+    spj_optional_unit(root, "toScaleX", what, 0.01, 16.0)?
+    spj_optional_unit(root, "toScaleY", what, 0.01, 16.0)?
+    spj_optional_unit(root, "rotation", what, -3600.0, 3600.0)?
+    spj_optional_unit(root, "toRotation", what, -3600.0, 3600.0)?
+    spj_optional_unit(root, "anchorX", what, 0.0, 1.0)?
+    spj_optional_unit(root, "anchorY", what, 0.0, 1.0)?
+    spj_parse_motion(root)?
+    ()
+}
+
+fn spj_parse_scene_root(root: view std.json.Value) -> SpScene fails { WorkspaceError } {
+    let what = "scene3d layer"
+    let allowed: Vec<str> = [
+        "kind", "width", "height", "background", "environment", "toneMappingExposure",
+        "camera", "lights", "objects", "motion", "id", "originId", "x", "y", "toX", "toY",
+        "opacity", "easing", "from", "until", "scaleX", "scaleY", "toScaleX", "toScaleY",
+        "rotation", "toRotation", "anchorX", "anchorY",
+    ]
+    spj_check_keys(root, allowed, what)?
+    let .Some(kind_v) = root.get_view("kind") else {
+        fail .InvalidConfig { message: "scene3d layer is missing kind" }
+    }
+    let .Some(kind) = kind_v.as_str() else {
+        fail .InvalidConfig { message: "scene3d layer.kind must be a string" }
+    }
+    if kind != "scene3d" {
+        fail .InvalidConfig { message: "layer kind must be scene3d" }
+    }
+
+    spj_parse_outer(root, what)?
+    let width = spj_req_u64(root, "width", what, 1, 4096)?
+    let height = spj_req_u64(root, "height", what, 1, 4096)?
+
+    let transparent = true
+    let bg = sp_v(0.0, 0.0, 0.0)
+    if root.get_view("background") is .Some(bv) {
+        let .Some(raw) = bv.as_str() else {
+            fail .InvalidConfig { message: "scene3d layer.background must be 'transparent' or #RRGGBB" }
+        }
+        if raw == "transparent" {
+            transparent = true
+            bg = sp_v(0.0, 0.0, 0.0)
+        } else {
+            transparent = false
+            bg = spj_hex_srgb(raw, "scene3d layer.background")?
+        }
+    }
+    let studio = true
+    if root.get_view("environment") is .Some(ev) {
+        let .Some(raw) = ev.as_str() else {
+            fail .InvalidConfig { message: "scene3d layer.environment must be studio or none" }
+        }
+        if raw == "studio" {
+            studio = true
+        } else if raw == "none" {
+            studio = false
+        } else {
+            fail .InvalidConfig { message: "scene3d layer.environment must be studio or none" }
+        }
+    }
+    let exposure = 1.0
+    if root.get_view("toneMappingExposure") is .Some(ev) {
+        exposure = spj_f64_in(ev, "scene3d layer.toneMappingExposure", 0.1, 4.0)?
+    }
+
+    let .Some(cam_v) = root.get_view("camera") else {
+        fail .InvalidConfig { message: "scene3d layer is missing camera" }
+    }
+    let camera = spj_parse_camera(cam_v, "scene3d layer.camera")?
+
+    let lights: Vec<SpLight> = []
+    if root.get_view("lights") is .Some(lv) {
+        lights = spj_parse_lights(lv, "scene3d layer.lights")?
+    }
+    let .Some(objs_v) = root.get_view("objects") else {
+        fail .InvalidConfig { message: "scene3d layer is missing objects" }
+    }
+    let objects = spj_parse_objects(objs_v, "scene3d layer.objects")?
+
+    SpScene {
+        width: width
+        height: height
+        transparent: transparent
+        bg: bg
+        studio: studio
+        exposure: exposure
+        lights: lights
+        objects: objects
+        camera: camera
+    }
+}
+
+/// Parse and validate `layer_json` into a scene; enforces the byte limit first.
+fn sp_parse_scene(layer_json: str) -> SpScene fails { WorkspaceError } {
+    if layer_json.len() > SPJ_MAX_LAYER_BYTES {
+        fail .InvalidConfig { message: "scene3d layer JSON exceeds 64 KiB" }
+    }
+    let root = try {
+        std.json.Value.parse(layer_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail .InvalidConfig { message: "scene3d layer is not valid JSON" }
+        }
+    }
+    if !root.is_object() {
+        fail .InvalidConfig { message: "scene3d layer must be a JSON object" }
+    }
+    spj_parse_scene_root(root)?
+}

@@ -1,0 +1,579 @@
+namespace cutfac.core
+
+// Snapshots, content-addressed source pins, manifests, reviews and safe restore.
+
+pub fn film_hist_ensure_dirs(ws: Workspace, item_id: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.mkdir(film_rev_item_dir(ws, item_id))?
+    ws.mkdir(film_rev_history_rel(ws, item_id))?
+    ws.mkdir(film_rev_revisions_rel(ws, item_id))?
+    ws.mkdir(film_rev_assets_rel(ws, item_id))?
+    ()
+}
+
+struct FilmStagedPin {
+    rel: str
+    bytes: Vec<u8>
+}
+
+/// Capture without publishing: a later stale guard must be able to discard every byte.
+fn film_hist_stage_pins(
+    ws: Workspace,
+    item_id: str,
+    assets: Vec<FilmAsset>,
+    mut staged: Vec<FilmStagedPin>,
+) needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let dir = film_rev_item_dir(ws, item_id)
+    for asset in assets {
+        let src = asset.src.clone()
+        if asset.digest == "missing" { continue }
+        let pin = film_rev_pin_rel(ws, item_id, asset.digest, src)
+        let known = false
+        for pending in staged {
+            if pending.rel == pin { known = true; break }
+        }
+        if known || film_hist_source_matches(ws, pin, asset.digest) { continue }
+        let .Some(bytes) = film_rev_read_source_opt(ws, "$dir/$src")? else {
+            fail CompositionError.StaleRevision { expected: asset.digest.clone(), actual: "missing" }
+        }
+        let actual = film_rev_sha256_vec(bytes)
+        if actual != asset.digest {
+            fail CompositionError.StaleRevision { expected: asset.digest.clone(), actual }
+        }
+        if fp_is_model_path(src) && !ca_model_self_contained(bytes.view_of()) {
+            fail CompositionError.SceneNotFound { id: src }
+        }
+        staged.push(FilmStagedPin { rel: pin, bytes })
+    }
+}
+
+/// Read each referenced source now, optionally pinning only after the entire set validates.
+pub fn film_hist_collect_assets(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    write_pins: bool,
+) -> Vec<FilmAsset> needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let sources = film_sources(film)
+    let assets: Vec<FilmAsset> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        let rel = "$item_dir/$src"
+        if !film_path_ok(src) {
+            fail CompositionError.SceneNotFound { id: src }
+        }
+        let maybe = film_rev_read_source_opt(ws, rel)?
+        match move maybe {
+            .None => {
+                if fp_is_model_path(src) { fail CompositionError.SceneNotFound { id: src } }
+                assets.push(FilmAsset {
+                    src: src.clone(),
+                    digest: "missing",
+                })
+            }
+            .Some(bytes) => {
+                if fp_is_model_path(src) && !ca_model_self_contained(bytes.view_of()) {
+                    fail CompositionError.SceneNotFound { id: src }
+                }
+                let digest = film_rev_sha256_vec(bytes)
+                assets.push(FilmAsset {
+                    src: src.clone(),
+                    digest,
+                })
+            }
+        }
+        i += 1
+    }
+    if write_pins {
+        let staged: Vec<FilmStagedPin> = []
+        film_hist_stage_pins(ws, item_id, assets, mut staged)?
+        for pin in staged { film_rev_write_atomic(ws, pin.rel, pin.bytes)? }
+    }
+    assets
+}
+
+pub fn film_hist_write_snapshot(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+    text: str,
+    move assets: Vec<FilmAsset>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if !film_rev_id_ok(revision) {
+        fail WorkspaceError.InvalidConfig { message: "Invalid film revision" }
+    }
+    ws.mkdir(film_rev_history_rel(ws, item_id))?
+    ws.mkdir(film_rev_revisions_rel(ws, item_id))?
+    let snapshot_rel = film_rev_snapshot_rel(ws, item_id, revision)
+    let meta_rel = film_rev_meta_rel(ws, item_id, revision)
+    if film_rev_file_exists(ws, snapshot_rel) {
+        let .Some(existing) = film_rev_read_text(ws, snapshot_rel) else {
+            fail WorkspaceError.Io { message: "Saved composition snapshot is unreadable" }
+        }
+        if existing != text {
+            fail WorkspaceError.Io { message: "Saved composition snapshot $revision changed" }
+        }
+    } else {
+        film_rev_write_text(ws, snapshot_rel, text)?
+    }
+    let meta = FilmSnapshotMeta {
+        revision: revision.clone(),
+        assets,
+    }
+    if film_rev_file_exists(ws, meta_rel) {
+        let .Some(existing_text) = film_rev_read_text(ws, meta_rel) else {
+            fail WorkspaceError.InvalidConfig { message: "Saved composition metadata is unreadable" }
+        }
+        let existing = try {
+            std.json.decode<FilmSnapshotMeta>(existing_text)?
+        } catch {
+            std.json.Bad { .. } => fail WorkspaceError.InvalidConfig { message: "Saved composition metadata is invalid" }
+        }
+        if existing.revision != revision || existing.assets != meta.assets {
+            fail WorkspaceError.InvalidConfig { message: "Saved composition metadata does not match snapshot" }
+        }
+    } else {
+        let meta_text = std.json.encode(meta)
+        film_rev_write_text(ws, meta_rel, meta_text)?
+    }
+    ()
+}
+
+fn film_hist_digest_hex64_ok(digest: str) -> bool {
+    if digest.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 64 {
+        let b = digest.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn film_hist_source_matches(ws: Workspace, rel: str, digest: str) -> bool needs { std.sys.Fs } {
+    let .Some(bytes) = film_rev_read_bytes(ws, rel) else { return false }
+    film_rev_sha256_vec(bytes) == digest &&
+        (!fp_is_model_path(rel) || ca_model_self_contained(bytes.view_of()))
+}
+
+pub fn film_hist_open_snapshot(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+) -> Option<FilmSnapshotDoc> needs { std.sys.Fs } {
+    if !film_item_ok(item_id) || !film_rev_id_ok(revision) {
+        return .None
+    }
+    let snapshot_rel = film_rev_snapshot_rel(ws, item_id, revision)
+    if !film_rev_file_exists(ws, snapshot_rel) {
+        return legacy_film_snapshot(ws, item_id, revision)
+    }
+    let .Some(text) = film_rev_read_document(ws, snapshot_rel, FILM_MAX_BYTES) else { return .None }
+    let .Ok(comp) = try { decode_composition(text)? } else { return .None }
+    let .Ok(film) = try { film_normalized(comp)? } else { return .None }
+    let sources = film_sources(film)
+    let meta_rel = film_rev_meta_rel(ws, item_id, revision)
+    // Original native snapshots hashed the exact typed JSON and had no sidecar.
+    // They never captured source content, so they cannot authenticate any media.
+    if revision.len() == 16 && comp.film.is_null() && sources.is_empty() &&
+        !film_rev_file_exists(ws, meta_rel) && fnv1a(text) == revision {
+        return .Some(FilmSnapshotDoc { comp, film, assets: [] })
+    }
+    let .Some(meta_text) = film_rev_read_document(ws, meta_rel, FILM_MAX_BYTES * 2) else {
+        return .None
+    }
+    let meta = try {
+        std.json.decode<FilmSnapshotMeta>(meta_text)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if meta.revision != revision {
+        return .None
+    }
+    if sources.len() != meta.assets.len() { return .None }
+    let stamps: Vec<str> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let digest = meta.assets[i].digest.clone()
+        if sources[i] != meta.assets[i].src ||
+            (!film_hist_digest_hex64_ok(digest) && (digest != "missing" || fp_is_model_path(sources[i]))) {
+            return .None
+        }
+        stamps.push(digest)
+        i += 1
+    }
+    let recomputed = if revision.len() == 16 && sources.is_empty() {
+        comp.revision_digest()
+    } else {
+        film_rev_compute(comp, film, stamps)
+    }
+    if recomputed != revision {
+        return .None
+    }
+    .Some(FilmSnapshotDoc {
+        comp,
+        film,
+        assets: meta.assets,
+    })
+}
+
+/// Resolve a historical short id only through an authenticated, source-free
+/// snapshot. Never use a bare film hash as a substitute for an asset revision.
+fn film_hist_public_revision(ws: Workspace, item_id: str, revision: str) -> Option<str> needs { std.sys.Fs } {
+    if film_hist_digest_hex64_ok(revision) { return .Some(revision.clone()) }
+    if revision.len() != 16 { return .None }
+    let .Some(doc) = film_hist_open_snapshot(ws, item_id, revision) else { return .None }
+    if !doc.assets.is_empty() { return .None }
+    .Some(film_rev_compute(doc.comp, doc.film, []))
+}
+
+priv fn film_hist_relink_src_value(
+    move obj: std.json.Value,
+    replacements: Vec<(str, str)>,
+) -> std.json.Value {
+    if !obj.is_object() {
+        return obj
+    }
+    let .Some(src) = fm_get_str(obj, "src") else { return obj }
+    let i: u64 = 0
+    while i < replacements.len() {
+        if replacements[i].0 == src {
+            return fm_set(obj, "src", fm_val_str(replacements[i].1.clone()))
+        }
+        i += 1
+    }
+    obj
+}
+
+priv fn film_hist_relink_layer(
+    move layer: std.json.Value,
+    replacements: Vec<(str, str)>,
+) -> std.json.Value {
+    if !layer.is_object() {
+        return layer
+    }
+    let kind = fm_get_str(layer, "kind") ?? ""
+    if kind == "image" {
+        return film_hist_relink_src_value(move layer, replacements)
+    }
+    if kind == "scene3d" {
+        let .Some(objects) = fm_get(layer, "objects") else { return layer }
+        if !objects.is_array() {
+            return layer
+        }
+        let out: Vec<std.json.Value> = []
+        let i: u64 = 0
+        while i < objects.len() {
+            if objects.at_view(i) is .Some(object_view) {
+                let object = object_view.to_owned()
+                let okind = fm_get_str(object, "kind") ?? ""
+                if okind == "glb" {
+                    out.push(film_hist_relink_src_value(move object, replacements))
+                } else {
+                    out.push(object)
+                }
+            }
+            i += 1
+        }
+        return fm_set(layer, "objects", fm_list(out))
+    }
+    layer
+}
+
+priv fn film_hist_relink_film(
+    move film: std.json.Value,
+    replacements: Vec<(str, str)>,
+) -> std.json.Value {
+    if replacements.is_empty() {
+        return film
+    }
+    let root = film
+    if fm_get(root, "music") is .Some(music) {
+        root = fm_set(root, "music", film_hist_relink_src_value(move music, replacements))
+    }
+    let .Some(scenes) = fm_get(root, "scenes") else { return root }
+    if !scenes.is_array() {
+        return root
+    }
+    let new_scenes: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < scenes.len() {
+        if scenes.at_view(i) is .Some(scene_view) {
+            let scene = scene_view.to_owned()
+            if fm_get(scene, "video") is .Some(video) {
+                scene = fm_set(scene, "video", film_hist_relink_src_value(move video, replacements))
+            }
+            if fm_get(scene, "audio") is .Some(audio) {
+                scene = fm_set(scene, "audio", film_hist_relink_src_value(move audio, replacements))
+            }
+            if fm_get(scene, "clipAudio") is .Some(clip_audio) {
+                scene = fm_set(scene, "clipAudio", film_hist_relink_src_value(move clip_audio, replacements))
+            }
+            if fm_get(scene, "layers") is .Some(layers) {
+                if layers.is_array() {
+                    let new_layers: Vec<std.json.Value> = []
+                    let j: u64 = 0
+                    while j < layers.len() {
+                        if layers.at_view(j) is .Some(layer_view) {
+                            new_layers.push(film_hist_relink_layer(layer_view.to_owned(), replacements))
+                        }
+                        j += 1
+                    }
+                    scene = fm_set(scene, "layers", fm_list(new_layers))
+                }
+            }
+            new_scenes.push(scene)
+        }
+        i += 1
+    }
+    fm_set(root, "scenes", fm_list(new_scenes))
+}
+
+/// A relinked revision still represents its original slot. Match both the DOM
+/// and each source's bytes, not just a path in the history directory.
+fn film_hist_matches_slot(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+    film: std.json.Value,
+    assets: Vec<FilmAsset>,
+) -> bool needs { std.sys.Fs } {
+    let .Some(saved) = film_hist_open_snapshot(ws, item_id, revision) else { return false }
+    let replacements: Vec<(str, str)> = []
+    for source in saved.assets {
+        if film_rev_asset_digest(assets, source.src) == .Some(source.digest.clone()) {
+            continue
+        }
+        let pin = film_rev_pin_item_rel(source.digest, source.src)
+        if film_rev_asset_digest(assets, pin) != .Some(source.digest.clone()) {
+            return false
+        }
+        replacements.push((source.src.clone(), pin))
+    }
+    let original = saved.film
+    let relinked = film_hist_relink_film(move original, replacements)
+    std.json.Value.encode(relinked) == std.json.Value.encode(film)
+}
+
+/// Resolve only verified historical bytes. This is a read-only operation; the
+/// guarded commit is responsible for repairing any absent pins.
+fn film_hist_resolve_snapshot(
+    ws: Workspace,
+    item_id: str,
+    move snap: FilmSnapshotDoc,
+) -> Option<(std.json.Value, Vec<FilmAsset>)> needs { std.sys.Fs } fails { WorkspaceError } {
+    if !film_item_ok(item_id) { return .None }
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let sources = film_sources(snap.film)
+    let replacements: Vec<(str, str)> = []
+    let assets: Vec<FilmAsset> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        if !film_path_ok(src) { return .None }
+        let .Some(digest) = film_rev_asset_digest(snap.assets, src) else {
+            return .None
+        }
+        let resolved = src.clone()
+        if digest == "missing" {
+            if fp_is_model_path(src) || film_rev_read_source_opt(ws, "$item_dir/$src")?.is_some() {
+                return .None
+            }
+        } else {
+            if !film_hist_digest_hex64_ok(digest) { return .None }
+            if !film_hist_source_matches(ws, "$item_dir/$src", digest) {
+                resolved = film_rev_pin_item_rel(digest, src)
+                if !film_hist_source_matches(ws, "$item_dir/$resolved", digest) { return .None }
+                replacements.push((src.clone(), resolved.clone()))
+            }
+        }
+        // Two original sources may now share the same content-addressed pin.
+        if film_rev_asset_digest(assets, resolved) is .Some(other) {
+            if other != digest { return .None }
+        } else {
+            assets.push(FilmAsset { src: resolved, digest })
+        }
+        i += 1
+    }
+
+    let film_value = snap.film
+    let relinked = film_hist_relink_film(move film_value, replacements)
+    let relinked_text = std.json.Value.encode(relinked)
+    let .Ok(comp) = try { decode_composition(relinked_text)? } else { return .None }
+    let .Ok(film) = try { film_normalized(comp)? } else { return .None }
+    if film_sources(film).len() != assets.len() { return .None }
+    .Some((film, assets))
+}
+
+pub fn film_hist_restore_film(
+    ws: Workspace,
+    item_id: str,
+    move snap: FilmSnapshotDoc,
+) -> Option<std.json.Value> needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some((film, _)) = film_hist_resolve_snapshot(ws, item_id, move snap)? else { return .None }
+    .Some(film)
+}
+
+/// Read the history manifest. Absent is empty; corrupt or inconsistent history is refused.
+pub fn film_hist_load_manifest_checked(ws: Workspace, item_id: str) -> Option<FilmManifest> needs { std.sys.Fs } {
+    let rel = film_rev_manifest_rel(ws, item_id)
+    if !film_rev_file_exists(ws, rel) {
+        return .Some(FilmManifest {})
+    }
+    let .Some(text) = film_rev_read_text(ws, rel) else { return .None }
+    let manifest = try {
+        std.json.decode<FilmManifest>(text)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if manifest.cursor > manifest.revisions.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < manifest.revisions.len() {
+        if !film_rev_id_ok(manifest.revisions[i]) {
+            return .None
+        }
+        i += 1
+    }
+    .Some(manifest)
+}
+
+pub fn film_hist_load_manifest(ws: Workspace, item_id: str) -> FilmManifest needs { std.sys.Fs } {
+    match film_hist_load_manifest_checked(ws, item_id) {
+        .Some(manifest) => manifest
+        .None => FilmManifest {}
+    }
+}
+
+pub fn film_hist_save_manifest(
+    ws: Workspace,
+    item_id: str,
+    manifest: FilmManifest,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.mkdir(film_rev_history_rel(ws, item_id))?
+    let encoded = std.json.encode(manifest)
+    film_rev_write_text(ws, film_rev_manifest_rel(ws, item_id), encoded)?
+    ()
+}
+
+pub fn film_hist_read_review(ws: Workspace, item_id: str) -> Option<FilmReview> needs { std.sys.Fs } {
+    let .Some(text) = film_rev_read_text(ws, film_rev_review_rel(ws, item_id)) else { return .None }
+    try {
+        .Some(std.json.decode<FilmReview>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn film_hist_replaced_sources(prior: Vec<FilmAsset>, live: Vec<FilmAsset>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < live.len() {
+        let src = live[i].src.clone()
+        let live_digest = live[i].digest.clone()
+        if film_rev_asset_digest(prior, src) is .Some(prior_digest) {
+            if prior_digest != live_digest {
+                out.push(src)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn film_hist_parse_changes(value: std.json.Value) -> Vec<FilmChange> {
+    let changes: Vec<FilmChange> = []
+    if !value.is_array() {
+        return changes
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        if value.at_view(i) is .Some(item) {
+            let from: u64 = 0
+            let until: u64 = 0
+            let have_from = false
+            let have_until = false
+            if item.get_view("from") is .Some(fv) {
+                if fv.as_u64() is .Some(n) {
+                    from = n
+                    have_from = true
+                }
+            }
+            if item.get_view("until") is .Some(uv) {
+                if uv.as_u64() is .Some(n) {
+                    until = n
+                    have_until = true
+                }
+            }
+            if have_from && have_until {
+                changes.push(FilmChange { from, until })
+            }
+        }
+        i += 1
+    }
+    changes
+}
+
+fn film_hist_review_ranges(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+    current_film: std.json.Value,
+    current_assets: Vec<FilmAsset>,
+) -> Option<Vec<FilmChange>> needs { std.sys.Fs } {
+    let .Some(review) = film_hist_read_review(ws, item_id) else { return .None }
+    if film_hist_public_revision(ws, item_id, review.revision) == .Some(revision.clone()) {
+        let .Some(scenes) = current_film.get_view("scenes") else { return .None }
+        let frames: u64 = 0
+        let i: u64 = 0
+        while i < scenes.len() {
+            let .Some(scene) = scenes.at_view(i) else { return .None }
+            frames += fm_get_u64(scene, "frames") ?? 0
+            i += 1
+        }
+        let ranges: Vec<FilmChange> = []
+        for change in review.changes {
+            if change.from < change.until && change.until <= frames { ranges.push(change.clone()) }
+        }
+        return .Some(ranges)
+    }
+    let .Some(prior) = film_hist_open_snapshot(ws, item_id, review.revision) else {
+        return .None
+    }
+    let replaced = film_hist_replaced_sources(prior.assets, current_assets)
+    let value = film_changes_assets(prior.film, current_film, replaced)
+    .Some(film_hist_parse_changes(value))
+}
+
+pub fn film_hist_review_changes(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+    current_film: std.json.Value,
+    current_assets: Vec<FilmAsset>,
+) -> Vec<FilmChange> needs { std.sys.Fs } {
+    film_hist_review_ranges(ws, item_id, revision, current_film, current_assets) ?? []
+}
+
+pub fn film_hist_save_review(
+    ws: Workspace,
+    item_id: str,
+    revision: str,
+    move changes: Vec<FilmChange>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.mkdir(film_rev_history_rel(ws, item_id))?
+    let review = FilmReview {
+        revision: revision.clone(),
+        changes,
+    }
+    let encoded = std.json.encode(review)
+    film_rev_write_text(ws, film_rev_review_rel(ws, item_id), encoded)?
+    ()
+}

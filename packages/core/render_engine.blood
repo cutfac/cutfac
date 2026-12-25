@@ -1,0 +1,1607 @@
+namespace cutfac.core
+
+// FFmpeg CPU renderer for main composition DOM and simplified native compositions.
+
+priv struct ReFilmInfo {
+    width: u64
+    height: u64
+    num: u64
+    den: u64
+    total: u64
+    scene_count: u64
+    output: str
+}
+
+priv struct ReDelivery {
+    path: str
+    encoded: u64
+    reused: u64
+    mixed: bool
+}
+
+// A review is deliberately not a FilmPublished. In particular its marker must
+// never satisfy the store's "published" check for a later film with this name.
+@derive(std.Json)
+priv struct ReRangeMarker {
+    review: str
+    file: str
+    digest: str
+}
+
+priv const RE_INPUT_FORMATS: str = "mov,matroska,webm"
+priv const RE_TAGS: str = "setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+priv const RE_RGB: str = "scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int,format=gbrp"
+priv const RE_YUV: str = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p"
+
+priv fn re_json_u64(obj: view std.json.Value, key: str, fallback: u64) -> u64 {
+    fm_get_u64(obj, key) ?? fallback
+}
+
+priv fn re_json_f64(obj: view std.json.Value, key: str, fallback: f64) -> f64 {
+    fm_get_f64(obj, key) ?? fallback
+}
+
+priv fn re_json_str(obj: view std.json.Value, key: str) -> str {
+    fm_get_str(obj, key) ?? ""
+}
+
+priv fn re_present(obj: view std.json.Value, key: str) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        return !v.is_null()
+    }
+    false
+}
+
+priv fn re_ceil_u64(v: f64) -> u64 {
+    if v <= 0.0 {
+        return 0
+    }
+    let whole = v.to_u64()
+    if whole.to_f64() == v {
+        whole
+    } else {
+        whole + 1
+    }
+}
+
+priv fn re_seconds_at(num: u64, den: u64, frame: u64) -> f64 {
+    frame.to_f64() * den.to_f64() / num.to_f64()
+}
+
+priv fn re_seconds_text(seconds: f64) -> str {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "0.000000000000"
+    }
+    std.text.fmt_f64_fixed(seconds, 12)
+}
+
+priv fn re_num_text(v: f64) -> str {
+    if !v.is_finite() {
+        return "0.000000000000"
+    }
+    std.text.fmt_f64_fixed(v, 12)
+}
+
+priv fn re_paint(color: str) -> str {
+    "0x${color[1..7]}"
+}
+
+priv fn re_source_full(
+    ws: Workspace,
+    item_dir: str,
+    src: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    if !film_path_ok(src) {
+        fail WorkspaceError.PathEscape { path: src.clone() }
+    }
+    let rel = "$item_dir/$src"
+    let full = ws.checked_path(rel)?
+    if !(ws.exists(rel)?) {
+        fail WorkspaceError.NotFound { message: "Missing source $src" }
+    }
+    full
+}
+
+priv fn re_validate_range_obj(r: view std.json.Value) -> (u64, u64, bool) {
+    if !r.is_object() {
+        return (0, 0, false)
+    }
+    let .Some(from) = fm_get_u64(r, "from") else { return (0, 0, false) }
+    let .Some(until) = fm_get_u64(r, "until") else { return (from, 0, false) }
+    (from, until, true)
+}
+
+// The lossless film model preserves unknown properties for newer editors.
+// Rendering cannot discard them: that would publish a different picture.
+priv fn re_check_fields(obj: view std.json.Value, key: str, fields: Vec<str>) fails { WorkspaceError } {
+    if obj.get_view(key) is .Some(value) {
+        spj_check_keys(value, fields, key)?
+    }
+}
+
+priv fn re_validate_scene_supported(scene: view std.json.Value) fails { WorkspaceError } {
+    spj_check_keys(scene, [
+        "id", "frames", "background", "layers", "video", "audio", "clipAudio", "clip",
+        "fadeIn", "fadeOut", "fadeInOffset", "fadeOutOffset", "grade", "blur",
+    ], "scene")?
+    re_check_fields(scene, "clip", ["id", "from", "until"])?
+    re_check_fields(scene, "grade", ["exposure", "contrast", "saturation", "temperature", "tint", "vignette"])?
+    re_check_fields(scene, "blur", ["radius"])?
+    let tracks: Vec<str> = ["video", "clipAudio", "audio"]
+    for key in tracks {
+        re_check_fields(scene, key, ["src", "phase", "offset", "speed", "volume"])?
+    }
+    let .Some(layers) = scene.get_view("layers") else { return }
+    let i: u64 = 0
+    while i < layers.len() {
+        let .Some(layer) = layers.at_view(i) else { break }
+        i += 1
+        let kind = re_json_str(layer, "kind")
+        if kind == "scene3d" {
+            // fv_validate_main already invokes the strict spatial schema.
+            continue
+        }
+        let fields: Vec<str> = [
+            "kind", "id", "originId", "x", "y", "toX", "toY", "from", "until", "motion",
+            "easing", "opacity", "scaleX", "scaleY", "toScaleX", "toScaleY", "rotation",
+            "toRotation", "anchorX", "anchorY",
+        ]
+        let extra: Vec<str> = if kind == "box" {
+            re_check_fields(layer, "gradient", ["to", "angle"])?
+            re_check_fields(layer, "border", ["color", "width"])?
+            re_check_fields(layer, "shadow", ["color", "blur", "offsetX", "offsetY", "opacity"])?
+            ["width", "height", "color", "radius", "gradient", "border", "shadow"]
+        } else if kind == "image" {
+            ["width", "height", "src", "fit", "radius"]
+        } else if kind == "text" {
+            ["text", "size", "linked", "color"]
+        } else {
+            fail WorkspaceError.InvalidConfig { message: "Unsupported layer: $kind" }
+        }
+        for name in move extra {
+            fields.push(move name)
+        }
+        spj_check_keys(layer, fields, kind)?
+        re_check_fields(layer, "motion", ["from", "until"])?
+    }
+}
+
+// All callers pass film_normalized(), which validates dimensions, fps,
+// durations, paths and track/layer values without opening any media.
+priv fn re_validate_film(item_id: str, film: std.json.Value) -> ReFilmInfo fails { WorkspaceError } {
+    if !film_item_ok(item_id) {
+        fail WorkspaceError.PathEscape { path: item_id.clone() }
+    }
+    spj_check_keys(film, ["version", "output", "width", "height", "fps", "music", "scenes"], "film")?
+    re_check_fields(film, "fps", ["num", "den"])?
+    re_check_fields(film, "music", ["src", "offset", "phase", "speed", "volume"])?
+    let width = re_json_u64(film, "width", 0)
+    let height = re_json_u64(film, "height", 0)
+    let .Some(fps) = film.get_view("fps") else {
+        fail WorkspaceError.InvalidConfig { message: "Film has no frame rate" }
+    }
+    let num = re_json_u64(fps, "num", 0)
+    let den = re_json_u64(fps, "den", 0)
+    let output = re_json_str(film, "output")
+
+    let .Some(scenes) = film.get_view("scenes") else {
+        fail WorkspaceError.InvalidConfig { message: "Film has no scenes" }
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < scenes.len() {
+        let .Some(scene) = scenes.at_view(i) else {
+            fail WorkspaceError.InvalidConfig { message: "Film scene is unreadable" }
+        }
+        total += re_json_u64(scene, "frames", 0)
+        i += 1
+    }
+
+    ReFilmInfo {
+        width,
+        height,
+        num,
+        den,
+        total,
+        scene_count: scenes.len(),
+        output,
+    }
+}
+
+// Identity is still that of the *whole* live draft, including "missing".
+// film_live_revision intentionally rejects a draft with any offline footage.
+priv fn re_live_assets(ws: Workspace, item_id: str, film: std.json.Value) -> Vec<FilmAsset> needs { std.sys.Fs } {
+    let dir = film_rev_item_dir(ws, item_id)
+    let assets: Vec<FilmAsset> = []
+    let sources = film_sources(film)
+    for src in sources {
+        let digest = match film_rev_read_bytes(ws, "$dir/$src") {
+            .Some(bytes) => film_rev_sha256_vec(bytes)
+            .None => "missing"
+        }
+        assets.push(FilmAsset { src: src.clone(), digest })
+    }
+    assets
+}
+
+priv fn re_selected_sources(film: std.json.Value, from: u64, until: u64) -> Vec<str> fails { WorkspaceError } {
+    let .Some(scenes) = film.get_view("scenes") else {
+        fail WorkspaceError.InvalidConfig { message: "Film has no scenes" }
+    }
+    let selected: Vec<std.json.Value> = []
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < scenes.len() && cursor < until {
+        let .Some(scene) = scenes.at_view(i) else { break }
+        cursor += re_json_u64(scene, "frames", 0)
+        if cursor > from {
+            re_validate_scene_supported(scene)?
+            selected.push(scene.to_owned())
+        }
+        i += 1
+    }
+    film_sources(fm_set(film, "scenes", fm_list(selected)))
+}
+
+// Mirror only referenced paths, under a new 0700 directory. Redirect the item
+// root for all decoders (including audio, image layers and spatial models);
+// no hidden names enter a film src and no other DOM strings are rewritten.
+priv fn re_pin_sources(
+    ws: Workspace,
+    item_dir: str,
+    pins: str,
+    sources: Vec<str>,
+    assets: Vec<FilmAsset>,
+) needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    for src in sources {
+        if !film_path_ok(src) {
+            fail WorkspaceError.PathEscape { path: src.clone() }
+        }
+        let .Some(digest) = film_rev_asset_digest(assets, src) else {
+            fail CompositionError.SceneNotFound { id: src.clone() }
+        }
+        if digest == "missing" {
+            fail CompositionError.SceneNotFound { id: src.clone() }
+        }
+        let pin = "$pins/$src"
+        if !(ws.exists(pin)?) {
+            let .Some(bytes) = film_rev_read_source_opt(ws, "$item_dir/$src")? else {
+                fail CompositionError.SceneNotFound { id: src.clone() }
+            }
+            if film_rev_sha256_vec(bytes) != digest {
+                fail WorkspaceError.InvalidConfig { message: "$src changed during export" }
+            }
+            ws.write_bytes(pin, bytes)?
+        }
+        // Also catches two names aliasing one file on case-insensitive volumes.
+        if !film_hist_source_matches(ws, pin, digest) {
+            fail WorkspaceError.InvalidConfig { message: "Source copy mismatch for $src" }
+        }
+    }
+}
+
+priv fn re_require_audio(
+    ws: Workspace,
+    item_dir: str,
+    obj: view std.json.Value,
+    key: str,
+) needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    if obj.get_view(key) is .Some(track) {
+        let src = re_json_str(track, "src")
+        let path = re_source_full(ws, item_dir, src)?
+        if !probe_media(path)?.has_audio {
+            fail WorkspaceError.InvalidConfig { message: "No audio track in $src" }
+        }
+    }
+}
+
+priv fn re_scene_base(
+    ws: Workspace,
+    item_dir: str,
+    film: std.json.Value,
+    info: ReFilmInfo,
+    scene_index: u64,
+    mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let .Some(scenes) = film.get_view("scenes") else {
+        fail MediaError.ParseFailed { message: "Film has no scenes" }
+    }
+    let .Some(scene) = scenes.at_view(scene_index) else {
+        fail MediaError.ParseFailed { message: "Scene index out of range" }
+    }
+    let frames = graph.scene_until - graph.scene_from
+    let rate = "${info.num}/${info.den}"
+    let base = "rebase${scene_index}"
+    let w = info.width
+    let h = info.height
+
+    let .Some(video) = scene.get_view("video") else {
+        let color = re_json_str(scene, "background")
+        if !fv_color_ok(color) {
+            fail MediaError.ParseFailed { message: "Invalid scene background $color" }
+        }
+        let paint = re_paint(color)
+        graph.filters.push(
+            "color=c=${paint}:s=${w}x${h}:r=${rate},trim=end_frame=1,format=rgba,scale=iw:ih:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv444p,tpad=stop_mode=clone:stop=${graph.scene_until - 1},setsar=1[${base}]",
+        )
+        return base
+    }
+
+    let src = re_json_str(video, "src")
+    let full = re_source_full(ws, item_dir, src)?
+    let probe = probe_media(full)?
+    if probe.width == 0 || probe.height == 0 || probe.width > 8192 * 8192 / probe.height {
+        fail WorkspaceError.InvalidConfig { message: "Check dimensions of source video $src" }
+    }
+    let offset = re_json_u64(video, "offset", 0)
+    let phase = re_json_f64(video, "phase", 0.0)
+    let speed = re_json_f64(video, "speed", 1.0)
+    let initial = offset.to_f64() + phase
+    let at_f = initial + graph.scene_from.to_f64() * speed
+    let at = (at_f + 0.0000001).to_u64()
+    let mut_fraction = at_f - at.to_f64()
+    let fraction = if mut_fraction < 0.0 { 0.0 } else { mut_fraction }
+    // -copyts -start_at_zero rebases against format start, not stream start.
+    // Never seek into an audio-only tail. For an unknown video endpoint (e.g.
+    // WebM), decode from the beginning and let tpad see the real last frame.
+    let video_start = probe.video_start_time - probe.format_start_time
+    let endpoint = video_start + probe.video_duration_seconds
+    let max_seek: u64 = 0
+    if probe.video_duration_seconds > 0.0 && endpoint > 0.0 {
+        let limit = endpoint * info.num.to_f64() / info.den.to_f64()
+        if initial >= limit && !re_present(scene, "clip") {
+            fail WorkspaceError.InvalidConfig { message: "Check the video and its offset for $src" }
+        }
+        // Cuts made inside an existing hold advance offset beyond EOF. A
+        // single cloned tick past the endpoint suffices, even deep in a hold.
+        if at.to_f64() > limit {
+            at = re_ceil_u64(limit)
+        }
+        if endpoint > 1.0 {
+            max_seek = frame_at_rate(info.num, info.den, endpoint - 1.0)
+        }
+    }
+    let want_seek = if at > 0 { at - 1 } else { 0 }
+    let seek = if want_seek < max_seek { want_seek } else { max_seek }
+    let start_sec = re_seconds_text(re_seconds_at(info.num, info.den, seek))
+    let needed = if speed == 1.0 {
+        frames
+    } else {
+        re_ceil_u64(fraction + frames.to_f64() * speed) + 2
+    }
+    let stop = at - seek + needed
+    let head = if seek == 0 || re_seconds_at(info.num, info.den, seek) <= video_start { ":start_time=0" } else { "" }
+    let clock = if speed == 1.0 {
+        "setpts=PTS-STARTPTS"
+    } else {
+        "setpts=ceil((PTS-STARTPTS-${re_num_text(fraction)})/${re_num_text(speed)}-0.0000001),fps=${rate}:start_time=0:round=up,trim=end_frame=${frames}"
+    }
+    let hdr = media_hdr_filter(ws, probe, mut graph)?
+
+    let idx = graph.inputs
+    graph.args.push("-copyts")
+    graph.args.push("-start_at_zero")
+    graph.args.push("-protocol_whitelist")
+    graph.args.push("file")
+    graph.args.push("-format_whitelist")
+    graph.args.push(RE_INPUT_FORMATS.clone())
+    graph.args.push("-threads")
+    graph.args.push("2")
+    graph.args.push("-noaccurate_seek")
+    graph.args.push("-ss")
+    graph.args.push(start_sec)
+    graph.args.push("-i")
+    graph.args.push(full)
+    graph.inputs = idx + 1
+
+    let end_pts = at + needed
+    // Layer clocks are scene-relative. Pad the discarded prefix without
+    // decoding, grading or scaling it; trim it immediately after placement.
+    let prefix = if graph.scene_from == 0 { "" } else { ",tpad=start_mode=clone:start=${graph.scene_from}" }
+    graph.filters.push(
+        "[${idx}:v:0]fps=${rate}${head}:round=up,tpad=stop_mode=clone:stop=${stop},trim=start_pts=${at}:end_pts=${end_pts},${clock},trim=end_frame=${frames},setpts=PTS-STARTPTS,${hdr}scale=${w}:${h}:force_original_aspect_ratio=increase:flags=bicubic:out_color_matrix=bt709:out_range=tv,crop=${w}:${h},setsar=1,format=yuv444p${prefix}[${base}]",
+    )
+    base
+}
+
+priv fn re_grade_blur_filters(scene: view std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if scene.get_view("grade") is .Some(grade) {
+        if grade.is_object() {
+            let exposure = re_json_f64(grade, "exposure", 0.0)
+            let contrast = re_json_f64(grade, "contrast", 1.0)
+            let saturation = re_json_f64(grade, "saturation", 1.0)
+            let temperature = re_json_f64(grade, "temperature", 0.0)
+            let tint = re_json_f64(grade, "tint", 0.0)
+            let vignette = re_json_f64(grade, "vignette", 0.0)
+            if exposure != 0.0 {
+                let mag = if exposure < 0.0 { -exposure } else { exposure }
+                if mag > 3.0 {
+                    let half = exposure / 2.0
+                    parts.push("exposure=exposure=${re_num_text(half)}")
+                    parts.push("exposure=exposure=${re_num_text(half)}")
+                } else {
+                    parts.push("exposure=exposure=${re_num_text(exposure)}")
+                }
+            }
+            if contrast != 1.0 || saturation != 1.0 {
+                parts.push("eq=contrast=${re_num_text(contrast)}:saturation=${re_num_text(saturation)}")
+            }
+            if temperature != 0.0 || tint != 0.0 {
+                let r = temperature * 0.25 + tint * 0.08
+                let g = -tint * 0.25
+                let b = -temperature * 0.25 + tint * 0.08
+                let rs = re_num_text(std.f64.clamp(r, -1.0, 1.0))
+                let gs = re_num_text(std.f64.clamp(g, -1.0, 1.0))
+                let bs = re_num_text(std.f64.clamp(b, -1.0, 1.0))
+                parts.push("colorbalance=rs=$rs:gs=$gs:bs=$bs:rm=$rs:gm=$gs:bm=$bs:rh=$rs:gh=$gs:bh=$bs")
+            }
+            if vignette > 0.0 {
+                parts.push("vignette=angle=PI*${re_num_text(vignette)}/5")
+            }
+        }
+    }
+    if scene.get_view("blur") is .Some(blur) {
+        if blur.is_object() {
+            let radius = re_json_f64(blur, "radius", 0.0)
+            if radius > 0.0 {
+                parts.push("gblur=sigma=${re_num_text(radius)}")
+            }
+        }
+    }
+    if parts.is_empty() {
+        return ""
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(parts[i])
+        i += 1
+    }
+    out
+}
+
+priv fn re_scene_fx(
+    film: std.json.Value,
+    scene_index: u64,
+    source_label: str,
+    mut graph: RenderGraph,
+) -> str fails { MediaError } {
+    let .Some(scenes) = film.get_view("scenes") else {
+        fail MediaError.ParseFailed { message: "Film has no scenes" }
+    }
+    let .Some(scene) = scenes.at_view(scene_index) else {
+        fail MediaError.ParseFailed { message: "Scene index out of range" }
+    }
+    let frames = graph.scene_until - graph.scene_from
+    let remaining = re_json_u64(scene, "frames", 0) - graph.scene_until
+
+    let cur = source_label
+    if graph.scene_from != 0 || remaining != 0 {
+        let part = "repart${scene_index}"
+        graph.filters.push("[${cur}]trim=start_frame=${graph.scene_from}:end_frame=${graph.scene_until},setpts=PTS-STARTPTS[${part}]")
+        cur = part
+    }
+    let fx = re_grade_blur_filters(scene)
+    if !fx.is_empty() {
+        let lit = "refx${scene_index}"
+        graph.filters.push("[${cur}]${fx}[${lit}]")
+        cur = lit
+    }
+
+    let start = re_json_u64(scene, "fadeIn", 0)
+    let end = re_json_u64(scene, "fadeOut", 0)
+    let left = re_json_u64(scene, "fadeInOffset", 0) + graph.scene_from
+    let right = re_json_u64(scene, "fadeOutOffset", 0) + remaining
+    let overlap_a = if end + 1 > frames { end + 1 - frames } else { 0 }
+    let zero = left
+    if overlap_a > right && overlap_a - right > zero {
+        zero = overlap_a - right
+    }
+
+    let fade_in = if start > left {
+        let st = re_seconds_text(re_seconds_at_for_fx(zero - left, film))
+        let d = re_seconds_text(re_seconds_at_for_fx(start, film))
+        "fade=in:st=${st}:d=${d},"
+    } else {
+        ""
+    }
+    let fade_out = if end > 0 && end > right {
+        let zf = zero + frames + right - end - 1
+        let st = re_seconds_text(re_seconds_at_for_fx(zf, film))
+        let d = re_seconds_text(re_seconds_at_for_fx(end, film))
+        "fade=out:st=${st}:d=${d},"
+    } else {
+        ""
+    }
+    let fades = "${fade_in}${fade_out}"
+    let out = "refade${scene_index}"
+
+    if fades.is_empty() {
+        graph.filters.push("[${cur}]format=yuv420p,${RE_TAGS}[${out}]")
+        return out
+    }
+
+    let fade_in_end = if start > left {
+        let raw = start - left
+        if raw > frames { frames } else { raw }
+    } else {
+        0
+    }
+    let fade_out_raw = if frames + right > end { frames + right - end } else { 0 }
+    let fade_out_start = if fade_out_raw > frames { frames } else { fade_out_raw }
+
+    if fade_in_end >= fade_out_start {
+        graph.filters.push(
+            "[${cur}]setpts=PTS+${zero},${RE_RGB},${fades}${RE_YUV},setpts=PTS-STARTPTS,format=yuv420p,${RE_TAGS}[${out}]",
+        )
+        return out
+    }
+
+    let branches: Vec<str> = []
+    if fade_in_end > 0 {
+        branches.push(
+            "trim=start_frame=0:end_frame=${fade_in_end},setpts=PTS-STARTPTS+${zero},${RE_RGB},${fade_in}${RE_YUV},setpts=PTS-STARTPTS,format=yuv420p",
+        )
+    }
+    branches.push(
+        "trim=start_frame=${fade_in_end}:end_frame=${fade_out_start},setpts=PTS-STARTPTS,format=yuv420p",
+    )
+    if fade_out_start < frames {
+        branches.push(
+            "trim=start_frame=${fade_out_start}:end_frame=${frames},setpts=PTS-STARTPTS+${zero + fade_out_start},${RE_RGB},${fade_out}${RE_YUV},setpts=PTS-STARTPTS,format=yuv420p",
+        )
+    }
+
+    let split_outputs = ""
+    let j: u64 = 0
+    while j < branches.len() {
+        split_outputs.push("[res${scene_index}_${j}]")
+        j += 1
+    }
+    graph.filters.push("[${cur}]split=${branches.len()}${split_outputs}")
+    j = 0
+    while j < branches.len() {
+        graph.filters.push("[res${scene_index}_${j}]${branches[j]}[ref${scene_index}_${j}]")
+        j += 1
+    }
+    let joined = ""
+    j = 0
+    while j < branches.len() {
+        joined.push("[ref${scene_index}_${j}]")
+        j += 1
+    }
+    graph.filters.push(
+        "${joined}concat=n=${branches.len()}:v=1:a=0,format=yuv420p,${RE_TAGS}[${out}]",
+    )
+    out
+}
+
+priv fn re_seconds_at_for_fx(frame: u64, film: std.json.Value) -> f64 {
+    let num: u64 = 30
+    let den: u64 = 1
+    if film.get_view("fps") is .Some(fps) {
+        if fps.is_object() {
+            num = re_json_u64(fps, "num", 30)
+            den = re_json_u64(fps, "den", 1)
+        }
+    }
+    if num == 0 {
+        num = 30
+    }
+    re_seconds_at(num, den, frame)
+}
+
+priv fn re_published_output_allowed(
+    ws: Workspace,
+    item_id: str,
+    out_rel: str,
+    is_range: bool,
+    digest: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if digest.is_empty() {
+        return true
+    }
+    if film_rev_read_published_for_file(ws, item_id, out_rel) is .Some(mark) {
+        return !is_range && mark.digest == digest
+    }
+    if !is_range {
+        return false
+    }
+    if film_rev_read_published(ws, item_id) is .Some(master) {
+        if fp_same_path_ci(master.file, out_rel) {
+            return false
+        }
+    }
+    let rel = film_rev_published_file_rel(ws, item_id, out_rel)
+    let .Some(raw) = film_rev_read_text(ws, rel) else { return false }
+    let .Some(review) = film_rev_parse_json(raw) else { return false }
+    spj_check_keys(review, ["review", "file", "digest"], "review marker")?
+    film_rev_id_ok(re_json_str(review, "review")) &&
+        re_json_str(review, "file") == out_rel && re_json_str(review, "digest") == digest
+}
+
+priv fn Workspace.re_scratch_claim(
+    ws: Workspace,
+    item_dir: str,
+    item_id: str,
+    out_rel: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(out_rel)
+    let base_hash = fnv1a("$item_id|$out_rel|$pid|$nonce")
+    let attempt: u64 = 0
+    while attempt <= 256 {
+        let name = if attempt == 0 {
+            "render-$base_hash"
+        } else {
+            "render-$base_hash-$attempt"
+        }
+        let scratch = "$item_dir/.$name"
+        if !(ws.exists(scratch)?) {
+            let full = ws.checked_path(scratch)?
+            let made = try {
+                std.sys.Fs.create_dir_mode(full, 448u32)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.Exists {
+                        false
+                    } else {
+                        fail WorkspaceError.Io { message: "Could not create render scratch directory" }
+                    }
+                }
+            }
+            if made {
+                return scratch
+            }
+        }
+        attempt += 1
+    }
+    fail WorkspaceError.Io { message: "Could not reserve a unique render scratch directory" }
+}
+
+priv fn Workspace.re_scratch_remove(
+    ws: Workspace,
+    scratch_rel: str,
+) -> () needs { std.sys.Fs } {
+    if scratch_rel.is_empty() {
+        return
+    }
+    let full = ws.checked_path(scratch_rel) ?? ""
+    if full.is_empty() {
+        return
+    }
+    let _ = try std.sys.Fs.remove_tree(full)
+    ()
+}
+
+priv fn re_scene_frames_at(film: std.json.Value, scene_index: u64) -> u64 {
+    if film.get_view("scenes") is .Some(scenes) {
+        if scenes.is_array() {
+            if scenes.at_view(scene_index) is .Some(scene) {
+                return re_json_u64(scene, "frames", 0)
+            }
+        }
+    }
+    0
+}
+
+priv fn re_picture(
+    ws: Workspace,
+    item_dir: str,
+    film: std.json.Value,
+    info: ReFilmInfo,
+    index: u64,
+    mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let base = re_scene_base(ws, item_dir, film, info, index, mut graph)?
+    let layer_out = render_layers(ws, item_dir, film, index, base, mut graph)?
+    if layer_out.is_empty() {
+        fail MediaError.ParseFailed { message: "Layer renderer returned no video label" }
+    }
+    re_scene_fx(film, index, layer_out, mut graph)?
+}
+
+priv fn re_picture_clock(info: ReFilmInfo, label: str, mut graph: RenderGraph) {
+    // concat emits a microsecond clock and one-frame segments can have
+    // coincident PTS. Rebuild the rational video clock from the frame index.
+    graph.filters.push(
+        "[${label}]settb=expr=${info.den}/${info.num},setpts=N,format=yuv420p,${RE_TAGS}[revout]",
+    )
+}
+
+priv fn re_soundtrack(
+    ws: Workspace,
+    item_dir: str,
+    film: std.json.Value,
+    from: u64,
+    until: u64,
+    mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    re_require_audio(ws, item_dir, film, "music")?
+    if film.get_view("scenes") is .Some(scenes) {
+        let cursor: u64 = 0
+        for i in 0u64..scenes.len() {
+            if cursor >= until { break }
+            let .Some(scene) = scenes.at_view(i) else { break }
+            cursor += re_json_u64(scene, "frames", 0)
+            if cursor > from { re_require_audio(ws, item_dir, scene, "audio")? }
+        }
+    }
+    let label = render_audio(ws, item_dir, film, from, until, mut graph)?
+    if label.is_empty() {
+        fail MediaError.ParseFailed { message: "Missing rendered soundtrack" }
+    }
+    label
+}
+
+priv fn re_render_body(
+    ws: Workspace,
+    item_dir: str,
+    film: std.json.Value,
+    info: ReFilmInfo,
+    temp_rel: str,
+    from: u64,
+    until: u64,
+    expected_rev: str,
+    mut graph: RenderGraph,
+) -> () needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let labels: Vec<str> = []
+    let scene_cursor: u64 = 0
+    let i: u64 = 0
+    while i < info.scene_count {
+        let scene_frames = re_scene_frames_at(film, i)
+        let scene_end = scene_cursor + scene_frames
+        if scene_end > from && scene_cursor < until {
+            let intersect_from = if from > scene_cursor { from } else { scene_cursor }
+            let intersect_until = if until < scene_end { until } else { scene_end }
+            graph.scene_from = intersect_from - scene_cursor
+            graph.scene_until = intersect_until - scene_cursor
+            labels.push(re_picture(ws, item_dir, film, info, i, mut graph)?)
+        }
+        scene_cursor = scene_end
+        i += 1
+    }
+    if labels.is_empty() {
+        fail MediaError.ParseFailed { message: "The rendered range contains no frames" }
+    }
+
+    let joined = if labels.len() == 1 {
+        labels[0].clone()
+    } else {
+        let input_labels = ""
+        let j: u64 = 0
+        while j < labels.len() {
+            input_labels.push("[${labels[j]}]")
+            j += 1
+        }
+        graph.filters.push("${input_labels}concat=n=${labels.len()}:v=1:a=0,setpts=PTS-STARTPTS[revcat]")
+        "revcat"
+    }
+
+    re_picture_clock(info, joined, mut graph)
+    let audio_label = re_soundtrack(ws, item_dir, film, from, until, mut graph)?
+    let cli = re_graph_args(graph)
+    cli.push("-map")
+    cli.push("[revout]")
+    re_audio_options(mut cli, audio_label)
+    re_video_options(mut cli, info)
+    cli.push("-movflags")
+    cli.push("+faststart")
+    cli.push("-metadata")
+    cli.push("comment=Cutfac $expected_rev")
+    let temp_abs = ws.checked_path(temp_rel)?
+    cli.push(temp_abs.clone())
+    let _ = run_tool("ffmpeg", cli)?
+    re_verify_output(info, from, until, temp_abs)?
+}
+
+priv fn re_render_cached_body(
+    ws: Workspace,
+    pinned_ws: Workspace,
+    pins: str,
+    item_id: str,
+    film: std.json.Value,
+    info: ReFilmInfo,
+    assets: Vec<FilmAsset>,
+    scratch_rel: str,
+    temp_rel: str,
+    expected_rev: str,
+) -> (u64, u64, bool) needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let cache = re_cache_open(ws, item_id)?
+    let seg_rels: Vec<str> = []
+    let encoded: u64 = 0
+    let reused: u64 = 0
+    let .Some(scenes) = film.get_view("scenes") else {
+        fail MediaError.ParseFailed { message: "Missing scenes" }
+    }
+    let i: u64 = 0
+    while i < info.scene_count {
+        let .Some(scene) = scenes.at_view(i) else {
+            fail MediaError.ParseFailed { message: "Missing scene $i" }
+        }
+        let scene_frames = re_scene_frames_at(film, i)
+        let pic_key = re_cache_picture_key(mut cache, scene, info, assets)?
+        let seg_rel = "$scratch_rel/seg-$i.mp4"
+        if re_cache_hit(ws, cache, pic_key, seg_rel, info, scene_frames)? {
+            reused += scene_frames
+        } else {
+            let graph = RenderGraph {}
+            graph.temp_prefix = "$scratch_rel/files-$i"
+            graph.item_id = item_id.clone()
+            graph.scene_from = 0
+            graph.scene_until = scene_frames
+            let label = re_picture(pinned_ws, pins, film, info, i, mut graph)?
+            re_picture_clock(info, label, mut graph)
+            let cli = re_graph_args(graph)
+            cli.push("-map")
+            cli.push("[revout]")
+            cli.push("-an")
+            re_video_options(mut cli, info)
+            cli.push("-movflags")
+            cli.push("+faststart")
+            cli.push("-metadata")
+            cli.push("comment=Cutfac segment $pic_key")
+            let seg_abs = ws.checked_path(seg_rel)?
+            cli.push(seg_abs.clone())
+            let _ = run_tool("ffmpeg", cli)?
+            re_verify_part(seg_abs, pic_key, info, scene_frames)?
+            re_cache_admit(ws, mut cache, pic_key, seg_rel)?
+            encoded += scene_frames
+        }
+        seg_rels.push(seg_rel)
+        i += 1
+    }
+
+    let audio_graph = RenderGraph {}
+    audio_graph.temp_prefix = "$scratch_rel/audio-files"
+    audio_graph.item_id = item_id.clone()
+    let audio_label = re_soundtrack(pinned_ws, pins, film, 0, info.total, mut audio_graph)?
+    let aud_key = re_cache_audio_key(pinned_ws, pins, cache.engine, audio_graph, assets)?
+    let aud_rel = "$scratch_rel/audio.m4a"
+    let mixed = false
+    if !re_cache_hit(ws, cache, aud_key, aud_rel, info, 0)? {
+        let cli = re_graph_args(audio_graph)
+        cli.push("-vn")
+        re_audio_options(mut cli, audio_label)
+        cli.push("-movflags")
+        cli.push("+faststart")
+        cli.push("-metadata")
+        cli.push("comment=Cutfac segment $aud_key")
+        let aud_abs = ws.checked_path(aud_rel)?
+        cli.push(aud_abs.clone())
+        let _ = run_tool("ffmpeg", cli)?
+        re_verify_part(aud_abs, aud_key, info, 0)?
+        re_cache_admit(ws, mut cache, aud_key, aud_rel)?
+        mixed = true
+    }
+
+    let aud_abs = ws.checked_path(aud_rel)?
+    let temp_abs = ws.checked_path(temp_rel)?
+    let mux: Vec<str> = ["-nostdin", "-y", "-v", "error", "-xerror"]
+    if seg_rels.len() == 1 {
+        mux.push("-i")
+        mux.push(ws.checked_path(seg_rels[0])?)
+    } else {
+        let list_text = ""
+        let k: u64 = 0
+        while k < seg_rels.len() {
+            list_text.push("file 'seg-$k.mp4'\n")
+            k += 1
+        }
+        let list_rel = "$scratch_rel/concat.txt"
+        ws.write_text(list_rel, list_text)?
+        mux.push("-f")
+        mux.push("concat")
+        mux.push("-safe")
+        mux.push("0")
+        mux.push("-i")
+        mux.push(ws.checked_path(list_rel)?)
+    }
+    mux.push("-i")
+    mux.push(aud_abs)
+    mux.push("-map")
+    mux.push("0:v:0")
+    mux.push("-map")
+    mux.push("1:a:0")
+    mux.push("-c")
+    mux.push("copy")
+    mux.push("-video_track_timescale")
+    mux.push("${info.num}")
+    mux.push("-movie_timescale")
+    mux.push("48000")
+    mux.push("-movflags")
+    mux.push("+faststart")
+    mux.push("-metadata")
+    mux.push("comment=Cutfac $expected_rev")
+    mux.push(temp_abs.clone())
+    let _ = run_tool("ffmpeg", mux)?
+    re_verify_output(info, 0, info.total, temp_abs)?
+    re_cache_commit(ws, cache)?
+    (encoded, reused, mixed)
+}
+
+priv fn re_graph_args(graph: RenderGraph) -> Vec<str> {
+    let cli: Vec<str> = [
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-filter_complex_threads",
+        "1",
+    ]
+    let a: u64 = 0
+    while a < graph.args.len() {
+        cli.push(graph.args[a].clone())
+        a += 1
+    }
+    let graph_text = std.text.join(graph.filters, ";")
+    cli.push("-filter_complex")
+    cli.push(graph_text)
+    cli
+}
+
+priv fn re_audio_options(mut cli: Vec<str>, audio_label: str) {
+    cli.push("-map")
+    cli.push("[${audio_label}]")
+    cli.push("-c:a")
+    cli.push("aac")
+    cli.push("-b:a")
+    cli.push("192k")
+    cli.push("-ar")
+    cli.push("48000")
+    cli.push("-movie_timescale")
+    cli.push("48000")
+}
+
+priv fn re_video_options(mut cli: Vec<str>, info: ReFilmInfo) {
+    let rate = "${info.num}/${info.den}"
+    cli.push("-r")
+    cli.push(rate)
+    cli.push("-video_track_timescale")
+    cli.push("${info.num}")
+    cli.push("-c:v")
+    cli.push("libx264")
+    cli.push("-crf")
+    cli.push("18")
+    cli.push("-preset")
+    cli.push("veryfast")
+    cli.push("-threads")
+    cli.push("3")
+    cli.push("-bf")
+    cli.push("0")
+    cli.push("-pix_fmt")
+    cli.push("yuv420p")
+    cli.push("-color_range")
+    cli.push("tv")
+    cli.push("-colorspace")
+    cli.push("bt709")
+    cli.push("-color_primaries")
+    cli.push("bt709")
+    cli.push("-color_trc")
+    cli.push("bt709")
+}
+
+priv fn re_verify_output(info: ReFilmInfo, from: u64, until: u64, path: str)
+    needs { std.sys.Process } fails { MediaError } {
+    let probe = probe_media(path)?
+    if probe.stream_count != 2 {
+        fail MediaError.CommandFailed { tool: "ffmpeg", message: "Export must contain one video and one audio stream" }
+    }
+    re_verify_picture(info, until - from, probe)?
+    re_verify_sound(sample_at_rate(info.num, info.den, until) - sample_at_rate(info.num, info.den, from), probe)?
+}
+
+priv fn re_verify_picture(info: ReFilmInfo, count: u64, probe: MediaProbe) fails { MediaError } {
+    if probe.width != info.width || probe.height != info.height || probe.video_codec != "h264" ||
+        probe.pix_fmt != "yuv420p" || probe.color_range != "tv" || probe.color_space != "bt709" ||
+        probe.color_transfer != "bt709" || probe.color_primaries != "bt709" {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Export mismatch: expected ${info.width}x${info.height} h264 yuv420p, found ${probe.width}x${probe.height} ${probe.video_codec} ${probe.pix_fmt}",
+        }
+    }
+    if probe.frame_count != count {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Export mismatch: expected ${count} frames, found ${probe.frame_count}. The previous file is safe.",
+        }
+    }
+    if probe.fps_num == 0 || probe.fps_den == 0 ||
+        probe.fps_num * info.den != info.num * probe.fps_den {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Export mismatch: expected ${info.num}/${info.den} fps, found ${probe.fps_num}/${probe.fps_den}. The previous file is safe.",
+        }
+    }
+    if probe.video_time_base != "1/${info.num}" {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Export mismatch: expected video time base 1/${info.num}, found ${probe.video_time_base}",
+        }
+    }
+    let ticks = count * info.den
+    if probe.video_duration_ts != ticks {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Export mismatch: expected $ticks video ticks, found ${probe.video_duration_ts}. The previous file is safe.",
+        }
+    }
+    if !probe.video_start_known || probe.video_start_time != 0.0 {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Export mismatch: video stream starts at ${probe.video_start_time}s",
+        }
+    }
+}
+
+priv fn re_verify_sound(samples: u64, probe: MediaProbe) fails { MediaError } {
+    if !probe.has_audio || probe.audio_codec != "aac" || probe.audio_channels != 2 ||
+        probe.audio_sample_rate != 48000 || probe.audio_time_base != "1/48000" {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Export mismatch: expected 48 kHz stereo AAC audio, found ${probe.audio_codec} ${probe.audio_channels}ch ${probe.audio_sample_rate}Hz ${probe.audio_time_base}",
+        }
+    }
+    if probe.audio_duration_ts != samples {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Export mismatch: expected $samples audio samples, found ${probe.audio_duration_ts}",
+        }
+    }
+    if !probe.audio_start_known || probe.audio_start_time != 0.0 {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "Export mismatch: audio stream starts at ${probe.audio_start_time}s",
+        }
+    }
+    ()
+}
+
+priv fn re_restore_marker(ws: Workspace, rel: str, prior: Option<Vec<u8>>) -> bool needs { std.sys.Fs } {
+    match prior {
+        .Some(bytes) => try {
+            ws.write_bytes(rel, bytes)?
+            true
+        } catch {
+            WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+        }
+        .None => film_rev_remove_quiet(ws, rel)
+    }
+}
+
+priv fn re_check_stop(ws: Workspace, stop_rel: str) needs { std.sys.Fs } fails { WorkspaceError, MediaError } {
+    if !stop_rel.is_empty() && ws.exists(stop_rel)? {
+        fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
+    }
+}
+
+priv fn re_publish(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    comp: Composition,
+    out_rel: str,
+    temp_rel: str,
+    expected_rev: str,
+    check_saved: bool,
+    is_range: bool,
+    dest_existed: bool,
+    prior_digest: str,
+    stop_rel: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError, CompositionError, MediaError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    // Recheck the requested revision, source bytes and saved film under the lock.
+    let assets = re_live_assets(ws, item_id, film)
+    let now_live = film_rev_compute(comp, film, film_rev_stamps(assets))
+    if now_live != expected_rev {
+        fail CompositionError.StaleRevision {
+            expected: expected_rev.clone(),
+            actual: now_live.clone(),
+        }
+    }
+    let live_rel = film_rev_live_rel(ws, item_id)
+    if check_saved || ws.exists(live_rel)? {
+        let raw_saved = ws.read_text(live_rel)?
+        let same_film = false
+        if !raw_saved.is_empty() {
+            same_film = try {
+                let current_comp = decode_composition(raw_saved)?
+                let current_film = film_normalized(current_comp)?
+                std.json.Value.encode(current_film) == std.json.Value.encode(film)
+            } catch {
+                CompositionError.InvalidFps { .. } |
+                CompositionError.InvalidRange { .. } |
+                CompositionError.SceneNotFound { .. } |
+                CompositionError.StaleRevision { .. } => false
+            }
+        }
+        if !same_film {
+            fail CompositionError.StaleRevision {
+                expected: expected_rev.clone(),
+                actual: "",
+            }
+        }
+    }
+
+    // Recheck that the destination is still the exact file we were allowed to replace.
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let dest_rel = "$item_dir/$out_rel"
+    let now_exists = ws.exists(dest_rel)?
+    if dest_existed {
+        if !now_exists {
+            fail WorkspaceError.InvalidConfig { message: "The video changed during the export. Render again." }
+        }
+        let current_digest = film_rev_sha256_vec(ws.read_bytes(dest_rel)?)
+        if current_digest != prior_digest {
+            fail WorkspaceError.InvalidConfig { message: "The video changed during the export. Render again." }
+        }
+    } else if now_exists {
+        fail WorkspaceError.InvalidConfig { message: "The video changed during the export. Render again." }
+    }
+    if (is_range || check_saved) && !re_published_output_allowed(ws, item_id, out_rel, is_range, prior_digest)? {
+        fail WorkspaceError.InvalidConfig { message: "Refusing to overwrite an existing file: $out_rel" }
+    }
+
+    let temp_bytes = ws.read_bytes(temp_rel)?
+    let digest = film_rev_sha256_vec(temp_bytes)
+    let encoded = if is_range {
+        std.json.encode(ReRangeMarker { review: expected_rev.clone(), file: out_rel.clone(), digest })
+    } else {
+        std.json.encode(FilmPublished { revision: expected_rev.clone(), file: out_rel.clone(), digest })
+    }
+    let per_rel = film_rev_published_file_rel(ws, item_id, out_rel)
+    let canonical = !is_range && out_rel == film_rev_dom_output(film)
+    let can_rel = film_rev_published_rel(ws, item_id)
+    let prior_per = film_rev_read_source_opt(ws, per_rel)?
+    let prior_can: Option<Vec<u8>> = if canonical {
+        film_rev_read_source_opt(ws, can_rel)?
+    } else {
+        .None
+    }
+
+    // Stage guarded markers with the verified temp digest before the atomic replacement.
+    ws.write_text(per_rel, encoded)?
+    let staged_canonical = false
+    try {
+        if canonical {
+            ws.write_text(can_rel, encoded)?
+            staged_canonical = true
+        }
+        // This is the last cancellable boundary. The master stays in place
+        // until a single atomic replacement succeeds.
+        re_check_stop(ws, stop_rel)?
+        ws.rename_file(temp_rel, dest_rel)?
+    } catch {
+        err => {
+            let restored = re_restore_marker(ws, per_rel, prior_per)
+            let canonical_ok = !staged_canonical || re_restore_marker(ws, can_rel, prior_can)
+            if !restored || !canonical_ok {
+                fail WorkspaceError.Io { message: "Master unchanged, but failed to restore publication markers" }
+            }
+            fail err
+        }
+    }
+    ()
+}
+
+priv fn re_render_entry(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    comp: Composition,
+    info: ReFilmInfo,
+    out_rel: str,
+    from: u64,
+    until: u64,
+    requested_rev: str,
+    is_range: bool,
+    stop_rel: str,
+) -> ReDelivery needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    re_check_stop(ws, stop_rel)?
+
+    if from >= until || until > info.total {
+        fail CompositionError.InvalidRange { from, until }
+    }
+    if !film_path_ok(out_rel) || !film_output_ok(film_rev_last_segment(out_rel)) {
+        fail WorkspaceError.PathEscape { path: out_rel.clone() }
+    }
+    if out_rel.contains("/") {
+        if !(is_range && out_rel.starts_with("review/ranges/")) {
+            fail WorkspaceError.PathEscape { path: out_rel.clone() }
+        }
+    }
+    if is_range && fp_same_path_ci(out_rel, info.output) {
+        fail WorkspaceError.InvalidConfig { message: "A review range cannot replace the film output" }
+    }
+    let sources = film_sources(film)
+    let si: u64 = 0
+    while si < sources.len() {
+        if fp_same_path_ci(sources[si], out_rel) {
+            fail WorkspaceError.InvalidConfig { message: "Refusing to overwrite source media: $out_rel" }
+        }
+        si += 1
+    }
+
+    let assets = re_live_assets(ws, item_id, film)
+    let start_live = film_rev_compute(comp, film, film_rev_stamps(assets))
+    if !requested_rev.is_empty() && requested_rev != start_live {
+        fail CompositionError.StaleRevision { expected: requested_rev.clone(), actual: start_live.clone() }
+    }
+    let selected = re_selected_sources(film, from, until)?
+    let dest_rel = "$item_dir/$out_rel"
+    let _ = ws.checked_path(dest_rel)?
+    let dest_existed = ws.exists(dest_rel)?
+    let prior_digest = if dest_existed {
+        film_rev_sha256_vec(ws.read_bytes(dest_rel)?)
+    } else {
+        ""
+    }
+    if (is_range || !requested_rev.is_empty()) && !re_published_output_allowed(ws, item_id, out_rel, is_range, prior_digest)? {
+        fail WorkspaceError.InvalidConfig { message: "Refusing to overwrite an existing file: $out_rel" }
+    }
+
+    ws.mkdir(item_dir)?
+    let scratch_rel = ws.re_scratch_claim(item_dir, item_id, out_rel)?
+    defer ws.re_scratch_remove(scratch_rel)
+    let temp_rel = "$scratch_rel/render.mp4"
+    let graph = RenderGraph {}
+    graph.temp_prefix = "$scratch_rel/files"
+    graph.item_id = item_id.clone()
+    let pinned_ws = ws.clone()
+    pinned_ws.config.paths.items = "$scratch_rel/inputs"
+    let pins = film_rev_item_dir(pinned_ws, graph.item_id)
+    re_pin_sources(ws, item_dir, pins, selected, assets)?
+    let encoded = until - from
+    let reused: u64 = 0
+    let mixed = true
+    if !is_range && from == 0 && until == info.total {
+        let (e, r, m) = re_render_cached_body(
+            ws, pinned_ws, pins, item_id, film, info, assets, scratch_rel, temp_rel, start_live,
+        )?
+        encoded = e
+        reused = r
+        mixed = m
+    } else {
+        re_render_body(pinned_ws, pins, film, info, temp_rel, from, until, start_live, mut graph)?
+    }
+    re_publish(
+        ws, item_id, film, comp, out_rel, temp_rel, start_live,
+        !requested_rev.is_empty(), is_range, dest_existed, prior_digest, stop_rel,
+    )?
+    ReDelivery { path: ws.resolve(dest_rel)?, encoded, reused, mixed }
+}
+
+pub fn render_composition_mp4(
+    ws: Workspace,
+    item_id: str,
+    comp: Composition,
+    output_name: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
+    validate_composition(comp)?
+    let film = film_normalized(comp)?
+    let info = re_validate_film(item_id, film)?
+    let out_rel = if output_name.trim().is_empty() {
+        info.output.clone()
+    } else {
+        let trimmed_out = output_name.trim().clone()
+        if !film_output_ok(trimmed_out) {
+            fail WorkspaceError.PathEscape { path: trimmed_out.clone() }
+        }
+        trimmed_out
+    }
+    let delivery = re_render_entry(
+        ws,
+        item_id,
+        film,
+        comp,
+        info,
+        out_rel,
+        0,
+        info.total,
+        "",
+        false,
+        "",
+    )?
+    delivery.path
+}
+
+pub fn render_composition_range_mp4(
+    ws: Workspace,
+    item_id: str,
+    comp: Composition,
+    output_name: str,
+    from: u64,
+    until: u64,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
+    validate_composition(comp)?
+    let film = film_normalized(comp)?
+    let info = re_validate_film(item_id, film)?
+    if from >= until || until > info.total {
+        fail CompositionError.InvalidRange { from, until }
+    }
+    let out_rel = if output_name.trim().is_empty() {
+        "review/ranges/range-${from}-${until}.mp4"
+    } else {
+        let trimmed_out = output_name.trim().clone()
+        if !film_output_ok(trimmed_out) {
+            fail WorkspaceError.PathEscape { path: trimmed_out.clone() }
+        }
+        trimmed_out
+    }
+    let delivery = re_render_entry(
+        ws,
+        item_id,
+        film,
+        comp,
+        info,
+        out_rel,
+        from,
+        until,
+        "",
+        true,
+        "",
+    )?
+    delivery.path
+}
+
+priv fn re_job_id_ok(job_id: str) -> bool {
+    if job_id.is_empty() || job_id.len() > 256 {
+        return false
+    }
+    if job_id.contains("/") || job_id.contains("\\") || job_id.contains("..") {
+        return false
+    }
+    let i: u64 = 0
+    while i < job_id.len() {
+        let b = job_id.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn re_stop_marker_rel(item_id: str, job_id: str) -> str {
+    ".cutfac/renders/${file_key(item_id)}-${file_key(job_id)}.stop"
+}
+
+priv fn re_film_uses_gpu(film: std.json.Value) -> bool {
+    if film.get_view("scenes") is .Some(scenes) {
+        if scenes.is_array() {
+            let i: u64 = 0
+            while i < scenes.len() {
+                if scenes.at_view(i) is .Some(scene) {
+                    if scene.is_object() {
+                        if re_present(scene, "grade") || re_present(scene, "blur") {
+                            return true
+                        }
+                        if scene.get_view("layers") is .Some(layers) {
+                            if layers.is_array() {
+                                let j: u64 = 0
+                                while j < layers.len() {
+                                    if layers.at_view(j) is .Some(layer) {
+                                        if layer.is_object() {
+                                            let kind = re_json_str(layer, "kind")
+                                            if kind == "scene3d" {
+                                                return true
+                                            }
+                                            if re_json_str(layer, "easing") == "spring" {
+                                                return true
+                                            }
+                                            if re_present(layer, "scaleX") || re_present(layer, "scaleY") ||
+                                                re_present(layer, "toScaleX") || re_present(layer, "toScaleY") ||
+                                                re_present(layer, "rotation") || re_present(layer, "toRotation") ||
+                                                re_present(layer, "anchorX") || re_present(layer, "anchorY") {
+                                                return true
+                                            }
+                                            if kind == "box" &&
+                                                (re_present(layer, "radius") || re_present(layer, "gradient") ||
+                                                    re_present(layer, "border") || re_present(layer, "shadow")) {
+                                                return true
+                                            }
+                                            if kind == "image" &&
+                                                (re_present(layer, "radius") || re_present(layer, "fit")) {
+                                                return true
+                                            }
+                                        }
+                                    }
+                                    j += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+pub fn render_json(
+    ws: Workspace,
+    item_id: str,
+    request: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
+    if !film_item_ok(item_id) {
+        fail WorkspaceError.PathEscape { path: item_id.clone() }
+    }
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let trimmed = request.trim()
+    if trimmed.is_empty() {
+        fail WorkspaceError.InvalidConfig { message: "Render request must be a JSON object" }
+    }
+    let req = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail WorkspaceError.InvalidConfig { message: "Render request is not valid JSON" }
+    }
+    if !req.is_object() {
+        fail WorkspaceError.InvalidConfig { message: "Render request must be a JSON object" }
+    }
+    spj_check_keys(req, ["composition", "range", "output", "focus", "publish", "jobId", "label"], "render request")?
+    if req.get_view("label") is .Some(label) && !label.is_str() {
+        fail WorkspaceError.InvalidConfig { message: "render label must be a string" }
+    }
+
+    let expected_rev = ""
+    if req.get_view("composition") is .Some(cv) {
+        if cv.as_str() is .Some(s) {
+            expected_rev = s.clone()
+        }
+    }
+    if expected_rev.is_empty() {
+        fail WorkspaceError.InvalidConfig { message: "Render request needs a composition revision" }
+    }
+
+    let range_present = false
+    let from: u64 = 0
+    let until: u64 = 0
+    if req.get_view("range") is .Some(range_val) {
+        if range_val.is_null() {
+            fail CompositionError.InvalidRange { from: 0, until: 0 }
+        }
+        let (rf, ru, ok) = re_validate_range_obj(range_val)
+        if !ok {
+            fail CompositionError.InvalidRange { from: rf, until: ru }
+        }
+        spj_check_keys(range_val, ["from", "until"], "render range")?
+        range_present = true
+        from = rf
+        until = ru
+    }
+    if range_present && from >= until {
+        fail CompositionError.InvalidRange { from, until }
+    }
+
+    let publish_present = false
+    let publish_true = false
+    if req.get_view("publish") is .Some(pv) {
+        if pv.is_null() {
+            fail WorkspaceError.InvalidConfig { message: "render publish must be a boolean" }
+        }
+        publish_present = true
+        let .Some(pb) = pv.as_bool() else {
+            fail WorkspaceError.InvalidConfig { message: "render publish must be a boolean" }
+        }
+        publish_true = pb
+    }
+    if range_present && publish_present {
+        fail WorkspaceError.InvalidConfig { message: "A review range cannot include publish. Omit publish." }
+    }
+    if publish_present && !range_present && !publish_true {
+        fail WorkspaceError.InvalidConfig { message: "Full renders publish the MP4. Omit publish or set it to true, or pass a review range instead." }
+    }
+
+    let output_override = ""
+    let has_output = false
+    if req.get_view("output") is .Some(ov) {
+        let .Some(os) = ov.as_str() else {
+            fail WorkspaceError.InvalidConfig { message: "render output must be a string" }
+        }
+        output_override = os
+        has_output = true
+    }
+    if has_output && range_present {
+        fail WorkspaceError.InvalidConfig { message: "A review range cannot override the output name" }
+    }
+    if has_output && !film_output_ok(output_override) {
+        fail WorkspaceError.PathEscape { path: output_override.clone() }
+    }
+
+    let focus_present = false
+    let focus_frame: u64 = 0
+    if req.get_view("focus") is .Some(fv) {
+        let .Some(fnum) = fv.as_u64() else {
+            fail WorkspaceError.InvalidConfig { message: "render focus must be an integer" }
+        }
+        focus_present = true
+        focus_frame = fnum
+    }
+
+    let stop_rel = ""
+    if req.get_view("jobId") is .Some(jv) {
+        let .Some(jid) = jv.as_str() else {
+            fail WorkspaceError.InvalidConfig { message: "render jobId must be a string" }
+        }
+        if !re_job_id_ok(jid) {
+            fail WorkspaceError.PathEscape { path: jid.clone() }
+        }
+        stop_rel = re_stop_marker_rel(item_id, jid)
+    }
+
+    let live_rel = film_rev_live_rel(ws, item_id)
+    let raw = ws.read_text(live_rel) ?? ""
+    if raw.is_empty() {
+        fail WorkspaceError.NotFound { message: "Save composition.json first." }
+    }
+    let comp = decode_composition(raw)?
+    let film = film_normalized(comp)?
+    let info = re_validate_film(item_id, film)?
+    if range_present {
+        if until > info.total {
+            fail CompositionError.InvalidRange { from, until }
+        }
+    }
+    if focus_present {
+        if focus_frame >= info.total {
+            fail WorkspaceError.InvalidConfig { message: "Focus is outside the video" }
+        }
+    }
+    if !range_present && re_film_uses_gpu(film) && !(publish_present && publish_true) {
+        fail WorkspaceError.InvalidConfig { message: "Set publish: true to export the full GPU film, or pass a range for review." }
+    }
+
+    let out_rel = if range_present {
+        if !film_rev_id_ok(expected_rev) {
+            fail WorkspaceError.PathEscape { path: expected_rev.clone() }
+        }
+        "review/ranges/${expected_rev}-${from}-${until}.mp4"
+    } else if has_output {
+        output_override.clone()
+    } else {
+        info.output.clone()
+    }
+
+    let render_from = if range_present { from } else { 0 }
+    let render_until = if range_present { until } else { info.total }
+    let delivery = re_render_entry(
+        ws,
+        item_id,
+        film,
+        comp,
+        info,
+        out_rel,
+        render_from,
+        render_until,
+        expected_rev,
+        range_present,
+        stop_rel,
+    )?
+    let digest = film_rev_sha256_vec(ws.read_bytes("$item_dir/$out_rel")?)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", delivery.path)
+    w.field_str("file", out_rel)
+    w.field_str("output", out_rel)
+    w.field_str("revision", expected_rev)
+    w.field_str("digest", digest)
+    w.key("reuse")
+    w.begin_object()
+    w.field_u64("encoded", delivery.encoded)
+    w.field_u64("reused", delivery.reused)
+    w.end_object()
+    w.field_bool("mixed", delivery.mixed)
+    w.end_object()
+    w.finish()
+}

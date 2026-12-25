@@ -1,0 +1,182 @@
+namespace cutfac.server
+
+priv fn wlib_agent_label(ko: bool, agent: str) -> str {
+    match agent {
+        "claude" => web_t(ko, "Claude Code", "Claude Code")
+        "codex" => web_t(ko, "Codex", "Codex")
+        "opencode" => web_t(ko, "OpenCode", "OpenCode")
+        "antigravity" => web_t(ko, "Antigravity", "Antigravity")
+        _ => agent.clone()
+    }
+}
+
+priv fn wlib_presence_pill(ko: bool, present: bool) -> str {
+    if present {
+        web_t(ko, "Present", "있음")
+    } else {
+        web_t(ko, "Not present", "없음")
+    }
+}
+
+priv fn wlib_setup_presence_row(label: str, presence: Option<bool>, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("<li><code class=\"wlib-code\">")
+    out.push_str(web_h(label))
+    out.push_str("</code>")
+    if presence is .Some(v) {
+        out.push_str("<span class=\"pill\">")
+        out.push_str(wlib_presence_pill(ko, v))
+        out.push_str("</span>")
+    } else {
+        out.push_str("<span class=\"pill\">")
+        out.push_str(web_t(ko, "Could not check", "확인하지 못함"))
+        out.push_str("</span>")
+    }
+    out.push_str("</li>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_setup_body(ws: cutfac.core.Workspace, ko: bool) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(6144)
+    out.push_str("<div class=\"narrow stack wlib\"><header class=\"row spread\"><h1>")
+    out.push_str(web_t(ko, "Setup", "설정"))
+    out.push_str("</h1>")
+    out.push_str(web_sample_link(ko))
+    out.push_str("</header>")
+
+    let name = ws.config.name.trim().clone()
+    if name.is_empty() { name = "cutfac" }
+    let default_agent = ws.config.default_agent.trim().clone()
+    let formats_path = ws.config.paths.formats.clone()
+    let items_path = ws.config.paths.items.clone()
+    let learned_path = ws.config.paths.learned.clone()
+
+    let items_opt = wlib_items_opt(ws)
+    let formats_opt = wlib_formats_opt(ws)
+    let learned_opt = wlib_learned_opt(ws)
+    let items_count = "—"
+    if items_opt is .Some(v) {
+        let n = v.len()
+        items_count = "$n"
+    }
+    let formats_count = "—"
+    if formats_opt is .Some(v) {
+        let n = v.len()
+        formats_count = "$n"
+    }
+    let learned_count = "—"
+    if learned_opt is .Some(v) {
+        let n = v.len()
+        learned_count = "$n"
+    }
+    let brief_presence = wlib_exists_opt(ws, cutfac.core.BRIEF_FILE.clone())
+
+    out.push_str("<section class=\"panel stack\"><h2>")
+    out.push_str(web_t(ko, "This workspace", "이 워크스페이스"))
+    out.push_str("</h2><dl class=\"wlib-facts\">")
+    out.push_str("<dt>")
+    out.push_str(web_t(ko, "Name", "이름"))
+    out.push_str("</dt><dd>")
+    out.push_str(web_h(name))
+    out.push_str("</dd><dt>")
+    out.push_str(web_t(ko, "Default agent", "기본 에이전트"))
+    out.push_str("</dt><dd>")
+    out.push_str(web_h(wlib_agent_label(ko, default_agent)))
+    out.push_str("</dd><dt>")
+    out.push_str(web_t(ko, "Videos folder", "영상 폴더"))
+    out.push_str("</dt><dd><code class=\"wlib-code\">")
+    if wlib_safe_rel(items_path) {
+        out.push_str(web_h(items_path))
+    } else {
+        out.push_str(web_h(web_t(ko, "custom path", "사용자 지정 경로")))
+    }
+    out.push_str("</code></dd><dt>")
+    out.push_str(web_t(ko, "Templates folder", "템플릿 폴더"))
+    out.push_str("</dt><dd><code class=\"wlib-code\">")
+    if wlib_safe_rel(formats_path) {
+        out.push_str(web_h(formats_path))
+    } else {
+        out.push_str(web_h(web_t(ko, "custom path", "사용자 지정 경로")))
+    }
+    out.push_str("</code></dd><dt>")
+    out.push_str(web_t(ko, "Learned folder", "학습 폴더"))
+    out.push_str("</dt><dd><code class=\"wlib-code\">")
+    if wlib_safe_rel(learned_path) {
+        out.push_str(web_h(learned_path))
+    } else {
+        out.push_str(web_h(web_t(ko, "custom path", "사용자 지정 경로")))
+    }
+    out.push_str("</code></dd><dt>brief.md</dt><dd>")
+    if brief_presence is .Some(v) {
+        out.push_str(wlib_presence_pill(ko, v))
+    } else {
+        out.push_str(web_t(ko, "Could not check", "확인하지 못함"))
+    }
+    out.push_str("</dd><dt>")
+    out.push_str(web_t(ko, "Saved so far", "저장된 항목"))
+    out.push_str("</dt><dd>")
+    out.push_str(web_t(ko, "Videos", "영상"))
+    out.push_str(": ")
+    out.push_str(items_count)
+    out.push_str(" · ")
+    out.push_str(web_t(ko, "Templates", "템플릿"))
+    out.push_str(": ")
+    out.push_str(formats_count)
+    out.push_str(" · ")
+    out.push_str(web_t(ko, "Learned", "학습"))
+    out.push_str(": ")
+    out.push_str(learned_count)
+    out.push_str("</dd></dl></section>")
+
+    out.push_str("<section class=\"panel stack\"><h2>")
+    out.push_str(web_t(ko, "Connect your agent", "에이전트 연결하기"))
+    out.push_str("</h2><ol class=\"wlib-steps\"><li>")
+    out.push_str(web_t(
+        ko,
+        "Open your agent’s MCP settings. Look for Cutfac before adding a local stdio server.",
+        "에이전트의 MCP 설정에서 Cutfac이 이미 있는지 확인하세요. 없다면 로컬 stdio 서버를 추가하세요.",
+    ))
+    out.push_str("</li><li>")
+    out.push_str(web_t(
+        ko,
+        "Choose the installed Cutfac executable. Enter three arguments in order: mcp, --workspace, then the full path to the folder containing cutfac.yaml.",
+        "설치한 Cutfac 실행 파일을 선택하세요. 인수 세 개를 순서대로 입력하세요: mcp, --workspace, cutfac.yaml이 있는 폴더의 전체 경로.",
+    ))
+    out.push_str("</li><li>")
+    out.push_str(web_t(
+        ko,
+        "Save in your agent, reconnect the server, then check that its tools include workspace_overview.",
+        "에이전트에서 설정을 저장하고 서버를 다시 연결한 뒤 도구 목록에 workspace_overview가 있는지 확인하세요.",
+    ))
+    out.push_str("</li></ol><p class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "This page doesn’t change agent settings, permissions or sign-in.",
+        "이 페이지에서는 에이전트 설정이나 권한, 로그인 상태를 바꾸지 않아요.",
+    ))
+    out.push_str("</p></section>")
+
+    out.push_str("<section class=\"panel stack\"><h2>")
+    out.push_str(web_t(ko, "Workspace config files", "워크스페이스 설정 파일"))
+    out.push_str("</h2><p class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "File presence only. This doesn’t verify a connection.",
+        "파일이 있는지만 확인해요. 연결 상태는 에이전트에서 확인하세요.",
+    ))
+    out.push_str("</p><ul class=\"wlib-presence\">")
+    let files: Vec<str> = [
+        ".mcp.json", "opencode.json", "opencode.jsonc",
+        ".opencode/opencode.json", ".opencode/opencode.jsonc",
+        ".agents/mcp_config.json", ".claude/skills/cutfac/SKILL.md",
+        ".agents/skills/cutfac/SKILL.md", ".claude/settings.json",
+    ]
+    let i: u64 = 0
+    while i < files.len() {
+        let rel = files[i].clone()
+        out.push_str(wlib_setup_presence_row(rel, wlib_exists_opt(ws, rel), ko))
+        i += 1
+    }
+    out.push_str("</ul></section></div>")
+    out.to_str() ?? ""
+}

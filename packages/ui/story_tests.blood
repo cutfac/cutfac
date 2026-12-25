@@ -1,0 +1,498 @@
+namespace cutfac.ui
+
+priv fn st_ws() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/story-ws", "Story Lane", "claude")?
+    cutfac.core.open_workspace("/story-ws")?
+}
+
+priv fn st_drag(rect: ui.Rect, kind: ui.DragKind, x: f32, y: f32, start_x: f32, start_y: f32, dx: f32, dy: f32) -> ui.DragEvent {
+    ui.DragEvent { kind, x, y, start_x, start_y, dx, dy, rect }
+}
+
+priv fn st_screen_point(s: StudioState, wx: f64, wy: f64) -> (f32, f32) {
+    let zoom = if s.story.view_zoom > 0.05 { s.story.view_zoom } else { 1.0 }
+    let sx = ((wx - s.story.view_pan_x) * zoom).to_f32()
+    let sy = ((wy - s.story.view_pan_y) * zoom).to_f32()
+    (sx, sy)
+}
+
+priv fn st_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
+    draw_story(s, mut v, 420.0, 420.0)
+}
+
+priv fn story_plan_value_json(title: str, why: str, cuts: Vec<cutfac.core.StoryCut>) -> str {
+    let shots: Vec<std.json.Value> = []
+    for cut in cuts {
+        let shot = std.json.Value.parse(std.json.encode(cut)) ?? .Null
+        let with_sketch = cutfac.core.pj_set(shot, "sketch", cutfac.core.pj_str(""))
+        shots.push(cutfac.core.pj_set(with_sketch, "purpose", cutfac.core.pj_str("")))
+    }
+    let plan = cutfac.core.pj_obj2("title", cutfac.core.pj_str(title), "why", cutfac.core.pj_str(why))
+    let board = cutfac.core.pj_set(plan, "shots", cutfac.core.pj_list(shots))
+    std.json.encode(cutfac.core.pj_obj2("kind", cutfac.core.pj_str("board"), "plan", board))
+}
+
+test "canvas changes keep projection-only cuts, unrelated records and each Korean note's own draft" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = st_ws()?
+            let (id, doc) = cutfac.core.create_item(ws, "낙서", "reel", "시작", "")?
+            let rel = cutfac.core.planning_file_rel(ws, id)
+            let history = r#"[{"feedback":"p1","revision":4,"at":"2026-01-01T00:00:00Z","ops":[{"op":"write","id":"a","text":"원본"}],"entries":[{"id":"a","index":0,"change":"changed","before":{"id":"a","kind":"note","x":10,"y":20,"text":"기존 메모"}}],"skipped":[]}]"#
+            let cuts = r#"[{"id":"hook","line":"열기","visual":"문","seconds":2,"custom":"retain"}]"#
+            let book = "{\"version\":1,\"created\":\"${doc.created}\",\"revision\":4,\"versions\":[],\"drafts\":[],\"canvasChanges\":$history,\"cuts\":$cuts,\"canvas\":{\"items\":[{\"id\":\"a\",\"kind\":\"note\",\"x\":10,\"y\":20,\"text\":\"원본\"},{\"id\":\"b\",\"kind\":\"note\",\"x\":300,\"y\":20,\"text\":\"두 번째\"}]}}"
+            ws.write_text(rel, book)?
+            let s = build_initial_state(ws)
+            let rect = ui.Rect.new(12.0, 30.0, 320.0, 180.0)
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .Start, 42.0, 60.0, 42.0, 60.0, 0.0, 0.0)))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .End, 42.0, 60.0, 42.0, 60.0, 0.0, 0.0)))
+            on_story(ws, mut s, .NoteInput("저장 전"))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .Start, 192.0, 60.0, 192.0, 60.0, 0.0, 0.0)))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .End, 192.0, 60.0, 192.0, 60.0, 0.0, 0.0)))
+            assert s.story.note_text == "두 번째"
+            on_story(ws, mut s, .SaveNote)
+            assert ws.read_text(rel)? == book
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .Start, 42.0, 60.0, 42.0, 60.0, 0.0, 0.0)))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .End, 42.0, 60.0, 42.0, 60.0, 0.0, 0.0)))
+            assert s.story.note_dirty && s.story.note_text == "저장 전"
+            on_story(ws, mut s, .SaveNote)
+            on_story(ws, mut s, .AddNote)
+            let saved = std.json.Value.parse(ws.read_text(rel)?)?
+            // Core can promote the old projection into a manual board; its
+            // additional required shot members do not change the original cut.
+            let retained = saved.get("cuts")?.at(0)?
+            assert retained.get("id")?.as_str() == .Some("hook")
+            assert retained.get("custom")?.as_str() == .Some("retain")
+            assert cutfac.core.pj_get(saved, "canvasChanges") == .Some(std.json.Value.parse(history)?)
+            let reopened = build_initial_state(ws)
+            assert reopened.story.cuts.len() == 1 && reopened.story.cuts[0].line == "열기"
+            assert reopened.story.canvas.len() == 3
+            assert reopened.story.canvas[0].text == "저장 전"
+            assert reopened.story.canvas[1].text == "두 번째"
+            on_story(ws, mut s, .LineInput("마무리"))
+            on_story(ws, mut s, .AddCut)
+            let promoted = std.json.Value.parse(ws.read_text(rel)?)?
+            assert s.story.cuts.len() == 2 && s.story.cuts[0].line == "열기"
+            assert promoted.get("cuts")?.at(0)?.get("custom")?.as_str() == .Some("retain")
+            assert promoted.get("canvasChanges")? == saved.get("canvasChanges")?
+
+            // A same-item refresh must not rebase a dirty, deliberately emptied
+            // editor onto another writer's text.
+            on_story(ws, mut reopened, .SelectNote("a"))
+            on_story(ws, mut reopened, .NoteInput(""))
+            on_story(ws, mut s, .SelectNote("a"))
+            on_story(ws, mut s, .NoteInput("다른 편집자"))
+            on_story(ws, mut s, .SaveNote)
+            let external = ws.read_text(rel)?
+            assert cutfac.core.load_planning(ws, id).canvas[0].text == "다른 편집자"
+            refresh_studio(ws, mut reopened, id)
+            on_story(ws, mut reopened, .SaveNote)
+            assert !reopened.story.error.is_empty() && reopened.story.note_text.is_empty()
+            assert ws.read_text(rel)? == external
+            on_story(ws, mut reopened, .RevertNote)
+            assert reopened.story.note_text == "다른 편집자"
+        }
+    }
+}
+
+test "storyboard loads full v1 planning book, edits cuts and keeps book metadata intact" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = st_ws()?
+            let (id, doc) = cutfac.core.create_item(ws, "Launch Teaser", "reel", "3-second hook", "First cut")?
+            let cut1 = "This hook line is definitely too long for half a second"
+            let value = story_plan_value_json("Launch Teaser", "3-second hook", [
+                cutfac.core.StoryCut { id: "cut-1", seconds: 0.5, line: cut1.clone(), visual: "Hook card" },
+            ])
+            let book = "{\"version\":1,\"created\":\"${doc.created}\",\"revision\":7,\"current\":\"v1\",\"versions\":[{\"id\":\"v1\",\"feedbackId\":\"fb-1\",\"index\":0,\"at\":\"2026-01-01T00:00:00Z\",\"manual\":true,\"origin\":\"edit\",\"value\":$value}],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"note-far\",\"kind\":\"note\",\"x\":10,\"y\":700,\"w\":160,\"h\":80,\"text\":\"Far note\",\"rev\":7,\"custom\":\"keep-me\"}]},\"meta\":{\"keep\":true}}"
+            let plan_rel = "items/$id/planning.json"
+            ws.write_text(plan_rel, book)?
+
+            let s = build_initial_state(ws)
+            assert s.selected_id() == id
+            assert s.story.cuts.len() == 1
+            assert s.story.cuts[0].line == cut1
+            assert s.story.canvas.len() == 1
+            assert s.story.canvas[0].id == "note-far"
+            assert s.story.canvas[0].y == 700.0
+            assert s.story.versions.len() == 1 && s.story.current_version == "v1"
+            // The far note at y=700 is brought into view automatically instead of being off-canvas.
+            assert s.story.view_zoom < 0.95
+            assert cutfac.core.line_overrun(s.story.cuts[0].line, s.story.cuts[0].seconds).is_some()
+
+            // Add a cut from user input and persist through the lossless planning book.
+            on_story(ws, mut s, .LineInput("Second beat line"))
+            on_story(ws, mut s, .SecondsInput("3.5"))
+            on_story(ws, mut s, .AddCut)
+            assert s.story.cuts.len() == 2
+            assert s.story.cuts[1].id == "cut-2"
+            assert s.story.cuts[1].line == "Second beat line"
+            assert !s.story.draft_token.is_empty()
+            let raw = ws.read_text(plan_rel)?
+            assert raw.contains("\"versions\"")
+            assert raw.contains("\"drafts\"")
+            assert raw.contains("\"meta\":{\"keep\":true}")
+            assert raw.contains("\"custom\":\"keep-me\"")
+
+            // Editing the cut updates the draft only and preserves the immutable v1 version.
+            let stale = build_initial_state(ws)
+            on_story(ws, mut s, .EditCut("cut-2"))
+            on_story(ws, mut s, .EditLine("Edited second beat"))
+            on_story(ws, mut s, .EditSeconds("2.0"))
+            on_story(ws, mut s, .SaveCut)
+            assert s.story.cuts[1].line == "Edited second beat"
+            assert s.story.cuts[1].seconds == 2.0
+            let raw2 = ws.read_text(plan_rel)?
+            assert raw2.contains("\"versions\"") && raw2.contains("\"meta\":{\"keep\":true}")
+            assert raw2.contains("\"custom\":\"keep-me\"")
+            // Base version stays the original historical version.
+            assert raw2.contains(cut1)
+
+            // Do not checkpoint or discard another editor's draft using a newly fetched token.
+            on_story(ws, mut stale, .SaveVersion)
+            assert !stale.story.error.is_empty() && ws.read_text(plan_rel)? == raw2
+            on_story(ws, mut stale, .DiscardDraft)
+            assert ws.read_text(plan_rel)? == raw2
+
+            // Checkpointing the working draft creates a new manual version without touching v1.
+            on_story(ws, mut s, .SaveVersion)
+            assert s.story.draft_token.is_empty()
+            assert s.story.versions.len() == 2
+            let loaded2 = cutfac.core.load_planning(ws, id)
+            assert loaded2.cuts.len() == 2
+            assert loaded2.cuts[1].line == "Edited second beat"
+            assert loaded2.cuts[1].seconds == 2.0
+            assert cutfac.core.line_overrun(loaded2.cuts[1].line, loaded2.cuts[1].seconds).is_none()
+        }
+    }
+}
+
+test "canvas notes, sketch and tagged arrows drag and persist inside a full planning book" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = st_ws()?
+            let (id, doc) = cutfac.core.create_item(ws, "Canvas Video", "reel", "Hook", "Notes")?
+            let value = story_plan_value_json("Canvas Video", "Hook", [
+                cutfac.core.StoryCut { id: "cut-1", seconds: 2.0, line: "Opening line", visual: "Stage" },
+            ])
+            let book = "{\"version\":1,\"created\":\"${doc.created}\",\"revision\":4,\"current\":\"v1\",\"versions\":[{\"id\":\"v1\",\"feedbackId\":\"f\",\"index\":0,\"at\":\"t\",\"manual\":true,\"origin\":\"edit\",\"value\":$value}],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"note-far\",\"kind\":\"note\",\"x\":10,\"y\":700,\"w\":160,\"h\":80,\"text\":\"Far note\",\"rev\":4,\"custom\":\"keep-me\"}]},\"meta\":{\"keep\":true}}"
+            let plan_rel = "items/$id/planning.json"
+            ws.write_text(plan_rel, book)?
+            let s = build_initial_state(ws)
+            assert s.story.canvas[0].y == 700.0
+            assert s.story.view_zoom < 0.95
+
+            // Select the far note, edit its text, and persist.
+            on_story(ws, mut s, .SelectCut("note-far"))
+            assert s.story.note_text == "Far note"
+            on_story(ws, mut s, .NoteInput("Edited far note"))
+            on_story(ws, mut s, .SaveNote)
+            let loaded = cutfac.core.load_planning(ws, id)
+            assert loaded.canvas[0].text == "Edited far note"
+            assert loaded.canvas[0].y == 700.0
+            let raw = ws.read_text(plan_rel)?
+            assert raw.contains("\"versions\"") && raw.contains("\"meta\":{\"keep\":true}")
+            assert raw.contains("\"custom\":\"keep-me\"") && raw.contains("Edited far note")
+
+            // Drag the note by (+20, +10) world units using its on-screen transform.
+            let rect = ui.Rect.new(0.0, 0.0, 640.0, 360.0)
+            let zoom = s.story.view_zoom
+            let (sx, sy) = st_screen_point(s, 70.0, 730.0)
+            let dx = (20.0 * zoom).to_f32()
+            let dy = (10.0 * zoom).to_f32()
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .Start, sx, sy, sx, sy, 0.0, 0.0)))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .Move, sx + 1.0, sy, sx, sy, 1.0, 0.0)))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .End, sx + dx, sy + dy, sx, sy, dx, dy)))
+            let moved = cutfac.core.load_planning(ws, id)
+            assert (moved.canvas[0].x - 30.0).abs() < 0.2
+            assert (moved.canvas[0].y - 710.0).abs() < 0.2
+            let raw2 = ws.read_text(plan_rel)?
+            assert raw2.contains("\"versions\"") && raw2.contains("\"meta\":{\"keep\":true}")
+            assert raw2.contains("\"custom\":\"keep-me\"")
+
+            let (hx, hy) = st_screen_point(s, 190.0, 790.0)
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .Start, hx, hy, hx, hy, 0.0, 0.0)))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .End, hx + dx, hy + dy, hx, hy, dx, dy)))
+            let resized = cutfac.core.load_planning(ws, id)
+            assert (resized.canvas[0].w - 180.0).abs() < 0.2
+            assert (resized.canvas[0].h - 90.0).abs() < 0.2
+
+            // Draw a freehand sketch on the canvas.
+            on_story(ws, mut s, .Tool(1))
+            let (ax, ay) = st_screen_point(s, 300.0, 80.0)
+            let (bx, by) = st_screen_point(s, 370.0, 130.0)
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .Start, ax, ay, ax, ay, 0.0, 0.0)))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .End, bx, by, ax, ay, bx - ax, by - ay)))
+            let after_sketch = cutfac.core.load_planning(ws, id)
+            let sketch_found = false
+            let i: u64 = 0
+            while i < after_sketch.canvas.len() {
+                if after_sketch.canvas[i].kind == "text" && after_sketch.canvas[i].text.starts_with("sketch:") {
+                    assert (after_sketch.canvas[i].w - 70.0).abs() < 0.2
+                    assert (after_sketch.canvas[i].h - 50.0).abs() < 0.2
+                    sketch_found = true
+                }
+                i += 1
+            }
+            assert sketch_found
+            assert after_sketch.canvas.len() == 2
+            let raw3 = ws.read_text(plan_rel)?
+            assert raw3.contains("\"meta\":{\"keep\":true}") && raw3.contains("\"custom\":\"keep-me\"")
+
+            // Draw a tagged arrow (subject motion) and keep its tag on disk.
+            on_story(ws, mut s, .Tool(2))
+            on_story(ws, mut s, .ArrowTag(1))
+            let (cx, cy) = st_screen_point(s, 80.0, 160.0)
+            let (ex, ey) = st_screen_point(s, 210.0, 210.0)
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .Start, cx, cy, cx, cy, 0.0, 0.0)))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .Move, cx + 5.0, cy, cx, cy, 5.0, 0.0)))
+            on_story(ws, mut s, .CanvasDrag(st_drag(rect, .End, ex, ey, cx, cy, ex - cx, ey - cy)))
+            let after_arrow = cutfac.core.load_planning(ws, id)
+            assert after_arrow.canvas.len() == 3
+            let arrow_found = false
+            i = 0
+            while i < after_arrow.canvas.len() {
+                if after_arrow.canvas[i].kind == "arrow" {
+                    assert after_arrow.canvas[i].text.ends_with("|subject")
+                    assert (after_arrow.canvas[i].w - 130.0).abs() < 0.2
+                    assert (after_arrow.canvas[i].h - 50.0).abs() < 0.2
+                    arrow_found = true
+                }
+                i += 1
+            }
+            assert arrow_found
+            let raw4 = ws.read_text(plan_rel)?
+            assert raw4.contains("\"versions\"") && raw4.contains("\"meta\":{\"keep\":true}")
+            assert raw4.contains("\"custom\":\"keep-me\"")
+            // The arrow selected right after creation can be deleted without touching the book.
+            on_story(ws, mut s, .DeleteSelected)
+            let after_del = cutfac.core.load_planning(ws, id)
+            assert after_del.canvas.len() == 2
+            // The deleted item stays in the selection and the invalid flag tells Chat about it.
+            assert !s.story.selection.is_empty()
+            assert s.story.selection_invalid
+        }
+    }
+}
+
+test "versions, combine, preview and adopt write real composition changes and persist selections" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = st_ws()?
+            let (id, doc) = cutfac.core.create_item(ws, "Adopt Video", "reel", "Hook", "Cuts")?
+            let v1cuts: Vec<cutfac.core.StoryCut> = [
+                cutfac.core.StoryCut { id: "hook", seconds: 1.0, line: "Hook line", visual: "Hook shot" },
+            ]
+            let v2cuts: Vec<cutfac.core.StoryCut> = [
+                cutfac.core.StoryCut { id: "hook", seconds: 2.0, line: "Longer hook", visual: "Long hook" },
+                cutfac.core.StoryCut { id: "cta", seconds: 1.5, line: "Call to action", visual: "CTA" },
+            ]
+            let value1 = story_plan_value_json("Adopt Video", "Hook", v1cuts)
+            let value2 = story_plan_value_json("Adopt Video", "Hook", v2cuts)
+            let book = "{\"version\":1,\"created\":\"${doc.created}\",\"revision\":3,\"current\":\"v1\",\"versions\":[{\"id\":\"v1\",\"feedbackId\":\"f1\",\"index\":0,\"at\":\"t1\",\"manual\":true,\"origin\":\"edit\",\"value\":$value1},{\"id\":\"v2\",\"feedbackId\":\"f2\",\"index\":0,\"at\":\"t2\",\"manual\":true,\"origin\":\"copy\",\"parent\":\"v1\",\"value\":$value2}],\"drafts\":[],\"canvas\":{\"items\":[]},\"meta\":{\"keep\":true}}"
+            let plan_rel = "items/$id/planning.json"
+            ws.write_text(plan_rel, book)?
+            let film = r##"{"film":{"version":1,"output":"video.mp4","width":360,"height":640,"fps":{"num":30,"den":1},"scenes":[{"id":"hook","frames":30,"background":"#123456","layers":[]},{"id":"body","frames":45,"background":"#987654","layers":[{"kind":"text","id":"caption","text":"그대로","x":180,"y":300,"size":24,"color":"#FFFFFF"}]}]}}"##
+            let _ = cutfac.core.compose_json(ws, id, film)?
+
+            let s = build_initial_state(ws)
+            assert s.story.versions.len() == 2
+            assert s.story.current_version == "v1"
+            assert s.story.cuts.len() == 1 && s.story.cuts[0].seconds == 1.0
+
+            // Save current cuts as an alternative version through planning book lineage.
+            on_story(ws, mut s, .SaveVersion)
+            assert s.story.versions.len() == 3
+            let new_ver = s.story.current_version.clone()
+            assert !new_ver.is_empty() && new_ver != "v1"
+            let raw = ws.read_text(plan_rel)?
+            assert raw.contains("\"meta\":{\"keep\":true}")
+            assert raw.contains("\"id\":\"v2\"")
+
+            // A version with no draft is selected in place, without creating a copy.
+            let stale = build_initial_state(ws)
+            let before_select_ver = s.story.current_version.clone()
+            on_story(ws, mut s, .SelectVersion("v2"))
+            assert !s.story.current_version.is_empty() && s.story.current_version != before_select_ver
+            assert s.story.cuts.len() == 2
+            assert s.story.cuts[0].seconds == 2.0
+            assert s.story.current_version == "v2" && s.story.versions.len() == 3
+            on_story(ws, mut s, .EditCut("hook"))
+            on_story(ws, mut s, .EditSeconds("2.5"))
+            on_story(ws, mut s, .SaveCut)
+            let draft_raw = ws.read_text(plan_rel)?
+            on_story(ws, mut stale, .SelectVersion("v1"))
+            assert !stale.story.error.is_empty() && ws.read_text(plan_rel)? == draft_raw
+            on_story(ws, mut stale, .ToggleCombine("v1"))
+            on_story(ws, mut stale, .CombineVersions)
+            assert ws.read_text(plan_rel)? == draft_raw
+
+            // Combine v1 into the working version: union by id keeps the working cut content.
+            on_story(ws, mut s, .ToggleCombine("v1"))
+            on_story(ws, mut s, .CombineVersions)
+            assert s.story.versions.len() == 4
+            assert s.story.cuts.len() == 2
+            assert s.story.cuts[0].id == "hook" && s.story.cuts[0].seconds == 2.5
+            assert s.story.cuts[1].id == "cta"
+            let raw2 = ws.read_text(plan_rel)?
+            assert raw2.contains("\"meta\":{\"keep\":true}")
+
+            // Preview adoption of all cuts then drop CTA and apply.
+            on_story(ws, mut s, .PreviewAdopt)
+            assert s.story.preview_open
+            assert s.story.adopt_ids.len() == 2
+            // CTA is missing from the live film, so the preview reports it as blocked.
+            assert s.story.preview_blocked.len() == 1
+            assert s.story.preview_replaceable.len() == 1
+            assert s.story.preview_replaceable[0] == "hook"
+            on_story(ws, mut s, .ToggleAdoptCut("cta"))
+            assert s.story.adopt_ids.len() == 1
+            assert s.story.preview_blocked.is_empty()
+            let .Some((live, before)) = cutfac.core.prod_live_film(ws, id)? else { assert false; return }
+            let other = build_initial_state(ws)
+            on_story(ws, mut other, .AddNote)
+            on_story(ws, mut s, .ApplyAdopt)
+            assert !s.story.error.is_empty()
+            let .Some((_, unchanged)) = cutfac.core.prod_live_film(ws, id)? else { assert false; return }
+            assert before == unchanged
+            refresh_studio(ws, mut s, id)
+            on_story(ws, mut s, .PreviewAdopt)
+            assert s.story.preview_open && s.story.adopt_ids.len() == 1
+            // An independent film change also invalidates adoption, even when
+            // the planning revision and selected shot IDs are unchanged.
+            let changed = cutfac.core.sj_scenes(live)
+            changed[0] = cutfac.core.pj_set(changed[0], "frames", cutfac.core.pj_u64(36))
+            let current = cutfac.core.pj_set(live, "scenes", cutfac.core.pj_list(changed))
+            let replace = cutfac.core.pj_obj2("revision", cutfac.core.pj_str(before), "film", current)
+            let _ = cutfac.core.compose_json(ws, id, std.json.encode(replace))?
+            on_story(ws, mut s, .ApplyAdopt)
+            assert !s.story.error.is_empty() && !s.story.preview_open
+            let .Some(other_film) = cutfac.core.load_composition(ws, id) else { assert false; return }
+            assert other_film.scenes[0].frames == 36
+            on_story(ws, mut s, .PreviewAdopt)
+            on_story(ws, mut s, .ApplyAdopt)
+            assert !s.story.preview_open && s.story.error.is_empty()
+            let .Some(after) = cutfac.core.load_composition(ws, id) else { assert false; return }
+            assert after.scenes.len() == 2
+            assert after.scenes[0].id == "hook" && after.scenes[0].frames == 75
+            assert after.scenes[1].frames == 45
+            assert after.scenes[1].captions[0].text == "그대로"
+            assert s.selected_composition.is_some()
+
+            // Selection persists across a same-item refresh when its target still exists.
+            on_story(ws, mut s, .SelectCut("hook"))
+            assert story_selected(s, "hook")
+            refresh_studio(ws, mut s, id)
+            assert story_selected(s, "hook")
+
+            // Render all three story modes headlessly from real persisted state.
+            let w = ui.Scene.open<StudioMsg>(64u64, 420.0, 420.0)
+            let sh = ui.Window.headless(.Dark)
+            let m: u64 = 0
+            while m < 3 {
+                s.story.mode = m
+                w.invalidate()
+                let kind = w.step_with(s, mut sh, ui.OutlineText {}, st_draw)
+                assert !(kind is ui.engine.FrameKind.Idle)
+                if m == 1 {
+                    assert w.slab.v.decl.canvases.len() > 0u64
+                    assert w.slab.v.decl.strokes.len() > 0u64
+                    assert w.slab.v.decl.canvases[0u64].dropped == 0u64
+                }
+                m += 1
+            }
+            w.close()
+        }
+    }
+}
+
+test "story canvas drawing survives tiny panes without overflow and keeps far items reachable" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = st_ws()?
+            let (id, _) = cutfac.core.create_item(ws, "Tiny Pane", "reel", "Hook", "")?
+            let doc = cutfac.core.PlanningDoc {
+                rev: 2
+                cuts: [
+                    cutfac.core.StoryCut { id: "cut-1", seconds: 2.0, line: "Line", visual: "Shot" },
+                ]
+                canvas: [
+                    cutfac.core.CanvasItem { id: "far", kind: "note", x: 30.0, y: 700.0, w: 160.0, h: 80.0, text: "기획 메모", rev: 2 },
+                ]
+            }
+            let _ = cutfac.core.save_planning(ws, id, doc)?
+            let s = build_initial_state(ws)
+            assert s.story.canvas.len() == 1 && s.story.canvas[0].y == 700.0
+            // Fit view keeps the far note inside the displayed world.
+            assert s.story.view_zoom < 0.95
+
+            // Route a real pointer through the presented canvas, not a synthetic
+            // 640x360 hit target. The bottom note must actually be in the viewport.
+            s.ko = true
+            on_story(ws, mut s, .Mode(1))
+            let scene = ui.Scene.open<StudioMsg>(256u64, 420.0, 420.0)
+            let host = ui.Window.headless(.Dark)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut host, ui.OutlineText {}, st_draw)
+            let key = ui.key("story-root").child("story-body-scroll").child("story-canvas-board")
+            let .Some(node) = scene.slab.v.decl.find(key) else { assert false; return }
+            let board = scene.slab.shown.presented[node.to_u64()]
+            assert board.w > 0.0 && board.h > 0.0 && board.y + board.h <= 420.0
+            let (sx, sy) = st_screen_point(s, 100.0, 740.0)
+            let x = board.x + sx * board.w / 640.0
+            let y = board.y + sy * board.h / 360.0
+            assert x > board.x && x < board.x + board.w && y > board.y && y < board.y + board.h
+            scene.input_with(mut s, ui.Input.Down { x, y }, st_draw, |mut state, move msg, move cmds| {
+                match move msg {
+                    .Story(event) => on_story(ws, mut state, event.clone())
+                    _ => {}
+                }
+                move cmds
+            })
+            scene.input_with(mut s, ui.Input.Up { x, y }, st_draw, |mut state, move msg, move cmds| {
+                match move msg {
+                    .Story(event) => on_story(ws, mut state, event.clone())
+                    _ => {}
+                }
+                move cmds
+            })
+            assert s.story.selection == ["far"] && s.story.note_text == "기획 메모"
+            scene.close()
+
+            // Panning uses screen deltas so far items stay reachable beyond 640x360.
+            let t = build_initial_state(ws)
+            let rect = ui.Rect.new(0.0, 0.0, 640.0, 360.0)
+            t.story.view_zoom = 1.0
+            t.story.view_pan_x = 0.0
+            t.story.view_pan_y = 0.0
+            let (ex, ey) = st_screen_point(t, 50.0, 50.0)
+            on_story(ws, mut t, .CanvasDrag(st_drag(rect, .Start, ex, ey, ex, ey, 0.0, 0.0)))
+            assert t.story.drag_mode == "pan"
+            let pdx: f32 = -120.0
+            let pdy: f32 = -160.0
+            on_story(ws, mut t, .CanvasDrag(st_drag(rect, .Move, ex + pdx, ey + pdy, ex, ey, pdx, pdy)))
+            on_story(ws, mut t, .CanvasDrag(st_drag(rect, .End, ex + pdx, ey + pdy, ex, ey, pdx, pdy)))
+            assert t.story.view_pan_y > 150.0
+            on_story(ws, mut t, .FitView)
+            assert t.story.view_zoom < 0.95
+            assert t.story.view_pan_y <= 0.0
+
+            let w = ui.Scene.open<StudioMsg>(64u64, 180.0, 160.0)
+            let sh = ui.Window.headless(.Dark)
+            s.story.mode = 1
+            w.invalidate()
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, |st: StudioState, mut v: ui.View<StudioMsg>| {
+                draw_story(st, mut v, 180.0, 160.0)
+            })
+            assert !(kind is ui.engine.FrameKind.Idle)
+            let .Some(root_node) = w.slab.v.decl.find(ui.key("story-root")) else {
+                assert false
+                return
+            }
+            let rr = w.slab.shown.presented[root_node.to_u64()]
+            assert rr.w > 100.0 && rr.w <= 180.0
+            assert rr.h > 80.0 && rr.h <= 160.0
+            w.close()
+        }
+    }
+}

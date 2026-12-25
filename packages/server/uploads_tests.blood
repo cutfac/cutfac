@@ -1,0 +1,474 @@
+namespace cutfac.server
+
+// Upload checks at the real receive_upload boundary. Workspace storage is the
+// in-memory filesystem; the network is std.sim's in-memory sockets.
+
+priv fn upl_t_ws() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    cutfac.core.init_workspace("/studio", "Uploads", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn upl_t_field(mut body: std.bytes.Bytes, boundary: str, name: str, value: str) {
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n")
+    body.push_str(value)
+    body.push_str("\r\n")
+}
+
+priv fn upl_t_file(mut body: std.bytes.Bytes, boundary: str, name: str, filename: str, bytes: [u8]) {
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"; filename=\"$filename\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    body.push_bytes(bytes)
+    body.push_str("\r\n")
+}
+
+priv fn upl_t_end(mut body: std.bytes.Bytes, boundary: str) {
+    body.push_str("--$boundary--\r\n")
+}
+
+/// Send a multipart body through a real connected socket pair, with the first
+/// `prefix` bytes supplied as transport `initial` and the rest streamed in
+/// small, odd-sized chunks from the socket.
+priv fn upl_t_upload_opts(
+    ws: cutfac.core.Workspace,
+    target: str,
+    boundary: str,
+    body: std.bytes.Bytes,
+    prefix: u64,
+    chunked: bool,
+    declared_len: u64,
+    shutdown_writer: bool,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let (reader, writer) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move writer)
+    defer std.sys.Net.close_quiet(move reader)
+    let total = body.len()
+    let head_len = if prefix > total { total } else { prefix }
+    let initial = std.bytes.Bytes.with_capacity(head_len)
+    if head_len > 0 {
+        initial.push_bytes(body.view_range(0, head_len))
+    }
+    let at = head_len
+    let step = if chunked { 1 } else { 4096 }
+    let cur = step
+    while at < total {
+        let end = if at + cur > total { total } else { at + cur }
+        std.sys.Net.send(writer, body.view_range(at, end))?
+        at = end
+        if chunked {
+            cur = if cur >= 11 { 1 } else { cur + 2 }
+        }
+    }
+    if shutdown_writer {
+        std.sys.Net.shutdown_write(writer)?
+    }
+    receive_upload(
+        ws,
+        reader,
+        target,
+        "multipart/form-data; boundary=$boundary",
+        declared_len,
+        initial,
+    )
+}
+
+priv fn upl_t_upload(
+    ws: cutfac.core.Workspace,
+    target: str,
+    boundary: str,
+    body: std.bytes.Bytes,
+    prefix: u64,
+    chunked: bool,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let len = body.len()
+    upl_t_upload_opts(ws, target, boundary, body, prefix, chunked, len, false)?
+}
+
+/// Cut inside the first inter-part delimiter so the parser must reassemble a
+/// boundary split between transport `initial` and the socket.
+priv fn upl_t_delim_cut(body: std.bytes.Bytes, boundary: str) -> u64 {
+    let needle = std.bytes.of_str("\r\n--$boundary")
+    let at = std.bytes.find(body.view_of(), 0, body.len(), needle.view_of())
+    if at + 2 < body.len() && at + needle.len() <= body.len() {
+        return at + 2
+    }
+    body.len() / 2
+}
+
+priv fn upl_t_uploads_clean(ws: cutfac.core.Workspace) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        ws.list_dir(".cutfac/uploads")?
+    } catch {
+        _ => return true
+    }
+    entries.len() == 0
+}
+
+test "media upload streams binary bytes intact and rejects non-media without leftovers" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let ws = upl_t_ws()?
+        let (id, _doc) = cutfac.core.create_item(ws, "Clip", "", "", "")?
+        assert id == "clip"
+
+        let boundary = "cutfac-test-boundary-media"
+        let content_b = std.bytes.Bytes.new()
+        content_b.push_bytes([0, 1, 2, 255, 0x80, 10, 13, 46, 0, 200, 7])
+        content_b.push_str("\r\n--$boundary")
+        content_b.push_byte(88)
+        content_b.push_str("\r\n--$boundary")
+        content_b.push_byte(84)
+        content_b.push_str("\r\n--$boundary--X")
+        content_b.push_bytes([255, 13, 10, 0])
+        let content = std.bytes.Bytes.into_vec(move content_b)
+        let body = std.bytes.Bytes.new()
+        upl_t_file(mut body, boundary, "file", "take 1.mp4", content.view_of())
+        upl_t_end(mut body, boundary)
+        let cut = upl_t_delim_cut(body, boundary)
+        let reply = upl_t_upload(ws, "/api/item/media?id=clip", boundary, body, cut, true)?
+        assert reply.status == 200
+        let saved = ws.read_bytes("items/clip/take 1.mp4")?
+        assert saved == content
+        assert upl_t_uploads_clean(ws)
+        assert !(ws.exists("references") ?? false)
+
+        // A second upload of the same name gets a different file.
+        let body2 = std.bytes.Bytes.new()
+        upl_t_file(mut body2, boundary, "file", "take 1.mp4", [9, 8, 7])
+        upl_t_end(mut body2, boundary)
+        // The live transport hands off a regular spool fd, not a socket.
+        let spool = ws.checked_path(".cutfac/media-body")?
+        let fd = std.sys.Fs.open(spool, std.sys.OpenHow.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, body2.view_of())?
+        let reply2 = receive_upload(ws, fd, "/api/item/media?id=clip", "multipart/form-data; boundary=$boundary", body2.len(), std.bytes.Bytes.new())
+        assert reply2.status == 200
+        let saved2 = ws.read_bytes("items/clip/take 1-2.mp4")?
+        assert saved2 == [9, 8, 7]
+        assert upl_t_uploads_clean(ws)
+
+        // Non-media is refused before anything is stored and still cleaned.
+        let bad = std.bytes.Bytes.new()
+        upl_t_file(mut bad, boundary, "file", "notes.txt", [104, 105])
+        upl_t_end(mut bad, boundary)
+        let refused = upl_t_upload(ws, "/api/item/media?id=clip", boundary, bad, 0, false)?
+        assert refused.status == 400
+        assert !(ws.exists("items/clip/notes.txt") ?? true)
+        assert upl_t_uploads_clean(ws)
+
+        // Missing item and bad query fail with JSON errors, not success.
+        let missing = std.bytes.Bytes.new()
+        upl_t_file(mut missing, boundary, "file", "clip.mp4", [1])
+        upl_t_end(mut missing, boundary)
+        assert (upl_t_upload(ws, "/api/item/media?id=nope", boundary, missing.clone(), 0, false)?).status == 404
+        let no_id = std.bytes.Bytes.new()
+        upl_t_file(mut no_id, boundary, "file", "clip.mp4", [1])
+        upl_t_end(mut no_id, boundary)
+        assert (upl_t_upload(ws, "/api/item/media", boundary, no_id, 0, false)?).status == 400
+        assert upl_t_uploads_clean(ws)
+    }
+}
+
+test "reference upload keeps multiple files and nested paths with collision-safe names" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let ws = upl_t_ws()?
+        let (id, _doc) = cutfac.core.create_item(ws, "Launch", "", "", "")?
+        assert id == "launch"
+
+        let boundary = "cutfac-test-boundary-refs"
+        let body = std.bytes.Bytes.new()
+        upl_t_file(mut body, boundary, "files", "logo.png", [108, 111, 103, 111])
+        upl_t_field(mut body, boundary, "paths", "/logo.png")
+        upl_t_file(mut body, boundary, "files", "a.jpg", [97])
+        upl_t_field(mut body, boundary, "paths", "/photos/a.jpg")
+        upl_t_file(mut body, boundary, "files", "b.jpg", [98])
+        upl_t_field(mut body, boundary, "paths", "/photos/2024/b.jpg")
+        upl_t_file(mut body, boundary, "files", "DS_Store", [100])
+        upl_t_field(mut body, boundary, "paths", "/photos/.DS_Store")
+        upl_t_file(mut body, boundary, "files", "brief.md", [98, 114, 105, 101, 102])
+        upl_t_field(mut body, boundary, "paths", "./brief.md")
+        upl_t_end(mut body, boundary)
+        let cut = upl_t_delim_cut(body, boundary)
+        let reply = upl_t_upload(ws, "/api/item/references?id=launch", boundary, body, cut, true)?
+        assert reply.status == 200
+        assert std.text.contains(reply.body, "\"added\":[\"references/logo.png\",\"references/photos\",\"references/brief.md\"]")
+        assert std.text.contains(reply.body, "\"item\":{")
+        assert ws.read_bytes("items/launch/references/logo.png")? == [108, 111, 103, 111]
+        assert ws.read_bytes("items/launch/references/photos/a.jpg")? == [97]
+        assert ws.read_bytes("items/launch/references/photos/2024/b.jpg")? == [98]
+        assert ws.read_bytes("items/launch/references/brief.md")? == [98, 114, 105, 101, 102]
+        assert !(ws.exists("items/launch/references/photos/.DS_Store") ?? false)
+        assert upl_t_uploads_clean(ws)
+
+        // Case-insensitive and NFD spellings collide with an existing NFC name.
+        let second = std.bytes.Bytes.new()
+        upl_t_file(mut second, boundary, "files", "Logo.PNG", [50])
+        upl_t_field(mut second, boundary, "paths", "Logo.PNG")
+        upl_t_field(mut second, boundary, "paths", "photos/a.jpg")
+        upl_t_file(mut second, boundary, "files", "a2.jpg", [51])
+        upl_t_end(mut second, boundary)
+        let reply2 = upl_t_upload(ws, "/api/item/references?id=launch", boundary, second, 0, false)?
+        assert reply2.status == 200
+        assert ws.read_bytes("items/launch/references/Logo-2.PNG")? == [50]
+        assert ws.read_bytes("items/launch/references/photos-2/a.jpg")? == [51]
+        assert !(ws.exists("items/launch/references/photos/a-2.jpg")?)
+        assert !(ws.exists("references") ?? false)
+        assert upl_t_uploads_clean(ws)
+        assert std.text.contains(reply2.body, "references/Logo-2.PNG")
+        assert std.text.contains(reply2.body, "references/photos-2")
+
+        // Traversal fails before writing and a mismatched paths count is refused.
+        let before = ws.read_bytes("items/launch/references/logo.png")?
+        let escape = std.bytes.Bytes.new()
+        upl_t_file(mut escape, boundary, "files", "x.txt", [120])
+        upl_t_field(mut escape, boundary, "paths", "photos/../../x.txt")
+        upl_t_end(mut escape, boundary)
+        assert (upl_t_upload(ws, "/api/item/references?id=launch", boundary, escape, 0, false)?).status == 400
+        assert ws.read_bytes("items/launch/references/logo.png")? == before
+        assert !(ws.exists("items/x.txt") ?? false)
+        let mismatch = std.bytes.Bytes.new()
+        upl_t_file(mut mismatch, boundary, "files", "one.txt", [1])
+        upl_t_file(mut mismatch, boundary, "files", "two.txt", [2])
+        upl_t_field(mut mismatch, boundary, "paths", "one.txt")
+        upl_t_end(mut mismatch, boundary)
+        assert (upl_t_upload(ws, "/api/item/references?id=launch", boundary, mismatch, 0, false)?).status == 400
+        assert !(ws.exists("items/launch/references/one.txt") ?? false)
+        assert upl_t_uploads_clean(ws)
+        let _ = id
+    }
+}
+
+test "owner mismatch returns stale 409 and board uploads redirect or show a web error" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let ws = upl_t_ws()?
+        let (id, doc) = cutfac.core.create_item(ws, "Harbor", "", "", "")?
+        assert id == "harbor"
+        let owner = doc.created.clone()
+        let boundary = "cutfac-test-boundary-owner"
+
+        let stale = std.bytes.Bytes.new()
+        upl_t_field(mut stale, boundary, "owner", "not-the-owner")
+        upl_t_file(mut stale, boundary, "files", "logo.png", [1, 2, 3])
+        upl_t_field(mut stale, boundary, "paths", "logo.png")
+        upl_t_end(mut stale, boundary)
+        let stale_reply = upl_t_upload(ws, "/api/item/references?id=harbor", boundary, stale, 0, false)?
+        assert stale_reply.status == 409
+        assert std.text.contains(stale_reply.body, "\"stale\"")
+        assert std.text.contains(stale_reply.body, "\"part\":\"owner\"")
+        assert !(ws.exists("items/harbor/references/logo.png") ?? false)
+        assert upl_t_uploads_clean(ws)
+
+        // Matching owner succeeds and a board-mode request gets a local 303.
+        let good = std.bytes.Bytes.new()
+        upl_t_field(mut good, boundary, "owner", owner)
+        upl_t_file(mut good, boundary, "files", "logo.png", [4, 5])
+        upl_t_field(mut good, boundary, "paths", "logo.png")
+        upl_t_end(mut good, boundary)
+        let board = upl_t_upload(ws, "/api/item/references?id=harbor&board=1&lang=ko", boundary, good.clone(), 0, false)?
+        assert board.status == 303
+        let loc = ""
+        let hi: u64 = 0
+        while hi < board.extra_headers.len() {
+            if board.extra_headers[hi].0 == "Location" {
+                loc = board.extra_headers[hi].1.clone()
+                break
+            }
+            hi += 1
+        }
+        assert loc == "/item?lang=ko&id=harbor"
+        assert ws.read_bytes("items/harbor/references/logo.png")? == [4, 5]
+
+        // Board-mode failure is an escaped HTML page, never the raw JSON error.
+        let board_bad = std.bytes.Bytes.new()
+        upl_t_file(mut board_bad, boundary, "file", "notes.txt", [1])
+        upl_t_end(mut board_bad, boundary)
+        let board_err = upl_t_upload(ws, "/api/item/media?id=harbor&board=1&lang=ko", boundary, board_bad, 0, false)?
+        assert board_err.status == 400
+        assert std.text.contains(board_err.content_type, "text/html")
+        assert std.text.contains(board_err.body, "업로드하지 못했습니다.")
+        assert upl_t_uploads_clean(ws)
+    }
+}
+
+test "corrupt or truncated multipart requests fail cleanly with no staged files" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let ws = upl_t_ws()?
+        let (id, _doc) = cutfac.core.create_item(ws, "Broken", "", "", "")?
+        assert id == "broken"
+        let boundary = "cutfac-test-boundary-bad"
+
+        // Missing final boundary: parser must not treat the partial part as complete.
+        let truncated = std.bytes.Bytes.new()
+        upl_t_file(mut truncated, boundary, "files", "torn.png", [1, 2, 3, 4])
+        // no end marker
+        let reply = upl_t_upload(ws, "/api/item/references?id=broken", boundary, truncated, 0, false)?
+        assert reply.status == 400
+        assert !(ws.exists("items/broken/references/torn.png") ?? false)
+        assert upl_t_uploads_clean(ws)
+
+        // Corrupt part headers.
+        let hdr = std.bytes.Bytes.new()
+        hdr.push_str("--$boundary\r\nnot-a-header\r\n\r\nx\r\n--$boundary--\r\n")
+        assert (upl_t_upload(ws, "/api/item/references?id=broken", boundary, hdr, 0, false)?).status == 400
+        assert upl_t_uploads_clean(ws)
+
+        // Wrong opening boundary.
+        let wrong = std.bytes.Bytes.new()
+        wrong.push_str("--other\r\n")
+        wrong.push_bytes([1])
+        assert (upl_t_upload(ws, "/api/item/references?id=broken", boundary, wrong, 0, false)?).status == 400
+        assert upl_t_uploads_clean(ws)
+
+        // Unknown multipart route is a 404, not a successful no-op.
+        let body = std.bytes.Bytes.new()
+        upl_t_field(mut body, boundary, "x", "y")
+        upl_t_end(mut body, boundary)
+        assert (upl_t_upload(ws, "/api/unknown", boundary, body, 0, false)?).status == 404
+        assert upl_t_uploads_clean(ws)
+
+        // Invalid closing line after an otherwise valid body.
+        let badclose = std.bytes.Bytes.new()
+        upl_t_file(mut badclose, boundary, "files", "bad.png", [1])
+        badclose.push_str("--$boundary--X")
+        assert (upl_t_upload(ws, "/api/item/references?id=broken", boundary, badclose, 0, false)?).status == 400
+        assert !(ws.exists("items/broken/references/bad.png") ?? false)
+        assert upl_t_uploads_clean(ws)
+
+        // Exact Content-Length: a complete body whose declared length is one
+        // byte longer, closed by EOF, must fail instead of succeeding early.
+        let short = std.bytes.Bytes.new()
+        upl_t_file(mut short, boundary, "files", "short.png", [1, 2])
+        upl_t_end(mut short, boundary)
+        let short_len = short.len()
+        let eof_reply = upl_t_upload_opts(
+            ws,
+            "/api/item/references?id=broken",
+            boundary,
+            short,
+            0,
+            false,
+            short_len + 1,
+            true,
+        )?
+        assert eof_reply.status == 400
+        assert !(ws.exists("items/broken/references/short.png") ?? false)
+        assert upl_t_uploads_clean(ws)
+
+        // Cooperative short Content-Length that cuts off the closing boundary.
+        let cut_body = std.bytes.Bytes.new()
+        upl_t_file(mut cut_body, boundary, "files", "cut.png", [1, 2, 3])
+        upl_t_end(mut cut_body, boundary)
+        let cut_len = cut_body.len()
+        let cut_reply = upl_t_upload_opts(
+            ws,
+            "/api/item/references?id=broken",
+            boundary,
+            cut_body,
+            0,
+            false,
+            cut_len - 6,
+            false,
+        )?
+        assert cut_reply.status == 400
+        assert !(ws.exists("items/broken/references/cut.png") ?? false)
+        assert upl_t_uploads_clean(ws)
+
+        // Oversized headers are refused even when the terminator is present.
+        let huge = std.bytes.Bytes.new()
+        huge.push_str("--$boundary\r\n")
+        huge.push_str(std.text.repeat("A", 40000))
+        huge.push_str("\r\n\r\nx\r\n--$boundary--\r\n")
+        assert (upl_t_upload(ws, "/api/item/references?id=broken", boundary, huge, 0, false)?).status == 400
+        assert upl_t_uploads_clean(ws)
+    }
+}
+
+test "pointer-frame upload validates JPEG bytes, stages privately and rejects bad forms" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let ws = upl_t_ws()?
+        let boundary = "cutfac-test-boundary-pointer"
+        let jpeg: Vec<u8> = [255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1]
+        let body = std.bytes.Bytes.new()
+        upl_t_file(mut body, boundary, "file", "frame.jpg", jpeg.view_of())
+        upl_t_end(mut body, boundary)
+        let cut = upl_t_delim_cut(body, boundary)
+        let reply = upl_t_upload(ws, "/api/pointer-frame", boundary, body, cut, true)?
+        assert reply.status == 200
+        assert std.text.contains(reply.body, "\"frame\":\"")
+        let frames = ws.list_dir(".cutfac/pointer-frames")?
+        assert frames.len() == 1
+        let name = frames[0].name.clone()
+        assert name.len() == 36
+        assert name.ends_with(".jpg")
+        assert ws.read_bytes(".cutfac/pointer-frames/$name")? == jpeg
+        assert upl_t_uploads_clean(ws)
+
+        // Exactly 256 KB is accepted; 256 KB + 1 and non-JPEG are refused.
+        let exact = std.bytes.Bytes.zeroed(262144)
+        exact.set(0, 255)
+        exact.set(1, 216)
+        exact.set(2, 255)
+        let exact_body = std.bytes.Bytes.new()
+        upl_t_file(mut exact_body, boundary, "file", "edge.jpg", exact.view_of())
+        upl_t_end(mut exact_body, boundary)
+        assert (upl_t_upload(ws, "/api/pointer-frame", boundary, exact_body, 0, false)?).status == 200
+        assert ws.list_dir(".cutfac/pointer-frames")?.len() == 2
+        assert upl_t_uploads_clean(ws)
+
+        let big = std.bytes.Bytes.zeroed(262145)
+        big.set(0, 255)
+        big.set(1, 216)
+        big.set(2, 255)
+        let big_body = std.bytes.Bytes.new()
+        upl_t_file(mut big_body, boundary, "file", "big.jpg", big.view_of())
+        upl_t_end(mut big_body, boundary)
+        let big_reply = upl_t_upload(ws, "/api/pointer-frame", boundary, big_body, 0, false)?
+        assert big_reply.status == 400
+        assert std.text.contains(big_reply.body, "Send one JPEG frame of at most 256 KB")
+        assert ws.list_dir(".cutfac/pointer-frames")?.len() == 2
+        assert upl_t_uploads_clean(ws)
+
+        let not_jpeg = std.bytes.Bytes.new()
+        upl_t_file(mut not_jpeg, boundary, "file", "frame.jpg", [255, 216, 0, 1])
+        upl_t_end(mut not_jpeg, boundary)
+        let not_reply = upl_t_upload(ws, "/api/pointer-frame", boundary, not_jpeg, 0, false)?
+        assert not_reply.status == 400
+        assert std.text.contains(not_reply.body, "Send one JPEG frame of at most 256 KB")
+
+        let extra = std.bytes.Bytes.new()
+        upl_t_file(mut extra, boundary, "file", "a.jpg", jpeg.view_of())
+        upl_t_file(mut extra, boundary, "file", "b.jpg", jpeg.view_of())
+        upl_t_end(mut extra, boundary)
+        assert (upl_t_upload(ws, "/api/pointer-frame", boundary, extra, 0, false)?).status == 400
+        assert ws.list_dir(".cutfac/pointer-frames")?.len() == 2
+        assert upl_t_uploads_clean(ws)
+    }
+}
+
+test "learn form uploads a file into the learned library and cleans its staging" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let ws = upl_t_ws()?
+        let boundary = "cutfac-test-boundary-learn"
+        let note: Vec<u8> = [35, 32, 65, 117, 100, 105, 101, 110, 99, 101, 10, 10, 84, 101, 101, 110, 10]
+        let body = std.bytes.Bytes.new()
+        upl_t_file(mut body, boundary, "file", "audience-notes.md", note.view_of())
+        upl_t_end(mut body, boundary)
+        let reply = upl_t_upload(ws, "/api/learn", boundary, body, 0, false)?
+        assert reply.status == 200
+        assert std.text.contains(reply.body, "\"learned\"")
+        assert std.text.contains(reply.body, "\"title\":\"Audience\"")
+        assert std.text.contains(reply.body, "\"warnings\":[")
+        let listed = cutfac.core.list_learned(ws)?
+        assert listed.len() == 1
+        assert listed[0].title == "Audience"
+        assert ws.read_bytes("learned/audience/file.md")? == note
+        let meta = ws.read_text("learned/audience/learned.yaml")?
+        assert !std.text.contains(meta, ".cutfac/uploads")
+        assert !std.text.contains(meta, "sourcePath")
+        assert upl_t_uploads_clean(ws)
+
+        // A learn form without a file fails and leaves nothing behind.
+        let empty = std.bytes.Bytes.new()
+        upl_t_field(mut empty, boundary, "notfile", "x")
+        upl_t_end(mut empty, boundary)
+        assert (upl_t_upload(ws, "/api/learn", boundary, empty, 0, false)?).status == 400
+        assert upl_t_uploads_clean(ws)
+    }
+}

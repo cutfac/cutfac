@@ -3,7 +3,70 @@ Package {
     version: "2.0.0"
     deps: [
         Dep { name: "cutfac.core" }
+        Dep { name: "cutfac.desktop", allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
+    ffi: Ffi {
+        symbols: [
+            // AVFoundation, CoreVideo and CoreAnimation symbols used by the native player.
+            "AVURLAssetReferenceRestrictionsKey",
+            "CACurrentMediaTime",
+            "CFRelease",
+            "CVPixelBufferGetBaseAddress",
+            "CVPixelBufferGetBytesPerRow",
+            "CVPixelBufferGetDataSize",
+            "CVPixelBufferGetHeight",
+            "CVPixelBufferGetPixelFormatType",
+            "CVPixelBufferGetWidth",
+            "CVPixelBufferLockBaseAddress",
+            "CVPixelBufferUnlockBaseAddress",
+            "kCVPixelBufferPixelFormatTypeKey",
+            "memcpy",
+            "objc_autoreleasePoolPop",
+            "objc_autoreleasePoolPush",
+            // Objective-C classes.
+            "AVPlayer",
+            "AVPlayerItem",
+            "AVPlayerItemVideoOutput",
+            "AVURLAsset",
+            "NSDate",
+            "NSMutableDictionary",
+            "NSNumber",
+            "NSRunLoop",
+            "NSString",
+            "NSURL",
+            // Objective-C selectors.
+            "addOutput:",
+            "alloc",
+            "copyPixelBufferForItemTime:itemTimeForDisplay:",
+            "currentRunLoop",
+            "currentTime",
+            "dateWithTimeIntervalSinceNow:",
+            "duration",
+            "fileURLWithPath:",
+            "hasNewPixelBufferForItemTime:",
+            "init",
+            "initWithAsset:",
+            "initWithBytes:length:encoding:",
+            "initWithPixelBufferAttributes:",
+            "initWithPlayerItem:",
+            "initWithURL:options:",
+            "itemTimeForHostTime:",
+            "numberWithUnsignedInt:",
+            "pause",
+            "play",
+            "rate",
+            "release",
+            "runUntilDate:",
+            "seekToTime:toleranceBefore:toleranceAfter:",
+            "setObject:forKey:",
+            "status",
+        ]
+        macos: Link {
+            frameworks: [
+                "Foundation", "AVFoundation", "CoreMedia", "CoreVideo", "QuartzCore"
+            ]
+        }
+    }
 }

@@ -1,0 +1,6 @@
+Package {
+    name: "render_measure"
+    entry: "render_measure.main"
+    toolchain: "0.0.22"
+    caps: [.Env, .Fs, .Process, .Clock, .Stdio]
+}

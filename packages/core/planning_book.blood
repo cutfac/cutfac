@@ -1,0 +1,1051 @@
+namespace cutfac.core
+
+// Main planning book semantics over the lossless JSON tree:
+// validation, derivation/projection, and draft/fork/checkpoint/discard/select changes.
+// Canvas requests are delegated to the canvas module.
+
+const PLAN_CONFLICT: str = "The plan changed elsewhere. Open the latest version or save your edits separately."
+
+const PLANNING_REVISION_MAX: u64 = 18446744073709551613
+
+pub fn planning_derived_book(created: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("version", pj_u64(1))
+    o.push("created", pj_str(created))
+    o.push("revision", pj_u64(1))
+    o.push("versions", pj_empty_list())
+    o.push("drafts", pj_empty_list())
+    o.finish()
+}
+
+/// The numeric persisted revision of a planning book (0 when absent).
+pub fn planning_book_revision(book: std.json.Value) -> u64 {
+    pj_get_u64(book, "revision") ?? 0
+}
+
+/// Next numeric book revision, refusing a value that would overflow u64.
+pub fn planning_next_revision(base: u64) -> u64 fails { PlanningError } {
+    if base >= PLANNING_REVISION_MAX {
+        fail .Conflict { message: "Invalid planning revision." }
+    }
+    base + 1
+}
+
+pub fn planning_book_changed(old: std.json.Value, new: std.json.Value) -> bool {
+    std.json.encode(old) != std.json.encode(new)
+}
+
+pub fn planning_shown_board_id(book: std.json.Value) -> str {
+    let versions = pj_get(book, "versions") ?? pj_empty_list()
+    let n = pj_list_len(versions)
+    let current = pj_get_str(book, "current") ?? ""
+    let last_board: u64 = n
+    let current_board: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if pj_list_at(versions, i) is .Some(entry) {
+            if pj_get(entry, "value") is .Some(value) {
+                if pj_get_str(value, "kind") is .Some(k) && k == "board" {
+                    last_board = i
+                    if !current.is_empty() {
+                        if pj_get_str(entry, "id") is .Some(vid) && vid == current {
+                            current_board = i
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let pick = if current_board < n {
+        current_board
+    } else if last_board < n {
+        last_board
+    } else {
+        n
+    }
+    if pick < n {
+        if pj_list_at(versions, pick) is .Some(entry) {
+            return pj_get_str(entry, "id") ?? ""
+        }
+    }
+    ""
+}
+
+/// The canvas items as the board sees them: the saved canvas, or a single derived `main` row
+/// over the shown board version when no canvas has been written yet.
+pub fn planning_effective_canvas_items(book: std.json.Value) -> std.json.Value {
+    if pj_get(book, "canvas") is .Some(cv) {
+        if cv.is_object() {
+            if pj_get(cv, "items") is .Some(items) && items.is_array() {
+                return items.clone()
+            }
+        }
+    }
+    let shown = planning_shown_board_id(book)
+    if shown.is_empty() {
+        return pj_empty_list()
+    }
+    let o = std.json.object()
+    o.push("id", pj_str("main"))
+    o.push("kind", pj_str("row"))
+    o.push("x", pj_u64(0))
+    o.push("y", pj_u64(0))
+    o.push("version", pj_str(shown))
+    pj_list([o.finish()])
+}
+
+/// The planning book as served to clients: `canvas` is projected (derived main row / empty)
+/// when the saved tree has none, without writing anything back to disk.
+pub fn planning_project_response(book: std.json.Value) -> std.json.Value {
+    if pj_get(book, "canvas") is .Some(cv) {
+        if cv.is_object() {
+            return book.clone()
+        }
+    }
+    let items = planning_effective_canvas_items(book)
+    pj_set(book, "canvas", pj_obj1("items", items))
+}
+
+/// Both native projection and legacy cuts follow the same working copy as the board.
+fn planning_board_value(book: std.json.Value, base: str) -> Option<std.json.Value> {
+    if find_draft(book, base) is .Some(draft) {
+        return pj_get(draft, "value")
+    }
+    let .Some(version) = sj_find_version(book, base) else { return .None }
+    pj_get(version, "value")
+}
+
+fn planning_board_shots(book: std.json.Value) -> Option<std.json.Value> {
+    let base = planning_shown_board_id(book)
+    if base.is_empty() { return .None }
+    let .Some(value) = planning_board_value(book, base) else { return .None }
+    let .Some(plan) = pj_get(value, "plan") else { return .None }
+    pj_get(plan, "shots")
+}
+
+/// Do not erase old projection-only cuts before they have been migrated to a board.
+pub fn planning_sync_cuts_projection(book: std.json.Value) -> std.json.Value {
+    if pj_has(book, "cuts") {
+        if planning_board_shots(book) is .Some(shots) {
+            return pj_set(book, "cuts", shots)
+        }
+    }
+    book.clone()
+}
+
+pub fn planning_set_revision(book: std.json.Value, revision: u64) -> std.json.Value {
+    pj_set(book, "revision", pj_u64(revision))
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+priv fn value_kind(value: std.json.Value) -> Option<str> {
+    pj_get_str(value, "kind")
+}
+
+priv fn v_nonempty_str(obj: std.json.Value, key: str, what: str) -> () fails { PlanningError } {
+    if pj_get_str(obj, key) is .Some(s) {
+        if !s.trim().is_empty() {
+            return
+        }
+    }
+    fail .Conflict { message: "$what needs a non-empty $key." }
+}
+
+priv fn v_str_present(obj: std.json.Value, key: str, what: str) -> () fails { PlanningError } {
+    if pj_get(obj, key) is .Some(v) {
+        if v.as_str().is_some() {
+            return
+        }
+    }
+    fail .Conflict { message: "$what needs a string $key." }
+}
+
+priv fn v_optional_str(obj: std.json.Value, key: str, what: str) -> () fails { PlanningError } {
+    if pj_get(obj, key) is .Some(v) {
+        if v.as_str().is_none() {
+            fail .Conflict { message: "$what $key must be a string." }
+        }
+    }
+}
+
+priv fn validate_outline(outline: std.json.Value, draft: bool) -> () fails { PlanningError } {
+    if !outline.is_object() {
+        fail .Conflict { message: "An outline value needs an outline." }
+    }
+    let keys: Vec<str> = ["title", "hook", "cast", "story", "look", "script"]
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if draft {
+            v_str_present(outline, key, "Outline")?
+        } else {
+            v_nonempty_str(outline, key, "Outline")?
+        }
+        i += 1
+    }
+    v_optional_str(outline, "sound", "Outline")?
+    v_optional_str(outline, "drawing", "Outline")?
+}
+
+priv fn validate_pitch(idea: std.json.Value) -> () fails { PlanningError } {
+    if !idea.is_object() {
+        fail .Conflict { message: "An idea must be an object." }
+    }
+    v_nonempty_str(idea, "title", "Idea")?
+    v_nonempty_str(idea, "hook", "Idea")?
+    v_nonempty_str(idea, "premise", "Idea")?
+    v_nonempty_str(idea, "why", "Idea")?
+    if pj_get_f64(idea, "seconds") is .Some(secs) {
+        if !(secs > 0.0) {
+            fail .Conflict { message: "Idea seconds must be positive." }
+        }
+    } else {
+        fail .Conflict { message: "Idea needs seconds." }
+    }
+    if pj_get(idea, "basis") is .Some(v) {
+        if v.as_str().is_none() {
+            fail .Conflict { message: "Idea basis must be a string." }
+        }
+    }
+    if pj_get(idea, "approach") is .Some(v) {
+        let s = v.as_str() ?? ""
+        if s.trim().is_empty() {
+            fail .Conflict { message: "Idea approach must be non-empty." }
+        }
+    }
+    v_optional_str(idea, "sketch", "Idea")?
+    if pj_get(idea, "sources") is .Some(sources) {
+        if !sources.is_array() {
+            fail .Conflict { message: "Idea sources must be an array." }
+        }
+        let i: u64 = 0
+        while i < pj_list_len(sources) {
+            let .Some(src) = pj_list_at(sources, i) else {
+                fail .Conflict { message: "Idea source is unreadable." }
+            }
+            if !src.is_object() {
+                fail .Conflict { message: "Idea source must be an object." }
+            }
+            v_nonempty_str(src, "label", "Idea source")?
+            v_str_present(src, "url", "Idea source")?
+            i += 1
+        }
+    }
+}
+
+priv fn validate_plan_ideas(value: std.json.Value) -> () fails { PlanningError } {
+    let .Some(ideas) = pj_get(value, "ideas") else {
+        fail .Conflict { message: "An ideas value needs ideas." }
+    }
+    if !ideas.is_array() || pj_list_len(ideas) < 1 {
+        fail .Conflict { message: "An ideas value needs at least one idea." }
+    }
+    let i: u64 = 0
+    while i < pj_list_len(ideas) {
+        let .Some(idea) = pj_list_at(ideas, i) else {
+            fail .Conflict { message: "An idea is unreadable." }
+        }
+        validate_pitch(idea)?
+        i += 1
+    }
+    if pj_get(value, "recommendation") is .Some(rec) {
+        if !rec.is_object() {
+            fail .Conflict { message: "An idea recommendation must be an object." }
+        }
+        if (pj_get_u64(rec, "number") ?? 0) == 0 {
+            fail .Conflict { message: "An idea recommendation needs a number." }
+        }
+        v_nonempty_str(rec, "reason", "Idea recommendation")?
+    }
+}
+
+priv fn validate_draft_board(plan: std.json.Value) -> () fails { PlanningError } {
+    if !plan.is_object() {
+        fail .Conflict { message: "A storyboard value needs a plan." }
+    }
+    v_str_present(plan, "title", "A draft storyboard")?
+    v_nonempty_str(plan, "why", "A draft storyboard")?
+    let .Some(shots) = pj_get(plan, "shots") else {
+        fail .Conflict { message: "A storyboard plan needs shots." }
+    }
+    if !shots.is_array() {
+        fail .Conflict { message: "A storyboard plan needs shots." }
+    }
+    let n = pj_list_len(shots)
+    if n < 1 || n > ADOPT_MAX_SHOTS {
+        fail .Conflict { message: "A storyboard plan needs 1 to 256 shots." }
+    }
+    let i: u64 = 0
+    while i < n {
+        let .Some(shot) = pj_list_at(shots, i) else {
+            fail .Conflict { message: "A storyboard shot is unreadable." }
+        }
+        if !shot.is_object() {
+            fail .Conflict { message: "A storyboard shot must be an object." }
+        }
+        if pj_get(shot, "id") is .Some(idv) {
+            let id = idv.as_str() ?? ""
+            if id.is_empty() {
+                fail .Conflict { message: "A storyboard shot id must be non-empty." }
+            }
+        }
+        if pj_get_f64(shot, "seconds") is .None {
+            fail .Conflict { message: "A storyboard shot needs seconds." }
+        }
+        v_str_present(shot, "sketch", "A storyboard shot")?
+        v_optional_str(shot, "drawing", "A storyboard shot")?
+        v_str_present(shot, "visual", "A storyboard shot")?
+        v_str_present(shot, "line", "A storyboard shot")?
+        v_str_present(shot, "purpose", "A storyboard shot")?
+        if pj_get(shot, "figures") is .Some(figs) {
+            if !figs.is_array() {
+                fail .Conflict { message: "A storyboard shot figures must be an array." }
+            }
+        }
+        if pj_get(shot, "frame") is .Some(frame) {
+            sj_validate_style_frame(frame, "A storyboard shot frame")?
+        }
+        if pj_get(shot, "still") is .Some(still) {
+            if !still.is_object() {
+                fail .Conflict { message: "A storyboard shot still must be an object." }
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn planning_validate_plan_value(value: std.json.Value, draft: bool) -> () fails { PlanningError } {
+    if !value.is_object() {
+        fail .Conflict { message: "A planning value must be an object." }
+    }
+    let kind = value_kind(value) ?? ""
+    if kind == "board" {
+        let .Some(plan) = pj_get(value, "plan") else {
+            fail .Conflict { message: "A storyboard value needs a plan." }
+        }
+        if draft {
+            validate_draft_board(plan)?
+        } else {
+            sj_validate_plan(plan, "Storyboard plan")?
+            // Adoption accepts partial metadata. A stored Planning.Shot must be complete.
+            for shot in sj_plan_shots(plan) {
+                v_str_present(shot, "sketch", "A storyboard shot")?
+                v_str_present(shot, "line", "A storyboard shot")?
+                v_str_present(shot, "purpose", "A storyboard shot")?
+                v_optional_str(shot, "drawing", "A storyboard shot")?
+                if (pj_get_f64(shot, "seconds") ?? 0.0) < 0.01 {
+                    fail .Conflict { message: "A storyboard shot needs at least 0.01 seconds." }
+                }
+                if pj_has(shot, "id") {
+                    v_nonempty_str(shot, "id", "A storyboard shot")?
+                }
+            }
+        }
+    } else if kind == "outline" {
+        let .Some(outline) = pj_get(value, "outline") else {
+            fail .Conflict { message: "An outline value needs an outline." }
+        }
+        validate_outline(outline, draft)?
+    } else if kind == "ideas" {
+        if draft {
+            let .Some(selected) = pj_get(value, "selected") else {
+                fail .Conflict { message: "Select existing ideas only." }
+            }
+            if !selected.is_array() {
+                fail .Conflict { message: "Select existing ideas only." }
+            }
+            let i: u64 = 0
+            while i < pj_list_len(selected) {
+                let .Some(entry) = pj_list_at(selected, i) else {
+                    fail .Conflict { message: "Select existing ideas only." }
+                }
+                if entry.as_u64().is_none() {
+                    fail .Conflict { message: "Select existing ideas only." }
+                }
+                i += 1
+            }
+        } else {
+            validate_plan_ideas(value)?
+        }
+    } else {
+        fail .Conflict { message: "Unknown planning value kind." }
+    }
+}
+
+priv fn validate_version(entry: std.json.Value) -> () fails { PlanningError } {
+    if !entry.is_object() {
+        fail .Conflict { message: "A plan version must be an object." }
+    }
+    let id = pj_get_str(entry, "id") ?? ""
+    if id.is_empty() {
+        fail .Conflict { message: "A plan version needs an id." }
+    }
+    v_nonempty_str(entry, "feedbackId", "A plan version")?
+    if pj_get_u64(entry, "index") is .None {
+        fail .Conflict { message: "A plan version needs an index." }
+    }
+    if pj_get(entry, "at") is .Some(at) {
+        if at.as_str().is_none() {
+            fail .Conflict { message: "A plan version has an invalid time." }
+        }
+    } else {
+        fail .Conflict { message: "A plan version needs a time." }
+    }
+    if pj_get(entry, "parent") is .Some(parent) {
+        let p = parent.as_str() ?? ""
+        if p.is_empty() {
+            fail .Conflict { message: "A plan version parent must be non-empty." }
+        }
+    }
+    if pj_get(entry, "manual") is .Some(manual) {
+        if manual.as_bool() != .Some(true) {
+            fail .Conflict { message: "A plan version has an invalid manual flag." }
+        }
+    }
+    if pj_get(entry, "origin") is .Some(origin) {
+        let o = origin.as_str() ?? ""
+        if o != "duplicate" && o != "copy" && o != "edit" && o != "film" {
+            fail .Conflict { message: "A plan version has an invalid origin." }
+        }
+    }
+    let .Some(value) = pj_get(entry, "value") else {
+        fail .Conflict { message: "A plan version needs a value." }
+    }
+    planning_validate_plan_value(value, false)?
+}
+
+priv fn validate_draft(
+    entry: std.json.Value,
+    versions: std.json.Value,
+) -> () fails { PlanningError } {
+    if !entry.is_object() {
+        fail .Conflict { message: "A plan draft must be an object." }
+    }
+    let base = pj_get_str(entry, "base") ?? ""
+    if base.is_empty() {
+        fail .Conflict { message: "A plan draft needs a base version." }
+    }
+    let token = pj_get_str(entry, "token") ?? ""
+    if token.is_empty() {
+        fail .Conflict { message: "A plan draft needs a token." }
+    }
+    let .Some(value) = pj_get(entry, "value") else {
+        fail .Conflict { message: "A plan draft needs a value." }
+    }
+    planning_validate_plan_value(value, true)?
+    let .Some(version) = pj_list_find(versions, "id", base) else {
+        fail .Conflict { message: "This draft belongs to another planning stage." }
+    }
+    let .Some(version_value) = pj_get(version, "value") else {
+        fail .Conflict { message: "This draft belongs to another planning stage." }
+    }
+    let draft_kind = value_kind(value) ?? ""
+    let base_kind = value_kind(version_value) ?? ""
+    if draft_kind != base_kind {
+        fail .Conflict { message: "This draft belongs to another planning stage." }
+    }
+    if draft_kind == "ideas" {
+        validate_draft_selection(value, version_value)?
+    }
+}
+
+/// Validate a full planning book against the owning item's creation stamp.
+pub fn planning_validate_book(book: std.json.Value, item_created: str) -> () fails { PlanningError } {
+    if !book.is_object() {
+        fail .Conflict { message: "planning.json must contain a planning book." }
+    }
+    if pj_get_u64(book, "version") != .Some(1) {
+        fail .Conflict { message: "Unsupported planning book version." }
+    }
+    let .Some(created_val) = pj_get(book, "created") else {
+        fail .Conflict { message: "A planning book needs created." }
+    }
+    let created = created_val.as_str() ?? ""
+    if created_val.as_str().is_none() || created != item_created {
+        fail .Conflict { message: "This planning book belongs to another item." }
+    }
+    if pj_get(book, "revision") is .Some(rev) {
+        if rev.as_u64() is .Some(n) {
+            if n > PLANNING_REVISION_MAX {
+                fail .Conflict { message: "Invalid planning revision." }
+            }
+        } else {
+            fail .Conflict { message: "A planning revision must be a whole number." }
+        }
+    }
+    let .Some(versions) = pj_get(book, "versions") else {
+        fail .Conflict { message: "A planning book needs versions." }
+    }
+    if !versions.is_array() {
+        fail .Conflict { message: "Planning versions must be a list." }
+    }
+    let .Some(drafts) = pj_get(book, "drafts") else {
+        fail .Conflict { message: "A planning book needs drafts." }
+    }
+    if !drafts.is_array() {
+        fail .Conflict { message: "Planning drafts must be a list." }
+    }
+    let ids: Vec<str> = []
+    let n = pj_list_len(versions)
+    let i: u64 = 0
+    while i < n {
+        if pj_list_at(versions, i) is .Some(entry) {
+            let id = pj_get_str(entry, "id") ?? ""
+            if !id.is_empty() && ids.contains(id.clone()) {
+                fail .Conflict { message: "Planning versions need unique ids." }
+            }
+            validate_version(entry)?
+            if !id.is_empty() {
+                ids.push(id)
+            }
+        }
+        i += 1
+    }
+    if pj_get(book, "current") is .Some(current) {
+        let cur = current.as_str() ?? ""
+        if cur.is_empty() || !ids.contains(cur.clone()) {
+            fail .Conflict { message: "The current planning version does not exist." }
+        }
+    }
+    let bases: Vec<str> = []
+    let dn = pj_list_len(drafts)
+    let d: u64 = 0
+    while d < dn {
+        if pj_list_at(drafts, d) is .Some(entry) {
+            let base = pj_get_str(entry, "base") ?? ""
+            if !base.is_empty() && bases.contains(base.clone()) {
+                fail .Conflict { message: "Planning drafts need unique bases." }
+            }
+            validate_draft(entry, versions)?
+            if !base.is_empty() {
+                bases.push(base)
+            }
+        }
+        d += 1
+    }
+    // The canvas module owns canvas/index/row validation for the book.
+    validate_canvas_book(book)?
+}
+
+// ---------------------------------------------------------------------------
+// Change application
+// ---------------------------------------------------------------------------
+
+priv fn find_draft(book: std.json.Value, base: str) -> Option<std.json.Value> {
+    let drafts = pj_get(book, "drafts") ?? pj_empty_list()
+    pj_list_find(drafts, "base", base)
+}
+
+priv fn version_of(book: std.json.Value, id: str) -> std.json.Value fails { PlanningError } {
+    let versions = pj_get(book, "versions") ?? pj_empty_list()
+    if pj_list_find(versions, "id", id) is .Some(version) {
+        return version
+    }
+    fail .Conflict { message: PLAN_CONFLICT }
+}
+
+priv fn id_used(book: std.json.Value, candidate: str) -> bool {
+    let versions = pj_get(book, "versions") ?? pj_empty_list()
+    if pj_list_index_by_id(versions, "id", candidate).is_some() {
+        return true
+    }
+    let drafts = pj_get(book, "drafts") ?? pj_empty_list()
+    let i: u64 = 0
+    while i < pj_list_len(drafts) {
+        if pj_list_at(drafts, i) is .Some(entry) {
+            if pj_get_str(entry, "token") is .Some(t) && t == candidate {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fresh_key(book: std.json.Value, seed: str) -> str {
+    let first = "p-${fnv1a(seed)}"
+    if !id_used(book, first) { return first }
+    loop (n: u64 = 1) {
+        let candidate = "p-${fnv1a("$seed-$n")}"
+        if !id_used(book, candidate) {
+            break candidate
+        }
+        continue(n + 1)
+    }
+}
+
+priv fn identify_shots(plan: std.json.Value, key: str) -> std.json.Value {
+    planning_identify_shots(plan, key, Option.None)
+}
+
+/// Give every shot a valid, unique scene-name id. Existing valid ids are retained; prior shot ids
+/// are reused positionally when lengths match; otherwise `<slug(key)>-<n>` ids are generated.
+pub fn planning_identify_shots(
+    plan: std.json.Value,
+    key: str,
+    prior: Option<std.json.Value>,
+) -> std.json.Value {
+    let .Some(shots) = pj_get(plan, "shots") else {
+        return plan.clone()
+    }
+    if !shots.is_array() {
+        return plan.clone()
+    }
+    let n = pj_list_len(shots)
+    let prior_shots = pj_empty_list()
+    let has_prior = if prior is .Some(p) {
+        if pj_get(p, "shots") is .Some(ps) && ps.is_array() && pj_list_len(ps) == n {
+            prior_shots = ps
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let reserved: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        if pj_list_at(shots, i) is .Some(shot) {
+            let id = pj_get_str(shot, "id") ?? ""
+            if !id.is_empty() {
+                reserved.push(id)
+            }
+        }
+        i += 1
+    }
+    let used: Vec<str> = []
+    let slug = slugify(key)
+    let prefix = if fv_name_ok(slug) { slug } else { "cut" }
+    let out: Vec<std.json.Value> = []
+    let j: u64 = 0
+    while j < n {
+        if pj_list_at(shots, j) is .Some(shot) {
+            let raw_id = pj_get_str(shot, "id") ?? ""
+            let had_id = !raw_id.is_empty()
+            let existing = raw_id.clone()
+            if !had_id && has_prior {
+                if pj_list_at(prior_shots, j) is .Some(ps) {
+                    let pid = pj_get_str(ps, "id") ?? ""
+                    if !pid.is_empty() {
+                        existing = pid
+                    }
+                }
+            }
+            let id = existing.clone()
+            let valid = !id.is_empty() && fv_name_ok(id) &&
+                !used.contains(id.clone()) && !(!had_id && reserved.contains(id.clone()))
+            if !valid {
+                loop (nth: u64 = j + 1) {
+                    let candidate = "$prefix-$nth"
+                    if fv_name_ok(candidate) && !used.contains(candidate.clone()) &&
+                        !reserved.contains(candidate.clone()) {
+                        id = candidate.clone()
+                        break
+                    }
+                    continue(nth + 1)
+                }
+            }
+            used.push(id.clone())
+            if had_id && raw_id == id {
+                out.push(shot)
+            } else {
+                out.push(pj_set(shot, "id", pj_str(id)))
+            }
+        }
+        j += 1
+    }
+    pj_set(plan, "shots", pj_list(out))
+}
+
+priv fn copy_version(
+    version: std.json.Value,
+    key: str,
+    origin: str,
+    at: str,
+    value: std.json.Value,
+) -> std.json.Value {
+    let version_id = pj_get_str(version, "id") ?? ""
+    let out = version.clone()
+    out = pj_set(out, "id", pj_str(key))
+    out = pj_set(out, "manual", pj_bool(true))
+    out = pj_set(out, "origin", pj_str(origin))
+    out = pj_set(out, "parent", pj_str(version_id))
+    out = pj_set(out, "at", pj_str(at))
+    out = pj_set(out, "value", value)
+    out
+}
+
+priv fn advance_canvas_rows(book: std.json.Value, from: str, to: str) -> std.json.Value {
+    if pj_get(book, "canvas") is .None {
+        return book.clone()
+    }
+    let .Some(cv) = pj_get(book, "canvas") else {
+        return book.clone()
+    }
+    if !cv.is_object() {
+        return book.clone()
+    }
+    let .Some(items) = pj_get(cv, "items") else {
+        return book.clone()
+    }
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    let i: u64 = 0
+    while i < pj_list_len(items) {
+        if pj_list_at(items, i) is .Some(item) {
+            if pj_get_str(item, "kind") is .Some(k) && k == "row" &&
+                pj_get_str(item, "version") is .Some(v) && v == from {
+                out.push(pj_set(item, "version", pj_str(to)))
+                changed = true
+            } else {
+                out.push(item)
+            }
+        }
+        i += 1
+    }
+    if !changed {
+        return book.clone()
+    }
+    let new_cv = pj_set(cv, "items", pj_list(out))
+    pj_set(book, "canvas", new_cv)
+}
+
+priv fn add_row_to_canvas(
+    book: std.json.Value,
+    row_id: str,
+    x_val: std.json.Value,
+    y_val: std.json.Value,
+    version_id: str,
+    stamp: u64,
+) -> std.json.Value fails { PlanningError } {
+    let items = planning_effective_canvas_items(book)
+    if pj_list_len(items) >= MAX_CANVAS_ITEMS {
+        fail .Conflict { message: "A canvas holds at most 400 items. Remove some first." }
+    }
+    let row = std.json.object()
+    row.push("id", pj_str(row_id))
+    row.push("kind", pj_str("row"))
+    row.push("x", x_val)
+    row.push("y", y_val)
+    row.push("version", pj_str(version_id))
+    row.push("rev", pj_u64(stamp))
+    let next_items = pj_list_append(items, row.finish())
+    if pj_get(book, "canvas") is .Some(cv) && cv.is_object() {
+        return pj_set(book, "canvas", pj_set(cv, "items", next_items))
+    }
+    pj_set(book, "canvas", pj_obj1("items", next_items))
+}
+
+priv fn expected_id(change: std.json.Value) -> Option<str> fails { PlanningError } {
+    if pj_get(change, "expected") is .Some(v) {
+        if v.is_null() {
+            return .None
+        }
+        if v.as_str() is .Some(s) {
+            return .Some(s)
+        }
+        fail .Conflict { message: PLAN_CONFLICT }
+    }
+    .None
+}
+
+priv fn current_id(book: std.json.Value) -> Option<str> {
+    if pj_get(book, "current") is .Some(v) {
+        if v.is_null() {
+            return .None
+        }
+        if v.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn checkpoint_complete(value: std.json.Value) -> bool {
+    let kind = value_kind(value) ?? ""
+    if kind == "board" {
+        let .Some(plan) = pj_get(value, "plan") else {
+            return false
+        }
+        let title = pj_get_str(plan, "title") ?? ""
+        let why = pj_get_str(plan, "why") ?? ""
+        if title.trim().is_empty() || why.trim().is_empty() {
+            return false
+        }
+        let .Some(shots) = pj_get(plan, "shots") else {
+            return false
+        }
+        if !shots.is_array() || shots.len() < 1 {
+            return false
+        }
+        let i: u64 = 0
+        while i < shots.len() {
+            let .Some(shot) = pj_list_at(shots, i) else {
+                return false
+            }
+            let visual = pj_get_str(shot, "visual") ?? ""
+            if visual.trim().is_empty() {
+                return false
+            }
+            if pj_get_f64(shot, "seconds") is .Some(secs) {
+                if secs <= 0.0 {
+                    return false
+                }
+            } else {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if kind == "outline" {
+        let .Some(outline) = pj_get(value, "outline") else {
+            return false
+        }
+        if (pj_get_str(outline, "title") ?? "").trim().is_empty() ||
+            (pj_get_str(outline, "hook") ?? "").trim().is_empty() ||
+            (pj_get_str(outline, "cast") ?? "").trim().is_empty() ||
+            (pj_get_str(outline, "story") ?? "").trim().is_empty() ||
+            (pj_get_str(outline, "look") ?? "").trim().is_empty() ||
+            (pj_get_str(outline, "script") ?? "").trim().is_empty() {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn validate_draft_selection(
+    value: std.json.Value,
+    version_value: std.json.Value,
+) -> () fails { PlanningError } {
+    let .Some(selected) = pj_get(value, "selected") else {
+        fail .Conflict { message: "Select existing ideas only." }
+    }
+    if !selected.is_array() {
+        fail .Conflict { message: "Select existing ideas only." }
+    }
+    let ideas_count = if pj_get(version_value, "ideas") is .Some(ideas) {
+        ideas.len()
+    } else {
+        0
+    }
+    let seen: Vec<u64> = []
+    let i: u64 = 0
+    while i < selected.len() {
+        let idx = if pj_list_at(selected, i) is .Some(entry) {
+            entry.as_u64() ?? 999999999999
+        } else {
+            999999999999
+        }
+        if idx >= ideas_count || seen.contains(idx) {
+            fail .Conflict { message: "Select existing ideas only." }
+        }
+        seen.push(idx)
+        i += 1
+    }
+}
+
+/// Apply one draft/fork/checkpoint/discard/select change to a copy of the book.
+/// The caller owns revision increments and persistence.
+pub fn planning_apply_change(
+    book: std.json.Value,
+    change: std.json.Value,
+    at: str,
+    stamp: u64,
+) -> std.json.Value fails { PlanningError } {
+    let kind = pj_get_str(change, "kind") ?? ""
+    if kind != "draft" && kind != "fork" && kind != "checkpoint" &&
+        kind != "discard" && kind != "select" {
+        fail .Conflict { message: "Unknown planning change." }
+    }
+    let base = pj_get_str(change, "base") ?? ""
+    if base.is_empty() {
+        fail .Conflict { message: PLAN_CONFLICT }
+    }
+
+    // Fork into a canvas row: a replay with the same row id whose version descends from the
+    // same base changes nothing; any other id collision is a conflict.
+    let has_row = false
+    let row: std.json.Value = pj_null()
+    if kind == "fork" {
+        if pj_get(change, "row") is .Some(r) && !r.is_null() {
+            has_row = true
+            row = r
+        }
+    }
+    let row_id = ""
+    let row_x: std.json.Value = pj_null()
+    let row_y: std.json.Value = pj_null()
+    if has_row {
+        row_id = pj_get_str(row, "id") ?? ""
+        if row_id.is_empty() {
+            fail .Conflict { message: "A storyboard row needs an id." }
+        }
+        let xv = pj_get(row, "x") ?? pj_null()
+        let yv = pj_get(row, "y") ?? pj_null()
+        if !xv.is_number() || !yv.is_number() {
+            fail .Conflict { message: "A storyboard row needs x and y." }
+        }
+        row_x = xv
+        row_y = yv
+        let items = planning_effective_canvas_items(book)
+        if pj_list_find(items, "id", row_id) is .Some(existing) {
+            let existing_kind = pj_get_str(existing, "kind") ?? ""
+            if existing_kind == "row" {
+                let existing_version = pj_get_str(existing, "version") ?? ""
+                let versions = pj_get(book, "versions") ?? pj_empty_list()
+                if pj_list_find(versions, "id", existing_version) is .Some(ev) {
+                    let parent = pj_get_str(ev, "parent") ?? ""
+                    if parent == base {
+                        return book.clone()
+                    }
+                }
+            }
+            fail .Conflict { message: PLAN_CONFLICT }
+        }
+    }
+
+    let version = version_of(book, base)?
+    let version_id = pj_get_str(version, "id") ?? base
+    let .Some(version_value) = pj_get(version, "value") else {
+        fail .Conflict { message: PLAN_CONFLICT }
+    }
+    let version_kind = value_kind(version_value) ?? ""
+
+    if kind == "select" {
+        let expected = expected_id(change)?
+        let actual = current_id(book)
+        if actual != expected {
+            fail .Conflict { message: PLAN_CONFLICT }
+        }
+        let draft = find_draft(book, base)
+        let skip_copy = if draft is .Some(d) {
+            let draft_value = pj_get(d, "value") ?? pj_null()
+            (value_kind(draft_value) ?? "") != "ideas"
+        } else {
+            false
+        }
+        if !skip_copy {
+            return pj_set(book, "current", pj_str(version_id))
+        }
+    }
+
+    if kind == "fork" || kind == "select" {
+        if has_row && version_kind != "board" {
+            fail .Conflict { message: "Choose a storyboard version to fork into a row." }
+        }
+        let source = if kind == "fork" {
+            let .Some(v) = pj_get(change, "value") else {
+                fail .Conflict { message: "Missing planning value." }
+            }
+            v
+        } else {
+            version_value.clone()
+        }
+        planning_validate_plan_value(source, false)?
+        let source_kind = value_kind(source) ?? ""
+        if source_kind != version_kind {
+            fail .Conflict { message: "Choose the same kind of version." }
+        }
+        let revision = planning_book_revision(book)
+        let key = fresh_key(book, "$kind:$base:$revision:$source_kind")
+        let value = if source_kind == "board" {
+            let .Some(plan) = pj_get(source, "plan") else {
+                fail .Conflict { message: "A storyboard value needs a plan." }
+            }
+            pj_set(source, "plan", identify_shots(plan, key))
+        } else {
+            source
+        }
+        let origin = if kind == "fork" && has_row { "duplicate" } else { "copy" }
+        let copy = copy_version(version, key, origin, at, value)
+        let versions = pj_get(book, "versions") ?? pj_empty_list()
+        let next_versions = pj_list_append(versions, copy)
+        let out = pj_set(book, "versions", next_versions)
+        if kind == "fork" && has_row {
+            return add_row_to_canvas(out, row_id, row_x, row_y, key, stamp)?
+        }
+        if kind == "select" {
+            let selected_out = pj_set(out, "current", pj_str(key))
+            if version_kind == "board" {
+                return advance_canvas_rows(selected_out, version_id, key)
+            }
+            return selected_out
+        }
+        return out
+    }
+
+    // draft / checkpoint / discard share the draft-token guard.
+    let draft = find_draft(book, base)
+    let expected = expected_id(change)?
+    let actual_token: Option<str> = if draft is .Some(d) {
+        pj_get_str(d, "token")
+    } else {
+        .None
+    }
+    if actual_token != expected {
+        fail .Conflict { message: PLAN_CONFLICT }
+    }
+    let drafts = pj_get(book, "drafts") ?? pj_empty_list()
+    let remaining = pj_list_filter_not(drafts, "base", base)
+    if kind == "discard" {
+        return pj_set(book, "drafts", remaining)
+    }
+    if kind == "checkpoint" {
+        let .Some(d) = draft else {
+            return book.clone()
+        }
+        let .Some(draft_value) = pj_get(d, "value") else {
+            fail .Conflict { message: "Complete the draft before saving a version." }
+        }
+        if (value_kind(draft_value) ?? "") == "ideas" {
+            return book.clone()
+        }
+        if !checkpoint_complete(draft_value) {
+            fail .Conflict { message: "Complete the draft before saving a version." }
+        }
+        let token = pj_get_str(d, "token") ?? ""
+        let next = copy_version(version, token, "edit", at, draft_value)
+        let versions = pj_get(book, "versions") ?? pj_empty_list()
+        let out = pj_set(book, "versions", pj_list_append(versions, next))
+        out = pj_set(out, "drafts", remaining)
+        out = pj_set(out, "current", pj_str(token))
+        return advance_canvas_rows(out, version_id, token)
+    }
+
+    // draft
+    let .Some(value) = pj_get(change, "value") else {
+        fail .Conflict { message: "Missing planning value." }
+    }
+    planning_validate_plan_value(value, true)?
+    let value_kind_str = value_kind(value) ?? ""
+    if value_kind_str != version_kind {
+        fail .Conflict { message: "This draft belongs to another planning stage." }
+    }
+    if value_kind_str == "ideas" {
+        validate_draft_selection(value, version_value)?
+    }
+    let revision = planning_book_revision(book)
+    let token = fresh_key(book, "draft:$base:$revision")
+    let ready = if value_kind_str == "board" {
+        let .Some(plan) = pj_get(value, "plan") else {
+            fail .Conflict { message: "A storyboard value needs a plan." }
+        }
+        pj_set(value, "plan", identify_shots(plan, token))
+    } else {
+        value
+    }
+    let o = std.json.object()
+    o.push("base", pj_str(base))
+    o.push("token", pj_str(token))
+    o.push("value", ready)
+    let entry = if draft is .Some(old) { pj_merge_object(old, o.finish()) } else { o.finish() }
+    let next_drafts = pj_list_append(remaining, entry)
+    pj_set(book, "drafts", next_drafts)
+}

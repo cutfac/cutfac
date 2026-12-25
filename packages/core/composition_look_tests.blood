@@ -1,0 +1,650 @@
+namespace cutfac.core
+
+// Acceptance coverage for the optional composition look, transform, and 3D
+// contract documented in docs/composition-look.md (commit 680c47787e).
+// The first example ("Look and turntable") is accepted as exact public main
+// JSON, persisted, reopened, and rendered across its actual scene boundary.
+// A second, quarter-size export checks the full motion and publication path.
+
+priv fn clt_decode_rgb(input_abs: str, raw_abs: str) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input_abs.clone(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        raw_abs.clone(),
+    ]
+    let _ = run_tool("ffmpeg", args)?
+}
+
+priv fn clt_pixel(frames: Vec<u8>, w: u64, h: u64, frame: u64, x: u64, y: u64) -> (u8, u8, u8) {
+    let o = frame * w * h * 3 + (y * w + x) * 3
+    (frames[o], frames[o + 1], frames[o + 2])
+}
+
+priv fn clt_luma(r: u8, g: u8, b: u8) -> f64 {
+    r.to_f64() * 0.2126 + g.to_f64() * 0.7152 + b.to_f64() * 0.0722
+}
+
+priv fn clt_avg_luma(frames: Vec<u8>, w: u64, h: u64, frame: u64, x0: u64, y0: u64, x1: u64, y1: u64) -> f64 {
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let (r, g, b) = clt_pixel(frames, w, h, frame, x, y)
+            sum += clt_luma(r, g, b)
+            n += 1
+            x += 1
+        }
+        y += 1
+    }
+    if n == 0 { 0.0 } else { sum / n.to_f64() }
+}
+
+priv struct CltCardStats {
+    fill: u64 = 0
+    min_x: u64 = 100000
+    max_x: u64 = 0
+    min_y: u64 = 100000
+    max_y: u64 = 0
+    top_g: f64 = 0.0
+    top_n: u64 = 0
+    bot_g: f64 = 0.0
+    bot_n: u64 = 0
+}
+
+/// Scan the scene-1 card region for gradient fill pixels (orange -> pink) and
+/// collect bounds plus green-channel means above/below the center row.
+priv fn clt_scan_card(frames: Vec<u8>, w: u64, h: u64, frame: u64, center_y: u64) -> CltCardStats {
+    let s = CltCardStats {}
+    let y: u64 = 140
+    while y < 345 {
+        let x: u64 = 20
+        while x < 250 {
+            let (r, g, b) = clt_pixel(frames, w, h, frame, x, y)
+            let ri = r.to_i64()
+            let bi = b.to_i64()
+            // Fill is saturated orange/pink; the near-white border is excluded.
+            if ri >= 150 && ri - bi >= 40 {
+                s.fill += 1
+                if x < s.min_x { s.min_x = x }
+                if x > s.max_x { s.max_x = x }
+                if y < s.min_y { s.min_y = y }
+                if y > s.max_y { s.max_y = y }
+                if y < center_y {
+                    s.top_g = s.top_g + g.to_f64()
+                    s.top_n += 1
+                } else {
+                    s.bot_g = s.bot_g + g.to_f64()
+                    s.bot_n += 1
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    s
+}
+
+priv fn clt_count_light(frames: Vec<u8>, w: u64, h: u64, frame: u64, x0: u64, y0: u64, x1: u64, y1: u64) -> u64 {
+    let n: u64 = 0
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let (r, g, b) = clt_pixel(frames, w, h, frame, x, y)
+            let ri = r.to_i64()
+            let gi = g.to_i64()
+            let bi = b.to_i64()
+            if ri >= 190 && gi >= 180 && bi >= 160 && ri - bi <= 60 {
+                n += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    n
+}
+
+priv fn clt_count_red(frames: Vec<u8>, w: u64, h: u64, frame: u64, x0: u64, y0: u64, x1: u64, y1: u64) -> u64 {
+    let n: u64 = 0
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let (r, g, b) = clt_pixel(frames, w, h, frame, x, y)
+            let ri = r.to_i64()
+            let gi = g.to_i64()
+            let bi = b.to_i64()
+            if ri >= 100 && ri >= gi + 35 && ri >= bi + 35 {
+                n += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    n
+}
+
+priv fn clt_diff_pixels(frames: Vec<u8>, w: u64, h: u64, fa: u64, fb: u64, x0: u64, y0: u64, x1: u64, y1: u64) -> u64 {
+    let n: u64 = 0
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let (ar, ag, ab) = clt_pixel(frames, w, h, fa, x, y)
+            let (br, bg, bb) = clt_pixel(frames, w, h, fb, x, y)
+            let mut_dr = ar.to_i64() - br.to_i64()
+            if mut_dr < 0 { mut_dr = -mut_dr }
+            let mut_dg = ag.to_i64() - bg.to_i64()
+            if mut_dg < 0 { mut_dg = -mut_dg }
+            let mut_db = ab.to_i64() - bb.to_i64()
+            if mut_db < 0 { mut_db = -mut_db }
+            if mut_dr + mut_dg + mut_db > 30 {
+                n += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    n
+}
+
+priv fn clt_same_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn clt_color_near(frames: Vec<u8>, w: u64, h: u64, frame: u64, x: u64, y: u64, r: i64, g: i64, b: i64, tol: i64) -> bool {
+    let (pr, pg, pb) = clt_pixel(frames, w, h, frame, x, y)
+    let dr = pr.to_i64() - r
+    let dg = pg.to_i64() - g
+    let db = pb.to_i64() - b
+    dr >= -tol && dr <= tol && dg >= -tol && dg <= tol && db >= -tol && db <= tol
+}
+
+test "composition look example persists exact main film through compose_json and reopen" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-look-exact-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Look Exact", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Look Film", "", "Hook", "")?
+
+        // docs/composition-look.md first example, committed at 680c47787e.
+        let film = r##"{
+          "version": 1,
+          "output": "[9x16] Look and turntable.mp4",
+          "width": 1080,
+          "height": 1920,
+          "fps": { "num": 30, "den": 1 },
+          "scenes": [
+            {
+              "id": "look",
+              "frames": 60,
+              "background": "#101f3b",
+              "grade": {
+                "exposure": 0.35,
+                "contrast": 1.15,
+                "saturation": 1.2,
+                "temperature": 0.15,
+                "tint": -0.1,
+                "vignette": 0.45
+              },
+              "blur": { "radius": 6 },
+              "layers": [
+                {
+                  "kind": "box",
+                  "id": "card",
+                  "x": 540,
+                  "y": 960,
+                  "width": 760,
+                  "height": 440,
+                  "color": "#ffb000",
+                  "radius": 48,
+                  "gradient": { "to": "#ff4d6d", "angle": 90 },
+                  "border": { "color": "#fff8e7", "width": 12 },
+                  "shadow": { "color": "#000000", "blur": 36, "offsetY": 24, "opacity": 0.5 },
+                  "rotation": -12,
+                  "toRotation": 12,
+                  "scaleX": 0.8,
+                  "toScaleX": 1,
+                  "anchorX": 0.5,
+                  "anchorY": 0.5,
+                  "easing": "spring"
+                },
+                {
+                  "kind": "text",
+                  "id": "label",
+                  "x": 540,
+                  "y": 960,
+                  "text": "Look\nand motion",
+                  "size": 92,
+                  "color": "#ffffff",
+                  "scaleY": 0.8,
+                  "toScaleY": 1,
+                  "easing": "spring"
+                }
+              ]
+            },
+            {
+              "id": "turntable",
+              "frames": 90,
+              "background": "#18314b",
+              "layers": [
+                {
+                  "kind": "scene3d",
+                  "id": "stage",
+                  "x": 540,
+                  "y": 960,
+                  "width": 1080,
+                  "height": 1080,
+                  "background": "transparent",
+                  "environment": "studio",
+                  "toneMappingExposure": 1.2,
+                  "camera": {
+                    "fov": 40,
+                    "position": [0, 2.2, 5],
+                    "target": [0, 0.5, 0],
+                    "orbit": { "target": [0, 0.5, 0], "radius": 5, "azimuthDeg": 0, "elevationDeg": 15 },
+                    "toOrbit": { "target": [0, 0.5, 0], "radius": 5, "azimuthDeg": 120, "elevationDeg": 15 }
+                  },
+                  "lights": [
+                    { "kind": "ambient", "intensity": 0.8 },
+                    { "kind": "directional", "position": [3, 4, 5], "intensity": 2 }
+                  ],
+                  "objects": [
+                    {
+                      "kind": "primitive",
+                      "id": "ring",
+                      "shape": "torus",
+                      "size": [1.6, 0.5, 1.6],
+                      "position": [0, 0.6, 0],
+                      "rotation": [0.25, 0, 0],
+                      "toRotation": [0.25, 3.14, 0],
+                      "material": { "color": "#f23012", "metalness": 0.4, "roughness": 0.3 }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }"##
+
+        let created = compose_json(ws, id, "{\"film\":${film}}")?
+        let created_v = std.json.Value.parse(created)?
+        let .Some(comp_v) = created_v.get_view("composition") else {
+            assert false
+            return
+        }
+        let .Some(film_out) = comp_v.get_view("film") else {
+            assert false
+            return
+        }
+        let film_in = std.json.Value.parse(film)?
+        assert std.json.Value.encode(film_out.to_owned()) == std.json.Value.encode(film_in)
+
+        // Reopen from disk and read the canonical composition back.
+        let ws2 = open_workspace(root)?
+        let read = compose_json(ws2, id, "{}")?
+        let read_v = std.json.Value.parse(read)?
+        let .Some(comp2) = read_v.get_view("composition") else {
+            assert false
+            return
+        }
+        let .Some(film2) = comp2.get_view("film") else {
+            assert false
+            return
+        }
+        assert std.json.Value.encode(film2.to_owned()) == std.json.Value.encode(film_in)
+        let created_c = std.json.Cursor.new(created)
+        let rc = std.json.Cursor.new(read)
+        let rev = created_c.field("composition")?.field("revision")?.as_str()?
+        assert rc.field("composition")?.field("revision")?.as_str()? == rev
+        assert rev == std.json.Cursor.new(created).field("updated")?.field("revision")?.as_str()?
+
+        // Look and 3D fields survive the public JSON boundary intact.
+        let fc = rc.field("composition")?.field("film")?
+        assert fc.field("output")?.as_str()? == "[9x16] Look and turntable.mp4"
+        assert fc.field("width")?.as_u64()? == 1080
+        assert fc.field("height")?.as_u64()? == 1920
+        let look = fc.field("scenes")?.index(0)?
+        assert look.field("id")?.as_str()? == "look"
+        assert look.field("frames")?.as_u64()? == 60
+        let grade = look.field("grade")?
+        assert grade.field("exposure")?.as_f64()? == 0.35
+        assert grade.field("contrast")?.as_f64()? == 1.15
+        assert grade.field("saturation")?.as_f64()? == 1.2
+        assert grade.field("temperature")?.as_f64()? == 0.15
+        assert grade.field("tint")?.as_f64()? < 0.0
+        assert grade.field("vignette")?.as_f64()? == 0.45
+        assert look.field("blur")?.field("radius")?.as_f64()? == 6.0
+        let card = look.field("layers")?.index(0)?
+        assert card.field("kind")?.as_str()? == "box"
+        assert card.field("radius")?.as_f64()? == 48.0
+        assert card.field("gradient")?.field("to")?.as_str()? == "#ff4d6d"
+        assert card.field("gradient")?.field("angle")?.as_f64()? == 90.0
+        assert card.field("border")?.field("width")?.as_f64()? == 12.0
+        assert card.field("shadow")?.field("blur")?.as_f64()? == 36.0
+        assert card.field("shadow")?.field("offsetY")?.as_f64()? == 24.0
+        assert card.field("easing")?.as_str()? == "spring"
+        assert card.field("toRotation")?.as_f64()? == 12.0
+        assert card.field("toScaleX")?.as_f64()? == 1.0
+        let label = look.field("layers")?.index(1)?
+        assert label.field("kind")?.as_str()? == "text"
+        assert label.field("text")?.as_str()? == "Look\nand motion"
+        assert label.field("easing")?.as_str()? == "spring"
+        let turntable = fc.field("scenes")?.index(1)?
+        assert turntable.field("id")?.as_str()? == "turntable"
+        assert turntable.field("frames")?.as_u64()? == 90
+        let stage = turntable.field("layers")?.index(0)?
+        assert stage.field("kind")?.as_str()? == "scene3d"
+        assert stage.field("environment")?.as_str()? == "studio"
+        assert stage.field("toneMappingExposure")?.as_f64()? == 1.2
+        let cam = stage.field("camera")?
+        assert cam.field("fov")?.as_f64()? == 40.0
+        assert cam.field("orbit")?.field("elevationDeg")?.as_f64()? == 15.0
+        assert cam.field("toOrbit")?.field("azimuthDeg")?.as_f64()? == 120.0
+        let ring = stage.field("objects")?.index(0)?
+        assert ring.field("shape")?.as_str()? == "torus"
+        assert ring.field("toRotation")?.index(1)?.as_f64()? == 3.14
+        assert ring.field("material")?.field("color")?.as_str()? == "#f23012"
+        assert ring.field("material")?.field("metalness")?.as_f64()? == 0.4
+
+        // Exercise the unmodified example at 1080x1920, including the original
+        // output name and the exact 59 -> 60 cut. Decode only two frames.
+        let range = render_json(ws2, id, "{\"composition\":\"$rev\",\"range\":{\"from\":59,\"until\":61},\"focus\":59}")?
+        let out = std.json.Cursor.new(range).field("path")?.as_str()?
+        let raw = std.path.join(std.test.TempDir.path(t), "look-full-size.rgb")
+        clt_decode_rgb(out, raw)?
+        let pixels = std.sys.Fs.read(raw)?
+        assert pixels.len() == 1080 * 1920 * 3 * 2
+        assert clt_count_light(pixels, 1080, 1920, 0, 300, 830, 780, 1090) > 500
+        assert clt_count_red(pixels, 1080, 1920, 0, 160, 710, 920, 1210) > 150_000
+        assert clt_color_near(pixels, 1080, 1920, 1, 540, 1880, 24, 49, 75, 10)
+        assert clt_count_red(pixels, 1080, 1920, 1, 0, 420, 1080, 1500) > 5_000
+    }
+}
+
+test "composition look example renders both scaled scenes with movement and boundary" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-look-render-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Look Render", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Look Render Film", "", "Hook", "")?
+
+        // Same example scaled to 270x480 with proportional geometry and frame
+        // counts; every look/transform/orbit/material field is retained.
+        let film = r##"{
+          "version": 1,
+          "output": "look-render.mp4",
+          "width": 270,
+          "height": 480,
+          "fps": { "num": 30, "den": 1 },
+          "scenes": [
+            {
+              "id": "look",
+              "frames": 12,
+              "background": "#101f3b",
+              "grade": {
+                "exposure": 0.35,
+                "contrast": 1.15,
+                "saturation": 1.2,
+                "temperature": 0.15,
+                "tint": -0.1,
+                "vignette": 0.45
+              },
+              "blur": { "radius": 1.5 },
+              "layers": [
+                {
+                  "kind": "box",
+                  "id": "card",
+                  "x": 135,
+                  "y": 240,
+                  "width": 190,
+                  "height": 110,
+                  "color": "#ffb000",
+                  "radius": 12,
+                  "gradient": { "to": "#ff4d6d", "angle": 90 },
+                  "border": { "color": "#fff8e7", "width": 3 },
+                  "shadow": { "color": "#000000", "blur": 9, "offsetY": 6, "opacity": 0.5 },
+                  "rotation": -12,
+                  "toRotation": 12,
+                  "scaleX": 0.8,
+                  "toScaleX": 1,
+                  "anchorX": 0.5,
+                  "anchorY": 0.5,
+                  "easing": "spring"
+                },
+                {
+                  "kind": "text",
+                  "id": "label",
+                  "x": 135,
+                  "y": 240,
+                  "text": "Look\nand motion",
+                  "size": 23,
+                  "color": "#ffffff",
+                  "scaleY": 0.8,
+                  "toScaleY": 1,
+                  "easing": "spring"
+                }
+              ]
+            },
+            {
+              "id": "turntable",
+              "frames": 18,
+              "background": "#18314b",
+              "layers": [
+                {
+                  "kind": "scene3d",
+                  "id": "stage",
+                  "x": 135,
+                  "y": 240,
+                  "width": 270,
+                  "height": 270,
+                  "background": "transparent",
+                  "environment": "studio",
+                  "toneMappingExposure": 1.2,
+                  "camera": {
+                    "fov": 40,
+                    "position": [0, 2.2, 5],
+                    "target": [0, 0.5, 0],
+                    "orbit": { "target": [0, 0.5, 0], "radius": 5, "azimuthDeg": 0, "elevationDeg": 15 },
+                    "toOrbit": { "target": [0, 0.5, 0], "radius": 5, "azimuthDeg": 120, "elevationDeg": 15 }
+                  },
+                  "lights": [
+                    { "kind": "ambient", "intensity": 0.8 },
+                    { "kind": "directional", "position": [3, 4, 5], "intensity": 2 }
+                  ],
+                  "objects": [
+                    {
+                      "kind": "primitive",
+                      "id": "ring",
+                      "shape": "torus",
+                      "size": [1.6, 0.5, 1.6],
+                      "position": [0, 0.6, 0],
+                      "rotation": [0.25, 0, 0],
+                      "toRotation": [0.25, 3.14, 0],
+                      "material": { "color": "#f23012", "metalness": 0.4, "roughness": 0.3 }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }"##
+
+        let _ = compose_json(ws, id, "{\"film\":${film}}")?
+        let ws2 = open_workspace(root)?
+        let read = compose_json(ws2, id, "{}")?
+        let rc = std.json.Cursor.new(read)
+        let rev = rc.field("composition")?.field("revision")?.as_str()?
+
+        // GPU-feature full exports require explicit publish: true.
+        let no_publish = try {
+            let _ = render_json(ws2, id, "{\"composition\":\"$rev\"}")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            _ => { assert false; false }
+        }
+        assert no_publish
+        assert !(ws2.exists("items/$id/look-render.mp4")?)
+
+        let resp = render_json(ws2, id, "{\"composition\":\"$rev\",\"publish\":true}")?
+        let response = std.json.Cursor.new(resp)
+        let out_path = response.field("path")?.as_str()?
+        let out_file = response.field("file")?.as_str()?
+        assert out_file == "look-render.mp4"
+        assert out_path.ends_with("look-render.mp4")
+        assert response.field("revision")?.as_str()? == rev
+        assert ws2.exists("items/$id/look-render.mp4")?
+        let published_read = compose_json(ws2, id, "{}")?
+        assert std.json.Cursor.new(published_read).field("composition")?.field("published")?.as_bool()?
+
+        // Finite timeline: exactly 30 video frames and 48 kHz stereo AAC over 1.0 s.
+        let probe = probe_media(out_path)?
+        assert probe.width == 270 && probe.height == 480
+        assert probe.video_codec == "h264"
+        assert probe.pix_fmt == "yuv420p"
+        assert probe.video_time_base == "1/30"
+        assert probe.frame_count == 30
+        assert probe.fps_num == 30 && probe.fps_den == 1
+        assert probe.fps >= 29.5 && probe.fps <= 30.5
+        assert probe.duration_seconds >= 0.9 && probe.duration_seconds <= 1.1
+        assert probe.video_duration_seconds >= 0.9 && probe.video_duration_seconds <= 1.1
+        assert probe.video_start_time >= -0.002 && probe.video_start_time <= 0.002
+        assert probe.has_audio
+        assert probe.audio_codec == "aac"
+        assert probe.audio_channels == 2
+        assert probe.audio_sample_rate == 48000
+        assert probe.audio_time_base == "1/48000"
+        assert probe.audio_duration_seconds >= 0.9 && probe.audio_duration_seconds <= 1.1
+        assert probe.audio_start_time >= -0.02 && probe.audio_start_time <= 0.02
+        assert probe.size_bytes > 1000
+
+        let analysis = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+        let raw_path = std.path.join(analysis, "look.rgb")
+        clt_decode_rgb(out_path, raw_path)?
+        let frames = std.sys.Fs.read(raw_path)?
+        assert frames.len() == 270 * 480 * 3 * 30
+
+        // Scene 1: spring card grows, overshoots, and rotates; gradient, border,
+        // text, shadow, grade, blur, and vignette stay visible.
+        let f0 = clt_scan_card(frames, 270, 480, 0, 240)
+        let f4 = clt_scan_card(frames, 270, 480, 4, 240)
+        let f11 = clt_scan_card(frames, 270, 480, 11, 240)
+        assert f0.fill > 8000
+        assert f4.fill > 8000
+        assert f11.fill > 8000
+        assert f11.top_n > 1000 && f11.bot_n > 1000
+        let w0 = f0.max_x - f0.min_x
+        let w11 = f11.max_x - f11.min_x
+        let h11 = f11.max_y - f11.min_y
+        let w4 = f4.max_x - f4.min_x
+        let h4 = f4.max_y - f4.min_y
+        // Projecting the rounded inner edge (184x104, r=9) gives widths
+        // 162.4, 203.0, 198.3 at these samples, not a >6px peak gain.
+        // Allow the blurred border/codec to shift each threshold by a few
+        // pixels, but require an actual overshoot along both axes.
+        assert w0 >= 158 && w0 <= 168
+        assert w11 >= 194 && w11 <= 203
+        assert h11 >= 132 && h11 <= 142
+        assert w4 >= 199 && w4 <= 208 && w4 >= w11 + 2
+        assert h4 >= 138 && h4 <= 148 && h4 >= h11 + 3
+        let top_g = f11.top_g / f11.top_n.to_f64()
+        let bot_g = f11.bot_g / f11.bot_n.to_f64()
+        assert top_g > bot_g + 20.0
+        let text_px = clt_count_light(frames, 270, 480, 11, 85, 205, 185, 275)
+        assert text_px > 30
+        let border_px = clt_count_light(frames, 270, 480, 11, 25, 160, 60, 320)
+        assert border_px > 40
+
+        let upper_bg = clt_avg_luma(frames, 270, 480, 11, 112, 160, 158, 172)
+        let lower_bg = clt_avg_luma(frames, 270, 480, 11, 112, 308, 158, 320)
+        assert lower_bg + 1.0 < upper_bg
+        // Vignette is a radial falloff, not a specified ratio of two encoded
+        // sRGB pixels. Check opposite corners against a clean inner patch;
+        // average blocks to avoid comparing single H.264 quantization errors.
+        let inner_bg = clt_avg_luma(frames, 270, 480, 11, 117, 126, 153, 146)
+        let top_left = clt_avg_luma(frames, 270, 480, 11, 0, 0, 16, 16)
+        let bottom_right = clt_avg_luma(frames, 270, 480, 11, 254, 464, 270, 480)
+        assert top_left + 1.0 < inner_bg && bottom_right + 1.0 < inner_bg
+
+        // Scene boundary at global frame 12: scene-1 background switches to
+        // the ungraded scene-2 background, and the turntable draws over it.
+        let (b11r, b11g, b11b) = clt_pixel(frames, 270, 480, 11, 135, 470)
+        let bg11 = clt_luma(b11r, b11g, b11b)
+        let (b12r, b12g, b12b) = clt_pixel(frames, 270, 480, 12, 135, 470)
+        let bg12 = clt_luma(b12r, b12g, b12b)
+        assert bg11 + 10.0 < bg12
+        assert clt_color_near(frames, 270, 480, 12, 135, 470, 24, 49, 75, 16)
+        assert clt_color_near(frames, 270, 480, 29, 135, 470, 24, 49, 75, 16)
+        assert clt_color_near(frames, 270, 480, 12, 10, 115, 24, 49, 75, 16)
+
+        // Scene 2: torus renders lit material and moves through the orbit.
+        let red_start = clt_count_red(frames, 270, 480, 12, 0, 105, 270, 375)
+        let red_end = clt_count_red(frames, 270, 480, 29, 0, 105, 270, 375)
+        assert red_start > 300
+        assert red_end > 300
+        let orbit_a = clt_diff_pixels(frames, 270, 480, 12, 20, 0, 105, 270, 375)
+        let orbit_b = clt_diff_pixels(frames, 270, 480, 20, 29, 0, 105, 270, 375)
+        let orbit_span = clt_diff_pixels(frames, 270, 480, 12, 29, 0, 105, 270, 375)
+        assert orbit_a > 200
+        assert orbit_b > 200
+        assert orbit_span > 400
+
+        // Half-open scene-boundary range: frames [10, 14) keep 10,11 in scene 1
+        // and switch to scene 2 at frame 12 without replacing the full export.
+        let master_before = ws2.read_bytes("items/$id/look-render.mp4")?
+        let range_resp = render_json(ws2, id, "{\"composition\":\"$rev\",\"range\":{\"from\":10,\"until\":14},\"focus\":10}")?
+        let range_c = std.json.Cursor.new(range_resp)
+        let range_path = range_c.field("path")?.as_str()?
+        assert range_c.field("revision")?.as_str()? == rev
+        assert range_c.field("file")?.as_str()? != "look-render.mp4"
+        let range_probe = probe_media(range_path)?
+        assert range_probe.frame_count == 4
+        assert range_probe.width == 270 && range_probe.height == 480
+        assert range_probe.duration_seconds > 0.05 && range_probe.duration_seconds < 0.3
+        assert range_probe.video_duration_seconds > 0.1 && range_probe.video_duration_seconds < 0.16
+        assert range_probe.has_audio
+        assert range_probe.audio_codec == "aac"
+        assert range_probe.audio_channels == 2
+        assert range_probe.audio_sample_rate == 48000
+        assert range_probe.audio_time_base == "1/48000"
+        assert range_probe.audio_duration_seconds > 0.08 && range_probe.audio_duration_seconds < 0.2
+        assert range_probe.audio_start_time >= -0.02 && range_probe.audio_start_time <= 0.02
+        let range_raw = std.path.join(analysis, "range.rgb")
+        clt_decode_rgb(range_path, range_raw)?
+        let rf = std.sys.Fs.read(range_raw)?
+        assert rf.len() == 270 * 480 * 3 * 4
+        assert clt_scan_card(rf, 270, 480, 0, 240).fill > 8000
+        assert clt_scan_card(rf, 270, 480, 1, 240).fill > 8000
+        assert clt_count_red(rf, 270, 480, 2, 0, 105, 270, 375) > 300
+        assert clt_count_red(rf, 270, 480, 3, 0, 105, 270, 375) > 300
+        assert clt_color_near(rf, 270, 480, 2, 135, 470, 24, 49, 75, 16)
+        assert clt_color_near(rf, 270, 480, 3, 135, 470, 24, 49, 75, 16)
+        assert clt_same_bytes(ws2.read_bytes("items/$id/look-render.mp4")?, master_before)
+    }
+}

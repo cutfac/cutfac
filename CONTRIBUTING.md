@@ -2,6 +2,9 @@
 
 Thanks for helping. Bug reports, fixes, and ideas are all welcome.
 
+This checkout is a Blood `0.0.22` port in progress, not yet at parity with earlier releases. The
+commands below match the current workspace.
+
 ## Before you start
 
 - For a bug, open an issue with what you did, what you expected, and what happened. Include your
@@ -16,42 +19,77 @@ Thanks for helping. Bug reports, fixes, and ideas are all welcome.
 
 ## Setup
 
-You need [Bun](https://bun.sh) 1.3+ and ffmpeg/ffprobe. `yt-dlp` and `whisper` are optional.
+You need [Blood](https://github.com/anomalyco/blood) `0.0.22` and `ffmpeg`/`ffprobe` on `PATH`.
+For the macOS build, you need macOS 15 or later on Apple Silicon with Xcode Command Line Tools
+16.3 or later, even when you only build the CLI: `packages/cli/package.blood` links the native UI
+(`cutfac.ui`). See [README.md#quick-start](README.md#quick-start) for the canonical prerequisites,
+install, build, and run guide, and the [Blood v0.0.22 README](https://github.com/anomalyco/blood/blob/v0.0.22/README.md)
+for the upstream native UI requirements. [docs/architecture.md](docs/architecture.md) describes
+the workspace layout, and the workspace members are listed in [workspace.blood](workspace.blood).
+
+From the repository root, fetch the locked packages and build the native `cutfac` binary:
 
 ```sh
-bun install
-bun run build
-bun run serve -- --workspace <dir>   # API and board on :4317
-bun run dev:web                      # board with hot reload on :5173
+mkdir -p target
+blood pkg fetch
+blood build cutfac.main -o ./target/cutfac
 ```
 
-`bun run desktop:dev` runs the Mac app on live code. [docs/desktop.md](docs/desktop.md#running-it-from-source) has more.
+To try the CLI, use a fresh disposable workspace:
+
+```sh
+ws="$(mktemp -d)" &&
+  ./target/cutfac init "$ws" --no-connect &&
+  ./target/cutfac overview --workspace "$ws" &&
+  ./target/cutfac studio --workspace "$ws"
+```
+
+`studio` opens the native GPU desktop UI, `serve` runs the local HTTP API
+(`./target/cutfac serve --workspace "$ws" --port 4317`), and `mcp` runs the stdio MCP server
+(`./target/cutfac mcp --workspace "$ws"`). Use disposable copies of workspaces for experiments
+rather than a real one.
 
 ## Checks
 
-Run these before you open a pull request. CI runs the same ones.
+Run these from the repository root before you open a pull request:
 
 ```sh
-bun test
-bun run typecheck
-bun run lint
-bun run format:check
-bun run build
+blood pkg fetch
+blood check
+blood test
+blood lint packages/core packages/mcp packages/server packages/ui packages/cli
+if [ -d packages/desktop ]; then blood lint packages/desktop; fi
+blood build cutfac.main -o ./target/cutfac
 ```
 
-`bun run format` fixes formatting. Tests never call the real Claude Code or Codex CLIs, `yt-dlp`, or
-the network, so they run anywhere.
+The five-package `blood lint` command is the AGENTS.md baseline; the conditional line also lints
+`packages/desktop` when that package is present.
+
+Create `target/` first (`mkdir -p target`) if it is missing. Keep `ffmpeg` and `ffprobe` on
+`PATH`. To match CI's media checks, `ffmpeg` must include the `libx264`, `libx265`, and `aac`
+encoders and the `setts` bitstream filter. Those are CI's media prerequisites; individual
+commands may use only a subset.
+
+Keep tests isolated from the real Claude Code, Codex, or other agent CLIs, `yt-dlp`, and the
+network so they stay deterministic and can run anywhere.
 
 ## Code
 
 [AGENTS.md](AGENTS.md) has the conventions, and it is also what your coding agent should read.
 The main ones:
 
-- Bun only, strict TypeScript, oxlint and oxfmt.
-- All filesystem access goes through `Workspace` in `src/core/workspace.ts`.
-- `src/core` stays free of HTTP and MCP code and of anything specific to one product or niche.
-- Workspace files are the source of truth; there is no database.
-- Parsing, status mapping, verification, and persistence changes come with a focused `bun:test`.
+- Blood `0.0.22` only; the workspace is defined in [workspace.blood](workspace.blood).
+- All workspace filesystem access goes through `cutfac.core.Workspace` in
+  `packages/core/workspace.blood`, using its `resolve` root-escape guard.
+- `packages/core` (`cutfac.core`) stays free of HTTP, MCP, and UI concerns and of anything
+  specific to one product or niche.
+- Workspace files are the source of truth; do not add a database without a demonstrated need.
+- File and folder names derived from ids or titles use `cutfac.core.slugify` or
+  `cutfac.core.file_key`, so Korean and other UTF-8 names stay within filesystem limits.
+- Use Blood's `needs`, `fails`, and `provide` for effects and deterministic tests
+  (`std.sys.MemFs`, `std.sys.Clock.Fixed`, and property-based tests with `std.Tape`).
+- Parsing, status mapping, verification, persistence, and composition or media changes come with
+  a focused Blood test.
 - A new dependency needs a reason, and a quick check of its license, maintenance, and adoption.
 
 Writing your change with an agent is fine. You are still the one who answers for it, so read the
@@ -59,8 +97,9 @@ diff and run the checks before you send it, and say in the pull request whether 
 one. Pull requests that look generated and unread, or that the author can't explain, are closed
 without a detailed review.
 
-`AGENTS.md`, `CLAUDE.md` and `skills/` are instructions agents follow, and `SKILL.md` ships to
-every user's agent. Change them only when the issue calls for it, and expect a close review.
+`AGENTS.md`, `CLAUDE.md`, and `skills/` are instructions agents follow, and
+[skills/cutfac/SKILL.md](skills/cutfac/SKILL.md) is intended for distribution to users' agents.
+Change them only when the issue calls for it, and expect a close review.
 
 ## Commits and pull requests
 
@@ -68,6 +107,8 @@ every user's agent. Change them only when the issue calls for it, and expect a c
   `feat(core): …`) and keep each commit to one change.
 - Keep pull requests small. Say what changes and why, and add a screenshot for changes to the
   board.
+- This repository is public: keep business information out of tracked files, commit messages, and
+  pull request text.
 
 ## License
 

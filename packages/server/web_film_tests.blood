@@ -1,0 +1,68 @@
+namespace cutfac.server
+
+// Film boundary flow at web_route + persisted composition.json: first storyboard cut with a
+// Korean caption -> film create from the plan revision -> split -> stale split refusal.
+
+test "web film create from first cut persists caption frames and split refuses stale revision" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = wt_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Film Clip", "", "", "")?
+        assert id == "film-clip"
+        let caption = "매일 아침 3초 루틴"
+        let plan_path = "/item?id=film-clip&lang=ko&tab=plan"
+        let .Some(plan) = wt_get(ws, plan_path) else { assert false; return }
+        assert plan.status == 200
+        let rev0 = wt_hidden_after(plan.body, "name=\"op\" value=\"first\"", "revision")
+        assert !rev0.is_empty()
+        assert !ws.exists("items/$id/planning.json")?
+        let first = "action=plan&id=film-clip&lang=ko&tab=plan&op=first&revision=$rev0&title=${wt_enc("아침 루틴")}&seconds=4&visual=${wt_enc("아침 햇살 아래 부엌")}&line=${wt_enc(caption)}&purpose=&why="
+        let .Some(first_reply) = wt_post(ws, first) else { assert false; return }
+        assert first_reply.status == 303
+        let first_loc = wt_header(first_reply, "Location")
+        assert first_loc.contains("id=film-clip") && first_loc.contains("tab=plan") && first_loc.contains("lang=ko")
+        let planning_raw = ws.read_text("items/$id/planning.json")?
+        assert planning_raw.contains(caption)
+        let .Some(plan2) = wt_get(ws, plan_path) else { assert false; return }
+        assert plan2.status == 200
+        assert plan2.body.contains(caption)
+        assert !plan2.body.contains("name=\"op\" value=\"first\"")
+        let plan_rev = wt_hidden_after(plan2.body, "name=\"op\" value=\"note\"", "revision")
+        assert !plan_rev.is_empty() && plan_rev != rev0
+        // Film tab before creation offers the real create form carrying the live plan revision.
+        let film_path = "/item?id=film-clip&lang=ko&tab=film"
+        let .Some(film) = wt_get(ws, film_path) else { assert false; return }
+        assert film.status == 200
+        let create_rev = wt_hidden_after(film.body, "name=\"op\" value=\"create\"", "revision")
+        assert create_rev == plan_rev
+        assert cutfac.core.load_composition(ws, id).is_none()
+        let create = "action=compose&id=film-clip&lang=ko&tab=film&op=create&revision=$create_rev"
+        let .Some(created) = wt_post(ws, create) else { assert false; return }
+        assert created.status == 303
+        assert wt_header(created, "Location").contains("tab=film")
+        let .Some(comp) = cutfac.core.load_composition(ws, id) else { assert false; return }
+        assert comp.scenes.len() == 1
+        assert comp.scenes[0].frames == 120
+        assert comp.scenes[0].captions.len() == 1
+        assert comp.scenes[0].captions[0].text == caption
+        // Split at frame 30 through the rendered film form's current revision.
+        let .Some(film2) = wt_get(ws, film_path) else { assert false; return }
+        assert film2.status == 200
+        let split_rev = wt_hidden_after(film2.body, "name=\"op\" value=\"split\"", "revision")
+        assert !split_rev.is_empty()
+        let split = "action=compose&id=film-clip&lang=ko&tab=film&op=split&revision=$split_rev&at=30"
+        let .Some(split_reply) = wt_post(ws, split) else { assert false; return }
+        assert split_reply.status == 303
+        assert wt_header(split_reply, "Location").contains("tab=film")
+        let .Some(split_comp) = cutfac.core.load_composition(ws, id) else { assert false; return }
+        assert split_comp.scenes.len() == 2
+        assert split_comp.scenes[0].frames == 30 && split_comp.scenes[1].frames == 90
+        assert split_comp.scenes[0].captions.len() == 1 && split_comp.scenes[0].captions[0].text == caption
+        // Replaying the old split form is a stale conflict and leaves composition.json untouched.
+        let saved = ws.read_text("items/$id/composition.json")?
+        let .Some(stale) = wt_post(ws, split) else { assert false; return }
+        assert stale.status == 409
+        assert ws.read_text("items/$id/composition.json")? == saved
+        let .Some(after_stale) = cutfac.core.load_composition(ws, id) else { assert false; return }
+        assert after_stale.scenes.len() == 2
+    }
+}

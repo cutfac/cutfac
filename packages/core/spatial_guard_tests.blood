@@ -1,0 +1,200 @@
+namespace cutfac.core
+
+// Independent boundary tests for glTF-specific security/resource guards in
+// `prepare_spatial_panel`. Normal images, animated GLB clips, unknown clips,
+// external buffers and malformed or oversized accessors are covered elsewhere.
+
+priv const SG_ITEM: str = "clip-1"
+priv const SG_LAYER: str = r##"{"kind":"scene3d","id":"stage","x":0,"y":0,"width":64,"height":64,"background":"transparent","environment":"none","camera":{"fov":45,"position":[0,0,3],"target":[0,0,0]},"objects":[{"kind":"glb","id":"toy","src":"references/minimal.gltf"}]}"##
+priv const SG_MODEL_PATH: str = "items/clip-1/references/minimal.gltf"
+priv const SG_ASSET: str = r##""asset":{"version":"2.0"}"##
+priv const SG_IMAGE_URI: str = r##"{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}"##
+priv const SG_IMAGE_VIEW: str = r##"{"bufferView":4,"mimeType":"image/png"}"##
+priv const SG_MODEL: str = r##"{
+  "asset":{"version":"2.0"},
+  "scene":0,
+  "scenes":[{"nodes":[0]}],
+  "nodes":[{"mesh":0}],
+  "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0,"mode":4}]}],
+  "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}}],
+  "textures":[{"source":0},{"source":1}],
+  "buffers":[{"byteLength":172,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAABAAIAAACJUE5HDQoaCgAAAA1JSERSAAAAAQAAAAEIBAAAALUcDAIAAAALSURBVHjaY2T4DwABBQEBJxjjZgAAAABJRU5ErkJggg=="}],
+  "bufferViews":[
+    {"buffer":0,"byteOffset":0,"byteLength":36},
+    {"buffer":0,"byteOffset":36,"byteLength":36},
+    {"buffer":0,"byteOffset":72,"byteLength":24},
+    {"buffer":0,"byteOffset":96,"byteLength":6},
+    {"buffer":0,"byteOffset":104,"byteLength":68}
+  ],
+  "accessors":[
+    {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+    {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+    {"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"},
+    {"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}
+  ],
+  "images":[
+    {"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
+    {"bufferView":4,"mimeType":"image/png"}
+  ]
+}"##
+
+priv fn sg_write(ws: Workspace, model: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.write_text(SG_MODEL_PATH, model)?
+    ()
+}
+
+priv fn sg_workspace(dir: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let root = std.path.join(dir, "studio")
+    let _ = init_workspace(root, "Spatial Guard Tests", "claude")?
+    let ws = open_workspace(root)?
+    sg_write(ws, SG_MODEL)?
+    ws
+}
+
+priv fn sg_render(ws: Workspace) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let panel = prepare_spatial_panel(ws, SG_ITEM, SG_LAYER)?
+    render_prepared_spatial_panel(panel, 0.0, 0.0)?
+}
+
+priv fn sg_reject_reason(ws: Workspace, reason: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _panel = prepare_spatial_panel(ws, SG_ITEM, SG_LAYER)?
+        false
+    } catch {
+        WorkspaceError.InvalidConfig { message } => reason.is_empty() || message.contains(reason)
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn sg_reject(ws: Workspace) -> bool needs { std.sys.Fs, std.sys.Process } {
+    sg_reject_reason(ws, "")
+}
+
+test "spatial gltf guards accept self-contained geometry and attribution metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-spatial-guard-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ws = sg_workspace(std.test.TempDir.path(tmp))?
+        let plain = sg_render(ws)?
+        // Unit right triangle projects to legs of ~26 px in the upper right.
+        assert spt_opaque(plain) > 280 && spt_opaque(plain) < 380
+        assert spt_px(plain, 64, 38, 26).3 >= 240
+        assert spt_px(plain, 64, 52, 12).3 == 0
+
+        let attributed = std.text.replace(
+            SG_MODEL,
+            SG_ASSET,
+            r##""asset":{"version":"2.0","generator":"Blender","copyright":"https://example.org/artist"},"extras":{"note":"https://example.org/readme"},"extensions":{"EXT_metadata":{"license":"https://example.org/license"}}"##,
+        )
+        sg_write(ws, attributed)?
+        assert spt_max_diff(plain, sg_render(ws)?) == 0
+    }
+}
+
+test "spatial gltf guards reject hidden references and malformed URIs" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-spatial-uri-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ws = sg_workspace(std.test.TempDir.path(tmp))?
+        assert spt_opaque(sg_render(ws)?) > 280
+
+        let escaped = std.text.replace(
+            SG_MODEL,
+            SG_ASSET,
+            r##""asset":{"version":"2.0"},"extras":{"nested":{"clips":[{"\u0075ri":"a.ogg"}]}}"##,
+        )
+        sg_write(ws, escaped)?
+        assert sg_reject(ws)
+
+        let href = std.text.replace(
+            SG_MODEL,
+            SG_ASSET,
+            r##""asset":{"version":"2.0"},"extras":{"ui":{"href":"textures/a.png"}}"##,
+        )
+        sg_write(ws, href)?
+        assert sg_reject(ws)
+
+        let remote = std.text.replace(
+            SG_MODEL,
+            SG_ASSET,
+            r##""asset":{"version":"2.0"},"extras":{"nested":{"origin":"https://example.org/model.gltf"}}"##,
+        )
+        sg_write(ws, remote)?
+        assert sg_reject(ws)
+
+        let control = std.text.replace(
+            SG_MODEL,
+            SG_IMAGE_URI,
+            r##"{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\n"}"##,
+        )
+        sg_write(ws, control)?
+        assert sg_reject(ws)
+
+        let array_uri = std.text.replace(
+            SG_MODEL,
+            SG_IMAGE_URI,
+            r##"{"uri":["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="]}"##,
+        )
+        sg_write(ws, array_uri)?
+        assert sg_reject(ws)
+    }
+}
+
+test "spatial gltf guards reject bad texture MIME, headers, views, and animation" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-spatial-image-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ws = sg_workspace(std.test.TempDir.path(tmp))?
+        assert spt_opaque(sg_render(ws)?) > 280
+
+        let mime = std.text.replace(
+            SG_MODEL,
+            SG_IMAGE_URI,
+            r##"{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=","mimeType":"image/jpeg"}"##,
+        )
+        sg_write(ws, mime)?
+        assert sg_reject(ws)
+
+        let overbudget = std.text.replace(
+            SG_MODEL,
+            SG_IMAGE_URI,
+            r##"{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAIAEAAAABCAQAAAAzgIPVAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}"##,
+        )
+        sg_write(ws, overbudget)?
+        assert sg_reject(ws)
+
+        let bad_view = std.text.replace(
+            SG_MODEL,
+            SG_IMAGE_VIEW,
+            r##"{"bufferView":7,"mimeType":"image/png"}"##,
+        )
+        sg_write(ws, bad_view)?
+        assert sg_reject(ws)
+
+        let animated = std.text.replace(
+            SG_MODEL,
+            SG_IMAGE_URI,
+            r##"{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAACGFjVEwAAAACAAAAAPONk3AAAAALSURBVHjaY2T4DwABBQEBJxjjZgAAAABJRU5ErkJggg=="}"##,
+        )
+        sg_write(ws, animated)?
+        assert sg_reject(ws)
+    }
+}
+
+test "spatial gltf rejects individual and combined image pixel budgets before decoding" {
+    // Only this negative-only case disables external decoding. The IHDRs have
+    // matching CRCs but tiny payloads; a decoder error is not a budget rejection.
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let ws = sg_workspace("/budget")?
+        let large = r##"{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAGAAAABgACAQAAADRhkO+AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}"##
+        let medium = r##"{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAEAAAABAACAQAAABYquycAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}"##
+        // 6144² exceeds 32 Mi pixels while both dimensions remain below 8192.
+        sg_write(ws, SG_MODEL.replace(SG_IMAGE_URI, large))?
+        assert sg_reject_reason(ws, "pixels exceed")
+        // Two 4096² headers plus the 1x1 bufferView exceed the limit by one.
+        sg_write(ws, SG_MODEL.replace(SG_IMAGE_URI, "$medium,$medium"))?
+        assert sg_reject_reason(ws, "pixels exceed")
+    }
+}

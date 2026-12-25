@@ -1,0 +1,254 @@
+namespace cutfac.core
+
+// Align by source time, not by global frame or by scene id. A split changes
+// both the scene id and its local clock; a speed edit changes the mapping.
+@derive(Copy, Eq)
+priv enum VeDoc { Base, Mine, Theirs }
+
+priv struct VeShot {
+    doc: VeDoc
+    raw: std.json.Value
+    id: str
+    clip: FselClip
+    at: u64
+    frames: u64
+}
+
+@derive(Copy)
+priv struct VePiece {
+    shot: u64
+    first: u64
+    last: u64
+    from: u64
+    until: u64
+    start: f64
+    end: f64
+    unit: u64 = 0
+}
+
+// Each list holds indices in document order. A cut that can't be expressed
+// on another version's frame grid makes the overlapping spans one coarse unit.
+priv struct VeUnit {
+    base: Vec<u64> = []
+    mine: Vec<u64> = []
+    theirs: Vec<u64> = []
+    key: str = ""
+    ambiguous: bool = false
+    coarse: bool = false
+}
+
+priv struct VeAlignment {
+    shots: Vec<VeShot> = []
+    pieces: Vec<VePiece> = []
+    units: Vec<VeUnit> = []
+}
+
+priv fn ve_collect(
+    mut shots: Vec<VeShot>, mut points: Vec<FchgBoundary>, film: std.json.Value, doc: VeDoc,
+) -> () fails { CompositionError } {
+    let at: u64 = 0
+    for raw in move vm_scenes(film) {
+        let id = tl_scene_id(raw)?
+        let frames = tl_scene_frames(raw)?
+        let span = tl_clip_span_full(raw)?
+        let clip = FselClip {
+            id: tl_dom_req_str(span, "id")?, from: tl_dom_req_f64(span, "from")?,
+            until: tl_dom_req_f64(span, "until")?,
+        }
+        fchg_add_boundary_point(mut points, clip.id, clip.from)
+        fchg_add_boundary_point(mut points, clip.id, clip.until)
+        shots.push(VeShot { doc, raw, id, clip, at, frames })
+        at += frames
+    }
+}
+
+priv fn ve_source_at(shot: VeShot, local: u64) -> f64 {
+    if local == shot.frames { return shot.clip.until }
+    shot.clip.from + local.to_f64() * (shot.clip.until - shot.clip.from) / shot.frames.to_f64()
+}
+
+priv fn ve_pieces(shots: Vec<VeShot>, points: Vec<FchgBoundary>) -> Vec<VePiece> {
+    let pieces: Vec<VePiece> = []
+    for i in 0..shots.len() {
+        let shot = shots[i]
+        let clip = shot.clip
+        let cuts: Vec<u64> = [0, shot.frames]
+        for point in fchg_boundary_points(points, clip.id) ?? [] {
+            let frame = (point - clip.from) * shot.frames.to_f64() / (clip.until - clip.from)
+            let cut = tl_round_u64(frame)
+            if cut > 0 && cut < shot.frames && std.f64.abs(frame - cut.to_f64()) < FSEL_EPS {
+                cuts.push(cut)
+            }
+        }
+        cuts.sort()
+        let first: u64 = 0
+        for last in cuts {
+            if last == first { continue }
+            pieces.push(VePiece {
+                shot: i, first, last, from: shot.at + first, until: shot.at + last,
+                start: ve_source_at(shot, first), end: ve_source_at(shot, last),
+            })
+            first = last
+        }
+    }
+    pieces
+}
+
+priv fn ve_same_span(left: VePiece, right: VePiece) -> bool {
+    std.f64.abs(left.start - right.start) < FSEL_EPS && std.f64.abs(left.end - right.end) < FSEL_EPS
+}
+
+priv fn ve_align(
+    base: std.json.Value, current: std.json.Value, variant: std.json.Value,
+) -> VeAlignment fails { CompositionError } {
+    let a = VeAlignment {}
+    let points: Vec<FchgBoundary> = []
+    ve_collect(mut a.shots, mut points, base, .Base)?
+    ve_collect(mut a.shots, mut points, current, .Mine)?
+    ve_collect(mut a.shots, mut points, variant, .Theirs)?
+    a.pieces = ve_pieces(a.shots, points)
+    let sorted = [i for i in 0..a.pieces.len()]
+    sorted.sort_by(|i: u64, j: u64| -> std.Ordering {
+        let p = a.pieces[i]
+        let q = a.pieces[j]
+        let cmp = std.text.cmp(a.shots[p.shot].clip.id, a.shots[q.shot].clip.id)
+        if cmp != .Equal { cmp }
+        else if p.start < q.start { .Less }
+        else if p.start > q.start { .Greater }
+        else if p.end < q.end { .Less }
+        else if p.end > q.end { .Greater }
+        else { .Equal }
+    })
+    let i: u64 = 0
+    while i < sorted.len() {
+        let first = a.pieces[sorted[i]]
+        let id = a.shots[first.shot].clip.id
+        let end = first.end
+        let unit = VeUnit {}
+        let limits = [-1.0f64, -1.0f64, -1.0f64]
+        let earliest = sorted[i]
+        let begin = i
+        while i < sorted.len() {
+            let idx = sorted[i]
+            let p = a.pieces[idx]
+            let shot = a.shots[p.shot]
+            if i != begin && (id != shot.clip.id || end - p.start <= FSEL_EPS) { break }
+            let doc = match shot.doc { .Base => 0u64, .Mine => 1u64, .Theirs => 2u64 }
+            if limits[doc] - p.start > FSEL_EPS { unit.ambiguous = true }
+            limits[doc] = std.f64.max(limits[doc], p.end)
+            if !ve_same_span(first, p) { unit.coarse = true }
+            match shot.doc {
+                .Base => unit.base.push(idx),
+                .Mine => unit.mine.push(idx),
+                .Theirs => unit.theirs.push(idx),
+            }
+            a.pieces[idx].unit = a.units.len()
+            earliest = std.num.min(earliest, idx)
+            end = std.f64.max(end, p.end)
+            i += 1
+        }
+        unit.base.sort()
+        unit.mine.sort()
+        unit.theirs.sort()
+        unit.key = "$id@${fchg_fixed7(a.pieces[earliest].start)}"
+        a.units.push(unit)
+    }
+    a
+}
+
+// With one rank per unit, the longest increasing sequence of variant
+// positions in base order is the LCS. On ties retain the earlier variant.
+priv fn ve_moved_in_range(a: VeAlignment, range: VariantMergeRange) -> bool {
+    let tails: Vec<u64> = []
+    let prior = [a.units.len() for _ in a.units]
+    for i in 0..a.pieces.len() {
+        let index = a.pieces[i].unit
+        let unit = a.units[index]
+        if unit.ambiguous || unit.base.is_empty() || unit.base[0] != i || unit.theirs.is_empty() { continue }
+        let low: u64 = 0
+        let high = tails.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if a.units[tails[mid]].theirs[0] < unit.theirs[0] { low = mid + 1 } else { high = mid }
+        }
+        if low > 0 { prior[index] = tails[low - 1] }
+        if low == tails.len() { tails.push(index) } else { tails[low] = index }
+    }
+    if tails.is_empty() { return false }
+    let stable = [false for _ in a.units]
+    let index = tails[tails.len() - 1]
+    while index < a.units.len() {
+        stable[index] = true
+        index = prior[index]
+    }
+    for i in 0..a.units.len() {
+        let unit = a.units[i]
+        if !stable[i] && !unit.ambiguous && !unit.base.is_empty() && !unit.theirs.is_empty() &&
+            ve_location(a, unit.mine, range, 0) != .Outside && !unit.mine.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+// tl_slice_clip owns the timing rules. Retain extension fields even on
+// the two sub-objects whose relative intervals it reconstructs from scratch.
+priv fn ve_slice(
+    raw: std.json.Value, first: u64, last: u64, id: str,
+) -> std.json.Value fails { CompositionError } {
+    if first == 0 && last == tl_scene_frames(raw)? {
+        if tl_scene_id(raw)? == id { return raw.clone() }
+        return fm_set(raw, "id", fm_val_str(id))
+    }
+    let out = tl_slice_clip(raw, first, last, id)?
+    if fm_get(raw, "clip") is .Some(clip) && clip.len() > 3 {
+        let next = tl_dom_get_req(out, "clip")?
+        out = fm_set(out, "clip", ve_copy_fields(clip, next, ["from", "until"]))
+    }
+    let layers = tl_scene_layers(out)
+    let source = tl_scene_layers(raw)
+    let updated = false
+    for i in 0..layers.len() {
+        let .Some(motion) = fm_get(layers[i], "motion") else { continue }
+        let layer_id = tl_dom_req_str(layers[i], "id")?
+        if fm_get(ve_layer(source, layer_id), "motion") is .Some(path) && path.len() > 2 {
+            layers[i] = fm_set(layers[i], "motion", ve_copy_fields(path, motion, ["from", "until"]))
+            updated = true
+        }
+    }
+    if updated { out = fm_set(out, "layers", fm_list(layers)) }
+    out
+}
+
+priv fn ve_raw(a: VeAlignment, index: u64) -> std.json.Value fails { CompositionError } {
+    let p = a.pieces[index]
+    let shot = a.shots[p.shot]
+    ve_slice(shot.raw, p.first, p.last, shot.id)?
+}
+
+// Round only for comparisons. Never serialize these approximations back into
+// the film: repeated cuts must advance the original fractional source phase.
+priv fn ve_rounded(raw: std.json.Value) -> std.json.Value {
+    let out = raw.clone()
+    for key in ["video", "clipAudio", "audio", "clip"] {
+        let .Some(track) = fm_get(raw, key) else { continue }
+        let fields: Vec<str> = if key == "clip" { ["from", "until"] } else { ["phase"] }
+        let next = track.clone()
+        for field in fields {
+            if fm_get_f64(track, field) is .Some(n) {
+                let rounded = std.f64.floor(n * 1e6 + 0.5) / 1e6
+                if n != rounded { next = fm_set(next, field, tl_clip_num(rounded)) }
+            }
+        }
+        out = fm_set(out, key, next)
+    }
+    out
+}
+
+priv fn ve_equal_pieces(a: VeAlignment, left: Vec<u64>, right: Vec<u64>) -> bool fails { CompositionError } {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if !fsel_val_eq(ve_rounded(ve_raw(a, left[i])?), ve_rounded(ve_raw(a, right[i])?)) { return false }
+    }
+    true
+}

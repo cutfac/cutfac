@@ -54,45 +54,56 @@ test "history snapshot, undo, redo, and redo tail truncation in MemFs" {
     }
 }
 
-test "save_variant copies snapshot, updates or appends, and decide_feedback persists" {
+test "save_variant, pick_variant, and decide_feedback persist nested takes and restore bytes" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         init_workspace("/studio", "Demo", "claude")?
         let ws = open_workspace("/studio")?
         let (id, _) = create_item(ws, "Variant Test", "", "", "")?
+        ws.write_text("items/$id/video.mp4", "base-take-bytes")?
         let fb = add_feedback(ws, id, "Try punchier caption", "video.mp4", 0.0, 2.0, 2)?
+        let fb_id = fb.id.clone()
 
         ws.write_text("items/$id/video.mp4", "variant-a-bytes")?
-        let va = save_variant(ws, id, fb.id, "Option A", "video.mp4", "rev-1")?
+        let va = save_variant(ws, id, fb_id, "Option A", "video.mp4", "")?
         assert va.label == "Option A"
-        assert va.file == "items/$id/history/variants/option-a-video.mp4"
+        assert !va.id.is_empty()
+        assert va.file.contains("edits/$fb_id/variants/")
+        assert va.file.ends_with(".mp4")
+        assert ws.exists(va.file)?
         assert ws.read_text(va.file)? == "variant-a-bytes"
 
-        // Updating same label replaces in place, adding new label appends
-        ws.write_text("items/$id/video.mp4", "variant-a-v2")?
-        let va2 = save_variant(ws, id, fb.id, "Option A", "video.mp4", "rev-2")?
-        assert va2.revision == "rev-2"
-        assert ws.read_text(va2.file)? == "variant-a-v2"
-
+        // The second take is still live when the user chooses the first.
         ws.write_text("items/$id/video.mp4", "variant-b-bytes")?
-        let vb = save_variant(ws, id, fb.id, "Option B", "video.mp4", "rev-3")?
-        assert vb.file == "items/$id/history/variants/option-b-video.mp4"
+        let vb = save_variant(ws, id, fb_id, "Option B", "video.mp4", "")?
+        assert vb.file != va.file
+        assert ws.read_text(vb.file)? == "variant-b-bytes"
 
         let raw_yaml = ws.read_text("items/$id/item.yaml")?
-        assert raw_yaml.contains("variantsSaved:")
+        assert raw_yaml.contains("variants:")
+        assert raw_yaml.contains("saved:")
         assert raw_yaml.contains("Option A")
         assert raw_yaml.contains("Option B")
+        assert !raw_yaml.contains("variantsSaved:")
 
-        assert !decide_feedback(ws, id, fb.id, "invalid")?
-        assert !decide_feedback(ws, id, "missing-fb", "approved")?
-        assert decide_feedback(ws, id, fb.id, "approved")?
-
+        // Picking replaces the media bytes and records the approved verdict.
+        let picked = pick_variant(ws, id, fb_id, "Option A")?
+        assert picked.label == "Option A"
+        assert ws.read_text("items/$id/video.mp4")? == "variant-a-bytes"
         let reloaded = get_item(ws, id)?
         assert reloaded.feedback.len() == 1
         assert reloaded.feedback[0].decision == "approved"
+        assert reloaded.feedback[0].variants_picked == "Option A"
+        assert reloaded.feedback[0].variants_combined.is_empty()
 
-        assert decide_feedback(ws, id, fb.id, "restored")?
+        assert !(decide_feedback(ws, id, fb_id, "maybe")?)
+        assert !(decide_feedback(ws, id, "missing-fb", "approved")?)
+
+        // Restoring puts the real pre-variant bytes back and records the verdict.
+        assert decide_feedback(ws, id, fb_id, "restored")?
+        assert ws.read_text("items/$id/video.mp4")? == "base-take-bytes"
         let reloaded2 = get_item(ws, id)?
         assert reloaded2.feedback[0].decision == "restored"
+        assert reloaded2.feedback[0].variants_combined.is_empty()
     }
 }
 

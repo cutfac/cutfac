@@ -1,0 +1,473 @@
+namespace cutfac.core
+
+// Shared in-memory state and small JSON/text helpers for the ACP (OpenCode + Antigravity)
+// protocol adapter. Everything here is wire-only: no filesystem, process, network or user
+// config access. Any raw ask kept in state lives in memory only and is never logged.
+
+pub const ACP_PROTOCOL_VERSION: u64 = 1
+pub const ACP_CLIENT_NAME: str = "cutfac"
+pub const ACP_CLIENT_VERSION: str = "2.0.0"
+pub const ACP_SERVER_NAME: str = "cutfac"
+
+pub const ACP_INIT_ID: u64 = 1
+pub const ACP_SESSION_ID: u64 = 2
+pub const ACP_MODEL_ID: u64 = 3
+pub const ACP_EFFORT_ID: u64 = 4
+pub const ACP_PROMPT_ID: u64 = 5
+pub const ACP_AUTH_ID: u64 = 6
+pub const ACP_MODE_ID: u64 = 7
+
+pub const ACP_MAX_REVIEW_BYTES: u64 = 64 * 1024
+pub const ACP_MAX_DETAIL: u64 = 160
+
+@derive(Eq, Show, std.Json)
+pub struct AcpId {
+    pub is_num: bool = false
+    pub num: u64 = 0
+    pub text: str = ""
+    pub key: str = ""
+}
+
+@derive(std.Json)
+pub struct AcpAskQuestion {
+    pub id: str = ""
+    pub question: str = ""
+    pub options: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct AcpAsk {
+    pub request_id: str = ""
+    pub wire_key: str = ""
+    pub is_num: bool = false
+    pub id_num: u64 = 0
+    pub id_text: str = ""
+    pub method: str = ""
+    pub kind: str = "approval"
+    pub cancel_line: str = ""
+    pub disallow_always: bool = false
+    pub always_option: str = ""
+    pub once_option: str = ""
+    pub deny_option: str = ""
+    pub raw_params: str = ""
+    pub raw_schema: str = ""
+    pub form_title: str = ""
+    pub questions: Vec<AcpAskQuestion> = []
+}
+
+@derive(std.Json)
+pub struct AcpTool {
+    pub id: str = ""
+    pub label: str = ""
+    // "u" undefined, "t" true, "f" false (keeps the three-way dispatcher state).
+    pub dispatcher: str = "u"
+    pub target: str = ""
+    pub detail: str = ""
+    pub ordinary: str = ""
+}
+
+@derive(std.Json)
+pub struct AcpState {
+    pub start_method: str = ""
+    pub expected: u64 = 0
+    pub inline: bool = false
+    pub seen: Vec<str> = []
+    pub asks: Vec<AcpAsk> = []
+    pub remaining: Vec<str> = []
+    pub selected_mode: str = ""
+    pub selected_model: str = ""
+    pub selected_effort: str = ""
+    pub pending_setting: str = ""
+    pub pending_config: str = ""
+    pub menu_raw: str = ""
+    pub modes_raw: str = ""
+    pub models_raw: str = ""
+    pub text: str = ""
+    pub reply: str = ""
+    pub tools: Vec<AcpTool> = []
+    pub emitted: Vec<str> = []
+    pub writes_disallowed: bool = false
+    pub has_key_hint: bool = false
+    pub signed_in_hint: bool = false
+}
+
+pub fn acpx_default_state() -> AcpState {
+    AcpState { expected: ACP_INIT_ID, remaining: ["mode", "model", "effort"] }
+}
+
+pub fn acpx_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn acpx_index_of(hay: str, needle: str) -> i64 {
+    let n = needle.len()
+    if n == 0 {
+        return 0
+    }
+    if hay.len() < n {
+        return -1
+    }
+    let limit = hay.len() - n
+    let i: u64 = 0
+    while i <= limit {
+        let j: u64 = 0
+        let ok = true
+        while j < n {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+pub fn acpx_has(hay: str, needle: str) -> bool {
+    acpx_index_of(hay, needle) >= 0
+}
+
+pub fn acpx_has_lower(hay: str, needle_lower: str) -> bool {
+    acpx_index_of(acpx_lower(hay), needle_lower) >= 0
+}
+
+pub fn acpx_contains_str(items: Vec<str>, value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn acpx_remove_str(items: Vec<str>, value: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] != value {
+            kept.push(items[i].clone())
+        }
+        i += 1
+    }
+    kept
+}
+
+pub fn acpx_clamp(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    if max <= 4 {
+        let cut = text.floor_char_boundary(max)
+        return text[0..cut].clone()
+    }
+    let cut = text.floor_char_boundary(max - 3)
+    let out = text[0..cut].clone()
+    out.push("…")
+    out
+}
+
+pub fn acpx_shown_text(text: str, root: str) -> str {
+    if root.is_empty() {
+        return text.clone()
+    }
+    if text == root {
+        return "."
+    }
+    let prefixed = "$root/"
+    text.replace(prefixed, "")
+}
+
+pub fn acpx_safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let first = i == 0
+        let ok = if first {
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+        } else {
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 95 || b == 46 || b == 58 || b == 45 || b >= 128
+        }
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn acpx_has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn acpx_nonblank_parts(parts: Vec<str>) -> bool {
+    if parts.is_empty() {
+        return false
+    }
+    if parts[0].trim().is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < parts.len() {
+        if !parts[i].trim().is_empty() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn acpx_tool_lines(lines: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if !line.trim().is_empty() && !acpx_contains_str(out, line.clone()) {
+            out.push(line)
+        }
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn acpx_parse_value(text: str) -> Option<std.json.Value> {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("{") && !trimmed.starts_with("[") {
+        return .None
+    }
+    try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn acpx_parse_obj(text: str) -> Option<std.json.Value> {
+    if acpx_parse_value(text) is .Some(v) {
+        if v.is_object() {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+pub fn acpx_opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+pub fn acpx_str_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    acpx_opt_str(v, key) ?? fallback
+}
+
+pub fn acpx_opt_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(x) {
+        return x.as_bool()
+    }
+    .None
+}
+
+pub fn acpx_bool_or(v: view std.json.Value, key: str) -> bool {
+    acpx_opt_bool(v, key) ?? false
+}
+
+pub fn acpx_opt_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) {
+            return .Some(n)
+        }
+        if x.as_i64() is .Some(n) {
+            if n >= 0 {
+                return .Some(n.to_u64())
+            }
+        }
+    }
+    .None
+}
+
+pub fn acpx_opt_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(x) {
+        return x.as_i64()
+    }
+    .None
+}
+
+pub fn acpx_has_key(v: view std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+pub fn acpx_opt_obj(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) {
+        if x.is_object() {
+            return .Some(x.to_owned())
+        }
+    }
+    .None
+}
+
+pub fn acpx_opt_arr(v: view std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    if v.get_view(key) is .Some(x) {
+        if x.is_array() {
+            let out: Vec<std.json.Value> = []
+            let i: u64 = 0
+            while i < x.len() {
+                if x.at_view(i) is .Some(e) {
+                    out.push(e.to_owned())
+                }
+                i += 1
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+pub fn acpx_encode_view(v: view std.json.Value) -> str {
+    v.to_owned().encode()
+}
+
+pub fn acpx_raw_value(raw: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+pub fn acpx_w_raw_value(mut w: std.json.Writer, raw: str) {
+    w.value(acpx_raw_value(raw))
+}
+
+pub fn acpx_write_id(mut w: std.json.Writer, id: AcpId) {
+    if id.is_num {
+        w.u64(id.num)
+    } else {
+        w.str(id.text)
+    }
+}
+
+pub fn acpx_parse_id(v: view std.json.Value) -> Option<AcpId> {
+    let .Some(raw) = v.get_view("id") else { return .None }
+    if raw.as_u64() is .Some(n) {
+        return .Some(AcpId { is_num: true, num: n, key: "n:${std.text.show(n)}" })
+    }
+    if raw.as_i64() is .Some(n) {
+        if n >= 0 {
+            let u = n.to_u64()
+            return .Some(AcpId { is_num: true, num: u, key: "n:${std.text.show(u)}" })
+        }
+    }
+    if raw.as_str() is .Some(s) {
+        return .Some(AcpId { is_num: false, text: s.clone(), key: "s:${s}" })
+    }
+    .None
+}
+
+pub fn acpx_id_from_value(v: view std.json.Value) -> Option<AcpId> {
+    if v.as_u64() is .Some(n) {
+        return .Some(AcpId { is_num: true, num: n, key: "n:${std.text.show(n)}" })
+    }
+    if v.as_i64() is .Some(n) {
+        if n >= 0 {
+            let u = n.to_u64()
+            return .Some(AcpId { is_num: true, num: u, key: "n:${std.text.show(u)}" })
+        }
+    }
+    if v.as_str() is .Some(s) {
+        return .Some(AcpId { is_num: false, text: s.clone(), key: "s:${s}" })
+    }
+    .None
+}
+
+pub fn acpx_wire_line(move w: std.json.Writer) -> str {
+    let body = w.finish()
+    "$body\n"
+}
+
+pub fn acpx_request_line(id: u64, method: str, move w: std.json.Writer) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("jsonrpc", "2.0")
+    out.field_u64("id", id)
+    out.field_str("method", method)
+    out.key("params")
+    out.value(acpx_raw_value(w.finish()))
+    out.end_object()
+    let body = out.finish()
+    "$body\n"
+}
+
+pub fn acpx_result_line(id: AcpId, move w: std.json.Writer) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("jsonrpc", "2.0")
+    out.key("id")
+    acpx_write_id(mut out, id)
+    out.key("result")
+    out.value(acpx_raw_value(w.finish()))
+    out.end_object()
+    let body = out.finish()
+    "$body\n"
+}
+
+pub fn acpx_error_line(id: AcpId, code: i64, message: str) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("jsonrpc", "2.0")
+    out.key("id")
+    acpx_write_id(mut out, id)
+    out.key("error")
+    out.begin_object()
+    out.field_i64("code", code)
+    out.field_str("message", message)
+    out.end_object()
+    out.end_object()
+    let body = out.finish()
+    "$body\n"
+}
+
+pub fn acpx_signal(kind: str, text: str, request_id: str) -> AgentSignal {
+    AgentSignal { kind: kind.clone(), text: text.clone(), request_id: request_id.clone() }
+}
+
+pub fn acpx_push_signal(mut signals: Vec<AgentSignal>, kind: str, text: str, request_id: str) {
+    signals.push(AgentSignal {
+        kind: kind.clone(),
+        text: text.clone(),
+        request_id: request_id.clone(),
+    })
+}
+
+pub fn acpx_push_send(mut signals: Vec<AgentSignal>, wire: str) {
+    signals.push(AgentSignal { kind: "send", text: wire.clone(), request_id: "" })
+}

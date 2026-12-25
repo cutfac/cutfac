@@ -1,0 +1,770 @@
+namespace cutfac.core
+
+// Real glTF 2.0 triangle-mesh decoding into the shared `SpAsset.meshes` buffers.
+//
+// Supported primitive features:
+//  - mode TRIANGLES (4), indexed or non-indexed
+//  - attributes POSITION, NORMAL, TEXCOORD_0, COLOR_0 (VEC3 or VEC4)
+//  - missing normals are flat per-face normals from the triangle winding
+//    (indexed primitives are expanded/deindexed so faces never share smoothing;
+//    zero-area faces are skipped and indices renumbered)
+//  - authored normals must be unit length within float32 tolerance
+//  - SpMesh bounds come from actual POSITION values, including unreferenced rows
+//  - materials are decoded once into a bounded budgeted table
+//  - glTF PBR materials, alpha modes, texture maps (TEXCOORD_0 only),
+//    double-sided and KHR_materials_unlit via `spmat_gltf_material`
+//
+// Unsupported modes, morph targets, compression/extension attributes, extra
+// UV sets, tangents, skins and material/texture extensions are rejected.
+
+// Logical expansion sizes used for budget accounting.
+const SPM_VERTEX_BYTES: u64 = 96
+const SPM_INDEX_BYTES: u64 = 8
+const SPM_MESH_BYTES: u64 = 248
+const SPM_MATERIAL_BYTES: u64 = 152
+const SPM_NORMAL_TOLERANCE: f64 = 0.000_5
+
+// Aggregate caps independent of the caller's remaining budget.
+const SPM_MAX_TOTAL_VERTICES: u64 = 33_554_432
+const SPM_MAX_TOTAL_INDICES: u64 = 100_663_296
+const SPM_MAX_TOTAL_PRIMITIVES: u64 = 16_384
+const SPM_MAX_TOTAL_BYTES: u64 = 1_073_741_824
+const SPM_MAX_TOTAL_BOUNDS_SCANS: u64 = 33_554_432
+const SPM_MAX_MATERIALS: u64 = 16_384
+
+// Component types used by glTF accessors.
+const SPM_UNSIGNED_BYTE: u64 = 5121
+const SPM_UNSIGNED_SHORT: u64 = 5123
+const SPM_UNSIGNED_INT: u64 = 5125
+const SPM_FLOAT: u64 = 5126
+
+const SPM_MODE_TRIANGLES: u64 = 4
+
+@derive(Copy)
+struct SpmTotals {
+    vertices: u64 = 0
+    indices: u64 = 0
+    primitives: u64 = 0
+    bytes: u64 = 0
+    bounds_scans: u64 = 0
+}
+
+@derive(Copy)
+struct SpmBounds {
+    min: SpV = SpV {}
+    max: SpV = SpV {}
+}
+
+// ---- Root / extension validation -----------------------------------------
+
+fn spmesh_check_ext_list(root: view std.json.Value, key: str) fails { WorkspaceError } {
+    if root.get_view(key) is .Some(list) {
+        if !list.is_array() {
+            fail spm_err("glTF: $key must be an array")
+        }
+        let seen = Set.new<str>()
+        let i: u64 = 0
+        while i < list.len() {
+            let .Some(entry) = list.at_view(i) else {
+                fail spm_err("glTF: $key is malformed")
+            }
+            if entry.as_str_view() is .Some(name) {
+                if name != "KHR_materials_unlit" && name != "EXT_texture_webp" &&
+                    !(key == "extensionsUsed" && name == "EXT_metadata") {
+                    fail spm_err("glTF: unsupported extension in $key")
+                }
+                if !seen.insert(name.to_owned()) {
+                    fail spm_err("glTF: duplicate extension in $key")
+                }
+            } else {
+                fail spm_err("glTF: $key must contain extension name strings")
+            }
+            i += 1
+        }
+    }
+}
+
+/// Decode all glTF materials once into a bounded, budgeted table.
+fn spmesh_materials_table(
+    doc: SpDocument,
+    mut asset: SpAsset,
+    remaining: u64
+) -> Vec<SpMaterial> fails { WorkspaceError } {
+    if doc.root.get_view("materials") is .Some(materials) {
+        if !materials.is_array() {
+            fail spm_err("glTF: materials must be an array")
+        }
+        let count = materials.len()
+        if count > SPM_MAX_MATERIALS {
+            fail spm_err("glTF: material count $count exceeds $SPM_MAX_MATERIALS")
+        }
+        if count > 0 {
+            let cost = count * SPM_MATERIAL_BYTES
+            if cost > SPM_MAX_TOTAL_BYTES {
+                fail spm_err("glTF: material table bytes exceed the mesh cap")
+            }
+            sp_charge(mut asset, cost, remaining)?
+            let table: Vec<SpMaterial> = Vec.with_capacity<SpMaterial>(count)
+            let i: u64 = 0
+            while i < count {
+                table.push(spmat_gltf_material(doc, i)?)
+                i += 1
+            }
+            return table
+        }
+    }
+    let empty: Vec<SpMaterial> = []
+    empty
+}
+
+fn spmesh_check_mesh(mesh: view std.json.Value, label: str) fails { WorkspaceError } {
+    if mesh.get_view("extensions") is .Some(ext) {
+        if !ext.is_object() {
+            fail spm_err("$label.extensions must be an object")
+        }
+        if ext.len() > 0 {
+            fail spm_err("$label: mesh extensions are not supported")
+        }
+    }
+    if mesh.get_view("weights") is .Some(_) {
+        fail spm_err("$label: morph target weights are not supported")
+    }
+}
+
+// ---- Accessor validation --------------------------------------------------
+
+// A view without a declared target still has exactly one usage. Cache that
+// decision so shared accessors never rescan the JSON for every primitive.
+fn spmesh_accessor(
+    doc: SpDocument,
+    index: u64,
+    what: str,
+    indices: bool,
+    mut usage: Map<u64, u64>,
+) -> SpAccessor fails { WorkspaceError } {
+    if index >= doc.accessors.len() {
+        fail spm_err("$what: accessor $index is out of range (accessors: ${doc.accessors.len()})")
+    }
+    let acc = doc.accessors[index]
+    if !acc.has_view { return acc }
+    let target: u64 = if indices { 34963 } else { 34962 }
+    if usage.get_view(acc.view) is .Some(previous) {
+        if previous != target {
+            fail spm_err("$what: indices and attributes cannot share a bufferView")
+        }
+    } else {
+        let .Some(views) = doc.root.get_view("bufferViews") else {
+            fail spm_err("$what: missing bufferViews")
+        }
+        let .Some(raw) = views.at_view(acc.view) else {
+            fail spm_err("$what: invalid bufferView")
+        }
+        if spa_opt_u64(raw, "target", what)? is .Some(declared) {
+            if declared != target {
+                fail spm_err("$what: bufferView target conflicts with its use")
+            }
+        }
+        usage.insert(acc.view, target)
+    }
+    if indices {
+        if doc.views[acc.view].stride != 0 {
+            fail spm_err("$what: indices must not use byteStride")
+        }
+    } else if acc.byte_offset % 4 != 0 || acc.stride % 4 != 0 {
+        fail spm_err("$what: vertex attributes must be four-byte aligned")
+    }
+    acc
+}
+
+fn spmesh_check_position(acc: SpAccessor, what: str) fails { WorkspaceError } {
+    if acc.count == 0 {
+        fail spm_err("$what: accessor count must be positive")
+    }
+    if acc.components != 3 {
+        fail spm_err("$what: POSITION must be VEC3")
+    }
+    if acc.component_type != SPM_FLOAT {
+        fail spm_err("$what: POSITION must use FLOAT components")
+    }
+    if acc.normalized {
+        fail spm_err("$what: POSITION must not be normalized")
+    }
+}
+
+fn spmesh_check_normal(acc: SpAccessor, count: u64, what: str) fails { WorkspaceError } {
+    if acc.count != count {
+        fail spm_err("$what: NORMAL count ${acc.count} does not match POSITION count $count")
+    }
+    if acc.components != 3 {
+        fail spm_err("$what: NORMAL must be VEC3")
+    }
+    if acc.component_type != SPM_FLOAT {
+        fail spm_err("$what: NORMAL must use FLOAT components")
+    }
+    if acc.normalized {
+        fail spm_err("$what: NORMAL must not be normalized")
+    }
+}
+
+fn spmesh_check_uv(acc: SpAccessor, count: u64, what: str) fails { WorkspaceError } {
+    if acc.count != count {
+        fail spm_err("$what: TEXCOORD_0 count ${acc.count} does not match POSITION count $count")
+    }
+    if acc.components != 2 {
+        fail spm_err("$what: TEXCOORD_0 must be VEC2")
+    }
+    if acc.component_type == SPM_FLOAT {
+        if acc.normalized {
+            fail spm_err("$what: FLOAT TEXCOORD_0 must not be normalized")
+        }
+    } else if acc.component_type == SPM_UNSIGNED_BYTE || acc.component_type == SPM_UNSIGNED_SHORT {
+        if !acc.normalized {
+            fail spm_err("$what: integer TEXCOORD_0 must be normalized")
+        }
+    } else {
+        fail spm_err("$what: TEXCOORD_0 component type ${acc.component_type} is not supported")
+    }
+}
+
+fn spmesh_check_color(acc: SpAccessor, count: u64, what: str) fails { WorkspaceError } {
+    if acc.count != count {
+        fail spm_err("$what: COLOR_0 count ${acc.count} does not match POSITION count $count")
+    }
+    if acc.matrix_dim != 0 || (acc.components != 3 && acc.components != 4) {
+        fail spm_err("$what: COLOR_0 must be VEC3 or VEC4")
+    }
+    if acc.component_type == SPM_FLOAT {
+        if acc.normalized {
+            fail spm_err("$what: FLOAT COLOR_0 must not be normalized")
+        }
+    } else if acc.component_type == SPM_UNSIGNED_BYTE || acc.component_type == SPM_UNSIGNED_SHORT {
+        if !acc.normalized {
+            fail spm_err("$what: integer COLOR_0 must be normalized")
+        }
+    } else {
+        fail spm_err("$what: COLOR_0 component type ${acc.component_type} is not supported")
+    }
+}
+
+fn spmesh_check_indices(acc: SpAccessor, what: str) fails { WorkspaceError } {
+    if acc.count == 0 {
+        fail spm_err("$what: index accessor count must be positive")
+    }
+    if acc.components != 1 {
+        fail spm_err("$what: indices must be SCALAR")
+    }
+    if acc.component_type != SPM_UNSIGNED_BYTE &&
+        acc.component_type != SPM_UNSIGNED_SHORT &&
+        acc.component_type != SPM_UNSIGNED_INT {
+        fail spm_err("$what: index component type ${acc.component_type} is not supported")
+    }
+    if acc.normalized {
+        fail spm_err("$what: index accessor must not be normalized")
+    }
+    if acc.count % 3 != 0 {
+        fail spm_err("$what: TRIANGLES index count ${acc.count} is not a multiple of 3")
+    }
+}
+
+// ---- Primitive decoding ---------------------------------------------------
+
+fn spmesh_check_attributes(attrs: view std.json.Value, label: str) fails { WorkspaceError } {
+    if !attrs.is_object() {
+        fail spm_err("$label: attributes must be an object")
+    }
+    match attrs {
+        .Object { keys, .. } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                let key = std.buf.view_of(keys)[i]
+                let supported = key == "POSITION" || key == "NORMAL" ||
+                    key == "TEXCOORD_0" || key == "COLOR_0"
+                if !supported {
+                    fail spm_err("$label: vertex attribute $key is not supported")
+                }
+                i += 1
+            }
+        }
+        _ => {
+            fail spm_err("$label: attributes must be an object")
+        }
+    }
+}
+
+fn spmesh_read_index(
+    doc: SpDocument,
+    accessor: u64,
+    component_type: u64,
+    row: u64,
+    vcount: u64,
+    what: str
+) -> u64 fails { WorkspaceError } {
+    let value = sp_component(doc, accessor, row, 0)?
+    if !std.f64.is_finite(value) || value < 0.0 ||
+        value > 9_007_199_254_740_991.0 || std.f64.floor(value) != value {
+        fail spm_err("$what: index $row is not an unsigned integer")
+    }
+    let idx = value.to_u64()
+    if idx >= vcount {
+        fail spm_err("$what: index $idx is out of range (vertices: $vcount)")
+    }
+    if component_type == SPM_UNSIGNED_BYTE && idx == 255 {
+        fail spm_err("$what: index 255 is reserved for primitive restart (UNSIGNED_BYTE)")
+    }
+    if component_type == SPM_UNSIGNED_SHORT && idx == 65535 {
+        fail spm_err("$what: index 65535 is reserved for primitive restart (UNSIGNED_SHORT)")
+    }
+    if component_type == SPM_UNSIGNED_INT && idx == 4_294_967_295 {
+        fail spm_err("$what: index 4294967295 is reserved for primitive restart (UNSIGNED_INT)")
+    }
+    idx
+}
+
+fn spmesh_max_abs(v: SpV) -> f64 {
+    let m = std.f64.abs(v.x)
+    let ay = std.f64.abs(v.y)
+    if ay > m {
+        m = ay
+    }
+    let az = std.f64.abs(v.z)
+    if az > m {
+        m = az
+    }
+    m
+}
+
+/// Authored NORMAL values must be unit length within float32 tolerance per the
+/// glTF specification before normalization.
+fn spmesh_authored_normal(v: SpV, what: str) -> SpV fails { WorkspaceError } {
+    let len = sp_len(v)
+    if !std.f64.is_finite(len) || len == 0.0 {
+        fail spm_err("$what: zero or non-finite normal")
+    }
+    if std.f64.abs(len - 1.0) > SPM_NORMAL_TOLERANCE {
+        fail spm_err("$what: normal length $len is not unit length")
+    }
+    sp_norm(v)
+}
+
+/// Compute a computed face normal robustly: scale by the largest absolute
+/// component so tiny or huge cross products neither underflow nor overflow.
+/// Returns .None only for an exact zero-area face.
+fn spmesh_face_unit(v: SpV, what: str) -> Option<SpV> fails { WorkspaceError } {
+    let m = spmesh_max_abs(v)
+    if m == 0.0 {
+        return .None
+    }
+    if !std.f64.is_finite(m) {
+        fail spm_err("$what: non-finite triangle area")
+    }
+    let scaled = sp_v(v.x / m, v.y / m, v.z / m)
+    let n = sp_norm(scaled)
+    if !std.f64.is_finite(n.x) || !std.f64.is_finite(n.y) || !std.f64.is_finite(n.z) {
+        fail spm_err("$what: non-finite triangle normal")
+    }
+    if n.x == 0.0 && n.y == 0.0 && n.z == 0.0 {
+        return .None
+    }
+    .Some(n)
+}
+
+fn spmesh_accessor_bounds(
+    doc: SpDocument,
+    accessor: u64,
+    count: u64,
+    what: str
+) -> SpmBounds fails { WorkspaceError } {
+    let first = spmesh_position(doc, accessor, 0)?
+    if !std.f64.is_finite(first.x) || !std.f64.is_finite(first.y) || !std.f64.is_finite(first.z) {
+        fail spm_err("$what: POSITION value 0 is not finite")
+    }
+    let min = sp_v(first.x, first.y, first.z)
+    let max = sp_v(first.x, first.y, first.z)
+    let i: u64 = 1
+    while i < count {
+        let p = spmesh_position(doc, accessor, i)?
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) {
+            fail spm_err("$what: POSITION value $i is not finite")
+        }
+        if p.x < min.x {
+            min.x = p.x
+        }
+        if p.y < min.y {
+            min.y = p.y
+        }
+        if p.z < min.z {
+            min.z = p.z
+        }
+        if p.x > max.x {
+            max.x = p.x
+        }
+        if p.y > max.y {
+            max.y = p.y
+        }
+        if p.z > max.z {
+            max.z = p.z
+        }
+        i += 1
+    }
+    SpmBounds { min, max }
+}
+
+fn spmesh_position(doc: SpDocument, accessor: u64, row: u64) -> SpV fails { WorkspaceError } {
+    let x = sp_component(doc, accessor, row, 0)?
+    let y = sp_component(doc, accessor, row, 1)?
+    let z = sp_component(doc, accessor, row, 2)?
+    sp_v(x, y, z)
+}
+
+fn spmesh_vertex(
+    doc: SpDocument,
+    p: SpV,
+    n: SpV,
+    row: u64,
+    uv_opt: Option<u64>,
+    color_opt: Option<u64>,
+    color_components: u64,
+    color_what: str
+) -> SpVertex fails { WorkspaceError } {
+    let u: f64 = 0.0
+    let v: f64 = 0.0
+    if uv_opt is .Some(ai) {
+        u = sp_component(doc, ai, row, 0)?
+        v = sp_component(doc, ai, row, 1)?
+    }
+    let color = sp_v(1.0, 1.0, 1.0)
+    let alpha: f64 = 1.0
+    if color_opt is .Some(ai) {
+        let cr = sp_component(doc, ai, row, 0)?
+        let cg = sp_component(doc, ai, row, 1)?
+        let cb = sp_component(doc, ai, row, 2)?
+        if !std.f64.is_finite(cr) || !std.f64.is_finite(cg) || !std.f64.is_finite(cb) ||
+            cr < 0.0 || cr > 1.0 || cg < 0.0 || cg > 1.0 || cb < 0.0 || cb > 1.0 {
+            fail spm_err("$color_what: COLOR_0 values must be in [0,1]")
+        }
+        color = sp_v(cr, cg, cb)
+        if color_components == 4 {
+            alpha = sp_component(doc, ai, row, 3)?
+            if !std.f64.is_finite(alpha) || alpha < 0.0 || alpha > 1.0 {
+                fail spm_err("$color_what: COLOR_0 alpha must be in [0,1]")
+            }
+        }
+    }
+    SpVertex { p, n, u, v, color, alpha }
+}
+
+/// Triangle cross product with a rebased fallback when rounded f64 differences
+/// collapse the direct cross to zero despite nonzero float32 area.
+fn spmesh_triangle_cross(p0: SpV, p1: SpV, p2: SpV) -> SpV {
+    let cross = sp_cross(sp_sub(p1, p0), sp_sub(p2, p0))
+    if spmesh_max_abs(cross) != 0.0 {
+        return cross
+    }
+    let rebased = sp_cross(sp_sub(p2, p1), sp_sub(p0, p1))
+    if spmesh_max_abs(rebased) != 0.0 {
+        return rebased
+    }
+    sp_cross(sp_sub(p0, p2), sp_sub(p1, p2))
+}
+
+fn spmesh_build_primitive(
+    doc: SpDocument,
+    mut asset: SpAsset,
+    remaining: u64,
+    prim: view std.json.Value,
+    label: str,
+    mut totals: SpmTotals,
+    materials: Vec<SpMaterial>,
+    mut usage: Map<u64, u64>,
+    mut bounds_cache: Map<u64, SpmBounds>
+) fails { WorkspaceError } {
+    if !prim.is_object() {
+        fail spm_err("$label must be an object")
+    }
+    if prim.get_view("extensions") is .Some(ext) {
+        if !ext.is_object() {
+            fail spm_err("$label.extensions must be an object")
+        }
+        if ext.len() > 0 {
+            fail spm_err("$label: primitive extensions (such as compression) are not supported")
+        }
+    }
+    if prim.get_view("targets") is .Some(_) {
+        fail spm_err("$label: morph targets are not supported")
+    }
+    if spm_opt_u64(prim, "mode", label)? is .Some(mode) {
+        if mode != SPM_MODE_TRIANGLES {
+            fail spm_err("$label: primitive mode $mode is not supported (only TRIANGLES 4)")
+        }
+    }
+
+    let .Some(attrs) = prim.get_view("attributes") else {
+        fail spm_err("$label: primitive is missing attributes")
+    }
+    spmesh_check_attributes(attrs, label)?
+    let label_pos = "$label POSITION"
+    let label_normal = "$label NORMAL"
+    let label_uv = "$label TEXCOORD_0"
+    let label_color = "$label COLOR_0"
+    let label_indices = "$label indices"
+
+    let pos_index = spm_req_u64(attrs, "POSITION", "$label.attributes")?
+    let normal_opt = spm_opt_u64(attrs, "NORMAL", "$label.attributes")?
+    let uv_opt = spm_opt_u64(attrs, "TEXCOORD_0", "$label.attributes")?
+    let color_opt = spm_opt_u64(attrs, "COLOR_0", "$label.attributes")?
+
+    let pos_acc = spmesh_accessor(doc, pos_index, label_pos, false, mut usage)?
+    spmesh_check_position(pos_acc, label_pos)?
+    let vcount = pos_acc.count
+
+    if normal_opt is .Some(ai) {
+        let acc = spmesh_accessor(doc, ai, label_normal, false, mut usage)?
+        spmesh_check_normal(acc, vcount, label_normal)?
+    }
+    if uv_opt is .Some(ai) {
+        let acc = spmesh_accessor(doc, ai, label_uv, false, mut usage)?
+        spmesh_check_uv(acc, vcount, label_uv)?
+    }
+    let color_components: u64 = if color_opt is .Some(ai) {
+        let acc = spmesh_accessor(doc, ai, label_color, false, mut usage)?
+        spmesh_check_color(acc, vcount, label_color)?
+        acc.components
+    } else {
+        3
+    }
+
+    let index_opt = spm_opt_u64(prim, "indices", label)?
+    let (icount, index_component_type): (u64, u64) = if index_opt is .Some(ai) {
+        let acc = spmesh_accessor(doc, ai, label_indices, true, mut usage)?
+        spmesh_check_indices(acc, label_indices)?
+        (acc.count, acc.component_type)
+    } else {
+        if vcount % 3 != 0 {
+            fail spm_err("$label: non-indexed TRIANGLES requires a vertex count divisible by 3")
+        }
+        (vcount, 0)
+    }
+
+    let has_normals = normal_opt.is_some()
+    // Flat face normals require one vertex per triangle corner (deindexing an
+    // indexed primitive without NORMAL), so charge the actual output buffers.
+    let out_vcount: u64 = if has_normals { vcount } else { icount }
+
+    if out_vcount > SPM_MAX_TOTAL_VERTICES {
+        fail spm_err("$label: expanded vertex count $out_vcount exceeds the mesh cap")
+    }
+    if totals.vertices > SPM_MAX_TOTAL_VERTICES - out_vcount {
+        fail spm_err("$label: aggregate vertex count exceeds $SPM_MAX_TOTAL_VERTICES")
+    }
+    if icount > SPM_MAX_TOTAL_INDICES {
+        fail spm_err("$label: index count $icount exceeds the mesh cap")
+    }
+    if totals.indices > SPM_MAX_TOTAL_INDICES - icount {
+        fail spm_err("$label: aggregate index count exceeds $SPM_MAX_TOTAL_INDICES")
+    }
+    if totals.primitives >= SPM_MAX_TOTAL_PRIMITIVES {
+        fail spm_err("$label: aggregate primitive count exceeds $SPM_MAX_TOTAL_PRIMITIVES")
+    }
+
+    let cost = out_vcount * SPM_VERTEX_BYTES + icount * SPM_INDEX_BYTES + SPM_MESH_BYTES
+    if cost > SPM_MAX_TOTAL_BYTES {
+        fail spm_err("$label: expanded mesh bytes exceed the mesh cap")
+    }
+    if totals.bytes > SPM_MAX_TOTAL_BYTES - cost {
+        fail spm_err("$label: aggregate expanded mesh bytes exceed $SPM_MAX_TOTAL_BYTES")
+    }
+
+    let mat = spmat_default_gltf()
+    if spm_opt_u64(prim, "material", label)? is .Some(mat_index) {
+        if mat_index >= materials.len() {
+            fail spm_err("$label: material index $mat_index is out of range (materials: ${materials.len()})")
+        }
+        mat = materials[mat_index]
+    }
+    if uv_opt.is_none() &&
+        (mat.base_tex != 0 || mat.mr_tex != 0 || mat.emission_tex != 0 ||
+         mat.normal_tex != 0 || mat.occlusion_tex != 0) {
+        fail spm_err("$label: material uses texture maps but primitive has no TEXCOORD_0")
+    }
+
+    // Bounds cover every POSITION row, including rows not referenced by flat
+    // expansion indices. Repeated primitives sharing one huge POSITION accessor
+    // reuse the cached bounds; distinct scans are aggregate-capped.
+    let bounds = SpmBounds {}
+    if bounds_cache.get_view(pos_index) is .Some(cached) {
+        bounds = SpmBounds { min: cached.min, max: cached.max }
+    } else {
+        if vcount > SPM_MAX_TOTAL_BOUNDS_SCANS {
+            fail spm_err("$label: POSITION count $vcount exceeds the bounds scan cap")
+        }
+        if totals.bounds_scans > SPM_MAX_TOTAL_BOUNDS_SCANS - vcount {
+            fail spm_err("$label: aggregate POSITION bounds scan exceeds $SPM_MAX_TOTAL_BOUNDS_SCANS")
+        }
+        let computed = spmesh_accessor_bounds(doc, pos_index, vcount, label_pos)?
+        totals.bounds_scans += vcount
+        bounds_cache.insert(pos_index, computed)
+        bounds = computed
+    }
+
+    // Charge the final expanded buffers before allocating anything. Flat-normal
+    // deindexing needs no transient vectors: vertices/indices are filled directly
+    // into the charged output vectors.
+    sp_charge(mut asset, cost, remaining)?
+    totals.vertices += out_vcount
+    totals.indices += icount
+    totals.primitives += 1
+    totals.bytes += cost
+
+    let vertices: Vec<SpVertex> = Vec.with_capacity<SpVertex>(out_vcount)
+    let indices: Vec<u64> = Vec.with_capacity<u64>(icount)
+
+    if has_normals {
+        if index_opt is .Some(ai) {
+            let row: u64 = 0
+            while row < icount {
+                let idx = spmesh_read_index(doc, ai, index_component_type, row, vcount, label_indices)?
+                indices.push(idx)
+                row += 1
+            }
+        } else {
+            let row: u64 = 0
+            while row < icount {
+                indices.push(row)
+                row += 1
+            }
+        }
+        let normal_ai: u64 = normal_opt ?? 0
+        let vi: u64 = 0
+        while vi < vcount {
+            let p = spmesh_position(doc, pos_index, vi)?
+            let nx = sp_component(doc, normal_ai, vi, 0)?
+            let ny = sp_component(doc, normal_ai, vi, 1)?
+            let nz = sp_component(doc, normal_ai, vi, 2)?
+            let n = spmesh_authored_normal(sp_v(nx, ny, nz), label_normal)?
+            let vert = spmesh_vertex(doc, p, n, vi, uv_opt, color_opt, color_components, label_color)?
+            vertices.push(vert)
+            vi += 1
+        }
+    } else {
+        let indexed = index_opt.is_some()
+        let index_ai: u64 = index_opt ?? 0
+        let face_what = "$label degenerate triangle"
+        let tri: u64 = 0
+        let tri_count = icount / 3
+        while tri < tri_count {
+            let base = tri * 3
+            let s0: u64 = if indexed {
+                spmesh_read_index(doc, index_ai, index_component_type, base, vcount, label_indices)?
+            } else {
+                base
+            }
+            let s1: u64 = if indexed {
+                spmesh_read_index(doc, index_ai, index_component_type, base + 1, vcount, label_indices)?
+            } else {
+                base + 1
+            }
+            let s2: u64 = if indexed {
+                spmesh_read_index(doc, index_ai, index_component_type, base + 2, vcount, label_indices)?
+            } else {
+                base + 2
+            }
+            let p0 = spmesh_position(doc, pos_index, s0)?
+            let p1 = spmesh_position(doc, pos_index, s1)?
+            let p2 = spmesh_position(doc, pos_index, s2)?
+            let cross = spmesh_triangle_cross(p0, p1, p2)
+            if spmesh_face_unit(cross, face_what)? is .Some(n) {
+                let base_out = vertices.len()
+                vertices.push(spmesh_vertex(doc, p0, n, s0, uv_opt, color_opt, color_components, label_color)?)
+                vertices.push(spmesh_vertex(doc, p1, n, s1, uv_opt, color_opt, color_components, label_color)?)
+                vertices.push(spmesh_vertex(doc, p2, n, s2, uv_opt, color_opt, color_components, label_color)?)
+                indices.push(base_out)
+                indices.push(base_out + 1)
+                indices.push(base_out + 2)
+            }
+            tri += 1
+        }
+    }
+
+    asset.meshes.push(SpMesh {
+        vertices,
+        indices,
+        mat,
+        bounds_min: bounds.min,
+        bounds_max: bounds.max,
+    })
+}
+
+/// Decode every glTF mesh primitive into `asset.meshes`, flattened in mesh then
+/// primitive order. Returns offsets with a sentinel: source mesh `i` owns
+/// `asset.meshes[offsets[i]..offsets[i+1]]`.
+fn sp_meshes(doc: SpDocument, mut asset: SpAsset, remaining: u64) -> Vec<u64> fails { WorkspaceError } {
+    // Version and supported extensions are checked before decoding resources.
+    let materials = spmesh_materials_table(doc, mut asset, remaining)?
+
+    if doc.root.get_view("meshes") is .None {
+        let empty: Vec<u64> = []
+        empty.push(0)
+        return empty
+    }
+    let .Some(meshes) = doc.root.get_view("meshes") else {
+        fail spm_err("glTF: meshes is malformed")
+    }
+    if !meshes.is_array() {
+        fail spm_err("glTF: meshes must be an array")
+    }
+    let mesh_count = meshes.len()
+    if mesh_count > SPM_MAX_TOTAL_PRIMITIVES {
+        fail spm_err("glTF: mesh count $mesh_count exceeds the mesh cap")
+    }
+
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(mesh_count + 1)
+    let totals = SpmTotals {}
+    let usage = Map.new<u64, u64>()
+    let bounds_cache: Map<u64, SpmBounds> = Map.new<u64, SpmBounds>()
+    let mi: u64 = 0
+    while mi < mesh_count {
+        offsets.push(asset.meshes.len())
+        let .Some(mesh) = meshes.at_view(mi) else {
+            fail spm_err("glTF: mesh $mi is malformed")
+        }
+        if !mesh.is_object() {
+            fail spm_err("glTF: mesh $mi must be an object")
+        }
+        spmesh_check_mesh(mesh, "mesh $mi")?
+        let .Some(prims) = mesh.get_view("primitives") else {
+            fail spm_err("glTF: mesh $mi is missing primitives")
+        }
+        if !prims.is_array() {
+            fail spm_err("glTF: mesh $mi.primitives must be an array")
+        }
+        let prim_count = prims.len()
+        if prim_count == 0 {
+            fail spm_err("glTF: mesh $mi has no primitives")
+        }
+        let pi: u64 = 0
+        while pi < prim_count {
+            if totals.primitives >= SPM_MAX_TOTAL_PRIMITIVES {
+                fail spm_err("glTF: aggregate primitive count exceeds $SPM_MAX_TOTAL_PRIMITIVES")
+            }
+            let .Some(prim) = prims.at_view(pi) else {
+                fail spm_err("glTF: mesh $mi primitive $pi is malformed")
+            }
+            spmesh_build_primitive(
+                doc,
+                mut asset,
+                remaining,
+                prim,
+                "mesh $mi primitive $pi",
+                mut totals,
+                materials,
+                mut usage,
+                mut bounds_cache,
+            )?
+            pi += 1
+        }
+        mi += 1
+    }
+    offsets.push(asset.meshes.len())
+    offsets
+}

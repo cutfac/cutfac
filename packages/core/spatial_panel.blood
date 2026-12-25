@@ -1,0 +1,317 @@
+namespace cutfac.core
+
+// Spatial panel runtime for `scene3d` layers.
+//
+// The JSON layer is parsed once (see spatial_parse.blood) into a plain `SpScene`,
+// assets are loaded/tessellated once in `prepare_spatial_panel`, and each frame
+// only re-samples eased transforms and camera motion before calling the
+// rasterizer. Pixels are unpremultiplied (straight) RGBA8 in row-major order,
+// exactly width * height * 4 bytes; no layer opacity/placement is applied here.
+
+const SPP_MODEL_BUDGET_BYTES: u64 = 536_870_912
+
+const SPP_MAX_PROGRESS: f64 = 2.0
+const SPP_MAX_ELAPSED_SECONDS: f64 = 1.0e9
+const SPP_PI: f64 = 3.141_592_653_589_793
+const SPP_RAD_PER_DEG: f64 = 0.017_453_292_519_943_295_8
+
+/// Camera state for one `scene3d` layer. Base pose plus optional eased targets;
+/// `has_orbit` switches the view from `pos`/`target` to the orbit parameters.
+/// All fields default so `SpCamera {}` is a valid camera.
+struct SpCamera {
+    fov: f64 = 45.0
+    pos: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    target: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    up: SpV = SpV { x: 0.0, y: 1.0, z: 0.0 }
+    near: f64 = 0.1
+    far: f64 = 1000.0
+    has_orbit: bool = false
+    orbit_target: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    orbit_radius: f64 = 1.0
+    orbit_azimuth_deg: f64 = 0.0
+    orbit_elevation_deg: f64 = 0.0
+    has_to_orbit: bool = false
+    to_orbit_target: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    to_orbit_radius: f64 = 1.0
+    to_orbit_azimuth_deg: f64 = 0.0
+    to_orbit_elevation_deg: f64 = 0.0
+    to_pos: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    to_target: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// A validated layer plus its prepared per-object assets (one per object).
+/// `cost` is the aggregate model memory charged by preparation.
+pub struct SpatialPanel {
+    priv scene: SpScene
+    priv assets: Vec<SpAsset>
+    pub cost: u64
+}
+
+// ---- Easing-sample interpolation (progress is already eased) ---------------
+
+/// Oracle interpolation: land exactly on `b` when the eased sample is 1.
+fn spp_mix(a: f64, b: f64, t: f64) -> f64 {
+    if t == 1.0 {
+        b
+    } else {
+        a + (b - a) * t
+    }
+}
+
+fn spp_mix_vec(a: SpV, b: SpV, t: f64) -> SpV {
+    if t == 1.0 {
+        b
+    } else {
+        SpV {
+            x: a.x + (b.x - a.x) * t
+            y: a.y + (b.y - a.y) * t
+            z: a.z + (b.z - a.z) * t
+        }
+    }
+}
+
+fn spp_min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn spp_max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Scale oracle: positive pairs never cross below a tiny positive bound and
+/// negative pairs never cross above a tiny negative bound, even when a spring
+/// overshoot extrapolates past the endpoint. Mixed signs keep the raw value.
+fn spp_mix_size(a: f64, b: f64, t: f64) -> f64 {
+    let value = spp_mix(a, b, t)
+    if a > 0.0 && b > 0.0 {
+        let bound = spp_min_f64(1.0e-6, spp_min_f64(a, b))
+        if value < bound { return bound }
+        return value
+    }
+    if a < 0.0 && b < 0.0 {
+        let bound = spp_max_f64(-1.0e-6, spp_max_f64(a, b))
+        if value > bound { return bound }
+        return value
+    }
+    value
+}
+
+// ---- Camera pose -----------------------------------------------------------
+
+/// Orbit eye position: azimuth/elevation in degrees around `target`.
+/// Mirrors the web `orbitCameraPosition` guards (minimum radius, elevation clamp).
+fn spp_orbit_position(target: SpV, radius: f64, azimuth_deg: f64, elevation_deg: f64) -> SpV {
+    let finite_radius = if std.f64.is_finite(radius) { radius } else { 1.0 }
+    let distance = spp_max_f64(1.0e-4, finite_radius)
+    let azimuth = (if std.f64.is_finite(azimuth_deg) { azimuth_deg } else { 0.0 }) * SPP_RAD_PER_DEG
+    let raw_elevation = if std.f64.is_finite(elevation_deg) { elevation_deg } else { 0.0 }
+    let clamped_elevation = sp_clamp(raw_elevation, -89.9, 89.9)
+    let elevation = clamped_elevation * SPP_RAD_PER_DEG
+    let horizontal = std.f64.cos(elevation)
+    SpV {
+        x: target.x + distance * horizontal * std.f64.sin(azimuth)
+        y: target.y + distance * std.f64.sin(elevation)
+        z: target.z + distance * horizontal * std.f64.cos(azimuth)
+    }
+}
+
+fn spp_camera_aim(cam: SpCamera, t: f64) -> SpV {
+    if cam.has_orbit {
+        return spp_mix_vec(cam.orbit_target, cam.to_orbit_target, t)
+    }
+    spp_mix_vec(cam.target, cam.to_target, t)
+}
+
+fn spp_camera_eye(cam: SpCamera, t: f64) -> SpV {
+    if cam.has_orbit {
+        let target = spp_mix_vec(cam.orbit_target, cam.to_orbit_target, t)
+        let radius = spp_mix_size(cam.orbit_radius, cam.to_orbit_radius, t)
+        let azimuth_deg = spp_mix(cam.orbit_azimuth_deg, cam.to_orbit_azimuth_deg, t)
+        let elevation_deg = spp_mix(cam.orbit_elevation_deg, cam.to_orbit_elevation_deg, t)
+        return spp_orbit_position(target, radius, azimuth_deg, elevation_deg)
+    }
+    spp_mix_vec(cam.pos, cam.to_pos, t)
+}
+
+/// Evaluate the camera at eased progress `t` into a rasterizer view. `focal` is
+/// vertical-field-of-view focal length in pixels, and `fwd` is forward-positive.
+fn spp_camera_resolve(cam: SpCamera, height: u64, t: f64) -> SpView fails { WorkspaceError } {
+    let eye = spp_camera_eye(cam, t)
+    let aim = spp_camera_aim(cam, t)
+    let delta = sp_sub(aim, eye)
+    let view_len = sp_len(delta)
+    if !(view_len > 1e-6) {
+        fail .InvalidConfig { message: "Camera position and target must differ" }
+    }
+    let up_len = sp_len(cam.up)
+    if !(up_len > 1e-6) {
+        fail .InvalidConfig { message: "Camera up must be non-zero" }
+    }
+    let cross = sp_cross(delta, cam.up)
+    let cross_len = sp_len(cross)
+    if !(cross_len > 1e-6 * view_len * up_len) {
+        fail .InvalidConfig { message: "Camera up must not align with the view" }
+    }
+    let fwd = sp_scale(delta, 1.0 / view_len)
+    let right = sp_scale(cross, 1.0 / cross_len)
+    let up = sp_cross(right, fwd)
+    let half_fov = cam.fov * SPP_PI / 360.0
+    let focal = (height.to_f64() * 0.5) * std.f64.cos(half_fov) / std.f64.sin(half_fov)
+    SpView {
+        eye: eye
+        right: right
+        up: up
+        fwd: fwd
+        focal: focal
+        near: cam.near
+        far: cam.far
+    }
+}
+
+// ---- Per-frame sampling ----------------------------------------------------
+
+fn spp_pose_problem(eye: SpV, aim: SpV, up: SpV) -> str {
+    let delta = sp_sub(aim, eye)
+    let view_len = sp_len(delta)
+    if !(view_len > 1e-6) {
+        return "Camera position and target must differ"
+    }
+    let up_len = sp_len(up)
+    if !(up_len > 1e-6) {
+        return "Camera up must be non-zero"
+    }
+    let cross_len = sp_len(sp_cross(delta, up))
+    if !(cross_len > 1e-6 * view_len * up_len) {
+        return "Camera up must not align with the view"
+    }
+    ""
+}
+
+fn spp_object_matrix(obj: SpObject, t: f64) -> SpMatrix {
+    let pos = spp_mix_vec(obj.pos, obj.to_pos, t)
+    let rot = spp_mix_vec(obj.rot, obj.to_rot, t)
+    let scale = SpV {
+        x: spp_mix_size(obj.scale.x, obj.to_scale.x, t)
+        y: spp_mix_size(obj.scale.y, obj.to_scale.y, t)
+        z: spp_mix_size(obj.scale.z, obj.to_scale.z, t)
+    }
+    sp_trs(pos, rot, scale)
+}
+
+fn spp_check_sample_inputs(progress: f64, elapsed_seconds: f64) -> () fails { WorkspaceError } {
+    if !std.f64.is_finite(progress) {
+        fail .InvalidConfig { message: "spatial panel progress must be a finite number" }
+    }
+    if progress < -SPP_MAX_PROGRESS || progress > SPP_MAX_PROGRESS {
+        fail .InvalidConfig { message: "spatial panel progress is out of range" }
+    }
+    if !std.f64.is_finite(elapsed_seconds) {
+        fail .InvalidConfig { message: "spatial panel elapsed seconds must be a finite number" }
+    }
+    if elapsed_seconds < -SPP_MAX_ELAPSED_SECONDS || elapsed_seconds > SPP_MAX_ELAPSED_SECONDS {
+        fail .InvalidConfig { message: "spatial panel elapsed seconds is out of range" }
+    }
+}
+
+// ---- Public API ------------------------------------------------------------
+
+/// Validate a `scene3d` layer panel without touching the filesystem.
+pub fn validate_spatial_panel(layer_json: str) -> () fails { WorkspaceError } {
+    let scene = sp_parse_scene(layer_json)?
+    let _ = scene.width
+    ()
+}
+
+/// Parse, validate, and load/tessellate every object's asset once.
+pub fn prepare_spatial_panel(
+    ws: Workspace,
+    item_id: str,
+    layer_json: str,
+) -> SpatialPanel needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let scene = sp_parse_scene(layer_json)?
+    if !film_item_ok(item_id) {
+        fail .PathEscape { path: item_id.clone() }
+    }
+    let assets: Vec<SpAsset> = Vec.with_capacity<SpAsset>(scene.objects.len())
+    let spent: u64 = 0
+    let index: u64 = 0
+    while index < scene.objects.len() {
+        let obj = scene.objects[index]
+        if !obj.src.is_empty() {
+            let remaining = SPP_MODEL_BUDGET_BYTES - spent
+            let asset = sp_load_model(ws, item_id, obj, remaining)?
+            if asset.cost > remaining {
+                fail .InvalidConfig { message: "3D models exceed the shared 512 MiB live model budget" }
+            }
+            spent += asset.cost
+            assets.push(move asset)
+        } else {
+            let mesh = sp_primitive(obj)?
+            let asset = SpAsset { meshes: [mesh], cost: 0 }
+            assets.push(move asset)
+        }
+        index += 1
+    }
+    SpatialPanel { scene: scene, assets: assets, cost: spent }
+}
+
+/// Render one straight-RGBA8 panel frame from already prepared scene/assets.
+pub fn render_prepared_spatial_panel(
+    panel: SpatialPanel,
+    progress: f64,
+    elapsed_seconds: f64,
+) -> Vec<u8> fails { WorkspaceError } {
+    spp_check_sample_inputs(progress, elapsed_seconds)?
+    let scene = panel.scene
+    let width = scene.width
+    let height = scene.height
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        fail .InvalidConfig { message: "spatial panel dimensions are out of range" }
+    }
+    let view = spp_camera_resolve(scene.camera, height, progress)?
+    let object_count = scene.objects.len()
+    if panel.assets.len() != object_count {
+        fail .InvalidConfig { message: "spatial panel assets do not match its objects" }
+    }
+    let draws: Vec<SpDraw> = Vec.with_capacity<SpDraw>(object_count)
+    let i: u64 = 0
+    while i < object_count {
+        let obj = scene.objects[i]
+        if obj.visible {
+            let wrapper = spp_object_matrix(obj, progress)
+            if obj.src.is_empty() {
+                // Prepared primitives hold one tessellated mesh at index 0.
+                draws.push(SpDraw {
+                    object_index: i
+                    mesh_index: 0
+                    matrix: wrapper
+                    cast: obj.cast
+                    receive: obj.receive
+                })
+            } else {
+                let asset = panel.assets[i]
+                sp_model_draws(asset, obj, i, wrapper, elapsed_seconds, mut draws)?
+            }
+        }
+        i += 1
+    }
+    let pixels = sp_raster(scene, view, panel.assets, draws)?
+    let expected = width * height * 4
+    if pixels.len() != expected {
+        fail .InvalidConfig { message: "spatial rasterizer returned an unexpected pixel buffer size" }
+    }
+    pixels
+}
+
+/// Validate, prepare once, and render one panel frame at already-eased progress.
+pub fn render_spatial_panel(
+    ws: Workspace,
+    item_id: str,
+    layer_json: str,
+    progress: f64,
+    elapsed_seconds: f64,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    spp_check_sample_inputs(progress, elapsed_seconds)?
+    let panel = prepare_spatial_panel(ws, item_id, layer_json)?
+    render_prepared_spatial_panel(panel, progress, elapsed_seconds)?
+}

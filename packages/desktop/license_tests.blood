@@ -1,0 +1,123 @@
+namespace cutfac.desktop
+
+// Synthetic one-use signer. Private material was discarded at fixture creation.
+test "license grants authenticate both payload and saved key before applying time boundaries" {
+    provide { LicenseKit } {
+        let verifier = "6b238d732a40446640fc8e395b192d16a8ad05d8f74d9a59aae1003354624f6b"
+        let token = "eyJrZXkiOiJzeW50aGV0aWMiLCJjaGVja2VkQXQiOjEwMDAwMDAwMDAsImV4cGlyZXNBdCI6bnVsbCwidXBkYXRlc1VudGlsIjoyMDAwMDAwMDAwfQ.0bgSIrd6sMfe4qT3xUB4aPlNCmXkkrM3dJK23TKsM0OoqxDGLU_NjbFTTxdO0L5PHAD6GNp-98PJeyxypv2xDw"
+        let saved = "{\"licenseKey\":\"synthetic\",\"license\":{\"token\":\"$token\"}}"
+        assert !paid_in_settings(saved, 1000000000, 0)
+        assert updates_until(saved).is_none()
+        let grant = license_saved(saved, verifier)
+        assert grant.is_some()
+        if grant is .Some(g) {
+            assert g.until == .Some(2000000000)
+            assert license_holds(g, 1000000000, 2000000000)
+            assert !license_holds(g, 1000000000, 2000000001)
+            assert license_holds(g, 913600000, 0)
+            assert !license_holds(g, 913599999, 0)
+            assert license_holds(g, 1604800000, 0)
+            assert !license_holds(g, 1604800001, 0)
+        }
+        assert license_open("other", token, verifier).is_none()
+        assert license_open("synthetic", "$token.extra", verifier).is_none()
+        assert license_open("synthetic", "eyJrZXkiOiJzeW50aGV0aWMiLCJjaGVja2VkQXQiOjEwMDAwMDAwMDAsImV4cGlyZXNBdCI6bnVsbCwidXBkYXRlc1VudGlsIjoyMDAwMDAwMDAwfQ.0LgSIrd6sMfe4qT3xUB4aPlNCmXkkrM3dJK23TKsM0OoqxDGLU_NjbFTTxdO0L5PHAD6GNp-98PJeyxypv2xDw", verifier).is_none()
+        assert license_open("synthetic", "eyJrZXkiOiJzeW50aGV0aWMiLCJjaGVja2VkQXQiOjEwMDAwMDAwMDB9.1xVnsmPy12N0BMUwmNK0ZCn4PAR5q4xY0Lt6iFvkn29C45y2VlCfakExzHJ144LnOE2lqV9OijLsVo3Zee_8Aw", verifier).is_none()
+        let plan = license_open("synthetic", "eyJrZXkiOiJzeW50aGV0aWMiLCJjaGVja2VkQXQiOjEwMDAwMDAwMDAsImV4cGlyZXNBdCI6MTAwMDAwMDEwMH0.ps-5GFosbqiP05Jh3gWp0YWGQp4T69rFtS6MVmzXxl2-i83dxg3T_izGX2hx3ly4e1wwCmePlLzKbN7jGHKfCw", verifier)
+        assert plan.is_some()
+        if plan is .Some(g) {
+            assert license_holds(g, 1000000099, 3000000000)
+            assert !license_holds(g, 1000000100, 0)
+        }
+        // Both replies really are signed, but replacing a working key still
+        // requires this build and this instant to be covered by the new one.
+        let subscription = LicenseAnswer { status: "granted", grant: plan }
+        assert license_can_replace(grant, subscription, 1000000099, 0)
+        assert !license_can_replace(grant, subscription, 1000000100, 0)
+        let perpetual = LicenseAnswer { status: "granted", grant }
+        assert !license_can_replace(plan, perpetual, 1000000000, 2000000001)
+        let current = LicenseGrant { checked: 1604800001, expires: .None, until: .None }
+        assert !license_can_replace(.Some(current), perpetual, 1604800001, 0)
+        assert !license_can_replace(grant, LicenseAnswer { status: "ended" }, 1000000000, 0)
+        let offline = LicenseAnswer { held: "synthetic-seat" }
+        assert !license_can_replace(grant, offline, 1000000000, 0)
+        assert license_can_replace(grant, offline, 1604800001, 0)
+    }
+}
+
+test "license rejects malformed and unsigned settings" {
+    provide { LicenseKit } {
+        for raw in ["{", "{}", "{\"licenseKey\":\"synthetic\",\"license\":{\"checkedAt\":100}}"] {
+            assert !paid_in_settings(raw, 100, 0)
+            assert updates_until(raw).is_none()
+        }
+    }
+}
+
+test "license refusals replace stale grants but an unanswered refresh preserves grace" {
+    provide { LicenseKit } {
+        let timeout = license_reply("synthetic", "", WebReply { status: 503 })
+        let patch = std.json.Value.parse(license_patch("synthetic", true, timeout, 100)) ?? std.json.Value.Null
+        assert patch.is_object() && patch.get_view("license").is_none()
+        let replacement = std.json.Value.parse(license_patch("synthetic", false, timeout, 100)) ?? std.json.Value.Null
+        assert (replacement.get("license") ?? std.json.Value.Bool { value: false }).is_null()
+        let ended = license_reply("synthetic", "", WebReply { status: 402 })
+        let expired = std.json.Value.parse(license_patch("synthetic", true, ended, 100)) ?? std.json.Value.Null
+        let record = expired.get("license") ?? std.json.Value.Null
+        assert license_text(record, "refusal") == "ended"
+        assert license_reply("synthetic", "", WebReply { status: 401 }).status == "invalid"
+        let unsigned = WebReply { status: 200, body: "{\"expiresAt\":null}" }
+        assert license_reply("synthetic", "", unsigned).status == "unavailable"
+    }
+}
+
+test "license activation requires a machine and preserves the new seat if verification times out" {
+    provide { LicenseKit } {
+        let pending = license_reply("synthetic", "previous", WebReply { status: 428 })
+        let missing = license_first(move pending, "")
+        assert missing.status == "unavailable" && missing.held == "previous"
+        let retry = license_reply("synthetic", "previous", WebReply { status: 428 })
+        let activate = license_first(move retry, "machine")
+        assert activate.status == "activate"
+        let full = license_activated(activate.held, WebReply { status: 409 })
+        assert full.status == "full" && full.held.is_empty()
+        let bad = license_activated(activate.held, WebReply { status: 200, body: "{\"activation\":\"../bad\"}" })
+        assert bad.status == "unavailable" && bad.held == "previous"
+        let verified = license_activated(activate.held, WebReply { status: 200, body: "{\"activation\":\"new-seat\"}" })
+        assert verified.status == "verify" && verified.held == "new-seat"
+        let rejected = license_reply("synthetic", verified.held, WebReply { status: 401 })
+        let (reason, retire) = license_set_rejection(false, "previous", .None, rejected, 100, 0)
+        assert reason == "invalid" && retire == "new-seat"
+        let existing = license_reply("synthetic", "previous", WebReply { status: 401 })
+        let (invalid, keep) = license_set_rejection(true, "previous", .None, existing, 100, 0)
+        assert invalid == "invalid" && keep.is_empty()
+        let unanswered = license_reply("synthetic", verified.held, WebReply {})
+        let saved = std.json.Value.parse(license_patch("synthetic", false, unanswered, 100)) ?? std.json.Value.Null
+        assert license_text(saved, "licenseActivation") == "new-seat"
+        let plan = license_activated(activate.held, WebReply { status: 200, body: "{\"activation\":null}" })
+        assert plan.status == "verify" && plan.held.is_empty()
+    }
+}
+
+test "license deactivation clears orphaned fields but keeps a real seat on an ambiguous response" {
+    assert license_can_clear("", "orphan", 0)
+    assert license_can_clear("synthetic", "", 0)
+    assert license_can_clear("synthetic", "seat", 204)
+    assert license_can_clear("synthetic", "seat", 401)
+    assert !license_can_clear("synthetic", "seat", 0)
+    assert !license_can_clear("synthetic", "seat", 503)
+    assert !license_can_clear("synthetic", "seat", 200)
+}
+
+test "license renewal only accepts a successful absolute HTTPS checkout URL without credentials" {
+    let checkout = "https://polar.sh/checkout/renewal?locale=ko"
+    let body = "{\"url\":\"$checkout\"}"
+    assert license_checkout(WebReply { status: 200, body: body.clone() }) == checkout
+    assert license_checkout(WebReply { status: 402, body }).is_empty()
+    assert license_checkout(WebReply { status: 200, body: "{}" }).is_empty()
+    for url in ["http://example.org", "https://", "https:///path", "https://example.org\n",
+        "https://user@example.org", "https://example.org:bad", "https://example.org\\bad"] {
+        let encoded = std.json.encode(url)
+        assert license_checkout(WebReply { status: 200, body: "{\"url\":$encoded}" }).is_empty()
+    }
+}

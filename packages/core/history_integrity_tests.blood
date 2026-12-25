@@ -1,0 +1,225 @@
+namespace cutfac.core
+
+test "history checks the seen owner, bytes and entry, including a newly discovered outside edit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, item) = create_item(ws, "Checked history", "", "", "")?
+        let media = "items/$id/clip.mp4"
+        let path = "items/$id/history/history.yaml"
+        ws.write_text(media, "111")?
+        let _ = record_media_unlocked(ws, id, "clip.mp4", "Base", "")?
+        ws.write_text(media, "222")?
+        let _ = record_media_unlocked(ws, id, "clip.mp4", "Changed", "")?
+        let raw = ws.read_text(path)?
+        let token = text_revision(raw)
+        let expected = load_history_checked(ws, id)?.entries[0].id.clone()
+        let stale_owner = try {
+            let _ = undo_media_checked(ws, id, .Some("other"), .Some(token.clone()), .None, .Some(expected.clone()))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:owner:")
+            err => fail err
+        }
+        assert stale_owner
+        ws.write_text(path, "$raw\n")?
+        let stale_history = try {
+            let _ = undo_media_checked(ws, id, .Some(item.created.clone()), .Some(token), .None, .Some(expected.clone()))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:history:")
+            err => fail err
+        }
+        assert stale_history && ws.read_text(media)? == "222"
+        ws.write_text(media, "333")?
+        let current = history_revision(ws, id)?
+        let stale_entry = try {
+            let _ = undo_media_checked(ws, id, .Some(item.created.clone()), .Some(current), .Some("none"), .Some(expected))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:history:")
+            err => fail err
+        }
+        assert stale_entry
+        assert ws.read_text(media)? == "333"
+        let doc = load_history_checked(ws, id)?
+        assert doc.entries.len() == 2 && doc.entries[1].cause == "outside"
+        let _ = undo_media_checked(ws, id, .Some(item.created), .Some(history_revision(ws, id)?), .None, .Some(doc.entries[1].id.clone()))?
+        assert ws.read_text(media)? == "222"
+    }
+}
+
+test "history records actual film heads and verifies both retained and currently published masters" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Master", "", "", "")?
+        let dir = "items/$id"
+        let media = "$dir/render.mp4"
+        let first = save_composition(ws, id, Composition { scenes: [Scene { id: "one", frames: 12 }] }, .None)?
+        ws.write_text(media, "export-one")?
+        film_mark_published(ws, id, first, "render.mp4")?
+        ws.write_text("$dir/edits/r/before.mp4", "export-one")?
+        let base = record_film_unlocked(ws, id, "render.mp4", first, "edits/r/before.mp4", "original", "", "", -1.0, -1.0)?
+        let second = save_composition(ws, id, Composition { scenes: [Scene { id: "two", frames: 25 }] }, .Some(first.clone()))?
+        ws.write_text(media, "export-two")?
+        film_mark_published(ws, id, second, "render.mp4")?
+        ws.write_text("$dir/edits/r/after.mp4", "export-two")?
+        let next = record_film_unlocked(ws, id, "render.mp4", second, "edits/r/after.mp4", "edit", "", "", -1.0, -1.0)?
+        let manifest = ws.read_text(film_rev_manifest_rel(ws, id))?
+        let yaml = ws.read_text("$dir/history/history.yaml")?
+
+        ws.write_text(media, "outside!!!")?
+        let refused = try { let _ = undo_media(ws, id)?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert refused && ws.read_text(media)? == "outside!!!"
+        assert ws.read_text(film_rev_manifest_rel(ws, id))? == manifest
+        assert ws.read_text("$dir/history/history.yaml")? == yaml
+        ws.write_text(media, "export-two")?
+        ws.write_text("$dir/edits/r/before.mp4", "corruption")?
+        let tampered = try { let _ = restore_version(ws, id, base.id)?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert tampered && film_rev_is_published(ws, id, second, "render.mp4")
+        assert load_composition(ws, id) is .Some(c) && c.scenes[0].frames == 25
+        ws.write_text("$dir/edits/r/before.mp4", "export-one")?
+        assert undo_media(ws, id)? is .Some(old) && old.id == base.id
+        assert ws.read_text(media)? == "export-one"
+        assert film_rev_is_published(ws, id, first, "render.mp4")
+        assert film_rev_read_published(ws, id) is .Some(mark) && mark.revision == first
+        assert redo_media(ws, id)? is .Some(redone) && redone.id == next.id
+        assert ws.read_text(media)? == "export-two"
+        assert film_rev_is_published(ws, id, second, "render.mp4")
+
+        let draft = save_composition(ws, id, Composition { scenes: [Scene { id: "draft", frames: 43 }] }, .Some(second.clone()))?
+        let stale = try { let _ = undo_media_checked(ws, id, .None, .None, .Some(second), .None)?; false } catch {
+            WorkspaceError.InvalidConfig { message } => message.starts_with("STALE_REVISION:film:$draft")
+            err => fail err
+        }
+        assert stale
+        let _ = undo_media(ws, id)?
+        assert load_composition(ws, id) is .Some(back) && back.scenes[0].frames == 25
+        let _ = redo_media(ws, id)?
+        assert load_composition(ws, id) is .Some(external) && external.scenes[0].frames == 43
+        assert ws.read_text(media)? == "export-two"
+    }
+}
+
+test "history migrates interleaved legacy media per file and keeps byte names bounded" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Interleaved", "", "", "")?
+        let dir = "items/$id"
+        ws.write_text("$dir/history/a.mp4", "old A")?
+        ws.write_text("$dir/history/b.mp4", "only B")?
+        ws.write_text("$dir/history/c.mp4", "new A")?
+        ws.write_text("$dir/a.mp4", "new A")?
+        ws.write_text("$dir/b.mp4", "only B")?
+        ws.write_text("$dir/history/history.json", "{\"cursor\":3,\"versions\":[{\"id\":\"v1\",\"at\":\"t\",\"media\":\"a.mp4\",\"snapshot_path\":\"$dir/history/a.mp4\"},{\"id\":\"v2\",\"at\":\"t\",\"media\":\"b.mp4\",\"snapshot_path\":\"$dir/history/b.mp4\"},{\"id\":\"v3\",\"at\":\"t\",\"media\":\"a.mp4\",\"snapshot_path\":\"$dir/history/c.mp4\"}]}")?
+        assert undo_media(ws, id)? is .Some(v) && v.id == "v1"
+        assert ws.read_text("$dir/a.mp4")? == "old A"
+        assert ws.read_text("$dir/b.mp4")? == "only B"
+        let _ = redo_media(ws, id)?
+        assert ws.read_text("$dir/a.mp4")? == "new A"
+        let name = "가"
+        while name.len() < 249 { name = "${name}가" }
+        name = "$name.mp4"
+        ws.write_text("$dir/$name", "long")?
+        let version = record_media_unlocked(ws, id, name, "Long", "")?
+        assert film_rev_last_segment(version.file).len() <= 255
+        assert ws.read_text("$dir/${version.file}")? == "long"
+    }
+}
+
+test "main detail YAML distinguishes absent null and empty fields while normalizing retired statuses" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Details", "", "", "")?
+        let path = "items/$id/history/history.yaml"
+        ws.write_text("items/$id/item.yaml", "title: Details\nstatus: review\nhook: now\nnotes: saved\nupdated: old\ncustom: keep\n")?
+        ws.write_text(path, "cursor: 1\nentries:\n  - kind: details\n    id: d1\n    at: t\n    before:\n      hook: null\n      notes: \"\"\n      status: idea\n    after:\n      hook: now\n      notes: saved\n      status: review\n")?
+        let _ = undo_media_checked(ws, id, .None, .None, .None, .Some("d1"))?
+        let restored = get_item(ws, id)?
+        assert restored.status == "drafting" && restored.updated == persistence_now_iso()
+        let item = std.json.Value.parse(yaml_to_json(restored.raw_yaml)?)?
+        assert item.get_view("hook").is_none()
+        assert fm_get_str(item, "notes") == .Some("")
+        assert fm_get_str(item, "custom") == .Some("keep")
+        let persisted = std.json.Value.parse(ws.read_text(path)?)?
+        let before = persisted.get("entries")?.at(0)?.get("before")?
+        assert before.get_view("hook") is .Some(.Null)
+        assert fm_get_str(before, "notes") == .Some("")
+        assert before.get_view("title").is_none()
+        let _ = redo_media_checked(ws, id, .None, .None, .None, .Some("d1"))?
+        let after = get_item(ws, id)?
+        assert after.hook == "now" && after.notes == "saved" && after.status == "review"
+    }
+}
+
+test "history restores the variant verdict and range through repeated source picks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Attribution", "", "", "")?
+        let original = save_composition(ws, id, Composition { scenes: [Scene { id: "a", frames: 30 }] }, .None)?
+        let fb = request_edit(ws, id, EditRequest { body: "Try another pace", media: "render.mp4" })?
+        let base = record_film_unlocked(ws, id, "render.mp4", original, "", "original", fb.id, "", -1.0, -1.0)?
+        let changed = save_composition(ws, id, Composition { scenes: [Scene { id: "a", frames: 44 }] }, .Some(original))?
+        let _ = save_variant(ws, id, fb.id, "Fast", "render.mp4", changed)?
+        let take = record_film_unlocked(ws, id, "render.mp4", changed, "", "edit", fb.id, "Fast", 0.25, 0.75)?
+        let _ = undo_media(ws, id)?
+        assert get_item(ws, id)?.feedback[0].decision == "restored"
+        let _ = redo_media(ws, id)?
+        let decided = get_item(ws, id)?.feedback[0]
+        assert decided.decision == "approved" && decided.variants_picked == "Fast"
+        assert decided.variants_combined == changed
+        let part = std.json.Cursor.new(decided.raw_json).field("variants")?.field("part")?
+        assert part.field("start")?.as_f64()? == 0.25 && part.field("end")?.as_f64()? == 0.75
+        let _ = restore_version(ws, id, base.id)?
+        let pick = restore_version(ws, id, take.id)?
+        let _ = restore_version(ws, id, base.id)?
+        let again = restore_version(ws, id, pick.id)?
+        assert again.source == pick.id && again.part == take.part
+        assert get_item(ws, id)?.feedback[0].variants_combined == changed
+    }
+}
+
+test "main digest-addressed export and revision YAML restore only the matching film" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Main snapshots", "", "", "")?
+        let dir = "items/$id"
+        let current = save_composition(ws, id, Composition { scenes: [Scene { id: "other", frames: 54 }] }, .None)?
+        let rev = LEGACY_FILM_T_OLD_REV0
+        let digest = LEGACY_FILM_T_D_OUT
+        let folder = "$dir/history/compositions"
+        ws.write_text("$folder/revisions/$rev.json", LEGACY_FILM_T_DRAFT0)?
+        ws.write_text("$folder/$digest.mp4", "rendered-mp4-v1")?
+        let body = "versions:\n  - id: main-1\n    at: 2026-01-01T00:00:00Z\n    media: render.mp4\n    file: history/compositions/revisions/$rev.json\n    revision: $rev\n    master: history/compositions/$digest.mp4\n    size: 173\n"
+        ws.write_text("$dir/history/history.yaml", body)?
+        let _ = record_film_unlocked(ws, id, "render.mp4", current, "", "original", "", "", -1.0, -1.0)?
+        let raw = ws.read_text("$dir/history/history.yaml")?
+        let manifest = ws.read_text("$folder/manifest.json")?
+        ws.write_text("$folder/$digest.json", std.text.replace(LEGACY_FILM_T_LATEST0, rev, current))?
+        let blocked = try { let _ = restore_version(ws, id, "main-1")?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert blocked && !(ws.exists("$dir/render.mp4")?)
+        assert ws.read_text("$dir/history/history.yaml")? == raw
+        assert ws.read_text("$folder/manifest.json")? == manifest
+        ws.write_text("$folder/$digest.json", LEGACY_FILM_T_LATEST0)?
+        let picked = restore_version(ws, id, "main-1")?
+        assert picked.source == "main-1"
+        assert film_rev_is_published(ws, id, LEGACY_FILM_T_NEW_REV0, "render.mp4")
+        assert ws.read_text("$dir/render.mp4")? == "rendered-mp4-v1"
+        let _ = undo_media(ws, id)?
+        assert load_composition(ws, id) is .Some(prev) && prev.scenes[0].frames == 54
+    }
+}

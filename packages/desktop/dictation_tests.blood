@@ -1,0 +1,136 @@
+namespace cutfac.desktop
+
+priv extern service SpeechFixture {
+    @objc_class("NSOperationQueue") fn queues() -> SpeechObj
+    @objc("setSuspended:") fn suspend(queue: SpeechObj, flag: bool)
+    @objc("addOperationWithBlock:") fn add(queue: SpeechObj, block: objc.ObjcBlock<fn() -> ()>)
+    @objc("waitUntilAllOperationsAreFinished") fn wait(queue: SpeechObj)
+    @objc_class("NSError") fn errors() -> SpeechObj
+    @objc("errorWithDomain:code:userInfo:") fn error(cls: SpeechObj, domain: SpeechObj, code: i64, info: u64) -> SpeechObj
+}
+
+// No permissions or audio devices: exercise the actual callback mailbox
+// using Foundation objects with no attached engine, task or input tap.
+test "dictation discards late results, accepts the first final once and bounds transcription" {
+    provide { SpeechKit, AppleKit, SpeechFixture } {
+        let pool = Speech.push()
+        defer Speech.pop(pool)
+        let first = Speech.create(Speech.object_class())
+        defer Speech.release(first)
+        let second = Speech.create(Speech.object_class())
+        defer Speech.release(second)
+        assert speech_publish(first, 101)
+        defer speech_close(101, true, true)
+        assert !speech_publish(second, 102)
+        let d = Dictation { status: "transcribing", session: SpeechSession { token: 101 } }
+        speech_deliver(101, speech_string(c"discard this"), false)
+        cancel_dictation(mut d)
+        assert d.status == "idle" && d.text.is_empty()
+
+        assert speech_publish(second, 102)
+        defer speech_close(102, true, true)
+        d = Dictation { status: "recording", session: SpeechSession { token: 102 } }
+        speech_deliver(101, speech_string(c"stale result"), false)
+        speech_close(101, false, false)
+        assert poll_dictation(mut d, 60000)
+        assert d.status == "transcribing" && d.text.is_empty()
+        // Let the queue's copy outlive our reference and deliver off-thread.
+        let queue = Speech.create(SpeechFixture.queues())
+        defer Speech.release(queue)
+        SpeechFixture.suspend(queue, true)
+        let token = d.session.token
+        let block = Speech.timer() {
+            let local = Speech.push()
+            defer Speech.pop(local)
+            speech_deliver(token, speech_string(c"  앞에 3초  "), false)
+        }
+        SpeechFixture.add(queue, block)
+        objc.block_release(move block)
+        SpeechFixture.suspend(queue, false)
+        SpeechFixture.wait(queue)
+        speech_deliver(102, speech_string(c"duplicate final"), false)
+        let late = SpeechFixture.error(SpeechFixture.errors(), speech_string(c"kAFAssistantErrorDomain"), 1700, 0)
+        speech_completion(102, SpeechObj {}, late)
+        assert poll_dictation(mut d, 60001)
+        assert d.status == "done" && d.text == "앞에 3초"
+        assert !poll_dictation(mut d, 60002)
+
+        let silent = Speech.create(Speech.object_class())
+        defer Speech.release(silent)
+        assert speech_publish(silent, 103)
+        defer speech_close(103, true, true)
+        d = Dictation { status: "transcribing", session: SpeechSession { token: 103, since: 60000 } }
+        assert !poll_dictation(mut d, 149999)
+        assert poll_dictation(mut d, 150000)
+        assert d.status == "failed" && d.text.is_empty()
+        let blank = Speech.create(Speech.object_class())
+        defer Speech.release(blank)
+        assert speech_publish(blank, 104)
+        defer speech_close(104, true, true)
+        d = Dictation { status: "transcribing", session: SpeechSession { token: 104 } }
+        speech_deliver(104, speech_string(c"   "), false)
+        assert poll_dictation(mut d, 100)
+        assert d.status == "done" && d.text.is_empty()
+
+        for (domain, code, status, reason) in [
+            (c"kLSRErrorDomain", 102i64, "unavailable", "missing_assets"),
+            (c"kLSRErrorDomain", 201i64, "unavailable", ""),
+            (c"kAFAssistantErrorDomain", 1700i64, "denied", ""),
+            (c"kAFAssistantErrorDomain", 1110i64, "done", ""),
+            (c"other", 1110i64, "failed", ""),
+        ] {
+            let box = Speech.create(Speech.object_class())
+            defer Speech.release(box)
+            let id = Speech.now(6)
+            assert speech_publish(box, id)
+            defer speech_close(id, true, true)
+            d = Dictation { status: "transcribing", session: SpeechSession { token: id } }
+            let err = SpeechFixture.error(SpeechFixture.errors(), speech_string(domain), code, 0)
+            speech_completion(id, SpeechObj {}, err)
+            assert poll_dictation(mut d, 100)
+            assert d.status == status && d.reason == reason && d.text.is_empty()
+        }
+    }
+}
+
+test "dictation rejects a recognizer fallback to the wrong language, not another region" {
+    provide { SpeechKit } {
+        let pool = Speech.push()
+        defer Speech.pop(pool)
+        let english = Speech.locale(Speech.locale_class(), speech_string(c"en-GB"))
+        let korean = Speech.locale(Speech.locale_class(), speech_string(c"ko-KR"))
+        assert speech_matches(english, false) && !speech_matches(english, true)
+        assert speech_matches(korean, true) && !speech_matches(korean, false)
+    }
+}
+
+test "dictation caps pending input at one minute from recording, not from permission request" {
+    provide { SpeechKit } {
+        let d = Dictation { status: "recording", session: SpeechSession { since: 12000 } }
+        assert !speech_advance(mut d, .Pending, 71999)
+        assert d.status == "recording"
+        assert speech_advance(mut d, .Pending, 72000)
+        assert d.status == "transcribing"
+        assert !speech_advance(mut d, .Pending, 72001)
+    }
+}
+
+test "dictation cancellation during authorization is terminal and invalid languages never prompt" {
+    provide { SpeechKit, AppleKit } {
+        let d = Dictation { status: "requesting", session: SpeechSession { pending: true, asked_microphone: true } }
+        stop_dictation(mut d)
+        assert d.status == "idle"
+        assert !poll_dictation(mut d, 100)
+        start_dictation(mut d, "fr", 101)
+        assert d.status == "unavailable" && d.reason == "unsupported_locale" && d.text.is_empty()
+        // Use an expired time so even a broken authorization gate cannot
+        // reach the real permission APIs during this negative control.
+        d.status = "requesting"
+        assert !poll_dictation(mut d, 90000)
+        d = Dictation { status: "requesting", session: SpeechSession { pending: true, since: 10, asked_speech: true } }
+        assert poll_dictation(mut d, 90010)
+        assert d.status == "failed"
+        d.status = "requesting"
+        assert !poll_dictation(mut d, 90011)
+    }
+}

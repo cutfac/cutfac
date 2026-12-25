@@ -1,0 +1,92 @@
+namespace cutfac
+
+@derive(Eq, Show)
+pub enum McpPlan {
+    Run { workspace: str, run_json: str, feedback: bool }
+    BoardRequired
+    Usage { message: str }
+}
+
+/// Validate `mcp` flags. `board_env` is true when CUTFAC_ACP_BOARD=1, where the board supplies
+/// the run token and a plain launch must be refused instead of becoming a standalone server.
+pub fn plan_mcp(args: Vec<str>, board_env: bool) -> McpPlan {
+    mcp_board_policy(parse_mcp(args), board_env)
+}
+
+priv fn parse_mcp(args: Vec<str>) -> McpPlan {
+    let spec = OptSpec {
+        value_flags: ["--workspace", "--run"],
+        bool_flags: ["--no-feedback"],
+    }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return McpPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 0 {
+        return McpPlan.Usage { message: "unexpected argument" }
+    }
+    let workspace = "."
+    if parsed.value("--workspace") is .Some(raw) {
+        let clean = raw.trim().clone()
+        if clean.is_empty() {
+            return McpPlan.Usage {
+                message: "option --workspace requires a non-empty value",
+            }
+        }
+        workspace = clean
+    }
+    let run_json = ""
+    if parsed.has("--run") {
+        let .Some(raw) = parsed.value("--run") else {
+            return McpPlan.Usage { message: "option --run requires a value" }
+        }
+        if !cutfac.mcp.valid_run_json(raw.clone()) {
+            return McpPlan.Usage { message: "invalid --run token" }
+        }
+        run_json = raw
+    }
+    McpPlan.Run { workspace, run_json, feedback: !parsed.has("--no-feedback") }
+}
+
+priv fn mcp_board_policy(plan: McpPlan, board_env: bool) -> McpPlan {
+    if !board_env { return plan.clone() }
+    match plan {
+        .Run { workspace, run_json, .. } => {
+            if run_json.is_empty() { return McpPlan.BoardRequired }
+            McpPlan.Run { workspace: workspace.clone(), run_json: run_json.clone(), feedback: false }
+        }
+        _ => plan.clone()
+    }
+}
+
+/// `cutfac mcp` — stdout is reserved for JSON-RPC frames, so diagnostics go to stderr only.
+pub fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("mcp"))
+        return 0
+    }
+    let checked = plan_mcp(args, std.sys.Env.var("CUTFAC_ACP_BOARD") == .Some("1"))
+    match checked {
+        .Usage { message } => usage_error("mcp", message)
+        .BoardRequired => {
+            std.sys.Stdio.eprintln("cutfac mcp: Use the MCP server supplied by the board. A board launch requires --run.")
+            1
+        }
+        .Run { workspace, run_json, feedback } => {
+            let ws = try {
+                cutfac.core.open_workspace(workspace)?
+            } catch {
+                e => return report_open_ws_error("cutfac mcp", e)
+            }
+            try {
+                cutfac.mcp.serve_stdio_options(ws, run_json, feedback)?
+                0
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("cutfac mcp stdio error")
+                    1
+                }
+            }
+        }
+    }
+}

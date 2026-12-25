@@ -12,113 +12,260 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-jobs:
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      # The checks never launch the desktop app, so skip Electron's binary download.
-      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-      # The media tests skip without ffmpeg, so CI installs BtbN's static build; apt-get update
-      # sometimes stalled for over ten minutes. BtbN rebuilds "latest" daily and can replace a
-      # release's files, so CI takes one dated build and checks it against a hash kept here.
-      # BtbN deletes a daily build after about two weeks and keeps the last of each month for
-      # about two years, so the build pinned here is a month's last.
-      FFMPEG_RELEASE: autobuild-2026-10-31-12-59
-      FFMPEG_BUILD: ffmpeg-n8.1.3-27-g8dca1586f4-linux64-gpl-8.1
-      FFMPEG_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.3.13
-      - name: Restore ffmpeg
-        id: ffmpeg-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/ffmpeg
-          key: ${{ env.FFMPEG_BUILD }}
-      - name: Download ffmpeg
-        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 3
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -O "https://github.com/BtbN/FFmpeg-Builds/releases/download/$FFMPEG_RELEASE/$FFMPEG_BUILD.tar.xz"
-          echo "$FFMPEG_SHA256  $FFMPEG_BUILD.tar.xz" | sha256sum -c -
-          tar -xJf "$FFMPEG_BUILD.tar.xz" "$FFMPEG_BUILD/bin/ffmpeg" "$FFMPEG_BUILD/bin/ffprobe"
-          mkdir -p ffmpeg
-          mv "$FFMPEG_BUILD/bin/ffmpeg" "$FFMPEG_BUILD/bin/ffprobe" ffmpeg/
-      - name: Put ffmpeg on PATH
-        run: |
-          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/ffmpeg/ffmpeg" -hide_banner -version | head -1
-      - run: bun install --frozen-lockfile
-      - run: bun test
-      - run: bun run typecheck
-      - run: bun run lint
-      - run: bun run format:check
-      - run: bun run build
+env:
+  # Blood 0.0.22 release asset naming: blood-<version>-<host>.tar.gz, host macos-arm64.
+  BLOOD_VERSION: "0.0.22"
+  BLOOD_ARCHIVE: blood-0.0.22-macos-arm64.tar.gz
+  # SHA-256 recorded by the official installer in ~/.blood/toolchains/v0.0.22/.archive-sha256.
+  BLOOD_SHA256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+  # Never fetch a different compiler for the workspace pin.
+  BLOOD_TOOLCHAIN_AUTO: "0"
 
-  parity:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 60
     env:
-      # Needs the pinned ffmpeg build and the Electron binary, so this job downloads both.
-      FFMPEG_RELEASE: autobuild-2026-10-31-12-59
-      FFMPEG_BUILD: ffmpeg-n8.1.3-27-g8dca1586f4-linux64-gpl-8.1
-      FFMPEG_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
-      CUTFAC_PARITY_NO_SANDBOX: "1"
-      # A shown window keeps rAF/rVFC running under xvfb; fake audio streams avoid an
-      # AudioContext.resume() hang when the runner has no audio output device.
-      CUTFAC_PARITY_SHOW: "1"
-      CUTFAC_PARITY_FAKE_AUDIO: "1"
-      # SwiftShader gives the canvas a shader chroma path under xvfb; HDR cases still use the
-      # software-canvas PSNR floor because Chromium converts 10-bit frames on the CPU.
-      CUTFAC_PARITY_SOFTWARE_GL: "1"
+      SYSTEM_PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.3.13
-      - name: Restore ffmpeg
-        id: ffmpeg-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/ffmpeg
-          key: ${{ env.FFMPEG_BUILD }}
-      - name: Download ffmpeg
-        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 3
+
+      - name: Confirm macOS 15 Apple Silicon runner
         run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -O "https://github.com/BtbN/FFmpeg-Builds/releases/download/$FFMPEG_RELEASE/$FFMPEG_BUILD.tar.xz"
-          echo "$FFMPEG_SHA256  $FFMPEG_BUILD.tar.xz" | sha256sum -c -
-          tar -xJf "$FFMPEG_BUILD.tar.xz" "$FFMPEG_BUILD/bin/ffmpeg" "$FFMPEG_BUILD/bin/ffprobe"
-          mkdir -p ffmpeg
-          mv "$FFMPEG_BUILD/bin/ffmpeg" "$FFMPEG_BUILD/bin/ffprobe" ffmpeg/
-      - name: Put ffmpeg on PATH
+          set -euo pipefail
+          test "$(uname -sm)" = "Darwin arm64"
+          sw_vers
+
+      - name: Allocate private native scratch
+        id: scratch
         run: |
-          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/ffmpeg/ffmpeg" -hide_banner -version | head -1
-      - name: Install xvfb
+          set -euo pipefail
+          umask 077
+          checkout="$(pwd -P)"
+          cd -P "${RUNNER_TEMP:?}"
+          case "$PWD/" in "$checkout/"*) exit 1 ;; esac
+          native="$(mktemp -d "$PWD/cutfac-native.XXXXXX")"
+          printf 'root=%s\n' "$native" >> "$GITHUB_OUTPUT"
+          printf 'NATIVE=%s\n' "$native" >> "$GITHUB_ENV"
+
+      - name: Install pinned Blood 0.0.22
+        id: install
+        timeout-minutes: 5
         run: |
-          if ! command -v xvfb-run >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends xvfb
+          set -euo pipefail
+          umask 077
+          tmp="${NATIVE:?}"
+          root="$tmp/home/.blood"
+          archive="$tmp/$BLOOD_ARCHIVE"
+          base="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+
+          curl --fail --silent --show-error --location \
+            --proto '=https' --tlsv1.2 \
+            --retry 3 --retry-delay 2 \
+            "$base/$BLOOD_ARCHIVE" --output "$archive"
+          printf '%s  %s\n' "$BLOOD_SHA256" "$archive" | shasum -a 256 -c -
+
+          mkdir "$tmp/install"
+          tar -xzf "$archive" -C "$tmp/install"
+          test -x "$tmp/install/blood"
+          test -s "$tmp/install/std-store/sysroot.k2"
+
+          mkdir -p "$root/toolchains" "$root/bin"
+          mv "$tmp/install" "$root/toolchains/v$BLOOD_VERSION"
+          ln -s "toolchains/v$BLOOD_VERSION" "$root/default"
+          ln -s "../default/blood" "$root/bin/blood"
+          version="$(env -i HOME="$tmp/home" PATH="$SYSTEM_PATH" BLOOD_TOOLCHAIN_AUTO=0 "$root/bin/blood" --version)"
+          printf '%s\n' "$version"
+          printf '%s\n' "$version" | grep -Fq "blood $BLOOD_VERSION ("
+
+      - name: Ensure FFmpeg with libx264, HEVC and AAC
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          check_ffmpeg() {
+            command -v ffmpeg >/dev/null 2>&1 || return 1
+            command -v ffprobe >/dev/null 2>&1 || return 1
+            local encoders bsfs
+            encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null)" || return 1
+            printf '%s\n' "$encoders" | awk '
+              BEGIN {
+                need["libx264"] = 1
+                need["libx265"] = 1
+                need["aac"] = 1
+              }
+              NF >= 2 { seen[$2] = 1 }
+              END {
+                missing = 0
+                for (name in need) {
+                  if (!(name in seen)) {
+                    printf "missing encoder: %s\n", name > "/dev/stderr"
+                    missing = 1
+                  }
+                }
+                exit missing
+              }
+            ' || return 1
+            bsfs="$(ffmpeg -hide_banner -bsfs 2>/dev/null)" || return 1
+            printf '%s\n' "$bsfs" | awk '
+              $1 == "setts" { found = 1 }
+              END { exit(found ? 0 : 1) }
+            ' || return 1
+            # The HLG/PQ acceptance fixtures encode 10-bit H.264 with libx264.
+            ffmpeg -hide_banner -loglevel error -f lavfi \
+              -i "color=c=black:s=16x16:r=30:d=0.1,format=yuv420p10le" \
+              -frames:v 1 -an -c:v libx264 -pix_fmt +yuv420p10le -f null - >/dev/null 2>&1 || return 1
+          }
+          if ! check_ffmpeg; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ffmpeg
           fi
-      - run: bun install --frozen-lockfile
-      - name: Render parity
+          check_ffmpeg
+          ffmpeg -hide_banner -version
+          ffprobe -hide_banner -version
+
+      - name: Copy workspace and fetch locked Blood packages
+        id: fetch
+        timeout-minutes: 5
         run: |
-          xvfb-run -a bun tools/render-parity.ts "$RUNNER_TEMP/parity" --strict --playback report \
-            --case sync --case motion --case fps24 --case speed --case fade --case hlg --case pq
-      - name: Upload parity results
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: render-parity
-          path: ${{ runner.temp }}/parity/results
-          if-no-files-found: ignore
+          set -euo pipefail
+          umask 077
+          mkdir "$NATIVE"/{src,tmp,data,config,cache,state,runtime}
+          git archive HEAD -- packages workspace.blood package.lock samples build LICENSE \
+            tools/desktop tools/acceptance skills | tar -x -C "$NATIVE/src"
+          test -f "$NATIVE/src/packages/desktop/package.blood"
+
+          # Fetch and all later assertions share only the disposable home and cache.
+          cat > "$NATIVE/run" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          cd -P "${NATIVE:?}/src"
+          exec /usr/bin/env -i PATH="$NATIVE/home/.blood/bin:$SYSTEM_PATH" \
+            HOME="$NATIVE/home" TMPDIR="$NATIVE/tmp/" CUTFAC_DESKTOP_DATA="$NATIVE/data" \
+            XDG_CONFIG_HOME="$NATIVE/config" XDG_CACHE_HOME="$NATIVE/cache" \
+            XDG_DATA_HOME="$NATIVE/data" XDG_STATE_HOME="$NATIVE/state" XDG_RUNTIME_DIR="$NATIVE/runtime" \
+            BLOOD_TOOLCHAIN_AUTO="$BLOOD_TOOLCHAIN_AUTO" "$@"
+          SH
+          chmod 700 "$NATIVE/run"
+          "$NATIVE/run" blood pkg fetch
+
+      - name: Check
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        timeout-minutes: 10
+        run: '"$NATIVE/run" blood check'
+
+      - name: Test
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        timeout-minutes: 20
+        run: '"$NATIVE/run" blood test'
+
+      - name: Lint
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          cd -P "${NATIVE:?}/src"
+          packages=(packages/core packages/mcp packages/server packages/ui packages/desktop packages/cli)
+          if [ -d packages/objc ]; then
+            packages+=(packages/objc)
+          fi
+          "$NATIVE/run" blood lint "${packages[@]}"
+
+      - name: Build
+        id: build
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          mkdir -p "${NATIVE:?}/src/target"
+          "$NATIVE/run" blood build cutfac.main -o ./target/cutfac
+
+      - name: Verify ad-hoc desktop package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          "$NATIVE/run" /bin/bash -euo pipefail <<'SH'
+          for dev in /Applications/Xcode*.app/Contents/Developer; do
+            [ -d "$dev" ] || continue
+            export DEVELOPER_DIR="$dev"
+            if xcodebuild -version | awk '$1 == "Xcode" && $2 + 0 >= 26 { ok=1 } END { exit !ok }' &&
+               xcrun --find actool; then
+              exec tools/desktop/package-check.sh --binary "$PWD/target/cutfac"
+            fi
+          done
+          echo 'Xcode 26+ with actool is required for Icon Composer assets' >&2
+          exit 1
+          SH
+
+      - name: Process integration acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: '"$NATIVE/run" blood run tools/acceptance/process.blood -- "$NATIVE/src/target/cutfac"'
+
+      - name: Lifecycle acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: '"$NATIVE/run" blood run tools/acceptance/lifecycle.blood -- "$NATIVE/src/target/cutfac"'
+
+      - name: Events acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: '"$NATIVE/run" blood run tools/acceptance/events.blood -- "$NATIVE/src/target/cutfac"'
+
+      - name: Render parity acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: '"$NATIVE/run" blood run tools/acceptance/media.blood -- "$NATIVE/src/target/cutfac"'
+
+      - name: Check standalone render-measure offline
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          umask 077
+          blood="${NATIVE:?}/home/.blood/toolchains/v$BLOOD_VERSION/blood"
+          test -x "$blood"
+          checkout="$(pwd -P)"
+          cd -P "${RUNNER_TEMP:?}"
+          case "$PWD/" in "$checkout/"*) exit 1 ;; esac
+          scratch="$(mktemp -d "$PWD/render-measure.XXXXXX")"
+          trap 'cd /; rm -rf -- "${scratch:?}"' EXIT
+          mkdir "$scratch"/{src,home,tmp,data,config,cache,state,runtime}
+          source_dir="$checkout/tools/render-measure"
+          test "$(cd -P "$source_dir" && pwd -P)" = "$source_dir"
+          for file in "$source_dir"/*.blood; do
+            test -f "$file"
+            test ! -L "$file"
+            cp "$file" "$scratch/src/"
+          done
+          cd -P "$scratch/src"
+          parent="$PWD"
+          while [ "$parent" != / ]; do
+            test ! -e "$parent/workspace.blood"
+            parent="$(dirname "$parent")"
+          done
+          compiler() {
+            /usr/bin/env -i PATH="$SYSTEM_PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp/" \
+              CUTFAC_DESKTOP_DATA="$scratch/data" XDG_CONFIG_HOME="$scratch/config" \
+              XDG_CACHE_HOME="$scratch/cache" XDG_DATA_HOME="$scratch/data" \
+              XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/runtime" \
+              BLOOD_TOOLCHAIN_AUTO=0 BLOOD_OFFLINE=1 "$blood" --db "$scratch/db" "$@"
+          }
+          compiler check
+          compiler test
+          compiler lint .
+          compiler build --release render_measure.main -o "$scratch/render-measure"
+
+      - name: Remove private native scratch
+        if: ${{ always() && steps.scratch.outputs.root != '' }}
+        env:
+          SCRATCH: ${{ steps.scratch.outputs.root }}
+        run: |
+          set -euo pipefail
+          cd -P "${RUNNER_TEMP:?}"
+          case "${SCRATCH:?}" in
+            "$PWD"/cutfac-native.??????) rm -rf -- "$SCRATCH" ;;
+            *) exit 1 ;;
+          esac

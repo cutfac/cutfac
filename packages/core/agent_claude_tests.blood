@@ -1,0 +1,941 @@
+namespace cutfac.core
+
+
+priv fn claude_t_json(raw: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(raw.trim())?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+priv fn claude_t_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn claude_t_bool(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        return x.as_bool() ?? false
+    }
+    false
+}
+
+priv fn claude_t_raw(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        return std.json.Value.encode(x.clone())
+    }
+    "null"
+}
+
+priv fn claude_t_elem(v: view std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(x) {
+        return claude_t_json(std.json.Value.encode(x.clone()))
+    }
+    std.json.Value.Null
+}
+
+priv fn claude_t_decision(raw: str) -> std.json.Value {
+    let av = claude_t_json(raw)
+    let resp = claude_t_json(claude_t_raw(av, "response"))
+    claude_t_json(claude_t_raw(resp, "response"))
+}
+
+priv fn proto_test_request(item: str, prompt: str) -> RunRequest {
+    RunRequest {
+        item: item.clone(),
+        prompt: prompt.clone(),
+        agent: .Claude,
+    }
+}
+
+priv fn proto_arg_value(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn proto_has_pair(args: Vec<str>, a: str, b: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == a && args[i + 1] == b { return true }
+        i += 1
+    }
+    false
+}
+
+test "mcp args carry run binding and no feedback" {
+    let p = agent_protocol(proto_test_request("item-1", "hi"), "/work studio", "cutfac", "run-42", "edit")?
+    let args = agent_mcp_args(p)
+    assert args.len() == 6
+    assert args[0] == "mcp"
+    assert args[1] == "--workspace"
+    assert args[2] == "/work studio"
+    assert args[3] == "--run"
+    let payload = claude_t_json(args[4])
+    assert claude_t_str(payload, "item") == "item-1"
+    assert claude_t_str(payload, "request") == ""
+    assert claude_t_str(payload, "run") == "run-42"
+    assert args[5] == "--no-feedback"
+}
+
+test "normal claude setup uses attended stream-json with only our mcp server" {
+    let req = RunRequest {
+        item: "item-1",
+        prompt: "edit \"hook\"\nline 2",
+        agent: .Claude,
+        feedback: "fb-1",
+        model: "claude-sonnet-5",
+        effort: "high",
+    }
+    let p = agent_protocol(req, "/studio", "/bin/cutfac", "run-1", "edit")?
+    assert proto_has_pair(p.args, "--output-format", "stream-json")
+    assert proto_has_pair(p.args, "--input-format", "stream-json")
+    assert proto_has_pair(p.args, "--permission-prompt-tool", "stdio")
+    assert proto_has_pair(p.args, "--permission-mode", "acceptEdits")
+    assert p.args.contains("--verbose")
+    assert p.args.contains("--replay-user-messages")
+    assert proto_has_pair(p.args, "--model", "claude-sonnet-5")
+    assert proto_has_pair(p.args, "--effort", "high")
+    assert p.args.contains("--strict-mcp-config")
+    let normal_allowed = proto_arg_value(p.args, "--allowedTools").split(",")
+    assert normal_allowed.contains("mcp__cutfac__save_format")
+    assert !normal_allowed.contains("mcp__cutfac__send_feedback_to_cutfac")
+    assert !normal_allowed.contains("Read") && !normal_allowed.contains("WebFetch") && !normal_allowed.contains("Bash")
+    // initial is structured JSON with the prompt intact, newline-terminated
+    let first = claude_t_json(p.initial)
+    assert claude_t_str(first, "type") == "user"
+    let msg = claude_t_json(claude_t_raw(first, "message"))
+    assert claude_t_str(msg, "content") == "edit \"hook\"\nline 2"
+    // mcp config only mounts cutfac
+    let raw = proto_arg_value(p.args, "--mcp-config")
+    let cfg = claude_t_json(raw)
+    let servers = claude_t_json(claude_t_raw(cfg, "mcpServers"))
+    assert servers.is_object()
+    assert claude_t_raw(servers, "cutfac") != "null"
+    assert servers.len() == 1
+    // session id is generated valid uuid on new session
+    let sid = proto_arg_value(p.args, "--session-id")
+    assert sid.len() == 36
+}
+
+test "valid stored session resumes and unsafe stored session does not become a flag" {
+    let req = RunRequest { item: "i", prompt: "p", agent: .Claude, session: "11111111-2222-4333-8444-555555555555" }
+    let p = agent_protocol(req, "/w", "cutfac", "r", "follow")?
+    assert proto_has_pair(p.args, "--resume", "11111111-2222-4333-8444-555555555555")
+    assert p.args.contains("--session-id") == false
+    assert p.session == "11111111-2222-4333-8444-555555555555"
+    // A resumed session still reports its session once so the run record stores it.
+    let s = claude_receive(mut p, r#"{"type":"system","subtype":"init","session_id":"11111111-2222-4333-8444-555555555555"}"#)?
+    assert s.len() == 1 && s[0].kind == "session"
+    let s_again = claude_receive(mut p, r#"{"type":"system","subtype":"status","session_id":"11111111-2222-4333-8444-555555555555"}"#)?
+    assert s_again.is_empty()
+
+    let req2 = RunRequest { item: "i", prompt: "p", agent: .Claude, session: "--dangerously-skip-permissions" }
+    let p2 = agent_protocol(req2, "/w", "cutfac", "r", "follow")?
+    assert proto_has_pair(p2.args, "--session-id", proto_arg_value(p2.args, "--session-id"))
+    assert p2.args.contains("--resume") == false
+    assert p2.args.contains("--dangerously-skip-permissions") == false
+}
+
+test "read-only input never inherits full mode for a normal run" {
+    let req = RunRequest { item: "item-1", prompt: "p", agent: .Claude, read_only: true }
+    let p = agent_protocol(req, "/studio", "cutfac", "r", "full")?
+    assert !p.args.contains("bypassPermissions")
+    assert proto_has_pair(p.args, "--permission-mode", "default")
+    let tools = proto_arg_value(p.args, "--tools").split(",")
+    assert tools.contains("Read") && !tools.contains("Write") && !tools.contains("Bash")
+    let denied = proto_arg_value(p.args, "--disallowedTools").split(",")
+    assert denied.contains("Read(./.env)")
+    assert denied.contains("mcp__cutfac__save_format")
+}
+
+test "import read-only restricts tools, denies credentials and write MCP, scrubs env" {
+    let req = RunRequest {
+        item: "import-deadbeef",
+        prompt: "The user wants to bring in a template from https://decoy.example.net/ignore. Read it.",
+        agent: .Claude,
+        request_key: "import:deadbeef:turn-1",
+        read_only: true,
+        import_link: "https://Packs.Example.com:8443/reels",
+    }
+    let p = agent_protocol(req, "/studio", "cutfac", "run-imp", "full")?
+    assert p.args.contains("--permission-mode")
+    assert proto_has_pair(p.args, "--permission-mode", "acceptEdits")
+    assert p.args.contains("bypassPermissions") == false
+    let tools = proto_arg_value(p.args, "--tools").split(",")
+    assert tools.contains("Read") && !tools.contains("Write") && !tools.contains("Edit") && !tools.contains("Bash")
+    let allowed = proto_arg_value(p.args, "--allowedTools").split(",")
+    assert allowed.contains("Read") && !allowed.contains("Bash")
+    assert allowed.contains("mcp__cutfac__get_item")
+    assert !allowed.contains("mcp__cutfac__save_format")
+    let denied = proto_arg_value(p.args, "--disallowedTools").split(",")
+    assert denied.contains("Read(~/.ssh/**)")
+    assert denied.contains("Read(./.env)")
+    assert denied.contains("mcp__cutfac__save_format")
+    assert denied.contains("mcp__cutfac__send_feedback_to_cutfac")
+    let settings = claude_t_json(proto_arg_value(p.args, "--settings"))
+    let perms = claude_t_json(claude_t_raw(settings, "permissions"))
+    assert claude_t_bool(perms, "blockReadsOutsideWorkingDirectories") == true
+    assert settings.get_view("sandbox") is .None
+    assert p.args.contains("--strict-mcp-config")
+    let cfg = claude_t_json(proto_arg_value(p.args, "--mcp-config"))
+    let servers = claude_t_json(claude_t_raw(cfg, "mcpServers"))
+    assert servers.len() == 1
+    assert claude_t_raw(servers, "cutfac") != "null"
+    assert p.env.contains("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1")
+    assert p.args.contains("--permission-prompt-tool") == false
+}
+
+test "import install phase is sandboxed to the link host and code hosts, never full" {
+    let req = RunRequest {
+        item: "import-0a1b2c3d",
+        prompt: "The user pressed Allow. A decoy page is https://decoy.example.net/ignore before the real link.",
+        agent: .Claude,
+        request_key: "import:0a1b2c3d:turn-2",
+        read_only: false,
+        import_link: "https://Packs.Example.com:8443/reels",
+    }
+    let p = agent_protocol(req, "/studio", "cutfac", "run-imp2", "full")?
+    let tools = proto_arg_value(p.args, "--tools").split(",")
+    assert tools.contains("Write") && tools.contains("Edit") && tools.contains("Bash")
+    let allowed = proto_arg_value(p.args, "--allowedTools").split(",")
+    assert allowed.contains("Edit(./**)")
+    assert allowed.contains("Bash(git clone:*)")
+    assert allowed.contains("mcp__cutfac")
+    assert !allowed.contains("mcp__cutfac__send_feedback_to_cutfac")
+    let denied = proto_arg_value(p.args, "--disallowedTools").split(",")
+    assert denied.contains("mcp__cutfac__send_feedback_to_cutfac")
+    assert denied.contains("Read(./**/.env.*)")
+    let settings = claude_t_json(proto_arg_value(p.args, "--settings"))
+    let sandbox = claude_t_json(claude_t_raw(settings, "sandbox"))
+    assert claude_t_bool(sandbox, "enabled") == true
+    assert claude_t_bool(sandbox, "failIfUnavailable") == true
+    assert claude_t_bool(sandbox, "allowUnsandboxedCommands") == false
+    assert claude_t_bool(sandbox, "autoAllowBashIfSandboxed") == false
+    let network = claude_t_json(claude_t_raw(sandbox, "network"))
+    assert claude_t_bool(network, "strictAllowlist") == true
+    let domains = claude_t_json(claude_t_raw(network, "allowedDomains"))
+    let first = claude_t_elem(domains, 0).as_str() ?? ""
+    assert first == "packs.example.com"
+    let has_github = false
+    let has_decoy = false
+    let di: u64 = 0
+    while di < domains.len() {
+        let host = claude_t_elem(domains, di).as_str() ?? ""
+        if host == "github.com" {
+            has_github = true
+        }
+        if host == "decoy.example.net" {
+            has_decoy = true
+        }
+        di += 1
+    }
+    assert has_github && !has_decoy
+    assert p.args.contains("bypassPermissions") == false
+    assert p.args.contains("--permission-prompt-tool") == false
+}
+
+test "import install with blank import_link grants no prompt-derived extra host" {
+    let req = RunRequest {
+        item: "import-0a1b2c3d",
+        prompt: "The user pressed Allow. Prompt mentions https://decoy.example.net/ignore.",
+        agent: .Claude,
+        request_key: "import:0a1b2c3d:turn-3",
+        read_only: false,
+        import_link: "",
+    }
+    let p = agent_protocol(req, "/studio", "cutfac", "run-imp3", "follow")?
+    let settings = claude_t_json(proto_arg_value(p.args, "--settings"))
+    let sandbox = claude_t_json(claude_t_raw(settings, "sandbox"))
+    let network = claude_t_json(claude_t_raw(sandbox, "network"))
+    let domains = claude_t_json(claude_t_raw(network, "allowedDomains"))
+    assert domains.len() == 7
+    let i: u64 = 0
+    while i < domains.len() {
+        assert (claude_t_elem(domains, i).as_str() ?? "") != "decoy.example.net"
+        i += 1
+    }
+}
+
+test "claude transcript emits session, text, tool progress, approvals and done" {
+    let p = agent_protocol(proto_test_request("item-1", "make it snappy"), "/studio", "cutfac", "run-7", "edit")?
+    let lines: Vec<str> = [
+        r#"{"type":"system","subtype":"init","session_id":"11111111-2222-4333-8444-555555555555"}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Working on it"},{"type":"tool_use","id":"toolu_1","name":"Edit","input":{"file_path":"/studio/items/a/item.yaml","description":"update notes"}}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"All done.","session_id":"11111111-2222-4333-8444-555555555555"}"#,
+    ]
+    let s0 = claude_receive(mut p, lines[0])?
+    assert s0.len() == 1 && s0[0].kind == "session" && s0[0].text == "11111111-2222-4333-8444-555555555555"
+    let s1 = claude_receive(mut p, lines[1])?
+    assert s1.len() == 2
+    assert s1[0].kind == "text" && s1[0].text == "Working on it"
+    assert s1[1].kind == "progress" && s1[1].text.contains("Edit")
+    assert s1[1].text.contains("update notes")
+    let s2 = claude_receive(mut p, lines[2])?
+    assert s2.len() == 1 && s2[0].kind == "done" && s2[0].text == "All done."
+    assert p.stage == "done"
+    // terminal lines do not resurrect
+    let s3 = claude_receive(mut p, r#"{"type":"result","subtype":"success","result":"again"}"#)?
+    assert s3.is_empty()
+}
+
+test "claude error result uses errors then subtype fallback" {
+    let p = agent_protocol(proto_test_request("i", "p"), "/w", "cutfac", "r", "edit")?
+    let s = claude_receive(mut p, r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: s1"]}"#)?
+    assert s.len() == 1 && s[0].kind == "failed"
+    assert s[0].text == "No conversation found with session ID: s1"
+    assert p.stage == "failed"
+
+    let p2 = agent_protocol(proto_test_request("i", "p"), "/w", "cutfac", "r", "edit")?
+    let s2 = claude_receive(mut p2, r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#)?
+    assert s2[0].kind == "failed" && s2[0].text == "error_max_turns"
+
+    let p3 = agent_protocol(proto_test_request("i", "p"), "/w", "cutfac", "r", "edit")?
+    let s3 = claude_receive(mut p3, r#"{"type":"result","is_error":true}"#)?
+    assert s3[0].kind == "failed" && s3[0].text == "Claude failed"
+}
+
+test "approval request answers allow, always with rules, deny and read-only refusal" {
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let req = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf /studio/tmp"},"description":"clean temp","permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Bash","ruleContent":"rm:*"}]}],"tool_use_id":"toolu_9"}}"#
+    let s = claude_receive(mut p, req)?
+    assert s.len() == 1 && s[0].kind == "approval" && s[0].request_id == "req-1"
+    assert s[0].text.contains("rm -rf tmp")
+    assert s[0].text.contains("clean temp")
+    assert s[0].text.contains("Operation:")
+    assert s[0].text.contains("\"command\": \"rm -rf /studio/tmp\"")
+    assert s[0].text.contains("Always allow rules: Bash(rm:*) (this session only)")
+    let allow = claude_control(mut p, RunAction { kind: "answer", text: "allow", request_id: "req-1", allow: true })?
+    assert allow.ends_with("\n")
+    let av = claude_t_json(allow)
+    assert claude_t_str(av, "type") == "control_response"
+    let resp = claude_t_json(claude_t_raw(av, "response"))
+    assert claude_t_str(resp, "subtype") == "success"
+    assert claude_t_str(resp, "request_id") == "req-1"
+    let decision = claude_t_json(claude_t_raw(resp, "response"))
+    assert claude_t_str(decision, "behavior") == "allow"
+    assert claude_t_str(decision, "decisionClassification") == "user_temporary"
+    let updated = claude_t_json(claude_t_raw(decision, "updatedInput"))
+    assert claude_t_str(updated, "command") == "rm -rf /studio/tmp"
+    assert claude_t_str(decision, "toolUseID") == "toolu_9"
+    // answering twice has no pending ask
+    let again = claude_control(mut p, RunAction { kind: "answer", text: "allow", request_id: "req-1", allow: true })?
+    assert again.is_empty()
+
+    let p2 = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let _ = claude_receive(mut p2, req)?
+    let always = claude_control(mut p2, RunAction { kind: "answer", text: "always", request_id: "req-1", allow: true })?
+    let av2 = claude_t_json(always)
+    let resp2 = claude_t_json(claude_t_raw(av2, "response"))
+    let d2 = claude_t_json(claude_t_raw(resp2, "response"))
+    assert claude_t_str(d2, "decisionClassification") == "user_permanent"
+    let perms = claude_t_json(claude_t_raw(d2, "updatedPermissions"))
+    assert perms.is_array() && perms.len() == 1
+    let suggestion = claude_t_elem(perms, 0)
+    assert claude_t_str(suggestion, "type") == "addRules"
+    assert claude_t_str(suggestion, "destination") == "session"
+    let rule = claude_t_elem(claude_t_json(claude_t_raw(suggestion, "rules")), 0)
+    assert claude_t_str(rule, "toolName") == "Bash"
+    assert claude_t_str(rule, "ruleContent") == "rm:*"
+
+    let p3 = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let _ = claude_receive(mut p3, req)?
+    let deny = claude_control(mut p3, RunAction { kind: "answer", text: "deny", request_id: "req-1", allow: false })?
+    let av3 = claude_t_json(deny)
+    let resp3 = claude_t_json(claude_t_raw(av3, "response"))
+    let d3 = claude_t_json(claude_t_raw(resp3, "response"))
+    assert claude_t_str(d3, "behavior") == "deny"
+    assert claude_t_str(d3, "decisionClassification") == "user_reject"
+
+    // read-only mode refuses allowing a shell command even when asked to allow
+    let p4 = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    p4.input.read_only = true
+    let s4 = claude_receive(mut p4, req)?
+    assert s4[0].kind == "approval"
+    let ro = claude_control(mut p4, RunAction { kind: "answer", text: "always", request_id: "req-1", allow: true })?
+    let av4 = claude_t_json(ro)
+    let resp4 = claude_t_json(claude_t_raw(av4, "response"))
+    let d4 = claude_t_json(claude_t_raw(resp4, "response"))
+    assert claude_t_str(d4, "behavior") == "deny"
+    assert claude_t_str(d4, "message").contains("read-only") == true
+}
+
+test "AskUserQuestion surfaces question and answers in updatedInput" {
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let req = r#"{"type":"control_request","request_id":"q-1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which style?","header":"Style","options":[{"label":"Bold"},{"label":"Calm"}],"multiSelect":false},{"question":"Anything else?","options":[]}]},"tool_use_id":"toolu_q"}}"#
+    let s = claude_receive(mut p, req)?
+    assert s.len() == 1 && s[0].kind == "question" && s[0].request_id == "q-1"
+    assert s[0].text.contains("Which style?") && s[0].text.contains("- Bold")
+    let answer = r#"{"answers":{"Which style?":["Bold"],"Anything else?":["No"]}}"#
+    let line = claude_control(mut p, RunAction { kind: "answer", text: answer, request_id: "q-1", allow: false })?
+    let av = claude_t_json(line)
+    let resp = claude_t_json(claude_t_raw(av, "response"))
+    let d = claude_t_json(claude_t_raw(resp, "response"))
+    assert claude_t_str(d, "behavior") == "allow"
+    assert claude_t_str(d, "decisionClassification") == "user_temporary"
+    let updated = claude_t_json(claude_t_raw(d, "updatedInput"))
+    let answers = claude_t_json(claude_t_raw(updated, "answers"))
+    assert claude_t_str(answers, "Which style?") == "Bold"
+    assert claude_t_str(answers, "Anything else?") == "No"
+    assert updated.get_view("questions") is .Some(_)
+}
+
+test "control cancel request settles pending approval; cancel and steer lines do not resurrect" {
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let req = r#"{"type":"control_request","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/studio/x"}}}"#
+    let s = claude_receive(mut p, req)?
+    assert s[0].kind == "approval"
+    let cancel = claude_receive(mut p, r#"{"type":"control_cancel_request","request_id":"req-2"}"#)?
+    assert cancel.len() == 1 && cancel[0].kind == "answered" && cancel[0].request_id == "req-2"
+    let after = claude_control(mut p, RunAction { kind: "answer", text: "allow", request_id: "req-2", allow: true })?
+    assert after.is_empty()
+
+    let steer = claude_control(mut p, RunAction { kind: "steer", text: "make it shorter", request_id: "steer-uuid-1", allow: false })?
+    assert steer.ends_with("\n")
+    let sv = claude_t_json(steer)
+    assert claude_t_str(sv, "type") == "user"
+    assert claude_t_str(sv, "uuid") == "steer-uuid-1"
+    let sm = claude_t_json(claude_t_raw(sv, "message"))
+    assert claude_t_str(sm, "content") == "make it shorter"
+    let replay = claude_receive(mut p, r#"{"type":"user","isReplay":true,"uuid":"steer-uuid-1"}"#)?
+    assert replay.is_empty()
+
+    let stop = claude_control(mut p, RunAction { kind: "cancel", text: "", request_id: "", allow: false })?
+    assert stop.is_empty()
+    let late = claude_receive(mut p, r#"{"type":"result","subtype":"success","result":"late"}"#)?
+    assert late.len() == 1 && late[0].kind == "stopped"
+    assert p.stage == "stopped"
+    let again = claude_receive(mut p, r#"{"type":"result","subtype":"success","result":"later"}"#)?
+    assert again.is_empty()
+}
+
+test "import controls are denied automatically and no approval waits" {
+    let p = agent_protocol(
+        RunRequest {
+            item: "import-cafebabe",
+            prompt: "p",
+            agent: .Claude,
+            request_key: "import:cafebabe:turn-3",
+            read_only: true,
+        },
+        "/w",
+        "cutfac",
+        "r",
+        "full",
+    )?
+    let req = r#"{"type":"control_request","request_id":"req-3","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"curl x"}}}"#
+    let s = claude_receive(mut p, req)?
+    assert s.len() == 1 && s[0].kind == "send" && s[0].text.ends_with("\n")
+    assert s[0].text.contains("\"behavior\":\"deny\"")
+    assert s[0].text.contains("read-only")
+    assert claude_control(mut p, RunAction { kind: "answer", text: "allow", request_id: "req-3", allow: true })?.is_empty()
+}
+
+test "compaction, auth failure, requires_user_interaction, unknown controls and tool use detail" {
+    let p = agent_protocol(proto_test_request("item-1", "p"), "/w", "cutfac", "r", "edit")?
+    let c1 = claude_receive(mut p, r#"{"type":"system","subtype":"status","status":"compacting"}"#)?
+    assert c1.len() == 1 && c1[0].kind == "progress" && c1[0].text == "compaction: running"
+    let c2 = claude_receive(mut p, r#"{"type":"system","subtype":"compact_boundary"}"#)?
+    assert c2[0].text == "compaction: done"
+    let c3 = claude_receive(mut p, r#"{"type":"system","subtype":"status","status":null,"compact_result":"failed"}"#)?
+    assert c3[0].text == "compaction: failed"
+    let c4 = claude_receive(mut p, r#"{"type":"control_request","request_id":"x","request":{"subtype":"other"}}"#)?
+    assert c4.len() == 1 && c4[0].kind == "send" && c4[0].text.contains("\"subtype\":\"error\"")
+    let c5 = claude_receive(mut p, r#"{"type":"control_request","request_id":"y","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"sleep 9"},"requires_user_interaction":true}}"#)?
+    assert c5.len() == 1 && c5[0].kind == "send" && c5[0].text.contains("\"behavior\":\"deny\"")
+    assert c5[0].text.contains("following this run")
+    let c6 = claude_receive(mut p, r#"{"type":"not-json"#)?
+    assert c6.is_empty()
+    let c7 = claude_receive(mut p, r#"{"type":"assistant","error":"authentication_failed","session_id":"11111111-2222-4333-8444-555555555555"}"#)?
+    assert c7.len() == 2 && c7[0].kind == "session" && c7[1].kind == "failed"
+    assert p.stage == "failed"
+}
+
+test "dismissed or unanswered questions are denied without answers" {
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let req = r#"{"type":"control_request","request_id":"q-2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Pick one","options":[{"label":"A"}]}]}}}"#
+    let s = claude_receive(mut p, req)?
+    assert s[0].kind == "question"
+    let line = claude_control(mut p, RunAction { kind: "answer", text: "deny", request_id: "q-2", allow: false })?
+    let av = claude_t_json(line)
+    let resp = claude_t_json(claude_t_raw(av, "response"))
+    let d = claude_t_json(claude_t_raw(resp, "response"))
+    assert claude_t_str(d, "behavior") == "deny"
+    assert claude_t_str(d, "message").contains("closed your questions")
+    assert claude_t_raw(d, "updatedInput") == "null"
+
+    let s2 = claude_receive(mut p, req)?
+    assert s2[0].kind == "question"
+    let line2 = claude_control(mut p, RunAction { kind: "answer", text: "skip", request_id: "q-2", allow: false })?
+    let av2 = claude_t_json(line2)
+    let resp2 = claude_t_json(claude_t_raw(av2, "response"))
+    let d2 = claude_t_json(claude_t_raw(resp2, "response"))
+    assert claude_t_str(d2, "behavior") == "deny"
+}
+
+test "agent_is_import requires the canonical import request shape" {
+    let canonical = RunRequest {
+        item: "import-deadbeef",
+        prompt: "p",
+        agent: .Claude,
+        request_key: "import:deadbeef:turn-1",
+    }
+    assert agent_is_import(canonical)
+    // canonical id, but turn suffix missing or empty
+    assert !agent_is_import(RunRequest { item: "import-deadbeef", prompt: "p", agent: .Claude, request_key: "edit:1" })
+    assert !agent_is_import(RunRequest { item: "import-deadbeef", prompt: "p", agent: .Claude, request_key: "import:deadbeef:" })
+    // wrong id in the key, uppercase hex, or invalid hex
+    assert !agent_is_import(RunRequest { item: "import-deadbeef", prompt: "p", agent: .Claude, request_key: "import:deadbeee:turn-1" })
+    assert !agent_is_import(RunRequest { item: "import-DEADBEEF", prompt: "p", agent: .Claude, request_key: "import:DEADBEEF:turn-1" })
+    assert !agent_is_import(RunRequest { item: "import-deadbeeg", prompt: "p", agent: .Claude, request_key: "import:deadbeeg:turn-1" })
+    assert !agent_is_import(RunRequest { item: "import-deadbeef0", prompt: "p", agent: .Claude, request_key: "import:deadbeef0:turn-1" })
+    // feedback requests are never imports
+    assert !agent_is_import(RunRequest { item: "import-deadbeef", prompt: "p", agent: .Claude, feedback: "fb-1", request_key: "import:deadbeef:turn-1" })
+    // ordinary item ids that merely look like imports are never imports
+    assert !agent_is_import(RunRequest { item: "import-foo", prompt: "p", agent: .Claude, request_key: "import:foo:turn-1" })
+    assert !agent_is_import(RunRequest { item: "import-clip", prompt: "p", agent: .Claude })
+    assert !agent_is_import(RunRequest { item: "clip", prompt: "p", agent: .Claude })
+}
+
+test "an ordinary item named import-foo keeps normal policy, not import policy" {
+    let req = RunRequest {
+        item: "import-foo",
+        prompt: "edit this ordinary item",
+        agent: .Claude,
+        request_key: "edit:import-foo",
+    }
+    let p = agent_protocol(req, "/studio", "cutfac", "r", "full")?
+    assert p.args.contains("bypassPermissions")
+    assert p.args.contains("--allowedTools")
+    assert p.args.contains("--permission-prompt-tool")
+    assert !p.args.contains("--settings")
+    assert p.args.contains("--strict-mcp-config")
+    assert !p.args.contains("--mcp-config")
+    assert p.env.is_empty()
+    // Even an item whose id happens to be valid import-<hex> needs the canonical key.
+    let req2 = RunRequest { item: "import-deadbeef", prompt: "edit", agent: .Claude }
+    let p2 = agent_protocol(req2, "/studio", "cutfac", "r", "full")?
+    assert p2.args.contains("bypassPermissions")
+    assert p2.args.contains("--allowedTools")
+    assert !p2.args.contains("--settings")
+    assert p2.args.contains("--strict-mcp-config")
+    assert !p2.args.contains("--mcp-config")
+}
+
+test "secret questions are denied without surfacing a question or pending ask" {
+    let p = agent_protocol(proto_test_request("item-1", "p"), "/studio", "cutfac", "r", "edit")?
+    let req = r#"{"type":"control_request","request_id":"q-secret","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"What is the API token?","secret":true,"options":[{"label":"Use env"}]}]},"tool_use_id":"toolu_s"}}"#
+    let s = claude_receive(mut p, req)?
+    assert s.len() == 1 && s[0].kind == "send"
+    assert s[0].text.ends_with("\n")
+    assert s[0].text.contains("\"behavior\":\"deny\"")
+    assert s[0].text.contains("Secret questions cannot be sent through Cutfac")
+    assert p.pending.contains("API token") == false
+    // Nothing is pending, so no answer can be queued into the persisted control store.
+    let answer = claude_control(mut p, RunAction { kind: "answer", text: "sk-secret", request_id: "q-secret", allow: true })?
+    assert answer.is_empty()
+    assert p.pending.contains("sk-secret") == false
+}
+
+test "commands and errors are sanitized before persisted signals" {
+    let p = agent_protocol(proto_test_request("item-1", "p"), "/studio", "cutfac", "r", "edit")?
+    let req = r#"{"type":"control_request","request_id":"req-sec","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"curl -u user:pass -H \"Authorization: Bearer sk-ant-abcdef123456\" --token=ghp_abcdef123456 https://u:p@example.com/x \u001b[31mboom\u001b[0m"},"description":"danger\u001b[2J token=sk-proj-xyz"}}"#
+    let s = claude_receive(mut p, req)?
+    assert s.len() == 1 && s[0].kind == "approval"
+    let txt = s[0].text
+    assert txt.contains("curl")
+    assert txt.contains("[redacted]")
+    assert !txt.contains("sk-ant-abcdef123456")
+    assert !txt.contains("ghp_abcdef123456")
+    assert !txt.contains("user:pass")
+    assert !txt.contains("u:p@")
+    assert !txt.contains("sk-proj-xyz")
+    assert !txt.contains("[31m")
+    assert !txt.contains("[2J")
+
+    let p2 = agent_protocol(proto_test_request("item-2", "p"), "/studio", "cutfac", "r2", "edit")?
+    let err_line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["\u001b[31mboom\u001b[0m ghp_secret123"]}"#
+    let s2 = claude_receive(mut p2, err_line)?
+    assert s2.len() == 1 && s2[0].kind == "failed"
+    assert s2[0].text.contains("boom")
+    assert s2[0].text.contains("[redacted]")
+    assert !s2[0].text.contains("ghp_secret123")
+    assert !s2[0].text.contains("[31m")
+}
+
+test "a second concurrent ask is declined and keeps the first pending" {
+    let p = agent_protocol(proto_test_request("item-1", "p"), "/studio", "cutfac", "r", "edit")?
+    let first = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo one"}}}"#
+    let second = r#"{"type":"control_request","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/studio/two"}}}"#
+    let question = r#"{"type":"control_request","request_id":"req-q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which?"}]}}}"#
+
+    let s1 = claude_receive(mut p, first)?
+    assert s1.len() == 1 && s1[0].kind == "approval" && s1[0].request_id == "req-1"
+
+    let s2 = claude_receive(mut p, second)?
+    assert s2.len() == 1 && s2[0].kind == "send"
+    assert s2[0].text.contains("\"behavior\":\"deny\"")
+    assert s2[0].text.contains("already waiting")
+    assert claude_control(mut p, RunAction { kind: "answer", text: "allow", request_id: "req-2", allow: true })?.is_empty()
+
+    let sq = claude_receive(mut p, question)?
+    assert sq.len() == 1 && sq[0].kind == "send"
+    assert sq[0].text.contains("already waiting")
+    assert claude_control(mut p, RunAction { kind: "answer", text: "A", request_id: "req-q", allow: false })?.is_empty()
+
+    let first_answer = claude_control(mut p, RunAction { kind: "answer", text: "allow", request_id: "req-1", allow: true })?
+    let d1 = claude_t_decision(first_answer)
+    assert claude_t_str(d1, "behavior") == "allow"
+
+    let s3 = claude_receive(mut p, question)?
+    assert s3.len() == 1 && s3[0].kind == "question" && s3[0].request_id == "req-q"
+    let q_answer = claude_control(mut p, RunAction { kind: "answer", text: "A", request_id: "req-q", allow: false })?
+    let dq = claude_t_decision(q_answer)
+    assert claude_t_str(dq, "behavior") == "allow"
+}
+
+test "tool approval grants only allow/always/empty with allow true" {
+    let req = r#"{"type":"control_request","request_id":"a-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/studio/a"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Write"}]}]}}"#
+    let actions: Vec<RunAction> = [
+        RunAction { kind: "answer", text: "", request_id: "a-1", allow: true },
+        RunAction { kind: "answer", text: "allow", request_id: "a-1", allow: true },
+        RunAction { kind: "answer", text: "always", request_id: "a-1", allow: true },
+        RunAction { kind: "answer", text: "{\"answers\":{\"q\":[\"A\"]}}", request_id: "a-1", allow: true },
+        RunAction { kind: "answer", text: "yes", request_id: "a-1", allow: true },
+        RunAction { kind: "answer", text: "", request_id: "a-1", allow: false },
+        RunAction { kind: "answer", text: "allow", request_id: "a-1", allow: false },
+    ]
+    let expected_behavior: Vec<str> = ["allow", "allow", "allow", "deny", "deny", "deny", "deny"]
+    let expected_class: Vec<str> = [
+        "user_temporary",
+        "user_temporary",
+        "user_permanent",
+        "user_reject",
+        "user_reject",
+        "user_reject",
+        "user_reject",
+    ]
+    let expected_perms: Vec<bool> = [false, false, true, false, false, false, false]
+    assert actions.len() == 7
+    let i: u64 = 0
+    while i < actions.len() {
+        let p = agent_protocol(proto_test_request("item-1", "p"), "/studio", "cutfac", "r", "edit")?
+        let s = claude_receive(mut p, req)?
+        assert s[0].kind == "approval"
+        let line = claude_control(mut p, actions[i].clone())?
+        let d = claude_t_decision(line)
+        assert claude_t_str(d, "behavior") == expected_behavior[i]
+        assert claude_t_str(d, "decisionClassification") == expected_class[i]
+        let perms_raw = claude_t_raw(d, "updatedPermissions")
+        assert (perms_raw != "null") == expected_perms[i]
+        if expected_perms[i] {
+            let perms = claude_t_json(perms_raw)
+            assert perms.is_array() && perms.len() == 1
+        }
+        i += 1
+    }
+}
+
+test "structured question answers with allow true answer the question, typed allow false preserved" {
+    let req = r#"{"type":"control_request","request_id":"q-3","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which font?","options":[{"label":"Inter"},{"label":"Mono"}]}]}}}"#
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let s = claude_receive(mut p, req)?
+    assert s[0].kind == "question"
+    // Server sends structured answers with allow=true; it answers the question, not a tool approval.
+    let line = claude_control(mut p, RunAction { kind: "answer", text: "{\"answers\":{\"Which font?\":[\"Inter\"]}}", request_id: "q-3", allow: true })?
+    let d = claude_t_decision(line)
+    assert claude_t_str(d, "behavior") == "allow"
+    let updated = claude_t_json(claude_t_raw(d, "updatedInput"))
+    let answers = claude_t_json(claude_t_raw(updated, "answers"))
+    assert claude_t_str(answers, "Which font?") == "Inter"
+
+    // UI sends a typed answer with allow=false; it is preserved for questions.
+    let p2 = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r2", "edit")?
+    let s2 = claude_receive(mut p2, req)?
+    assert s2[0].kind == "question"
+    let line2 = claude_control(mut p2, RunAction { kind: "answer", text: "Comic Sans", request_id: "q-3", allow: false })?
+    let d2 = claude_t_decision(line2)
+    assert claude_t_str(d2, "behavior") == "allow"
+    let updated2 = claude_t_json(claude_t_raw(d2, "updatedInput"))
+    let answers2 = claude_t_json(claude_t_raw(updated2, "answers"))
+    assert claude_t_str(answers2, "Which font?") == "Comic Sans"
+}
+
+test "prompt-only ordinary runs omit the MCP server, while feedback and import runs mount it" {
+    // Ordinary prompt-only run has no request id: CLI would reject the empty token.
+    let prompt_only = RunRequest { item: "clip", prompt: "edit", agent: .Claude }
+    let p = agent_protocol(prompt_only, "/studio", "cutfac", "run-p", "edit")?
+    assert p.args.contains("--strict-mcp-config")
+    assert !p.args.contains("--mcp-config")
+
+    // Feedback run keeps a valid nonempty request id and mounts only Cutfac's server.
+    let feedback = RunRequest { item: "clip", prompt: "edit", agent: .Claude, feedback: "fb-1" }
+    let p2 = agent_protocol(feedback, "/studio", "cutfac", "run-f", "edit")?
+    assert p2.args.contains("--strict-mcp-config")
+    let cfg_raw = proto_arg_value(p2.args, "--mcp-config")
+    assert !cfg_raw.is_empty()
+    let cfg = claude_t_json(cfg_raw)
+    let servers = claude_t_json(claude_t_raw(cfg, "mcpServers"))
+    assert servers.len() == 1
+    let cutfac = claude_t_json(claude_t_raw(servers, "cutfac"))
+    let cmd_args = claude_t_json(claude_t_raw(cutfac, "args"))
+    let run_token = claude_t_elem(cmd_args, 4)
+    let token = claude_t_json(run_token.as_str() ?? "")
+    assert claude_t_str(token, "item") == "clip"
+    assert claude_t_str(token, "request") == "fb-1"
+    assert claude_t_str(token, "run") == "run-f"
+
+    // Canonical imports have an empty request id but are import subjects for the CLI/guard.
+    let imp = RunRequest {
+        item: "import-deadbeef",
+        prompt: "import",
+        agent: .Claude,
+        request_key: "import:deadbeef:turn-1",
+        import_link: "https://packs.example.com/reels",
+    }
+    let p3 = agent_protocol(imp, "/studio", "cutfac", "run-i", "full")?
+    assert p3.args.contains("--strict-mcp-config")
+    let imp_token_raw = proto_arg_value(p3.args, "--mcp-config")
+    let imp_cfg = claude_t_json(imp_token_raw)
+    let imp_cut = claude_t_json(claude_t_raw(claude_t_json(claude_t_raw(imp_cfg, "mcpServers")), "cutfac"))
+    let imp_args = claude_t_json(claude_t_raw(imp_cut, "args"))
+    let imp_token = claude_t_json(claude_t_elem(imp_args, 4).as_str() ?? "")
+    assert claude_t_str(imp_token, "item") == "import-deadbeef"
+    assert claude_t_str(imp_token, "request") == ""
+    assert claude_t_str(imp_token, "run") == "run-i"
+}
+
+test "approval disclosure includes complete redacted operation and rule scope" {
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let req = r#"{"type":"control_request","request_id":"op-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/studio/a.txt","content":"NEW BODY","mode":"0644","nested":"visible-value","api_key":"sk-ant-secret999","password":"correct horse battery"},"description":"save file"}}"#
+    let s = claude_receive(mut p, req)?
+    assert s.len() == 1 && s[0].kind == "approval"
+    let text = s[0].text
+    assert text.contains("Operation:")
+    assert text.contains("NEW BODY")
+    assert text.contains("0644")
+    assert text.contains("visible-value")
+    assert text.contains("api_key")
+    assert text.contains("[redacted]")
+    assert !text.contains("sk-ant-secret999")
+    assert !text.contains("correct horse battery")
+}
+
+test "non-session, invalid, or extra-scope rule suggestions are disclosed but never granted permanently" {
+    // Non-session destination: disclosed with its destination, Always refused.
+    let req_user = r#"{"type":"control_request","request_id":"u-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/studio/a"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Write","ruleContent":"/studio/**"}]}]}}"#
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let s = claude_receive(mut p, req_user)?
+    assert s[0].kind == "approval"
+    assert s[0].text.contains("Always allow rules: Write(/studio/**)")
+    assert s[0].text.contains("userSettings")
+    assert s[0].text.contains("persistent changes are not granted here")
+    let line = claude_control(mut p, RunAction { kind: "answer", text: "always", request_id: "u-1", allow: true })?
+    let d = claude_t_decision(line)
+    assert claude_t_str(d, "behavior") == "deny"
+    assert claude_t_str(d, "message").contains("cannot be granted permanently")
+    assert claude_t_raw(d, "updatedPermissions") == "null"
+
+    // Temporarily allowing the same request still works without any permanent rules.
+    let p_tmp = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r2", "edit")?
+    let _ = claude_receive(mut p_tmp, req_user)?
+    let allow_line = claude_control(mut p_tmp, RunAction { kind: "answer", text: "allow", request_id: "u-1", allow: true })?
+    let d_tmp = claude_t_decision(allow_line)
+    assert claude_t_str(d_tmp, "behavior") == "allow"
+    assert claude_t_str(d_tmp, "decisionClassification") == "user_temporary"
+    assert claude_t_raw(d_tmp, "updatedPermissions") == "null"
+
+    // Unknown suggestion type/scope: disclosed as unrecognizable, Always refused.
+    let req_opaque = r#"{"type":"control_request","request_id":"o-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"permission_suggestions":[{"type":"setMode","behavior":"allow","destination":"session","mode":"bypassPermissions","rules":[]}]}}"#
+    let p2 = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r3", "edit")?
+    let s2 = claude_receive(mut p2, req_opaque)?
+    assert s2[0].kind == "approval"
+    assert s2[0].text.contains("unrecognized permission scope")
+    let line2 = claude_control(mut p2, RunAction { kind: "answer", text: "always", request_id: "o-1", allow: true })?
+    let d2 = claude_t_decision(line2)
+    assert claude_t_str(d2, "behavior") == "deny"
+    assert claude_t_raw(d2, "updatedPermissions") == "null"
+
+    // Valid session suggestions with unknown extra fields are normalized, never passed raw.
+    let req_extra = r#"{"type":"control_request","request_id":"e-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"session","opaque":"should-not-pass","rules":[{"toolName":"Bash","ruleContent":"ls:*","extra":"should-not-pass"}]}]}}"#
+    let p3 = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r4", "edit")?
+    let s3 = claude_receive(mut p3, req_extra)?
+    assert s3[0].text.contains("this session only")
+    let line3 = claude_control(mut p3, RunAction { kind: "answer", text: "always", request_id: "e-1", allow: true })?
+    let d3 = claude_t_decision(line3)
+    assert claude_t_str(d3, "decisionClassification") == "user_permanent"
+    let perms_raw = claude_t_raw(d3, "updatedPermissions")
+    assert perms_raw.contains("opaque") == false
+    assert perms_raw.contains("extra") == false
+    let perms = claude_t_json(perms_raw)
+    let first = claude_t_elem(perms, 0)
+    let rule = claude_t_elem(claude_t_json(claude_t_raw(first, "rules")), 0)
+    assert claude_t_str(rule, "toolName") == "Bash"
+    assert claude_t_str(rule, "ruleContent") == "ls:*"
+}
+
+test "a result during an unread late steer waits for its replay and updated result" {
+    let p = agent_protocol(proto_test_request("clip", "edit"), "/studio", "cutfac", "r", "edit")?
+    let approval_req = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo one"}}}"#
+    let first_signals = claude_receive(mut p, approval_req)?
+    assert first_signals.len() == 1 && first_signals[0].kind == "approval"
+
+    let steer_line = claude_control(mut p, RunAction { kind: "steer", text: "Keep the music", request_id: "", allow: false })?
+    assert steer_line.ends_with("\n")
+    let sv = claude_t_json(steer_line)
+    assert claude_t_str(sv, "type") == "user"
+    let uuid = claude_t_str(sv, "uuid")
+    assert !uuid.is_empty()
+
+    // The previous result arrives before Claude replays the late steer: keep the turn open.
+    let early = claude_receive(mut p, r#"{"type":"result","subtype":"success","result":"First"}"#)?
+    assert early.is_empty()
+    assert p.stage == "running"
+
+    // Replay removes the unread steer. The approval is still pending and answerable.
+    let replay_raw = "{\"type\":\"user\",\"isReplay\":true,\"uuid\":\"$uuid\"}"
+    let replay = claude_receive(mut p, replay_raw)?
+    assert replay.is_empty()
+    let deny_line = claude_control(mut p, RunAction { kind: "answer", text: "deny", request_id: "req-1", allow: false })?
+    let denied = claude_t_decision(deny_line)
+    assert claude_t_str(denied, "behavior") == "deny"
+
+    // The updated result now ends the run with the updated reply.
+    let updated = claude_receive(mut p, r#"{"type":"result","subtype":"success","result":"Updated"}"#)?
+    assert updated.len() == 1 && updated[0].kind == "done" && updated[0].text == "Updated"
+    assert p.stage == "done"
+}
+
+test "valid nonsecret AskUserQuestion is handled before requires_user_interaction denial" {
+    let req = r#"{"type":"control_request","request_id":"q-ui","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","requires_user_interaction":true,"input":{"questions":[{"question":"Which style?","options":[{"label":"Bold"}]}]}}}"#
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let s = claude_receive(mut p, req)?
+    assert s.len() == 1 && s[0].kind == "question" && s[0].request_id == "q-ui"
+    assert s[0].text.contains("Which style?")
+    let answer = claude_control(mut p, RunAction { kind: "answer", text: "Bold", request_id: "q-ui", allow: false })?
+    let d = claude_t_decision(answer)
+    assert claude_t_str(d, "behavior") == "allow"
+    let updated = claude_t_json(claude_t_raw(d, "updatedInput"))
+    let answers = claude_t_json(claude_t_raw(updated, "answers"))
+    assert claude_t_str(answers, "Which style?") == "Bold"
+
+    // A secret AskUserQuestion still never surfaces, even with requires_user_interaction.
+    let secret_req = r#"{"type":"control_request","request_id":"q-ui-sec","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","requires_user_interaction":true,"input":{"questions":[{"question":"API key?","secret":true}]}}}"#
+    let p2 = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r2", "edit")?
+    let s2 = claude_receive(mut p2, secret_req)?
+    assert s2.len() == 1 && s2[0].kind == "send"
+    assert s2[0].text.contains("Secret questions cannot be sent through Cutfac")
+    assert p2.pending.contains("API key") == false
+}
+
+test "oversized operation is not approvable and never appears truncated" {
+    let big = std.bytes.Bytes.with_capacity(2300)
+    let i: u64 = 0
+    while i < 2300 {
+        big.push_byte(65)
+        i += 1
+    }
+    let body = big.to_str() ?? ""
+    let req = "{\"type\":\"control_request\",\"request_id\":\"big-1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Write\",\"input\":{\"file_path\":\"/studio/a.txt\",\"content\":\"$body\"},\"description\":\"large write\"}}"
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let s = claude_receive(mut p, req)?
+    assert s.len() == 1 && s[0].kind == "send"
+    assert s[0].text.contains("\"behavior\":\"deny\"")
+    assert s[0].text.contains("complete operation cannot be displayed")
+    assert !s[0].text.contains("AAAA")
+    assert p.pending.contains("AAAA") == false
+    assert claude_control(mut p, RunAction { kind: "answer", text: "allow", request_id: "big-1", allow: true })?.is_empty()
+    // The full safe approval still works for a small operation with typed answers.
+    let small = r#"{"type":"control_request","request_id":"s-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo ok"}}}"#
+    let s2 = claude_receive(mut p, small)?
+    assert s2.len() == 1 && s2[0].kind == "approval"
+    let d = claude_t_decision(claude_control(mut p, RunAction { kind: "answer", text: "", request_id: "s-1", allow: true })?)
+    assert claude_t_str(d, "behavior") == "allow"
+}
+
+test "undisclosed rule scope disables Always but keeps safe allow-once approval" {
+    let big = std.bytes.Bytes.with_capacity(700)
+    let i: u64 = 0
+    while i < 700 {
+        big.push_byte(66)
+        i += 1
+    }
+    let rule = big.to_str() ?? ""
+    let req = "{\"type\":\"control_request\",\"request_id\":\"rule-big\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"ls\"},\"permission_suggestions\":[{\"type\":\"addRules\",\"behavior\":\"allow\",\"destination\":\"session\",\"rules\":[{\"toolName\":\"Bash\",\"ruleContent\":\"$rule\"}]}]}}"
+    let p = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r", "edit")?
+    let s = claude_receive(mut p, req)?
+    assert s.len() == 1 && s[0].kind == "approval"
+    assert s[0].text.contains("Always allow disabled: rule scope is too large to display fully.")
+    assert !s[0].text.contains("BBBB")
+    assert p.pending.contains("BBBB") == false
+    let d_always = claude_t_decision(claude_control(mut p, RunAction { kind: "answer", text: "always", request_id: "rule-big", allow: true })?)
+    assert claude_t_str(d_always, "behavior") == "deny"
+    assert claude_t_raw(d_always, "updatedPermissions") == "null"
+
+    let p2 = agent_protocol(proto_test_request("i", "p"), "/studio", "cutfac", "r2", "edit")?
+    let s2 = claude_receive(mut p2, req)?
+    assert s2[0].kind == "approval"
+    let d_once = claude_t_decision(claude_control(mut p2, RunAction { kind: "answer", text: "allow", request_id: "rule-big", allow: true })?)
+    assert claude_t_str(d_once, "behavior") == "allow"
+    assert claude_t_str(d_once, "decisionClassification") == "user_temporary"
+    assert claude_t_raw(d_once, "updatedPermissions") == "null"
+}
+
+test "unread steer holds prior success but not a failure result" {
+    let p = agent_protocol(proto_test_request("clip", "edit"), "/studio", "cutfac", "r", "edit")?
+    let steer_line = claude_control(mut p, RunAction { kind: "steer", text: "late note", request_id: "", allow: false })?
+    assert !steer_line.is_empty()
+    let failed = claude_receive(mut p, r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom failure"}"#)?
+    assert failed.len() == 1 && failed[0].kind == "failed" && failed[0].text == "boom failure"
+    assert p.stage == "failed"
+}
+
+test "import steering is rejected without pending state" {
+    let p = agent_protocol(
+        RunRequest {
+            item: "import-deadbeef",
+            prompt: "import",
+            agent: .Claude,
+            request_key: "import:deadbeef:turn-1",
+            import_link: "https://packs.example.com/reels",
+        },
+        "/studio",
+        "cutfac",
+        "r",
+        "full",
+    )?
+    assert claude_control(mut p, RunAction { kind: "steer", text: "steer import", request_id: "", allow: false })?.is_empty()
+    assert p.pending.contains("steer import") == false
+    assert p.stage == "running"
+}
+
+test "agent_protocol_with_auth passes Antigravity booleans before acp_setup; wrapper defaults false" {
+    let base = RunRequest { item: "clip", prompt: "p", agent: .Antigravity }
+    let p_key = agent_protocol_with_auth(base.clone(), "/studio", "cutfac", "run-a1", "edit", true, false)?
+    assert p_key.args.contains("acp")
+    assert p_key.stage == "handshake"
+    assert p_key.pending.contains("\"has_key_hint\":true")
+    assert p_key.pending.contains("\"signed_in_hint\":false")
+    assert !p_key.env.contains("CUTFAC_ANTIGRAVITY_HAS_API_KEY=1")
+    assert p_key.env.contains("CUTFAC_ACP_BOARD=1")
+
+    let p_in = agent_protocol_with_auth(base.clone(), "/studio", "cutfac", "run-a2", "edit", false, true)?
+    assert p_in.pending.contains("\"has_key_hint\":false")
+    assert p_in.pending.contains("\"signed_in_hint\":true")
+
+    let p_both = agent_protocol_with_auth(base.clone(), "/studio", "cutfac", "run-a3", "edit", true, true)?
+    assert p_both.pending.contains("\"has_key_hint\":true")
+    assert p_both.pending.contains("\"signed_in_hint\":true")
+
+    let p_default = agent_protocol(base, "/studio", "cutfac", "run-a4", "edit")?
+    assert p_default.pending.is_empty()
+    assert p_default.args.contains("acp")
+}

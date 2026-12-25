@@ -1,0 +1,332 @@
+namespace cutfac.core
+
+// Scratch names are opaque and short even for long, multilingual item ids.
+// ImageMagick interprets percent escapes and [selectors] in filenames, so
+// supply only generated leaves, in a guarded directory, never user paths.
+priv struct LrFile {
+    leaf: str
+    rel: str
+    full: str
+    dir: str
+}
+
+priv fn lr_temp(ws: Workspace, mut graph: RenderGraph, suffix: str) -> LrFile
+    needs { std.sys.Fs } fails { WorkspaceError, MediaError } {
+    if graph.temp_prefix.is_empty() { fail lr_bad("Missing layer scratch prefix") }
+    let _ = ws.checked_path(graph.temp_prefix)?
+    let parent = std.path.parent(graph.temp_prefix) ?? ""
+    if !parent.is_empty() { ws.mkdir(parent)? }
+    let (pid, nonce) = std.sys.Fs.temp_seed("layers")
+    let leaf = "layer-${fnv1a("${graph.temp_prefix}|$pid|$nonce|${graph.temps.len()}")}$suffix"
+    let rel = if parent.is_empty() { leaf.clone() } else { "$parent/$leaf" }
+    let full = ws.checked_path(rel)?
+    if ws.exists(rel)? { fail lr_bad("Layer scratch path already exists") }
+    // Register before invoking a tool, including on partial-output failure.
+    graph.temps.push(rel.clone())
+    LrFile { leaf, rel, full, dir: ws.checked_path(parent)? }
+}
+
+priv fn lr_reserve(ws: Workspace, graph: RenderGraph, additional: u64)
+    needs { std.sys.Fs } fails { WorkspaceError, MediaError } {
+    let remaining = S3D_MAX_SCRATCH_BYTES
+    for rel in graph.temps {
+        let st = ws.stat(rel)?
+        if st.len > remaining { fail lr_bad("Render exceeds the layer scratch budget") }
+        remaining -= st.len
+    }
+    if additional > remaining { fail lr_bad("Render exceeds the layer scratch budget") }
+}
+
+priv fn lr_magick(out: LrFile, args: Vec<str>) needs { std.sys.Process } fails { MediaError } {
+    let cmd = std.sys.command("magick")
+    std.sys.in_dir(mut cmd, out.dir)
+    let limits: [str] = [
+        "-limit", "thread", "2", "-limit", "memory", "512MiB", "-limit", "map", "0",
+        "-limit", "disk", "0", "-limit", "width", "32768", "-limit", "height", "32768",
+    ]
+    for arg in limits { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, "-strip")
+    std.sys.arg(mut cmd, "PNG32:${out.leaf}")
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { fail MediaError.ToolUnavailable { tool: "magick" } }
+            fail MediaError.CommandFailed { tool: "magick", message: kind.message() }
+        }
+        std.sys.Nonzero { output } => {
+            fail MediaError.CommandFailed { tool: "magick", message: output.stderr.clone() }
+        }
+    }
+}
+
+priv const LR_TEXT_FONT: str = "Pretendard,Noto Sans CJK KR,Apple SD Gothic Neo Bold"
+
+fn layer_text_fingerprint() -> str needs { std.sys.Process } fails { MediaError } {
+    let version = run_tool("pango-view", ["--version"])?
+    film_rev_sha256_text("$LR_TEXT_FONT\n${version.stdout}")
+}
+
+priv fn lr_text(
+    ws: Workspace, layer: view std.json.Value, s: LrLayer, mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let text = fm_get_str(layer, "text") ?? ""
+    let size = fm_get_u64(layer, "size") ?? 0
+    let color = fm_get_str(layer, "color") ?? ""
+    // Do not introduce wrapping or ellipses: long lines are centre-clipped on
+    // the canvas-wide text surface. Bound the *unclipped* Cairo allocation.
+    let longest: u64 = 0
+    let count: u64 = 0
+    for c in text.chars() {
+        if c == 10 { count = 0 } else { count += 1 }
+        longest = s3d_max_u64(longest, count)
+    }
+    let estimated = longest * size
+    if estimated > 24_000 || estimated * s.h > 16_777_216 {
+        fail lr_bad("Caption exceeds the text raster budget")
+    }
+    lr_reserve(ws, graph, (estimated + s.w) * s.h * 5 + 1_048_576)?
+    let tight = lr_temp(ws, mut graph, ".png")?
+    let layout = lr_temp(ws, mut graph, ".json")?
+    let args: Vec<str> = [
+        "--no-display", "--pixels", "--margin=0", "--background=transparent",
+        "--foreground=$color", "--language=ko", "--align=center", "--line-spacing=0.9",
+        "--font=$LR_TEXT_FONT $size",
+        "--text=$text", "--output=${tight.full}", "--serialize-to=${layout.full}",
+    ]
+    let _ = run_tool("pango-view", args)?
+    let json = ws.read_text(layout.rel)?
+    let unknown = try {
+        std.json.Cursor.new(json).field("output")?.field("unknown-glyphs")?.as_u64()?
+    } catch {
+        _ => fail lr_bad("Could not verify caption glyph coverage")
+    }
+    if unknown != 0 { fail lr_bad("Installed fonts lack $unknown caption glyphs") }
+    let out = lr_temp(ws, mut graph, ".png")?
+    lr_magick(out, [
+        "PNG:${tight.leaf}", "-background", "none", "-gravity", "center",
+        "-extent", "${s.w}x${s.h}", "+repage",
+    ])?
+    out.full
+}
+
+// style_probe_bytes validates the PNG chunk stream; reject APNG rather
+// than silently flattening its first frame into an image layer.
+priv fn lr_png_animated(bytes: [u8]) -> bool {
+    let i: u64 = 8
+    while i + 12 <= bytes.len() {
+        if bytes[i + 4] == 97 && bytes[i + 5] == 99 && bytes[i + 6] == 84 && bytes[i + 7] == 76 {
+            return true
+        }
+        i += 12 + bytes[i].to_u64() * 16_777_216 + bytes[i + 1].to_u64() * 65_536 +
+            bytes[i + 2].to_u64() * 256 + bytes[i + 3].to_u64()
+    }
+    false
+}
+
+priv fn lr_image(
+    ws: Workspace, item_dir: str, layer: view std.json.Value, s: LrLayer, mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let src = fm_get_str(layer, "src") ?? ""
+    if !film_path_ok(src) || !fp_is_image_path(src) { fail lr_bad("Invalid image source") }
+    let rel = "$item_dir/$src"
+    let st = ws.stat(rel)?
+    if st.kind != .File || st.len == 0 || st.len > STYLE_IMAGE_MAX_BYTES {
+        fail lr_bad("Layer image must be a regular file up to 32 MiB")
+    }
+    let path = ws.checked_path(rel)?
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, STYLE_IMAGE_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => fail lr_bad("Could not read a bounded image: $src")
+    }
+    let ext = fp_ext_lower(src)
+    let (iw, ih) = try {
+        style_probe_bytes(bytes.view_of(), ext, src)?
+    } catch {
+        _ => fail lr_bad("Expected a readable static PNG, JPEG or WebP up to 16 megapixels: $src")
+    }
+    if (ext == "png" && lr_png_animated(bytes.view_of())) || iw > 32768 || ih > 32768 {
+        fail lr_bad("Unsupported animated or oversized layer image: $src")
+    }
+    lr_reserve(ws, graph, bytes.len() + 5 * s.w * s.h + 65_536)?
+    // Pin exactly the verified bytes for this invocation, then force the
+    // corresponding decoder. Never pass a user string to Magick's coders.
+    let input = lr_temp(ws, mut graph, ".image")?
+    ws.write_bytes(input.rel, std.bytes.Bytes.into_vec(move bytes))?
+    let coder = if ext == "png" { "PNG" } else if ext == "webp" { "WEBP" } else { "JPEG" }
+    let args: Vec<str> = [
+        "$coder:${input.leaf}", "-auto-orient", "+repage", "-background", "none",
+        "-alpha", "on", "-filter", "Lanczos",
+    ]
+    let fit = fm_get_str(layer, "fit") ?? "stretch"
+    let dims = "${s.w}x${s.h}"
+    args.push("-resize")
+    args.push(if fit == "contain" { dims.clone() } else if fit == "cover" { "$dims^" } else { "$dims!" })
+    if fit == "cover" {
+        args.push("-gravity")
+        args.push("center")
+        args.push("-extent")
+        args.push(dims.clone())
+        args.push("+repage")
+    }
+    let radius = fm_get_f64(layer, "radius") ?? 0.0
+    if radius > 0.0 {
+        // Use the actual fitted dimensions, not the letterbox, for the mask.
+        // DstIn multiplies any existing source alpha instead of replacing it.
+        let r = lr_num(radius)
+        let mask: [str] = [
+            "(", "+clone", "-alpha", "transparent", "-fill", "white",
+            "-draw", "roundrectangle 0,0 %[fx:w-1],%[fx:h-1] %[fx:min($r,min(w,h)/2)],%[fx:min($r,min(w,h)/2)]",
+            ")", "-compose", "DstIn", "-composite", "-compose", "Over",
+        ]
+        for opt in mask { args.push(opt.clone()) }
+    }
+    if fit == "contain" {
+        args.push("-gravity")
+        args.push("center")
+        args.push("-extent")
+        args.push(dims.clone())
+        args.push("+repage")
+    }
+    let out = lr_temp(ws, mut graph, ".png")?
+    lr_magick(out, args)?
+    out.full
+}
+
+priv fn lr_box_pad(layer: view std.json.Value) -> LrPad {
+    let .Some(shadow) = layer.get_view("shadow") else { return LrPad {} }
+    if (fm_get_f64(shadow, "opacity") ?? 1.0) == 0.0 { return LrPad {} }
+    let blur = fm_get_f64(shadow, "blur") ?? 0.0
+    let ox = fm_get_f64(shadow, "offsetX") ?? 0.0
+    let oy = fm_get_f64(shadow, "offsetY") ?? 0.0
+    let margin = 2 + std.f64.ceil(3.0 * blur).to_u64()
+    LrPad {
+        left: margin + std.f64.ceil(std.f64.max(0.0, -ox)).to_u64(),
+        right: margin + std.f64.ceil(std.f64.max(0.0, ox)).to_u64(),
+        top: margin + std.f64.ceil(std.f64.max(0.0, -oy)).to_u64(),
+        bottom: margin + std.f64.ceil(std.f64.max(0.0, oy)).to_u64(),
+    }
+}
+
+@derive(Copy)
+priv struct LrRgb { r: f64, g: f64, b: f64 }
+
+priv fn lr_nibble(c: u8) -> u64 {
+    if c <= 57 { c.to_u64() - 48 } else { (c | 32).to_u64() - 87 }
+}
+
+priv fn lr_rgb(obj: view std.json.Value, key: str) -> LrRgb fails { MediaError } {
+    let hex = fm_get_str(obj, key) ?? ""
+    if !fv_color_ok(hex) { fail lr_bad("Invalid layer color") }
+    LrRgb {
+        r: (16 * lr_nibble(hex.byte(1)) + lr_nibble(hex.byte(2))).to_f64(),
+        g: (16 * lr_nibble(hex.byte(3)) + lr_nibble(hex.byte(4))).to_f64(),
+        b: (16 * lr_nibble(hex.byte(5)) + lr_nibble(hex.byte(6))).to_f64(),
+    }
+}
+
+priv fn lr_distance(x: f64, y: f64, hw: f64, hh: f64, radius: f64) -> f64 {
+    let qx = std.f64.abs(x) - hw + radius
+    let qy = std.f64.abs(y) - hh + radius
+    if qx <= 0.0 || qy <= 0.0 { return std.f64.max(qx, qy) - radius }
+    std.f64.sqrt(qx * qx + qy * qy) - radius
+}
+
+priv fn lr_cover(d: f64) -> f64 {
+    let x = std.f64.clamp(0.5 - d, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn lr_byte(x: f64) -> u8 {
+    std.f64.round(std.f64.clamp(x, 0.0, 255.0)).to_u64().to_u8()
+}
+
+// Rasterize the original signed-distance rectangle shader once. The gradient
+// spans the projection of the entire box onto its axis. Border and offset
+// shadow are composited under the same transform, not scaled independently.
+priv fn lr_box(
+    ws: Workspace, layer: view std.json.Value, s: LrLayer, pad: LrPad, mut graph: RenderGraph,
+) -> str needs { std.sys.Fs } fails { WorkspaceError, MediaError } {
+    let w = s.w + pad.left + pad.right
+    let h = s.h + pad.top + pad.bottom
+    if w * h > 32 * 1024 * 1024 { fail lr_bad("Box exceeds the raster budget") }
+    lr_reserve(ws, graph, 4 * w * h + 128)?
+    let hw = s.w.to_f64() * 0.5
+    let hh = s.h.to_f64() * 0.5
+    let radius = std.f64.min(fm_get_f64(layer, "radius") ?? 0.0, std.f64.min(hw, hh))
+    let fill = lr_rgb(layer, "color")?
+    let to = fill
+    let angle = 0.0
+    if layer.get_view("gradient") is .Some(g) {
+        to = lr_rgb(g, "to")?
+        angle = (fm_get_f64(g, "angle") ?? 0.0) * LR_DEG
+    }
+    let ux = std.f64.cos(angle)
+    let uy = std.f64.sin(angle)
+    let span = 2.0 * (std.f64.abs(ux) * hw + std.f64.abs(uy) * hh)
+    let edge = fill
+    let border = 0.0
+    if layer.get_view("border") is .Some(b) {
+        edge = lr_rgb(b, "color")?
+        border = fm_get_f64(b, "width") ?? 0.0
+    }
+    let shadow = fill
+    let opacity = 0.0
+    let blur = 0.0
+    let ox = 0.0
+    let oy = 0.0
+    if layer.get_view("shadow") is .Some(sh) {
+        shadow = lr_rgb(sh, "color")?
+        opacity = fm_get_f64(sh, "opacity") ?? 1.0
+        blur = fm_get_f64(sh, "blur") ?? 0.0
+        ox = fm_get_f64(sh, "offsetX") ?? 0.0
+        oy = fm_get_f64(sh, "offsetY") ?? 0.0
+    }
+    let bytes = std.bytes.Bytes.with_capacity(4 * w * h + 128)
+    bytes.push_str("P7\nWIDTH $w\nHEIGHT $h\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    let row: u64 = 0
+    while row < h {
+        let y = row.to_f64() + 0.5 - hh - pad.top.to_f64()
+        let col: u64 = 0
+        while col < w {
+            let x = col.to_f64() + 0.5 - hw - pad.left.to_f64()
+            let d = lr_distance(x, y, hw, hh, radius)
+            let outer = lr_cover(d)
+            let inner = lr_cover(d + border)
+            let rim = outer - inner
+            let t = std.f64.clamp(0.5 + (x * ux + y * uy) / span, 0.0, 1.0)
+            let shade = 0.0
+            if opacity > 0.0 && outer < 1.0 {
+                let sd = lr_distance(x - ox, y - oy, hw, hh, radius)
+                let mask = if blur == 0.0 { lr_cover(sd) } else {
+                    1.0 / (1.0 + std.f64.exp(std.f64.clamp(1.7 * sd / blur, -80.0, 80.0)))
+                }
+                shade = (1.0 - outer) * opacity * mask
+            }
+            let alpha = outer + shade
+            let div = std.f64.max(alpha, 1e-9)
+            bytes.push_byte(lr_byte(((fill.r + (to.r - fill.r) * t) * inner + edge.r * rim + shadow.r * shade) / div))
+            bytes.push_byte(lr_byte(((fill.g + (to.g - fill.g) * t) * inner + edge.g * rim + shadow.g * shade) / div))
+            bytes.push_byte(lr_byte(((fill.b + (to.b - fill.b) * t) * inner + edge.b * rim + shadow.b * shade) / div))
+            bytes.push_byte(lr_byte(alpha * 255.0))
+            col += 1
+        }
+        row += 1
+    }
+    let out = lr_temp(ws, mut graph, ".pam")?
+    ws.write_bytes(out.rel, std.bytes.Bytes.into_vec(move bytes))?
+    out.full
+}
+
+priv fn lr_sprite(
+    ws: Workspace, item_dir: str, layer: view std.json.Value, kind: str,
+    s: LrLayer, pad: LrPad, mut graph: RenderGraph,
+) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    if kind == "box" { return (lr_box(ws, layer, s, pad, mut graph)?, "pam") }
+    if kind == "text" { return (lr_text(ws, layer, s, mut graph)?, "png") }
+    if kind == "image" { return (lr_image(ws, item_dir, layer, s, mut graph)?, "png") }
+    fail lr_bad("Unsupported layer kind '$kind'")
+}

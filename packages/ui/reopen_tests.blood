@@ -1,0 +1,362 @@
+namespace cutfac.ui
+
+// Regression fixture for reopening a real main-format workspace from disk.
+//
+// The workspace is created under a host TempDir (never MemFs or a user folder) and uses
+// representative main v1 shapes: a nested item id whose raw Korean YAML carries nested
+// unknown metadata, an archived item, a canonical rational-FPS film with a named caption
+// layer, and a canonical planning book. No profile, live UI, media decode, network,
+// permission or agent work is performed.
+
+priv const REOPEN_ACTIVE_ID: str = "story/서울"
+priv const REOPEN_ARCHIVED_ID: str = "archived"
+
+priv const REOPEN_ARCHIVED_ITEM: str = "title: \"보관된 영상\"\nstatus: archived\nformat: scene\ncreated: \"2026-11-30T12:00:00.000Z\"\ninputs:\n  style: calm\n"
+
+priv const REOPEN_ACTIVE_ITEM: str = r##"title: "한글 자막 데모"
+status: drafting
+format: scene
+inputs:
+  style: bold
+created: "2026-12-01T12:00:00.000Z"
+sources:
+  - path: references/red.mp4
+sessions:
+  claude: fixture-no-real-session
+production:
+  credits:
+    - name: 편집자
+notes: |
+  한글을 보존하고
+  Second line
+feedback:
+  - id: p01
+    at: "2026-12-01T12:00:00.000Z"
+    status: resolved
+    body: 두 장면 만들어줘
+    creative: {kind: board}
+    resolution: 완료
+  - id: change-01
+    at: "2026-12-01T12:00:10.000Z"
+    body: Please move this caption
+    status: open
+    requestKey: request-original
+    region: {x: 0.25, y: 0.25, w: 0.5, h: 0.25, at: 0.3}
+    timecode: 0
+    end: 1
+    attachments: [references/red.mp4]
+    variants: {wanted: 2, saved: []}
+"##
+
+priv const REOPEN_V1_FILM: str = r##"{
+  "version": 1,
+  "output": "[9x16] Render.mp4",
+  "width": 360,
+  "height": 640,
+  "fps": {"num": 24000, "den": 1001},
+  "scenes": [
+    {
+      "id": "a",
+      "frames": 24,
+      "video": {"src": "references/red.mp4"},
+      "background": "#221122",
+      "layers": [
+        {
+          "id": "caption",
+          "kind": "text",
+          "size": 34,
+          "color": "#FFFFFF",
+          "x": 180,
+          "y": 280,
+          "text": "첫 장면"
+        }
+      ]
+    },
+    {
+      "id": "b",
+      "frames": 24,
+      "background": "#1739C0",
+      "layers": [
+        {
+          "kind": "box",
+          "id": "box",
+          "x": 60,
+          "y": 320,
+          "toX": 300,
+          "width": 56,
+          "height": 56,
+          "color": "#FFDD00"
+        }
+      ]
+    }
+  ]
+}"##
+
+priv const REOPEN_V1_PLAN: str = r##"{
+  "version": 1,
+  "revision": 1,
+  "created": "2026-12-01T12:00:00.000Z",
+  "current": "v1",
+  "versions": [
+    {
+      "id": "v1",
+      "index": 0,
+      "feedbackId": "p01",
+      "at": "2026-12-01T12:00:00.000Z",
+      "value": {
+        "kind": "board",
+        "plan": {
+          "title": "두 장면",
+          "why": "색과 타이밍을 확인",
+          "shots": [
+            {"id": "a", "seconds": 1, "sketch": "", "visual": "Red screen", "line": "첫 장면", "purpose": "opening"},
+            {"id": "b", "seconds": 1, "sketch": "", "visual": "Blue and gold", "line": "다음 장면", "purpose": "ending"}
+          ]
+        }
+      }
+    }
+  ],
+  "drafts": [],
+  "canvas": {
+    "items": [
+      {"kind": "row", "version": "v1", "id": "main", "x": 32, "y": 96, "rev": 1},
+      {"kind": "note", "id": "n1", "x": 10, "y": 700, "text": "기획 메모: keep this note", "rev": 1}
+    ]
+  }
+}"##
+
+priv fn reopen_active_dir() -> str {
+    "items/$REOPEN_ACTIVE_ID"
+}
+
+priv fn reopen_archived_dir() -> str {
+    "items/$REOPEN_ARCHIVED_ID"
+}
+
+priv fn reopen_item_index(s: StudioState, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        if s.items[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Assert persisted raw item YAML by semantics (not a flattened substring inventory):
+/// `yaml_to_json` must expose the expected nested values for title/status and unknown maps.
+priv fn reopen_assert_item_json(
+    raw: str,
+    expected_status: str,
+) -> () fails { cutfac.core.WorkspaceError, std.json.Bad, std.NotFound } {
+    let root = std.json.Value.parse(cutfac.core.yaml_to_json(raw)?)?
+    assert (root.get("title")?.as_str() ?? "") == "한글 자막 데모"
+    assert (root.get("status")?.as_str() ?? "") == expected_status
+    assert (root.get("format")?.as_str() ?? "") == "scene"
+    assert (root.get("created")?.as_str() ?? "") == "2026-12-01T12:00:00.000Z"
+    let notes = root.get("notes")?.as_str() ?? ""
+    assert notes.contains("한글을 보존하고")
+    assert notes.contains("Second line")
+
+    assert (root.get("inputs")?.get("style")?.as_str() ?? "") == "bold"
+    let credits = root.get("production")?.get("credits")?
+    assert (credits.at(0)?.get("name")?.as_str() ?? "") == "편집자"
+    let sources = root.get("sources")?
+    assert sources.is_array() && sources.len() == 1u64
+    assert (sources.at(0)?.get("path")?.as_str() ?? "") == "references/red.mp4"
+    assert (root.get("sessions")?.get("claude")?.as_str() ?? "") == "fixture-no-real-session"
+
+    let feedback = root.get("feedback")?
+    assert feedback.is_array() && feedback.len() == 2u64
+    let fb0 = feedback.at(0)?
+    assert (fb0.get("id")?.as_str() ?? "") == "p01"
+    assert (fb0.get("status")?.as_str() ?? "") == "resolved"
+    assert (fb0.get("resolution")?.as_str() ?? "") == "완료"
+    assert (fb0.get("creative")?.get("kind")?.as_str() ?? "") == "board"
+    let fb1 = feedback.at(1)?
+    assert (fb1.get("id")?.as_str() ?? "") == "change-01"
+    assert (fb1.get("status")?.as_str() ?? "") == "open"
+    assert (fb1.get("requestKey")?.as_str() ?? "") == "request-original"
+    let regmap = fb1.get("region")?
+    assert (regmap.get("x")?.as_f64() ?? -1.0) == 0.25
+    assert (regmap.get("y")?.as_f64() ?? -1.0) == 0.25
+    assert (regmap.get("w")?.as_f64() ?? -1.0) == 0.5
+    assert (regmap.get("h")?.as_f64() ?? -1.0) == 0.25
+    assert (regmap.get("at")?.as_f64() ?? -1.0) == 0.3
+    let attachments = fb1.get("attachments")?
+    assert attachments.is_array() && attachments.len() == 1u64
+    assert (attachments.at(0)?.as_str() ?? "") == "references/red.mp4"
+    let variants = fb1.get("variants")?
+    assert (variants.get("wanted")?.as_u64() ?? 0) == 2
+    let saved = variants.get("saved")?
+    assert saved.is_array() && saved.len() == 0u64
+}
+
+/// Verify what a fresh launch from disk must show for this workspace.
+priv fn reopen_assert_loaded(s: StudioState, expected_status: str) {
+    // Archived sorts before the active item; fresh launch must still select the active item,
+    // looked up by id rather than a fixed discovery position.
+    assert s.items.len() == 2u64
+    let .Some(archived_ix) = reopen_item_index(s, REOPEN_ARCHIVED_ID) else { assert false; return }
+    let .Some(active_ix) = reopen_item_index(s, REOPEN_ACTIVE_ID) else { assert false; return }
+    assert s.items[archived_ix].status == "archived"
+    assert s.items[active_ix].status == expected_status
+    assert s.items[active_ix].format == "scene"
+    assert s.selected_id() == REOPEN_ACTIVE_ID
+    assert s.selected_index == active_ix
+    assert !s.board.show_archived
+    assert s.platform.profile.dir == ""
+    assert s.ko && s.media == "출시 영상.mp4"
+
+    // Real parsed item document for the nested id.
+    let .Some(doc) = s.selected_doc.clone() else { assert false; return }
+    assert doc.title == "한글 자막 데모"
+    assert doc.status == expected_status
+    assert doc.format == "scene"
+    assert doc.created == "2026-12-01T12:00:00.000Z"
+    assert doc.feedback.len() == 2u64
+    assert doc.feedback[0].id == "p01"
+    assert doc.feedback[1].id == "change-01"
+    assert doc.feedback[1].status == "open"
+    assert doc.feedback[1].request_key == "request-original"
+    let .Some(reg) = doc.feedback[1].r#region else { assert false; return }
+    assert reg.x == 0.25
+    assert reg.y == 0.25
+    assert reg.w == 0.5
+    assert reg.h == 0.25
+    assert reg.at == 0.3
+}
+
+priv fn reopen_assert_projection(s: StudioState) {
+    // Canonical v1 film is projected as a Composition with the named caption.
+    let .Some(comp) = s.selected_composition.clone() else { assert false; return }
+    // The rounded FPS label is 24; a 48-frame timeline must keep the denominator.
+    assert (s.duration - 2.002).abs() < 0.00001
+    assert comp.fps == 24u64
+    assert comp.width == 360u64
+    assert comp.height == 640u64
+    assert comp.scenes.len() == 2u64
+    assert comp.scenes[0].id == "a"
+    assert comp.scenes[0].frames == 24u64
+    assert comp.scenes[0].source == "references/red.mp4"
+    assert comp.scenes[0].captions.len() == 1u64
+    assert comp.scenes[0].captions[0].id == "caption"
+    assert comp.scenes[0].captions[0].text == "첫 장면"
+    assert comp.scenes[0].captions[0].font_size == 34u64
+    assert comp.scenes[0].captions[0].color == "#FFFFFF"
+    assert comp.scenes[0].captions[0].x == 0.5
+    assert comp.scenes[0].captions[0].y == 0.4375
+    assert comp.scenes[1].id == "b"
+    assert comp.scenes[1].frames == 24u64
+    assert comp.scenes[1].source == ""
+    assert comp.scenes[1].captions.len() == 0u64
+
+    // Canonical planning book is recognized as storyboard cuts, versions and canvas.
+    assert s.story.cuts.len() == 2u64
+    assert s.story.cuts[0].id == "a"
+    assert s.story.cuts[0].line == "첫 장면"
+    assert s.story.cuts[0].visual == "Red screen"
+    assert s.story.cuts[0].seconds == 1.0
+    assert s.story.cuts[1].id == "b"
+    assert s.story.cuts[1].line == "다음 장면"
+    assert s.story.cuts[1].visual == "Blue and gold"
+    assert s.story.cuts[1].seconds == 1.0
+    assert s.story.current_version == "v1"
+    assert s.story.versions.len() == 1u64
+    assert s.story.versions[0].id == "v1" && s.story.versions[0].active
+    assert s.story.versions[0].title == "두 장면"
+    assert s.story.versions[0].cuts.len() == 2u64
+    assert !s.story.plan_revision.is_empty()
+    assert s.story.canvas.len() == 2u64
+    let note_text = ""
+    let i: u64 = 0u64
+    while i < s.story.canvas.len() {
+        if s.story.canvas[i].id == "n1" {
+            note_text = s.story.canvas[i].text.clone()
+        }
+        i += 1u64
+    }
+    assert note_text == "기획 메모: keep this note"
+}
+
+priv fn reopen_review_and_quit(
+    ws: cutfac.core.Workspace,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost, ui.WindowHost }
+    fails { cutfac.core.WorkspaceError, std.json.Bad, std.NotFound } {
+    let s = build_initial_state(ws)
+    assert s.workspace_name == "편집 검증 · Project A"
+    assert s.active_tab == .Board
+    reopen_assert_loaded(s, "drafting")
+    let sh = ui.Window.open(1200.0, 780.0, "Review and quit", .Dark, .Headless { scale: .Scale1x })
+    defer sh.close()
+    assert sh.is_open()
+    let w = ui.Scene.open<StudioMsg>(2048, 1200.0, 780.0)
+    defer w.close()
+
+    rt_present(mut w, mut sh, s)
+    let tabs = ui.key("root").child("open-tabs")
+    let tab = rt_rect(w, tabs.child("item-tab-${s.selected_index}"))
+    rt_click_center(ws, mut w, mut s, tab)
+    assert s.active_tab == .Editor && s.selected_id() == REOPEN_ACTIVE_ID
+
+    // Use the visible status menu, not a synthesized SetStatus message.
+    rt_present(mut w, mut sh, s)
+    let header = rt_edit_root().child("edit-header")
+    let button = rt_rect(w, header.child("edit-status"))
+    rt_click_center(ws, mut w, mut s, button)
+    rt_present(mut w, mut sh, s)
+    let review = rt_rect(w, header.child("edit-status-1"))
+    rt_click_center(ws, mut w, mut s, review)
+    assert s.board.error.is_empty()
+    reopen_assert_loaded(s, "review")
+    let persisted = cutfac.core.read_item_raw(ws, REOPEN_ACTIVE_ID)?
+    reopen_assert_item_json(persisted, "review")?
+
+    // Quit immediately via Commands, with no refresh, timer or manual save.
+    rt_present(mut w, mut sh, s)
+    let commands = rt_rect(w, ui.key("root").child("header").child("header-actions").child("commands"))
+    rt_click_center(ws, mut w, mut s, commands)
+    rt_present(mut w, mut sh, s)
+    let quit = rt_rect(w, ui.key("root").child("body").child("stage").child("studio-panel").child("quit"))
+    rt_click_center(ws, mut w, mut s, quit)
+    assert w.quit
+    remember_editor(mut s)
+    persisted
+}
+
+test "reopen keeps nested item review status and recognizes main v1 film and planning on real disk" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        let target = std.path.join(std.sys.Fs.resolve(".")?, "target")
+        std.sys.Fs.make_dir_all(target)?
+        let t = std.test.TempDir.new_in(target, "cutfac-ui-reopen-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+
+        let _ = cutfac.core.init_workspace(root, "편집 검증 · Project A", "queue")?
+        let ws = cutfac.core.open_workspace(root)?
+        let active_dir = reopen_active_dir()
+        let archived_dir = reopen_archived_dir()
+        ws.write_text(".cutfac/preferences.yaml", "locale: ko\nlayout: gallery\n")?
+        ws.write_text("$archived_dir/item.yaml", REOPEN_ARCHIVED_ITEM)?
+        ws.write_text("$active_dir/item.yaml", REOPEN_ACTIVE_ITEM)?
+        ws.write_text("$active_dir/출시 영상.mp4", "placeholder-top-level-media")?
+        ws.write_text("$active_dir/references/red.mp4", "placeholder-reference-media")?
+        ws.write_text("$active_dir/composition.json", REOPEN_V1_FILM)?
+        ws.write_text("$active_dir/planning.json", REOPEN_V1_PLAN)?
+
+        let before = ws.read_text("$active_dir/item.yaml")?
+        reopen_assert_item_json(before, "drafting")?
+        let persisted = reopen_review_and_quit(ws)?
+        // The first scene, window and StudioState have all gone out of scope.
+        let reopened = cutfac.core.open_workspace(root)?
+        assert reopened.read_text("$active_dir/item.yaml")? == persisted
+        let fresh = build_initial_state(reopened)
+        assert fresh.workspace_root == root
+        reopen_assert_loaded(fresh, "review")
+        reopen_assert_projection(fresh)
+        assert reopened.read_text("$archived_dir/item.yaml")? == REOPEN_ARCHIVED_ITEM
+        assert reopened.read_text("$active_dir/composition.json")? == REOPEN_V1_FILM
+        assert reopened.read_text("$active_dir/planning.json")? == REOPEN_V1_PLAN
+    }
+}

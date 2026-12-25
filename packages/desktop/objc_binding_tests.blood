@@ -1,0 +1,43 @@
+namespace cutfac.desktop
+
+test "Foundation queues reuse a captured object and selector after the block owner releases it" {
+    provide { SpeechKit, AppleKit, SpeechFixture } {
+        let pool = Apple.push()
+        defer Apple.pop(pool)
+        let box = Apple.create(Apple.objects())
+        defer Apple.release(box)
+        let first = Speech.create(SpeechFixture.queues())
+        defer Speech.release(first)
+        let second = Speech.create(SpeechFixture.queues())
+        defer Speech.release(second)
+        SpeechFixture.suspend(first, true)
+        SpeechFixture.suspend(second, true)
+
+        Apple.set(box, Apple.sel_register(c"cutfacBindingTotal"), Apple.number(Apple.numbers(), 37), 1)
+        // The test owns the object until both queues have finished.
+        let address = box.raw
+        let block = Speech.timer() {
+            let local = Apple.push()
+            defer Apple.pop(local)
+            let target = AppleRef { raw: address }
+            let key = Apple.sel_register(c"cutfacBindingTotal")
+            let total = match Apple.get(target, key) {
+                .Some(value) => Apple.integer(value)
+                .None => 0
+            }
+            Apple.set(target, key, Apple.number(Apple.numbers(), total * 2), 1)
+        }
+        SpeechFixture.add(first, block)
+        SpeechFixture.add(second, block)
+        objc.block_release(move block)
+
+        // Drain one owner at a time so the read-modify-write never races.
+        for (queue, expected) in [(first, 74i64), (second, 148i64)] {
+            SpeechFixture.suspend(queue, false)
+            SpeechFixture.wait(queue)
+            let found = Apple.get(box, Apple.sel_register(c"cutfacBindingTotal"))
+            assert found is .Some(value) && Apple.integer(value) == expected
+            assert !Apple.get(box, Apple.sel_register(c"cutfacBindingOther")).is_some()
+        }
+    }
+}

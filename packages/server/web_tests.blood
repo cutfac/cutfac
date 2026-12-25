@@ -1,0 +1,736 @@
+namespace cutfac.server
+
+// Contract-level tests at the real web_route boundary + persisted workspace state.
+// MemFs, Clock.Fixed and Process.Test keep every test local and deterministic.
+
+priv fn wt_setup() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Demo Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn wt_headers() -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [
+        ("host", "127.0.0.1:4317"),
+        ("origin", "http://127.0.0.1:4317"),
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("sec-fetch-site", "same-origin"),
+    ]
+    headers
+}
+
+priv fn wt_get(ws: cutfac.core.Workspace, target: str) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    web_route(ws, "GET", target, [("host", "127.0.0.1:4317")], "")
+}
+
+priv fn wt_post(ws: cutfac.core.Workspace, body: str) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    web_route(ws, "POST", "/action", wt_headers(), body)
+}
+
+priv fn wt_header(reply: HttpReply, name: str) -> str {
+    let i: u64 = 0
+    while i < reply.extra_headers.len() {
+        if reply.extra_headers[i].0 == name {
+            return reply.extra_headers[i].1.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn wt_safe_page(reply: HttpReply) -> bool {
+    let csp = wt_header(reply, "Content-Security-Policy")
+    csp.contains("script-src 'none'") &&
+    csp.contains("frame-ancestors 'none'") &&
+    wt_header(reply, "X-Content-Type-Options") == "nosniff" &&
+    wt_header(reply, "Cache-Control") == "no-store"
+}
+
+priv fn wt_enc(s: str) -> str {
+    cutfac.core.encode_uri_component(s)
+}
+
+/// Extract a rendered hidden input value that a form returned (e.g. revision).
+priv fn wt_hidden(html: str, name: str) -> str {
+    let needle = "name=\"${name}\" value=\""
+    let start = std.text.find(html, needle) ?? html.len()
+    if start >= html.len() {
+        return ""
+    }
+    let from = start + needle.len()
+    let tail = html[from..html.len()].clone()
+    let end = std.text.find(tail, "\"") ?? tail.len()
+    if end >= tail.len() {
+        return ""
+    }
+    tail[0..end].clone()
+}
+
+/// Extract a hidden input value from the single form starting at `anchor`.
+priv fn wt_hidden_after(html: str, anchor: str, name: str) -> str {
+    let at = std.text.find(html, anchor) ?? html.len()
+    if at >= html.len() {
+        return ""
+    }
+    let rest = html[at..html.len()].clone()
+    let close = std.text.find(rest, "</form>") ?? rest.len()
+    let form_tail = rest[0..close].clone()
+    wt_hidden(form_tail, name)
+}
+
+/// Percent-encode a workspace-relative file path into its /files URL.
+priv fn wt_files_url(rel: str) -> str {
+    let parts = rel.split("/")
+    let out = std.bytes.Bytes.with_capacity(rel.len() + 16)
+    out.push_str("/files")
+    let i: u64 = 0
+    while i < parts.len() {
+        out.push_byte(47)
+        out.push_str(cutfac.core.encode_uri_component(parts[i].clone()))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wt_rejected(
+    ws: cutfac.core.Workspace,
+    target: str,
+    headers: Vec<(str, str)>,
+    body: str,
+    expected: u16,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(reply) = web_route(ws, "POST", target, headers, body) else {
+        return false
+    }
+    reply.status == expected &&
+    reply.content_type.starts_with("text/html") &&
+    wt_safe_page(reply) &&
+    !reply.body.contains("/studio")
+}
+
+test "web GET views keep EN/KO navigation, editor media URLs, and unknown fallback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = wt_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Launch Clip", "", "3s hook", "First notes")?
+        assert id == "launch-clip"
+        ws.write_text("items/$id/cut.mp4", "clip-bytes")?
+        let raw_item = ws.read_text("items/$id/item.yaml")?
+        assert !ws.exists("brief.md")? && !ws.exists("about.md")?
+        let visits: Vec<str> = ["/", "/new", "/brief", "/templates", "/learn", "/setup", "/item?id=launch-clip"]
+        let i: u64 = 0
+        while i < visits.len() {
+            let .Some(page) = wt_get(ws, visits[i].clone()) else { assert false; return }
+            assert page.status == 200 && page.content_type.starts_with("text/html")
+            assert page.body.contains("<html lang=\"en\"")
+            assert page.body.contains("Demo Studio")
+            assert page.body.contains("/item?lang=en")
+            assert wt_safe_page(page)
+            if visits[i] == "/setup" || visits[i] == "/new" {
+                assert page.body.contains("href=\"/api/samples/pick?lang=en\"")
+                let .Some(localized) = wt_get(ws, "${visits[i]}?lang=ko") else { assert false; return }
+                assert localized.status == 200
+                assert localized.body.contains("href=\"/api/samples/pick?lang=ko\"")
+            }
+            i += 1
+        }
+        let .Some(board) = wt_get(ws, "/") else { assert false; return }
+        assert board.body.contains("href=\"/new?lang=en\"")
+        assert board.body.contains("href=\"/brief?lang=en\"")
+        assert board.body.contains("Launch Clip")
+        let ko = dispatch_live(ws, "GET", "/item?lang=ko&id=launch-clip", [("host", "127.0.0.1:4317")], "")
+        assert ko.status == 200
+        assert ko.body.contains("<html lang=\"ko\"")
+        assert wt_hidden_after(ko.body, "name=\"action\" value=\"request\"", "id") == id
+        assert !ko.body.contains("name=\"action\" value=\"create\"")
+        assert ko.body.contains("lang=en")
+        // Editor only generates /files URLs; transport/adapter lane owns serving them.
+        let .Some(editor) = wt_get(ws, "/item?id=launch-clip&media=${wt_enc("cut.mp4")}") else { assert false; return }
+        assert editor.body.contains("<video")
+        assert editor.body.contains("/files/items/launch-clip/cut.mp4")
+        assert wt_get(ws, "/files/items/launch-clip/cut.mp4").is_none()
+        assert wt_get(ws, "/nope").is_none()
+        assert wt_get(ws, "/api/health").is_none()
+        assert web_route(ws, "PUT", "/", [], "").is_none()
+        // Representative positive GET / goes through live dispatch, not the old API status page.
+        let live_board = dispatch_live(ws, "GET", "/", [("host", "127.0.0.1:4317")], "")
+        assert live_board.status == 200
+        assert live_board.body.contains("Demo Studio")
+        assert live_board.body.contains("href=\"/new?lang=en\"")
+        assert !live_board.body.contains("Cutfac Local API")
+        assert ws.read_text("items/$id/item.yaml")? == raw_item
+        assert !ws.exists("brief.md")? && !ws.exists("about.md")?
+    }
+}
+
+test "web create and update persist escaped metadata, reject stale forms, and decode escapes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = wt_setup()?
+        let before_items = cutfac.core.list_items(ws)?.len()
+        let .Some(no_title) = wt_post(ws, "action=create&id=&lang=en&hook=&notes=&format=") else { assert false; return }
+        assert no_title.status == 400
+        let .Some(extra) = wt_post(ws, "action=create&id=&lang=en&title=Extra&hook=&notes=&format=&status=done") else { assert false; return }
+        assert extra.status == 400
+        assert cutfac.core.list_items(ws)?.len() == before_items
+        let title = "Launch <Reel> & \"Cut\""
+        let hook = "Hook <b>x</b> & 'q'"
+        let created_body = "action=create&id=&lang=en&title=${wt_enc(title)}&hook=${wt_enc(hook)}&notes=Line+one%0ALine+two&format="
+        // Representative positive POST /action goes through live dispatch with real guard headers.
+        let created = dispatch_live(ws, "POST", "/action", wt_headers(), created_body)
+        assert created.status == 303
+        let loc = wt_header(created, "Location")
+        assert loc.starts_with("/item?")
+        assert loc.contains("lang=en")
+        assert loc.contains("id=launch-reel-cut")
+        let ws2 = cutfac.core.open_workspace("/studio")?
+        let doc = cutfac.core.get_item(ws2, "launch-reel-cut")?
+        assert doc.title == title
+        assert doc.hook == hook
+        assert doc.notes == "Line one\nLine two"
+        assert doc.status == "drafting"
+        // An explicit empty template selects the localized POST step, not the chooser.
+        let .Some(blank) = wt_get(ws, "/new?format=&lang=ko") else { assert false; return }
+        assert blank.status == 200
+        assert blank.body.contains("method=\"post\" action=\"/action\"")
+        let create_lang = wt_hidden_after(blank.body, "name=\"action\" value=\"create\"", "lang")
+        assert create_lang == "ko"
+        assert blank.body.contains("name=\"format\" value=\"\"")
+        assert blank.body.contains("영상 만들기")
+        // Form parser: + is space, %2B/%26/%3D stay literal in values.
+        let .Some(escaped_form) = wt_post(ws, "action=create&id=&lang=$create_lang&title=Plus+%2B+Amp+%26+Eq%3D&hook=A%3DB&notes=&format=") else { assert false; return }
+        assert escaped_form.status == 303
+        assert wt_header(escaped_form, "Location").contains("lang=ko")
+        let escaped_doc = cutfac.core.get_item(ws, "plus-amp-eq")?
+        assert escaped_doc.format.is_empty()
+        assert escaped_doc.title == "Plus + Amp & Eq="
+        assert escaped_doc.hook == "A=B"
+        // Untrusted text is escaped in rendered views.
+        let .Some(board) = wt_get(ws, "/") else { assert false; return }
+        assert board.body.contains("Launch &lt;Reel&gt; &amp; &quot;Cut&quot;")
+        assert !board.body.contains("Launch <Reel>")
+        let .Some(details) = wt_get(ws, "/item?id=launch-reel-cut&lang=en&tab=details") else { assert false; return }
+        assert details.body.contains("Hook &lt;b&gt;x&lt;/b&gt; &amp; &#39;q&#39;")
+        assert !details.body.contains("<b>x</b>")
+        let raw0 = ws.read_text("items/launch-reel-cut/item.yaml")?
+        let rev0 = wt_hidden(details.body, "revision")
+        assert !rev0.is_empty()
+        assert rev0 == cutfac.core.text_revision(raw0)
+        let update_body = "action=update&id=launch-reel-cut&lang=en&title=${wt_enc("Updated Clip")}&status=review&hook=${wt_enc("New hook")}&notes=${wt_enc("Fresh")}&format=&revision=$rev0"
+        let .Some(updated) = wt_post(ws, update_body) else { assert false; return }
+        assert updated.status == 303
+        let doc2 = cutfac.core.get_item(ws, "launch-reel-cut")?
+        assert doc2.title == "Updated Clip"
+        assert doc2.status == "review"
+        assert doc2.hook == "New hook"
+        assert doc2.notes == "Fresh"
+        let raw1 = ws.read_text("items/launch-reel-cut/item.yaml")?
+        assert raw1 != raw0
+        // Stale revision: valid payload with the old revision -> 409, bytes untouched.
+        let stale = "action=update&id=launch-reel-cut&lang=en&title=Stale&status=done&hook=&notes=&format=&revision=$rev0"
+        let .Some(stale_reply) = wt_post(ws, stale) else { assert false; return }
+        assert stale_reply.status == 409
+        assert ws.read_text("items/launch-reel-cut/item.yaml")? == raw1
+        let .Some(missing_rev) = wt_post(ws, "action=update&id=launch-reel-cut&lang=en&title=Stale&status=done&hook=&notes=&format=") else { assert false; return }
+        assert missing_rev.status == 400
+        assert ws.read_text("items/launch-reel-cut/item.yaml")? == raw1
+        // Template selection renders core-valid flow style inputs and persists the chosen value.
+        ws.mkdir("formats/flow-reel")?
+        let flow_yaml = "title: Flow Reel\ndescription: Flow style template\ninputs:\n  - id: style\n    title: Style\n    required: true\n    default: swiss\n    choices:\n      - id: swiss\n        title: Swiss\n      - id: neon\n        title: Neon\n"
+        ws.write_text("formats/flow-reel/format.yaml", flow_yaml)?
+        let .Some(new_page) = wt_get(ws, "/new?lang=en&format=flow-reel") else { assert false; return }
+        assert new_page.body.contains("name=\"input_style\"")
+        assert new_page.body.contains("value=\"neon\"")
+        let .Some(bad_choice) = wt_post(ws, "action=create&id=&lang=en&title=${wt_enc("Bad Choice")}&hook=&notes=&format=flow-reel&input_style=bogus") else { assert false; return }
+        assert bad_choice.status == 400
+        let .Some(with_input) = wt_post(ws, "action=create&id=&lang=en&title=${wt_enc("Neon Clip")}&hook=&notes=&format=flow-reel&input_style=neon") else { assert false; return }
+        assert with_input.status == 303
+        assert wt_header(with_input, "Location").contains("id=flow-reel%2Fneon-clip")
+        let neon_doc = cutfac.core.get_item(ws, "flow-reel/neon-clip")?
+        assert neon_doc.format == "flow-reel"
+        assert neon_doc.raw_yaml.contains("neon")
+    }
+}
+
+test "web POST guards refuse cross-site, foreign, duplicate, and malformed forms without writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("TMPDIR", "/web-run-tmp")
+        std.sys.Fs.make_dir_all("/web-run-tmp")?
+        let ws = wt_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Guard Clip", "", "", "")?
+        let item_raw = ws.read_text("items/$id/item.yaml")?
+        let attack = "action=create&id=&lang=en&title=Blocked"
+        let ctype = "application/x-www-form-urlencoded"
+        assert wt_rejected(ws, "/action", [("host", "127.0.0.1:4317"), ("content-type", ctype.clone())], attack, 403)
+        assert wt_rejected(ws, "/action", [("host", "127.0.0.1:4317"), ("origin", "http://127.0.0.1:4318"), ("content-type", ctype.clone())], attack, 403)
+        assert wt_rejected(ws, "/action", [("host", "127.0.0.1:4317"), ("origin", "http://localhost:4317"), ("content-type", ctype.clone())], attack, 403)
+        assert wt_rejected(ws, "/action", [("host", "evil.example:4317"), ("origin", "http://evil.example:4317"), ("content-type", ctype.clone())], attack, 403)
+        assert wt_rejected(ws, "/action", [("host", "127.0.0.1:4317"), ("origin", "http://127.0.0.1:4317"), ("content-type", ctype.clone()), ("sec-fetch-site", "cross-site")], attack, 403)
+        assert wt_rejected(ws, "/action", [("host", "127.0.0.1:4317"), ("origin", "http://127.0.0.1:4317"), ("origin", "http://127.0.0.1:4317"), ("content-type", ctype.clone())], attack, 403)
+        assert wt_rejected(ws, "/action", [("host", "127.0.0.1:4317"), ("origin", "http://127.0.0.1:4317")], attack, 400)
+        assert wt_rejected(ws, "/action", [("host", "127.0.0.1:4317"), ("origin", "http://127.0.0.1:4317"), ("content-type", "application/json")], attack, 400)
+        let bad_forms: Vec<str> = [
+            "action=create&id=&lang=en&title=Blocked&title=Two",
+            "action=create&id=&lang=en&title=Bad%00",
+            "action=create&id=&lang=en&title=Bad%ZZ",
+            "action=create&id=&lang=en&title=Bad%FF",
+            "action%3Dcreate&id=&lang=en&title=Blocked",
+            "action=create&id=&lang=fr&title=Blocked",
+            "action=hack&id=&lang=en",
+        ]
+        let i: u64 = 0
+        while i < bad_forms.len() {
+            let .Some(reply) = wt_post(ws, bad_forms[i].clone()) else { assert false; return }
+            assert reply.status == 400
+            i += 1
+        }
+        let .Some(no_id) = wt_post(ws, "action=request&id=&lang=en&body=X") else { assert false; return }
+        assert no_id.status == 400
+        let .Some(missing_item) = wt_post(ws, "action=request&id=ghost-item&lang=en&body=X") else { assert false; return }
+        assert missing_item.status == 404
+        assert web_route(ws, "POST", "/action/extra", wt_headers(), attack).is_none()
+        let .Some(extra_target) = web_route(ws, "POST", "/action?x=1", wt_headers(), attack) else { assert false; return }
+        assert extra_target.status == 400
+        assert wt_rejected(ws, "/action", [("host", "127.0.0.1:4317"), ("content-type", ctype)], "action=run&id=guard-clip&lang=en&confirm=run&agent=claude&prompt=Hello", 403)
+        assert cutfac.core.run_history(ws, id)?.is_empty()
+        assert cutfac.core.list_items(ws)?.len() == 1
+        assert ws.read_text("items/$id/item.yaml")? == item_raw
+        // An active run owns the item; a complete rendered snapshot form is fenced off.
+        ws.write_text("items/$id/cut.mp4", "media-bytes")?
+        let item_fenced = ws.read_text("items/$id/item.yaml")?
+        let .Some(hist_page) = wt_get(ws, "/item?id=guard-clip&tab=history") else { assert false; return }
+        let snap_anchor = "name=\"action\" value=\"snapshot\""
+        let f_rev = wt_hidden_after(hist_page.body, snap_anchor, "revision")
+        let f_owner = wt_hidden_after(hist_page.body, snap_anchor, "owner")
+        let f_film = wt_hidden_after(hist_page.body, snap_anchor, "film")
+        assert !f_rev.is_empty() && !f_owner.is_empty()
+        let queued = cutfac.core.queue_run(ws, cutfac.core.RunRequest { item: id.clone(), prompt: "Check", agent: .Claude })?
+        assert !queued.id.is_empty()
+        assert cutfac.core.claim_run(ws)?.is_some()
+        let fenced_body = "action=snapshot&id=guard-clip&lang=en&revision=$f_rev&owner=${wt_enc(f_owner)}&film=${wt_enc(f_film)}&media=cut.mp4&label=${wt_enc("Fenced")}"
+        let .Some(fenced) = wt_post(ws, fenced_body) else { assert false; return }
+        assert fenced.status == 409
+        assert ws.read_text("items/$id/cut.mp4")? == "media-bytes"
+        let hist = cutfac.core.load_history(ws, id)
+        assert hist.versions.is_empty() && hist.entries.is_empty()
+        assert ws.read_text("items/$id/item.yaml")? == item_fenced
+    }
+}
+
+test "web confirmed prompt queues one linked request and Allow once cannot be upgraded to always" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("TMPDIR", "/web-run-tmp")
+        std.sys.Fs.make_dir_all("/web-run-tmp")?
+        let ws = wt_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Run Clip", "", "", "")?
+        let path = "/item?id=$id&lang=en&tab=chat"
+        let run_form = "name=\"action\" value=\"run\""
+        let .Some(first) = wt_get(ws, path) else { assert false; return }
+        let old = wt_hidden_after(first.body, run_form, "form_token")
+        assert !old.is_empty()
+        let prompt = "Shorten the intro + keep A & B"
+        let fields = "action=run&id=$id&lang=en&agent=claude&prompt=${wt_enc(prompt)}"
+        // Invalidate only the item revision, with no busy run to cause a competing 409.
+        let _ = cutfac.core.update_item(ws, id, .None, .None, .Some("New hook"), .None)?
+        let .Some(stale) = wt_post(ws, "$fields&form_token=$old&confirm=run") else { assert false; return }
+        assert stale.status == 409
+        let .Some(chat) = wt_get(ws, path) else { assert false; return }
+        let token = wt_hidden_after(chat.body, run_form, "form_token")
+        assert !token.is_empty() && token != old
+        let start = "$fields&form_token=$token"
+        let .Some(unconfirmed) = wt_post(ws, start) else { assert false; return }
+        assert unconfirmed.status == 403
+        assert cutfac.core.get_item(ws, id)?.feedback.is_empty()
+        assert cutfac.core.run_history(ws, id)?.is_empty()
+
+        let confirmed = "$start&confirm=run"
+        let .Some(queued) = wt_post(ws, confirmed) else { assert false; return }
+        assert queued.status == 303
+        let location = wt_header(queued, "Location")
+        assert location.contains("tab=chat")
+        let .Some(replay) = wt_post(ws, confirmed) else { assert false; return }
+        assert replay.status == 303 && wt_header(replay, "Location") == location
+        let doc = cutfac.core.get_item(ws, id)?
+        assert doc.feedback.len() == 1 && !doc.feedback[0].id.is_empty()
+        assert doc.feedback[0].body == prompt
+        let runs = cutfac.core.run_history(ws, id)?
+        assert runs.len() == 1 && runs[0].status == "queued"
+        assert runs[0].feedback == doc.feedback[0].id && runs[0].agent == "claude"
+        let .Some(job) = cutfac.core.claim_run(ws)? else { assert false; return }
+        assert job.run.id == runs[0].id
+        cutfac.core.record_run_event(ws, id, job.run.id, "approval", "Read the storyboard?", "read-1")?
+        let .Some(waiting) = wt_get(ws, path) else { assert false; return }
+        let form = "name=\"action\" value=\"answer\""
+        let run = wt_hidden_after(waiting.body, form, "run")
+        let request = wt_hidden_after(waiting.body, form, "request")
+        assert run == job.run.id && request == "read-1"
+        assert waiting.body.contains("Allow once")
+        let choice = "action=answer&id=$id&lang=en&run=$run&request=$request&allow=allow"
+        let .Some(upgrade) = wt_post(ws, "$choice&answer=always") else { assert false; return }
+        assert upgrade.status == 400
+        assert cutfac.core.take_actions(ws, id, run)?.is_empty()
+        let .Some(allowed) = wt_post(ws, choice) else { assert false; return }
+        assert allowed.status == 303
+        let actions = cutfac.core.take_actions(ws, id, run)?
+        assert actions.len() == 1 && actions[0].request_id == request
+        assert actions[0].kind == "answer" && actions[0].allow && actions[0].text.is_empty()
+    }
+}
+
+test "web feedback request keeps selected media, range, and region with four previews and a saved pick" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = wt_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Hook Clip", "", "", "")?
+        assert id == "hook-clip"
+        ws.write_text("items/$id/cut.mp4", "clip-bytes")?
+        let alternate = "오프닝 + 자막.mp4"
+        ws.write_text("items/$id/$alternate", "alternate-bytes")?
+        let raw_before = ws.read_text("items/$id/item.yaml")?
+        let composer = dispatch_live(ws, "GET", "/item?id=hook-clip&lang=en&media=cut.mp4", wt_headers(), "")
+        assert composer.status == 200
+        assert composer.body.contains("aria-label=\"Media files\"")
+        assert composer.body.contains("aria-current=\"page\">cut.mp4</a>")
+        assert composer.body.contains("<option value=\"cut.mp4\" selected>cut.mp4</option>")
+        assert composer.body.contains("<option value=\"$alternate\">$alternate</option>")
+        assert composer.body.contains("<option value=\"4\">4 versions</option>")
+        let form_token = wt_hidden_after(composer.body, "name=\"action\" value=\"request\"", "form_token")
+        assert !form_token.is_empty()
+        let base = "action=request&id=hook-clip&lang=en&form_token=$form_token&body=${wt_enc("Fix the hook")}&media=cut.mp4"
+        let invalid: Vec<str> = [
+            "action=request&id=hook-clip&lang=en&form_token=$form_token&body=&media=cut.mp4",
+            "$base&timecode=4&end=2",
+            "$base&x=0.8&y=0.2&w=0.5&h=0.4&at=1",
+            "$base&variants=5",
+            "action=request&id=hook-clip&lang=en&form_token=$form_token&body=${wt_enc("Fix")}&media=missing.mp4",
+        ]
+        let i: u64 = 0
+        while i < invalid.len() {
+            let .Some(reply) = wt_post(ws, invalid[i].clone()) else { assert false; return }
+            assert reply.status == 400
+            i += 1
+        }
+        assert cutfac.core.get_item(ws, id)?.feedback.is_empty()
+        assert ws.read_text("items/$id/item.yaml")? == raw_before
+        let body_text = "Tighten <hook> & \"captions\""
+        let fields = "action=request&id=hook-clip&lang=en&form_token=$form_token&media=cut.mp4&timecode=1.25&end=3.5&x=0.1&y=0.2&w=0.3&h=0.4&at=2.0&variants=4"
+        let request_body = "$fields&body=${wt_enc(body_text)}"
+        let created = dispatch_live(ws, "POST", "/action", wt_headers(), request_body)
+        assert created.status == 303
+        let loc = wt_header(created, "Location")
+        assert loc.contains("id=hook-clip")
+        assert loc.contains("tab=chat")
+        let .Some(replay) = wt_post(ws, request_body) else { assert false; return }
+        assert replay.status == 303 && wt_header(replay, "Location") == loc
+        assert cutfac.core.get_item(ws, id)?.feedback.len() == 1
+        let .Some(stale_retry) = wt_post(ws, "$fields&body=Different+edit") else { assert false; return }
+        assert stale_retry.status == 409
+        let ws2 = cutfac.core.open_workspace("/studio")?
+        let doc = cutfac.core.get_item(ws2, id)?
+        assert doc.feedback.len() == 1
+        let fb = doc.feedback[0].clone()
+        assert fb.body == body_text
+        assert !fb.request_key.is_empty()
+        assert fb.media == "cut.mp4"
+        assert fb.timecode == 1.25
+        assert fb.end == 3.5
+        assert fb.variants_wanted == 4
+        let .Some(reg) = fb.r#region else { assert false; return }
+        assert reg.x > 0.09 && reg.x < 0.11 && reg.y > 0.19 && reg.y < 0.21
+        assert reg.w > 0.29 && reg.w < 0.31 && reg.h > 0.39 && reg.h < 0.41
+        assert reg.at == 2.0
+        let item_dir = cutfac.core.item_dir(ws, id)?
+        let previews: Vec<str> = []
+        let n: u64 = 1
+        while n <= 4 {
+            ws.write_text("$item_dir/cut.mp4", "take-$n")?
+            let take = cutfac.core.save_variant(ws, id, fb.id, "Take $n", "cut.mp4", "")?
+            let url = wt_files_url(take.file)
+            assert url.starts_with("/files/items/hook-clip/edits/") && !previews.contains(url)
+            previews.push(url)
+            n += 1
+        }
+        // Start from a different saved take so a no-op pick cannot pass.
+        ws.write_text("$item_dir/cut.mp4", "take-1")?
+        let chat = dispatch_live(ws, "GET", loc, wt_headers(), "")
+        assert chat.status == 200
+        assert chat.body.contains("Tighten &lt;hook&gt; &amp; &quot;captions&quot;")
+        assert !chat.body.contains("Tighten <hook>")
+        n = 1
+        while n <= 4 {
+            assert chat.body.contains(">Take $n</span>")
+            assert chat.body.contains("src=\"${previews[n - 1]}\"")
+            n += 1
+        }
+        let fourth = ">Take 4</span>"
+        let fid = wt_hidden_after(chat.body, fourth, "feedback")
+        let label = wt_hidden_after(chat.body, fourth, "label")
+        let file = wt_hidden_after(chat.body, fourth, "file")
+        let vr = wt_hidden_after(chat.body, fourth, "variant_revision")
+        let rev = wt_hidden_after(chat.body, fourth, "revision")
+        assert fid == fb.id && label == "Take 4" && wt_files_url("$item_dir/$file") == previews[3]
+        let pick = "action=pick&id=$id&lang=en&feedback=$fid&label=${wt_enc(label)}&file=${wt_enc(file)}&variant_revision=$vr&revision=$rev&media=cut.mp4"
+        let picked = dispatch_live(ws, "POST", "/action", wt_headers(), pick)
+        assert picked.status == 303
+        assert cutfac.core.get_item(ws, id)?.feedback[0].variants_picked == "Take 4"
+        assert ws.read_text("$item_dir/cut.mp4")? == "take-4"
+        assert ws.read_text("$item_dir/$alternate")? == "alternate-bytes"
+        // Nested explicit item ids work through /item and the request composer.
+        let (nested, _) = cutfac.core.create_item_full(ws, "Series Demo", "", "", "", "series/demo", "")?
+        assert nested == "series/demo"
+        let nested_dir = cutfac.core.item_dir(ws, nested)?
+        ws.write_text("$nested_dir/cut.mp4", "clip-bytes")?
+        ws.write_text("$nested_dir/$alternate", "second-clip")?
+        let target = "/item?id=${wt_enc(nested)}&lang=ko&media=${wt_enc(alternate)}"
+        let nested_page = dispatch_live(ws, "GET", target, wt_headers(), "")
+        assert nested_page.status == 200
+        assert nested_page.body.contains("Series Demo")
+        assert nested_page.body.contains("aria-label=\"미디어 파일\"")
+        assert nested_page.body.contains("aria-current=\"page\">$alternate</a>")
+        assert nested_page.body.contains("<option value=\"$alternate\" selected>$alternate</option>")
+        assert nested_page.body.contains("<option value=\"cut.mp4\">cut.mp4</option>")
+        assert nested_page.body.contains("<option value=\"4\">버전 4개</option>")
+        let nested_token = wt_hidden_after(nested_page.body, "name=\"action\" value=\"request\"", "form_token")
+        assert !nested_token.is_empty()
+        let nested_body = "action=request&id=${wt_enc(nested)}&lang=ko&form_token=$nested_token&body=${wt_enc("자막 수정")}&media=${wt_enc(alternate)}&variants=4"
+        let nested_reply = dispatch_live(ws, "POST", "/action", wt_headers(), nested_body)
+        assert nested_reply.status == 303
+        assert wt_header(nested_reply, "Location").contains("lang=ko")
+        let saved = cutfac.core.get_item(ws, nested)?
+        assert saved.feedback.len() == 1 && saved.feedback[0].media == alternate
+        assert saved.feedback[0].variants_wanted == 4 && saved.feedback[0].body == "자막 수정"
+    }
+}
+
+test "web history undo/redo persist bytes, verify rendered revision, and refuse stale or unconfirmed restore" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = wt_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "History Clip", "", "", "")?
+        assert id == "history-clip"
+        let media_rel = "items/$id/cut.mp4"
+        ws.write_text(media_rel, "v1-bytes")?
+        let snap_anchor = "name=\"action\" value=\"snapshot\""
+        let .Some(page0) = wt_get(ws, "/item?id=history-clip&tab=history") else { assert false; return }
+        let s0_rev = wt_hidden_after(page0.body, snap_anchor, "revision")
+        let s0_owner = wt_hidden_after(page0.body, snap_anchor, "owner")
+        let s0_film = wt_hidden_after(page0.body, snap_anchor, "film")
+        assert s0_rev == cutfac.core.history_revision(ws, id)? && !s0_owner.is_empty()
+        let snap1_body = "action=snapshot&id=history-clip&lang=en&revision=$s0_rev&owner=${wt_enc(s0_owner)}&film=${wt_enc(s0_film)}&media=cut.mp4&label=${wt_enc("First cut")}"
+        let .Some(snap1) = wt_post(ws, snap1_body) else { assert false; return }
+        assert snap1.status == 303
+        let hist1 = cutfac.core.load_history(ws, id)
+        assert hist1.cursor == 1
+        assert ws.read_text(hist1.versions[0].snapshot_path.clone())? == "v1-bytes"
+        ws.write_text(media_rel, "v2-bytes")?
+        let .Some(page1) = wt_get(ws, "/item?id=history-clip&tab=history") else { assert false; return }
+        let s1_rev = wt_hidden_after(page1.body, snap_anchor, "revision")
+        let s1_owner = wt_hidden_after(page1.body, snap_anchor, "owner")
+        let s1_film = wt_hidden_after(page1.body, snap_anchor, "film")
+        assert s1_rev != s0_rev
+        let snap2_body = "action=snapshot&id=history-clip&lang=en&revision=$s1_rev&owner=${wt_enc(s1_owner)}&film=${wt_enc(s1_film)}&media=cut.mp4&label=${wt_enc("Second cut")}"
+        let .Some(snap2) = wt_post(ws, snap2_body) else { assert false; return }
+        assert snap2.status == 303
+        let hist2 = cutfac.core.load_history(ws, id)
+        assert hist2.cursor == 2 && hist2.versions.len() == 2
+        let item_bytes = ws.read_text("items/$id/item.yaml")?
+        // The rendered travel/restore forms carry the checked HistoryDoc revision, owner, film, and entry.
+        let .Some(page) = wt_get(ws, "/item?id=history-clip&tab=history") else { assert false; return }
+        let undo_anchor = "name=\"action\" value=\"undo\""
+        let rev2 = wt_hidden_after(page.body, undo_anchor, "revision")
+        let owner_u = wt_hidden_after(page.body, undo_anchor, "owner")
+        let film_u = wt_hidden_after(page.body, undo_anchor, "film")
+        let entry_u = wt_hidden_after(page.body, undo_anchor, "entry")
+        assert rev2 == cutfac.core.history_revision(ws, id)?
+        // Legacy travel checks the step being undone (v2), not its destination (v1).
+        assert !owner_u.is_empty() && entry_u == hist2.versions[1].id
+        let wrong_step = "action=undo&id=history-clip&lang=en&revision=$rev2&owner=${wt_enc(owner_u)}&film=${wt_enc(film_u)}&entry=${hist2.versions[0].id}&media=cut.mp4"
+        let .Some(wrong) = wt_post(ws, wrong_step) else { assert false; return }
+        assert wrong.status == 409
+        assert ws.read_text(media_rel)? == "v2-bytes"
+        assert cutfac.core.history_revision(ws, id)? == rev2
+        let undo_body = "action=undo&id=history-clip&lang=en&revision=$rev2&owner=${wt_enc(owner_u)}&film=${wt_enc(film_u)}&entry=${wt_enc(entry_u)}&media=cut.mp4"
+        let .Some(undone) = wt_post(ws, undo_body) else { assert false; return }
+        assert undone.status == 303
+        assert ws.read_text(media_rel)? == "v1-bytes"
+        let hist_undo = cutfac.core.load_history(ws, id)
+        assert hist_undo.cursor == 1
+        // Redo targets the same step, but the pre-undo revision is stale.
+        let stale_redo = "action=redo&id=history-clip&lang=en&revision=$rev2&owner=${wt_enc(owner_u)}&film=${wt_enc(film_u)}&entry=${wt_enc(entry_u)}&media=cut.mp4"
+        let .Some(stale_redo_reply) = wt_post(ws, stale_redo) else { assert false; return }
+        assert stale_redo_reply.status == 409
+        assert ws.read_text(media_rel)? == "v1-bytes"
+        let .Some(redo_page) = wt_get(ws, "/item?id=history-clip&tab=history") else { assert false; return }
+        let redo_anchor = "name=\"action\" value=\"redo\""
+        let r_rev = wt_hidden_after(redo_page.body, redo_anchor, "revision")
+        let r_owner = wt_hidden_after(redo_page.body, redo_anchor, "owner")
+        let r_film = wt_hidden_after(redo_page.body, redo_anchor, "film")
+        let r_entry = wt_hidden_after(redo_page.body, redo_anchor, "entry")
+        assert r_rev == cutfac.core.history_revision(ws, id)? && r_rev != rev2
+        assert r_entry == entry_u
+        let redo_body = "action=redo&id=history-clip&lang=en&revision=$r_rev&owner=${wt_enc(r_owner)}&film=${wt_enc(r_film)}&entry=${wt_enc(r_entry)}&media=cut.mp4"
+        let .Some(redone) = wt_post(ws, redo_body) else { assert false; return }
+        assert redone.status == 303
+        assert ws.read_text(media_rel)? == "v2-bytes"
+        assert cutfac.core.load_history(ws, id).cursor == 2
+        // Destructive restore needs confirm=restore plus the current rendered restore fields.
+        let .Some(restore_page) = wt_get(ws, "/item?id=history-clip&tab=history") else { assert false; return }
+        let restore_anchor = "name=\"action\" value=\"restore\""
+        let res_version = wt_hidden_after(restore_page.body, restore_anchor, "version")
+        let rev_now = wt_hidden_after(restore_page.body, restore_anchor, "revision")
+        let res_owner = wt_hidden_after(restore_page.body, restore_anchor, "owner")
+        let res_film = wt_hidden_after(restore_page.body, restore_anchor, "film")
+        assert res_version == "v1"
+        assert !rev_now.is_empty() && rev_now != r_rev
+        let restore_fields = "action=restore&id=history-clip&lang=en&version=$res_version&revision=$rev_now&owner=${wt_enc(res_owner)}&film=${wt_enc(res_film)}&media=cut.mp4"
+        let .Some(no_confirm) = wt_post(ws, restore_fields) else { assert false; return }
+        assert no_confirm.status == 403
+        assert ws.read_text(media_rel)? == "v2-bytes"
+        let stale_restore = "action=restore&id=history-clip&lang=en&version=$res_version&revision=$r_rev&owner=${wt_enc(res_owner)}&film=${wt_enc(res_film)}&media=cut.mp4&confirm=restore"
+        let .Some(stale_restore_reply) = wt_post(ws, stale_restore) else { assert false; return }
+        assert stale_restore_reply.status == 409
+        assert ws.read_text(media_rel)? == "v2-bytes"
+        let .Some(restored) = wt_post(ws, "${restore_fields}&confirm=restore") else { assert false; return }
+        assert restored.status == 303
+        assert wt_header(restored, "Location").contains("tab=history")
+        assert ws.read_text(media_rel)? == "v1-bytes"
+        assert ws.read_text("items/$id/item.yaml")? == item_bytes
+    }
+}
+
+test "web brief structured edit persists parsed body and rejects stale or missing revision" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = wt_setup()?
+        let original = "---\npurpose: own\ncampaign: spring-launch\n---\nOriginal notes\n"
+        ws.write_text("brief.md", original)?
+        let .Some(en_page) = wt_get(ws, "/brief?lang=en") else { assert false; return }
+        let .Some(ko_page) = wt_get(ws, "/brief?lang=ko") else { assert false; return }
+        assert en_page.status == 200 && ko_page.status == 200
+        assert en_page.body.contains("<html lang=\"en\"")
+        assert ko_page.body.contains("<html lang=\"ko\"")
+        assert en_page.body != ko_page.body
+        let rev0 = wt_hidden(en_page.body, "revision")
+        assert rev0 == cutfac.core.text_revision(original)
+        let structured = "action=brief&id=&lang=en&brief_form=structured&purpose=promote&platforms_present=1&platform_tiktok=1"
+        let .Some(no_rev) = wt_post(ws, "$structured&brief_body=${wt_enc("No revision")}") else { assert false; return }
+        assert no_rev.status == 400
+        assert ws.read_text("brief.md")? == original
+        let .Some(stale) = wt_post(ws, "$structured&brief_body=${wt_enc("Stale")}&revision=0000") else { assert false; return }
+        assert stale.status == 409
+        assert ws.read_text("brief.md")? == original
+        let notes = "# Brief\n\nUse <script>x</script> & \"quotes\""
+        let save_body = "$structured&brief_body=${wt_enc(notes)}&revision=$rev0"
+        let .Some(saved) = wt_post(ws, save_body) else { assert false; return }
+        assert saved.status == 303
+        assert wt_header(saved, "Location").contains("/brief?")
+        let ws2 = cutfac.core.open_workspace("/studio")?
+        let stored = cutfac.core.parse_brief(cutfac.core.read_brief(ws2))
+        assert stored.body == notes
+        assert stored.purpose == .Some("promote")
+        assert stored.platforms.contains("tiktok")
+        let raw_after = ws.read_text("brief.md")?
+        assert raw_after.contains("campaign: spring-launch")
+        let .Some(after) = wt_get(ws, "/brief?lang=en") else { assert false; return }
+        assert after.body.contains("&lt;script&gt;x&lt;/script&gt; &amp; &quot;quotes&quot;")
+        assert !after.body.contains("<script>x</script>")
+        let rev1 = wt_hidden(after.body, "revision")
+        assert rev1 == cutfac.core.text_revision(raw_after)
+        assert rev1 != rev0
+        let .Some(stale_again) = wt_post(ws, "$structured&brief_body=${wt_enc("Old")}&revision=$rev0") else { assert false; return }
+        assert stale_again.status == 409
+        assert ws.read_text("brief.md")? == raw_after
+    }
+}
+
+test "web plan note persists with rendered revision and render consent refuses without writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = wt_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Plan Clip", "", "", "")?
+        assert id == "plan-clip"
+        let .Some(page) = wt_get(ws, "/item?id=plan-clip&lang=en&tab=plan") else { assert false; return }
+        let note_anchor = "name=\"op\" value=\"note\""
+        let rev0 = wt_hidden_after(page.body, note_anchor, "revision")
+        assert !rev0.is_empty()
+        let .Some(no_rev) = wt_post(ws, "action=plan&id=plan-clip&lang=en&tab=plan&op=note&text=${wt_enc("Note")}") else { assert false; return }
+        assert no_rev.status == 400
+        assert !ws.exists("items/plan-clip/planning.json")?
+        let note = "Keep <hook> & \"beat\" short"
+        let .Some(saved) = wt_post(ws, "action=plan&id=plan-clip&lang=en&tab=plan&op=note&revision=$rev0&text=${wt_enc(note)}") else { assert false; return }
+        assert saved.status == 303
+        assert wt_header(saved, "Location").contains("tab=plan")
+        let planning_raw = ws.read_text("items/plan-clip/planning.json")?
+        assert planning_raw.contains("Keep <hook> &")
+        let .Some(after) = wt_get(ws, "/item?id=plan-clip&lang=en&tab=plan") else { assert false; return }
+        assert after.body.contains("Keep &lt;hook&gt; &amp; &quot;beat&quot; short")
+        assert !after.body.contains("Keep <hook>")
+        let rev1 = wt_hidden_after(after.body, note_anchor, "revision")
+        assert !rev1.is_empty() && rev1 != rev0
+        let .Some(stale) = wt_post(ws, "action=plan&id=plan-clip&lang=en&tab=plan&op=note&revision=$rev0&text=${wt_enc("Old")}") else { assert false; return }
+        assert stale.status == 409
+        assert ws.read_text("items/plan-clip/planning.json")? == planning_raw
+        let .Some(no_confirm) = wt_post(ws, "action=render&id=plan-clip&lang=en&tab=film&revision=$rev1") else { assert false; return }
+        assert no_confirm.status == 403
+        assert !ws.exists("items/plan-clip/render.mp4")?
+        let .Some(no_film) = wt_post(ws, "action=render&id=plan-clip&lang=en&tab=film&revision=$rev1&confirm=render") else { assert false; return }
+        assert no_film.status == 400
+        assert !ws.exists("items/plan-clip/render.mp4")?
+    }
+}
+
+test "web learn stores metadata, copies confirmed workspace media, and forgets with consent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = wt_setup()?
+        let (item_id, _) = cutfac.core.create_item(ws, "Media Item", "", "", "")?
+        ws.write_text("items/$item_id/cut.mp4", "clip-bytes")?
+        assert !ws.exists("about.md")?
+        let .Some(no_title) = wt_post(ws, "action=learn&id=&lang=en&kind=video&source=plain") else { assert false; return }
+        assert no_title.status == 400
+        assert cutfac.core.list_learned(ws)?.is_empty()
+        let .Some(learned) = wt_post(ws, "action=learn&id=&lang=en&title=${wt_enc("Hook Study")}&kind=video&source=${wt_enc("https://example.com/x?a=1&b=<c>")}") else { assert false; return }
+        assert learned.status == 303
+        assert wt_header(learned, "Location").contains("/learn?")
+        let list1 = cutfac.core.list_learned(ws)?
+        assert list1.len() == 1
+        assert list1[0].id == "hook-study"
+        assert list1[0].title == "Hook Study"
+        assert list1[0].kind == "video"
+        assert ws.exists("learned/hook-study/learned.yaml")?
+        let .Some(no_confirm) = wt_post(ws, "action=learn&id=&lang=en&source_path=${wt_enc("media-item/cut.mp4")}") else { assert false; return }
+        assert no_confirm.status == 403
+        assert cutfac.core.list_learned(ws)?.len() == 1
+        assert !ws.exists("about.md")?
+        let .Some(media_learned) = wt_post(ws, "action=learn&id=&lang=en&source_path=${wt_enc("media-item/cut.mp4")}&confirm=learn") else { assert false; return }
+        assert media_learned.status == 303
+        let list2 = cutfac.core.list_learned(ws)?
+        assert list2.len() == 2
+        let new_id = ""
+        let i: u64 = 0
+        while i < list2.len() {
+            if list2[i].id != "hook-study" {
+                new_id = list2[i].id.clone()
+                assert list2[i].kind == "video"
+            }
+            i += 1
+        }
+        assert !new_id.is_empty()
+        assert ws.read_text("learned/$new_id/source.mp4")? == "clip-bytes"
+        assert ws.read_text("about.md")?.contains("<!-- learned:$new_id -->")
+        let .Some(references) = wt_get(ws, "/learn?lang=en") else { assert false; return }
+        let revision = wt_hidden_after(references.body, "name=\"id\" value=\"hook-study\"", "revision")
+        assert !revision.is_empty()
+        let forget = "action=forget&id=hook-study&lang=en&revision=${wt_enc(revision)}"
+        let .Some(no_forget) = wt_post(ws, forget) else { assert false; return }
+        assert no_forget.status == 403
+        assert ws.exists("learned/hook-study/learned.yaml")?
+        let confirmed = "$forget&confirm=forget"
+        let .Some(forgot) = wt_post(ws, confirmed) else { assert false; return }
+        assert forgot.status == 303
+        assert !ws.exists("learned/hook-study/learned.yaml")?
+        assert cutfac.core.list_learned(ws)?.len() == 1
+        // A second open tab must not delete a new reference under the same slug.
+        let .Some(replaced) = wt_post(ws, "action=learn&id=&lang=en&title=Hook+Study&kind=video&source=replacement") else { assert false; return }
+        assert replaced.status == 303
+        let replacement = ws.read_text("learned/hook-study/learned.yaml")?
+        assert replacement.contains("replacement")
+        let about = ws.read_text("about.md")?
+        let .Some(stale) = wt_post(ws, confirmed) else { assert false; return }
+        assert stale.status == 409
+        assert ws.read_text("learned/hook-study/learned.yaml")? == replacement
+        assert ws.read_text("about.md")? == about
+    }
+}

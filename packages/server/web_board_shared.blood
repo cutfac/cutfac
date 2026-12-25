@@ -1,0 +1,346 @@
+namespace cutfac.server
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+priv fn wb_lang(ko: bool) -> str {
+    if ko { "ko" } else { "en" }
+}
+
+priv fn wb_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wb_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for ch in s.chars() {
+        let _keep = ch
+        n += 1
+    }
+    n
+}
+
+/// Normalize allowed form text and reject control bytes that cannot be stored safely.
+priv fn wb_clean_text(raw: str, allow_newline: bool) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 13 {
+            if allow_newline {
+                if i + 1 < raw.len() && raw.byte(i + 1) == 10 {
+                    i += 1
+                }
+                out.push_byte(10)
+            } else {
+                out.push_byte(32)
+            }
+            i += 1
+        } else if b == 10 {
+            if allow_newline {
+                out.push_byte(10)
+            } else {
+                out.push_byte(32)
+            }
+            i += 1
+        } else if b == 9 && allow_newline {
+            out.push_byte(9)
+            i += 1
+        } else if b == 9 {
+            out.push_byte(32)
+            i += 1
+        } else if b < 32 || b == 127 {
+            return .None
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn wb_clean_query(raw: str) -> str {
+    let cleaned = wb_clean_text(raw, false) ?? ""
+    let trimmed = cleaned.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let limit = 120
+    if trimmed.len() <= limit {
+        return trimmed.clone()
+    }
+    let cut = trimmed.floor_char_boundary(limit)
+    trimmed[0..cut].trim().clone()
+}
+
+/// Item id as one or more safe path segments (core may nest items under a template).
+priv fn wb_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 600 {
+        return false
+    }
+    if id.byte(0) == 47 || id.byte(id.len() - 1) == 47 {
+        return false
+    }
+    let parts = id.split("/")
+    if parts.len() > 8 {
+        return false
+    }
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." || seg == ".." || seg.byte(0) == 46 || seg.len() > 255 {
+            return false
+        }
+        let j: u64 = 0
+        while j < seg.len() {
+            let b = seg.byte(j)
+            if b == 92 || b < 32 || b == 127 {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn wb_status_known(status: str) -> bool {
+    status == "drafting" || status == "review" || status == "done" || status == "archived"
+}
+
+priv fn wb_status_filter(raw: str) -> str {
+    match raw.trim() {
+        "all" => "all"
+        "drafting" => "drafting"
+        "review" => "review"
+        "done" => "done"
+        "archived" => "archived"
+        _ => ""
+    }
+}
+
+priv fn wb_view_from(raw: str) -> str {
+    if raw == "board" || raw == "kanban" { "board" } else { "gallery" }
+}
+
+priv fn wb_status_label(status: str, ko: bool) -> str {
+    match status {
+        "review" => web_t(ko, "Review", "검토 중")
+        "done" => web_t(ko, "Done", "완료")
+        "archived" => web_t(ko, "Archived", "보관됨")
+        _ => web_t(ko, "Drafting", "작성 중")
+    }
+}
+
+priv fn wb_excerpt(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let first = trimmed.split("\n")[0].trim().clone()
+    if first.is_empty() {
+        return ""
+    }
+    let limit = 160
+    if first.len() <= limit {
+        return first
+    }
+    let cut = first.floor_char_boundary(limit)
+    let head = first[0..cut].trim().clone()
+    "${head}…"
+}
+
+priv fn wb_format_title(formats: Vec<cutfac.core.FormatSummary>, fmt: str) -> str {
+    if fmt.is_empty() {
+        return ""
+    }
+    let i: u64 = 0
+    while i < formats.len() {
+        if formats[i].id == fmt {
+            let title = formats[i].title.clone()
+            if title.is_empty() {
+                return fmt.clone()
+            }
+            return title
+        }
+        i += 1
+    }
+    fmt.clone()
+}
+
+priv fn wb_format_exists(formats: Vec<cutfac.core.FormatSummary>, fmt: str) -> bool {
+    if fmt.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < formats.len() {
+        if formats[i].id == fmt {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wb_only_keys(p: Vec<(str, str)>, allowed: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < p.len() {
+        let key = p[i].0.clone()
+        let ok = false
+        let j: u64 = 0
+        while j < allowed.len() {
+            if allowed[j] == key {
+                ok = true
+                break
+            }
+            j += 1
+        }
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn wb_lang_field_ok(p: Vec<(str, str)>) -> bool {
+    if !web_has(p, "lang") {
+        return true
+    }
+    let lang = web_get(p, "lang")
+    lang == "en" || lang == "ko"
+}
+
+// ---------------------------------------------------------------------------
+// Core reads (every WorkspaceError is contained; nothing raw is exposed)
+// ---------------------------------------------------------------------------
+
+priv fn wb_load_items(ws: cutfac.core.Workspace) -> Option<Vec<cutfac.core.ItemSummary>> needs { std.sys.Fs } {
+    let items = try {
+        cutfac.core.list_items(ws)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return .None
+    }
+    .Some(items)
+}
+
+priv fn wb_load_formats(ws: cutfac.core.Workspace) -> Vec<cutfac.core.FormatSummary> needs { std.sys.Fs } {
+    let formats = try {
+        cutfac.core.list_formats(ws)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return []
+    }
+    formats
+}
+
+priv fn wb_load_item(ws: cutfac.core.Workspace, id: str) -> Option<cutfac.core.ItemDoc> needs { std.sys.Fs } {
+    let doc = try {
+        cutfac.core.get_item(ws, id)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return .None
+    }
+    .Some(doc)
+}
+
+priv fn wb_read_raw(ws: cutfac.core.Workspace, id: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try {
+        cutfac.core.read_item_raw(ws, id)?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return .None
+    }
+    .Some(raw)
+}
+
+// ---------------------------------------------------------------------------
+// URLs (all local; escaping happens at the attribute site via web_h)
+// ---------------------------------------------------------------------------
+
+priv struct WbFilters {
+    pub view_mode: str
+    pub q: str
+    pub status: str
+    pub fmt: str
+}
+
+// Each board link changes at most one filter.
+priv enum WbLink {
+    Current
+    Layout(str)
+    Status(str)
+    Template(str)
+    ClearQuery
+}
+
+priv fn wb_list_url(ko: bool, filters: WbFilters, link: WbLink) -> str {
+    let board = match link {
+        .Layout(mode) => mode == "board"
+        _ => filters.view_mode == "board"
+    }
+    let status = match link {
+        .Status(value) => value
+        _ => filters.status
+    }
+    let fmt = match link {
+        .Template(value) => value
+        _ => filters.fmt
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str(web_url("/", "", ko))
+    if board {
+        out.push_str("&view=board")
+    }
+    if !(link is .ClearQuery) && !filters.q.is_empty() {
+        out.push_str("&q=")
+        out.push_str(web_u(filters.q))
+    }
+    if !status.is_empty() {
+        out.push_str("&status=")
+        out.push_str(web_u(status))
+    }
+    if !fmt.is_empty() {
+        out.push_str("&format=")
+        out.push_str(web_u(fmt))
+    }
+    out.to_str() ?? "/?lang=en"
+}
+
+priv fn wb_new_url(ko: bool, fmt: str) -> str {
+    let base = web_url("/new", "", ko)
+    if fmt.is_empty() {
+        return base
+    }
+    "$base&format=${web_u(fmt)}"
+}
+
+priv fn wb_item_url(id: str, ko: bool) -> str {
+    web_url("/item", id, ko)
+}
+
+priv fn wb_details_url(id: str, ko: bool) -> str {
+    let base = web_url("/item", id, ko)
+    "$base&tab=details"
+}

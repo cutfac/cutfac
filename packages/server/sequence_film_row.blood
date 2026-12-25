@@ -1,0 +1,1358 @@
+namespace cutfac.server
+
+// POST /api/item/film-row: make a throwaway storyboard row from the current film, one cut per
+// scene with its pinned still, in one checked planning write. The film is re-read under the
+// planning lock so a competing film save or row placement is refused, never overwritten.
+
+struct SeqFrIfMatch {
+    pub owner: str
+    pub item: Option<str> = .None
+    pub planning: Option<str> = .None
+    pub history: Option<str> = .None
+    pub kept: Option<str> = .None
+    pub film: Option<str> = .None
+    pub style: Option<str> = .None
+}
+
+struct SeqFrMove {
+    pub id: str
+    pub x_val: std.json.Value
+    pub y_val: std.json.Value
+    pub x: f64
+    pub y: f64
+}
+
+struct SeqFrShot {
+    pub scene: str
+    pub frame: u64
+    pub sketch: str
+    pub drawing: Option<str> = .None
+    pub figures: Option<std.json.Value> = .None
+    pub visual: str
+    pub line: str
+    pub purpose: str
+    pub artwork_from: Option<str> = .None
+}
+
+struct SeqFrRequest {
+    pub production: str
+    pub revision: str
+    pub if_match: Option<SeqFrIfMatch> = .None
+    pub row_id: str
+    pub row_x_val: std.json.Value
+    pub row_y_val: std.json.Value
+    pub row_x: f64
+    pub row_y: f64
+    pub moves: Vec<SeqFrMove> = []
+    pub title: str
+    pub why: str
+    pub shots: Vec<SeqFrShot> = []
+}
+
+struct SeqFrProduction {
+    pub id: str
+    pub base: Option<str> = .None
+    pub plan: Option<std.json.Value> = .None
+}
+
+struct SeqFrLive {
+    pub comp: cutfac.core.Composition
+    pub film: std.json.Value
+    pub revision: str
+    pub output: str
+}
+
+struct SeqFrTrack {
+    pub id: str
+    pub from: u64
+    pub until: u64
+    pub frames: u64
+    pub scene: std.json.Value
+}
+
+pub struct SeqFrStagedStill {
+    pub width: u64
+    pub height: u64
+    pub digest: str
+    pub bytes: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request parsing
+
+priv fn seq_fr_err(msg: str) -> HttpReply {
+    error_reply(400, msg)
+}
+
+priv fn seq_fr_req_str(root: std.json.Value, key: str) -> Result<str, str> {
+    let .Some(v) = cutfac.core.pj_get(root, key.clone()) else {
+        return .Err("Missing $key")
+    }
+    if v.is_null() {
+        return .Err("Invalid $key")
+    }
+    match v.as_str() {
+        .Some(s) => .Ok(s)
+        .None => .Err("Invalid $key")
+    }
+}
+
+priv fn seq_fr_opt_str(root: std.json.Value, key: str) -> Result<Option<str>, str> {
+    match cutfac.core.pj_get(root, key.clone()) {
+        .None => .Ok(.None)
+        .Some(v) => {
+            if v.is_null() {
+                return .Err("Invalid $key")
+            }
+            match v.as_str() {
+                .Some(s) => .Ok(.Some(s))
+                .None => .Err("Invalid $key")
+            }
+        }
+    }
+}
+
+priv fn seq_fr_coord(v: std.json.Value) -> Option<f64> {
+    let .Some(n) = seq_json_num(v) else { return .None }
+    if !n.is_finite() || n < -1_000_000.0 || n > 1_000_000.0 {
+        return .None
+    }
+    .Some(n)
+}
+
+priv fn seq_fr_int_nonneg(v: std.json.Value) -> Option<u64> {
+    let .Some(n) = seq_json_num(v) else { return .None }
+    if !n.is_finite() || n < 0.0 || n > 9_007_199_254_740_991.0 || std.f64.floor(n) != n {
+        return .None
+    }
+    .Some(n.to_u64())
+}
+
+priv fn seq_fr_valid_id(s: str) -> bool {
+    !s.is_empty() && s.len() <= 96
+}
+
+priv fn seq_fr_parse_if_match(root: std.json.Value) -> Result<Option<SeqFrIfMatch>, str> {
+    let .Some(im) = cutfac.core.pj_get(root, "ifMatch") else {
+        return .Ok(.None)
+    }
+    if !im.is_object() {
+        return .Err("Invalid ifMatch field")
+    }
+    let .Some(owner_v) = cutfac.core.pj_get(im.clone(), "owner") else {
+        return .Err("Invalid ifMatch field")
+    }
+    let .Some(owner) = owner_v.as_str() else {
+        return .Err("Invalid ifMatch field")
+    }
+    let item = match seq_fr_opt_str(im.clone(), "item") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let planning = match seq_fr_opt_str(im.clone(), "planning") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let history = match seq_fr_opt_str(im.clone(), "history") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let kept = match seq_fr_opt_str(im.clone(), "kept") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let film = match seq_fr_opt_str(im.clone(), "film") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let style = match seq_fr_opt_str(im, "style") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(.Some(SeqFrIfMatch { owner, item, planning, history, kept, film, style }))
+}
+
+priv fn seq_fr_parse_body(raw: str) -> Result<SeqFrRequest, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("Invalid film row request")
+    }
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        _ => return .Err("Invalid film row request")
+    }
+    if !root.is_object() {
+        return .Err("Request body must be a JSON object")
+    }
+    let production = match seq_fr_req_str(root.clone(), "production") {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if production.is_empty() {
+        return .Err("Invalid production field")
+    }
+    let revision = match seq_fr_req_str(root.clone(), "revision") {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if revision.is_empty() {
+        return .Err("Invalid revision field")
+    }
+    let if_match = match seq_fr_parse_if_match(root.clone()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(row_v) = cutfac.core.pj_get(root.clone(), "row") else {
+        return .Err("Invalid row field")
+    }
+    if !row_v.is_object() {
+        return .Err("Invalid row field")
+    }
+    let row_id = match seq_fr_req_str(row_v.clone(), "id") {
+        .Ok(s) => s
+        .Err(_) => return .Err("Invalid row id")
+    }
+    if !seq_fr_valid_id(row_id.clone()) {
+        return .Err("Invalid row id")
+    }
+    let .Some(row_x_val) = cutfac.core.pj_get(row_v.clone(), "x") else {
+        return .Err("Invalid row field")
+    }
+    let .Some(row_y_val) = cutfac.core.pj_get(row_v.clone(), "y") else {
+        return .Err("Invalid row field")
+    }
+    let .Some(row_x) = seq_fr_coord(row_x_val.clone()) else {
+        return .Err("Invalid row field")
+    }
+    let .Some(row_y) = seq_fr_coord(row_y_val.clone()) else {
+        return .Err("Invalid row field")
+    }
+    let moves: Vec<SeqFrMove> = []
+    match cutfac.core.pj_get(root.clone(), "moves") {
+        .None => {}
+        .Some(mv) => {
+            if !mv.is_array() {
+                return .Err("Invalid moves field")
+            }
+            if mv.len() > SEQ_MAX_CANVAS_ITEMS {
+                return .Err("Invalid moves field")
+            }
+            let mi: u64 = 0
+            while mi < mv.len() {
+                let .Some(entry) = cutfac.core.pj_list_at(mv.clone(), mi) else {
+                    return .Err("Invalid moves field")
+                }
+                if !entry.is_object() {
+                    return .Err("Invalid moves field")
+                }
+                let id = match seq_fr_req_str(entry.clone(), "id") {
+                    .Ok(s) => s
+                    .Err(_) => return .Err("Invalid moves field")
+                }
+                if !seq_fr_valid_id(id.clone()) {
+                    return .Err("Invalid moves field")
+                }
+                let .Some(x_val) = cutfac.core.pj_get(entry.clone(), "x") else {
+                    return .Err("Invalid moves field")
+                }
+                let .Some(y_val) = cutfac.core.pj_get(entry.clone(), "y") else {
+                    return .Err("Invalid moves field")
+                }
+                let .Some(x) = seq_fr_coord(x_val.clone()) else {
+                    return .Err("Invalid moves field")
+                }
+                let .Some(y) = seq_fr_coord(y_val.clone()) else {
+                    return .Err("Invalid moves field")
+                }
+                moves.push(SeqFrMove { id, x_val, y_val, x, y })
+                mi += 1
+            }
+        }
+    }
+    let title = match seq_fr_req_str(root.clone(), "title") {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if title.trim().is_empty() {
+        return .Err("Invalid title field")
+    }
+    let why = match seq_fr_req_str(root.clone(), "why") {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if why.trim().is_empty() {
+        return .Err("Invalid why field")
+    }
+    let .Some(shots_v) = cutfac.core.pj_get(root.clone(), "shots") else {
+        return .Err("Invalid shots field")
+    }
+    if !shots_v.is_array() || shots_v.len() < 1 || shots_v.len() > 256 {
+        return .Err("Invalid shots field")
+    }
+    let shots: Vec<SeqFrShot> = []
+    let si: u64 = 0
+    while si < shots_v.len() {
+        let .Some(sv) = cutfac.core.pj_list_at(shots_v.clone(), si) else {
+            return .Err("Invalid shots field")
+        }
+        if !sv.is_object() {
+            return .Err("Invalid shots field")
+        }
+        let scene = match seq_fr_req_str(sv.clone(), "scene") {
+            .Ok(s) => s
+            .Err(_) => return .Err("Invalid shots field")
+        }
+        if scene.is_empty() {
+            return .Err("Invalid shots field")
+        }
+        let .Some(frame_v) = cutfac.core.pj_get(sv.clone(), "frame") else {
+            return .Err("Invalid shots field")
+        }
+        let .Some(frame) = seq_fr_int_nonneg(frame_v) else {
+            return .Err("Invalid shots field")
+        }
+        let sketch = match seq_fr_req_str(sv.clone(), "sketch") {
+            .Ok(s) => s
+            .Err(_) => return .Err("Invalid shots field")
+        }
+        let drawing = match seq_fr_opt_str(sv.clone(), "drawing") {
+            .Ok(v) => v
+            .Err(_) => return .Err("Invalid shots field")
+        }
+        let figures: Option<std.json.Value> = match cutfac.core.pj_get(sv.clone(), "figures") {
+            .None => .None
+            .Some(fv) => {
+                if fv.is_null() || !fv.is_array() || fv.len() > 64 {
+                    return .Err("Invalid shots field")
+                }
+                .Some(fv.clone())
+            }
+        }
+        let visual = match seq_fr_req_str(sv.clone(), "visual") {
+            .Ok(s) => s
+            .Err(_) => return .Err("Invalid shots field")
+        }
+        if visual.trim().is_empty() {
+            return .Err("Invalid shots field")
+        }
+        let line = match seq_fr_req_str(sv.clone(), "line") {
+            .Ok(s) => s
+            .Err(_) => return .Err("Invalid shots field")
+        }
+        let purpose = match seq_fr_req_str(sv.clone(), "purpose") {
+            .Ok(s) => s
+            .Err(_) => return .Err("Invalid shots field")
+        }
+        let artwork_from = match seq_fr_opt_str(sv, "artworkFrom") {
+            .Ok(v) => v
+            .Err(_) => return .Err("Invalid shots field")
+        }
+        if artwork_from is .Some(af) {
+            if af.is_empty() {
+                return .Err("Invalid shots field")
+            }
+        }
+        shots.push(SeqFrShot {
+            scene,
+            frame,
+            sketch,
+            drawing,
+            figures,
+            visual,
+            line,
+            purpose,
+            artwork_from,
+        })
+        si += 1
+    }
+    .Ok(SeqFrRequest {
+        production,
+        revision,
+        if_match,
+        row_id,
+        row_x_val,
+        row_y_val,
+        row_x,
+        row_y,
+        moves,
+        title,
+        why,
+        shots,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Film, production and planning reads
+
+priv fn seq_fr_load_live(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+) -> Result<Option<SeqFrLive>, HttpReply> needs { std.sys.Fs } {
+    let item_dir = try { cutfac.core.item_dir(ws, item_id.clone())? } catch {
+        err => return .Err(seq_ws_error(err, "Item not found"))
+    }
+    let rel = "$item_dir/composition.json"
+    let exists = try { ws.exists(rel.clone())? } catch { _ => false }
+    if !exists {
+        return .Ok(.None)
+    }
+    let raw = try { ws.read_text(rel)? } catch {
+        err => return .Err(seq_ws_error(err, "composition.json is unavailable"))
+    }
+    let comp = try { cutfac.core.decode_composition(raw)? } catch {
+        _ => return .Err(error_reply(400, "composition.json: not a valid film"))
+    }
+    let film = try { cutfac.core.film_normalized(comp.clone())? } catch {
+        _ => return .Err(error_reply(400, "composition.json: not a valid film"))
+    }
+    let sources = cutfac.core.film_sources(film.clone())
+    let stamps: Vec<str> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        let bytes_opt: Option<Vec<u8>> = if cutfac.core.film_path_ok(src.clone()) {
+            try { .Some(ws.read_bytes("$item_dir/$src")?) } catch { _ => .None }
+        } else {
+            .None
+        }
+        match bytes_opt {
+            .Some(bytes) => stamps.push(cutfac.core.film_rev_sha256_vec(bytes))
+            .None => stamps.push("missing")
+        }
+        i += 1
+    }
+    let revision = cutfac.core.film_rev_compute(comp.clone(), film.clone(), stamps)
+    let output = cutfac.core.film_rev_dom_output(film.clone())
+    .Ok(.Some(SeqFrLive { comp, film, revision, output }))
+}
+
+priv fn seq_fr_production(
+    item: cutfac.core.ItemDoc,
+    production: str,
+) -> Result<SeqFrProduction, HttpReply> {
+    let entry_opt = {
+        let found: Option<cutfac.core.Feedback> = .None
+        let i: u64 = 0
+        while i < item.feedback.len() {
+            if item.feedback[i].id == production {
+                found = .Some(item.feedback[i].clone())
+                break
+            }
+            i += 1
+        }
+        found
+    }
+    let .Some(entry) = entry_opt else {
+        return .Err(error_reply(400, "Unknown production request: $production."))
+    }
+    let raw = if !entry.raw_json.trim().is_empty() {
+        entry.raw_json.clone()
+    } else {
+        cutfac.core.feedback_json(entry.clone())
+    }
+    let root = try { std.json.Value.parse(raw)? } catch {
+        _ => return .Err(error_reply(400, "Feedback $production is not a production request."))
+    }
+    if !root.is_object() {
+        return .Err(error_reply(400, "Feedback $production is not a production request."))
+    }
+    let .Some(creative) = cutfac.core.pj_get(root, "creative") else {
+        return .Err(error_reply(400, "Feedback $production is not a production request."))
+    }
+    if !creative.is_object() {
+        return .Err(error_reply(400, "Feedback $production is not a production request."))
+    }
+    let kind = cutfac.core.pj_get_str(creative.clone(), "kind") ?? ""
+    if kind != "produce" {
+        return .Err(error_reply(400, "Feedback $production is not a production request."))
+    }
+    let base: Option<str> = match cutfac.core.pj_get_str(creative.clone(), "base") {
+        .Some(b) => {
+            if b.is_empty() { .None } else { .Some(b) }
+        }
+        .None => .None
+    }
+    let plan: Option<std.json.Value> = match cutfac.core.pj_get(creative, "plan") {
+        .Some(p) => {
+            if p.is_object() { .Some(p) } else { .None }
+        }
+        .None => .None
+    }
+    .Ok(SeqFrProduction { id: production.clone(), base, plan })
+}
+
+priv fn seq_fr_tracks(film: std.json.Value) -> Result<Vec<SeqFrTrack>, HttpReply> {
+    let scenes = cutfac.core.sj_scenes(film)
+    let tracks: Vec<SeqFrTrack> = []
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < scenes.len() {
+        let scene = scenes[i].clone()
+        let id = cutfac.core.sj_scene_id(scene.clone())
+        let frames = cutfac.core.sj_scene_frames(scene.clone())
+        tracks.push(SeqFrTrack {
+            id,
+            from: cursor,
+            until: cursor + frames,
+            frames,
+            scene,
+        })
+        cursor = cursor + frames
+        i += 1
+    }
+    .Ok(tracks)
+}
+
+priv fn seq_fr_fps(film: std.json.Value) -> Result<(u64, u64), HttpReply> {
+    let result: Result<(u64, u64), cutfac.core.CompositionError> = try {
+        .Ok(cutfac.core.sj_fps(film)?)
+    } catch {
+        err => .Err(err)
+    }
+    match result {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(error_reply(400, "The film has an invalid frame rate"))
+    }
+}
+
+priv fn seq_fr_check_shots(
+    request: SeqFrRequest,
+    tracks: Vec<SeqFrTrack>,
+) -> Result<(), HttpReply> {
+    if request.shots.len() != tracks.len() {
+        return .Err(error_reply(400, "Give one cut for every scene of the video, in film order."))
+    }
+    let i: u64 = 0
+    while i < request.shots.len() {
+        let entry = request.shots[i].clone()
+        let track = tracks[i].clone()
+        if entry.scene != track.id {
+            return .Err(error_reply(400, "Point cut ${i + 1} at scene ${track.id}, in film order."))
+        }
+        if entry.frame < track.from || entry.frame >= track.until {
+            return .Err(error_reply(400, "Frame ${entry.frame} of scene ${entry.scene} is outside its frames in the film (${track.from}–${track.until - 1})."))
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn seq_fr_planning_read(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+) -> Result<(std.json.Value, str), HttpReply> needs { std.sys.Fs } {
+    let text = try {
+        cutfac.core.planning_json(ws, item_id.clone(), "{}")?
+    } catch {
+        cutfac.core.WorkspaceError.PathEscape { path } => return .Err(error_reply(400, "Invalid path: $path"))
+        cutfac.core.WorkspaceError.NotFound { message } => return .Err(error_reply(404, message))
+        cutfac.core.WorkspaceError.Io { .. } => return .Err(error_reply(500, "Item unavailable"))
+        cutfac.core.WorkspaceError.InvalidConfig { message } => return .Err(error_reply(400, message))
+        cutfac.core.PlanningError.Conflict { message } => return .Err(error_reply(409, message))
+        cutfac.core.PlanningError.CanvasFull { limit } => return .Err(error_reply(400, "Canvas is full: limit $limit"))
+        cutfac.core.PlanningError.ItemNotFound { id } => return .Err(error_reply(404, "Item not found: $id"))
+        cutfac.core.PlanningError.OutOfSelection { id } => return .Err(error_reply(400, "Not in the current selection: $id"))
+        cutfac.core.PlanningError.CannotRemoveRow { id } => return .Err(error_reply(400, "Cannot remove storyboard row: $id"))
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        _ => return .Err(error_reply(500, "Invalid planning response"))
+    }
+    if !root.is_object() {
+        return .Err(error_reply(500, "Invalid planning response"))
+    }
+    let .Some(book) = cutfac.core.pj_get(root.clone(), "planning") else {
+        return .Err(error_reply(500, "Invalid planning response"))
+    }
+    let revision = cutfac.core.pj_get_str(root, "revision") ?? ""
+    .Ok((book, revision))
+}
+
+priv fn seq_fr_planning_answer(book: std.json.Value, token: str) -> str {
+    let root = cutfac.core.pj_obj2(
+        "planning",
+        cutfac.core.planning_project_response(book),
+        "revision",
+        cutfac.core.pj_str(token),
+    )
+    std.json.encode(root)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Row state and canvas placement
+
+priv fn seq_fr_book_versions(book: std.json.Value) -> Vec<std.json.Value> {
+    match cutfac.core.pj_get(book, "versions") {
+        .Some(v) => cutfac.core.pj_array_items(v) ?? []
+        .None => []
+    }
+}
+
+priv fn seq_fr_book_has_version(book: std.json.Value, id: str) -> bool {
+    let versions = seq_fr_book_versions(book)
+    let i: u64 = 0
+    while i < versions.len() {
+        if (cutfac.core.pj_get_str(versions[i].clone(), "id") ?? "") == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// 0 free, 1 the row already exists from a film, 2 taken by any other row.
+priv fn seq_fr_row_state(book: std.json.Value, row_id: str) -> u64 {
+    let items_val = cutfac.core.planning_effective_canvas_items(book.clone())
+    let items = cutfac.core.pj_array_items(items_val) ?? []
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        if (cutfac.core.pj_get_str(item.clone(), "id") ?? "") == row_id {
+            let kind = cutfac.core.pj_get_str(item.clone(), "kind") ?? ""
+            if kind != "row" {
+                return 2
+            }
+            let version = cutfac.core.pj_get_str(item, "version") ?? ""
+            let versions = seq_fr_book_versions(book)
+            let vi: u64 = 0
+            while vi < versions.len() {
+                let candidate = versions[vi].clone()
+                if (cutfac.core.pj_get_str(candidate.clone(), "id") ?? "") == version &&
+                    (cutfac.core.pj_get_str(candidate, "origin") ?? "") == "film" {
+                    return 1
+                }
+                vi += 1
+            }
+            return 2
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn seq_fr_find_version(book: std.json.Value, id: str) -> Option<std.json.Value> {
+    let versions = seq_fr_book_versions(book)
+    let i: u64 = 0
+    while i < versions.len() {
+        if (cutfac.core.pj_get_str(versions[i].clone(), "id") ?? "") == id {
+            return .Some(versions[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn seq_fr_apply_canvas(
+    book: std.json.Value,
+    request: SeqFrRequest,
+    version_id: str,
+    stamp: u64,
+) -> Result<std.json.Value, HttpReply> {
+    let items_val = cutfac.core.planning_effective_canvas_items(book.clone())
+    let items = cutfac.core.pj_array_items(items_val) ?? []
+    let found = false
+    let i: u64 = 0
+    while i < items.len() {
+        if (cutfac.core.pj_get_str(items[i].clone(), "id") ?? "") == request.row_id {
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        let ro = std.json.object()
+        ro.push("kind", cutfac.core.pj_str("row"))
+        ro.push("id", cutfac.core.pj_str(request.row_id.clone()))
+        ro.push("x", request.row_x_val.clone())
+        ro.push("y", request.row_y_val.clone())
+        ro.push("version", cutfac.core.pj_str(version_id))
+        ro.push("rev", cutfac.core.pj_u64(stamp))
+        items.push(ro.finish())
+    }
+    let mi: u64 = 0
+    while mi < request.moves.len() {
+        let mv = request.moves[mi].clone()
+        let idx: Option<u64> = .None
+        let j: u64 = 0
+        while j < items.len() {
+            if (cutfac.core.pj_get_str(items[j].clone(), "id") ?? "") == mv.id {
+                idx = .Some(j)
+                break
+            }
+            j += 1
+        }
+        if idx is .Some(pos) {
+            let item = items[pos].clone()
+            let cur_x = cutfac.core.pj_get_f64(item.clone(), "x") ?? 0.0
+            let cur_y = cutfac.core.pj_get_f64(item.clone(), "y") ?? 0.0
+            if cur_x != mv.x || cur_y != mv.y {
+                let moved = cutfac.core.pj_set(item, "x", mv.x_val.clone())
+                let moved = cutfac.core.pj_set(moved, "y", mv.y_val.clone())
+                let moved = cutfac.core.pj_set(moved, "rev", cutfac.core.pj_u64(stamp))
+                items[pos] = moved
+            }
+        }
+        mi += 1
+    }
+    if items.len() > SEQ_MAX_CANVAS_ITEMS {
+        return .Err(error_reply(400, "A canvas holds at most 400 items."))
+    }
+    let canvas: std.json.Value = match cutfac.core.pj_get(book.clone(), "canvas") {
+        .Some(cv) => {
+            if cv.is_object() { cv } else { cutfac.core.pj_obj1("items", cutfac.core.pj_empty_list()) }
+        }
+        .None => cutfac.core.pj_obj1("items", cutfac.core.pj_empty_list())
+    }
+    let canvas = cutfac.core.pj_set(canvas, "items", cutfac.core.pj_list(items))
+    .Ok(cutfac.core.pj_set(book, "canvas", canvas))
+}
+
+priv fn seq_fr_int_used(book: std.json.Value, candidate: str) -> bool {
+    let versions = seq_fr_book_versions(book)
+    let i: u64 = 0
+    while i < versions.len() {
+        if (cutfac.core.pj_get_str(versions[i].clone(), "id") ?? "") == candidate {
+            return true
+        }
+        i += 1
+    }
+    match cutfac.core.pj_get(book, "drafts") {
+        .Some(drafts) => {
+            let list = cutfac.core.pj_array_items(drafts.clone()) ?? []
+            let di: u64 = 0
+            while di < list.len() {
+                if (cutfac.core.pj_get_str(list[di].clone(), "token") ?? "") == candidate {
+                    return true
+                }
+                di += 1
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn seq_fr_new_version_id(book: std.json.Value, seed: str) -> str needs { std.sys.Clock, std.sys.Process } {
+    let pid = std.sys.Process.pid().to_u64()
+    let base = "$seed|${std.sys.Clock.now()}|$pid|${seq_fr_book_versions(book.clone()).len()}"
+    loop (n: u64 = 0) {
+        let token = if n == 0 { base.clone() } else { "$base|$n" }
+        let candidate = "p-${cutfac.core.fnv1a(token)}"
+        if !seq_fr_int_used(book.clone(), candidate.clone()) {
+            break candidate
+        }
+        continue(n + 1)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Still generation and pinning
+
+priv fn seq_fr_even(v: f64) -> u64 {
+    let r = std.f64.round(v / 2.0) * 2.0
+    let n = r.to_u64()
+    if n < 2 { 2 } else { n }
+}
+
+priv fn seq_fr_ffmpeg(args: Vec<str>) -> Result<(), HttpReply> needs { std.sys.Process } {
+    let full: Vec<str> = ["-y", "-v", "error"]
+    let i: u64 = 0
+    while i < args.len() {
+        full.push(args[i].clone())
+        i += 1
+    }
+    let run = seq_run_tool("ffmpeg", full, 120_000_000_000)
+    if !run.spawned {
+        return .Err(error_reply(500, "Media tool unavailable: ffmpeg"))
+    }
+    if run.timed_out {
+        return .Err(error_reply(500, "ffmpeg timed out"))
+    }
+    if !run.ok {
+        let detail = run.stderr.trim()
+        return .Err(error_reply(500, if detail.is_empty() { "ffmpeg failed" } else { detail.clone() }))
+    }
+    .Ok(())
+}
+
+priv fn seq_fr_num_text(n: f64) -> str {
+    std.json.encode(n)
+}
+
+priv fn seq_fr_cleanup_range(
+    ws: cutfac.core.Workspace,
+    published: bool,
+    range_rel: str,
+    marker_rel: str,
+    range_existed: bool,
+    marker_existed: bool,
+) needs { std.sys.Fs } {
+    if published {
+        return
+    }
+    if !range_existed {
+        seq_remove_quiet(ws, range_rel)
+    }
+    if !marker_existed {
+        seq_remove_quiet(ws, marker_rel)
+    }
+}
+
+priv fn seq_fr_stage_stills(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+    live: SeqFrLive,
+    frames: Vec<u64>,
+) -> Result<Vec<SeqFrStagedStill>, HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let item_dir = try { cutfac.core.item_dir(ws, item_id.clone())? } catch {
+        err => return .Err(seq_ws_error(err, "Item not found"))
+    }
+    let fps_pair = match seq_fr_fps(live.film.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return .Err(reply)
+    }
+    let (num, den) = fps_pair
+    if num == 0 {
+        return .Err(error_reply(400, "The film has an invalid frame rate"))
+    }
+    let width = cutfac.core.pj_get_u64(live.film.clone(), "width") ?? live.comp.width
+    let height = cutfac.core.pj_get_u64(live.film.clone(), "height") ?? live.comp.height
+    if width == 0 || height == 0 {
+        return .Err(error_reply(400, "The film has no canvas size"))
+    }
+    let long = if width > height { width } else { height }
+    let sw: u64 = 0
+    let sh: u64 = 0
+    if long <= 540 {
+        sw = width
+        sh = height
+    } else {
+        let scale = 540.0 / long.to_f64()
+        sw = seq_fr_even(width.to_f64() * scale)
+        sh = seq_fr_even(height.to_f64() * scale)
+    }
+    let key = seq_token("film-row")
+    let scratch_rel = ".cutfac/film-row/$key"
+    try {
+        ws.mkdir(scratch_rel.clone())?
+    } catch {
+        err => return .Err(seq_ws_error(err, "Could not prepare the still folder"))
+    }
+    defer seq_cleanup_tree_quiet(ws, scratch_rel.clone())
+
+    let min_frame: u64 = if frames.len() > 0 { frames[0] } else { 0 }
+    let max_frame: u64 = min_frame
+    let fi: u64 = 0
+    while fi < frames.len() {
+        if frames[fi] < min_frame { min_frame = frames[fi] }
+        if frames[fi] > max_frame { max_frame = frames[fi] }
+        fi += 1
+    }
+    let published = !live.output.is_empty() &&
+        cutfac.core.film_rev_is_published(ws, item_id.clone(), live.revision.clone(), live.output.clone())
+    let video_abs = ""
+    let range_abs = ""
+    let range_rel = ""
+    let marker_rel = ""
+    let range_existed = true
+    let marker_existed = true
+    let leaf = ""
+    if published {
+        let out_rel = "$item_dir/${live.output}"
+        let out_abs = try { ws.checked_path(out_rel.clone())? } catch {
+            err => return .Err(seq_ws_error(err, "The published video is unavailable"))
+        }
+        let st = try { ws.stat(out_rel)? } catch {
+            err => return .Err(seq_ws_error(err, "The published video is unavailable"))
+        }
+        if st.kind != .File {
+            return .Err(error_reply(404, "The published video is unavailable"))
+        }
+        video_abs = out_abs
+    } else {
+        leaf = "review/ranges/range-${min_frame}-${max_frame + 1}.mp4"
+        range_rel = "$item_dir/$leaf"
+        marker_rel = cutfac.core.film_rev_published_file_rel(ws, item_id.clone(), leaf.clone())
+        range_existed = try { ws.exists(range_rel.clone())? } catch { _ => true }
+        marker_existed = try { ws.exists(marker_rel.clone())? } catch { _ => true }
+    }
+    defer seq_fr_cleanup_range(ws, published, range_rel.clone(), marker_rel.clone(), range_existed, marker_existed)
+    if !published {
+        let try_render: Result<str, HttpReply> = try {
+            .Ok(cutfac.core.render_composition_range_mp4(
+                ws,
+                item_id.clone(),
+                live.comp.clone(),
+                "",
+                min_frame,
+                max_frame + 1,
+            )?)
+        } catch {
+            cutfac.core.MediaError.ToolUnavailable { tool } => .Err(error_reply(500, "Media tool unavailable: $tool"))
+            cutfac.core.MediaError.CommandFailed { tool, message } => {
+                let detail = message.trim()
+                .Err(error_reply(500, if detail.is_empty() { "$tool failed" } else { detail.clone() }))
+            }
+            cutfac.core.MediaError.ParseFailed { message } => .Err(error_reply(500, message))
+            cutfac.core.WorkspaceError.InvalidConfig { message } => .Err(error_reply(400, message))
+            cutfac.core.WorkspaceError.PathEscape { path } => .Err(error_reply(400, "Invalid path: $path"))
+            cutfac.core.WorkspaceError.NotFound { message } => .Err(error_reply(404, message))
+            cutfac.core.WorkspaceError.Io { .. } => .Err(error_reply(500, "Could not render the still frames"))
+            cutfac.core.CompositionError.StaleRevision { actual, .. } => .Err(stale_reply("film", actual))
+            cutfac.core.CompositionError.InvalidRange { from, until } => .Err(error_reply(400, "Invalid range: $from..$until"))
+            cutfac.core.CompositionError.SceneNotFound { id } => .Err(error_reply(404, "Scene not found: $id"))
+            cutfac.core.CompositionError.InvalidFps { fps } => .Err(error_reply(400, "Invalid fps: $fps"))
+        }
+        match try_render {
+            .Ok(path) => {
+                let expected_abs = try { ws.checked_path(range_rel.clone())? } catch {
+                    err => return .Err(seq_ws_error(err, "The still frames are unavailable"))
+                }
+                if path != expected_abs {
+                    return .Err(error_reply(500, "The range renderer returned an unexpected path"))
+                }
+                range_abs = path
+            }
+            .Err(reply) => return .Err(reply)
+        }
+    }
+
+    let stills: Vec<SeqFrStagedStill> = []
+    let i: u64 = 0
+    while i < frames.len() {
+        let frame = frames[i]
+        let out_rel = "$scratch_rel/$i.jpg"
+        let .Some(out_abs) = seq_checked_target(ws, out_rel.clone()) else {
+            return .Err(error_reply(500, "Could not prepare a still output"))
+        }
+        let args: Vec<str> = []
+        if published {
+            let time = (frame.to_f64() * den.to_f64()) / num.to_f64()
+            args.push("-ss")
+            args.push(seq_fr_num_text(time))
+            args.push("-i")
+            args.push(video_abs.clone())
+            args.push("-frames:v")
+            args.push("1")
+            args.push("-an")
+            args.push("-vf")
+            args.push("scale=$sw:$sh")
+            args.push("-q:v")
+            args.push("3")
+            args.push(out_abs)
+        } else {
+            let offset = frame - min_frame
+            args.push("-i")
+            args.push(range_abs.clone())
+            args.push("-vf")
+            args.push("select='eq(n,$offset)',scale=$sw:$sh")
+            args.push("-frames:v")
+            args.push("1")
+            args.push("-an")
+            args.push("-q:v")
+            args.push("3")
+            args.push(out_abs)
+        }
+        match seq_fr_ffmpeg(args) {
+            .Ok(()) => ()
+            .Err(reply) => return .Err(reply)
+        }
+        let bytes = try { ws.read_bytes(out_rel.clone())? } catch {
+            _ => return .Err(error_reply(500, "Could not read the still frame"))
+        }
+        if bytes.len() < 64 {
+            return .Err(error_reply(500, "The still frame was empty"))
+        }
+        let probe = try {
+            cutfac.core.style_probe_bytes(bytes.view_of(), "jpg", out_rel.clone())?
+        } catch {
+            _ => return .Err(error_reply(500, "The still frame was not a valid JPEG"))
+        }
+        if probe.0 != sw || probe.1 != sh {
+            return .Err(error_reply(500, "The still frame size did not match the requested size"))
+        }
+        if published && !cutfac.core.film_rev_is_published(ws, item_id.clone(), live.revision.clone(), live.output.clone()) {
+            return .Err(error_reply(409, "The video changed. Make the row again."))
+        }
+        let digest = cutfac.core.film_rev_sha256_vec(bytes.clone())
+        stills.push(SeqFrStagedStill { width: sw, height: sh, digest, bytes })
+        i += 1
+    }
+    if published && !cutfac.core.film_rev_is_published(ws, item_id.clone(), live.revision.clone(), live.output.clone()) {
+        return .Err(error_reply(409, "The video changed. Make the row again."))
+    }
+    .Ok(stills)
+}
+
+priv fn seq_fr_publish_stills(
+    ws: cutfac.core.Workspace,
+    item_id: str,
+    stills: Vec<SeqFrStagedStill>,
+) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    let item_dir = try { cutfac.core.item_dir(ws, item_id.clone())? } catch {
+        err => return .Err(seq_ws_error(err, "Item not found"))
+    }
+    let i: u64 = 0
+    while i < stills.len() {
+        let s = stills[i].clone()
+        let rel = "$item_dir/history/compositions/assets/${s.digest}.jpg"
+        try {
+            ws.write_bytes(rel.clone(), s.bytes.clone())?
+        } catch {
+            err => return .Err(seq_ws_error(err, "Could not pin the still frame"))
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Concept construction
+
+priv fn seq_fr_make_value(
+    book: std.json.Value,
+    request: SeqFrRequest,
+    live: SeqFrLive,
+    production: SeqFrProduction,
+    stills: Vec<SeqFrStagedStill>,
+) -> Result<std.json.Value, HttpReply> {
+    let tracks = match seq_fr_tracks(live.film.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return .Err(reply)
+    }
+    if tracks.len() != request.shots.len() || stills.len() != request.shots.len() {
+        return .Err(error_reply(409, "The video changed. Make the row again."))
+    }
+    let fps_pair = match seq_fr_fps(live.film.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return .Err(reply)
+    }
+    let (num, den) = fps_pair
+    let plan_shots: Vec<std.json.Value> = match production.plan {
+        .Some(plan) => cutfac.core.sj_plan_shots(plan),
+        .None => []
+    }
+    let shot_values: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < request.shots.len() {
+        let entry = request.shots[i].clone()
+        let track = tracks[i].clone()
+        let still = stills[i].clone()
+        let styled: Option<std.json.Value> = match entry.artwork_from.clone() {
+            .None => .None
+            .Some(af) => {
+                let found: Option<std.json.Value> = .None
+                let j: u64 = 0
+                while j < plan_shots.len() {
+                    let ps = plan_shots[j].clone()
+                    if (cutfac.core.pj_get_str(ps.clone(), "id") ?? "") == af {
+                        if cutfac.core.pj_get(ps.clone(), "frame") is .Some(fr) {
+                            if !fr.is_null() {
+                                found = .Some(fr.clone())
+                            }
+                        }
+                        break
+                    }
+                    j += 1
+                }
+                found
+            }
+        }
+        let raw_seconds = (track.frames.to_f64() * den.to_f64()) / num.to_f64()
+        let rounded = std.f64.round(raw_seconds * 100.0) / 100.0
+        let seconds = if rounded < 0.01 { 0.01 } else { rounded }
+        let scene_digest = cutfac.core.prod_scene_digest(track.scene.clone())
+        let time = (entry.frame.to_f64() * den.to_f64()) / num.to_f64()
+
+        let so = std.json.object()
+        so.push("id", cutfac.core.pj_str(track.id.clone()))
+        so.push("seconds", cutfac.core.pj_f64(seconds))
+        so.push("sketch", cutfac.core.pj_str(entry.sketch.clone()))
+        match entry.drawing {
+            .Some(drawing) => so.push("drawing", cutfac.core.pj_str(drawing)),
+            .None => {}
+        }
+        match entry.figures {
+            .Some(figures) => so.push("figures", figures.clone()),
+            .None => {}
+        }
+        so.push("visual", cutfac.core.pj_str(entry.visual.clone()))
+        so.push("line", cutfac.core.pj_str(entry.line.clone()))
+        so.push("purpose", cutfac.core.pj_str(entry.purpose.clone()))
+        match styled {
+            .Some(frame) => so.push("frame", frame),
+            .None => {}
+        }
+        let st = std.json.object()
+        st.push("src", cutfac.core.pj_str("history/compositions/assets/${still.digest}.jpg"))
+        st.push("width", cutfac.core.pj_u64(still.width))
+        st.push("height", cutfac.core.pj_u64(still.height))
+        st.push("scene", cutfac.core.pj_str(track.id.clone()))
+        st.push("revision", cutfac.core.pj_str(live.revision.clone()))
+        st.push("digest", cutfac.core.pj_str(scene_digest))
+        st.push("time", cutfac.core.pj_f64(time))
+        so.push("still", st.finish())
+        shot_values.push(so.finish())
+        i += 1
+    }
+    let plan = std.json.object()
+    plan.push("title", cutfac.core.pj_str(request.title.clone()))
+    plan.push("why", cutfac.core.pj_str(request.why.clone()))
+    plan.push("shots", cutfac.core.pj_list(shot_values))
+    let plan_val = plan.finish()
+    let detail = try {
+        cutfac.core.sj_validate_plan(plan_val.clone(), "storyboard")?
+        ""
+    } catch {
+        cutfac.core.PlanningError.Conflict { message } => message
+        _ => "Invalid storyboard row"
+    }
+    if !detail.is_empty() {
+        return .Err(error_reply(400, "Cannot make a storyboard row from the video. $detail"))
+    }
+    let value = std.json.object()
+    value.push("kind", cutfac.core.pj_str("board"))
+    value.push("plan", plan_val)
+    .Ok(value.finish())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Route
+
+pub fn seq_film_row_post(
+    ws: cutfac.core.Workspace,
+    query: str,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let id = match query_value(query, "id") {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+    if id.is_empty() {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let request = match seq_fr_parse_body(body) {
+        .Ok(v) => v
+        .Err(message) => return seq_fr_err(message)
+    }
+    match seq_work_on(ws, id.clone()) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    let item = try { cutfac.core.get_item(ws, id.clone())? } catch {
+        err => return seq_ws_error(err, "Item not found")
+    }
+    let owner = item.created.clone()
+    match request.if_match.clone() {
+        .Some(m) => {
+            if m.owner != owner {
+                return stale_reply("owner", owner.clone())
+            }
+        }
+        .None => {}
+    }
+    let live_opt = match seq_fr_load_live(ws, id.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    let revision_now = match live_opt.clone() {
+        .Some(l) => l.revision.clone()
+        .None => "none"
+    }
+    if request.revision != revision_now {
+        return stale_reply("film", revision_now)
+    }
+    match request.if_match.clone() {
+        .Some(m) => match m.film {
+            .Some(expected) => {
+                if expected != revision_now {
+                    return stale_reply("film", revision_now)
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    let .Some(live) = live_opt else {
+        return error_reply(400, "Save composition.json first.")
+    }
+    let _production = match seq_fr_production(item.clone(), request.production.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    let tracks = match seq_fr_tracks(live.film.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    match seq_fr_check_shots(request.clone(), tracks) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    let (book, token) = match seq_fr_planning_read(ws, id.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    let state = seq_fr_row_state(book.clone(), request.row_id.clone())
+    if state == 2 {
+        return error_reply(409, "That storyboard row already exists. Choose another row ID.")
+    }
+    let staged: Option<Vec<SeqFrStagedStill>> = if state == 1 {
+        .None
+    } else {
+        let mut_frames: Vec<u64> = []
+        let fi: u64 = 0
+        while fi < request.shots.len() {
+            mut_frames.push(request.shots[fi].frame)
+            fi += 1
+        }
+        match seq_fr_stage_stills(ws, id.clone(), live.clone(), mut_frames) {
+            .Ok(v) => .Some(v)
+            .Err(reply) => return reply
+        }
+    }
+
+    let fence = match seq_acquire_fence(ws, id.clone()) {
+        .Ok(f) => f
+        .Err(reply) => return reply
+    }
+    defer cutfac.core.unlock_edit(move fence)
+    let lock = try { ws.lock_edit()? } catch {
+        err => return seq_ws_error(err, "Could not lock the workspace")
+    }
+    defer cutfac.core.unlock_edit(move lock)
+
+    // Re-read everything the checks depended on while holding the planning write lock.
+    let item2 = try { cutfac.core.get_item(ws, id.clone())? } catch {
+        err => return seq_ws_error(err, "Item not found")
+    }
+    match request.if_match.clone() {
+        .Some(m) => {
+            if m.owner != item2.created {
+                return stale_reply("owner", item2.created.clone())
+            }
+        }
+        .None => {}
+    }
+    let live2_opt = match seq_fr_load_live(ws, id.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    let revision2 = match live2_opt.clone() {
+        .Some(l) => l.revision.clone()
+        .None => "none"
+    }
+    if request.revision != revision2 {
+        return stale_reply("film", revision2)
+    }
+    match request.if_match.clone() {
+        .Some(m) => match m.film {
+            .Some(expected) => {
+                if expected != revision2 {
+                    return stale_reply("film", revision2)
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    let .Some(live2) = live2_opt else {
+        return error_reply(400, "Save composition.json first.")
+    }
+    let production2 = match seq_fr_production(item2.clone(), request.production.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    let (book2, token2) = match seq_fr_planning_read(ws, id.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    match request.if_match.clone() {
+        .Some(m) => match m.planning {
+            .Some(expected) => {
+                if expected != token2 {
+                    return stale_reply("planning", token2)
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    let state2 = seq_fr_row_state(book2.clone(), request.row_id.clone())
+    if state2 == 2 {
+        return error_reply(409, "That storyboard row already exists. Choose another row ID.")
+    }
+    if state2 == 1 {
+        return json_reply(200, seq_fr_planning_answer(book2, token2))
+    }
+    let .Some(stills) = staged else {
+        return error_reply(409, "The video changed. Make the row again.")
+    }
+    let value = match seq_fr_make_value(book2.clone(), request.clone(), live2.clone(), production2.clone(), stills.clone()) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    let version_id = seq_fr_new_version_id(book2.clone(), "$id|${production2.id}|${request.row_id}")
+    let parent: Option<str> = match production2.base {
+        .Some(b) => {
+            if seq_fr_book_has_version(book2.clone(), b.clone()) { .Some(b) } else { .None }
+        }
+        .None => .None
+    }
+    let at = cutfac.core.persistence_now_iso()
+    let base_rev = cutfac.core.planning_book_revision(book2.clone())
+    let next_result: Result<u64, cutfac.core.PlanningError> = try {
+        .Ok(cutfac.core.planning_next_revision(base_rev)?)
+    } catch {
+        err => .Err(err)
+    }
+    let next_rev = match next_result {
+        .Ok(v) => v
+        .Err(_) => return error_reply(409, "Invalid planning revision.")
+    }
+    let stamp = next_rev
+    let placed = match seq_fr_apply_canvas(book2.clone(), request.clone(), version_id.clone(), stamp) {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+    let vo = std.json.object()
+    vo.push("id", cutfac.core.pj_str(version_id.clone()))
+    vo.push("feedbackId", cutfac.core.pj_str(production2.id.clone()))
+    vo.push("index", cutfac.core.pj_u64(0))
+    vo.push("at", cutfac.core.pj_str(at))
+    match parent {
+        .Some(p) => vo.push("parent", cutfac.core.pj_str(p)),
+        .None => {}
+    }
+    vo.push("manual", cutfac.core.pj_bool(true))
+    vo.push("origin", cutfac.core.pj_str("film"))
+    vo.push("value", value)
+    let version_obj = vo.finish()
+    let versions = seq_fr_book_versions(book2.clone())
+    versions.push(version_obj)
+    let with_version = cutfac.core.pj_set(placed, "versions", cutfac.core.pj_list(versions))
+    let revised = cutfac.core.planning_set_revision(with_version, next_rev)
+    let synced = cutfac.core.planning_sync_cuts_projection(revised)
+    let validate_error = try {
+        cutfac.core.planning_validate_book(synced.clone(), item2.created.clone())?
+        ""
+    } catch {
+        cutfac.core.PlanningError.Conflict { message } => message
+        _ => "This plan could not be saved."
+    }
+    if !validate_error.is_empty() {
+        return error_reply(400, "This plan could not be saved.")
+    }
+    let encoded = std.json.encode(synced.clone())
+    match seq_fr_publish_stills(ws, id.clone(), stills) {
+        .Ok(()) => ()
+        .Err(reply) => return reply
+    }
+    let plan_rel = cutfac.core.planning_file_rel(ws, id.clone())
+    try {
+        ws.write_text(plan_rel, encoded.clone())?
+    } catch {
+        err => return seq_ws_error(err, "This plan could not be saved.")
+    }
+    let token_new = cutfac.core.text_revision(encoded.clone())
+    json_reply(200, seq_fr_planning_answer(synced, token_new))
+}

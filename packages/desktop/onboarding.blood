@@ -1,0 +1,345 @@
+namespace cutfac.desktop
+
+// First-launch setup. Steps run before any workspace exists; when the what-to-make answers end the
+// app prepares the workspace (brief.md answers, sources recorded as unread learned entries in
+// about.md) and remembers it in `p.prepared` while `p.workspace` stays empty until finish_setup.
+// The last step or an explicit Skip opens the editor. Nothing here launches an agent, connects
+// one, asks for a permission or saves a sharing choice.
+
+const ONBOARD_DEFAULT_NAME: str = "My videos"
+
+priv struct OnboardKnown {
+    source: str,
+    id: str,
+    doc: cutfac.core.LearnDoc,
+}
+
+// --------------------------------------------------------------------------------------------
+// Sources
+
+/// The same source however it was typed: no scheme, no leading `www.`, no trailing slashes.
+priv fn onboarding_bare_source(text: str) -> str {
+    let t = text.trim().clone()
+    if t.starts_with("https://") {
+        t = t[8..t.len()].clone()
+    } else if t.starts_with("http://") {
+        t = t[7..t.len()].clone()
+    }
+    if t.starts_with("www.") {
+        t = t[4..t.len()].clone()
+    }
+    while t.ends_with("/") && !t.is_empty() {
+        t = t[0..t.len() - 1].clone()
+    }
+    t
+}
+
+priv fn onboarding_same_source(given: str, saved: str) -> bool {
+    onboarding_bare_source(given) == onboarding_bare_source(saved)
+}
+
+/// Kind for an absolute existing plain local source: "file" or "folder"; "" when missing, linked,
+/// relative, or reached through a symlinked ancestor.
+priv fn onboarding_local_source_kind(path: str) -> str needs { std.sys.Fs } {
+    if !prof_absolute(path) { return "" }
+    let parts = path.split("/")
+    if parts.len() < 2 { return "" }
+    let last: u64 = parts.len() - 1
+    let parent = ""
+    let i: u64 = 0
+    while i < last {
+        let part = parts[i].clone()
+        i += 1
+        if !part.is_empty() { parent = "$parent/$part" }
+    }
+    if parent.is_empty() { parent = "/" }
+    if !prof_plain_chain(parent.clone()) { return "" }
+    let pst: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(parent)?)
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let .Some(ps) = pst else { return "" }
+    if !(ps.kind is .Dir) { return "" }
+    let sst: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let .Some(st) = sst else { return "" }
+    if st.kind is .File { return "file" }
+    if st.kind is .Dir { return "folder" }
+    ""
+}
+
+/// A name for the first workspace from a valid website source, as its address reads without
+/// `www.`, such as `cutfac.com`; none when no source is a website.
+priv fn onboarding_name_from_sources(sources: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < sources.len() {
+        let .Some(clean) = clean_source(sources[i].clone()) else { i += 1; continue }
+        i += 1
+        let is_url = clean.starts_with("http://") || clean.starts_with("https://")
+        if !is_url { continue }
+        let host = cutfac.core.learn_url_host(clean)
+        let bare = if host.starts_with("www.") && host.len() > 4 { host[4..host.len()].clone() } else { host }
+        if !bare.contains(".") { continue }
+        let name = clean_workspace_name(bare)
+        if name is .Some(valid) { return .Some(valid) }
+    }
+    .None
+}
+
+/// The first workspace's name: the website's address, else "My videos".
+priv fn onboarding_suggested_name(sources: Vec<str>) -> str {
+    match onboarding_name_from_sources(sources) {
+        .Some(name) => name,
+        .None => ONBOARD_DEFAULT_NAME.clone(),
+    }
+}
+
+priv fn onboarding_agent_or_default(raw: str) -> str {
+    let agent = prof_agent(raw)
+    if agent.is_empty() { "claude" } else { agent }
+}
+
+// --------------------------------------------------------------------------------------------
+// Recording the answers into a workspace
+
+/// Record each valid, not-yet-learned source as a collision-safe unread learned entry (canonical
+/// URL or plain local path) and list it in about.md. Invalid links, links with credentials, and
+/// missing/relative/linked paths are skipped. A source already learned whose about.md section is
+/// missing (an interrupted earlier attempt) gets its section repaired.
+priv fn onboarding_record_sources(ws: cutfac.core.Workspace, sources: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    let learned_dir = ws.config.paths.learned.clone()
+    let known: Vec<OnboardKnown> = []
+    let entries = cutfac.core.list_learned(ws)?
+    let i: u64 = 0
+    while i < entries.len() {
+        let id = entries[i].id.clone()
+        i += 1
+        let doc: Option<cutfac.core.LearnDoc> = try {
+            .Some(cutfac.core.learn_read_doc(ws, id.clone())?)
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => .None
+            cutfac.core.WorkspaceError.NotFound { .. } => .None
+            cutfac.core.WorkspaceError.PathEscape { .. } => .None
+            cutfac.core.WorkspaceError.Io { .. } => .None
+        }
+        if doc is .Some(d) {
+            let source = if !d.source_url.is_empty() { d.source_url.clone() } else { d.source_path.clone() }
+            if !source.is_empty() {
+                known.push(OnboardKnown { source, id: id.clone(), doc: d })
+            }
+        }
+    }
+
+    let about_first = if ws.exists(cutfac.core.ABOUT_FILE)? { ws.read_text(cutfac.core.ABOUT_FILE)? } else { "" }
+    let about_text = about_first
+    let accepted: Vec<str> = []
+    let j: u64 = 0
+    while j < sources.len() {
+        let raw = sources[j].clone()
+        j += 1
+        let .Some(clean) = clean_source(raw) else { continue }
+        let is_url = clean.starts_with("http://") || clean.starts_with("https://")
+        let kind = if is_url { "reference" } else { onboarding_local_source_kind(clean.clone()) }
+        if kind.is_empty() { continue }
+        if !accepted.contains(clean) && accepted.len() < PROF_MAX_SOURCES {
+            accepted.push(clean.clone())
+        }
+
+        let found: Option<u64> = .None
+        let k: u64 = 0
+        while k < known.len() {
+            if onboarding_same_source(clean, known[k].source) {
+                found = .Some(k)
+                break
+            }
+            k += 1
+        }
+        if found is .Some(at) {
+            let marker = cutfac.core.about_marker(known[at].id.clone())
+            if !about_text.contains(marker) {
+                cutfac.core.learn_add_about_section(ws, known[at].id.clone(), "$learned_dir/${known[at].id.clone()}", known[at].doc.clone())?
+                about_text = if ws.exists(cutfac.core.ABOUT_FILE)? { ws.read_text(cutfac.core.ABOUT_FILE)? } else { "" }
+            }
+            continue
+        }
+
+        let source_url = if is_url { clean.clone() } else { "" }
+        let summary = cutfac.core.learn_claim_learned(ws, clean.clone(), kind, source_url.clone())?
+        let doc = cutfac.core.learn_read_doc(ws, summary.id.clone())?
+        if !is_url {
+            doc.source_path = clean.clone()
+            cutfac.core.learn_write_learned(ws, "$learned_dir/${summary.id.clone()}", doc.clone())?
+        }
+        let marker = cutfac.core.about_marker(summary.id.clone())
+        if !about_text.contains(marker) {
+            cutfac.core.learn_add_about_section(ws, summary.id.clone(), "$learned_dir/${summary.id.clone()}", doc.clone())?
+            about_text = if ws.exists(cutfac.core.ABOUT_FILE)? { ws.read_text(cutfac.core.ABOUT_FILE)? } else { "" }
+        }
+        known.push(OnboardKnown { source: clean.clone(), id: summary.id.clone(), doc })
+    }
+    accepted
+}
+
+/// Save the answered brief fields (never clobbering skipped ones) and the sources on `ws`.
+priv fn onboarding_record_answers(ws: cutfac.core.Workspace, draft: Draft, made_new: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    let purpose_raw = draft.purpose.trim()
+    let body_trim = draft.body.trim()
+    let purpose = if cutfac.core.is_brief_purpose(purpose_raw) { purpose_raw.clone() } else { "" }
+    // "own" only counts once the user wrote their own words for it.
+    let purpose_ok = !purpose.is_empty() && (purpose != "own" || !body_trim.is_empty())
+    let platforms: Vec<str> = []
+    let pi: u64 = 0
+    while pi < draft.platforms.len() {
+        let p = draft.platforms[pi].trim()
+        if cutfac.core.is_brief_platform(p) && !platforms.contains(p.clone()) {
+            platforms.push(p.clone())
+        }
+        pi += 1
+    }
+    let body_ok = !body_trim.is_empty()
+    let any = purpose_ok || !platforms.is_empty() || body_ok
+    if any {
+        cutfac.core.patch_brief(ws, cutfac.core.BriefPatch {
+            purpose: if purpose_ok { .Some(purpose.clone()) } else { .None },
+            platforms: if platforms.is_empty() { .None } else { .Some(platforms.clone()) },
+            body: if body_ok { .Some(body_trim.clone()) } else { .None },
+        })?
+    }
+    // Skipping every question on a brand-new workspace leaves no placeholder brief behind (core
+    // no longer writes one; removing an old default is kept as a guard for existing folders).
+    if made_new && draft.brief_skipped && !any {
+        if ws.exists(cutfac.core.BRIEF_FILE)? {
+            let text = ws.read_text(cutfac.core.BRIEF_FILE)?
+            if text == PROF_DEFAULT_BRIEF_PLACEHOLDER {
+                ws.remove_file(cutfac.core.BRIEF_FILE)?
+            }
+        }
+    }
+    onboarding_record_sources(ws, draft.sources.clone())?
+}
+
+/// A workspace already prepared by setup, only when it is a verified child of the library.
+priv fn onboarding_open_prepared(p: Profile) -> Option<cutfac.core.Workspace> needs { std.sys.Fs, HostNative } fails { cutfac.core.WorkspaceError } {
+    if p.prepared.trim().is_empty() { return .None }
+    let library = prof_effective_library(p)
+    if library.is_empty() || !prof_workspace_child(library, p.prepared) { return .None }
+    if !prof_workspace_dir(p.prepared) { return .None }
+    .Some(cutfac.core.open_workspace(p.prepared.clone())?)
+}
+
+/// Resolve the workspace setup uses: a verified prepared one, or a new/reused one in the library.
+priv fn onboarding_workspace(p: Profile, name_hint: str, agent: str) -> (cutfac.core.Workspace, bool) needs { std.sys.Fs, HostNative } fails { cutfac.core.WorkspaceError } {
+    match onboarding_open_prepared(p)? {
+        .Some(ws) => return (ws, false),
+        .None => {}
+    }
+    let library = prof_effective_library(p)
+    if library.is_empty() {
+        if p.library.trim().is_empty() {
+            fail .Io { message: "No workspace library folder is available" }
+        }
+        fail .PathEscape { path: p.library.clone() }
+    }
+    let (target, created) = library_ensure(library, name_hint, agent)?
+    let ws = cutfac.core.open_workspace(target)?
+    (ws, created)
+}
+
+/// Prepare the workspace and save the profile with `prepared` set; returns the new profile value.
+priv fn onboarding_prepare_state(p: Profile) -> (cutfac.core.Workspace, Profile) needs { std.sys.Fs, std.sys.Clock, HostNative } fails { cutfac.core.WorkspaceError } {
+    let _ = prof_dir_of(p.dir)?
+    if !prof_draft_ready(p.draft) {
+        fail .InvalidConfig { message: "Setup answers are incomplete: answer what to make or skip the questions" }
+    }
+    let name = onboarding_suggested_name(p.draft.sources.clone())
+    let agent = onboarding_agent_or_default(p.draft.agent.clone())
+    let (ws, made_new) = onboarding_workspace(p, name, agent)?
+    let accepted = onboarding_record_answers(ws, p.draft, made_new)?
+    let next = Profile { prepared: ws.root.clone(), ..p.clone() }
+    next.draft.sources = accepted
+    save_profile(next.clone())?
+    (ws, next)
+}
+
+// --------------------------------------------------------------------------------------------
+// Public setup entry points
+
+/// At the end of the what-to-make step: create or reuse the first workspace and record the brief
+/// answers and sources in it (marking each new source unread for the reading lane). No agent is
+/// launched here; the chosen agent is only stored with the remaining setup progress.
+/// The prepared workspace is remembered in `p.prepared`; `p.workspace` stays empty until
+/// finish_setup so a relaunch keeps showing the remaining setup steps.
+pub fn prepare_setup(mut p: Profile) -> cutfac.core.Workspace needs { std.sys.Fs, std.sys.Clock, HostNative } fails { cutfac.core.WorkspaceError } {
+    let (ws, next) = onboarding_prepare_state(p.clone())?
+    p.prepared = next.prepared
+    p.draft.sources = next.draft.sources
+    ws
+}
+
+/// The last step ("Start making") or an explicit Skip. Opens the verified prepared workspace,
+/// making it again if a relaunch lost it; Skip makes/reuses "My videos" in the library without
+/// recording any unfinished answers or agent and with the default agent. Clears the draft and
+/// setup step and lands on New video (#/new). Never connects agents or saves sharing choices;
+/// the caller does that on explicit completion. `p` changes only after the profile save succeeds.
+pub fn finish_setup(mut p: Profile, skip: bool) -> cutfac.core.Workspace needs { std.sys.Fs, std.sys.Clock, HostNative } fails { cutfac.core.WorkspaceError } {
+    let _ = prof_dir_of(p.dir)?
+    match onboarding_open_prepared(p)? {
+        .Some(existing) => {
+            let next = Profile {
+                workspace: existing.root.clone(),
+                prepared: "",
+                step: "empty",
+                page: "#/new",
+                draft: Draft {},
+                ..p.clone()
+            }
+            save_profile(next.clone())?
+            p.workspace = next.workspace
+            p.prepared = ""
+            p.step = next.step
+            p.page = next.page
+            p.draft = Draft {}
+            return existing
+        }
+        .None => {}
+    }
+    if skip {
+        // Skipping before setup prepared anything never persists the unfinished agent or answers.
+        let (made, _created) = onboarding_workspace(p, ONBOARD_DEFAULT_NAME.clone(), "claude")?
+        let next = Profile {
+            workspace: made.root.clone(),
+            prepared: "",
+            step: "empty",
+            page: "#/new",
+            draft: Draft {},
+            ..p.clone()
+        }
+        save_profile(next.clone())?
+        p.workspace = next.workspace
+        p.prepared = ""
+        p.step = next.step
+        p.page = next.page
+        p.draft = Draft {}
+        return made
+    }
+    let (ws, prepared_base) = onboarding_prepare_state(p.clone())?
+    let next = Profile {
+        workspace: ws.root.clone(),
+        prepared: "",
+        step: "empty",
+        page: "#/new",
+        draft: Draft {},
+        ..prepared_base
+    }
+    save_profile(next.clone())?
+    p.workspace = next.workspace
+    p.prepared = ""
+    p.step = next.step
+    p.page = next.page
+    p.draft = Draft {}
+    ws
+}

@@ -7,12 +7,6 @@ pub struct McpLaunchSpec {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct SkillSyncReport {
-    pub path: str
-    pub status: str
-}
-
-@derive(Eq, Show, std.Json)
 pub struct AgentConnectResult {
     pub agent: str
     pub ok: bool
@@ -64,151 +58,1561 @@ pub fn mcp_launch_spec(cli_bin: str, ws_root: str) -> McpLaunchSpec {
     McpLaunchSpec { command: cmd, args }
 }
 
-priv struct SkillSyncTarget {
-    dir_rel: str
-    file_rel: str
-    skill_content: str
-    prev_hash: str
-    new_hash: str
+priv fn agent_json_quote(text: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: text.clone() })
 }
 
-priv fn sync_single_skill(
-    ws: Workspace,
-    t: SkillSyncTarget,
-) -> SkillSyncReport needs { std.sys.Fs } fails { WorkspaceError } {
-    if !(ws.exists(t.file_rel)?) {
-        ws.mkdir(t.dir_rel)?
-        ws.write_text(t.file_rel, t.skill_content)?
-        return SkillSyncReport { path: t.file_rel.clone(), status: "installed" }
+priv fn agent_dup_fields(node: std.json.DocNode) -> bool {
+    let seen: Vec<str> = []
+    let fields = node.fields()
+    let it = fields
+    while it.next(node) is .Some(f) {
+        let key = f.key_str()
+        let i: u64 = 0
+        let dup = false
+        while i < seen.len() {
+            if seen[i] == key {
+                dup = true
+                break
+            }
+            i += 1
+        }
+        if dup {
+            return true
+        }
+        seen.push(key.clone())
     }
-    let existing = ws.read_text(t.file_rel)?
-    let existing_hash = fnv1a(existing)
-    if existing_hash == t.new_hash {
-        return SkillSyncReport { path: t.file_rel.clone(), status: "current" }
+    false
+}
+
+fn json_dup_keys_any(node: std.json.DocNode) -> bool {
+    if node.is_object() {
+        if agent_dup_fields(node) {
+            return true
+        }
+        let fields = node.fields()
+        let it = fields
+        while it.next(node) is .Some(f) {
+            if json_dup_keys_any(f.value) {
+                return true
+            }
+        }
+        return false
     }
-    if !t.prev_hash.is_empty() && existing_hash == t.prev_hash {
-        ws.write_text(t.file_rel, t.skill_content)?
-        return SkillSyncReport { path: t.file_rel.clone(), status: "updated" }
+    if node.is_array() {
+        let i: u64 = 0
+        while i < node.len() {
+            let .Some(el) = node.at(i) else {
+                return true
+            }
+            if json_dup_keys_any(el) {
+                return true
+            }
+            i += 1
+        }
     }
-    SkillSyncReport { path: t.file_rel.clone(), status: "edited" }
+    false
 }
 
-pub fn sync_skill(ws: Workspace, skill_content: str) -> Vec<SkillSyncReport> needs { std.sys.Fs } fails { WorkspaceError } {
-    let new_hash = fnv1a(skill_content)
-    let sha_rel = "$STATE_DIR/skill.sha"
-    let prev_hash = (ws.read_text(sha_rel) ?? "").trim().clone()
-
-    let reports: Vec<SkillSyncReport> = []
-    let r1 = sync_single_skill(
-        ws,
-        SkillSyncTarget {
-            dir_rel: ".claude/skills/cutfac",
-            file_rel: ".claude/skills/cutfac/SKILL.md",
-            skill_content: skill_content.clone(),
-            prev_hash: prev_hash.clone(),
-            new_hash: new_hash.clone(),
-        },
-    )?
-    let r2 = sync_single_skill(
-        ws,
-        SkillSyncTarget {
-            dir_rel: ".agents/skills/cutfac",
-            file_rel: ".agents/skills/cutfac/SKILL.md",
-            skill_content: skill_content.clone(),
-            prev_hash: prev_hash.clone(),
-            new_hash: new_hash.clone(),
-        },
-    )?
-
-    let should_save_sha = r1.status == "installed" || r1.status == "updated" ||
-        r2.status == "installed" || r2.status == "updated" ||
-        (prev_hash.is_empty() && r1.status == "current" && r2.status == "current")
-    if should_save_sha {
-        ws.mkdir(STATE_DIR)?
-        ws.write_text(sha_rel, new_hash)?
-    }
-
-    reports.push(move r1)
-    reports.push(move r2)
-    reports
-}
-
-@derive(std.Json)
-priv struct McpServersMap {
-    pub cutfac: McpLaunchSpec
-}
-
-@derive(std.Json)
-priv struct McpServersFile {
-    pub mcpServers: McpServersMap
-}
-
-@derive(std.Json)
-priv struct OpenCodeServerEntry {
-    pub r#type: str
-    pub command: Vec<str>
-}
-
-@derive(std.Json)
-priv struct OpenCodeMcpMap {
-    pub cutfac: OpenCodeServerEntry
-}
-
-@derive(std.Json)
-priv struct OpenCodeFile {
-    pub mcp: OpenCodeMcpMap
-}
-
-priv fn format_mcp_servers_json(spec: McpLaunchSpec) -> str {
-    let doc = McpServersFile {
-        mcpServers: McpServersMap { cutfac: spec.clone() },
-    }
-    std.json.encode(doc)
-}
-
-priv fn format_opencode_json(spec: McpLaunchSpec) -> str {
-    let cmd_vec: Vec<str> = [spec.command.clone()]
+/// Strip JSONC comments and trailing commas to plain JSON for read-only inspection. Returns
+/// None for unterminated block comments or malformed comment handling; bare CR/LF end line comments.
+priv fn setup_jsonc_strip(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
     let i: u64 = 0
-    while i < spec.args.len() {
-        cmd_vec.push(spec.args[i].clone())
+    let in_str = false
+    let esc = false
+    let line_comment = false
+    let block_comment = false
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if line_comment {
+            if b == 10 || b == 13 {
+                line_comment = false
+                out.push_byte(b)
+            } else {
+                out.push_byte(32)
+            }
+            i += 1
+        } else if block_comment {
+            if b == 42 && i + 1 < raw.len() && raw.byte(i + 1) == 47 {
+                out.push_byte(32)
+                out.push_byte(32)
+                i += 2
+                block_comment = false
+            } else if b == 10 || b == 13 {
+                out.push_byte(b)
+                i += 1
+            } else {
+                out.push_byte(32)
+                i += 1
+            }
+        } else if in_str {
+            out.push_byte(b)
+            if esc {
+                esc = false
+            } else if b == 92 {
+                esc = true
+            } else if b == 34 {
+                in_str = false
+            }
+            i += 1
+        } else if b == 34 {
+            in_str = true
+            out.push_byte(b)
+            i += 1
+        } else if b == 47 && i + 1 < raw.len() && raw.byte(i + 1) == 47 {
+            line_comment = true
+            out.push_byte(32)
+            out.push_byte(32)
+            i += 2
+        } else if b == 47 && i + 1 < raw.len() && raw.byte(i + 1) == 42 {
+            block_comment = true
+            out.push_byte(32)
+            out.push_byte(32)
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    if block_comment {
+        return .None
+    }
+    let first = out.to_str() ?? ""
+    let out2 = std.bytes.Bytes.with_capacity(first.len())
+    let j: u64 = 0
+    let in_str2 = false
+    let esc2 = false
+    while j < first.len() {
+        let b = first.byte(j)
+        if in_str2 {
+            out2.push_byte(b)
+            if esc2 {
+                esc2 = false
+            } else if b == 92 {
+                esc2 = true
+            } else if b == 34 {
+                in_str2 = false
+            }
+        } else if b == 34 {
+            in_str2 = true
+            out2.push_byte(b)
+        } else if b == 44 {
+            let k = j + 1
+            while k < first.len() {
+                let nb = first.byte(k)
+                if nb == 32 || nb == 10 || nb == 13 || nb == 9 {
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            let trailing = k < first.len() &&
+                (first.byte(k) == 125 || first.byte(k) == 93)
+            if !trailing {
+                out2.push_byte(b)
+            }
+        } else {
+            out2.push_byte(b)
+        }
+        j += 1
+    }
+    .Some(out2.to_str() ?? "")
+}
+
+fn setup_parse_json_plain(raw: str) -> Option<std.json.Doc> {
+    let doc = std.json.Doc.parse(raw) ?? std.json.Doc.new()
+    if doc.is_empty() {
+        return .None
+    }
+    .Some(doc)
+}
+
+/// Return plain JSON unchanged, or stripped JSONC when it parses as a non-empty document.
+fn setup_normalize_json(raw: str) -> Option<str> {
+    let plain = std.json.Doc.parse(raw) ?? std.json.Doc.new()
+    if !plain.is_empty() {
+        return .Some(raw.clone())
+    }
+    let stripped_opt = setup_jsonc_strip(raw)
+    let .Some(stripped) = stripped_opt else {
+        return .None
+    }
+    let check = std.json.Doc.parse(stripped.clone()) ?? std.json.Doc.new()
+    if check.is_empty() {
+        return .None
+    }
+    .Some(stripped)
+}
+
+/// Read a workspace file, treating only NotFound as absent; symlinks and other failures reject.
+fn setup_read_optional_text(
+    ws: Workspace,
+    rel: str,
+) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let found: Option<str> = try {
+        .Some(ws.read_text(rel)?)
+    } catch {
+        WorkspaceError.NotFound { .. } => .None
+        WorkspaceError.PathEscape { path } => fail .PathEscape { path }
+        WorkspaceError.InvalidConfig { message } => fail .InvalidConfig { message }
+        WorkspaceError.Io { message } => fail .Io { message }
+    }
+    found
+}
+
+/// Create a missing workspace file exclusively; false when another writer created it first.
+fn setup_write_exclusive(
+    ws: Workspace,
+    rel: str,
+    content: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.checked_path(rel)?
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(full, std.sys.OpenHow.ReadWriteCreateNew)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Exists {
+                .None
+            } else {
+                fail .Io { message: "Could not create $rel" }
+            }
+        }
+    }
+    let .Some(fd) = opened else {
+        return false
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not write $rel" }
+    }
+    true
+}
+
+fn setup_validate_root_text(raw: str) -> () fails { WorkspaceError } {
+    if raw.is_empty() {
+        fail .InvalidConfig { message: "Workspace root is empty" }
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 32 || b == 127 {
+            fail .InvalidConfig { message: "Workspace root contains an unrepresentable character" }
+        }
         i += 1
     }
-    let doc = OpenCodeFile {
-        mcp: OpenCodeMcpMap {
-            cutfac: OpenCodeServerEntry {
-                r#type: "local",
-                command: move cmd_vec,
-            },
-        },
-    }
-    std.json.encode(doc)
 }
 
-pub fn connect_workspace_agents(ws: Workspace, cli_bin: str) -> Vec<AgentConnectResult> needs { std.sys.Fs } fails { WorkspaceError } {
-    let spec = mcp_launch_spec(cli_bin, ws.root)
-    let mcp_json = format_mcp_servers_json(spec)
-    let opencode_json = format_opencode_json(spec)
+/// Canonical absolute workspace identity for trust keys and registrations; never shared ".";
+/// whitespace is preserved exactly and unrepresentable roots are rejected.
+fn setup_canonical_root(ws: Workspace) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let raw = ws.root
+    setup_validate_root_text(raw)?
+    let resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(raw)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(path) = resolved else {
+        fail .InvalidConfig { message: "Workspace root could not be resolved: $raw" }
+    }
+    setup_validate_root_text(path)?
+    if !path.starts_with("/") {
+        fail .InvalidConfig { message: "Workspace root is not an absolute path: $raw" }
+    }
+    path
+}
 
-    ws.write_text(".mcp.json", mcp_json)?
-    ws.write_text("opencode.json", opencode_json)?
-    ws.mkdir(".agents")?
-    ws.write_text(".agents/mcp_config.json", mcp_json)?
+/// Canonical settings root identity for separation checks; an absolute root that does not exist
+/// yet is normalized lexically, but relative or escaping roots are rejected.
+fn setup_canonical_settings_root(ws: Workspace) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let raw = ws.root
+    setup_validate_root_text(raw)?
+    let resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(raw)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if resolved is .Some(found) {
+        setup_validate_root_text(found)?
+        if found.starts_with("/") {
+            return found
+        }
+    }
+    if !raw.starts_with("/") {
+        fail .InvalidConfig { message: "Settings root is not an absolute path: $raw" }
+    }
+    let parts = raw.split("/")
+    let k: u64 = 0
+    while k < parts.len() {
+        if parts[k] == ".." {
+            fail .InvalidConfig { message: "Settings root contains a parent escape: $raw" }
+        }
+        k += 1
+    }
+    let normalized = std.path.normalize(raw)
+    if !normalized.starts_with("/") {
+        fail .InvalidConfig { message: "Settings root is not an absolute path: $raw" }
+    }
+    normalized
+}
 
-    let srv = codex_server_name(ws.config.name, ws.root)
-    let cmd = spec.command
-    let root = ws.root
+fn setup_paths_overlap(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    if a == "/" || b == "/" {
+        return true
+    }
+    if a.starts_with("$b/") || b.starts_with("$a/") {
+        return true
+    }
+    false
+}
 
-    let results: Vec<AgentConnectResult> = [
-        AgentConnectResult { agent: "claude", ok: true, detail: "wrote .mcp.json" },
-        AgentConnectResult { agent: "opencode", ok: true, detail: "wrote opencode.json" },
-        AgentConnectResult { agent: "antigravity", ok: true, detail: "wrote .agents/mcp_config.json" },
-        AgentConnectResult {
-            agent: "codex",
-            ok: true,
-            detail: "codex mcp add $srv -- $cmd mcp --workspace $root",
-        },
+/// Settings must live outside the project workspace; reject same or nested canonical roots.
+fn setup_require_separate_settings(
+    ws: Workspace,
+    settings: Workspace,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let project = setup_canonical_root(ws)?
+    let app = setup_canonical_settings_root(settings)?
+    if setup_paths_overlap(project, app) {
+        fail .InvalidConfig {
+            message: "Settings folder must be outside the project workspace",
+        }
+    }
+}
+
+priv fn agent_shell_arg(text: str) -> str {
+    let safe = !text.is_empty()
+    let i: u64 = 0
+    while i < text.len() && safe {
+        let b = text.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 95 || b == 46 || b == 47 || b == 58 || b == 64 || b == 37 || b == 43 ||
+            b == 61 || b == 44 || b == 45
+        if !ok {
+            return agent_shell_quote_single(text)
+        }
+        i += 1
+    }
+    if safe {
+        return text.clone()
+    }
+    "''"
+}
+
+priv fn agent_shell_quote_single(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    out.push_byte(39)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 39 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(39)
+    out.to_str() ?? "''"
+}
+
+priv fn agent_args_array_json(args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(91)
+    let i: u64 = 0
+    while i < args.len() {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        out.push_str(agent_json_quote(args[i]))
+        i += 1
+    }
+    out.push_byte(93)
+    out.to_str() ?? "[]"
+}
+
+priv fn agent_launch_entry_json(command: str, args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(command.len() + 128)
+    out.push_str("{\"command\":")
+    out.push_str(agent_json_quote(command))
+    out.push_str(",\"args\":")
+    out.push_str(agent_args_array_json(args))
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn agent_opencode_entry_json(command: str, args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(command.len() + 128)
+    out.push_str("{\"type\":\"local\",\"command\":[")
+    out.push_str(agent_json_quote(command))
+    let i: u64 = 0
+    while i < args.len() {
+        out.push_byte(44)
+        out.push_str(agent_json_quote(args[i]))
+        i += 1
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn agent_fresh_nested_json(
+    outer_key: str,
+    inner_key: str,
+    entry_name: str,
+    entry_json: str,
+) -> str {
+    let map = std.bytes.Bytes.with_capacity(entry_json.len() + 32)
+    map.push_byte(123)
+    map.push_str(agent_json_quote(entry_name))
+    map.push_byte(58)
+    map.push_str(entry_json)
+    map.push_byte(125)
+    let map_text = map.to_str() ?? "{}"
+    let inner = std.bytes.Bytes.with_capacity(map_text.len() + 32)
+    if inner_key.is_empty() {
+        inner.push_str(map_text)
+    } else {
+        inner.push_byte(123)
+        inner.push_str(agent_json_quote(inner_key))
+        inner.push_byte(58)
+        inner.push_str(map_text)
+        inner.push_byte(125)
+    }
+    let inner_text = inner.to_str() ?? "{}"
+    let out = std.bytes.Bytes.with_capacity(inner_text.len() + 32)
+    out.push_byte(123)
+    out.push_str(agent_json_quote(outer_key))
+    out.push_byte(58)
+    out.push_str(inner_text)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn agent_owned_has(owned: Vec<str>, key: str) -> bool {
+    let i: u64 = 0
+    while i < owned.len() {
+        if owned[i] == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn agent_merge_entry_preserve(
+    existing: std.json.DocNode,
+    new_entry_json: str,
+    owned: Vec<str>,
+) -> Option<str> {
+    let new_doc_opt = setup_parse_json_plain(new_entry_json)
+    let .Some(new_doc) = new_doc_opt else {
+        return .None
+    }
+    let new_root = new_doc.root()
+    if !new_root.is_object() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    let first = true
+    if existing.is_object() {
+        let fields = existing.fields()
+        let it = fields
+        while it.next(existing) is .Some(f) {
+            let key = f.key_str()
+            if !agent_owned_has(owned, key) {
+                if !first {
+                    out.push_byte(44)
+                }
+                first = false
+                out.push_str(agent_json_quote(key))
+                out.push_byte(58)
+                out.push_str(f.value.encode())
+            }
+        }
+    }
+    let nfields = new_root.fields()
+    let nit = nfields
+    while nit.next(new_root) is .Some(f) {
+        let key = f.key_str()
+        if !first {
+            out.push_byte(44)
+        }
+        first = false
+        out.push_str(agent_json_quote(key))
+        out.push_byte(58)
+        out.push_str(f.value.encode())
+    }
+    out.push_byte(125)
+    .Some(out.to_str() ?? "{}")
+}
+
+priv fn agent_merge_map_node(
+    map_opt: Option<std.json.DocNode>,
+    entry_name: str,
+    entry_json: str,
+    legacy_name: str,
+    preserve_extras: bool,
+    owned: Vec<str>,
+) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(entry_json.len() + 128)
+    out.push_byte(123)
+    let first = true
+    let written = false
+    if map_opt is .Some(map_node) {
+        let fields = map_node.fields()
+        let it = fields
+        while it.next(map_node) is .Some(f) {
+            let key = f.key_str()
+            let skip = !legacy_name.is_empty() && key == legacy_name
+            if !skip {
+                if !first {
+                    out.push_byte(44)
+                }
+                first = false
+                out.push_str(agent_json_quote(key))
+                out.push_byte(58)
+                if key == entry_name {
+                    if preserve_extras {
+                        let merged = agent_merge_entry_preserve(f.value, entry_json, owned)
+                        let .Some(text) = merged else {
+                            return .None
+                        }
+                        out.push_str(text)
+                    } else {
+                        out.push_str(entry_json)
+                    }
+                    written = true
+                } else {
+                    out.push_str(f.value.encode())
+                }
+            }
+        }
+    }
+    if !written {
+        if !first {
+            out.push_byte(44)
+        }
+        out.push_str(agent_json_quote(entry_name))
+        out.push_byte(58)
+        out.push_str(entry_json)
+    }
+    out.push_byte(125)
+    .Some(out.to_str() ?? "{}")
+}
+
+/// Merge our entry at outer_key[.inner_key][entry_name] in a plain JSON object, preserving every
+/// other field and value. Malformed, duplicate-key, or JSONC text is left untouched (None).
+priv fn agent_merge_config_path_json(
+    raw: str,
+    outer_key: str,
+    inner_key: str,
+    entry_name: str,
+    entry_json: str,
+    legacy_name: str,
+    preserve_extras: bool,
+    owned: Vec<str>,
+) -> Option<str> {
+    let doc_opt = setup_parse_json_plain(raw)
+    let .Some(doc) = doc_opt else {
+        return .None
+    }
+    let root = doc.root()
+    if !root.is_object() || json_dup_keys_any(root) {
+        return .None
+    }
+    if inner_key.is_empty() {
+        let map_opt = root.get(outer_key)
+        if map_opt is .Some(m) && !m.is_object() {
+            return .None
+        }
+        let map_json = agent_merge_map_node(
+            map_opt,
+            entry_name,
+            entry_json,
+            legacy_name,
+            preserve_extras,
+            owned,
+        )?
+        let out = std.bytes.Bytes.with_capacity(raw.len() + map_json.len() + 64)
+        out.push_byte(123)
+        let first = true
+        let wrote = false
+        let fields = root.fields()
+        let it = fields
+        while it.next(root) is .Some(f) {
+            let key = f.key_str()
+            if !first {
+                out.push_byte(44)
+            }
+            first = false
+            out.push_str(agent_json_quote(key))
+            out.push_byte(58)
+            if key == outer_key {
+                out.push_str(map_json)
+                wrote = true
+            } else {
+                out.push_str(f.value.encode())
+            }
+        }
+        if !wrote {
+            if !first {
+                out.push_byte(44)
+            }
+            out.push_str(agent_json_quote(outer_key))
+            out.push_byte(58)
+            out.push_str(map_json)
+        }
+        out.push_byte(125)
+        return .Some(out.to_str() ?? "{}")
+    }
+
+    let outer_opt = root.get(outer_key)
+    if outer_opt is .Some(outer) && !outer.is_object() {
+        return .None
+    }
+    let inner_opt: Option<std.json.DocNode> = if outer_opt is .Some(outer) {
+        let found = outer.get(inner_key)
+        if found is .Some(inner) && !inner.is_object() {
+            return .None
+        }
+        found
+    } else {
+        .None
+    }
+    let map_json = agent_merge_map_node(
+        inner_opt,
+        entry_name,
+        entry_json,
+        legacy_name,
+        preserve_extras,
+        owned,
+    )?
+    let inner_obj = std.bytes.Bytes.with_capacity(map_json.len() + 64)
+    inner_obj.push_byte(123)
+    let inner_first = true
+    let inner_wrote = false
+    if outer_opt is .Some(outer) {
+        let ifields = outer.fields()
+        let iit = ifields
+        while iit.next(outer) is .Some(f) {
+            let key = f.key_str()
+            if !inner_first {
+                inner_obj.push_byte(44)
+            }
+            inner_first = false
+            inner_obj.push_str(agent_json_quote(key))
+            inner_obj.push_byte(58)
+            if key == inner_key {
+                inner_obj.push_str(map_json)
+                inner_wrote = true
+            } else {
+                inner_obj.push_str(f.value.encode())
+            }
+        }
+    }
+    if !inner_wrote {
+        if !inner_first {
+            inner_obj.push_byte(44)
+        }
+        inner_obj.push_str(agent_json_quote(inner_key))
+        inner_obj.push_byte(58)
+        inner_obj.push_str(map_json)
+    }
+    inner_obj.push_byte(125)
+    let outer_json = inner_obj.to_str() ?? "{}"
+
+    let out = std.bytes.Bytes.with_capacity(raw.len() + outer_json.len() + 64)
+    out.push_byte(123)
+    let first = true
+    let wrote = false
+    let fields = root.fields()
+    let it = fields
+    while it.next(root) is .Some(f) {
+        let key = f.key_str()
+        if !first {
+            out.push_byte(44)
+        }
+        first = false
+        out.push_str(agent_json_quote(key))
+        out.push_byte(58)
+        if key == outer_key {
+            out.push_str(outer_json)
+            wrote = true
+        } else {
+            out.push_str(f.value.encode())
+        }
+    }
+    if !wrote {
+        if !first {
+            out.push_byte(44)
+        }
+        out.push_str(agent_json_quote(outer_key))
+        out.push_byte(58)
+        out.push_str(outer_json)
+    }
+    out.push_byte(125)
+    .Some(out.to_str() ?? "{}")
+}
+
+priv fn agent_claude_safe_doc(doc: std.json.Doc, root: str) -> bool {
+    let root_node = doc.root()
+    if !root_node.is_object() || json_dup_keys_any(root_node) {
+        return false
+    }
+    let .Some(servers) = root_node.get("mcpServers") else {
+        return false
+    }
+    if !servers.is_object() {
+        return false
+    }
+    let .Some(entry) = servers.get("cutfac") else {
+        return false
+    }
+    let .Some(info) = acp_parse_server(entry) else {
+        return false
+    }
+    !info.disabled && !info.board_env && acp_safe_command(info.command, info.args, root, false)
+}
+
+priv fn agent_opencode_safe_doc(doc: std.json.Doc, root: str) -> bool {
+    let root_node = doc.root()
+    if !root_node.is_object() || json_dup_keys_any(root_node) {
+        return false
+    }
+    let .Some(mcp) = root_node.get("mcp") else {
+        return false
+    }
+    if !mcp.is_object() {
+        return false
+    }
+    let .Some(servers) = mcp.get("servers") else {
+        return false
+    }
+    if !servers.is_object() {
+        return false
+    }
+    let .Some(entry_node) = servers.get("cutfac") else {
+        return false
+    }
+    let .Some(entry) = acp_parse_client_entry(entry_node) else {
+        return false
+    }
+    !entry.disabled && acp_safe_opencode(entry, root)
+}
+
+priv fn agent_antigravity_safe_owned_doc(doc: std.json.Doc, root: str) -> bool {
+    let root_node = doc.root()
+    if !root_node.is_object() || json_dup_keys_any(root_node) {
+        return false
+    }
+    let .Some(servers) = root_node.get("mcpServers") else {
+        return false
+    }
+    if !servers.is_object() {
+        return false
+    }
+    let fields = servers.fields()
+    let it = fields
+    while it.next(servers) is .Some(f) {
+        let name = f.key_str()
+        if name != "cutfac" {
+            let .Some(info) = acp_parse_server(f.value) else {
+                return false
+            }
+            if !info.disabled && acp_safe_antigravity(info, root) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn agent_claude_entry_kind(doc: std.json.Doc, root: str) -> str {
+    let root_node = doc.root()
+    if !root_node.is_object() || json_dup_keys_any(root_node) {
+        return "incompatible"
+    }
+    let .Some(servers) = root_node.get("mcpServers") else {
+        return "none"
+    }
+    if !servers.is_object() {
+        return "incompatible"
+    }
+    let .Some(entry) = servers.get("cutfac") else {
+        return "none"
+    }
+    let .Some(info) = acp_parse_server(entry) else {
+        return "incompatible"
+    }
+    if info.remote_fields {
+        return "incompatible"
+    }
+    if !info.disabled && acp_safe_command(info.command, info.args, root, false) {
+        return "safe"
+    }
+    if acp_server_shape_cutfac(info) {
+        return "stale"
+    }
+    "incompatible"
+}
+
+priv fn agent_opencode_entry_kind(doc: std.json.Doc, root: str) -> str {
+    let root_node = doc.root()
+    if !root_node.is_object() || json_dup_keys_any(root_node) {
+        return "incompatible"
+    }
+    let .Some(mcp) = root_node.get("mcp") else {
+        return "none"
+    }
+    if !mcp.is_object() {
+        return "incompatible"
+    }
+    let .Some(servers) = mcp.get("servers") else {
+        return "none"
+    }
+    if !servers.is_object() {
+        return "incompatible"
+    }
+    let .Some(entry_node) = servers.get("cutfac") else {
+        return "none"
+    }
+    let .Some(entry) = acp_parse_client_entry(entry_node) else {
+        return "incompatible"
+    }
+    if entry.remote_fields || entry.type_str != "local" {
+        return "incompatible"
+    }
+    if !entry.disabled && acp_safe_opencode(entry, root) {
+        return "safe"
+    }
+    if acp_client_shape_cutfac(entry) {
+        return "stale"
+    }
+    "incompatible"
+}
+
+priv fn agent_antigravity_safe_named(doc: std.json.Doc, name: str, root: str) -> bool {
+    let root_node = doc.root()
+    if !root_node.is_object() || json_dup_keys_any(root_node) {
+        return false
+    }
+    let .Some(servers) = root_node.get("mcpServers") else {
+        return false
+    }
+    if !servers.is_object() {
+        return false
+    }
+    let .Some(entry) = servers.get(name) else {
+        return false
+    }
+    let .Some(info) = acp_parse_server(entry) else {
+        return false
+    }
+    !info.disabled && !info.board_env && !info.remote_fields &&
+        acp_safe_antigravity(info, root)
+}
+
+priv struct AgentOpenCodePlan {
+    pub action: str
+    pub rel: str
+    pub detail: str
+}
+
+priv fn agent_opencode_preflight(
+    ws: Workspace,
+    root: str,
+) -> AgentOpenCodePlan needs { std.sys.Fs } fails { WorkspaceError } {
+    let files: Vec<str> = [
+        "opencode.json",
+        "opencode.jsonc",
+        ".opencode/opencode.json",
+        ".opencode/opencode.jsonc",
     ]
+    let any_existing = false
+    let first_existing = ""
+    let safe_found = false
+    let stale_found = false
+    let stale_rel = ""
+    let refuse = false
+    let refuse_detail = ""
+    let i: u64 = 0
+    while i < files.len() && !refuse {
+        let file = files[i]
+        let raw_opt = setup_read_optional_text(ws, file)?
+        if raw_opt is .Some(raw) {
+            if !any_existing {
+                any_existing = true
+                first_existing = file.clone()
+            }
+            let norm_opt = setup_normalize_json(raw)
+            if norm_opt is .None {
+                refuse = true
+                refuse_detail = "left OpenCode config files unchanged: $file is not valid JSON"
+            } else {
+                let norm = norm_opt ?? "{}"
+                let doc = std.json.Doc.parse(norm) ?? std.json.Doc.new()
+                let rn = doc.root()
+                if !rn.is_object() || json_dup_keys_any(rn) {
+                    refuse = true
+                    refuse_detail = "left OpenCode config files unchanged: $file is not a JSON object with unique keys"
+                } else {
+                    let malformed = false
+                    if rn.get("mcp") is .Some(mcp) {
+                        if !mcp.is_object() {
+                            malformed = true
+                        } else if mcp.get("servers") is .Some(servers) && !servers.is_object() {
+                            malformed = true
+                        }
+                    }
+                    if malformed {
+                        refuse = true
+                        refuse_detail = "left OpenCode config files unchanged: $file has malformed mcp.servers"
+                    } else {
+                        let kind = agent_opencode_entry_kind(doc, root)
+                        if kind == "incompatible" {
+                            refuse = true
+                            refuse_detail = "left OpenCode config files unchanged: $file has an incompatible cutfac entry"
+                        } else if kind == "safe" {
+                            safe_found = true
+                        } else if kind == "stale" {
+                            if stale_found && stale_rel != file {
+                                refuse = true
+                                refuse_detail = "left OpenCode config files unchanged: multiple configs register cutfac"
+                            } else {
+                                stale_found = true
+                                stale_rel = file.clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if refuse {
+        return AgentOpenCodePlan { action: "refuse", rel: first_existing, detail: refuse_detail }
+    }
+    if safe_found && stale_found {
+        return AgentOpenCodePlan {
+            action: "refuse",
+            rel: first_existing,
+            detail: "left OpenCode config files unchanged: safe and stale cutfac registrations conflict",
+        }
+    }
+    if safe_found {
+        return AgentOpenCodePlan {
+            action: "already",
+            rel: first_existing,
+            detail: "already connected in OpenCode project config",
+        }
+    }
+    if stale_found {
+        return AgentOpenCodePlan { action: "write", rel: stale_rel, detail: "" }
+    }
+    if any_existing {
+        return AgentOpenCodePlan { action: "write", rel: first_existing, detail: "" }
+    }
+    AgentOpenCodePlan { action: "write", rel: "opencode.json", detail: "" }
+}
+
+priv fn agent_antigravity_choose_name(doc: std.json.Doc, base: str) -> str {
+    let root_node = doc.root()
+    let .Some(servers) = root_node.get("mcpServers") else {
+        return base.clone()
+    }
+    if !servers.is_object() {
+        return base.clone()
+    }
+    let names: Vec<str> = []
+    let fields = servers.fields()
+    let it = fields
+    while it.next(servers) is .Some(f) {
+        names.push(f.key_str().clone())
+    }
+    if !names.contains(base) {
+        return base.clone()
+    }
+    let suffix: u64 = 2
+    while suffix < 100000 {
+        let candidate = "$base-$suffix"
+        if !names.contains(candidate) {
+            return candidate
+        }
+        suffix += 1
+    }
+    "$base-$suffix"
+}
+
+priv fn agent_claude_text_safe(text: str, root: str) -> bool {
+    let norm_opt = setup_normalize_json(text)
+    let .Some(norm) = norm_opt else {
+        return false
+    }
+    let doc = std.json.Doc.parse(norm) ?? std.json.Doc.new()
+    if doc.is_empty() {
+        return false
+    }
+    agent_claude_entry_kind(doc, root) == "safe"
+}
+
+priv fn agent_opencode_text_safe(text: str, root: str) -> bool {
+    let norm_opt = setup_normalize_json(text)
+    let .Some(norm) = norm_opt else {
+        return false
+    }
+    let doc = std.json.Doc.parse(norm) ?? std.json.Doc.new()
+    if doc.is_empty() {
+        return false
+    }
+    agent_opencode_entry_kind(doc, root) == "safe"
+}
+
+priv fn agent_antigravity_text_safe(text: str, name: str, root: str) -> bool {
+    let norm_opt = setup_normalize_json(text)
+    let .Some(norm) = norm_opt else {
+        return false
+    }
+    let doc = std.json.Doc.parse(norm) ?? std.json.Doc.new()
+    if doc.is_empty() {
+        return false
+    }
+    agent_antigravity_safe_named(doc, name, root)
+}
+
+priv fn agent_connect_claude_unlocked(
+    ws: Workspace,
+    cli_bin: str,
+    root: str,
+) -> AgentConnectResult needs { std.sys.Fs } fails { WorkspaceError } {
+    let spec = mcp_launch_spec(cli_bin, root)
+    let entry_json = agent_launch_entry_json(spec.command, spec.args)
+    let owned: Vec<str> = ["command", "args", "disabled"]
+    let rel = ".mcp.json"
+    let result = AgentConnectResult {
+        agent: "claude",
+        ok: false,
+        detail: "could not update .mcp.json",
+    }
+    let done = false
+    let attempts: u64 = 0
+    while attempts < 8 && !done {
+        attempts += 1
+        let raw_opt = setup_read_optional_text(ws, rel)?
+        if raw_opt is .Some(raw) {
+            let norm_opt = setup_normalize_json(raw)
+            if norm_opt is .None {
+                result = AgentConnectResult {
+                    agent: "claude",
+                    ok: false,
+                    detail: "left existing .mcp.json unchanged: it is not valid JSON",
+                }
+                done = true
+            } else {
+                let norm = norm_opt ?? "{}"
+                let doc = std.json.Doc.parse(norm) ?? std.json.Doc.new()
+                let rn = doc.root()
+                if !rn.is_object() || json_dup_keys_any(rn) {
+                    result = AgentConnectResult {
+                        agent: "claude",
+                        ok: false,
+                        detail: "left existing .mcp.json unchanged: it is not a JSON object with unique keys",
+                    }
+                    done = true
+                } else {
+                    let kind = agent_claude_entry_kind(doc, root)
+                    if kind == "safe" {
+                        result = AgentConnectResult {
+                            agent: "claude",
+                            ok: true,
+                            detail: "already connected in .mcp.json",
+                        }
+                        done = true
+                    } else if kind == "incompatible" {
+                        result = AgentConnectResult {
+                            agent: "claude",
+                            ok: false,
+                            detail: "left existing .mcp.json unchanged: existing cutfac entry is incompatible with a stdio Cutfac server",
+                        }
+                        done = true
+                    } else {
+                        let merged = agent_merge_config_path_json(
+                            raw,
+                            "mcpServers",
+                            "",
+                            "cutfac",
+                            entry_json,
+                            "content-factory",
+                            true,
+                            owned,
+                        )
+                        let merged_opt: Option<str> = merged
+                        if merged_opt is .None {
+                            result = AgentConnectResult {
+                                agent: "claude",
+                                ok: false,
+                                detail: "left existing .mcp.json unchanged: it is not a JSON object Cutfac can safely update",
+                            }
+                            done = true
+                        } else {
+                            let merged_json = merged_opt ?? "{}"
+                            if !agent_claude_text_safe("$merged_json\n", root) {
+                                result = AgentConnectResult {
+                                    agent: "claude",
+                                    ok: false,
+                                    detail: "left existing .mcp.json unchanged: merged config could not be verified",
+                                }
+                                done = true
+                            } else {
+                                let latest = setup_read_optional_text(ws, rel)?
+                                let fresh_raw = false
+                                if latest is .Some(now) {
+                                    if now == raw {
+                                        ws.write_text(rel, "$merged_json\n")?
+                                        let written = setup_read_optional_text(ws, rel)?
+                                        let verified = false
+                                        if written is .Some(text) {
+                                            verified = text == "$merged_json\n" &&
+                                                agent_claude_text_safe(text, root)
+                                        }
+                                        if verified {
+                                            result = AgentConnectResult {
+                                                agent: "claude",
+                                                ok: true,
+                                                detail: "wrote .mcp.json",
+                                            }
+                                        } else {
+                                            result = AgentConnectResult {
+                                                agent: "claude",
+                                                ok: false,
+                                                detail: "wrote .mcp.json but could not verify it",
+                                            }
+                                        }
+                                        done = true
+                                    } else {
+                                        fresh_raw = true
+                                    }
+                                }
+                                let _ = fresh_raw
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let fresh = agent_fresh_nested_json("mcpServers", "", "cutfac", entry_json)
+            if setup_write_exclusive(ws, rel, "$fresh\n")? {
+                let written = setup_read_optional_text(ws, rel)?
+                let verified = false
+                if written is .Some(text) {
+                    verified = text == "$fresh\n" && agent_claude_text_safe(text, root)
+                }
+                if verified {
+                    result = AgentConnectResult {
+                        agent: "claude",
+                        ok: true,
+                        detail: "wrote .mcp.json",
+                    }
+                } else {
+                    result = AgentConnectResult {
+                        agent: "claude",
+                        ok: false,
+                        detail: "wrote .mcp.json but could not verify it",
+                    }
+                }
+                done = true
+            }
+        }
+    }
+    if !done {
+        AgentConnectResult {
+            agent: "claude",
+            ok: false,
+            detail: "left existing .mcp.json unchanged: it changed while connecting",
+        }
+    } else {
+        result
+    }
+}
+
+priv fn agent_connect_opencode_unlocked(
+    ws: Workspace,
+    cli_bin: str,
+    root: str,
+) -> AgentConnectResult needs { std.sys.Fs } fails { WorkspaceError } {
+    let plan = agent_opencode_preflight(ws, root)?
+    if plan.action == "refuse" {
+        return AgentConnectResult { agent: "opencode", ok: false, detail: plan.detail }
+    }
+    if plan.action == "already" {
+        return AgentConnectResult { agent: "opencode", ok: true, detail: plan.detail }
+    }
+    let rel = plan.rel
+    let spec = mcp_launch_spec(cli_bin, root)
+    let entry_json = agent_opencode_entry_json(spec.command, spec.args)
+    let owned: Vec<str> = ["type", "command", "disabled"]
+    let result = AgentConnectResult {
+        agent: "opencode",
+        ok: false,
+        detail: "could not update $rel",
+    }
+    let done = false
+    let attempts: u64 = 0
+    while attempts < 8 && !done {
+        attempts += 1
+        let raw_opt = setup_read_optional_text(ws, rel)?
+        if raw_opt is .Some(raw) {
+            let norm_opt = setup_normalize_json(raw)
+            if norm_opt is .None {
+                result = AgentConnectResult {
+                    agent: "opencode",
+                    ok: false,
+                    detail: "left existing $rel unchanged: it is not valid JSON",
+                }
+                done = true
+            } else {
+                let norm = norm_opt ?? "{}"
+                let doc = std.json.Doc.parse(norm) ?? std.json.Doc.new()
+                let rn = doc.root()
+                if !rn.is_object() || json_dup_keys_any(rn) {
+                    result = AgentConnectResult {
+                        agent: "opencode",
+                        ok: false,
+                        detail: "left existing $rel unchanged: it is not a JSON object with unique keys",
+                    }
+                    done = true
+                } else {
+                    let malformed = false
+                    if rn.get("mcp") is .Some(mcp) {
+                        if !mcp.is_object() {
+                            malformed = true
+                        } else if mcp.get("servers") is .Some(servers) && !servers.is_object() {
+                            malformed = true
+                        }
+                    }
+                    if malformed {
+                        result = AgentConnectResult {
+                            agent: "opencode",
+                            ok: false,
+                            detail: "left existing $rel unchanged: malformed mcp.servers",
+                        }
+                        done = true
+                    } else {
+                        let kind = agent_opencode_entry_kind(doc, root)
+                        if kind == "safe" {
+                            result = AgentConnectResult {
+                                agent: "opencode",
+                                ok: true,
+                                detail: "already connected in $rel",
+                            }
+                            done = true
+                        } else if kind == "incompatible" {
+                            result = AgentConnectResult {
+                                agent: "opencode",
+                                ok: false,
+                                detail: "left existing $rel unchanged: existing cutfac entry is incompatible with a local stdio Cutfac server",
+                            }
+                            done = true
+                        } else {
+                            let merged = agent_merge_config_path_json(
+                                raw,
+                                "mcp",
+                                "servers",
+                                "cutfac",
+                                entry_json,
+                                "",
+                                true,
+                                owned,
+                            )
+                            let merged_opt: Option<str> = merged
+                            if merged_opt is .None {
+                                result = AgentConnectResult {
+                                    agent: "opencode",
+                                    ok: false,
+                                    detail: "left existing $rel unchanged: it is not a JSON object Cutfac can safely update",
+                                }
+                                done = true
+                            } else {
+                                let merged_json = merged_opt ?? "{}"
+                                if !agent_opencode_text_safe("$merged_json\n", root) {
+                                    result = AgentConnectResult {
+                                        agent: "opencode",
+                                        ok: false,
+                                        detail: "left existing $rel unchanged: merged config could not be verified",
+                                    }
+                                    done = true
+                                } else {
+                                    let latest = setup_read_optional_text(ws, rel)?
+                                    if latest is .Some(now) && now == raw {
+                                        ws.write_text(rel, "$merged_json\n")?
+                                        let written = setup_read_optional_text(ws, rel)?
+                                        let verified = false
+                                        if written is .Some(text) {
+                                            verified = text == "$merged_json\n" &&
+                                                agent_opencode_text_safe(text, root)
+                                        }
+                                        if verified {
+                                            result = AgentConnectResult {
+                                                agent: "opencode",
+                                                ok: true,
+                                                detail: "wrote $rel",
+                                            }
+                                        } else {
+                                            result = AgentConnectResult {
+                                                agent: "opencode",
+                                                ok: false,
+                                                detail: "wrote $rel but could not verify it",
+                                            }
+                                        }
+                                        done = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let fresh = agent_fresh_nested_json("mcp", "servers", "cutfac", entry_json)
+            if setup_write_exclusive(ws, rel, "$fresh\n")? {
+                let written = setup_read_optional_text(ws, rel)?
+                let verified = false
+                if written is .Some(text) {
+                    verified = text == "$fresh\n" && agent_opencode_text_safe(text, root)
+                }
+                if verified {
+                    result = AgentConnectResult {
+                        agent: "opencode",
+                        ok: true,
+                        detail: "wrote $rel",
+                    }
+                } else {
+                    result = AgentConnectResult {
+                        agent: "opencode",
+                        ok: false,
+                        detail: "wrote $rel but could not verify it",
+                    }
+                }
+                done = true
+            }
+        }
+    }
+    if !done {
+        AgentConnectResult {
+            agent: "opencode",
+            ok: false,
+            detail: "left existing $rel unchanged: it changed while connecting",
+        }
+    } else {
+        result
+    }
+}
+
+priv fn agent_connect_antigravity_unlocked(
+    ws: Workspace,
+    cli_bin: str,
+    root: str,
+) -> AgentConnectResult needs { std.sys.Fs } fails { WorkspaceError } {
+    let rel = ".agents/mcp_config.json"
+    let guard = acp_registration_problem(ws, .Antigravity)?
+    if guard is .Some(problem) {
+        return AgentConnectResult { agent: "antigravity", ok: false, detail: problem }
+    }
+    let spec = mcp_launch_spec(cli_bin, root)
+    let ag_args: Vec<str> = []
+    let i: u64 = 0
+    while i < spec.args.len() {
+        ag_args.push(spec.args[i].clone())
+        i += 1
+    }
+    ag_args.push("--no-feedback")
+    let entry_json = agent_launch_entry_json(spec.command, ag_args)
+    let owned: Vec<str> = ["command", "args", "disabled"]
+    let base = codex_server_name(ws.config.name, root)
+    let result = AgentConnectResult {
+        agent: "antigravity",
+        ok: false,
+        detail: "could not update .agents/mcp_config.json",
+    }
+    let done = false
+    let attempts: u64 = 0
+    while attempts < 8 && !done {
+        attempts += 1
+        let raw_opt = setup_read_optional_text(ws, rel)?
+        if raw_opt is .Some(raw) {
+            let norm_opt = setup_normalize_json(raw)
+            if norm_opt is .None {
+                result = AgentConnectResult {
+                    agent: "antigravity",
+                    ok: false,
+                    detail: "left existing .agents/mcp_config.json unchanged: it is not valid JSON",
+                }
+                done = true
+            } else {
+                let norm = norm_opt ?? "{}"
+                let doc = std.json.Doc.parse(norm) ?? std.json.Doc.new()
+                let rn = doc.root()
+                if !rn.is_object() || json_dup_keys_any(rn) {
+                    result = AgentConnectResult {
+                        agent: "antigravity",
+                        ok: false,
+                        detail: "left existing .agents/mcp_config.json unchanged: it is not a JSON object with unique keys",
+                    }
+                    done = true
+                } else if agent_antigravity_safe_owned_doc(doc, root) {
+                    result = AgentConnectResult {
+                        agent: "antigravity",
+                        ok: true,
+                        detail: "already connected in .agents/mcp_config.json",
+                    }
+                    done = true
+                } else {
+                    let srv_name = agent_antigravity_choose_name(doc, base)
+                    let merged = agent_merge_config_path_json(
+                        raw,
+                        "mcpServers",
+                        "",
+                        srv_name,
+                        entry_json,
+                        "",
+                        true,
+                        owned,
+                    )
+                    let merged_opt: Option<str> = merged
+                    if merged_opt is .None {
+                        result = AgentConnectResult {
+                            agent: "antigravity",
+                            ok: false,
+                            detail: "left existing .agents/mcp_config.json unchanged: it is not a JSON object Cutfac can safely update",
+                        }
+                        done = true
+                    } else {
+                        let merged_json = merged_opt ?? "{}"
+                        if !agent_antigravity_text_safe("$merged_json\n", srv_name, root) {
+                            result = AgentConnectResult {
+                                agent: "antigravity",
+                                ok: false,
+                                detail: "left existing .agents/mcp_config.json unchanged: merged config could not be verified",
+                            }
+                            done = true
+                        } else {
+                            let latest = setup_read_optional_text(ws, rel)?
+                            if latest is .Some(now) && now == raw {
+                                ws.write_text(rel, "$merged_json\n")?
+                                let written = setup_read_optional_text(ws, rel)?
+                                let verified = false
+                                if written is .Some(text) {
+                                    verified = text == "$merged_json\n" &&
+                                        agent_antigravity_text_safe(text, srv_name, root)
+                                }
+                                if verified {
+                                    result = AgentConnectResult {
+                                        agent: "antigravity",
+                                        ok: true,
+                                        detail: "wrote .agents/mcp_config.json",
+                                    }
+                                } else {
+                                    result = AgentConnectResult {
+                                        agent: "antigravity",
+                                        ok: false,
+                                        detail: "wrote .agents/mcp_config.json but could not verify it",
+                                    }
+                                }
+                                done = true
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let fresh = agent_fresh_nested_json("mcpServers", "", base, entry_json)
+            let parent_ok = try {
+                ws.mkdir(".agents")?
+                true
+            } catch {
+                WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+            }
+            if parent_ok && setup_write_exclusive(ws, rel, "$fresh\n")? {
+                let written = setup_read_optional_text(ws, rel)?
+                let verified = false
+                if written is .Some(text) {
+                    verified = text == "$fresh\n" && agent_antigravity_text_safe(text, base, root)
+                }
+                if verified {
+                    result = AgentConnectResult {
+                        agent: "antigravity",
+                        ok: true,
+                        detail: "wrote .agents/mcp_config.json",
+                    }
+                } else {
+                    result = AgentConnectResult {
+                        agent: "antigravity",
+                        ok: false,
+                        detail: "wrote .agents/mcp_config.json but could not verify it",
+                    }
+                }
+                done = true
+            }
+        }
+    }
+    if !done {
+        AgentConnectResult {
+            agent: "antigravity",
+            ok: false,
+            detail: "left existing .agents/mcp_config.json unchanged: it changed while connecting",
+        }
+    } else {
+        result
+    }
+}
+
+priv fn agent_codex_result(ws: Workspace, cli_bin: str, root: str) -> AgentConnectResult {
+    let srv = codex_server_name(ws.config.name, root)
+    let cmd = if cli_bin.trim().is_empty() { "cutfac" } else { cli_bin.clone() }
+    let instruction = "codex mcp add ${agent_shell_arg(srv)} -- ${agent_shell_arg(cmd)} mcp --workspace ${agent_shell_arg(root)}"
+    AgentConnectResult {
+        agent: "codex",
+        ok: false,
+        detail: "Not registered automatically. Run: $instruction",
+    }
+}
+
+pub fn connect_workspace_agents(
+    ws: Workspace,
+    cli_bin: str,
+) -> Vec<AgentConnectResult> needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let root = setup_canonical_root(ws)?
+    let r_claude = agent_connect_claude_unlocked(ws, cli_bin, root)?
+    let r_opencode = agent_connect_opencode_unlocked(ws, cli_bin, root)?
+    let r_antigravity = agent_connect_antigravity_unlocked(ws, cli_bin, root)?
+    let r_codex = agent_codex_result(ws, cli_bin, root)
+    let results: Vec<AgentConnectResult> = [r_claude, r_opencode, r_antigravity, r_codex]
     results
+}
+
+pub fn connect_workspace_agent(
+    ws: Workspace,
+    cli_bin: str,
+    agent: AgentName,
+) -> AgentConnectResult needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let root = setup_canonical_root(ws)?
+    match agent {
+        .Claude => agent_connect_claude_unlocked(ws, cli_bin, root)?
+        .Codex => agent_codex_result(ws, cli_bin, root)
+        .OpenCode => agent_connect_opencode_unlocked(ws, cli_bin, root)?
+        .Antigravity => agent_connect_antigravity_unlocked(ws, cli_bin, root)?
+    }
 }
 
 pub fn build_agent_args(agent: AgentName, prompt: str, model: str, effort: str) -> Vec<str> {
@@ -260,4 +1664,239 @@ pub fn build_agent_args(agent: AgentName, prompt: str, model: str, effort: str) 
         }
     }
     args
+}
+
+priv fn agent_test_ws(root: str, name: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = init_workspace(root, name, "claude")?
+    open_workspace(root)?
+}
+
+test "connect_workspace_agents preserves external registrations and writes scoped safe entries" {
+    provide { std.sys.MemFs } {
+        let ws = agent_test_ws("/studio", "My Studio")?
+        ws.mkdir(".agents")?
+        ws.write_text(
+            ".mcp.json",
+            "{\"keep\":true,\"mcpServers\":{\"other\":{\"command\":\"x\"},\"content-factory\":{\"command\":\"old\"},\"cutfac\":{\"command\":\"cutfac\",\"args\":[\"mcp\",\"--workspace\",\"/elsewhere\"],\"env\":{\"KEEP\":\"c\"}}}}",
+        )?
+        ws.write_text(
+            "opencode.json",
+            "{\"theme\":\"dark\",\"mcp\":{\"servers\":{\"notes\":{\"type\":\"local\",\"command\":[\"notes\",\"serve\"]},\"cutfac\":{\"type\":\"local\",\"command\":[\"cutfac\",\"mcp\",\"--workspace\",\"/elsewhere\"],\"extra\":{\"KEEP\":\"1\"}}}}}",
+        )?
+        ws.write_text(
+            ".agents/mcp_config.json",
+            "{\"metadata\":\"keep\",\"mcpServers\":{\"notes\":{\"command\":\"notes\",\"args\":[\"serve\"],\"env\":{\"COLOR\":\"blue\"}}}}",
+        )?
+
+        let res = connect_workspace_agents(ws, "cutfac")?
+        assert res.len() == 4
+        assert res[0].ok && res[1].ok && res[2].ok
+        assert !res[3].ok
+        assert res[3].agent == "codex"
+        assert res[3].detail.contains("cutfac-my-studio")
+        assert res[3].detail.contains("codex mcp add")
+
+        let claude = std.json.Cursor.new(ws.read_text(".mcp.json")?)
+        assert claude.opt_bool("keep")? == .Some(true)
+        let cservers = claude.field("mcpServers")?
+        assert cservers.field("other")?.field("command")?.as_str()? == "x"
+        assert cservers.get_field("content-factory")?.is_none()
+        let c_ours = cservers.field("cutfac")?
+        assert c_ours.field("command")?.as_str()? == "cutfac"
+        assert c_ours.field("args")?.index(0)?.as_str()? == "mcp"
+        assert c_ours.field("args")?.index(1)?.as_str()? == "--workspace"
+        assert c_ours.field("args")?.index(2)?.as_str()? == "/studio"
+        assert c_ours.field("env")?.field("KEEP")?.as_str()? == "c"
+
+        let opencode = std.json.Cursor.new(ws.read_text("opencode.json")?)
+        assert opencode.field("theme")?.as_str()? == "dark"
+        let oservers = opencode.field("mcp")?.field("servers")?
+        assert oservers.field("notes")?.field("command")?.index(1)?.as_str()? == "serve"
+        let o_ours = oservers.field("cutfac")?
+        assert o_ours.field("type")?.as_str()? == "local"
+        assert o_ours.field("command")?.index(0)?.as_str()? == "cutfac"
+        assert o_ours.field("command")?.index(2)?.as_str()? == "--workspace"
+        assert o_ours.field("command")?.index(3)?.as_str()? == "/studio"
+        assert o_ours.field("extra")?.field("KEEP")?.as_str()? == "1"
+
+        let agy = std.json.Cursor.new(ws.read_text(".agents/mcp_config.json")?)
+        assert agy.field("metadata")?.as_str()? == "keep"
+        let aservers = agy.field("mcpServers")?
+        assert aservers.field("notes")?.field("command")?.as_str()? == "notes"
+        assert aservers.field("notes")?.field("env")?.field("COLOR")?.as_str()? == "blue"
+        let a_ours = aservers.field("cutfac-my-studio")?
+        assert a_ours.field("command")?.as_str()? == "cutfac"
+        assert a_ours.field("args")?.index(0)?.as_str()? == "mcp"
+        assert a_ours.field("args")?.index(1)?.as_str()? == "--workspace"
+        assert a_ours.field("args")?.index(2)?.as_str()? == "/studio"
+        assert a_ours.field("args")?.index(3)?.as_str()? == "--no-feedback"
+    }
+}
+
+test "connect_workspace_agents skips occupied Antigravity names instead of clobbering them" {
+    provide { std.sys.MemFs } {
+        let ws = agent_test_ws("/studio", "My Studio")?
+        ws.mkdir(".agents")?
+        ws.write_text(
+            ".agents/mcp_config.json",
+            "{\"mcpServers\":{\"cutfac-my-studio\":{\"command\":\"notes\",\"args\":[\"serve\"]},\"cutfac-my-studio-2\":{\"command\":\"other\",\"args\":[\"run\"]}}}",
+        )?
+        let res = connect_workspace_agents(ws, "cutfac")?
+        assert res[2].ok
+        let agy = std.json.Cursor.new(ws.read_text(".agents/mcp_config.json")?)
+        let servers = agy.field("mcpServers")?
+        assert servers.field("cutfac-my-studio")?.field("command")?.as_str()? == "notes"
+        assert servers.field("cutfac-my-studio-2")?.field("command")?.as_str()? == "other"
+        let ours = servers.field("cutfac-my-studio-3")?
+        assert ours.field("command")?.as_str()? == "cutfac"
+        assert ours.field("args")?.index(3)?.as_str()? == "--no-feedback"
+    }
+}
+
+test "connect_workspace_agents leaves malformed or unsafe configs byte-for-byte unchanged" {
+    provide { std.sys.MemFs } {
+        let ws = agent_test_ws("/studio", "My Studio")?
+        ws.mkdir(".agents")?
+        let broken_mcp = "{\"mcpServers\":{\"notes\":{\"command\":\"notes\"}"
+        let broken_open = "{\"mcp\":[1,2]}"
+        let broken_agy = "{\"mcpServers\":{\"notes\":{\"command\":\"notes\"}"
+        ws.write_text(".mcp.json", broken_mcp)?
+        ws.write_text("opencode.json", broken_open)?
+        ws.write_text(".agents/mcp_config.json", broken_agy)?
+
+        let res = connect_workspace_agents(ws, "cutfac")?
+        assert !res[0].ok && !res[1].ok && !res[2].ok
+        assert res[3].agent == "codex"
+        assert ws.read_text(".mcp.json")? == broken_mcp
+        assert ws.read_text("opencode.json")? == broken_open
+        assert ws.read_text(".agents/mcp_config.json")? == broken_agy
+
+        let foreign = "[]"
+        ws.write_text(".mcp.json", foreign)?
+        let res2 = connect_workspace_agents(ws, "cutfac")?
+        assert !res2[0].ok
+        assert ws.read_text(".mcp.json")? == foreign
+
+        let bad_map = "{\"mcpServers\":[]}"
+        ws.write_text(".mcp.json", bad_map)?
+        let res3 = connect_workspace_agents(ws, "cutfac")?
+        assert !res3[0].ok
+        assert ws.read_text(".mcp.json")? == bad_map
+
+        let unsafe_agy = "{\"mcpServers\":{\"cutfac-old\":{\"command\":\"cutfac\",\"args\":[\"mcp\",\"--workspace\",\"/elsewhere\"]}}}"
+        ws.write_text(".agents/mcp_config.json", unsafe_agy)?
+        let res4 = connect_workspace_agents(ws, "cutfac")?
+        assert !res4[2].ok
+        assert ws.read_text(".agents/mcp_config.json")? == unsafe_agy
+    }
+}
+
+test "connect_workspace_agents leaves safe existing entries untouched byte-for-byte with extra fields" {
+    provide { std.sys.MemFs } {
+        let ws = agent_test_ws("/studio", "My Studio")?
+        ws.mkdir(".agents")?
+        ws.mkdir(".opencode")?
+        let claude_raw = "{\n  \"mcpServers\" : {\n    \"cutfac\" : {\"args\":[\"mcp\",\"--workspace\",\"/studio\"],\"command\":\"cutfac\",\"env\":{\"KEEP\":\"1\"}}\n  }\n}\n"
+        let opencode_raw = "{\n  // safe existing v2 entry\n  \"mcp\": {\"servers\": {\"cutfac\": {\"type\":\"local\",\"command\":[\"cutfac\",\"mcp\",\"--workspace\",\"/studio\"],\"extra\":{\"KEEP\":\"2\"}},},},\n}\n"
+        let agy_raw = "{\n  \"mcpServers\": {\n    \"cutfac-my-studio\": {\"command\":\"cutfac\",\"args\":[\"mcp\",\"--workspace\",\"/studio\",\"--no-feedback\"],\"env\":{\"COLOR\":\"blue\"}}\n  }\n}\n"
+        ws.write_text(".mcp.json", claude_raw)?
+        ws.write_text(".opencode/opencode.jsonc", opencode_raw)?
+        ws.write_text(".agents/mcp_config.json", agy_raw)?
+
+        let res = connect_workspace_agents(ws, "cutfac")?
+        assert res[0].ok && res[1].ok && res[2].ok
+        assert ws.read_text(".mcp.json")? == claude_raw
+        assert ws.read_text(".opencode/opencode.jsonc")? == opencode_raw
+        assert ws.read_text(".agents/mcp_config.json")? == agy_raw
+        assert !ws.exists("opencode.json")?
+    }
+}
+
+test "connect_workspace_agent updates only one agent and quotes Codex instructions safely" {
+    provide { std.sys.MemFs } {
+        let ws = agent_test_ws("/studio space", "My Studio")?
+        let claude = connect_workspace_agent(ws, "cutfac", .Claude)?
+        assert claude.agent == "claude" && claude.ok
+        assert ws.exists(".mcp.json")?
+        assert !ws.exists("opencode.json")?
+        assert !ws.exists(".agents/mcp_config.json")?
+
+        let codex = connect_workspace_agent(ws, "/bin/cutfac", .Codex)?
+        assert codex.agent == "codex" && !codex.ok
+        assert codex.detail.contains("'/studio space'")
+        assert codex.detail.contains("codex mcp add")
+
+        let opencode = connect_workspace_agent(ws, "cutfac", .OpenCode)?
+        assert opencode.ok
+        let oc = std.json.Cursor.new(ws.read_text("opencode.json")?)
+        assert oc.field("mcp")?.field("servers")?.field("cutfac")?.field("type")?.as_str()? == "local"
+        assert !ws.exists(".agents/mcp_config.json")?
+
+        let agy = connect_workspace_agent(ws, "cutfac", .Antigravity)?
+        assert agy.ok
+        assert ws.exists(".agents/mcp_config.json")?
+    }
+}
+
+
+test "connect_workspace_agents refuses incompatible names and remote transports unchanged" {
+    provide { std.sys.MemFs } {
+        let ws = agent_test_ws("/studio", "My Studio")?
+        let foreign = "{\"mcpServers\":{\"cutfac\":{\"command\":\"notes\",\"args\":[\"serve\"]}}}"
+        ws.write_text(".mcp.json", foreign)?
+        let r1 = connect_workspace_agents(ws, "cutfac")?
+        assert !r1[0].ok
+        assert ws.read_text(".mcp.json")? == foreign
+
+        let http = "{\"mcpServers\":{\"cutfac\":{\"type\":\"http\",\"url\":\"https://example.test\"}}}"
+        ws.write_text(".mcp.json", http)?
+        let r2 = connect_workspace_agents(ws, "cutfac")?
+        assert !r2[0].ok
+        assert ws.read_text(".mcp.json")? == http
+
+        let foreign_open = "{\"mcp\":{\"servers\":{\"cutfac\":{\"type\":\"local\",\"command\":[\"notes\",\"serve\"]}}}}"
+        ws.write_text("opencode.json", foreign_open)?
+        let r3 = connect_workspace_agents(ws, "cutfac")?
+        assert !r3[1].ok
+        assert ws.read_text("opencode.json")? == foreign_open
+
+        let remote_open = "{\"mcp\":{\"servers\":{\"cutfac\":{\"type\":\"remote\",\"url\":\"https://example.test\"}}}}"
+        ws.write_text("opencode.json", remote_open)?
+        let r4 = connect_workspace_agents(ws, "cutfac")?
+        assert !r4[1].ok
+        assert ws.read_text("opencode.json")? == remote_open
+    }
+}
+
+test "connect_workspace_agents verifies all OpenCode config files and rejects malformed JSONC" {
+    provide { std.sys.MemFs } {
+        let ws = agent_test_ws("/studio", "My Studio")?
+        ws.mkdir(".opencode")?
+        let external = "{\"mcp\":{\"servers\":{\"notes\":{\"type\":\"local\",\"command\":[\"notes\",\"serve\"]}}}}"
+        ws.write_text("opencode.json", external)?
+        let unclosed = "{\"mcp\":{}} /* unclosed comment"
+        ws.write_text(".opencode/opencode.jsonc", unclosed)?
+        let r1 = connect_workspace_agents(ws, "cutfac")?
+        assert !r1[1].ok
+        assert ws.read_text("opencode.json")? == external
+        assert ws.read_text(".opencode/opencode.jsonc")? == unclosed
+
+        let malformed_braces = "{\"mcp\":{"
+        ws.write_text(".opencode/opencode.jsonc", malformed_braces)?
+        let r2 = connect_workspace_agents(ws, "cutfac")?
+        assert !r2[1].ok
+        assert ws.read_text(".opencode/opencode.jsonc")? == malformed_braces
+
+        let cr_safe = "// note\r{\"mcp\":{\"servers\":{\"cutfac\":{\"type\":\"local\",\"command\":[\"cutfac\",\"mcp\",\"--workspace\",\"/studio\"]}}}}"
+        ws.write_text(".opencode/opencode.jsonc", cr_safe)?
+        let r3 = connect_workspace_agents(ws, "cutfac")?
+        assert r3[1].ok
+        assert ws.read_text(".opencode/opencode.jsonc")? == cr_safe
+        assert ws.read_text("opencode.json")? == external
+
+        ws.write_text("opencode.json", "{\"mcp\":{\"servers\":[]}}")?
+        let r4 = connect_workspace_agents(ws, "cutfac")?
+        assert !r4[1].ok
+        assert ws.read_text("opencode.json")? == "{\"mcp\":{\"servers\":[]}}"
+    }
 }

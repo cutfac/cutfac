@@ -1,0 +1,587 @@
+namespace cutfac.core
+
+pub const LEARN_ABOUT_HEADER: str = "# About\n\nWhat this workspace makes videos about. Agents read this file before they work; anyone can edit it.\n"
+pub const LEARN_UNREAD: str = "> Not read yet"
+pub const LEARN_LEARNED_FILE: str = "learned.yaml"
+
+/// learned/<id>/learned.yaml as the learn lane reads and writes it.
+@derive(Eq, Show, std.Json)
+pub struct LearnDoc {
+    pub id: str = ""
+    pub kind: str = "reference"
+    pub title: str = ""
+    pub description: str = ""
+    pub source_url: str = ""
+    pub source_path: str = ""
+    pub site: str = ""
+    pub icon: str = ""
+    pub images: Vec<str> = []
+    pub video: str = ""
+    pub links: Vec<str> = []
+    pub probe: Option<LearnProbe> = .None
+    pub added_at: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LearnOutcome {
+    pub learned: LearnedSummary
+    pub warnings: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LearnAboutSection {
+    pub id: Option<str> = .None
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub unread: bool = false
+}
+
+pub fn learn_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+            out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+fn learn_yaml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+/// Symlink-aware absolute path under the workspace root (workspace checked_path guard).
+pub fn learn_abs(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.checked_path(rel)?
+}
+
+pub fn learn_ws_exists(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.exists(rel)?
+}
+
+pub fn learn_ws_mkdir(ws: Workspace, rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.mkdir(rel)?
+}
+
+pub fn learn_ws_write_text(ws: Workspace, rel: str, text: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.write_text(rel, text)?
+}
+
+pub fn learn_ws_write_bytes(ws: Workspace, rel: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.write_bytes(rel, bytes)?
+}
+
+pub fn learn_ws_read_text(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.read_text(rel)?
+}
+
+pub fn learn_ws_read_text_opt(ws: Workspace, rel: str) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    if !learn_ws_exists(ws, rel)? {
+        return .None
+    }
+    .Some(learn_ws_read_text(ws, rel)?)
+}
+
+pub fn learn_ws_read_bytes(ws: Workspace, rel: str) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.read_bytes(rel)?
+}
+
+/// Whether a guarded workspace path is a regular, non-empty file.
+pub fn learn_ws_nonempty_file(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let abs = learn_abs(ws, rel)?
+    try {
+        let st = std.sys.Fs.lstat(abs)?
+        st.kind == .File && st.len > 0
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Remove a workspace directory tree; missing paths are fine.
+pub fn learn_remove_dir_quiet(ws: Workspace, rel: str) -> () needs { std.sys.Fs } {
+    let abs = learn_abs(ws, rel) ?? ""
+    if abs.is_empty() { return }
+    let _ = std.sys.Fs.remove_tree(abs) ?? ()
+}
+
+/// Remove one workspace file quietly; missing or unsafe paths are ignored.
+pub fn learn_ws_remove_file_quiet(ws: Workspace, rel: str) -> () needs { std.sys.Fs } {
+    let _ = ws.remove_file(rel) ?? ()
+}
+
+pub fn learn_is_simple_id(id: str) -> bool {
+    id != "" && id != "." && id != ".." && !id.contains("/") && !id.contains("\\")
+}
+
+/// about.md headings and markers, read the way the workspace writes them.
+pub fn learn_about_sections(about: str) -> Vec<LearnAboutSection> {
+    let lines = learn_split_lines(about)
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let is_section = (line.starts_with("# ") || line.starts_with("## "))
+        if is_section {
+            starts.push(i)
+        }
+        i += 1
+    }
+    let out: Vec<LearnAboutSection> = []
+    let s: u64 = 0
+    while s < starts.len() {
+        let start = starts[s]
+        let end = if s + 1 < starts.len() { starts[s + 1] } else { lines.len() }
+        let found_id: Option<str> = .None
+        let unread = false
+        let j = start + 1
+        while j < end {
+            let line = lines[j]
+            let trimmed = line.trim()
+            if trimmed.starts_with("<!-- learned:") && trimmed.ends_with(" -->") {
+                let inner = trimmed[13..(trimmed.len() - 4)].trim().clone()
+                if !inner.is_empty() && found_id.is_none() {
+                    found_id = .Some(inner)
+                }
+            }
+            if line.starts_with(LEARN_UNREAD) {
+                unread = true
+            }
+            j += 1
+        }
+        out.push(LearnAboutSection { id: found_id, start, end, unread })
+        s += 1
+    }
+    out
+}
+
+pub fn learn_about_unread(about: str, id: str) -> bool {
+    let sections = learn_about_sections(about)
+    let i: u64 = 0
+    while i < sections.len() {
+        if sections[i].id is .Some(found) {
+            if found == id { return sections[i].unread }
+        }
+        i += 1
+    }
+    false
+}
+
+fn learn_escape_heading_lines(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let lines = learn_split_lines(text)
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 {
+            out.push_byte(10)
+        }
+        let line = lines[i]
+        if line.starts_with("#") {
+            out.push_byte(92)
+        }
+        out.push_str(line)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The about.md section a new learned entry starts with, for an agent to rewrite.
+pub fn learn_about_section(id: str, dir_rel: str, doc: LearnDoc) -> str {
+    let where_line = ""
+    if !doc.source_url.is_empty() {
+        where_line = "- Link: ${doc.source_url}"
+    } else if !doc.source_path.is_empty() {
+        let label = if doc.kind == "folder" { "Folder" } else { "File" }
+        where_line = "- $label: ${doc.source_path}"
+    } else {
+        where_line = "- Uploaded file"
+    }
+    let text_raw = doc.description.trim().clone()
+    let text = learn_escape_heading_lines(learn_clip(text_raw, 1200))
+    let out = std.bytes.Bytes.with_capacity(text.len() + 320)
+    out.push_str("## ")
+    out.push_str(doc.title)
+    out.push_byte(10)
+    out.push_str("<!-- learned:$id -->")
+    out.push_byte(10)
+    out.push_str("> Not read yet: an agent should read the source, rewrite this section with what matters for the videos, and delete this line.")
+    out.push_str("\n\n")
+    out.push_str(where_line)
+    if !doc.site.is_empty() {
+        out.push_str("\n- By: ${doc.site}")
+    }
+    if !doc.links.is_empty() {
+        out.push_str("\n- Also: ")
+        out.push_str(std.text.join(doc.links, ", "))
+    }
+    out.push_str("\n- Saved: $dir_rel/")
+    if !text.is_empty() {
+        out.push_str("\n\n")
+        out.push_str(text)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn learn_add_about_section(
+    ws: Workspace,
+    id: str,
+    dir_rel: str,
+    doc: LearnDoc,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let existing = learn_ws_read_text_opt(ws, ABOUT_FILE)?
+    let about = match existing {
+        .Some(text) => text
+        .None => LEARN_ABOUT_HEADER.clone()
+    }
+    let section = learn_about_section(id, dir_rel, doc)
+    let trimmed = about.trim_end().clone()
+    learn_ws_write_text(ws, ABOUT_FILE, "$trimmed\n\n$section\n")?
+}
+
+pub fn learn_remove_about_section(ws: Workspace, id: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let existing = learn_ws_read_text_opt(ws, ABOUT_FILE)?
+    let .Some(about) = existing else { return }
+    let sections = learn_about_sections(about.clone())
+    let target: Option<LearnAboutSection> = .None
+    let i: u64 = 0
+    while i < sections.len() {
+        if sections[i].id is .Some(found) && found == id {
+            target = .Some(sections[i].clone())
+            break
+        }
+        i += 1
+    }
+    let .Some(section) = target else { return }
+    let lines = learn_split_lines(about)
+    let kept: Vec<str> = []
+    let j: u64 = 0
+    while j < lines.len() {
+        if j < section.start || j >= section.end {
+            kept.push(lines[j].clone())
+        }
+        j += 1
+    }
+    let joined = std.text.join(kept, "\n")
+    let trimmed = joined.trim_end().clone()
+    if trimmed.is_empty() {
+        learn_ws_write_text(ws, ABOUT_FILE, "\n")?
+    } else {
+        learn_ws_write_text(ws, ABOUT_FILE, "$trimmed\n")?
+    }
+}
+
+/// Read learned.yaml into the structured doc. Missing fields fall back to safe defaults.
+pub fn learn_read_doc(ws: Workspace, id: str) -> LearnDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = ws.config.paths.learned
+    let rel_dir = "$dir/$id"
+    let raw = learn_ws_read_text(ws, "$rel_dir/$LEARN_LEARNED_FILE")?
+    let parsed = try {
+        yaml.Doc.parse(raw)?
+    } catch {
+        _ => fail .InvalidConfig { message: "learned.yaml for $id is not valid YAML" }
+    }
+    let .Some(root) = parsed.doc_root(0) else {
+        fail .InvalidConfig { message: "learned.yaml for $id is empty" }
+    }
+    let images: Vec<str> = []
+    if parsed.get(root, "images") is .Some(node) {
+        let count = parsed.child_count(node)
+        let i: u64 = 0
+        while i < count {
+            if parsed.at(node, i) is .Some(item) {
+                let val = parsed.as_str(item) ?? ""
+                if !val.is_empty() {
+                    images.push(val)
+                }
+            }
+            i += 1
+        }
+    }
+    let links: Vec<str> = []
+    if parsed.get(root, "links") is .Some(node) {
+        let count = parsed.child_count(node)
+        let i: u64 = 0
+        while i < count {
+            if parsed.at(node, i) is .Some(item) {
+                let val = parsed.as_str(item) ?? ""
+                if !val.is_empty() {
+                    links.push(val)
+                }
+            }
+            i += 1
+        }
+    }
+    let probe: Option<LearnProbe> = .None
+    if parsed.get(root, "probe") is .Some(node) {
+        let p_duration = std.num.parse_f64(get_node(parsed, node, "duration", "0")) ?? 0.0
+        let p_width = std.num.parse_u64(get_node(parsed, node, "width", "0")) ?? 0
+        let p_height = std.num.parse_u64(get_node(parsed, node, "height", "0")) ?? 0
+        let p_fps = std.num.parse_f64(get_node(parsed, node, "fps", "0")) ?? 0.0
+        let p_has_audio = get_node(parsed, node, "hasAudio", "false") == "true"
+        probe = .Some(LearnProbe {
+            duration: p_duration,
+            width: p_width,
+            height: p_height,
+            fps: p_fps,
+            has_audio: p_has_audio,
+        })
+    }
+    let doc_id = get_node(parsed, root, "id", "")
+    let doc_kind = get_node(parsed, root, "kind", "")
+    let doc_title = get_node(parsed, root, "title", "")
+    LearnDoc {
+        id: if doc_id.is_empty() { id.clone() } else { doc_id },
+        kind: if doc_kind.is_empty() { "reference" } else { doc_kind },
+        title: if doc_title.is_empty() { id.clone() } else { doc_title },
+        description: get_node(parsed, root, "description", ""),
+        source_url: get_node(parsed, root, "sourceUrl", ""),
+        source_path: get_node(parsed, root, "sourcePath", ""),
+        site: get_node(parsed, root, "site", ""),
+        icon: get_node(parsed, root, "icon", ""),
+        video: get_node(parsed, root, "video", ""),
+        images,
+        links,
+        probe,
+        added_at: get_node(parsed, root, "addedAt", ""),
+    }
+}
+
+priv fn get_node(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: str) -> str {
+    let .Some(child) = doc.get(node, key) else { return fallback.clone() }
+    doc.as_str(child) ?? fallback.clone()
+}
+
+pub fn learn_write_learned(
+    ws: Workspace,
+    rel_dir: str,
+    doc: LearnDoc,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("id: ")
+    out.push_str(learn_yaml_escape(doc.id))
+    out.push_str("\nkind: ")
+    out.push_str(learn_yaml_escape(doc.kind))
+    out.push_str("\ntitle: ")
+    out.push_str(learn_yaml_escape(doc.title))
+    out.push_str("\ndescription: ")
+    out.push_str(learn_yaml_escape(doc.description))
+    if !doc.source_url.is_empty() {
+        out.push_str("\nsourceUrl: ")
+        out.push_str(learn_yaml_escape(doc.source_url))
+    }
+    if !doc.source_path.is_empty() {
+        out.push_str("\nsourcePath: ")
+        out.push_str(learn_yaml_escape(doc.source_path))
+    }
+    if !doc.site.is_empty() {
+        out.push_str("\nsite: ")
+        out.push_str(learn_yaml_escape(doc.site))
+    }
+    if !doc.icon.is_empty() {
+        out.push_str("\nicon: ")
+        out.push_str(learn_yaml_escape(doc.icon))
+    }
+    if !doc.images.is_empty() {
+        out.push_str("\nimages:")
+        let i: u64 = 0
+        while i < doc.images.len() {
+            out.push_str("\n  - ")
+            out.push_str(learn_yaml_escape(doc.images[i]))
+            i += 1
+        }
+    }
+    if !doc.video.is_empty() {
+        out.push_str("\nvideo: ")
+        out.push_str(learn_yaml_escape(doc.video))
+    }
+    if doc.probe is .Some(p) {
+        out.push_str("\nprobe:\n  duration: ")
+        out.push_str(std.text.fmt_f64_fixed(p.duration, 6))
+        out.push_str("\n  width: ")
+        out.push_str("${p.width}")
+        out.push_str("\n  height: ")
+        out.push_str("${p.height}")
+        out.push_str("\n  fps: ")
+        out.push_str(std.text.fmt_f64_fixed(p.fps, 6))
+        out.push_str("\n  hasAudio: ")
+        out.push_str(if p.has_audio { "true" } else { "false" })
+    }
+    if !doc.links.is_empty() {
+        out.push_str("\nlinks:")
+        let i: u64 = 0
+        while i < doc.links.len() {
+            out.push_str("\n  - ")
+            out.push_str(learn_yaml_escape(doc.links[i]))
+            i += 1
+        }
+    }
+    out.push_str("\naddedAt: ")
+    out.push_str(learn_yaml_escape(doc.added_at.clone()))
+    out.push_str("\ncreated: ")
+    out.push_str(learn_yaml_escape(doc.added_at))
+    out.push_str("\nunread: true\n")
+    learn_ws_write_text(ws, "$rel_dir/$LEARN_LEARNED_FILE", out.to_str() ?? "")?
+}
+
+/// Claim a new learned folder, collision-safe, through create_learned.
+pub fn learn_claim_learned(
+    ws: Workspace,
+    title: str,
+    kind: str,
+    source_url: str,
+) -> LearnedSummary needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let base = slugify(learn_short_name(title))
+    // create_learned takes its own exclusive lock and resolves collisions.
+    let created = create_learned(ws, CreateLearnedInput {
+        id: base,
+        kind: kind.clone(),
+        title: title.clone(),
+        source_url: source_url.clone(),
+    })?
+    created
+}
+
+pub fn learn_learned_rel(ws: Workspace, id: str) -> str {
+    "${ws.config.paths.learned}/$id"
+}
+
+/// Public contract: learn a local file/folder or HTTP(S) URL explicitly authorized by the user.
+pub fn learn_source(
+    ws: Workspace,
+    source: str,
+) -> LearnedSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let outcome = learn_source_full(ws, source, LearnTools {}, true)?
+    outcome.learned
+}
+
+/// Trusted embedder entry with tool overrides; external local paths require explicit trust.
+pub fn learn_source_with_tools(
+    ws: Workspace,
+    source: str,
+    tools: LearnTools,
+) -> LearnedSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let outcome = learn_source_full(ws, source, tools, true)?
+    outcome.learned
+}
+
+/// Remote-safe entry: only HTTP(S) URLs and guarded paths inside the workspace.
+pub fn learn_source_outcome(
+    ws: Workspace,
+    source: str,
+    tools: LearnTools,
+) -> LearnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    learn_source_full(ws, source, tools, false)?
+}
+
+pub fn learn_source_full(
+    ws: Workspace,
+    source: str,
+    tools: LearnTools,
+    allow_external: bool,
+) -> LearnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    learn_source_dispatch(ws, source, tools, allow_external)?
+}
+
+pub fn get_learned(ws: Workspace, id: str) -> LearnedSummary needs { std.sys.Fs } fails { WorkspaceError } {
+    if !learn_is_simple_id(id) {
+        fail .NotFound { message: "Nothing learned as $id" }
+    }
+    let dir_rel = learn_learned_rel(ws, id)
+    if !learn_ws_exists(ws, "$dir_rel/$LEARN_LEARNED_FILE")? {
+        fail .NotFound { message: "Nothing learned as $id" }
+    }
+    let doc = learn_read_doc(ws, id)?
+    let about_opt = learn_ws_read_text_opt(ws, ABOUT_FILE)?
+    let about = about_opt ?? ""
+    let abs_dir = learn_abs(ws, dir_rel)?
+    LearnedSummary {
+        id: id.clone(),
+        kind: doc.kind,
+        title: doc.title,
+        abs_dir,
+        unread: learn_about_unread(about, id),
+    }
+}
+
+pub fn forget_learned(ws: Workspace, id: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = get_learned(ws, id)?
+    learn_remove_about_section(ws, id)?
+    let dir_rel = learn_learned_rel(ws, id)
+    let abs = learn_abs(ws, dir_rel)?
+    try {
+        std.sys.Fs.remove_tree(abs)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != std.sys.IoKind.NotFound {
+                fail .Io { message: "Could not remove learned entry $id" }
+            }
+        }
+    }
+}
+
+/// Write notes.md warnings beside the learned metadata, keeping any header create_learned wrote.
+pub fn learn_write_warnings(ws: Workspace, dir_rel: str, warnings: Vec<str>) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if warnings.is_empty() { return }
+    let notes_rel = "$dir_rel/notes.md"
+    let existing = learn_ws_read_text_opt(ws, notes_rel)?
+    let base = match existing {
+        .Some(text) => text
+        .None => "# Notes\n"
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 64)
+    out.push_str(base.trim_end().clone())
+    out.push_str("\n\n## Warnings\n")
+    let i: u64 = 0
+    while i < warnings.len() {
+        out.push_str("\n- ")
+        out.push_str(warnings[i])
+        i += 1
+    }
+    out.push_byte(10)
+    learn_ws_write_text(ws, notes_rel, out.to_str() ?? "")?
+}

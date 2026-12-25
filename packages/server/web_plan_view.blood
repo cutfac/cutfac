@@ -1,0 +1,494 @@
+namespace cutfac.server
+
+// Storyboard versions and canvas.
+
+priv fn wp_node_w(n: WpNode) -> f64 {
+    if n.w > 0.0 {
+        return wp_dim(n.w, 1400.0)
+    }
+    if n.kind == "note" {
+        return 240.0
+    }
+    if n.kind == "cut" {
+        return 266.0
+    }
+    if n.kind == "reference" {
+        return 220.0
+    }
+    if n.kind == "row" {
+        let count = if n.cuts.is_empty() { 2 } else { n.cuts.len() }
+        return 32.0 + count.to_f64() * 270.0
+    }
+    220.0
+}
+
+priv fn wp_node_h(n: WpNode) -> f64 {
+    if n.h > 0.0 {
+        return wp_dim(n.h, 1200.0)
+    }
+    if n.kind == "note" || n.kind == "reference" {
+        return 176.0
+    }
+    if n.kind == "cut" {
+        return 312.0
+    }
+    if n.kind == "row" {
+        return 376.0
+    }
+    176.0
+}
+
+priv fn wp_dim(v: f64, max: f64) -> f64 {
+    if v < 40.0 {
+        40.0
+    } else if v > max {
+        max
+    } else {
+        v
+    }
+}
+
+priv fn wp_coord(v: f64) -> f64 {
+    if v < -50000.0 {
+        -50000.0
+    } else if v > 50000.0 {
+        50000.0
+    } else {
+        v
+    }
+}
+
+priv fn wp_plan_kind_label(kind: str, ko: bool) -> str {
+    match kind {
+        "board" => web_t(ko, "Storyboard", "스토리보드")
+        "outline" => web_t(ko, "Story & script", "이야기와 대본")
+        "ideas" => web_t(ko, "Ideas", "아이디어")
+        _ => web_t(ko, "Plan", "기획")
+    }
+}
+
+priv fn wp_origin_label(origin: str, ko: bool) -> str {
+    match origin {
+        "duplicate" => web_t(ko, "Duplicated row", "줄 복제")
+        "copy" => web_t(ko, "Copy", "사본")
+        "edit" => web_t(ko, "Direct edit", "직접 수정")
+        "film" => web_t(ko, "Row from the video", "영상에서 만든 줄")
+        _ => ""
+    }
+}
+
+priv fn wp_node_kind_label(kind: str, ko: bool) -> str {
+    match kind {
+        "note" => web_t(ko, "Note", "메모")
+        "row" => web_t(ko, "Storyboard row", "스토리보드 줄")
+        "cut" => web_t(ko, "Cut", "컷")
+        "reference" => web_t(ko, "Reference", "참고 자료")
+        _ => web_t(ko, "Canvas item", "캔버스 항목")
+    }
+}
+
+priv fn wp_first_form_html(book: WpBook, id: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    wp_open_form(mut out, "panel stack", "plan", "first", ko, id, book.revision)
+    out.push_str("<h3>")
+    out.push_str(web_h(web_t(ko, "Start a storyboard with one cut", "컷 하나로 스토리보드 시작하기")))
+    out.push_str("</h3><p class=\"muted\">")
+    out.push_str(web_h(web_t(ko, "This creates the first storyboard version for a fresh item. You can then build a film from it or ask the agent for more cuts.", "새 항목에 첫 스토리보드 버전을 만듭니다. 만든 뒤 이 스토리보드로 필름을 만들거나 에이전트에게 컷을 더 요청할 수 있어요.")))
+    out.push_str("</p><div class=\"wp-fields\">")
+    out.push_str("<div class=\"field\"><label for=\"wp-first-title\">")
+    out.push_str(web_h(web_t(ko, "Storyboard title", "스토리보드 제목")))
+    out.push_str("</label><input id=\"wp-first-title\" name=\"title\" type=\"text\" maxlength=\"200\" required></div>")
+    out.push_str("<div class=\"field\"><label for=\"wp-first-seconds\">")
+    out.push_str(web_h(web_t(ko, "Cut length (seconds)", "컷 길이(초)")))
+    out.push_str("</label><input id=\"wp-first-seconds\" name=\"seconds\" type=\"number\" inputmode=\"decimal\" min=\"0.01\" max=\"3600\" step=\"any\" value=\"2\" required></div>")
+    out.push_str("<div class=\"field\"><label for=\"wp-first-visual\">")
+    out.push_str(web_h(web_t(ko, "Visual — what we see", "비주얼 — 화면에 보이는 것")))
+    out.push_str("</label><input id=\"wp-first-visual\" name=\"visual\" type=\"text\" maxlength=\"500\" required placeholder=\"")
+    out.push_str(web_h(web_t(ko, "Close-up of the product in morning light", "아침 빛 아래 제품 클로즈업")))
+    out.push_str("\"></div>")
+    out.push_str("<div class=\"field\"><label for=\"wp-first-line\">")
+    out.push_str(web_h(web_t(ko, "Line or caption (optional)", "대사 또는 캡션(선택)")))
+    out.push_str("</label><input id=\"wp-first-line\" name=\"line\" type=\"text\" maxlength=\"1000\"></div>")
+    out.push_str("<div class=\"field\"><label for=\"wp-first-purpose\">")
+    out.push_str(web_h(web_t(ko, "Purpose (optional)", "역할(선택)")))
+    out.push_str("</label><input id=\"wp-first-purpose\" name=\"purpose\" type=\"text\" maxlength=\"500\"></div>")
+    out.push_str("<div class=\"field\"><label for=\"wp-first-why\">")
+    out.push_str(web_h(web_t(ko, "Why it works (optional)", "작동하는 이유(선택)")))
+    out.push_str("</label><input id=\"wp-first-why\" name=\"why\" type=\"text\" maxlength=\"2000\"></div>")
+    out.push_str("</div><div><button class=\"primary\" type=\"submit\">")
+    out.push_str(web_h(web_t(ko, "Create first storyboard cut", "첫 스토리보드 컷 만들기")))
+    out.push_str("</button></div></form>")
+    out.to_str() ?? ""
+}
+
+priv fn wp_plan_versions_html(book: WpBook, id: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(12288)
+    out.push_str("<section class=\"wp-sec\" aria-labelledby=\"wp-versions-h\"><div class=\"spread\"><h2 id=\"wp-versions-h\">")
+    out.push_str(web_h(web_t(ko, "Storyboard versions", "스토리보드 버전")))
+    out.push_str("</h2><span class=\"pill\">")
+    out.push_str(web_h(web_t(ko, "${book.versions.len()} versions", "버전 ${book.versions.len()}개")))
+    out.push_str("</span></div>")
+
+    if book.versions.is_empty() && book.drafts.is_empty() {
+        let chat = web_h(wp_chat_url(id, ko))
+        out.push_str("<div class=\"empty stack\"><h3>")
+        out.push_str(web_h(web_t(ko, "No plan versions yet", "아직 기획 버전이 없어요")))
+        out.push_str("</h3><p>")
+        out.push_str(web_h(web_t(ko, "Request ideas or a storyboard from the Chat tab, or start with a note on the canvas below.", "채팅 탭에서 아이디어나 스토리보드를 요청하거나, 아래 캔버스에 메모를 남겨 보세요.")))
+        out.push_str("</p><a class=\"button\" href=\"")
+        out.push_str(chat)
+        out.push_str("\">")
+        out.push_str(web_h(web_t(ko, "Open Chat", "채팅 열기")))
+        out.push_str("</a></div>")
+    }
+    if !wp_has_board_version(book) {
+        if !book.legacy_cuts.is_empty() {
+            out.push_str("<p class=\"wp-notice warn\">")
+            out.push_str(web_h(web_t(ko, "${book.legacy_cuts.len()} saved cuts are waiting without a storyboard version. Creating the first storyboard below keeps them and adds your cut.", "저장된 컷 ${book.legacy_cuts.len()}개가 스토리보드 버전 없이 남아 있습니다. 아래에서 첫 스토리보드를 만들면 그 컷들을 보존하고 새 컷을 더합니다.")))
+            out.push_str("</p>")
+        }
+        out.push_str(wp_first_form_html(book, id, ko))
+    }
+
+    let i: u64 = 0
+    while i < book.versions.len() {
+        let v = book.versions[i]
+        let kind_label = wp_plan_kind_label(v.kind, ko)
+        out.push_str("<article class=\"panel stack\">")
+        out.push_str("<div class=\"spread\"><div class=\"wp-version-head\">")
+        out.push_str("<h3>")
+        if v.title.is_empty() {
+            out.push_str(web_h(kind_label))
+        } else {
+            out.push_str(web_h(v.title))
+        }
+        out.push_str("</h3><span class=\"pill\">")
+        out.push_str(web_h(v.id))
+        out.push_str("</span><span class=\"pill\">")
+        out.push_str(web_h(kind_label))
+        out.push_str("</span>")
+        if v.active {
+            out.push_str("<span class=\"pill gold\">")
+            out.push_str(web_h(web_t(ko, "Working version", "작업 버전")))
+            out.push_str("</span>")
+        }
+        if v.manual {
+            out.push_str("<span class=\"pill\">")
+            out.push_str(web_h(web_t(ko, "Saved version", "저장한 버전")))
+            out.push_str("</span>")
+        }
+        let origin_label = wp_origin_label(v.origin, ko)
+        if !origin_label.is_empty() {
+            out.push_str("<span class=\"pill\">")
+            out.push_str(web_h(origin_label))
+            out.push_str("</span>")
+        }
+        if !v.parent.is_empty() {
+            out.push_str("<span class=\"muted\">")
+            out.push_str(web_h(web_t(ko, "From", "원본")))
+            out.push_str(" ")
+            out.push_str(web_h(v.parent))
+            out.push_str("</span>")
+        }
+        out.push_str("</div>")
+        if !v.active && v.id != book.current {
+            wp_open_form(mut out, "wp-inline", "plan", "select", ko, id, book.revision)
+            out.push_str(web_hidden("base", v.id))
+            out.push_str(web_hidden("expected", book.current))
+            out.push_str("<button class=\"button\" type=\"submit\">")
+            out.push_str(web_h(web_t(ko, "Use this version", "이 버전 사용")))
+            out.push_str("</button></form>")
+        } else {
+            out.push_str("<span class=\"pill ok\">")
+            out.push_str(web_h(web_t(ko, "Selected", "선택됨")))
+            out.push_str("</span>")
+        }
+        out.push_str("</div>")
+
+        if v.kind == "board" {
+            let shots = v.shots
+            if shots.is_empty() {
+                out.push_str("<p class=\"muted\">")
+                out.push_str(web_h(web_t(ko, "This storyboard has no cuts yet.", "이 스토리보드에는 아직 컷이 없어요.")))
+                out.push_str("</p>")
+            } else {
+                out.push_str("<ol class=\"wp-shots\">")
+                let s: u64 = 0
+                while s < shots.len() {
+                    let shot = shots[s]
+                    out.push_str("<li class=\"wp-shot\"><div class=\"wp-shot-head\"><span class=\"pill\">#")
+                    out.push_str("${s + 1}")
+                    out.push_str("</span><span class=\"muted\">")
+                    out.push_str(web_h(wp_secs(shot.seconds)))
+                    out.push_str("s</span></div>")
+                    if !shot.line.is_empty() {
+                        out.push_str("<p class=\"wp-shot-line\">")
+                        out.push_str(web_h(shot.line))
+                        out.push_str("</p>")
+                    }
+                    if !shot.visual.is_empty() && shot.visual != shot.line {
+                        out.push_str("<p class=\"wp-shot-meta\">")
+                        out.push_str(web_h(shot.visual))
+                        out.push_str("</p>")
+                    }
+                    if !shot.purpose.is_empty() {
+                        out.push_str("<p class=\"wp-shot-meta\">")
+                        out.push_str(web_h(shot.purpose))
+                        out.push_str("</p>")
+                    }
+                    let over = cutfac.core.line_overrun(shot.line, shot.seconds)
+                    if over is .Some(need) {
+                        out.push_str("<div><span class=\"pill warn\">")
+                        out.push_str(web_h(web_t(ko, "Needs about ${wp_secs(need)}s for this line", "이 대사에 약 ${wp_secs(need)}초 필요")))
+                        out.push_str("</span></div>")
+                    }
+                    out.push_str("</li>")
+                    s += 1
+                }
+                out.push_str("</ol>")
+            }
+        } else if !v.lines.is_empty() {
+            out.push_str("<ul class=\"wp-preview-list\">")
+            let l: u64 = 0
+            while l < v.lines.len() {
+                out.push_str("<li>")
+                out.push_str(web_h(v.lines[l]))
+                out.push_str("</li>")
+                l += 1
+            }
+            out.push_str("</ul>")
+        } else {
+            out.push_str("<p class=\"muted\">")
+            out.push_str(web_h(web_t(ko, "No preview text for this version.", "이 버전에는 미리 볼 내용이 없습니다.")))
+            out.push_str("</p>")
+        }
+        out.push_str("</article>")
+        i += 1
+    }
+
+    let d: u64 = 0
+    while d < book.drafts.len() {
+        let draft = book.drafts[d]
+        out.push_str("<article class=\"panel stack wp-danger\">")
+        out.push_str("<div class=\"wp-version-head\"><span class=\"pill gold\">")
+        out.push_str(web_h(web_t(ko, "Edits in progress", "수정 중인 초안")))
+        out.push_str("</span><strong>")
+        if draft.title.is_empty() {
+            out.push_str(web_h(wp_plan_kind_label(draft.kind, ko)))
+        } else {
+            out.push_str(web_h(draft.title))
+        }
+        out.push_str("</strong><span class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "Based on", "기준")))
+        out.push_str(" ")
+        out.push_str(web_h(draft.base))
+        out.push_str("</span></div><div class=\"wp-inline\">")
+        if !draft.token.is_empty() && (draft.kind == "board" || draft.kind == "outline") {
+            wp_open_form(mut out, "wp-inline", "plan", "checkpoint", ko, id, book.revision)
+            out.push_str(web_hidden("base", draft.base))
+            out.push_str(web_hidden("expected", draft.token))
+            out.push_str("<button class=\"primary\" type=\"submit\">")
+            out.push_str(web_h(web_t(ko, "Save as new version", "새 버전으로 저장")))
+            out.push_str("</button></form>")
+        }
+        wp_open_form(mut out, "wp-inline", "plan", "discard", ko, id, book.revision)
+        out.push_str(web_hidden("base", draft.base))
+        out.push_str(web_hidden("expected", draft.token))
+        out.push_str("<label class=\"check\"><input type=\"checkbox\" name=\"confirm\" value=\"discard\" required> <span>")
+        out.push_str(web_h(web_t(ko, "Confirm discard", "버리기 확인")))
+        out.push_str("</span></label><button class=\"button danger\" type=\"submit\">")
+        out.push_str(web_h(web_t(ko, "Discard draft", "초안 버리기")))
+        out.push_str("</button></form></div></article>")
+        d += 1
+    }
+    out.push_str("</section>")
+    out.to_str() ?? ""
+}
+
+priv fn wp_canvas_html(nodes: Vec<WpNode>, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192)
+    if nodes.is_empty() {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_h(web_t(ko, "No canvas notes or rows yet. Add a note below to plan on the canvas.", "아직 캔버스 메모나 줄이 없어요. 아래에서 메모를 추가해 캔버스에서 기획해 보세요.")))
+        out.push_str("</p>")
+        return out.to_str() ?? ""
+    }
+    let has = false
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_x: f64 = 0.0
+    let max_y: f64 = 0.0
+    let i: u64 = 0
+    while i < nodes.len() {
+        let n = nodes[i]
+        let nx = wp_coord(n.x)
+        let ny = wp_coord(n.y)
+        let nw = wp_node_w(n)
+        let nh = wp_node_h(n)
+        if !has {
+            has = true
+            min_x = nx
+            min_y = ny
+            max_x = nx + nw
+            max_y = ny + nh
+        } else {
+            if nx < min_x {
+                min_x = nx
+            }
+            if ny < min_y {
+                min_y = ny
+            }
+            if nx + nw > max_x {
+                max_x = nx + nw
+            }
+            if ny + nh > max_y {
+                max_y = ny + nh
+            }
+        }
+        i += 1
+    }
+    let tw = max_x - min_x
+    let th = max_y - min_y
+    if tw < 1.0 {
+        tw = 1.0
+    }
+    if th < 1.0 {
+        th = 1.0
+    }
+    let scale: f64 = 1.0
+    if tw > 1500.0 {
+        scale = 1500.0 / tw
+    }
+    if th > 960.0 {
+        let s2 = 960.0 / th
+        if s2 < scale {
+            scale = s2
+        }
+    }
+    if scale < 0.08 {
+        scale = 0.08
+    }
+    let cw = (tw * scale + 20.0).to_u64()
+    if cw < 320 {
+        cw = 320
+    }
+    let ch = (th * scale + 20.0).to_u64()
+    if ch < 200 {
+        ch = 200
+    }
+    out.push_str("<div class=\"wp-canvas-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"")
+    out.push_str(web_h(web_t(ko, "Plan canvas, scrollable", "기획 캔버스, 스크롤 가능")))
+    out.push_str("\"><div class=\"wp-canvas\" style=\"width:${cw}px;height:${ch}px\">")
+
+    let j: u64 = 0
+    while j < nodes.len() {
+        let n = nodes[j]
+        let nx = wp_coord(n.x)
+        let ny = wp_coord(n.y)
+        let nw = wp_node_w(n)
+        let nh = wp_node_h(n)
+        let left = ((nx - min_x) * scale + 10.0).to_u64()
+        let top = ((ny - min_y) * scale + 10.0).to_u64()
+        let pw = (nw * scale).to_u64()
+        if pw < 96 {
+            pw = 96
+        }
+        let ph = (nh * scale).to_u64()
+        if ph < 56 {
+            ph = 56
+        }
+        let kind_label = wp_node_kind_label(n.kind, ko)
+        out.push_str("<article class=\"wp-node\" data-kind=\"")
+        out.push_str(web_h(n.kind))
+        out.push_str("\" style=\"left:${left}px;top:${top}px;width:${pw}px;height:${ph}px\" aria-label=\"")
+        out.push_str(web_h("${kind_label} ${n.id}"))
+        out.push_str("\"><div class=\"wp-node-id\" title=\"")
+        out.push_str(web_h(n.id))
+        out.push_str("\">")
+        out.push_str(web_h(kind_label))
+        out.push_str(" · ")
+        out.push_str(web_h(n.id))
+        out.push_str("</div>")
+        if n.kind == "note" {
+            out.push_str("<p class=\"wp-node-text\">")
+            out.push_str(web_h(n.text))
+            out.push_str("</p>")
+        } else if n.kind == "row" {
+            let label = n.title.clone()
+            if label.is_empty() {
+                label = n.version.clone()
+            }
+            out.push_str("<strong title=\"")
+            out.push_str(web_h(label))
+            out.push_str("\">")
+            out.push_str(web_h(label))
+            out.push_str("</strong><div class=\"wp-rowcuts\">")
+            let c: u64 = 0
+            while c < n.cuts.len() {
+                let cut = n.cuts[c]
+                let cut_text = if cut.line.is_empty() { cut.visual } else { cut.line }
+                out.push_str("<span class=\"wp-rowcut\" title=\"")
+                out.push_str(web_h(cut_text))
+                out.push_str("\">#${c + 1} ")
+                out.push_str(web_h(cut_text))
+                out.push_str("</span>")
+                c += 1
+            }
+            out.push_str("</div>")
+        } else if n.kind == "reference" {
+            out.push_str("<p class=\"wp-node-text\">")
+            if n.text.is_empty() {
+                out.push_str(web_h(n.path))
+            } else {
+                out.push_str(web_h(n.text))
+            }
+            out.push_str("</p>")
+        } else if n.kind == "cut" && !n.cuts.is_empty() {
+            let cut = n.cuts[0]
+            let cut_text = if cut.line.is_empty() { cut.visual } else { cut.line }
+            out.push_str("<p class=\"wp-node-text\">")
+            out.push_str(web_h(cut_text))
+            out.push_str("</p>")
+        } else if !n.text.is_empty() {
+            out.push_str("<p class=\"wp-node-text\">")
+            out.push_str(web_h(n.text))
+            out.push_str("</p>")
+        }
+        out.push_str("</article>")
+        j += 1
+    }
+    out.push_str("</div></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wp_plan_tab(ws: cutfac.core.Workspace, id: str, ko: bool) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(20480)
+    out.push_str(wp_style())
+    let .Some(book) = wp_read_book(ws, id) else {
+        out.push_str("<div class=\"empty stack\"><h2>")
+        out.push_str(web_h(web_t(ko, "The plan could not be read", "기획을 읽지 못했어요")))
+        out.push_str("</h2><p>")
+        out.push_str(web_h(web_t(ko, "Nothing was overwritten. Check planning.json or try again after the plan is repaired.", "아무것도 덮어쓰지 않았어요. planning.json을 확인하거나 기획을 복구한 뒤 다시 시도하세요.")))
+        out.push_str("</p></div>")
+        return out.to_str() ?? ""
+    }
+    out.push_str(wp_plan_versions_html(book, id, ko))
+
+    out.push_str("<section class=\"wp-sec\" aria-labelledby=\"wp-canvas-h\"><div class=\"spread\"><h2 id=\"wp-canvas-h\">")
+    out.push_str(web_h(web_t(ko, "Canvas", "캔버스")))
+    out.push_str("</h2><span class=\"pill\">")
+    out.push_str(web_h(web_t(ko, "${book.nodes.len()} items", "항목 ${book.nodes.len()}개")))
+    out.push_str("</span></div>")
+    out.push_str(wp_canvas_html(book.nodes, ko))
+    wp_open_form(mut out, "panel stack", "plan", "note", ko, id, book.revision)
+    out.push_str("<div class=\"field\"><label for=\"wp-note-text\">")
+    out.push_str(web_h(web_t(ko, "Add a note to the canvas", "캔버스에 메모 추가")))
+    out.push_str("</label><textarea id=\"wp-note-text\" name=\"text\" maxlength=\"4000\" required placeholder=\"")
+    out.push_str(web_h(web_t(ko, "Write a note for the plan…", "기획에 남길 메모를 적어 주세요…")))
+    out.push_str("\"></textarea><span class=\"help\">")
+    out.push_str(web_h(web_t(ko, "Up to 4,000 characters. Notes are saved to planning.json.", "최대 4,000자. 메모는 planning.json에 저장됩니다.")))
+    out.push_str("</span></div><div><button class=\"primary\" type=\"submit\">")
+    out.push_str(web_h(web_t(ko, "Add note", "메모 추가")))
+    out.push_str("</button></div></form></section>")
+    out.to_str() ?? ""
+}

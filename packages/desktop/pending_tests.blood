@@ -1,0 +1,105 @@
+namespace cutfac.desktop
+
+test "slash feedback stays out of agent routing even when not ready to send" {
+    assert slash_feedback("  /feedback\n첫 줄\nsecond line  ") == .Some("첫 줄\nsecond line")
+    assert slash_feedback("　/feedback　의견") == .Some("의견")
+    assert slash_feedback("/feedback") == .Some("")
+    assert slash_feedback("/feedback \t\n") == .Some("")
+    for other in ["/feedbackish", "/feedback한글", "send /feedback later", "/Feedback hi"] {
+        assert slash_feedback(other).is_none()
+    }
+    let oversized = "한".repeat(FEEDBACK_MAX_CHARS + 1)
+    let .Some(message) = slash_feedback("/feedback $oversized") else { assert false; return }
+    assert pending_feedback(message, "", "ko", "slash", "").is_none()
+    assert pending_feedback("  ", "", "ko", "slash", "").is_none()
+    assert pending_feedback("report", "", "en", "other", "").is_none()
+}
+
+test "feedback confirmation seals the reviewed snapshot once and never grants slash logs" {
+    let message = "  오류\n설명  "
+    let .Some(pending) = pending_feedback(message, " a@example.invalid ", "ko", "slash", "codex")
+        else { assert false; return }
+    message.push("new text")
+    let .Some(sent) = confirm_feedback(mut pending, true) else { assert false; return }
+    assert sent.draft.message == "오류\n설명"
+    assert sent.draft.email == "a@example.invalid"
+    assert sent.draft.via == "slash" && sent.draft.locale == "ko" && sent.draft.agent == "codex"
+    assert !sent.logs
+    assert confirm_feedback(mut pending, false).is_none()
+    for via in ["board", "failure", "agent"] {
+        let .Some(cancelled) = pending_feedback("report", "", "en", via, "")
+            else { assert false; return }
+        cancel_feedback(mut cancelled)
+        assert confirm_feedback(mut cancelled, true).is_none()
+        for consent in [false, true] {
+            let .Some(fresh) = pending_feedback("report", "", "en", via, "")
+                else { assert false; return }
+            let .Some(confirmed) = confirm_feedback(mut fresh, consent) else { assert false; return }
+            assert confirmed.logs == consent
+        }
+    }
+}
+
+test "proofreading queue refuses disabled, unsupported and command input before dispatch" {
+    let p = Profile { auto_correct: false }
+    assert correction_request(p, "claude", "잘라 줘").is_none()
+    p.auto_correct = true
+    assert correction_request(p, "claude", "잘라 줘").is_some()
+    assert correction_request(p, "codex", "Keep the music").is_some()
+    assert correction_request(p, "queue", "Keep the music").is_none()
+    assert correction_request(p, "codex", " \n/feedback this is private").is_none()
+    assert correction_request(p, "codex", "   ").is_none()
+    assert correction_request(p, "codex", "😀".repeat(2049)).is_none()
+    assert track_correction(7, "/feedback note", "note").id == 0
+}
+
+test "unchanged proofreading never puts a transcript in the worker reply" {
+    let original = "첫 장면 유지"
+    let echo = safe_correction(original, "{\"text\":\"첫 장면 유지\"}")
+    assert echo.is_some()
+    assert pending_correction_reply(original, move echo).is_none()
+    assert pending_correction_reply("  첫 장면 유지\n", .Some("첫 장면 유지")).is_none()
+    assert pending_correction_reply(original, .None).is_none()
+    assert pending_correction_reply(original, .Some("첫 장면 유지.")) == .Some("첫 장면 유지.")
+}
+
+test "proofreading replaces only the last exact suffix and Undo survives duplicate replies" {
+    let raw = "어 2초만 잘라 줘"
+    let before = "$raw\n🎬 $raw"
+    let edit = track_correction(21, before, raw)
+    assert apply_correction(mut edit, 20, before, "2초만 잘라 줘.").is_none()
+    let .Some(after) = apply_correction(mut edit, 21, before, "2초만 잘라 줘.")
+        else { assert false; return }
+    assert after == "어 2초만 잘라 줘\n🎬 2초만 잘라 줘."
+    assert apply_correction(mut edit, 21, before, "2초만 잘라 줘.").is_none()
+    assert undo_correction(mut edit, after) == .Some(before.clone())
+    assert undo_correction(mut edit, after).is_none()
+    assert apply_correction(mut edit, 21, before, "2초만 잘라 줘.").is_none()
+}
+
+test "stale or tampered corrections cannot change a newer draft or resurrect an Undo" {
+    let raw = "Keep \"Intro\" left"
+    let before = "Header: $raw"
+    let good = "Keep \"Intro\" left."
+    let edit = track_correction(3, before, raw)
+    assert apply_correction(mut edit, 3, "Changed: $raw", good).is_none()
+    assert apply_correction(mut edit, 3, before, good).is_none()
+    edit = track_correction(3, before, raw)
+    edit.before = "Changed: $raw"
+    assert apply_correction(mut edit, 3, "Changed: $raw", good).is_none()
+    edit = track_correction(3, "$before more", raw)
+    assert apply_correction(mut edit, 3, "$before more", good).is_none()
+    for bad in ["Keep \"Intro\" right.", "/feedback note", raw.clone()] {
+        edit = track_correction(3, before, raw)
+        assert apply_correction(mut edit, 3, before, bad).is_none()
+        assert apply_correction(mut edit, 3, before, good).is_none()
+    }
+    for tamper in [false, true] {
+        edit = track_correction(3, before, raw)
+        let .Some(after) = apply_correction(mut edit, 3, before, good) else { assert false; return }
+        assert after == "Header: Keep \"Intro\" left."
+        if tamper { edit.after = "edited" }
+        assert undo_correction(mut edit, "edited").is_none()
+        assert undo_correction(mut edit, after).is_none()
+    }
+}

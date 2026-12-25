@@ -1,0 +1,2575 @@
+namespace acceptance
+
+// Acceptance gate for the item lifecycle over public interfaces only (CLI init, HTTP API,
+// MCP stdio). It never imports the product's own schemas or handlers: every expectation below
+// comes from the pre-port contract (680c47787e:test/apiContract.test.ts,
+// test/editVersions.test.ts, test/serverItems.test.ts, src/mcp/edits.ts,
+// web/src/api/items.ts) and asserts real files on disk.
+
+struct Gate { message: str }
+
+fn need(cond: bool, label: str) -> () fails { Gate } {
+    if !cond { fail Gate { message: label.clone() } }
+}
+
+fn eq_str(got: str, want: str, label: str) -> () fails { Gate } {
+    if got != want { fail Gate { message: "$label: got \"$got\" want \"$want\"" } }
+}
+
+fn contains_str(haystack: str, needle: str, label: str) -> () fails { Gate } {
+    if !haystack.contains(needle) {
+        fail Gate { message: "$label: missing \"$needle\" in: ${sample(haystack)}" }
+    }
+}
+
+fn eq_u64(got: u64, want: u64, label: str) -> () fails { Gate } {
+    if got != want { fail Gate { message: "$label: got $got want $want" } }
+}
+
+fn eq_bool(got: bool, want: bool, label: str) -> () fails { Gate } {
+    if got != want { fail Gate { message: "$label: got $got want $want" } }
+}
+
+fn eq_opt_str(got: Option<str>, want: str, label: str) -> () fails { Gate } {
+    match got {
+        .Some(s) => if s != want { fail Gate { message: "$label: got \"$s\" want \"$want\"" } },
+        .None => fail Gate { message: "$label: missing, want \"$want\"" },
+    }
+}
+
+fn is_none_str(got: Option<str>, label: str) -> () fails { Gate } {
+    match got {
+        .Some(s) => fail Gate { message: "$label: unexpectedly present as \"$s\"" },
+        .None => (),
+    }
+}
+
+fn eq_opt_u64(got: Option<u64>, want: u64, label: str) -> () fails { Gate } {
+    match got {
+        .Some(n) => if n != want { fail Gate { message: "$label: got $n want $want" } },
+        .None => fail Gate { message: "$label: missing, want $want" },
+    }
+}
+
+fn eq_f64(got: f64, want: f64, label: str) -> () fails { Gate } {
+    let d = if got > want { got - want } else { want - got }
+    if d > 0.000001 { fail Gate { message: "$label: got $got want $want" } }
+}
+
+fn eq_opt_f64(got: Option<f64>, want: f64, label: str) -> () fails { Gate } {
+    match got {
+        .Some(n) => eq_f64(n, want, label)?,
+        .None => fail Gate { message: "$label: missing, want $want" },
+    }
+}
+
+fn sample(text: str) -> str {
+    if text.len() <= 220 { return text.clone() }
+    text[0..220].clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exit codes and process helpers
+
+fn exit_ok(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+fn exit_text(out: std.sys.Output) -> str {
+    match out.status {
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown exit",
+    }
+}
+
+fn run_cmd(
+    program: str,
+    args: Vec<str>,
+    env: Vec<str>,
+    cwd: str,
+    timeout_ns: u64,
+) -> std.sys.Output needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = timeout_ns
+    std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filesystem helpers (all failures become Gate with the path)
+
+fn read_text_at(path: str) -> str needs { std.sys.Fs } fails { Gate } {
+    let out = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail Gate { message: "read $p: ${kind.message()}" },
+        std.Malformed { .. } => fail Gate { message: "read $path: not UTF-8" },
+    }
+    out
+}
+
+fn write_text_at(path: str, text: str) -> () needs { std.sys.Fs } fails { Gate } {
+    try {
+        std.sys.write_text(path, text.clone())?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Gate { message: "write $p: ${kind.message()}" },
+    }
+}
+
+fn read_bytes_at(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Gate } {
+    let out = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail Gate { message: "read bytes $p: ${kind.message()}" },
+    }
+    out
+}
+
+fn write_bytes_at(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { Gate } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Gate { message: "write bytes $p: ${kind.message()}" },
+    }
+}
+
+fn mkdir_at(path: str) -> () needs { std.sys.Fs } fails { Gate } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Gate { message: "mkdir $p: ${kind.message()}" },
+    }
+}
+
+fn exists_at(path: str) -> bool needs { std.sys.Fs } {
+    let found = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    found
+}
+
+fn stat_len_at(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let found = try { .Some(std.sys.Fs.stat(path)?.len) } catch { std.sys.IoError { .. } => .None }
+    found
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn expect_file_bytes(path: str, expected: [u8], label: str) -> () needs { std.sys.Fs } fails { Gate } {
+    need(exists_at(path), "$label: file missing: $path")?
+    let actual = read_bytes_at(path)?
+    if !bytes_equal(actual.view_of(), expected) {
+        fail Gate {
+            message: "$label: bytes differ for $path (got ${actual.len()} bytes, want ${expected.len()} bytes)",
+        }
+    }
+}
+
+fn expect_nonempty_file(path: str, label: str) -> () needs { std.sys.Fs } fails { Gate } {
+    need(exists_at(path), "$label: file missing: $path")?
+    let len = stat_len_at(path) ?? 0
+    need(len > 0, "$label: file is empty: $path")?
+}
+
+fn expect_persisted(path: str, needle: str, label: str) -> () needs { std.sys.Fs } fails { Gate } {
+    let text = read_text_at(path)?
+    contains_str(text, needle, label)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON helpers (true parser, no substring matching for HTTP/MCP payloads)
+
+fn parse_json_gate(text: str, label: str) -> std.json.Value fails { Gate } {
+    let value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail Gate { message: "$label: body is not valid JSON: ${sample(text)}" },
+    }
+    value
+}
+
+fn str_field(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(field) {
+        if field.as_str() is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+fn u64_field(v: view std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(field) {
+        if field.as_u64() is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+fn number_f64_of(v: view std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(x) { return .Some(x) }
+    if v.as_u64() is .Some(n) { return .Some(n.to_f64()) }
+    if v.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    .None
+}
+
+fn f64_field(v: view std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(field) { return number_f64_of(field) }
+    .None
+}
+
+fn bool_field(v: view std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(field) {
+        if field.as_bool() is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+fn req_str(v: view std.json.Value, key: str, label: str) -> str fails { Gate } {
+    match str_field(v, key) {
+        .Some(s) => s,
+        .None => fail Gate { message: "$label: missing string field $key" },
+    }
+}
+
+fn req_u64(v: view std.json.Value, key: str, label: str) -> u64 fails { Gate } {
+    match u64_field(v, key) {
+        .Some(n) => n,
+        .None => fail Gate { message: "$label: missing number field $key" },
+    }
+}
+
+fn req_bool(v: view std.json.Value, key: str, label: str) -> bool fails { Gate } {
+    match bool_field(v, key) {
+        .Some(b) => b,
+        .None => fail Gate { message: "$label: missing bool field $key" },
+    }
+}
+
+fn str_array(v: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(list) {
+        if list.is_array() {
+            let i: u64 = 0
+            while i < list.len() {
+                if list.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(s) { out.push(s) }
+                }
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+fn req_str_array(v: view std.json.Value, key: str, label: str) -> Vec<str> fails { Gate } {
+    let list = match v.get_view(key) {
+        .Some(found) => found,
+        .None => fail Gate { message: "$label: missing string array $key" },
+    }
+    need(list.is_array(), "$label: $key is not an array")?
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() {
+        let item = match list.at_view(i) {
+            .Some(found) => found,
+            .None => fail Gate { message: "$label: $key[$i] is missing" },
+        }
+        let s = match item.as_str() {
+            .Some(text) => text,
+            .None => fail Gate { message: "$label: $key[$i] is not a string" },
+        }
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Contract view models extracted from parsed JSON
+
+struct VariantInfo {
+    id: str
+    label: str
+    file: str
+}
+
+struct FeedbackInfo {
+    found: bool
+    id: str
+    body: str
+    media: Option<str>
+    timecode: Option<f64>
+    end: Option<f64>
+    region_x: Option<f64>
+    region_y: Option<f64>
+    region_w: Option<f64>
+    region_h: Option<f64>
+    region_at: Option<f64>
+    attachments: Vec<str>
+    status: str
+    decision: Option<str>
+    resolution: Option<str>
+    waiting: Option<str>
+    has_run: bool
+    run_status: Option<str>
+    context_before: Option<str>
+    context_clip: Option<str>
+    context_frame: Option<str>
+    context_after: Option<str>
+    context_warnings: u64
+    has_variants: bool
+    variants_wanted: Option<u64>
+    variants_media: Option<str>
+    variants_saved: Vec<VariantInfo>
+    variants_picked: Option<str>
+}
+
+fn empty_feedback() -> FeedbackInfo {
+    FeedbackInfo {
+        found: false,
+        id: "",
+        body: "",
+        media: .None,
+        timecode: .None,
+        end: .None,
+        region_x: .None,
+        region_y: .None,
+        region_w: .None,
+        region_h: .None,
+        region_at: .None,
+        attachments: [],
+        status: "",
+        decision: .None,
+        resolution: .None,
+        waiting: .None,
+        has_run: false,
+        run_status: .None,
+        context_before: .None,
+        context_clip: .None,
+        context_frame: .None,
+        context_after: .None,
+        context_warnings: 0,
+        has_variants: false,
+        variants_wanted: .None,
+        variants_media: .None,
+        variants_saved: [],
+        variants_picked: .None,
+    }
+}
+
+fn variant_of(v: view std.json.Value) -> VariantInfo {
+    VariantInfo {
+        id: str_field(v, "id") ?? "",
+        label: str_field(v, "label") ?? "",
+        file: str_field(v, "file") ?? "",
+    }
+}
+
+fn feedback_of(v: view std.json.Value, label: str) -> FeedbackInfo fails { Gate } {
+    let info = empty_feedback()
+    info.found = true
+    info.id = str_field(v, "id") ?? ""
+    info.body = str_field(v, "body") ?? ""
+    info.media = str_field(v, "media")
+    info.timecode = f64_field(v, "timecode")
+    info.end = f64_field(v, "end")
+    info.status = str_field(v, "status") ?? ""
+    info.decision = str_field(v, "decision")
+    info.resolution = str_field(v, "resolution")
+    info.waiting = str_field(v, "waiting")
+    if v.get_view("run") is .Some(run) && run.is_object() {
+        info.has_run = true
+        info.run_status = str_field(run, "status")
+    }
+    if v.get_view("attachments") is .Some(_) {
+        info.attachments = req_str_array(v, "attachments", label)?
+    }
+
+    if v.get_view("region") is .Some(reg) {
+        info.region_x = f64_field(reg, "x")
+        info.region_y = f64_field(reg, "y")
+        info.region_w = f64_field(reg, "w")
+        info.region_h = f64_field(reg, "h")
+        info.region_at = f64_field(reg, "at")
+    }
+
+    if v.get_view("context") is .Some(ctx) {
+        info.context_before = str_field(ctx, "before")
+        info.context_clip = str_field(ctx, "clip")
+        info.context_frame = str_field(ctx, "frame")
+        info.context_after = str_field(ctx, "after")
+        if ctx.get_view("warnings") is .Some(w) && w.is_array() {
+            info.context_warnings = w.len()
+        }
+    }
+
+    if v.get_view("variants") is .Some(variants) {
+        info.has_variants = true
+        info.variants_wanted = u64_field(variants, "wanted")
+        info.variants_media = str_field(variants, "media")
+        info.variants_picked = str_field(variants, "picked")
+        if variants.get_view("saved") is .Some(saved) {
+            need(saved.is_array(), "$label: variants.saved is not an array")?
+            let i: u64 = 0
+            while i < saved.len() {
+                if saved.at_view(i) is .Some(entry) {
+                    info.variants_saved.push(variant_of(entry))
+                }
+                i += 1
+            }
+        } else { fail Gate { message: "$label: missing variants.saved" } }
+    }
+
+    info
+}
+
+fn feedback_by_id(list: Vec<FeedbackInfo>, id: str, label: str) -> FeedbackInfo fails { Gate } {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].id == id {
+            return list.get_cloned(i) ?? empty_feedback()
+        }
+        i += 1
+    }
+    fail Gate { message: "$label: feedback $id not found among ${list.len()} entries" }
+}
+
+fn feedback_index(list: Vec<FeedbackInfo>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+struct MediaInfo {
+    name: str
+    kind: str
+    aspect: Option<str>
+    size: u64
+}
+
+struct RefInfo {
+    path: str
+    name: str
+    dir: bool
+    files: Option<u64>
+    size: u64
+    kind: Option<str>
+}
+
+struct EntryInfo {
+    id: str
+    kind: str
+    cause: Option<str>
+    media: Option<str>
+    feedback_id: Option<str>
+    from: Option<str>
+    to: Option<str>
+}
+
+struct VersionInfo {
+    id: str
+    media: str
+    file: str
+    size: u64
+    cause: Option<str>
+    feedback_id: Option<str>
+    variant: Option<str>
+    source: Option<str>
+}
+
+struct SourceInfo {
+    path: Option<str>
+    url: Option<str>
+}
+
+struct ItemDetail {
+    id: str
+    dir: str
+    title: str
+    doc_status: str
+    format: Option<str>
+    hook: Option<str>
+    notes: Option<str>
+    inputs_style: Option<str>
+    sources: Vec<SourceInfo>
+    feedback: Vec<FeedbackInfo>
+    media: Vec<MediaInfo>
+    references: Vec<RefInfo>
+    running: bool
+    active_present: bool
+    cursor: u64
+    entries: Vec<EntryInfo>
+    versions: Vec<VersionInfo>
+    head_version: Option<str>
+    head_size: Option<u64>
+}
+
+fn entry_of(v: view std.json.Value) -> EntryInfo {
+    EntryInfo {
+        id: str_field(v, "id") ?? "",
+        kind: str_field(v, "kind") ?? "",
+        cause: str_field(v, "cause"),
+        media: str_field(v, "media"),
+        feedback_id: str_field(v, "feedbackId"),
+        from: str_field(v, "from"),
+        to: str_field(v, "to"),
+    }
+}
+
+fn version_of(v: view std.json.Value, label: str) -> VersionInfo fails { Gate } {
+    if v.get_view("feedbackId") is .Some(_) {
+        let _ = req_str(v, "feedbackId", label)?
+    }
+    VersionInfo {
+        id: str_field(v, "id") ?? "",
+        media: str_field(v, "media") ?? "",
+        file: str_field(v, "file") ?? "",
+        size: u64_field(v, "size") ?? 0,
+        cause: str_field(v, "cause"),
+        feedback_id: str_field(v, "feedbackId"),
+        variant: str_field(v, "variant"),
+        source: str_field(v, "source"),
+    }
+}
+
+fn item_of(root: view std.json.Value, label: str) -> ItemDetail fails { Gate } {
+    need(root.is_object(), "$label: item response is not a JSON object")?
+    let doc = match root.get_view("doc") {
+        .Some(d) => d,
+        .None => fail Gate { message: "$label: item response has no doc" },
+    }
+    need(doc.is_object(), "$label: doc is not an object")?
+
+    let feedback: Vec<FeedbackInfo> = []
+    if doc.get_view("feedback") is .Some(list) && list.is_array() {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) { feedback.push(feedback_of(entry, label)?) }
+            i += 1
+        }
+    }
+
+    let media: Vec<MediaInfo> = []
+    if root.get_view("media") is .Some(list) && list.is_array() {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) {
+                media.push(MediaInfo {
+                    name: str_field(entry, "name") ?? "",
+                    kind: str_field(entry, "kind") ?? "",
+                    aspect: str_field(entry, "aspect"),
+                    size: u64_field(entry, "size") ?? 0,
+                })
+            }
+            i += 1
+        }
+    }
+
+    let references: Vec<RefInfo> = []
+    if root.get_view("references") is .Some(list) && list.is_array() {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) {
+                references.push(RefInfo {
+                    path: str_field(entry, "path") ?? "",
+                    name: str_field(entry, "name") ?? "",
+                    dir: req_bool(entry, "dir", label)?,
+                    files: u64_field(entry, "files"),
+                    size: u64_field(entry, "size") ?? 0,
+                    kind: str_field(entry, "kind"),
+                })
+            }
+            i += 1
+        }
+    }
+
+    let cursor: u64 = 0
+    let entries: Vec<EntryInfo> = []
+    let versions: Vec<VersionInfo> = []
+    let head_version: Option<str> = .None
+    let head_size: Option<u64> = .None
+    if root.get_view("history") is .Some(hist) {
+        cursor = u64_field(hist, "cursor") ?? 0
+        if hist.get_view("entries") is .Some(list) && list.is_array() {
+            let i: u64 = 0
+            while i < list.len() {
+                if list.at_view(i) is .Some(entry) { entries.push(entry_of(entry)) }
+                i += 1
+            }
+        }
+        if hist.get_view("versions") is .Some(list) && list.is_array() {
+            let i: u64 = 0
+            while i < list.len() {
+                if list.at_view(i) is .Some(entry) { versions.push(version_of(entry, label)?) }
+                i += 1
+            }
+        }
+        if hist.get_view("heads") is .Some(heads) {
+            if heads.get_view("[9x16] take.mp4") is .Some(head) {
+                head_version = str_field(head, "version")
+                head_size = u64_field(head, "size")
+            }
+        }
+    }
+
+    let style: Option<str> = .None
+    if doc.get_view("inputs") is .Some(inputs) {
+        style = str_field(inputs, "style")
+    }
+
+    let sources: Vec<SourceInfo> = []
+    if doc.get_view("sources") is .Some(list) && list.is_array() {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) && entry.is_object() {
+                sources.push(SourceInfo {
+                    path: str_field(entry, "path"),
+                    url: str_field(entry, "url"),
+                })
+            }
+            i += 1
+        }
+    }
+
+    let active_present = false
+    if root.get_view("active") is .Some(active) && active.is_object() {
+        active_present = true
+    }
+
+    ItemDetail {
+        id: req_str(root, "id", label)?,
+        dir: req_str(root, "dir", label)?,
+        title: req_str(doc, "title", label)?,
+        doc_status: req_str(doc, "status", label)?,
+        format: str_field(doc, "format"),
+        hook: str_field(doc, "hook"),
+        notes: str_field(doc, "notes"),
+        inputs_style: style,
+        sources,
+        feedback,
+        media,
+        references,
+        running: req_bool(root, "running", label)?,
+        active_present,
+        cursor,
+        entries,
+        versions,
+        head_version,
+        head_size,
+    }
+}
+
+struct Summary {
+    id: str
+    title: str
+    status: str
+    format: Option<str>
+    open_feedback: u64
+    requests: Vec<FeedbackInfo>
+    running: bool
+}
+
+fn summary_of(v: view std.json.Value, label: str) -> Summary fails { Gate } {
+    need(v.is_object(), "$label: item summary is not a JSON object")?
+    let list = match v.get_view("requests") {
+        .Some(found) => found,
+        .None => fail Gate { message: "$label: item summary has no requests array" },
+    }
+    need(list.is_array(), "$label: item summary requests is not an array")?
+    let requests: Vec<FeedbackInfo> = []
+    let i: u64 = 0
+    while i < list.len() {
+        let entry = match list.at_view(i) {
+            .Some(found) => found,
+            .None => fail Gate { message: "$label: requests[$i] is missing" },
+        }
+        requests.push(feedback_of(entry, label)?)
+        i += 1
+    }
+    Summary {
+        id: req_str(v, "id", label)?,
+        title: req_str(v, "title", label)?,
+        status: req_str(v, "status", label)?,
+        format: str_field(v, "format"),
+        open_feedback: req_u64(v, "openFeedback", label)?,
+        requests,
+        running: req_bool(v, "running", label)?,
+    }
+}
+
+fn summaries_of(root: view std.json.Value, label: str) -> Vec<Summary> fails { Gate } {
+    need(root.is_array(), "$label: expected a JSON array")?
+    let out: Vec<Summary> = []
+    let i: u64 = 0
+    while i < root.len() {
+        let entry = match root.at_view(i) {
+            .Some(found) => found,
+            .None => fail Gate { message: "$label: item[$i] is missing" },
+        }
+        out.push(summary_of(entry, label)?)
+        i += 1
+    }
+    out
+}
+
+fn summary_by_id(list: Vec<Summary>, id: str, label: str) -> Summary fails { Gate } {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].id == id {
+            match list.get_cloned(i) {
+                .Some(found) => return found,
+                .None => fail Gate { message: "$label: item $id could not be cloned" },
+            }
+        }
+        i += 1
+    }
+    fail Gate { message: "$label: item $id not found in /api/items (${list.len()} entries)" }
+}
+
+struct RefsResult {
+    item: ItemDetail
+    added: Vec<str>
+}
+
+fn refs_result_of(root: view std.json.Value, label: str) -> RefsResult fails { Gate } {
+    need(root.is_object(), "$label: references response is not an object")?
+    let item = match root.get_view("item") {
+        .Some(i) => item_of(i, label)?,
+        .None => fail Gate { message: "$label: references response has no item" },
+    }
+    RefsResult { item, added: str_array(root, "added") }
+}
+
+struct Receipt {
+    item: ItemDetail
+    feedback_id: str
+    sent: Option<str>
+    steered: Option<bool>
+    prompt_present: bool
+    warnings: Vec<str>
+}
+
+fn receipt_of(root: view std.json.Value, label: str) -> Receipt fails { Gate } {
+    need(root.is_object(), "$label: edit response is not an object")?
+    let item = match root.get_view("item") {
+        .Some(i) => item_of(i, label)?,
+        .None => fail Gate { message: "$label: edit response has no item" },
+    }
+    Receipt {
+        item,
+        feedback_id: req_str(root, "feedbackId", label)?,
+        sent: str_field(root, "sent"),
+        steered: bool_field(root, "steered"),
+        prompt_present: root.get_view("prompt") is .Some(_),
+        warnings: req_str_array(root, "warnings", label)?,
+    }
+}
+
+struct OpenRow {
+    item: str
+    title: str
+    feedback: FeedbackInfo
+}
+
+fn rows_from_array(root: view std.json.Value, label: str) -> Vec<OpenRow> fails { Gate } {
+    need(root.is_array(), "$label: expected array of open feedback")?
+    let out: Vec<OpenRow> = []
+    let i: u64 = 0
+    while i < root.len() {
+        if root.at_view(i) is .Some(row) {
+            let fb = match row.get_view("feedback") {
+                .Some(f) => feedback_of(f, label)?,
+                .None => empty_feedback(),
+            }
+            out.push(OpenRow {
+                item: str_field(row, "item") ?? "",
+                title: str_field(row, "title") ?? "",
+                feedback: fb,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+fn rows_from_mcp_payload(payload: view std.json.Value, label: str) -> Vec<OpenRow> fails { Gate } {
+    need(payload.is_object(), "$label: payload is not an object")?
+    let list = match payload.get_view("feedback") {
+        .Some(l) => l,
+        .None => fail Gate { message: "$label: payload has no feedback array" },
+    }
+    rows_from_array(list, label)?
+}
+
+fn row_by_feedback_id(rows: Vec<OpenRow>, id: str, label: str) -> OpenRow fails { Gate } {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].feedback.id == id { return rows.get_cloned(i) ?? OpenRow { item: "", title: "", feedback: empty_feedback() } }
+        i += 1
+    }
+    fail Gate { message: "$label: open feedback $id not found (${rows.len()} rows)" }
+}
+
+struct SaveVariantResult {
+    variant: VariantInfo
+    saved: u64
+    wanted: Option<u64>
+}
+
+fn save_variant_result_of(payload: view std.json.Value, label: str) -> SaveVariantResult fails { Gate } {
+    need(payload.is_object(), "$label: save_variant payload is not an object")?
+    let variant = match payload.get_view("variant") {
+        .Some(v) => variant_of(v),
+        .None => fail Gate { message: "$label: save_variant payload has no variant" },
+    }
+    SaveVariantResult {
+        variant,
+        saved: req_u64(payload, "saved", label)?,
+        wanted: u64_field(payload, "wanted"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP over the loopback server via /usr/bin/curl, argv only, cleared environment
+
+struct HttpReply {
+    status: u64
+    body: str
+}
+
+fn curl_argv(
+    method: str,
+    url: str,
+    body: Option<str>,
+    fields: Vec<str>,
+    out_path: str,
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "-q",
+        "--globoff",
+        "-sS",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "60",
+        "-o",
+        out_path.clone(),
+        "-w",
+        "%{http_code}",
+        "-X",
+        method.clone(),
+    ]
+    if body is .Some(text) {
+        args.push("-H")
+        args.push("content-type: application/json")
+        args.push("--data-binary")
+        args.push(text.clone())
+    }
+    let i: u64 = 0
+    while i < fields.len() {
+        args.push(fields[i].clone())
+        i += 1
+    }
+    args.push(url.clone())
+    args
+}
+
+fn http_call(
+    method: str,
+    url: str,
+    body: Option<str>,
+    fields: Vec<str>,
+    env: Vec<str>,
+    cwd: str,
+    out_path: str,
+) -> HttpReply needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    let args = curl_argv(method, url, body, fields, out_path.clone())
+    let out = run_cmd("/usr/bin/curl", args, env, cwd, 70000000000)
+    if !exit_ok(out) {
+        fail Gate { message: "curl $method $url failed (${exit_text(out)}): ${out.stderr.trim()}" }
+    }
+    let code = std.num.parse_u64(out.stdout.trim()) ?? 0
+    if code == 0 {
+        fail Gate { message: "curl $method $url: bad status code \"${out.stdout.trim()}\"" }
+    }
+    let text = read_text_at(out_path)?
+    HttpReply { status: code, body: text }
+}
+
+fn http_ok(reply: HttpReply, want: u64, label: str) -> () fails { Gate } {
+    if reply.status != want {
+        fail Gate {
+            message: "$label: HTTP ${reply.status}, want $want; body: ${sample(reply.body)}",
+        }
+    }
+}
+
+fn http_json(reply: HttpReply, label: str) -> std.json.Value fails { Gate } {
+    parse_json_gate(reply.body, label)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server process helpers
+
+fn free_port() -> u16 needs { std.sys.Net } fails { Gate } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    } catch {
+        std.sys.IoError { kind, path } => fail Gate { message: "reserve port $path: ${kind.message()}" },
+    }
+    let port = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Net.close_quiet(move listener)
+            fail Gate { message: "local port $path: ${kind.message()}" }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    port
+}
+
+fn start_server(
+    exe: str,
+    ws: str,
+    root: str,
+    env: Vec<str>,
+    port: u16,
+) -> std.sys.IoChild needs { std.sys.Process } fails { Gate } {
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "serve")
+    std.sys.arg(mut cmd, "--host")
+    std.sys.arg(mut cmd, "127.0.0.1")
+    std.sys.arg(mut cmd, "--port")
+    std.sys.arg(mut cmd, "$port")
+    std.sys.arg(mut cmd, "--workspace")
+    std.sys.arg(mut cmd, ws.clone())
+    cmd.cwd = root.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = 120000000000
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, path } => fail Gate { message: "spawn server $path: ${kind.message()}" },
+    }
+    child
+}
+
+fn exit_name(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown exit",
+    }
+}
+
+fn lsof_own_listener(pid: u32, port: u16, env: Vec<str>, cwd: str) -> bool needs { std.sys.Process } {
+    let pid_text = "$pid"
+    let args: Vec<str> = [
+        "-nP",
+        "-a",
+        "-p",
+        pid_text.clone(),
+        "-iTCP@127.0.0.1:$port",
+        "-sTCP:LISTEN",
+    ]
+    let out = run_cmd("/usr/sbin/lsof", args, env, cwd, 2500000000)
+    if !exit_ok(out) { return false }
+    let text = out.stdout
+    if text.trim().is_empty() { return false }
+    text.contains(pid_text) && text.contains(":$port") && text.contains("(LISTEN)")
+}
+
+fn curl_quiet(
+    method: str,
+    url: str,
+    max_s: str,
+    env: Vec<str>,
+    cwd: str,
+    out_path: str,
+) -> Option<HttpReply> needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = [
+        "-q",
+        "--globoff",
+        "-sS",
+        "--noproxy",
+        "*",
+        "--max-time",
+        max_s.clone(),
+        "-o",
+        out_path.clone(),
+        "-w",
+        "%{http_code}",
+        "-X",
+        method.clone(),
+        url.clone(),
+    ]
+    let out = run_cmd("/usr/bin/curl", args, env, cwd, 4000000000)
+    if !exit_ok(out) { return .None }
+    let code = std.num.parse_u64(out.stdout.trim()) ?? 0
+    if code == 0 { return .None }
+    let body: Option<str> = try { .Some(std.sys.Fs.read_text(out_path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match body {
+        .Some(text) => .Some(HttpReply { status: code, body: text }),
+        .None => .None,
+    }
+}
+
+fn server_ready_problem(
+    f: Fixture,
+    port: u16,
+    pid: u32,
+    health_out: str,
+    workspace_out: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !lsof_own_listener(pid, port, f.env.clone(), f.root.clone()) {
+        return .Some("own listener not shown by lsof for pid $pid on 127.0.0.1:$port")
+    }
+    let health = match curl_quiet(
+        "GET",
+        "http://127.0.0.1:$port/api/health",
+        "2",
+        f.env.clone(),
+        f.root.clone(),
+        health_out,
+    ) {
+        .Some(reply) => reply,
+        .None => return .Some("GET /api/health did not answer"),
+    }
+    if health.status != 200 {
+        return .Some("GET /api/health returned HTTP ${health.status}, want 200")
+    }
+    let health_json = try { std.json.Value.parse(health.body)? } catch {
+        std.json.Bad { .. } => return .Some("GET /api/health body is not valid JSON"),
+    }
+    if !health_json.is_object() {
+        return .Some("GET /api/health body is not a JSON object")
+    }
+    let healthy = match health_json.get_view("ok") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if !healthy {
+        return .Some("GET /api/health ok is not true")
+    }
+    let workspace = match curl_quiet(
+        "GET",
+        "http://127.0.0.1:$port/api/workspace",
+        "2",
+        f.env.clone(),
+        f.root.clone(),
+        workspace_out,
+    ) {
+        .Some(reply) => reply,
+        .None => return .Some("GET /api/workspace did not answer"),
+    }
+    if workspace.status != 200 {
+        return .Some("GET /api/workspace returned HTTP ${workspace.status}, want 200")
+    }
+    let ws_json = try { std.json.Value.parse(workspace.body)? } catch {
+        std.json.Bad { .. } => return .Some("GET /api/workspace body is not valid JSON"),
+    }
+    if !ws_json.is_object() {
+        return .Some("GET /api/workspace body is not a JSON object")
+    }
+    let root = str_field(ws_json, "root") ?? ""
+    if root != f.ws_canon {
+        return .Some("GET /api/workspace root \"$root\" is not canonical fixture \"${f.ws_canon}\"")
+    }
+    .None
+}
+
+// Own listener + exact 200 health + canonical workspace root must all hold before mutation.
+fn wait_server_ready(mut child: std.sys.IoChild, f: Fixture, port: u16) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Gate } {
+    let timer = std.time.Timer.start()
+    let deadline_ns: u64 = 25000000000
+    let last = "listener not verified"
+    loop {
+        if std.time.Timer.elapsed_ns(timer) >= deadline_ns {
+            fail Gate { message: "server on 127.0.0.1:$port not ready within 25s: $last" }
+        }
+        let exited = try { child.try_wait()? } catch {
+            std.sys.IoError { kind, .. } => fail Gate { message: "server liveness check failed: ${kind.message()}" },
+        }
+        match exited {
+            .Some(exit) => fail Gate { message: "server exited before it was ready (${exit_name(exit)}): $last" },
+            .None => (),
+        }
+        let problem = server_ready_problem(
+            f,
+            port,
+            child.pid(),
+            "${f.root}/ready-health.json",
+            "${f.root}/ready-workspace.json",
+        )
+        match problem {
+            .None => return,
+            .Some(msg) => {
+                last = msg
+                sleep_ms(100)
+            },
+        }
+    }
+}
+
+fn stop_server(move child: std.sys.IoChild) needs { std.sys.Process } {
+    // Bounded wait, then abort the owned handle; never signal a raw PID.
+    let _ = try { child.wait_within(1000000)? } catch { std.sys.IoError { .. } => .None }
+    child.abort()
+}
+
+// ---------------------------------------------------------------------------------------------
+// MCP stdio client (newline-delimited JSON-RPC 2.0)
+
+struct Mcp {
+    child: std.sys.IoChild
+    pending: std.bytes.Bytes
+    next_id: u64
+    stdin_closed: bool
+}
+
+fn mcp_release(move m: Mcp) needs { std.sys.Process } {
+    if !m.stdin_closed { m.child.close_stdin() }
+    let _ = try { m.child.wait_within(1000000000)? } catch { std.sys.IoError { .. } => .None }
+    m.child.abort()
+}
+
+fn mcp_finish(mut m: Mcp, label: str) -> () needs { std.sys.Process } fails { Gate } {
+    if !m.stdin_closed {
+        m.child.close_stdin()
+        m.stdin_closed = true
+    }
+    let waited = try { m.child.wait_within(3000000000)? } catch {
+        std.sys.IoError { kind, .. } => fail Gate { message: "$label: wait after stdin EOF failed (${kind.message()})" },
+    }
+    match waited {
+        .None => fail Gate { message: "$label: MCP did not exit within 3s after stdin EOF" },
+        .Some(exit) => match exit {
+            .Code { code } => {
+                if code != 0 && code != 130 {
+                    fail Gate { message: "$label: MCP exited with code $code (expected 0, or legacy 130 after complete output)" }
+                }
+            },
+            .Signal { number } => fail Gate { message: "$label: MCP was killed by signal $number" },
+            .Unknown => fail Gate { message: "$label: MCP exit status is unknown" },
+        },
+    }
+}
+
+fn mcp_send_line(mut m: Mcp, line: str) -> () needs { std.sys.Process } fails { Gate } {
+    let payload = "$line\n"
+    let bytes = std.bytes.of_str(payload)
+    try {
+        let _ = m.child.write_all(bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => fail Gate { message: "MCP write $path: ${kind.message()}" },
+    }
+}
+
+fn find_newline(view: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn mcp_bounded_line(mut m: Mcp, label: str, timer: std.time.Timer) -> str needs { std.sys.Process, std.sys.Clock } fails { Gate } {
+    let deadline_ns: u64 = 25000000000
+    loop {
+        if std.time.Timer.elapsed_ns(timer) >= deadline_ns {
+            fail Gate { message: "$label: MCP reply not complete within 25s (pending ${m.pending.len()} bytes)" }
+        }
+        if find_newline(m.pending.view_of()) is .Some(idx) {
+            let line_bytes = m.pending.view_of()[0..idx]
+            let line = try { std.text.from_utf8_slice(line_bytes)? } catch {
+                std.Malformed { .. } => fail Gate { message: "$label: MCP line is not valid UTF-8" },
+            }
+            let rest = std.bytes.Bytes.new()
+            if idx + 1 < m.pending.len() {
+                rest.push_bytes(m.pending.view_of()[(idx + 1)..m.pending.len()])
+            }
+            m.pending = rest
+            if !line.trim().is_empty() { return line }
+            continue
+        }
+        let elapsed = std.time.Timer.elapsed_ns(timer)
+        if elapsed >= deadline_ns {
+            fail Gate { message: "$label: MCP reply not complete within 25s (pending ${m.pending.len()} bytes)" }
+        }
+        let remaining = deadline_ns - elapsed
+        let chunk = std.bytes.Bytes.new()
+        let got = try {
+            let n = m.child.read_stdout_within(mut chunk, remaining)?
+            n
+        } catch {
+            std.sys.IoError { kind, .. } => fail Gate { message: "$label: MCP read timed out or failed (${kind.message()})" },
+        }
+        if got == 0 {
+            fail Gate { message: "$label: MCP closed stdout before replying (pending ${m.pending.len()} bytes)" }
+        }
+        m.pending.push_bytes(chunk.view_of())
+        if m.pending.len() > 16777216 {
+            fail Gate { message: "$label: MCP pending buffer exceeded 16 MiB" }
+        }
+    }
+    ""
+}
+
+fn mcp_wait_id(mut m: Mcp, want_id: u64, label: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { Gate } {
+    let timer = std.time.Timer.start()
+    loop {
+        let line = mcp_bounded_line(mut m, label, timer)?
+        let parsed = parse_json_gate(line, "$label: MCP line")?
+        if parsed.is_object() {
+            if u64_field(parsed, "id") is .Some(id) && id == want_id {
+                return parsed
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+fn mcp_request(mut m: Mcp, method: str, params_json: str, label: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { Gate } {
+    let id = m.next_id
+    m.next_id = id + 1
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params_json}"
+    mcp_send_line(mut m, line)?
+    mcp_wait_id(mut m, id, label)?
+}
+
+fn mcp_call_tool(mut m: Mcp, name: str, arguments_json: str, label: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { Gate } {
+    let params = "{\"name\":\"$name\",\"arguments\":$arguments_json}"
+    let response = mcp_request(mut m, "tools/call", params, label)?
+    let result = match response.get_view("result") {
+        .Some(r) => r,
+        .None => fail Gate { message: "$label: MCP response has no result: ${sample(std.json.Value.encode(response))}" },
+    }
+    if bool_field(result, "isError") is .Some(true) {
+        let text = mcp_result_text(result)
+        fail Gate { message: "$label: MCP tool $name returned isError: ${sample(text)}" }
+    }
+    mcp_payload(result, label)?
+}
+
+fn mcp_result_text(result: view std.json.Value) -> str {
+    if result.get_view("content") is .Some(content) && content.is_array() && content.len() > 0 {
+        if content.at_view(0) is .Some(first) {
+            if str_field(first, "text") is .Some(text) { return text }
+        }
+    }
+    ""
+}
+
+fn mcp_payload(result: view std.json.Value, label: str) -> std.json.Value fails { Gate } {
+    if result.get_view("structuredContent") is .Some(structured) {
+        if structured.is_object() { return structured.to_owned() }
+    }
+    let text = mcp_result_text(result)
+    need(!text.is_empty(), "$label: MCP result has neither structuredContent nor text content")?
+    parse_json_gate(text, label)?
+}
+
+fn start_mcp(exe: str, ws: str, root: str, env: Vec<str>) -> Mcp needs { std.sys.Process } fails { Gate } {
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "mcp")
+    std.sys.arg(mut cmd, "--workspace")
+    std.sys.arg(mut cmd, ws.clone())
+    cmd.cwd = root.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = 120000000000
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, path } => fail Gate { message: "spawn mcp $path: ${kind.message()}" },
+    }
+    Mcp { child, pending: std.bytes.Bytes.new(), next_id: 1, stdin_closed: false }
+}
+
+fn initialize_mcp(mut m: Mcp) -> () needs { std.sys.Process, std.sys.Clock } fails { Gate } {
+    let params = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cutfac-lifecycle-acceptance\",\"version\":\"1.0.0\"}}"
+    let response = mcp_request(mut m, "initialize", params, "mcp initialize")?
+    let result = match response.get_view("result") {
+        .Some(r) => r,
+        .None => fail Gate { message: "mcp initialize returned no result" },
+    }
+    need(result.is_object(), "mcp initialize result is not an object")?
+    if result.get_view("serverInfo") is .Some(info) {
+        eq_str(str_field(info, "name") ?? "", "cutfac", "mcp serverInfo.name")?
+    }
+    let _ = str_field(result, "protocolVersion") ?? ""
+    mcp_send_line(mut m, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixture
+
+struct Fixture {
+    exe: str
+    root: str
+    ws: str
+    ws_canon: str
+    env: Vec<str>
+    ffmpeg_bin: str
+    ffprobe_bin: str
+    video_upload: str
+    original: Vec<u8>
+    take1: Vec<u8>
+    take2: Vec<u8>
+    logo_png: Vec<u8>
+    photo_jpg: Vec<u8>
+    cover_png: Vec<u8>
+}
+
+fn locate_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("PATH") is .Some(path) {
+        let parts = path.split(":")
+        let i: u64 = 0
+        while i < parts.len() {
+            let dir = parts[i]
+            if !dir.is_empty() {
+                let candidate = if dir == "/" { "/$name" } else { "$dir/$name" }
+                if exists_at(candidate) { return .Some(candidate) }
+            }
+            i += 1
+        }
+    }
+    let fallbacks: Vec<str> = [
+        "/opt/homebrew/bin/$name",
+        "/usr/local/bin/$name",
+        "/usr/bin/$name",
+        "/bin/$name",
+    ]
+    let j: u64 = 0
+    while j < fallbacks.len() {
+        if exists_at(fallbacks[j]) { return .Some(fallbacks[j].clone()) }
+        j += 1
+    }
+    .None
+}
+
+fn link_tool(target: str, bin_dir: str, name: str, env: Vec<str>, cwd: str) -> () needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    let link = "$bin_dir/$name"
+    need(!exists_at(link), "fixture bin already has $link")?
+    let out = run_cmd("/bin/ln", ["-s", target.clone(), link.clone()], env, cwd, 5000000000)
+    if !exit_ok(out) {
+        fail Gate { message: "ln -s $target $link failed (${exit_text(out)}): ${out.stderr.trim()}" }
+    }
+    need(exists_at(link), "tool link was not created: $link")?
+}
+
+fn canonical_path(path: str, env: Vec<str>, cwd: str, label: str) -> str needs { std.sys.Process } fails { Gate } {
+    let out = run_cmd("/bin/realpath", [path.clone()], env, cwd, 2000000000)
+    if !exit_ok(out) {
+        fail Gate { message: "$label: cannot resolve path $path (${exit_text(out)}): ${out.stderr.trim()}" }
+    }
+    let resolved = out.stdout.trim().clone()
+    if resolved.is_empty() {
+        fail Gate { message: "$label: realpath returned empty for $path" }
+    }
+    resolved
+}
+
+// Reject absolute, traversing, or non-normal server-returned paths lexically before touching disk.
+fn validate_item_rel(rel: str, label: str) -> () fails { Gate } {
+    if rel.is_empty() { fail Gate { message: "$label: server-returned path is empty" } }
+    if rel.starts_with("/") { fail Gate { message: "$label: server-returned path is absolute: $rel" } }
+    if rel.contains("\\") { fail Gate { message: "$label: server-returned path contains a backslash: $rel" } }
+    let parts = rel.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." || part == ".." {
+            fail Gate { message: "$label: server-returned path traverses or is non-canonical: $rel" }
+        }
+        i += 1
+    }
+}
+
+// Resolve a server-returned item-relative path and require its real target to stay inside the
+// canonical item root inside this fixture's temp directory. Only the returned canonical path may
+// be used for later disk access.
+fn safe_item_file(f: Fixture, rel: str, label: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    validate_item_rel(rel.clone(), label.clone())?
+    let expected_root = "${f.ws_canon}/items/art/takes"
+    let actual_root = canonical_path("${f.ws}/items/art/takes", f.env.clone(), f.root.clone(), "$label: item root")?
+    if actual_root != expected_root {
+        fail Gate { message: "$label: item root $actual_root is not canonical fixture path $expected_root" }
+    }
+    let candidate = "$expected_root/$rel"
+    let resolved = canonical_path(candidate, f.env.clone(), f.root.clone(), label.clone())?
+    if !resolved.starts_with("$expected_root/") {
+        fail Gate { message: "$label: server-returned path escapes item root: $rel -> $resolved" }
+    }
+    resolved
+}
+
+fn item_yaml_path(f: Fixture, label: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    safe_item_file(f, "item.yaml", label)?
+}
+
+fn history_yaml_path(f: Fixture, label: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    safe_item_file(f, "history/history.yaml", label)?
+}
+
+fn main_media_path(f: Fixture, label: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    safe_item_file(f, VIDEO_NAME, label)?
+}
+
+fn format_yaml() -> str {
+    "title: Art\nsummary: A short film\naspects: [9x16, 1x1]\nduration: { min: 10, max: 30 }\nhookRules: [Start loud]\nstructure: [Hook, Body]\nchecklist: [Captions on]\nsource: { url: \"https://example.com/art\", author: Ada, license: MIT }\ninputs:\n  - id: style\n    title: Style\n    description: Pick one\n    required: true\n    default: swiss\n    choices:\n      - { id: swiss, title: Swiss, summary: Clean }\n      - { id: neon, title: Neon }\n"
+}
+
+struct ProbeInfo {
+    has_video: bool
+    width: u64
+    height: u64
+    duration: f64
+    codec: str
+    has_audio: bool
+    format_name: str
+}
+
+fn ffprobe_probe(ffprobe_bin: str, path: str, env: Vec<str>, cwd: str, label: str) -> ProbeInfo needs { std.sys.Process } fails { Gate } {
+    let args: Vec<str> = ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", path.clone()]
+    let out = run_cmd(ffprobe_bin, args, env, cwd, 15000000000)
+    if !exit_ok(out) {
+        fail Gate { message: "$label: ffprobe failed (${exit_text(out)}): ${out.stderr.trim()}" }
+    }
+    let root = parse_json_gate(out.stdout, "$label ffprobe")?
+    need(root.is_object(), "$label: ffprobe JSON is not an object")?
+    let has_video = false
+    let width: u64 = 0
+    let height: u64 = 0
+    let duration: f64 = 0.0
+    let codec = ""
+    let has_audio = false
+    let format_name = ""
+    if root.get_view("streams") is .Some(streams) && streams.is_array() {
+        let i: u64 = 0
+        while i < streams.len() {
+            if streams.at_view(i) is .Some(st) {
+                let kind = str_field(st, "codec_type") ?? ""
+                if kind == "video" && !has_video {
+                    has_video = true
+                    codec = str_field(st, "codec_name") ?? ""
+                    width = u64_field(st, "width") ?? 0
+                    height = u64_field(st, "height") ?? 0
+                    if str_field(st, "duration") is .Some(d) {
+                        duration = std.num.parse_f64(d.trim()) ?? 0.0
+                    }
+                } else if kind == "audio" {
+                    has_audio = true
+                }
+            }
+            i += 1
+        }
+    }
+    if root.get_view("format") is .Some(fmt) {
+        format_name = str_field(fmt, "format_name") ?? ""
+        if str_field(fmt, "duration") is .Some(d) {
+            let parsed = std.num.parse_f64(d.trim()) ?? 0.0
+            if parsed > 0.0 { duration = parsed }
+        }
+    }
+    ProbeInfo { has_video, width, height, duration, codec, has_audio, format_name }
+}
+
+fn expect_video_dimensions(p: ProbeInfo, want_w: u64, want_h: u64, label: str) -> () fails { Gate } {
+    need(p.has_video, "$label: no video stream")?
+    eq_u64(p.width, want_w, "$label width")?
+    eq_u64(p.height, want_h, "$label height")?
+}
+
+fn expect_duration_between(p: ProbeInfo, lo: f64, hi: f64, label: str) -> () fails { Gate } {
+    need(p.duration >= lo && p.duration <= hi, "$label duration ${p.duration}s not in [$lo, $hi]")?
+}
+
+fn expect_byte(bytes: [u8], idx: u64, want: u8, label: str) -> () fails { Gate } {
+    need(bytes.len() > idx, "$label: file is too short (${bytes.len()} bytes)")?
+    if bytes[idx] != want {
+        fail Gate { message: "$label: byte[$idx] is ${bytes[idx]}, want $want" }
+    }
+}
+
+fn run_ffmpeg(ffmpeg_bin: str, args: Vec<str>, env: Vec<str>, cwd: str, label: str) -> () needs { std.sys.Process } fails { Gate } {
+    let out = run_cmd(ffmpeg_bin, args, env, cwd, 60000000000)
+    if !exit_ok(out) {
+        fail Gate { message: "$label: ffmpeg failed (${exit_text(out)}): ${out.stderr.trim()}" }
+    }
+}
+
+fn prepare_fixture(exe: str, root: str) -> Fixture needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Gate, std.sys.IoError, std.Malformed } {
+    let home = "$root/home"
+    let tmp = "$root/tmp"
+    let bin = "$root/bin"
+    let ws = "$root/ws"
+    let desktop = "$root/desktop"
+    mkdir_at(home)?
+    mkdir_at(tmp)?
+    mkdir_at(bin)?
+    mkdir_at(ws)?
+    mkdir_at(desktop)?
+    let env: Vec<str> = [
+        "HOME=$home",
+        "TMPDIR=$tmp",
+        "PATH=$bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "DO_NOT_TRACK=1",
+        "CUTFAC_DESKTOP_DATA=$desktop",
+    ]
+
+    let ffmpeg = locate_tool("ffmpeg")
+    let ffprobe = locate_tool("ffprobe")
+    let ffmpeg_path = match ffmpeg {
+        .Some(p) => p,
+        .None => fail Gate { message: "ffmpeg is required on PATH (acceptance never skips media)" },
+    }
+    let ffprobe_path = match ffprobe {
+        .Some(p) => p,
+        .None => fail Gate { message: "ffprobe is required on PATH (acceptance never skips media)" },
+    }
+    need(exists_at("/usr/bin/curl"), "curl is required at /usr/bin/curl")?
+    need(exists_at("/usr/sbin/lsof"), "lsof is required at /usr/sbin/lsof")?
+    need(exists_at("/bin/realpath"), "realpath is required at /bin/realpath")?
+    need(exists_at("/bin/ln"), "ln is required at /bin/ln")?
+    link_tool(ffmpeg_path.clone(), bin.clone(), "ffmpeg", env.clone(), root.clone())?
+    link_tool(ffprobe_path.clone(), bin.clone(), "ffprobe", env.clone(), root.clone())?
+    // The fixture PATH must never contain an agent CLI.
+    need(!exists_at("$bin/claude"), "fixture bin unexpectedly has claude")?
+    need(!exists_at("$bin/codex"), "fixture bin unexpectedly has codex")?
+    need(!exists_at("$bin/opencode"), "fixture bin unexpectedly has opencode")?
+    need(!exists_at("$bin/agy"), "fixture bin unexpectedly has agy")?
+
+    let root_copy = root.clone()
+    need(exe.starts_with("/"), "executable must be an absolute path: $exe")?
+    need(exists_at(exe), "executable does not exist: $exe")?
+    let exe_copy = canonical_path(exe, env.clone(), root.clone(), "executable")?
+    need(!exe_copy.contains(".app/Contents/"), "bundled executable is not isolated: $exe_copy")?
+
+    // 1. CLI init --no-connect in the cleared environment, path without agents.
+    let init = run_cmd(exe_copy.clone(), ["init", ws.clone(), "--no-connect"], env.clone(), root_copy.clone(), 30000000000)
+    if !exit_ok(init) {
+        fail Gate { message: "init failed (${exit_text(init)}): ${init.stdout.trim()} ${init.stderr.trim()}" }
+    }
+    need(exists_at("$ws/cutfac.yaml"), "init did not write cutfac.yaml")?
+    need(exists_at("$ws/items"), "init did not create items/")?
+    need(exists_at("$ws/formats"), "init did not create formats/")?
+    need(!exists_at("$ws/.mcp.json"), "--no-connect wrote .mcp.json")?
+    need(!exists_at("$ws/opencode.json"), "--no-connect wrote opencode.json")?
+    need(!exists_at("$ws/.agents/mcp_config.json"), "--no-connect wrote .agents/mcp_config.json")?
+
+    // 2. Independent format seeding before any POST /api/items: old Cutfac rejects an unseeded style.
+    mkdir_at("$ws/formats/art")?
+    write_text_at("$ws/formats/art/format.yaml", format_yaml())?
+
+    // 3. Real local media: valid 9:16 upload + two distinct valid MP4 takes, PNG logo/cover, JPG photo.
+    let video_upload = "$root/upload-video.mp4"
+    let take1_path = "$root/take-1.mp4"
+    let take2_path = "$root/take-2.mp4"
+    let logo_path = "$root/logo.png"
+    let photo_path = "$root/a.jpg"
+    let cover_path = "$root/cover.png"
+    run_ffmpeg(ffmpeg_path.clone(), [
+        "-v", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=30",
+        "-f", "lavfi", "-i", "sine=frequency=440",
+        "-t", "4",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k",
+        "-movflags", "+faststart",
+        video_upload.clone(),
+    ], env.clone(), root.clone(), "fixture upload video")?
+    run_ffmpeg(ffmpeg_path.clone(), [
+        "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=180x320:r=30",
+        "-t", "1",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        take1_path.clone(),
+    ], env.clone(), root.clone(), "fixture take 1")?
+    run_ffmpeg(ffmpeg_path.clone(), [
+        "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=blue:s=180x320:r=30",
+        "-t", "1",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        take2_path.clone(),
+    ], env.clone(), root.clone(), "fixture take 2")?
+    run_ffmpeg(ffmpeg_path.clone(), [
+        "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=green:s=64x64",
+        "-frames:v", "1", "-update", "1", logo_path.clone(),
+    ], env.clone(), root.clone(), "fixture logo png")?
+    run_ffmpeg(ffmpeg_path.clone(), [
+        "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=yellow:s=64x64",
+        "-frames:v", "1", "-update", "1", photo_path.clone(),
+    ], env.clone(), root.clone(), "fixture photo jpg")?
+    run_ffmpeg(ffmpeg_path.clone(), [
+        "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=purple:s=64x64",
+        "-frames:v", "1", "-update", "1", cover_path.clone(),
+    ], env.clone(), root.clone(), "fixture cover png")?
+
+    let original = read_bytes_at(video_upload.clone())?
+    let take1 = read_bytes_at(take1_path.clone())?
+    let take2 = read_bytes_at(take2_path.clone())?
+    let logo_png = read_bytes_at(logo_path.clone())?
+    let photo_jpg = read_bytes_at(photo_path.clone())?
+    let cover_png = read_bytes_at(cover_path.clone())?
+    need(original.len() > 1000, "synthetic upload video is unexpectedly small (${original.len()} bytes)")?
+    need(take1.len() > 500 && take2.len() > 500, "synthetic takes are unexpectedly small")?
+    need(!bytes_equal(take1.view_of(), take2.view_of()), "the two generated takes must have distinct bytes")?
+    need(!bytes_equal(take1.view_of(), original.view_of()), "take 1 must differ from the upload original")?
+    need(!bytes_equal(logo_png.view_of(), cover_png.view_of()), "logo and cover PNGs must be distinct")?
+    // Real PNG/JPEG signatures (not plain text) plus ffprobe validity.
+    expect_byte(logo_png.view_of(), 0, 0x89, "logo png signature byte 0")?
+    expect_byte(logo_png.view_of(), 1, 0x50, "logo png signature byte 1")?
+    expect_byte(logo_png.view_of(), 2, 0x4E, "logo png signature byte 2")?
+    expect_byte(logo_png.view_of(), 3, 0x47, "logo png signature byte 3")?
+    expect_byte(cover_png.view_of(), 0, 0x89, "cover png signature byte 0")?
+    expect_byte(cover_png.view_of(), 1, 0x50, "cover png signature byte 1")?
+    expect_byte(photo_jpg.view_of(), 0, 0xFF, "photo jpg signature byte 0")?
+    expect_byte(photo_jpg.view_of(), 1, 0xD8, "photo jpg signature byte 1")?
+    expect_byte(photo_jpg.view_of(), 2, 0xFF, "photo jpg signature byte 2")?
+    let upload_probe = ffprobe_probe(ffprobe_path.clone(), video_upload.clone(), env.clone(), root.clone(), "upload video")?
+    expect_video_dimensions(upload_probe.clone(), 360, 640, "upload video")?
+    expect_duration_between(upload_probe, 3.5, 4.5, "upload video")?
+    let take1_probe = ffprobe_probe(ffprobe_path.clone(), take1_path.clone(), env.clone(), root.clone(), "take 1")?
+    expect_video_dimensions(take1_probe.clone(), 180, 320, "take 1")?
+    expect_duration_between(take1_probe, 0.8, 1.2, "take 1")?
+    let take2_probe = ffprobe_probe(ffprobe_path.clone(), take2_path.clone(), env.clone(), root.clone(), "take 2")?
+    expect_video_dimensions(take2_probe.clone(), 180, 320, "take 2")?
+    expect_duration_between(take2_probe, 0.8, 1.2, "take 2")?
+    let logo_probe = ffprobe_probe(ffprobe_path.clone(), logo_path, env.clone(), root.clone(), "logo png")?
+    expect_video_dimensions(logo_probe.clone(), 64, 64, "logo png")?
+    eq_str(logo_probe.codec, "png", "logo png codec")?
+    let photo_probe = ffprobe_probe(ffprobe_path.clone(), photo_path, env.clone(), root.clone(), "photo jpg")?
+    expect_video_dimensions(photo_probe.clone(), 64, 64, "photo jpg")?
+    eq_str(photo_probe.codec, "mjpeg", "photo jpg codec")?
+    let cover_probe = ffprobe_probe(ffprobe_path.clone(), cover_path, env.clone(), root.clone(), "cover png")?
+    expect_video_dimensions(cover_probe.clone(), 64, 64, "cover png")?
+    eq_str(cover_probe.codec, "png", "cover png codec")?
+
+    // Canonical fixture roots for path safety and /api/workspace identity.
+    let root_canon = canonical_path(root.clone(), env.clone(), root.clone(), "fixture root")?
+    let ws_canon = canonical_path(ws.clone(), env.clone(), root.clone(), "fixture workspace")?
+    eq_str(ws_canon.clone(), "$root_canon/ws", "fixture workspace canonical path")?
+    need(ws_canon.starts_with("$root_canon/"), "fixture workspace is not inside canonical fixture root")?
+
+    Fixture {
+        exe: exe_copy,
+        root: root_copy,
+        ws,
+        ws_canon,
+        env,
+        ffmpeg_bin: ffmpeg_path,
+        ffprobe_bin: ffprobe_path,
+        video_upload,
+        original,
+        take1,
+        take2,
+        logo_png,
+        photo_jpg,
+        cover_png,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lifecycle state carried across restarts
+
+struct Life {
+    feedback_id: str
+    note_id: str
+    v1: VariantInfo
+    v2: VariantInfo
+    before_rel: str
+    clip_rel: str
+    frame_rel: str
+    original_version_id: str
+    kept_version_id: str
+    pick_entry_id: str
+}
+
+fn version_with_cause(list: Vec<VersionInfo>, cause: str, label: str) -> VersionInfo fails { Gate } {
+    let i: u64 = 0
+    while i < list.len() {
+        match list[i].cause {
+            .Some(c) => if c == cause {
+                return list.get_cloned(i) ?? VersionInfo { id: "", media: "", file: "", size: 0, cause: .None, feedback_id: .None, variant: .None, source: .None }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    fail Gate { message: "$label: no version with cause $cause among ${list.len()}" }
+}
+
+fn version_with_variant(list: Vec<VersionInfo>, variant: str, label: str) -> VersionInfo fails { Gate } {
+    let i: u64 = 0
+    while i < list.len() {
+        match list[i].variant {
+            .Some(v) => if v == variant {
+                return list.get_cloned(i) ?? VersionInfo { id: "", media: "", file: "", size: 0, cause: .None, feedback_id: .None, variant: .None, source: .None }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    fail Gate { message: "$label: no version labelled $variant among ${list.len()}" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Semantic checks shared by the lifecycle and every restart
+
+const VIDEO_NAME: str = "[9x16] take.mp4"
+
+fn expect_sources(item: ItemDetail, label: str) -> () fails { Gate } {
+    eq_u64(item.sources.len(), 2, "$label sources count")?
+    eq_opt_str(item.sources[0].path.clone(), ".", "$label sources[0].path normalized")?
+    is_none_str(item.sources[0].url.clone(), "$label sources[0].url")?
+    is_none_str(item.sources[1].path.clone(), "$label sources[1].path")?
+    eq_opt_str(item.sources[1].url.clone(), "https://example.com/pack", "$label sources[1].url inert")?
+}
+
+fn expect_doc_metadata(item: ItemDetail, label: str) -> () fails { Gate } {
+    eq_str(item.doc_status.clone(), "review", "$label doc status")?
+    eq_opt_str(item.hook.clone(), "Wait for it", "$label hook")?
+    eq_opt_str(item.notes.clone(), "Cut the intro", "$label notes")?
+    eq_opt_str(item.format.clone(), "art", "$label format")?
+    eq_opt_str(item.inputs_style.clone(), "neon", "$label inputs.style")?
+    eq_bool(item.running, false, "$label running false")?
+    eq_bool(item.active_present, false, "$label no active agent")?
+}
+
+fn expect_refs_and_media(f: Fixture, item: ItemDetail, label: str) needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    eq_u64(item.media.len(), 2, "$label media count (video + root cover)")?
+    eq_str(item.media[0].name.clone(), VIDEO_NAME, "$label media[0].name")?
+    eq_str(item.media[0].kind.clone(), "video", "$label media[0].kind")?
+    eq_opt_str(item.media[0].aspect.clone(), "9x16", "$label media[0].aspect")?
+    eq_str(item.media[1].name.clone(), "cover.png", "$label media[1].name")?
+    eq_str(item.media[1].kind.clone(), "image", "$label media[1].kind")?
+    let cover_abs = safe_item_file(f.clone(), "cover.png", "$label cover.png path")?
+    expect_file_bytes(cover_abs, f.cover_png.view_of(), "$label cover.png bytes")?
+
+    eq_u64(item.references.len(), 2, "$label references count")?
+    eq_str(item.references[0].path.clone(), "references/logo.png", "$label ref[0].path")?
+    eq_str(item.references[0].name.clone(), "logo.png", "$label ref[0].name")?
+    eq_bool(item.references[0].dir, false, "$label ref[0].dir")?
+    eq_opt_str(item.references[0].kind.clone(), "image", "$label ref[0].kind")?
+    eq_str(item.references[1].path.clone(), "references/photos", "$label ref[1].path")?
+    eq_str(item.references[1].name.clone(), "photos", "$label ref[1].name")?
+    eq_bool(item.references[1].dir, true, "$label ref[1].dir")?
+    eq_opt_u64(item.references[1].files.clone(), 1, "$label ref[1].files")?
+
+    // References are listed separately from media and every server path is verified before use.
+    let i: u64 = 0
+    while i < item.references.len() {
+        let rel = item.references[i].path.clone()
+        need(rel.starts_with("references/"), "$label reference not under references/: $rel")?
+        need(rel != VIDEO_NAME && rel != "cover.png", "$label reference collides with media: $rel")?
+        let _ = safe_item_file(f.clone(), rel, "$label reference path")?
+        i += 1
+    }
+    let logo_abs = safe_item_file(f.clone(), item.references[0].path.clone(), "$label logo reference path")?
+    expect_file_bytes(logo_abs, f.logo_png.view_of(), "$label logo png bytes")?
+    let photo_abs = safe_item_file(f.clone(), "references/photos/a.jpg", "$label nested jpg reference path")?
+    expect_file_bytes(photo_abs, f.photo_jpg.view_of(), "$label nested jpg bytes")?
+}
+
+fn expect_note_resolved(item: ItemDetail, life: Life, label: str) -> () fails { Gate } {
+    let i: u64 = 0
+    let found = false
+    while i < item.feedback.len() {
+        if item.feedback[i].body == "Nice hook" {
+            found = true
+            eq_str(item.feedback[i].id.clone(), life.note_id.clone(), "$label note id")?
+            eq_str(item.feedback[i].status.clone(), "resolved", "$label note status")?
+            eq_opt_str(item.feedback[i].resolution.clone(), "Resolved in the web UI", "$label note resolution")?
+            need(item.feedback[i].decision.is_none(), "$label note must not have a decision")?
+            need(item.feedback[i].waiting.is_none(), "$label note must not wait for an agent")?
+            need(!item.feedback[i].has_run, "$label note must not have run an agent")?
+        }
+        i += 1
+    }
+    need(found, "$label: original note is missing")?
+}
+
+fn expect_request_with_takes(f: Fixture, fb: FeedbackInfo, life: Life, label: str) needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    eq_str(fb.id.clone(), life.feedback_id.clone(), "$label request id")?
+    eq_str(fb.body.clone(), "Punchier", "$label request body")?
+    eq_opt_str(fb.media.clone(), VIDEO_NAME, "$label request media")?
+    eq_opt_f64(fb.timecode.clone(), 1.0, "$label request timecode")?
+    eq_opt_f64(fb.end.clone(), 3.0, "$label request end")?
+    eq_opt_f64(fb.region_x.clone(), 0.1, "$label request region.x")?
+    eq_opt_f64(fb.region_y.clone(), 0.1, "$label request region.y")?
+    eq_opt_f64(fb.region_w.clone(), 0.5, "$label request region.w")?
+    eq_opt_f64(fb.region_h.clone(), 0.5, "$label request region.h")?
+    eq_opt_f64(fb.region_at.clone(), 1.0, "$label request region.at")?
+    eq_u64(fb.attachments.len(), 1, "$label request attachment count")?
+    eq_str(fb.attachments[0].clone(), "references/logo.png", "$label request attachment")?
+    eq_str(fb.status.clone(), "resolved", "$label request status")?
+    need(fb.waiting.is_none(), "$label request unexpectedly waits for an agent")?
+    need(!fb.has_run, "$label request unexpectedly has an agent run")?
+    eq_opt_str(fb.context_before.clone(), life.before_rel.clone(), "$label context.before association")?
+    eq_opt_str(fb.context_clip.clone(), life.clip_rel.clone(), "$label context.clip association")?
+    eq_opt_str(fb.context_frame.clone(), life.frame_rel.clone(), "$label context.frame association")?
+    expect_nonempty_file(snapshot_path(f.clone(), life.clip_rel.clone(), "$label context clip")?, "$label context clip file")?
+    expect_nonempty_file(snapshot_path(f.clone(), life.frame_rel.clone(), "$label context frame")?, "$label context frame file")?
+    need(fb.has_variants, "$label request has no variants block")?
+    eq_opt_u64(fb.variants_wanted.clone(), 2, "$label request variants.wanted")?
+    eq_opt_str(fb.variants_media.clone(), VIDEO_NAME, "$label request variants.media")?
+    eq_u64(fb.variants_saved.len(), 2, "$label request saved takes count")?
+    eq_str(fb.variants_saved[0].label.clone(), "Big captions", "$label saved[0].label")?
+    eq_str(fb.variants_saved[1].label.clone(), "Quiet captions", "$label saved[1].label")?
+    eq_str(fb.variants_saved[0].id.clone(), life.v1.id.clone(), "$label saved[0].id association")?
+    eq_str(fb.variants_saved[1].id.clone(), life.v2.id.clone(), "$label saved[1].id association")?
+    eq_str(fb.variants_saved[0].file.clone(), life.v1.file.clone(), "$label saved[0].file association")?
+    eq_str(fb.variants_saved[1].file.clone(), life.v2.file.clone(), "$label saved[1].file association")?
+    // Server-returned variant paths are validated before reading real MP4 bytes.
+    expect_snapshots(f.clone(), life.clone(), label)?
+    need(!bytes_equal(f.take1.view_of(), f.take2.view_of()), "$label fixture takes must stay distinct")?
+}
+
+fn snapshot_path(f: Fixture, rel: str, label: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    let checked = safe_item_file(f.clone(), rel.clone(), label)?
+    eq_str(checked.clone(), "${f.ws_canon}/items/art/takes/$rel", "$label canonical path")?
+    checked
+}
+
+fn expect_snapshots(f: Fixture, life: Life, label: str) needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    expect_file_bytes(snapshot_path(f.clone(), life.v1.file.clone(), "$label take 1")?, f.take1.view_of(), "$label take 1 bytes")?
+    expect_file_bytes(snapshot_path(f.clone(), life.v2.file.clone(), "$label take 2")?, f.take2.view_of(), "$label take 2 bytes")?
+    expect_file_bytes(snapshot_path(f.clone(), life.before_rel.clone(), "$label before")?, f.original.view_of(), "$label before snapshot bytes")?
+}
+
+fn check_common_persisted(f: Fixture, item: ItemDetail, life: Life, label: str) needs { std.sys.Process, std.sys.Fs } fails { Gate } {
+    expect_doc_metadata(item.clone(), label)?
+    expect_sources(item.clone(), label)?
+    expect_refs_and_media(f.clone(), item.clone(), label)?
+    expect_note_resolved(item.clone(), life.clone(), label)?
+    let req = feedback_by_id(item.feedback.clone(), life.feedback_id.clone(), label)?
+    expect_request_with_takes(f.clone(), req.clone(), life.clone(), label)?
+
+    // History retains the original upload and the kept take with verified bytes.
+    eq_u64(item.entries.len(), 2, "$label history entry count")?
+    let entry = item.entries[1]
+    eq_str(entry.id.clone(), life.pick_entry_id.clone(), "$label pick entry id")?
+    eq_str(entry.kind.clone(), "media", "$label pick entry kind")?
+    eq_opt_str(entry.cause.clone(), "edit", "$label pick entry cause")?
+    eq_opt_str(entry.media.clone(), VIDEO_NAME, "$label pick entry media")?
+    eq_opt_str(entry.feedback_id.clone(), life.feedback_id.clone(), "$label pick entry feedbackId")?
+    eq_opt_str(entry.from.clone(), life.original_version_id.clone(), "$label pick entry from")?
+    eq_opt_str(entry.to.clone(), life.kept_version_id.clone(), "$label pick entry to")?
+    let original_version = version_with_cause(item.versions.clone(), "original", label)?
+    eq_str(original_version.id.clone(), life.original_version_id.clone(), "$label original version id")?
+    eq_str(original_version.media.clone(), VIDEO_NAME, "$label original version media")?
+    is_none_str(original_version.feedback_id.clone(), "$label original version feedbackId")?
+    eq_str(original_version.file.clone(), life.before_rel.clone(), "$label original version file")?
+    eq_u64(original_version.size, f.original.len(), "$label original version size")?
+    let original_abs = safe_item_file(f.clone(), original_version.file.clone(), "$label original version path")?
+    expect_file_bytes(original_abs, f.original.view_of(), "$label original version bytes")?
+    let kept_version = version_with_variant(item.versions.clone(), "Big captions", label)?
+    eq_str(kept_version.id.clone(), life.kept_version_id.clone(), "$label kept version id")?
+    eq_str(kept_version.media.clone(), VIDEO_NAME, "$label kept version media")?
+    eq_opt_str(kept_version.cause.clone(), "edit", "$label kept version cause")?
+    eq_opt_str(kept_version.feedback_id.clone(), life.feedback_id.clone(), "$label kept version feedbackId")?
+    eq_u64(kept_version.size, f.take1.len(), "$label kept version size")?
+    let kept_abs = safe_item_file(f.clone(), kept_version.file.clone(), "$label kept version path")?
+    expect_file_bytes(kept_abs, f.take1.view_of(), "$label kept version mp4 bytes")?
+
+    // Persisted files exist with meaningful markers independent of YAML key quoting style.
+    expect_nonempty_file(item_yaml_path(f.clone(), "item.yaml path")?, "$label item.yaml")?
+    expect_nonempty_file(history_yaml_path(f.clone(), "history.yaml path")?, "$label history.yaml")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Takes", "$label item.yaml title marker")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Cut the intro", "$label item.yaml notes marker")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Punchier", "$label item.yaml request marker")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Big captions", "$label item.yaml take 1 marker")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Quiet captions", "$label item.yaml take 2 marker")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Resolved in the web UI", "$label item.yaml resolution marker")?
+    expect_persisted(history_yaml_path(f.clone(), "history.yaml path")?, "Big captions", "$label history.yaml variant marker")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 1: create -> patch -> media/refs -> feedback -> queue edit (region/range/takes) ->
+// MCP takes -> pick -> note resolve. Everything stays persisted in the workspace.
+
+fn phase_main(f: Fixture) -> Life needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Gate, std.sys.IoError, std.Malformed } {
+    let port = free_port()?
+    let child = start_server(f.exe.clone(), f.ws.clone(), f.root.clone(), f.env.clone(), port)?
+    defer stop_server(move child)
+    wait_server_ready(mut child, f.clone(), port)?
+    let base = "http://127.0.0.1:$port"
+    let out = "${f.root}/resp.json"
+    let item_q = "art%2Ftakes"
+
+    // -- POST /api/items: nested art/takes with format and inputs preserved
+    let create_body = "{\"title\":\"Takes\",\"format\":\"art\",\"inputs\":{\"style\":\"neon\"}}"
+    let created_reply = http_call("POST", "$base/api/items", .Some(create_body), [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(created_reply, 200, "POST /api/items")?
+    let created = item_of(http_json(created_reply, "create item")?, "create item")?
+    eq_str(created.id.clone(), "art/takes", "created item id")?
+    eq_str(created.dir.clone(), "items/art/takes", "created item dir")?
+    eq_bool(created.running, false, "created item running false")?
+    eq_bool(created.active_present, false, "created item has no active agent")?
+    eq_str(created.title.clone(), "Takes", "created item title")?
+    eq_str(created.doc_status.clone(), "drafting", "created item status")?
+    eq_opt_str(created.format.clone(), "art", "created item format")?
+    eq_opt_str(created.inputs_style.clone(), "neon", "created item inputs.style")?
+    eq_u64(created.sources.len(), 0, "created item has no sources yet")?
+    eq_u64(created.media.len(), 0, "created item has no media yet")?
+    eq_u64(created.feedback.len(), 0, "created item has no feedback yet")?
+    let reread_created = get_item_ok(base.clone(), f.clone(), "item re-read after create")?
+    eq_str(reread_created.id.clone(), "art/takes", "re-read created id")?
+    eq_str(reread_created.title.clone(), "Takes", "re-read created title")?
+    eq_str(reread_created.doc_status.clone(), "drafting", "re-read created status")?
+    eq_opt_str(reread_created.format.clone(), "art", "re-read created format")?
+    eq_opt_str(reread_created.inputs_style.clone(), "neon", "re-read created inputs.style")?
+    eq_bool(reread_created.running, false, "re-read created running false")?
+    need(exists_at(item_yaml_path(f.clone(), "item.yaml path")?), "created item.yaml is missing")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Takes", "item.yaml title marker")?
+    std.sys.Stdio.eprintln("PASS POST /api/items created nested art/takes with seeded style neon")
+
+    let list_reply = http_call("GET", "$base/api/items", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(list_reply, 200, "GET /api/items after create")?
+    let summaries = summaries_of(http_json(list_reply, "items after create")?, "items after create")?
+    let s0 = summary_by_id(summaries, "art/takes", "items after create")?
+    eq_str(s0.title.clone(), "Takes", "items[0].title")?
+    eq_str(s0.status.clone(), "drafting", "items[0].status")?
+    eq_opt_str(s0.format.clone(), "art", "items[0].format")?
+    eq_u64(s0.open_feedback, 0, "items[0].openFeedback")?
+    eq_bool(s0.running, false, "items[0].running false")?
+
+    // -- PATCH status/hook/notes + inert sources; format and inputs stay
+    let patch_body = "{\"status\":\"review\",\"hook\":\"Wait for it\",\"notes\":\"Cut the intro\",\"sources\":[{\"path\":\"${f.ws}\"},{\"url\":\"https://example.com/pack\"}]}"
+    let patched_reply = http_call("PATCH", "$base/api/item?id=$item_q", .Some(patch_body), [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(patched_reply, 200, "PATCH /api/item")?
+    let patched = item_of(http_json(patched_reply, "patch item")?, "patch item")?
+    eq_str(patched.doc_status.clone(), "review", "patched status")?
+    eq_opt_str(patched.hook.clone(), "Wait for it", "patched hook")?
+    eq_opt_str(patched.notes.clone(), "Cut the intro", "patched notes")?
+    eq_opt_str(patched.format.clone(), "art", "patched keeps format")?
+    eq_opt_str(patched.inputs_style.clone(), "neon", "patched keeps inputs.style")?
+    expect_sources(patched.clone(), "patched")?
+    eq_bool(patched.running, false, "patched running false")?
+    eq_u64(patched.cursor, 1, "history cursor after details patch")?
+    eq_u64(patched.entries.len(), 1, "history entries after details patch")?
+    eq_str(patched.entries[0].kind.clone(), "details", "history first entry kind")?
+    // semantic public re-read of patched fields and sources (no YAML quoting assumptions)
+    let reread_patched = get_item_ok(base.clone(), f.clone(), "item re-read after patch")?
+    eq_str(reread_patched.doc_status.clone(), "review", "re-read patched status")?
+    eq_opt_str(reread_patched.hook.clone(), "Wait for it", "re-read patched hook")?
+    eq_opt_str(reread_patched.notes.clone(), "Cut the intro", "re-read patched notes")?
+    eq_opt_str(reread_patched.format.clone(), "art", "re-read patched format")?
+    eq_opt_str(reread_patched.inputs_style.clone(), "neon", "re-read patched inputs.style")?
+    expect_sources(reread_patched.clone(), "re-read patched")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Cut the intro", "item.yaml notes marker")?
+    std.sys.Stdio.eprintln("PASS PATCH /api/item preserved format/inputs, normalized sources and recorded details history")
+
+    // -- upload real local synthetic video
+    let fields: Vec<str> = ["-F", "file=@${f.video_upload};filename=take.mp4"]
+    let media_reply = http_call("POST", "$base/api/item/media?id=$item_q", .None, fields, f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(media_reply, 200, "POST /api/item/media")?
+    let with_video = item_of(http_json(media_reply, "upload media")?, "upload media")?
+    eq_u64(with_video.media.len(), 1, "uploaded media count")?
+    eq_str(with_video.media[0].name.clone(), VIDEO_NAME, "uploaded media name")?
+    eq_str(with_video.media[0].kind.clone(), "video", "uploaded media kind")?
+    eq_opt_str(with_video.media[0].aspect.clone(), "9x16", "uploaded media aspect")?
+    eq_u64(with_video.media[0].size, f.original.len(), "uploaded media size")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.original.view_of(), "uploaded media bytes")?
+    let upload_probe = ffprobe_probe(f.ffprobe_bin.clone(), main_media_path(f.clone(), "main media path")?, f.env.clone(), f.root.clone(), "stored upload video")?
+    expect_video_dimensions(upload_probe.clone(), 360, 640, "stored upload video")?
+    expect_duration_between(upload_probe, 3.5, 4.5, "stored upload video")?
+    std.sys.Stdio.eprintln("PASS POST /api/item/media stored [9x16] take.mp4 with real bytes")
+
+    // -- separate root cover.png plus real PNG/JPG references (distinct from media)
+    let cover_root = canonical_path("${f.ws}/items/art/takes", f.env.clone(), f.root.clone(), "item root before cover")?
+    eq_str(cover_root.clone(), "${f.ws_canon}/items/art/takes", "item root canonical before cover")?
+    write_bytes_at("${cover_root}/cover.png", f.cover_png.clone())?
+    let logo_path = "${f.root}/logo.png"
+    let photo_path = "${f.root}/a.jpg"
+    let ref_fields: Vec<str> = [
+        "-F", "files=@${logo_path};filename=logo.png",
+        "-F", "files=@${photo_path};filename=a.jpg",
+        "-F", "paths=logo.png",
+        "-F", "paths=photos/a.jpg",
+    ]
+    let refs_reply = http_call("POST", "$base/api/item/references?id=$item_q", .None, ref_fields, f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(refs_reply, 200, "POST /api/item/references")?
+    let dropped = refs_result_of(http_json(refs_reply, "upload references")?, "upload references")?
+    eq_u64(dropped.added.len(), 2, "added references count")?
+    eq_str(dropped.added[0].clone(), "references/logo.png", "added[0]")?
+    eq_str(dropped.added[1].clone(), "references/photos", "added[1]")?
+    expect_refs_and_media(f.clone(), dropped.item.clone(), "uploaded references")?
+    std.sys.Stdio.eprintln("PASS POST /api/item/references stored real PNG/JPG refs separately from video + cover.png media")
+
+    // -- add feedback note
+    let note_body = "{\"body\":\"Nice hook\",\"media\":\"$VIDEO_NAME\",\"timecode\":2}"
+    let note_reply = http_call("POST", "$base/api/item/feedback?id=$item_q", .Some(note_body), [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(note_reply, 200, "POST /api/item/feedback")?
+    let noted = item_of(http_json(note_reply, "add feedback")?, "add feedback")?
+    eq_u64(noted.feedback.len(), 1, "feedback count after note")?
+    let note = noted.feedback[0].clone()
+    need(!note.id.is_empty(), "feedback note id is empty")?
+    eq_str(note.body.clone(), "Nice hook", "note body")?
+    eq_opt_str(note.media.clone(), VIDEO_NAME, "note media")?
+    eq_opt_f64(note.timecode.clone(), 2.0, "note timecode")?
+    eq_str(note.status.clone(), "open", "note status")?
+    need(note.waiting.is_none(), "note must not wait for an agent")?
+    need(!note.has_run, "note must not have an agent run")?
+    let note_id = note.id.clone()
+
+    let open_reply = http_call("GET", "$base/api/feedback", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(open_reply, 200, "GET /api/feedback")?
+    let open_rows = rows_from_array(http_json(open_reply, "open feedback")?, "open feedback")?
+    eq_u64(open_rows.len(), 1, "open feedback count after note")?
+    eq_str(open_rows[0].item.clone(), "art/takes", "open feedback item")?
+    eq_str(open_rows[0].title.clone(), "Takes", "open feedback title")?
+    eq_str(open_rows[0].feedback.body.clone(), "Nice hook", "open feedback body")?
+    let reread_note = get_item_ok(base.clone(), f.clone(), "item re-read after note")?
+    let reread_note_row = feedback_by_id(reread_note.feedback.clone(), note_id.clone(), "re-read note")?
+    eq_str(reread_note_row.body.clone(), "Nice hook", "re-read note body")?
+    eq_opt_f64(reread_note_row.timecode.clone(), 2.0, "re-read note timecode")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Nice hook", "item.yaml note marker")?
+    std.sys.Stdio.eprintln("PASS POST /api/item/feedback stored an open note and listed it")
+
+    // -- queue edit: agent queue only; require clean receipt, no agent/waiting/running/steered
+    let edit_body = "{\"agent\":\"queue\",\"body\":\"Punchier\",\"media\":\"$VIDEO_NAME\",\"timecode\":1,\"end\":3,\"region\":{\"x\":0.1,\"y\":0.1,\"w\":0.5,\"h\":0.5,\"at\":1},\"attachments\":[\"references/logo.png\"],\"variants\":2}"
+    let ask_reply = http_call("POST", "$base/api/item/edit?id=$item_q", .Some(edit_body), [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(ask_reply, 200, "POST /api/item/edit (queue)")?
+    let asked = receipt_of(http_json(ask_reply, "request edit")?, "request edit")?
+    eq_opt_str(asked.sent.clone(), "queue", "edit receipt sent queue")?
+    need(!asked.prompt_present, "edit receipt prompt must be absent for queue")?
+    eq_u64(asked.warnings.len(), 0, "queue edit receipt warnings must be empty")?
+    if asked.steered is .Some(true) {
+        fail Gate { message: "queue edit receipt must not report a steered agent" }
+    }
+    eq_bool(asked.item.running, false, "queue edit item running false")?
+    eq_bool(asked.item.active_present, false, "queue edit item has no active agent")?
+    need(!asked.feedback_id.is_empty(), "edit receipt feedbackId is empty")?
+    let feedback_id = asked.feedback_id.clone()
+    let requested = feedback_by_id(asked.item.feedback.clone(), feedback_id.clone(), "request edit item")?
+    eq_str(requested.body.clone(), "Punchier", "request body")?
+    eq_opt_str(requested.media.clone(), VIDEO_NAME, "request media")?
+    eq_opt_f64(requested.timecode.clone(), 1.0, "request timecode")?
+    eq_opt_f64(requested.end.clone(), 3.0, "request end")?
+    eq_opt_f64(requested.region_x.clone(), 0.1, "request region.x")?
+    eq_opt_f64(requested.region_y.clone(), 0.1, "request region.y")?
+    eq_opt_f64(requested.region_w.clone(), 0.5, "request region.w")?
+    eq_opt_f64(requested.region_h.clone(), 0.5, "request region.h")?
+    eq_opt_f64(requested.region_at.clone(), 1.0, "request region.at")?
+    eq_u64(requested.attachments.len(), 1, "request attachments count")?
+    eq_str(requested.attachments[0].clone(), "references/logo.png", "request attachment")?
+    eq_str(requested.status.clone(), "open", "request status")?
+    need(requested.waiting.is_none(), "queued request must not carry an agent waiting")?
+    need(!requested.has_run, "queued request must not carry an agent run")?
+    need(requested.has_variants, "request has no variants block")?
+    eq_opt_u64(requested.variants_wanted.clone(), 2, "request variants.wanted")?
+    eq_opt_str(requested.variants_media.clone(), VIDEO_NAME, "request variants.media")?
+    eq_u64(requested.variants_saved.len(), 0, "request variants.saved initially empty")?
+    let before_rel = match requested.context_before.clone() {
+        .Some(p) => p,
+        .None => fail Gate { message: "request context.before is missing" },
+    }
+    contains_str(before_rel.clone(), "before", "request context.before path")?
+    let before_abs = safe_item_file(f.clone(), before_rel.clone(), "request context.before path")?
+    expect_file_bytes(before_abs.clone(), f.original.view_of(), "request before snapshot bytes")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Punchier", "item.yaml request marker")?
+    std.sys.Stdio.eprintln("PASS POST /api/item/edit queued cleanly with range, region, attachment, variants=2")
+
+    // -- edit prompt waits for context material; real ffprobe-validated clip/frame/before
+    let prompt_reply = http_call("GET", "$base/api/item/edit/prompt?id=$item_q&feedbackId=$feedback_id", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(prompt_reply, 200, "GET /api/item/edit/prompt")?
+    let prompt_root = http_json(prompt_reply, "edit prompt")?
+    let prompt_text = req_str(prompt_root, "prompt", "edit prompt")?
+    contains_str(prompt_text.clone(), "Punchier", "edit prompt request text")?
+    contains_str(prompt_text.clone(), "save_variant", "edit prompt mentions save_variant for variants")?
+    contains_str(prompt_text.clone(), "2 versions", "edit prompt mentions 2 versions")?
+
+    let readied_item = get_item_ok(base.clone(), f.clone(), "item after prompt")?
+    expect_doc_metadata(readied_item.clone(), "item after prompt")?
+    expect_sources(readied_item.clone(), "item after prompt")?
+    let readied = feedback_by_id(readied_item.feedback.clone(), feedback_id.clone(), "item after prompt")?
+    eq_str(readied.body.clone(), "Punchier", "readied request body")?
+    eq_opt_f64(readied.timecode.clone(), 1.0, "readied request timecode")?
+    eq_opt_f64(readied.end.clone(), 3.0, "readied request end")?
+    eq_opt_f64(readied.region_x.clone(), 0.1, "readied request region.x")?
+    eq_opt_f64(readied.region_y.clone(), 0.1, "readied request region.y")?
+    eq_opt_f64(readied.region_w.clone(), 0.5, "readied request region.w")?
+    eq_opt_f64(readied.region_h.clone(), 0.5, "readied request region.h")?
+    eq_opt_f64(readied.region_at.clone(), 1.0, "readied request region.at")?
+    eq_u64(readied.attachments.len(), 1, "readied request attachments")?
+    eq_str(readied.attachments[0].clone(), "references/logo.png", "readied request attachment")?
+    eq_str(readied.status.clone(), "open", "readied request status")?
+    need(readied.waiting.is_none(), "readied request must not wait for an agent")?
+    need(!readied.has_run, "readied request must not carry an agent run")?
+    let clip_rel = match readied.context_clip.clone() {
+        .Some(p) => p,
+        .None => fail Gate { message: "request context.clip is missing for a real video" },
+    }
+    let frame_rel = match readied.context_frame.clone() {
+        .Some(p) => p,
+        .None => fail Gate { message: "request context.frame is missing for region at 1s" },
+    }
+    let clip_abs = safe_item_file(f.clone(), clip_rel.clone(), "context clip path")?
+    let frame_abs = safe_item_file(f.clone(), frame_rel.clone(), "context frame path")?
+    let readied_before_abs = safe_item_file(f.clone(), before_rel.clone(), "context before path")?
+    expect_nonempty_file(clip_abs.clone(), "context clip")?
+    expect_nonempty_file(frame_abs.clone(), "context frame")?
+    expect_file_bytes(readied_before_abs.clone(), f.original.view_of(), "before snapshot after prompt")?
+
+    // Real clip: 2-second re-cut of the 4-second 360x640 upload (rejects a copied original or wrong file).
+    let clip_probe = ffprobe_probe(f.ffprobe_bin.clone(), clip_abs.clone(), f.env.clone(), f.root.clone(), "context clip")?
+    expect_video_dimensions(clip_probe.clone(), 360, 640, "context clip")?
+    expect_duration_between(clip_probe.clone(), 1.5, 2.5, "context clip")?
+    eq_str(clip_probe.codec.clone(), "h264", "context clip codec")?
+    let clip_bytes = read_bytes_at(clip_abs.clone())?
+    need(!bytes_equal(clip_bytes.view_of(), f.original.view_of()), "context clip must not be a copy of the original upload")?
+    // Real frame: PNG at the source dimensions, not a logo/cover or plain text.
+    let frame_probe = ffprobe_probe(f.ffprobe_bin.clone(), frame_abs.clone(), f.env.clone(), f.root.clone(), "context frame")?
+    expect_video_dimensions(frame_probe.clone(), 360, 640, "context frame")?
+    eq_str(frame_probe.codec.clone(), "png", "context frame codec")?
+    let frame_bytes = read_bytes_at(frame_abs.clone())?
+    expect_byte(frame_bytes.view_of(), 0, 0x89, "context frame png signature byte 0")?
+    expect_byte(frame_bytes.view_of(), 1, 0x50, "context frame png signature byte 1")?
+    need(!bytes_equal(frame_bytes.view_of(), clip_bytes.view_of()), "context frame must differ from clip")?
+
+    // pending list via HTTP /api/items (typed fields, not defaults)
+    let pending_reply = http_call("GET", "$base/api/items", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(pending_reply, 200, "GET /api/items pending")?
+    let pending_summaries = summaries_of(http_json(pending_reply, "items pending")?, "items pending")?
+    let pending_item = summary_by_id(pending_summaries, "art/takes", "items pending")?
+    eq_bool(pending_item.running, false, "pending item running false")?
+    eq_u64(pending_item.open_feedback, 2, "pending openFeedback count")?
+    eq_u64(pending_item.requests.len(), 2, "pending requests count")?
+    let pending_req = feedback_by_id(pending_item.requests.clone(), feedback_id.clone(), "pending requests")?
+    eq_str(pending_req.body.clone(), "Punchier", "pending request body")?
+    eq_str(pending_req.status.clone(), "open", "pending request status")?
+    eq_opt_f64(pending_req.timecode.clone(), 1.0, "pending request timecode")?
+    eq_opt_f64(pending_req.end.clone(), 3.0, "pending request end")?
+    eq_opt_f64(pending_req.region_x.clone(), 0.1, "pending request region.x")?
+    eq_opt_f64(pending_req.region_y.clone(), 0.1, "pending request region.y")?
+    eq_opt_f64(pending_req.region_w.clone(), 0.5, "pending request region.w")?
+    eq_opt_f64(pending_req.region_h.clone(), 0.5, "pending request region.h")?
+    eq_opt_f64(pending_req.region_at.clone(), 1.0, "pending request region.at")?
+    eq_opt_u64(pending_req.variants_wanted.clone(), 2, "pending request variants.wanted")?
+    eq_u64(pending_req.variants_saved.len(), 0, "pending request saved empty before takes")?
+    eq_u64(pending_req.attachments.len(), 1, "pending request attachments")?
+    eq_str(pending_req.attachments[0].clone(), "references/logo.png", "pending request attachment")?
+    need(pending_req.waiting.is_none(), "pending request must not wait for an agent")?
+    need(!pending_req.has_run, "pending request must not have an agent run")?
+    std.sys.Stdio.eprintln("PASS edit context clip/frame/before verified with ffprobe and pending /api/items is typed")
+
+    // -- public MCP: list_open_feedback, then two sequential save_variant takes (real MP4 bytes)
+    let mcp = start_mcp(f.exe.clone(), f.ws.clone(), f.root.clone(), f.env.clone())?
+    defer mcp_release(move mcp)
+    initialize_mcp(mut mcp)?
+
+    let open_payload = mcp_call_tool(mut mcp, "list_open_feedback", "{}", "mcp list_open_feedback")?
+    let mcp_rows = rows_from_mcp_payload(open_payload, "mcp list_open_feedback")?
+    let mcp_row = row_by_feedback_id(mcp_rows, feedback_id.clone(), "mcp list_open_feedback")?
+    eq_str(mcp_row.item.clone(), "art/takes", "MCP open feedback item")?
+    eq_str(mcp_row.title.clone(), "Takes", "MCP open feedback title")?
+    eq_str(mcp_row.feedback.body.clone(), "Punchier", "MCP open feedback body")?
+    eq_opt_f64(mcp_row.feedback.region_w.clone(), 0.5, "MCP open feedback region.w")?
+    eq_opt_f64(mcp_row.feedback.timecode.clone(), 1.0, "MCP open feedback timecode")?
+    eq_opt_f64(mcp_row.feedback.end.clone(), 3.0, "MCP open feedback end")?
+    eq_opt_u64(mcp_row.feedback.variants_wanted.clone(), 2, "MCP open feedback variants.wanted")?
+    eq_u64(mcp_row.feedback.attachments.len(), 1, "MCP open feedback attachments")?
+    std.sys.Stdio.eprintln("PASS MCP list_open_feedback exposes the queued request")
+
+    // take 1: write the first real MP4 over the request's media, then save_variant
+    write_bytes_at(main_media_path(f.clone(), "main media path")?, f.take1.clone())?
+    let save1_args = "{\"item\":\"art/takes\",\"feedbackId\":\"$feedback_id\",\"label\":\"Big captions\",\"media\":\"$VIDEO_NAME\"}"
+    let save1_payload = mcp_call_tool(mut mcp, "save_variant", save1_args, "mcp save_variant Big captions")?
+    let save1 = save_variant_result_of(save1_payload, "save_variant Big captions")?
+    eq_str(save1.variant.label.clone(), "Big captions", "take 1 label")?
+    eq_u64(save1.saved, 1, "take 1 saved count")?
+    eq_opt_u64(save1.wanted.clone(), 2, "take 1 wanted")?
+    need(!save1.variant.id.is_empty(), "take 1 id is empty")?
+    eq_str(save1.variant.file.clone(), "edits/$feedback_id/variants/${save1.variant.id}.mp4", "take 1 file path")?
+    let v1_abs = safe_item_file(f.clone(), save1.variant.file.clone(), "take 1 variant file path")?
+    expect_file_bytes(v1_abs.clone(), f.take1.view_of(), "take 1 mp4 bytes")?
+
+    // take 2: a distinct real MP4 over the same media name, then save_variant
+    write_bytes_at(main_media_path(f.clone(), "main media path")?, f.take2.clone())?
+    let save2_args = "{\"item\":\"art/takes\",\"feedbackId\":\"$feedback_id\",\"label\":\"Quiet captions\",\"media\":\"$VIDEO_NAME\"}"
+    let save2_payload = mcp_call_tool(mut mcp, "save_variant", save2_args, "mcp save_variant Quiet captions")?
+    let save2 = save_variant_result_of(save2_payload, "save_variant Quiet captions")?
+    eq_str(save2.variant.label.clone(), "Quiet captions", "take 2 label")?
+    eq_u64(save2.saved, 2, "take 2 saved count")?
+    eq_opt_u64(save2.wanted.clone(), 2, "take 2 wanted")?
+    need(!save2.variant.id.is_empty(), "take 2 id is empty")?
+    eq_str(save2.variant.file.clone(), "edits/$feedback_id/variants/${save2.variant.id}.mp4", "take 2 file path")?
+    need(save2.variant.id != save1.variant.id, "the two takes share a variant id")?
+    need(save2.variant.file != save1.variant.file, "the two takes share a file")?
+    let v2_abs = safe_item_file(f.clone(), save2.variant.file.clone(), "take 2 variant file path")?
+    let first_again = snapshot_path(f.clone(), save1.variant.file.clone(), "take 1 after take 2")?
+    need(v2_abs != first_again, "the two takes resolve to the same file")?
+    expect_file_bytes(v2_abs.clone(), f.take2.view_of(), "take 2 mp4 bytes")?
+    expect_file_bytes(first_again, f.take1.view_of(), "take 1 mp4 unchanged after take 2")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.take2.view_of(), "main media holds last edited take before pick")?
+    // True EOF status after all expected responses were validated.
+    mcp_finish(mut mcp, "mcp EOF")?
+
+    // variants persisted and listed as pending with both takes (semantic re-read of item + summaries)
+    let after_takes_reply = http_call("GET", "$base/api/items", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(after_takes_reply, 200, "GET /api/items after takes")?
+    let after_takes_summaries = summaries_of(http_json(after_takes_reply, "items after takes")?, "items after takes")?
+    let after_takes_item = summary_by_id(after_takes_summaries, "art/takes", "items after takes")?
+    eq_bool(after_takes_item.running, false, "after takes running false")?
+    eq_u64(after_takes_item.open_feedback, 2, "openFeedback after takes")?
+    let after_takes_req = feedback_by_id(after_takes_item.requests.clone(), feedback_id.clone(), "requests after takes")?
+    eq_opt_u64(after_takes_req.variants_wanted.clone(), 2, "summary variants.wanted")?
+    eq_opt_str(after_takes_req.variants_media.clone(), VIDEO_NAME, "summary variants.media")?
+    eq_u64(after_takes_req.variants_saved.len(), 2, "summary variants.saved count")?
+    eq_str(after_takes_req.variants_saved[0].label.clone(), "Big captions", "summary saved[0].label")?
+    eq_str(after_takes_req.variants_saved[1].label.clone(), "Quiet captions", "summary saved[1].label")?
+    eq_str(after_takes_req.variants_saved[0].id.clone(), save1.variant.id.clone(), "summary saved[0].id")?
+    eq_str(after_takes_req.variants_saved[1].id.clone(), save2.variant.id.clone(), "summary saved[1].id")?
+    eq_str(after_takes_req.variants_saved[0].file.clone(), save1.variant.file.clone(), "summary saved[0].file")?
+    eq_str(after_takes_req.variants_saved[1].file.clone(), save2.variant.file.clone(), "summary saved[1].file")?
+    need(after_takes_req.variants_picked.is_none(), "variants.picked must be absent before pick")?
+    let after_takes_detail = get_item_ok(base.clone(), f.clone(), "item re-read after takes")?
+    let after_takes_fb = feedback_by_id(after_takes_detail.feedback.clone(), feedback_id.clone(), "item re-read after takes")?
+    eq_u64(after_takes_fb.variants_saved.len(), 2, "detail saved takes count")?
+    eq_str(after_takes_fb.variants_saved[0].file.clone(), save1.variant.file.clone(), "detail saved[0].file")?
+    eq_str(after_takes_fb.variants_saved[1].file.clone(), save2.variant.file.clone(), "detail saved[1].file")?
+    need(after_takes_fb.variants_picked.is_none(), "detail variants.picked must be absent before pick")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Big captions", "item.yaml take 1 marker")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Quiet captions", "item.yaml take 2 marker")?
+    std.sys.Stdio.eprintln("PASS MCP save_variant persisted two distinct valid MP4 takes")
+
+    // -- pick take 1 with the original HTTP edit/pick body (feedbackId, variantId, file)
+    let pick_body = "{\"feedbackId\":\"$feedback_id\",\"variantId\":\"${save1.variant.id}\",\"file\":\"${save1.variant.file}\"}"
+    let pick_reply = http_call("POST", "$base/api/item/edit/pick?id=$item_q", .Some(pick_body), [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(pick_reply, 200, "POST /api/item/edit/pick")?
+    let picked = item_of(http_json(pick_reply, "pick item")?, "pick item")?
+    expect_doc_metadata(picked.clone(), "picked")?
+    expect_sources(picked.clone(), "picked")?
+    let picked_req = feedback_by_id(picked.feedback.clone(), feedback_id.clone(), "pick item")?
+    eq_str(picked_req.status.clone(), "resolved", "picked request status")?
+    eq_opt_str(picked_req.decision.clone(), "approved", "picked request decision")?
+    eq_opt_str(picked_req.variants_picked.clone(), "Big captions", "picked request variants.picked")?
+    eq_u64(picked_req.variants_saved.len(), 2, "picked request keeps both saved takes")?
+    eq_str(picked_req.variants_saved[0].label.clone(), "Big captions", "picked saved[0].label")?
+    eq_str(picked_req.variants_saved[1].label.clone(), "Quiet captions", "picked saved[1].label")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.take1.view_of(), "picked main media is take 1 MP4")?
+    eq_str(picked_req.variants_saved[0].file.clone(), save1.variant.file.clone(), "picked take 1 file")?
+    eq_str(picked_req.variants_saved[1].file.clone(), save2.variant.file.clone(), "picked take 2 file")?
+    expect_file_bytes(snapshot_path(f.clone(), save1.variant.file.clone(), "picked take 1")?, f.take1.view_of(), "picked take 1 copy stays valid MP4")?
+    expect_file_bytes(snapshot_path(f.clone(), save2.variant.file.clone(), "picked take 2")?, f.take2.view_of(), "picked take 2 copy stays valid MP4")?
+    eq_u64(picked.cursor, 2, "history cursor after pick")?
+    eq_u64(picked.entries.len(), 2, "history entries after pick")?
+    eq_str(picked.entries[0].kind.clone(), "details", "history entries[0] remains details")?
+    eq_str(picked.entries[1].kind.clone(), "media", "history entries[1] kind media")?
+    eq_opt_str(picked.entries[1].cause.clone(), "edit", "history pick entry cause")?
+    eq_opt_str(picked.entries[1].media.clone(), VIDEO_NAME, "history pick entry media")?
+    eq_opt_str(picked.entries[1].feedback_id.clone(), feedback_id.clone(), "history pick entry feedbackId")?
+    let pick_entry_id = picked.entries[1].id.clone()
+    need(!pick_entry_id.is_empty(), "history pick entry id is empty")?
+    let pick_from = match picked.entries[1].from.clone() {
+        .Some(v) => v,
+        .None => fail Gate { message: "history pick entry has no from version" },
+    }
+    let pick_to = match picked.entries[1].to.clone() {
+        .Some(v) => v,
+        .None => fail Gate { message: "history pick entry has no to version" },
+    }
+
+    need(!pick_from.is_empty() && !pick_to.is_empty() && pick_from != pick_to, "pick must link two distinct version ids")?
+    let original_version = version_with_cause(picked.versions.clone(), "original", "picked history")?
+    eq_str(original_version.media.clone(), VIDEO_NAME, "original version media")?
+    is_none_str(original_version.feedback_id.clone(), "original version feedbackId")?
+    eq_str(original_version.id.clone(), pick_from.clone(), "original version id matches pick entry.from")?
+    eq_str(original_version.file.clone(), before_rel.clone(), "original version file is the before snapshot")?
+    eq_u64(original_version.size, f.original.len(), "original version size")?
+    let original_version_abs = safe_item_file(f.clone(), original_version.file.clone(), "original version file path")?
+    expect_file_bytes(original_version_abs.clone(), f.original.view_of(), "original version bytes")?
+
+    let kept_version = version_with_variant(picked.versions.clone(), "Big captions", "picked history")?
+    eq_str(kept_version.media.clone(), VIDEO_NAME, "kept version media")?
+    eq_str(kept_version.id.clone(), pick_to.clone(), "kept version id matches pick entry.to")?
+    eq_opt_str(kept_version.cause.clone(), "edit", "kept version cause")?
+    eq_opt_str(kept_version.feedback_id.clone(), feedback_id.clone(), "kept version feedbackId")?
+    need(kept_version.file.starts_with("edits/$feedback_id/kept-"), "kept version file path: ${kept_version.file}")?
+    eq_u64(kept_version.size, f.take1.len(), "kept version size (take 1 MP4)")?
+    let kept_abs = safe_item_file(f.clone(), kept_version.file.clone(), "kept version file path")?
+    expect_file_bytes(kept_abs.clone(), f.take1.view_of(), "kept version mp4 bytes")?
+    eq_opt_str(picked.head_version.clone(), kept_version.id.clone(), "history head points at kept version")?
+    eq_opt_u64(picked.head_size.clone(), f.take1.len(), "history head size")?
+
+    // Semantic re-read after pick instead of exact YAML formatting.
+    let reread_picked = get_item_ok(base.clone(), f.clone(), "item re-read after pick")?
+    expect_doc_metadata(reread_picked.clone(), "re-read picked")?
+    expect_sources(reread_picked.clone(), "re-read picked")?
+    let reread_picked_req = feedback_by_id(reread_picked.feedback.clone(), feedback_id.clone(), "re-read picked")?
+    eq_str(reread_picked_req.status.clone(), "resolved", "re-read picked status")?
+    eq_opt_str(reread_picked_req.decision.clone(), "approved", "re-read picked decision")?
+    eq_opt_str(reread_picked_req.variants_picked.clone(), "Big captions", "re-read picked label")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.take1.view_of(), "re-read picked main media bytes")?
+    eq_u64(reread_picked.cursor, 2, "re-read picked history cursor")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Big captions", "item.yaml picked label marker")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "approved", "item.yaml picked decision marker")?
+
+    // after pick, only the note remains open; the settled request is not in pending requests
+    let picked_items_reply = http_call("GET", "$base/api/items", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(picked_items_reply, 200, "GET /api/items after pick")?
+    let picked_items = summaries_of(http_json(picked_items_reply, "items after pick")?, "items after pick")?
+    let picked_summary = summary_by_id(picked_items, "art/takes", "items after pick")?
+    eq_bool(picked_summary.running, false, "after pick running false")?
+    eq_u64(picked_summary.open_feedback, 1, "openFeedback after pick")?
+    eq_u64(picked_summary.requests.len(), 1, "pending requests after pick")?
+    eq_str(picked_summary.requests[0].id.clone(), note_id.clone(), "pending request after pick is the note")?
+    need(feedback_index(picked_summary.requests.clone(), feedback_id.clone()).is_none(), "picked request still listed as pending")?
+    let picked_open_reply = http_call("GET", "$base/api/feedback", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(picked_open_reply, 200, "GET /api/feedback after pick")?
+    let picked_open = rows_from_array(http_json(picked_open_reply, "open feedback after pick")?, "open feedback after pick")?
+    eq_u64(picked_open.len(), 1, "open feedback after pick")?
+    eq_str(picked_open[0].feedback.id.clone(), note_id.clone(), "open feedback after pick is note")?
+
+    // resolve the note with the default resolution text from the contract
+    let resolve_body = "{\"feedbackId\":\"$note_id\"}"
+    let resolve_reply = http_call("POST", "$base/api/item/feedback/resolve?id=$item_q", .Some(resolve_body), [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(resolve_reply, 200, "POST /api/item/feedback/resolve")?
+    let resolved_item = item_of(http_json(resolve_reply, "resolve note")?, "resolve note")?
+    let resolved_note = feedback_by_id(resolved_item.feedback.clone(), note_id.clone(), "resolve note item")?
+    eq_str(resolved_note.status.clone(), "resolved", "resolved note status")?
+    eq_opt_str(resolved_note.resolution.clone(), "Resolved in the web UI", "resolved note resolution")?
+    need(resolved_note.decision.is_none(), "plain feedback resolve must not set a decision")?
+    eq_u64(resolved_item.cursor, 2, "resolving a note adds no history entry")?
+    expect_persisted(item_yaml_path(f.clone(), "item.yaml path")?, "Resolved in the web UI", "item.yaml resolution marker")?
+
+    let none_open_reply = http_call("GET", "$base/api/feedback", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(none_open_reply, 200, "GET /api/feedback after resolve")?
+    let none_open = rows_from_array(http_json(none_open_reply, "open feedback after resolve")?, "open feedback after resolve")?
+    eq_u64(none_open.len(), 0, "open feedback after resolving the note")?
+    let settled_reply = http_call("GET", "$base/api/items", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(settled_reply, 200, "GET /api/items after resolve")?
+    let settled_summaries = summaries_of(http_json(settled_reply, "items after resolve")?, "items after resolve")?
+    let settled = summary_by_id(settled_summaries, "art/takes", "items after resolve")?
+    eq_bool(settled.running, false, "after resolve running false")?
+    eq_u64(settled.open_feedback, 0, "openFeedback after resolve")?
+    eq_u64(settled.requests.len(), 0, "pending requests after resolve")?
+    std.sys.Stdio.eprintln("PASS pick recorded take 1 MP4 bytes, history, decision; note resolved with contract default")
+
+    Life {
+        feedback_id,
+        note_id,
+        v1: save1.variant,
+        v2: save2.variant,
+        before_rel,
+        clip_rel,
+        frame_rel,
+        original_version_id: original_version.id,
+        kept_version_id: kept_version.id,
+        pick_entry_id,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared restart checks
+
+fn get_item_ok(base: str, f: Fixture, label: str) -> ItemDetail needs { std.sys.Process, std.sys.Fs } fails { Gate, std.sys.IoError, std.Malformed } {
+    let reply = http_call("GET", "$base/api/item?id=art%2Ftakes", .None, [], f.env.clone(), f.root.clone(), "${f.root}/resp-items.json")?
+    http_ok(reply, 200, label)?
+    item_of(http_json(reply, label)?, label)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 2 (after a real restart): picked state persisted, then undo via /api/item/history/undo
+
+fn phase_after_pick_restart_undo(f: Fixture, life: Life) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Gate, std.sys.IoError, std.Malformed } {
+    let port = free_port()?
+    let child = start_server(f.exe.clone(), f.ws.clone(), f.root.clone(), f.env.clone(), port)?
+    defer stop_server(move child)
+    wait_server_ready(mut child, f.clone(), port)?
+    let base = "http://127.0.0.1:$port"
+    let out = "${f.root}/resp-restart.json"
+
+    let before = get_item_ok(base.clone(), f.clone(), "item after pick restart")?
+    check_common_persisted(f.clone(), before.clone(), life.clone(), "after pick restart")?
+    let picked_req = feedback_by_id(before.feedback.clone(), life.feedback_id.clone(), "after pick restart")?
+    eq_opt_str(picked_req.decision.clone(), "approved", "after pick restart decision")?
+    eq_opt_str(picked_req.variants_picked.clone(), "Big captions", "after pick restart picked label")?
+    eq_u64(before.cursor, 2, "after pick restart cursor")?
+    eq_opt_str(before.head_version.clone(), life.kept_version_id.clone(), "after pick restart head version")?
+    eq_opt_u64(before.head_size.clone(), f.take1.len(), "after pick restart head size")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.take1.view_of(), "after pick restart main media bytes")?
+    std.sys.Stdio.eprintln("PASS restart preserved hook/notes/sources/refs/range/attachments/takes, picked bytes, cursor and approved decision")
+
+    let undo_reply = http_call("POST", "$base/api/item/history/undo?id=art%2Ftakes", .Some("{}"), [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(undo_reply, 200, "POST /api/item/history/undo")?
+    let undone = item_of(http_json(undo_reply, "undo pick")?, "undo pick")?
+    expect_doc_metadata(undone.clone(), "undo pick")?
+    expect_sources(undone.clone(), "undo pick")?
+    let undone_req = feedback_by_id(undone.feedback.clone(), life.feedback_id.clone(), "undo pick")?
+    eq_opt_str(undone_req.decision.clone(), "restored", "undo pick decision")?
+    eq_str(undone_req.status.clone(), "resolved", "undo pick status")?
+    eq_u64(undone_req.variants_saved.len(), 2, "undo pick reopens saved takes")?
+    eq_str(undone_req.variants_saved[0].label.clone(), "Big captions", "undo pick saved[0].label")?
+    eq_str(undone_req.variants_saved[1].label.clone(), "Quiet captions", "undo pick saved[1].label")?
+    eq_str(undone_req.variants_saved[0].id.clone(), life.v1.id.clone(), "undo pick saved[0].id association")?
+    eq_str(undone_req.variants_saved[1].id.clone(), life.v2.id.clone(), "undo pick saved[1].id association")?
+    eq_str(undone_req.variants_saved[0].file.clone(), life.v1.file.clone(), "undo pick saved[0].file association")?
+    eq_str(undone_req.variants_saved[1].file.clone(), life.v2.file.clone(), "undo pick saved[1].file association")?
+    eq_u64(undone.cursor, 1, "undo pick cursor")?
+    eq_u64(undone.entries.len(), 2, "undo pick keeps the redo entry")?
+    eq_str(undone.entries[1].id.clone(), life.pick_entry_id.clone(), "undo pick entry id unchanged")?
+    eq_opt_str(undone.head_version.clone(), life.original_version_id.clone(), "undo pick head returns to original version")?
+    eq_opt_u64(undone.head_size.clone(), f.original.len(), "undo pick head size is original video")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.original.view_of(), "undo pick restored original upload bytes")?
+    expect_snapshots(f.clone(), life.clone(), "undo pick")?
+    let note_still = get_item_ok(base.clone(), f.clone(), "item re-read after undo")?
+    let undone_req_reread = feedback_by_id(note_still.feedback.clone(), life.feedback_id.clone(), "re-read undo pick")?
+    eq_opt_str(undone_req_reread.decision.clone(), "restored", "re-read undo pick decision")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.original.view_of(), "re-read undo pick main media bytes")?
+    std.sys.Stdio.eprintln("PASS undo via /api/item/history/undo restored original MP4 bytes and decision=restored")
+
+    let pending_reply = http_call("GET", "$base/api/items", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(pending_reply, 200, "GET /api/items after undo")?
+    let pending_summaries = summaries_of(http_json(pending_reply, "items after undo")?, "items after undo")?
+    let pending = summary_by_id(pending_summaries, "art/takes", "items after undo")?
+    eq_bool(pending.running, false, "after undo running false")?
+    eq_u64(pending.open_feedback, 0, "openFeedback after undo pick")?
+    eq_u64(pending.requests.len(), 0, "pending requests after undo pick")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 3 (after restart): restored state persisted, then redo
+
+fn phase_undo_restart_redo(f: Fixture, life: Life) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Gate, std.sys.IoError, std.Malformed } {
+    let port = free_port()?
+    let child = start_server(f.exe.clone(), f.ws.clone(), f.root.clone(), f.env.clone(), port)?
+    defer stop_server(move child)
+    wait_server_ready(mut child, f.clone(), port)?
+    let base = "http://127.0.0.1:$port"
+    let out = "${f.root}/resp-redo.json"
+
+    let restored = get_item_ok(base.clone(), f.clone(), "item after undo restart")?
+    check_common_persisted(f.clone(), restored.clone(), life.clone(), "after undo restart")?
+    let restored_req = feedback_by_id(restored.feedback.clone(), life.feedback_id.clone(), "after undo restart")?
+    eq_opt_str(restored_req.decision.clone(), "restored", "after undo restart decision")?
+    eq_opt_str(restored_req.variants_picked.clone(), "Big captions", "after undo restart variants.picked label retained")?
+    eq_u64(restored.cursor, 1, "after undo restart cursor")?
+    eq_opt_str(restored.head_version.clone(), life.original_version_id.clone(), "after undo restart head version")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.original.view_of(), "after undo restart main media bytes")?
+    std.sys.Stdio.eprintln("PASS restart preserved undo byte restoration, hook/notes/sources/refs/request fields, cursor 1 and decision=restored")
+
+    let redo_reply = http_call("POST", "$base/api/item/history/redo?id=art%2Ftakes", .Some("{}"), [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(redo_reply, 200, "POST /api/item/history/redo")?
+    let redone = item_of(http_json(redo_reply, "redo pick")?, "redo pick")?
+    expect_doc_metadata(redone.clone(), "redo pick")?
+    expect_sources(redone.clone(), "redo pick")?
+    let redone_req = feedback_by_id(redone.feedback.clone(), life.feedback_id.clone(), "redo pick")?
+    eq_opt_str(redone_req.decision.clone(), "approved", "redo pick decision")?
+    eq_str(redone_req.status.clone(), "resolved", "redo pick status")?
+    eq_opt_str(redone_req.variants_picked.clone(), "Big captions", "redo pick picked label")?
+    eq_u64(redone_req.variants_saved.len(), 2, "redo pick saved takes")?
+    eq_str(redone_req.variants_saved[0].file.clone(), life.v1.file.clone(), "redo pick saved[0].file association")?
+    eq_str(redone_req.variants_saved[1].file.clone(), life.v2.file.clone(), "redo pick saved[1].file association")?
+    eq_u64(redone.cursor, 2, "redo pick cursor")?
+    eq_u64(redone.entries.len(), 2, "redo pick entries count")?
+    eq_opt_str(redone.head_version.clone(), life.kept_version_id.clone(), "redo pick head version")?
+    eq_opt_u64(redone.head_size.clone(), f.take1.len(), "redo pick head size")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.take1.view_of(), "redo pick main media is take 1 MP4")?
+    expect_snapshots(f.clone(), life.clone(), "redo pick")?
+    let reread_redo = get_item_ok(base.clone(), f.clone(), "item re-read after redo")?
+    let reread_redo_req = feedback_by_id(reread_redo.feedback.clone(), life.feedback_id.clone(), "re-read redo pick")?
+    eq_opt_str(reread_redo_req.decision.clone(), "approved", "re-read redo decision")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.take1.view_of(), "re-read redo main media bytes")?
+    std.sys.Stdio.eprintln("PASS redo via /api/item/history/redo restored take 1 MP4 bytes and approved decision")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 4 (after restart): redo state persisted
+
+fn phase_redo_restart_verify(f: Fixture, life: Life) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Gate, std.sys.IoError, std.Malformed } {
+    let port = free_port()?
+    let child = start_server(f.exe.clone(), f.ws.clone(), f.root.clone(), f.env.clone(), port)?
+    defer stop_server(move child)
+    wait_server_ready(mut child, f.clone(), port)?
+    let base = "http://127.0.0.1:$port"
+    let out = "${f.root}/resp-final.json"
+
+    let final_item = get_item_ok(base.clone(), f.clone(), "item after redo restart")?
+    check_common_persisted(f.clone(), final_item.clone(), life.clone(), "after redo restart")?
+    let final_req = feedback_by_id(final_item.feedback.clone(), life.feedback_id.clone(), "after redo restart")?
+    eq_opt_str(final_req.decision.clone(), "approved", "after redo restart decision")?
+    eq_str(final_req.status.clone(), "resolved", "after redo restart status")?
+    eq_opt_str(final_req.variants_picked.clone(), "Big captions", "after redo restart picked")?
+    eq_u64(final_item.cursor, 2, "after redo restart cursor")?
+    eq_opt_str(final_item.head_version.clone(), life.kept_version_id.clone(), "after redo restart head version")?
+    eq_opt_u64(final_item.head_size.clone(), f.take1.len(), "after redo restart head size")?
+    expect_file_bytes(main_media_path(f.clone(), "main media path")?, f.take1.view_of(), "after redo restart main media bytes")?
+
+    let items_reply = http_call("GET", "$base/api/items", .None, [], f.env.clone(), f.root.clone(), out.clone())?
+    http_ok(items_reply, 200, "GET /api/items final")?
+    let final_summaries = summaries_of(http_json(items_reply, "items final")?, "items final")?
+    let final_summary = summary_by_id(final_summaries, "art/takes", "items final")?
+    eq_bool(final_summary.running, false, "final running false")?
+    eq_u64(final_summary.open_feedback, 0, "final openFeedback")?
+    eq_u64(final_summary.requests.len(), 0, "final pending requests")?
+    std.sys.Stdio.eprintln("PASS restart preserved redo state: take 1 bytes, cursor 2, decision=approved and all request associations")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: blood run lifecycle.blood -- ABSOLUTE_NATIVE_EXE")
+            return 2
+        }
+        let exe = args[0].clone()
+        let t = try {
+            std.r#test.TempDir.with_prefix("cutfac-lifecycle")?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("cannot create fixture temp dir $path: ${kind.message()}")
+                return 1
+            }
+        }
+        defer std.r#test.TempDir.close_quiet(move t)
+        let temp = std.r#test.TempDir.path(t)
+        let result: u8 = try {
+            let root = canonical_path(temp.clone(), [], temp.clone(), "fixture root")?
+            let f = prepare_fixture(exe.clone(), root.clone())?
+            std.sys.Stdio.eprintln("PASS fixture initialized in cleared env (HOME=$root/home, PATH without agents)")
+            let life = phase_main(f.clone())?
+            phase_after_pick_restart_undo(f.clone(), life.clone())?
+            phase_undo_restart_redo(f.clone(), life.clone())?
+            phase_redo_restart_verify(f.clone(), life.clone())?
+            0
+        } catch {
+            Gate { message } => {
+                std.sys.Stdio.eprintln("FAIL $message")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("FAIL io $path: ${kind.message()}")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("FAIL malformed text")
+                1
+            },
+        }
+        if result == 0 {
+            std.sys.Stdio.eprintln("PASS lifecycle gate for $exe")
+        }
+        result
+    }
+}

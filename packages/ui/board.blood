@@ -1,0 +1,1260 @@
+namespace cutfac.ui
+
+/// Workspace-local UI preferences kept outside the project sources.
+priv const BOARD_PREFS_FILE: str = ".cutfac/preferences.yaml"
+
+/// Size of one gallery page; matches the gallery cover cache bound so every visible card gets a cover.
+pub const BOARD_GALLERY_PAGE_SIZE: u64 = 24u64
+
+/// Persistent state of the Board, Templates, Brief, Learn and Settings pages.
+pub struct BoardState {
+    pub loaded: bool = false
+    pub layout: str = "gallery"
+    pub gallery_page: u64 = 0
+    pub show_create: bool = false
+    pub title: str = ""
+    pub format: str = ""
+    pub create_format_open: bool = false
+    pub hook: str = ""
+    pub search: str = ""
+    pub format_filter: str = ""
+    pub format_filter_open: bool = false
+    pub show_archived: bool = false
+    pub error: str = ""
+    pub editing_id: str = ""
+    pub edit_title: str = ""
+    pub edit_format: str = ""
+    pub edit_format_open: bool = false
+    pub edit_hook: str = ""
+    pub edit_expected_rev: str = ""
+    pub status_menu_id: str = ""
+    pub status_expected_rev: str = ""
+    pub drag_id: str = ""
+    pub drag_target: str = ""
+    pub brief: str = ""
+    pub brief_base: str = ""
+    pub brief_rev: str = ""
+    pub brief_lines: Vec<str> = []
+    pub brief_dirty: bool = false
+    pub brief_errors: str = ""
+    pub selected_format: str = ""
+    pub format_detail: Option<cutfac.core.FormatDetail> = .None
+    pub format_check: Option<cutfac.core.FormatCheckResult> = .None
+    pub format_readme: str = ""
+    pub format_checks: Vec<cutfac.core.FormatCheckResult> = []
+    pub show_format_create: bool = false
+    pub new_format_id: str = ""
+    pub new_format_title: str = ""
+    pub new_format_summary: str = ""
+    pub new_format_readme: str = ""
+    pub use_title: str = ""
+    pub learn_source: str = ""
+    pub learn_notes_id: str = ""
+    pub learn_notes: str = ""
+    pub forget_id: str = ""
+    pub prefs_error: str = ""
+}
+
+/// Every user action the Board pages can take.
+pub enum BoardMsg {
+    Create
+    Refresh
+    OpenVideo(u64)
+    ToggleCreateForm
+    NewTitle(str)
+    ToggleCreateFormat
+    NewFormatIndex(u64)
+    NewHook(str)
+    Search(str)
+    GalleryPrev
+    GalleryNext
+    ToggleFormatFilter
+    PickFormatFilter(u64)
+    ToggleArchived
+    SetLayout(str)
+    ClearFilters
+    BeginEdit(str)
+    EditTitle(str)
+    ToggleEditFormat
+    EditFormatIndex(u64)
+    EditHook(str)
+    SaveEdit
+    CancelEdit
+    ToggleStatusMenu(str)
+    SetStatus(str, str)
+    DragStart(str)
+    DragOver(str, str)
+    DragDrop(str, str)
+    DragCancel
+    BriefLine(u64, str)
+    BriefAddLine
+    BriefRemoveLine(u64)
+    BriefRevert
+    SaveBrief
+    SelectFormat(str)
+    ToggleCreateFormatForm
+    NewFormatId(str)
+    NewFormatTitle(str)
+    NewFormatSummary(str)
+    NewFormatReadme(str)
+    CreateFormat
+    CheckFormat
+    UseTitle(str)
+    UseFormat
+    LearnSource(str)
+    AddLearnSource
+    ToggleNotes(str)
+    AskForget(str)
+    CancelForget
+    ConfirmForget(str)
+    SetLocale(bool)
+}
+
+/// Status keys in board column order.
+pub fn board_status_at(ix: u64) -> str {
+    match ix {
+        0 => "drafting"
+        1 => "review"
+        2 => "done"
+        3 => "archived"
+        _ => ""
+    }
+}
+
+pub fn board_status_index(status: str) -> u64 {
+    match status {
+        "drafting" => 0
+        "review" => 1
+        "done" => 2
+        "archived" => 3
+        _ => 0
+    }
+}
+
+priv fn board_status_valid(status: str) -> bool {
+    match status {
+        "drafting" | "review" | "done" | "archived" => true
+        _ => false
+    }
+}
+
+pub fn board_status_label(ko: bool, status: str) -> str {
+    match status {
+        "drafting" => tr(ko, "Drafting", "작성 중")
+        "review" => tr(ko, "Review", "검토")
+        "done" => tr(ko, "Done", "완료")
+        "archived" => tr(ko, "Archived", "보관")
+        _ => status.clone()
+    }
+}
+
+priv fn board_pref_value(raw: str, key: str) -> str {
+    let lines = raw.split("\n")
+    let i: u64 = 0
+    let prefix = "$key:"
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with(prefix) {
+            let rest = line[prefix.len()..]
+            return rest.trim()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn board_read_prefs(ws: cutfac.core.Workspace) -> (str, str) needs { std.sys.Fs } {
+    let raw = ws.read_text(BOARD_PREFS_FILE) ?? ""
+    if raw.is_empty() {
+        return ("", "")
+    }
+    let locale = board_pref_value(raw, "locale")
+    let layout = board_pref_value(raw, "layout")
+    (locale, layout)
+}
+
+priv fn board_write_prefs(ws: cutfac.core.Workspace, ko: bool, layout: str) -> Option<str> needs { std.sys.Fs } {
+    let loc = if ko { "ko" } else { "en" }
+    let body = "locale: $loc\nlayout: $layout\n"
+    let failed: Option<str> = try {
+        ws.write_text(BOARD_PREFS_FILE, body)?
+        .None
+    } catch {
+        e => .Some(describe_workspace_error(e))
+    }
+    failed
+}
+
+priv fn board_split_lines(body: str) -> Vec<str> {
+    if body.is_empty() {
+        return [""]
+    }
+    body.split("\n")
+}
+
+priv fn board_join_lines(lines: Vec<str>) -> str {
+    std.text.join(lines, "\n")
+}
+
+priv fn board_contains_ci(haystack: str, needle: str) -> bool {
+    let n = needle.len()
+    if n == 0 {
+        return true
+    }
+    let h = haystack.len()
+    if n > h {
+        return false
+    }
+    let start: u64 = 0
+    while start + n <= h {
+        let same_chars = true
+        let i: u64 = 0
+        while i < n {
+            let a = haystack.byte(start + i)
+            let b = needle.byte(i)
+            let la = if a >= 65 && a <= 90 { a + 32 } else { a }
+            let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+            if la != lb {
+                same_chars = false
+                break
+            }
+            i += 1
+        }
+        if same_chars {
+            return true
+        }
+        start += 1
+    }
+    false
+}
+
+pub fn board_format_title(s: StudioState, format_id: str) -> str {
+    if format_id.is_empty() {
+        return ""
+    }
+    let i: u64 = 0
+    while i < s.formats.len() {
+        if s.formats[i].id == format_id {
+            return s.formats[i].title.clone()
+        }
+        i += 1
+    }
+    format_id.clone()
+}
+
+priv fn board_item_matches(s: StudioState, item: cutfac.core.ItemSummary) -> bool {
+    if item.status == "archived" && !s.board.show_archived {
+        return false
+    }
+    if !s.board.format_filter.is_empty() && item.format != s.board.format_filter {
+        return false
+    }
+    let q = s.board.search.trim()
+    if q.is_empty() {
+        return true
+    }
+    if board_contains_ci(item.title, q) {
+        return true
+    }
+    if board_contains_ci(item.id, q) {
+        return true
+    }
+    if board_contains_ci(board_format_title(s, item.format), q) {
+        return true
+    }
+    board_contains_ci(board_status_label(s.ko, item.status), q)
+}
+
+/// Indices of every workspace item matching the current search, template and archive filters.
+pub fn board_matching_indices(s: StudioState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.items.len() {
+        if board_item_matches(s, s.items[i]) {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Indices shown on the current board view. Gallery keeps to one page of cover cache size so
+/// every visible card gets a real cover; board columns show every matching item.
+pub fn board_filtered_indices(s: StudioState) -> Vec<u64> {
+    let all = board_matching_indices(s)
+    if s.board.layout != "gallery" {
+        return all
+    }
+    let start = s.board.gallery_page * BOARD_GALLERY_PAGE_SIZE
+    let out: Vec<u64> = []
+    if start >= all.len() {
+        return out
+    }
+    let end_raw = start + BOARD_GALLERY_PAGE_SIZE
+    let end = if end_raw < all.len() { end_raw } else { all.len() }
+    let i = start
+    while i < end {
+        out.push(all[i])
+        i += 1
+    }
+    out
+}
+
+pub fn board_gallery_pages(total: u64) -> u64 {
+    if total == 0 {
+        return 1
+    }
+    (total + BOARD_GALLERY_PAGE_SIZE - 1) / BOARD_GALLERY_PAGE_SIZE
+}
+
+priv fn board_find_item_index(s: StudioState, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn board_has_format(s: StudioState, id: str) -> bool {
+    let i: u64 = 0
+    while i < s.formats.len() {
+        if s.formats[i].id == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// save_format is an upsert and takes its own lock. Instead claim a fresh folder
+/// under the core edit lock, publishing the discovery file last, without replacement.
+priv fn board_create_template(ws: cutfac.core.Workspace, id: str, draft: BoardState)
+    -> bool needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let dir = "${ws.config.paths.formats}/$id"
+    let name = std.json.encode(draft.new_format_title.trim())
+    let description = std.json.encode(draft.new_format_summary.trim())
+    let yaml_text = "title: $name\nsummary: $description\ndescription: $description\n"
+    let lock = ws.lock_edit()?
+    defer cutfac.core.unlock_edit(move lock)
+    if !ws.claim_folder(dir)? { return false }
+    if !draft.new_format_readme.is_empty() && !ws.publish_new_text("$dir/README.md", draft.new_format_readme)? { return false }
+    ws.publish_new_text("$dir/format.yaml", yaml_text)?
+}
+
+/// Rebuilds the format detail, check and README shown on the Templates page.
+priv fn board_reload_format(ws: cutfac.core.Workspace, mut s: StudioState, id: str) needs { std.sys.Fs } {
+    if id.is_empty() {
+        s.board.selected_format = ""
+        s.board.format_detail = .None
+        s.board.format_check = .None
+        s.board.format_readme = ""
+        return
+    }
+    s.board.selected_format = id.clone()
+    let detail = try {
+        cutfac.core.get_format(ws, id)?
+    } catch {
+        e => {
+            s.board.format_detail = .None
+            s.board.format_readme = ""
+            s.board.format_check = .Some(cutfac.core.FormatCheckResult {
+                id: id.clone()
+                ready: false
+                issues: [describe_workspace_error(e)]
+            })
+            return
+        }
+    }
+    let check: Option<cutfac.core.FormatCheckResult> = try {
+        .Some(cutfac.core.check_format(ws, id)?)
+    } catch {
+        e => .Some(cutfac.core.FormatCheckResult {
+            id: id.clone()
+            ready: false
+            issues: [describe_workspace_error(e)]
+        })
+    }
+    s.board.format_detail = .Some(move detail)
+    s.board.format_check = check
+    let readme = ws.read_text("${ws.config.paths.formats}/$id/README.md") ?? ""
+    s.board.format_readme = readme
+}
+
+pub fn load_board(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) needs { std.sys.Fs } {
+    let first = !s.board.loaded
+    if first {
+        s.board.loaded = true
+        let (locale, layout) = board_read_prefs(ws)
+        if !s.platform.profile.dir.is_empty() && !s.platform.profile.locale.is_empty() {
+            if s.platform.profile.locale == "ko" {
+                s.ko = true
+            } else if s.platform.profile.locale == "en" {
+                s.ko = false
+            }
+        } else if locale == "ko" {
+            s.ko = true
+        } else if locale == "en" {
+            s.ko = false
+        }
+        if layout == "board" || layout == "gallery" {
+            s.board.layout = layout
+        }
+    }
+
+    if changed {
+        s.board.format_filter_open = false
+        s.board.create_format_open = false
+        s.board.edit_format_open = false
+        s.board.status_menu_id = ""
+        s.board.status_expected_rev = ""
+        s.board.drag_id = ""
+        s.board.drag_target = ""
+    }
+
+    let page_total = board_matching_indices(s).len()
+    let page_max = board_gallery_pages(page_total)
+    if s.board.gallery_page >= page_max {
+        s.board.gallery_page = page_max - 1
+    }
+
+    // The brief draft is the user's while it is dirty; otherwise it follows the file.
+    if !s.board.brief_dirty && (first || s.board.brief != s.brief) {
+        s.board.brief = s.brief.clone()
+        s.board.brief_lines = board_split_lines(s.brief.clone())
+    }
+    if !s.board.brief_dirty {
+        s.board.brief_base = s.brief.clone()
+        s.board.brief_rev = cutfac.core.text_revision(s.brief.clone())
+    }
+
+    // Refresh readiness for every template in the workspace.
+    let checks: Vec<cutfac.core.FormatCheckResult> = []
+    let i: u64 = 0
+    while i < s.formats.len() {
+        let fid = s.formats[i].id.clone()
+        let checked: Option<cutfac.core.FormatCheckResult> = try {
+            .Some(cutfac.core.check_format(ws, fid)?)
+        } catch {
+            e => .Some(cutfac.core.FormatCheckResult {
+                id: fid.clone()
+                ready: false
+                issues: [describe_workspace_error(e)]
+            })
+        }
+        if checked is .Some(result) {
+            checks.push(move result)
+        }
+        i += 1
+    }
+    s.board.format_checks = move checks
+
+    // Never silently retarget a pending video draft if its template disappears.
+    if s.board.use_title.is_empty() && !board_has_format(s, s.board.selected_format) {
+        if s.formats.len() > 0 {
+            s.board.selected_format = s.formats[0].id.clone()
+        } else {
+            s.board.selected_format = ""
+        }
+    }
+    let sel = s.board.selected_format.clone()
+    board_reload_format(ws, mut s, sel)
+
+    // Keep even a removed item's draft and original revision until the user cancels.
+    // A subsequent save will report a missing or replaced file instead of silently rebasing.
+    if !s.board.status_menu_id.is_empty() && board_find_item_index(s, s.board.status_menu_id.clone()) is .None {
+        s.board.status_menu_id = ""
+        s.board.status_expected_rev = ""
+    }
+    if !s.board.forget_id.is_empty() {
+        let found = false
+        let j: u64 = 0
+        while j < s.learned.len() {
+            if s.learned[j].id == s.board.forget_id {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            s.board.forget_id = ""
+        }
+    }
+    if !s.board.learn_notes_id.is_empty() {
+        let found = false
+        let k: u64 = 0
+        while k < s.learned.len() {
+            if s.learned[k].id == s.board.learn_notes_id {
+                found = true
+                break
+            }
+            k += 1
+        }
+        if !found {
+            s.board.learn_notes_id = ""
+            s.board.learn_notes = ""
+        } else {
+            let nid = s.board.learn_notes_id.clone()
+            let learned_dir = ws.config.paths.learned
+            s.board.learn_notes = ws.read_text("$learned_dir/$nid/notes.md") ?? ""
+        }
+    }
+}
+
+priv fn board_refresh_keep(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs } {
+    let keep = s.selected_id()
+    refresh_studio(ws, mut s, keep)
+}
+
+priv fn board_apply_status(ws: cutfac.core.Workspace, mut s: StudioState, id: str, status: str)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let pending = s.board.status_menu_id == id || s.board.drag_id == id
+    let expected = s.board.status_expected_rev.clone()
+    s.board.error = ""
+    s.board.drag_id = ""
+    s.board.drag_target = ""
+    s.board.status_menu_id = ""
+    s.board.status_expected_rev = ""
+    if !board_status_valid(status) {
+        s.board.error = tr(s.ko, "Unknown status.", "알 수 없는 상태입니다.")
+        s.status_banner = s.board.error.clone()
+        return
+    }
+    let .Some(ix) = board_find_item_index(s, id) else {
+        s.board.error = tr(s.ko, "That video is no longer in the workspace.", "해당 영상이 워크스페이스에 없습니다.")
+        s.status_banner = s.board.error.clone()
+        return
+    }
+    if s.board.editing_id == id {
+        s.board.error = tr(s.ko, "Save or cancel your edits before changing status.", "상태를 바꾸기 전에 편집 내용을 저장하거나 취소하세요.")
+        s.status_banner = s.board.error.clone()
+        return
+    }
+    // list_items derives this revision from the exact bytes used for the visible summary.
+    // A menu or drag must survive refresh without adopting a newer revision.
+    let rev = s.items[ix].revision.clone()
+    if rev.is_empty() || (pending && expected != rev) {
+        let msg = tr(s.ko, "Reload the board before moving this video.", "이 영상을 옮기기 전에 보드를 새로고침하세요.")
+        s.board.error = msg.clone()
+        s.status_banner = msg
+        return
+    }
+    if s.items[ix].status == status {
+        return
+    }
+    let item_title = s.items[ix].title.clone()
+    let failed = ""
+    let done = false
+    try {
+        let _doc = cutfac.core.update_item_checked(ws, id, .None, .Some(status.clone()), .None, .None, rev)?
+        done = true
+    } catch {
+        e => {
+            let message = describe_workspace_error(e)
+            if message.contains("STALE_REVISION") {
+                failed = tr(s.ko, "This video changed on disk. Reload before moving it.", "디스크에서 영상이 바뀌었습니다. 다시 불러온 뒤 옮겨 주세요.")
+            } else {
+                failed = tr(s.ko, "Could not move the video: $message", "영상을 옮기지 못했습니다: $message")
+            }
+        }
+    }
+    if done {
+        let label = board_status_label(s.ko, status)
+        s.status_banner = tr(s.ko, "Moved \"$item_title\" to $label", "\"$item_title\"을(를) $label 상태로 옮겼습니다")
+        board_refresh_keep(ws, mut s)
+    } else {
+        s.board.error = failed.clone()
+        s.status_banner = failed
+    }
+}
+
+priv fn board_brief_changed(mut s: StudioState) {
+    s.board.brief = board_join_lines(s.board.brief_lines)
+    s.board.brief_dirty = s.board.brief != s.board.brief_base
+    s.board.brief_errors = ""
+    s.board.error = ""
+}
+
+priv fn board_can_switch(mut s: StudioState) -> bool {
+    if !s.chat.draft_conflict { return true }
+    s.board.error = tr(s.ko, "Resolve the unsaved chat draft before switching videos.", "영상을 전환하기 전에 저장되지 않은 채팅 초안을 확인하세요.")
+    s.status_banner = s.board.error.clone()
+    false
+}
+
+pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMsg) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    match move msg {
+        .ToggleCreateForm => {
+            s.board.show_create = !s.board.show_create
+            s.board.error = ""
+        }
+        .NewTitle(text) => {
+            s.board.title = text
+            s.board.error = ""
+        }
+        .ToggleCreateFormat => {
+            s.board.create_format_open = !s.board.create_format_open
+        }
+        .NewFormatIndex(ix) => {
+            s.board.create_format_open = false
+            if ix == 0 {
+                s.board.format = ""
+            } else if ix - 1 < s.formats.len() {
+                s.board.format = s.formats[ix - 1].id.clone()
+            }
+        }
+        .NewHook(text) => {
+            s.board.hook = text
+            s.board.error = ""
+        }
+        .Create => {
+            let title = s.board.title.trim().clone()
+            s.board.error = ""
+            if title.is_empty() {
+                s.board.error = tr(s.ko, "Enter a title first.", "먼저 제목을 입력하세요.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            let fmt = s.board.format.clone()
+            if !fmt.is_empty() && !board_has_format(s, fmt) {
+                s.board.error = tr(s.ko, "This template is no longer available. Choose another.", "이 템플릿은 더 이상 사용할 수 없습니다. 다른 템플릿을 선택하세요.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            if !board_can_switch(mut s) { return }
+            let hook = s.board.hook.trim().clone()
+            let created: Option<(str, cutfac.core.ItemDoc)> = try {
+                .Some(cutfac.desktop.create_counted_item(ws, title, fmt, hook, "", false)?)
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    s.board.error = tr(s.ko, "Could not create the video: $message", "영상을 만들지 못했습니다: $message")
+                    .None
+                }
+            }
+            match created {
+                .Some((new_id, _doc)) => {
+                    s.board.title = ""
+                    s.board.hook = ""
+                    s.board.format = ""
+                    s.board.create_format_open = false
+                    s.board.show_create = false
+                    s.board.error = ""
+                    s.status_banner = tr(s.ko, "Created \"$title\"", "\"$title\"을(를) 만들었습니다")
+                    cutfac.ui.remember_editor(mut s)
+                    refresh_studio(ws, mut s, new_id)
+                }
+                .None => {
+                    s.status_banner = s.board.error.clone()
+                }
+            }
+        }
+        .Refresh => {
+            s.board.error = ""
+            s.status_banner = tr(s.ko, "Reloaded workspace", "워크스페이스를 다시 불러왔습니다")
+            board_refresh_keep(ws, mut s)
+        }
+        .OpenVideo(ix) => {
+            if ix < s.items.len() {
+                if ix != s.selected_index && !board_can_switch(mut s) { return }
+                if s.playing {
+                    s.playing = false
+                }
+                let id = s.items[ix].id.clone()
+                let title = s.items[ix].title.clone()
+                if s.selected_id() != id {
+                    cutfac.ui.remember_editor(mut s)
+                }
+                s.status_banner = tr(s.ko, "Editing $title", "$title 편집 중")
+                refresh_studio(ws, mut s, id)
+                if s.selected_id() == id {
+                    s.active_tab = .Editor
+                } else {
+                    s.status_banner = tr(s.ko, "That video is no longer in the workspace.", "해당 영상이 워크스페이스에 없습니다.")
+                }
+            }
+        }
+        .Search(text) => {
+            s.board.search = text
+            s.board.format_filter_open = false
+            s.board.gallery_page = 0
+            s.board.error = ""
+        }
+        .GalleryPrev => {
+            if s.board.gallery_page > 0 {
+                s.board.gallery_page -= 1
+            }
+        }
+        .GalleryNext => {
+            let total = board_matching_indices(s).len()
+            let pages = board_gallery_pages(total)
+            if s.board.gallery_page + 1 < pages {
+                s.board.gallery_page += 1
+            }
+        }
+        .ToggleFormatFilter => {
+            s.board.format_filter_open = !s.board.format_filter_open
+        }
+        .PickFormatFilter(ix) => {
+            s.board.format_filter_open = false
+            if ix == 0 {
+                s.board.format_filter = ""
+            } else if ix - 1 < s.formats.len() {
+                s.board.format_filter = s.formats[ix - 1].id.clone()
+            }
+            s.board.gallery_page = 0
+            s.board.error = ""
+        }
+        .ToggleArchived => {
+            s.board.show_archived = !s.board.show_archived
+            s.board.gallery_page = 0
+            s.board.error = ""
+        }
+        .SetLayout(layout) => {
+            if layout == "board" || layout == "gallery" {
+                s.board.layout = layout.clone()
+                s.board.gallery_page = 0
+                s.board.error = ""
+                let failed = board_write_prefs(ws, s.ko, s.board.layout.clone())
+                if failed is .Some(e) {
+                    s.board.prefs_error = e.clone()
+                    s.status_banner = tr(s.ko, "Could not save preferences: $e", "환경설정을 저장하지 못했습니다: $e")
+                } else {
+                    s.board.prefs_error = ""
+                    s.status_banner = tr(s.ko, "Layout saved", "레이아웃을 저장했습니다")
+                }
+            }
+        }
+        .ClearFilters => {
+            s.board.search = ""
+            s.board.format_filter = ""
+            s.board.show_archived = false
+            s.board.format_filter_open = false
+            s.board.gallery_page = 0
+            s.board.error = ""
+        }
+        .BeginEdit(id) => {
+            s.board.error = ""
+            if !s.board.editing_id.is_empty() {
+                if s.board.editing_id != id {
+                    s.board.error = tr(s.ko, "Save or cancel the current edit before editing another video.", "다른 영상을 편집하기 전에 현재 편집을 저장하거나 취소하세요.")
+                    s.status_banner = s.board.error.clone()
+                }
+                return
+            }
+            let .Some(ix) = board_find_item_index(s, id) else {
+                s.board.error = tr(s.ko, "That video is no longer in the workspace.", "해당 영상이 워크스페이스에 없습니다.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            let doc = try {
+                cutfac.core.get_item(ws, id)?
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    s.board.error = tr(s.ko, "Could not load the video: $message", "영상을 불러오지 못했습니다: $message")
+                    s.status_banner = s.board.error.clone()
+                    return
+                }
+            }
+            let revision = cutfac.core.text_revision(doc.raw_yaml)
+            if revision != s.items[ix].revision {
+                s.board.error = tr(s.ko, "This video changed. Reload before editing.", "영상이 바뀌었습니다. 새로고침한 뒤 편집하세요.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            s.board.editing_id = id
+            s.board.edit_title = doc.title.clone()
+            s.board.edit_format = doc.format.clone()
+            s.board.edit_hook = doc.hook.clone()
+            s.board.edit_expected_rev = revision
+            s.board.edit_format_open = false
+            s.board.status_menu_id = ""
+            s.board.status_expected_rev = ""
+        }
+        .EditTitle(text) => {
+            s.board.edit_title = text
+            s.board.error = ""
+        }
+        .ToggleEditFormat => {
+            s.board.edit_format_open = !s.board.edit_format_open
+        }
+        .EditFormatIndex(ix) => {
+            s.board.edit_format_open = false
+            if ix == 0 {
+                s.board.edit_format = ""
+            } else if ix - 1 < s.formats.len() {
+                s.board.edit_format = s.formats[ix - 1].id.clone()
+            }
+        }
+        .EditHook(text) => {
+            s.board.edit_hook = text
+            s.board.error = ""
+        }
+        .SaveEdit => {
+            let id = s.board.editing_id.clone()
+            s.board.error = ""
+            if id.is_empty() {
+                return
+            }
+            let title = s.board.edit_title.clone()
+            if title.trim().is_empty() {
+                s.board.error = tr(s.ko, "A video needs a title.", "영상에는 제목이 필요합니다.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            let fmt = s.board.edit_format.clone()
+            let hook = s.board.edit_hook.clone()
+            let expected = s.board.edit_expected_rev.clone()
+            let saved: Option<cutfac.core.ItemDoc> = try {
+                .Some(cutfac.core.patch_item_checked(
+                    ws,
+                    id,
+                    .Some(title.clone()),
+                    .None,
+                    .Some(hook),
+                    .None,
+                    .Some(fmt),
+                    .None,
+                    expected,
+                )?)
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    if message.contains("STALE_REVISION") {
+                        s.board.error = tr(s.ko, "This video changed on disk. Cancel and start editing again so nothing is overwritten.", "디스크에서 영상이 바뀌었습니다. 덮어쓰지 않도록 취소한 뒤 다시 편집해 주세요.")
+                    } else {
+                        s.board.error = tr(s.ko, "Could not save the video: $message", "영상을 저장하지 못했습니다: $message")
+                    }
+                    .None
+                }
+            }
+            if saved is .Some(_doc) {
+                s.board.editing_id = ""
+                s.board.edit_title = ""
+                s.board.edit_format = ""
+                s.board.edit_format_open = false
+                s.board.edit_hook = ""
+                s.board.edit_expected_rev = ""
+                s.board.error = ""
+                s.status_banner = tr(s.ko, "Saved \"$title\"", "\"$title\"을(를) 저장했습니다")
+                board_refresh_keep(ws, mut s)
+            } else {
+                s.status_banner = s.board.error.clone()
+            }
+        }
+        .CancelEdit => {
+            s.board.editing_id = ""
+            s.board.edit_title = ""
+            s.board.edit_format = ""
+            s.board.edit_format_open = false
+            s.board.edit_hook = ""
+            s.board.edit_expected_rev = ""
+            s.board.error = ""
+        }
+        .ToggleStatusMenu(id) => {
+            if s.board.status_menu_id == id {
+                s.board.status_menu_id = ""
+                s.board.status_expected_rev = ""
+            } else if board_find_item_index(s, id) is .Some(ix) {
+                s.board.status_expected_rev = s.items[ix].revision.clone()
+                s.board.status_menu_id = id
+            }
+            s.board.drag_id = ""
+            s.board.drag_target = ""
+        }
+        .SetStatus(id, status) => {
+            board_apply_status(ws, mut s, id, status)
+        }
+        .DragStart(id) => {
+            s.board.error = ""
+            s.board.drag_id = id.clone()
+            s.board.status_menu_id = ""
+            s.board.status_expected_rev = ""
+            let .Some(ix) = board_find_item_index(s, id) else {
+                s.board.drag_id = ""
+                s.board.drag_target = ""
+                return
+            }
+            s.board.status_expected_rev = s.items[ix].revision.clone()
+            s.board.drag_target = s.items[ix].status.clone()
+        }
+        .DragOver(id, status) => {
+            if s.board.drag_id == id && board_status_valid(status) {
+                s.board.drag_target = status
+            }
+        }
+        .DragDrop(id, target) => {
+            if target.is_empty() || s.board.drag_id != id {
+                s.board.drag_id = ""
+                s.board.drag_target = ""
+                s.board.status_expected_rev = ""
+                return
+            }
+            board_apply_status(ws, mut s, id, target)
+        }
+        .DragCancel => {
+            s.board.drag_id = ""
+            s.board.drag_target = ""
+            s.board.status_expected_rev = ""
+        }
+        .BriefLine(ix, text) => {
+            if ix < s.board.brief_lines.len() {
+                s.board.brief_lines[ix] = text
+                board_brief_changed(mut s)
+            }
+        }
+        .BriefAddLine => {
+            s.board.brief_lines.push("")
+            board_brief_changed(mut s)
+        }
+        .BriefRemoveLine(ix) => {
+            if ix < s.board.brief_lines.len() {
+                let next: Vec<str> = []
+                let i: u64 = 0
+                while i < s.board.brief_lines.len() {
+                    if i != ix {
+                        next.push(s.board.brief_lines[i].clone())
+                    }
+                    i += 1
+                }
+                if next.len() == 0 {
+                    next.push("")
+                }
+                s.board.brief_lines = move next
+                board_brief_changed(mut s)
+            }
+        }
+        .BriefRevert => {
+            // A missing brief is empty; an unreadable one must not erase the draft.
+            let raw = try {
+                let _ = ws.checked_path(cutfac.core.BRIEF_FILE)?
+                if ws.exists(cutfac.core.BRIEF_FILE)? { ws.read_text(cutfac.core.BRIEF_FILE)? } else { "" }
+            } catch {
+                err => {
+                    let message = describe_workspace_error(err)
+                    s.board.brief_errors = tr(s.ko, "Could not reload the brief: $message", "브리프를 다시 불러오지 못했습니다: $message")
+                    s.status_banner = s.board.brief_errors.clone()
+                    return
+                }
+            }
+            s.brief = raw
+            s.board.brief = s.brief.clone()
+            s.board.brief_base = s.brief.clone()
+            s.board.brief_rev = cutfac.core.text_revision(s.brief.clone())
+            s.board.brief_lines = board_split_lines(s.brief.clone())
+            s.board.brief_dirty = false
+            s.board.brief_errors = ""
+            s.board.error = ""
+            s.status_banner = tr(s.ko, "Reverted the brief draft", "브리프 초안을 되돌렸습니다")
+        }
+        .SaveBrief => {
+            let body = s.board.brief.clone()
+            s.board.brief_errors = ""
+            s.board.error = ""
+            let saved = false
+            try {
+                let _path = cutfac.core.update_brief_checked(ws, body, s.board.brief_rev)?
+                saved = true
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    if message.contains("STALE_REVISION") {
+                        s.board.brief_errors = tr(
+                            s.ko,
+                            "brief.md changed on disk. Choose Revert to load the latest text before saving.",
+                            "brief.md가 디스크에서 바뀌었습니다. 저장하기 전에 되돌리기를 눌러 최신 내용을 불러오세요.",
+                        )
+                    } else {
+                        s.board.brief_errors = tr(s.ko, "Could not save the brief: $message", "브리프를 저장하지 못했습니다: $message")
+                    }
+                }
+            }
+            if saved {
+                s.board.brief_dirty = false
+                s.board.brief_base = body.clone()
+                s.board.brief_lines = board_split_lines(body)
+                s.board.brief_rev = cutfac.core.text_revision(body)
+                s.board.brief_errors = ""
+                s.status_banner = tr(s.ko, "Brief saved", "브리프를 저장했습니다")
+                board_refresh_keep(ws, mut s)
+            } else {
+                s.status_banner = s.board.brief_errors.clone()
+            }
+        }
+        .SelectFormat(id) => {
+            s.board.error = ""
+            board_reload_format(ws, mut s, id.clone())
+            if s.board.format_detail is .None {
+                s.board.error = tr(s.ko, "That template could not be opened.", "해당 템플릿을 열지 못했습니다.")
+            }
+        }
+        .ToggleCreateFormatForm => {
+            s.board.show_format_create = !s.board.show_format_create
+            s.board.error = ""
+        }
+        .NewFormatId(text) => {
+            s.board.new_format_id = text
+            s.board.error = ""
+        }
+        .NewFormatTitle(text) => {
+            s.board.new_format_title = text
+            s.board.error = ""
+        }
+        .NewFormatSummary(text) => {
+            s.board.new_format_summary = text
+            s.board.error = ""
+        }
+        .NewFormatReadme(text) => {
+            s.board.new_format_readme = text
+            s.board.error = ""
+        }
+        .CreateFormat => {
+            let title = s.board.new_format_title.trim().clone()
+            s.board.error = ""
+            if title.is_empty() {
+                s.board.error = tr(s.ko, "Enter a template title first.", "먼저 템플릿 제목을 입력하세요.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            let id_in = s.board.new_format_id.trim().clone()
+            let target_id = if id_in.is_empty() { cutfac.core.slugify(title) } else { cutfac.core.slugify(id_in) }
+            if !id_in.is_empty() && target_id != id_in {
+                s.board.error = tr(s.ko, "Use a short template ID such as \"$target_id\".", "\"$target_id\"처럼 짧은 템플릿 ID를 입력하세요.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            let created = try {
+                board_create_template(ws, target_id, s.board)?
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    s.board.error = tr(s.ko, "Could not save the template: $message", "템플릿을 저장하지 못했습니다: $message")
+                    s.status_banner = s.board.error.clone()
+                    return
+                }
+            }
+            if !created {
+                s.board.error = tr(
+                    s.ko,
+                    "A template with id \"$target_id\" already exists. Choose a different id or title.",
+                    "ID가 \"$target_id\"인 템플릿이 이미 있습니다. 다른 ID나 제목을 고르세요.",
+                )
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            s.board.show_format_create = false
+            s.board.new_format_id = ""
+            s.board.new_format_title = ""
+            s.board.new_format_summary = ""
+            s.board.new_format_readme = ""
+            if s.board.use_title.is_empty() {
+                s.board.selected_format = target_id
+            }
+            s.status_banner = tr(s.ko, "Saved template \"$title\"", "템플릿 \"$title\"을(를) 저장했습니다")
+            board_refresh_keep(ws, mut s)
+        }
+        .CheckFormat => {
+            let id = s.board.selected_format.clone()
+            s.board.error = ""
+            if id.is_empty() {
+                return
+            }
+            let checked: Option<cutfac.core.FormatCheckResult> = try {
+                .Some(cutfac.core.check_format(ws, id)?)
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    s.board.error = tr(s.ko, "Could not check the template: $message", "템플릿을 확인하지 못했습니다: $message")
+                    .None
+                }
+            }
+            if checked is .Some(result) {
+                let issue_count = result.issues.len()
+                let is_ready = result.ready
+                let updated = false
+                let i: u64 = 0
+                while i < s.board.format_checks.len() {
+                    if s.board.format_checks[i].id == id {
+                        s.board.format_checks[i] = result.clone()
+                        updated = true
+                    }
+                    i += 1
+                }
+                if !updated {
+                    s.board.format_checks.push(result.clone())
+                }
+                s.board.format_check = .Some(result)
+                board_reload_format(ws, mut s, id)
+                if is_ready {
+                    s.status_banner = tr(s.ko, "Template is ready", "템플릿을 사용할 준비가 됐습니다")
+                } else {
+                    s.status_banner = tr(s.ko, "Template needs work ($issue_count issues)", "템플릿에 손볼 곳이 $issue_count곳 있습니다")
+                }
+            } else {
+                s.status_banner = s.board.error.clone()
+            }
+        }
+        .UseTitle(text) => {
+            s.board.use_title = text
+            s.board.error = ""
+        }
+        .UseFormat => {
+            let id = s.board.selected_format.clone()
+            let title = s.board.use_title.trim().clone()
+            s.board.error = ""
+            if id.is_empty() || !board_has_format(s, id) || s.board.format_detail.is_none() {
+                s.board.error = tr(s.ko, "Choose a template first.", "먼저 템플릿을 고르세요.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            if title.is_empty() {
+                s.board.error = tr(s.ko, "Enter a title for the new video.", "새 영상의 제목을 입력하세요.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            if !board_can_switch(mut s) { return }
+            let created: Option<(str, cutfac.core.ItemDoc)> = try {
+                .Some(cutfac.desktop.create_counted_item(ws, title, id, "", "", false)?)
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    s.board.error = tr(s.ko, "Could not create the video: $message", "영상을 만들지 못했습니다: $message")
+                    .None
+                }
+            }
+            match created {
+                .Some((new_id, _doc)) => {
+                    s.board.use_title = ""
+                    s.board.error = ""
+                    s.status_banner = tr(s.ko, "Created \"$title\"", "\"$title\"을(를) 만들었습니다")
+                    cutfac.ui.remember_editor(mut s)
+                    refresh_studio(ws, mut s, new_id)
+                }
+                .None => {
+                    s.status_banner = s.board.error.clone()
+                }
+            }
+        }
+        .LearnSource(text) => {
+            s.board.learn_source = text
+            s.board.error = ""
+        }
+        .AddLearnSource => {
+            let source = s.board.learn_source.trim().clone()
+            s.board.error = ""
+            if source.is_empty() {
+                s.board.error = tr(s.ko, "Enter a link or folder path first.", "먼저 링크나 폴더 경로를 입력하세요.")
+                s.status_banner = s.board.error.clone()
+                return
+            }
+            let added: Option<cutfac.core.LearnedSummary> = try {
+                .Some(cutfac.core.learn_source(ws, source)?)
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    s.board.error = tr(s.ko, "Could not read that source: $message", "그 자료를 읽지 못했습니다: $message")
+                    .None
+                }
+            }
+            match added {
+                .Some(summary) => {
+                    s.board.learn_source = ""
+                    s.board.error = ""
+                    let title = summary.title.clone()
+                    s.status_banner = tr(s.ko, "Added \"$title\" to the learning library", "학습 라이브러리에 \"$title\"을(를) 추가했습니다")
+                    board_refresh_keep(ws, mut s)
+                }
+                .None => {
+                    s.status_banner = s.board.error.clone()
+                }
+            }
+        }
+        .ToggleNotes(id) => {
+            s.board.error = ""
+            if s.board.learn_notes_id == id {
+                s.board.learn_notes_id = ""
+                s.board.learn_notes = ""
+                return
+            }
+            let loaded: Option<cutfac.core.LearnedSummary> = try {
+                .Some(cutfac.core.get_learned(ws, id)?)
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    s.board.error = tr(s.ko, "Could not open that source: $message", "그 자료를 열지 못했습니다: $message")
+                    .None
+                }
+            }
+            if loaded is .Some(_summary) {
+                let learned_dir = ws.config.paths.learned
+                let notes = ws.read_text("$learned_dir/$id/notes.md") ?? ""
+                s.board.learn_notes_id = id.clone()
+                s.board.learn_notes = notes
+            } else {
+                s.status_banner = s.board.error.clone()
+            }
+        }
+        .AskForget(id) => {
+            s.board.forget_id = id
+            s.board.error = ""
+        }
+        .CancelForget => {
+            s.board.forget_id = ""
+            s.board.error = ""
+        }
+        .ConfirmForget(id) => {
+            s.board.error = ""
+            let removed = false
+            try {
+                cutfac.core.forget_learned(ws, id)?
+                removed = true
+            } catch {
+                e => {
+                    let message = describe_workspace_error(e)
+                    s.board.error = tr(s.ko, "Could not forget that source: $message", "그 자료를 잊지 못했습니다: $message")
+                }
+            }
+            if removed {
+                if s.board.learn_notes_id == id {
+                    s.board.learn_notes_id = ""
+                    s.board.learn_notes = ""
+                }
+                s.board.forget_id = ""
+                s.status_banner = tr(s.ko, "Forgot the source", "자료를 잊었습니다")
+                board_refresh_keep(ws, mut s)
+            } else {
+                s.status_banner = s.board.error.clone()
+            }
+        }
+        .SetLocale(ko) => {
+            s.ko = ko
+            s.board.error = ""
+            let failed = board_write_prefs(ws, s.ko, s.board.layout.clone())
+            let profile_failed: Option<str> = .None
+            if !s.platform.profile.dir.is_empty() {
+                let locale = if s.ko { "ko" } else { "en" }
+                let pe: Option<str> = try {
+                    cutfac.desktop.merge_settings(s.platform.profile.dir, "{\"locale\":\"$locale\"}")?
+                    s.platform.profile.locale = locale
+                    .None
+                } catch {
+                    e => .Some(describe_workspace_error(e))
+                }
+                profile_failed = pe
+            }
+            if failed is .Some(e) {
+                s.board.prefs_error = e.clone()
+                s.status_banner = tr(s.ko, "Could not save the language: $e", "언어를 저장하지 못했습니다: $e")
+            } else if profile_failed is .Some(e) {
+                s.board.prefs_error = e.clone()
+                s.status_banner = tr(s.ko, "Could not save the language: $e", "언어를 저장하지 못했습니다: $e")
+            } else {
+                s.board.prefs_error = ""
+                s.status_banner = tr(s.ko, "Language saved", "언어를 저장했습니다")
+            }
+        }
+    }
+}

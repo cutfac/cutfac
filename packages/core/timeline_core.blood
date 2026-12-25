@@ -1,0 +1,543 @@
+namespace cutfac.core
+
+// Pure frame-based timeline helpers over the main film JSON DOM.
+
+priv struct TlShot {
+    scene: std.json.Value
+    from: u64
+    until: u64
+}
+
+priv fn tl_scene_id(scene: view std.json.Value) -> str fails { CompositionError } {
+    tl_dom_req_str(scene, "id")?
+}
+
+priv fn tl_scene_frames(scene: view std.json.Value) -> u64 fails { CompositionError } {
+    tl_dom_req_u64(scene, "frames")?
+}
+
+priv fn tl_scene_layers(scene: view std.json.Value) -> Vec<std.json.Value> {
+    match tl_dom_get(scene, "layers") {
+        .Some(v) => tl_list_items(v),
+        .None => Vec.new<std.json.Value>(),
+    }
+}
+
+priv fn tl_film_scenes(film: view std.json.Value) -> Vec<std.json.Value> fails { CompositionError } {
+    let scenes = tl_dom_get_req(film, "scenes")?
+    tl_list_items(scenes)
+}
+
+priv fn tl_film_fps(film: view std.json.Value) -> (u64, u64) fails { CompositionError } {
+    let fps = tl_dom_get_req(film, "fps")?
+    let num = tl_dom_req_u64(fps, "num")?
+    let den = tl_dom_req_u64(fps, "den")?
+    if num == 0 || den == 0 {
+        fail CompositionError.InvalidFps { fps: num }
+    }
+    (num, den)
+}
+
+priv fn tl_film_total(film: view std.json.Value) -> u64 fails { CompositionError } {
+    let scenes = tl_film_scenes(film)?
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < scenes.len() {
+        total += tl_scene_frames(scenes[i])?
+        i += 1
+    }
+    total
+}
+
+priv fn tl_timeline(move scenes: Vec<std.json.Value>) -> Vec<TlShot> fails { CompositionError } {
+    let shots = Vec.new<TlShot>()
+    let cursor: u64 = 0
+    while scenes.len() > 0 {
+        let scene = std.Vec.remove(mut scenes, 0) ?? .Null
+        let frames = tl_scene_frames(scene)?
+        let shot = TlShot { scene: scene, from: cursor, until: cursor + frames }
+        shots.push(shot)
+        cursor += frames
+    }
+    shots
+}
+
+priv fn tl_timeline_of_film(film: view std.json.Value) -> Vec<TlShot> fails { CompositionError } {
+    let scenes = tl_film_scenes(film)?
+    tl_timeline(scenes)?
+}
+
+priv fn tl_clip_num(x: f64) -> std.json.Value {
+    if x >= 0.0 && x <= 9007199254740992.0 && std.f64.floor(x) == x {
+        return std.json.Value.from_u64(x.to_u64())
+    }
+    std.json.Value.from_f64(x)
+}
+
+priv fn tl_clip_span(
+    scene: view std.json.Value,
+    from: u64,
+    until: u64,
+) -> std.json.Value fails { CompositionError } {
+    let frames = tl_scene_frames(scene)?
+    let src_from: f64 = 0.0
+    let src_until: f64 = frames.to_f64()
+    let id_out = tl_scene_id(scene)?
+    match tl_dom_get(scene, "clip") {
+        .Some(clip) => {
+            let cid = tl_dom_req_str(clip, "id")?
+            let cf = tl_dom_req_f64(clip, "from")?
+            let cu = tl_dom_req_f64(clip, "until")?
+            let k = Vec.new<str>()
+            let v = Vec.new<std.json.Value>()
+            k.push("id")
+            v.push(.Str { value: cid })
+            let at_from = if from == frames {
+                cu
+            } else {
+                cf + (from.to_f64() * (cu - cf)) / frames.to_f64()
+            }
+            let at_until = if until == frames {
+                cu
+            } else {
+                cf + (until.to_f64() * (cu - cf)) / frames.to_f64()
+            }
+            k.push("from")
+            v.push(tl_clip_num(at_from))
+            k.push("until")
+            v.push(tl_clip_num(at_until))
+            return tl_make_object(move k, move v)
+        }
+        .None => {}
+    }
+    let at_from = if from == frames {
+        src_until
+    } else {
+        src_from + (from.to_f64() * (src_until - src_from)) / frames.to_f64()
+    }
+    let at_until = if until == frames {
+        src_until
+    } else {
+        src_from + (until.to_f64() * (src_until - src_from)) / frames.to_f64()
+    }
+    let k = Vec.new<str>()
+    let v = Vec.new<std.json.Value>()
+    k.push("id")
+    v.push(.Str { value: id_out })
+    k.push("from")
+    v.push(tl_clip_num(at_from))
+    k.push("until")
+    v.push(tl_clip_num(at_until))
+    tl_make_object(move k, move v)
+}
+
+priv fn tl_clip_span_full(scene: view std.json.Value) -> std.json.Value fails { CompositionError } {
+    let frames = tl_scene_frames(scene)?
+    tl_clip_span(scene, 0, frames)?
+}
+
+priv fn tl_scene_clip_id(scene: view std.json.Value) -> Option<str> {
+    match tl_dom_get(scene, "clip") {
+        .Some(clip) => tl_dom_opt_str(clip, "id"),
+        .None => .None,
+    }
+}
+
+priv fn tl_advance_track(
+    move track: std.json.Value,
+    frames: u64,
+) -> std.json.Value {
+    if frames == 0 {
+        return track
+    }
+    let offset = tl_dom_opt_f64(track, "offset") ?? 0.0
+    let phase0 = tl_dom_opt_f64(track, "phase") ?? 0.0
+    let speed = tl_dom_opt_f64(track, "speed") ?? 1.0
+    let position = offset + phase0 + frames.to_f64() * speed
+    let floored = std.f64.floor(position + 1e-7)
+    let offset_i = floored.to_i64()
+    let phase = position - floored
+    let out = tl_dom_remove(track, "phase")
+    let out = tl_dom_set_i64(out, "offset", offset_i)
+    if phase > 1e-7 {
+        tl_dom_set_f64(out, "phase", phase)
+    } else {
+        out
+    }
+}
+
+priv fn tl_has_motion(layer: view std.json.Value) -> bool {
+    if tl_dom_has(layer, "motion") || tl_dom_has(layer, "toX") || tl_dom_has(layer, "toY") ||
+        tl_dom_has(layer, "toRotation") || tl_dom_has(layer, "toScaleX") ||
+        tl_dom_has(layer, "toScaleY") {
+        return true
+    }
+    let kind = tl_dom_opt_str(layer, "kind") ?? ""
+    if kind != "scene3d" {
+        return false
+    }
+    match tl_dom_get(layer, "camera") {
+        .Some(cam) => {
+            if tl_dom_has(cam, "toOrbit") || tl_dom_has(cam, "toPosition") ||
+                tl_dom_has(cam, "toTarget") {
+                return true
+            }
+        }
+        .None => {}
+    }
+    match tl_dom_get(layer, "objects") {
+        .Some(objs) => {
+            let items = tl_list_items(objs)
+            let i: u64 = 0
+            while i < items.len() {
+                let obj = items[i]
+                if (tl_dom_opt_str(obj, "kind") ?? "") == "glb" ||
+                    tl_dom_has(obj, "toPosition") || tl_dom_has(obj, "toRotation") ||
+                    tl_dom_has(obj, "toScale") {
+                    return true
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn tl_layer_span(layer: view std.json.Value, frames: u64) -> (u64, u64) {
+    let from = tl_dom_opt_u64(layer, "from") ?? 0
+    let raw_until = tl_dom_opt_u64(layer, "until") ?? frames
+    let until = if raw_until < frames { raw_until } else { frames }
+    (from, until)
+}
+
+priv fn tl_slice_layers(
+    scene: view std.json.Value,
+    from: u64,
+    until: u64,
+    frames: u64,
+) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let layers = tl_scene_layers(scene)
+    while layers.len() > 0 {
+        let layer = std.Vec.remove(mut layers, 0) ?? .Null
+        let start = tl_dom_opt_u64(layer, "from") ?? 0
+        let end = tl_dom_opt_u64(layer, "until") ?? frames
+        if start >= until || end <= from {
+            continue
+        }
+        let moving = tl_has_motion(layer)
+        let motion_from = match tl_dom_get(layer, "motion") {
+            .Some(m) => tl_dom_opt_i64(m, "from") ?? start.to_i64(),
+            .None => start.to_i64(),
+        }
+        let motion_until = match tl_dom_get(layer, "motion") {
+            .Some(m) => tl_dom_opt_i64(m, "until") ?? end.to_i64(),
+            .None => end.to_i64(),
+        }
+        let kind = tl_dom_opt_str(layer, "kind") ?? ""
+        let linked = kind == "text" && (start < from || end > until)
+        let new_from = if start > from { start - from } else { 0 }
+        let new_until = if until < end { until - from } else { end - from }
+        let out_layer = tl_clone(layer)
+        let out_layer = tl_dom_set_u64(out_layer, "from", new_from)
+        let out_layer = tl_dom_set_u64(out_layer, "until", new_until)
+        let out_layer = if moving {
+            let k = Vec.new<str>()
+            let v = Vec.new<std.json.Value>()
+            k.push("from")
+            v.push(std.json.Value.from_i64(motion_from - from.to_i64()))
+            k.push("until")
+            v.push(std.json.Value.from_i64(motion_until - from.to_i64()))
+            tl_dom_set(out_layer, "motion", tl_make_object(move k, move v))
+        } else {
+            out_layer
+        }
+        let out_layer = if linked {
+            tl_dom_set_bool(out_layer, "linked", true)
+        } else {
+            out_layer
+        }
+        out.push(out_layer)
+    }
+    out
+}
+
+priv fn tl_slice_clip(
+    scene: view std.json.Value,
+    from: u64,
+    until: u64,
+    id: str,
+) -> std.json.Value fails { CompositionError } {
+    let frames = tl_scene_frames(scene)?
+    if from == 0 && until == frames {
+        let out = tl_clone(scene)
+        let sid = tl_scene_id(scene)?
+        if sid != id {
+            return tl_dom_set_str(out, "id", id)
+        }
+        return out
+    }
+    let out = tl_clone(scene)
+    let out = tl_dom_set_str(out, "id", id)
+    let out = tl_dom_set_u64(out, "frames", until - from)
+    let out = tl_dom_set(out, "clip", tl_clip_span(scene, from, until)?)
+    let out = match tl_dom_get(scene, "video") {
+        .Some(v) => tl_dom_set(out, "video", tl_advance_track(v, from))
+        .None => out,
+    }
+    let out = match tl_dom_get(scene, "audio") {
+        .Some(v) => tl_dom_set(out, "audio", tl_advance_track(v, from))
+        .None => out,
+    }
+    let out = match tl_dom_get(scene, "clipAudio") {
+        .Some(v) => tl_dom_set(out, "clipAudio", tl_advance_track(v, from))
+        .None => out,
+    }
+    let fade_in = tl_dom_opt_u64(scene, "fadeIn")
+    let fade_in_off = tl_dom_opt_u64(scene, "fadeInOffset") ?? 0
+    let left = fade_in_off + from
+    let out = tl_dom_remove(out, "fadeIn")
+    let out = tl_dom_remove(out, "fadeInOffset")
+    let out = match fade_in {
+        .Some(fi) => {
+            if fi > left {
+                let o = tl_dom_set_u64(out, "fadeIn", fi)
+                if left > 0 { tl_dom_set_u64(o, "fadeInOffset", left) } else { o }
+            } else {
+                out
+            }
+        }
+        .None => out,
+    }
+    let fade_out = tl_dom_opt_u64(scene, "fadeOut")
+    let fade_out_off = tl_dom_opt_u64(scene, "fadeOutOffset") ?? 0
+    let right = fade_out_off + frames - until
+    let out = tl_dom_remove(out, "fadeOut")
+    let out = tl_dom_remove(out, "fadeOutOffset")
+    let out = match fade_out {
+        .Some(fo) => {
+            if fo > right {
+                let o = tl_dom_set_u64(out, "fadeOut", fo)
+                if right > 0 { tl_dom_set_u64(o, "fadeOutOffset", right) } else { o }
+            } else {
+                out
+            }
+        }
+        .None => out,
+    }
+    let layers = tl_slice_layers(scene, from, until, frames)
+    tl_dom_set(out, "layers", tl_make_list(layers))
+}
+
+priv fn tl_round_i64(x: f64) -> i64 {
+    std.f64.floor(x + 0.5).to_i64()
+}
+
+priv fn tl_round_u64(x: f64) -> u64 {
+    std.f64.floor(x + 0.5).to_u64()
+}
+
+priv fn tl_retime_track(move track: std.json.Value, scale: f64) -> std.json.Value {
+    let speed = tl_dom_opt_f64(track, "speed") ?? 1.0
+    tl_dom_set_f64(track, "speed", speed / scale)
+}
+
+priv fn tl_retime_layer(
+    layer: view std.json.Value,
+    new_from: u64,
+    new_until: u64,
+    scale: f64,
+    fps_num: u64,
+    fps_den: u64,
+) -> std.json.Value {
+    let path_has = tl_dom_has(layer, "motion")
+    let path_from = match tl_dom_get(layer, "motion") {
+        .Some(p) => tl_dom_opt_i64(p, "from") ?? 0,
+        .None => 0,
+    }
+    let path_until = match tl_dom_get(layer, "motion") {
+        .Some(p) => tl_dom_opt_i64(p, "until") ?? 0,
+        .None => 0,
+    }
+    let timed = tl_clone(layer)
+    let timed = tl_dom_set_u64(timed, "from", new_from)
+    let timed = tl_dom_set_u64(timed, "until", new_until)
+    let motion_from_base = if path_has {
+        let a = new_from.to_i64()
+        let b = tl_round_i64(path_from.to_f64() * scale)
+        if a < b { a } else { b }
+    } else {
+        0
+    }
+    let motion_until_base = if path_has {
+        let a = new_until.to_i64()
+        let b = tl_round_i64(path_until.to_f64() * scale)
+        if a > b { a } else { b }
+    } else {
+        0
+    }
+    let timed = if path_has {
+        let k = Vec.new<str>()
+        let v = Vec.new<std.json.Value>()
+        k.push("from")
+        v.push(std.json.Value.from_i64(motion_from_base))
+        k.push("until")
+        v.push(std.json.Value.from_i64(motion_until_base))
+        tl_dom_set(timed, "motion", tl_make_object(move k, move v))
+    } else {
+        timed
+    }
+    let kind = tl_dom_opt_str(layer, "kind") ?? ""
+    if kind != "scene3d" {
+        return timed
+    }
+    let objects_val = match tl_dom_get(layer, "objects") {
+        .Some(o) => o,
+        .None => return timed,
+    }
+    let objects = tl_list_items(objects_val)
+    let has_glb = false
+    let j: u64 = 0
+    while j < objects.len() {
+        if (tl_dom_opt_str(objects[j], "kind") ?? "") == "glb" {
+            has_glb = true
+        }
+        j += 1
+    }
+    if !has_glb {
+        return timed
+    }
+    let old_from = tl_dom_opt_u64(layer, "from") ?? 0
+    let elapsed = if path_has { old_from.to_i64() - path_from } else { 0 }
+    let resumed = std.f64.floor(elapsed.to_f64() * scale + 1e-7).to_i64()
+    let raw_extra = elapsed.to_f64() - resumed.to_f64() / scale
+    let extra_index = if raw_extra > 0.0 { raw_extra } else { 0.0 }
+    let extra = (extra_index * fps_den.to_f64()) / fps_num.to_f64()
+    let timed = if path_has {
+        let k = Vec.new<str>()
+        let v = Vec.new<std.json.Value>()
+        k.push("from")
+        v.push(std.json.Value.from_i64(new_from.to_i64() - resumed))
+        k.push("until")
+        v.push(std.json.Value.from_i64(motion_until_base))
+        tl_dom_set(timed, "motion", tl_make_object(move k, move v))
+    } else {
+        timed
+    }
+    let out_objects = Vec.new<std.json.Value>()
+    let i: u64 = 0
+    while i < objects.len() {
+        let object = tl_clone(objects[i])
+        if (tl_dom_opt_str(object, "kind") ?? "") != "glb" {
+            out_objects.push(object)
+        } else {
+            let speed = tl_dom_opt_f64(object, "clipSpeed") ?? 1.0
+            let object = tl_dom_set_f64(object, "clipSpeed", speed / scale)
+            let object = if extra > 1e-9 {
+                let offset = tl_dom_opt_f64(object, "clipOffset") ?? 0.0
+                tl_dom_set_f64(object, "clipOffset", offset + extra * speed)
+            } else {
+                object
+            }
+            out_objects.push(object)
+        }
+        i += 1
+    }
+    tl_dom_set(timed, "objects", tl_make_list(out_objects))
+}
+
+priv fn tl_retime_clip(
+    scene: view std.json.Value,
+    rate: f64,
+    fps_num: u64,
+    fps_den: u64,
+) -> std.json.Value fails { CompositionError } {
+    let frames_old = tl_scene_frames(scene)?
+    let clip = tl_clip_span(scene, 0, frames_old)?
+    let clip_from = tl_dom_req_f64(clip, "from")?
+    let clip_until = tl_dom_req_f64(clip, "until")?
+    let raw_frames = tl_round_i64((clip_until - clip_from) / rate)
+    let frames_new = if raw_frames < 1 { 1 } else { raw_frames.to_u64() }
+    if frames_new == frames_old {
+        return tl_clone(scene)
+    }
+    let scale = frames_new.to_f64() / frames_old.to_f64()
+    let out = tl_clone(scene)
+    let out = tl_dom_set_u64(out, "frames", frames_new)
+    let out = tl_dom_set(out, "clip", clip)
+    let out = match tl_dom_get(scene, "video") {
+        .Some(v) => tl_dom_set(out, "video", tl_retime_track(v, scale))
+        .None => out,
+    }
+    let out = match tl_dom_get(scene, "audio") {
+        .Some(v) => tl_dom_set(out, "audio", tl_retime_track(v, scale))
+        .None => out,
+    }
+    let out = match tl_dom_get(scene, "clipAudio") {
+        .Some(v) => tl_dom_set(out, "clipAudio", tl_retime_track(v, scale))
+        .None => out,
+    }
+    let fade_in = tl_dom_opt_u64(scene, "fadeIn")
+    let fade_out = tl_dom_opt_u64(scene, "fadeOut")
+    let start = tl_round_u64((fade_in ?? 0).to_f64() * scale)
+    let end = tl_round_u64((fade_out ?? 0).to_f64() * scale)
+    let left = tl_round_u64((tl_dom_opt_u64(scene, "fadeInOffset") ?? 0).to_f64() * scale)
+    let right = tl_round_u64((tl_dom_opt_u64(scene, "fadeOutOffset") ?? 0).to_f64() * scale)
+    let out = tl_dom_remove(out, "fadeIn")
+    let out = tl_dom_remove(out, "fadeOut")
+    let out = tl_dom_remove(out, "fadeInOffset")
+    let out = tl_dom_remove(out, "fadeOutOffset")
+    let out = match fade_in {
+        .Some(_) => {
+            if start > left {
+                let o = tl_dom_set_u64(out, "fadeIn", start)
+                if left > 0 { tl_dom_set_u64(o, "fadeInOffset", left) } else { o }
+            } else {
+                out
+            }
+        }
+        .None => out,
+    }
+    let out = match fade_out {
+        .Some(_) => {
+            if end > right {
+                let o = tl_dom_set_u64(out, "fadeOut", end)
+                if right > 0 { tl_dom_set_u64(o, "fadeOutOffset", right) } else { o }
+            } else {
+                out
+            }
+        }
+        .None => out,
+    }
+    let layers = tl_scene_layers(scene)
+    let out_layers = Vec.new<std.json.Value>()
+    while layers.len() > 0 {
+        let layer = std.Vec.remove(mut layers, 0) ?? .Null
+        let old_from = tl_dom_opt_u64(layer, "from") ?? 0
+        let old_until = tl_dom_opt_u64(layer, "until") ?? frames_old
+        let new_from_raw = tl_round_u64(old_from.to_f64() * scale)
+        let new_from = if new_from_raw > frames_new - 1 { frames_new - 1 } else { new_from_raw }
+        let new_until_raw = tl_round_u64(old_until.to_f64() * scale)
+        let new_until = if new_until_raw > new_from + 1 { new_until_raw } else { new_from + 1 }
+        out_layers.push(tl_retime_layer(layer, new_from, new_until, scale, fps_num, fps_den))
+    }
+    tl_dom_set(out, "layers", tl_make_list(out_layers))
+}
+
+priv fn tl_max_frame() -> u64 {
+    10368000
+}
+
+priv fn tl_read_frame_range(
+    obj: view std.json.Value,
+    total: u64,
+) -> (u64, u64) fails { CompositionError } {
+    let range = tl_dom_get_req(obj, "range")?
+    let from = tl_dom_req_u64(range, "from")?
+    let until = tl_dom_req_u64(range, "until")?
+    if from >= until || until > tl_max_frame() || until > total {
+        fail CompositionError.InvalidRange { from: from, until: until }
+    }
+    (from, until)
+}

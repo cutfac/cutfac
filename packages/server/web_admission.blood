@@ -1,0 +1,38 @@
+namespace cutfac.server
+
+pub shareable service WebAdmission {
+    fn create(ws: cutfac.core.Workspace, title: str, format: str, hook: str, notes: str, inputs_json: str) -> (str, cutfac.core.ItemDoc) fails { cutfac.core.WorkspaceError }
+    fn work(ws: cutfac.core.Workspace, id: str) -> () fails { cutfac.core.WorkspaceError }
+    fn settings(ws: cutfac.core.Workspace) -> Option<cutfac.core.Workspace>
+}
+
+// The desktop host supplies its existing worker capabilities. A desktop failure
+// propagates to the form handler; it never selects the standalone policy.
+pub layer WebAdmission.Desktop: WebAdmission needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    fn create(ws: cutfac.core.Workspace, title: str, format: str, hook: str, notes: str, inputs_json: str) -> (str, cutfac.core.ItemDoc) fails { cutfac.core.WorkspaceError } {
+        cutfac.desktop.create_counted_item_full(ws, title, format, hook, notes, "", inputs_json, false)?
+    }
+
+    fn work(ws: cutfac.core.Workspace, id: str) -> () fails { cutfac.core.WorkspaceError } {
+        cutfac.desktop.work_on(ws, id)?
+    }
+
+    fn settings(ws: cutfac.core.Workspace) -> Option<cutfac.core.Workspace> {
+        .Some(agent_settings_workspace(ws))
+    }
+}
+
+pub layer WebAdmission.Standalone: WebAdmission needs { std.sys.Fs, std.sys.Clock } {
+    fn create(ws: cutfac.core.Workspace, title: str, format: str, hook: str, notes: str, inputs_json: str) -> (str, cutfac.core.ItemDoc) fails { cutfac.core.WorkspaceError } {
+        cutfac.core.create_item_full(ws, title, format, hook, notes, "", inputs_json)?
+    }
+
+    fn work(ws: cutfac.core.Workspace, id: str) -> () fails { cutfac.core.WorkspaceError } {
+        let _item = cutfac.core.get_item(ws, id)?
+        ()
+    }
+
+    fn settings(ws: cutfac.core.Workspace) -> Option<cutfac.core.Workspace> {
+        .None
+    }
+}

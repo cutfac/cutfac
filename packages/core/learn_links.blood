@@ -1,0 +1,596 @@
+namespace cutfac.core
+
+@derive(Eq, Show, std.Json)
+pub struct LearnUrl {
+    pub scheme: str = ""
+    pub authority: str = ""
+    pub host: str = ""
+    pub port: str = ""
+    pub path: str = "/"
+    pub query: Option<str> = .None
+    pub fragment: Option<str> = .None
+    pub has_userinfo: bool = false
+    pub href: str = ""
+}
+
+fn learn_rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn learn_is_scheme_byte(b: u8, first: bool) -> bool {
+    let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    if first { return alpha }
+    alpha || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+}
+
+pub fn learn_parse_url(raw: str) -> Option<LearnUrl> {
+    let text = raw.trim().clone()
+    if text.is_empty() { return .None }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) <= 32 { return .None }
+        i += 1
+    }
+    let sep = std.text.find_sub_in(text, 0, text.len(), "://")
+    let .Some(mark) = sep else { return .None }
+    if mark == 0 { return .None }
+    let scheme_raw = text[0..mark].clone()
+    let s: u64 = 0
+    while s < scheme_raw.len() {
+        if !learn_is_scheme_byte(scheme_raw.byte(s), s == 0) { return .None }
+        s += 1
+    }
+    let scheme = std.text.ascii_lower_str(scheme_raw)
+    let mut_rest = text[(mark + 3)..text.len()].clone()
+    if mut_rest.is_empty() { return .None }
+
+    let fragment: Option<str> = .None
+    if std.text.find_sub_in(mut_rest, 0, mut_rest.len(), "#") is .Some(fhash) {
+        fragment = .Some(mut_rest[(fhash + 1)..mut_rest.len()].clone())
+        mut_rest = mut_rest[0..fhash].clone()
+    }
+    let query: Option<str> = .None
+    if std.text.find_sub_in(mut_rest, 0, mut_rest.len(), "?") is .Some(qmark) {
+        query = .Some(mut_rest[(qmark + 1)..mut_rest.len()].clone())
+        mut_rest = mut_rest[0..qmark].clone()
+    }
+    let slash = match std.text.find_sub_in(mut_rest, 0, mut_rest.len(), "/") {
+        .Some(v) => v
+        .None => mut_rest.len()
+    }
+    let authority_raw = mut_rest[0..slash].clone()
+    let path = if slash < mut_rest.len() {
+        mut_rest[slash..mut_rest.len()].clone()
+    } else {
+        "/"
+    }
+    if authority_raw.is_empty() { return .None }
+
+    let has_userinfo = false
+    let host_port_raw = authority_raw.clone()
+    if learn_rfind_byte(authority_raw, 64) is .Some(at) {
+        has_userinfo = true
+        host_port_raw = authority_raw[(at + 1)..authority_raw.len()].clone()
+    }
+    if host_port_raw.is_empty() { return .None }
+
+    let host_raw = host_port_raw.clone()
+    let port_raw = ""
+    if host_port_raw.starts_with("[") {
+        if std.text.find_sub_in(host_port_raw, 0, host_port_raw.len(), "]") is .Some(close) {
+            host_raw = host_port_raw[0..(close + 1)].clone()
+            if close + 1 < host_port_raw.len() && host_port_raw.byte(close + 1) == 58 {
+                port_raw = host_port_raw[(close + 2)..host_port_raw.len()].clone()
+            }
+        }
+    } else if learn_rfind_byte(host_port_raw, 58) is .Some(colon) {
+        host_raw = host_port_raw[0..colon].clone()
+        port_raw = host_port_raw[(colon + 1)..host_port_raw.len()].clone()
+    }
+    if host_raw.is_empty() { return .None }
+    if !port_raw.is_empty() {
+        let p: u64 = 0
+        while p < port_raw.len() {
+            let b = port_raw.byte(p)
+            if b < 48 || b > 57 { return .None }
+            p += 1
+        }
+    }
+    let host = std.text.ascii_lower_str(host_raw)
+    let port = if (scheme == "http" && port_raw == "80") || (scheme == "https" && port_raw == "443") {
+        ""
+    } else {
+        port_raw
+    }
+    let authority = if port.is_empty() { host.clone() } else { "$host:$port" }
+    let mut_href = "$scheme://$authority$path"
+    if query is .Some(q) {
+        mut_href = "$mut_href?$q"
+    }
+    if fragment is .Some(f) {
+        mut_href = "$mut_href#$f"
+    }
+    .Some(LearnUrl {
+        scheme,
+        authority,
+        host,
+        port,
+        path,
+        query,
+        fragment,
+        has_userinfo,
+        href: mut_href,
+    })
+}
+
+fn learn_is_alnum_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+fn learn_is_word_byte(b: u8) -> bool {
+    learn_is_alnum_byte(b) || b == 95
+}
+
+fn learn_token_count(s: str, at: u64, allowed_hyphen: bool) -> u64 {
+    let i = at
+    while i < s.len() {
+        let b = s.byte(i)
+        if learn_is_word_byte(b) || (allowed_hyphen && b == 45) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i - at
+}
+
+fn learn_has_token_prefixed(s: str, prefix: str, required: u64, allowed_hyphen: bool) -> bool {
+    let from: u64 = 0
+    loop {
+        let hit = std.text.find_sub_in(s, from, s.len(), prefix)
+        let .Some(pos) = hit else { return false }
+        let before_ok = pos == 0 || !learn_is_alnum_byte(s.byte(pos - 1))
+        if before_ok {
+            let count = learn_token_count(s, pos + prefix.len(), allowed_hyphen)
+            if count >= required { return true }
+        }
+        from = pos + 1
+        if from >= s.len() { return false }
+    }
+    false
+}
+
+fn learn_contains_secret_token(s: str) -> bool {
+    if learn_has_token_prefixed(s, "ghp_", 36, false) ||
+        learn_has_token_prefixed(s, "gho_", 36, false) ||
+        learn_has_token_prefixed(s, "ghu_", 36, false) ||
+        learn_has_token_prefixed(s, "ghs_", 36, false) ||
+        learn_has_token_prefixed(s, "ghr_", 36, false) {
+        return true
+    }
+    if learn_has_token_prefixed(s, "github_pat_", 22, false) ||
+        learn_has_token_prefixed(s, "glpat-", 20, true) ||
+        learn_has_token_prefixed(s, "sk-ant-", 20, true) ||
+        learn_has_token_prefixed(s, "sk-proj-", 20, true) ||
+        learn_has_token_prefixed(s, "rk_live_", 20, false) ||
+        learn_has_token_prefixed(s, "sk_live_", 20, false) ||
+        learn_has_token_prefixed(s, "AIza", 35, false) ||
+        learn_has_token_prefixed(s, "hf_", 34, false) ||
+        learn_has_token_prefixed(s, "npm_", 36, false) {
+        return true
+    }
+    // xox[abposr]- tokens
+    let codes: Vec<str> = ["a", "b", "p", "o", "s", "r"]
+    let i: u64 = 0
+    while i < codes.len() {
+        let prefix = "xox${codes[i]}-"
+        if learn_has_token_prefixed(s, prefix, 10, true) { return true }
+        i += 1
+    }
+    false
+}
+
+fn learn_is_secret_param(name: str) -> bool {
+    let clean = std.bytes.Bytes.with_capacity(name.len())
+    let lower = std.text.ascii_lower_str(name)
+    let i: u64 = 0
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if b != 45 && b != 95 {
+            clean.push_byte(b)
+        }
+        i += 1
+    }
+    let key = clean.to_str() ?? ""
+    key == "token" || key == "accesstoken" || key == "authtoken" || key == "apitoken" ||
+    key == "idtoken" || key == "refreshtoken" || key == "privatetoken" || key == "password" ||
+    key == "passwd" || key == "secret" || key == "clientsecret" || key == "apikey" ||
+    key == "secretkey" || key == "privatekey"
+}
+
+fn learn_percent_decode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37 && i + 2 < raw.len() {
+            let h1 = raw.byte(i + 1)
+            let h2 = raw.byte(i + 2)
+            let d1 = if h1 >= 48 && h1 <= 57 {
+                h1 - 48
+            } else if h1 >= 97 && h1 <= 102 {
+                h1 - 87
+            } else if h1 >= 65 && h1 <= 70 {
+                h1 - 55
+            } else {
+                255
+            }
+            let d2 = if h2 >= 48 && h2 <= 57 {
+                h2 - 48
+            } else if h2 >= 97 && h2 <= 102 {
+                h2 - 87
+            } else if h2 >= 65 && h2 <= 70 {
+                h2 - 55
+            } else {
+                255
+            }
+            if d1 != 255 && d2 != 255 {
+                out.push_byte(d1 * 16 + d2)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn learn_params_have_secret(params: str) -> bool {
+    let start: u64 = if params.starts_with("?") { 1 } else { 0 }
+    let pairs = params[start..params.len()].clone().split("&")
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs[i].clone()
+        if !pair.is_empty() {
+            let eq = std.text.find_sub_in(pair, 0, pair.len(), "=")
+            let raw_name = match eq {
+                .Some(at) => pair[0..at].clone()
+                .None => pair.clone()
+            }
+            let name = learn_percent_decode(raw_name)
+            if learn_is_secret_param(name) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// A link safe to mention in warnings or notes: no query, fragment, or login.
+pub fn learn_url_for_log(url: str) -> str {
+    let parsed = learn_parse_url(url)
+    let .Some(u) = parsed else { return "<url>" }
+    if u.has_userinfo || learn_url_carries_secret(u) {
+        return "<url>"
+    }
+    "${u.scheme}://${u.authority}${u.path}"
+}
+
+/// Strip queries, fragments, and credentials from any URLs embedded in tool output.
+pub fn learn_sanitize_log(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    let len = text.len()
+    while i < len {
+        let hit_http = std.text.find_sub_in(text, i, len, "http://")
+        let hit_https = std.text.find_sub_in(text, i, len, "https://")
+        let start: Option<u64> = if hit_http is .Some(h) && hit_https is .Some(s) {
+            if h <= s { .Some(h) } else { .Some(s) }
+        } else if hit_http is .Some(h) {
+            .Some(h)
+        } else if hit_https is .Some(s) {
+            .Some(s)
+        } else {
+            .None
+        }
+        let .Some(s) = start else {
+            out.push_str(text[i..len].clone())
+            break
+        }
+        if s > i {
+            out.push_str(text[i..s].clone())
+        }
+        let mut_end = s
+        while mut_end < len {
+            let b = text.byte(mut_end)
+            if b <= 32 || b == 34 || b == 39 || b == 41 || b == 93 || b == 44 {
+                break
+            }
+            mut_end += 1
+        }
+        let raw = text[s..mut_end].clone()
+        out.push_str(learn_url_for_log(raw))
+        i = mut_end
+    }
+    out.to_str() ?? ""
+}
+
+pub fn learn_url_carries_secret(u: LearnUrl) -> bool {
+    if u.has_userinfo { return true }
+    if u.query is .Some(q) && learn_params_have_secret(q) { return true }
+    if u.fragment is .Some(f) && learn_params_have_secret(f) { return true }
+    learn_contains_secret_token(u.href)
+}
+
+pub fn learn_clean_url(text: str) -> str fails { WorkspaceError } {
+    let parsed = learn_parse_url(text)
+    let .Some(u) = parsed else {
+        fail .InvalidConfig { message: "A source link must start with http(s)://" }
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        fail .InvalidConfig { message: "A source link must start with http(s)://" }
+    }
+    if learn_url_carries_secret(u) {
+        fail .InvalidConfig { message: "That link carries a login or token; use one without it" }
+    }
+    u.href
+}
+
+pub fn learn_detect_source(url: str) -> str {
+    let parsed = learn_parse_url(url)
+    let .Some(u) = parsed else { return "web" }
+    if u.host == "apps.apple.com" || u.host == "itunes.apple.com" {
+        return "appStore"
+    }
+    if u.host == "play.google.com" {
+        return "googlePlay"
+    }
+    "web"
+}
+
+pub fn learn_url_host(url: str) -> str {
+    let parsed = learn_parse_url(url)
+    let .Some(u) = parsed else { return "" }
+    u.host
+}
+
+pub fn learn_url_join(base: str, href: str) -> Option<str> {
+    let reference = href.trim().clone()
+    if reference.is_empty() { return .None }
+    let direct = learn_parse_url(reference.clone())
+    if direct is .Some(u) {
+        if u.scheme == "http" || u.scheme == "https" {
+            return .Some(u.href)
+        }
+        return .None
+    }
+    let base_parsed = learn_parse_url(base)
+    let .Some(b) = base_parsed else { return .None }
+    let joined = ""
+    if reference.starts_with("//") {
+        joined = "${b.scheme}:$reference"
+    } else if reference.starts_with("/") {
+        joined = "${b.scheme}://${b.authority}$reference"
+    } else {
+        let path = b.path.clone()
+        let slash = path.rfind("/") ?? 0
+        let dir = path[0..(slash + 1)].clone()
+        joined = "${b.scheme}://${b.authority}$dir$reference"
+    }
+    let result = learn_parse_url(joined)
+    let .Some(u) = result else { return .None }
+    .Some(u.href)
+}
+
+/// The links in `text`, each once, in the order they first appear.
+pub fn links_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let len = text.len()
+    while i < len {
+        let found_http = std.text.find_sub_in(text, i, len, "http://")
+        let found_https = std.text.find_sub_in(text, i, len, "https://")
+        let start_i: u64 = 0
+        if found_http is .Some(h) && found_https is .Some(s) {
+            start_i = if h <= s { h } else { s }
+        } else if found_http is .Some(h) {
+            start_i = h
+        } else if found_https is .Some(s) {
+            start_i = s
+        } else {
+            break
+        }
+        let mut_end = start_i
+        while mut_end < len {
+            let b = text.byte(mut_end)
+            if b <= 32 || b == 60 || b == 62 || b == 34 || b == 39 || b == 96 {
+                break
+            }
+            mut_end += 1
+        }
+        // Trim sentence punctuation and closing brackets after a link.
+        loop {
+            if mut_end <= start_i { break }
+            let b = text.byte(mut_end - 1)
+            if b == 46 || b == 44 || b == 59 || b == 58 || b == 33 || b == 63 || b == 41 ||
+                b == 93 || b == 125 || b == 62 {
+                mut_end -= 1
+                continue
+            }
+            let tail = text[start_i..mut_end].clone()
+            if (tail.ends_with("」") || tail.ends_with("』") || tail.ends_with("…")) &&
+                mut_end - start_i >= 3 {
+                mut_end -= 3
+                continue
+            }
+            break
+        }
+        if mut_end > start_i {
+            let link = text[start_i..mut_end].clone()
+            if learn_parse_url(link.clone()) is .Some(_) && !out.contains(link.clone()) {
+                out.push(link)
+            }
+        }
+        i = if mut_end > start_i { mut_end } else { start_i + 1 }
+    }
+    out
+}
+
+fn learn_path_has_digit_after(s: str, needle: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let hit = std.text.find_sub_in(s, from, s.len(), needle)
+        let .Some(pos) = hit else { return false }
+        let next = pos + needle.len()
+        if next < s.len() {
+            let b = s.byte(next)
+            if b >= 48 && b <= 57 { return true }
+        }
+        from = pos + 1
+        if from >= s.len() { return false }
+    }
+    false
+}
+
+fn learn_is_share_path(path: str) -> bool {
+    if !path.starts_with("/share/") { return false }
+    let mut_tail = path[7..path.len()].clone()
+    if mut_tail.ends_with("/") {
+        mut_tail = mut_tail[0..(mut_tail.len() - 1)].clone()
+    }
+    if mut_tail.starts_with("reel/") {
+        mut_tail = mut_tail[5..mut_tail.len()].clone()
+    }
+    if mut_tail.is_empty() { return false }
+    let i: u64 = 0
+    while i < mut_tail.len() {
+        let b = mut_tail.byte(i)
+        if !(learn_is_word_byte(b) || b == 45) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Whether a link is a video yt-dlp can download: a post on a video site, or a video file.
+pub fn is_video_link(url: str) -> bool {
+    let parsed = learn_parse_url(url)
+    let .Some(u) = parsed else { return false }
+    let path = u.path.clone()
+    let lower_path = std.text.ascii_lower_str(path.clone())
+    if lower_path.ends_with(".mp4") || lower_path.ends_with(".mov") ||
+        lower_path.ends_with(".webm") || lower_path.ends_with(".m4v") {
+        return true
+    }
+    let host = u.host.clone()
+    let host = if host.starts_with("www.") {
+        host[4..host.len()].clone()
+    } else if host.starts_with("m.") {
+        host[2..host.len()].clone()
+    } else {
+        host
+    }
+    if host == "youtube.com" {
+        if path == "/watch" { return true }
+        if path.starts_with("/shorts/") && path.len() > 8 { return true }
+        if path.starts_with("/live/") && path.len() > 6 { return true }
+        return false
+    }
+    if host == "youtu.be" || host == "vm.tiktok.com" || host == "vt.tiktok.com" ||
+        host == "fb.watch" {
+        return path.len() > 1
+    }
+    if host == "tiktok.com" {
+        return learn_path_has_digit_after(path, "/video/")
+    }
+    if host == "instagram.com" {
+        if path.starts_with("/reel/") && path.len() > 6 { return true }
+        if path.starts_with("/reels/") && path.len() > 7 { return true }
+        if path.starts_with("/p/") && path.len() > 3 { return true }
+        if path.starts_with("/tv/") && path.len() > 4 { return true }
+        return learn_is_share_path(path)
+    }
+    if host == "vimeo.com" {
+        if path.len() > 1 {
+            let b = path.byte(1)
+            return b >= 48 && b <= 57
+        }
+        return false
+    }
+    if host == "x.com" || host == "twitter.com" {
+        return learn_path_has_digit_after(path, "/status/")
+    }
+    if host == "facebook.com" {
+        if path.starts_with("/reel") {
+            if path.len() == 5 { return true }
+            let n = path.byte(5)
+            if n == 47 || n == 63 { return true }
+        }
+        if path.starts_with("/watch") {
+            if path.len() == 6 { return true }
+            let n = path.byte(6)
+            if n == 47 || n == 63 { return true }
+        }
+        return std.text.contains(path, "/videos/")
+    }
+    false
+}
+
+fn learn_link_name(title: Option<str>) -> str {
+    let raw = match title {
+        .Some(t) => t.trim().clone()
+        .None => ""
+    }
+    let slug = slugify(raw)
+    let end = slug.len()
+    let mut_end = end
+    while mut_end > 0 && slug.byte(mut_end - 1) == 45 {
+        mut_end -= 1
+    }
+    let trimmed = slug[0..mut_end].clone()
+    if trimmed.is_empty() || trimmed == "untitled" {
+        if raw.is_empty() {
+            return "video"
+        }
+        return trimmed
+    }
+    trimmed
+}
+
+pub fn learn_add_linked_video_with(
+    ws: Workspace,
+    item: str,
+    url: str,
+    tools: LearnTools,
+) -> Reference needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let _ = get_item(ws, item.clone())?
+    let link = learn_clean_url(url)?
+    let items_dir = ws.config.paths.items
+    let temp_rel = learn_temp_dir(ws, "$items_dir/$item/.downloads", "dl")?
+    defer learn_remove_dir_quiet(ws, temp_rel.clone())
+    let downloaded = learn_download_video(ws, temp_rel.clone(), link, tools)?
+    let ext = learn_extension(downloaded.video)
+    let stem = learn_link_name(downloaded.title)
+    let name = if ext.is_empty() { stem.clone() } else { "$stem.$ext" }
+    let bytes = learn_ws_read_bytes(ws, "$temp_rel/${downloaded.video}")?
+    if bytes.is_empty() {
+        fail .Io { message: "The downloaded video was empty" }
+    }
+    let reference = add_reference(ws, item, name, bytes)?
+    reference
+}
+
+/// Download a video link as an item reference named after its title.
+pub fn add_linked_video(
+    ws: Workspace,
+    item: str,
+    url: str,
+) -> Reference needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    learn_add_linked_video_with(ws, item, url, LearnTools {})?
+}

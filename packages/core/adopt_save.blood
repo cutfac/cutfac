@@ -1,0 +1,997 @@
+namespace cutfac.core
+
+// Applying picked storyboard cuts to the live film, kept-material checks and lineage.
+
+pub const ADOPTION_CHANGED: str = "The video changed since you checked. Check the cuts again."
+
+@derive(Eq, Show)
+struct ProdRun {
+    start: str
+    end: str
+    present: bool
+    prefix: str
+    next: u64
+}
+
+fn as_id_digits(id: str) -> (bool, str, u64) {
+    let end = id.len()
+    let start = end
+    while start > 0 {
+        let b = id.byte(start - 1)
+        if b >= 48 && b <= 57 {
+            start -= 1
+        } else {
+            break
+        }
+    }
+    if start == end {
+        return (false, "", 0)
+    }
+    let digits = id[start..end]
+    let number = std.num.parse_u64(digits) ?? 0
+    (true, id[0..start].clone(), number)
+}
+
+/// Human list of contiguous numbered scene runs, e.g. "s2–s3, mid".
+pub fn adopt_scene_runs(ids: Vec<str>) -> str {
+    let runs: Vec<ProdRun> = []
+    let i: u64 = 0
+    while i < ids.len() {
+        let id = ids[i].clone()
+        let (present, prefix, number) = as_id_digits(id)
+        let merged = false
+        if present && !runs.is_empty() {
+            let last = runs.len() - 1
+            if runs[last].present && runs[last].prefix == prefix && runs[last].next == number {
+                runs[last].end = id.clone()
+                runs[last].next = number + 1
+                merged = true
+            }
+        }
+        if !merged {
+            runs.push(ProdRun {
+                start: id.clone(),
+                end: id,
+                present,
+                prefix,
+                next: if present { number + 1 } else { 0 },
+            })
+        }
+        i += 1
+    }
+    let parts: Vec<str> = []
+    let j: u64 = 0
+    while j < runs.len() {
+        if runs[j].start == runs[j].end {
+            parts.push(runs[j].start.clone())
+        } else {
+            parts.push("${runs[j].start}–${runs[j].end}")
+        }
+        j += 1
+    }
+    std.text.join(parts, ", ")
+}
+
+fn pr_optional_music(film: std.json.Value) -> Option<std.json.Value> {
+    if sj_present(film, "music") {
+        return sj_get(film, "music")
+    }
+    .None
+}
+
+fn pr_same_music(a: std.json.Value, b: std.json.Value) -> bool {
+    match pr_optional_music(a) {
+        .Some(am) => match pr_optional_music(b) {
+            .Some(bm) => am == bm
+            .None => false
+        }
+        .None => pr_optional_music(b).is_none()
+    }
+}
+
+fn pr_same_format(a: std.json.Value, b: std.json.Value) -> bool {
+    let same_dims = (sj_get_u64(a, "width") ?? 0) == (sj_get_u64(b, "width") ?? 0) &&
+        (sj_get_u64(a, "height") ?? 0) == (sj_get_u64(b, "height") ?? 0)
+    if !same_dims {
+        return false
+    }
+    let a_fps: (u64, u64) = match sj_get(a, "fps") {
+        .Some(f) => ((sj_get_u64(f, "num") ?? 0), (sj_get_u64(f, "den") ?? 0))
+        .None => (0, 0)
+    }
+    let b_fps: (u64, u64) = match sj_get(b, "fps") {
+        .Some(f) => ((sj_get_u64(f, "num") ?? 0), (sj_get_u64(f, "den") ?? 0))
+        .None => (0, 0)
+    }
+    a_fps == b_fps
+}
+
+/// The kept-scene and music invariant of an adoption: every non-adopted scene and the music
+/// must remain exactly what the live film has, in the same order and format.
+pub fn adopt_kept_error(live_norm: std.json.Value, composed_norm: std.json.Value, shots: Vec<str>) -> Option<str> {
+    let live_scenes = sj_scenes(live_norm)
+    let composed_scenes = sj_scenes(composed_norm)
+    let same_ids = live_scenes.len() == composed_scenes.len()
+    if same_ids {
+        let i: u64 = 0
+        while i < live_scenes.len() {
+            if sj_scene_id(live_scenes[i]) != sj_scene_id(composed_scenes[i]) {
+                same_ids = false
+                break
+            }
+            i += 1
+        }
+    }
+    let kept_scenes = same_ids
+    if kept_scenes {
+        let j: u64 = 0
+        while j < live_scenes.len() {
+            let id = sj_scene_id(live_scenes[j])
+            if !sj_contains(shots, id) {
+                if !(live_scenes[j] == composed_scenes[j]) {
+                    kept_scenes = false
+                    break
+                }
+            }
+            j += 1
+        }
+    }
+    if pr_same_format(live_norm, composed_norm) && kept_scenes && pr_same_music(live_norm, composed_norm) {
+        return .None
+    }
+    let kept: Vec<str> = []
+    let k: u64 = 0
+    while k < live_scenes.len() {
+        let id = sj_scene_id(live_scenes[k])
+        if !sj_contains(shots, id) {
+            kept.push(id)
+        }
+        k += 1
+    }
+    let keep = if kept.is_empty() {
+        "Keep the music exactly as it is."
+    } else {
+        "Keep scenes ${adopt_scene_runs(kept)} and the music exactly as they are."
+    }
+    let names = std.text.join(shots, ", ")
+    .Some("This request applies only cuts $names. $keep")
+}
+
+pub fn adopt_check_kept(live_norm: std.json.Value, composed_norm: std.json.Value, shots: Vec<str>) fails { PlanningError } {
+    if adopt_kept_error(live_norm, composed_norm, shots.clone()) is .Some(message) {
+        fail .Conflict { message }
+    }
+}
+
+fn pr_describe_block(block: ProdBlock) -> str {
+    let why = if block.reason == "missing" { "not in the film" } else { "in pieces" }
+    "cut ${block.number} (${block.shot}, $why)"
+}
+
+/// Cuts of a production plan can be adopted only if each plays in the live film as one piece.
+pub fn adopt_cuts_error(film: std.json.Value, plan: std.json.Value, shots: Vec<str>) -> Option<str> fails { CompositionError } {
+    let (plan_ids, _, _) = sj_shot_numbers(plan)
+    let unknown: Vec<str> = []
+    let i: u64 = 0
+    while i < shots.len() {
+        if !sj_contains(plan_ids, shots[i]) {
+            unknown.push(shots[i].clone())
+        }
+        i += 1
+    }
+    if !unknown.is_empty() {
+        let names = std.text.join(unknown, ", ")
+        return .Some("The production plan has no cuts $names.")
+    }
+    let (_, blocked) = adopt_place_cuts(film, plan, shots)?
+    if !blocked.is_empty() {
+        let parts: Vec<str> = []
+        let j: u64 = 0
+        while j < blocked.len() {
+            parts.push(pr_describe_block(blocked[j].clone()))
+            j += 1
+        }
+        return .Some("Pick these cuts again: ${std.text.join(parts, ", ")}.")
+    }
+    .None
+}
+
+pub fn adopt_check_cuts(film: std.json.Value, plan: std.json.Value, shots: Vec<str>) fails { PlanningError, CompositionError } {
+    if adopt_cuts_error(film, plan, shots)? is .Some(message) {
+        fail .Conflict { message }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Applying style-frame artwork to adopted shots
+
+fn pr_u64_value(v: std.json.Value, key: str) -> u64 {
+    if sj_get_u64(v, key) is .Some(n) {
+        return n
+    }
+    if sj_get_f64(v, key) is .Some(f) {
+        if f > 0.0 {
+            return (f + 0.5).floor().to_u64()
+        }
+    }
+    0
+}
+
+fn pr_merge_layers(scene_layers: Vec<std.json.Value>, frame_layers: Vec<std.json.Value>, shot_id: str) -> Vec<std.json.Value> fails { PlanningError } {
+    let frame_ids: Vec<str> = []
+    let frame_srcs: Vec<str> = []
+    let i: u64 = 0
+    while i < frame_layers.len() {
+        let layer = frame_layers[i].clone()
+        frame_ids.push(sj_get_str(layer, "id") ?? "")
+        frame_srcs.push(sj_get_str(layer, "src") ?? "")
+        i += 1
+    }
+    let supplied: Vec<std.json.Value> = []
+    let same_src_present = false
+    let j: u64 = 0
+    while j < scene_layers.len() {
+        let layer = scene_layers[j].clone()
+        let id = sj_get_str(layer, "id") ?? ""
+        if sj_contains(frame_ids, id) {
+            supplied.push(layer.clone())
+        }
+        if sj_str_is(layer, "kind", "image") {
+            let src = sj_get_str(layer, "src") ?? ""
+            if sj_contains(frame_srcs, src) {
+                same_src_present = true
+            }
+        }
+        j += 1
+    }
+    if supplied.is_empty() && !same_src_present {
+        let out: Vec<std.json.Value> = []
+        let a: u64 = 0
+        while a < frame_layers.len() {
+            out.push(frame_layers[a].clone())
+            a += 1
+        }
+        let b: u64 = 0
+        while b < scene_layers.len() {
+            out.push(scene_layers[b].clone())
+            b += 1
+        }
+        return out
+    }
+    let valid = supplied.len() == frame_layers.len()
+    if valid {
+        let k: u64 = 0
+        while k < supplied.len() {
+            let actual = supplied[k].clone()
+            let planned = frame_layers[k].clone()
+            if !sj_str_is(actual, "kind", "image") ||
+                (sj_get_str(actual, "id") ?? "") != (sj_get_str(planned, "id") ?? "") ||
+                (sj_get_str(actual, "src") ?? "") != (sj_get_str(planned, "src") ?? "") {
+                valid = false
+                break
+            }
+            k += 1
+        }
+    }
+    if !valid {
+        fail .Conflict { message: "Use the approved image layers in order with their original IDs and paths, or omit them all to insert them automatically in shot $shot_id." }
+    }
+    scene_layers.clone()
+}
+
+fn pr_layer_box(layer: std.json.Value) -> (u64, u64) {
+    (pr_u64_value(layer, "width"), pr_u64_value(layer, "height"))
+}
+
+fn pr_scene_matches_shot(scene: std.json.Value, shot_id: str, match_clip: bool) -> bool {
+    if match_clip {
+        return sj_scene_clip_id(scene) == shot_id
+    }
+    sj_scene_id(scene) == shot_id
+}
+
+fn pr_resized_artwork(film: std.json.Value, plan: std.json.Value, match_clip: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let scenes = sj_scenes(film)
+    let shots = sj_plan_shots(plan)
+    let s: u64 = 0
+    while s < shots.len() {
+        let shot = shots[s].clone()
+        let shot_id = sj_get_str(shot, "id") ?? ""
+        if !shot_id.is_empty() && sj_present(shot, "frame") {
+            let frame = sj_get(shot, "frame") ?? .Null
+            let frame_layers: Vec<std.json.Value> = match sj_get(frame, "layers") {
+                .Some(layers) => pj_array_items(layers) ?? []
+                .None => []
+            }
+            let l: u64 = 0
+            while l < frame_layers.len() {
+                let layer = frame_layers[l].clone()
+                let layer_id = sj_get_str(layer, "id") ?? ""
+                let (planned_w, planned_h) = pr_layer_box(layer)
+                let p: u64 = 0
+                let reported = false
+                while p < scenes.len() && !reported {
+                    let scene = scenes[p].clone()
+                    if pr_scene_matches_shot(scene, shot_id, match_clip) {
+                        let scene_layers: Vec<std.json.Value> = match sj_get(scene, "layers") {
+                            .Some(layers) => pj_array_items(layers) ?? []
+                            .None => []
+                        }
+                        let m: u64 = 0
+                        while m < scene_layers.len() && !reported {
+                            let actual = scene_layers[m].clone()
+                            if sj_str_is(actual, "id", layer_id) && sj_str_is(actual, "kind", "image") {
+                                let (actual_w, actual_h) = pr_layer_box(actual)
+                                if actual_w != planned_w || actual_h != planned_h {
+                                    let planned: Vec<std.json.Value> = [sj_u64_value(planned_w), sj_u64_value(planned_h)]
+                                    let got: Vec<std.json.Value> = [sj_u64_value(actual_w), sj_u64_value(actual_h)]
+                                    let o = std.json.object()
+                                    o.push("shot", sj_str_value(shot_id))
+                                    o.push("layer", sj_str_value(layer_id))
+                                    o.push("planned", pj_list(planned))
+                                    o.push("actual", pj_list(got))
+                                    out.push(o.finish())
+                                    reported = true
+                                }
+                            }
+                            m += 1
+                        }
+                    }
+                    p += 1
+                }
+                l += 1
+            }
+        }
+        s += 1
+    }
+    out
+}
+
+/// Insert/approve artwork for matching scenes and report every resized artwork layer.
+pub fn adopt_apply_artwork_mode(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    plan: std.json.Value,
+    shots: Vec<str>,
+    only_selected: bool,
+    match_clip: bool,
+) -> (std.json.Value, Vec<std.json.Value>) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let selected_plan: std.json.Value = if only_selected {
+        sj_adopted_plan(plan, shots)
+    } else {
+        plan.clone()
+    }
+    sj_validate_plan(selected_plan, "Production plan")?
+    style_check_plan_artwork(ws, item_id, selected_plan)?
+
+    let painted = false
+    let shots_arr = sj_plan_shots(selected_plan)
+    let z: u64 = 0
+    while z < shots_arr.len() {
+        if sj_present(shots_arr[z], "frame") {
+            painted = true
+            break
+        }
+        z += 1
+    }
+    if !painted {
+        return (film.clone(), [])
+    }
+
+    let film_w = sj_get_u64(film, "width") ?? 0
+    let film_h = sj_get_u64(film, "height") ?? 0
+    let scenes = sj_scenes(film)
+    let next_scenes: Vec<std.json.Value> = []
+    let q: u64 = 0
+    while q < scenes.len() {
+        next_scenes.push(scenes[q].clone())
+        q += 1
+    }
+
+    let s: u64 = 0
+    while s < shots_arr.len() {
+        let shot = shots_arr[s].clone()
+        if sj_present(shot, "frame") {
+            let shot_id = sj_get_str(shot, "id") ?? ""
+            let frame = sj_get(shot, "frame") ?? .Null
+            let frame_w = sj_get_u64(frame, "width") ?? 0
+            let frame_h = sj_get_u64(frame, "height") ?? 0
+            if frame_w != film_w || frame_h != film_h {
+                fail .Conflict { message: "Use the storyboard canvas size $frame_w × $frame_h." }
+            }
+            let frame_layers: Vec<std.json.Value> = match sj_get(frame, "layers") {
+                .Some(layers) => pj_array_items(layers) ?? []
+                .None => []
+            }
+            let matched = false
+            let i: u64 = 0
+            while i < next_scenes.len() {
+                let scene = next_scenes[i].clone()
+                if pr_scene_matches_shot(scene, shot_id, match_clip) {
+                    matched = true
+                    let scene_layers: Vec<std.json.Value> = match sj_get(scene, "layers") {
+                        .Some(layers) => pj_array_items(layers) ?? []
+                        .None => []
+                    }
+                    let merged = pr_merge_layers(scene_layers, frame_layers, shot_id)?
+                    let background = sj_get_str(frame, "background") ?? "#000000"
+                    let next_scene = pj_set(scene.clone(), "background", sj_str_value(background))
+                    let next_scene = pj_set(next_scene, "layers", pj_list(merged))
+                    next_scenes[i] = next_scene
+                }
+                i += 1
+            }
+            if !matched {
+                fail .Conflict { message: "Keep the approved storyboard shot ID $shot_id in the film." }
+            }
+        }
+        s += 1
+    }
+
+    let ready = pj_set(film, "scenes", pj_list(next_scenes))
+    let resized = pr_resized_artwork(ready, selected_plan, match_clip)
+    (ready, resized)
+}
+
+/// Insert/approve artwork for adopted shots (scene-id identity) and report resized layers.
+pub fn adopt_apply_artwork(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    plan: std.json.Value,
+    shots: Vec<str>,
+) -> (std.json.Value, Vec<std.json.Value>) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    adopt_apply_artwork_mode(ws, item_id, film, plan, shots, true, false)?
+}
+
+// ---------------------------------------------------------------------------
+// Preserve explicit audio and effective clip/video sound on selected scenes.
+
+fn pr_live_scene_for(live_scenes: Vec<std.json.Value>, composed: std.json.Value, match_clip: bool) -> Option<std.json.Value> {
+    let id = sj_scene_id(composed)
+    let i: u64 = 0
+    while i < live_scenes.len() {
+        if sj_scene_id(live_scenes[i]) == id {
+            return .Some(live_scenes[i].clone())
+        }
+        i += 1
+    }
+    if match_clip {
+        let clip = sj_scene_clip_id(composed)
+        let j: u64 = 0
+        while j < live_scenes.len() {
+            if sj_scene_clip_id(live_scenes[j]) == clip {
+                return .Some(live_scenes[j].clone())
+            }
+            j += 1
+        }
+    }
+    .None
+}
+
+fn pr_scene_selected(scene: std.json.Value, shots: Vec<str>, match_clip: bool) -> bool {
+    if match_clip {
+        return sj_contains(shots, sj_scene_clip_id(scene))
+    }
+    sj_contains(shots, sj_scene_id(scene))
+}
+
+/// Keep explicit voice audio and the effective sound (clipAudio ?? video) of selected scenes.
+/// When a new video replaces a scene whose sound came from the old video, the old sound is
+/// retained in clipAudio.
+pub fn adopt_preserve_audio(
+    live_film: std.json.Value,
+    composed_film: std.json.Value,
+    shots: Vec<str>,
+    match_clip: bool,
+) -> std.json.Value {
+    let live_scenes = sj_scenes(live_film)
+    let scenes = sj_scenes(composed_film)
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < scenes.len() {
+        let scene = scenes[i].clone()
+        let updated = if pr_scene_selected(scene, shots, match_clip) {
+            match pr_live_scene_for(live_scenes, scene, match_clip) {
+                .None => scene
+                .Some(live) => {
+                    let next = scene.clone()
+                    // Explicit voice audio stays exactly as it was.
+                    if sj_present(live, "audio") {
+                        let audio = sj_get(live, "audio") ?? .Null
+                        next = pj_set(next, "audio", audio)
+                    }
+                    // Effective scene sound: explicit clipAudio first, then the scene video.
+                    if sj_present(live, "clipAudio") {
+                        let clip_audio = sj_get(live, "clipAudio") ?? .Null
+                        next = pj_set(next, "clipAudio", clip_audio)
+                    } else if sj_present(live, "video") {
+                        let live_video = sj_get(live, "video") ?? .Null
+                        let new_video = sj_get(next, "video") ?? .Null
+                        let video_changed = !(sj_present(next, "video") && new_video == live_video)
+                        if video_changed {
+                            next = pj_set(next, "clipAudio", live_video)
+                        }
+                    }
+                    next
+                }
+            }
+        } else {
+            scene
+        }
+        out.push(updated)
+        i += 1
+    }
+    pj_set(composed_film, "scenes", pj_list(out))
+}
+
+// ---------------------------------------------------------------------------
+// Adoption lineage. Only the store commits lineage under its lock after saving.
+// Entries link each saved revision to the revision it replaced and the revision the
+// production originally checked, so an adoption may continue from its own chain only.
+
+pub const PROD_PROVENANCE_KEY: str = "productionAdoption"
+
+/// Workspace-relative path of the item's adoption lineage ledger.
+pub fn adopt_lineage_rel(ws: Workspace, item_id: str) -> str {
+    let items_dir = ws.config.paths.items
+    "$items_dir/$item_id/history/adoption-lineage.json"
+}
+
+pub fn adopt_lineage_entry_list(ws: Workspace, item_id: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let rel = adopt_lineage_rel(ws, item_id)
+    let raw = ws.read_text(rel) ?? ""
+    if raw.is_empty() {
+        return []
+    }
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            return []
+        }
+    }
+    if sj_get(parsed, "entries") is .Some(entries) {
+        return pj_array_items(entries) ?? []
+    }
+    []
+}
+
+fn pr_lineage_find(entries: Vec<std.json.Value>, revision: str, feedback_id: str, output: str) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i].clone()
+        if (sj_get_str(e, "revision") ?? "") == revision &&
+            (sj_get_str(e, "feedbackId") ?? "") == feedback_id &&
+            (sj_get_str(e, "output") ?? "") == output {
+            return .Some(e)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// True when following the verified previous-revision chain from `live_revision` reaches
+/// `checked_revision` for the same feedback and output.
+pub fn adopt_chain_reaches(ws: Workspace, item_id: str, live_revision: str, checked_revision: str, feedback_id: str, output: str) -> bool needs { std.sys.Fs } {
+    if feedback_id.is_empty() || live_revision.is_empty() || checked_revision.is_empty() {
+        return false
+    }
+    let entries = adopt_lineage_entry_list(ws, item_id)
+    let seen: Set<str> = Set.new<str>()
+    let current = live_revision.clone()
+    let steps: u64 = 0
+    while !current.is_empty() && steps < 64 {
+        if current == checked_revision {
+            return true
+        }
+        if seen.contains(current) {
+            return false
+        }
+        seen.insert(current.clone())
+        let .Some(entry) = pr_lineage_find(entries, current, feedback_id, output) else {
+            return false
+        }
+        let previous = sj_get_str(entry, "previous") ?? ""
+        if !sj_str_is(entry, "checkedRevision", checked_revision) || previous.is_empty() || previous == current {
+            return false
+        }
+        current = previous
+    }
+    current == checked_revision
+}
+
+/// Record lineage after the store saved `revision` under its lock from a prepared adoption.
+/// `request` must be the adjusted request returned by prepare_production_film; requests
+/// without validated provenance are ignored.
+pub fn adopt_commit_lineage(
+    ws: Workspace,
+    item_id: str,
+    request: std.json.Value,
+    revision: str,
+    previous: str,
+    output: str,
+) needs { std.sys.Fs } fails { WorkspaceError } {
+    if revision.is_empty() || output.is_empty() {
+        return
+    }
+    let .Some(prov) = sj_get(request, PROD_PROVENANCE_KEY) else {
+        return
+    }
+    if !prov.is_object() {
+        return
+    }
+    let feedback_id = sj_get_str(prov, "feedbackId") ?? ""
+    let checked = sj_get_str(prov, "checkedRevision") ?? ""
+    let prov_output = sj_get_str(prov, "output") ?? ""
+    if feedback_id.is_empty() || checked.is_empty() || prov_output != output {
+        return
+    }
+    let req_feedback = sj_get_str(request, "feedbackId") ?? ""
+    if !req_feedback.is_empty() && req_feedback != feedback_id {
+        return
+    }
+    let entries = adopt_lineage_entry_list(ws, item_id)
+    if pr_lineage_find(entries.clone(), revision.clone(), feedback_id.clone(), output.clone()).is_some() {
+        return
+    }
+    let kept: Vec<std.json.Value> = []
+    let start = if entries.len() > 63 { entries.len() - 63 } else { 0 }
+    let i = start
+    while i < entries.len() {
+        kept.push(entries[i].clone())
+        i += 1
+    }
+    let o = std.json.object()
+    o.push("revision", sj_str_value(revision))
+    o.push("feedbackId", sj_str_value(feedback_id))
+    o.push("output", sj_str_value(output))
+    o.push("previous", sj_str_value(previous))
+    o.push("checkedRevision", sj_str_value(checked))
+    kept.push(o.finish())
+    let root = std.json.object()
+    root.push("version", sj_u64_value(1))
+    root.push("entries", pj_list(kept))
+    let base = item_dir(ws, item_id)?
+    ws.mkdir("$base/history")?
+    ws.write_text(adopt_lineage_rel(ws, item_id), std.json.Value.encode(root.finish()))?
+}
+
+// ---------------------------------------------------------------------------
+// Request field helpers shared by adopt and production
+
+pub fn prod_request_obj(request: std.json.Value, key: str) -> Option<std.json.Value> {
+    if sj_get(request, key) is .Some(found) {
+        if found.is_object() {
+            return .Some(found.clone())
+        }
+    }
+    .None
+}
+
+pub fn prod_request_adopt_obj(request: std.json.Value) -> Option<std.json.Value> {
+    if prod_request_obj(request, "adopt") is .Some(adopt) {
+        return .Some(adopt)
+    }
+    if prod_request_obj(request, "creative") is .Some(creative) {
+        if prod_request_obj(creative, "adopt") is .Some(adopt) {
+            return .Some(adopt)
+        }
+    }
+    .None
+}
+
+pub fn prod_request_shots_value(request: std.json.Value) -> Option<std.json.Value> {
+    if sj_get(request, "shots") is .Some(shots) {
+        if shots.is_array() {
+            return .Some(shots)
+        }
+    }
+    if prod_request_adopt_obj(request) is .Some(adopt) {
+        if sj_get(adopt, "shots") is .Some(shots) {
+            if shots.is_array() {
+                return .Some(shots)
+            }
+        }
+    }
+    .None
+}
+
+pub fn prod_request_plan_value(request: std.json.Value, ws: Workspace, item_id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    if sj_get(request, "plan") is .Some(plan) {
+        if plan.is_object() {
+            return .Some(plan)
+        }
+    }
+    if prod_request_obj(request, "creative") is .Some(creative) {
+        if sj_get(creative, "plan") is .Some(plan) {
+            if plan.is_object() {
+                return .Some(plan)
+            }
+        }
+    }
+    let base = sj_get_str(request, "base") ?? ""
+    if !base.is_empty() {
+        let (book, _, _) = prod_load_book(ws, item_id)?
+        if sj_find_version(book, base) is .Some(version) {
+            if sj_version_kind(version) == "board" {
+                if sj_version_plan(version) is .Some(plan) {
+                    return .Some(plan)
+                }
+            }
+        } else {
+            fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+        }
+    }
+    .None
+}
+
+pub fn prod_request_feedback(request: std.json.Value) -> str {
+    if sj_get_str(request, "feedbackId") is .Some(id) {
+        return id
+    }
+    if prod_request_obj(request, "creative") is .Some(creative) {
+        if sj_get_str(creative, "feedbackId") is .Some(id) {
+            return id
+        }
+    }
+    ""
+}
+
+pub fn prod_request_revision(request: std.json.Value) -> str {
+    if sj_get_str(request, "revision") is .Some(rev) {
+        return rev
+    }
+    if prod_request_adopt_obj(request) is .Some(adopt) {
+        if sj_get_str(adopt, "revision") is .Some(rev) {
+            return rev
+        }
+    }
+    if prod_request_obj(request, "creative") is .Some(creative) {
+        if sj_get_str(creative, "revision") is .Some(rev) {
+            return rev
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Kind "adopt"
+
+fn pr_check_fields(request: std.json.Value) fails { PlanningError } {
+    let creative = prod_request_obj(request, "creative") ?? .Null
+    let revision = prod_request_revision(request)
+    let shots = prod_request_shots_value(request) ?? .Null
+    let feedback = prod_request_feedback(request)
+    for parent in [request.clone(), creative.clone()] {
+        if sj_present(parent, "adopt") && prod_request_obj(parent, "adopt").is_none() {
+            fail .Conflict { message: "Adoption is invalid." }
+        }
+        let nested = prod_request_obj(parent, "adopt") ?? .Null
+        for source in [parent.clone(), nested] {
+            if pj_has(source, "revision") && (revision.is_empty() || !sj_str_is(source, "revision", revision)) {
+                fail .Conflict { message: ADOPTION_CHANGED }
+            }
+            if pj_has(source, "shots") && (shots.is_null() || sj_get(source, "shots") != .Some(shots.clone())) {
+                fail .Conflict { message: "Adoption shots must agree with the selected cuts." }
+            }
+            if pj_has(source, "feedbackId") && (feedback.trim().is_empty() || !sj_str_is(source, "feedbackId", feedback)) {
+                fail .Conflict { message: "Use a single production feedbackId." }
+            }
+        }
+    }
+    if pj_has(request, "plan") && pj_has(creative, "plan") && sj_get(request, "plan") != sj_get(creative, "plan") {
+        fail .Conflict { message: "Adopt cuts of the production plan." }
+    }
+}
+
+fn pr_check_feedback(ws: Workspace, item_id: str, output: str, feedback: str, plan: std.json.Value, shots: Vec<str>, revision: str) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    if feedback.is_empty() { return }
+    let .Some(prod) = pr_producer_by_id(ws, item_id, output, feedback)? else {
+        fail .Conflict { message: "Feedback $feedback is not an eligible open production request for $output." }
+    }
+    if pr_last_adoption(ws, item_id, output)? is .Some(active) {
+        if active.id != feedback {
+            fail .Conflict { message: pr_bypass_message(active, true, feedback) }
+        }
+    }
+    if sj_canonical_value(prod.plan) != sj_canonical_value(plan) || prod.has_adopt != !shots.is_empty() || prod.shots != shots || !prod.shots_error.is_empty() {
+        fail .Conflict { message: "Adopt only the selected cuts of the production request." }
+    }
+    if prod.has_adopt && !adopt_chain_reaches(ws, item_id, revision, prod.revision, feedback, output) {
+        fail .Conflict { message: ADOPTION_CHANGED }
+    }
+}
+
+fn pr_film_output(film: std.json.Value) -> str {
+    sj_get_str(film, "output") ?? ""
+}
+
+pub fn adopt_request(ws: Workspace, item_id: str, request: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError, PlanningError, CompositionError } {
+    pr_check_fields(request)?
+    let .Some(film_raw) = sj_get(request, "film") else {
+        fail .Conflict { message: "Adoption needs the whole film." }
+    }
+    if !film_raw.is_object() {
+        fail .Conflict { message: "Adoption needs the whole film." }
+    }
+    let revision = prod_request_revision(request)
+    if revision.is_empty() {
+        fail .Conflict { message: "Adoption needs the film revision you checked." }
+    }
+    let .Some(shots_val) = prod_request_shots_value(request) else {
+        fail .Conflict { message: "Pick at least one cut to adopt." }
+    }
+    let shots = sj_validate_shots(shots_val, "Adoption shots")?
+    let plan = match prod_request_plan_value(request, ws, item_id)? {
+        .Some(plan) => plan
+        .None => fail .Conflict { message: "Adopt cuts of the production plan." }
+    }
+    sj_validate_plan(plan, "Production plan")?
+
+    let feedback_id = prod_request_feedback(request)
+    let live = prod_live_film(ws, item_id)?
+    let .Some((live_film, live_revision)) = live else {
+        fail .Conflict { message: "This item has no video to apply cuts to." }
+    }
+    let live_output = pr_film_output(live_film)
+
+    if live_revision != revision {
+        fail .Conflict { message: ADOPTION_CHANGED }
+    }
+
+    pr_check_feedback(ws, item_id, live_output, feedback_id, plan, shots, live_revision)?
+    adopt_check_cuts(live_film, plan, shots.clone())?
+
+    let live_norm = prod_normalize_film(live_film.clone())?
+    let composed_norm = prod_normalize_film(film_raw.clone())?
+    adopt_check_kept(live_norm, composed_norm, shots.clone())?
+
+    let composed_output = pr_film_output(film_raw)
+    if composed_output != live_output {
+        fail .Conflict { message: "Keep this composition's output name." }
+    }
+
+    let (ready_film, resized) = adopt_apply_artwork(ws, item_id, film_raw.clone(), plan, shots.clone())?
+    let ready_film = adopt_preserve_audio(live_film.clone(), ready_film, shots.clone(), false)
+
+    // Validate the final film before handing it to the sole writer.
+    let _ = prod_normalize_film(ready_film.clone())?
+
+    let save_req = std.json.object()
+    save_req.push("revision", sj_str_value(live_revision))
+    save_req.push("film", ready_film)
+    if !feedback_id.is_empty() {
+        save_req.push("feedbackId", sj_str_value(feedback_id))
+    }
+    let saved_raw = compose_json(ws, item_id, std.json.Value.encode(save_req.finish()))?
+    let saved = sj_parse_object(saved_raw, "Compose response")?
+    let composition = sj_get(saved, "composition") ?? .Null
+    let from_updated = if sj_get(saved, "updated") is .Some(updated) {
+        sj_get_str(updated, "revision") ?? ""
+    } else {
+        ""
+    }
+    let new_revision = if !from_updated.is_empty() {
+        from_updated
+    } else {
+        sj_get_str(composition, "revision") ?? ""
+    }
+
+    let o = std.json.object()
+    o.push("revision", sj_str_value(new_revision))
+    o.push("resizedArtwork", pj_list(resized))
+    o.push("composition", composition)
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Kind "production": validate a production plan (and optional adoption) and, when a base
+// version is named, record it as a board version with lineage.
+
+pub fn production_request(ws: Workspace, item_id: str, request: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError, PlanningError, CompositionError } {
+    pr_check_fields(request)?
+    let plan: std.json.Value = .Null
+    let found = false
+    if sj_get(request, "plan") is .Some(plan_val) {
+        if plan_val.is_object() {
+            plan = plan_val
+            found = true
+        }
+    }
+    if !found {
+        if prod_request_obj(request, "creative") is .Some(creative) {
+            if sj_get(creative, "plan") is .Some(nested) {
+                if nested.is_object() {
+                    plan = nested
+                    found = true
+                }
+            }
+        }
+    }
+    if !found {
+        fail .Conflict { message: "A production needs a storyboard plan." }
+    }
+    production_request_validated(ws, item_id, request, plan)?
+}
+
+fn production_request_validated(ws: Workspace, item_id: str, request: std.json.Value, plan: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { WorkspaceError, PlanningError, CompositionError } {
+    sj_validate_plan(plan, "Production plan")?
+
+    let feedback_id = prod_request_feedback(request)
+    let adopt_obj = prod_request_adopt_obj(request)
+    let has_adopt = adopt_obj.is_some() || prod_request_shots_value(request).is_some() || prod_request_revision(request) != ""
+    let selected_shots: Vec<str> = []
+    let live_revision = ""
+    let adoption_valid = false
+    if has_adopt {
+        let .Some(shots_val) = prod_request_shots_value(request) else {
+            fail .Conflict { message: "Pick at least one cut to adopt." }
+        }
+        let shots = sj_validate_shots(shots_val, "Production adoption shots")?
+        let i: u64 = 0
+        while i < shots.len() {
+            selected_shots.push(shots[i].clone())
+            i += 1
+        }
+        let revision = prod_request_revision(request)
+        let live = prod_live_film(ws, item_id)?
+        let .Some((live_film, live_rev)) = live else {
+            fail .Conflict { message: "This item has no video to apply cuts to." }
+        }
+        if revision.is_empty() || live_rev != revision {
+            fail .Conflict { message: ADOPTION_CHANGED }
+        }
+        pr_check_feedback(ws, item_id, pr_film_output(live_film), feedback_id, plan, selected_shots, live_rev)?
+        adopt_check_cuts(live_film, plan, selected_shots.clone())?
+        live_revision = live_rev
+        adoption_valid = true
+    } else if !feedback_id.is_empty() {
+        let output = if prod_live_film(ws, item_id)? is .Some(pair) {
+            let (film, _) = pair
+            pr_film_output(film)
+        } else { "" }
+        pr_check_feedback(ws, item_id, output, feedback_id, plan, [], "")?
+    }
+
+    // Artwork is checked only for the cuts this production actually includes.
+    let checked_plan = if has_adopt {
+        sj_adopted_plan(plan, selected_shots.clone())
+    } else {
+        plan.clone()
+    }
+    style_check_plan_artwork(ws, item_id, checked_plan)?
+
+    // Preflight is read-only: validate a named base version exists as a board, but never
+    // append versions, rewrite drafts, or move canvas rows here.
+    let base = sj_get_str(request, "base") ?? ""
+    if !base.is_empty() {
+        let (book, _, _) = prod_load_book(ws, item_id)?
+        let .Some(version) = sj_find_version(book, base) else {
+            fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+        }
+        if sj_version_kind(version) != "board" {
+            fail .Conflict { message: "There is no storyboard version $base for these cuts." }
+        }
+    }
+
+    let o = std.json.object()
+    o.push("ok", sj_bool_value(true))
+    o.push("plan", plan.clone())
+    if adoption_valid {
+        let a = std.json.object()
+        a.push("valid", sj_bool_value(true))
+        a.push("revision", sj_str_value(live_revision))
+        let shot_values: Vec<std.json.Value> = []
+        let sh: u64 = 0
+        while sh < selected_shots.len() {
+            shot_values.push(sj_str_value(selected_shots[sh]))
+            sh += 1
+        }
+        a.push("shots", pj_list(shot_values))
+        o.push("adoption", a.finish())
+    }
+    o.finish()
+}

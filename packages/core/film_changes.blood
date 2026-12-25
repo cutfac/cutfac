@@ -1,0 +1,812 @@
+namespace cutfac.core
+
+// Changed global frame ranges between two normalized main film DOMs.
+// Ports main's changedRanges / alignedClips / layerChanges semantics.
+
+priv struct FchgBoundary {
+    id: str
+    points: Vec<f64>
+}
+
+priv struct FchgShot {
+    scene: FselScene
+    from: f64
+    until: f64
+}
+
+@derive(Copy)
+priv struct FchgSpanRange {
+    from: f64
+    until: f64
+}
+
+priv fn fchg_list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut b, items[i].clone())
+        i += 1
+    }
+    .List { items: b }
+}
+
+priv fn fchg_pad7(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(12)
+    let zeros: u64 = if n < 10 {
+        6
+    } else if n < 100 {
+        5
+    } else if n < 1000 {
+        4
+    } else if n < 10000 {
+        3
+    } else if n < 100000 {
+        2
+    } else if n < 1000000 {
+        1
+    } else {
+        0
+    }
+    let i: u64 = 0
+    while i < zeros {
+        b.push_byte('0')
+        i += 1
+    }
+    b.push_str("$n")
+    b.to_str() ?? "0000000"
+}
+
+priv fn fchg_fixed7(value: f64) -> str {
+    let neg = value < 0.0
+    let abs_v = std.f64.abs(value)
+    let scaled = std.f64.floor(abs_v * 10000000.0 + 0.5).to_u64()
+    let int_part = scaled / 10000000
+    let frac = scaled % 10000000
+    let text = "$int_part.${fchg_pad7(frac)}"
+    if neg {
+        "-$text"
+    } else {
+        text
+    }
+}
+
+priv fn fchg_clip_value(clip: FselClip) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "id")
+    std.buf.push(mut vals, fsel_jstr(clip.id))
+    std.buf.push(mut keys, "from")
+    std.buf.push(mut vals, fsel_jnum(clip.from))
+    std.buf.push(mut keys, "until")
+    std.buf.push(mut vals, fsel_jnum(clip.until))
+    .Object { keys, values: vals }
+}
+
+priv fn fchg_advance_track(track: std.json.Value, frames: f64) -> std.json.Value {
+    if frames == 0.0 {
+        return track.clone()
+    }
+    let offset = fsel_get_f64(track, "offset") ?? 0.0
+    let phase = fsel_get_f64(track, "phase") ?? 0.0
+    let speed = fsel_get_f64(track, "speed") ?? 1.0
+    let position = offset + phase + frames * speed
+    let new_offset = std.f64.floor(position + 1e-7)
+    let new_phase = position - new_offset
+    let base = fsel_jremove(track, "phase")
+    let base2 = fsel_jset_f64(base, "offset", new_offset)
+    if new_phase > 1e-7 {
+        fsel_jset_f64(base2, "phase", new_phase)
+    } else {
+        base2
+    }
+}
+
+priv fn fchg_slice_scene(scene: FselScene, from: f64, until: f64, id: str) -> FselScene {
+    if from == 0.0 && until == scene.frames {
+        if scene.id == id {
+            return scene.clone()
+        }
+        let raw = fsel_jset_str(scene.raw.clone(), "id", id)
+        return fsel_parse_scene(raw)
+    }
+    // Keep base scene fields, removing fade/track fields that sliceClip recomputes.
+    let raw = scene.raw.clone()
+    let raw = fsel_jremove(raw, "fadeIn")
+    let raw = fsel_jremove(raw, "fadeOut")
+    let raw = fsel_jremove(raw, "fadeInOffset")
+    let raw = fsel_jremove(raw, "fadeOutOffset")
+    let raw = fsel_jremove(raw, "video")
+    let raw = fsel_jremove(raw, "audio")
+    let raw = fsel_jremove(raw, "clipAudio")
+    let raw = fsel_jset_str(raw, "id", id)
+    let frames_u = fsel_frame_u64(until - from)
+    let raw = fsel_jset_u64(raw, "frames", frames_u)
+    let clip = fsel_clip_span(scene, from, until)
+    let raw = fsel_jset(raw, "clip", fchg_clip_value(clip))
+    // Tracks advance from the slice start.
+    match scene.video {
+        .Some(t) => {
+            raw = fsel_jset(raw, "video", fchg_advance_track(t, from))
+        }
+        .None => {}
+    }
+    match scene.audio {
+        .Some(t) => {
+            raw = fsel_jset(raw, "audio", fchg_advance_track(t, from))
+        }
+        .None => {}
+    }
+    match scene.clip_audio {
+        .Some(t) => {
+            raw = fsel_jset(raw, "clipAudio", fchg_advance_track(t, from))
+        }
+        .None => {}
+    }
+    // Fades survive only when they still reach into the sliced range.
+    let left = (scene.fade_in_offset ?? 0.0) + from
+    let right = (scene.fade_out_offset ?? 0.0) + scene.frames - until
+    match scene.fade_in {
+        .Some(fi) => {
+            if fi > left {
+                raw = fsel_jset_f64(raw, "fadeIn", fi)
+                if left > 0.0 {
+                    raw = fsel_jset_f64(raw, "fadeInOffset", left)
+                }
+            }
+        }
+        .None => {}
+    }
+    match scene.fade_out {
+        .Some(fo) => {
+            if fo > right {
+                raw = fsel_jset_f64(raw, "fadeOut", fo)
+                if right > 0.0 {
+                    raw = fsel_jset_f64(raw, "fadeOutOffset", right)
+                }
+            }
+        }
+        .None => {}
+    }
+    // Slice visible layers, keeping relative ranges and motion paths.
+    let layers_raw: Vec<std.json.Value> = []
+    let li: u64 = 0
+    while li < scene.layers.len() {
+        let layer = scene.layers[li].clone()
+        let start = layer.from ?? 0.0
+        let end = layer.until ?? scene.frames
+        if start >= until || end <= from {
+            li += 1
+            continue
+        }
+        let moving = fsel_layer_has_motion(layer.raw)
+        let motion_from = layer.motion_from ?? start
+        let motion_until = layer.motion_until ?? end
+        let linked = layer.kind == "text" && (start < from || end > until)
+        let lraw = layer.raw.clone()
+        let new_from = std.f64.max(0.0, start - from)
+        let new_until = std.f64.min(until, end) - from
+        let lraw = fsel_jset_f64(lraw, "from", new_from)
+        let lraw = fsel_jset_f64(lraw, "until", new_until)
+        let lraw = if moving {
+            let mv = fsel_jobj2(
+                "from",
+                fsel_jnum(motion_from - from),
+                "until",
+                fsel_jnum(motion_until - from),
+            )
+            fsel_jset(lraw, "motion", mv)
+        } else {
+            lraw
+        }
+        let lraw = if linked {
+            fsel_jset_bool(lraw, "linked", true)
+        } else {
+            lraw
+        }
+        layers_raw.push(lraw)
+        li += 1
+    }
+    let raw = fsel_jset(raw, "layers", fchg_list_value(layers_raw))
+    fsel_parse_scene(raw)
+}
+
+priv fn fchg_boundary_points(boundaries: Vec<FchgBoundary>, id: str) -> Option<Vec<f64>> {
+    let i: u64 = 0
+    while i < boundaries.len() {
+        if boundaries[i].id == id {
+            return .Some(boundaries[i].points.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn fchg_add_boundary_point(mut boundaries: Vec<FchgBoundary>, id: str, point: f64) {
+    let i: u64 = 0
+    while i < boundaries.len() {
+        if boundaries[i].id == id {
+            if !boundaries[i].points.contains(point) {
+                boundaries[i].points.push(point)
+            }
+            return
+        }
+        i += 1
+    }
+    let points: Vec<f64> = [point]
+    boundaries.push(FchgBoundary { id: id.clone(), points })
+}
+
+priv fn fchg_add_scene_boundaries(mut boundaries: Vec<FchgBoundary>, scene: FselScene) {
+    match scene.clip {
+        .Some(c) => {
+            fchg_add_boundary_point(mut boundaries, c.id, c.from)
+            fchg_add_boundary_point(mut boundaries, c.id, c.until)
+        }
+        .None => {}
+    }
+}
+
+priv fn fchg_collect_boundaries(before: FselFilm, after: FselFilm) -> Vec<FchgBoundary> {
+    let boundaries: Vec<FchgBoundary> = []
+    let i: u64 = 0
+    while i < before.scenes.len() {
+        fchg_add_scene_boundaries(mut boundaries, before.scenes[i])
+        i += 1
+    }
+    let j: u64 = 0
+    while j < after.scenes.len() {
+        fchg_add_scene_boundaries(mut boundaries, after.scenes[j])
+        j += 1
+    }
+    boundaries
+}
+
+priv fn fchg_sort_unique(values: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < values.len() {
+        let v = values[i]
+        // insertion sort while copying unique values
+        let inserted = false
+        let pos: u64 = 0
+        let j: u64 = 0
+        while j < out.len() {
+            if out[j] == v {
+                inserted = true
+                break
+            }
+            if out[j] > v {
+                pos = j
+                inserted = true
+                break
+            }
+            j += 1
+        }
+        if !inserted {
+            out.push(v)
+        } else if !out.contains(v) {
+            let rebuilt: Vec<f64> = []
+            let rk: u64 = 0
+            while rk < pos {
+                rebuilt.push(out[rk])
+                rk += 1
+            }
+            rebuilt.push(v)
+            let rj: u64 = pos
+            while rj < out.len() {
+                rebuilt.push(out[rj])
+                rj += 1
+            }
+            out.clear()
+            let rm: u64 = 0
+            while rm < rebuilt.len() {
+                out.push(rebuilt[rm])
+                rm += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn fchg_seen_count(seen: Vec<(str, u64)>, key: str) -> u64 {
+    let i: u64 = 0
+    while i < seen.len() {
+        if seen[i].0 == key {
+            return seen[i].1
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn fchg_seen_bump(mut seen: Vec<(str, u64)>, key: str) {
+    let i: u64 = 0
+    while i < seen.len() {
+        if seen[i].0 == key {
+            let pair = seen[i]
+            seen[i] = (pair.0.clone(), pair.1 + 1)
+            return
+        }
+        i += 1
+    }
+    seen.push((key.clone(), 1))
+}
+
+priv fn fchg_align_scenes(scenes: Vec<FselScene>, boundaries: Vec<FchgBoundary>) -> Vec<FselScene> {
+    if boundaries.len() == 0 {
+        return scenes.clone()
+    }
+    let out: Vec<FselScene> = []
+    let seen: Vec<(str, u64)> = []
+    let i: u64 = 0
+    while i < scenes.len() {
+        let scene = scenes[i].clone()
+        let clip = fsel_clip_span(scene, 0.0, scene.frames)
+        let points_opt = fchg_boundary_points(boundaries, clip.id.clone())
+        let points = match points_opt {
+            .Some(p) => p,
+            .None => {
+                out.push(scene.clone())
+                i += 1
+                continue
+            }
+        }
+        let denom = clip.until - clip.from
+        let edges: Vec<f64> = [0.0, scene.frames]
+        if denom != 0.0 {
+            let j: u64 = 0
+            while j < points.len() {
+                let frame = ((points[j] - clip.from) * scene.frames) / denom
+                let rounded = std.f64.floor(frame + 0.5)
+                if frame > 0.0 && frame < scene.frames &&
+                   std.f64.abs(frame - rounded) < 1e-7 {
+                    if !edges.contains(rounded) {
+                        edges.push(rounded)
+                    }
+                }
+                j += 1
+            }
+        }
+        let cuts = fchg_sort_unique(edges)
+        if cuts.len() < 2 {
+            out.push(scene.clone())
+            i += 1
+            continue
+        }
+        let ci: u64 = 0
+        while ci + 1 < cuts.len() {
+            let from = cuts[ci]
+            let until = cuts[ci + 1]
+            if until > from {
+                let slice_clip = fsel_clip_span(scene, from, until)
+                let key_base = "${clip.id}:${fchg_fixed7(slice_clip.from)}"
+                let occurrence = fchg_seen_count(seen, key_base) + 1
+                fchg_seen_bump(mut seen, key_base)
+                let sid = if occurrence == 1 {
+                    key_base
+                } else {
+                    "${key_base}#${occurrence}"
+                }
+                out.push(fchg_slice_scene(scene, from, until, sid))
+            }
+            ci += 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn fchg_timeline(film: FselFilm) -> Vec<FchgShot> {
+    let shots: Vec<FchgShot> = []
+    let cursor: f64 = 0.0
+    let i: u64 = 0
+    while i < film.scenes.len() {
+        let scene = film.scenes[i].clone()
+        let from = cursor
+        let until = cursor + scene.frames
+        shots.push(FchgShot { scene, from, until })
+        cursor = until
+        i += 1
+    }
+    shots
+}
+
+priv fn fchg_unmoved(next: Vec<FchgShot>, previous: Vec<FchgShot>) -> Vec<str> {
+    let prev_map: Map<str, FchgShot> = Map.new<str, FchgShot>()
+    let p: u64 = 0
+    while p < previous.len() {
+        prev_map.insert(previous[p].scene.id.clone(), previous[p].clone())
+        p += 1
+    }
+    let tails: Vec<FchgShot> = []
+    let prior: Map<str, FchgShot> = Map.new<str, FchgShot>()
+    let i: u64 = 0
+    while i < next.len() {
+        let shot = next[i].clone()
+        match prev_map.lookup(shot.scene.id.clone()) {
+            .Some(old) => {
+                let found = false
+                let at: u64 = tails.len()
+                let ti: u64 = 0
+                while ti < tails.len() {
+                    if tails[ti].from > old.from {
+                        at = ti
+                        found = true
+                        break
+                    }
+                    ti += 1
+                }
+                if at > 0 {
+                    let before = tails[at - 1].clone()
+                    prior.insert(shot.scene.id.clone(), before)
+                }
+                if found {
+                    tails[at] = old.clone()
+                } else {
+                    tails.push(old.clone())
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let stable: Vec<str> = []
+    let mut_current: Option<FchgShot> = if tails.is_empty() {
+        .None
+    } else {
+        .Some(tails[tails.len() - 1].clone())
+    }
+    while mut_current is .Some(shot) {
+        if stable.contains(shot.scene.id) {
+            break
+        }
+        stable.push(shot.scene.id.clone())
+        let next_opt = prior.lookup(shot.scene.id.clone())
+        match next_opt {
+            .Some(ns) => mut_current = .Some(ns),
+            .None => mut_current = .None,
+        }
+    }
+    stable
+}
+
+priv fn fchg_same_effects(a: FselScene, b: FselScene) -> bool {
+    fsel_opt_val_eq(a.grade, b.grade) &&
+    fsel_opt_val_eq(a.blur, b.blur)
+}
+
+priv fn fchg_active_layers(scene: FselScene, from: f64, until: f64) -> Vec<FselLayer> {
+    let out: Vec<FselLayer> = []
+    let i: u64 = 0
+    while i < scene.layers.len() {
+        let layer = scene.layers[i].clone()
+        let start = layer.from ?? 0.0
+        let end = layer.until ?? scene.frames
+        if layer.opacity != 0.0 && start < until && from < end {
+            out.push(layer)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn fchg_relative_layer(
+    layer: FselLayer,
+    frames: f64,
+    from: f64,
+    until: f64,
+) -> std.json.Value {
+    let span = fsel_placement(layer, frames)
+    let moves = fsel_layer_has_motion(layer.raw)
+    let raw = fsel_jremove(layer.raw, "originId")
+    let raw = fsel_jset_str(raw, "id", "_")
+    let raw = fsel_jset_f64(raw, "from", std.f64.max(from, span.from))
+    let raw = fsel_jset_f64(raw, "until", std.f64.min(until, span.until))
+    if moves {
+        let motion_val = match fsel_opt_field(layer.raw, "motion") {
+            .Some(mv) => mv,
+            .None => fsel_jobj2(
+                "from",
+                fsel_jnum(span.from),
+                "until",
+                fsel_jnum(span.until),
+            ),
+        }
+        return fsel_jset(raw, "motion", motion_val)
+    }
+    raw
+}
+
+priv fn fchg_same_layers(
+    first: Vec<FselLayer>,
+    last: Vec<FselLayer>,
+    frames: f64,
+    from: f64,
+    until: f64,
+) -> bool {
+    if first.len() != last.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < first.len() {
+        let a = fchg_relative_layer(first[i], frames, from, until)
+        let b = fchg_relative_layer(last[i], frames, from, until)
+        if !fsel_val_eq(a, b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// A split retains the original ramp length, but only its unplayed part
+// intersects this scene. Never emit an edge beyond the current cut.
+priv fn fchg_remaining_fade(length: Option<f64>, offset: Option<f64>, frames: f64) -> f64 {
+    std.f64.min(frames, std.f64.max(0.0, (length ?? 0.0) - (offset ?? 0.0)))
+}
+
+priv fn fchg_add_scene_edges(mut edges: Vec<f64>, scene: FselScene) {
+    let i: u64 = 0
+    while i < scene.layers.len() {
+        edges.push(scene.layers[i].from ?? 0.0)
+        edges.push(scene.layers[i].until ?? scene.frames)
+        i += 1
+    }
+}
+
+priv fn fchg_track_replaced(track: Option<std.json.Value>, replaced: Vec<str>) -> bool {
+    let .Some(value) = track else { return false }
+    let .Some(src) = fsel_get_str(value, "src") else { return false }
+    replaced.contains(src)
+}
+
+priv fn fchg_layers_replaced(layers: Vec<FselLayer>, replaced: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < layers.len() {
+        if layers[i].kind == "image" && replaced.contains(layers[i].src) {
+            return true
+        }
+        if layers[i].kind == "scene3d" {
+            if layers[i].raw.get_view("objects") is .Some(objects) {
+                let j: u64 = 0
+                while j < objects.len() {
+                    if objects.at_view(j) is .Some(obj) {
+                        if (fsel_get_str(obj, "kind") ?? "") == "glb" {
+                            if fsel_get_str(obj, "src") is .Some(src) {
+                                if replaced.contains(src) { return true }
+                            }
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fchg_layer_changes(
+    a: FselScene,
+    b: FselScene,
+    offset: f64,
+    replaced: Vec<str>,
+) -> Vec<FchgSpanRange> {
+    let edges: Vec<f64> = [0.0, b.frames]
+    let fade_in_end = std.f64.max(
+        fchg_remaining_fade(a.fade_in, a.fade_in_offset, a.frames),
+        fchg_remaining_fade(b.fade_in, b.fade_in_offset, b.frames),
+    )
+    let fade_out_start = b.frames - std.f64.max(
+        fchg_remaining_fade(a.fade_out, a.fade_out_offset, a.frames),
+        fchg_remaining_fade(b.fade_out, b.fade_out_offset, b.frames),
+    )
+    edges.push(fade_in_end)
+    edges.push(fade_out_start)
+    fchg_add_scene_edges(mut edges, a)
+    fchg_add_scene_edges(mut edges, b)
+    let sorted = fchg_sort_unique(edges)
+    let changes: Vec<FchgSpanRange> = []
+    let from: f64 = 0.0
+    let i: u64 = 0
+    while i < sorted.len() {
+        let until = sorted[i]
+        if until <= from {
+            i += 1
+            continue
+        }
+        let first = fchg_active_layers(a, from, until)
+        let last = fchg_active_layers(b, from, until)
+        let faded = (!fsel_opt_f64_eq(a.fade_in, b.fade_in) && from < fade_in_end) ||
+            (!fsel_opt_f64_eq(a.fade_out, b.fade_out) && until > fade_out_start)
+        let same = !faded && (replaced.is_empty() || !fchg_layers_replaced(last, replaced)) &&
+            fchg_same_layers(first, last, b.frames, from, until)
+        if !same {
+            let merged = changes.len() > 0 && changes[changes.len() - 1].until == offset + from
+            let mut_start = offset + from
+            if merged {
+                let prior = changes[changes.len() - 1]
+                mut_start = prior.from
+                let kept: Vec<FchgSpanRange> = []
+                let k: u64 = 0
+                while k + 1 < changes.len() {
+                    kept.push(changes[k])
+                    k += 1
+                }
+                changes = kept
+            }
+            changes.push(FchgSpanRange { from: mut_start, until: offset + until })
+        }
+        from = until
+        i += 1
+    }
+    changes
+}
+
+priv fn fchg_mark_range(mut ranges: Vec<FchgSpanRange>, from: f64) {
+    let i: u64 = 0
+    while i < ranges.len() {
+        if ranges[i].from <= from && from < ranges[i].until {
+            return
+        }
+        i += 1
+    }
+    ranges.push(FchgSpanRange { from, until: from + 1.0 })
+}
+
+priv fn fchg_sort_ranges(ranges: Vec<FchgSpanRange>) -> Vec<FchgSpanRange> {
+    let out: Vec<FchgSpanRange> = []
+    let i: u64 = 0
+    while i < ranges.len() {
+        let item = ranges[i]
+        let pos: u64 = out.len()
+        let j: u64 = 0
+        while j < out.len() {
+            if out[j].from > item.from {
+                pos = j
+                break
+            }
+            j += 1
+        }
+        let rebuilt: Vec<FchgSpanRange> = []
+        let rk: u64 = 0
+        while rk < pos {
+            rebuilt.push(out[rk])
+            rk += 1
+        }
+        rebuilt.push(item)
+        let rj: u64 = pos
+        while rj < out.len() {
+            rebuilt.push(out[rj])
+            rj += 1
+        }
+        out = rebuilt
+        i += 1
+    }
+    out
+}
+
+/// Diff two normalized main film DOMs into global changed ranges `[{from,until},...]`.
+pub fn film_changes(before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    film_changes_assets(before, after, [])
+}
+
+/// Include sources whose bytes changed without a change to their path in the film.
+pub fn film_changes_assets(
+    before: std.json.Value,
+    after: std.json.Value,
+    replaced: Vec<str>,
+) -> std.json.Value {
+    let before_film = fsel_parse_film(before)
+    let after_film = fsel_parse_film(after)
+    let boundaries = fchg_collect_boundaries(before_film, after_film)
+    let before_aligned = fsel_with_scenes(
+        before_film,
+        fchg_align_scenes(before_film.scenes.clone(), boundaries.clone()),
+    )
+    let after_aligned = fsel_with_scenes(
+        after_film,
+        fchg_align_scenes(after_film.scenes.clone(), boundaries),
+    )
+    let was = fchg_timeline(before_aligned)
+    let next = fchg_timeline(after_aligned)
+    let previous: Map<str, FchgShot> = Map.new<str, FchgShot>()
+    let wi: u64 = 0
+    while wi < was.len() {
+        previous.insert(was[wi].scene.id.clone(), was[wi].clone())
+        wi += 1
+    }
+    let reset = before_film.width != after_film.width ||
+        before_film.height != after_film.height ||
+        before_film.fps_num != after_film.fps_num ||
+        before_film.fps_den != after_film.fps_den ||
+        !fsel_opt_val_eq(before_film.music, after_film.music) ||
+        fchg_track_replaced(after_film.music, replaced)
+    let ranges: Vec<FchgSpanRange> = []
+    let stable = fchg_unmoved(next, was)
+    let ni: u64 = 0
+    while ni < next.len() {
+        let shot = next[ni].clone()
+        let scene = shot.scene.clone()
+        let old_opt = previous.lookup(scene.id.clone())
+        let mut_whole = reset
+        if !mut_whole {
+            match old_opt {
+                .None => {
+                    mut_whole = true
+                }
+                .Some(old) => {
+                    let prior = old.scene.clone()
+                    if !stable.contains(scene.id) ||
+                       prior.frames != scene.frames ||
+                       prior.background != scene.background ||
+                       !fchg_same_effects(prior, scene) ||
+                       !fsel_opt_f64_eq(prior.fade_in_offset, scene.fade_in_offset) ||
+                       !fsel_opt_f64_eq(prior.fade_out_offset, scene.fade_out_offset) ||
+                       !fsel_opt_val_eq(prior.video, scene.video) ||
+                       !fsel_opt_val_eq(prior.clip_audio, scene.clip_audio) ||
+                       !fsel_opt_val_eq(prior.audio, scene.audio) ||
+                       fchg_track_replaced(scene.video, replaced) ||
+                       fchg_track_replaced(scene.clip_audio, replaced) ||
+                       fchg_track_replaced(scene.audio, replaced) {
+                        mut_whole = true
+                    } else if !replaced.is_empty() || !fsel_val_eq(prior.raw, scene.raw) {
+                        let changes = fchg_layer_changes(prior, scene, shot.from, replaced)
+                        let ci: u64 = 0
+                        while ci < changes.len() {
+                            ranges.push(changes[ci])
+                            ci += 1
+                        }
+                    }
+                }
+            }
+        }
+        if mut_whole {
+            ranges.push(FchgSpanRange { from: shot.from, until: shot.until })
+        }
+        ni += 1
+    }
+    // Mark edit boundaries: removed shots and the frame after a cut.
+    let by_id: Map<str, FchgShot> = Map.new<str, FchgShot>()
+    let bi: u64 = 0
+    while bi < next.len() {
+        by_id.insert(next[bi].scene.id.clone(), next[bi].clone())
+        bi += 1
+    }
+    let cut: bool = false
+    let wj: u64 = 0
+    while wj < was.len() {
+        let current_opt = by_id.lookup(was[wj].scene.id.clone())
+        match current_opt {
+            .Some(current) => {
+                if cut {
+                    fchg_mark_range(mut ranges, current.from)
+                }
+            }
+            .None => {}
+        }
+        cut = current_opt.is_none()
+        wj += 1
+    }
+    if cut {
+        let total_after = fsel_total_frames(after_film)
+        if total_after > 0.0 {
+            fchg_mark_range(mut ranges, total_after - 1.0)
+        }
+    }
+    let sorted = fchg_sort_ranges(ranges)
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let oi: u64 = 0
+    while oi < sorted.len() {
+        let r = sorted[oi]
+        w.begin_object()
+        w.field_u64("from", fsel_frame_u64(r.from))
+        w.field_u64("until", fsel_frame_u64(r.until))
+        w.end_object()
+        oi += 1
+    }
+    w.end_array()
+    fsel_json_value(w.finish())
+}

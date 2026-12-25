@@ -1,0 +1,142 @@
+namespace cutfac.core
+
+// Observe encoder attempts, not probes or stream copies. The host still runs
+// every command; keep the log outside the workspace and fixture generation.
+priv layer ReuseEncoders(move log: str): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "ffmpeg" {
+            let i = 0u64
+            while i < cmd.args.len() {
+                if cmd.args[i] == "libx264" || cmd.args[i] == "aac" {
+                    let attempts = std.sys.Fs.read(log)?
+                    attempts.push(if cmd.args[i] == "libx264" { 1u8 } else { 2u8 })
+                    std.sys.Fs.write(log, attempts)?
+                }
+                i += 1
+            }
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+priv fn reuse_revision(ws: Workspace, id: str, request: str) -> str
+    needs { std.sys.Fs } fails { WorkspaceError, CompositionError, std.json.Bad } {
+    let saved = compose_json(ws, id, request)?
+    std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+}
+
+priv fn reuse_render(ws: Workspace, id: str, rev: str, scratch: str, encoded: u64, mixed: bool) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { WorkspaceError, CompositionError, MediaError, std.sys.IoError, std.json.Bad } {
+    let log = "$scratch/attempts"
+    std.sys.Fs.write(log, [])?
+    let reply = provide { ReuseEncoders(log.clone()) } {
+        render_json(ws, id, "{\"composition\":\"$rev\",\"publish\":true}")?
+    }
+    let attempts = std.sys.Fs.read(log)?
+    let video = 0u64
+    let i = 0u64
+    while i < attempts.len() {
+        if attempts[i] == 1 { video += 1 }
+        i += 1
+    }
+    assert video == encoded / 48
+    let audio = if mixed { 1u64 } else { 0u64 }
+    assert attempts.len() - video == audio
+    let result = std.json.Cursor.new(reply)
+    let reuse = result.field("reuse")?
+    assert reuse.field("encoded")?.as_u64()? == encoded
+    assert reuse.field("reused")?.as_u64()? == 96 - encoded
+    assert result.field("mixed")?.as_bool()? == mixed
+    result.field("path")?.as_str()?
+}
+
+// Count bright caption pixels and check both sides of the cut, including
+// frame 48 itself. The replacement plate is green instead of blue.
+priv fn reuse_picture(path: str, scratch: str, green: bool) -> u64
+    needs { std.sys.Process, std.sys.Fs } fails { MediaError, std.sys.IoError } {
+    let raw = "$scratch/frames.rgb"
+    let _ = run_tool("ffmpeg", ["-nostdin", "-y", "-v", "error", "-i", path.clone(), "-an",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", raw.clone()])?
+    let pixels = std.sys.Fs.read(raw)?
+    let stride = 96u64 * 64 * 3
+    assert pixels.len() == stride * 96
+    assert pixels[47 * stride] > 180 && pixels[47 * stride + 2] < 60
+    let cut = 48 * stride
+    if green {
+        assert pixels[cut + 1] > 180 && pixels[cut + 2] < 60
+    } else {
+        assert pixels[cut + 2] > 180 && pixels[cut + 1] < 60
+    }
+    let white = 0u64
+    let i = 0u64
+    while i < stride {
+        if pixels[i + 1] > 180 && pixels[i + 2] > 180 { white += 1 }
+        i += 3
+    }
+    white
+}
+
+priv fn reuse_peak(path: str, scratch: str) -> u8
+    needs { std.sys.Process, std.sys.Fs } fails { MediaError, std.sys.IoError } {
+    let raw = "$scratch/track.u8"
+    let _ = run_tool("ffmpeg", ["-nostdin", "-y", "-v", "error", "-i", path.clone(), "-vn",
+        "-ac", "1", "-ar", "8000", "-f", "u8", raw.clone()])?
+    let samples = std.sys.Fs.read(raw)?
+    let peak = 0u8
+    let i = 8000u64
+    while i < 16000 {
+        if samples[i] > peak { peak = samples[i] }
+        i += 1
+    }
+    peak
+}
+
+test "render reuse encodes only changed pictures and mixes only changed music" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-reuse-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let scratch = std.test.TempDir.path(t)
+        let root = t.join("studio")?
+        init_workspace(root, "Reuse", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Reuse", "", "", "")?
+        let plate = ws.checked_path("items/$id/plate.png")?
+        let _ = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "color=blue:s=96x64", "-frames:v", "1", plate.clone()])?
+        let _ = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "sine=frequency=440:duration=4", ws.checked_path("items/$id/tone.wav")?])?
+        let film = r##"{"version":1,"output":"master.mp4","width":96,"height":64,"fps":{"num":24,"den":1},
+            "music":{"src":"tone.wav","volume":1},"scenes":[
+            {"id":"red","frames":48,"background":"#FF0000","layers":[
+                {"kind":"text","id":"caption","text":"HI","size":20,"color":"#FFFFFF","x":48,"y":32}]},
+            {"id":"blue","frames":48,"background":"#101010","layers":[
+                {"kind":"image","id":"plate","src":"plate.png","width":96,"height":64,"x":48,"y":32}]}]}"##
+        let first = reuse_revision(ws, id, "{\"film\":$film}")?
+        let cold = reuse_render(ws, id, first, scratch, 96, true)?
+        let hi = reuse_picture(cold, scratch, false)?
+        assert hi > 0
+        let loud = reuse_peak(cold, scratch)?
+        assert loud > 135
+
+        let edited = film.replace("\"HI\"", "\"WAVE\"")
+        let second = reuse_revision(ws, id, "{\"film\":$edited,\"revision\":\"$first\"}")?
+        let warm = reuse_render(ws, id, second, scratch, 48, false)?
+        let wave = reuse_picture(warm, scratch, false)?
+        assert wave > hi
+        assert reuse_peak(warm, scratch)? == loud
+        let _ = reuse_render(ws, id, second, scratch, 0, false)?
+
+        let quieter = edited.replace("\"volume\":1", "\"volume\":0.25")
+        let third = reuse_revision(ws, id, "{\"film\":$quieter,\"revision\":\"$second\"}")?
+        let remix = reuse_render(ws, id, third, scratch, 0, true)?
+        let quiet = reuse_peak(remix, scratch)?
+        assert quiet > 128 && quiet < 135
+
+        let _ = run_tool("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
+            "color=lime:s=96x64", "-frames:v", "1", plate.clone()])?
+        let fourth = reuse_revision(ws, id, "{}")?
+        let replaced = reuse_render(ws, id, fourth, scratch, 48, false)?
+        assert reuse_picture(replaced, scratch, true)? == wave
+    }
+}

@@ -1,0 +1,359 @@
+namespace cutfac.core
+
+// glTF 2.0 accessor validation and bounded little-endian component decoding.
+//
+// Sparse accessors, unsupported component types, out-of-range views and
+// non-finite float data are rejected rather than silently substituted. Matrix
+// accessors use the glTF column-major 4-byte column alignment.
+
+const SPACC_MAX_ACCESSOR_BYTES: u64 = 268_435_456
+
+const SPACC_BYTE: u64 = 5120
+const SPACC_UBYTE: u64 = 5121
+const SPACC_SHORT: u64 = 5122
+const SPACC_USHORT: u64 = 5123
+const SPACC_UINT: u64 = 5125
+const SPACC_FLOAT: u64 = 5126
+
+@derive(Copy)
+struct SpAccessor {
+    count: u64 = 0
+    components: u64 = 0
+    component_type: u64 = 0
+    normalized: bool = false
+    byte_offset: u64 = 0
+    view: u64 = 0
+    has_view: bool = false
+    stride: u64 = 0
+    component_size: u64 = 0
+    element_size: u64 = 0
+    matrix_dim: u64 = 0
+    column_stride: u64 = 0
+}
+
+@derive(Copy)
+struct SpAccType {
+    components: u64 = 0
+    matrix_dim: u64 = 0
+}
+
+fn spacc_type_info(name: str) -> SpAccType fails { WorkspaceError } {
+    if name == "SCALAR" {
+        return SpAccType { components: 1, matrix_dim: 0 }
+    }
+    if name == "VEC2" {
+        return SpAccType { components: 2, matrix_dim: 0 }
+    }
+    if name == "VEC3" {
+        return SpAccType { components: 3, matrix_dim: 0 }
+    }
+    if name == "VEC4" {
+        return SpAccType { components: 4, matrix_dim: 0 }
+    }
+    if name == "MAT2" {
+        return SpAccType { components: 4, matrix_dim: 2 }
+    }
+    if name == "MAT3" {
+        return SpAccType { components: 9, matrix_dim: 3 }
+    }
+    if name == "MAT4" {
+        return SpAccType { components: 16, matrix_dim: 4 }
+    }
+    fail spa_err("glTF accessor type $name is not supported")
+}
+
+fn spacc_component_size(ct: u64) -> u64 fails { WorkspaceError } {
+    if ct == SPACC_BYTE || ct == SPACC_UBYTE {
+        return 1
+    }
+    if ct == SPACC_SHORT || ct == SPACC_USHORT {
+        return 2
+    }
+    if ct == SPACC_UINT || ct == SPACC_FLOAT {
+        return 4
+    }
+    fail spa_err("glTF accessor componentType $ct is not supported")
+}
+
+fn spacc_validate_minmax(v: view std.json.Value, key: str, components: u64, label: str) -> () fails { WorkspaceError } {
+    let .Some(mv) = v.get_view(key) else {
+        return ()
+    }
+    if !mv.is_array() || mv.len() != components {
+        fail spa_err("$label.$key must have $components numbers")
+    }
+    let i: u64 = 0
+    while i < components {
+        let .Some(item) = mv.at_view(i) else {
+            fail spa_err("$label.$key is malformed")
+        }
+        let _ = spa_f64_value(item, "$label.$key[$i]")?
+        i += 1
+    }
+    ()
+}
+
+/// Parse accessor metadata and its bufferView range. No accessor data is read.
+fn spacc_entry(views: Vec<SpBufferView>, v: view std.json.Value, label: str) -> SpAccessor fails { WorkspaceError } {
+    spa_fields(v, [
+        "bufferView", "byteOffset", "componentType", "normalized", "count", "type",
+        "min", "max", "sparse", "name", "extensions", "extras",
+    ], label)?
+    if v.get_view("sparse") is .Some(_) {
+        fail spa_err("$label: sparse accessors are not supported")
+    }
+    let count = spa_req_u64(v, "count", label)?
+    if count == 0 {
+        fail spa_err("$label.count must be positive")
+    }
+    let .Some(type_v) = v.get_view("type") else {
+        fail spa_err("$label: missing type")
+    }
+    let .Some(type_name) = type_v.as_str_view() else {
+        fail spa_err("$label.type must be a string")
+    }
+    let info = spacc_type_info(type_name)?
+    let component_type = spa_req_u64(v, "componentType", label)?
+    let component_size = spacc_component_size(component_type)?
+    let normalized = false
+    if v.get_view("normalized") is .Some(nv) {
+        let .Some(flag) = nv.as_bool() else {
+            fail spa_err("$label.normalized must be a boolean")
+        }
+        normalized = flag
+    }
+    if normalized && (component_type == SPACC_UINT || component_type == SPACC_FLOAT) {
+        fail spa_err("$label: normalized is only valid for signed/unsigned byte/short components")
+    }
+    let byte_offset = spa_opt_u64(v, "byteOffset", label)? ?? 0
+    let view_index = spa_opt_u64(v, "bufferView", label)?
+    let has_view = view_index.is_some()
+    let view = view_index ?? 0
+    spacc_validate_minmax(v, "min", info.components, label)?
+    spacc_validate_minmax(v, "max", info.components, label)?
+
+    let column_stride: u64 = if info.matrix_dim > 0 {
+        ((info.matrix_dim * component_size + 3) / 4) * 4
+    } else {
+        0
+    }
+    let element_size: u64 = if info.matrix_dim > 0 {
+        info.matrix_dim * column_stride
+    } else {
+        info.components * component_size
+    }
+    let acc = SpAccessor {
+        count: count
+        components: info.components
+        component_type: component_type
+        normalized: normalized
+        byte_offset: byte_offset
+        view: view
+        has_view: has_view
+        component_size: component_size
+        element_size: element_size
+        matrix_dim: info.matrix_dim
+        column_stride: column_stride
+    }
+    if !has_view {
+        if v.get_view("byteOffset") is .Some(_) {
+            fail spa_err("$label.byteOffset requires a bufferView")
+        }
+        return acc
+    }
+    if view >= views.len() { fail spa_err("$label.bufferView is out of range") }
+    let view_data = views[view]
+    if view_data.stride != 0 {
+        if view_data.stride < element_size {
+            fail spa_err("$label: bufferView byteStride ${view_data.stride} is smaller than element size $element_size")
+        }
+        acc.stride = view_data.stride
+    } else {
+        acc.stride = element_size
+    }
+    if view_data.offset % component_size != 0 || acc.byte_offset % component_size != 0 {
+        fail spa_err("$label: offset must be aligned to component size $component_size")
+    }
+    if acc.byte_offset > view_data.length {
+        fail spa_err("$label.byteOffset exceeds bufferView $view")
+    }
+    if info.matrix_dim > 0 && (view_data.offset + acc.byte_offset) % 4 != 0 {
+        fail spa_err("$label: matrix columns require four-byte alignment")
+    }
+    let last_start = spa_checked_add(
+        acc.byte_offset,
+        spa_checked_mul(count - 1, acc.stride, "$label byte range")?,
+        "$label byte range",
+    )?
+    // Padding after the last column of the final matrix may be omitted.
+    let final_size = if info.matrix_dim > 0 {
+        element_size - column_stride + info.matrix_dim * component_size
+    } else { element_size }
+    if last_start > view_data.length || final_size > view_data.length - last_start {
+        fail spa_err("$label exceeds bufferView $view")
+    }
+    acc
+}
+
+/// Charge four bytes per decoded component, including zero-filled accessors.
+fn spacc_build(
+    root: view std.json.Value,
+    views: Vec<SpBufferView>,
+    mut asset: SpAsset,
+    remaining: u64,
+) -> Vec<SpAccessor> fails { WorkspaceError } {
+    let total: u64 = 0
+    let out: Vec<SpAccessor> = []
+    let .Some(accessors) = root.get_view("accessors") else {
+        return out
+    }
+    if !accessors.is_array() {
+        fail spa_err("glTF: accessors must be an array")
+    }
+    let i: u64 = 0
+    while i < accessors.len() {
+        let .Some(raw) = accessors.at_view(i) else {
+            fail spa_err("glTF: accessor $i is malformed")
+        }
+        let acc = spacc_entry(views, raw, "glTF: accessor $i")?
+        let decoded = spa_checked_mul(acc.components * 4, acc.count, "glTF accessor decoded bytes")?
+        if decoded > SPACC_MAX_ACCESSOR_BYTES - total {
+            fail spa_err("glTF: accessors request more than 256 MiB of decoded memory")
+        }
+        total += decoded
+        sp_charge(mut asset, decoded, remaining)?
+        out.push(acc)
+        i += 1
+    }
+    out
+}
+
+fn spacc_u16_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+}
+
+/// Decode component `column` of `row` from accessor `index` as a finite number.
+/// Little-endian scalars, float32, and normalized/signed integer components are
+/// supported; indices and bounds are checked. Zero-filled accessors (no
+/// bufferView) return 0.0. Sparse and unsupported component types fail.
+fn sp_component(doc: SpDocument, index: u64, row: u64, column: u64) -> f64 fails { WorkspaceError } {
+    if index >= doc.accessors.len() {
+        fail spa_err("glTF: accessor $index is out of range (accessors: ${doc.accessors.len()})")
+    }
+    let acc = doc.accessors[index]
+    if row >= acc.count {
+        fail spa_err("glTF: accessor $index row $row is out of range (count: ${acc.count})")
+    }
+    if column >= acc.components {
+        fail spa_err("glTF: accessor $index column $column is out of range (components: ${acc.components})")
+    }
+    if !acc.has_view {
+        return 0.0
+    }
+    if acc.component_size == 0 {
+        fail spa_err("glTF: accessor $index has an invalid component type ${acc.component_type}")
+    }
+    if acc.view >= doc.views.len() {
+        fail spa_err("glTF: accessor $index view ${acc.view} is out of range")
+    }
+    let view = doc.views[acc.view]
+    if view.buffer >= doc.buffers.len() {
+        fail spa_err("glTF: bufferView ${acc.view} buffer ${view.buffer} is out of range")
+    }
+    if acc.stride == 0 {
+        fail spa_err("glTF: accessor $index has an invalid stride")
+    }
+    let bytes = doc.buffers[view.buffer].view_of()
+    let element = spa_checked_add(
+        acc.byte_offset,
+        spa_checked_mul(row, acc.stride, "glTF accessor byte offset")?,
+        "glTF accessor byte offset",
+    )?
+    let mut_component_offset: u64 = 0
+    if acc.matrix_dim > 0 {
+        let n = acc.matrix_dim
+        let matrix_col = column / n
+        let matrix_row = column % n
+        let col_off = spa_checked_mul(matrix_col, acc.column_stride, "glTF matrix column offset")?
+        let row_off = spa_checked_mul(matrix_row, acc.component_size, "glTF matrix row offset")?
+        mut_component_offset = spa_checked_add(
+            spa_checked_add(element, col_off, "glTF accessor byte offset")?,
+            row_off,
+            "glTF accessor byte offset",
+        )?
+    } else {
+        mut_component_offset = spa_checked_add(
+            element,
+            spa_checked_mul(column, acc.component_size, "glTF accessor byte offset")?,
+            "glTF accessor byte offset",
+        )?
+    }
+    if mut_component_offset > view.length || acc.component_size > view.length - mut_component_offset {
+        fail spa_err("glTF: accessor $index component exceeds bufferView ${acc.view}")
+    }
+    let abs = spa_checked_add(view.offset, mut_component_offset, "glTF accessor byte offset")?
+    if abs > bytes.len() || acc.component_size > bytes.len() - abs {
+        fail spa_err("glTF: accessor $index component exceeds buffer ${view.buffer}")
+    }
+    let csize = acc.component_size
+    let ct = acc.component_type
+    if ct == SPACC_FLOAT {
+        if csize != 4 {
+            fail spa_err("glTF: accessor $index float component size is invalid")
+        }
+        if acc.normalized {
+            fail spa_err("glTF: accessor $index FLOAT components cannot be normalized")
+        }
+        let bits = spb_u32_le(bytes, abs).to_u32()
+        let value = std.f32.from_bits(bits).to_f64()
+        if !std.f64.is_finite(value) {
+            fail spa_err("glTF: accessor $index component is not finite")
+        }
+        return value
+    }
+    if ct == SPACC_BYTE {
+        let raw = bytes[abs].to_u64()
+        let signed = if raw >= 128 { raw.to_i64() - 256 } else { raw.to_i64() }
+        if acc.normalized {
+            let value = signed.to_f64() / 127.0
+            if value < -1.0 {
+                return -1.0
+            }
+            return value
+        }
+        return signed.to_f64()
+    }
+    if ct == SPACC_UBYTE {
+        let raw = bytes[abs].to_u64()
+        if acc.normalized {
+            return raw.to_f64() / 255.0
+        }
+        return raw.to_f64()
+    }
+    if ct == SPACC_SHORT {
+        let raw = spacc_u16_le(bytes, abs)
+        let signed = if raw >= 32768 { raw.to_i64() - 65536 } else { raw.to_i64() }
+        if acc.normalized {
+            let value = signed.to_f64() / 32767.0
+            if value < -1.0 {
+                return -1.0
+            }
+            return value
+        }
+        return signed.to_f64()
+    }
+    if ct == SPACC_USHORT {
+        let raw = spacc_u16_le(bytes, abs)
+        if acc.normalized {
+            return raw.to_f64() / 65535.0
+        }
+        return raw.to_f64()
+    }
+    if ct == SPACC_UINT {
+        if acc.normalized {
+            fail spa_err("glTF: accessor $index UNSIGNED_INT components cannot be normalized")
+        }
+        return spb_u32_le(bytes, abs).to_f64()
+    }
+    fail spa_err("glTF: accessor $index has unsupported componentType $ct")
+}

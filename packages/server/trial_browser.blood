@@ -1,0 +1,485 @@
+namespace cutfac.server
+
+// Server-rendered Korean trial flow for the public trial listener.
+// No script, no external assets, no cookies, no shared state. Every piece of
+// state, including the request access code, moves through form POST bodies and
+// is rendered escaped. Secure random codes come from a bounded /dev/urandom read.
+
+const TB_MAX_FORM_BODY: u64 = 16384
+const TB_MAX_FIELDS: u64 = 64
+
+fn tb_empty(status: u16) -> HttpReply {
+    HttpReply {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        body: "",
+    }
+}
+
+priv fn tb_form_reply(
+    status: u16,
+    heading: str,
+    message: str,
+) -> HttpReply {
+    tb_generic_error(status, heading, message)
+}
+
+priv fn tb_status_result(
+    ws: cutfac.core.Workspace,
+    access: str,
+) -> Result<cutfac.core.TrialStatus, cutfac.core.TrialError> needs { std.sys.Fs } {
+    try {
+        .Ok(cutfac.core.trial_status(ws, access)?)
+    } catch {
+        err => .Err(err)
+    }
+}
+
+priv fn tb_entry_error(status: u16, recover_error: str) -> HttpReply {
+    tb_entry_reply(status, TbEntryState { recover_error: recover_error.clone() })
+}
+
+priv fn tb_status_failure(err: cutfac.core.TrialError, access: str) -> HttpReply {
+    match err {
+        cutfac.core.TrialError.Invalid => tb_entry_error(400, "전용 코드를 다시 확인해 주세요."),
+        cutfac.core.TrialError.Missing => tb_entry_error(404, "전용 코드에 맞는 요청을 찾지 못했어요. 코드를 다시 확인해 주세요."),
+        cutfac.core.TrialError.Conflict => tb_generic_error(409, "요청을 확인하지 못했어요", "잠시 후 처음 화면에서 다시 시도해 주세요."),
+        cutfac.core.TrialError.Storage => tb_status_retry_reply(500, access, "일시적인 문제로 결과를 불러오지 못했어요. 아래에서 다시 시도해 주세요.", false),
+    }
+}
+
+priv fn tb_load_or_failure(status: u16, alert: str, draft: str, access: str, result: Result<cutfac.core.TrialStatus, cutfac.core.TrialError>) -> HttpReply {
+    match result {
+        .Ok(ticket) => tb_results_reply(status, access, ticket, alert, draft),
+        .Err(err) => tb_status_failure(err, access),
+    }
+}
+
+priv fn tb_plan_state_from_fields(
+    access: str,
+    product: str,
+    audience: str,
+    channel: str,
+    style: str,
+    notes: str,
+    error: str,
+) -> TbPlanState {
+    TbPlanState {
+        access: access.clone(),
+        product: product.clone(),
+        audience: audience.clone(),
+        channel: channel.clone(),
+        style: style.clone(),
+        notes: notes.clone(),
+        error: error.clone(),
+    }
+}
+
+priv fn tb_handle_plan(headers: Vec<(str, str)>, body: str) -> HttpReply needs { std.sys.Fs } {
+    if !tb_form_content_type_ok(headers) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "잘못된 요청 형식이에요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let .Some(fields) = tb_parse_form(body) else {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "양식 내용을 읽지 못했어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let allowed: Vec<str> = ["access", "site", "audience", "channel", "style", "notes"]
+    if !tb_fields_allowed(fields, allowed) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "알 수 없는 항목이 포함되어 있어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let .Some(site_raw) = tb_field(fields, "site") else {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "제품 웹사이트 주소가 빠졌어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let audience_raw = tb_field(fields, "audience") ?? ""
+    let channel_raw = tb_field(fields, "channel") ?? ""
+    let access_field = tb_field(fields, "access") ?? ""
+    if !access_field.is_empty() && !cutfac.core.valid_trial_access(access_field) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "전달된 전용 코드를 확인하지 못했어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let style_raw = tb_field(fields, "style") ?? ""
+    let carried_style = if tb_style_valid(style_raw) { style_raw } else { "" }
+    let notes_raw = tb_normalize_lf(tb_field(fields, "notes") ?? "")
+    let channel_ok = tb_channel_valid(channel_raw)
+    let channel = if channel_ok { channel_raw } else { "Instagram" }
+    let audience_normalized = tb_normalize_lf(audience_raw)
+    if !channel_ok {
+        let st = TbEntryState {
+            site: site_raw,
+            audience: audience_normalized,
+            channel: "Instagram",
+            access: access_field,
+            style: carried_style,
+            notes: notes_raw,
+            brief_error: "게시할 채널을 다시 선택해 주세요.",
+            recover_error: "",
+        }
+        return tb_entry_reply(400, st)
+    }
+    let audience_trimmed = audience_normalized.trim()
+    if !tb_valid_text_len(audience_trimmed, 120) {
+        let st = TbEntryState {
+            site: site_raw,
+            audience: audience_normalized,
+            channel: channel,
+            access: access_field,
+            style: carried_style,
+            notes: notes_raw,
+            brief_error: "주 고객은 120자 이내로 입력해 주세요.",
+            recover_error: "",
+        }
+        return tb_entry_reply(400, st)
+    }
+    let product = tb_compile_product(site_raw)
+    if !tb_product_ok(product, channel) {
+        let st = TbEntryState {
+            site: site_raw,
+            audience: audience_normalized,
+            channel: channel,
+            access: access_field,
+            style: carried_style,
+            notes: notes_raw,
+            brief_error: "로그인 정보나 물음표 뒤의 옵션이 없는 공개 HTTPS 주소를 입력해 주세요.",
+            recover_error: "",
+        }
+        return tb_entry_reply(400, st)
+    }
+    let access = if access_field.is_empty() {
+        match tb_mint_access() {
+            .Some(made) => made,
+            .None => return tb_form_reply(500, "보안 코드를 만들지 못했어요", "잠시 후 처음 화면에서 다시 시도해 주세요.")
+        }
+    } else {
+        access_field
+    }
+    let formats = tb_formats()
+    let chosen_style = if carried_style.is_empty() { formats[0].title } else { carried_style }
+    let plan = TbPlanState {
+        access: access,
+        product: product,
+        audience: audience_trimmed,
+        channel: channel,
+        style: chosen_style,
+        notes: notes_raw,
+        error: "",
+    }
+    tb_plan_reply(200, plan)
+}
+
+priv fn tb_handle_edit(headers: Vec<(str, str)>, body: str) -> HttpReply {
+    if !tb_form_content_type_ok(headers) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "잘못된 요청 형식이에요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let .Some(fields) = tb_parse_form(body) else {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "양식 내용을 읽지 못했어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let allowed: Vec<str> = ["access", "product", "audience", "channel", "style", "notes"]
+    if !tb_fields_allowed(fields, allowed) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "알 수 없는 항목이 포함되어 있어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let .Some(product) = tb_field(fields, "product") else {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "제품 정보를 찾지 못했어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let audience_raw = tb_normalize_lf(tb_field(fields, "audience") ?? "")
+    let channel_raw = tb_field(fields, "channel") ?? ""
+    let style_raw = tb_field(fields, "style") ?? ""
+    let notes_raw = tb_normalize_lf(tb_field(fields, "notes") ?? "")
+    let channel = if tb_channel_valid(channel_raw) { channel_raw } else { "Instagram" }
+    let style = if tb_style_valid(style_raw) { style_raw } else { "" }
+    let carried: Option<str> = match tb_field(fields, "access") {
+        .Some(a) => {
+            if a.is_empty() {
+                .None
+            } else if cutfac.core.valid_trial_access(a) {
+                .Some(a)
+            } else {
+                return tb_form_reply(400, "요청을 확인할 수 없어요", "전달된 전용 코드를 확인하지 못했어요. 처음 화면에서 다시 시도해 주세요.")
+            }
+        }
+        .None => .None
+    }
+    let access = match carried {
+        .Some(a) => a,
+        .None => ""
+    }
+    let state = TbEntryState {
+        site: product,
+        audience: audience_raw,
+        channel: channel,
+        access: access,
+        style: style,
+        notes: notes_raw,
+        brief_error: "",
+        recover_error: "",
+    }
+    tb_entry_reply(200, state)
+}
+
+priv fn tb_handle_submit(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    if !tb_form_content_type_ok(headers) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "잘못된 요청 형식이에요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let .Some(fields) = tb_parse_form(body) else {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "양식 내용을 읽지 못했어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let allowed: Vec<str> = ["access", "product", "audience", "channel", "style", "notes"]
+    if !tb_fields_allowed(fields, allowed) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "알 수 없는 항목이 포함되어 있어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let access_raw = tb_field(fields, "access") ?? ""
+    if !cutfac.core.valid_trial_access(access_raw) {
+        return tb_entry_error(400, "전용 코드를 확인하지 못했어요. 코드를 다시 넣거나 새 요청으로 시작해 주세요.")
+    }
+    let access = access_raw
+    let product_raw = tb_field(fields, "product") ?? ""
+    let audience_raw = tb_field(fields, "audience") ?? ""
+    let channel_raw = tb_field(fields, "channel") ?? ""
+    let style_raw = tb_field(fields, "style") ?? ""
+    let notes_raw = tb_field(fields, "notes") ?? ""
+    let product = product_raw.trim()
+    let audience = tb_normalize_lf(audience_raw).trim()
+    let notes = tb_normalize_lf(notes_raw).trim()
+    let style_ok = tb_style_valid(style_raw)
+    let style = if style_ok { style_raw } else { tb_formats()[0].title }
+    let channel_ok = tb_channel_valid(channel_raw)
+    let channel = if channel_ok { channel_raw } else { "Instagram" }
+    let error = if !channel_ok {
+        "게시할 채널을 다시 선택해 주세요."
+    } else if !tb_valid_text_len(audience, 120) {
+        "주 고객은 120자 이내로 입력해 주세요."
+    } else if !style_ok {
+        "제작 스타일을 다시 선택해 주세요."
+    } else if !tb_valid_text_len(notes, 600) {
+        "제작 요청 사항은 600자 이내로 입력해 주세요."
+    } else if !tb_product_ok(product, channel) {
+        "로그인 정보나 물음표 뒤의 옵션이 없는 공개 HTTPS 주소를 입력해 주세요."
+    } else {
+        ""
+    }
+    if !error.is_empty() {
+        let plan = tb_plan_state_from_fields(access, product, audience, channel, style, notes, error)
+        return tb_plan_reply(400, plan)
+    }
+    let order = cutfac.core.TrialOrder {
+        product: product,
+        audience: audience,
+        notes: notes,
+        style: style,
+        channel: channel,
+    }
+    if !cutfac.core.valid_trial_order(order) {
+        let plan = tb_plan_state_from_fields(access, order.product, order.audience, order.channel, order.style, order.notes, "입력 내용을 다시 확인해 주세요. 제품 주소와 요청 내용을 확인해 주세요.")
+        return tb_plan_reply(400, plan)
+    }
+    let submit_err: Option<cutfac.core.TrialError> = try {
+        cutfac.core.trial_submit(ws, access, order)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match submit_err {
+        .Some(err) => match err {
+            cutfac.core.TrialError.Invalid => {
+                let plan = tb_plan_state_from_fields(access, order.product, order.audience, order.channel, order.style, order.notes, "입력 내용을 다시 확인해 주세요. 제품 주소와 요청 내용을 확인해 주세요.")
+                tb_plan_reply(400, plan)
+            }
+            cutfac.core.TrialError.Conflict => {
+                let loaded = tb_status_result(ws, access)
+                match loaded {
+                    .Ok(ticket) => tb_results_reply(409, access, ticket, "이미 다른 요청으로 접수된 전용 코드예요. 아래는 기존 요청의 진행 상황이에요.", ""),
+                    .Err(err) => tb_status_failure(err, access),
+                }
+            }
+            cutfac.core.TrialError.Storage => {
+                let plan = tb_plan_state_from_fields(access, order.product, order.audience, order.channel, order.style, order.notes, "접수 여부를 확인하지 못했어요. 같은 화면에서 다시 시도해 주세요.")
+                tb_plan_reply(500, plan)
+            }
+            cutfac.core.TrialError.Missing => {
+                let plan = tb_plan_state_from_fields(access, order.product, order.audience, order.channel, order.style, order.notes, "접수 여부를 확인하지 못했어요. 같은 화면에서 다시 시도해 주세요.")
+                tb_plan_reply(500, plan)
+            }
+        }
+        .None => {
+            let loaded = tb_status_result(ws, access)
+            match loaded {
+                .Ok(ticket) => tb_results_reply(200, access, ticket, "", "")
+                .Err(_) => tb_status_retry_reply(500, access, "접수는 됐지만 결과를 불러오지 못했어요. 아래에서 다시 불러와 주세요.", true)
+            }
+        }
+    }
+}
+
+priv fn tb_handle_status(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs } {
+    if !tb_form_content_type_ok(headers) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "잘못된 요청 형식이에요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let .Some(fields) = tb_parse_form(body) else {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "양식 내용을 읽지 못했어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let allowed: Vec<str> = ["access"]
+    if !tb_fields_allowed(fields, allowed) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "알 수 없는 항목이 포함되어 있어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let access = tb_field(fields, "access") ?? ""
+    if !cutfac.core.valid_trial_access(access) {
+        return tb_entry_error(400, "전용 코드를 다시 확인해 주세요.")
+    }
+    match tb_status_result(ws, access) {
+        .Ok(ticket) => tb_results_reply(200, access, ticket, "", "")
+        .Err(err) => tb_status_failure(err, access)
+    }
+}
+
+priv fn tb_handle_recover(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs } {
+    if !tb_form_content_type_ok(headers) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "잘못된 요청 형식이에요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let .Some(fields) = tb_parse_form(body) else {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "양식 내용을 읽지 못했어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let allowed: Vec<str> = ["access"]
+    if !tb_fields_allowed(fields, allowed) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "알 수 없는 항목이 포함되어 있어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let raw = tb_field(fields, "access") ?? ""
+    let code = tb_extract_code(raw)
+    if !cutfac.core.valid_trial_access(code) {
+        return tb_entry_error(400, "전용 코드를 다시 확인해 주세요. 저장해 둔 48자리 코드를 붙여 넣어 주세요.")
+    }
+    match tb_status_result(ws, code) {
+        .Ok(ticket) => tb_results_reply(200, code, ticket, "", "")
+        .Err(err) => match err {
+            cutfac.core.TrialError.Missing => tb_entry_error(404, "전용 코드에 맞는 요청을 찾지 못했어요. 코드를 다시 확인해 주세요."),
+            cutfac.core.TrialError.Invalid => tb_entry_error(400, "전용 코드를 다시 확인해 주세요."),
+            cutfac.core.TrialError.Conflict => tb_generic_error(409, "요청을 확인하지 못했어요", "잠시 후 처음 화면에서 다시 시도해 주세요."),
+            cutfac.core.TrialError.Storage => tb_status_retry_reply(500, code, "일시적인 문제로 결과를 불러오지 못했어요. 아래에서 다시 시도해 주세요.", false),
+        }
+    }
+}
+
+priv fn tb_handle_revise(
+    ws: cutfac.core.Workspace,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    if !tb_form_content_type_ok(headers) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "잘못된 요청 형식이에요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let .Some(fields) = tb_parse_form(body) else {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "양식 내용을 읽지 못했어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let allowed: Vec<str> = ["access", "round", "message"]
+    if !tb_fields_allowed(fields, allowed) {
+        return tb_form_reply(400, "요청을 확인할 수 없어요", "알 수 없는 항목이 포함되어 있어요. 처음 화면에서 다시 시도해 주세요.")
+    }
+    let access = tb_field(fields, "access") ?? ""
+    if !cutfac.core.valid_trial_access(access) {
+        return tb_entry_error(400, "전용 코드를 다시 확인해 주세요.")
+    }
+    let round_raw = tb_field(fields, "round") ?? ""
+    let message_raw = tb_field(fields, "message") ?? ""
+    let message = tb_normalize_lf(message_raw).trim()
+    let round_opt: Option<i64> = if round_raw.is_empty() {
+        .None
+    } else {
+        try {
+            .Some(std.num.parse_i64(round_raw)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    let round = match round_opt {
+        .Some(r) => r,
+        .None => 0
+    }
+    let message_empty = message.is_empty()
+    let message_too_long = !message_empty && !tb_valid_text_len(message, 600)
+    if round <= 0 || message_empty || message_too_long {
+        let alert = if message_empty {
+            "수정할 내용을 입력해 주세요."
+        } else if message_too_long {
+            "수정 요청은 600자 이내로 입력해 주세요."
+        } else {
+            "수정 요청을 확인하지 못했어요. 새로고침 후 다시 확인해 주세요."
+        }
+        let draft = if message_empty { "" } else { message }
+        let loaded = tb_status_result(ws, access)
+        return tb_load_or_failure(400, alert, draft, access, loaded)
+    }
+    let revision = cutfac.core.TrialRevision {
+        round: round,
+        message: message,
+    }
+    let revise_err: Option<cutfac.core.TrialError> = try {
+        cutfac.core.trial_revise(ws, access, revision)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match revise_err {
+        .None => {
+            let loaded = tb_status_result(ws, access)
+            match loaded {
+                .Ok(ticket) => tb_results_reply(200, access, ticket, "", ""),
+                .Err(_) => tb_status_retry_reply(500, access, "수정 요청은 접수됐지만 결과를 불러오지 못했어요. 아래에서 다시 불러와 주세요.", true),
+            }
+        }
+        .Some(revise_error) => match revise_error {
+            cutfac.core.TrialError.Missing => tb_entry_error(404, "전용 코드에 맞는 요청을 찾지 못했어요. 코드를 다시 확인해 주세요."),
+            cutfac.core.TrialError.Invalid => {
+                let loaded = tb_status_result(ws, access)
+                tb_load_or_failure(400, "수정 요청을 확인하지 못했어요. 새로고침 후 다시 확인해 주세요.", revision.message, access, loaded)
+            }
+            cutfac.core.TrialError.Conflict => {
+                let loaded = tb_status_result(ws, access)
+                tb_load_or_failure(409, "수정 요청을 확인하지 못했어요. 새로고침 후 다시 확인해 주세요.", revision.message, access, loaded)
+            }
+            cutfac.core.TrialError.Storage => {
+                let loaded = tb_status_result(ws, access)
+                tb_load_or_failure(500, "수정 요청을 확인하지 못했어요. 새로고침 후 다시 확인해 주세요.", revision.message, access, loaded)
+            }
+        }
+    }
+}
+
+pub fn trial_browser(
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let clean = tb_path_only(path)
+    if method == "GET" && (clean == "/" || clean == "/try.html") {
+        return tb_entry_reply(200, TbEntryState {})
+    }
+    if method == "POST" && clean.starts_with("/try/") {
+        if body.len() > TB_MAX_FORM_BODY {
+            return tb_generic_error(413, "요청 내용이 너무 커요", "입력한 내용이 너무 길어요. 내용을 줄여서 다시 시도해 주세요.")
+        }
+        match clean {
+            "/try/plan" => tb_handle_plan(headers, body)
+            "/try/edit" => tb_handle_edit(headers, body)
+            "/try/submit" => tb_handle_submit(ws, headers, body)
+            "/try/recover" => tb_handle_recover(ws, headers, body)
+            "/try/status" => tb_handle_status(ws, headers, body)
+            "/try/revise" => tb_handle_revise(ws, headers, body)
+            "/try/download" => tb_handle_download(ws, headers, body)
+            "/try/preview" => tb_handle_preview(ws, headers, body)
+            _ => tb_generic_error(404, "요청한 화면을 찾을 수 없어요", "주소를 다시 확인하거나 처음 화면에서 시작해 주세요.")
+        }
+    } else {
+        tb_generic_error(404, "요청한 화면을 찾을 수 없어요", "주소를 다시 확인하거나 처음 화면에서 시작해 주세요.")
+    }
+}

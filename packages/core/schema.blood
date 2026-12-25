@@ -124,8 +124,10 @@ pub struct Region {
 }
 
 pub fn Region.is_valid(r: Region) -> bool {
-    r.x >= 0.0 && r.y >= 0.0 &&
-    r.w > 0.0 && r.h > 0.0 &&
+    r.x >= 0.0 && r.x <= 1.0 &&
+    r.y >= 0.0 && r.y <= 1.0 &&
+    r.w > 0.0 && r.w <= 1.0 &&
+    r.h > 0.0 && r.h <= 1.0 &&
     r.x + r.w <= 1.0001 && r.y + r.h <= 1.0001 &&
     r.at >= 0.0
 }
@@ -136,6 +138,9 @@ pub struct Variant {
     pub file: str
     pub revision: str = ""
     pub saved_at: str = ""
+    pub id: str = ""
+    pub base: str = ""
+    pub raw_json: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -153,14 +158,37 @@ pub struct Feedback {
     pub decision: str = ""
     pub variants_wanted: u64 = 1
     pub variants_saved: Vec<Variant> = []
+    pub r#region: Option<Region> = .None
+    pub request_key: str = ""
+    pub variants_media: str = ""
+    pub variants_picked: str = ""
+    pub variants_combined: str = ""
+    pub raw_json: str = ""
 }
 
 pub fn Feedback.is_open(f: Feedback) -> bool {
     f.status == "open"
 }
 
+priv fn context_has_after(raw_json: str) -> bool {
+    if raw_json.trim().is_empty() { return false }
+    let root = try {
+        std.json.Value.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if root.get_view("context") is .Some(context) {
+        if context.get_view("after") is .Some(after) {
+            return after.is_str()
+        }
+    }
+    false
+}
+
 pub fn Feedback.awaits_decision(f: Feedback) -> bool {
-    f.status == "resolved" && f.decision.is_empty() && !f.variants_saved.is_empty()
+    if !f.decision.is_empty() { return false }
+    if !f.variants_media.is_empty() && !f.variants_saved.is_empty() { return true }
+    context_has_after(f.raw_json)
 }
 
 @derive(Eq, Show, std.Json)
@@ -173,11 +201,13 @@ pub struct ItemDoc {
     pub created: str = ""
     pub updated: str = ""
     pub feedback: Vec<Feedback> = []
+    pub raw_yaml: str = ""
 }
 
 @derive(Eq, Show, std.Json)
 pub struct ItemSummary {
     pub id: str
+    pub revision: str = ""
     pub title: str
     pub status: str
     pub format: str

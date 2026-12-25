@@ -1,0 +1,694 @@
+namespace cutfac.server
+
+priv struct WlibMediaOption {
+    item_id: str
+    title: str
+    media: str
+}
+
+priv fn wlib_media_name_ok(name: str) -> bool {
+    wlib_safe_id(name) && name.trim() == name &&
+        (cutfac.core.learn_is_image_name(name) || cutfac.core.learn_is_video_name(name))
+}
+
+priv fn wlib_kind_allowed(kind: str) -> bool {
+    kind == "page" || kind == "app" || kind == "video" || kind == "folder" ||
+    kind == "file" || kind == "reference"
+}
+
+priv fn wlib_kind_label(ko: bool, kind: str) -> str {
+    match kind {
+        "page" => web_t(ko, "Web page", "웹 페이지")
+        "app" => web_t(ko, "App", "앱")
+        "video" => web_t(ko, "Video", "영상")
+        "folder" => web_t(ko, "Folder", "폴더")
+        "file" => web_t(ko, "File", "파일")
+        "reference" => web_t(ko, "Reference", "참고 자료")
+        _ => kind.clone()
+    }
+}
+
+// Paths and shared media helpers
+/// Validated workspace-relative item directory for any core item id, including nested
+/// template items such as `template/slug`. Never builds a path from the raw id.
+priv fn wlib_item_dir(ws: cutfac.core.Workspace, item_id: str) -> Option<str> {
+    let result = try cutfac.core.item_dir(ws, item_id)
+    result.ok()
+}
+
+/// Local workspace-relative media path only: no absolute/root path, dot segments, or
+/// URL/www shape. The web path never calls the URL-capable learn dispatcher.
+priv fn wlib_local_source_rel_ok(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") ||
+        rel.starts_with("./") || rel.starts_with("../") {
+        return false
+    }
+    if rel.contains("://") || rel.contains("\\") {
+        return false
+    }
+    if cutfac.core.learn_is_url_input(rel) || cutfac.core.learn_starts_www(rel) {
+        return false
+    }
+    wlib_safe_rel(rel)
+}
+
+/// Direct-child media names of one item, filtered to safe media extensions.
+priv fn wlib_item_media(ws: cutfac.core.Workspace, item_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir_opt = wlib_item_dir(ws, item_id)
+    let .Some(rel_dir) = dir_opt else { return out }
+    if !wlib_safe_rel(rel_dir) { return out }
+    let entries_opt = wlib_list_opt(ws, rel_dir)
+    if entries_opt is .Some(entries) {
+        let i: u64 = 0
+        while i < entries.len() {
+            let name = entries[i].name.clone()
+            let kind = entries[i].kind
+            if kind is .File && wlib_media_name_ok(name) {
+                let child_rel = "$rel_dir/$name"
+                let checked = try ws.checked_path(child_rel)
+                if checked.is_ok() {
+                    out.push(move name)
+                }
+            }
+            i += 1
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn wlib_media_options(ws: cutfac.core.Workspace) -> Vec<WlibMediaOption> needs { std.sys.Fs } {
+    let out: Vec<WlibMediaOption> = []
+    let items_opt = wlib_items_opt(ws)
+    if items_opt is .Some(items) {
+        let i: u64 = 0
+        while i < items.len() {
+            let item_id = items[i].id.clone()
+            let names = wlib_item_media(ws, item_id)
+            if !names.is_empty() {
+                let raw_title = items[i].title.clone()
+                let title = raw_title.trim().clone()
+                if title.is_empty() { title = item_id.clone() }
+                let j: u64 = 0
+                while j < names.len() {
+                    out.push(WlibMediaOption {
+                        item_id: item_id.clone(),
+                        title: title.clone(),
+                        media: names[j].clone(),
+                    })
+                    j += 1
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Match a submitted "item_id/media" choice against media actually present in the workspace.
+priv fn wlib_find_media(ws: cutfac.core.Workspace, selection: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if selection.is_empty() || selection.len() > 512 { return .None }
+    let options = wlib_media_options(ws)
+    let i: u64 = 0
+    while i < options.len() {
+        let oid = options[i].item_id.clone()
+        let omed = options[i].media.clone()
+        let value = "$oid/$omed"
+        if value == selection {
+            return .Some((oid, omed))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn wlib_stamp(st: std.sys.Stat) -> str {
+    "${st.dev}:${st.inode_hi}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}"
+}
+
+// list_learned can return a placeholder for an unreadable folder. Only offer
+// deletion for a regular metadata file that identifies the displayed entry.
+priv fn wlib_reference_revision(ws: cutfac.core.Workspace, entry: cutfac.core.LearnedSummary) -> Option<str> needs { std.sys.Fs } {
+    if !wlib_safe_id(entry.id) { return .None }
+    let dir = cutfac.core.learn_learned_rel(ws, entry.id)
+    if !wlib_safe_rel(dir) { return .None }
+    let rel = "$dir/learned.yaml"
+    try {
+        let folder = ws.stat(dir)?
+        if folder.kind != .Dir { return .None }
+        let before = ws.stat(rel)?
+        if before.kind != .File || before.len == 0 { return .None }
+        let raw = ws.read_text(rel)?
+        let fields = cutfac.core.yaml_to_json(raw)?
+        let meta = std.json.Cursor.new(fields)
+        if meta.field("id")?.as_str()? != entry.id ||
+            meta.field("kind")?.as_str()? != entry.kind ||
+            meta.field("title")?.as_str()? != entry.title {
+            return .None
+        }
+        let after = ws.stat(rel)?
+        if after.kind != .File || after.len != raw.len() || wlib_stamp(before) != wlib_stamp(after) ||
+            wlib_stamp(folder) != wlib_stamp(ws.stat(dir)?) {
+            return .None
+        }
+        // Deletion also removes notes and edits about.md. Invalidate old forms
+        // after those files change or an identical entry replaces this one.
+        let notes = "$dir/notes.md"
+        let note_stamp = if ws.exists(notes)? { wlib_stamp(ws.stat(notes)?) } else { "" }
+        let about = cutfac.core.ABOUT_FILE
+        let about_stamp = if ws.exists(about)? { wlib_stamp(ws.stat(about)?) } else { "" }
+        .Some(cutfac.core.text_revision("${wlib_stamp(folder)}|${wlib_stamp(after)}|$note_stamp|$about_stamp|$raw"))
+    } catch {
+        std.json.Bad { .. } => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.Io { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } => .None
+    }
+}
+
+priv fn wlib_reference_row(ws: cutfac.core.Workspace, entry: cutfac.core.LearnedSummary, ko: bool) -> str needs { std.sys.Fs } {
+    let id = entry.id.clone()
+    let title = entry.title.trim().clone()
+    if title.is_empty() { title = id.clone() }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("<article class=\"panel stack\"><div class=\"wlib-head\"><div class=\"spread row\"><h2>")
+    out.push_str(web_h(title))
+    out.push_str("</h2><div class=\"wlib-meta\"><span class=\"pill\">")
+    out.push_str(web_h(wlib_kind_label(ko, entry.kind)))
+    out.push_str("</span>")
+    if entry.unread {
+        out.push_str("<span class=\"pill\">")
+        out.push_str(web_t(ko, "Not read yet", "아직 안 읽음"))
+        out.push_str("</span>")
+    }
+    out.push_str("</div></div>")
+    out.push_str("</div>")
+    let .Some(revision) = wlib_reference_revision(ws, entry) else {
+        out.push_str("<p class=\"wlib-hint\">")
+        out.push_str(web_t(ko, "Can’t verify this reference. Check learned.yaml and reload to remove it.", "자료를 확인할 수 없어요. 삭제하려면 learned.yaml을 확인하고 새로고침하세요."))
+        out.push_str("</p></article>")
+        return out.to_str() ?? ""
+    }
+    out.push_str("<details class=\"wlib-details\"><summary>")
+    out.push_str(web_t(ko, "Forget this reference", "이 자료 지우기"))
+    out.push_str("</summary>")
+    out.push_str(web_form("forget", id, ko))
+    out.push_str(web_hidden("revision", revision))
+    out.push_str("<p class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "Forgetting removes its saved files and the notes your agent wrote about it. This cannot be undone.",
+        "지우면 저장된 파일과 에이전트가 적어 둔 내용이 함께 사라져요. 되돌릴 수 없어요.",
+    ))
+    out.push_str("</p><label class=\"wlib-check\"><input type=\"checkbox\" name=\"confirm\" value=\"forget\" required><span>")
+    out.push_str(web_t(ko, "Remove this reference and its files.", "이 자료와 파일을 삭제할게요."))
+    out.push_str("</span></label><div class=\"wlib-actions\"><button class=\"danger\" type=\"submit\">")
+    out.push_str(web_t(ko, "Forget reference", "자료 지우기"))
+    out.push_str("</button></div></form></details></article>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_learn_meta_form(ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("<section class=\"panel stack\"><h2>")
+    out.push_str(web_t(ko, "Add a reference", "참고 자료 추가"))
+    out.push_str("</h2><p class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "Save a citation without opening links or files.",
+        "링크나 파일을 열지 않고 출처만 기록해요.",
+    ))
+    out.push_str("</p>")
+    out.push_str(web_form("learn", "", ko))
+    out.push_str("<div class=\"wlib-field\"><label for=\"learn-title\">")
+    out.push_str(web_t(ko, "Title", "제목"))
+    out.push_str("</label><input id=\"learn-title\" name=\"title\" type=\"text\" required maxlength=\"120\" autocomplete=\"off\"></div>")
+    out.push_str("<div class=\"wlib-field\"><label for=\"learn-kind\">")
+    out.push_str(web_t(ko, "Kind", "종류"))
+    out.push_str("</label><select id=\"learn-kind\" name=\"kind\">")
+    out.push_str("<option value=\"reference\" selected>")
+    out.push_str(web_t(ko, "Reference", "참고 자료"))
+    out.push_str("</option><option value=\"page\">")
+    out.push_str(web_t(ko, "Web page", "웹 페이지"))
+    out.push_str("</option><option value=\"app\">")
+    out.push_str(web_t(ko, "App", "앱"))
+    out.push_str("</option><option value=\"video\">")
+    out.push_str(web_t(ko, "Video", "영상"))
+    out.push_str("</option><option value=\"folder\">")
+    out.push_str(web_t(ko, "Folder", "폴더"))
+    out.push_str("</option><option value=\"file\">")
+    out.push_str(web_t(ko, "File", "파일"))
+    out.push_str("</option></select></div>")
+    out.push_str("<div class=\"wlib-field\"><label for=\"learn-source\">")
+    out.push_str(web_t(ko, "Source (optional)", "출처(선택)"))
+    out.push_str("</label><input id=\"learn-source\" name=\"source\" type=\"text\" maxlength=\"200\" autocomplete=\"off\" aria-describedby=\"learn-source-hint\"><p id=\"learn-source-hint\" class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "A name, citation or link about where this came from. Kept as plain text.",
+        "어디서 온 자료인지 이름, 인용, 링크를 적어 주세요. 일반 텍스트로만 저장돼요.",
+    ))
+    out.push_str("</p></div><div class=\"wlib-actions\"><button class=\"primary\" type=\"submit\">")
+    out.push_str(web_t(ko, "Add reference", "참고 자료 추가"))
+    out.push_str("</button></div></form></section>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_learn_media_form(options: Vec<WlibMediaOption>, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048 + options.len() * 128)
+    out.push_str("<section class=\"panel stack\"><h2>")
+    out.push_str(web_t(ko, "Use an existing video or image", "기존 영상이나 이미지 추가"))
+    out.push_str("</h2><p class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "Save a local copy for your agent to review later. No downloads or transcription.",
+        "에이전트가 나중에 볼 수 있도록 복사본을 저장해요. 다운로드나 음성 변환은 하지 않아요.",
+    ))
+    out.push_str("</p>")
+    if options.is_empty() {
+        out.push_str("<p class=\"muted\">")
+        out.push_str(web_t(
+            ko,
+            "No item media to learn from yet. Add a video or picture to a video item first.",
+            "아직 학습할 아이템 미디어가 없어요. 먼저 영상 아이템에 영상이나 사진을 추가해 주세요.",
+        ))
+        out.push_str("</p></section>")
+        return out.to_str() ?? ""
+    }
+    out.push_str(web_form("learn", "", ko))
+    out.push_str("<div class=\"wlib-field\"><label for=\"learn-media\">")
+    out.push_str(web_t(ko, "Media in this workspace", "이 워크스페이스의 미디어"))
+    out.push_str("</label><select id=\"learn-media\" name=\"source_path\" required><option value=\"\">")
+    out.push_str(web_t(ko, "Choose media…", "미디어 고르기…"))
+    out.push_str("</option>")
+    let i: u64 = 0
+    while i < options.len() {
+        let oid = options[i].item_id.clone()
+        let omed = options[i].media.clone()
+        let value = "$oid/$omed"
+        out.push_str("<option value=\"")
+        out.push_str(web_h(value))
+        out.push_str("\">")
+        out.push_str(web_h(options[i].title.clone()))
+        out.push_str(" · ")
+        out.push_str(web_h(omed))
+        out.push_str("</option>")
+        i += 1
+    }
+    out.push_str("</select></div>")
+    out.push_str("<label class=\"wlib-check\"><input type=\"checkbox\" name=\"confirm\" value=\"learn\" required><span>")
+    out.push_str(web_t(
+        ko,
+        "Copy the selected file to the reference library and update about.md.",
+        "선택한 파일을 참고 자료 폴더로 복사하고 about.md에 기록할게요.",
+    ))
+    out.push_str("</span></label><div class=\"wlib-actions\"><button class=\"button\" type=\"submit\">")
+    out.push_str(web_t(ko, "Save local copy", "복사본 저장"))
+    out.push_str("</button></div></form></section>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_learn_body(ws: cutfac.core.Workspace, ko: bool) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("<div class=\"narrow stack wlib\"><header class=\"wlib-head\"><h1>")
+    out.push_str(web_t(ko, "Learn", "학습"))
+    out.push_str("</h1><p class=\"muted\">")
+    out.push_str(web_t(
+        ko,
+        "Save references for your agent to use when making videos.",
+        "에이전트가 영상을 만들 때 참고할 자료를 모아 두세요.",
+    ))
+    out.push_str("</p></header>")
+
+    let learned_opt = wlib_learned_opt(ws)
+    if learned_opt is .Some(learned) {
+        if learned.is_empty() {
+            out.push_str("<div class=\"empty stack\"><h2>")
+            out.push_str(web_t(ko, "Nothing learned yet", "아직 학습한 자료가 없어요"))
+            out.push_str("</h2><p>")
+            out.push_str(web_t(
+                ko,
+                "Add a citation or save a copy of your media below.",
+                "아래에서 출처를 기록하거나 미디어 복사본을 저장하세요.",
+            ))
+            out.push_str("</p></div>")
+        } else {
+            out.push_str("<section class=\"stack\"><h2>")
+            out.push_str(web_t(ko, "Learned references", "학습한 자료"))
+            out.push_str("</h2>")
+            let i: u64 = 0
+            while i < learned.len() {
+                out.push_str(wlib_reference_row(ws, learned[i].clone(), ko))
+                i += 1
+            }
+            out.push_str("</section>")
+        }
+    } else {
+        out.push_str("<div class=\"panel stack\"><h2>")
+        out.push_str(web_t(ko, "Could not load learned references", "학습한 자료를 불러오지 못했어요"))
+        out.push_str("</h2><p class=\"wlib-hint\">")
+        out.push_str(web_t(
+            ko,
+            "Reload this page in a moment. You can still add a reference below; loading the list only failed.",
+            "잠시 후 이 페이지를 새로고침해 주세요. 목록만 불러오지 못한 것이라 아래에서 참고 자료를 추가할 수 있어요.",
+        ))
+        out.push_str("</p></div>")
+    }
+
+    out.push_str(wlib_learn_meta_form(ko))
+    let options = wlib_media_options(ws)
+    out.push_str(wlib_learn_media_form(options, ko))
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+// Roll back only our own newly claimed directory, never a replacement under the
+// same slug. Without a stable file id, leave a partial claim for inspection.
+priv fn wlib_discard_claim(ws: cutfac.core.Workspace, dir: str, claim: std.sys.Stat) -> () needs { std.sys.Fs } {
+    let .Some(owner) = claim.file_id() else { return }
+    let .Ok(now) = try ws.stat(dir) else { return }
+    if now.kind == .Dir && now.file_id() == .Some(owner) {
+        cutfac.core.learn_remove_dir_quiet(ws, dir)
+    }
+}
+
+// No Process effect: unlike learn_source_outcome this cannot run media probes,
+// transcribers, models or URL handlers. Both the claim and the about.md append
+// acquire their own core edit locks, so never surround them with another lock.
+priv fn wlib_copy_reference(
+    ws: cutfac.core.Workspace,
+    item: str,
+    media: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.get_item(ws, item)?
+    let source_dir = cutfac.core.item_dir(ws, item)?
+    let source = "$source_dir/$media"
+    if !wlib_media_name_ok(media) || !wlib_local_source_rel_ok(source) || !wlib_safe_rel(ws.config.paths.learned) {
+        fail .InvalidConfig { message: "Invalid local media selection" }
+    }
+    let before = ws.stat(source)?
+    if before.kind != .File || before.len == 0 {
+        fail .InvalidConfig { message: "Expected a nonempty media file" }
+    }
+    let video = cutfac.core.learn_is_video_name(media)
+    let ext = cutfac.core.learn_extension(media)
+    let kind = if video { "video" } else { "file" }
+    let filename = if video { "source.$ext" } else { "image.$ext" }
+    let title = cutfac.core.learn_one_line(media[0..(media.len() - ext.len() - 1)].clone())
+    if title.is_empty() { fail .InvalidConfig { message: "Missing media title" } }
+    let claimed = cutfac.core.learn_claim_learned(ws, title, kind, "")?
+    let id = claimed.id.clone()
+    let dir = cutfac.core.learn_learned_rel(ws, id)
+    let claim = ws.stat(dir)?
+    errdefer wlib_discard_claim(ws, dir, claim)
+    let dest = "$dir/$filename"
+    let _ = ws.checked_path(dest)?
+    if ws.exists(dest)? { fail .InvalidConfig { message: "Media destination in use" } }
+    ws.copy_file(source, dest)?
+    let after = ws.stat(source)?
+    if after.kind != .File || wlib_stamp(before) != wlib_stamp(after) || ws.stat(dest)?.len != before.len {
+        fail .InvalidConfig { message: "Media changed while copying" }
+    }
+    let doc = cutfac.core.LearnDoc {
+        id: id.clone(),
+        kind: kind.clone(),
+        title: title.clone(),
+        source_path: source.clone(),
+        added_at: cutfac.core.persistence_now_iso(),
+    }
+    if video { doc.video = filename } else { doc.images.push(filename) }
+    cutfac.core.learn_write_learned(ws, dir, doc)?
+    cutfac.core.learn_add_about_section(ws, id, dir, doc)?
+}
+
+priv fn wlib_learn_post(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let allowed: Vec<str> = [
+        "action", "id", "lang", "title", "kind", "source", "source_path", "confirm",
+    ]
+    if !wlib_only_keys(p, allowed) {
+        return web_error(
+            ko,
+            400,
+            "The Learn form contained fields this page does not use. Reload /learn and try again.",
+            "학습 양식에 이 페이지가 쓰지 않는 항목이 들어 있어요. 학습 페이지를 새로고침하고 다시 시도해 주세요.",
+        )
+    }
+    let has_media_choice = web_has(p, "source_path")
+    let has_metadata = web_has(p, "title") || web_has(p, "kind") || web_has(p, "source")
+    if has_media_choice && has_metadata {
+        return web_error(
+            ko,
+            400,
+            "Send either a local media choice or reference metadata, not both. Reload the Learn page and try again.",
+            "로컬 미디어 선택과 참고 자료 정보 중 하나만 보내 주세요. 학습 페이지를 새로고침하고 다시 시도해 주세요.",
+        )
+    }
+
+    if has_media_choice {
+        // Explicit confirmation is required before copying item media into learned/.
+        if !web_has(p, "confirm") || web_get(p, "confirm").trim().is_empty() {
+            return web_error(
+                ko,
+                403,
+                "Confirm the local copy and the update to about.md first.",
+                "먼저 파일 복사와 about.md 업데이트에 동의해 주세요.",
+            )
+        }
+        if web_get(p, "confirm") != "learn" {
+            return web_error(
+                ko,
+                400,
+                "The confirmation value was not recognised. Reload the Learn page and tick the box again.",
+                "확인 값을 알아보지 못했어요. 학습 페이지를 새로고침하고 다시 체크해 주세요.",
+            )
+        }
+        let selection = web_get(p, "source_path")
+        if !wlib_local_source_rel_ok(selection) {
+            return web_error(
+                ko,
+                400,
+                "Choose a video or picture from one of this workspace's items.",
+                "이 워크스페이스 아이템에 있는 영상이나 사진 중 하나를 골라 주세요.",
+            )
+        }
+        let found = wlib_find_media(ws, selection)
+        let .Some(pair) = found else {
+            return web_error(
+                ko,
+                400,
+                "That media is not in any item in this workspace, or its name changed. Reload the Learn page and choose again.",
+                "그 미디어는 이 워크스페이스 아이템에 없거나 이름이 바뀌었어요. 학습 페이지를 새로고침하고 다시 골라 주세요.",
+            )
+        }
+        try {
+            wlib_copy_reference(ws, pair.0, pair.1)?
+        } catch {
+            cutfac.core.WorkspaceError.NotFound { .. } => return web_error(
+                ko,
+                404,
+                "That media file is no longer in the workspace. Reload the Learn page and choose again.",
+                "그 미디어 파일이 워크스페이스에 더 이상 없어요. 학습 페이지를 새로고침하고 다시 골라 주세요.",
+            )
+            cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } => return web_error(
+                ko,
+                400,
+                "Can’t copy that file. Reload Learn and choose a nonempty video or image from this workspace.",
+                "파일을 복사할 수 없어요. 학습 페이지를 새로고침한 뒤 내용이 있는 영상이나 이미지를 선택하세요.",
+            )
+            cutfac.core.WorkspaceError.Io { .. } => return web_error(
+                ko,
+                500,
+                "The media could not be saved into learned/. Check that the workspace is writable and has room, then try again.",
+                "미디어를 learned/에 저장하지 못했어요. 워크스페이스에 쓸 공간이 있는지 확인한 뒤 다시 시도해 주세요.",
+            )
+        }
+        return web_redirect(web_url("/learn", "", ko))
+    }
+
+    // Metadata-only reference (create_learned). Nothing is fetched or opened.
+    let title = web_get(p, "title").trim().clone()
+    if title.is_empty() {
+        return web_error(
+            ko,
+            400,
+            "Enter a title for the reference.",
+            "참고 자료 제목을 입력해 주세요.",
+        )
+    }
+    if !wlib_one_line_ok(title, WLIB_TITLE_MAX) {
+        return web_error(
+            ko,
+            400,
+            "The reference title must be a single line without control characters and not too long. Shorten it and try again.",
+            "참고 자료 제목은 제어 문자 없는 한 줄이어야 하고 너무 길면 안 돼요. 줄여서 다시 시도해 주세요.",
+        )
+    }
+    let kind_raw = web_get(p, "kind").trim().clone()
+    let kind = if kind_raw.is_empty() { "reference" } else { kind_raw.clone() }
+    if !wlib_kind_allowed(kind) {
+        return web_error(
+            ko,
+            400,
+            "Choose one of the offered reference kinds: reference, page, app, video, folder or file.",
+            "제공된 참고 자료 종류(reference, page, app, video, folder, file) 중 하나를 골라 주세요.",
+        )
+    }
+    let source = web_get(p, "source").trim().clone()
+    if !wlib_one_line_ok(source, WLIB_SOURCE_MAX) {
+        return web_error(
+            ko,
+            400,
+            "The source must be one line of plain text and not too long. Shorten it and try again.",
+            "출처는 짧은 한 줄의 일반 텍스트여야 해요. 줄여서 다시 시도해 주세요.",
+        )
+    }
+
+    let learned_dir = ws.config.paths.learned.clone()
+    let slug = cutfac.core.slugify(title)
+    let rel_dir = "$learned_dir/$slug"
+    if !wlib_safe_id(slug) || !wlib_safe_rel(rel_dir) {
+        return web_error(
+            ko,
+            400,
+            "The title cannot make a safe learned folder name. Try a different title.",
+            "제목으로 안전한 학습 폴더 이름을 만들 수 없어요. 다른 제목을 써 보세요.",
+        )
+    }
+    let existing_opt = wlib_exists_opt(ws, rel_dir)
+    let .Some(exists) = existing_opt else {
+        return web_error(
+            ko,
+            500,
+            "Could not check whether that reference already exists. Reload the Learn page and try again.",
+            "같은 참고 자료가 있는지 확인하지 못했어요. 학습 페이지를 새로고침하고 다시 시도해 주세요.",
+        )
+    }
+    if exists {
+        return web_error(
+            ko,
+            409,
+            "A reference with that title already exists, so nothing was overwritten. Choose a different title or forget the old reference first.",
+            "같은 제목의 참고 자료가 이미 있어 덮어쓰지 않았어요. 다른 제목을 쓰거나 기존 자료를 먼저 지워 주세요.",
+        )
+    }
+
+    try {
+        let _ = cutfac.core.create_learned(ws, cutfac.core.CreateLearnedInput {
+            id: "",
+            kind: kind.clone(),
+            title: title.clone(),
+            source_url: source.clone(),
+        })?
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => return web_error(
+            ko,
+            400,
+            "The reference details were not accepted, so nothing was saved. Check the title, kind and source, then try again.",
+            "참고 자료 내용이 받아들여지지 않아 저장하지 않았어요. 제목, 종류, 출처를 확인하고 다시 시도해 주세요.",
+        )
+        cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(
+            ko,
+            400,
+            "The reference would be outside the workspace, so nothing was saved. Check the title and folder settings.",
+            "참고 자료가 워크스페이스 밖에 생기게 되어 저장하지 않았어요. 제목과 폴더 설정을 확인해 주세요.",
+        )
+        cutfac.core.WorkspaceError.NotFound { .. } => return web_error(
+            ko,
+            404,
+            "The learned folder was not found. Check the workspace folder settings and try again.",
+            "학습 폴더를 찾지 못했어요. 워크스페이스 폴더 설정을 확인하고 다시 시도해 주세요.",
+        )
+        cutfac.core.WorkspaceError.Io { .. } => return web_error(
+            ko,
+            500,
+            "The reference could not be saved. Check that the workspace is writable, then try again.",
+            "참고 자료를 저장하지 못했어요. 워크스페이스에 쓸 수 있는지 확인한 뒤 다시 시도해 주세요.",
+        )
+    }
+    web_redirect(web_url("/learn", "", ko))
+}
+
+priv fn wlib_forget_post(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+) -> HttpReply needs { std.sys.Fs } {
+    let allowed: Vec<str> = ["action", "id", "lang", "confirm", "revision"]
+    if !wlib_only_keys(p, allowed) {
+        return web_error(
+            ko,
+            400,
+            "The forget form contained fields this page does not use. Reload /learn and try again.",
+            "지우기 양식에 이 페이지가 쓰지 않는 항목이 들어 있어요. 학습 페이지를 새로고침하고 다시 시도해 주세요.",
+        )
+    }
+    let id = web_get(p, "id").clone()
+    if id.is_empty() || !wlib_safe_id(id) {
+        return web_error(
+            ko,
+            400,
+            "That reference id is not valid. Reload the Learn page and try again.",
+            "참고 자료 아이디가 올바르지 않아요. 학습 페이지를 새로고침하고 다시 시도해 주세요.",
+        )
+    }
+    if !web_has(p, "confirm") || web_get(p, "confirm").trim().is_empty() {
+        return web_error(
+            ko,
+            403,
+            "Tick the confirmation box before forgetting a reference. Nothing was removed.",
+            "참고 자료를 지우기 전에 확인 칸을 체크해 주세요. 아무것도 삭제하지 않았어요.",
+        )
+    }
+    if web_get(p, "confirm") != "forget" {
+        return web_error(
+            ko,
+            400,
+            "The confirmation value was not recognised. Reload the Learn page and tick the box again.",
+            "확인 값을 알아보지 못했어요. 학습 페이지를 새로고침하고 다시 체크해 주세요.",
+        )
+    }
+
+    let expected = web_get(p, "revision")
+    if expected.is_empty() {
+        return web_error(
+            ko, 400,
+            "Missing reference revision. Reload Learn before removing this reference.",
+            "자료의 버전 정보가 없어요. 학습 페이지를 새로고침한 뒤 삭제하세요.",
+        )
+    }
+    // Point-in-time guard only: forget_learned locks about.md internally.
+    // Holding the workspace edit lock across that call would deadlock.
+    let found = try cutfac.core.get_learned(ws, id)
+    let current: Option<str> = if found is .Ok(entry) { wlib_reference_revision(ws, entry) } else { .None }
+    if current != .Some(expected) {
+        return web_error(
+            ko, 409,
+            "The reference changed or can’t be verified. Reload Learn and check it before removing it.",
+            "자료가 바뀌었거나 확인할 수 없어요. 학습 페이지를 새로고침하고 자료를 확인한 뒤 삭제하세요.",
+        )
+    }
+
+    try {
+        cutfac.core.forget_learned(ws, id)?;
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => {
+            return web_error(
+                ko,
+                404,
+                "That reference was already removed. Reload the Learn page.",
+                "그 참고 자료는 이미 삭제됐어요. 학습 페이지를 새로고침해 주세요.",
+            )
+        }
+        cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => return web_error(
+            ko,
+            500,
+            "The reference could not be forgotten. Check that the workspace is writable, then try again.",
+            "참고 자료를 지우지 못했어요. 워크스페이스에 쓸 수 있는지 확인한 뒤 다시 시도해 주세요.",
+        )
+    }
+    web_redirect(web_url("/learn", "", ko))
+}

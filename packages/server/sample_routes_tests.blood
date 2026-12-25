@@ -1,0 +1,604 @@
+namespace cutfac.server
+
+// Desktop reads the process environment through HostNative, not std.sys.Env.
+// Re-exec just this native test with a replacement environment. Never change the
+// parent process's environment or let it enter a route that could touch quota.
+priv fn sample_test_ws() -> Option<cutfac.core.Workspace>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, cutfac.desktop.DesktopWorker }
+    fails { std.sys.IoError, cutfac.core.WorkspaceError } {
+    let base = std.path.join(std.sys.Fs.resolve(".")?, "target")
+    if std.sys.Env.var("CUTFAC_SAMPLE_TEST_ROOT") is .Some(root) {
+        if !root.starts_with("$base/.cutfac-sample.blood-tmp-") ||
+            (std.path.parent(root) ?? "") != base || std.sys.Fs.resolve(root)? != root ||
+            cutfac.desktop.is_app_bundle() || cutfac.desktop.desktop_data() != "$root/desktop" {
+            fail std.sys.io(.Denied, "Sample fixture is not isolated")
+        }
+        // An inherited or previously used directory must not be opened.
+        std.sys.Fs.create_dir_mode("$root/desktop", 0o700)?
+        let studio = "$root/studio"
+        if !(cutfac.core.init_workspace(studio, "Sample Tests", "queue")?) {
+            fail std.sys.io(.Exists, "Sample fixture already in use")
+        }
+        return .Some(cutfac.core.open_workspace(studio)?)
+    }
+    std.sys.Fs.make_dir_all(base)?
+    let t = std.test.TempDir.new_in(base, "cutfac-sample")?
+    defer std.test.TempDir.close_quiet(move t)
+    let root = t.path()
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = std.os.args()
+    cmd.env = .Some(["CUTFAC_SAMPLE_TEST_ROOT=$root", "CUTFAC_DESKTOP_DATA=$root/desktop"])
+    cmd.timeout_ns = 90_000_000_000
+    let child = std.sys.Process.run_status(cmd)?
+    if child.timed_out || !(child.status is .Code { code: 0 }) || !(std.sys.Fs.exists("$root/desktop")?) {
+        // Preserve the failing assertion's location; a propagated IoError alone
+        // only reports its type in Blood's native test runner.
+        std.sys.Stdio.eprintln("Isolated sample test failed: ${child.stderr}")
+        fail std.sys.io(.Invalid, "Sample test")
+    }
+    .None
+}
+
+priv fn sample_test_route(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let reply = samples_route(ws, method, target, body)
+    let .Some(r) = reply else {
+        assert false
+        return HttpReply { status: 0, content_type: "", body: "" }
+    }
+    r
+}
+
+priv fn sample_test_route_headers(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    let reply = samples_route_with_headers(ws, method, target, headers, body)
+    let .Some(r) = reply else {
+        assert false
+        return HttpReply { status: 0, content_type: "", body: "" }
+    }
+    r
+}
+
+priv fn sample_test_pick_headers() -> Vec<(str, str)> {
+    [
+        ("Host", "127.0.0.1:4317"),
+        ("Origin", "http://127.0.0.1:4317"),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+    ]
+}
+
+priv fn sample_test_header(reply: HttpReply, name: str) -> str {
+    find_header(reply.extra_headers, name) ?? ""
+}
+
+priv fn sample_test_find(haystack: str, needle: str) -> u64 {
+    std.text.find(haystack, needle) ?? haystack.len()
+}
+
+priv fn sample_test_input_value(html: str, name: str) -> str {
+    let marker = "name=\"$name\" value=\""
+    let at = try {
+        std.text.find(html, marker)?
+    } catch {
+        NotFound { .. } => return ""
+    }
+    let rest = html[(at + marker.len())..html.len()].clone()
+    let end = try {
+        std.text.find(rest, "\"")?
+    } catch {
+        NotFound { .. } => return ""
+    }
+    rest[0..end].clone()
+}
+
+/// Build the urlencoded body from the hidden fields the GET picker actually rendered for `id`.
+priv fn sample_test_pick_body(html: str, id: str) -> str {
+    let marker = "name=\"id\" value=\"$id\""
+    let at = try {
+        std.text.find(html, marker)?
+    } catch {
+        NotFound { .. } => return ""
+    }
+    let rest = html[(at + marker.len())..html.len()]
+    let end = std.text.find(rest, "</form>") ?? return ""
+    let lang = sample_test_input_value(rest[0..end], "lang")
+    let title = sample_test_input_value(rest[0..end], "title")
+    if lang.is_empty() || title.is_empty() { return "" }
+    "id=${web_u(id)}&lang=${web_u(lang)}&title=${web_u(title)}"
+}
+
+priv fn sample_test_has_mp4_signature(bytes: Vec<u8>) -> bool {
+    bytes.len() > 12 &&
+        bytes[4] == 102 && bytes[5] == 116 && bytes[6] == 121 && bytes[7] == 112
+}
+
+test "GET /api/samples localizes titles in manifest order and validates lang" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        let .Some(ws) = sample_test_ws()? else { return }
+
+        let en = sample_test_route(ws, "GET", "/api/samples?lang=en", "")
+        assert en.status == 200
+        assert en.content_type == "application/json; charset=utf-8"
+        assert std.text.contains(en.body, "\"id\":\"bold\"")
+        assert std.text.contains(en.body, "\"id\":\"calm\"")
+        assert std.text.contains(en.body, "\"id\":\"playful\"")
+        assert std.text.contains(en.body, "\"title\":\"VOLT\"")
+        assert std.text.contains(en.body, "\"title\":\"HALO\"")
+        assert std.text.contains(en.body, "\"title\":\"Steady\"")
+        assert sample_test_find(en.body, "\"id\":\"bold\"") < sample_test_find(en.body, "\"id\":\"calm\"")
+        assert sample_test_find(en.body, "\"id\":\"calm\"") < sample_test_find(en.body, "\"id\":\"playful\"")
+
+        let ko = sample_test_route(ws, "GET", "/api/samples?lang=ko", "")
+        assert ko.status == 200
+        assert std.text.contains(ko.body, "\"title\":\"꾸준\"")
+        assert sample_test_find(ko.body, "\"id\":\"bold\"") < sample_test_find(ko.body, "\"id\":\"playful\"")
+
+        let missing = sample_test_route(ws, "GET", "/api/samples", "")
+        assert missing.status == 400
+        assert std.text.contains(missing.body, "\"error\"")
+
+        let bad = sample_test_route(ws, "GET", "/api/samples?lang=fr", "")
+        assert bad.status == 400
+
+        let duplicate = sample_test_route(ws, "GET", "/api/samples?lang=en&lang=ko", "")
+        assert duplicate.status == 400
+
+        let unknown = samples_route(ws, "GET", "/api/samples/other", "")
+        assert unknown.is_none()
+    }
+}
+
+test "GET /api/samples/preview serves only catalog sample videos with cache headers" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        let .Some(ws) = sample_test_ws()? else { return }
+
+        let en = sample_test_route(ws, "GET", "/api/samples/preview?id=bold&lang=en", "")
+        assert en.status == 200
+        assert en.content_type == "video/mp4"
+        assert sample_test_header(en, "Cache-Control") == "max-age=3600"
+        assert en.body.is_empty()
+        assert sample_test_has_mp4_signature(en.body_bytes)
+
+        let ko = sample_test_route(ws, "GET", "/api/samples/preview?id=playful&lang=ko", "")
+        assert ko.status == 200
+        assert sample_test_has_mp4_signature(ko.body_bytes)
+
+        let total = en.body_bytes.len()
+        let ranged = sample_test_route_headers(
+            ws, "GET", "/api/samples/preview?id=bold&lang=en", [("Range", "bytes=0-15")], ""
+        )
+        assert ranged.status == 206
+        assert ranged.content_type == "video/mp4"
+        assert ranged.body_bytes.len() == 16
+        assert ranged.body_bytes == en.body_bytes.slice(0, 16)
+        assert sample_test_header(ranged, "Content-Range") == "bytes 0-15/$total"
+        assert sample_test_header(ranged, "Accept-Ranges") == "bytes"
+        assert sample_test_header(ranged, "Cache-Control") == "max-age=3600"
+
+        let suffix = sample_test_route_headers(
+            ws, "GET", "/api/samples/preview?id=bold&lang=en", [("range", "bytes=-20")], ""
+        )
+        assert suffix.status == 206
+        assert suffix.body_bytes.len() == 20
+        assert suffix.body_bytes == en.body_bytes.slice(total - 20, total)
+        assert sample_test_header(suffix, "Content-Range") == "bytes ${total - 20}-${total - 1}/$total"
+
+        let bad_range = sample_test_route_headers(
+            ws, "GET", "/api/samples/preview?id=bold&lang=en", [("Range", "bytes=$total-")], ""
+        )
+        assert bad_range.status == 416
+        assert bad_range.body_bytes.is_empty()
+        assert std.text.contains(bad_range.body, "Range not satisfiable")
+        assert sample_test_header(bad_range, "Content-Range") == "bytes */$total"
+
+        let missing_id = sample_test_route(ws, "GET", "/api/samples/preview?lang=en", "")
+        assert missing_id.status == 400
+        let empty_id = sample_test_route(ws, "GET", "/api/samples/preview?id=&lang=en", "")
+        assert empty_id.status == 400
+        let bad_lang = sample_test_route(ws, "GET", "/api/samples/preview?id=bold&lang=fr", "")
+        assert bad_lang.status == 400
+        let duplicate_id = sample_test_route(ws, "GET", "/api/samples/preview?id=bold&id=calm&lang=en", "")
+        assert duplicate_id.status == 400
+        let duplicate_lang = sample_test_route(ws, "GET", "/api/samples/preview?id=bold&lang=en&lang=ko", "")
+        assert duplicate_lang.status == 400
+
+        let unknown = sample_test_route(ws, "GET", "/api/samples/preview?id=missing&lang=en", "")
+        assert unknown.status == 404
+        assert std.text.contains(unknown.body, "No sample named missing")
+        assert unknown.body_bytes.is_empty()
+
+        let traversal = sample_test_route(ws, "GET", "/api/samples/preview?id=..%2F..%2Fsamples.json&lang=en", "")
+        assert traversal.status == 404
+        assert traversal.body_bytes.is_empty()
+        assert !std.text.contains(traversal.body, "\"samples\"")
+    }
+}
+
+test "POST /api/samples rejects invalid input without creating an item" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        let .Some(ws) = sample_test_ws()? else { return }
+
+        let empty = sample_test_route(ws, "POST", "/api/samples", "")
+        assert empty.status == 400
+        let malformed = sample_test_route(ws, "POST", "/api/samples", "{\"id\":")
+        assert malformed.status == 400
+        let missing = sample_test_route(ws, "POST", "/api/samples", "{\"id\":\"bold\",\"lang\":\"en\"}")
+        assert missing.status == 400
+        let wrong_type = sample_test_route(ws, "POST", "/api/samples", "{\"id\":\"bold\",\"lang\":\"en\",\"title\":5}")
+        assert wrong_type.status == 400
+        let bad_lang = sample_test_route(ws, "POST", "/api/samples", "{\"id\":\"bold\",\"lang\":\"fr\",\"title\":\"X\"}")
+        assert bad_lang.status == 400
+        let empty_id = sample_test_route(ws, "POST", "/api/samples", "{\"id\":\"\",\"lang\":\"en\",\"title\":\"X\"}")
+        assert empty_id.status == 400
+        let blank_title = sample_test_route(ws, "POST", "/api/samples", "{\"id\":\"bold\",\"lang\":\"en\",\"title\":\"   \"}")
+        assert blank_title.status == 400
+        let unknown = sample_test_route(ws, "POST", "/api/samples", "{\"id\":\"nope\",\"lang\":\"en\",\"title\":\"X\"}")
+        assert unknown.status == 400
+        assert std.text.contains(unknown.body, "No sample named nope")
+
+        assert cutfac.core.list_items(ws)?.len() == 0
+    }
+}
+
+test "POST /api/samples returns canonical detail and counts only the second copy" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        let .Some(ws) = sample_test_ws()? else { return }
+        let items_dir = ws.config.paths.items
+
+        let reply = sample_test_route(ws, "POST", "/api/samples", "{\"id\":\"playful\",\"lang\":\"en\",\"title\":\"  Sample: Steady  \"}")
+        assert reply.status == 200
+        assert reply.content_type == "application/json; charset=utf-8"
+
+        let items = cutfac.core.list_items(ws)?
+        assert items.len() == 1
+        let id = items[0].id.clone()
+        assert id == "sample-playful"
+        assert items[0].title == "Sample: Steady"
+        assert std.text.contains(reply.body, "\"id\":\"$id\"")
+        assert std.text.contains(reply.body, "\"title\":\"Sample: Steady\"")
+        assert std.text.contains(reply.body, "\"status\":\"drafting\"")
+
+        let canonical = dispatch_request(ws, "GET", "/api/item?id=sample-playful", "")
+        assert canonical.status == 200
+        assert canonical.body == reply.body
+        assert cutfac.desktop.plan_status().used == 0
+
+        let doc = cutfac.core.get_item(ws, id)?
+        assert doc.title == "Sample: Steady"
+        assert doc.notes == cutfac.core.sample_notes("playful")
+        assert ws.exists("$items_dir/$id/item.yaml")?
+        assert ws.exists("$items_dir/$id/[9x16] playful.mp4")?
+        assert ws.exists("$items_dir/$id/src/fonts/Jua.ttf")?
+        assert ws.exists("$items_dir/$id/src/fonts/OFL-Jua.txt")?
+        assert ws.exists("$items_dir/$id/src/film.json")?
+        let copy_en = ws.read_text("$items_dir/$id/src/copy.json")?
+        assert std.text.contains(copy_en, "Steady")
+
+        let ko = sample_test_route(ws, "POST", "/api/samples", "{\"id\":\"playful\",\"lang\":\"ko\",\"title\":\"샘플: 꾸준\"}")
+        assert ko.status == 200
+        let items2 = cutfac.core.list_items(ws)?
+        assert items2.len() == 2
+        let ko_id = ""
+        let i: u64 = 0
+        while i < items2.len() {
+            if items2[i].title == "샘플: 꾸준" {
+                ko_id = items2[i].id.clone()
+            }
+            i += 1
+        }
+        assert ko_id == "sample-playful-2"
+        assert cutfac.desktop.plan_status().used == 1
+        assert ws.read_text("$items_dir/$id/item.yaml")? == doc.raw_yaml
+        assert ws.read_text("$items_dir/$id/src/copy.json")? == copy_en
+        let copy_ko = ws.read_text("$items_dir/$ko_id/src/copy.json")?
+        assert std.text.contains(copy_ko, "꾸준")
+    }
+}
+
+test "POST /api/samples skips occupied official IDs without adopting folders or using the title" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        let .Some(ws) = sample_test_ws()? else { return }
+        let items_dir = ws.config.paths.items
+        ws.mkdir("$items_dir/sample-playful")?
+        ws.write_text("$items_dir/sample-playful/mine.txt", "keep")?
+        ws.mkdir("$items_dir/sample-playful-2")?
+
+        let reply = sample_test_route(ws, "POST", "/api/samples", "{\"id\":\"playful\",\"lang\":\"en\",\"title\":\"Sample: Steady\"}")
+        assert reply.status == 200
+        let items = cutfac.core.list_items(ws)?
+        assert items.len() == 1
+        assert items[0].id == "sample-playful-3"
+        assert items[0].title == "Sample: Steady"
+        assert ws.read_text("$items_dir/sample-playful/mine.txt")? == "keep"
+        assert ws.list_dir("$items_dir/sample-playful")?.len() == 1
+        assert ws.list_dir("$items_dir/sample-playful-2")?.is_empty()
+    }
+}
+
+// Fail a real installation partway through, not catalog loading or admission.
+// Record that the requested destination was actually reached before rejecting it.
+priv layer SampleRejectCopy(move ws: cutfac.core.Workspace, move target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(src: std.path.OsPath, dst: std.path.OsPath) fails { std.sys.IoError } {
+        if dst.eq_bytes(target) {
+            try {
+                ws.write_text("install-attempt.txt", "attempted")?
+            } catch {
+                _ => fail std.sys.io(.Invalid, "Could not record sample install attempt")
+            }
+            fail std.sys.io(.Denied, target)
+        }
+        std.sys.Fs.link_os(src, dst)?
+    }
+    ..
+}
+
+test "failed sample installation preserves practice and counted slots; both POST routes respect the same limit" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        let .Some(ws) = sample_test_ws()? else { return }
+        let initial = cutfac.desktop.plan_status()
+        assert initial.edition == "desktop" && !initial.paid && initial.used == 0 && initial.limit == 3
+        let request = r#"{"id":"playful","lang":"en","title":"Practice"}"#
+        let target = ws.checked_path("${ws.config.paths.items}/sample-playful/src/copy.json")?
+        let failed = provide { SampleRejectCopy(ws.clone(), target) } {
+            sample_test_route(ws, "POST", "/api/samples", request)
+        }
+        assert ws.read_text("install-attempt.txt")? == "attempted"
+        assert failed.status == 500
+        assert cutfac.core.list_items(ws)?.is_empty()
+        assert cutfac.desktop.plan_status().used == 0
+
+        let page = sample_test_route(ws, "GET", "/api/samples/pick?lang=ko", "")
+        let form = sample_test_pick_body(page.body, "playful")
+        let headers = sample_test_pick_headers()
+        let free = sample_test_route_headers(ws, "POST", "/api/samples/pick", headers, form)
+        assert free.status == 303
+        assert cutfac.desktop.plan_status().used == 0
+
+        ws.remove_file("install-attempt.txt")?
+        let next = ws.checked_path("${ws.config.paths.items}/sample-bold/src/copy.json")?
+        let billed_failure = provide { SampleRejectCopy(ws.clone(), next) } {
+            sample_test_route(ws, "POST", "/api/samples", r#"{"id":"bold","lang":"en","title":"Bold"}"#)
+        }
+        assert ws.read_text("install-attempt.txt")? == "attempted"
+        assert billed_failure.status == 500
+        assert cutfac.core.list_items(ws)?.len() == 1
+        assert cutfac.desktop.plan_status().used == 0
+
+        for n in 0..initial.limit {
+            let billed = sample_test_route(ws, "POST", "/api/samples", request)
+            assert billed.status == 200
+            assert cutfac.desktop.plan_status().used == n + 1
+        }
+        let invalid = sample_test_route(ws, "POST", "/api/samples", r#"{"id":"nope","lang":"ko","title":"X"}"#)
+        assert invalid.status == 400
+        let refused = sample_test_route(ws, "POST", "/api/samples", request)
+        assert refused.status == 402
+        assert refused.body.contains("free version")
+        let picker = sample_test_route_headers(ws, "POST", "/api/samples/pick", headers, form)
+        assert picker.status == 402
+        assert picker.body.contains("무료 버전")
+        assert sample_test_header(picker, "Location").is_empty()
+        assert cutfac.core.list_items(ws)?.len() == 1 + initial.limit
+    }
+}
+
+test "GET /api/samples/pick renders accessible EN/KO picker with real previews, forms and guide" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        let .Some(ws) = sample_test_ws()? else { return }
+
+        let en = sample_test_route(ws, "GET", "/api/samples/pick?lang=en", "")
+        assert en.status == 200
+        assert en.content_type == "text/html; charset=utf-8"
+        assert sample_test_header(en, "Referrer-Policy") == "same-origin"
+        assert std.text.contains(en.body, "<html lang=\"en\">")
+        assert !std.text.contains(en.body, "<script")
+        assert !std.text.contains(en.body, "http://")
+        assert !std.text.contains(en.body, "https://")
+        assert std.text.contains(en.body, "src=\"/api/samples/preview?id=bold&amp;lang=en\"")
+        assert std.text.contains(en.body, "src=\"/api/samples/preview?id=calm&amp;lang=en\"")
+        assert std.text.contains(en.body, "src=\"/api/samples/preview?id=playful&amp;lang=en\"")
+        assert std.text.contains(en.body, "controls muted playsinline")
+        assert std.text.contains(en.body, "VOLT")
+        assert std.text.contains(en.body, "HALO")
+        assert std.text.contains(en.body, "Steady")
+        assert std.text.contains(en.body, "Bold")
+        assert std.text.contains(en.body, "Calm")
+        assert std.text.contains(en.body, "Playful")
+        assert std.text.contains(en.body, "method=\"post\" action=\"/api/samples/pick\"")
+        assert std.text.contains(en.body, "name=\"id\" value=\"playful\"")
+        assert std.text.contains(en.body, "name=\"title\" value=\"Sample: Steady\"")
+        assert std.text.contains(en.body, "href=\"/new?lang=en\"")
+        assert std.text.contains(en.body, "Play the sample")
+        assert std.text.contains(en.body, "Describe a change with a request")
+        assert std.text.contains(en.body, "Region fields")
+        assert std.text.contains(en.body, "Add request")
+        assert std.text.contains(en.body, "Start a run yourself")
+        assert sample_test_find(en.body, "Linked request (optional)") < sample_test_find(en.body, "confirmation box")
+        assert std.text.contains(en.body, "confirmation box")
+        assert std.text.contains(en.body, "Ask for a few versions")
+        assert std.text.contains(en.body, "Versions")
+        assert !std.text.contains(en.body, "Draw a box")
+        assert std.text.contains(en.body, "The first sample you try on this Mac is free; later samples count as new videos.")
+
+        let ko = sample_test_route(ws, "GET", "/api/samples/pick?lang=ko", "")
+        assert ko.status == 200
+        assert std.text.contains(ko.body, "<html lang=\"ko\">")
+        assert std.text.contains(ko.body, "src=\"/api/samples/preview?id=playful&amp;lang=ko\"")
+        assert std.text.contains(ko.body, "꾸준")
+        assert std.text.contains(ko.body, "강렬함")
+        assert std.text.contains(ko.body, "차분함")
+        assert std.text.contains(ko.body, "발랄함")
+        assert std.text.contains(ko.body, "name=\"title\" value=\"샘플: 꾸준\"")
+        assert std.text.contains(ko.body, "href=\"/new?lang=ko\"")
+        assert std.text.contains(ko.body, "샘플을 재생해 보세요")
+        assert std.text.contains(ko.body, "바꿀 내용을 요청으로 적어 보세요")
+        assert std.text.contains(ko.body, "프레임 영역")
+        assert std.text.contains(ko.body, "요청 추가")
+        assert std.text.contains(ko.body, "실행을 직접 시작하세요")
+        assert sample_test_find(ko.body, "연결할 요청(선택)") < sample_test_find(ko.body, "확인란")
+        assert std.text.contains(ko.body, "확인란")
+        assert std.text.contains(ko.body, "여러 버전으로 비교해 보세요")
+        assert std.text.contains(ko.body, "버전 수")
+        assert !std.text.contains(ko.body, "박스를 그려")
+        assert std.text.contains(ko.body, "이 Mac에서 처음 시도하는 샘플 하나는 무료이고, 그다음 샘플부터는 새 영상으로 셉니다.")
+        assert !std.text.contains(ko.body, "Play the sample")
+
+        let bad = sample_test_route(ws, "GET", "/api/samples/pick?lang=fr", "")
+        assert bad.status == 400
+        let missing = sample_test_route(ws, "GET", "/api/samples/pick", "")
+        assert missing.status == 400
+        let duplicate = sample_test_route(ws, "GET", "/api/samples/pick?lang=en&lang=ko", "")
+        assert duplicate.status == 400
+
+        let fragment = sample_picker(false)
+        assert std.text.contains(fragment, "class=\"cutfac-samples\"")
+        assert std.text.contains(fragment, "action=\"/api/samples/pick\"")
+        assert std.text.contains(fragment, "href=\"/new?lang=en\"")
+        assert !std.text.contains(fragment, "<html")
+        let ko_fragment = sample_picker(true)
+        assert std.text.contains(ko_fragment, "lang=\"ko\"")
+        assert std.text.contains(ko_fragment, "href=\"/new?lang=ko\"")
+    }
+}
+
+test "POST /api/samples/pick accepts the rendered form, redirects locally, and rejects tampered forms" {
+    provide { std.sys.Host, cutfac.desktop.DesktopWorker } {
+        let .Some(ws) = sample_test_ws()? else { return }
+        let items_dir = ws.config.paths.items
+
+        let page = sample_test_route(ws, "GET", "/api/samples/pick?lang=en", "")
+        let body = sample_test_pick_body(page.body, "playful")
+        assert body != ""
+
+        let reply = sample_test_route_headers(ws, "POST", "/api/samples/pick", sample_test_pick_headers(), body)
+        assert reply.status == 303
+        let items = cutfac.core.list_items(ws)?
+        assert items.len() == 1
+        let id = items[0].id.clone()
+        assert id == "sample-playful"
+        assert items[0].title == "Sample: Steady"
+        assert sample_test_header(reply, "Location") == "/item?lang=en&id=sample-playful"
+        assert ws.exists("$items_dir/$id/[9x16] playful.mp4")?
+        assert ws.exists("$items_dir/$id/src/fonts/Jua.ttf")?
+        assert ws.exists("$items_dir/$id/src/film.json")?
+        assert std.text.contains(ws.read_text("$items_dir/$id/src/copy.json")?, "Steady")
+
+        let ko_page = sample_test_route(ws, "GET", "/api/samples/pick?lang=ko", "")
+        let ko_body = sample_test_pick_body(ko_page.body, "bold")
+        assert ko_body != ""
+        let ko_reply = sample_test_route_headers(ws, "POST", "/api/samples/pick", sample_test_pick_headers(), ko_body)
+        assert ko_reply.status == 303
+        let items2 = cutfac.core.list_items(ws)?
+        assert items2.len() == 2
+        let ko_id = ""
+        let i: u64 = 0
+        while i < items2.len() {
+            if items2[i].title == "샘플: VOLT" {
+                ko_id = items2[i].id.clone()
+            }
+            i += 1
+        }
+        assert ko_id == "sample-bold"
+        assert sample_test_header(ko_reply, "Location") == "/item?lang=ko&id=sample-bold"
+        assert std.text.contains(ws.read_text("$items_dir/$ko_id/src/copy.json")?, "VOLT")
+
+        let before = cutfac.core.list_items(ws)?.len()
+        let pick_headers = sample_test_pick_headers()
+        let empty = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "")
+        assert empty.status == 400
+        let missing_title = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "id=playful&lang=en")
+        assert missing_title.status == 400
+        let extra = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "id=playful&lang=en&title=X&next=https%3A%2F%2Fevil.test")
+        assert extra.status == 400
+        assert sample_test_header(extra, "Location").is_empty()
+        let duplicate = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "id=playful&id=bold&lang=en&title=X")
+        assert duplicate.status == 400
+        let bad_lang = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "id=playful&lang=fr&title=X")
+        assert bad_lang.status == 400
+        let blank_title = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "id=playful&lang=en&title=%20%20")
+        assert blank_title.status == 400
+        let bad_percent = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "id=playful&lang=en&title=%ZZ")
+        assert bad_percent.status == 400
+        let trailing_amp = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "id=playful&lang=en&title=X&")
+        assert trailing_amp.status == 400
+        let unknown = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "id=nope&lang=en&title=X")
+        assert unknown.status == 400
+        let traversal = sample_test_route_headers(ws, "POST", "/api/samples/pick", pick_headers, "id=..%2Fbold&lang=en&title=X")
+        assert traversal.status == 400
+        assert sample_test_header(traversal, "Location").is_empty()
+
+        let good_body = sample_test_pick_body(page.body, "playful")
+        let no_origin = sample_test_route_headers(
+            ws, "POST", "/api/samples/pick",
+            [("Host", "127.0.0.1:4317"), ("Content-Type", "application/x-www-form-urlencoded")],
+            good_body,
+        )
+        assert no_origin.status == 403
+        let bad_origin = sample_test_route_headers(
+            ws, "POST", "/api/samples/pick",
+            [("Host", "127.0.0.1:4317"), ("Origin", "http://evil.test"), ("Content-Type", "application/x-www-form-urlencoded")],
+            good_body,
+        )
+        assert bad_origin.status == 403
+        assert sample_test_header(bad_origin, "Location").is_empty()
+        let cross_site = sample_test_route_headers(
+            ws, "POST", "/api/samples/pick",
+            [
+                ("Host", "127.0.0.1:4317"),
+                ("Origin", "http://127.0.0.1:4317"),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Sec-Fetch-Site", "cross-site"),
+            ],
+            good_body,
+        )
+        assert cross_site.status == 403
+        let foreign_host = sample_test_route_headers(
+            ws, "POST", "/api/samples/pick",
+            [("Host", "evil.test:4317"), ("Origin", "http://evil.test:4317"), ("Content-Type", "application/x-www-form-urlencoded")],
+            good_body,
+        )
+        assert foreign_host.status == 403
+        let wrong_ctype = sample_test_route_headers(
+            ws, "POST", "/api/samples/pick",
+            [("Host", "127.0.0.1:4317"), ("Origin", "http://127.0.0.1:4317"), ("Content-Type", "application/json")],
+            good_body,
+        )
+        assert wrong_ctype.status == 400
+        let duplicate_origin = sample_test_route_headers(
+            ws, "POST", "/api/samples/pick",
+            [
+                ("Host", "127.0.0.1:4317"),
+                ("Origin", "http://127.0.0.1:4317"),
+                ("Origin", "http://127.0.0.1:4317"),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+            ],
+            good_body,
+        )
+        assert duplicate_origin.status == 403
+        let bad_fetch = sample_test_route_headers(
+            ws, "POST", "/api/samples/pick",
+            [
+                ("Host", "127.0.0.1:4317"),
+                ("Origin", "http://127.0.0.1:4317"),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Sec-Fetch-Site", "same-site"),
+            ],
+            good_body,
+        )
+        assert bad_fetch.status == 403
+        let headerless = sample_test_route(ws, "POST", "/api/samples/pick", good_body)
+        assert headerless.status == 403
+        assert sample_test_header(headerless, "Location").is_empty()
+
+        assert cutfac.core.list_items(ws)?.len() == before
+    }
+}

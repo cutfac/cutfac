@@ -1,0 +1,244 @@
+namespace cutfac.server
+
+/// list_references and reference_stamp address only top-level files/folders.
+priv fn chatx_ref_path_ok(path: str) -> bool {
+    path.starts_with("references/") && !path.starts_with("references/.") &&
+        chatx_item_rel_ok(path) && path.split("/").len() == 2
+}
+
+priv fn chatx_ref_stamp_opt(
+    ws: cutfac.core.Workspace,
+    id: str,
+    path: str,
+) -> Option<cutfac.core.ReferenceStamp> needs { std.sys.Fs } {
+    if !chatx_ref_path_ok(path) { return .None }
+    cutfac.core.reference_stamp(ws, id, path) ?? .None
+}
+
+/// Share one observed stamp between the attachment and removal controls.
+priv fn chatx_reference_stamps(
+    ws: cutfac.core.Workspace,
+    id: str,
+    refs: Vec<cutfac.core.Reference>,
+) -> Vec<Option<cutfac.core.ReferenceStamp>> needs { std.sys.Fs } {
+    let stamps: Vec<Option<cutfac.core.ReferenceStamp>> = []
+    for entry in refs {
+        stamps.push(chatx_ref_stamp_opt(ws, id, entry.path))
+    }
+    stamps
+}
+
+priv fn chatx_request_attachments(
+    ws: cutfac.core.Workspace,
+    id: str,
+    p: Vec<(str, str)>,
+    ko: bool,
+) -> Result<Vec<str>, HttpReply> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let refs: Vec<cutfac.core.Reference> = []
+    let changed_en = "Attachments changed since you loaded the page. Reload and select them again."
+    let changed_kr = "첨부 파일이 변경되었습니다. 새로고침 후 다시 선택하세요."
+    for field in p {
+        let k = field.0
+        if !k.starts_with("att_") { continue }
+        let suffix = k[4..]
+        let .Some(idx) = chatx_parse_u64(suffix) else {
+            return .Err(web_error(ko, 400, "That attachment is not valid.", "올바르지 않은 첨부 파일입니다."))
+        }
+        if "${idx}" != suffix {
+            return .Err(web_error(ko, 400, "That attachment is not valid.", "올바르지 않은 첨부 파일입니다."))
+        }
+        if paths.is_empty() {
+            refs = try { cutfac.core.list_references(ws, id)? } catch {
+                _ => return .Err(web_error(ko, 409, changed_en, changed_kr))
+            }
+        }
+        if idx >= refs.len() || refs[idx].dir || refs[idx].path != field.1 {
+            return .Err(web_error(ko, 409, changed_en, changed_kr))
+        }
+        let path = web_get(p, "astamp_path_${idx}")
+        let size = web_get(p, "astamp_size_${idx}")
+        let mtime = web_get(p, "astamp_mtime_${idx}")
+        if path.is_empty() || size.is_empty() || mtime.is_empty() {
+            return .Err(web_error(ko, 400, "Reload and select a stamped reference from this item.", "새로고침 후 이 항목의 레퍼런스 목록에서 첨부 파일을 선택하세요."))
+        }
+        let .Some(st) = chatx_ref_stamp_opt(ws, id, refs[idx].path) else {
+            return .Err(web_error(ko, 409, changed_en, changed_kr))
+        }
+        if path != st.path || size != "${st.size}" || mtime != "${st.mtime_ns}" {
+            return .Err(web_error(ko, 409, changed_en, changed_kr))
+        }
+        paths.push(st.path.clone())
+    }
+    .Ok(paths)
+}
+
+priv fn chatx_push_attachments(
+    mut out: std.bytes.Bytes,
+    ko: bool,
+    refs: Vec<cutfac.core.Reference>,
+    stamps: Vec<Option<cutfac.core.ReferenceStamp>>,
+) {
+    let opened = false
+    let i: u64 = 0
+    while i < refs.len() {
+        if !refs[i].dir {
+            if stamps[i] is .Some(st) {
+                if !opened {
+                    out.push_str("<fieldset><legend>")
+                    out.push_str(web_h(web_t(ko, "Attachments", "첨부 파일")))
+                    out.push_str("</legend><div class=\"chatx-att-list\">")
+                    opened = true
+                }
+                let fid = "chatx-att-${i}"
+                let name = "att_${i}"
+                out.push_str("<label class=\"chatx-check\" for=\"$fid\"><input type=\"checkbox\" id=\"$fid\" name=\"$name\" value=\"")
+                out.push_str(web_h(refs[i].path))
+                out.push_str("\"><span>")
+                out.push_str(web_h(refs[i].name))
+                out.push_str(" <span class=\"chatx-mut chatx-small\">")
+                out.push_str(web_h(refs[i].path))
+                out.push_str("</span></span></label>")
+                out.push_str(web_hidden("astamp_path_${i}", st.path))
+                out.push_str(web_hidden("astamp_size_${i}", "${st.size}"))
+                out.push_str(web_hidden("astamp_mtime_${i}", "${st.mtime_ns}"))
+            }
+        }
+        i += 1
+    }
+    if !opened { return }
+    out.push_str("</div><p class=\"chatx-mut chatx-small\">")
+    out.push_str(web_h(web_t(ko, "Attach files from this video's references.", "이 영상의 레퍼런스에서 파일을 첨부합니다.")))
+    out.push_str("</p></fieldset>")
+}
+
+priv fn chatx_push_refs(
+    mut out: std.bytes.Bytes,
+    ws: cutfac.core.Workspace,
+    id: str,
+    ko: bool,
+    cur_media: str,
+    refs: Vec<cutfac.core.Reference>,
+    stamps: Vec<Option<cutfac.core.ReferenceStamp>>,
+) {
+    if refs.is_empty() {
+        out.push_str("<p class=\"empty chatx-empty\">")
+        out.push_str(web_h(web_t(ko, "No references yet.", "아직 레퍼런스가 없습니다.")))
+        out.push_str("</p>")
+        return
+    }
+    let .Ok(idir) = try cutfac.core.item_dir(ws, id) else { return }
+    out.push_str("<ul class=\"chatx-refs\">")
+    let i: u64 = 0
+    while i < refs.len() {
+        if chatx_ref_path_ok(refs[i].path) {
+            let r = refs[i].clone()
+            out.push_str("<li class=\"chatx-ref\"><div class=\"chatx-ref-main\">")
+            let url = ""
+            if !r.dir {
+                let rel = "$idir/${r.path}"
+                url = web_file(rel)
+            }
+            if !url.is_empty() {
+                out.push_str("<a class=\"chatx-ref-name\" href=\"")
+                out.push_str(web_h(url))
+                out.push_str("\">")
+                out.push_str(web_h(r.name))
+                out.push_str("</a>")
+            } else {
+                out.push_str("<span class=\"chatx-ref-name\">")
+                out.push_str(web_h(r.name))
+                out.push_str("</span>")
+            }
+            out.push_str("<span class=\"chatx-mut chatx-small\">")
+            out.push_str(web_h(r.path))
+            out.push_str(" · ")
+            if r.dir {
+                out.push_str(web_h(web_t(ko, "folder", "폴더")))
+            } else {
+                out.push_str(web_h("${r.size} B"))
+            }
+            out.push_str("</span></div>")
+            if stamps[i] is .Some(st) {
+                out.push_str(web_form("remove-ref", id, ko))
+                out.push_str(web_hidden("path", r.path))
+                out.push_str(web_hidden("media", cur_media))
+                out.push_str(web_hidden("stamp_path", st.path))
+                out.push_str(web_hidden("stamp_size", "${st.size}"))
+                out.push_str(web_hidden("stamp_mtime", "${st.mtime_ns}"))
+                out.push_str("<div class=\"chatx-rm\">")
+                chatx_checkbox(mut out, "chatx-rm-${i}", "remove", web_t(ko, "Confirm removal", "삭제 확인"))
+                out.push_str("<button class=\"danger\" type=\"submit\">")
+                out.push_str(web_h(web_t(ko, "Remove reference", "레퍼런스 삭제")))
+                out.push_str("</button></div></form>")
+            }
+            out.push_str("</li>")
+        }
+        i += 1
+    }
+    out.push_str("</ul>")
+}
+
+priv fn chatx_post_remove_ref(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+) -> HttpReply needs { std.sys.Fs } {
+    let path = web_get(p, "path")
+    if !chatx_ref_path_ok(path) {
+        return web_error(ko, 400, "That reference file is not valid.", "올바르지 않은 레퍼런스 파일입니다.")
+    }
+    let confirm = web_get(p, "confirm")
+    if confirm.is_empty() {
+        return web_error(ko, 403, "Tick the confirmation box to remove this reference.", "레퍼런스를 삭제하려면 확인란을 선택하세요.")
+    }
+    if confirm != "remove" {
+        return web_error(ko, 400, "Confirm removal with confirm=remove.", "삭제를 확인하려면 confirm=remove 값을 보내세요.")
+    }
+    let reload_en = "Reload the page before removing this reference."
+    let reload_kr = "레퍼런스를 삭제하기 전에 페이지를 새로고침하세요."
+    let posted_path = web_get(p, "stamp_path")
+    let posted_size = web_get(p, "stamp_size")
+    let posted_mtime = web_get(p, "stamp_mtime")
+    if posted_path != path || posted_size.is_empty() || posted_mtime.is_empty() {
+        return web_error(ko, 400, reload_en, reload_kr)
+    }
+    let refs = try { cutfac.core.list_references(ws, id)? } catch {
+        err => return chatx_workspace_error(ko, err, "The reference list could not be checked. Reload and try again.", "레퍼런스 목록을 확인하지 못했습니다. 새로고침 후 다시 시도하세요.")
+    }
+    let listed = for entry in refs {
+        if entry.path == path { break true }
+    } else { false }
+    if !listed {
+        return web_error(ko, 404, "That reference file is no longer in this item.", "이 항목에 해당 레퍼런스 파일이 없습니다.")
+    }
+    let stamp_opt: Option<cutfac.core.ReferenceStamp> = try {
+        cutfac.core.reference_stamp(ws, id, path)?
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => return web_error(ko, 400, "That reference file is not valid.", "올바르지 않은 레퍼런스 파일입니다."),
+        cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(ko, 400, "That reference file is not valid.", "올바르지 않은 레퍼런스 파일입니다."),
+        cutfac.core.WorkspaceError.NotFound { .. } => .None,
+        cutfac.core.WorkspaceError.Io { .. } => return web_error(ko, 409, "The reference could not be removed. Reload and try again.", "레퍼런스를 삭제하지 못했습니다. 새로고침 후 다시 시도하세요."),
+    }
+    let .Some(st) = stamp_opt else {
+        return web_error(ko, 404, "That reference file is no longer in this item.", "이 항목에 해당 레퍼런스 파일이 없습니다.")
+    }
+    if st.path != path || posted_size != "${st.size}" || posted_mtime != "${st.mtime_ns}" {
+        return web_error(ko, 409, "This reference was replaced since you loaded it. Reload before removing it.", "페이지를 불러온 뒤 레퍼런스가 바뀌었습니다. 새로고침 후 삭제하세요.")
+    }
+    let _ = try {
+        cutfac.core.remove_reference_checked(ws, id, path, st)?
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { message } => {
+            if message.contains("replaced") || message.contains("stamp") {
+                return web_error(ko, 409, "This reference was replaced since you loaded it. Reload before removing it.", "페이지를 불러온 뒤 레퍼런스가 바뀌었습니다. 새로고침 후 삭제하세요.")
+            }
+            return web_error(ko, 409, "The reference could not be removed. Reload and try again.", "레퍼런스를 삭제하지 못했습니다. 새로고침 후 다시 시도하세요.")
+        }
+        cutfac.core.WorkspaceError.NotFound { .. } => return web_error(ko, 404, "That reference file is no longer in this item.", "이 항목에 해당 레퍼런스 파일이 없습니다."),
+        cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(ko, 400, "That reference file is not valid.", "올바르지 않은 레퍼런스 파일입니다."),
+        cutfac.core.WorkspaceError.Io { .. } => return web_error(ko, 409, "The reference could not be removed. Reload and try again.", "레퍼런스를 삭제하지 못했습니다. 새로고침 후 다시 시도하세요."),
+    }
+    chatx_redirect(ws, id, ko, p)
+}

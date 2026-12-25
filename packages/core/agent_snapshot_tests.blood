@@ -1,0 +1,624 @@
+namespace cutfac.core
+
+priv fn agent_snap_test_job(
+    item_id: str,
+    feedback_id: str,
+    run_id: str,
+    read_only: bool,
+) -> RunJob {
+    RunJob {
+        run: AgentRun {
+            id: run_id.clone(),
+            item: item_id.clone(),
+            feedback: feedback_id.clone(),
+            agent: "claude",
+            status: "running",
+            session: "",
+            reply: "",
+            error: "",
+            started_at: 0,
+            ended_at: 0,
+            pending_id: "",
+            pending_kind: "",
+            pending_text: "",
+        },
+        input: RunRequest {
+            item: item_id.clone(),
+            prompt: "edit",
+            agent: .Claude,
+            feedback: feedback_id.clone(),
+            read_only,
+        },
+    }
+}
+
+priv fn agent_snap_test_request(item_id: str, feedback_id: str, read_only: bool) -> RunRequest {
+    RunRequest {
+        item: item_id.clone(),
+        prompt: "edit",
+        agent: .Claude,
+        feedback: feedback_id.clone(),
+        read_only,
+    }
+}
+
+test "capture_run_edit saves before baseline and history without rewriting active media or drafts" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Snapshot Item", "", "", "")?
+            let fb = add_feedback(ws, id, "Tighten the hook", "clip.mp4", 0.0, 2.0, 1)?
+            ws.write_text("items/$id/clip.mp4", "before-media-bytes")?
+            ws.write_text("items/$id/other.mp4", "other-media-bytes")?
+            ws.write_text("items/$id/draft.txt", "user draft stays")?
+            let _saved_draft = save_chat_draft(ws, id, "unsent prompt")?
+
+            let run = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed = claim_run(ws)?
+            let .Some(job) = claimed else {
+                assert false
+                return
+            }
+
+            capture_run_edit(ws, job, "before")?
+            let h1 = load_history(ws, id)
+            assert h1.versions.len() == 1
+            let v1 = h1.versions[0].clone()
+            assert v1.media == "clip.mp4"
+            assert v1.feedback_id == fb.id
+            assert v1.label.starts_with("Before agent edit (")
+            assert v1.label.contains(run.id)
+            assert ws.read_text(v1.snapshot_path)? == "before-media-bytes"
+            assert ws.read_text("items/$id/clip.mp4")? == "before-media-bytes"
+            assert ws.read_text("items/$id/other.mp4")? == "other-media-bytes"
+            assert ws.read_text("items/$id/draft.txt")? == "user draft stays"
+            assert load_chat_draft(ws, id)? == "unsent prompt"
+
+            let baseline = "items/$id/edits/${fb.id}/before.mp4"
+            assert ws.exists(baseline)?
+            assert ws.read_text(baseline)? == "before-media-bytes"
+            let item_after_before = ws.read_text("items/$id/item.yaml")?
+            assert item_after_before.contains("edits/${fb.id}/before.mp4")
+            let loaded = get_item(ws, id)?
+            assert loaded.title == "Snapshot Item"
+            assert loaded.feedback.len() == 1
+            assert loaded.feedback[0].body == "Tighten the hook"
+            assert loaded.feedback[0].status == "open"
+            assert loaded.feedback[0].raw_json.contains("edits/${fb.id}/before.mp4")
+
+            capture_run_edit(ws, job, "before")?
+            assert load_history(ws, id).versions.len() == 1
+            assert ws.read_text(baseline)? == "before-media-bytes"
+            assert ws.read_text("items/$id/item.yaml")? == item_after_before
+
+            ws.write_text("items/$id/clip.mp4", "after-media-bytes")?
+            begin_run_drain(ws, id, run.id)?
+            capture_run_edit(ws, job, "after")?
+            let h2 = load_history(ws, id)
+            assert h2.versions.len() == 2
+            let v2 = h2.versions[1].clone()
+            assert v2.media == "clip.mp4"
+            assert v2.feedback_id == fb.id
+            assert v2.label.starts_with("After agent edit (")
+            assert v2.label.contains(run.id)
+            assert ws.read_text(v2.snapshot_path)? == "after-media-bytes"
+            assert ws.read_text(v1.snapshot_path)? == "before-media-bytes"
+            assert ws.read_text("items/$id/clip.mp4")? == "after-media-bytes"
+            assert ws.read_text("items/$id/other.mp4")? == "other-media-bytes"
+            assert ws.read_text("items/$id/draft.txt")? == "user draft stays"
+            assert load_chat_draft(ws, id)? == "unsent prompt"
+            assert ws.read_text(baseline)? == "before-media-bytes"
+            let pending = get_item(ws, id)?.feedback[0].clone()
+            assert pending.awaits_decision()
+            assert pending.status == "open"
+            assert ws.read_text("items/$id/edits/${fb.id}/after.mp4")? == "after-media-bytes"
+
+            capture_run_edit(ws, job, "after")?
+            assert load_history(ws, id).versions.len() == 2
+        }
+    }
+}
+
+test "capture_run_edit avoids a redundant after entry when media is unchanged" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Unchanged Item", "", "", "")?
+            let fb = add_feedback(ws, id, "Keep as is", "clip.mp4", 0.0, 2.0, 1)?
+            ws.write_text("items/$id/clip.mp4", "same-bytes")?
+
+            let run = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed = claim_run(ws)?
+            let .Some(job) = claimed else {
+                assert false
+                return
+            }
+
+            capture_run_edit(ws, job, "before")?
+            capture_run_edit(ws, job, "after")?
+            let h = load_history(ws, id)
+            assert h.versions.len() == 1
+            assert h.versions[0].feedback_id == fb.id
+            assert h.versions[0].label.contains(run.id)
+            assert h.versions[0].label.starts_with("Before agent edit (")
+            assert ws.read_text("items/$id/clip.mp4")? == "same-bytes"
+        }
+    }
+}
+
+test "capture_run_edit preserves redo history when before matches the current head" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Redo History", "", "", "")?
+            let fb = add_feedback(ws, id, "Adjust clip", "clip.mp4", 0.0, 2.0, 1)?
+            ws.write_text("items/$id/clip.mp4", "version-one")?
+
+            let run1 = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed1 = claim_run(ws)?
+            let .Some(job1) = claimed1 else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job1, "before")?
+            ws.write_text("items/$id/clip.mp4", "version-two")?
+            capture_run_edit(ws, job1, "after")?
+            record_run_event(ws, id, run1.id, "done", "", "")?
+
+            let undone = undo_media(ws, id)?
+            assert undone is .Some(back) && back.id == "v1"
+            assert ws.read_text("items/$id/clip.mp4")? == "version-one"
+            assert load_history(ws, id).versions.len() == 2
+
+            let _run2 = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed2 = claim_run(ws)?
+            let .Some(job2) = claimed2 else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job2, "before")?
+            assert load_history(ws, id).versions.len() == 2
+            let redone = redo_media(ws, id)?
+            assert redone is .Some(forward) && forward.id == "v2"
+            assert ws.read_text("items/$id/clip.mp4")? == "version-two"
+            assert ws.read_text("items/$id/edits/${fb.id}/before.mp4")? == "version-one"
+        }
+    }
+}
+
+test "capture_run_edit keeps before and after snapshots per run when a before head is unchanged" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Two Runs", "", "", "")?
+            let fb = add_feedback(ws, id, "Try twice", "clip.mp4", 0.0, 2.0, 1)?
+            ws.write_text("items/$id/clip.mp4", "run-one-before")?
+
+            let run1 = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed1 = claim_run(ws)?
+            let .Some(job1) = claimed1 else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job1, "before")?
+            ws.write_text("items/$id/clip.mp4", "run-one-after")?
+            capture_run_edit(ws, job1, "after")?
+            record_run_event(ws, id, run1.id, "done", "", "")?
+
+            // Run two starts from the first run's result, so its before head is already saved.
+            let run2 = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed2 = claim_run(ws)?
+            let .Some(job2) = claimed2 else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job2, "before")?
+            assert load_history(ws, id).versions.len() == 2
+            ws.write_text("items/$id/clip.mp4", "run-two-after")?
+            capture_run_edit(ws, job2, "after")?
+            capture_run_edit(ws, job2, "after")?
+
+            let h = load_history(ws, id)
+            assert h.versions.len() == 3
+            assert h.versions[0].label.starts_with("Before agent edit (")
+            assert h.versions[0].label.contains(run1.id)
+            assert ws.read_text(h.versions[0].snapshot_path)? == "run-one-before"
+            assert h.versions[1].label.starts_with("After agent edit (")
+            assert h.versions[1].label.contains(run1.id)
+            assert ws.read_text(h.versions[1].snapshot_path)? == "run-one-after"
+            assert h.versions[2].label.starts_with("After agent edit (")
+            assert h.versions[2].label.contains(run2.id)
+            assert ws.read_text(h.versions[2].snapshot_path)? == "run-two-after"
+            assert h.versions[0].feedback_id == fb.id
+            assert h.versions[1].feedback_id == fb.id
+            assert h.versions[2].feedback_id == fb.id
+            assert ws.read_text("items/$id/edits/${fb.id}/before.mp4")? == "run-one-before"
+        }
+    }
+}
+
+test "capture_run_edit snapshots real items whose id starts with import-" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "import-1a2b3c4d", "", "", "")?
+            assert id == "import-1a2b3c4d"
+            let fb = add_feedback(ws, id, "Tighten the import clip", "clip.mp4", 0.0, 1.0, 1)?
+            ws.write_text("items/$id/clip.mp4", "import-before")?
+
+            let _run = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed = claim_run(ws)?
+            let .Some(job) = claimed else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job, "before")?
+            assert load_history(ws, id).versions.len() == 1
+            assert ws.read_text("items/$id/edits/${fb.id}/before.mp4")? == "import-before"
+            ws.write_text("items/$id/clip.mp4", "import-after")?
+            capture_run_edit(ws, job, "after")?
+            let h = load_history(ws, id)
+            assert h.versions.len() == 2
+            assert ws.read_text(h.versions[0].snapshot_path)? == "import-before"
+            assert ws.read_text(h.versions[1].snapshot_path)? == "import-after"
+            assert h.versions[0].feedback_id == fb.id
+            assert h.versions[1].feedback_id == fb.id
+        }
+    }
+}
+
+test "capture_run_edit skips read-only runs, missing feedback, and invalid media" {
+    // Read-only runs are skipped even with a valid claimed run.
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Read Only", "", "", "")?
+            let fb = add_feedback(ws, id, "Just look", "clip.mp4", 0.0, 2.0, 1)?
+            ws.write_text("items/$id/clip.mp4", "readonly-media")?
+            let item_before = ws.read_text("items/$id/item.yaml")?
+            let _run = queue_run(ws, agent_snap_test_request(id, fb.id, true))?
+            let claimed = claim_run(ws)?
+            let .Some(job) = claimed else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job, "before")?
+            capture_run_edit(ws, job, "after")?
+            assert load_history(ws, id).versions.is_empty()
+            assert !(ws.exists("items/$id/edits/${fb.id}/before.mp4")?)
+            assert ws.read_text("items/$id/item.yaml")? == item_before
+        }
+    }
+
+    // Missing feedback, empty media, missing media, and nested path-like media are skipped.
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Invalid Media", "", "", "")?
+            ws.write_text("items/$id/clip.mp4", "present-media")?
+            ws.write_text("items/$id/sub/clip.mp4", "nested-media")?
+            let missing_fb_job = agent_snap_test_job(id, "fb-missing", "run-missing-fb", false)
+            capture_run_edit(ws, missing_fb_job, "before")?
+            assert load_history(ws, id).versions.is_empty()
+
+            let fb_empty = add_feedback(ws, id, "Plan only", "", 0.0, 1.0, 1)?
+            let run_empty = queue_run(ws, agent_snap_test_request(id, fb_empty.id, false))?
+            let claimed_empty = claim_run(ws)?
+            let .Some(job_empty) = claimed_empty else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job_empty, "before")?
+            capture_run_edit(ws, job_empty, "after")?
+            assert load_history(ws, id).versions.is_empty()
+            record_run_event(ws, id, run_empty.id, "done", "", "")?
+
+            let fb_missing_media = add_feedback(ws, id, "Absent file", "missing.mp4", 0.0, 1.0, 1)?
+            let run_missing = queue_run(ws, agent_snap_test_request(id, fb_missing_media.id, false))?
+            let claimed_missing = claim_run(ws)?
+            let .Some(job_missing) = claimed_missing else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job_missing, "before")?
+            capture_run_edit(ws, job_missing, "after")?
+            assert load_history(ws, id).versions.is_empty()
+            record_run_event(ws, id, run_missing.id, "done", "", "")?
+
+            let fb_nested = add_feedback(ws, id, "Nested path", "sub/clip.mp4", 0.0, 1.0, 1)?
+            let _run_nested = queue_run(ws, agent_snap_test_request(id, fb_nested.id, false))?
+            let claimed_nested = claim_run(ws)?
+            let .Some(job_nested) = claimed_nested else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job_nested, "before")?
+            capture_run_edit(ws, job_nested, "after")?
+            assert load_history(ws, id).versions.is_empty()
+            assert ws.read_text("items/$id/sub/clip.mp4")? == "nested-media"
+        }
+    }
+}
+
+test "capture_run_edit skips unsafe media in hand-edited item YAML" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Unsafe YAML", "", "", "")?
+            ws.write_text("items/$id/media.mp4", "inside-media")?
+            ws.write_text("items/outside.mp4", "sibling-media")?
+            ws.write_text(
+                "items/$id/item.yaml",
+                "title: \"Unsafe YAML\"\nstatus: drafting\nfeedback:\n  - id: fb-unsafe\n    at: \"1\"\n    body: \"Escape attempt\"\n    author: you\n    status: open\n    media: \"../outside.mp4\"\n",
+            )?
+            let item_before = ws.read_text("items/$id/item.yaml")?
+            let _run = queue_run(ws, agent_snap_test_request(id, "fb-unsafe", false))?
+            let claimed = claim_run(ws)?
+            let .Some(job) = claimed else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job, "before")?
+            capture_run_edit(ws, job, "after")?
+            assert load_history(ws, id).versions.is_empty()
+            assert !(ws.exists("items/$id/edits/fb-unsafe/before.mp4")?)
+            assert ws.read_text("items/$id/media.mp4")? == "inside-media"
+            assert ws.read_text("items/outside.mp4")? == "sibling-media"
+            assert ws.read_text("items/$id/item.yaml")? == item_before
+        }
+    }
+}
+
+test "capture_run_edit rejects stale run writes after cancel" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Stale Run", "", "", "")?
+            let fb = add_feedback(ws, id, "Edit clip", "clip.mp4", 0.0, 2.0, 1)?
+            ws.write_text("items/$id/clip.mp4", "before-cancel")?
+
+            let run = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed = claim_run(ws)?
+            let .Some(job) = claimed else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job, "before")?
+            let item_before = ws.read_text("items/$id/item.yaml")?
+            ws.write_text("items/$id/clip.mp4", "changed-before-cancel")?
+            cancel_run(ws, id, run.id)?
+
+            let rejected = try {
+                capture_run_edit(ws, job, "after")?
+                false
+            } catch {
+                WorkspaceError.NotFound { .. } |
+                WorkspaceError.PathEscape { .. } |
+                WorkspaceError.InvalidConfig { .. } |
+                WorkspaceError.Io { .. } => true
+            }
+            assert rejected
+            let h = load_history(ws, id)
+            assert h.versions.len() == 1
+            assert ws.read_text(h.versions[0].snapshot_path)? == "before-cancel"
+            assert ws.read_text("items/$id/clip.mp4")? == "changed-before-cancel"
+            assert ws.read_text("items/$id/item.yaml")? == item_before
+        }
+    }
+}
+
+test "capture_run_edit records after even when the feedback was just resolved" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Resolved Feedback", "", "", "")?
+            let fb = add_feedback(ws, id, "Edit clip", "clip.mp4", 0.0, 2.0, 1)?
+            ws.write_text("items/$id/clip.mp4", "before-resolve")?
+
+            let run = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed = claim_run(ws)?
+            let .Some(job) = claimed else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job, "before")?
+            assert resolve_feedback(ws, id, fb.id, "done elsewhere")?
+            let resolved = get_item(ws, id)?.feedback[0].clone()
+            ws.write_text("items/$id/clip.mp4", "after-resolve")?
+
+            capture_run_edit(ws, job, "after")?
+            let h = load_history(ws, id)
+            assert h.versions.len() == 2
+            assert h.versions[0].label.starts_with("Before agent edit (")
+            assert ws.read_text(h.versions[0].snapshot_path)? == "before-resolve"
+            assert h.versions[1].label.starts_with("After agent edit (")
+            assert h.versions[1].label.contains(run.id)
+            assert ws.read_text(h.versions[1].snapshot_path)? == "after-resolve"
+            assert ws.read_text("items/$id/clip.mp4")? == "after-resolve"
+            let pending = get_item(ws, id)?.feedback[0].clone()
+            assert pending.awaits_decision()
+            assert pending.status == resolved.status
+            assert pending.resolution == "done elsewhere"
+            assert pending.resolved_at == resolved.resolved_at
+        }
+    }
+}
+
+test "capture_run_edit baseline lets a later variant restore the original media" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Variant Baseline", "", "", "")?
+            let fb = add_feedback(ws, id, "Try takes", "clip.mp4", 0.0, 2.0, 2)?
+            ws.write_text("items/$id/clip.mp4", "original-before-agent")?
+
+            let _run = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let claimed = claim_run(ws)?
+            let .Some(job) = claimed else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job, "before")?
+            ws.write_text("items/$id/clip.mp4", "agent-edited-bytes")?
+            capture_run_edit(ws, job, "after")?
+
+            let variant = save_variant(ws, id, fb.id, "Take One", "clip.mp4", "")?
+            assert ws.read_text(variant.file)? == "agent-edited-bytes"
+            assert ws.read_text("items/$id/edits/${fb.id}/before.mp4")? == "original-before-agent"
+
+            let decided = decide_feedback(ws, id, fb.id, "restored")?
+            assert decided
+            assert ws.read_text("items/$id/clip.mp4")? == "original-before-agent"
+        }
+    }
+}
+
+test "capture_run_edit merges context.before without clobbering pending variants or user edits" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Context Fixture", "", "", "")?
+            ws.write_text("items/$id/video.mp4", "video-before")?
+            ws.write_text("items/$id/edits/fb-ctx/before.mp4", "pinned-baseline")?
+            ws.write_text("items/$id/edits/fb-ctx/after.mp4", "after-placeholder")?
+            ws.write_text("items/$id/edits/fb-ctx/variants/take-b.mp4", "after-placeholder")?
+            let raw = "title: \"Context Fixture\"\nstatus: drafting\ncustomTop:\n  keep: yes\nfeedback:\n  - id: fb-ctx\n    at: \"1\"\n    body: \"Try options\"\n    author: you\n    status: open\n    media: video.mp4\n    context:\n      after: edits/fb-ctx/after.mp4\n      afterRevision: rev-old\n    variants:\n      wanted: 2\n      media: video.mp4\n      saved:\n        - id: take-b\n          label: Take B\n          file: edits/fb-ctx/variants/take-b.mp4\n          revision: rev-old\n          at: \"2\"\n"
+            ws.write_text("items/$id/item.yaml", raw)?
+
+            let _run = queue_run(ws, agent_snap_test_request(id, "fb-ctx", false))?
+            let claimed = claim_run(ws)?
+            let .Some(job) = claimed else {
+                assert false
+                return
+            }
+            capture_run_edit(ws, job, "before")?
+            // Existing baseline is immutable.
+            assert ws.read_text("items/$id/edits/fb-ctx/before.mp4")? == "pinned-baseline"
+            let updated = ws.read_text("items/$id/item.yaml")?
+            assert updated.contains("edits/fb-ctx/before.mp4")
+            assert updated.contains("edits/fb-ctx/after.mp4")
+            assert updated.contains("afterRevision: rev-old")
+            assert updated.contains("Take B")
+            assert updated.contains("customTop")
+            assert updated.contains("keep: yes")
+            let loaded = get_item(ws, id)?
+            assert loaded.feedback.len() == 1
+            assert loaded.feedback[0].raw_json.contains("edits/fb-ctx/before.mp4")
+            assert loaded.feedback[0].variants_saved.len() == 1
+            assert loaded.feedback[0].variants_saved[0].label == "Take B"
+            assert load_history(ws, id).versions.len() == 1
+        }
+    }
+}
+
+test "capture_run_edit keeps the pinned film selection while recording verified exported revisions" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            init_workspace("/studio", "Demo", "claude")?
+            let ws = open_workspace("/studio")?
+            let (id, _) = create_item(ws, "Pinned film", "", "", "")?
+            let master = "items/$id/render.mp4"
+            let first = save_composition(ws, id, Composition { scenes: [Scene { id: "a", frames: 30 }] }, .None)?
+            ws.write_text(master, "first export")?
+            film_mark_published(ws, id, first, "render.mp4")?
+            let fb = request_edit(ws, id, EditRequest { body: "Trim", timecode: 0.1, end: 0.5 })?
+            let _ = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+            let .Some(job) = claim_run(ws)? else { assert false; return }
+            capture_run_edit(ws, job, "before")?
+            let second = save_composition(ws, id, Composition { scenes: [Scene { id: "a", frames: 23 }] }, .Some(first.clone()))?
+            ws.write_text(master, "second export")?
+            // Bytes alone must not be associated with the current draft.
+            capture_run_edit(ws, job, "after")?
+            assert load_history_checked(ws, id)?.versions.len() == 1
+            film_mark_published(ws, id, second, "render.mp4")?
+            capture_run_edit(ws, job, "after")?
+            let versions = load_history_checked(ws, id)?.versions
+            assert versions.len() == 2
+            assert versions[0].revision == first && versions[1].revision == second
+            let saved = get_item(ws, id)?.feedback[0].clone()
+            let ctx = std.json.Cursor.new(saved.raw_json).field("context")?
+            assert ctx.field("revision")?.as_str()? == first
+            assert ctx.field("beforeRevision")?.as_str()? == first
+            assert ctx.field("afterRevision")?.as_str()? == second
+            assert ctx.opt_field("anchor")?.is_some()
+            let after = ctx.field("after")?.as_str()?
+            assert ws.read_text("items/$id/$after")? == "second export"
+            assert ws.read_text(master)? == "second export"
+        }
+    }
+}
+
+test "capture_run_edit commits snapshots with real workspace locks in a TempDir" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        assert init_workspace(root, "Snapshot FS", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Real Lock Item", "", "", "")?
+        let fb = add_feedback(ws, id, "Trim clip", "clip.mp4", 0.0, 1.0, 1)?
+        ws.write_text("items/$id/clip.mp4", "real-before-bytes")?
+
+        let run = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+        let claimed = claim_run(ws)?
+        let .Some(job) = claimed else {
+            assert false
+            return
+        }
+        capture_run_edit(ws, job, "before")?
+        capture_run_edit(ws, job, "before")?
+        capture_run_edit(ws, job, "after")?
+        let h1 = load_history(ws, id)
+        assert h1.versions.len() == 1
+        assert ws.read_text(h1.versions[0].snapshot_path)? == "real-before-bytes"
+        assert ws.read_text("items/$id/edits/${fb.id}/before.mp4")? == "real-before-bytes"
+        let item_after_before = ws.read_text("items/$id/item.yaml")?
+        assert item_after_before.contains("edits/${fb.id}/before.mp4")
+
+        ws.write_text("items/$id/clip.mp4", "real-after-bytes")?
+        capture_run_edit(ws, job, "after")?
+        let h2 = load_history(ws, id)
+        assert h2.versions.len() == 2
+        assert ws.read_text(h2.versions[0].snapshot_path)? == "real-before-bytes"
+        assert ws.read_text(h2.versions[1].snapshot_path)? == "real-after-bytes"
+        assert h2.versions[0].feedback_id == fb.id
+        assert h2.versions[1].feedback_id == fb.id
+        assert ws.read_text("items/$id/clip.mp4")? == "real-after-bytes"
+
+        record_run_event(ws, id, run.id, "done", "", "")?
+        let run2 = queue_run(ws, agent_snap_test_request(id, fb.id, false))?
+        let claimed2 = claim_run(ws)?
+        let .Some(job2) = claimed2 else {
+            assert false
+            return
+        }
+        capture_run_edit(ws, job2, "before")?
+        assert load_history(ws, id).versions.len() == 2
+        ws.write_text("items/$id/clip.mp4", "real-stale-bytes")?
+        cancel_run(ws, id, run2.id)?
+        let rejected = try {
+            capture_run_edit(ws, job2, "after")?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => true
+        }
+        assert rejected
+        assert load_history(ws, id).versions.len() == 2
+        assert ws.read_text("items/$id/clip.mp4")? == "real-stale-bytes"
+    }
+}

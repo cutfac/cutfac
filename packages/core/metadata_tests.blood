@@ -1,0 +1,509 @@
+namespace cutfac.core
+
+priv fn md_fixture_raw() -> str {
+    "title: Original Nested Fixture\nstatus: drafting\nformat: shorts\nsources:\n  - path: references/KEEP_SOURCE_PATH.md\n  - url: https://example.invalid/KEEP_SOURCE_URL\ninputs:\n  topic: KEEP_INPUT_TOPIC\nsessions:\n  claude: KEEP_SESSION_CLAUDE\nhook: Original fixture hook\nnotes: \"Original fixture notes\"\nfeedback:\n  - id: fb-fixture-1\n    at: \"2026-12-25T00:00:00Z\"\n    body: \"Please tighten the opening\"\n    author: you\n    status: resolved\n    media: source.mp4\n    timecode: 1.5\n    end: 4.25\n    region:\n      x: 0.1\n      y: 0.2\n      w: 0.3\n      h: 0.4\n      at: 2.5\n    requestKey: KEEP_REQUEST_KEY_001\n    attachments:\n      - references/KEEP_ATTACHMENT.png\n    context:\n      revision: rev-7\n      preparing: false\n      warnings:\n        - KEEP_CONTEXT_WARNING\n      unknownContextKey: KEEP_CONTEXT_UNKNOWN\n    unknownFeedback:\n      marker: KEEP_FEEDBACK_UNKNOWN\n    followUps:\n      - id: fb-fixture-1-follow-1\n        at: \"2026-12-25T00:05:00Z\"\n        body: \"Make it warmer\"\n        requestKey: KEEP_REQUEST_KEY_FOLLOW_001\n        region:\n          x: 0.2\n          y: 0.25\n          w: 0.25\n          h: 0.35\n          at: 3.0\n        context:\n          revision: rev-7\n          after: edits/fb-fixture-1/after.mp4\n          warnings: []\n        unknownFollowUp: KEEP_FOLLOWUP_UNKNOWN\nunknownTop:\n  marker: KEEP_TOP_ALPHA\n  count: 123456789012345678901234567890\n  quoted: \"123\"\n  nothing: null\n  items:\n    - value: keep-me-top-value\ncreated: \"2026-12-24T00:00:00Z\"\nupdated: \"2026-12-24T00:00:00Z\"\n"
+}
+
+priv fn md_bad(raw: str) -> bool {
+    try {
+        let _ = parse_item_yaml(raw)?
+        false
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+    }
+}
+
+test "yaml_to_json preserves typed, quoted, null and large integer scalars" {
+    let raw = "a: 1\nb: true\nc: null\nd: \"true\"\ne: 123456789012345678901234567890\nf: 1.5\ng:\n  - x: 01\n    y: 'hi'\nh: +1.5\ni: .5\nj: 0x10\nk: !!str 12\n"
+    let got = yaml_to_json(raw)?
+    assert got.contains("\"a\":1")
+    assert got.contains("\"b\":true")
+    assert got.contains("\"c\":null")
+    assert got.contains("\"d\":\"true\"")
+    assert got.contains("\"e\":123456789012345678901234567890")
+    assert got.contains("\"g\":[{\"x\":1,\"y\":\"hi\"}]")
+    assert got.contains("\"h\":1.5")
+    assert got.contains("\"i\":0.5")
+    assert got.contains("\"j\":16")
+    assert got.contains("\"k\":\"12\"")
+    assert (try { let _ = yaml_to_json("title: [broken")?; false } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+    })
+}
+
+test "parse_item_yaml reads nested metadata, rejects malformed shapes, and keeps raw text" {
+    let raw = md_fixture_raw()
+    let doc = parse_item_yaml(raw)?
+    assert doc.title == "Original Nested Fixture"
+    assert doc.feedback.len() == 1
+    assert doc.feedback[0].r#region is .Some(reg) && reg.x == 0.1 && reg.at == 2.5
+    assert doc.feedback[0].request_key == "KEEP_REQUEST_KEY_001"
+    assert doc.feedback[0].raw_json.contains("KEEP_FEEDBACK_UNKNOWN")
+    assert doc.feedback[0].raw_json.contains("KEEP_FOLLOWUP_UNKNOWN")
+    assert !doc.feedback[0].awaits_decision()
+    assert doc.raw_yaml == raw
+
+    let bads: Vec<str> = [
+        "status: drafting\n",
+        "title: [broken\n",
+        "title: 123\n",
+        "title: x\nstatus: weird\n",
+        "title: x\nfeedback: nope\n",
+        "title: x\nfeedback:\n  - id: a\n    at: t\n    body: b\n    timecode: 2\n    end: 2\n",
+        "title: x\nfeedback:\n  - id: a\n    at: t\n    body: b\n    region:\n      x: -0.1\n      y: 0\n      w: 0.5\n      h: 0.5\n      at: 0\n",
+        "title: x\nfeedback:\n  - id: a\n    at: t\n    body: b\n    status: pending\n",
+        "title: x\nfeedback:\n  - id: a\n    at: t\n    body: b\n    decision: maybe\n",
+        "title: x\nfeedback:\n  - id: a\n    at: t\n    body: b\n    requestKey: \"\"\n",
+        "title: x\nfeedback:\n  - id: a\n    at: t\n    body: b\n    model: bad name\n",
+        "title: x\nfeedback:\n  - id: a\n    at: t\n    body: b\n    effort: HIGH\n",
+        "title: x\nsources:\n  - url: not-a-url\n",
+        "title: x\nsessions:\n  unknown: s\n",
+        "title: x\ninputs:\n  topic: 3\n",
+    ]
+    let i: u64 = 0
+    while i < bads.len() {
+        assert md_bad(bads[i].clone())
+        i += 1
+    }
+}
+
+test "parse migrates caption and retired status and reads legacy variants and workspace files" {
+    let raw = "title: Legacy\nstatus: published\ncaption: Three tips in 30 seconds\nfeedback:\n  - id: fb-1\n    at: t\n    body: older\n    variantsWanted: 2\n    variantsSaved:\n      - id: v1\n        label: A\n        file: items/x/video.mp4\n        revision: r1\n        savedAt: t1\n"
+    let doc = parse_item_yaml(raw)?
+    assert doc.status == "done"
+    assert doc.notes == "Caption: Three tips in 30 seconds"
+    assert doc.feedback[0].variants_wanted == 2u64
+    assert doc.feedback[0].variants_saved.len() == 1
+    assert doc.feedback[0].variants_saved[0].file == "items/x/video.mp4"
+    assert doc.feedback[0].variants_saved[0].saved_at == "t1"
+    let fb_json = feedback_json(doc.feedback[0].clone())
+    assert fb_json.contains("\"variants\"")
+    assert fb_json.contains("\"wanted\":2")
+    assert fb_json.contains("\"at\":\"t1\"")
+    assert !fb_json.contains("variantsSaved")
+}
+
+test "format leaves unchanged and non-migrating raw text byte-identical" {
+    let raw = md_fixture_raw()
+    let doc = parse_item_yaml(raw)?
+    assert format_item_yaml(doc) == raw
+    let legacy = "title: T\nstatus: idea\nnotes: keep\ncustom:\n  quoted: \"7\"\n  nil: ~\n  big: 999999999999999999999999\n"
+    let migrated = format_item_yaml(parse_item_yaml(legacy)?)
+    assert migrated.contains("status: drafting")
+    assert !migrated.contains("status: idea")
+    assert migrated.contains("quoted: \"7\"")
+    assert migrated.contains("nil: ~")
+    assert migrated.contains("big: 999999999999999999999999")
+}
+
+test "format top-level edits preserve unknown fields and scalar spellings and reparse" {
+    let raw = md_fixture_raw()
+    let doc = parse_item_yaml(raw)?
+    doc.title = "Updated Fixture Title"
+    doc.hook = "New hook"
+    let out = format_item_yaml(doc)
+    assert out.contains("title: Updated Fixture Title")
+    assert out.contains("hook: New hook")
+    assert out.contains("count: 123456789012345678901234567890")
+    assert out.contains("quoted: \"123\"")
+    assert out.contains("nothing: null")
+    assert out.contains("marker: KEEP_TOP_ALPHA")
+    assert out.contains("KEEP_FEEDBACK_UNKNOWN")
+    assert out.contains("KEEP_FOLLOWUP_UNKNOWN")
+    assert out.contains("KEEP_INPUT_TOPIC")
+    assert out.contains("KEEP_SESSION_CLAUDE")
+    let back = parse_item_yaml(out)?
+    assert back.title == "Updated Fixture Title"
+    assert back.hook == "New hook"
+    assert back.feedback[0].r#region is .Some(r) && r.at == 2.5
+    assert back.feedback[0].request_key == "KEEP_REQUEST_KEY_001"
+    let js = item_json(back)
+    assert js.contains("KEEP_FEEDBACK_UNKNOWN")
+    assert js.contains("123456789012345678901234567890")
+    assert js.contains("\"quoted\":\"123\"")
+    assert js.contains("\"nothing\":null")
+}
+
+test "format feedback edits keep unknown nested metadata and retain variant unknowns" {
+    let raw = "# leading comment\ntitle: V\nstatus: drafting\nfeedback:\n  - id: fb-1\n    at: t0\n    body: b\n    author: you\n    status: open\n    timecode: 1.5\n    end: 4.25\n    region:\n      x: 0.1\n      y: 0.2\n      w: 0.3\n      h: 0.4\n      at: 2.5\n    custom:\n      quoted: \"KEEP\"\n      big: 123456789012345678901234567890\n      nil: null\n    context:\n      preparing: false\n      after: edits/fb-1/after.mp4\n      unknownContext: KEEP_CONTEXT\n    variants:\n      wanted: 2\n      media: video.mp4\n      saved:\n        - id: v1\n          label: A\n          file: edits/fb-1/variants/a.mp4\n          revision: r1\n          base: b1\n          at: t1\n          custom:\n            note: \"KEEP_VARIANT_UNKNOWN\"\n            large: 999999999999999999999999\n      part:\n        start: 1\n        end: 2\n# trailing comment\n"
+    let doc = parse_item_yaml(raw)?
+    doc.feedback[0].status = "resolved"
+    doc.feedback[0].resolution = "Done now"
+    doc.feedback[0].resolved_at = "t2"
+    doc.feedback[0].decision = "approved"
+    doc.feedback[0].timecode = -1.0
+    doc.feedback[0].end = -1.0
+    doc.feedback[0].r#region = .Some(Region { x: 0.25, y: 0.25, w: 0.5, h: 0.5, at: 1.0 })
+    let v = doc.feedback[0].variants_saved[0].clone()
+    v.label = "A+"
+    v.revision = "r2"
+    v.saved_at = "t3"
+    doc.feedback[0].variants_saved[0] = v
+    let nv = Variant { id: "v2", label: "B", file: "edits/fb-1/variants/b.mp4", revision: "r3", saved_at: "t4" }
+    doc.feedback[0].variants_saved.push(nv)
+    doc.feedback[0].variants_picked = "B"
+    let out = format_item_yaml(doc)
+    assert out.starts_with("# leading comment\n")
+    assert out.ends_with("# trailing comment\n")
+    assert !out.contains("timecode:") && !out.contains("      x: 0.1")
+    assert out.contains("    region:\n      x: 0.25\n")
+    assert out.contains("    status: resolved")
+    assert out.contains("    resolution: Done now")
+    assert out.contains("quoted: \"KEEP\"")
+    assert out.contains("big: 123456789012345678901234567890")
+    assert out.contains("nil: null")
+    assert out.contains("unknownContext: KEEP_CONTEXT")
+    assert out.contains("KEEP_VARIANT_UNKNOWN")
+    assert out.contains("999999999999999999999999")
+    assert out.contains("part:\n        start: 1\n        end: 2")
+    assert out.contains("label: A+")
+    assert out.contains("picked: B")
+    let back = parse_item_yaml(out)?
+    assert back.feedback[0].status == "resolved"
+    assert back.feedback[0].resolution == "Done now"
+    assert back.feedback[0].decision == "approved"
+    assert back.feedback[0].timecode == -1.0
+    assert back.feedback[0].r#region is .Some(r) && r.x == 0.25
+    assert back.feedback[0].variants_saved.len() == 2
+    assert back.feedback[0].variants_saved[0].label == "A+"
+    assert back.feedback[0].variants_saved[0].saved_at == "t3"
+    assert back.feedback[0].variants_saved[0].raw_json.contains("KEEP_VARIANT_UNKNOWN")
+    assert back.feedback[0].variants_picked == "B"
+    assert back.feedback[0].variants_wanted == 2u64
+    let js = feedback_json(back.feedback[0].clone())
+    assert js.contains("\"resolution\":\"Done now\"")
+    assert js.contains("\"decision\":\"approved\"")
+    assert js.contains("KEEP_VARIANT_UNKNOWN")
+}
+
+test "format appends and removes feedback with readable nested main-style YAML" {
+    let raw = md_fixture_raw()
+    let doc = parse_item_yaml(raw)?
+    let v1 = Variant { id: "v1", label: "Option A", file: "edits/fb2/variants/a.mp4", revision: "r1", base: "b1", saved_at: "t1", raw_json: "{\"unknownVariant\":\"KEEP_VARIANT\"}" }
+    let v2 = Variant { id: "v2", label: "Option B", file: "edits/fb2/variants/b.mp4", revision: "r2", saved_at: "t2" }
+    doc.feedback.push(Feedback {
+        id: "fb-new",
+        at: "2026-12-25T02:00:00Z",
+        body: "Try two takes",
+        status: "open",
+        media: "video.mp4",
+        timecode: 0.5,
+        end: 2.5,
+        request_key: "req-new",
+        variants_wanted: 2,
+        variants_media: "video.mp4",
+        variants_saved: [v1, v2],
+    })
+    let out = format_item_yaml(doc)
+    assert out.contains("fb-new")
+    assert out.contains("variants:") && out.contains("saved:")
+    assert out.contains("Option A") && out.contains("Option B")
+    assert out.contains("KEEP_VARIANT")
+    assert out.contains("KEEP_FEEDBACK_UNKNOWN")
+    let back = parse_item_yaml(out)?
+    assert back.feedback.len() == 2
+    assert back.feedback[1].id == "fb-new"
+    assert back.feedback[1].request_key == "req-new"
+    assert back.feedback[1].variants_wanted == 2u64
+    assert back.feedback[1].variants_media == "video.mp4"
+    assert back.feedback[1].variants_saved.len() == 2
+    assert back.feedback[1].variants_saved[0].id == "v1"
+    assert back.feedback[1].variants_saved[0].base == "b1"
+    assert back.feedback[1].variants_saved[1].id == "v2"
+    assert back.feedback[0].id == "fb-fixture-1"
+
+    let empty = parse_item_yaml("title: T\nstatus: review\nformat: shorts\nfeedback:\n  - id: f1\n    at: t\n    body: b\n    author: you\n    status: open\n")?
+    empty.hook = ""
+    empty.format = ""
+    let none: Vec<Feedback> = []
+    empty.feedback = none
+    let cleared = format_item_yaml(empty)
+    assert !cleared.contains("format:") && !cleared.contains("feedback:\n")
+    assert cleared.contains("feedback: []")
+    assert parse_item_yaml(cleared)?.feedback.is_empty()
+}
+
+test "legacy caption and variants migrate on write without duplicating notes" {
+    let raw = "title: Intro\nstatus: published\nnotes: Keep it short\ncaption: Three tips in 30 seconds\ncustom: \"KEEP_Q\"\nfeedback:\n  - id: fb-1\n    at: t\n    body: older\n    author: you\n    status: open\n    variantsWanted: 2\n    variantsSaved:\n      - label: A\n        file: items/x/video.mp4\n        revision: r1\n        savedAt: t1\n"
+    let doc = parse_item_yaml(raw)?
+    assert doc.notes == "Keep it short\n\nCaption: Three tips in 30 seconds"
+    let out = format_item_yaml(doc)
+    assert !out.contains("caption:")
+    assert !out.contains("status: published")
+    assert out.contains("status: done")
+    assert out.contains("custom: \"KEEP_Q\"")
+    assert out.contains("variantsSaved:")
+    let back = parse_item_yaml(out)?
+    assert back.notes == "Keep it short\n\nCaption: Three tips in 30 seconds"
+    assert back.status == "done"
+    assert format_item_yaml(doc) == out
+
+    let doc2 = parse_item_yaml(raw)?
+    let vv = doc2.feedback[0].variants_saved[0].clone()
+    vv.label = "A2"
+    doc2.feedback[0].variants_saved[0] = vv
+    let out2 = format_item_yaml(doc2)
+    assert !out2.contains("variantsSaved:") && !out2.contains("variantsWanted:")
+    assert out2.contains("variants:") && out2.contains("wanted: 2")
+    assert out2.contains("label: A2")
+    let back2 = parse_item_yaml(out2)?
+    assert back2.feedback[0].variants_saved[0].label == "A2"
+    assert back2.feedback[0].variants_saved[0].saved_at == "t1"
+    assert back2.feedback[0].variants_wanted == 2u64
+}
+
+test "item_json, feedback_json, and awaits_decision retain unknowns and main semantics" {
+    let raw = md_fixture_raw()
+    let doc = parse_item_yaml(raw)?
+    let js = item_json(doc)
+    assert js.contains("KEEP_TOP_ALPHA")
+    assert js.contains("KEEP_SOURCE_PATH.md")
+    assert js.contains("KEEP_INPUT_TOPIC")
+    assert js.contains("KEEP_SESSION_CLAUDE")
+    assert js.contains("KEEP_FEEDBACK_UNKNOWN")
+    assert js.contains("KEEP_FOLLOWUP_UNKNOWN")
+    assert js.contains("KEEP_CONTEXT_UNKNOWN")
+    assert js.contains("123456789012345678901234567890")
+    assert !js.contains("raw_json") && !js.contains("raw_yaml")
+
+    let saved: Vec<Variant> = [Variant { label: "A", file: "video.mp4" }]
+    assert Feedback { id: "1", at: "t", body: "b", status: "open", variants_media: "video.mp4", variants_saved: saved.clone() }.awaits_decision()
+    assert Feedback { id: "1", at: "t", body: "b", status: "resolved", variants_media: "video.mp4", variants_saved: saved.clone() }.awaits_decision()
+    assert !Feedback { id: "1", at: "t", body: "b", status: "resolved", variants_saved: saved.clone() }.awaits_decision()
+    assert !Feedback { id: "1", at: "t", body: "b", status: "resolved", decision: "approved", variants_media: "video.mp4", variants_saved: saved.clone() }.awaits_decision()
+    assert Feedback { id: "1", at: "t", body: "b", raw_json: "{\"context\":{\"after\":\"edits/x/after.mp4\"}}" }.awaits_decision()
+    assert !Feedback { id: "1", at: "t", body: "b", decision: "restored", raw_json: "{\"context\":{\"after\":\"edits/x/after.mp4\"}}" }.awaits_decision()
+
+    let fresh = Feedback { id: "fb-2", at: "t", body: "Try", status: "open", variants_wanted: 2, variants_media: "video.mp4", variants_picked: "A", variants_saved: saved }
+    let fjs = feedback_json(fresh)
+    assert fjs.contains("\"id\":\"fb-2\"")
+    assert fjs.contains("\"variants\":{")
+    assert fjs.contains("\"wanted\":2")
+    assert fjs.contains("\"picked\":\"A\"")
+    assert fjs.contains("\"saved\":[")
+}
+
+test "format rawless new item renders readable YAML that reparses" {
+    let fb = Feedback { id: "fb-1", at: "2026-01-01T00:00:00Z", body: "Keep\nlines", status: "open" }
+    let doc = ItemDoc { title: "Fresh", status: "drafting", format: "shorts", hook: "", notes: "note", created: "c", updated: "u", feedback: [fb] }
+    let out = format_item_yaml(doc)
+    assert out.contains("sources: []") && out.contains("sessions: {}")
+    assert item_json(doc).contains("\"sources\":[]") && item_json(doc).contains("\"sessions\":{}")
+    assert out.contains("title: Fresh")
+    assert out.contains("status: drafting")
+    assert out.contains("format: shorts")
+    assert out.contains("feedback:")
+    let back = parse_item_yaml(out)?
+    assert back.title == "Fresh"
+    assert back.feedback.len() == 1
+    assert back.feedback[0].body == "Keep\nlines"
+}
+
+test "a plain apostrophe inside flow feedback never consumes later item fields" {
+    let doc = parse_item_yaml("title: T\nfeedback: [{id: a, at: t, body: don't}] # list\nnotes: keep\nextension: !!str true # tag\n")?
+    doc.feedback[0].body = "changed"
+    let out = format_item_yaml(doc)
+    assert out.contains("notes: keep\nextension: !!str true # tag\n")
+    assert out.contains("# list\n")
+    let back = parse_item_yaml(out)?
+    assert back.feedback[0].body == "changed" && back.notes == "keep"
+}
+
+test "block sequence edits keep order, comments, dash prefixes and EOF separators" {
+    let raw = "title: T\nfeedback:\n  - id: a\n    at: t\n    body: A\n  # B comment\n  - media: old\n    id: b\n    at: t\n    body: B # old text\n    variants:\n      saved:\n        - id: v1\n          label: One\n          file: one\n          at: t\n        - id: v2\n          label: Two\n          file: two\n          at: t\n  - id: c\n    at: t\n    body: C"
+    let doc = parse_item_yaml(raw)?
+    doc.feedback = [doc.feedback[2].clone(), doc.feedback[1].clone()]
+    let reordered = parse_item_yaml(format_item_yaml(doc))?
+    assert reordered.feedback.len() == 2 && reordered.feedback[0].id == "c"
+    doc.feedback[1].variants_saved = [doc.feedback[1].variants_saved[0].clone()]
+    let shortened = parse_item_yaml(format_item_yaml(doc))?
+    assert shortened.feedback[1].variants_saved.len() == 1
+    doc.feedback[1].media = ""
+    doc.feedback[1].body = "Changed"
+    doc.hook = "Final"
+    let out = format_item_yaml(doc)
+    assert out.contains("# B comment\n") && out.contains("body: Changed # old text")
+    let back = parse_item_yaml(out)?
+    assert back.feedback[1].id == "b" && back.feedback[1].media.is_empty()
+    assert back.hook == "Final"
+}
+
+test "root flow mappings and escaped keys round trip without duplicate keys" {
+    let roots: Vec<str> = [
+        "{\"title\":\"T\",\"future\":42}",
+        "{\"title\": \"T\", \"future\": 42}",
+        "{title: T, future: 42} # end\n",
+        "\"ti\\u0074le\": T # old\nfuture: 42",
+    ]
+    for raw in roots {
+        let doc = parse_item_yaml(raw)?
+        assert format_item_yaml(doc) == raw
+        doc.title = "New"
+        doc.notes = "Notes"
+        let out = format_item_yaml(doc)
+        let back = parse_item_yaml(out)?
+        assert back.title == "New" && back.notes == "Notes"
+        assert item_json(back).contains("\"future\":42")
+        if raw.contains("# end") { assert out.ends_with("# end\n") }
+        if raw.contains("# old") { assert out.contains("# old\n") }
+    }
+}
+
+test "field patches commit pending edits without dropping inline or trailing comments and tags" {
+    let raw = "# header\ntitle: !!str Old # title\n# before inputs\ninputs: {old: value} # inputs\ncustom: !!str true\n# trailer"
+    let doc = parse_item_yaml(raw)?
+    doc.title = "New"
+    let patched = patch_item_field_yaml(doc, "inputs", .Some(std.json.Value.parse("{\"z\":\"Z\",\"a\":\"A\"}")?))?
+    assert patched.title == "New"
+    assert patched.raw_yaml.contains("title: !!str New # title")
+    assert patched.raw_yaml.contains("# before inputs\n") && patched.raw_yaml.contains("# inputs\n")
+    assert patched.raw_yaml.ends_with("custom: !!str true\n# trailer")
+    assert item_json(patched).contains("\"inputs\":{\"z\":\"Z\",\"a\":\"A\"}")
+    let appended = patch_item_field_yaml(parse_item_yaml("title: T")?, "sources", .Some(std.json.Value.parse("[{\"path\":\"p\"}]")?))?
+    assert appended.raw_yaml.contains("title: T\nsources:")
+    let inputs = parse_item_yaml("title: T\ninputs: # values\n  a: !!str old # first\n  z: input # last\n")?
+    let sorted = patch_item_field_yaml(inputs, "inputs", .Some(std.json.Value.parse("{\"z\":\"new\",\"a\":\"changed\"}")?))?
+    assert sorted.raw_yaml.contains("inputs: # values\n  z: new # last\n  a: !!str changed # first\n")
+    let flow = parse_item_yaml("{title: T, extension: !!str 42} # root\n")?
+    let edited = patch_item_field_yaml(flow, "sources", .Some(std.json.Value.parse("[{\"path\":\"file.md\"}]")?))?
+    assert edited.raw_yaml.contains("extension: !!str 42") && edited.raw_yaml.ends_with("# root\n")
+    assert !edited.raw_yaml.contains("sessions") && edited.raw_yaml.contains("file.md")
+}
+
+test "partial raw metadata edits merge by identity and reject malformed replacements" {
+    let raw = "title: T\nfeedback:\n  - id: a\n    at: t\n    body: B\n    unknown: !!str true # keep tag\n    waiting: codex\n    context:\n      revision: old\n      custom: keep\n    region: {x: 0, y: 0, w: 0.5, h: 0.5, at: 1, other: preserve}\n    variants:\n      saved:\n        - id: v\n          label: A\n          at: t\n          file: a\n          revision: old\n          base: old\n          extra: keep\n"
+    let doc = parse_item_yaml(raw)?
+    let cleared = doc.feedback[0].clone()
+    cleared.variants_saved[0].revision = ""
+    cleared.variants_saved[0].base = ""
+    let saved = std.json.Value.parse(feedback_json(cleared))?
+    let .Some(variants) = saved.get_view("variants") else { assert false }
+    let .Some(.List { items }) = variants.get_view("saved") else { assert false }
+    let row = std.buf.view_of(items)[0]
+    assert row.get_view("extra").is_some()
+    assert row.get_view("base").is_none() && row.get_view("revision").is_none()
+    doc.feedback[0].raw_json = "{\"context\":{\"after\":\"new.mp4\"}}"
+    doc.feedback[0].variants_saved[0].revision = ""
+    doc.feedback[0].variants_saved[0].base = ""
+    doc.feedback[0].variants_saved[0].raw_json = "{\"newKey\":\"new\"}"
+    doc.feedback[0].r#region = .Some(Region { x: 0.25, y: 0.25, w: 0.5, h: 0.5, at: 2.0 })
+    let out = format_item_yaml(doc)
+    assert out.contains("unknown: !!str true # keep tag")
+    let back = parse_item_yaml(out)?
+    let js = item_json(back)
+    assert js.contains("\"custom\":\"keep\"") && js.contains("\"after\":\"new.mp4\"")
+    assert js.contains("\"other\":\"preserve\"") && js.contains("\"waiting\":\"codex\"")
+    assert js.contains("\"extra\":\"keep\"") && js.contains("\"newKey\":\"new\"")
+    assert back.feedback[0].variants_saved[0].revision == "" && back.feedback[0].variants_saved[0].base == ""
+    let full = parse_item_yaml(raw)?
+    full.feedback[0].raw_json = "{\"id\":\"a\",\"at\":\"t\",\"body\":\"B\",\"context\":{\"after\":\"new.mp4\"}}"
+    let updated = parse_item_yaml(format_item_yaml(full))?
+    assert !updated.feedback[0].raw_json.contains("\"waiting\"")
+    assert updated.feedback[0].raw_json.contains("\"unknown\":\"true\"")
+    let invalid: Vec<str> = ["{broken", "[]", "{\"context\":false}", "{\"decision\":\"\"}"]
+    for overlay in invalid {
+        doc.feedback[0].raw_json = overlay.clone()
+        assert md_bad(format_item_yaml(doc))
+    }
+}
+
+test "flow metadata retains nested tagged values and comments across edits and ordered moves" {
+    let raw = "title: T\nfeedback: [\n  {id: a, at: t, body: say \"hello\", note: !!str 42},\n  # second\n  {id: b, at: t, body: 'don''t', context: {other: !!str false}}\n  ] # requests\nextension: !!str true\n"
+    let doc = parse_item_yaml(raw)?
+    doc.feedback[1].raw_json = "{\"context\":{\"after\":\"edit.mp4\"}}"
+    doc.feedback = [doc.feedback[1].clone(), doc.feedback[0].clone()]
+    let out = format_item_yaml(doc)
+    assert out.contains("# second") && out.contains("# requests")
+    assert out.contains("note: !!str 42") && out.contains("other: !!str false")
+    let back = parse_item_yaml(out)?
+    assert back.feedback[0].id == "b" && back.feedback[0].awaits_decision()
+    assert back.feedback[1].body == "say \"hello\""
+}
+
+test "whole variant landing clears stale revision evidence and partial range while retaining extras" {
+    let doc = parse_item_yaml("title: V\nfeedback:\n  - id: a\n    at: t\n    body: B\n    context:\n      after: old\n      afterRevision: rev\n      custom: keep\n    variants:\n      saved: []\n      part: {start: 0, end: 1}\n      custom: keep\n")?
+    doc.feedback[0].raw_json = "{\"id\":\"a\",\"at\":\"t\",\"body\":\"B\",\"context\":{\"after\":\"file.mp4\"},\"variants\":{\"saved\":[]}}"
+    let back = parse_item_yaml(format_item_yaml(doc))?
+    let js = back.feedback[0].raw_json
+    assert js.contains("file.mp4") && !js.contains("afterRevision") && !js.contains("\"part\"")
+    assert js.contains("\"custom\":\"keep\"")
+}
+
+test "recursive YAML validation rejects duplicate keys and unsafe aliases before projection" {
+    let bad: Vec<str> = [
+        "title: T\n\"ti\\u0074le\": bad\n",
+        "title: T\nextension: [{nested: 1, nested: 2}]\n",
+        "title: T\nextension: [*missing]\n",
+        "title: T\nextension: &a [*a]\n",
+        "title: T\na: &a [x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n",
+    ]
+    for raw in bad {
+        assert md_bad(raw)
+        assert (try { let _ = yaml_to_json(raw)?; false } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.Io { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.NotFound { .. } => false
+        })
+    }
+    let ok = parse_item_yaml("title: &name Name\nother: *name\n")?
+    assert item_json(ok).contains("\"other\":\"Name\"")
+}
+
+test "feedback validation covers persisted run, pointers, follow ups and UTF16 key limits" {
+    let key = "🎥".repeat(48)
+    let head = "title: T\nfeedback:\n  - id: a\n    at: t\n    body: B\n    "
+    let valid = parse_item_yaml("${head}requestKey: $key\n    run: {agent: codex, status: running, startedAt: t, owned: true}\n    pointers: [{kind: item, item: {id: b}, part: {key: key_1, revision: rev, timecode: 0, end: 1}}]\n")?
+    assert valid.feedback[0].request_key == key
+    let invalid: Vec<str> = [
+        "requestKey: ${key}x",
+        "decision: ''",
+        "variants: {saved: [{label: A, file: a, at: t}]}",
+        "variants: {saved: [{id: v, label: A, file: a, savedAt: t}]}",
+        "run: {}",
+        "run: {agent: codex, status: queued, startedAt: t}",
+        "run: {agent: claude, status: done, startedAt: t, compacted: 1}",
+        "pointers: [{kind: item, item: {id: ''}}]",
+        "pointers: [{kind: item, item: {id: b}, part: {key: bad.key, revision: rev}}]",
+        "pointerObservations: [{id: b, title: B, frames: {from: 1, until: 1}}]",
+        "keptObservations: [{id: b, title: B, evidence: {frame: missing}}]",
+        "followUps: [{id: b, at: t, body: X, pointers: [false]}]",
+        "followUps: [{id: b, at: t, body: X, pointerObservations: [{}]}]",
+    ]
+    for field in invalid { assert md_bad("$head$field\n") }
+}
+
+test "format reflects updated raw_json nested metadata on feedback and variants" {
+    let raw = "title: Raw\nstatus: drafting\nfeedback:\n  - id: fb-1\n    at: t0\n    body: b\n    author: you\n    status: open\n    variants:\n      wanted: 2\n      media: video.mp4\n      saved:\n        - id: v1\n          label: A\n          file: edits/fb-1/variants/a.mp4\n          at: t1\n"
+    let doc = parse_item_yaml(raw)?
+    doc.feedback[0].raw_json = "{\"id\":\"fb-1\",\"at\":\"t0\",\"body\":\"b\",\"author\":\"you\",\"status\":\"open\",\"context\":{\"after\":\"edits/fb-1/after.mp4\"},\"customContext\":\"NEW_CONTEXT\"}"
+    let out = format_item_yaml(doc)
+    assert out.contains("customContext: NEW_CONTEXT")
+    assert out.contains("after: edits/fb-1/after.mp4")
+    assert parse_item_yaml(out)?.feedback[0].awaits_decision()
+
+    let doc2 = parse_item_yaml(raw)?
+    let v = doc2.feedback[0].variants_saved[0].clone()
+    v.raw_json = "{\"id\":\"v1\",\"label\":\"A\",\"file\":\"edits/fb-1/variants/a.mp4\",\"at\":\"t1\",\"customVariant\":\"NEW_VARIANT\"}"
+    doc2.feedback[0].variants_saved[0] = v
+    let out2 = format_item_yaml(doc2)
+    assert out2.contains("NEW_VARIANT")
+    let back = parse_item_yaml(out2)?
+    assert back.feedback[0].variants_saved[0].raw_json.contains("NEW_VARIANT")
+    assert back.feedback[0].variants_saved[0].id == "v1"
+}
+
+test "clearing variants combined drops its part in format and feedback_json" {
+    let raw = "title: Part\nstatus: drafting\nfeedback:\n  - id: fb-1\n    at: t\n    body: b\n    author: you\n    status: resolved\n    variants:\n      wanted: 2\n      media: video.mp4\n      saved:\n        - id: v1\n          label: A\n          file: edits/fb-1/variants/a.mp4\n          at: t1\n      picked: A\n      combined: rev-9\n      part:\n        start: 1\n        end: 2\n"
+    let doc = parse_item_yaml(raw)?
+    doc.feedback[0].variants_combined = ""
+    let out = format_item_yaml(doc)
+    assert !out.contains("combined:")
+    assert !out.contains("part:")
+    assert out.contains("picked: A")
+    let back = parse_item_yaml(out)?
+    assert back.feedback[0].variants_combined.is_empty()
+    assert back.feedback[0].variants_picked == "A"
+    let js = feedback_json(doc.feedback[0].clone())
+    assert !js.contains("\"combined\"") && !js.contains("\"part\"")
+}

@@ -1,0 +1,273 @@
+namespace cutfac.core
+
+priv fn fsel_t_get(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn fsel_t_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn fsel_t_film() -> std.json.Value {
+    fsel_t_json("{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"first\",\"frames\":60,\"background\":\"#000000\",\"layers\":[{\"kind\":\"box\",\"id\":\"square\",\"x\":20,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\"}]},{\"id\":\"second\",\"frames\":60,\"background\":\"#000000\",\"layers\":[]}]}")
+}
+
+priv fn fsel_t_shifted_film() -> std.json.Value {
+    fsel_t_json("{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"intro\",\"frames\":30,\"background\":\"#101010\",\"layers\":[]},{\"id\":\"first\",\"frames\":60,\"background\":\"#000000\",\"layers\":[{\"kind\":\"box\",\"id\":\"square\",\"x\":40,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#112233\"}]},{\"id\":\"second\",\"frames\":60,\"background\":\"#000000\",\"layers\":[]}]}")
+}
+
+priv fn fsel_t_write_item(
+    ws: Workspace,
+    id: str,
+    feedback_yaml: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.mkdir("items/$id")?
+    let text = "title: Selection\nstatus: drafting\nfeedback:\n$feedback_yaml"
+    ws.write_text("items/$id/item.yaml", text)?
+}
+
+priv fn fsel_t_str(v: view std.json.Value, key: str) -> str {
+    match fsel_t_get(v, key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn fsel_t_arr(v: view std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = fsel_t_get(v, key) else { return out }
+    if !list.is_array() {
+        return out
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn fsel_t_entry(v: view std.json.Value, feedback_id: str) -> Option<std.json.Value> {
+    let list = fsel_t_arr(v, "selections")
+    let i: u64 = 0
+    while i < list.len() {
+        if fsel_t_str(list[i], "feedbackId") == feedback_id {
+            return .Some(list[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn fsel_t_id_list(v: view std.json.Value, key: str) -> Vec<str> {
+    let arr = fsel_t_arr(v, key)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < arr.len() {
+        out.push(arr[i].as_str() ?? "")
+        i += 1
+    }
+    out
+}
+
+priv fn fsel_t_range(entry: std.json.Value) -> (u64, u64) {
+    let .Some(r) = fsel_t_get(entry.clone(), "range") else { return (0, 0) }
+    let frm = match fsel_t_get(r.clone(), "from") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+    let unt = match fsel_t_get(r, "until") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+    (frm, unt)
+}
+
+priv fn fsel_t_close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 1e-6
+}
+
+priv fn fsel_t_rejects(selections: std.json.Value, request: std.json.Value) -> bool {
+    try {
+        film_check_selection(selections, request)?
+        false
+    } catch {
+        CompositionError.SceneNotFound { .. } => true,
+        CompositionError.InvalidFps { .. } |
+        CompositionError.InvalidRange { .. } |
+        CompositionError.StaleRevision { .. } => false,
+    }
+}
+
+test "film_selections projects open ranges, skips other media and closed requests" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let feedback = "  - id: fb-open\n    at: \"t\"\n    body: Open\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 0.5\n    end: 1.0\n  - id: fb-point\n    at: \"t\"\n    body: Point\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 1.0\n  - id: fb-closed\n    at: \"t\"\n    body: Closed\n    author: you\n    status: resolved\n    media: film.mp4\n    timecode: 0.5\n    end: 1.0\n  - id: fb-other\n    at: \"t\"\n    body: Other\n    author: you\n    status: open\n    media: other.mp4\n    timecode: 0.5\n    end: 1.0\n  - id: fb-none\n    at: \"t\"\n    body: None\n    author: you\n    status: open\n    media: film.mp4\n"
+        fsel_t_write_item(ws, "item-1", feedback)?
+        let out = film_selections(ws, "item-1", fsel_t_film(), "rev-1")?
+        let selections = fsel_t_arr(out.clone(), "selections")
+        assert selections.len() == 2
+        let .Some(open_entry) = fsel_t_entry(out.clone(), "fb-open") else { assert false; return }
+        assert fsel_t_range(open_entry.clone()) == (15, 30)
+        let scenes_arr = fsel_t_arr(open_entry.clone(), "scenes")
+        assert scenes_arr.len() == 1
+        assert (scenes_arr[0].as_str() ?? "") == "first"
+        assert fsel_t_get(open_entry, "region") is .None
+        let .Some(point_e) = fsel_t_entry(out.clone(), "fb-point") else { assert false; return }
+        assert fsel_t_range(point_e) == (30, 31)
+        assert fsel_t_id_list(out.clone(), "unavailableSelections").len() == 0
+        assert fsel_t_entry(out.clone(), "fb-closed") is .None
+        assert fsel_t_entry(out.clone(), "fb-other") is .None
+        assert fsel_t_entry(out.clone(), "fb-none") is .None
+    }
+}
+
+test "film_selections resolves projected subregions, followed layers, and marks unresolved anchors unavailable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let feedback = "  - id: fb-box\n    at: \"t\"\n    body: Box\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 0.1\n    end: 0.3\n    region:\n      x: 0.03\n      y: 0.0\n      w: 0.06\n      h: 0.11\n      at: 0.1\n  - id: fb-missing-anchor\n    at: \"t\"\n    body: Missing anchor\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 0.1\n    end: 0.3\n    context:\n      revision: old-rev\n      anchor:\n        fps:\n          num: 30\n          den: 1\n        spans:\n          - id: missing-shot\n            from: 0\n            until: 9\n"
+        fsel_t_write_item(ws, "item-1", feedback)?
+        let out = film_selections(ws, "item-1", fsel_t_film(), "rev-1")?
+        let .Some(entry) = fsel_t_entry(out.clone(), "fb-box") else { assert false; return }
+        assert fsel_t_range(entry.clone()) == (3, 9)
+        let .Some(reg) = fsel_t_get(entry.clone(), "region") else { assert false; return }
+        let rx = match fsel_t_get(reg.clone(), "x") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        let ry = match fsel_t_get(reg.clone(), "y") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        let rw = match fsel_t_get(reg.clone(), "w") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        let ra = match fsel_t_get(reg.clone(), "at") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        let rh = match fsel_t_get(reg, "h") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        assert fsel_t_close(rx, 9.6 / 320.0)
+        assert fsel_t_close(ry, 0.0)
+        assert fsel_t_close(rw, 19.2 / 320.0)
+        assert fsel_t_close(rh, 19.8 / 180.0)
+        assert fsel_t_close(ra, 0.1)
+        let layers = fsel_t_arr(entry.clone(), "layers")
+        assert layers.len() == 1
+        assert fsel_t_str(layers[0], "sceneId") == "first"
+        assert fsel_t_str(layers[0], "layerId") == "square"
+        let unavail = fsel_t_id_list(out, "unavailableSelections")
+        assert unavail.len() == 1
+        assert unavail[0] == "fb-missing-anchor"
+    }
+}
+
+test "film_selections follows anchors, followUps, and rejects stale context without anchors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let feedback = "  - id: fb-anchor\n    at: \"t\"\n    body: Anchor\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 0.1\n    end: 0.3\n    region:\n      x: 0.03\n      y: 0.0\n      w: 0.06\n      h: 0.11\n      at: 0.1\n    context:\n      revision: old-rev\n      anchor:\n        fps:\n          num: 30\n          den: 1\n        spans:\n          - id: first\n            from: 0\n            until: 9\n        mark:\n          id: first\n          from: 3\n          until: 4\n        layer:\n          id: square\n          kind: box\n          x: -0.02\n          y: 0.0\n          w: 0.96\n          h: 0.99\n  - id: fb-stale\n    at: \"t\"\n    body: Stale\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 0.1\n    end: 0.3\n    context:\n      revision: old-rev\n  - id: fb-follow\n    at: \"t\"\n    body: Follow\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 0.1\n    end: 0.2\n    followUps:\n      - id: fb-follow-a\n        at: \"t\"\n        body: More\n        author: you\n        status: open\n        timecode: 0.4\n        end: 0.6\n  - id: fb-follow-other\n    at: \"t\"\n    body: Follow other\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 0.1\n    end: 0.2\n    followUps:\n      - id: fb-follow-b\n        at: \"t\"\n        body: More other\n        author: you\n        status: open\n        media: other.mp4\n        timecode: 0.4\n        end: 0.6\n"
+        fsel_t_write_item(ws, "item-1", feedback)?
+        let out = film_selections(ws, "item-1", fsel_t_shifted_film(), "rev-2")?
+        let .Some(anchor_entry) = fsel_t_entry(out.clone(), "fb-anchor") else { assert false; return }
+        assert fsel_t_range(anchor_entry.clone()) == (30, 39)
+        assert fsel_t_str(anchor_entry.clone(), "revision") == "old-rev"
+        let scenes = fsel_t_arr(anchor_entry.clone(), "scenes")
+        assert scenes.len() == 1
+        assert (scenes[0].as_str() ?? "") == "first"
+        let .Some(reg) = fsel_t_get(anchor_entry.clone(), "region") else { assert false; return }
+        let at = match fsel_t_get(reg.clone(), "at") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        let rx = match fsel_t_get(reg.clone(), "x") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        let rw = match fsel_t_get(reg.clone(), "w") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        let rh = match fsel_t_get(reg, "h") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        assert fsel_t_close(at, 1.1)
+        assert fsel_t_close(rx, 29.6 / 320.0)
+        assert fsel_t_close(rw, 19.2 / 320.0)
+        assert fsel_t_close(rh, 19.8 / 180.0)
+        let layers = fsel_t_arr(anchor_entry, "layers")
+        assert layers.len() == 1
+        assert fsel_t_str(layers[0], "layerId") == "square"
+        assert fsel_t_entry(out.clone(), "fb-stale") is .None
+        let unavail = fsel_t_id_list(out.clone(), "unavailableSelections")
+        assert unavail.len() == 1
+        assert unavail[0] == "fb-stale"
+        let .Some(follow_entry) = fsel_t_entry(out.clone(), "fb-follow") else { assert false; return }
+        assert fsel_t_range(follow_entry) == (12, 18)
+        assert fsel_t_entry(out.clone(), "fb-follow-other") is .None
+
+        // With matching context revision, timecode/region metadata is fresh and projects again.
+        let fresh = film_selections(ws, "item-1", fsel_t_shifted_film(), "old-rev")?
+        let .Some(stale_entry) = fsel_t_entry(fresh.clone(), "fb-stale") else { assert false; return }
+        assert fsel_t_range(stale_entry.clone()) == (3, 9)
+        let scenes2 = fsel_t_arr(stale_entry, "scenes")
+        assert scenes2.len() == 1
+        assert (scenes2[0].as_str() ?? "") == "intro"
+        assert fsel_t_id_list(fresh, "unavailableSelections").len() == 0
+    }
+}
+
+test "film_check_selection binds optional command and patch feedbackId to the latest selection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let feedback = "  - id: fb-box\n    at: \"t\"\n    body: Box\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 0.1\n    end: 0.3\n    region:\n      x: 0.03\n      y: 0.0\n      w: 0.06\n      h: 0.11\n      at: 0.1\n  - id: fb-range\n    at: \"t\"\n    body: Range\n    author: you\n    status: open\n    media: film.mp4\n    timecode: 0.5\n    end: 1.0\n"
+        fsel_t_write_item(ws, "item-1", feedback)?
+        let selections = film_selections(ws, "item-1", fsel_t_film(), "rev-1")?
+        let ok = try {
+            film_check_selection(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":20,\"feedbackId\":\"fb-range\"}}"))?
+            true
+        } catch {
+            CompositionError.SceneNotFound { .. } => false,
+            CompositionError.InvalidFps { .. } |
+            CompositionError.InvalidRange { .. } |
+            CompositionError.StaleRevision { .. } => false,
+        }
+        assert ok
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":30,\"feedbackId\":\"fb-range\"}}"))
+        let patch_ok = try {
+            film_check_selection(selections.clone(), fsel_t_json("{\"patch\":{\"feedbackId\":\"fb-range\",\"range\":{\"from\":15,\"until\":30},\"scenes\":[]}}"))?
+            true
+        } catch {
+            CompositionError.SceneNotFound { .. } |
+            CompositionError.InvalidFps { .. } |
+            CompositionError.InvalidRange { .. } |
+            CompositionError.StaleRevision { .. } => false,
+        }
+        assert patch_ok
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"patch\":{\"feedbackId\":\"fb-range\",\"range\":{\"from\":3,\"until\":9},\"scenes\":[]}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"patch\":{\"feedbackId\":\"fb-range\",\"scenes\":[]}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"patch\":{\"feedbackId\":\"fb-missing\",\"range\":{\"from\":15,\"until\":30},\"scenes\":[]}}"))
+        assert !fsel_t_rejects(selections.clone(), fsel_t_json("{\"patch\":{\"range\":{\"from\":15,\"until\":30},\"scenes\":[]}}"))
+        let layer_ok = try {
+            film_check_selection(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"move\",\"range\":{\"from\":3,\"until\":9},\"sceneId\":\"first\",\"layerId\":\"square\",\"dx\":1,\"dy\":1,\"feedbackId\":\"fb-box\"}}"))?
+            true
+        } catch {
+            CompositionError.SceneNotFound { .. } |
+            CompositionError.InvalidFps { .. } |
+            CompositionError.InvalidRange { .. } |
+            CompositionError.StaleRevision { .. } => false,
+        }
+        assert layer_ok
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"move\",\"range\":{\"from\":3,\"until\":9},\"sceneId\":\"first\",\"layerId\":\"other\",\"dx\":1,\"dy\":1,\"feedbackId\":\"fb-box\"}}"))
+        assert !fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"move\",\"range\":{\"from\":15,\"until\":30},\"sceneId\":\"first\",\"layerId\":\"square\",\"dx\":1,\"dy\":1,\"feedbackId\":\"fb-range\"}}"))
+        assert !fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":3,\"feedbackId\":\"fb-box\"}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":9,\"feedbackId\":\"fb-box\"}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":2,\"feedbackId\":\"fb-box\"}}"))
+        assert !fsel_t_rejects(selections.clone(), fsel_t_json("{\"film\":{},\"feedbackId\":\"fb-missing\"}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":20,\"feedbackId\":\"fb-missing\"}}"))
+        // Supplied but empty/wrongly typed feedbackId must fail, never silently disable binding.
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":20,\"feedbackId\":\"\"}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":20,\"feedbackId\":123}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":20,\"feedbackId\":null}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"patch\":{\"feedbackId\":\"\",\"range\":{\"from\":15,\"until\":30},\"scenes\":[]}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"patch\":{\"feedbackId\":123,\"range\":{\"from\":15,\"until\":30},\"scenes\":[]}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"patch\":{\"feedbackId\":null,\"range\":{\"from\":15,\"until\":30},\"scenes\":[]}}"))
+        // Only split/insert match `at`; range commands cannot smuggle a point to bypass their range.
+        assert !fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"insert\",\"at\":20,\"scene\":{},\"feedbackId\":\"fb-range\"}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"at\":20,\"range\":{\"from\":15,\"until\":30},\"feedbackId\":\"fb-range\"}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"delete\",\"at\":20,\"range\":{\"from\":3,\"until\":9},\"feedbackId\":\"fb-range\"}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"delete\",\"at\":20,\"range\":{\"from\":15,\"until\":30},\"feedbackId\":\"fb-range\"}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"delete\",\"at\":20,\"feedbackId\":\"fb-range\"}}"))
+        assert fsel_t_rejects(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"split\",\"feedbackId\":\"fb-range\"}}"))
+        let delete_ok = try {
+            film_check_selection(selections.clone(), fsel_t_json("{\"command\":{\"kind\":\"delete\",\"range\":{\"from\":15,\"until\":30},\"feedbackId\":\"fb-range\"}}"))?
+            true
+        } catch {
+            CompositionError.SceneNotFound { .. } |
+            CompositionError.InvalidFps { .. } |
+            CompositionError.InvalidRange { .. } |
+            CompositionError.StaleRevision { .. } => false,
+        }
+        assert delete_ok
+    }
+}

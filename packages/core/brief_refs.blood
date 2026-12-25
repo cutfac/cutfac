@@ -1,0 +1,153 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// Metadata for an item's references/ folder: top-level files and folders, with recursive
+// file counts and byte sizes for folders. Dot entries and symlinks are never followed.
+
+pub const REFERENCES_DIR: str = "references"
+
+@derive(Eq, Show, std.Json)
+pub struct BriefReference {
+    /// Relative to the item folder, such as `references/logo.png`.
+    pub path: str
+    pub name: str
+    pub dir: bool
+    /// For a folder: how many files are in it, counted all the way down.
+    pub files: Option<u64> = .None
+    /// Bytes; for a folder, of everything in it.
+    pub size: u64 = 0
+    /// Epoch milliseconds of the last modification.
+    pub mtime: i64 = 0
+    /// Set for a picture or video, which the board shows as a thumbnail.
+    pub kind: str = ""
+}
+
+priv fn brief_lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(lower)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn brief_extension_of(name: str) -> str {
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            last = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(dot) = last else {
+        return ""
+    }
+    if dot + 1 >= name.len() {
+        return ""
+    }
+    brief_lower_ascii(name[dot + 1..name.len()].clone())
+}
+
+/// `video` for video files, `image` for pictures, empty otherwise.
+pub fn brief_reference_kind(name: str) -> str {
+    let ext = brief_extension_of(name)
+    if ext == "mp4" || ext == "mov" || ext == "webm" || ext == "m4v" {
+        return "video"
+    }
+    if ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "gif" {
+        return "image"
+    }
+    ""
+}
+
+priv fn brief_reference_ms(ns: i64) -> i64 {
+    ns / 1_000_000
+}
+
+/// Recursively count files and bytes under `rel`; dot entries and symlinks are left out.
+priv fn brief_reference_tally(
+    ws: Workspace,
+    rel: str,
+) -> (u64, u64) needs { std.sys.Fs } fails { WorkspaceError } {
+    let entries = ws.list_dir(rel.clone())?
+    let files: u64 = 0
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        if !name.starts_with(".") {
+            let child = "$rel/$name"
+            if kind == .File {
+                let st = ws.stat(child)?
+                files += 1
+                size += st.len
+            } else if kind == .Dir {
+                let (inner_files, inner_size) = brief_reference_tally(ws, child)?
+                files += inner_files
+                size += inner_size
+            }
+        }
+        i += 1
+    }
+    (files, size)
+}
+
+/// What is in an item's references folder, top level only; a folder carries recursive counts.
+pub fn list_reference_metadata(
+    ws: Workspace,
+    item_id: str,
+) -> Vec<BriefReference> needs { std.sys.Fs } fails { WorkspaceError } {
+    let item_dir_rel = item_dir(ws, item_id.clone())?
+    if !(ws.exists("$item_dir_rel/item.yaml")?) {
+        fail .NotFound { message: "Item $item_id not found" }
+    }
+    let root = "$item_dir_rel/$REFERENCES_DIR"
+    if !(ws.exists(root.clone())?) {
+        return []
+    }
+    let entries = ws.list_dir(root.clone())?
+    let out: Vec<BriefReference> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let entry_kind = entries[i].kind
+        if !name.starts_with(".") {
+            let rel = "$root/$name"
+            if entry_kind == .Dir {
+                let (files, size) = brief_reference_tally(ws, rel.clone())?
+                let st = ws.stat(rel)?
+                out.push(BriefReference {
+                    path: "$REFERENCES_DIR/$name",
+                    name,
+                    dir: true,
+                    files: .Some(files),
+                    size,
+                    mtime: brief_reference_ms(st.modified.ns),
+                    kind: "",
+                })
+            } else if entry_kind == .File {
+                let st = ws.stat(rel)?
+                out.push(BriefReference {
+                    path: "$REFERENCES_DIR/$name",
+                    name: name.clone(),
+                    dir: false,
+                    files: .None,
+                    size: st.len,
+                    mtime: brief_reference_ms(st.modified.ns),
+                    kind: brief_reference_kind(name),
+                })
+            }
+        }
+        // Symlinks and other entry kinds are never followed or reported.
+        i += 1
+    }
+    out.sort_by(|a: BriefReference, b: BriefReference| -> std.Ordering {
+        std.text.cmp(a.path, b.path)
+    })
+    out
+}

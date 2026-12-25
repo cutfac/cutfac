@@ -1,0 +1,571 @@
+namespace cutfac.desktop
+
+priv fn ptest_lines(dir: str) -> Vec<str> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    quota_lines_of(read_record(dir, "videos.log", 1048576)?)
+}
+
+priv fn ptest_refusal(message: str) -> bool {
+    message.contains("free version") && message.contains(PRICING_URL)
+}
+
+priv fn ptest_make(
+    ws: cutfac.core.Workspace,
+    title: str,
+    dir: str,
+    paid: bool,
+    kept: Option<Vec<str>>,
+    sample: bool,
+) -> (str, cutfac.core.ItemDoc, Option<Vec<str>>)
+    needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    quota_create_locked(ws, QuotaItem { title: title.clone() }, sample, dir, paid, kept)?
+}
+
+priv fn ptest_written_without_pending(dir: str) -> bool
+    needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    for line in ptest_lines(dir)? {
+        if quota_pending_line(line) { return false }
+    }
+    true
+}
+
+test "free version counts new videos and refuses past its limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+
+        let (id1, d1, c1) = ptest_make(ws, "One", dir, false, .None, false)?
+        let (id2, d2, _) = ptest_make(ws, "Two", dir, false, .None, false)?
+        let (id3, d3, _) = ptest_make(ws, "Three", dir, false, .None, false)?
+        assert c1.is_none()
+        let lines = ptest_lines(dir)?
+        assert lines.len() == 3
+        assert lines[0].contains(" made ${id1}@${d1.created}")
+        assert lines[1].contains(" made ${id2}@${d2.created}")
+        assert lines[2].contains(" made ${id3}@${d3.created}")
+        assert ptest_written_without_pending(dir)?
+
+        let refused = try {
+            let _ = ptest_make(ws, "Four", dir, false, .None, false)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => ptest_refusal(message),
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert refused
+        let items = cutfac.core.list_items(ws)?
+        assert items.len() == 3
+        assert ptest_lines(dir)?.len() == 3
+        let (plan, _) = quota_status_locked(dir, false, true, .None)
+        assert plan.edition == "desktop" && !plan.paid && plan.used == 3 && plan.limit == 3
+    }
+}
+
+test "paid plans still count and a lapsed plan keeps counted videos editable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+
+        let (_, _, _) = ptest_make(ws, "One", dir, true, .None, false)?
+        let (_, _, _) = ptest_make(ws, "Two", dir, true, .None, false)?
+        let (_, _, _) = ptest_make(ws, "Three", dir, true, .None, false)?
+        let (id4, d4, _) = ptest_make(ws, "Four", dir, true, .None, false)?
+        assert ptest_lines(dir)?.len() == 4
+        let (paid, _) = quota_status_locked(dir, true, true, .None)
+        assert paid.edition == "desktop" && paid.paid && paid.used == 0 && paid.limit == 0
+
+        let refused = try {
+            let _ = ptest_make(ws, "Five", dir, false, .None, false)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => ptest_refusal(message),
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert refused
+        assert ptest_lines(dir)?.len() == 4
+
+        let counted_key = "${id4}@${d4.created}"
+        let update = quota_work_locked(dir, counted_key, false, .None)?
+        assert update.is_none()
+        assert ptest_lines(dir)?.len() == 4
+
+        let (hand_id, hand_doc) = cutfac.core.create_item(ws, "Hand", "", "", "")?
+        let hand_refused = try {
+            let _ = quota_work_locked(dir, "${hand_id}@${hand_doc.created}", false, .None)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => ptest_refusal(message),
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert hand_refused
+        assert ptest_lines(dir)?.len() == 4
+    }
+}
+
+test "a recorded practice sample stays editable at the free limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        let before = "10 made a@1\n11 made b@2\n12 made c@3\n13 sample practice@4\n"
+        write_record(dir, "videos.log", before)?
+        let (plan, _) = quota_status_locked(dir, false, true, .None)
+        assert plan.used == 3
+        let update = quota_work_locked(dir, "practice@4", false, .None)?
+        assert update.is_none()
+        assert read_record(dir, "videos.log", 1048576)? == before
+    }
+}
+
+test "generic creation cannot grant a sample exemption before installation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+
+        let refused = try {
+            let _ = ptest_make(ws, "Practice", dir, false, .None, true)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => message.contains("create_practice_item"),
+            other => fail other
+        }
+        assert refused
+        assert ptest_lines(dir)?.is_empty()
+        assert cutfac.core.list_items(ws)?.is_empty()
+    }
+}
+
+test "a scene counts as its owner video and validates full sequence metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        let (owner_id, owner_doc) = cutfac.core.create_item(ws, "Owner", "", "", "")?
+        ws.mkdir("items/$owner_id/edits/scenes/abcdef12/1")?
+        ws.write_text(
+            "items/$owner_id/edits/scenes/abcdef12/1/item.yaml",
+            "title: One\nstatus: drafting\ncreated: \"9\"\n",
+        )?
+        let valid = "batch: abcdef12\noutput: Owner.mp4\nshots:\n  - title: One\n    duration: 1.0\n  - title: Two\n    duration: 2.0\nclips:\n  - size: 10.0\n    mtime: 1700000000000.0\n    duration: 1.0\n    saved: v1\nformat: 9x16\nmaster:\n  size: 20.0\n  mtime: 1700000000000.0\njoined: false\nassemblies:\n  \"1\":\n    - size: 10.0\n      mtime: 1700000000000.0\n      duration: 1.0\n"
+        ws.write_text("items/$owner_id/edits/scenes/abcdef12/sequence.yaml", valid)?
+        let scene_id = "${owner_id}/edits/scenes/abcdef12/1"
+        let owner = plan_owner(ws, scene_id)?
+        assert owner.id == owner_id && owner.created == owner_doc.created
+        let key = quota_item_key(owner.id, owner.created)?
+        let _ = quota_work_locked(dir, key, false, .None)?
+        let lines = ptest_lines(dir)?
+        assert lines.len() == 1
+        assert lines[0].contains(" seen ${owner_id}@${owner_doc.created}")
+        assert !lines[0].contains("edits/scenes")
+        let _ = quota_work_locked(dir, key, false, .None)?
+        assert ptest_lines(dir)?.len() == 1
+
+        let bad_sequences = [
+            valid.replace("output: Owner.mp4", "output: ../Owner.mp4"),
+            valid.replace("joined: false", "joined: \"false\""),
+            valid.replace("    saved: v1", "    saved: [bad]"),
+            valid.replace("  size: 20.0", "  size: nope"),
+            valid.replace("format: 9x16", "format: 7"),
+            valid.replace("- title: One", "- title: 7"),
+            valid.replace("    mtime: 1700000000000.0\n", ""),
+            valid.replace("    duration: 1.0", "    duration: 0.0"),
+            valid.replace("assemblies:\n  \"1\":\n    - size: 10.0\n      mtime: 1700000000000.0\n      duration: 1.0\n", ""),
+            valid.replace("assemblies:\n  \"1\":\n    - size: 10.0\n      mtime: 1700000000000.0\n      duration: 1.0\n", "assemblies:\n  \"1\": {}\n"),
+            "batch: abcdef12\noutput: Owner.mp4\nshots:\n  - title: One\n    duration: 1.0\nclips: []\njoined: false\nassemblies: {}\n",
+            "batch: abcdef12\noutput: Owner.mp4\nshots:\n  - title: One\n    duration: 1.0\n  - title: Two\n    duration: 2.0\nclips: []\njoined: false\n",
+            "batch: abcdef12\noutput: Owner.mp4\nshots:\n  - title: One\n    duration: 1.0\n  - title: Two\n    duration: 2.0\nclips:\n  - size: 10.0\n    duration: 1.0\njoined: false\nassemblies: {}\n",
+            "batch: [unclosed",
+        ]
+        for bad in bad_sequences {
+            ws.write_text("items/$owner_id/edits/scenes/abcdef12/sequence.yaml", bad)?
+            let refused = try {
+                let _ = plan_owner(ws, scene_id)?
+                false
+            } catch {
+                cutfac.core.WorkspaceError.InvalidConfig { message } => message == "Scene isn't ready",
+                cutfac.core.WorkspaceError.NotFound { .. } |
+                cutfac.core.WorkspaceError.PathEscape { .. } |
+                cutfac.core.WorkspaceError.Io { .. } => false,
+            }
+            assert refused
+        }
+        ws.write_text("items/$owner_id/edits/scenes/abcdef12/sequence.yaml", valid)?
+
+        ws.mkdir("items/$owner_id/edits/scenes/abcdef12/2")?
+        ws.write_text(
+            "items/$owner_id/edits/scenes/abcdef12/2/item.yaml",
+            "title: Two\nstatus: drafting\ncreated: \"10\"\n",
+        )?
+        let not_ready = try {
+            let _ = plan_owner(ws, "${owner_id}/edits/scenes/abcdef12/2")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => message == "Scene isn't ready",
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert not_ready
+
+        ws.write_text(
+            "items/$owner_id/edits/scenes/abcdef12/sequence.yaml",
+            valid.replace("batch: abcdef12", "batch: deadbeef"),
+        )?
+        let wrong_batch = try {
+            let _ = plan_owner(ws, scene_id)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => message == "Scene isn't ready",
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert wrong_batch
+
+        ws.mkdir("items/$owner_id/edits/scenes/ABCDEF12/1")?
+        ws.write_text(
+            "items/$owner_id/edits/scenes/ABCDEF12/1/item.yaml",
+            "title: Upper\nstatus: drafting\ncreated: \"11\"\n",
+        )?
+        let upper_id = "${owner_id}/edits/scenes/ABCDEF12/1"
+        let upper = plan_owner(ws, upper_id)?
+        assert upper.id == upper_id && upper.id != owner_id
+        ws.mkdir("items/$owner_id/edits/scenes/abcdef12/0")?
+        ws.write_text(
+            "items/$owner_id/edits/scenes/abcdef12/0/item.yaml",
+            "title: Zero\nstatus: drafting\ncreated: \"12\"\n",
+        )?
+        let zero_id = "${owner_id}/edits/scenes/abcdef12/0"
+        let zero = plan_owner(ws, zero_id)?
+        assert zero.id == zero_id && zero.id != owner_id
+
+        let escaped = try {
+            let _ = plan_owner(ws, "../outside")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.PathEscape { .. } => true,
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.InvalidConfig { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert escaped
+        let escaped_parent = try {
+            let _ = plan_owner(ws, "${owner_id}/../../outside")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.PathEscape { .. } => true,
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.InvalidConfig { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert escaped_parent
+        let empty = try {
+            let _ = plan_owner(ws, "")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.NotFound { .. } => true,
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.InvalidConfig { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert empty
+
+        let (hand_id, hand_doc) = cutfac.core.create_item(ws, "Hand", "", "", "")?
+        let hand = plan_owner(ws, hand_id)?
+        let hand_key = quota_item_key(hand.id, hand.created)?
+        let _ = quota_work_locked(dir, hand_key, false, .None)?
+        let _ = quota_work_locked(dir, hand_key, false, .None)?
+        let after = ptest_lines(dir)?
+        assert after.len() == 2
+        assert after[1].contains(" seen ${hand_id}@${hand_doc.created}")
+    }
+}
+
+test "keychain copy keeps a high-water count when the file is lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        write_record(dir, "videos.log", "10 made old@1\n")?
+
+        let (first_id, first_doc, first_copy) =
+            ptest_make(ws, "One", dir, false, .Some([]), false)?
+        let .Some(kept1) = first_copy else { assert false; return }
+        assert kept1.len() == 2
+        assert kept1[0] == "10 made old@1"
+        assert kept1[1].contains(" made ${first_id}@${first_doc.created}")
+
+        let (second_id, second_doc, second_copy) =
+            ptest_make(ws, "Two", dir, false, .Some(kept1), false)?
+        let .Some(kept2) = second_copy else { assert false; return }
+        assert kept2.len() == 3
+        assert kept2[2].contains(" made ${second_id}@${second_doc.created}")
+
+        write_record(dir, "videos.log", "")?
+        let (plan, no_update) = quota_status_locked(dir, false, true, .Some(kept2.clone()))
+        assert plan.used == 3 && no_update.is_none()
+        let counted = "${first_id}@${first_doc.created}"
+        let _ = quota_work_locked(dir, counted, false, .Some(kept2.clone()))?
+        assert ptest_lines(dir)?.len() == 0
+
+        let refused = try {
+            let _ = ptest_make(ws, "Four", dir, false, .Some(kept2.clone()), false)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => ptest_refusal(message),
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert refused
+
+        write_record(dir, "videos.log", "20 made extra@3\n")?
+        let (plan2, update) = quota_status_locked(dir, false, true, .Some(kept2))
+        assert plan2.used == 3
+        let .Some(copy) = update else { assert false; return }
+        assert copy.len() == 4 && copy[3] == "20 made extra@3"
+    }
+}
+
+test "reconciliation is computed before refusal at the free limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        write_record(dir, "videos.log", "10 made a@1\n11 made b@2\n12 made c@3\n")?
+        let .Some(merged) = quota_reconcile_update(dir, .Some([])) else {
+            assert false
+            return
+        }
+        assert merged.len() == 3 && merged[2] == "12 made c@3"
+        let refused = try {
+            let _ = ptest_make(ws, "Four", dir, false, .Some([]), false)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => ptest_refusal(message),
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert refused
+        let (plan, update) = quota_status_locked(dir, false, true, .Some([]))
+        assert plan.used == 3
+        let .Some(copy) = update else { assert false; return }
+        assert copy.len() == 3
+    }
+}
+
+test "unreadable count file allows backup-confirmed edits but refuses new admissions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/blocked/videos.log")?
+        let backup: Vec<str> = ["10 made one@1", "20 seen two@2"]
+        let _ = quota_work_locked("/blocked", "one@1", false, .Some(backup.clone()))?
+        let _ = quota_work_locked("/blocked", "two@2", false, .Some(backup.clone()))?
+        let refused = try {
+            let _ = quota_work_locked("/blocked", "three@3", false, .Some(backup.clone()))?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.Io { .. } => true,
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => false,
+        }
+        assert refused
+        let no_backup = try {
+            let _ = quota_work_locked("/blocked", "one@1", false, .None)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.Io { .. } => true,
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => false,
+        }
+        assert no_backup
+    }
+}
+
+test "full creation supports explicit ids and inputs without deleting adopted media" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        ws.mkdir("items/adopted")?
+        ws.write_text("items/adopted/clip.mp4", "media")?
+        let item = QuotaItem { title: "Explicit", explicit_id: "adopted", inputs_json: "{}" }
+        let (id, doc, _) = quota_create_locked(ws, item, false, dir, false, .None)?
+        assert id == "adopted"
+        assert ws.read_text("items/adopted/clip.mp4")? == "media"
+        let lines = ptest_lines(dir)?
+        assert lines.len() == 1 && lines[0].contains(" made adopted@${doc.created}")
+        assert ptest_written_without_pending(dir)?
+        assert ws.exists("items/adopted/item.yaml")?
+
+        let before_lines = ptest_lines(dir)?.len()
+        let before_items = cutfac.core.list_items(ws)?.len()
+        for bad_id in ["bad id", "bad\nid", "..", "/absolute"] {
+            let refused = try {
+                let _ = quota_create_locked(
+                    ws, QuotaItem { title: "Bad", explicit_id: bad_id.clone() }, false, dir, false, .None
+                )?
+                false
+            } catch {
+                cutfac.core.WorkspaceError.InvalidConfig { message } => message == "Invalid item id",
+                cutfac.core.WorkspaceError.NotFound { .. } |
+                cutfac.core.WorkspaceError.PathEscape { .. } |
+                cutfac.core.WorkspaceError.Io { .. } => false,
+            }
+            assert refused
+        }
+        let big = std.bytes.Bytes.with_capacity(500)
+        for _ in 0..500 { big.push_byte(97) }
+        let overlong = big.to_str() ?? ""
+        let long_refused = try {
+            let _ = quota_create_locked(
+                ws, QuotaItem { title: "Long", explicit_id: overlong }, false, dir, false, .None
+            )?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => message == "Invalid item id",
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert long_refused
+        let format_space = try {
+            let _ = quota_create_locked(
+                ws, QuotaItem { title: "Space", format: "bad format" }, false, dir, false, .None
+            )?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => message == "Invalid item format",
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert format_space
+        let bad_inputs = try {
+            let _ = quota_create_locked(
+                ws, QuotaItem { title: "Inputs", explicit_id: "inputs-id", inputs_json: "{" },
+                false, dir, false, .None
+            )?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => message == "Invalid item inputs",
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert bad_inputs
+        assert ptest_lines(dir)?.len() == before_lines
+        assert cutfac.core.list_items(ws)?.len() == before_items
+        assert !ws.exists("items/bad id")?
+    }
+}
+
+test "a count record near its size limit refuses before creating any item" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        let big = std.bytes.Bytes.with_capacity(1048600)
+        for _ in 0..1048300 { big.push_byte(10) }
+        write_record(dir, "videos.log", big.to_str()?)?
+        let before = read_record(dir, "videos.log", 1048576)?
+        let refused = try {
+            let _ = ptest_make(ws, "Overflow", dir, false, .None, false)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.Io { message } => message.contains("full"),
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => false,
+        }
+        assert refused
+        assert cutfac.core.list_items(ws)?.len() == 0
+        assert read_record(dir, "videos.log", 1048576)? == before
+    }
+}
+
+test "a core rejection after reservation restores the count file and creates nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        write_record(dir, "videos.log", "10 made old@1\n")?
+        let refused = try {
+            let _ = quota_create_locked(
+                ws, QuotaItem { title: "Inputs", explicit_id: "inputs-fail", inputs_json: "{\"x\":\"y\"}" },
+                false, dir, false, .None
+            )?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => message.contains("Inputs belong to a format"),
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert refused
+        assert cutfac.core.list_items(ws)?.len() == 0
+        assert read_record(dir, "videos.log", 1048576)? == "10 made old@1\n"
+        assert !ws.exists("items/inputs-fail")?
+    }
+}
+
+test "line injection in a video key is refused before writing a count line" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let dir = "/isolated/data"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        ws.mkdir("items/evil")?
+        ws.write_text(
+            "items/evil/item.yaml",
+            "title: Evil\nstatus: drafting\ncreated: \"1\\n20 made victim@9\"\nupdated: \"1\"\n",
+        )?
+        let before = ptest_lines(dir)?.len()
+        let refused = try {
+            let owner = plan_owner(ws, "evil")?
+            let key = quota_item_key(owner.id, owner.created)?
+            let _ = quota_work_locked(dir, key, false, .None)?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { message } => message == "Could not count this video",
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false,
+        }
+        assert refused
+        let lines = ptest_lines(dir)?
+        assert lines.len() == before
+        for line in lines {
+            assert !line.contains("victim@9")
+        }
+    }
+}

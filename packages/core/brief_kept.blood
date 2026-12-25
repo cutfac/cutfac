@@ -1,0 +1,938 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// pointers.json beside item.yaml: whole videos kept on an item so every run of it reads them.
+
+pub const KEPT_FILE: str = "pointers.json"
+pub const MAX_KEPT_POINTERS: u64 = 5
+pub const KEPT_NO_REVISION: str = "none"
+
+@derive(Eq, Show, std.Json)
+pub struct KeptItemRef {
+    pub id: str
+    pub created: str = ""
+    /// True only for an explicitly written empty `created: ""` key; missing and empty differ.
+    pub created_present: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KeptPointer {
+    pub kind: str = "item"
+    pub item: KeptItemRef
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KeptEntry {
+    pub pointer: KeptPointer
+    pub title: str
+    pub added: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KeptPointers {
+    pub version: u64 = 1
+    pub kept: Vec<KeptEntry> = []
+}
+
+@derive(Eq, Show)
+pub enum KeptChange {
+    Add { pointer: KeptPointer }
+    Remove { id: str }
+    Relink { from: str, to: KeptPointer }
+    Reset
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KeptLoad {
+    pub kept: KeptPointers
+    pub revision: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KeptEntryView {
+    pub pointer: KeptPointer
+    pub title: str
+    pub added: str
+    pub state: str
+}
+
+priv struct BriefResolved {
+    pub id: str
+    pub dir: str
+    pub exists: bool
+    pub identity: Option<std.sys.FileId> = .None
+}
+
+priv struct BriefItemMeta {
+    pub title: str
+    pub created: Option<str> = .None
+}
+
+/// Build an item pointer for kept videos; an empty `created` leaves the optional key out.
+pub fn kept_pointer(id: str, created: str) -> KeptPointer {
+    KeptPointer {
+        kind: "item",
+        item: KeptItemRef {
+            id: id.clone(),
+            created: created.clone(),
+            created_present: false,
+        },
+    }
+}
+
+/// Build an item pointer with explicit presence for `created` (missing vs empty are distinct).
+pub fn kept_pointer_exact(id: str, created: Option<str>) -> KeptPointer {
+    match created {
+        .Some(c) => KeptPointer {
+            kind: "item",
+            item: KeptItemRef {
+                id: id.clone(),
+                created: c.clone(),
+                created_present: c.is_empty(),
+            },
+        },
+        .None => kept_pointer(id, ""),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scene ids and on-disk canonicalization
+
+priv fn brief_matches_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < needle.len() {
+        if text.byte(at + i) != needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn brief_scene_suffix_ok(rest: str) -> bool {
+    let parts = rest.split("/")
+    if parts.len() != 2 {
+        return false
+    }
+    let batch = parts[0]
+    let num = parts[1]
+    if batch.len() != 8 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 8 {
+        let b = batch.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+        i += 1
+    }
+    if num.len() == 1 {
+        let b = num.byte(0)
+        return b >= 49 && b <= 57
+    }
+    if num.len() == 2 {
+        let b0 = num.byte(0)
+        let b1 = num.byte(1)
+        return b0 >= 49 && b0 <= 57 && b1 >= 48 && b1 <= 57
+    }
+    false
+}
+
+/// The item a scene id belongs to, per src/core/sceneSchema.ts, or none for an item id.
+priv fn brief_scene_parent(id: str) -> Option<str> {
+    let needle = "/edits/scenes/"
+    let nlen = needle.len()
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i + nlen <= id.len() {
+        if brief_matches_at(id, i, needle) {
+            if i > 0 {
+                let parent = id[0..i].clone()
+                let rest = id[i + nlen..id.len()].clone()
+                if brief_scene_suffix_ok(rest) {
+                    found = .Some(parent)
+                }
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn brief_stat_opt(ws: Workspace, rel: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { WorkspaceError } {
+    let found: Option<std.sys.Stat> = try {
+        .Some(ws.stat(rel.clone())?)
+    } catch {
+        WorkspaceError.NotFound { .. } => .None
+        WorkspaceError.PathEscape { path } => fail .PathEscape { path }
+        WorkspaceError.InvalidConfig { message } => fail .InvalidConfig { message }
+        WorkspaceError.Io { message } => fail .Io { message }
+    }
+    found
+}
+
+/// Only the filesystem can prove that two spellings address the same folder.
+/// A missing path keeps its complete original id, even below an aliased parent.
+priv fn brief_resolve_item(ws: Workspace, id: str) -> BriefResolved needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, id)?
+    let .Some(info) = brief_stat_opt(ws, dir)? else {
+        return BriefResolved { id: id.clone(), dir, exists: false }
+    }
+    if info.kind != .Dir {
+        return BriefResolved { id: id.clone(), dir, exists: false }
+    }
+    let segs = id.split("/")
+    let canonical: Vec<str> = []
+    let cur_rel = ws.config.paths.items.clone()
+    let i: u64 = 0
+    while i < segs.len() {
+        let seg = segs[i].clone()
+        let entries = ws.list_dir(cur_rel.clone())?
+        let chosen: Option<str> = .None
+        for entry in entries {
+            if entry.kind == .Dir && entry.name == seg {
+                chosen = .Some(seg.clone())
+                break
+            }
+        }
+        if chosen.is_none() {
+            if ws.stat("$cur_rel/$seg")?.file_id() is .Some(requested) {
+                for entry in entries {
+                    if entry.kind == .Dir {
+                        let candidate = ws.stat("$cur_rel/${entry.name}")?
+                        if candidate.file_id() is .Some(actual) && actual == requested {
+                            chosen = .Some(entry.name.clone())
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let .Some(name) = chosen else {
+            fail .InvalidConfig { message: "Cannot verify folder spelling for $id; use its exact name" }
+        }
+        canonical.push(name.clone())
+        cur_rel = "$cur_rel/$name"
+        i += 1
+    }
+    let canonical_id = std.text.join(canonical, "/")
+    BriefResolved { id: canonical_id, dir: cur_rel, exists: true, identity: info.file_id() }
+}
+
+priv fn brief_same_video(a: BriefResolved, b: BriefResolved) -> bool {
+    if a.identity is .Some(x) && b.identity is .Some(y) {
+        return x == y
+    }
+    a.id == b.id
+}
+
+priv fn brief_ids_same_video(ws: Workspace, a_id: str, b_id: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if a_id == b_id {
+        return true
+    }
+    let a = brief_resolve_item(ws, a_id)?
+    let b = brief_resolve_item(ws, b_id)?
+    brief_same_video(a, b)
+}
+
+priv fn brief_owner_is_scene(raw_id: str, owner: BriefResolved) -> bool {
+    if brief_scene_parent(raw_id.clone()) is .Some(_) {
+        return true
+    }
+    brief_scene_parent(owner.id.clone()) is .Some(_)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Target item metadata: only title and created, so unrelated malformed feedback never blocks.
+
+priv fn brief_meta_string(doc: yaml.Doc, node: yaml.NodeId, key: str) -> str fails { WorkspaceError } {
+    let .Some(id) = doc.resolve(node) else {
+        fail .InvalidConfig { message: "item $key is unresolved" }
+    }
+    if doc.is_null(id) || doc.as_bool(id).is_some() || doc.as_i64(id).is_some() ||
+        doc.as_u64(id).is_some() || doc.as_f64(id).is_some() {
+        fail .InvalidConfig { message: "item $key must be a string" }
+    }
+    if doc.tag(id) is .Some(tag) {
+        if std.text.from_utf8_lossy(tag) != "tag:yaml.org,2002:str" {
+            fail .InvalidConfig { message: "item $key must be a string" }
+        }
+    }
+    let .Some(value) = doc.as_str(id) else {
+        fail .InvalidConfig { message: "item $key must be a string" }
+    }
+    value
+}
+
+priv fn brief_parse_item_meta(raw: str) -> BriefItemMeta fails { WorkspaceError } {
+    let doc = try {
+        yaml.Doc.parse_with(raw, yaml.Options { allow_duplicate_keys: false, validate_aliases: true })?
+    } catch {
+        _ => fail .InvalidConfig { message: "item metadata is not valid YAML" }
+    }
+    let .Some(root) = doc.doc_root(0) else {
+        fail .InvalidConfig { message: "item metadata is empty" }
+    }
+    if doc.doc_count() != 1 || doc.kind(root) != .Map {
+        fail .InvalidConfig { message: "item metadata must be a mapping" }
+    }
+    let .Some(title_node) = doc.get(root, "title") else {
+        fail .InvalidConfig { message: "item title is missing" }
+    }
+    let title = brief_meta_string(doc, title_node, "title")?
+    let created: Option<str> = .None
+    if doc.get(root, "created") is .Some(cv) {
+        created = .Some(brief_meta_string(doc, cv, "created")?)
+    }
+    BriefItemMeta { title, created }
+}
+
+priv fn brief_load_item_meta(ws: Workspace, dir: str) -> BriefItemMeta needs { std.sys.Fs } fails { WorkspaceError } {
+    let rel = "$dir/item.yaml"
+    if !(ws.exists(rel.clone())?) {
+        fail .NotFound { message: "Item metadata not found" }
+    }
+    let raw = ws.read_text(rel)?
+    brief_parse_item_meta(raw)?
+}
+
+priv fn brief_created_claim(pointer: KeptPointer) -> Option<str> {
+    if pointer.item.created_present || !pointer.item.created.is_empty() {
+        .Some(pointer.item.created.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn brief_pointer_matches(pointer: KeptPointer, target_created: Option<str>) -> bool {
+    match brief_created_claim(pointer) {
+        .Some(claim) => match target_created {
+            .Some(actual) => claim == actual
+            .None => false
+        }
+        .None => true
+    }
+}
+
+priv fn brief_opt_same(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y
+            .None => false
+        }
+        .None => match b {
+            .Some(_) => false
+            .None => true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Validation and encoding
+
+priv fn brief_kept_invalid(file: str, detail: str) -> WorkspaceError {
+    WorkspaceError.InvalidConfig { message: "$file: $detail" }
+}
+
+/// Decode and validate pointers.json. Whole videos only, version 1, at most five unique videos.
+priv fn brief_decode_kept(
+    ws: Workspace,
+    file: str,
+    raw: str,
+) -> KeptPointers needs { std.sys.Fs } fails { WorkspaceError } {
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail brief_kept_invalid(file.clone(), "not valid JSON")
+    }
+    if !root.is_object() {
+        fail brief_kept_invalid(file.clone(), "expected a JSON object")
+    }
+    let .Some(version_v) = root.get_view("version") else {
+        fail brief_kept_invalid(file.clone(), "version is missing")
+    }
+    let version = version_v.as_u64() ?? 0
+    if version != 1 {
+        fail brief_kept_invalid(file.clone(), "version must be 1")
+    }
+    let .Some(kept_v) = root.get_view("kept") else {
+        fail brief_kept_invalid(file.clone(), "kept is missing")
+    }
+    if !kept_v.is_array() {
+        fail brief_kept_invalid(file.clone(), "kept must be an array")
+    }
+    let count = kept_v.len()
+    if count > MAX_KEPT_POINTERS {
+        fail .InvalidConfig {
+            message: "$file: A video can keep up to $MAX_KEPT_POINTERS videos",
+        }
+    }
+    let kept: Vec<KeptEntry> = []
+    let resolved_kept: Vec<BriefResolved> = []
+    let raw_seen: Map<str, bool> = Map.new()
+    let i: u64 = 0
+    while i < count {
+        let .Some(ev) = kept_v.at_view(i) else {
+            fail brief_kept_invalid(file.clone(), "invalid kept entry")
+        }
+        if !ev.is_object() {
+            fail brief_kept_invalid(file.clone(), "each kept entry must be an object")
+        }
+        let .Some(pv) = ev.get_view("pointer") else {
+            fail brief_kept_invalid(file.clone(), "pointer is missing")
+        }
+        if !pv.is_object() {
+            fail brief_kept_invalid(file.clone(), "pointer must be an object")
+        }
+        if pv.get_view("part") is .Some(_) {
+            fail brief_kept_invalid(file.clone(), "Only whole videos can be kept")
+        }
+        let kind = match pv.get_view("kind") {
+            .Some(kv) => match kv.as_str() {
+                .Some(s) => s
+                .None => fail brief_kept_invalid(file.clone(), "pointer kind must be a string")
+            }
+            .None => fail brief_kept_invalid(file.clone(), "pointer kind is missing")
+        }
+        if kind != "item" {
+            fail brief_kept_invalid(file.clone(), "pointer kind must be item")
+        }
+        let .Some(iv) = pv.get_view("item") else {
+            fail brief_kept_invalid(file.clone(), "pointer item is missing")
+        }
+        if !iv.is_object() {
+            fail brief_kept_invalid(file.clone(), "pointer item must be an object")
+        }
+        let id = match iv.get_view("id") {
+            .Some(idv) => match idv.as_str() {
+                .Some(s) => s
+                .None => fail brief_kept_invalid(file.clone(), "pointer item id must be a string")
+            }
+            .None => fail brief_kept_invalid(file.clone(), "pointer item id is missing")
+        }
+        if id.trim().is_empty() {
+            fail brief_kept_invalid(file.clone(), "pointer item id is empty")
+        }
+        let created = ""
+        let created_key_present = false
+        match iv.get_view("created") {
+            .Some(cv) => {
+                if cv.is_null() {
+                    fail brief_kept_invalid(file.clone(), "pointer item created must be a string")
+                }
+                match cv.as_str() {
+                    .Some(s) => {
+                        created = s
+                        created_key_present = true
+                    }
+                    .None => fail brief_kept_invalid(file.clone(), "pointer item created must be a string")
+                }
+            }
+            .None => {}
+        }
+        let title = match ev.get_view("title") {
+            .Some(tv) => match tv.as_str() {
+                .Some(s) => s
+                .None => fail brief_kept_invalid(file.clone(), "entry title must be a string")
+            }
+            .None => fail brief_kept_invalid(file.clone(), "entry title is missing")
+        }
+        let added = match ev.get_view("added") {
+            .Some(av) => match av.as_str() {
+                .Some(s) => s
+                .None => fail brief_kept_invalid(file.clone(), "entry added must be a string")
+            }
+            .None => fail brief_kept_invalid(file.clone(), "entry added is missing")
+        }
+        if raw_seen.contains(id.clone()) {
+            fail brief_kept_invalid(file.clone(), "$id is kept twice")
+        }
+        raw_seen.insert(id.clone(), true)
+        let resolved = brief_resolve_item(ws, id.clone())?
+        let canonical_id = resolved.id.clone()
+        let normalized_present = created_key_present && created.is_empty()
+        let new_claim: Option<str> = if created_key_present || !created.is_empty() {
+            .Some(created.clone())
+        } else {
+            .None
+        }
+        let duplicate = false
+        let j: u64 = 0
+        while j < kept.len() {
+            if brief_same_video(resolved, resolved_kept[j]) {
+                let existing_claim = brief_created_claim(kept[j].pointer.clone())
+                if !brief_opt_same(existing_claim, new_claim.clone()) {
+                    fail brief_kept_invalid(
+                        file.clone(),
+                        "$canonical_id is kept twice as two different videos",
+                    )
+                }
+                duplicate = true
+                break
+            }
+            j += 1
+        }
+        if !duplicate {
+            kept.push(KeptEntry {
+                pointer: KeptPointer {
+                    kind: "item",
+                    item: KeptItemRef {
+                        id: canonical_id,
+                        created,
+                        created_present: normalized_present,
+                    },
+                },
+                title,
+                added,
+            })
+            resolved_kept.push(resolved)
+        }
+        i += 1
+    }
+    KeptPointers { version: 1, kept }
+}
+
+/// Encode pointers.json with the original field shape, omitting a missing `created`.
+pub fn kept_json(pointers: KeptPointers) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", pointers.version)
+    w.key("kept")
+    w.begin_array()
+    let i: u64 = 0
+    while i < pointers.kept.len() {
+        let entry = pointers.kept[i].clone()
+        w.begin_object()
+        w.key("pointer")
+        w.begin_object()
+        w.field_str("kind", entry.pointer.kind.clone())
+        w.key("item")
+        w.begin_object()
+        w.field_str("id", entry.pointer.item.id.clone())
+        if entry.pointer.item.created_present || !entry.pointer.item.created.is_empty() {
+            w.field_str("created", entry.pointer.item.created.clone())
+        }
+        w.end_object()
+        w.end_object()
+        w.field_str("title", entry.title.clone())
+        w.field_str("added", entry.added.clone())
+        w.end_object()
+        i += 1
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guarded reads
+
+priv fn brief_kept_file_bytes(
+    ws: Workspace,
+    rel: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { WorkspaceError } {
+    let st_opt = brief_stat_opt(ws, rel.clone())?
+    match st_opt {
+        .None => .None
+        .Some(st) => {
+            if st.kind != .File {
+                fail .Io { message: "Expected a file: $rel" }
+            }
+            .Some(ws.read_bytes(rel)?)
+        }
+    }
+}
+
+priv fn brief_sha256(bytes: Vec<u8>) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+/// The raw SHA-256 revision of pointers.json, or "none" when absent or on a scene.
+pub fn kept_revision(ws: Workspace, item_id: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let owner = brief_resolve_item(ws, item_id.clone())?
+    if brief_owner_is_scene(item_id, owner.clone()) {
+        return KEPT_NO_REVISION.clone()
+    }
+    let rel = "${owner.dir}/$KEPT_FILE"
+    match brief_kept_file_bytes(ws, rel)? {
+        .Some(bytes) => brief_sha256(bytes),
+        .None => KEPT_NO_REVISION.clone(),
+    }
+}
+
+/// The videos kept on an item; none without pointers.json or on a scene, error when corrupt.
+pub fn read_kept(ws: Workspace, item_id: str) -> KeptPointers needs { std.sys.Fs } fails { WorkspaceError } {
+    let owner = brief_resolve_item(ws, item_id.clone())?
+    if brief_owner_is_scene(item_id, owner.clone()) {
+        return KeptPointers {}
+    }
+    let rel = "${owner.dir}/$KEPT_FILE"
+    let .Some(bytes) = brief_kept_file_bytes(ws, rel.clone())? else {
+        return KeptPointers {}
+    }
+    let raw = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidConfig { message: "Invalid UTF-8 in $rel" }
+    }
+    brief_decode_kept(ws, rel, raw)?
+}
+
+/// For prompts and agents, a list that can't be read is no list.
+pub fn kept_or_empty(ws: Workspace, item_id: str) -> KeptPointers needs { std.sys.Fs } {
+    try {
+        read_kept(ws, item_id)?
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => KeptPointers {}
+    }
+}
+
+/// Kept videos with the raw bytes token they were read at; unreadable bytes are an empty list.
+pub fn load_kept(ws: Workspace, item_id: str) -> KeptLoad needs { std.sys.Fs } fails { WorkspaceError } {
+    let owner = brief_resolve_item(ws, item_id.clone())?
+    if brief_owner_is_scene(item_id, owner.clone()) {
+        return KeptLoad { kept: KeptPointers {}, revision: KEPT_NO_REVISION.clone() }
+    }
+    let rel = "${owner.dir}/$KEPT_FILE"
+    let .Some(bytes) = brief_kept_file_bytes(ws, rel.clone())? else {
+        return KeptLoad { kept: KeptPointers {}, revision: KEPT_NO_REVISION.clone() }
+    }
+    let revision = brief_sha256(bytes.clone())
+    let raw = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => return KeptLoad { kept: KeptPointers {}, revision }
+    }
+    let kept = try {
+        brief_decode_kept(ws, rel, raw)?
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => KeptPointers {}
+    }
+    KeptLoad { kept, revision }
+}
+
+/// What the board shows of each kept entry, with its current state and title.
+pub fn kept_detail(ws: Workspace, item_id: str) -> Vec<KeptEntryView> needs { std.sys.Fs } fails { WorkspaceError } {
+    let owner = brief_resolve_item(ws, item_id.clone())?
+    if brief_owner_is_scene(item_id, owner) {
+        return []
+    }
+    let pointers = read_kept(ws, item_id.clone())?
+    let out: Vec<KeptEntryView> = []
+    let i: u64 = 0
+    while i < pointers.kept.len() {
+        let entry = pointers.kept[i].clone()
+        let pointer = entry.pointer.clone()
+        let added = entry.added.clone()
+        let title = entry.title.clone()
+        let state = "missing"
+        let tdir = brief_resolve_item(ws, pointer.item.id.clone())?
+        if tdir.exists && !brief_same_video(owner, tdir) &&
+            !brief_owner_is_scene(pointer.item.id, tdir) {
+            let meta_opt: Option<BriefItemMeta> = try {
+                .Some(brief_load_item_meta(ws, tdir.dir.clone())?)
+            } catch {
+                WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => .None
+            }
+            if meta_opt is .Some(meta) {
+                if brief_pointer_matches(pointer.clone(), meta.created.clone()) {
+                    state = "available"
+                    title = meta.title.clone()
+                } else {
+                    state = "replaced"
+                }
+            }
+        }
+        out.push(KeptEntryView {
+            pointer,
+            title,
+            added,
+            state: state.clone(),
+        })
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guarded edits
+
+priv fn brief_kept_admit(
+    ws: Workspace,
+    owner: BriefResolved,
+    pointer: KeptPointer,
+) -> KeptEntry needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    if pointer.kind != "item" {
+        fail .InvalidConfig { message: "Only item pointers can be kept" }
+    }
+    let raw_target = pointer.item.id.clone()
+    if raw_target.trim().is_empty() {
+        fail .InvalidConfig { message: "A kept video needs an id" }
+    }
+    if brief_scene_parent(raw_target.clone()) is .Some(_) {
+        fail .InvalidConfig { message: "A scene cannot be kept on a video" }
+    }
+    let target = brief_resolve_item(ws, raw_target.clone())?
+    if brief_scene_parent(target.id.clone()) is .Some(_) {
+        fail .InvalidConfig { message: "A scene cannot be kept on a video" }
+    }
+    if !target.exists {
+        fail .NotFound { message: "Attached video not found: $raw_target" }
+    }
+    if brief_same_video(owner, target.clone()) {
+        fail .InvalidConfig { message: "A video can't keep itself: $raw_target" }
+    }
+    let meta = try {
+        brief_load_item_meta(ws, target.dir.clone())?
+    } catch {
+        WorkspaceError.NotFound { .. } => fail .NotFound { message: "Attached video not found: $raw_target" }
+        WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => {
+            fail .InvalidConfig {
+                message: "Attached video $raw_target can't be read; remove it from the request",
+            }
+        }
+    }
+    if !brief_pointer_matches(pointer, meta.created) {
+        fail .InvalidConfig {
+            message: "This video is now a different video in the same folder. Pick it again before sending.",
+        }
+    }
+    KeptEntry {
+        pointer: kept_pointer_exact(target.id, meta.created),
+        title: meta.title.clone(),
+        added: persistence_now_iso(),
+    }
+}
+
+priv fn brief_kept_change(
+    ws: Workspace,
+    item_id: str,
+    change: KeptChange,
+    expected: Option<str>,
+    expected_owner: Option<str>,
+) -> KeptPointers needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let pre = brief_resolve_item(ws, item_id.clone())?
+    if brief_owner_is_scene(item_id.clone(), pre) {
+        fail .InvalidConfig { message: "A scene has no videos kept on it" }
+    }
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    let owner = brief_resolve_item(ws, item_id.clone())?
+    if brief_owner_is_scene(item_id.clone(), owner.clone()) {
+        fail .InvalidConfig { message: "A scene has no videos kept on it" }
+    }
+    if !owner.exists {
+        fail .NotFound { message: "Item $item_id not found" }
+    }
+    let owner_meta = get_item(ws, owner.id)?
+    if expected_owner is .Some(exp) {
+        let actual_owner = owner_meta.created.clone()
+        if exp != actual_owner {
+            fail .InvalidConfig {
+                message: "STALE_REVISION:owner:$actual_owner The video was replaced by another with the same name.",
+            }
+        }
+    }
+
+    let rel = "${owner.dir}/$KEPT_FILE"
+    let stored_bytes = brief_kept_file_bytes(ws, rel.clone())?
+    let actual_rev = match stored_bytes.clone() {
+        .Some(bytes) => brief_sha256(bytes),
+        .None => KEPT_NO_REVISION.clone(),
+    }
+    if expected is .Some(exp) {
+        if exp != actual_rev {
+            fail .InvalidConfig {
+                message: "STALE_REVISION:kept:$actual_rev The kept references changed since they were read. Read them again and retry.",
+            }
+        }
+    }
+    let reset = match change {
+        .Reset => true
+        _ => false
+    }
+    let current = if reset {
+        KeptPointers {}
+    } else {
+        match stored_bytes {
+            .Some(bytes) => {
+                let raw = try {
+                    std.text.from_utf8(bytes)?
+                } catch {
+                    std.Malformed { .. } => fail .InvalidConfig {
+                        message: "The videos kept on this video can't be read. Make the list again first.",
+                    }
+                }
+                try {
+                    brief_decode_kept(ws, rel.clone(), raw)?
+                } catch {
+                    WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => fail .InvalidConfig {
+                        message: "The videos kept on this video can't be read. Make the list again first.",
+                    }
+                }
+            }
+            .None => KeptPointers {},
+        }
+    }
+
+    let next = KeptPointers {}
+    let changed = true
+    match change {
+        .Reset => {
+            next = KeptPointers {}
+        }
+        .Remove { id } => {
+            let _ = item_dir(ws, id.clone())?
+            let kept_next: Vec<KeptEntry> = []
+            let removed = false
+            let i: u64 = 0
+            while i < current.kept.len() {
+                let same = brief_ids_same_video(
+                    ws,
+                    current.kept[i].pointer.item.id,
+                    id,
+                )?
+                if same {
+                    removed = true
+                } else {
+                    kept_next.push(current.kept[i].clone())
+                }
+                i += 1
+            }
+            next = KeptPointers { version: 1, kept: kept_next }
+            changed = removed
+        }
+        .Add { pointer } => {
+            let entry = brief_kept_admit(ws, owner.clone(), pointer)?
+            let existing = current.kept.len()
+            let existing_idx: Option<u64> = .None
+            let i: u64 = 0
+            while i < current.kept.len() {
+                let same = brief_ids_same_video(
+                    ws,
+                    current.kept[i].pointer.item.id,
+                    entry.pointer.item.id,
+                )?
+                if same {
+                    existing_idx = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            if existing_idx is .Some(idx) {
+                let old_claim = brief_created_claim(current.kept[idx].pointer.clone())
+                let new_claim = brief_created_claim(entry.pointer.clone())
+                if !brief_opt_same(old_claim, new_claim) {
+                    fail .InvalidConfig {
+                        message: "This video is already kept as an older version. Relink or remove it first.",
+                    }
+                }
+                next = current.clone()
+                changed = false
+            } else {
+                if existing >= MAX_KEPT_POINTERS {
+                    fail .InvalidConfig {
+                        message: "A video can keep up to $MAX_KEPT_POINTERS videos",
+                    }
+                }
+                let kept_next = current.kept.clone()
+                kept_next.push(entry)
+                next = KeptPointers { version: 1, kept: kept_next }
+            }
+        }
+        .Relink { from, to } => {
+            let _ = item_dir(ws, from.clone())?
+            let entry = brief_kept_admit(ws, owner.clone(), to)?
+            let from_found = false
+            let i: u64 = 0
+            while i < current.kept.len() {
+                let same = brief_ids_same_video(
+                    ws,
+                    current.kept[i].pointer.item.id,
+                    from,
+                )?
+                if same {
+                    from_found = true
+                    break
+                }
+                i += 1
+            }
+            if !from_found {
+                next = current.clone()
+                changed = false
+            } else {
+                let kept_next: Vec<KeptEntry> = []
+                let j: u64 = 0
+                while j < current.kept.len() {
+                    let existing = current.kept[j].clone()
+                    let is_from = brief_ids_same_video(
+                        ws,
+                        existing.pointer.item.id,
+                        from,
+                    )?
+                    if is_from {
+                        kept_next.push(entry.clone())
+                    } else {
+                        let is_target = brief_ids_same_video(
+                            ws,
+                            existing.pointer.item.id,
+                            entry.pointer.item.id,
+                        )?
+                        if !is_target {
+                            kept_next.push(existing)
+                        }
+                    }
+                    j += 1
+                }
+                next = KeptPointers { version: 1, kept: kept_next }
+            }
+        }
+    }
+    if !changed {
+        return current
+    }
+    let text = kept_json(next.clone())
+    ws.write_text(rel, text)?
+    next
+}
+
+/// Change kept videos without a revision token, under the workspace edit lock.
+pub fn change_kept(
+    ws: Workspace,
+    item_id: str,
+    change: KeptChange,
+) -> KeptPointers needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    brief_kept_change(ws, item_id, change, .None, .None)?
+}
+
+/// Change kept videos only when pointers.json still has the raw revision the caller read.
+pub fn change_kept_checked(
+    ws: Workspace,
+    item_id: str,
+    change: KeptChange,
+    expected_rev: str,
+) -> KeptPointers needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    brief_kept_change(ws, item_id, change, .Some(expected_rev.clone()), .None)?
+}
+
+/// Guarded edit checking both the owner incarnation (`created`) and raw pointers.json revision.
+pub fn change_kept_if_match(
+    ws: Workspace,
+    item_id: str,
+    change: KeptChange,
+    owner_created: str,
+    expected_rev: str,
+) -> KeptPointers needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    brief_kept_change(
+        ws,
+        item_id,
+        change,
+        .Some(expected_rev.clone()),
+        .Some(owner_created.clone()),
+    )?
+}

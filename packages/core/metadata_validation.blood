@@ -1,0 +1,227 @@
+namespace cutfac.core
+
+// Overlay text comes from callers as well as from parse_item_yaml. Never let
+// "parse or empty object" or a typed field assignment mask a malformed edit.
+priv fn meta_overlay_object(raw: str) -> std.json.Value fails { WorkspaceError } {
+    let value = try { std.json.Value.parse(raw)? } catch {
+        _ => fail .InvalidConfig { message: "Invalid JSON metadata" }
+    }
+    if !value.is_object() { fail .InvalidConfig { message: "Metadata must be a JSON object" } }
+    let _ = meta_yaml_doc(raw)?
+    value
+}
+
+priv fn meta_validate_overlays(fb: Feedback, base: std.json.Value) -> () fails { WorkspaceError } {
+    if !fb.raw_json.is_empty() && fb.raw_json != std.json.Value.encode(base) {
+        let overlay = meta_overlay_object(fb.raw_json)?
+        let full = meta_merge(meta_feedback_value(fb, base), overlay)
+        let doc = meta_yaml_doc(std.json.Value.encode(full))?
+        let .Some(root) = doc.doc_root(0) else { fail .InvalidConfig { message: "Empty feedback metadata" } }
+        let _ = meta_parse_feedback(doc, root, "feedback")?
+    }
+    let variants = meta_get(base, "variants") ?? meta_empty_obj()
+    let saved = meta_get(variants, "saved")
+    let i: u64 = 0
+    while i < fb.variants_saved.len() {
+        let v = fb.variants_saved[i].clone()
+        let prior = meta_matching_row(saved, v.id, i)
+        if !v.raw_json.is_empty() && v.raw_json != std.json.Value.encode(prior) {
+            let overlay = meta_overlay_object(v.raw_json)?
+            let full = meta_merge(meta_variant_value(v, prior), overlay)
+            let doc = meta_yaml_doc(std.json.Value.encode(full))?
+            let .Some(root) = doc.doc_root(0) else { fail .InvalidConfig { message: "Empty variant metadata" } }
+            let _ = meta_parse_variant(doc, root, "variant")?
+        }
+        i += 1
+    }
+}
+
+priv fn meta_overlays_valid(fb: Feedback, base: std.json.Value) -> bool {
+    try {
+        meta_validate_overlays(fb, base)?
+        true
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+    }
+}
+
+// Subdocuments intentionally kept in raw_json. Validate known keys while leaving
+// the original objects (including newer fields) intact.
+priv fn meta_nonempty(doc: yaml.Doc, m: yaml.NodeId, key: str, label: str) -> str fails { WorkspaceError } {
+    let text = meta_req_str(doc, m, key, label)?
+    if text.is_empty() { fail .InvalidConfig { message: "$label.$key cannot be empty" } }
+    text
+}
+
+priv fn meta_integer(doc: yaml.Doc, m: yaml.NodeId, key: str, label: str, min: f64, max: f64) -> f64 fails { WorkspaceError } {
+    let n = meta_require_num_field(doc, m, key, label)?
+    if n != n.floor() || n < min || n > max {
+        fail .InvalidConfig { message: "$label.$key must be an integer in range" }
+    }
+    n
+}
+
+priv fn meta_validate_run(doc: yaml.Doc, node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let agent = meta_req_str(doc, m, "agent", label)?
+    if agent.trim() != agent || parse_agent_name(agent).is_none() {
+        fail .InvalidConfig { message: "$label.agent must name an agent" }
+    }
+    let status = meta_req_str(doc, m, "status", label)?
+    if status != "running" && status != "done" && status != "failed" && status != "stopped" {
+        fail .InvalidConfig { message: "$label.status is not a run status" }
+    }
+    let _ = meta_req_str(doc, m, "startedAt", label)?
+    if meta_opt_str(doc, m, "model", label)? is .Some(model) && !meta_valid_model_name(model) {
+        fail .InvalidConfig { message: "$label.model is not a valid model name" }
+    }
+    if meta_opt_str(doc, m, "effort", label)? is .Some(effort) && !meta_valid_effort(effort) {
+        fail .InvalidConfig { message: "$label.effort is invalid" }
+    }
+    let texts: Vec<str> = ["finishedAt", "reply", "suggestion", "error", "id"]
+    for key in texts { let _ = meta_opt_str(doc, m, key, label)? }
+    let flags: Vec<str> = ["signedOut", "compacted", "effortKeepsCache", "owned", "interrupted"]
+    for key in flags {
+        if meta_field(doc, m, key) is .Some(child) {
+            let scalar = meta_require_scalar(doc, child, "$label.$key")?
+            if !(meta_scalar_value(doc, scalar)? is .Bool { .. }) {
+                fail .InvalidConfig { message: "$label.$key must be a boolean" }
+            }
+        }
+    }
+    let numbers: Vec<str> = ["host", "failedInARow"]
+    for key in numbers {
+        if meta_field(doc, m, key).is_some() {
+            let _ = meta_integer(doc, m, key, label, -9007199254740991.0, 9007199254740991.0)?
+        }
+    }
+}
+
+priv fn meta_validate_cut(doc: yaml.Doc, m: yaml.NodeId, label: str) -> str fails { WorkspaceError } {
+    let _ = meta_integer(doc, m, "number", label, 1.0, 9007199254740991.0)?
+    meta_nonempty(doc, m, "shot", label)?
+}
+
+priv fn meta_validate_shot(doc: yaml.Doc, node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let _ = meta_nonempty(doc, m, "production", label)?
+    let seen: Vec<str> = [meta_validate_cut(doc, m, label)?]
+    if meta_field(doc, m, "rest") is .Some(rest) {
+        let seq = meta_seq_node(doc, rest, "$label.rest")?
+        let n = doc.child_count(seq)
+        if n == 0 || n > 255 || meta_field(doc, m, "piece").is_some() {
+            fail .InvalidConfig { message: "$label.rest must describe additional cuts, not a piece" }
+        }
+        let i: u64 = 0
+        while i < n {
+            if doc.at(seq, i) is .Some(child) {
+                let cut = meta_map_node(doc, child, "$label.rest[$i]")?
+                let id = meta_validate_cut(doc, cut, "$label.rest[$i]")?
+                if seen.contains(id) { fail .InvalidConfig { message: "Duplicate cut in $label" } }
+                seen.push(id)
+            }
+            i += 1
+        }
+    }
+    if meta_field(doc, m, "piece") is .Some(piece) {
+        let p = meta_map_node(doc, piece, "$label.piece")?
+        let count = meta_integer(doc, p, "count", "$label.piece", 2.0, 9007199254740991.0)?
+        let _ = meta_integer(doc, p, "index", "$label.piece", 1.0, count)?
+    }
+}
+
+priv fn meta_validate_pointer(doc: yaml.Doc, m: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    if meta_req_str(doc, m, "kind", label)? != "item" {
+        fail .InvalidConfig { message: "$label.kind must be item" }
+    }
+    let item = meta_require_map_field(doc, m, "item", label)?
+    let _ = meta_nonempty(doc, item, "id", "$label.item")?
+    let _ = meta_opt_str(doc, item, "created", "$label.item")?
+    let .Some(part) = meta_field(doc, m, "part") else { return }
+    let path = "$label.part"
+    let p = meta_map_node(doc, part, path)?
+    let key = meta_nonempty(doc, p, "key", path)?
+    let i: u64 = 0
+    while i < key.len() {
+        let c = key.byte(i)
+        if i >= 64 || !(meta_alpha_digit(c) || c == 95 || c == 45) {
+            fail .InvalidConfig { message: "$path.key is invalid" }
+        }
+        i += 1
+    }
+    let _ = meta_nonempty(doc, p, "revision", path)?
+    let _ = meta_opt_str(doc, p, "frame", path)?
+    meta_validate_range(doc, p, path)?
+    if meta_field(doc, p, "region") is .Some(r) {
+        let _ = meta_parse_region(doc, r, "$path.region")?
+    }
+    if meta_field(doc, p, "shot") is .Some(shot) {
+        if meta_field(doc, p, "end").is_none() || meta_field(doc, p, "region").is_some() {
+            fail .InvalidConfig { message: "$path.shot needs its range and no box" }
+        }
+        meta_validate_shot(doc, shot, "$path.shot")?
+    }
+}
+
+priv fn meta_validate_span(doc: yaml.Doc, node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let id = meta_nonempty(doc, m, "id", label)?
+    let start = meta_require_num_field(doc, m, "from", label)?
+    let stop = meta_require_num_field(doc, m, "until", label)?
+    if meta_utf16_len(id) > 96 || start < 0.0 || stop > 10368000.0 || stop <= start {
+        fail .InvalidConfig { message: "Invalid clip span at $label" }
+    }
+}
+
+priv fn meta_validate_anchor(doc: yaml.Doc, node: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let m = meta_map_node(doc, node, label)?
+    let fps = meta_require_map_field(doc, m, "fps", label)?
+    let den = meta_integer(doc, fps, "den", "$label.fps", 1.0, 1001.0)?
+    let num = meta_integer(doc, fps, "num", "$label.fps", 1.0, 120000.0)?
+    if num < den || num > 120.0 * den { fail .InvalidConfig { message: "$label.fps must be 1–120 fps" } }
+    let .Some(spans) = meta_field(doc, m, "spans") else { fail .InvalidConfig { message: "$label.spans is required" } }
+    let seq = meta_seq_node(doc, spans, "$label.spans")?
+    let n = doc.child_count(seq)
+    if n == 0 || n > 256 { fail .InvalidConfig { message: "$label.spans must have 1–256 entries" } }
+    let i: u64 = 0
+    while i < n {
+        if doc.at(seq, i) is .Some(span) {
+            meta_validate_span(doc, span, "$label.spans[$i]")?
+        }
+        i += 1
+    }
+    if meta_field(doc, m, "mark") is .Some(mark) { meta_validate_span(doc, mark, "$label.mark")? }
+    if meta_field(doc, m, "layer") is .Some(layer) {
+        let l = meta_map_node(doc, layer, "$label.layer")?
+        let _ = meta_nonempty(doc, l, "id", "$label.layer")?
+        let kind = meta_req_str(doc, l, "kind", "$label.layer")?
+        if kind != "text" && kind != "image" && kind != "box" && kind != "scene3d" {
+            fail .InvalidConfig { message: "Unknown $label.layer.kind" }
+        }
+        let dims: Vec<str> = ["x", "y", "w", "h", "widthY", "heightX"]
+        for key in dims {
+            if key.len() == 1 || meta_field(doc, l, key).is_some() {
+                let _ = meta_require_num_field(doc, l, key, "$label.layer")?
+            }
+        }
+    }
+}
+
+priv fn meta_validate_observation(doc: yaml.Doc, m: yaml.NodeId, label: str) -> () fails { WorkspaceError } {
+    let _ = meta_req_str(doc, m, "id", label)?
+    let _ = meta_req_str(doc, m, "title", label)?
+    let _ = meta_opt_str(doc, m, "key", label)?
+    let _ = meta_opt_str(doc, m, "opened", label)?
+    if meta_field(doc, m, "frames") is .Some(frames) {
+        let f = meta_map_node(doc, frames, "$label.frames")?
+        let start = meta_integer(doc, f, "from", "$label.frames", 0.0, 10368000.0)?
+        let _ = meta_integer(doc, f, "until", "$label.frames", start + 1.0, 10368000.0)?
+    }
+    if meta_field(doc, m, "anchor") is .Some(anchor) { meta_validate_anchor(doc, anchor, "$label.anchor")? }
+    if meta_field(doc, m, "evidence") is .Some(evidence) {
+        let e = meta_map_node(doc, evidence, "$label.evidence")?
+        let _ = meta_req_str(doc, e, "excerpt", "$label.evidence")?
+        let _ = meta_opt_str(doc, e, "frame", "$label.evidence")?
+    }
+}

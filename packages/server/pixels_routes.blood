@@ -1,0 +1,1613 @@
+namespace cutfac.server
+
+// Pixel and composition-probe routes: caption PNGs, scrub contact sheets, editable source
+// films and replacement metadata. Workspace access goes through cutfac.core helpers and
+// checked paths only. Rendering is bounded and never invents media or success.
+
+priv const PX_PREVIEWS_DIR: str = ".cutfac/previews"
+priv const PX_MAX_SCRUB_BYTES: u64 = 2 * 1024 * 1024
+priv const PX_MAX_CAPTION_SURFACE: u64 = 9_000_000
+priv const PX_SCRUB_FORMATS: str = "mov,matroska,webm,wav,mp3,flac,aac,image2,png_pipe,jpeg_pipe,webp_pipe"
+priv const PX_SCRUB_GRID_COLS: u64 = 6
+priv const PX_SCRUB_GRID_ROWS: u64 = 5
+priv const PX_SCRUB_GRID_SECONDS: u64 = 2
+priv const PX_SCRUB_GRID_EDGE: u64 = 352
+priv const PX_SCRUB_OVERVIEW_COLS: u64 = 12
+priv const PX_SCRUB_OVERVIEW_ROWS: u64 = 10
+priv const PX_SCRUB_OVERVIEW_SECONDS: u64 = 12
+priv const PX_SCRUB_OVERVIEW_EDGE: u64 = 224
+priv const PX_TOOL_TIMEOUT_NS: u64 = 8_000_000_000
+priv const PX_PROBE_LIMIT: u64 = 4 * 1024 * 1024
+priv const PX_MAX_CAPTION_PNG_BYTES: u64 = 48 * 1024 * 1024
+priv const PX_CHUNK_BYTES: u64 = 65_536
+priv const PX_MAX_DIGEST_BYTES: u64 = 8 * 1024 * 1024 * 1024
+
+priv const PX_GLYPHS: [u64; 95] = [
+    0x0, 0x18c63180, 0x3180, 0x29e27900, 0x1926628c, 0x6d35340, 0x1d263180, 0x2100,
+    0x108841080, 0x8421000, 0x1080, 0xf0000, 0x318000000, 0xc00000, 0x18000000, 0x10841080,
+    0x19294980, 0x8423080, 0x38820980, 0x18220180, 0x9c23080, 0x18217180, 0x19297180,
+    0x108013c0, 0x19217180, 0x18274980, 0x18003000, 0x318003000, 0x6c3000, 0xf7800, 0x1833000,
+    0x20980, 0x3fe2579e0, 0x22e53080, 0x3d2f4bc0, 0x1d1841c0, 0x3d18c7c0, 0x3d0f43c0,
+    0x210f43c0, 0x1f19c1c0, 0x231fc620, 0x18c63180, 0x39421080, 0x252e5240, 0x3d084200,
+    0x10cb4a40, 0x273ae720, 0x38210b80, 0x210f4bc0, 0x3c210b80, 0x232f47c0, 0x1d2741c0,
+    0x84213c0, 0x1d18c620, 0x8c50a20, 0x25b5b480, 0x24a23040, 0x8422a40, 0x3c8011c0,
+    0x310842180, 0x44222110, 0x308421180, 0x5188, 0x7c0000000, 0xc, 0x3d633000, 0x39297200, 0x19083000,
+    0x1d293840, 0x190f3000, 0x10843080, 0x71d293800, 0x25297200, 0x10842008, 0x210842008,
+    0x294c5200, 0x10842100, 0x1294f800, 0x25297000, 0x19293000, 0x439297000, 0x9d293800,
+    0x10843000, 0x384c7000, 0x8843100, 0x1d294800, 0x10ca5000, 0x14aad400, 0x28c45000,
+    0x610c25000, 0x38803000, 0x108441080, 0x210842100, 0x208421100, 0xf0000,
+]
+
+priv struct PxFile {
+    pub rel: str
+    pub abs: str
+    pub len: u64
+    pub identity: str
+}
+
+@derive(Copy)
+priv struct PxProbe {
+    pub width: u64
+    pub height: u64
+    pub duration: f64
+    pub fps_num: u64
+    pub fps_den: u64
+    pub rotation: f64
+}
+
+priv struct PxBytesRun {
+    pub spawned: bool
+    pub ok: bool
+    pub timed_out: bool
+    pub truncated: bool
+    pub stdout: Vec<u8>
+    pub stderr: str
+}
+
+priv struct PxCaption {
+    pub text: str
+    pub size: u64
+    pub color: str
+}
+
+priv struct PxScrubSpec {
+    pub src: str
+    pub stamp: str
+    pub overview: bool
+    pub page: u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared reply, query, JSON and media checks
+
+priv fn px_json_reply(status: u16, body: str) -> HttpReply {
+    HttpReply {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: body.clone(),
+    }
+}
+
+priv fn px_error_reply(status: u16, message: str) -> HttpReply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", message)
+    w.end_object()
+    px_json_reply(status, w.finish())
+}
+
+priv fn px_png_reply(move bytes: Vec<u8>) -> HttpReply {
+    HttpReply {
+        status: 200,
+        content_type: "image/png",
+        body: "",
+        body_bytes: bytes,
+        extra_headers: [("cache-control", "no-store")],
+    }
+}
+
+priv fn px_jpeg_reply(move bytes: Vec<u8>) -> HttpReply {
+    HttpReply {
+        status: 200,
+        content_type: "image/jpeg",
+        body: "",
+        body_bytes: bytes,
+        extra_headers: [("cache-control", "no-store")],
+    }
+}
+
+priv fn px_ws_reply(err: cutfac.core.WorkspaceError, not_found: str) -> HttpReply {
+    match err {
+        .PathEscape { path } => px_error_reply(400, "Invalid path: $path")
+        .NotFound { message } => px_error_reply(
+            404,
+            if message.is_empty() { not_found.clone() } else { message.clone() },
+        )
+        .Io { .. } => px_error_reply(404, not_found)
+        .InvalidConfig { message } => px_error_reply(400, message)
+    }
+}
+
+priv fn px_required_query(query: str, key: str, message: str) -> Result<str, HttpReply> {
+    match query_value(query, key) {
+        .Some(raw) => {
+            let value = raw.trim()
+            if value.is_empty() {
+                .Err(px_error_reply(400, message))
+            } else {
+                .Ok(value.clone())
+            }
+        }
+        .None => .Err(px_error_reply(400, message))
+    }
+}
+
+priv fn px_item(ws: cutfac.core.Workspace, id: str) -> Result<cutfac.core.ItemDoc, HttpReply> needs { std.sys.Fs } {
+    let result: Result<cutfac.core.ItemDoc, HttpReply> = try {
+        .Ok(cutfac.core.get_item(ws, id)?)
+    } catch {
+        err => .Err(px_ws_reply(err, "Item not found"))
+    }
+    result
+}
+
+priv fn px_media_path(media: str) -> bool {
+    if media.is_empty() || media.len() > 512 {
+        return false
+    }
+    cutfac.core.film_path_ok(media)
+}
+
+priv fn px_media_file(
+    ws: cutfac.core.Workspace,
+    id: str,
+    media: str,
+    missing: str,
+) -> Result<PxFile, HttpReply> needs { std.sys.Fs } {
+    let item_rel = try {
+        cutfac.core.item_dir(ws, id.clone())?
+    } catch {
+        err => return .Err(px_ws_reply(err, "Item not found"))
+    }
+    let rel = "$item_rel/$media"
+    let st = try {
+        ws.stat(rel.clone())?
+    } catch {
+        err => {
+            match err {
+                cutfac.core.WorkspaceError.PathEscape { path } => return .Err(px_error_reply(400, "Invalid path: $path"))
+                _ => return .Err(px_error_reply(404, missing))
+            }
+        }
+    }
+    if st.kind != .File {
+        return .Err(px_error_reply(404, missing))
+    }
+    let abs = try {
+        ws.checked_path(rel.clone())?
+    } catch {
+        err => return .Err(px_ws_reply(err, missing))
+    }
+    .Ok(PxFile { rel, abs, len: st.len, identity: px_meta_stamp(st) })
+}
+
+priv fn px_meta_stamp(st: std.sys.Stat) -> str {
+    "file-${st.dev}-${st.inode_hi}-${st.inode}-${st.len}-${st.modified.ns}-${st.changed.ns}"
+}
+
+priv fn px_stat_stamp(ws: cutfac.core.Workspace, rel: str) -> Result<str, HttpReply> needs { std.sys.Fs } {
+    let st = try {
+        ws.stat(rel)?
+    } catch {
+        err => return .Err(px_ws_reply(err, "Media unavailable"))
+    }
+    if st.kind != .File {
+        return .Err(px_error_reply(404, "Media unavailable"))
+    }
+    .Ok(px_meta_stamp(st))
+}
+
+/// Stream a regular file once with bounded chunks and return its lowercase SHA-256 hex digest.
+/// The file's metadata identity is checked before and after so a concurrent replacement fails.
+priv fn px_digest_stable(ws: cutfac.core.Workspace, rel: str) -> Result<str, HttpReply> needs { std.sys.Fs } {
+    let before = match px_stat_stamp(ws, rel.clone()) {
+        .Ok(v) => v
+        .Err(r) => return .Err(r),
+    }
+    let abs = try {
+        ws.checked_path(rel.clone())?
+    } catch {
+        err => return .Err(px_ws_reply(err, "Media unavailable"))
+    }
+    let fd = try {
+        std.sys.Fs.open(abs, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        _ => return .Err(px_error_reply(404, "Media unavailable")),
+    }
+    let fd_stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(px_error_reply(404, "Media unavailable"))
+        }
+    }
+    if fd_stat.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(px_error_reply(404, "Media unavailable"))
+    }
+    if fd_stat.len > PX_MAX_DIGEST_BYTES {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(px_error_reply(413, "Media file is too large"))
+    }
+    if px_meta_stamp(fd_stat) != before {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(px_error_reply(409, "Media changed while reading."))
+    }
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(PX_CHUNK_BYTES)
+    let total: u64 = 0
+    let failed = false
+    let too_big = false
+    loop {
+        chunk.clear()
+        chunk.reserve(PX_CHUNK_BYTES)
+        let n = try {
+            std.sys.Fs.read_some_max(fd, mut chunk, PX_CHUNK_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => {
+                failed = true
+                0
+            }
+        }
+        if n == 0 {
+            break
+        }
+        if n > PX_CHUNK_BYTES || total > PX_MAX_DIGEST_BYTES - n {
+            too_big = true
+            break
+        }
+        let data = chunk.view_of()
+        if n != data.len() {
+            failed = true
+            break
+        }
+        hasher.update(data)
+        total += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed {
+        return .Err(px_error_reply(404, "Media unavailable"))
+    }
+    if too_big {
+        return .Err(px_error_reply(413, "Media file is too large"))
+    }
+    let after = match px_stat_stamp(ws, rel) {
+        .Ok(v) => v
+        .Err(_) => return .Err(px_error_reply(409, "Media changed while reading.")),
+    }
+    if after != before || total != fd_stat.len {
+        return .Err(px_error_reply(409, "Media changed while reading."))
+    }
+    .Ok(std.enc.hex_32(hasher.finish()))
+}
+
+priv fn px_run_bytes(program: str, args: Vec<str>, limit: u64, timeout_ns: u64) -> PxBytesRun needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i += 1
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let outcome = try {
+        std.sys.run_bytes(cmd, limit)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return PxBytesRun {
+                spawned: false,
+                ok: false,
+                timed_out: false,
+                truncated: false,
+                stdout: [],
+                stderr: "",
+            }
+        }
+    }
+    let spawn_failed = outcome.spawn.is_some()
+    let code: i64 = match outcome.status {
+        std.sys.Exit.Code { code } => code.to_i64()
+        std.sys.Exit.Signal { number } => -(number.to_i64())
+        std.sys.Exit.Unknown => -1
+    }
+    let stderr = std.text.from_utf8_lossy(outcome.stderr.view_of())
+    PxBytesRun {
+        spawned: !spawn_failed,
+        ok: !spawn_failed && code == 0 && !outcome.timed_out && !outcome.truncated,
+        timed_out: outcome.timed_out,
+        truncated: outcome.truncated,
+        stdout: outcome.stdout,
+        stderr,
+    }
+}
+
+priv fn px_value_f64(v: view std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    if v.as_str() is .Some(s) {
+        return try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+    }
+    .None
+}
+
+priv fn px_field_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match cutfac.core.fm_get(v, key) {
+        .Some(field) => {
+            let .Some(n) = px_value_f64(field) else { return .None }
+            if std.f64.is_finite(n) { .Some(n) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+priv fn px_rate_valid(num: u64, den: u64) -> bool {
+    num >= 1 && num <= 120_000 && den >= 1 && den <= 1001 && num >= den && num <= 120 * den
+}
+
+priv fn px_rate(s: str) -> Option<(u64, u64)> {
+    let parts = s.trim().split("/")
+    if parts.len() == 2 {
+        let num = try { std.num.parse_u64(parts[0].trim())? } catch { _ => return .None }
+        let den = try { std.num.parse_u64(parts[1].trim())? } catch { _ => return .None }
+        if px_rate_valid(num, den) {
+            return .Some((num, den))
+        }
+        return .None
+    }
+    if parts.len() == 1 {
+        let num = try { std.num.parse_u64(parts[0].trim())? } catch { _ => return .None }
+        if px_rate_valid(num, 1) {
+            return .Some((num, 1))
+        }
+    }
+    .None
+}
+
+priv fn px_rotation(video: std.json.Value) -> f64 {
+    if cutfac.core.fm_get(video, "side_data_list") is .Some(list) {
+        if cutfac.core.fm_array_items(list) is .Some(items) {
+            let i: u64 = 0
+            while i < items.len() {
+                let rot = px_field_f64(items[i].clone(), "rotation")
+                if rot is .Some(r) {
+                    return r
+                }
+                i += 1
+            }
+        }
+    }
+    if cutfac.core.fm_get(video, "tags") is .Some(tags) {
+        if cutfac.core.fm_get_str(tags, "rotate") is .Some(raw) {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw.trim())?) } catch { _ => .None }
+            if parsed is .Some(r) {
+                return r
+            }
+        }
+    }
+    0.0
+}
+
+priv fn px_probe(path: str) -> Result<PxProbe, HttpReply> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-v",
+        "quiet",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        PX_SCRUB_FORMATS,
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        path.clone(),
+    ]
+    let run = px_run_bytes("ffprobe", args, PX_PROBE_LIMIT, PX_TOOL_TIMEOUT_NS)
+    if !run.spawned {
+        return .Err(px_error_reply(500, "Media tool unavailable: ffprobe"))
+    }
+    if run.timed_out {
+        return .Err(px_error_reply(500, "Media probe timed out."))
+    }
+    if run.truncated {
+        return .Err(px_error_reply(500, "Media probe output too large."))
+    }
+    if !run.ok {
+        let detail = run.stderr.trim()
+        return .Err(px_error_reply(
+            500,
+            if detail.is_empty() { "ffprobe failed" } else { detail.clone() },
+        ))
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(run.stdout.view_of())?)
+    } catch {
+        _ => .None
+    }
+    let text = match text_opt {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(500, "Invalid ffprobe output")),
+    }
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => .None
+    }
+    let root = match root_opt {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(500, "Invalid ffprobe output")),
+    }
+    let stream_opt = cutfac.core.fm_get(root, "streams")
+    let .Some(streams_val) = stream_opt else {
+        return .Err(px_error_reply(400, "Choose a readable video."))
+    }
+    let streams = match cutfac.core.fm_array_items(streams_val) {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(400, "Choose a readable video.")),
+    }
+    let video_opt: Option<std.json.Value> = .None
+    let si: u64 = 0
+    while si < streams.len() {
+        let st = streams[si].clone()
+        if (cutfac.core.fm_get_str(st, "codec_type") ?? "") == "video" {
+            video_opt = .Some(st)
+            break
+        }
+        si += 1
+    }
+    let .Some(video) = video_opt else {
+        return .Err(px_error_reply(400, "Choose a readable video."))
+    }
+    let width = cutfac.core.fm_get_u64(video.clone(), "width") ?? 0
+    let height = cutfac.core.fm_get_u64(video.clone(), "height") ?? 0
+    let format_opt = cutfac.core.fm_get(root, "format")
+    let origin = match format_opt.clone() {
+        .Some(f) => px_field_f64(f, "start_time") ?? 0.0
+        .None => 0.0,
+    }
+    let info_duration = match format_opt {
+        .Some(f) => px_field_f64(f, "duration") ?? 0.0
+        .None => 0.0,
+    }
+    let video_start = px_field_f64(video.clone(), "start_time") ?? 0.0
+    let start = {
+        let delta = video_start - origin
+        if delta > 0.0 { delta } else { 0.0 }
+    }
+    let stream_duration = px_field_f64(video.clone(), "duration")
+    let duration = match stream_duration {
+        .Some(d) => if d.is_finite() && d > 0.0 { start + d } else { info_duration }
+        .None => info_duration,
+    }
+    let fps_opt: Option<(u64, u64)> = match cutfac.core.fm_get_str(video.clone(), "avg_frame_rate") {
+        .Some(s) => px_rate(s)
+        .None => .None,
+    }
+    let fps: (u64, u64) = match fps_opt {
+        .Some(pair) => pair
+        .None => match cutfac.core.fm_get_str(video.clone(), "r_frame_rate") {
+            .Some(s) => px_rate(s) ?? (30u64, 1u64)
+            .None => (30u64, 1u64),
+        },
+    }
+    let rotation = px_rotation(video)
+    .Ok(PxProbe {
+        width,
+        height,
+        duration,
+        fps_num: fps.0,
+        fps_den: fps.1,
+        rotation,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Caption PNGs
+
+priv fn px_opt_int(v: std.json.Value, key: str, lo: i64, hi: i64) -> Result<Option<i64>, HttpReply> {
+    let .Some(field) = cutfac.core.fm_get(v, key) else { return .Ok(.None) }
+    let .Some(n) = field.as_i64() else {
+        return .Err(px_error_reply(400, "Caption $key must be an integer"))
+    }
+    if n < lo || n > hi {
+        return .Err(px_error_reply(400, "Caption $key is out of range"))
+    }
+    .Ok(.Some(n))
+}
+
+priv fn px_req_int(v: std.json.Value, key: str, lo: i64, hi: i64) -> Result<i64, HttpReply> {
+    match px_opt_int(v, key.clone(), lo, hi) {
+        .Ok(.Some(n)) => .Ok(n)
+        .Ok(.None) => .Err(px_error_reply(400, "Caption $key is required")),
+        .Err(r) => .Err(r.clone()),
+    }
+}
+
+priv fn px_opt_u64(v: std.json.Value, key: str, lo: u64, hi: u64) -> Result<Option<u64>, HttpReply> {
+    let .Some(field) = cutfac.core.fm_get(v, key) else { return .Ok(.None) }
+    let .Some(n) = field.as_u64() else {
+        return .Err(px_error_reply(400, "Caption $key must be an integer"))
+    }
+    if n < lo || n > hi {
+        return .Err(px_error_reply(400, "Caption $key is out of range"))
+    }
+    .Ok(.Some(n))
+}
+
+priv fn px_req_u64(v: std.json.Value, key: str, lo: u64, hi: u64) -> Result<u64, HttpReply> {
+    match px_opt_u64(v, key.clone(), lo, hi) {
+        .Ok(.Some(n)) => .Ok(n)
+        .Ok(.None) => .Err(px_error_reply(400, "Caption $key is required")),
+        .Err(r) => .Err(r.clone()),
+    }
+}
+
+priv fn px_opt_f64_range(v: view std.json.Value, key: str, lo: f64, hi: f64) -> Result<Option<f64>, HttpReply> {
+    let .Some(field) = cutfac.core.fm_get(v, key) else { return .Ok(.None) }
+    let .Some(n) = px_value_f64(field) else {
+        return .Err(px_error_reply(400, "Caption $key must be a number"))
+    }
+    if !std.f64.is_finite(n) || n < lo || n > hi {
+        return .Err(px_error_reply(400, "Caption $key is out of range"))
+    }
+    .Ok(.Some(n))
+}
+
+priv fn px_opt_bool(v: view std.json.Value, key: str) -> Result<Option<bool>, HttpReply> {
+    let .Some(field) = cutfac.core.fm_get(v, key) else { return .Ok(.None) }
+    let .Some(b) = field.as_bool() else {
+        return .Err(px_error_reply(400, "Caption $key must be a boolean"))
+    }
+    .Ok(.Some(b))
+}
+
+priv fn px_caption_from_value(cap_val: std.json.Value) -> Result<PxCaption, HttpReply> {
+    if !cap_val.is_object() {
+        return .Err(px_error_reply(400, "Caption must be an object"))
+    }
+    if (cutfac.core.fm_get_str(cap_val, "kind") ?? "") != "text" {
+        return .Err(px_error_reply(400, "Caption kind must be text"))
+    }
+    let id = match cutfac.core.fm_get_str(cap_val, "id") {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(400, "Caption id is required")),
+    }
+    if !cutfac.core.fv_name_ok(id) {
+        return .Err(px_error_reply(400, "Caption id is invalid"))
+    }
+    match px_req_int(cap_val, "x", -16_384, 16_384) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_req_int(cap_val, "y", -16_384, 16_384) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_int(cap_val, "toX", -16_384, 16_384) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_int(cap_val, "toY", -16_384, 16_384) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    if cutfac.core.fm_get(cap_val, "originId") is .Some(origin) {
+        if origin.as_str() is .Some(s) {
+            if !cutfac.core.fv_name_ok(s) {
+                return .Err(px_error_reply(400, "Caption originId is invalid"))
+            }
+        } else {
+            return .Err(px_error_reply(400, "Caption originId must be a string"))
+        }
+    }
+    match px_opt_f64_range(cap_val, "opacity", 0.0, 1.0) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    if cutfac.core.fm_get(cap_val, "easing") is .Some(easing) {
+        if easing.as_str() is .Some(name) {
+            if !(name == "linear" || name == "easeIn" || name == "easeOut" ||
+                name == "easeInOut" || name == "spring") {
+                return .Err(px_error_reply(400, "Caption easing is invalid"))
+            }
+        } else {
+            return .Err(px_error_reply(400, "Caption easing must be a string"))
+        }
+    }
+    match px_opt_u64(cap_val, "from", 0, 10_368_000) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_u64(cap_val, "until", 0, 10_368_000) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_f64_range(cap_val, "scaleX", 0.01, 16.0) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_f64_range(cap_val, "scaleY", 0.01, 16.0) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_f64_range(cap_val, "toScaleX", 0.01, 16.0) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_f64_range(cap_val, "toScaleY", 0.01, 16.0) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_f64_range(cap_val, "rotation", -3600.0, 3600.0) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_f64_range(cap_val, "toRotation", -3600.0, 3600.0) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_f64_range(cap_val, "anchorX", 0.0, 1.0) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_f64_range(cap_val, "anchorY", 0.0, 1.0) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    match px_opt_bool(cap_val, "linked") { .Ok(_) => (), .Err(r) => return .Err(r) }
+    if cutfac.core.fm_get(cap_val, "motion") is .Some(motion) {
+        if !motion.is_object() {
+            return .Err(px_error_reply(400, "Caption motion must be an object"))
+        }
+        match px_req_int(motion, "from", -10_368_000, 10_368_000) { .Ok(_) => (), .Err(r) => return .Err(r) }
+        match px_req_u64(motion, "until", 0, 10_368_000) { .Ok(_) => (), .Err(r) => return .Err(r) }
+    }
+    let text = match cutfac.core.fm_get_str(cap_val, "text") {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(400, "Caption text is required")),
+    }
+    let size = match cutfac.core.fm_get_u64(cap_val, "size") {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(400, "Caption size is required")),
+    }
+    let color = match cutfac.core.fm_get_str(cap_val, "color") {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(400, "Caption color is required")),
+    }
+    .Ok(PxCaption { text, size, color })
+}
+
+priv fn px_caption_lines(text: str) -> u64 {
+    let lines: u64 = 1
+    for c in text.chars() {
+        if c == 10 {
+            lines += 1
+        }
+    }
+    lines
+}
+
+priv fn px_caption_height(text: str, size: u64) -> u64 {
+    let lines = px_caption_lines(text)
+    let raw = (5 * lines + 2) * size
+    ((raw + 7) / 8) * 2
+}
+
+priv fn px_caption_valid(caption: PxCaption, width: u64) -> Result<u64, HttpReply> {
+    if width < 16 || width > 4096 || width % 2 != 0 {
+        return .Err(px_error_reply(400, "Caption width must be an even number from 16 to 4096"))
+    }
+    if caption.size < 4 || caption.size > 512 {
+        return .Err(px_error_reply(400, "Caption size must be from 4 to 512"))
+    }
+    if !cutfac.core.fv_color_ok(caption.color) {
+        return .Err(px_error_reply(400, "Caption color must be #RRGGBB"))
+    }
+    if caption.text.trim().is_empty() || !cutfac.core.fv_text_ok(caption.text) {
+        return .Err(px_error_reply(400, "Caption text must be 1 to 5 non-empty lines up to 600 characters"))
+    }
+    let height = px_caption_height(caption.text.clone(), caption.size)
+    if height * width > PX_MAX_CAPTION_SURFACE {
+        return .Err(px_error_reply(400, "Text surface too large"))
+    }
+    .Ok(height)
+}
+
+priv fn px_hex_digit(b: u8) -> u8 {
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else {
+        b - 87
+    }
+}
+
+priv fn px_color_rgb(color: str) -> (u8, u8, u8) {
+    let r = px_hex_digit(color.byte(1)) * 16 + px_hex_digit(color.byte(2))
+    let g = px_hex_digit(color.byte(3)) * 16 + px_hex_digit(color.byte(4))
+    let b = px_hex_digit(color.byte(5)) * 16 + px_hex_digit(color.byte(6))
+    (r, g, b)
+}
+
+priv fn px_be32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() * 16_777_216 + bytes[at + 1].to_u64() * 65536 +
+    bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+}
+
+priv fn px_png_dims_ok(bytes: [u8], width: u64, height: u64) -> bool {
+    if bytes.len() < 33 {
+        return false
+    }
+    if bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71 ||
+        bytes[4] != 13 || bytes[5] != 10 || bytes[6] != 26 || bytes[7] != 10 {
+        return false
+    }
+    if px_be32(bytes, 8) != 13 || bytes[12] != 73 || bytes[13] != 72 ||
+        bytes[14] != 68 || bytes[15] != 82 {
+        return false
+    }
+    px_be32(bytes, 16) == width && px_be32(bytes, 20) == height
+}
+
+priv fn px_push_be32(mut b: std.bytes.Bytes, value: u64) {
+    b.push_byte(((value >> 24) & 255).to_u8())
+    b.push_byte(((value >> 16) & 255).to_u8())
+    b.push_byte(((value >> 8) & 255).to_u8())
+    b.push_byte((value & 255).to_u8())
+}
+
+priv fn px_png_chunk(mut out: std.bytes.Bytes, typ: str, data: [u8]) {
+    px_push_be32(mut out, data.len())
+    let crc_buf = std.bytes.Bytes.with_capacity(4 + data.len())
+    crc_buf.push_str(typ)
+    crc_buf.push_bytes(data)
+    let crc = std.hash.crc32(crc_buf.view_of())
+    out.push_str(typ)
+    out.push_bytes(data)
+    px_push_be32(mut out, crc.to_u64())
+}
+
+priv fn px_adler32(bytes: [u8]) -> u64 {
+    let a: u64 = 1
+    let b: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        a = (a + bytes[i].to_u64()) % 65521
+        b = (b + a) % 65521
+        i += 1
+    }
+    b * 65536 + a
+}
+
+priv fn px_zlib_stored(raw: [u8]) -> Vec<u8> {
+    let z = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 65535 * 6 + 16)
+    z.push_byte(120)
+    z.push_byte(1)
+    let total = raw.len()
+    if total == 0 {
+        z.push_byte(1)
+        z.push_byte(0)
+        z.push_byte(0)
+        z.push_byte(255)
+        z.push_byte(255)
+    } else {
+        let pos: u64 = 0
+        while pos < total {
+            let remain = total - pos
+            let chunk = if remain > 65535 { 65535 } else { remain }
+            let last = pos + chunk >= total
+            z.push_byte(if last { 1 } else { 0 })
+            z.push_byte((chunk & 255).to_u8())
+            z.push_byte(((chunk >> 8) & 255).to_u8())
+            let nlen = 65535 - chunk
+            z.push_byte((nlen & 255).to_u8())
+            z.push_byte(((nlen >> 8) & 255).to_u8())
+            z.push_bytes(raw[pos..(pos + chunk)])
+            pos += chunk
+        }
+    }
+    let adler = px_adler32(raw)
+    z.push_byte(((adler >> 24) & 255).to_u8())
+    z.push_byte(((adler >> 16) & 255).to_u8())
+    z.push_byte(((adler >> 8) & 255).to_u8())
+    z.push_byte((adler & 255).to_u8())
+    std.bytes.Bytes.into_vec(move z)
+}
+
+priv fn px_png_encode(width: u64, height: u64, pixels: Vec<u8>) -> Vec<u8> {
+    let stride = width * 4
+    let raw = std.bytes.Bytes.with_capacity(height * (stride + 1))
+    let px = pixels.view_of()
+    let row: u64 = 0
+    while row < height {
+        raw.push_byte(0)
+        let start = row * stride
+        raw.push_bytes(px[start..(start + stride)])
+        row += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(128 + raw.len() + raw.len() / 65535 * 6)
+    out.push_byte(137)
+    out.push_byte(80)
+    out.push_byte(78)
+    out.push_byte(71)
+    out.push_byte(13)
+    out.push_byte(10)
+    out.push_byte(26)
+    out.push_byte(10)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    px_push_be32(mut ihdr, width)
+    px_push_be32(mut ihdr, height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(6)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    px_png_chunk(mut out, "IHDR", ihdr.view_of())
+    let zlib = px_zlib_stored(raw.view_of())
+    px_png_chunk(mut out, "IDAT", zlib.view_of())
+    let empty = std.bytes.Bytes.with_capacity(0)
+    px_png_chunk(mut out, "IEND", empty.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn px_put_pixel(mut pixels: std.bytes.Bytes, width: u64, height: u64, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    if x < 0 || y < 0 || x >= width.to_i64() || y >= height.to_i64() {
+        return
+    }
+    let at = (y.to_u64() * width + x.to_u64()) * 4
+    let cell = pixels.slice_mut(at, at + 4)
+    cell[0] = r
+    cell[1] = g
+    cell[2] = b
+    cell[3] = 255
+}
+
+/// Pure offline fallback: rasterize real 5x7 ASCII glyphs into an RGBA PNG.
+/// The normal path below uses pango-view and ffmpeg for full Korean/Latin type.
+priv fn px_caption_bitmap_png(
+    text: str,
+    size: u64,
+    color: str,
+    width: u64,
+    height: u64,
+) -> Vec<u8> {
+    let (r, g, b) = px_color_rgb(color)
+    let pixels = std.bytes.Bytes.zeroed(width * height * 4)
+    let scale = {
+        let s = size / 10
+        if s < 1 { 1 } else { s }
+    }
+    let lines = text.split("\n")
+    let glyph_h = 7 * scale
+    let cell_w = 6 * scale
+    let total_lines = lines.len()
+    let li: u64 = 0
+    while li < total_lines {
+        let line = lines[li].clone()
+        let line_w = if line.is_empty() { 0 } else { line.len() * cell_w - scale }
+        let line_center = height.to_f64() / 2.0 +
+            size.to_f64() * 1.25 * (li.to_f64() - (total_lines.to_f64() - 1.0) / 2.0)
+        let top = (line_center - glyph_h.to_f64() / 2.0).round().to_i64()
+        let left = (width.to_f64() / 2.0 - line_w.to_f64() / 2.0).round().to_i64()
+        let ci: u64 = 0
+        while ci < line.len() {
+            let cp = line.byte(ci)
+            let glyph = if cp >= 32 && cp <= 126 {
+                PX_GLYPHS[(cp - 32).to_u64()]
+            } else {
+                0
+            }
+            let gx = left + ci.to_i64() * cell_w.to_i64()
+            let row: u64 = 0
+            while row < 7 {
+                let bits = (glyph >> (row * 5)) & 31
+                let col: u64 = 0
+                while col < 5 {
+                    if (bits & (1u64 << (4 - col))) != 0 {
+                        let sy: u64 = 0
+                        while sy < scale {
+                            let sx: u64 = 0
+                            while sx < scale {
+                                px_put_pixel(
+                                    mut pixels,
+                                    width,
+                                    height,
+                                    gx + (col * scale).to_i64() + sx.to_i64(),
+                                    top + (row * scale).to_i64() + sy.to_i64(),
+                                    r,
+                                    g,
+                                    b,
+                                )
+                                sx += 1
+                            }
+                            sy += 1
+                        }
+                    }
+                    col += 1
+                }
+                row += 1
+            }
+            ci += 1
+        }
+        li += 1
+    }
+    px_png_encode(width, height, std.bytes.Bytes.into_vec(move pixels))
+}
+
+priv fn px_caption_ascii_only(text: str) -> bool {
+    for c in text.chars() {
+        if c == 10 {
+            continue
+        }
+        if c < 32 || c > 126 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn px_caption_tools(
+    ws: cutfac.core.Workspace,
+    caption: PxCaption,
+    width: u64,
+    height: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let text = caption.text.clone()
+    let size = caption.size
+    let color = caption.color.clone()
+    let dir_ok = try {
+        ws.mkdir(PX_PREVIEWS_DIR)?
+        true
+    } catch {
+        _ => false
+    }
+    if !dir_ok {
+        return .None
+    }
+    let digest = cutfac.core.film_rev_sha256_text("$width|$height|$size|$color|$text")
+    let tag = digest[0..16].clone()
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let attempt: u64 = 0
+    let tight_rel = ""
+    let tight_abs = ""
+    while attempt < 16 && tight_rel.is_empty() {
+        let rel = "$PX_PREVIEWS_DIR/px_c_${tag}_${pid}_${now}_${attempt}.png"
+        let exists = try {
+            ws.exists(rel.clone())?
+        } catch {
+            _ => true
+        }
+        if !exists {
+            let abs = try {
+                ws.checked_path(rel.clone())?
+            } catch {
+                _ => ""
+            }
+            if !abs.is_empty() {
+                tight_rel = rel
+                tight_abs = abs
+            }
+        }
+        attempt += 1
+    }
+    if tight_rel.is_empty() {
+        return .None
+    }
+    let font = "Pretendard,Noto Sans CJK KR,Apple SD Gothic Neo Bold $size"
+    let pango_args: Vec<str> = [
+        "--no-display",
+        "--pixels",
+        "--margin=0",
+        "--width=$width",
+        "--align=center",
+        "--background=transparent",
+        "--foreground=$color",
+        "--language=ko",
+        "--font=$font",
+        "--line-spacing=0.9",
+        "--text=$text",
+        "--output=$tight_abs",
+    ]
+    let prun = px_run_bytes("pango-view", pango_args, PX_CHUNK_BYTES, PX_TOOL_TIMEOUT_NS)
+    if !prun.ok {
+        let _ = try { ws.remove_file(tight_rel.clone())?; true } catch { _ => false }
+        return .None
+    }
+    let canvas = "color=c=black@0.0:s=${width}x${height},format=rgba"
+    let graph = "[0:v][1:v]overlay=(W-w)/2:(H-h)/2:format=auto,format=rgba"
+    let ff_args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        canvas,
+        "-i",
+        tight_abs,
+        "-filter_complex",
+        graph,
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-c:v",
+        "png",
+        "pipe:1",
+    ]
+    let frun = px_run_bytes("ffmpeg", ff_args, PX_MAX_CAPTION_PNG_BYTES, PX_TOOL_TIMEOUT_NS)
+    let _ = try { ws.remove_file(tight_rel.clone())?; true } catch { _ => false }
+    if !frun.spawned || !frun.ok || frun.timed_out || frun.truncated {
+        return .None
+    }
+    if px_png_dims_ok(frun.stdout.view_of(), width, height) {
+        .Some(frun.stdout)
+    } else {
+        .None
+    }
+}
+
+priv fn px_caption_png(
+    ws: cutfac.core.Workspace,
+    caption: PxCaption,
+    width: u64,
+) -> Result<Vec<u8>, HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let height = match px_caption_valid(caption.clone(), width) {
+        .Ok(value) => value
+        .Err(reply) => return .Err(reply)
+    }
+    match px_caption_tools(ws, caption.clone(), width, height) {
+        .Some(bytes) => .Ok(bytes)
+        .None => {
+            if !px_caption_ascii_only(caption.text.clone()) {
+                return .Err(px_error_reply(503, "Caption renderer unavailable for this text"))
+            }
+            .Ok(px_caption_bitmap_png(
+                caption.text,
+                caption.size,
+                caption.color,
+                width,
+                height,
+            ))
+        }
+    }
+}
+
+// Parse { caption: Caption, width: number } and render a preview caption PNG.
+priv fn px_caption_post(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(body)?)
+    } catch {
+        _ => .None
+    }
+    let root = match parsed_opt {
+        .Some(v) => v
+        .None => return px_error_reply(400, "Invalid JSON payload"),
+    }
+    if !root.is_object() {
+        return px_error_reply(400, "Request body must be a JSON object")
+    }
+    let width = match cutfac.core.fm_get_u64(root, "width") {
+        .Some(n) => n
+        .None => return px_error_reply(400, "Missing or invalid width"),
+    }
+    let cap_val = match cutfac.core.fm_get(root, "caption") {
+        .Some(v) => v
+        .None => return px_error_reply(400, "Missing caption"),
+    }
+    let caption = match px_caption_from_value(cap_val) {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    match px_caption_png(ws, caption, width) {
+        .Ok(bytes) => px_png_reply(move bytes)
+        .Err(reply) => reply,
+    }
+}
+
+// GET /api/item/caption?id=&scene=&layer=&revision= renders one text layer of the live film.
+priv fn px_caption_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match px_required_query(query, "id", "Missing id query parameter") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    let scene_id = match px_required_query(query, "scene", "Missing scene query parameter") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    let layer_id = match px_required_query(query, "layer", "Missing layer query parameter") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    let revision = match query_value(query, "revision") {
+        .Some(v) => v
+        .None => return px_error_reply(400, "Missing revision query parameter"),
+    }
+    match px_item(ws, id.clone()) {
+        .Ok(_) => ()
+        .Err(r) => return r,
+    }
+    let response = try {
+        cutfac.core.compose_json(ws, id.clone(), "{}")?
+    } catch {
+        cutfac.core.CompositionError.StaleRevision { actual, .. } => return px_error_reply(409, "Stale composition revision: $actual")
+        cutfac.core.CompositionError.InvalidFps { fps } => return px_error_reply(400, "Invalid fps: $fps")
+        cutfac.core.CompositionError.InvalidRange { from, until } => return px_error_reply(400, "Invalid range: $from..$until")
+        cutfac.core.CompositionError.SceneNotFound { id } => return px_error_reply(404, "Scene not found: $id")
+        cutfac.core.WorkspaceError.PathEscape { path } => return px_error_reply(400, "Invalid path: $path")
+        cutfac.core.WorkspaceError.NotFound { message } => return px_error_reply(404, message)
+        cutfac.core.WorkspaceError.Io { .. } => return px_error_reply(404, "Composition unavailable")
+        cutfac.core.WorkspaceError.InvalidConfig { message } => return px_error_reply(400, message)
+    }
+    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(response)?) } catch { _ => .None }
+    let root = match parsed_opt {
+        .Some(v) => v
+        .None => return px_error_reply(500, "Invalid composition response"),
+    }
+    let comp_opt = cutfac.core.fm_get(root, "composition")
+    let comp = match comp_opt {
+        .Some(v) => {
+            if v.is_null() {
+                return px_error_reply(404, "No composition found")
+            }
+            v
+        }
+        .None => return px_error_reply(404, "No composition found"),
+    }
+    let current_rev = cutfac.core.fm_get_str(comp, "revision") ?? ""
+    if current_rev != revision {
+        return px_error_reply(409, "This caption has changed.")
+    }
+    let film = match cutfac.core.fm_get(comp, "film") {
+        .Some(v) => v
+        .None => return px_error_reply(404, "No composition found"),
+    }
+    let width = cutfac.core.fm_get_u64(film, "width") ?? 0
+    let scenes_val = match cutfac.core.fm_get(film, "scenes") {
+        .Some(v) => v
+        .None => return px_error_reply(404, "No such caption"),
+    }
+    let scenes = match cutfac.core.fm_array_items(scenes_val) {
+        .Some(v) => v
+        .None => return px_error_reply(404, "No such caption"),
+    }
+    let si: u64 = 0
+    let found_layer: Option<std.json.Value> = .None
+    while si < scenes.len() {
+        let scene = scenes[si].clone()
+        if (cutfac.core.fm_get_str(scene, "id") ?? "") == scene_id {
+            let layers_opt = cutfac.core.fm_get(scene, "layers")
+            if layers_opt is .Some(layers_val) {
+                if cutfac.core.fm_array_items(layers_val) is .Some(layers) {
+                    let li: u64 = 0
+                    while li < layers.len() {
+                        let layer = layers[li].clone()
+                        if (cutfac.core.fm_get_str(layer, "id") ?? "") == layer_id &&
+                            (cutfac.core.fm_get_str(layer, "kind") ?? "") == "text" {
+                            found_layer = .Some(layer)
+                            break
+                        }
+                        li += 1
+                    }
+                }
+            }
+            break
+        }
+        si += 1
+    }
+    let layer = match found_layer {
+        .Some(v) => v
+        .None => return px_error_reply(404, "No such caption"),
+    }
+    let caption = match px_caption_from_value(layer) {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    match px_caption_png(ws, caption, width) {
+        .Ok(bytes) => px_png_reply(move bytes)
+        .Err(reply) => reply,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scrub contact sheets
+
+priv fn px_scrub_parse(body: str) -> Result<PxScrubSpec, HttpReply> {
+    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { _ => .None }
+    let root = match parsed_opt {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(400, "Invalid JSON payload")),
+    }
+    if !root.is_object() {
+        return .Err(px_error_reply(400, "Request body must be a JSON object"))
+    }
+    let src = match cutfac.core.fm_get_str(root, "src") {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(400, "Missing src")),
+    }
+    if src.is_empty() || src.len() > 512 || !px_media_path(src.clone()) {
+        return .Err(px_error_reply(400, "Invalid source path"))
+    }
+    let stamp = match cutfac.core.fm_get_str(root, "stamp") {
+        .Some(v) => v
+        .None => return .Err(px_error_reply(400, "Missing stamp")),
+    }
+    if stamp.is_empty() || stamp.len() > 192 || stamp.contains("\n") || stamp.contains("\r") {
+        return .Err(px_error_reply(400, "Invalid stamp"))
+    }
+    let overview = match cutfac.core.fm_get(root, "overview") {
+        .Some(v) => {
+            if v.is_null() {
+                false
+            } else if v.as_bool() is .Some(b) {
+                if !b {
+                    return .Err(px_error_reply(400, "overview must be true when present"))
+                }
+                true
+            } else {
+                return .Err(px_error_reply(400, "overview must be true when present"))
+            }
+        }
+        .None => false,
+    }
+    let page = match cutfac.core.fm_get_u64(root, "page") {
+        .Some(v) => {
+            if v > 86_400 {
+                return .Err(px_error_reply(400, "page is out of range"))
+            }
+            v
+        }
+        .None => return .Err(px_error_reply(400, "Missing or invalid page")),
+    }
+    .Ok(PxScrubSpec { src, stamp, overview, page })
+}
+
+priv fn px_scrub_post(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match px_required_query(query, "id", "Missing id query parameter") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    match px_item(ws, id.clone()) {
+        .Ok(_) => ()
+        .Err(r) => return r,
+    }
+    let spec = match px_scrub_parse(body) {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    if !cutfac.core.fp_is_footage_path(spec.src.clone()) {
+        return px_error_reply(404, "Select footage in this item.")
+    }
+    let file = match px_media_file(ws, id.clone(), spec.src.clone(), "Select footage in this item.") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    let meta_before = file.identity
+    let stamp = match px_digest_stable(ws, file.rel.clone()) {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    if stamp != spec.stamp {
+        return px_error_reply(409, "The footage changed.")
+    }
+    let columns = if spec.overview { PX_SCRUB_OVERVIEW_COLS } else { PX_SCRUB_GRID_COLS }
+    let rows = if spec.overview { PX_SCRUB_OVERVIEW_ROWS } else { PX_SCRUB_GRID_ROWS }
+    let seconds = if spec.overview { PX_SCRUB_OVERVIEW_SECONDS } else { PX_SCRUB_GRID_SECONDS }
+    let edge = if spec.overview { PX_SCRUB_OVERVIEW_EDGE } else { PX_SCRUB_GRID_EDGE }
+    let cells = columns * rows
+    let rate = "${cells}/${seconds}"
+    let start_sec = spec.page * seconds
+    let duration_sec = "${seconds}.1"
+    let filter = "fps=${rate}:start_time=0:round=up,scale=${edge}:${edge}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,tpad=stop_mode=clone:stop=${cells},tile=${columns}x${rows}"
+    let args: Vec<str> = [
+        "-nostdin",
+        "-v",
+        "error",
+        "-filter_threads",
+        "1",
+        "-ss",
+        "$start_sec",
+        "-t",
+        duration_sec,
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        PX_SCRUB_FORMATS,
+        "-i",
+        file.abs.clone(),
+        "-map",
+        "0:v:0",
+        "-an",
+        "-vf",
+        filter,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "4",
+        "-threads",
+        "1",
+        "-fs",
+        "${PX_MAX_SCRUB_BYTES}",
+        "-c:v",
+        "mjpeg",
+        "-f",
+        "image2pipe",
+        "pipe:1",
+    ]
+    let run = px_run_bytes("ffmpeg", args, PX_MAX_SCRUB_BYTES + 1, PX_TOOL_TIMEOUT_NS)
+    if !run.spawned {
+        return px_error_reply(500, "Media tool unavailable: ffmpeg")
+    }
+    if run.timed_out {
+        return px_error_reply(500, "Scrub preview timed out.")
+    }
+    if run.truncated || !run.ok {
+        return px_error_reply(404, "Scrub frames unavailable.")
+    }
+    let bytes = run.stdout
+    let n = bytes.len()
+    if n < 4 || n > PX_MAX_SCRUB_BYTES || bytes[0] != 255 || bytes[1] != 216 ||
+        bytes[n - 2] != 255 || bytes[n - 1] != 217 {
+        return px_error_reply(404, "Scrub frames unavailable.")
+    }
+    let stamp_after = match px_stat_stamp(ws, file.rel.clone()) {
+        .Ok(v) => v
+        .Err(_) => return px_error_reply(409, "The footage changed."),
+    }
+    if stamp_after != meta_before {
+        return px_error_reply(409, "The footage changed.")
+    }
+    px_jpeg_reply(move bytes)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Source film and replacement metadata
+
+fn px_even(n: u64) -> u64 {
+    ((n + 1) / 2) * 2
+}
+
+priv fn px_last_index(s: str, byte: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == byte {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn px_strip_aspect_prefix(move name: str) -> str {
+    if name.len() < 6 || name.byte(0) != 91 {
+        return name
+    }
+    let close = px_last_index(name.clone(), 93)
+    let .Some(end) = close else { return name }
+    if end + 2 > name.len() || name.byte(end + 1) != 32 {
+        return name
+    }
+    let inner = name[1..end].clone()
+    let parts = inner.split("x")
+    if parts.len() != 2 {
+        return name
+    }
+    let a = try { std.num.parse_u64(parts[0].trim())? } catch { _ => return name }
+    let b = try { std.num.parse_u64(parts[1].trim())? } catch { _ => return name }
+    if a == 0 || b == 0 {
+        return name
+    }
+    name[(end + 2)..name.len()].clone()
+}
+
+fn px_source_output(ws: cutfac.core.Workspace, item_rel: str, media: str) -> Result<str, HttpReply> needs { std.sys.Fs } {
+    let base = match px_last_index(media.clone(), 47) {
+        .Some(slash) => media[(slash + 1)..media.len()].clone()
+        .None => media.clone(),
+    }
+    let dot = px_last_index(base.clone(), 46) ?? base.len()
+    let mut_raw = if dot > 0 { base[0..dot].clone() } else { base.clone() }
+    let stem_raw = px_strip_aspect_prefix(move mut_raw)
+    let stem = cutfac.core.slugify(stem_raw)
+    let first = "${stem}-edit.mp4"
+    let taken = try {
+        ws.exists("$item_rel/$first")?
+    } catch {
+        _ => true
+    }
+    if !taken {
+        return .Ok(first)
+    }
+    let n: u64 = 2
+    while n < 10_000 {
+        let candidate = "${stem}-edit-${n}.mp4"
+        let exists = try {
+            ws.exists("$item_rel/$candidate")?
+        } catch {
+            _ => true
+        }
+        if !exists {
+            return .Ok(candidate)
+        }
+        n += 1
+    }
+    .Err(px_error_reply(500, "Could not choose an output name"))
+}
+
+fn px_source_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match px_required_query(query, "id", "Missing id query parameter") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    let media = match px_required_query(query, "media", "Missing media query parameter") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    if !px_media_path(media.clone()) || !cutfac.core.fp_is_footage_path(media.clone()) {
+        return px_error_reply(400, "Select a video in this item.")
+    }
+    match px_item(ws, id.clone()) {
+        .Ok(_) => ()
+        .Err(r) => return r,
+    }
+    let item_rel = try {
+        cutfac.core.item_dir(ws, id.clone())?
+    } catch {
+        err => return px_ws_reply(err, "Item not found")
+    }
+    let has_live = try {
+        ws.exists("$item_rel/composition.json")?
+    } catch {
+        err => return px_ws_reply(err, "Item not found")
+    }
+    if has_live {
+        return px_error_reply(409, "This item already has an editable film.")
+    }
+    let file = match px_media_file(ws, id.clone(), media.clone(), "Select a video in this item.") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    if file.len == 0 {
+        return px_error_reply(400, "Cannot read the source video.")
+    }
+    let probe = match px_probe(file.abs.clone()) {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    if probe.width == 0 || probe.height == 0 || probe.duration <= 0.0 || !std.f64.is_finite(probe.duration) {
+        return px_error_reply(400, "Cannot read the source video.")
+    }
+    let rot_mod = std.f64.rem_euclid(probe.rotation, 180.0)
+    let rot_abs = if rot_mod < 0.0 { -rot_mod } else { rot_mod }
+    let portrait = (rot_abs - 90.0).abs() < 0.01
+    let raw_w = if portrait { probe.height } else { probe.width }
+    let raw_h = if portrait { probe.width } else { probe.height }
+    let width = px_even(raw_w)
+    let height = px_even(raw_h)
+    if width < 16 || width > 4096 || height < 16 || height > 4096 || width * height > 4096 * 2160 {
+        return px_error_reply(400, "This video cannot be edited directly.")
+    }
+    let meta_before = file.identity
+    let stamp = match px_digest_stable(ws, file.rel.clone()) {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    let num = probe.fps_num
+    let den = probe.fps_den
+    let frames_f = std.f64.round(probe.duration * num.to_f64() / den.to_f64())
+    if !std.f64.is_finite(frames_f) || frames_f > 432_000.0 {
+        return px_error_reply(400, "This video cannot be edited directly.")
+    }
+    let frames = if frames_f < 1.0 { 1 } else { frames_f.to_u64() }
+    if frames * den > 3600 * num {
+        return px_error_reply(400, "This video cannot be edited directly.")
+    }
+    let output = match px_source_output(ws, item_rel.clone(), media.clone()) {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("output", output)
+    w.key("fps")
+    w.begin_object()
+    w.field_u64("num", num)
+    w.field_u64("den", den)
+    w.end_object()
+    w.field_u64("width", width)
+    w.field_u64("height", height)
+    w.key("scenes")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", "source")
+    w.field_u64("frames", frames)
+    w.field_str("background", "#000000")
+    w.key("layers")
+    w.begin_array()
+    w.end_array()
+    w.key("video")
+    w.begin_object()
+    w.field_str("src", media.clone())
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let raw_film = w.finish()
+    let comp_opt: Option<cutfac.core.Composition> = try { .Some(cutfac.core.decode_composition(raw_film.clone())?) } catch { _ => .None }
+    let comp = match comp_opt {
+        .Some(v) => v
+        .None => return px_error_reply(400, "This video cannot be edited directly."),
+    }
+    let film_opt: Option<std.json.Value> = try { .Some(cutfac.core.film_normalized(comp.clone())?) } catch { _ => .None }
+    let film = match film_opt {
+        .Some(v) => v
+        .None => return px_error_reply(400, "This video cannot be edited directly."),
+    }
+    let stamp_now = match px_stat_stamp(ws, file.rel.clone()) {
+        .Ok(v) => v
+        .Err(_) => return px_error_reply(409, "This video changed while opening it."),
+    }
+    if stamp_now != meta_before {
+        return px_error_reply(409, "This video changed while opening it.")
+    }
+    let stamps: Vec<str> = [stamp.clone()]
+    let revision = cutfac.core.film_rev_compute(comp.clone(), film.clone(), stamps)
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field("film", film)
+    out.field_str("revision", revision)
+    out.key("assets")
+    out.begin_object()
+    out.field_str(media.clone(), stamp)
+    out.end_object()
+    out.key("changes")
+    out.begin_array()
+    out.end_array()
+    out.field_bool("published", false)
+    out.end_object()
+    px_json_reply(200, out.finish())
+}
+
+fn px_replacement_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = match px_required_query(query, "id", "Missing id query parameter") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    let media = match px_required_query(query, "media", "Missing media query parameter") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    if !px_media_path(media.clone()) || !cutfac.core.fp_is_footage_path(media.clone()) {
+        return px_error_reply(400, "Select a video in this item.")
+    }
+    match px_item(ws, id.clone()) {
+        .Ok(_) => ()
+        .Err(r) => return r,
+    }
+    let file = match px_media_file(ws, id.clone(), media.clone(), "Select a video in this item.") {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    if file.len == 0 {
+        return px_error_reply(400, "Choose a readable video.")
+    }
+    let meta_before = file.identity
+    let stamp = match px_digest_stable(ws, file.rel.clone()) {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    let probe = match px_probe(file.abs.clone()) {
+        .Ok(v) => v
+        .Err(r) => return r,
+    }
+    if probe.width == 0 || probe.height == 0 || probe.duration <= 0.0 || !std.f64.is_finite(probe.duration) {
+        return px_error_reply(400, "Choose a readable video.")
+    }
+    let stamp_now = match px_stat_stamp(ws, file.rel.clone()) {
+        .Ok(v) => v
+        .Err(_) => return px_error_reply(409, "The replacement changed. Select it again."),
+    }
+    if stamp_now != meta_before {
+        return px_error_reply(409, "The replacement changed. Select it again.")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("stamp", stamp)
+    w.field_f64("duration", probe.duration)
+    w.end_object()
+    px_json_reply(200, w.finish())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public route entry
+
+pub fn route_pixels(
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match (method, path) {
+        ("POST", "/api/item/caption") => .Some(px_caption_post(ws, body))
+        ("GET", "/api/item/caption") => .Some(px_caption_get(ws, query))
+        ("POST", "/api/item/composition/scrub") => .Some(px_scrub_post(ws, query, body))
+        ("GET", "/api/item/composition/replacement") => .Some(px_replacement_get(ws, query))
+        ("GET", "/api/item/composition/source") => .Some(px_source_get(ws, query))
+        _ => .None
+    }
+}

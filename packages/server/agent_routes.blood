@@ -1,0 +1,3866 @@
+namespace cutfac.server
+
+// Agent-side HTTP routes: setup/status, trust, permissions, MCP status, imports, edit
+// requests, feedback decisions, approvals, and persistent SSE ticks for runs/workspace events.
+// Workspace I/O goes through cutfac.core.Workspace helpers only. External provider CLIs and
+// user configuration are never read or invoked from this file.
+
+const AGENT_MAX_MODEL_BYTES: u64 = 100
+const AGENT_MAX_EFFORT_BYTES: u64 = 20
+const AGENT_MAX_POINTERS: u64 = 5
+const AGENT_IMPORTS_DIR: str = ".cutfac/imports"
+const AGENT_RENDERS_DIR: str = ".cutfac/renders"
+const AGENT_UNAVAILABLE: str = "This agent operation is not available in this build"
+
+@derive(std.Json)
+priv struct AgentSteerRecord {
+    pub feedback_id: str = ""
+    pub agent: str = ""
+    pub run_id: str = ""
+    pub pending: bool = false
+}
+
+@derive(std.Json)
+priv struct AgentStreamState {
+    pub cursor: u64 = 0
+    pub run_id: str = ""
+    pub subject: str = ""
+    pub snap: str = ""
+    pub render: str = ""
+    pub renders: str = ""
+    pub comp: str = ""
+    pub asks: str = ""
+}
+
+priv struct AgentParsedEdit {
+    request: cutfac.core.EditRequest
+    agent: str
+    delivery: str
+    model: str
+    effort: str
+    revision: Option<str>
+    seen_body: Option<str>
+    has_shot: bool
+    has_pointers: bool
+    has_creative: bool
+    has_storyboard: bool
+    has_canvas: bool
+}
+
+@derive(std.Json)
+priv struct AgentImportStateDoc {
+    pub id: str
+    pub agent: str
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small parsing / reply helpers
+
+priv fn agent_hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+priv fn agent_url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 && i + 2 < s.len() {
+            if agent_hex_val(s.byte(i + 1)) is .Some(hi) {
+                if agent_hex_val(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+            out.push_byte(b)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn agent_query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let pairs = query.split("&")
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs[i].clone()
+        if !pair.is_empty() {
+            let eq = std.text.find(pair, "=") ?? pair.len()
+            let k = agent_url_decode(pair[0..eq].clone())
+            if k == key {
+                if eq >= pair.len() { return .Some("") }
+                return .Some(agent_url_decode(pair[(eq + 1)..pair.len()].clone()))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn agent_query_string(query: str, key: str) -> str {
+    match agent_query_param(query, key) {
+        .Some(v) => v,
+        .None => ""
+    }
+}
+
+priv fn agent_json_reply(status: u16, body: str) -> HttpReply {
+    json_reply(status, body)
+}
+
+priv fn agent_error_reply(status: u16, message: str) -> HttpReply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", message)
+    w.end_object()
+    agent_json_reply(status, w.finish())
+}
+
+priv fn agent_stale_from_message(message: str) -> Option<(str, str)> {
+    let prefix = "STALE_REVISION:"
+    if !message.starts_with(prefix) {
+        return .None
+    }
+    let rest = message[prefix.len()..message.len()].clone()
+    let colon = std.text.find(rest, ":") ?? rest.len()
+    let part = rest[0..colon].clone()
+    let after = if colon < rest.len() {
+        rest[(colon + 1)..rest.len()].clone()
+    } else {
+        ""
+    }
+    let space = std.text.find(after, " ") ?? after.len()
+    let current = after[0..space].clone()
+    .Some((part, current))
+}
+
+priv fn agent_workspace_reply(err: cutfac.core.WorkspaceError, not_found: str) -> HttpReply {
+    match err {
+        .PathEscape { path } => agent_error_reply(400, "Invalid path: $path"),
+        .NotFound { message } => agent_error_reply(404, message),
+        .Io { .. } => agent_error_reply(404, not_found.clone()),
+        .InvalidConfig { message } => {
+            if agent_stale_from_message(message.clone()) is .Some(pair) {
+                let (part, current) = pair
+                return stale_reply(part, current)
+            }
+            agent_error_reply(400, message.clone())
+        }
+    }
+}
+
+priv fn agent_json_cursor(body: str) -> Result<std.json.Cursor, HttpReply> {
+    let c = std.json.Cursor.new(body)
+    let kind = try {
+        c.kind()?
+    } catch {
+        _ => return .Err(agent_error_reply(400, "Invalid JSON payload"))
+    }
+    if kind != .Object {
+        return .Err(agent_error_reply(400, "Request body must be a JSON object"))
+    }
+    .Ok(c)
+}
+
+priv fn agent_optional_cursor(body: str) -> Result<std.json.Cursor, HttpReply> {
+    if body.trim().is_empty() {
+        return agent_json_cursor("{}")
+    }
+    agent_json_cursor(body)
+}
+
+priv fn agent_has_field(c: std.json.Cursor, key: str) -> bool {
+    let present = try {
+        match c.get_field(key)? {
+            .Some(_) => true,
+            .None => false
+        }
+    } catch {
+        _ => false
+    }
+    present
+}
+
+priv fn agent_raw_field(c: std.json.Cursor, key: str) -> Result<Option<str>, HttpReply> {
+    let result: Result<Option<str>, HttpReply> = try {
+        match c.get_field(key)? {
+            .None => .Ok(.None),
+            .Some(fc) => {
+                let bytes = fc.raw()?
+                let text = std.text.from_utf8_slice(bytes)?
+                .Ok(.Some(text))
+            }
+        }
+    } catch {
+        _ => .Err(agent_error_reply(400, "Invalid $key field"))
+    }
+    result
+}
+
+priv fn agent_has_nonnull_field(c: std.json.Cursor, key: str) -> bool {
+    match agent_raw_field(c, key.clone()) {
+        .Ok(opt) => match opt {
+            .Some(raw) => raw.trim() != "null",
+            .None => false
+        },
+        .Err(_) => false
+    }
+}
+
+priv fn agent_str_field(c: std.json.Cursor, key: str) -> Result<str, HttpReply> {
+    let result: Result<str, HttpReply> = try {
+        match c.opt_str(key)? {
+            .Some(s) => .Ok(s),
+            .None => .Ok("")
+        }
+    } catch {
+        _ => .Err(agent_error_reply(400, "Invalid $key field"))
+    }
+    result
+}
+
+priv fn agent_opt_str_field(c: std.json.Cursor, key: str) -> Result<Option<str>, HttpReply> {
+    let result: Result<Option<str>, HttpReply> = try {
+        .Ok(c.opt_str(key)?)
+    } catch {
+        _ => .Err(agent_error_reply(400, "Invalid $key field"))
+    }
+    result
+}
+
+priv fn agent_opt_u64_field(c: std.json.Cursor, key: str) -> Result<Option<u64>, HttpReply> {
+    let result: Result<Option<u64>, HttpReply> = try {
+        .Ok(c.opt_u64(key)?)
+    } catch {
+        _ => .Err(agent_error_reply(400, "Invalid $key field"))
+    }
+    result
+}
+
+priv fn agent_f64_field(c: std.json.Cursor, key: str, fallback: f64) -> Result<f64, HttpReply> {
+    let result: Result<f64, HttpReply> = try {
+        .Ok(c.f64_or(key, fallback)?)
+    } catch {
+        _ => .Err(agent_error_reply(400, "Invalid $key field"))
+    }
+    result
+}
+
+priv fn agent_bool_field(c: std.json.Cursor, key: str, fallback: bool) -> Result<bool, HttpReply> {
+    match agent_raw_field(c, key.clone()) {
+        .Err(reply) => .Err(reply),
+        .Ok(opt) => match opt {
+            .None => .Ok(fallback),
+            .Some(raw) => {
+                let trimmed = raw.trim()
+                if trimmed == "null" {
+                    return .Ok(fallback)
+                }
+                let decoded: Result<bool, HttpReply> = try {
+                    .Ok(std.json.decode<bool>(trimmed)?)
+                } catch {
+                    _ => .Err(agent_error_reply(400, "Invalid $key field"))
+                }
+                decoded
+            }
+        }
+    }
+}
+
+priv fn agent_str_list_field(c: std.json.Cursor, key: str) -> Result<Vec<str>, HttpReply> {
+    match agent_raw_field(c, key.clone()) {
+        .Err(reply) => .Err(reply),
+        .Ok(opt) => match opt {
+            .None => .Ok([]),
+            .Some(raw) => {
+                let trimmed = raw.trim()
+                if trimmed == "null" {
+                    return .Ok([])
+                }
+                let decoded: Result<Vec<str>, HttpReply> = try {
+                    .Ok(std.json.decode<Vec<str>>(trimmed)?)
+                } catch {
+                    _ => .Err(agent_error_reply(400, "Invalid $key field"))
+                }
+                decoded
+            }
+        }
+    }
+}
+
+priv fn agent_region_field(c: std.json.Cursor, key: str) -> Result<Option<cutfac.core.Region>, HttpReply> {
+    match agent_raw_field(c, key.clone()) {
+        .Err(reply) => .Err(reply),
+        .Ok(opt) => match opt {
+            .None => .Ok(.None),
+            .Some(raw) => {
+                let trimmed = raw.trim()
+                if trimmed == "null" {
+                    return .Ok(.None)
+                }
+                let decoded: Result<Option<cutfac.core.Region>, HttpReply> = try {
+                    .Ok(.Some(std.json.decode<cutfac.core.Region>(trimmed)?))
+                } catch {
+                    _ => .Err(agent_error_reply(400, "Invalid $key field"))
+                }
+                match decoded {
+                    .Err(reply) => .Err(reply),
+                    .Ok(reg_opt) => {
+                        if reg_opt is .Some(reg) {
+                            if !reg.is_valid() {
+                                return .Err(agent_error_reply(400, "Region is out of bounds"))
+                            }
+                        }
+                        .Ok(reg_opt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn agent_model_valid(model: str) -> bool {
+    if model.is_empty() { return true }
+    if model.len() > AGENT_MAX_MODEL_BYTES { return false }
+    if model.starts_with("-") { return false }
+    let i: u64 = 0
+    let at_start = true
+    while i < model.len() {
+        let b = model.byte(i)
+        let alpha_num = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if b == 47 {
+            if at_start { return false }
+            at_start = true
+            i += 1
+            continue
+        }
+        if at_start {
+            if !alpha_num { return false }
+            at_start = false
+        } else {
+            let allowed = alpha_num || b == 95 || b == 46 || b == 58 || b == 91 || b == 93 || b == 45
+            if !allowed { return false }
+        }
+        i += 1
+    }
+    !at_start
+}
+
+priv fn agent_effort_valid(effort: str) -> bool {
+    if effort.is_empty() { return true }
+    if effort.len() > AGENT_MAX_EFFORT_BYTES { return false }
+    let i: u64 = 0
+    while i < effort.len() {
+        let b = effort.byte(i)
+        if b < 97 || b > 122 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn agent_default_agent_choice(ws: cutfac.core.Workspace) -> str {
+    let raw = ws.config.default_agent.trim()
+    if raw.is_empty() { return "claude" }
+    if raw == "queue" { return "queue" }
+    match cutfac.core.parse_agent_name(raw.clone()) {
+        .Some(a) => a.as_str(),
+        .None => "claude"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workspace, item and revision helpers
+
+priv fn agent_owner(doc: cutfac.core.ItemDoc) -> str {
+    if doc.created.is_empty() { "" } else { doc.created.clone() }
+}
+
+priv fn agent_item_revision(doc: cutfac.core.ItemDoc) -> str {
+    cutfac.core.text_revision(doc.raw_yaml.clone())
+}
+
+priv fn agent_find_feedback(doc: cutfac.core.ItemDoc, id: str) -> Option<cutfac.core.Feedback> {
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if doc.feedback[i].id == id {
+            return .Some(doc.feedback[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn agent_find_by_request_key(doc: cutfac.core.ItemDoc, key: str) -> Option<cutfac.core.Feedback> {
+    if key.is_empty() { return .None }
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if doc.feedback[i].request_key == key {
+            return .Some(doc.feedback[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn agent_require_id(query: str) -> Result<str, HttpReply> {
+    let raw = match agent_query_param(query, "id") {
+        .Some(v) => v,
+        .None => return .Err(agent_error_reply(400, "Missing id query parameter"))
+    }
+    let id = raw.trim().clone()
+    if id.is_empty() {
+        return .Err(agent_error_reply(400, "Missing id query parameter"))
+    }
+    .Ok(id)
+}
+
+priv fn agent_get_item_result(ws: cutfac.core.Workspace, id: str) -> Result<cutfac.core.ItemDoc, HttpReply> needs { std.sys.Fs } {
+    let result: Result<cutfac.core.ItemDoc, HttpReply> = try {
+        .Ok(cutfac.core.get_item(ws, id.clone())?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Item not found"))
+    }
+    result
+}
+
+priv fn agent_film_revision(ws: cutfac.core.Workspace, id: str) -> str needs { std.sys.Fs } {
+    let raw = try {
+        cutfac.core.compose_json(ws, id.clone(), "{}")?
+    } catch {
+        _ => return ""
+    }
+    let c = std.json.Cursor.new(raw)
+    let comp = try {
+        match c.get_field("composition")? {
+            .Some(v) => v,
+            .None => return ""
+        }
+    } catch {
+        _ => return ""
+    }
+    let kind = try { comp.kind()? } catch { _ => return "" }
+    if kind == .Null { return "" }
+    let rev = try { comp.opt_str("revision")? } catch { _ => return "" }
+    match rev {
+        .Some(s) => s,
+        .None => ""
+    }
+}
+
+priv fn agent_planning_revision(ws: cutfac.core.Workspace, id: str) -> str needs { std.sys.Fs } {
+    let raw = try {
+        cutfac.core.planning_json(ws, id.clone(), "{}")?
+    } catch {
+        _ => return ""
+    }
+    let c = std.json.Cursor.new(raw)
+    let rev = try { c.opt_str("revision")? } catch { _ => return "" }
+    match rev {
+        .Some(s) => s,
+        .None => ""
+    }
+}
+
+priv fn agent_check_if_match(
+    ws: cutfac.core.Workspace,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+    c: std.json.Cursor,
+) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    let raw_opt = match agent_raw_field(c, "ifMatch") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let .Some(raw) = raw_opt else {
+        return .Ok(())
+    }
+    if raw.trim() == "null" {
+        return .Ok(())
+    }
+    let sub = std.json.Cursor.new(raw)
+    let kind = try {
+        sub.kind()?
+    } catch {
+        _ => return .Err(agent_error_reply(400, "Invalid ifMatch field"))
+    }
+    if kind != .Object {
+        return .Err(agent_error_reply(400, "ifMatch must be a JSON object"))
+    }
+    let owner_opt = match agent_opt_str_field(sub, "owner") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let .Some(expected_owner) = owner_opt else {
+        return .Err(agent_error_reply(400, "ifMatch.owner is required"))
+    }
+    let current_owner = agent_owner(doc.clone())
+    if expected_owner != current_owner {
+        return .Err(stale_reply("owner", current_owner))
+    }
+
+    match agent_opt_str_field(sub, "item") {
+        .Err(reply) => return .Err(reply),
+        .Ok(opt) => if opt is .Some(expected) {
+            let current = agent_item_revision(doc.clone())
+            if expected != current {
+                return .Err(stale_reply("item", current))
+            }
+        }
+    }
+    match agent_opt_str_field(sub, "planning") {
+        .Err(reply) => return .Err(reply),
+        .Ok(opt) => if opt is .Some(expected) {
+            let current = agent_planning_revision(ws, id.clone())
+            if expected != current {
+                return .Err(stale_reply("planning", current))
+            }
+        }
+    }
+    match agent_opt_str_field(sub, "film") {
+        .Err(reply) => return .Err(reply),
+        .Ok(opt) => if opt is .Some(expected) {
+            let current = agent_film_revision(ws, id.clone())
+            if expected != current {
+                return .Err(stale_reply("film", current))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn agent_validate_film_revision(
+    ws: cutfac.core.Workspace,
+    id: str,
+    revision: Option<str>,
+) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    let .Some(expected) = revision else {
+        return .Ok(())
+    }
+    if expected.is_empty() {
+        return .Ok(())
+    }
+    let current = agent_film_revision(ws, id.clone())
+    if expected != current {
+        return .Err(stale_reply("film", current))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Event / run helpers
+
+priv fn agent_runs_active(runs: Vec<cutfac.core.AgentRun>) -> bool {
+    let i: u64 = 0
+    while i < runs.len() {
+        let st = runs[i].status.clone()
+        if st == "running" || st == "waiting" || st == "queued" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn agent_runs_running(runs: Vec<cutfac.core.AgentRun>) -> bool {
+    let i: u64 = 0
+    while i < runs.len() {
+        let st = runs[i].status.clone()
+        if st == "running" || st == "waiting" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn agent_run_for_feedback(
+    runs: Vec<cutfac.core.AgentRun>,
+    feedback_id: str,
+) -> Option<cutfac.core.AgentRun> {
+    let found: Option<cutfac.core.AgentRun> = .None
+    let i: u64 = 0
+    while i < runs.len() {
+        if runs[i].feedback == feedback_id {
+            found = .Some(runs[i].clone())
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn agent_pending_run(
+    runs: Vec<cutfac.core.AgentRun>,
+    request_id: str,
+) -> Option<cutfac.core.AgentRun> {
+    let found: Option<cutfac.core.AgentRun> = .None
+    let i: u64 = 0
+    while i < runs.len() {
+        let r = runs[i].clone()
+        if r.status == "waiting" && r.pending_id == request_id {
+            found = .Some(r)
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn agent_run_event_json(ev: cutfac.core.RunEvent, rec: cutfac.core.RunRecord, subject: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match ev.kind.clone() {
+        "started" => {
+            w.field_str("type", "start")
+            w.field_str("subject", subject)
+            w.field_str("agent", rec.run.agent)
+            if !rec.input.model.is_empty() { w.field_str("model", rec.input.model) }
+            if !rec.input.effort.is_empty() { w.field_str("effort", rec.input.effort) }
+        }
+        "text" | "progress" => {
+            w.field_str("type", "text")
+            w.field_str("text", ev.text)
+        }
+        "done" => {
+            w.field_str("type", "done")
+            w.field_str("reply", rec.run.reply)
+        }
+        "failed" => {
+            w.field_str("type", "error")
+            w.field_str("error", ev.text)
+        }
+        "answered" => {
+            w.field_str("type", "approval-settled")
+            w.field_str("id", ev.request_id)
+        }
+        "question" | "approval" => {
+            w.field_str("type", "approval")
+            w.field_str("id", ev.request_id)
+            w.field_str("tool", rec.run.agent)
+            w.field_str("kind", if ev.kind == "question" { "question" } else { "tool" })
+            w.field_str("detail", ev.text)
+            w.field_bool("always", false)
+            w.key("rules")
+            w.begin_array()
+            w.end_array()
+        }
+        "stopped" => w.field_str("type", "stopped")
+        // Session text is a private resume identifier, not board session metadata.
+        _ => return ""
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn agent_sse_append(mut out: std.bytes.Bytes, event: str, data: str) {
+    if data.contains("\r") || data.contains("\n") { return }
+    out.push_str("event: ")
+    out.push_str(event)
+    out.push_str("\ndata: ")
+    out.push_str(data)
+    out.push_str("\n\n")
+}
+
+priv fn agent_receipt_body(
+    item_body: str,
+    feedback_id: str,
+    sent: str,
+    steered: bool,
+    warnings: Vec<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(item_body.len() + 256)
+    out.push_str("{\"item\":")
+    out.push_str(item_body)
+    out.push_str(",\"feedbackId\":")
+    out.push_str(std.json.encode(feedback_id))
+    out.push_str(",\"sent\":")
+    out.push_str(std.json.encode(sent))
+    if steered {
+        out.push_str(",\"steered\":true")
+    }
+    out.push_str(",\"warnings\":")
+    out.push_str(std.json.encode(warnings))
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn agent_receipt_reply(
+    ws: cutfac.core.Workspace,
+    id: str,
+    feedback_id: str,
+    sent: str,
+    steered: bool,
+    warnings: Vec<str>,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let item_reply = board_item(ws, id.clone())
+    if item_reply.status != 200 {
+        return item_reply
+    }
+    agent_json_reply(200, agent_receipt_body(item_reply.body, feedback_id, sent, steered, warnings))
+}
+
+/// Permission/trust preflight before mutating or queueing a run.
+priv fn agent_preflight_agent(
+    host: AgentRouteHost,
+    ws: cutfac.core.Workspace,
+    agent: cutfac.core.AgentName,
+) -> Result<str, HttpReply> needs { std.sys.Fs } {
+    let settings = host.settings.clone()
+    let mode: Result<str, HttpReply> = try {
+        .Ok(cutfac.core.trust_gate(ws, .Some(settings), agent)?)
+    } catch {
+        err => match err {
+            .InvalidConfig { message } => .Err(agent_error_reply(409, message.clone())),
+            _ => .Err(agent_workspace_reply(err, "Agent is not available"))
+        }
+    }
+    mode
+}
+
+/// Structured board targets as one JSON object, preserved in Feedback.raw_json.
+priv fn agent_extra_targets_json(c: std.json.Cursor) -> Option<str> {
+    let keys: Vec<str> = [
+        "pointers",
+        "shot",
+        "canvas",
+        "creative",
+        "storyboard",
+        "plan",
+        "selection",
+    ]
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte(123)
+    let wrote = false
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        match agent_raw_field(c, key.clone()) {
+            .Ok(.Some(raw)) => {
+                if raw.trim() != "null" {
+                    if wrote { out.push_byte(44) }
+                    out.push_str(std.json.encode(key.clone()))
+                    out.push_byte(58)
+                    out.push_str(raw)
+                    wrote = true
+                }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    out.push_byte(125)
+    if !wrote { return .None }
+    .Some(out.to_str() ?? "{}")
+}
+
+priv fn agent_store_feedback_extras(
+    ws: cutfac.core.Workspace,
+    id: str,
+    feedback_id: str,
+    extras_json: str,
+) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    if extras_json.is_empty() { return .Ok(()) }
+    let raw_opt: Option<str> = try { .Some(cutfac.core.read_item_raw(ws, id.clone())?) } catch { _ => .None }
+    let .Some(raw) = raw_opt else {
+        return .Err(agent_error_reply(404, "Item not found"))
+    }
+    let agent_result_100: Result<cutfac.core.ItemDoc, HttpReply> = try { .Ok(cutfac.core.parse_item_yaml(raw.clone())?) } catch { err => .Err(agent_workspace_reply(err, "Could not update request")) }
+    let doc = match agent_result_100 {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    doc.raw_yaml = raw.clone()
+    let i: u64 = 0
+    let found = false
+    while i < doc.feedback.len() {
+        if doc.feedback[i].id == feedback_id {
+            let base = doc.feedback[i].raw_json.trim().clone()
+            if base.is_empty() || base == "{}" {
+                doc.feedback[i].raw_json = extras_json.clone()
+            } else {
+                let merged = std.bytes.Bytes.with_capacity(base.len() + extras_json.len() + 4)
+                merged.push_str(base[0..(base.len() - 1)].clone())
+                if base.len() > 2 { merged.push_byte(44) }
+                merged.push_str(extras_json[1..extras_json.len()].clone())
+                doc.feedback[i].raw_json = merged.to_str() ?? extras_json
+            }
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        return .Err(agent_error_reply(404, "Feedback not found"))
+    }
+    let next_raw = cutfac.core.format_item_yaml(doc)
+    let agent_result_101: Result<cutfac.core.ItemDoc, HttpReply> = try {
+        .Ok(cutfac.core.write_item_checked(ws, id.clone(), next_raw, cutfac.core.text_revision(raw))?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not preserve request targets"))
+    }
+    match agent_result_101 {
+        .Err(reply) => return .Err(reply),
+        .Ok(_doc) => .Ok(())
+    }
+}
+
+priv fn agent_steer_marker_rel(ws: cutfac.core.Workspace, id: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let dir_opt: Option<str> = try { .Some(cutfac.core.item_dir(ws, id.clone())?) } catch { _ => .None }
+    let .Some(dir) = dir_opt else {
+        return .None
+    }
+    .Some("$dir/.steer-keys/${cutfac.core.file_key(key)}.json")
+}
+
+priv fn agent_steer_key(request_key: str, run_id: str, body: str) -> str {
+    let trimmed = request_key.trim().clone()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    "auto:${run_id}:${cutfac.core.text_revision(body)}"
+}
+
+priv fn agent_steer_marker_read(
+    ws: cutfac.core.Workspace,
+    id: str,
+    key: str,
+) -> Option<AgentSteerRecord> needs { std.sys.Fs } {
+    let rel_opt = agent_steer_marker_rel(ws, id, key)
+    let .Some(rel) = rel_opt else {
+        return .None
+    }
+    let raw = try { ws.read_text(rel)? } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } => return .None
+        _ => return .Some(AgentSteerRecord { pending: true })
+    }
+    let rec = std.json.decode<AgentSteerRecord>(raw) ?? AgentSteerRecord { pending: true }
+    if rec.run_id.is_empty() || rec.agent.is_empty() || rec.feedback_id.is_empty() {
+        return .Some(AgentSteerRecord { pending: true })
+    }
+    .Some(rec)
+}
+
+priv fn agent_steer_marker_write(
+    ws: cutfac.core.Workspace,
+    id: str,
+    key: str,
+    rec: AgentSteerRecord,
+) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    let dir_opt: Option<str> = try { .Some(cutfac.core.item_dir(ws, id.clone())?) } catch { _ => .None }
+    let .Some(dir) = dir_opt else {
+        return .Err(agent_error_reply(404, "Item not found"))
+    }
+    let marker_dir = "$dir/.steer-keys"
+    let agent_result_104: Result<(), HttpReply> = try { .Ok(ws.mkdir(marker_dir.clone())?) } catch { err => .Err(agent_workspace_reply(err, "Could not persist steer key")) }
+    match agent_result_104 {
+        .Err(reply) => return .Err(reply),
+        .Ok(()) => ()
+    }
+    let rel = "$marker_dir/${cutfac.core.file_key(key)}.json"
+    let encoded = std.json.encode(rec)
+    let agent_result_105: Result<(), HttpReply> = try { .Ok(ws.write_text(rel, encoded)?) } catch { err => .Err(agent_workspace_reply(err, "Could not persist steer key")) }
+    match agent_result_105 {
+        .Err(reply) => return .Err(reply),
+        .Ok(()) => .Ok(())
+    }
+}
+
+priv fn agent_answer_already(
+    ws: cutfac.core.Workspace,
+    item: str,
+    run_id: str,
+    request_id: str,
+) -> bool needs { std.sys.Fs } {
+    let store = try { cutfac.core.run_load(ws)? } catch { _ => return false }
+    let .Some(ii) = cutfac.core.run_find_item(store, item) else { return false }
+    let .Some(ri) = cutfac.core.run_find_run(store.items[ii], run_id) else { return false }
+    let answered = store.items[ii].runs[ri].answered
+    let i = 0u64
+    while i < answered.len() {
+        if answered[i] == request_id { return true }
+        i += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings / trust / agents routes
+
+/// App-owned settings workspace outside any project, backed by the trusted desktop
+/// data directory. Unavailable desktop data fails closed to an unusable root so trust
+/// decisions cannot fall back to workspace-controlled files.
+pub fn agent_settings_workspace(ws: cutfac.core.Workspace) -> cutfac.core.Workspace needs { cutfac.desktop.DesktopWorker } {
+    let base = cutfac.desktop.data_dir("")
+    let trimmed = base.trim()
+    let root = if trimmed.is_empty() || trimmed == "/" || trimmed.starts_with("/dev/null") {
+        "/dev/null/cutfac-unavailable/settings"
+    } else {
+        let end = trimmed.len()
+        let clean = if end > 1 && trimmed.byte(end - 1) == 47 {
+            trimmed[0..(end - 1)].clone()
+        } else {
+            trimmed.clone()
+        }
+        "$clean/settings"
+    }
+    cutfac.core.Workspace { root, config: ws.config.clone() }
+}
+
+
+struct AgentRouteHost {
+    settings: cutfac.core.Workspace
+    desktop: bool
+    program: str
+}
+
+priv fn agent_settings_ready(settings: cutfac.core.Workspace) -> cutfac.core.Workspace needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(settings.root.clone())?
+        true
+    } catch {
+        _ => false
+    }
+    settings.clone()
+}
+
+priv fn agent_connected(ws: cutfac.core.Workspace, rel: str) -> bool needs { std.sys.Fs } {
+    if !(ws.exists(rel.clone()) ?? false) {
+        return false
+    }
+    let text = try {
+        ws.read_text(rel)?
+    } catch {
+        _ => return false
+    }
+    if text.is_empty() { return false }
+    std.text.contains(text, ws.root)
+}
+
+priv fn agent_permission_list(ws: cutfac.core.Workspace, settings: cutfac.core.Workspace) -> Result<str, HttpReply> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(91)
+    let agents: Vec<cutfac.core.AgentName> = [.Claude, .Codex, .OpenCode, .Antigravity]
+    let i: u64 = 0
+    while i < agents.len() {
+        let a = agents[i]
+        let mode = try {
+            cutfac.core.agent_permission(settings.clone(), a)?
+        } catch {
+            err => return .Err(agent_workspace_reply(err, "Permissions unavailable"))
+        }
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"agent\":")
+        out.push_str(std.json.encode(a.as_str()))
+        out.push_str(",\"mode\":")
+        out.push_str(std.json.encode(mode))
+        out.push_byte(125)
+        i += 1
+    }
+    out.push_byte(93)
+    .Ok(out.to_str() ?? "[]")
+}
+
+priv fn agent_trust_reply(host: AgentRouteHost, ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let settings = host.settings.clone()
+    let status = try {
+        cutfac.core.trust_status(ws, settings)?
+    } catch {
+        err => return agent_workspace_reply(err, "Trust status unavailable")
+    }
+    agent_json_reply(200, std.json.encode(status))
+}
+
+priv fn agent_permissions_reply(host: AgentRouteHost, ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let settings = host.settings.clone()
+    match agent_permission_list(ws, settings) {
+        .Ok(body) => agent_json_reply(200, body),
+        .Err(reply) => reply
+    }
+}
+
+priv fn agent_settings_body(host: AgentRouteHost, ws: cutfac.core.Workspace) -> Result<str, HttpReply> needs { std.sys.Fs } {
+    let settings = host.settings.clone()
+    let status = try {
+        cutfac.core.trust_status(ws, settings.clone())?
+    } catch {
+        err => return .Err(agent_workspace_reply(err, "Trust status unavailable"))
+    }
+    let perms = match agent_permission_list(ws, settings) {
+        .Ok(body) => body,
+        .Err(reply) => return .Err(reply)
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"default_agent\":")
+    out.push_str(std.json.encode(ws.config.default_agent))
+    out.push_str(",\"trust\":")
+    out.push_str(std.json.encode(status))
+    out.push_str(",\"permissions\":")
+    out.push_str(perms)
+    out.push_byte(125)
+    .Ok(out.to_str() ?? "{}")
+}
+
+priv fn agent_get_agents(host: AgentRouteHost, ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let settings = host.settings.clone()
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte(91)
+    let agents: Vec<cutfac.core.AgentName> = [.Claude, .Codex, .OpenCode, .Antigravity]
+    let i: u64 = 0
+    while i < agents.len() {
+        let a = agents[i]
+        let mode = try {
+            cutfac.core.agent_permission(settings.clone(), a)?
+        } catch {
+            err => return agent_workspace_reply(err, "Agent permissions unavailable")
+        }
+        let connected = match a {
+            .Claude => agent_connected(ws, ".mcp.json")
+            .OpenCode => agent_connected(ws, "opencode.json")
+            .Antigravity => agent_connected(ws, ".agents/mcp_config.json")
+            .Codex => false
+        }
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"agent\":")
+        out.push_str(std.json.encode(a.as_str()))
+        out.push_str(",\"connected\":")
+        if connected { out.push_str("true") } else { out.push_str("false") }
+        out.push_str(",\"permission\":")
+        out.push_str(std.json.encode(mode))
+        out.push_byte(125)
+        i += 1
+    }
+    out.push_byte(93)
+    agent_json_reply(200, out.to_str() ?? "[]")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pointer / shot validation (compatibility with board requests)
+
+priv fn agent_validate_pointers(
+    ws: cutfac.core.Workspace,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+    c: std.json.Cursor,
+) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    let raw_opt = match agent_raw_field(c, "pointers") {
+        .Err(reply) => return .Err(reply),
+        .Ok(v) => v
+    }
+    let .Some(raw) = raw_opt else {
+        return .Ok(())
+    }
+    if raw.trim() == "null" {
+        return .Ok(())
+    }
+    let arr = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        _ => return .Err(agent_error_reply(400, "Invalid pointers field"))
+    }
+    let .Some(pointers) = cutfac.core.pj_array_items(arr) else {
+        return .Err(agent_error_reply(400, "pointers must be an array"))
+    }
+    let count = pointers.len()
+    if count > AGENT_MAX_POINTERS {
+        return .Err(agent_error_reply(400, "At most $AGENT_MAX_POINTERS videos can be attached"))
+    }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+        let encoded = std.json.Value.encode(pointers[i].clone())
+        let elem = std.json.Cursor.new(encoded)
+        let item_field = try {
+            match elem.get_field("item")? {
+                .Some(v) => v,
+                .None => return .Err(agent_error_reply(400, "Each pointer needs an item"))
+            }
+        } catch {
+            _ => return .Err(agent_error_reply(400, "Invalid pointer item"))
+        }
+        let ptr_id = match agent_str_field(item_field, "id") {
+            .Ok(v) => v.trim().clone(),
+            .Err(_) => return .Err(agent_error_reply(400, "Each pointer needs an item id"))
+        }
+        if ptr_id.is_empty() {
+            return .Err(agent_error_reply(400, "Each pointer needs an item id"))
+        }
+        if ptr_id == id {
+            return .Err(agent_error_reply(400, "A video cannot be attached to itself"))
+        }
+        let j: u64 = 0
+        while j < seen.len() {
+            if seen[j] == ptr_id {
+                return .Err(agent_error_reply(400, "A video can be attached only once"))
+            }
+            j += 1
+        }
+        seen.push(ptr_id.clone())
+        let doc2 = match agent_get_item_result(ws, ptr_id.clone()) {
+            .Ok(d) => d,
+            .Err(reply) => return .Err(reply)
+        }
+        let created_opt = match agent_opt_str_field(item_field, "created") {
+            .Ok(v) => v,
+            .Err(reply) => return .Err(reply)
+        }
+        if created_opt is .Some(expected) {
+            if !expected.is_empty() && expected != doc2.created {
+                return .Err(stale_reply("owner", doc2.created.clone()))
+            }
+        }
+        let _ = doc.clone()
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn agent_validate_shot(
+    ws: cutfac.core.Workspace,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+    c: std.json.Cursor,
+) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    let raw_opt = match agent_raw_field(c, "shot") {
+        .Err(reply) => return .Err(reply),
+        .Ok(v) => v
+    }
+    let .Some(raw) = raw_opt else {
+        return .Ok(())
+    }
+    if raw.trim() == "null" {
+        return .Ok(())
+    }
+    let shot = std.json.Cursor.new(raw)
+    let kind = try {
+        shot.kind()?
+    } catch {
+        _ => return .Err(agent_error_reply(400, "Invalid shot field"))
+    }
+    if kind != .Object {
+        return .Err(agent_error_reply(400, "shot must be an object"))
+    }
+    let production = match agent_str_field(shot, "production") {
+        .Ok(v) => v.trim().clone(),
+        .Err(_) => return .Err(agent_error_reply(400, "Invalid shot production"))
+    }
+    let cut_id = match agent_str_field(shot, "shot") {
+        .Ok(v) => v.trim().clone(),
+        .Err(_) => return .Err(agent_error_reply(400, "Invalid shot id"))
+    }
+    if production.is_empty() || cut_id.is_empty() {
+        return .Err(agent_error_reply(400, "A cut needs its production and shot"))
+    }
+    let .Some(fb) = agent_find_feedback(doc.clone(), production) else {
+        return .Err(agent_error_reply(400, "The production for this cut was not found"))
+    }
+    let number_opt = match agent_opt_u64_field(shot, "number") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let _ = number_opt
+    let _ = fb
+    let _ = id
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Edit request body parsing
+
+priv fn agent_first_opt_str(
+    c: std.json.Cursor,
+    primary: str,
+    secondary: str,
+) -> Result<Option<str>, HttpReply> {
+    match agent_opt_str_field(c, primary.clone()) {
+        .Err(reply) => .Err(reply),
+        .Ok(found) => match found {
+            .Some(v) => .Ok(.Some(v)),
+            .None => agent_opt_str_field(c, secondary)
+        }
+    }
+}
+
+priv fn agent_parse_edit_body(c: std.json.Cursor) -> Result<AgentParsedEdit, HttpReply> {
+    let body = match agent_str_field(c, "body") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let media = match agent_str_field(c, "media") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let timecode = match agent_f64_field(c, "timecode", -1.0) {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let end = match agent_f64_field(c, "end", -1.0) {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let r#region = match agent_region_field(c, "region") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let variants: u64 = 1
+    match agent_opt_u64_field(c, "variants") {
+        .Err(reply) => return .Err(reply),
+        .Ok(opt) => match opt {
+            .Some(v) => variants = v,
+            .None => {
+                match agent_opt_u64_field(c, "variantsWanted") {
+                    .Err(reply) => return .Err(reply),
+                    .Ok(nested) => match nested {
+                        .Some(v) => variants = v,
+                        .None => {
+                            match agent_opt_u64_field(c, "variants_wanted") {
+                                .Err(reply) => return .Err(reply),
+                                .Ok(last) => if last is .Some(v) { variants = v }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let key_opt = match agent_first_opt_str(c, "requestKey", "request_key") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let request_key = match key_opt {
+        .Some(v) => v,
+        .None => ""
+    }
+    if !request_key.is_empty() {
+        let trimmed_key = request_key.trim()
+        if trimmed_key.is_empty() {
+            return .Err(agent_error_reply(400, "A request key cannot be blank"))
+        }
+        if request_key.len() > 96 {
+            return .Err(agent_error_reply(400, "A request key can be at most 96 bytes"))
+        }
+    }
+    let attachments = match agent_str_list_field(c, "attachments") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let agent_name = match agent_str_field(c, "agent") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return .Err(reply)
+    }
+    let delivery = match agent_str_field(c, "delivery") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return .Err(reply)
+    }
+    let model = match agent_str_field(c, "model") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return .Err(reply)
+    }
+    let effort = match agent_str_field(c, "effort") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return .Err(reply)
+    }
+    let revision = match agent_opt_str_field(c, "revision") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let seen_body = match agent_opt_str_field(c, "seenBody") {
+        .Ok(v) => v,
+        .Err(reply) => return .Err(reply)
+    }
+    let req = cutfac.core.EditRequest {
+        body,
+        media,
+        timecode,
+        end,
+        r#region,
+        variants_wanted: variants,
+        request_key,
+        attachments,
+    }
+    .Ok(AgentParsedEdit {
+        request: req,
+        agent: agent_name,
+        delivery,
+        model,
+        effort,
+        revision,
+        seen_body,
+        has_shot: agent_has_nonnull_field(c, "shot"),
+        has_pointers: agent_has_nonnull_field(c, "pointers"),
+        has_creative: agent_has_nonnull_field(c, "creative"),
+        has_storyboard: agent_has_nonnull_field(c, "storyboard"),
+        has_canvas: agent_has_nonnull_field(c, "canvas"),
+    })
+}
+
+priv fn agent_media_name_safe(raw: str) -> bool {
+    let m = raw.trim()
+    if m.is_empty() || m.starts_with("/") || m.contains("\\") || m.contains("/") {
+        return false
+    }
+    if m.starts_with(".") { return false }
+    let lower = std.bytes.Bytes.with_capacity(m.len())
+    let i: u64 = 0
+    while i < m.len() {
+        let b = m.byte(i)
+        if b < 32 || b == 127 || b == 34 || b == 58 { return false }
+        lower.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i += 1
+    }
+    let l = lower.to_str() ?? ""
+    l.ends_with(".mp4") || l.ends_with(".mov") || l.ends_with(".webm") || l.ends_with(".m4v") ||
+    l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png") ||
+    l.ends_with(".webp") || l.ends_with(".gif")
+}
+
+priv fn agent_media_exists(ws: cutfac.core.Workspace, id: str, media: str) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    let m = media.trim()
+    if m.is_empty() { return .Ok(()) }
+    if !agent_media_name_safe(m.clone()) {
+        return .Err(agent_error_reply(400, "No media named $m on $id"))
+    }
+    let full = try {
+        let dir = cutfac.core.item_dir(ws, id.clone())?
+        ws.checked_path("$dir/$m")?
+    } catch {
+        err => return .Err(agent_workspace_reply(err, "Item not found"))
+    }
+    let is_file = try {
+        let st = std.sys.Fs.stat(full)?
+        st.kind == .File
+    } catch {
+        _ => false
+    }
+    if !is_file {
+        return .Err(agent_error_reply(400, "No media named $m on $id"))
+    }
+    .Ok(())
+}
+
+priv fn agent_validate_direct_target(ws: cutfac.core.Workspace, id: str, parsed: AgentParsedEdit) -> Result<(), HttpReply> needs { std.sys.Fs } {
+    if parsed.request.body.trim().is_empty() {
+        return .Err(agent_error_reply(400, "A request needs a message"))
+    }
+    let wanted = parsed.request.variants_wanted
+    if wanted == 0 || wanted > 4 {
+        return .Err(agent_error_reply(400, "Variants wanted must be between 1 and 4"))
+    }
+    let tc = parsed.request.timecode
+    let en = parsed.request.end
+    let tc_set = tc >= 0.0
+    let en_set = en >= 0.0
+    if tc_set && !std.f64.is_finite(tc) {
+        return .Err(agent_error_reply(400, "Timecode must be a finite number of seconds"))
+    }
+    if !tc_set && tc != -1.0 {
+        return .Err(agent_error_reply(400, "Timecode must be zero or more seconds"))
+    }
+    if en_set {
+        if !std.f64.is_finite(en) {
+            return .Err(agent_error_reply(400, "Range end must be a finite number of seconds"))
+        }
+        if !tc_set || !(en > tc) {
+            return .Err(agent_error_reply(400, "Range end must come after its start"))
+        }
+    } else if en != -1.0 {
+        return .Err(agent_error_reply(400, "Range end must be zero or more seconds"))
+    }
+    if parsed.request.media.trim().is_empty() {
+        if tc_set {
+            return .Err(agent_error_reply(400, "A range needs the media file it is on"))
+        }
+        if parsed.request.r#region is .Some(_) {
+            return .Err(agent_error_reply(400, "A range or box needs the media file it is on"))
+        }
+    } else {
+        match agent_media_exists(ws, id.clone(), parsed.request.media.clone()) {
+            .Ok(()) => (),
+            .Err(reply) => return .Err(reply)
+        }
+    }
+    if !parsed.request.attachments.is_empty() {
+        return .Err(agent_error_reply(400, "Attachments require a queued request"))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Imports
+
+priv fn agent_import_item(id: str) -> str {
+    "import-$id"
+}
+
+priv fn agent_ws_size(ws: cutfac.core.Workspace, rel: str) -> u64 needs { std.sys.Fs } {
+    let full = try {
+        ws.checked_path(rel.clone())?
+    } catch {
+        _ => return 0
+    }
+    let size = try {
+        let st = std.sys.Fs.stat(full)?
+        st.len
+    } catch {
+        _ => 0
+    }
+    size
+}
+
+priv fn agent_dir_size(ws: cutfac.core.Workspace, rel: str) -> u64 needs { std.sys.Fs } {
+    let entries = ws.list_dir(rel.clone()) ?? []
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let child = "$rel/$name"
+        match entries[i].kind {
+            .Dir => total += agent_dir_size(ws, child),
+            .File => total += agent_ws_size(ws, child),
+            _ => ()
+        }
+        i += 1
+    }
+    total
+}
+
+priv fn agent_import_references(ws: cutfac.core.Workspace, id: str) -> Vec<cutfac.core.Reference> needs { std.sys.Fs } {
+    let dir = "$AGENT_IMPORTS_DIR/$id/files"
+    if !(ws.exists(dir.clone()) ?? false) {
+        return []
+    }
+    let entries = ws.list_dir(dir.clone()) ?? []
+    let out: Vec<cutfac.core.Reference> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if !name.starts_with(".") {
+            let rel = "$dir/$name"
+            match entries[i].kind {
+                .File => {
+                    let kind = cutfac.core.brief_reference_kind(name.clone())
+                    out.push(cutfac.core.Reference {
+                        path: "files/$name",
+                        name,
+                        size: agent_ws_size(ws, rel),
+                        kind,
+                        dir: false,
+                    })
+                }
+                .Dir => {
+                    out.push(cutfac.core.Reference {
+                        path: "files/$name",
+                        name,
+                        size: agent_dir_size(ws, rel),
+                        kind: "",
+                        dir: true,
+                    })
+                }
+                _ => ()
+            }
+        }
+        i += 1
+    }
+    out.sort_by(|a: cutfac.core.Reference, b: cutfac.core.Reference| -> std.Ordering {
+        std.text.cmp(a.path, b.path)
+    })
+    out
+}
+
+priv fn ws_run_history(ws: cutfac.core.Workspace, item: str) -> Option<Vec<cutfac.core.AgentRun>> needs { std.sys.Fs } {
+    let runs = try {
+        .Some(cutfac.core.run_history(ws, item)?)
+    } catch {
+        _ => .None
+    }
+    runs
+}
+
+priv fn agent_import_detail_json(ws: cutfac.core.Workspace, rec: cutfac.core.ImportRecord) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let runs = match ws_run_history(ws, agent_import_item(rec.id.clone())) {
+        .Some(v) => v,
+        .None => []
+    }
+    let running = agent_runs_active(runs)
+    let refs = agent_import_references(ws, rec.id.clone())
+    let rec_json = std.json.encode(rec.clone())
+    let inner = if rec_json.len() > 2 {
+        rec_json[1..(rec_json.len() - 1)].clone()
+    } else {
+        ""
+    }
+    let out = std.bytes.Bytes.with_capacity(rec_json.len() * 2 + 256)
+    out.push_byte(123)
+    out.push_str(inner)
+    out.push_str(",\"running\":")
+    if running { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"dir\":")
+    out.push_str(std.json.encode("$AGENT_IMPORTS_DIR/${rec.id}"))
+    out.push_str(",\"references\":")
+    out.push_str(std.json.encode(refs))
+    out.push_str(",\"doc\":")
+    out.push_str(rec_json)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn agent_import_agent(ws: cutfac.core.Workspace, chosen: str) -> Result<cutfac.core.AgentName, HttpReply> {
+    let raw = chosen.trim().clone()
+    if raw.is_empty() {
+        let d = ws.config.default_agent.trim().clone()
+        if d.is_empty() || d == "queue" {
+            return .Ok(.Claude)
+        }
+        match cutfac.core.parse_agent_name(d) {
+            .Some(a) => .Ok(a),
+            .None => .Err(agent_error_reply(400, "Invalid agent"))
+        }
+    } else {
+        match cutfac.core.parse_agent_name(raw) {
+            .Some(a) => .Ok(a),
+            .None => .Err(agent_error_reply(400, "Unknown agent"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handlers: agents / settings / trust
+
+priv fn agent_handle_agents_connect(
+    host: AgentRouteHost,
+    ws: cutfac.core.Workspace,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let agent_raw = match agent_str_field(c, "agent") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if agent_raw.is_empty() {
+        return agent_error_reply(400, "Missing agent")
+    }
+    let .Some(agent) = cutfac.core.parse_agent_name(agent_raw) else {
+        return agent_error_reply(400, "Unknown agent")
+    }
+    if !host.program.starts_with("/") {
+        return agent_error_reply(503, "Cannot locate the current Cutfac executable")
+    }
+    let result = try {
+        cutfac.core.connect_workspace_agent(ws, host.program.clone(), agent)?
+    } catch {
+        err => return agent_workspace_reply(err, "Could not connect agent")
+    }
+    agent_json_reply(200, std.json.encode(result))
+}
+
+priv fn agent_handle_trust_post(host: AgentRouteHost, ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let fingerprint = match agent_str_field(c, "fingerprint") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if fingerprint.is_empty() {
+        return agent_error_reply(400, "Missing fingerprint")
+    }
+    let settings = agent_settings_ready(host.settings.clone())
+    let before = try {
+        cutfac.core.trust_status(ws, settings.clone())?
+    } catch {
+        err => return agent_workspace_reply(err, "Trust status unavailable")
+    }
+    if before.fingerprint != fingerprint {
+        return agent_error_reply(409, "The workspace's Claude Code settings changed; look them over again")
+    }
+    let agent_result_0: Result<(), HttpReply> = try {
+        .Ok(cutfac.core.trust_workspace(ws, settings.clone(), fingerprint)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not trust workspace"))
+    }
+    match agent_result_0 {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let after = try {
+        cutfac.core.trust_status(ws, settings)?
+    } catch {
+        err => return agent_workspace_reply(err, "Trust status unavailable")
+    }
+    agent_json_reply(200, std.json.encode(after))
+}
+
+priv fn agent_handle_permissions_post(host: AgentRouteHost, ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let agent_raw = match agent_str_field(c, "agent") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let .Some(agent) = cutfac.core.parse_agent_name(agent_raw) else {
+        return agent_error_reply(400, "Unknown agent")
+    }
+    let mode = match agent_str_field(c, "mode") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let settings = agent_settings_ready(host.settings.clone())
+    let agent_result_1: Result<(), HttpReply> = try {
+        .Ok(cutfac.core.set_agent_permission(settings, agent, mode.clone())?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not save permission"))
+    }
+    match agent_result_1 {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("agent", agent.as_str())
+    w.field_str("mode", mode)
+    w.end_object()
+    agent_json_reply(200, w.finish())
+}
+
+priv fn agent_handle_settings_post(host: AgentRouteHost, ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    if agent_has_field(c, "fingerprint") {
+        return agent_handle_trust_post(host, ws, body)
+    }
+    if agent_has_field(c, "agent") && agent_has_field(c, "mode") {
+        let reply = agent_handle_permissions_post(host, ws, body)
+        if reply.status != 200 {
+            return reply
+        }
+    } else {
+        return agent_error_reply(400, "Expected agent and mode, or a trust fingerprint")
+    }
+    match agent_settings_body(host, ws) {
+        .Ok(body) => agent_json_reply(200, body),
+        .Err(reply) => reply
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handlers: imports
+
+priv fn agent_handle_imports_list(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let imports = try {
+        cutfac.core.list_imports(ws)?
+    } catch {
+        err => return agent_workspace_reply(err, "Imports unavailable")
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(91)
+    let i: u64 = 0
+    while i < imports.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str(agent_import_detail_json(ws, imports[i].clone()))
+        i += 1
+    }
+    out.push_byte(93)
+    agent_json_reply(200, out.to_str() ?? "[]")
+}
+
+priv fn agent_handle_import_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let rec = try {
+        cutfac.core.get_import(ws, id)?
+    } catch {
+        err => return agent_workspace_reply(err, "Import not found")
+    }
+    agent_json_reply(200, agent_import_detail_json(ws, rec))
+}
+
+priv fn agent_handle_imports_create(host: AgentRouteHost, ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let agent_raw = match agent_str_field(c, "agent") {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let agent = match agent_import_agent(ws, agent_raw) {
+        .Ok(a) => a,
+        .Err(reply) => return reply
+    }
+    match agent_preflight_agent(host, ws, agent) {
+        .Err(reply) => return reply,
+        .Ok(_mode) => ()
+    }
+    let kind = match agent_str_field(c, "kind") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let link = match agent_str_field(c, "link") {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let locale = match agent_str_field(c, "locale") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let attachments = match agent_str_list_field(c, "attachments") {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let rec = try {
+        cutfac.core.create_import(ws, cutfac.core.NewImport {
+            agent,
+            kind,
+            link,
+            locale,
+        })?
+    } catch {
+        err => return agent_workspace_reply(err, "Could not create import")
+    }
+    let agent_result_2: Result<cutfac.core.AgentRun, HttpReply> = try {
+        .Ok(cutfac.core.import_turn(ws, rec.id.clone(), "start", "", attachments)?)
+    } catch {
+        err => {
+            let _ = try { cutfac.core.close_import(ws, rec.id.clone())? } catch { _ => () }
+            return agent_workspace_reply(err, "Could not start import")
+        }
+    }
+    match agent_result_2 {
+        .Err(reply) => return reply,
+        .Ok(_run) => ()
+    }
+    let latest = try {
+        cutfac.core.get_import(ws, rec.id.clone())?
+    } catch {
+        err => return agent_workspace_reply(err, "Import not found")
+    }
+    agent_json_reply(200, agent_import_detail_json(ws, latest))
+}
+
+priv fn agent_handle_import_reply(host: AgentRouteHost, ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let allow = match agent_bool_field(c, "allow", false) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let text = match agent_str_field(c, "body") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let attachments = match agent_str_list_field(c, "attachments") {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    if !allow && text.is_empty() {
+        return agent_error_reply(400, "Write a reply first")
+    }
+    let rec_pre_res: Result<cutfac.core.ImportRecord, HttpReply> = try { .Ok(cutfac.core.get_import(ws, id.clone())?) } catch { err => .Err(agent_workspace_reply(err, "Import not found")) }
+    let rec_pre = match rec_pre_res {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    match agent_preflight_agent(host, ws, rec_pre.agent) {
+        .Err(reply) => return reply,
+        .Ok(_mode) => ()
+    }
+    try {
+        let _ = cutfac.core.settle_import(ws, id.clone())?
+    } catch {
+        err => return agent_workspace_reply(err, "Could not settle the previous import turn")
+    }
+    let kind = if allow { "allow" } else { "reply" }
+    let agent_result_3: Result<cutfac.core.AgentRun, HttpReply> = try {
+        .Ok(cutfac.core.import_turn(ws, id.clone(), kind, text, attachments)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Import not found"))
+    }
+    match agent_result_3 {
+        .Err(reply) => return reply,
+        .Ok(_run) => ()
+    }
+    let rec = try {
+        cutfac.core.get_import(ws, id)?
+    } catch {
+        err => return agent_workspace_reply(err, "Import not found")
+    }
+    agent_json_reply(200, agent_import_detail_json(ws, rec))
+}
+
+priv fn agent_stop_import_runs(ws: cutfac.core.Workspace, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let item = agent_import_item(id)
+    let runs = match ws_run_history(ws, item.clone()) {
+        .Some(v) => v,
+        .None => []
+    }
+    let i: u64 = 0
+    while i < runs.len() {
+        let st = runs[i].status.clone()
+        if st == "running" || st == "waiting" || st == "queued" {
+            let _ = try {
+                cutfac.core.cancel_run(ws, item.clone(), runs[i].id.clone())?
+            } catch {
+                _ => ()
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn agent_handle_import_stop(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let rec = try {
+        cutfac.core.get_import(ws, id.clone())?
+    } catch {
+        err => return agent_workspace_reply(err, "Import not found")
+    }
+    agent_stop_import_runs(ws, id.clone())
+    let latest = try {
+        cutfac.core.settle_import(ws, rec.id.clone())?
+    } catch {
+        err => return agent_workspace_reply(err, "Could not settle the stopped import")
+    }
+    agent_json_reply(200, agent_import_detail_json(ws, latest))
+}
+
+priv fn agent_handle_import_close(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let rec = try {
+        cutfac.core.settle_import(ws, id.clone())?
+    } catch {
+        err => return agent_workspace_reply(err, "Import not found")
+    }
+    let agent_result_5: Result<(), HttpReply> = try {
+        .Ok(cutfac.core.close_import(ws, id.clone())?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not close import"))
+    }
+    match agent_result_5 {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let latest = try {
+        cutfac.core.get_import(ws, rec.id.clone())?
+    } catch {
+        err => return agent_workspace_reply(err, "Could not read closed import")
+    }
+    agent_json_reply(200, agent_import_detail_json(ws, latest))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handlers: feedback and edit requests
+
+priv fn agent_running_run(runs: Vec<cutfac.core.AgentRun>) -> Option<cutfac.core.AgentRun> {
+    let found: Option<cutfac.core.AgentRun> = .None
+    let i: u64 = 0
+    while i < runs.len() {
+        if runs[i].status == "running" {
+            found = .Some(runs[i].clone())
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn agent_work_on(host: AgentRouteHost, ws: cutfac.core.Workspace, id: str) -> Result<(), HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let failure: Option<cutfac.core.WorkspaceError> = try {
+        if host.desktop { cutfac.desktop.work_on(ws, id.clone())? }
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if failure is .Some(err) {
+        match err {
+            .InvalidConfig { message } => {
+                if std.text.contains(message.clone(), "free version") {
+                    return .Err(agent_error_reply(402, message))
+                }
+                return .Err(agent_error_reply(403, message))
+            }
+            _ => return .Err(agent_workspace_reply(err, "Could not start work on this item"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn agent_edit_replay_reply(
+    ws: cutfac.core.Workspace,
+    id: str,
+    prior: cutfac.core.Feedback,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    // Replays are receipts, never a new authorization to launch a provider.
+    let runs = try {
+        cutfac.core.run_history(ws, id.clone())?
+    } catch {
+        err => return agent_workspace_reply(err, "Could not read run history")
+    }
+    if agent_run_for_feedback(runs, prior.id.clone()) is .Some(run) {
+        return agent_receipt_reply(ws, id, prior.id, run.agent, false, [])
+    }
+    agent_receipt_reply(ws, id, prior.id, "queue", false, [])
+}
+
+// FFmpeg runs outside the workspace lock. Publish both paths in one item write
+// only if the same request still targets the same source and selection.
+priv fn agent_prepare_material(
+    ws: cutfac.core.Workspace,
+    id: str,
+    owner: str,
+    expected: cutfac.core.Feedback,
+) -> cutfac.core.EditMaterial needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { cutfac.core.WorkspaceError } {
+    let dir = cutfac.core.item_dir(ws, id)?
+    let source_rel = "$dir/${expected.media}"
+    let source: Option<std.sys.Stat> = try { .Some(ws.stat(source_rel)?) } catch { _ => .None }
+    let material = cutfac.core.prepare_edit_material(ws, id, expected.id)?
+    let lock = ws.lock_edit()?
+    defer cutfac.core.unlock_edit(move lock)
+    let doc = cutfac.core.get_item(ws, id)?
+    if doc.created != owner {
+        fail .InvalidConfig { message: "STALE_REVISION:owner:${doc.created} The item was replaced." }
+    }
+    let i = 0u64
+    while i < doc.feedback.len() && doc.feedback[i].id != expected.id { i += 1 }
+    if i == doc.feedback.len() {
+        fail .NotFound { message: "Request no longer exists" }
+    }
+    let fb = doc.feedback[i].clone()
+    if fb.status != "open" || !fb.decision.is_empty() || fb.at != expected.at ||
+        fb.request_key != expected.request_key || fb.body != expected.body ||
+        fb.media != expected.media || fb.timecode != expected.timecode ||
+        fb.end != expected.end || fb.r#region != expected.r#region {
+        fail .InvalidConfig { message: "STALE_REVISION:item:${agent_item_revision(doc)} The request changed during preparation." }
+    }
+    if material.clip.is_empty() && material.frame.is_empty() { return material }
+    let .Some(before) = source else {
+        fail .InvalidConfig { message: "The request source was unavailable before preparation" }
+    }
+    let after = ws.stat(source_rel)?
+    if before.kind != .File || after.kind != .File || before.file_id() != after.file_id() ||
+        before.len != after.len || before.modified.ns != after.modified.ns {
+        fail .InvalidConfig { message: "The request source changed during preparation" }
+    }
+    let raw = try { std.json.Value.parse(fb.raw_json)? } catch {
+        _ => fail .InvalidConfig { message: "Invalid saved request metadata" }
+    }
+    let context = cutfac.core.pj_get(raw, "context") ?? std.json.Value.Null
+    let original = try { std.json.Value.parse(expected.raw_json)? } catch {
+        _ => fail .InvalidConfig { message: "Invalid original request metadata" }
+    }
+    let prior = cutfac.core.pj_get(original, "context") ?? std.json.Value.Null
+    if !raw.is_object() || (!context.is_null() && !context.is_object()) ||
+        cutfac.core.pj_get_str(context, "revision") != cutfac.core.pj_get_str(prior, "revision") ||
+        cutfac.core.pj_get_str(context, "before") != cutfac.core.pj_get_str(prior, "before") ||
+        cutfac.core.pj_get_str(context, "beforeRevision") != cutfac.core.pj_get_str(prior, "beforeRevision") {
+        fail .InvalidConfig { message: "STALE_REVISION:item:${agent_item_revision(doc)} The request source changed." }
+    }
+    let paths: Vec<(str, str, str)> = [
+        ("clip", material.clip.clone(), "clip.mp4"),
+        ("frame", material.frame.clone(), "frame.png"),
+    ]
+    for (field, path, leaf) in paths {
+        if path.is_empty() { continue }
+        if path != "edits/${fb.id}/$leaf" { fail .PathEscape { path: path.clone() } }
+        let file = ws.stat("$dir/$path")?
+        if file.kind != .File || file.len == 0 || file.nlink > 1 {
+            fail .InvalidConfig { message: "Invalid prepared request $field" }
+        }
+        context = cutfac.core.pj_set(context, field, cutfac.core.pj_str(path))
+    }
+    let updated = std.json.Value.encode(cutfac.core.pj_set(raw, "context", context))
+    if updated != fb.raw_json {
+        let current = cutfac.core.read_item_raw(ws, id)?
+        if current != doc.raw_yaml {
+            fail .InvalidConfig { message: "STALE_REVISION:item:${cutfac.core.text_revision(current)} The item changed during preparation." }
+        }
+        doc.feedback[i].raw_json = updated
+        cutfac.core.save_item_unlocked(ws, id, doc)?
+    }
+    material
+}
+
+priv fn agent_handle_edit(
+    host: AgentRouteHost,
+    ws: cutfac.core.Workspace,
+    query: str,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let parsed = match agent_parse_edit_body(c) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    if !agent_model_valid(parsed.model.clone()) {
+        return agent_error_reply(400, "Invalid model")
+    }
+    if !agent_effort_valid(parsed.effort.clone()) {
+        return agent_error_reply(400, "Invalid effort")
+    }
+    if !parsed.delivery.is_empty() && parsed.delivery != "queue" && parsed.delivery != "steer" {
+        return agent_error_reply(400, "Invalid delivery")
+    }
+    let chosen = if parsed.agent.is_empty() {
+        agent_default_agent_choice(ws)
+    } else {
+        parsed.agent.trim().clone()
+    }
+    let agent_enum: Option<cutfac.core.AgentName> = if chosen == "queue" {
+        .None
+    } else {
+        match cutfac.core.parse_agent_name(chosen.clone()) {
+            .Some(a) => .Some(a),
+            .None => return agent_error_reply(400, "Unknown agent")
+        }
+    }
+    let key = parsed.request.request_key.trim().clone()
+    if !key.is_empty() {
+        if agent_find_by_request_key(doc.clone(), key.clone()) is .Some(prior) {
+            return agent_edit_replay_reply(ws, id, prior)
+        }
+        if agent_steer_marker_read(ws, id.clone(), key.clone()) is .Some(marker) {
+            if marker.pending { return agent_error_reply(409, "Steering delivery is unconfirmed") }
+            return agent_receipt_reply(ws, id, marker.feedback_id, marker.agent, true, [])
+        }
+    }
+
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    match agent_validate_film_revision(ws, id.clone(), parsed.revision.clone()) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    match agent_validate_pointers(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    match agent_validate_shot(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+
+    if chosen != "queue" {
+        let agent = match agent_enum {
+            .Some(a) => a,
+            .None => return agent_error_reply(400, "Unknown agent")
+        }
+        match agent_preflight_agent(host, ws, agent) {
+            .Err(reply) => return reply,
+            .Ok(_mode) => ()
+        }
+    }
+
+    match agent_work_on(host, ws, id.clone()) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let runs = match ws_run_history(ws, id.clone()) {
+        .Some(v) => v,
+        .None => []
+    }
+    let active = agent_running_run(runs)
+    if parsed.delivery == "steer" && chosen != "queue" &&
+        active is .Some(active_run) &&
+        active_run.agent == chosen &&
+        !parsed.has_pointers && !parsed.has_shot && !parsed.has_creative &&
+        !parsed.has_storyboard && !parsed.has_canvas &&
+        parsed.request.attachments.is_empty() &&
+        parsed.model.is_empty() && parsed.effort.is_empty() {
+        match agent_validate_direct_target(ws, id.clone(), parsed.clone()) {
+            .Err(reply) => return reply,
+            .Ok(()) => ()
+        }
+        let text = parsed.request.body.trim().clone()
+        let marker_key = agent_steer_key(key.clone(), active_run.id.clone(), text.clone())
+        if agent_steer_marker_read(ws, id.clone(), marker_key.clone()) is .Some(marker) {
+            if marker.pending { return agent_error_reply(409, "Steering delivery is unconfirmed") }
+            return agent_receipt_reply(ws, id, marker.feedback_id, marker.agent, true, [])
+        }
+        let feedback_id = if active_run.feedback.is_empty() {
+            active_run.id.clone()
+        } else {
+            active_run.feedback.clone()
+        }
+        let marker = AgentSteerRecord {
+            feedback_id: feedback_id.clone(),
+            agent: chosen.clone(),
+            run_id: active_run.id.clone(),
+            pending: true,
+        }
+        // Never repeat delivery after an ambiguous crash or a failed final receipt write.
+        match agent_steer_marker_write(ws, id.clone(), marker_key.clone(), marker.clone()) {
+            .Err(reply) => return reply,
+            .Ok(()) => ()
+        }
+        try {
+            cutfac.core.steer_run(ws, id.clone(), active_run.id.clone(), text)?
+        } catch {
+            err => return agent_workspace_reply(err, "Could not steer the running agent")
+        }
+        marker.pending = false
+        match agent_steer_marker_write(ws, id.clone(), marker_key, marker) {
+            .Err(reply) => return reply,
+            .Ok(()) => ()
+        }
+        return agent_receipt_reply(ws, id, feedback_id, chosen, true, [])
+    }
+
+    let agent_result_109: Result<cutfac.core.Feedback, HttpReply> = try {
+        .Ok(cutfac.core.request_edit(ws, id.clone(), parsed.request.clone())?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not record request"))
+    }
+    let fb = match agent_result_109 {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+
+    match agent_extra_targets_json(c) {
+        .None => (),
+        .Some(extras) => match agent_store_feedback_extras(ws, id.clone(), fb.id.clone(), extras) {
+            .Err(reply) => return reply,
+            .Ok(()) => ()
+        }
+    }
+
+    let sent = if chosen == "queue" { "queue" } else { chosen.clone() }
+    let agent_result_110: Result<cutfac.core.EditMaterial, HttpReply> = try {
+        .Ok(agent_prepare_material(ws, id, doc.created, fb)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not prepare request material"))
+    }
+    let material = match agent_result_110 {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+    let warnings = material.warnings.clone()
+    if chosen != "queue" {
+        let agent = match agent_enum {
+            .Some(a) => a,
+            .None => return agent_error_reply(400, "Unknown agent")
+        }
+        let agent_result_111: Result<str, HttpReply> = try {
+            .Ok(cutfac.core.edit_prompt(ws, id.clone(), fb.id.clone())?)
+        } catch {
+            err => .Err(agent_workspace_reply(err, "Could not build the request prompt"))
+        }
+        let prompt = match agent_result_111 {
+            .Err(reply) => return reply,
+            .Ok(v) => v
+        }
+        let req_key = if key.is_empty() { "" } else { "edit:$key" }
+        let agent_result_112: Result<cutfac.core.AgentRun, HttpReply> = try {
+            .Ok(cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+                item: id.clone(),
+                prompt,
+                agent,
+                feedback: fb.id.clone(),
+                model: parsed.model.clone(),
+                effort: parsed.effort.clone(),
+                session: "",
+                request_key: req_key,
+                read_only: false,
+            })?)
+        } catch {
+            err => .Err(agent_workspace_reply(err, "Could not queue the agent run"))
+        }
+        match agent_result_112 {
+            .Err(reply) => return reply,
+            .Ok(_run) => ()
+        }
+    }
+    agent_receipt_reply(ws, id, fb.id, sent, false, warnings)
+}
+
+priv fn agent_handle_feedback_add(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let parsed = match agent_parse_edit_body(c) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let key = parsed.request.request_key.trim().clone()
+    if !key.is_empty() {
+        if agent_find_by_request_key(doc.clone(), key) is .Some(_) {
+            return board_item(ws, id)
+        }
+    }
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    match agent_validate_pointers(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    match agent_validate_shot(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let agent_result_11: Result<cutfac.core.Feedback, HttpReply> = try {
+        .Ok(cutfac.core.request_edit(ws, id.clone(), parsed.request)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not record feedback"))
+    }
+    let fb = match agent_result_11 {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+    match agent_extra_targets_json(c) {
+        .None => (),
+        .Some(extras) => match agent_store_feedback_extras(ws, id.clone(), fb.id.clone(), extras) {
+            .Err(reply) => return reply,
+            .Ok(()) => ()
+        }
+    }
+    board_item(ws, id)
+}
+
+priv fn agent_handle_edit_prompt(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id = {
+        let a = agent_query_string(query, "feedbackId")
+        if !a.trim().is_empty() { a.trim().clone() } else { agent_query_string(query, "feedback_id").trim().clone() }
+    }
+    if feedback_id.is_empty() {
+        return agent_error_reply(400, "Missing feedbackId query parameter")
+    }
+    let agent_result_12: Result<str, HttpReply> = try {
+        .Ok(cutfac.core.edit_prompt(ws, id, feedback_id)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Request not found"))
+    }
+    let prompt = match agent_result_12 {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("prompt", prompt)
+    w.end_object()
+    agent_json_reply(200, w.finish())
+}
+
+priv fn agent_handle_edit_run(host: AgentRouteHost, ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_optional_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id = match agent_str_field(c, "feedbackId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if feedback_id.is_empty() {
+        let alt = match agent_str_field(c, "feedback_id") {
+            .Ok(v) => v.trim().clone(),
+            .Err(reply) => return reply
+        }
+        feedback_id = alt
+    }
+    if feedback_id.is_empty() {
+        return agent_error_reply(400, "Missing feedbackId")
+    }
+    let .Some(fb) = agent_find_feedback(doc.clone(), feedback_id.clone()) else {
+        return agent_error_reply(404, "Feedback not found")
+    }
+    if fb.status != "open" || !fb.decision.is_empty() {
+        return agent_error_reply(400, "Only an open request can run")
+    }
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let agent_raw = match agent_str_field(c, "agent") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let chosen = if agent_raw.is_empty() { agent_default_agent_choice(ws) } else { agent_raw }
+    if chosen == "queue" {
+        return agent_error_reply(400, "Unknown agent")
+    }
+    let .Some(agent) = cutfac.core.parse_agent_name(chosen) else {
+        return agent_error_reply(400, "Unknown agent")
+    }
+    let model = match agent_str_field(c, "model") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let effort = match agent_str_field(c, "effort") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if !agent_model_valid(model.clone()) {
+        return agent_error_reply(400, "Invalid model")
+    }
+    if !agent_effort_valid(effort.clone()) {
+        return agent_error_reply(400, "Invalid effort")
+    }
+    let runs = match ws_run_history(ws, id.clone()) {
+        .Some(v) => v,
+        .None => []
+    }
+    let i: u64 = 0
+    while i < runs.len() {
+        let r = runs[i].clone()
+        let st = r.status.clone()
+        if (st == "queued" || st == "running" || st == "waiting") && r.feedback == feedback_id {
+            return agent_error_reply(409, "Another run is working on this request")
+        }
+        i += 1
+    }
+    if agent_runs_running(runs.clone()) {
+        return agent_error_reply(409, "An agent is already working on this item")
+    }
+    match agent_preflight_agent(host, ws, agent) {
+        .Err(reply) => return reply,
+        .Ok(_mode) => ()
+    }
+    match agent_work_on(host, ws, id.clone()) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let material_result_13: Result<cutfac.core.EditMaterial, HttpReply> = try {
+        .Ok(agent_prepare_material(ws, id, doc.created, fb)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not prepare request material"))
+    }
+    match material_result_13 {
+        .Err(reply) => return reply,
+        .Ok(_material) => ()
+    }
+    let agent_result_13: Result<str, HttpReply> = try {
+        .Ok(cutfac.core.edit_prompt(ws, id.clone(), feedback_id.clone())?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not build the request prompt"))
+    }
+    let prompt = match agent_result_13 {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+    let req = cutfac.core.RunRequest {
+        item: id.clone(),
+        prompt,
+        agent,
+        feedback: feedback_id.clone(),
+        model,
+        effort,
+        session: "",
+        request_key: "",
+        read_only: false,
+    }
+    let agent_result_14: Result<cutfac.core.AgentRun, HttpReply> = try {
+        .Ok(cutfac.core.queue_run(ws, req)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not queue the agent run"))
+    }
+    match agent_result_14 {
+        .Err(reply) => return reply,
+        .Ok(_run) => ()
+    }
+    agent_json_reply(200, "{\"ok\":true}")
+}
+
+priv fn agent_handle_edit_stop(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let runs = match ws_run_history(ws, id.clone()) {
+        .Some(v) => v,
+        .None => []
+    }
+    let stopped = false
+    let i: u64 = 0
+    while i < runs.len() {
+        let st = runs[i].status.clone()
+        if st == "running" || st == "waiting" {
+            let _ = try {
+                cutfac.core.cancel_run(ws, id.clone(), runs[i].id.clone())?
+                true
+            } catch {
+                _ => false
+            }
+            stopped = true
+        }
+        i += 1
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("stopped", stopped)
+    w.end_object()
+    agent_json_reply(200, w.finish())
+}
+
+priv fn agent_handle_edit_continue(host: AgentRouteHost, ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let runs = match ws_run_history(ws, id.clone()) {
+        .Some(v) => v,
+        .None => []
+    }
+    let queued = false
+    let i: u64 = 0
+    while i < runs.len() {
+        if runs[i].status == "queued" {
+            queued = true
+            break
+        }
+        i += 1
+    }
+    if !queued {
+        return agent_error_reply(400, "No request is waiting on this item")
+    }
+    match agent_work_on(host, ws, id.clone()) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let agent_result_15: Result<(), HttpReply> = try {
+        .Ok(cutfac.core.continue_runs(ws, id)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not continue waiting requests"))
+    }
+    match agent_result_15 {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    agent_json_reply(200, "{\"ok\":true}")
+}
+
+priv fn agent_handle_edit_cancel(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_optional_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let one_raw = match agent_opt_str_field(c, "feedbackId") {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let one = match one_raw {
+        .Some(v) => v.trim().clone(),
+        .None => ""
+    }
+    let has_listed = agent_has_nonnull_field(c, "feedbackIds")
+    let listed = match agent_str_list_field(c, "feedbackIds") {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let runs = match ws_run_history(ws, id.clone()) {
+        .Some(v) => v,
+        .None => []
+    }
+    let cancelled: u64 = 0
+    let i: u64 = 0
+    while i < runs.len() {
+        let r = runs[i].clone()
+        if r.status == "queued" {
+            let matches = if !one.is_empty() {
+                r.feedback == one
+            } else if has_listed {
+                let found = false
+                let j: u64 = 0
+                while j < listed.len() {
+                    if listed[j] == r.feedback { found = true; break }
+                    j += 1
+                }
+                found
+            } else {
+                true
+            }
+            if matches {
+                let agent_result_16: Result<(), HttpReply> = try {
+                    .Ok(cutfac.core.cancel_run(ws, id.clone(), r.id.clone())?)
+                } catch {
+                    err => .Err(agent_workspace_reply(err, "Could not cancel waiting request"))
+                }
+                match agent_result_16 {
+                    .Err(reply) => return reply,
+                    .Ok(()) => cancelled += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if !one.is_empty() && cancelled == 0 {
+        return agent_error_reply(400, "Only a waiting request can be cancelled")
+    }
+    board_item(ws, id)
+}
+
+priv fn agent_handle_edit_reword(
+    ws: cutfac.core.Workspace,
+    query: str,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id_raw = match agent_str_field(c, "feedbackId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let run_id_raw = match agent_str_field(c, "runId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let text = match agent_str_field(c, "body") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if text.is_empty() {
+        return agent_error_reply(400, "A request needs a message")
+    }
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let runs = match ws_run_history(ws, id.clone()) {
+        .Some(v) => v,
+        .None => []
+    }
+    let target: Option<cutfac.core.AgentRun> = .None
+    if !run_id_raw.is_empty() {
+        let i: u64 = 0
+        while i < runs.len() {
+            if runs[i].id == run_id_raw {
+                target = .Some(runs[i].clone())
+                break
+            }
+            i += 1
+        }
+        let found_opt = target.clone()
+        let .Some(found) = found_opt else {
+            return agent_error_reply(400, "No waiting request matches that run")
+        }
+        if !feedback_id_raw.is_empty() && found.feedback != feedback_id_raw {
+            return agent_error_reply(400, "The run does not match that request")
+        }
+        if found.status != "queued" {
+            return agent_error_reply(400, "Only a waiting request can be changed")
+        }
+    } else if !feedback_id_raw.is_empty() {
+        let i: u64 = runs.len()
+        while i > 0 {
+            let r = runs[i - 1].clone()
+            if r.feedback == feedback_id_raw && r.status == "queued" {
+                target = .Some(r)
+                break
+            }
+            i -= 1
+        }
+    } else {
+        return agent_error_reply(400, "Missing feedbackId or runId")
+    }
+    let .Some(run) = target else {
+        return agent_error_reply(400, "Only a waiting request can be changed")
+    }
+    let feedback_id = if feedback_id_raw.is_empty() {
+        run.feedback.clone()
+    } else {
+        feedback_id_raw.clone()
+    }
+    let .Some(feedback) = agent_find_feedback(doc.clone(), feedback_id.clone()) else {
+        return agent_error_reply(404, "Feedback not found")
+    }
+    let seen_opt = match agent_opt_str_field(c, "seenBody") {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    if seen_opt is .Some(seen) {
+        if feedback.body != seen {
+            return stale_reply("item", agent_item_revision(doc.clone()))
+        }
+    }
+    // Publish only against the exact document admitted above. Build the prompt from the
+    // saved request rather than replacing the first matching text in a generated prompt.
+    let updated = doc.clone()
+    let fi = 0u64
+    while fi < updated.feedback.len() && updated.feedback[fi].id != feedback_id { fi += 1 }
+    if fi == updated.feedback.len() { return agent_error_reply(404, "Feedback not found") }
+    updated.feedback[fi].body = text.clone()
+    let next_raw = cutfac.core.format_item_yaml(updated)
+    let saved = try {
+        cutfac.core.write_item_checked(ws, id.clone(), next_raw, agent_item_revision(doc))?
+    } catch {
+        err => return agent_workspace_reply(err, "Could not update request")
+    }
+    try {
+        let prompt = cutfac.core.edit_prompt(ws, id.clone(), feedback_id.clone())?
+        cutfac.core.reword_run(ws, id.clone(), run.id.clone(), prompt)?
+    } catch {
+        err => {
+            // A competing writer owns any later generation. Never restore over it.
+            try {
+                let _ = cutfac.core.write_item_checked(ws, id.clone(), doc.raw_yaml.clone(), agent_item_revision(saved))?
+            } catch {
+                conflict => return agent_workspace_reply(conflict, "Could not restore the original request")
+            }
+            return agent_workspace_reply(err, "Could not reword waiting request")
+        }
+    }
+    board_item(ws, id)
+}
+
+priv fn agent_handle_edit_approve(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_optional_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id = match agent_str_field(c, "feedbackId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if feedback_id.is_empty() {
+        return agent_error_reply(400, "Missing feedbackId")
+    }
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let agent_result_19: Result<bool, HttpReply> = try {
+        .Ok(cutfac.core.decide_feedback(ws, id.clone(), feedback_id, "approved")?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not approve request"))
+    }
+    let decided = match agent_result_19 {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+    if !decided {
+        return agent_error_reply(404, "Feedback not found")
+    }
+    board_item(ws, id)
+}
+
+priv fn agent_handle_edit_restore(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_optional_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id = match agent_str_field(c, "feedbackId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if feedback_id.is_empty() {
+        return agent_error_reply(400, "Missing feedbackId")
+    }
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let agent_result_20: Result<bool, HttpReply> = try {
+        .Ok(cutfac.core.restore_before(ws, id.clone(), feedback_id)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not restore request"))
+    }
+    let restored = match agent_result_20 {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+    if !restored {
+        return agent_error_reply(404, "Feedback not found")
+    }
+    board_item(ws, id)
+}
+
+priv fn agent_handle_edit_pick(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id = match agent_str_field(c, "feedbackId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if feedback_id.is_empty() {
+        return agent_error_reply(400, "Missing feedbackId")
+    }
+    let variant_id = match agent_str_field(c, "variantId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    let label = match agent_str_field(c, "label") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if label.is_empty() && variant_id.is_empty() {
+        return agent_error_reply(400, "Missing variantId")
+    }
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let seen_file = match agent_opt_str_field(c, "file") {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let seen_rev = match agent_opt_str_field(c, "revision") {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let .Some(request) = agent_find_feedback(doc, feedback_id) else {
+        return agent_error_reply(404, "Feedback not found")
+    }
+    // Resolve a displayed label once. Core rechecks this immutable take id under
+    // its edit lock, so a concurrent replacement cannot silently win by label.
+    let take_id = ""
+    for v in request.variants_saved {
+        if !variant_id.is_empty() && v.id != variant_id { continue }
+        if !label.is_empty() && v.label != label && v.id != label { continue }
+        if !take_id.is_empty() || v.id.is_empty() ||
+            (seen_file.is_some() && seen_file != .Some(v.file.clone())) ||
+            (seen_rev.is_some() && seen_rev != .Some(v.revision.clone())) {
+            return agent_error_reply(409, "This version was replaced by a newer take. Compare the versions again.")
+        }
+        take_id = v.id.clone()
+    }
+    if take_id.is_empty() {
+        return agent_error_reply(409, "This version is no longer available. Compare the versions again.")
+    }
+    let agent_result_21: Result<cutfac.core.Variant, HttpReply> = try {
+        .Ok(cutfac.core.pick_variant(ws, id.clone(), feedback_id, take_id)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not pick version"))
+    }
+    match agent_result_21 {
+        .Err(reply) => return reply,
+        .Ok(_variant) => ()
+    }
+    board_item(ws, id)
+}
+
+priv fn agent_handle_edit_prune(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let _ = body
+    match agent_require_id(query) {
+        .Ok(_) => agent_error_reply(400, AGENT_UNAVAILABLE.clone()),
+        .Err(reply) => reply
+    }
+}
+
+priv fn agent_handle_edit_merge_preview(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id = match agent_str_field(c, "feedbackId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if feedback_id.is_empty() {
+        return agent_error_reply(400, "Missing feedbackId")
+    }
+    let label = match agent_str_field(c, "label") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if label.is_empty() {
+        let alt = match agent_str_field(c, "variantId") {
+            .Ok(v) => v.trim().clone(),
+            .Err(reply) => return reply
+        }
+        label = alt
+    }
+    if label.is_empty() {
+        return agent_error_reply(400, "Missing variantId")
+    }
+    if agent_has_nonnull_field(c, "choices") || agent_has_nonnull_field(c, "split") {
+        return agent_error_reply(400, "Merge options are unavailable in this build")
+    }
+    let range_raw = match agent_raw_field(c, "range") {
+        .Err(reply) => return reply,
+        .Ok(opt) => match opt {
+            .Some(raw) => {
+                if raw.trim() == "null" { "" } else { raw }
+            }
+            .None => ""
+        }
+    }
+    if !range_raw.trim().is_empty() {
+        let rc = std.json.Cursor.new(range_raw)
+        let from = match agent_opt_u64_field(rc, "from") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => return agent_error_reply(400, "Invalid merge range"),
+            .Err(reply) => return reply.clone()
+        }
+        let until = match agent_opt_u64_field(rc, "until") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => return agent_error_reply(400, "Invalid merge range"),
+            .Err(reply) => return reply.clone()
+        }
+        let preview_res: Result<cutfac.core.VariantMergeResult, HttpReply> = try {
+            .Ok(cutfac.core.preview_variant_merge_range(ws, id, feedback_id, label, from, until)?)
+        } catch {
+            err => .Err(agent_workspace_reply(err, "Could not preview merge"))
+        }
+        match preview_res {
+            .Err(reply) => return reply,
+            .Ok(result) => return agent_json_reply(200, std.json.encode(result))
+        }
+    }
+    let preview_res: Result<cutfac.core.VariantMergeResult, HttpReply> = try {
+        .Ok(cutfac.core.preview_variant_merge(ws, id, feedback_id, label)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not preview merge"))
+    }
+    match preview_res {
+        .Err(reply) => reply,
+        .Ok(result) => agent_json_reply(200, std.json.encode(result))
+    }
+}
+
+priv fn agent_handle_edit_merge(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id = match agent_str_field(c, "feedbackId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if feedback_id.is_empty() {
+        return agent_error_reply(400, "Missing feedbackId")
+    }
+    let label = match agent_str_field(c, "label") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if label.is_empty() {
+        let alt = match agent_str_field(c, "variantId") {
+            .Ok(v) => v.trim().clone(),
+            .Err(reply) => return reply
+        }
+        label = alt
+    }
+    if label.is_empty() {
+        return agent_error_reply(400, "Missing variantId")
+    }
+    let revision = match agent_str_field(c, "revision") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if revision.is_empty() {
+        return agent_error_reply(400, "Missing revision")
+    }
+    if agent_has_nonnull_field(c, "choices") || agent_has_nonnull_field(c, "split") {
+        return agent_error_reply(400, "Merge options are unavailable in this build")
+    }
+    let range_raw = match agent_raw_field(c, "range") {
+        .Err(reply) => return reply,
+        .Ok(opt) => match opt {
+            .Some(raw) => raw,
+            .None => ""
+        }
+    }
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    if !range_raw.trim().is_empty() && range_raw.trim() != "null" {
+        let rc = std.json.Cursor.new(range_raw)
+        let from = match agent_opt_u64_field(rc, "from") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => return agent_error_reply(400, "Invalid merge range"),
+            .Err(reply) => return reply.clone()
+        }
+        let until = match agent_opt_u64_field(rc, "until") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => return agent_error_reply(400, "Invalid merge range"),
+            .Err(reply) => return reply.clone()
+        }
+        try {
+            let _ = cutfac.core.apply_variant_merge_range(ws, id.clone(), feedback_id, label, revision, from, until)?
+        } catch {
+            err => return agent_workspace_reply(err, "Could not apply merge")
+        }
+    } else {
+        try {
+            let _ = cutfac.core.apply_variant_merge(ws, id.clone(), feedback_id, label, revision)?
+        } catch {
+            err => return agent_workspace_reply(err, "Could not apply merge")
+        }
+    }
+    board_item(ws, id)
+}
+
+priv fn agent_handle_feedback_resolve(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_optional_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id = match agent_str_field(c, "feedbackId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if feedback_id.is_empty() {
+        let alt = match agent_str_field(c, "feedback_id") {
+            .Ok(v) => v.trim().clone(),
+            .Err(reply) => return reply
+        }
+        feedback_id = alt
+    }
+    if feedback_id.is_empty() {
+        return agent_error_reply(400, "Missing feedbackId")
+    }
+    let resolution = match agent_str_field(c, "resolution") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if resolution.is_empty() {
+        resolution = "Resolved in the web UI"
+    }
+    match agent_check_if_match(ws, id.clone(), doc, c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let agent_result_25: Result<bool, HttpReply> = try {
+        .Ok(cutfac.core.resolve_feedback(ws, id.clone(), feedback_id, resolution)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not resolve feedback"))
+    }
+    let found = match agent_result_25 {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+    if !found {
+        return agent_error_reply(404, "Feedback not found")
+    }
+    board_item(ws, id)
+}
+
+priv fn agent_handle_feedback_decide(ws: cutfac.core.Workspace, query: str, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let c = match agent_optional_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let id = {
+        let q = agent_query_string(query, "id").trim().clone()
+        if !q.is_empty() {
+            q
+        } else {
+            let from_body = match agent_str_field(c, "id") {
+                .Ok(v) => v.trim().clone(),
+                .Err(reply) => return reply
+            }
+            if !from_body.is_empty() {
+                from_body
+            } else {
+                match agent_str_field(c, "item") {
+                    .Ok(v) => v.trim().clone(),
+                    .Err(reply) => return reply
+                }
+            }
+        }
+    }
+    if id.is_empty() {
+        return agent_error_reply(400, "Missing item")
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let feedback_id = match agent_str_field(c, "feedbackId") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if feedback_id.is_empty() {
+        let alt = match agent_str_field(c, "feedback_id") {
+            .Ok(v) => v.trim().clone(),
+            .Err(reply) => return reply
+        }
+        feedback_id = alt
+    }
+    if feedback_id.is_empty() {
+        return agent_error_reply(400, "Missing feedbackId")
+    }
+    let decision = match agent_str_field(c, "decision") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if decision != "approved" && decision != "restored" {
+        return agent_error_reply(400, "Invalid decision: must be approved or restored")
+    }
+    match agent_check_if_match(ws, id.clone(), doc, c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let agent_result_26: Result<bool, HttpReply> = try {
+        .Ok(cutfac.core.decide_feedback(ws, id.clone(), feedback_id, decision.clone())?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not decide feedback"))
+    }
+    let decided = match agent_result_26 {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+    if !decided {
+        return agent_error_reply(404, "Feedback not found")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("decided", true)
+    w.field_str("decision", decision)
+    w.end_object()
+    agent_json_reply(200, w.finish())
+}
+
+priv fn agent_handle_approval(
+    ws: cutfac.core.Workspace,
+    query: str,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let id = match agent_require_id(query) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let doc = match agent_get_item_result(ws, id.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let c = match agent_json_cursor(body) {
+        .Ok(v) => v,
+        .Err(reply) => return reply
+    }
+    let request_id = match agent_str_field(c, "request") {
+        .Ok(v) => v.trim().clone(),
+        .Err(reply) => return reply
+    }
+    if request_id.is_empty() {
+        return agent_error_reply(400, "Missing request")
+    }
+    let raw_answer_opt = match agent_raw_field(c, "answer") {
+        .Err(reply) => return reply,
+        .Ok(v) => v
+    }
+    let .Some(raw_answer) = raw_answer_opt else {
+        return agent_error_reply(400, "Missing answer")
+    }
+    let trimmed = raw_answer.trim().clone()
+    if trimmed.is_empty() || trimmed == "null" {
+        return agent_error_reply(400, "Missing answer")
+    }
+    let answer_text = trimmed.clone()
+    let allow = true
+    let answer_shape = "string"
+    if trimmed.starts_with("\"") {
+        let decoded: Result<str, HttpReply> = try {
+            .Ok(std.json.decode<str>(trimmed.clone())?)
+        } catch {
+            _ => .Err(agent_error_reply(400, "Invalid answer"))
+        }
+        match decoded {
+            .Err(reply) => return reply,
+            .Ok(value) => {
+                answer_text = value.clone()
+                if value == "allow" || value == "always" {
+                    allow = true
+                } else if value == "deny" || value == "cancel" {
+                    allow = false
+                } else {
+                    return agent_error_reply(400, "Invalid answer")
+                }
+            }
+        }
+    } else if trimmed.starts_with("{") {
+        let obj = std.json.Cursor.new(trimmed.clone())
+        let kind = try { obj.kind()? } catch { _ => return agent_error_reply(400, "Invalid answer") }
+        if kind != .Object {
+            return agent_error_reply(400, "Invalid answer")
+        }
+        let answers_ok = match agent_raw_field(obj, "answers") {
+            .Ok(.Some(raw_answers)) => {
+                let ac = std.json.Cursor.new(raw_answers)
+                let ak = try { ac.kind()? } catch { _ => return agent_error_reply(400, "Invalid answer") }
+                ak == .Object
+            }
+            _ => false
+        }
+        if !answers_ok {
+            return agent_error_reply(400, "Invalid answer")
+        }
+        answer_shape = "answers"
+        answer_text = trimmed.clone()
+        allow = true
+    } else {
+        return agent_error_reply(400, "Invalid answer")
+    }
+    match agent_check_if_match(ws, id.clone(), doc.clone(), c) {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    let runs = match ws_run_history(ws, id.clone()) {
+        .Some(v) => v,
+        .None => []
+    }
+    let .Some(run) = agent_pending_run(runs.clone(), request_id.clone()) else {
+        return agent_json_reply(200, "{\"answered\":false}")
+    }
+    if agent_answer_already(ws, id.clone(), run.id.clone(), request_id.clone()) {
+        return agent_json_reply(200, "{\"answered\":false}")
+    }
+    let is_question = run.pending_kind == "question"
+    if is_question {
+        if answer_shape == "string" && answer_text != "deny" && answer_text != "cancel" {
+            return agent_error_reply(400, "That answer does not fit the agent's question")
+        }
+        if answer_shape == "answers" {
+            allow = true
+        }
+    } else {
+        if answer_shape == "answers" {
+            return agent_error_reply(400, "That answer does not fit the tool request")
+        }
+        if answer_text == "cancel" {
+            return agent_error_reply(400, "That answer does not fit the tool request")
+        }
+    }
+    let answer_res: Result<(), HttpReply> = try {
+        .Ok(cutfac.core.answer_run(ws, id.clone(), run.id.clone(), request_id, answer_text, allow)?)
+    } catch {
+        err => .Err(agent_workspace_reply(err, "Could not answer the agent"))
+    }
+    match answer_res {
+        .Err(reply) => return reply,
+        .Ok(()) => ()
+    }
+    agent_json_reply(200, "{\"answered\":true}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistent stream ticks
+
+priv fn agent_snapshot_file_sig(ws: cutfac.core.Workspace, rel: str) -> str needs { std.sys.Fs } {
+    let agent_result_28: Result<str, HttpReply> = try { .Ok(ws.checked_path(rel.clone())?) } catch { _ => return "" }
+    let full = match agent_result_28 {
+        .Ok(v) => v,
+        .Err(_) => return ""
+    }
+    let agent_result_29: Result<std.sys.Stat, HttpReply> = try { .Ok(std.sys.Fs.stat(full.clone())?) } catch { _ => return "" }
+    let st = match agent_result_29 {
+        .Ok(v) => v,
+        .Err(_) => return ""
+    }
+    let size = st.len
+    let mtime = st.modified.ns
+    let content_hash = if size <= 65536 {
+        let agent_result_30: Result<Vec<u8>, HttpReply> = try { .Ok(ws.read_bytes(rel.clone())?) } catch { _ => .Ok([]) }
+        match agent_result_30 {
+            .Ok(bytes) => std.enc.hex_32(std.crypto.sha256(bytes)),
+            .Err(_) => ""
+        }
+    } else {
+        ""
+    }
+    "$size:$mtime:$content_hash"
+}
+
+priv fn agent_snapshot_scan(ws: cutfac.core.Workspace, rel: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = ws.list_dir(rel.clone()) ?? []
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        std.text.cmp(a.name, b.name)
+    })
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if name == ".git" || name == ".cutfac" || name == "node_modules" || name == "target" {
+            i += 1
+            continue
+        }
+        let child = "$rel/$name"
+        match entries[i].kind {
+            .Dir => {
+                let sub = agent_snapshot_scan(ws, child)
+                let j: u64 = 0
+                while j < sub.len() {
+                    out.push(sub[j].clone())
+                    j += 1
+                }
+            }
+            .File => {
+                let sig = agent_snapshot_file_sig(ws, child.clone())
+                if !sig.is_empty() {
+                    out.push("$child\t$sig")
+                }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn agent_snapshot(ws: cutfac.core.Workspace) -> str needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    let root_files: Vec<str> = ["cutfac.yaml", "brief.md", "about.md"]
+    let i: u64 = 0
+    while i < root_files.len() {
+        let rel = root_files[i].clone()
+        if ws.exists(rel.clone()) ?? false {
+            let sig = agent_snapshot_file_sig(ws, rel.clone())
+            if !sig.is_empty() {
+                all.push("$rel\t$sig")
+            }
+        }
+        i += 1
+    }
+    let dirs: Vec<str> = [
+        ws.config.paths.items.clone(),
+        ws.config.paths.formats.clone(),
+        ws.config.paths.learned.clone(),
+    ]
+    let j: u64 = 0
+    while j < dirs.len() {
+        let dir = dirs[j].clone()
+        if !dir.is_empty() && (ws.exists(dir.clone()) ?? false) {
+            let found = agent_snapshot_scan(ws, dir)
+            let k: u64 = 0
+            while k < found.len() {
+                all.push(found[k].clone())
+                k += 1
+            }
+        }
+        j += 1
+    }
+    all.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    std.text.join(all, "\n")
+}
+
+priv fn agent_snapshot_line_path(line: str) -> str {
+    let tab = std.text.find(line.clone(), "\t") ?? line.len()
+    line[0..tab].clone()
+}
+
+priv fn agent_snapshot_changes(prev: str, cur: str) -> (Vec<str>, bool) {
+    let before: Vec<str> = if prev.is_empty() { [] } else { prev.split("\n") }
+    let after: Vec<str> = if cur.is_empty() { [] } else { cur.split("\n") }
+    let changed: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < before.len() || j < after.len() {
+        if i >= before.len() {
+            changed.push(agent_snapshot_line_path(after[j].clone()))
+            j += 1
+        } else if j >= after.len() {
+            changed.push(agent_snapshot_line_path(before[i].clone()))
+            i += 1
+        } else {
+            let ord = std.text.cmp(before[i].clone(), after[j].clone())
+            match ord {
+                .Equal => {
+                    i += 1
+                    j += 1
+                }
+                .Less => {
+                    changed.push(agent_snapshot_line_path(before[i].clone()))
+                    i += 1
+                }
+                .Greater => {
+                    changed.push(agent_snapshot_line_path(after[j].clone()))
+                    j += 1
+                }
+            }
+        }
+    }
+    (changed, false)
+}
+
+priv fn agent_snapshot_change_wire(
+    ws: cutfac.core.Workspace,
+    prev_snap: str,
+    cur_snap: str,
+    first: bool,
+) -> str {
+    if first {
+        return "event: change\ndata: workspace\n\n"
+    }
+    if prev_snap == cur_snap {
+        return ""
+    }
+    let (changed, _ignored) = agent_snapshot_changes(prev_snap, cur_snap)
+    if changed.is_empty() {
+        return ""
+    }
+    let items_root = ws.config.paths.items
+    let prefix = "$items_root/"
+    let relative: Vec<str> = []
+    let i: u64 = 0
+    let outside = false
+    while i < changed.len() {
+        let path = changed[i].clone()
+        if path.starts_with(prefix.clone()) {
+            if !outside {
+                let rel = path[prefix.len()..path.len()].clone()
+                let seen = false
+                let j: u64 = 0
+                while j < relative.len() {
+                    if relative[j] == rel {
+                        seen = true
+                        break
+                    }
+                    j += 1
+                }
+                if !seen {
+                    relative.push(rel)
+                }
+            }
+        } else {
+            outside = true
+        }
+        i += 1
+    }
+    relative.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    if outside {
+        return "event: change\ndata: workspace\n\n"
+    }
+    if relative.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("event: change\ndata: {\"items\":")
+    out.push_str(std.json.encode(relative))
+    out.push_str("}\n\n")
+    out.to_str() ?? ""
+}
+
+priv fn agent_compact_json(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "null" }
+    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse(t.clone())?) } catch { _ => .None }
+    match value {
+        .Some(v) => std.json.Value.encode(v),
+        .None => "null"
+    }
+}
+
+priv fn agent_read_composition(ws: cutfac.core.Workspace, id: str) -> str needs { std.sys.Fs } {
+    let raw = try { cutfac.core.compose_json(ws, id.clone(), "{}")? } catch { _ => return id.clone() }
+    match agent_raw_field(std.json.Cursor.new(raw), "composition") {
+        .Ok(.Some(data)) => agent_compact_json(data),
+        _ => id.clone()
+    }
+}
+
+priv fn agent_subject_for_run(rec: Option<cutfac.core.ImportRecord>, run: cutfac.core.AgentRun) -> str {
+    if rec is .Some(found) {
+        let i: u64 = 0
+        while i < found.turns.len() {
+            if found.turns[i].run_id == run.id {
+                return found.turns[i].id.clone()
+            }
+            i += 1
+        }
+        return run.id.clone()
+    }
+    if !run.feedback.is_empty() {
+        return run.feedback.clone()
+    }
+    run.id.clone()
+}
+
+priv fn agent_append_run_stream(
+    ws: cutfac.core.Workspace,
+    item_key: str,
+    subject_rec: Option<cutfac.core.ImportRecord>,
+    state: AgentStreamState,
+    mut frames: std.bytes.Bytes,
+) -> AgentStreamState needs { std.sys.Fs } {
+    // Read the subject and its events from the same validated store generation.
+    let store = try { cutfac.core.run_load(ws)? } catch { _ => return state.clone() }
+    let .Some(ii) = cutfac.core.run_find_item(store, item_key) else { return state.clone() }
+    let st = store.items[ii]
+    let i = st.events.len()
+    while i > 0 && st.events[i - 1].kind != "started" { i -= 1 }
+    if i == 0 { return state.clone() }
+    let latest = st.events[i - 1].run_id.clone()
+    let .Some(ri) = cutfac.core.run_find_run(st, latest.clone()) else { return state.clone() }
+    let rec = st.runs[ri]
+    let next = state.clone()
+    if latest != next.run_id {
+        next.subject = agent_subject_for_run(subject_rec, rec.run.clone())
+        next.run_id = latest.clone()
+        next.cursor = 0
+        agent_sse_append(mut frames, "run", next.subject.clone())
+    }
+    i -= 1
+    while i < st.events.len() {
+        let ev = st.events[i]
+        if ev.run_id == latest && ev.seq > next.cursor {
+            let data = agent_run_event_json(ev, rec, next.subject.clone())
+            if !data.is_empty() { agent_sse_append(mut frames, "agent", data) }
+            next.cursor = ev.seq
+        }
+        i += 1
+    }
+    next
+}
+
+priv fn agent_global_pending_sig(ws: cutfac.core.Workspace) -> str needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let store = try { cutfac.core.run_load(ws)? } catch { _ => return "" }
+    let i = 0u64
+    while i < store.items.len() {
+        let st = store.items[i]
+        if !st.active.is_empty() && cutfac.core.run_find_run(st, st.active) is .Some(ri) {
+            let run = st.runs[ri].run
+            if !run.pending_id.is_empty() && agent_get_item_result(ws, st.item.clone()) is .Ok(_) {
+                let sig = cutfac.core.text_revision("${run.id}:${run.pending_id}")
+                lines.push("${st.item}\t$sig")
+            }
+        }
+        i += 1
+    }
+    lines.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    std.text.join(lines, "\n")
+}
+
+priv fn agent_pending_changed_ids(old_sig: str, new_sig: str) -> Vec<str> {
+    let changed: Vec<str> = []
+    let old_lines: Vec<str> = if old_sig.is_empty() { [] } else { old_sig.split("\n") }
+    let new_lines: Vec<str> = if new_sig.is_empty() { [] } else { new_sig.split("\n") }
+    let i: u64 = 0
+    while i < new_lines.len() {
+        let line = new_lines[i].clone()
+        let tab = std.text.find(line.clone(), "\t") ?? line.len()
+        let id = line[0..tab].clone()
+        let found = false
+        let j: u64 = 0
+        while j < old_lines.len() {
+            if old_lines[j] == line { found = true; break }
+            j += 1
+        }
+        if !found {
+            let dup = false
+            let k: u64 = 0
+            while k < changed.len() {
+                if changed[k] == id { dup = true; break }
+                k += 1
+            }
+            if !dup { changed.push(id) }
+        }
+        i += 1
+    }
+    let j2: u64 = 0
+    while j2 < old_lines.len() {
+        let line = old_lines[j2].clone()
+        let tab = std.text.find(line.clone(), "\t") ?? line.len()
+        let id = line[0..tab].clone()
+        let found = false
+        let k2: u64 = 0
+        while k2 < new_lines.len() {
+            if new_lines[k2] == line { found = true; break }
+            k2 += 1
+        }
+        if !found {
+            let dup = false
+            let q: u64 = 0
+            while q < changed.len() {
+                if changed[q] == id { dup = true; break }
+                q += 1
+            }
+            if !dup { changed.push(id) }
+        }
+        j2 += 1
+    }
+    changed
+}
+
+priv fn agent_global_render_sig(ws: cutfac.core.Workspace) -> str needs { std.sys.Fs } {
+    let entries = ws.list_dir(AGENT_RENDERS_DIR.clone()) ?? []
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if name.ends_with(".json") {
+            let rel = "$AGENT_RENDERS_DIR/$name"
+            lines.push("$name\t${agent_snapshot_file_sig(ws, rel)}")
+        }
+        i += 1
+    }
+    lines.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    std.text.join(lines, "\n")
+}
+
+priv fn agent_stream_done_or_id(query: str) -> Option<str> {
+    match agent_query_param(query, "id") {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None
+    }
+}
+
+priv fn agent_delivery_lock(ws: cutfac.core.Workspace) -> std.os.Fd from {} needs { std.sys.Fs } fails { cutfac.core.WorkspaceError, std.sys.IoError } {
+    ws.mkdir(".cutfac")?
+    let path = ws.checked_path(".cutfac/agent-delivery.lock")?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let locked = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind == .File && st.nlink == 1 {
+            std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+            true
+        } else { false }
+    } catch { _ => false }
+    if !locked {
+        std.sys.Fs.close_quiet(move fd)
+        fail cutfac.core.WorkspaceError.Io { message: "Agent request busy" }
+    }
+    fd
+}
+
+pub fn route_agents(
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    if !(path.starts_with("/api/agent") || path.starts_with("/api/import") ||
+        path.starts_with("/api/item/edit") || path.starts_with("/api/item/feedback") ||
+        path.starts_with("/api/mcp-") || path == "/api/trust" || path == "/api/settings") {
+        return .None
+    }
+    let program = if path == "/api/agents/connect" { std.sys.Process.self_path() ?? "" } else { "" }
+    let host = AgentRouteHost {
+        settings: agent_settings_workspace(ws),
+        desktop: !cutfac.desktop.desktop_data().is_empty(),
+        program,
+    }
+    route_agents_in(host, ws, method, path, query, body)
+}
+
+fn route_agents_in(
+    host: AgentRouteHost,
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    if method == "GET" {
+        if path == "/api/agents" {
+            return .Some(agent_get_agents(host, ws))
+        }
+        if path == "/api/trust" {
+            return .Some(agent_trust_reply(host, ws))
+        }
+        if path == "/api/agent-permissions" {
+            return .Some(agent_permissions_reply(host, ws))
+        }
+        if path == "/api/settings" {
+            return .Some(match agent_settings_body(host, ws) {
+                .Ok(b) => agent_json_reply(200, b),
+                .Err(r) => r
+            })
+        }
+        if path == "/api/mcp-servers" {
+            return .Some(agent_json_reply(
+                200,
+                "{\"servers\":[],\"plugins\":[],\"problems\":[\"MCP server inspection is unavailable in this build\"]}",
+            ))
+        }
+        if path == "/api/imports" {
+            return .Some(agent_handle_imports_list(ws))
+        }
+        if path == "/api/import" {
+            return .Some(agent_handle_import_get(ws, query))
+        }
+        if path == "/api/item/edit/prompt" {
+            return .Some(agent_handle_edit_prompt(ws, query))
+        }
+        return .None
+    }
+    if method == "POST" {
+        if path == "/api/agents/update" {
+            return .Some(agent_error_reply(400, "Agent updates are unavailable in this build; update the CLI yourself"))
+        }
+        if path == "/api/agents/connect" {
+            return .Some(agent_handle_agents_connect(host, ws, body))
+        }
+        if path == "/api/trust" {
+            return .Some(agent_handle_trust_post(host, ws, body))
+        }
+        if path == "/api/agent-permissions" {
+            return .Some(agent_handle_permissions_post(host, ws, body))
+        }
+        if path == "/api/settings" {
+            return .Some(agent_handle_settings_post(host, ws, body))
+        }
+        if path == "/api/mcp-servers" || path == "/api/mcp-plugins" {
+            return .Some(agent_error_reply(400, "MCP server decisions are unavailable in this build; nothing was changed"))
+        }
+        if path == "/api/imports" {
+            return .Some(agent_handle_imports_create(host, ws, body))
+        }
+        if path == "/api/import/reply" {
+            return .Some(agent_handle_import_reply(host, ws, query, body))
+        }
+        if path == "/api/import/stop" {
+            return .Some(agent_handle_import_stop(ws, query))
+        }
+        if path == "/api/import/close" {
+            return .Some(agent_handle_import_close(ws, query))
+        }
+        if path == "/api/item/edit" || path == "/api/item/feedback" || path == "/api/item/edit/approval" ||
+            path == "/api/item/edit/reword" || path == "/api/item/edit/run" {
+            // Serialize HTTP key lookup and delivery, including concurrent answers, without
+            // nesting a workspace edit lock around core mutations that acquire it themselves.
+            let gate = try { agent_delivery_lock(ws)? } catch {
+                _ => return .Some(agent_error_reply(409, "Agent request busy; retry"))
+            }
+            defer cutfac.core.unlock_edit(move gate)
+            if path == "/api/item/edit" { return .Some(agent_handle_edit(host, ws, query, body)) }
+            if path == "/api/item/edit/run" { return .Some(agent_handle_edit_run(host, ws, query, body)) }
+            if path == "/api/item/feedback" { return .Some(agent_handle_feedback_add(ws, query, body)) }
+            if path == "/api/item/edit/reword" { return .Some(agent_handle_edit_reword(ws, query, body)) }
+            return .Some(agent_handle_approval(ws, query, body))
+        }
+        if path == "/api/item/feedback/resolve" {
+            return .Some(agent_handle_feedback_resolve(ws, query, body))
+        }
+        if path == "/api/item/feedback/decide" {
+            return .Some(agent_handle_feedback_decide(ws, query, body))
+        }
+        if path == "/api/item/edit/continue" {
+            return .Some(agent_handle_edit_continue(host, ws, query))
+        }
+        if path == "/api/item/edit/cancel" {
+            return .Some(agent_handle_edit_cancel(ws, query, body))
+        }
+        if path == "/api/item/edit/stop" {
+            return .Some(agent_handle_edit_stop(ws, query))
+        }
+        if path == "/api/item/edit/approve" {
+            return .Some(agent_handle_edit_approve(ws, query, body))
+        }
+        if path == "/api/item/edit/restore" {
+            return .Some(agent_handle_edit_restore(ws, query, body))
+        }
+        if path == "/api/item/edit/pick" {
+            return .Some(agent_handle_edit_pick(ws, query, body))
+        }
+        if path == "/api/item/edit/merge/preview" {
+            return .Some(agent_handle_edit_merge_preview(ws, query, body))
+        }
+        if path == "/api/item/edit/merge" {
+            return .Some(agent_handle_edit_merge(ws, query, body))
+        }
+        if path == "/api/item/edit/prune" {
+            return .Some(agent_handle_edit_prune(ws, query, body))
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn stream_tick(
+    ws: cutfac.core.Workspace,
+    path: str,
+    query: str,
+    previous: str,
+) -> (str, str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if path == "/api/item/render" {
+        return render_tick(ws, path, query, previous)
+    }
+    let state: AgentStreamState = if previous.trim().is_empty() {
+        AgentStreamState {}
+    } else {
+        std.json.decode<AgentStreamState>(previous) ?? AgentStreamState {}
+    }
+    let first = previous.trim().is_empty()
+    let next = state
+    let frames = std.bytes.Bytes.with_capacity(256)
+
+    if path == "/api/item/run" {
+        let .Some(id) = agent_stream_done_or_id(query) else {
+            return ("", "", true)
+        }
+        match agent_get_item_result(ws, id.clone()) {
+            .Ok(_) => (),
+            .Err(_) => return ("", "", true)
+        }
+        next = agent_append_run_stream(ws, id, .None, next, mut frames)
+        return (std.json.encode(next), frames.to_str() ?? "", false)
+    }
+
+    if path == "/api/import/run" {
+        let .Some(id) = agent_stream_done_or_id(query) else {
+            return ("", "", true)
+        }
+        let rec_opt: Option<cutfac.core.ImportRecord> = try { .Some(cutfac.core.get_import(ws, id.clone())?) } catch { _ => .None }
+        let .Some(rec) = rec_opt else {
+            return ("", "", true)
+        }
+        next = agent_append_run_stream(ws, agent_import_item(id.clone()), .Some(rec.clone()), next, mut frames)
+        return (std.json.encode(next), frames.to_str() ?? "", false)
+    }
+
+    if path == "/api/events" {
+        let current_snap = agent_snapshot(ws)
+        let wire = agent_snapshot_change_wire(ws, next.snap.clone(), current_snap.clone(), first)
+        if !wire.is_empty() {
+            frames.push_str(wire)
+        }
+        next.snap = current_snap
+        let pending = agent_global_pending_sig(ws)
+        if !first && pending != next.asks {
+            let ids = agent_pending_changed_ids(next.asks.clone(), pending.clone())
+            let i = 0u64
+            while i < ids.len() {
+                agent_sse_append(mut frames, "change", ids[i].clone())
+                i += 1
+            }
+        }
+        next.asks = pending
+        let renders = agent_global_render_sig(ws)
+        if !first && renders != next.renders {
+            agent_sse_append(mut frames, "change", AGENT_RENDERS_DIR.clone())
+        }
+        next.renders = renders
+        if agent_stream_done_or_id(query) is .Some(id) && agent_get_item_result(ws, id.clone()) is .Ok(_) {
+            next = agent_append_run_stream(ws, id.clone(), .None, next, mut frames)
+            let (render, wire_render, _) = render_tick(ws, "/api/item/render", query, next.render.clone())
+            frames.push_str(wire_render)
+            next.render = render
+            let comp_data = agent_read_composition(ws, id.clone())
+            let comp_hash = cutfac.core.text_revision(comp_data.clone())
+            if first || comp_hash != next.comp {
+                agent_sse_append(mut frames, "composition", comp_data)
+                next.comp = comp_hash
+            }
+        }
+        return (std.json.encode(next), frames.to_str() ?? "", false)
+    }
+
+    ("", "", true)
+}

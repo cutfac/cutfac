@@ -1,0 +1,558 @@
+namespace cutfac.core
+
+@derive(Eq, Show, std.Json)
+pub struct TrustStatus {
+    pub needed: bool
+    pub fingerprint: str
+    pub items: Vec<str>
+}
+
+priv struct TrustItem {
+    pub file: str
+    pub path: Vec<str>
+    pub display: str
+    pub canonical: str
+}
+
+priv struct TrustKV {
+    pub key: str
+    pub value: str
+}
+
+fn trust_quote(text: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: text.clone() })
+}
+
+priv fn trust_cmp_kv(a: TrustKV, b: TrustKV) -> Ordering {
+    std.text.cmp(a.key, b.key)
+}
+
+priv fn trust_cmp_item(a: TrustItem, b: TrustItem) -> Ordering {
+    let f = std.text.cmp(a.file, b.file)
+    if f is .Equal {
+        let common = if a.path.len() < b.path.len() { a.path.len() } else { b.path.len() }
+        let i: u64 = 0
+        while i < common {
+            let c = std.text.cmp(a.path[i], b.path[i])
+            if c is .Equal {
+                i += 1
+            } else {
+                return c
+            }
+        }
+        if a.path.len() == b.path.len() {
+            return .Equal
+        }
+        if a.path.len() < b.path.len() {
+            return .Less
+        }
+        return .Greater
+    }
+    f
+}
+
+/// Canonical JSON for one parsed value: object keys sorted by byte order, arrays in order.
+priv fn trust_canonical(node: std.json.DocNode) -> str {
+    if node.is_object() {
+        let pairs: Vec<TrustKV> = []
+        let fields = node.fields()
+        let it = fields
+        while it.next(node) is .Some(f) {
+            let value = trust_canonical(f.value)
+            pairs.push(TrustKV { key: f.key_str().clone(), value })
+        }
+        pairs.sort_by(trust_cmp_kv)
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_byte(123)
+        let i: u64 = 0
+        while i < pairs.len() {
+            if i > 0 {
+                out.push_byte(44)
+            }
+            out.push_str(trust_quote(pairs[i].key))
+            out.push_byte(58)
+            out.push_str(pairs[i].value)
+            i += 1
+        }
+        out.push_byte(125)
+        return out.to_str() ?? "{}"
+    }
+    if node.is_array() {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_byte(91)
+        let i: u64 = 0
+        while i < node.len() {
+            if i > 0 {
+                out.push_byte(44)
+            }
+            let .Some(el) = node.at(i) else {
+                return "[]"
+            }
+            out.push_str(trust_canonical(el))
+            i += 1
+        }
+        out.push_byte(93)
+        return out.to_str() ?? "[]"
+    }
+    node.encode()
+}
+
+priv fn trust_plain_setting(key: str) -> bool {
+    key == "$$schema" || key == "model" || key == "outputStyle" || key == "language" ||
+    key == "alwaysThinkingEnabled" || key == "includeCoAuthoredBy" || key == "attribution" ||
+    key == "cleanupPeriodDays" || key == "spinnerTipsEnabled" ||
+    key == "enableAllProjectMcpServers" || key == "enabledMcpjsonServers" ||
+    key == "disabledMcpjsonServers"
+}
+
+priv fn trust_plain_permission(key: str) -> bool {
+    key == "deny" || key == "ask" || key == "disableBypassPermissionsMode"
+}
+
+priv fn trust_empty_json(node: std.json.DocNode) -> bool {
+    if node.is_null() {
+        return true
+    }
+    if node.is_array() || node.is_object() {
+        return node.len() == 0
+    }
+    false
+}
+
+priv fn trust_items_in_file(file: str, raw: str) -> Vec<TrustItem> {
+    let out: Vec<TrustItem> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let doc = std.json.Doc.parse(raw) ?? std.json.Doc.new()
+    if doc.is_empty() {
+        out.push(TrustItem {
+            file: file.clone(),
+            path: [],
+            display: "",
+            canonical: trust_quote(raw),
+        })
+        return out
+    }
+    let root = doc.root()
+    if !root.is_object() || json_dup_keys_any(root) {
+        out.push(TrustItem {
+            file: file.clone(),
+            path: [],
+            display: "",
+            canonical: trust_quote(raw),
+        })
+        return out
+    }
+    let fields = root.fields()
+    let it = fields
+    while it.next(root) is .Some(f) {
+        let key = f.key_str()
+        if !trust_plain_setting(key) && !trust_empty_json(f.value) {
+            if key == "permissions" && f.value.is_object() {
+                let pfields = f.value.fields()
+                let pit = pfields
+                while pit.next(f.value) is .Some(pf) {
+                    let pkey = pf.key_str()
+                    if !trust_plain_permission(pkey) && !trust_empty_json(pf.value) {
+                        let full_key = "permissions.$pkey"
+                        let canonical = trust_canonical(pf.value)
+                        let path: Vec<str> = ["permissions", pkey.clone()]
+                        out.push(TrustItem {
+                            file: file.clone(),
+                            path,
+                            display: full_key,
+                            canonical,
+                        })
+                    }
+                }
+            } else {
+                let canonical = trust_canonical(f.value)
+                let path: Vec<str> = [key.clone()]
+                out.push(TrustItem {
+                    file: file.clone(),
+                    path,
+                    display: key.clone(),
+                    canonical,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn trust_workspace_items(ws: Workspace) -> Vec<TrustItem> needs { std.sys.Fs } fails { WorkspaceError } {
+    let files: Vec<str> = [".claude/settings.json", ".claude/settings.local.json"]
+    let all: Vec<TrustItem> = []
+    let i: u64 = 0
+    while i < files.len() {
+        let file = files[i]
+        let raw_opt = setup_read_optional_text(ws, file)?
+        if raw_opt is .Some(raw) {
+            let items = trust_items_in_file(file, raw)
+            let j: u64 = 0
+            while j < items.len() {
+                all.push(TrustItem {
+                    file: items[j].file.clone(),
+                    path: items[j].path.clone(),
+                    display: items[j].display.clone(),
+                    canonical: items[j].canonical.clone(),
+                })
+                j += 1
+            }
+        }
+        i += 1
+    }
+    all
+}
+
+priv fn trust_fingerprint(items: Vec<TrustItem>) -> str {
+    let sorted: Vec<TrustItem> = []
+    let i: u64 = 0
+    while i < items.len() {
+        sorted.push(TrustItem {
+            file: items[i].file.clone(),
+            path: items[i].path.clone(),
+            display: items[i].display.clone(),
+            canonical: items[i].canonical.clone(),
+        })
+        i += 1
+    }
+    sorted.sort_by(trust_cmp_item)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(91)
+    let j: u64 = 0
+    while j < sorted.len() {
+        if j > 0 {
+            out.push_byte(44)
+        }
+        out.push_byte(91)
+        out.push_str(trust_quote(sorted[j].file))
+        out.push_byte(44)
+        out.push_byte(91)
+        let k: u64 = 0
+        while k < sorted[j].path.len() {
+            if k > 0 {
+                out.push_byte(44)
+            }
+            out.push_str(trust_quote(sorted[j].path[k]))
+            k += 1
+        }
+        out.push_byte(93)
+        out.push_byte(44)
+        out.push_str(sorted[j].canonical)
+        out.push_byte(93)
+        j += 1
+    }
+    out.push_byte(93)
+    let canonical = out.to_str() ?? "[]"
+    let digest = std.crypto.sha256(std.bytes.of_str(canonical))
+    std.enc.hex_32(digest)
+}
+
+priv fn trust_describe(items: Vec<TrustItem>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let file = items[i].file.clone()
+        let display = items[i].display.clone()
+        if display.is_empty() {
+            out.push("all of it in $file")
+        } else {
+            out.push("$display in $file")
+        }
+        i += 1
+    }
+    out
+}
+
+/// Relaxed trust record lookup for status: malformed or unreadable stores mean not trusted;
+/// missing files and missing stores are fine, while symlinks and I/O errors reject.
+priv fn trust_store_trusted(
+    root_key: str,
+    settings: Workspace,
+    fingerprint: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let raw_opt = setup_read_optional_text(settings, "workspaces.json")?
+    let .Some(raw) = raw_opt else {
+        return false
+    }
+    let doc_opt = setup_parse_json_plain(raw)
+    let .Some(doc) = doc_opt else {
+        return false
+    }
+    let root = doc.root()
+    if !root.is_object() || json_dup_keys_any(root) {
+        return false
+    }
+    let vfields = root.fields()
+    let vit = vfields
+    while vit.next(root) is .Some(vf) {
+        if !vf.value.is_object() {
+            return false
+        }
+    }
+    let fields = root.fields()
+    let it = fields
+    while it.next(root) is .Some(f) {
+        if f.key_str() == root_key && f.value.is_object() {
+            let rec = f.value
+            let rfields = rec.fields()
+            let rit = rfields
+            while rit.next(rec) is .Some(rf) {
+                let rk = rf.key_str()
+                if rk == "created" {
+                    if rf.value.as_bool() is .Some(flag) {
+                        if flag {
+                            return true
+                        }
+                    }
+                } else if rk == "settings" {
+                    if rf.value.as_str() is .Some(saved) {
+                        if saved == fingerprint {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn trust_status_inner(
+    ws: Workspace,
+    settings: Option<Workspace>,
+) -> TrustStatus needs { std.sys.Fs } fails { WorkspaceError } {
+    if settings is .Some(app) {
+        setup_require_separate_settings(ws, app)?
+    }
+    let items = trust_workspace_items(ws)?
+    let fingerprint = trust_fingerprint(items)
+    let descriptors = trust_describe(items)
+    if items.is_empty() {
+        if settings is .Some(app) {
+            let _ = setup_read_optional_text(app, "workspaces.json")?
+        }
+        return TrustStatus { needed: false, fingerprint, items: descriptors }
+    }
+    let trusted = false
+    if settings is .Some(app) {
+        let key = setup_canonical_root(ws)?
+        trusted = trust_store_trusted(key, app, fingerprint)?
+    }
+    TrustStatus { needed: !trusted, fingerprint, items: descriptors }
+}
+
+pub fn trust_status(
+    ws: Workspace,
+    settings: Workspace,
+) -> TrustStatus needs { std.sys.Fs } fails { WorkspaceError } {
+    trust_status_inner(ws, .Some(settings.clone()))?
+}
+
+/// Build strict settings-store text updating one field on one record, preserving every other
+/// record, field and raw value. Malformed or duplicate-key stores are refused.
+priv fn trust_build_store_text(
+    existing: Option<str>,
+    record_key: str,
+    field_key: str,
+    field_json: str,
+) -> str fails { WorkspaceError } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte(123)
+    let first = true
+    let record_written = false
+    if existing is .Some(raw) {
+        let doc_opt = setup_parse_json_plain(raw)
+        let .Some(doc) = doc_opt else {
+            fail .InvalidConfig { message: "Settings store is not a JSON object Cutfac can safely update" }
+        }
+        let root = doc.root()
+        if !root.is_object() || json_dup_keys_any(root) {
+            fail .InvalidConfig { message: "Settings store is not a JSON object with unique keys" }
+        }
+        let vfields = root.fields()
+        let vit = vfields
+        while vit.next(root) is .Some(vf) {
+            if !vf.value.is_object() {
+                fail .InvalidConfig { message: "Settings store contains a malformed record" }
+            }
+        }
+        let fields = root.fields()
+        let it = fields
+        while it.next(root) is .Some(f) {
+            let key = f.key_str()
+            if !first {
+                out.push_byte(44)
+            }
+            first = false
+            out.push_str(trust_quote(key))
+            out.push_byte(58)
+            if key == record_key {
+                let rec = std.bytes.Bytes.with_capacity(256)
+                rec.push_byte(123)
+                let rfirst = true
+                let field_written = false
+                let rfields = f.value.fields()
+                let rit = rfields
+                while rit.next(f.value) is .Some(rf) {
+                    let rk = rf.key_str()
+                    if !rfirst {
+                        rec.push_byte(44)
+                    }
+                    rfirst = false
+                    rec.push_str(trust_quote(rk))
+                    rec.push_byte(58)
+                    if rk == field_key {
+                        rec.push_str(field_json)
+                        field_written = true
+                    } else {
+                        rec.push_str(rf.value.encode())
+                    }
+                }
+                if !field_written {
+                    if !rfirst {
+                        rec.push_byte(44)
+                    }
+                    rec.push_str(trust_quote(field_key))
+                    rec.push_byte(58)
+                    rec.push_str(field_json)
+                }
+                rec.push_byte(125)
+                out.push_str(rec.to_str() ?? "{}")
+                record_written = true
+            } else {
+                out.push_str(f.value.encode())
+            }
+        }
+    }
+    if !record_written {
+        if !first {
+            out.push_byte(44)
+        }
+        let rec = std.bytes.Bytes.with_capacity(128)
+        rec.push_byte(123)
+        rec.push_str(trust_quote(field_key))
+        rec.push_byte(58)
+        rec.push_str(field_json)
+        rec.push_byte(125)
+        out.push_str(trust_quote(record_key))
+        out.push_byte(58)
+        out.push_str(rec.to_str() ?? "{}")
+    }
+    out.push_byte(125)
+    out.push_byte(10)
+    out.to_str() ?? "{}\n"
+}
+
+/// Update a settings store while the caller holds that workspace's lock, revalidating before write
+/// and creating a missing store exclusively.
+fn trust_store_update_locked(
+    settings: Workspace,
+    file: str,
+    record_key: str,
+    field_key: str,
+    field_json: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let done = false
+    let attempts: u64 = 0
+    while attempts < 8 && !done {
+        attempts += 1
+        let existing = setup_read_optional_text(settings, file)?
+        let new_text = trust_build_store_text(
+            existing,
+            record_key,
+            field_key,
+            field_json,
+        )?
+        if existing is .Some(raw) {
+            let latest = setup_read_optional_text(settings, file)?
+            if latest is .Some(now) && now == raw {
+                settings.write_text(file, new_text)?
+                done = true
+            }
+        } else {
+            if setup_write_exclusive(settings, file, new_text)? {
+                done = true
+            }
+        }
+    }
+    if !done {
+        fail .Io { message: "$file changed while updating" }
+    }
+}
+
+pub fn trust_workspace(
+    ws: Workspace,
+    settings: Workspace,
+    fingerprint: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    setup_require_separate_settings(ws, settings)?
+    let lock = settings.lock_edit()?
+    defer unlock_edit(move lock)
+    let status = trust_status(ws, settings)?
+    if status.fingerprint != fingerprint {
+        fail .InvalidConfig { message: "The workspace's Claude Code settings changed; look them over again" }
+    }
+    if !status.needed {
+        return ()
+    }
+    let key = setup_canonical_root(ws)?
+    trust_store_update_locked(
+        settings,
+        "workspaces.json",
+        key,
+        "settings",
+        trust_quote(fingerprint),
+    )?
+}
+
+/// Trust a workspace Cutfac just made, unless the folder already held settings that act on their
+/// own. Does nothing when such settings exist.
+pub fn trust_created(
+    ws: Workspace,
+    settings: Workspace,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    setup_require_separate_settings(ws, settings)?
+    let lock = settings.lock_edit()?
+    defer unlock_edit(move lock)
+    let items = trust_workspace_items(ws)?
+    if items.len() > 0 {
+        return ()
+    }
+    let key = setup_canonical_root(ws)?
+    trust_store_update_locked(settings, "workspaces.json", key, "created", "true")?
+}
+
+/// Permission mode for `agent` from the app-owned settings workspace, or "follow" when no settings
+/// workspace is configured. Claude fails closed when risky workspace settings are untrusted, and
+/// ACP agents fail closed on unsafe or malformed workspace-local Cutfac registrations.
+pub fn trust_gate(
+    ws: Workspace,
+    settings: Option<Workspace>,
+    agent: AgentName,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    if settings is .Some(app) {
+        setup_require_separate_settings(ws, app)?
+    }
+    if agent == .Claude {
+        let status = if settings is .Some(app) {
+            trust_status(ws, app)?
+        } else {
+            trust_status_inner(ws, .None)?
+        }
+        if status.needed {
+            let names = std.text.join(status.items, ", ")
+            fail .InvalidConfig {
+                message: "This workspace's Claude Code settings run or allow commands on their own ($names). Cutfac starts Claude here once the user looks them over and trusts the workspace.",
+            }
+        }
+    }
+    acp_registration_guard(ws, agent)?
+    if settings is .Some(app) {
+        agent_permission(app, agent)?
+    } else {
+        "follow"
+    }
+}

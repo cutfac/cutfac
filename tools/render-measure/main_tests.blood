@@ -1,0 +1,35 @@
+namespace render_measure
+
+test "CLI rejects aliases of a bundled binary or the other arm before launch" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("measure-paths")?
+        defer td.close_quiet()
+        let root = td.path().clone()
+        let bin = "$root/Fixture.app/Contents/Resources/bin"
+        std.sys.Fs.make_dir_all(bin)?
+        let paths = ["$root/old", "$root/new", "$bin/tool"]
+        for path in paths {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+            std.sys.Fs.close(move fd)?
+        }
+        std.sys.Fs.symlink("$root/old", "$root/alias")?
+        std.sys.Fs.symlink("$bin/tool", "$root/bundled")?
+        let valid: Vec<str> = ["$root/alias", "$root/new"]
+        assert prepare(mut valid) == .Some(5)
+        assert valid[0] == "$root/old"
+        let duplicate: Vec<str> = ["$root/old", "$root/alias"]
+        let legacy: Vec<str> = ["$root/bundled"]
+        let candidate: Vec<str> = ["$root/old", "$root/bundled"]
+        assert prepare(mut duplicate).is_none()
+        assert prepare(mut legacy).is_none()
+        assert prepare(mut candidate).is_none()
+    }
+}
+
+test "report suppresses a smoke sample and takes the median of paired sums" {
+    let rows: Vec<Times> = [Times { cold_ns: 9, edit_ns: 1, warm_ns: 40 }]
+    assert !report("legacy", rows).contains("40")
+    rows.push(Times { cold_ns: 2, edit_ns: 30, warm_ns: 2 })
+    rows.push(Times { cold_ns: 5, edit_ns: 4, warm_ns: 7 })
+    assert report("legacy", rows).contains("legacy median 5 4 7 32")
+}

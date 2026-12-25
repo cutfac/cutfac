@@ -1,0 +1,166 @@
+namespace cutfac.desktop
+
+// Only use the system ZIP reader. Never hand a pathname or a mode from an
+// archive to a general-purpose extractor. Fail if any API is unavailable.
+pub shareable extern service UpdateKit {
+    fn create() -> u64 = "archive_read_new";
+    fn close(reader: u64) -> i32 = "archive_read_free";
+    fn zip(reader: u64) -> i32 = "archive_read_support_format_zip_seekable";
+    fn configure(reader: u64, options: std.ffi.CStr) -> i32 = "archive_read_set_options";
+    fn open(reader: u64, data: [u8]) -> i32 = "archive_read_open_memory";
+    fn next(reader: u64, mut entry: u64) -> i32 = "archive_read_next_header";
+    fn name(entry: u64) -> Option<std.ffi.CStr> = "archive_entry_pathname";
+    fn symlink(entry: u64) -> Option<std.ffi.CStr> = "archive_entry_symlink";
+    fn hardlink(entry: u64) -> Option<std.ffi.CStr> = "archive_entry_hardlink";
+    fn kind(entry: u64) -> u16 = "archive_entry_filetype";
+    fn size(entry: u64) -> i64 = "archive_entry_size";
+    fn read(reader: u64, mut data: [u8]) -> i64 = "archive_read_data";
+    fn digest(@ptr data: [u8], size: u32, @ptr mut result: [u8]) -> u64 = "CC_SHA512";
+    fn static_code(code: u64, flags: u32, mut result: u64) -> i32 = "SecCodeCopyStaticCode";
+    fn requirement(code: u64, flags: u32, mut result: u64) -> i32 = "SecCodeCopyDesignatedRequirement";
+    fn url(allocator: u64, path: [u8], dir: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation";
+    fn at_path(url: u64, flags: u32, mut code: u64) -> i32 = "SecStaticCodeCreateWithPath";
+    fn valid(code: u64, flags: u32, requirement: u64) -> i32 = "SecStaticCodeCheckValidity";
+    fn nonce() -> u32 = "arc4random";
+    fn restart(path: std.ffi.CStr, @ptr args: [u64]) -> i32 = "execv";
+    @objc_class("NSDictionary") fn dictionary() -> HostObject;
+    @objc("dictionaryWithContentsOfFile:") fn plist(cls: HostObject, path: HostObject) -> HostObject;
+}
+
+priv fn update_digest(bytes: [u8]) -> str needs { UpdateKit } {
+    if bytes.len > UPDATE_LIMIT { return "" }
+    let result = std.bytes.Bytes.zeroed(64)
+    if UpdateKit.digest(bytes, bytes.len.to_u32(), mut result.slice_mut(0, 64)) == 0 { return "" }
+    std.enc.base64_str(result.view_of(), .Standard)
+}
+
+priv fn update_member(path: str) -> bool {
+    if path.len() > 768 || !path.starts_with("Cutfac.app/") || path.contains("\\") || path.contains(":") {
+        return false
+    }
+    let parts = path.split("/")
+    if parts.len() > 32 { return false }
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." || p.len() > 255 { return false }
+        for cp in p.chars() { if cp < 32 || cp == 127 { return false } }
+    }
+    true
+}
+
+priv fn update_directory(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o755)? }
+    std.sys.Fs.stat(path)?.kind is .Dir
+}
+
+priv fn update_stream(reader: u64, size: u64, fd: std.os.Fd) -> bool
+    needs { UpdateKit, std.sys.Fs } fails { std.sys.IoError } {
+    let written: u64 = 0
+    let buf = std.bytes.Bytes.zeroed(65536)
+    loop {
+        let count = UpdateKit.read(reader, mut buf.slice_mut(0, 65536))
+        if count == 0 { return written == size }
+        if count < 0 || count > 65536 || count.to_u64() > size - written { return false }
+        std.sys.Fs.write_all(fd, buf.view_range(0, count.to_u64()))?
+        written += count.to_u64()
+    }
+}
+
+priv fn update_entries(reader: u64, root: str, budget: u64) -> bool
+    needs { UpdateKit, std.sys.Fs } fails { std.sys.IoError } {
+    let left = budget
+    let executable = false
+    let info = false
+    for _ in 0..8193 {
+        let entry: u64 = 0
+        let rc = UpdateKit.next(reader, mut entry)
+        if rc == 1 { return executable && info }
+        if rc != 0 || entry == 0 || UpdateKit.symlink(entry).is_some() ||
+            UpdateKit.hardlink(entry).is_some() { return false }
+        let .Some(raw) = UpdateKit.name(entry) else { return false }
+        let path = raw.to_str() ?? ""
+        let ty = UpdateKit.kind(entry)
+        let length = UpdateKit.size(entry)
+        if length < 0 || length.to_u64() > left || length > 268435456 { return false }
+        left -= length.to_u64()
+        let dir = ty == 0o040000
+        if dir && path == "Cutfac.app/" && length == 0 {
+            if !update_directory("$root/Cutfac.app")? { return false }
+        } else {
+            if dir && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+            if !update_member(path) || (!dir && ty != 0o100000) { return false }
+            let parts = path.split("/")
+            let parent = root.clone()
+            for i in 0..(parts.len() - 1) {
+                let component = parts[i].clone()
+                parent = "$parent/$component"
+                if !update_directory(parent)? { return false }
+            }
+            if dir {
+                if length != 0 || !update_directory("$root/$path")? { return false }
+            } else {
+                let main = path == "Cutfac.app/Contents/MacOS/cutfac"
+                let plist = path == "Cutfac.app/Contents/Info.plist"
+                if plist && length > 1048576 { return false }
+                let mode: u32 = if main { 0o755 } else { 0o644 }
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/$path"), .CreateNew, mode)?
+                let ok = update_stream(reader, length.to_u64(), fd) ?? false
+                std.sys.Fs.close(move fd)?
+                if !ok { return false }
+                if main { executable = true }
+                if plist { info = true }
+            }
+        }
+    }
+    false
+}
+
+priv fn update_unpack(data: [u8], root: str) -> bool needs { std.sys.Fs, UpdateKit } {
+    if !update_envelope(data) { return false }
+    let reader = UpdateKit.create()
+    if reader == 0 { return false }
+    defer { let _ = UpdateKit.close(reader) }
+    if UpdateKit.zip(reader) != 0 || UpdateKit.configure(reader, c"zip:!mac-ext") != 0 ||
+        UpdateKit.open(reader, data) != 0 { return false }
+    let budget: u64 = data.len * 128
+    if budget > 536870912 { budget = 536870912 }
+    update_entries(reader, root, budget) ?? false
+}
+
+priv fn update_le16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+priv fn update_le32(data: [u8], at: u64) -> u64 {
+    update_le16(data, at) | (update_le16(data, at + 2) << 16)
+}
+
+// Bound the central directory *before* libarchive indexes it. Native builds
+// need neither ZIP64 nor multipart archives, encryption, or archive comments.
+priv fn update_envelope(data: [u8]) -> bool {
+    if data.len < 22 || data.len > UPDATE_LIMIT { return false }
+    let end = data.len - 22
+    if update_le32(data, end) != 0x06054b50 || update_le32(data, end + 4) != 0 ||
+        update_le16(data, end + 20) != 0 { return false }
+    let count = update_le16(data, end + 10)
+    let size = update_le32(data, end + 12)
+    let cursor = update_le32(data, end + 16)
+    if count < 2 || count > 8192 || count != update_le16(data, end + 8) ||
+        size > 8388608 || cursor + size != end { return false }
+    for _ in 0..count {
+        if cursor + 46 > end || update_le32(data, cursor) != 0x02014b50 ||
+            (update_le16(data, cursor + 8) & 1) != 0 ||
+            update_le16(data, cursor + 34) != 0 { return false }
+        let n = update_le16(data, cursor + 28)
+        let extra = update_le16(data, cursor + 30)
+        let comment = update_le16(data, cursor + 32)
+        let local = update_le32(data, cursor + 42)
+        if n == 0 || n > 769 || cursor + 46 + n > end || local + 30 + n > end ||
+            update_le32(data, local) != 0x04034b50 || update_le16(data, local + 26) != n { return false }
+        for i in 0..n {
+            let b = data[cursor + 46 + i]
+            if b == 0 || b == 92 || data[local + 30 + i] != b { return false }
+        }
+        cursor += 46 + n + extra + comment
+    }
+    cursor == end
+}

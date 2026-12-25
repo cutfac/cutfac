@@ -1,0 +1,531 @@
+namespace cutfac.desktop
+
+/// UI-owned state. Neither a copy of this value nor a late framework callback
+/// owns (or can dereference) a pointer to a recording.
+@derive(Eq, Show)
+pub struct Dictation {
+    pub status: str = "idle"
+    pub text: str = ""
+    pub reason: str = ""
+    pub session: SpeechSession = SpeechSession {}
+}
+
+/// The public status is for presentation, not authority to request access.
+@derive(Eq, Show)
+pub struct SpeechSession {
+    priv pending: bool = false
+    priv locale: str = ""
+    priv asked_microphone: bool = false
+    priv asked_speech: bool = false
+    priv since: u64 = 0
+    priv last: u64 = 0
+    priv token: u64 = 0
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct SpeechObj { priv raw: u64 = 0 }
+
+pub extern service Speech {
+    @objc_class("NSString") fn string_class() -> SpeechObj
+    @objc_class("NSNumber") fn number_class() -> SpeechObj
+    @objc_class("NSLocale") fn locale_class() -> SpeechObj
+    @objc_class("NSMutableArray") fn array_class() -> SpeechObj
+    @objc_class("NSObject") fn object_class() -> SpeechObj
+    @objc_class("NSProcessInfo") fn registry() -> SpeechObj
+    @objc_class("SFSpeechRecognizer") fn recognizer_class() -> SpeechObj
+    @objc_class("SFSpeechAudioBufferRecognitionRequest") fn request_class() -> SpeechObj
+    @objc_class("AVAudioEngine") fn engine_class() -> SpeechObj
+    @objc("new") fn create(cls: SpeechObj) -> SpeechObj
+    @objc("alloc") fn alloc(cls: SpeechObj) -> SpeechObj
+    @objc("retain") fn retain(obj: SpeechObj) -> SpeechObj
+    @objc("release") fn release(obj: SpeechObj)
+    @objc("stringWithUTF8String:") fn string(cls: SpeechObj, value: std.ffi.CStr) -> SpeechObj
+    @objc("UTF8String") fn utf8(obj: SpeechObj) -> Option<str>
+    @objc("lengthOfBytesUsingEncoding:") fn byte_count(obj: SpeechObj, encoding: u64) -> u64
+    @objc("numberWithUnsignedLongLong:") fn number(cls: SpeechObj, value: u64) -> SpeechObj
+    @objc("unsignedLongLongValue") fn value(obj: SpeechObj) -> u64
+    @objc("addObject:") fn add(array: SpeechObj, obj: SpeechObj)
+    @objc("localeWithLocaleIdentifier:") fn locale(cls: SpeechObj, name: SpeechObj) -> SpeechObj
+    @objc("initWithLocale:") fn recognizer(obj: SpeechObj, locale: SpeechObj) -> Option<SpeechObj>
+    @objc("locale") fn recognized_locale(obj: SpeechObj) -> Option<SpeechObj>
+    @objc("languageCode") fn language_code(locale: SpeechObj) -> Option<SpeechObj>
+    @objc("supportsOnDeviceRecognition") fn local(obj: SpeechObj) -> bool
+    @objc("isAvailable") fn available(obj: SpeechObj) -> bool
+    @objc("setRequiresOnDeviceRecognition:") fn require_local(obj: SpeechObj, flag: bool)
+    @objc("setShouldReportPartialResults:") fn partials(obj: SpeechObj, flag: bool)
+    @objc("setTaskHint:") fn hint(obj: SpeechObj, hint: i64)
+    @objc("respondsToSelector:") fn responds(obj: SpeechObj, sel: u64) -> bool
+    @objc("setAddsPunctuation:") fn punctuation(obj: SpeechObj, flag: bool)
+    @objc("setContextualStrings:") fn terms(obj: SpeechObj, words: SpeechObj)
+    @objc("appendAudioPCMBuffer:") fn append(obj: SpeechObj, buffer: SpeechObj)
+    @objc("endAudio") fn end_audio(obj: SpeechObj)
+    @objc("recognitionTaskWithRequest:resultHandler:")
+    fn recognize(obj: SpeechObj, request: SpeechObj, handler: objc.ObjcBlock<fn(u64, u64) -> ()>) -> Option<SpeechObj>
+    @objc("cancel") fn cancel(task: SpeechObj)
+    @objc("isFinal") fn final_result(result: SpeechObj) -> bool
+    @objc("bestTranscription") fn best(result: SpeechObj) -> SpeechObj
+    @objc("formattedString") fn formatted(transcription: SpeechObj) -> SpeechObj
+    @objc("domain") fn domain(error: SpeechObj) -> SpeechObj
+    @objc("code") fn code(error: SpeechObj) -> i64
+    @objc("inputNode") fn input(engine: SpeechObj) -> Option<SpeechObj>
+    @objc("inputFormatForBus:") fn hardware(node: SpeechObj, bus: u64) -> Option<SpeechObj>
+    @objc("outputFormatForBus:") fn format(node: SpeechObj, bus: u64) -> Option<SpeechObj>
+    @objc("sampleRate") fn rate(format: SpeechObj) -> f64
+    @objc("channelCount") fn channels(format: SpeechObj) -> u32
+    @objc("installTapOnBus:bufferSize:format:block:")
+    fn tap(node: SpeechObj, bus: u64, size: u32, format: u64, handler: objc.ObjcBlock<fn(u64, u64) -> ()>)
+    @objc("installTapOnBus:bufferSize:format:error:block:")
+    fn try_tap(node: SpeechObj, bus: u64, size: u32, format: u64, error: u64, handler: objc.ObjcBlock<fn(u64, u64) -> ()>) -> bool
+    @objc("removeTapOnBus:") fn remove(node: SpeechObj, bus: u64)
+    @objc("prepare") fn prepare(engine: SpeechObj)
+    @objc("startAndReturnError:") fn start(engine: SpeechObj, error: u64) -> bool
+    @objc("stop") fn stop(engine: SpeechObj)
+    @objc_block("repeatable")
+    fn callback(f: (u64, u64) -> ()) -> objc.ObjcBlock<fn(u64, u64) -> ()>
+    @objc_block("repeatable") fn timer(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
+    fn now(clock: i32) -> u64 = "clock_gettime_nsec_np"
+    fn after(time: u64, queue: SpeechObj, block: objc.ObjcBlock<fn() -> ()>) = "dispatch_after"
+    fn deadline(time: u64, delta: i64) -> u64 = "dispatch_time"
+    fn queue(priority: i64, flags: u64) -> SpeechObj = "dispatch_get_global_queue"
+    fn enter(obj: SpeechObj) -> i32 = "objc_sync_enter"
+    fn leave(obj: SpeechObj) -> i32 = "objc_sync_exit"
+    fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn get(obj: SpeechObj, key: u64) -> u64 = "objc_getAssociatedObject"
+    fn set(obj: SpeechObj, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject"
+    fn push() -> SpeechObj = "objc_autoreleasePoolPush"
+    fn pop(pool: SpeechObj) = "objc_autoreleasePoolPop"
+}
+
+// AppleKit supplies the block runtime once for all Apple frameworks.
+pub bundle SpeechKit = { Speech }
+
+priv fn speech_string(s: std.ffi.CStr) -> SpeechObj needs { Speech } {
+    Speech.string(Speech.string_class(), s)
+}
+
+// initWithLocale: can silently substitute the system's default language.
+// Accept regional variants, never a different language or a missing code.
+priv fn speech_matches(locale: SpeechObj, korean: bool) -> bool needs { Speech } {
+    let .Some(code) = Speech.language_code(locale) else { return false }
+    let language = Speech.utf8(code) ?? ""
+    language == (if korean { "ko" } else { "en" }) && Speech.byte_count(code, 4) == 2
+}
+
+priv fn speech_configure(request: SpeechObj, korean: bool) needs { Speech } {
+    Speech.require_local(request, true)
+    Speech.partials(request, false)
+    Speech.hint(request, 1)
+    if Speech.responds(request, Speech.selector(c"setAddsPunctuation:")) {
+        Speech.punctuation(request, true)
+    }
+    let words = Speech.create(Speech.array_class())
+    defer Speech.release(words)
+    for word in [c"Cutfac", c"BGM", c"Codex", c"Claude Code", c"Remotion"] {
+        Speech.add(words, speech_string(word))
+    }
+    if korean {
+        for word in [c"컷팩", c"dB", c"자막", c"영상 편집", c"세로 비율", c"줌 인", c"줌 아웃", c"페이드 인", c"페이드 아웃"] {
+            Speech.add(words, speech_string(word))
+        }
+    } else {
+        for word in [c"fade in", c"fade out", c"keyframe"] {
+            Speech.add(words, speech_string(word))
+        }
+    }
+    Speech.terms(request, words)
+}
+
+// The one active session is retained by a private association on an immortal
+// class object. Interned selectors are stable association keys.
+priv fn speech_get(obj: SpeechObj, key: std.ffi.CStr) -> SpeechObj needs { Speech } {
+    SpeechObj { raw: Speech.get(obj, Speech.selector(key)) }
+}
+
+priv fn speech_set(obj: SpeechObj, key: std.ffi.CStr, value: SpeechObj) needs { Speech } {
+    // OBJC_ASSOCIATION_RETAIN_NONATOMIC; our own monitor protects updates.
+    Speech.set(obj, Speech.selector(key), value.raw, 1)
+}
+
+// Caller holds the registry monitor. A new session never reuses an old
+// callback's monotonic nanosecond token, even when object addresses repeat.
+priv fn speech_session(token: u64, keys: SpeechTapKeys) -> SpeechObj needs { Speech } {
+    let box = SpeechObj { raw: Speech.get(Speech.registry(), keys.active) }
+    if box.raw == 0 || Speech.value(SpeechObj { raw: Speech.get(box, keys.token) }) != token {
+        return SpeechObj {}
+    }
+    box
+}
+
+priv fn speech_publish(box: SpeechObj, token: u64) -> bool needs { Speech } {
+    let gate = Speech.create(Speech.object_class())
+    defer Speech.release(gate)
+    let lock = Speech.registry()
+    let _ = Speech.enter(lock)
+    defer Speech.leave(lock)
+    if speech_get(lock, c"cutfac.desktop.dictation.active").raw != 0 { return false }
+    speech_set(box, c"cutfac.dictation.gate", gate)
+    speech_set(box, c"cutfac.dictation.token", Speech.number(Speech.number_class(), token))
+    speech_set(lock, c"cutfac.desktop.dictation.active", box)
+    true
+}
+
+// Capture only process-lifetime selectors, never unretained session objects.
+// Resolve these outside the tap to avoid registering names on the audio path.
+@derive(Copy)
+priv struct SpeechTapKeys {
+    active: u64
+    token: u64
+    gate: u64
+    input: u64
+    request: u64
+}
+
+priv fn speech_tap_keys() -> SpeechTapKeys needs { Speech } {
+    SpeechTapKeys {
+        active: Speech.selector(c"cutfac.desktop.dictation.active"),
+        token: Speech.selector(c"cutfac.dictation.token"),
+        gate: Speech.selector(c"cutfac.dictation.gate"),
+        input: Speech.selector(c"cutfac.dictation.input"),
+        request: Speech.selector(c"cutfac.dictation.request"),
+    }
+}
+
+priv fn speech_buffer(token: u64, keys: SpeechTapKeys, buffer: SpeechObj) needs { Speech } {
+    if buffer.raw == 0 || Speech.now(6).saturating_sub(token) >= 60_000_000_000 { return }
+    let pool = Speech.push()
+    defer Speech.pop(pool)
+    // Retain the session (and its request), then leave the registry before
+    // appending. Only this session's stop needs to wait for in-flight PCM.
+    let box = speech_lookup(token, keys)
+    if box.raw == 0 { return }
+    defer Speech.release(box)
+    let gate = SpeechObj { raw: Speech.get(box, keys.gate) }
+    let _ = Speech.enter(gate)
+    defer Speech.leave(gate)
+    if Speech.get(box, keys.input) != 0 &&
+        Speech.now(6).saturating_sub(token) < 60_000_000_000 {
+        Speech.append(SpeechObj { raw: Speech.get(box, keys.request) }, buffer)
+    }
+}
+
+priv fn speech_deliver(token: u64, value: SpeechObj, error: bool) needs { Speech } {
+    let keys = speech_tap_keys()
+    let lock = Speech.registry()
+    let _ = Speech.enter(lock)
+    defer Speech.leave(lock)
+    let box = speech_session(token, keys)
+    if box.raw != 0 && speech_get(box, c"cutfac.dictation.result").raw == 0 &&
+        speech_get(box, c"cutfac.dictation.error").raw == 0 {
+        speech_set(box, if error { c"cutfac.dictation.error" } else { c"cutfac.dictation.result" }, value)
+    }
+}
+
+priv fn speech_completion(token: u64, result: SpeechObj, error: SpeechObj) needs { Speech } {
+    let pool = Speech.push()
+    defer Speech.pop(pool)
+    if result.raw != 0 && Speech.final_result(result) {
+        speech_deliver(token, Speech.formatted(Speech.best(result)), false)
+    } else if error.raw != 0 {
+        speech_deliver(token, error, true)
+    }
+}
+
+priv fn speech_lookup(token: u64, keys: SpeechTapKeys) -> SpeechObj needs { Speech } {
+    let lock = Speech.registry()
+    let _ = Speech.enter(lock)
+    defer Speech.leave(lock)
+    let box = speech_session(token, keys)
+    if box.raw == 0 { box } else { Speech.retain(box) }
+}
+
+// Serialize the watchdog with UI stop/cancel. Detach under the callback
+// monitor, but never wait for AVAudioEngine to drain while holding it.
+priv fn speech_close(token: u64, retire: bool, cancel: bool) needs { Speech } {
+    if token == 0 { return }
+    let pool = Speech.push()
+    defer Speech.pop(pool)
+    let keys = speech_tap_keys()
+    let box = speech_lookup(token, keys)
+    if box.raw == 0 { return }
+    defer Speech.release(box)
+    let _ = Speech.enter(box)
+    defer Speech.leave(box)
+    let gate = speech_get(box, c"cutfac.dictation.gate")
+    let _ = Speech.enter(gate)
+    let lock = Speech.registry()
+    let _ = Speech.enter(lock)
+    if speech_session(token, keys).raw == 0 {
+        let _ = Speech.leave(lock)
+        let _ = Speech.leave(gate)
+        return
+    }
+    let input = speech_get(box, c"cutfac.dictation.input")
+    if input.raw != 0 {
+        let _ = Speech.retain(input)
+        speech_set(box, c"cutfac.dictation.input", SpeechObj {})
+    }
+    if retire { speech_set(lock, c"cutfac.desktop.dictation.active", SpeechObj {}) }
+    let _ = Speech.leave(lock)
+    let _ = Speech.leave(gate)
+    if input.raw != 0 {
+        Speech.stop(speech_get(box, c"cutfac.dictation.engine"))
+        Speech.remove(input, 0)
+        Speech.release(input)
+        Speech.end_audio(speech_get(box, c"cutfac.dictation.request"))
+    }
+    let task = speech_get(box, c"cutfac.dictation.task")
+    if cancel && task.raw != 0 { Speech.cancel(task) }
+}
+
+priv fn speech_install(input: SpeechObj, token: u64) -> bool needs { Speech, objc.BlockRuntime } {
+    // Recheck both sides of the input node immediately before installing.
+    // Passing nil keeps the hardware format rather than forcing a stale rate.
+    let .Some(hardware) = Speech.hardware(input, 0) else { return false }
+    let .Some(format) = Speech.format(input, 0) else { return false }
+    let rate = Speech.rate(format)
+    if Speech.channels(hardware) == 0 || Speech.channels(format) == 0 ||
+        !rate.is_finite() || rate <= 0.0 || rate != Speech.rate(hardware) { return false }
+    let frames = (rate * 0.2).to_u32_sat()
+    if frames == 0 { return false }
+    let keys = speech_tap_keys()
+    let tap = Speech.callback() { buffer, _ =>
+        speech_buffer(token, keys, SpeechObj { raw: buffer })
+    }
+    defer objc.block_release(move tap)
+    if Speech.responds(input, Speech.selector(c"installTapOnBus:bufferSize:format:error:block:")) {
+        return Speech.try_tap(input, 0, frames, 0, 0, tap)
+    }
+    Speech.tap(input, 0, frames, 0, tap)
+    true
+}
+
+priv fn speech_open(korean: bool) -> u64 needs { Speech, objc.BlockRuntime } {
+    let pool = Speech.push()
+    defer Speech.pop(pool)
+    let language = speech_string(if korean { c"ko-KR" } else { c"en-US" })
+    let locale = Speech.locale(Speech.locale_class(), language)
+    let .Some(recognizer) = Speech.recognizer(Speech.alloc(Speech.recognizer_class()), locale) else { return 0 }
+    defer Speech.release(recognizer)
+    let .Some(actual) = Speech.recognized_locale(recognizer) else { return 0 }
+    if !speech_matches(actual, korean) { return 0 }
+    if !Speech.local(recognizer) || !Speech.available(recognizer) { return 0 }
+    let request = Speech.create(Speech.request_class())
+    defer Speech.release(request)
+    speech_configure(request, korean)
+    let engine = Speech.create(Speech.engine_class())
+    defer Speech.release(engine)
+    let .Some(input) = Speech.input(engine) else { return 0 }
+
+    let box = Speech.create(Speech.object_class())
+    defer Speech.release(box)
+    speech_set(box, c"cutfac.dictation.request", request)
+    speech_set(box, c"cutfac.dictation.engine", engine)
+    speech_set(box, c"cutfac.dictation.recognizer", recognizer)
+    let token = Speech.now(6)
+    if token <= 1 || !speech_publish(box, token) { return 0 }
+    let handler = Speech.callback() { result, error =>
+        speech_completion(token, SpeechObj { raw: result }, SpeechObj { raw: error })
+    }
+    defer objc.block_release(move handler)
+    let .Some(task) = Speech.recognize(recognizer, request, handler) else {
+        speech_close(token, true, true)
+        return 1
+    }
+    speech_set(box, c"cutfac.dictation.task", task)
+    if !speech_install(input, token) {
+        speech_close(token, true, true)
+        return 0
+    }
+    speech_set(box, c"cutfac.dictation.input", input)
+    Speech.prepare(engine)
+    if !Speech.start(engine, 0) {
+        speech_close(token, true, true)
+        return 1
+    }
+    // Don't depend on the UI staying responsive to turn off the mic.
+    let timeout = Speech.timer() { speech_close(token, false, false) }
+    defer objc.block_release(move timeout)
+    Speech.after(Speech.deadline(0, 60_000_000_000), Speech.queue(0, 0), timeout)
+    token
+}
+
+priv enum SpeechEvent {
+    Pending
+    Stopped
+    Failed
+    Empty
+    Denied
+    MissingAssets
+    Unavailable
+    Final(str)
+}
+
+// Snapshot a retained result or error while protected against teardown.
+// Leave the registry before accessing NSError or copying any transcript.
+priv fn speech_snapshot(token: u64) -> (SpeechObj, bool, SpeechEvent) needs { Speech } {
+    let keys = speech_tap_keys()
+    let error_key = Speech.selector(c"cutfac.dictation.error")
+    let result_key = Speech.selector(c"cutfac.dictation.result")
+    let lock = Speech.registry()
+    let _ = Speech.enter(lock)
+    defer Speech.leave(lock)
+    let box = speech_session(token, keys)
+    if box.raw == 0 { return (SpeechObj {}, false, .Failed) }
+    let error = SpeechObj { raw: Speech.get(box, error_key) }
+    if error.raw != 0 { return (Speech.retain(error), true, .Pending) }
+    let result = SpeechObj { raw: Speech.get(box, result_key) }
+    if result.raw != 0 { return (Speech.retain(result), false, .Pending) }
+    let stopped = Speech.get(box, keys.input) == 0
+    (SpeechObj {}, false, if stopped { .Stopped } else { .Pending })
+}
+
+priv fn speech_read(token: u64) -> SpeechEvent needs { Speech } {
+    let pool = Speech.push()
+    defer Speech.pop(pool)
+    let (result, error, event) = speech_snapshot(token)
+    if result.raw == 0 { return event }
+    defer Speech.release(result)
+    if error {
+        let domain = Speech.utf8(Speech.domain(result)) ?? ""
+        let code = Speech.code(result)
+        if domain == "kLSRErrorDomain" && code == 102 { return .MissingAssets }
+        if domain == "kLSRErrorDomain" && code == 201 { return .Unavailable }
+        if domain == "kAFAssistantErrorDomain" {
+            if code == 1110 { return .Empty }
+            if code == 1700 { return .Denied }
+        }
+        return .Failed
+    }
+    let size = Speech.byte_count(result, 4)
+    if size == 0 { return .Empty }
+    if size > 16384 { return .Failed }
+    let .Some(text) = Speech.utf8(result) else { return .Failed }
+    if text.len() != size { return .Failed }
+    let cleaned = text.trim()
+    if cleaned.is_empty() { return .Empty }
+    .Final(cleaned.clone())
+}
+
+pub fn cancel_dictation(mut d: Dictation) needs { SpeechKit } {
+    speech_close(d.session.token, true, true)
+    d = Dictation {}
+}
+
+pub fn stop_dictation(mut d: Dictation) needs { SpeechKit } {
+    if d.session.pending {
+        cancel_dictation(mut d)
+    } else if d.status == "recording" {
+        speech_close(d.session.token, false, false)
+        d.status = "transcribing"
+        d.session.since = d.session.last
+    }
+}
+
+pub fn start_dictation(mut d: Dictation, locale: str, now_ms: u64) needs { SpeechKit, AppleKit } {
+    if d.session.pending || d.session.token != 0 { return }
+    if locale != "en" && locale != "ko" {
+        d = Dictation { status: "unavailable", reason: "unsupported_locale" }
+        return
+    }
+    d = Dictation {
+        status: "requesting",
+        session: SpeechSession { pending: true, locale: locale.clone(), since: now_ms, last: now_ms },
+    }
+    let _ = speech_request_access(mut d, now_ms, true)
+}
+
+priv fn speech_request_access(mut d: Dictation, now_ms: u64, explicit: bool) -> bool needs { SpeechKit, AppleKit } {
+    if !d.session.pending { return false }
+    if now_ms.saturating_sub(d.session.since) >= 90_000 {
+        d = Dictation { status: "failed" }
+        return true
+    }
+    let microphone = permission_status("microphone")
+    let speech = permission_status("speech")
+    let need_microphone = microphone == "undetermined"
+    let need_speech = speech == "undetermined"
+    for (kind, status) in [("microphone", microphone), ("speech", speech)] {
+        match status {
+            "authorized" | "undetermined" => {}
+            "denied" | "restricted" => {
+                d = Dictation { status: "denied" }
+                // A subsequent explicit click may open Settings. Observing
+                // a refusal during polling must never open it automatically.
+                if explicit && status == "denied" { let _ = request_permission(kind) }
+                return true
+            }
+            _ => {
+                d = Dictation { status: "unavailable" }
+                return true
+            }
+        }
+    }
+    if need_microphone {
+        if d.session.asked_microphone { return false }
+        d.session.asked_microphone = true
+        let _ = request_permission("microphone")
+        return true
+    }
+    if need_speech {
+        if d.session.asked_speech { return false }
+        d.session.asked_speech = true
+        let _ = request_permission("speech")
+        return true
+    }
+    d.session.pending = false
+    let token = speech_open(d.session.locale == "ko")
+    if token == 0 { d.status = "unavailable" }
+    else if token == 1 { d.status = "failed" }
+    else {
+        d.session.token = token
+        d.session.since = now_ms
+        d.session.last = now_ms
+        d.status = "recording"
+    }
+    true
+}
+
+pub fn poll_dictation(mut d: Dictation, now_ms: u64) -> bool needs { SpeechKit, AppleKit } {
+    if d.status == "requesting" {
+        return speech_request_access(mut d, now_ms, false)
+    }
+    if d.session.token == 0 || (d.status != "recording" && d.status != "transcribing") { return false }
+    let event = speech_read(d.session.token)
+    speech_advance(mut d, event, now_ms)
+}
+
+priv fn speech_advance(mut d: Dictation, event: SpeechEvent, now_ms: u64) -> bool needs { SpeechKit } {
+    d.session.last = now_ms
+    let elapsed = now_ms.saturating_sub(d.session.since)
+    match event {
+        .Pending | .Stopped => {
+            if d.status == "recording" {
+                if event is .Pending && elapsed < 60_000 { return false }
+                stop_dictation(mut d)
+                return true
+            }
+            if elapsed < 90_000 { return false }
+            d.status = "failed"
+        }
+        .Failed => d.status = "failed"
+        .Denied => d.status = "denied"
+        .MissingAssets => {
+            d.status = "unavailable"
+            d.reason = "missing_assets"
+        }
+        .Unavailable => d.status = "unavailable"
+        .Empty => {
+            // A completed, silent recording is distinct from a failed task.
+            d.text = ""
+            d.status = "done"
+        }
+        .Final(text) => {
+            d.text = text.clone()
+            d.status = "done"
+        }
+    }
+    speech_close(d.session.token, true, d.status != "done")
+    d.session = SpeechSession {}
+    true
+}

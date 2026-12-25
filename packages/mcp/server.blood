@@ -1,61 +1,24 @@
 namespace cutfac.mcp
 
-priv fn extract_protocol_version(params_raw: Option<str>) -> Option<str> {
-    let .Some(raw) = params_raw else { return .None }
-    let c = std.json.Cursor.new(raw)
-    try { c.opt_str("protocolVersion")? } catch { std.json.Bad { .. } => .None }
-}
+const MAX_FRAME_BYTES: u64 = 67108864
 
-priv fn dispatch_tools_call(
-    ws: cutfac.core.Workspace,
-    id_raw: str,
-    params_raw: Option<str>,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let .Some(raw) = params_raw else {
-        return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call requires params object")
-    }
-    let c = std.json.Cursor.new(raw)
-    let kind = try { c.kind()? } catch {
-        std.json.Bad { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid tools/call params")
-    }
-    if kind != .Object {
-        return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call params must be an object")
-    }
-    let name_opt = try { c.opt_str("name")? } catch {
-        std.json.Bad { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid tool name")
-    }
-    let .Some(name) = name_opt else {
-        return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call requires string 'name'")
-    }
-    if name.is_empty() {
-        return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call 'name' must not be empty")
-    }
-
-    let args_json = "{}"
-    let args_field = try { c.opt_field("arguments")? } catch {
-        std.json.Bad { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid arguments field")
-    }
-    if args_field is .Some(ac) {
-        let raw_bytes = try { ac.raw()? } catch {
-            std.json.Bad { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Malformed tool arguments")
-        }
-        args_json = try { std.text.from_utf8_slice(raw_bytes)? } catch {
-            std.Malformed { .. } => return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Invalid UTF-8 in tool arguments")
-        }
-    }
-
-    match call_tool(ws, name, args_json) {
-        .Ok { text } => format_result_response(id_raw, format_tool_call_result(text, false))
-        .ToolError { message } => format_result_response(id_raw, format_tool_call_result(message, true))
-        .UnknownTool { name: unknown } => format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "Unknown tool: $unknown")
-        .InvalidArgs { message } => format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, message)
+priv fn server_ws_text(err: cutfac.core.WorkspaceError) -> str {
+    match err {
+        .NotFound { message } => message.clone()
+        .PathEscape { path } => "Path escapes workspace root: $path"
+        .InvalidConfig { message } => message.clone()
+        .Io { message } => message.clone()
     }
 }
 
-pub fn handle_jsonrpc_line(
+/// Handle one JSON-RPC line, mutating the connection's session (run token, feedback flag,
+/// per-item compose revision memory). Returns the response line without a trailing newline,
+/// or .None for notifications and blank lines.
+pub fn handle_jsonrpc_line_session(
     ws: cutfac.core.Workspace,
     line: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    mut session: McpSession,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
     if line.trim().is_empty() {
         return .None
     }
@@ -65,32 +28,16 @@ pub fn handle_jsonrpc_line(
         ProtocolError.ParseError { message } => return .Some(format_error_response(.None, ERR_PARSE, message))
         ProtocolError.InvalidRequest { id_raw, message } => return .Some(format_error_response(id_raw, ERR_INVALID_REQUEST, message))
     }
+    dispatch_jsonrpc_request(ws, req, mut session)
+}
 
-    let .Some(id_raw) = req.id_raw else {
-        return .None
-    }
-
-    match req.method {
-        "initialize" => {
-            let requested = extract_protocol_version(req.params_raw)
-            .Some(format_result_response(id_raw, format_initialize_result(requested)))
-        }
-        "notifications/initialized" => {
-            .Some(format_result_response(id_raw, "{}"))
-        }
-        "ping" => {
-            .Some(format_result_response(id_raw, format_ping_result()))
-        }
-        "tools/list" => {
-            .Some(format_result_response(id_raw, format_tools_list_result(list_tool_defs())))
-        }
-        "tools/call" => {
-            .Some(dispatch_tools_call(ws, id_raw, req.params_raw))
-        }
-        other => {
-            .Some(format_error_response(.Some(id_raw), ERR_METHOD_NOT_FOUND, "Method not found: $other"))
-        }
-    }
+/// Stateless compatibility entrypoint: one line with a fresh default session.
+pub fn handle_jsonrpc_line(
+    ws: cutfac.core.Workspace,
+    line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let session = McpSession.new("", true)
+    handle_jsonrpc_line_session(ws, line, mut session)
 }
 
 priv fn write_response_line(resp: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -115,34 +62,53 @@ priv fn handle_stdio_frame(
     ws: cutfac.core.Workspace,
     buf: std.bytes.Bytes,
     line_end: u64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    mut session: McpSession,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
     let line = try {
         buf.to_str_range(0, line_end)?
     } catch {
         std.Malformed { .. } => return .Some(format_error_response(.None, ERR_PARSE, "Invalid UTF-8 in JSON-RPC frame"))
     }
-    handle_jsonrpc_line(ws, line)
+    handle_jsonrpc_line_session(ws, line, mut session)
 }
 
-pub fn serve_stdio(
+priv fn serve_loop(
     ws: cutfac.core.Workspace,
-) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    mut session: McpSession,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Stdio } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.with_capacity(4096)
+    let dropping = false
     loop {
         while find_newline(buf) is .Some(nl) {
             let line_end = if nl > 0 && buf.byte(nl - 1) == 13 { nl - 1 } else { nl }
-            let resp_opt = handle_stdio_frame(ws, buf, line_end)
+            let resp_opt: Option<str> = .None
+            if dropping {
+                dropping = false
+                resp_opt = .Some(format_error_response(.None, ERR_INVALID_REQUEST, "JSON-RPC message exceeds size limit"))
+            } else if line_end > MAX_FRAME_BYTES {
+                resp_opt = .Some(format_error_response(.None, ERR_INVALID_REQUEST, "JSON-RPC message exceeds size limit"))
+            } else {
+                resp_opt = handle_stdio_frame(ws, buf, line_end, mut session)
+            }
             buf.consume(nl + 1)
             if resp_opt is .Some(resp) {
                 write_response_line(resp)?
             }
         }
+        if buf.len() > MAX_FRAME_BYTES {
+            buf.clear()
+            if !dropping {
+                dropping = true
+            }
+        }
         let n = std.sys.Stdio.read_in(mut buf)?
         if n == 0 {
-            if buf.len() > 0 {
+            if dropping {
+                write_response_line(format_error_response(.None, ERR_INVALID_REQUEST, "JSON-RPC message exceeds size limit"))?
+            } else if buf.len() > 0 {
                 let end = buf.len()
                 let line_end = if end > 0 && buf.byte(end - 1) == 13 { end - 1 } else { end }
-                let resp_opt = handle_stdio_frame(ws, buf, line_end)
+                let resp_opt = handle_stdio_frame(ws, buf, line_end, mut session)
                 buf.clear()
                 if resp_opt is .Some(resp) {
                     write_response_line(resp)?
@@ -151,4 +117,40 @@ pub fn serve_stdio(
             return
         }
     }
+}
+
+/// Serve MCP over stdio for a loaded workspace, with the optional board run token JSON and the
+/// hidden feedback option (--no-feedback). Empty run_json means no run token. Synchronizes the
+/// bundled skill copy before taking requests; an edited user copy is left alone and sync errors
+/// are reported to stderr without stopping the server.
+pub fn serve_stdio_options(
+    ws: cutfac.core.Workspace,
+    run_json: str,
+    feedback: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Stdio } fails { std.sys.IoError } {
+    let token_raw = run_json.trim().clone()
+    if !token_raw.is_empty() && !valid_run_json(token_raw) {
+        std.sys.Stdio.eprintln("cutfac mcp: invalid --run JSON; refusing to start")
+        return
+    }
+
+    try {
+        let written = sync_skills(ws, false)?
+        let i: u64 = 0
+        while i < written.len() {
+            std.sys.Stdio.eprintln(written[i])
+            i += 1
+        }
+    } catch {
+        e => std.sys.Stdio.eprintln("cutfac mcp: skill sync skipped: ${server_ws_text(e)}")
+    }
+
+    let session = McpSession.new(token_raw, feedback)
+    serve_loop(ws, mut session)?
+}
+
+pub fn serve_stdio(
+    ws: cutfac.core.Workspace,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Stdio } fails { std.sys.IoError } {
+    serve_stdio_options(ws, "", true)?
 }

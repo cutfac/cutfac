@@ -1,0 +1,393 @@
+namespace cutfac.ui
+
+/// MemFs policy coverage for the bounded gallery cache. Covers are never decoded here:
+/// Process.Test reports spawning unavailable, so every real media signature follows the
+/// failure-latch path and must not be retried until media or the visible page changes.
+test "gallery tracks visible nested items, skips archived, blocks symlinks, and latches failures" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, ui.WindowHost } {
+        let _ = cutfac.core.init_workspace("/gallery-studio", "Gallery Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/gallery-studio")?
+
+        let (id_a, _) = cutfac.core.create_item(ws, "Alpha Cut", "", "", "")?
+        ws.write_text("items/$id_a/clip.mp4", "alpha-bytes")?
+        let (id_nested, _) = cutfac.core.create_item_full(
+            ws,
+            "City Story",
+            "story",
+            "",
+            "",
+            "story/city",
+            "",
+        )?
+        assert id_nested == "story/city"
+        ws.write_text("items/story/city/clip.mp4", "nested-bytes")?
+
+        let (id_arch, _) = cutfac.core.create_item(ws, "Archived Cut", "", "", "")?
+        let arch_raw = ws.read_text("items/$id_arch/item.yaml")?
+        let _ = cutfac.core.update_item_checked(
+            ws,
+            id_arch.clone(),
+            .None,
+            .Some("archived"),
+            .None,
+            .None,
+            cutfac.core.text_revision(arch_raw),
+        )?
+        ws.write_text("items/$id_arch/clip.mp4", "archived-bytes")?
+
+        // A symlinked video must be skipped while a real still poster in the same item is used.
+        let (id_link, _) = cutfac.core.create_item(ws, "Linked Cut", "", "", "")?
+        std.sys.Fs.make_dir_all("/outside/linked-item")?
+        std.sys.write_text("/outside/secret.mp4", "outside-video")?
+        std.sys.Fs.symlink("/outside/secret.mp4", "/gallery-studio/items/$id_link/a.mp4")?
+        ws.write_text("items/$id_link/poster.png", "poster-bytes")?
+
+        let s = build_initial_state(ws)
+        assert s.gallery.entries.is_empty()
+        assert gallery_cover(s, id_a.clone()).is_none()
+
+        // Escape ids injected into state must be rejected before any decoder process starts.
+        s.items.push(cutfac.core.ItemSummary {
+            id: "../outside"
+            title: "Escape"
+            status: "drafting"
+            format: ""
+            media_count: 1u64
+            open_feedback: 0u64
+            awaiting_decision: 0u64
+        })
+        s.items.push(cutfac.core.ItemSummary {
+            id: "linked-dir"
+            title: "Linked Dir"
+            status: "drafting"
+            format: ""
+            media_count: 1u64
+            open_feedback: 0u64
+            awaiting_decision: 0u64
+        })
+        std.sys.write_text("/outside/linked-item/clip.mp4", "outside-clip")?
+        std.sys.Fs.symlink("/outside/linked-item", "/gallery-studio/items/linked-dir")?
+
+        let sh = ui.Window.open(
+            216.0,
+            384.0,
+            "Cutfac gallery mem fixture",
+            .Dark,
+            .Headless { scale: ui.BackingScale.Scale1x },
+        )
+        defer sh.close()
+        assert sh.is_open()
+
+        s.platform.open = true
+        let _ = pump_gallery(ws, mut s, mut sh)
+        assert s.gallery.attempts == 0u64
+        s.platform.open = false
+        let pumped = pump_gallery(ws, mut s, mut sh)
+        assert pumped
+        assert s.gallery.entries.len() == 5u64
+        assert gallery_cover(s, id_a).is_none()
+        assert gallery_cover(s, id_arch.clone()).is_none()
+        // Archived item is not tracked at all.
+        let has_arch = false
+        let has_escape = false
+        let has_link_dir = false
+        let i = 0u64
+        while i < s.gallery.entries.len() {
+            let e = s.gallery.entries[i].clone()
+            if e.item_id == id_arch {
+                has_arch = true
+            }
+            if e.item_id == "../outside" {
+                has_escape = true
+                assert e.media.is_empty()
+                assert !e.error.is_empty()
+            }
+            if e.item_id == "linked-dir" {
+                has_link_dir = true
+                assert e.media.is_empty()
+                assert !e.error.is_empty()
+            }
+            if e.item_id == id_link {
+                assert e.media == "poster.png"
+                assert !e.signature.starts_with("!")
+            }
+            i += 1u64
+        }
+        assert !has_arch
+        assert has_escape
+        assert has_link_dir
+
+        // One decode attempt per turn for real media entries; blocked items never attempt.
+        let extra = 0u64
+        while extra < 8u64 {
+            let _ = pump_gallery(ws, mut s, mut sh)
+            extra += 1u64
+        }
+        assert s.gallery.attempts == 3u64
+        assert s.gallery.failures == 3u64
+        assert gallery_cover(s, id_a.clone()).is_none()
+        assert gallery_cover(s, id_nested.clone()).is_none()
+
+        // Crossing periodic rescans with unchanged signatures must not retry failures.
+        let steady = 0u64
+        while steady < 12u64 {
+            let _ = pump_gallery(ws, mut s, mut sh)
+            steady += 1u64
+        }
+        assert s.gallery.attempts == 3u64
+        assert s.gallery.failures == 3u64
+
+        // Replacing media bytes changes the signature: exactly one new attempt, then latch again.
+        ws.write_text("items/$id_a/clip.mp4", "alpha-bytes-replaced")?
+        let refresh = 0u64
+        while refresh < 12u64 {
+            let _ = pump_gallery(ws, mut s, mut sh)
+            refresh += 1u64
+        }
+        assert s.gallery.attempts == 4u64
+        assert s.gallery.failures == 4u64
+        let again = 0u64
+        while again < 12u64 {
+            let _ = pump_gallery(ws, mut s, mut sh)
+            again += 1u64
+        }
+        assert s.gallery.attempts == 4u64
+
+        // Closing releases the cache and resets counters so the next board visit rescans cleanly.
+        close_gallery(mut s, mut sh)
+        assert s.gallery.entries.is_empty()
+        assert !s.gallery.loaded
+        assert s.gallery.attempts == 0u64
+        assert gallery_cover(s, id_a.clone()).is_none()
+        let reopened = pump_gallery(ws, mut s, mut sh)
+        assert reopened
+        assert s.gallery.entries.len() == 5u64
+        close_gallery(mut s, mut sh)
+    }
+}
+
+/// Gallery pagination covers every page: the cache tracks the visible page, not a fixed prefix.
+test "gallery follows gallery pages beyond the first page" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, ui.WindowHost } {
+        let _ = cutfac.core.init_workspace("/gallery-bound", "Gallery Bound", "claude")?
+        let ws = cutfac.core.open_workspace("/gallery-bound")?
+        let n = 0u64
+        while n < 30u64 {
+            let (id, _) = cutfac.core.create_item(ws, "Item $n", "", "", "")?
+            ws.write_text("items/$id/clip.mp4", "media-$n")?
+            n += 1u64
+        }
+        let s = build_initial_state(ws)
+        assert s.items.len() == 30u64
+        let sh = ui.Window.open(
+            216.0,
+            384.0,
+            "Cutfac gallery bound fixture",
+            .Dark,
+            .Headless { scale: ui.BackingScale.Scale1x },
+        )
+        defer sh.close()
+        let _ = pump_gallery(ws, mut s, mut sh)
+        assert s.gallery.entries.len() == BOARD_GALLERY_PAGE_SIZE
+        assert s.gallery.attempts == 1u64
+        let p = 0u64
+        while p < 30u64 {
+            let _ = pump_gallery(ws, mut s, mut sh)
+            p += 1u64
+        }
+        assert s.gallery.entries.len() == BOARD_GALLERY_PAGE_SIZE
+        assert s.gallery.attempts == BOARD_GALLERY_PAGE_SIZE
+
+        // Advance to page 2: the remaining six items become visible and receive cover slots.
+        s.board.gallery_page = 1u64
+        let _ = pump_gallery(ws, mut s, mut sh)
+        assert s.gallery.entries.len() == 6u64
+        assert s.gallery.entries[0].item_id == s.items[24].id
+        assert s.gallery.attempts == BOARD_GALLERY_PAGE_SIZE + 1u64
+        let q = 0u64
+        while q < 10u64 {
+            let _ = pump_gallery(ws, mut s, mut sh)
+            q += 1u64
+        }
+        assert s.gallery.entries.len() == 6u64
+        assert s.gallery.attempts == 30u64
+        let steady = 0u64
+        while steady < 12u64 {
+            let _ = pump_gallery(ws, mut s, mut sh)
+            steady += 1u64
+        }
+        assert s.gallery.attempts == 30u64
+        close_gallery(mut s, mut sh)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Isolated native fixture: generates its own tiny MP4 in a self-cleaning target temp folder,
+// decodes through the real bounded ffmpeg stdout path, uploads to a headless GPU window,
+// and checks rendered 9:16 pixels. No user, repository, or network media is touched.
+
+priv fn gallery_test_make_red_mp4(abs_path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=320x180:r=12:d=0.35,drawbox=x=100:y=0:w=120:h=180:color=red:t=fill",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "ultrafast",
+        "-movflags",
+        "+faststart",
+        abs_path.clone(),
+    ]
+    let i = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i += 1u64
+    }
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let ok: bool = try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+priv fn gallery_test_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let img = ui.ImageId.none()
+    let i = 0u64
+    while i < s.gallery.entries.len() {
+        if s.gallery.entries[i].state == GALLERY_READY {
+            img = gallery_cover(s, s.gallery.entries[i].item_id.clone())
+            break
+        }
+        i += 1u64
+    }
+    v.col("gallery-test-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.image(
+            "gallery-test-cover",
+            ui.Size { w: 216.0, h: 384.0 },
+            img,
+        )
+    })
+}
+
+priv fn gallery_test_pixel_red(
+    mut sh: ui.Window,
+    s: StudioState,
+    width: u64,
+    height: u64,
+    x: u64,
+    y: u64,
+) needs { ui.WindowHost } {
+    let w = ui.Scene.open<StudioMsg>(64u64, 216.0, 384.0)
+    w.invalidate()
+    let kind = w.step_host_with(s, mut sh, gallery_test_draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    let _ = sh.present_offscreen(mut w, kind, true)
+    let total = width * height * 4u64
+    let px: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let n = {
+        let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, total)
+        sh.read_pixels(mut dst)
+    }
+    assert n == total
+    let base = (y * width + x) * 4u64
+    let b = px[base]
+    let g = px[base + 1u64]
+    let r = px[base + 2u64]
+    let a = px[base + 3u64]
+    assert a > 200u8
+    assert r >= 150u8 && g <= 110u8 && b <= 110u8
+}
+
+test "gallery decodes a real isolated video cover into a 9:16 GPU thumbnail" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let target_dir = std.path.join(std.sys.Env.var("PWD") ?? ".", "target")
+        std.sys.Fs.make_dir_all(target_dir.clone())?
+        let t = std.test.TempDir.new_in(target_dir, "cutfac-gallery-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = cutfac.core.init_workspace(root.clone(), "Gallery Native", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let (id, _) = cutfac.core.create_item(ws, "Red Poster", "", "", "")?
+        let mp4_rel = "items/$id/!빨간 화면.mp4"
+        let mp4_abs = ws.checked_path(mp4_rel.clone())?
+        assert gallery_test_make_red_mp4(mp4_abs)
+
+        let (id_arch, _) = cutfac.core.create_item(ws, "Archived Clip", "", "", "")?
+        let arch_raw = ws.read_text("items/$id_arch/item.yaml")?
+        let _ = cutfac.core.update_item_checked(
+            ws,
+            id_arch.clone(),
+            .None,
+            .Some("archived"),
+            .None,
+            .None,
+            cutfac.core.text_revision(arch_raw),
+        )?
+        ws.write_text("items/$id_arch/ignored.mp4", "not-a-video")?
+
+        let s = build_initial_state(ws)
+        let sh = ui.Window.open(
+            216.0,
+            384.0,
+            "Cutfac gallery native fixture",
+            .Dark,
+            .Headless { scale: ui.BackingScale.Scale1x },
+        )
+        defer sh.close()
+        assert sh.is_open()
+
+        assert gallery_cover(s, id.clone()).is_none()
+        assert pump_gallery(ws, mut s, mut sh)
+        assert s.gallery.entries.len() == 1u64
+        let entry = s.gallery.entries[0].clone()
+        assert entry.item_id == id
+        assert entry.media == "!빨간 화면.mp4"
+        assert entry.error == ""
+        assert entry.state == GALLERY_READY
+        assert entry.width == GALLERY_COVER_WIDTH
+        assert entry.height == GALLERY_COVER_HEIGHT
+        assert s.gallery.attempts == 1u64
+        assert s.gallery.failures == 0u64
+        assert s.gallery.last_error.is_empty()
+        let cover = gallery_cover(s, id.clone())
+        assert !cover.is_none()
+        // Archived item never gets a cover slot.
+        assert gallery_cover(s, id_arch.clone()).is_none()
+        // Cache hit on the next tick does not spawn another decoder.
+        let idle = pump_gallery(ws, mut s, mut sh)
+        assert !idle
+        assert s.gallery.attempts == 1u64
+
+        // Only a center crop removes both blue side panels; stretching the frame leaves blue edges.
+        gallery_test_pixel_red(mut sh, s, GALLERY_COVER_WIDTH, GALLERY_COVER_HEIGHT, 108u64, 192u64)
+        gallery_test_pixel_red(mut sh, s, GALLERY_COVER_WIDTH, GALLERY_COVER_HEIGHT, 6u64, 6u64)
+
+        close_gallery(mut s, mut sh)
+        assert s.gallery.entries.is_empty()
+        assert !s.gallery.loaded
+        assert gallery_cover(s, id.clone()).is_none()
+
+        // A later board visit decodes again from the real file (cache lifecycle is reversible).
+        assert pump_gallery(ws, mut s, mut sh)
+        assert s.gallery.entries[0].error == ""
+        assert !gallery_cover(s, id.clone()).is_none()
+        assert s.gallery.attempts == 1u64
+        close_gallery(mut s, mut sh)
+    }
+}

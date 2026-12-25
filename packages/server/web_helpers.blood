@@ -1,0 +1,251 @@
+namespace cutfac.server
+
+priv const WEB_HELPERS_CSP: str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; font-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+
+/// Pick the English or Korean text for the requested UI language.
+pub fn web_t(ko: bool, en: str, kr: str) -> str {
+    if ko { kr.clone() } else { en.clone() }
+}
+
+/// First decoded form/query value for `key`, or "" when absent.
+pub fn web_get(p: Vec<(str, str)>, key: str) -> str {
+    let i: u64 = 0
+    while i < p.len() {
+        if p[i].0 == key {
+            return p[i].1.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Whether the decoded form/query contains `key`.
+pub fn web_has(p: Vec<(str, str)>, key: str) -> bool {
+    let i: u64 = 0
+    while i < p.len() {
+        if p[i].0 == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Escape text for HTML text and quoted attribute contexts.
+pub fn web_h(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38 {
+            out.push_str("&amp;")
+        } else if b == 60 {
+            out.push_str("&lt;")
+        } else if b == 62 {
+            out.push_str("&gt;")
+        } else if b == 34 {
+            out.push_str("&quot;")
+        } else if b == 39 {
+            out.push_str("&#39;")
+        } else if b == 0 {
+            out.push_str("&#65533;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn web_helpers_hex_upper(nibble: u8) -> u8 {
+    if nibble < 10 { 48 + nibble } else { 65 + (nibble - 10) }
+}
+
+/// Percent-encode a single URL component (RFC 3986 unreserved bytes stay literal).
+pub fn web_u(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) ||
+            (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) ||
+            b == 45 || b == 46 || b == 95 || b == 126 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(web_helpers_hex_upper((b >> 4) & 15))
+            out.push_byte(web_helpers_hex_upper(b & 15))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Workspace-relative path to a safe "/files/..." URL, or "" for unsafe input.
+pub fn web_file(rel: str) -> str {
+    if rel.is_empty() || rel != rel.trim() || !file_allowed(rel) {
+        return ""
+    }
+    let parts = rel.split("/")
+    let out = std.bytes.Bytes.with_capacity(rel.len() + 16)
+    out.push_str("/files")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg.starts_with(".") {
+            return ""
+        }
+        let j: u64 = 0
+        while j < seg.len() {
+            let b = seg.byte(j)
+            if b == 0 || b == 47 || b == 92 || b < 32 || b == 127 {
+                return ""
+            }
+            j += 1
+        }
+        out.push_byte(47)
+        out.push_str(web_u(seg))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn web_helpers_safe_page_path(path: str) -> str {
+    if path.is_empty() || path.byte(0) != 47 {
+        return "/"
+    }
+    if path.len() >= 2 && path.byte(1) == 47 {
+        return "/"
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 33 || b >= 127 || b == 92 || b == 63 || b == 35 {
+            return "/"
+        }
+        i += 1
+    }
+    path.clone()
+}
+
+/// Local page URL with `?lang=en|ko` and optional encoded `id`.
+pub fn web_url(path: str, id: str, ko: bool) -> str {
+    let page = web_helpers_safe_page_path(path)
+    let out = std.bytes.Bytes.with_capacity(page.len() + id.len() * 3 + 24)
+    out.push_str(page)
+    out.push_str("?lang=")
+    out.push_str(web_t(ko, "en", "ko"))
+    if !id.is_empty() {
+        out.push_str("&id=")
+        out.push_str(web_u(id))
+    }
+    out.to_str() ?? "/?lang=en"
+}
+
+pub fn web_sample_link(ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("<a class=\"button\" href=\"")
+    out.push_str(web_h(web_url("/api/samples/pick", "", ko)))
+    out.push_str("\">")
+    out.push_str(web_t(ko, "Try a sample", "샘플로 시작하기"))
+    out.push_str("</a>")
+    out.to_str() ?? ""
+}
+
+/// Hidden form input with name and value escaped for attributes.
+pub fn web_hidden(name: str, value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + value.len() + 48)
+    out.push_str("<input type=\"hidden\" name=\"")
+    out.push_str(web_h(name))
+    out.push_str("\" value=\"")
+    out.push_str(web_h(value))
+    out.push_str("\">")
+    out.to_str() ?? ""
+}
+
+/// Opening form tag plus the three hidden routing fields; callers close the form.
+pub fn web_form(action: str, id: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(action.len() + id.len() + 192)
+    out.push_str("<form method=\"post\" action=\"/action\">")
+    out.push_str(web_hidden("action", action))
+    out.push_str(web_hidden("id", id))
+    out.push_str(web_hidden("lang", web_t(ko, "en", "ko")))
+    out.to_str() ?? ""
+}
+
+priv fn web_helpers_security_headers() -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    headers.push(("Content-Security-Policy", WEB_HELPERS_CSP))
+    headers.push(("X-Content-Type-Options", "nosniff"))
+    headers.push(("Cache-Control", "no-store"))
+    headers.push(("Referrer-Policy", "same-origin"))
+    headers.push(("X-Frame-Options", "DENY"))
+    headers
+}
+
+/// Complete escaped error page with a local back link.
+pub fn web_error(ko: bool, status: u16, en: str, kr: str) -> HttpReply {
+    let lang = web_t(ko, "en", "ko")
+    let title = web_t(ko, "Cutfac error", "Cutfac 오류")
+    let message = web_t(ko, en, kr)
+    let back_label = web_t(ko, "Back to board", "보드로 돌아가기")
+    let back_url = web_url("/", "", ko)
+    let out = std.bytes.Bytes.with_capacity(1024 + message.len())
+    out.push_str("<!doctype html>\n<html lang=\"")
+    out.push_str(web_h(lang))
+    out.push_str("\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
+    out.push_str(web_h(title))
+    out.push_str("</title><style>")
+    out.push_str(":root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#111214;color:#f2efe8;font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif}main{max-width:700px;margin:0 auto;padding:48px 20px}.stack{display:grid;gap:16px}.pill{display:inline-block;width:fit-content;margin:0;padding:4px 10px;border:1px solid #3a352b;border-radius:999px;color:#d8b56a;font-size:13px;font-weight:700}.panel{padding:18px;border:1px solid #2b2d31;border-radius:12px;background:#191b1f;overflow-wrap:anywhere}.primary{display:inline-block;padding:10px 16px;border-radius:9px;background:#d8b56a;color:#17140d;font-weight:700;text-decoration:none}.primary:focus-visible{outline:2px solid #f2efe8;outline-offset:3px}h1{margin:0;font-size:26px;line-height:1.2}")
+    out.push_str("</style></head><body><main class=\"stack\"><p class=\"pill\">")
+    out.push_str("$status")
+    out.push_str("</p><h1>")
+    out.push_str(web_h(title))
+    out.push_str("</h1><p class=\"panel\">")
+    out.push_str(web_h(message))
+    out.push_str("</p><p><a class=\"primary\" href=\"")
+    out.push_str(web_h(back_url))
+    out.push_str("\">")
+    out.push_str(web_h(back_label))
+    out.push_str("</a></p></main></body></html>")
+    HttpReply {
+        status,
+        content_type: "text/html; charset=utf-8",
+        body: out.to_str() ?? "<!doctype html><html><body><p>Error</p></body></html>",
+        extra_headers: web_helpers_security_headers(),
+    }
+}
+
+priv fn web_helpers_local_url(url: str) -> bool {
+    if url.is_empty() || url.byte(0) != 47 {
+        return false
+    }
+    if url.len() >= 2 && url.byte(1) == 47 {
+        return false
+    }
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b < 33 || b >= 127 || b == 92 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// 303 redirect to a local path only; unsafe targets fail closed.
+pub fn web_redirect(url: str) -> HttpReply {
+    if !web_helpers_local_url(url) {
+        return web_error(false, 400, "Invalid redirect target.", "잘못된 이동 주소입니다.")
+    }
+    let headers = web_helpers_security_headers()
+    headers.push(("Location", url.clone()))
+    HttpReply {
+        status: 303,
+        content_type: "text/html; charset=utf-8",
+        body: "",
+        extra_headers: headers,
+    }
+}

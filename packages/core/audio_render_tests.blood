@@ -1,0 +1,477 @@
+namespace cutfac.core
+
+// Owner-boundary audio render coverage against the real FFmpeg graph.
+// Fixtures are generated in unique, self-cleaning TempDir roots.
+// Every test owns its workspace and never reads user or repository media.
+
+priv fn art_tool(program: str, args: Vec<str>) -> () needs { std.sys.Process } fails { MediaError } {
+    let _ = run_tool(program, args)?
+    ()
+}
+
+/// Run the public audio renderer and execute its real FFmpeg graph into raw stereo 48 kHz PCM.
+priv fn art_render_raw(
+    ws: Workspace,
+    item_id: str,
+    film_json: str,
+    from: u64,
+    until: u64,
+    out_path: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError, std.json.Bad } {
+    let film = std.json.Value.parse(film_json)?
+    let graph = RenderGraph { item_id: item_id.clone() }
+    let label = render_audio(ws, "items/$item_id", film, from, until, mut graph)?
+    if label.is_empty() {
+        return ""
+    }
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y"]
+    let i: u64 = 0
+    while i < graph.args.len() {
+        args.push(graph.args[i].clone())
+        i += 1
+    }
+    let graph_text = std.text.join(graph.filters, ";")
+    args.push("-filter_complex")
+    args.push(graph_text)
+    args.push("-map")
+    args.push("[${label}]")
+    args.push("-c:a")
+    args.push("pcm_s16le")
+    args.push("-ac")
+    args.push("2")
+    args.push("-ar")
+    args.push("48000")
+    args.push("-f")
+    args.push("s16le")
+    args.push(out_path.clone())
+    art_tool("ffmpeg", args)?
+    label
+}
+
+priv fn art_gen_tone(path: str, freq: u64, seconds: f64) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=$freq:sample_rate=48000:duration=$seconds",
+        "-ac",
+        "2",
+        path.clone(),
+    ]
+    art_tool("ffmpeg", args)?
+}
+
+priv fn art_gen_audio_video(path: str, freq: u64) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=160x90:r=24:d=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=$freq:sample_rate=48000:duration=1",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-shortest",
+        path.clone(),
+    ]
+    art_tool("ffmpeg", args)?
+}
+
+priv fn art_gen_delayed(path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=green:s=160x90:r=30:d=2",
+        "-itsoffset",
+        "0.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=440:r=48000:d=1",
+        "-af",
+        "aselect='not(between(n,24,26))'",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "aac",
+        "-bf",
+        "0",
+        path.clone(),
+    ]
+    art_tool("ffmpeg", args)?
+}
+
+/// Decode a rendered MP4's audio to raw stereo 48 kHz s16le PCM.
+priv fn art_extract_pcm(input_path: str, raw_path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input_path.clone(),
+        "-vn",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-f",
+        "s16le",
+        raw_path.clone(),
+    ]
+    art_tool("ffmpeg", args)?
+}
+
+/// Left-channel sample at frame `index` from packed stereo s16le PCM.
+priv fn art_frame(pcm: Vec<u8>, index: u64) -> i64 {
+    let offset = index * 4
+    let lo: i64 = pcm[offset].to_i64()
+    let hi: i64 = pcm[offset + 1].to_i64()
+    let raw = lo + hi * 256
+    if raw >= 32768 {
+        raw - 65536
+    } else {
+        raw
+    }
+}
+
+priv fn art_peak(pcm: Vec<u8>, start: u64, until: u64) -> i64 {
+    let frames = pcm.len() / 4
+    let end = if until < frames { until } else { frames }
+    let peak: i64 = 0
+    let i = start
+    while i < end {
+        let value = art_frame(pcm, i)
+        let magnitude = if value < 0 { -value } else { value }
+        if magnitude > peak {
+            peak = magnitude
+        }
+        i += 1
+    }
+    peak
+}
+
+priv fn art_has_loud(pcm: Vec<u8>, start: u64, until: u64, threshold: i64) -> bool {
+    art_peak(pcm, start, until) > threshold
+}
+
+priv fn art_all_zero(pcm: Vec<u8>, start: u64, until: u64) -> bool {
+    let frames = pcm.len() / 4
+    let end = if until < frames { until } else { frames }
+    let i = start * 4
+    let stop = end * 4
+    while i < stop {
+        if pcm[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// First left-channel frame at or above `threshold`, or `until` when none is found.
+priv fn art_first_loud(pcm: Vec<u8>, until: u64, threshold: i64) -> u64 {
+    let frames = pcm.len() / 4
+    let end = if until < frames { until } else { frames }
+    let i: u64 = 0
+    while i < end {
+        let value = art_frame(pcm, i)
+        let magnitude = if value < 0 { -value } else { value }
+        if magnitude > threshold {
+            return i
+        }
+        i += 1
+    }
+    until
+}
+
+priv fn art_estimate_hz(pcm: Vec<u8>, start: u64, until: u64) -> f64 {
+    let frames = pcm.len() / 4
+    let end = if until < frames { until } else { frames }
+    if end <= start || end - start < 8 {
+        return 0.0
+    }
+    let n = end - start
+    let crossings: u64 = 0
+    let prev = art_frame(pcm, start)
+    let i = start + 1
+    while i < end {
+        let cur = art_frame(pcm, i)
+        if (prev <= 0 && cur > 0) || (prev >= 0 && cur < 0) {
+            crossings += 1
+        }
+        prev = cur
+        i += 1
+    }
+    crossings.to_f64() * 48000.0 / (2.0 * n.to_f64())
+}
+
+/// Single-frequency DFT magnitude over a left-channel window.
+priv fn art_magnitude(pcm: Vec<u8>, start: u64, until: u64, freq: f64) -> f64 {
+    let frames = pcm.len() / 4
+    let end = if until < frames { until } else { frames }
+    if end <= start {
+        return 0.0
+    }
+    let n = end - start
+    let w: f64 = 6.283185307179586 * freq / 48000.0
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let i = start
+    while i < end {
+        let sample = art_frame(pcm, i).to_f64()
+        let t = (i - start).to_f64()
+        re = re + sample * (w * t).cos()
+        im = im + sample * (w * t).sin()
+        i += 1
+    }
+    let power: f64 = re * re + im * im
+    power.sqrt() / (n.to_f64() / 2.0)
+}
+
+test "audio fractional rational fps uses exact 48 kHz sample boundaries" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-audio-ratio-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Audio Ratio", "claude")?
+        let ws = open_workspace(root)?
+        let id = "audio"
+        ws.mkdir("items/$id/references")?
+
+        let wav = ws.checked_path("items/$id/references/tone.wav")?
+        art_gen_tone(wav, 440, 3.0)?
+
+        let film = r##"{"version":1,"output":"ratio.mp4","width":160,"height":90,"fps":{"num":30000,"den":1001},"scenes":[{"id":"a","frames":30,"background":"#000000","layers":[],"audio":{"src":"references/tone.wav"}}]}"##
+        let analysis = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+        let full_raw = std.path.join(analysis, "full.raw")
+        let label = art_render_raw(ws, id, film, 0, 30, full_raw)?
+        assert !label.is_empty()
+        let full_pcm = std.sys.Fs.read(full_raw)?
+        // round(30 * 1001 * 48000 / 30000) = 48048.
+        assert full_pcm.len() / 4 == 48048
+        assert art_peak(full_pcm, 0, 48048) > 500
+        let hz = art_estimate_hz(full_pcm, 9600, 38400)
+        assert hz >= 425.0 && hz <= 455.0
+
+        let range_raw = std.path.join(analysis, "range.raw")
+        let range_label = art_render_raw(ws, id, film, 7, 19, range_raw)?
+        assert !range_label.is_empty()
+        let range_pcm = std.sys.Fs.read(range_raw)?
+        // round(19 * 1001 * 48000 / 30000) - round(7 * 1001 * 48000 / 30000) = 30430 - 11211.
+        assert range_pcm.len() / 4 == 19219
+        assert art_peak(range_pcm, 0, 19219) > 500
+    }
+}
+
+test "audio delayed AAC keeps onset, leading silence, and source gap at 48 kHz" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-audio-delay-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Audio Delay", "claude")?
+        let ws = open_workspace(root)?
+        let id = "audio"
+        ws.mkdir("items/$id/references")?
+
+        let delayed = ws.checked_path("items/$id/references/delayed.mp4")?
+        art_gen_delayed(delayed)?
+
+        let film = r##"{"version":1,"output":"delay.mp4","width":160,"height":90,"fps":{"num":30,"den":1},"scenes":[{"id":"clip","frames":60,"background":"#000000","layers":[],"video":{"src":"references/delayed.mp4"}}]}"##
+        let analysis = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+        let raw = std.path.join(analysis, "delay.raw")
+        let label = art_render_raw(ws, id, film, 6, 36, raw)?
+        assert !label.is_empty()
+        let pcm = std.sys.Fs.read(raw)?
+        assert pcm.len() / 4 == 48000
+
+        let first = art_first_loud(pcm, 48000, 1000)
+        assert first >= 14300 && first <= 14500
+        assert !art_has_loud(pcm, 0, 12000, 500)
+        assert !art_has_loud(pcm, 830 * 48, 855 * 48, 1000)
+        assert art_has_loud(pcm, 917 * 48, 930 * 48, 1000)
+    }
+}
+
+test "audio clipAudio replaces video sound" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-audio-clip-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Audio Clip", "claude")?
+        let ws = open_workspace(root)?
+        let id = "audio"
+        ws.mkdir("items/$id/references")?
+
+        let video = ws.checked_path("items/$id/references/video440.mp4")?
+        let clip = ws.checked_path("items/$id/references/clip660.mp4")?
+        art_gen_audio_video(video, 440)?
+        art_gen_audio_video(clip, 660)?
+
+        let film = r##"{"version":1,"output":"clip.mp4","width":160,"height":90,"fps":{"num":24,"den":1},"scenes":[{"id":"a","frames":24,"background":"#000000","layers":[],"video":{"src":"references/video440.mp4"},"clipAudio":{"src":"references/clip660.mp4"}}]}"##
+        let analysis = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+        let raw = std.path.join(analysis, "clip.raw")
+        let label = art_render_raw(ws, id, film, 0, 24, raw)?
+        assert !label.is_empty()
+        let pcm = std.sys.Fs.read(raw)?
+        assert pcm.len() / 4 == 48000
+        assert art_peak(pcm, 0, 48000) > 500
+        let hz = art_estimate_hz(pcm, 9600, 38400)
+        assert hz >= 640.0 && hz <= 680.0
+    }
+}
+
+test "audio music and voice mix additively with independent gain and sample counts" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-audio-mix-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Audio Mix", "claude")?
+        let ws = open_workspace(root)?
+        let id = "audio"
+        ws.mkdir("items/$id/references")?
+
+        let music = ws.checked_path("items/$id/references/music880.wav")?
+        let voice = ws.checked_path("items/$id/references/voice660.wav")?
+        art_gen_tone(music, 880, 2.0)?
+        art_gen_tone(voice, 660, 2.0)?
+
+        let film = r##"{"version":1,"output":"mix.mp4","width":160,"height":90,"fps":{"num":24,"den":1},"music":{"src":"references/music880.wav","volume":0.25},"scenes":[{"id":"a","frames":24,"background":"#000000","layers":[],"audio":{"src":"references/voice660.wav","volume":0.75}}]}"##
+        let analysis = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+        let raw = std.path.join(analysis, "mix.raw")
+        let label = art_render_raw(ws, id, film, 0, 24, raw)?
+        assert !label.is_empty()
+        let pcm = std.sys.Fs.read(raw)?
+        assert pcm.len() / 4 == 48000
+
+        // 0.6 s window has whole cycles of both 660 Hz (396) and 880 Hz (528).
+        let voice_mag = art_magnitude(pcm, 9600, 38400, 660.0)
+        let music_mag = art_magnitude(pcm, 9600, 38400, 880.0)
+        assert voice_mag > 1000.0
+        assert music_mag > 300.0
+        let ratio = voice_mag / music_mag
+        assert ratio >= 2.7 && ratio <= 3.3
+    }
+}
+
+test "audio silent films and muted clips render bounded stereo silence" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-audio-silent-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Audio Silent", "claude")?
+        let ws = open_workspace(root)?
+        let id = "audio"
+        ws.mkdir("items/$id/references")?
+        let analysis = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+
+        // A silent film still publishes bounded stereo silence as an AAC audio track.
+        let comp = Composition {
+            fps: 24,
+            width: 160,
+            height: 90,
+            scenes: [Scene { id: "a", frames: 24 }],
+        }
+        let silent_mp4 = render_composition_range_mp4(ws, id, comp, "silent.mp4", 0, 24)?
+        let probe = probe_media(silent_mp4)?
+        assert probe.has_audio
+        assert probe.duration_seconds >= 0.9 && probe.duration_seconds <= 1.1
+        let silent_raw = std.path.join(analysis, "silent.raw")
+        art_extract_pcm(silent_mp4, silent_raw)?
+        let silent_pcm = std.sys.Fs.read(silent_raw)?
+        let silent_frames = silent_pcm.len() / 4
+        assert silent_frames >= 47500 && silent_frames <= 48500
+        assert art_all_zero(silent_pcm, 0, silent_frames)
+
+        // A muted clipAudio override also renders bounded silence, not an empty label.
+        let video = ws.checked_path("items/$id/references/video440.mp4")?
+        let clip = ws.checked_path("items/$id/references/clip660.mp4")?
+        art_gen_audio_video(video, 440)?
+        art_gen_audio_video(clip, 660)?
+        let muted = r##"{"version":1,"output":"muted.mp4","width":160,"height":90,"fps":{"num":24,"den":1},"scenes":[{"id":"a","frames":24,"background":"#000000","layers":[],"video":{"src":"references/video440.mp4"},"clipAudio":{"src":"references/clip660.mp4","volume":0}}]}"##
+        let muted_raw = std.path.join(analysis, "muted.raw")
+        let muted_label = art_render_raw(ws, id, muted, 0, 24, muted_raw)?
+        assert !muted_label.is_empty()
+        let muted_pcm = std.sys.Fs.read(muted_raw)?
+        assert muted_pcm.len() / 4 == 48000
+        assert art_all_zero(muted_pcm, 0, 48000)
+    }
+}
+
+test "audio full MP4 delayed AAC preview keeps onset and source gap under copyts" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-audio-preview-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Audio Preview", "claude")?
+        let ws = open_workspace(root)?
+        let id = "audio"
+        ws.mkdir("items/$id/references")?
+        let delayed = ws.checked_path("items/$id/references/delayed.mp4")?
+        art_gen_delayed(delayed)?
+        let analysis = std.path.join(std.test.TempDir.path(t), "analysis")
+        std.sys.Fs.make_dir_all(analysis)?
+
+        let comp = Composition {
+            fps: 30,
+            width: 160,
+            height: 90,
+            scenes: [Scene { id: "clip", frames: 60, source: "references/delayed.mp4" }],
+        }
+        let preview = render_composition_range_mp4(ws, id, comp, "preview.mp4", 6, 36)?
+        let probe = probe_media(preview)?
+        assert probe.has_audio
+        assert probe.duration_seconds >= 0.9 && probe.duration_seconds <= 1.1
+        let raw = std.path.join(analysis, "preview.raw")
+        art_extract_pcm(preview, raw)?
+        let pcm = std.sys.Fs.read(raw)?
+        let frames = pcm.len() / 4
+        assert frames >= 46000
+
+        let first = art_first_loud(pcm, frames, 1000)
+        assert first >= 14300 && first <= 14500
+        assert !art_has_loud(pcm, 0, 12000, 500)
+        assert !art_has_loud(pcm, 830 * 48, 855 * 48, 1000)
+        assert art_has_loud(pcm, 917 * 48, 930 * 48, 1000)
+    }
+}

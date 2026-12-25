@@ -1,0 +1,1314 @@
+namespace cutfac.core
+
+// ACP form elicitation (`elicitation/create`): strict schema validation, sensitive-field
+// refusal, question summaries and answer encoding. Raw schemas stay in memory only.
+
+@derive(Eq, Show, std.Json)
+pub struct AcpFormChoice {
+    pub label: str = ""
+    pub value: str = ""
+    pub description: str = ""
+}
+
+@derive(Copy)
+pub struct AcpNumOpt {
+    pub ok: bool = true
+    pub has: bool = false
+    pub value: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AcpFormField {
+    pub id: str = ""
+    pub type_str: str = "string"
+    pub question: str = ""
+    pub required: bool = false
+    pub custom_required: bool = false
+    pub numeric: str = ""
+    pub has_min: bool = false
+    pub min: f64 = 0.0
+    pub has_max: bool = false
+    pub max: f64 = 0.0
+    pub has_min_len: bool = false
+    pub min_len: u64 = 0
+    pub has_max_len: bool = false
+    pub max_len: u64 = 0
+    pub has_min_items: bool = false
+    pub min_items: u64 = 0
+    pub has_max_items: bool = false
+    pub max_items: u64 = 0
+    pub multiple: bool = false
+    pub other: bool = false
+    pub choices: Vec<AcpFormChoice> = []
+    pub custom_key: str = ""
+    pub custom_has_min_len: bool = false
+    pub custom_min_len: u64 = 0
+    pub custom_has_max_len: bool = false
+    pub custom_max_len: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AcpFormParsed {
+    pub ok: bool = false
+    pub message: str = ""
+    pub fields: Vec<AcpFormField> = []
+    pub required: Vec<str> = []
+}
+
+pub enum AcpContentVal {
+    S { v: str }
+    B { v: bool }
+    I { v: i64 }
+    N { v: f64 }
+    A { v: Vec<str> }
+}
+
+pub struct AcpAnswerResult {
+    pub ok: bool = false
+    pub action: str = ""
+    pub content: Vec<(str, AcpContentVal)> = []
+}
+
+pub struct AcpFieldInfo {
+    pub ok: bool = false
+    pub type_str: str = ""
+    pub one_of: Vec<AcpFormChoice> = []
+    pub has_enum: bool = false
+    pub enums: Vec<str> = []
+    pub has_enum_names: bool = false
+    pub enum_names: Vec<str> = []
+    pub has_min_len: bool = false
+    pub min_len: u64 = 0
+    pub has_max_len: bool = false
+    pub max_len: u64 = 0
+    pub has_min: bool = false
+    pub min: f64 = 0.0
+    pub has_max: bool = false
+    pub max: f64 = 0.0
+    pub has_min_items: bool = false
+    pub min_items: u64 = 0
+    pub has_max_items: bool = false
+    pub max_items: u64 = 0
+    pub title_present: bool = false
+    pub title: str = ""
+    pub desc_present: bool = false
+    pub desc: str = ""
+}
+
+pub fn acpx_char_count(text: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if (b & 192) != 128 {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+pub fn acpx_sensitive(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    if acpx_text_has_secret(text) || (text.contains("//") && text.contains("@")) {
+        return true
+    }
+    // Compatibility decomposition folds fullwidth letters and presentation forms;
+    // recompose Hangul before matching. Preserve case until camel-case splitting.
+    let expanded: Vec<u32> = []
+    for scalar in text.chars() {
+        let cp: u32 = scalar
+        if cp < 128 || is_hangul_syllable(cp) {
+            expanded.push(cp)
+        } else if !unicode_is_mark(cp) && !append_nfkd(cp, mut expanded) {
+            expanded.push(cp)
+        }
+    }
+    let compact = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.with_capacity(32)
+    let prev_lower = false
+    for b in nfc_compose(expanded) {
+        let is_upper = b >= 65 && b <= 90
+        let is_lower = b >= 97 && b <= 122
+        let ascii_word = is_lower || is_upper || (b >= 48 && b <= 57)
+        if (!ascii_word || (is_upper && prev_lower)) && word.len() > 0 {
+            words.push(word.to_str() ?? "")
+            word.clear()
+        }
+        if ascii_word {
+            let lower = slug_lower_ascii(b).to_u8()
+            word.push_byte(lower)
+            compact.push_byte(lower)
+        } else if is_slug_char(b) {
+            push_utf8(mut compact, b)
+        }
+        prev_lower = is_lower
+    }
+    if word.len() > 0 {
+        words.push(word.to_str() ?? "")
+    }
+    let wi: u64 = 0
+    while wi < words.len() {
+        let w = words[wi].clone()
+        if w == "otp" || w == "pin" || w == "cvv" || w == "cvv2" || w == "cvc" ||
+            w == "cvc2" || w == "2fa" || w == "mfa"
+        {
+            return true
+        }
+        wi += 1
+    }
+    let flat = compact.to_str() ?? ""
+    let patterns: Vec<str> = [
+        "password", "passphrase", "passcode", "passwd", "secret", "token", "credential",
+        "apikey", "privatekey", "accesskey", "authkey", "signingkey", "recoverykey",
+        "recoverycode", "recoveryphrase", "recoveryword", "backupcode", "backupphrase",
+        "backupword", "seedcode", "seedphrase", "seedword", "mnemonic", "authorization",
+        "authheader", "bearer", "sessioncookie", "onetimecode", "verificationcode",
+        "securitycode", "authcode", "authenticationcode", "logincode", "signincode",
+        "transactioncode", "confirmationcode", "2facode", "mfacode", "onetimepin",
+        "verificationpin", "securitypin", "authpin", "authenticationpin", "loginpin",
+        "signinpin", "transactionpin", "confirmationpin", "2fapin", "mfapin",
+        "totp", "creditcard", "debitcard",
+        "paymentcard", "cardnumber", "cardexpiry", "cardexpiration", "bankaccount",
+        "routingnumber", "transactionpassword",
+        "api키", "비밀번호", "패스워드", "패스코드", "암호", "인증번호", "로그인번호", "일회용번호",
+        "1회용번호", "원타임번호", "오티피", "복구코드", "복구문구", "시드구문", "토큰",
+        "에이피아이키", "비밀키", "개인키", "인증키", "접근키", "액세스키", "카드번호",
+        "보안코드", "코드", "핀",
+    ]
+    let pi: u64 = 0
+    while pi < patterns.len() {
+        if acpx_has(flat, patterns[pi]) {
+            return true
+        }
+        pi += 1
+    }
+    false
+}
+
+priv fn acpx_labels_ok(v: view std.json.Value, title_out: AcpFieldInfo, mut out: AcpFieldInfo) {
+    // Unused placeholder to keep the parser in one place below.
+}
+
+priv fn acpx_decode_labels(v: view std.json.Value, mut out: AcpFieldInfo) -> bool {
+    if v.get_view("title") is .Some(tv) {
+        if tv.is_null() {
+            // optional nullable
+        } else if tv.as_str() is .Some(s) {
+            out.title_present = true
+            out.title = s.clone()
+        } else {
+            return false
+        }
+    }
+    if v.get_view("description") is .Some(dv) {
+        if dv.is_null() {
+            // optional nullable
+        } else if dv.as_str() is .Some(s) {
+            out.desc_present = true
+            out.desc = s.clone()
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn acpx_nonempty_text(v: view std.json.Value) -> Option<str> {
+    match v.as_str() {
+        .Some(s) => {
+            if s.trim().is_empty() {
+                return .None
+            }
+            .Some(s.clone())
+        }
+        .None => .None,
+    }
+}
+
+priv fn acpx_decode_named_choices(v: view std.json.Value) -> Option<Vec<AcpFormChoice>> {
+    if !v.is_array() || v.len() == 0 {
+        return .None
+    }
+    let out: Vec<AcpFormChoice> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v.at_view(i) is .Some(item) {
+            if !item.is_object() {
+                return .None
+            }
+            let .Some(const_v) = item.get_view("const") else {
+                return .None
+            }
+            let const_val = match acpx_nonempty_text(const_v) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            let title = ""
+            if item.get_view("title") is .Some(tv) {
+                if tv.is_null() {
+                    // allowed
+                } else if tv.as_str() is .Some(s) {
+                    title = s.clone()
+                } else {
+                    return .None
+                }
+            }
+            let desc = ""
+            if item.get_view("description") is .Some(dv) {
+                if dv.is_null() {
+                    // allowed
+                } else if dv.as_str() is .Some(s) {
+                    desc = s.clone()
+                } else {
+                    return .None
+                }
+            }
+            out.push(AcpFormChoice {
+                label: title,
+                value: const_val,
+                description: desc,
+            })
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn acpx_decode_string_list_nonempty(v: view std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() || v.len() == 0 {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v.at_view(i) is .Some(item) {
+            if item.is_null() {
+                // nullable array items are not allowed in the schema
+                return .None
+            }
+            let s = match acpx_nonempty_text(item) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            out.push(s)
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn acpx_decode_count(v: view std.json.Value) -> Option<u64> {
+    if v.is_null() {
+        return .Some(0)
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_i64() is .Some(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn acpx_decode_finite(v: view std.json.Value) -> Option<f64> {
+    if v.is_null() {
+        return .Some(0.0)
+    }
+    match v.as_f64() {
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+}
+
+priv fn acpx_default_ok(v: view std.json.Value, type_s: str) -> bool {
+    if v.get_view("default") is .Some(dv) {
+        if dv.is_null() {
+            return true
+        }
+        if type_s == "string" {
+            return dv.as_str() is .Some(_)
+        }
+        if type_s == "boolean" {
+            return dv.as_bool() is .Some(_)
+        }
+        if type_s == "integer" || type_s == "number" {
+            return dv.as_f64() is .Some(_)
+        }
+        if type_s == "array" {
+            if !dv.is_array() {
+                return false
+            }
+            let i: u64 = 0
+            while i < dv.len() {
+                if dv.at_view(i) is .Some(item) {
+                    if item.as_str() is .None {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        return false
+    }
+    true
+}
+
+priv fn acpx_read_limit(v: view std.json.Value, key: str) -> AcpNumOpt {
+    let out = AcpNumOpt {}
+    if v.get_view(key) is .Some(mv) {
+        if mv.is_null() {
+            return out
+        }
+        if mv.as_f64() is .Some(n) {
+            out.has = true
+            out.value = n
+            return out
+        }
+        out.ok = false
+    }
+    out
+}
+
+priv fn acpx_schema_unsupported(v: view std.json.Value) -> bool {
+    if !v.is_object() {
+        return false
+    }
+    if v.get_view("format") is .Some(fv) {
+        if !fv.is_null() {
+            return true
+        }
+    }
+    if v.get_view("writeOnly") is .Some(wv) {
+        if wv.as_bool() is .Some(true) {
+            return true
+        }
+    }
+    if v.get_view("secret") is .Some(sv) {
+        if sv.as_bool() is .Some(true) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn acpx_decode_field(v: view std.json.Value) -> AcpFieldInfo {
+    let out = AcpFieldInfo {}
+    if !v.is_object() {
+        return out
+    }
+    if acpx_schema_unsupported(v) {
+        return out
+    }
+    let type_s = acpx_opt_str(v, "type") ?? ""
+    if type_s != "string" && type_s != "array" && type_s != "integer" && type_s != "number" &&
+        type_s != "boolean"
+    {
+        return out
+    }
+    out.type_str = type_s.clone()
+    if !acpx_decode_labels(v, mut out) {
+        return AcpFieldInfo {}
+    }
+    if type_s == "string" || type_s == "array" || type_s == "integer" || type_s == "number" ||
+        type_s == "boolean"
+    {
+        // enum / enumNames for string and array items
+        if type_s == "boolean" {
+            if !acpx_default_ok(v, type_s.clone()) {
+                return AcpFieldInfo {}
+            }
+            out.ok = true
+            return out
+        }
+    }
+    if type_s == "string" || type_s == "array" {
+        // Labels are on the field; items constraints live on field or items.
+        let container = if type_s == "array" {
+            match acpx_opt_obj(v, "items") {
+                .Some(items) => {
+                    if acpx_schema_unsupported(items) {
+                        return AcpFieldInfo {}
+                    }
+                    items
+                }
+                .None => return AcpFieldInfo {},
+            }
+        } else {
+            // Reuse the field itself as container for string constraints.
+            v.to_owned()
+        }
+        // items.type optional "string"
+        if type_s == "array" {
+            if container.get_view("type") is .Some(tv) {
+                if tv.is_null() {
+                    // optional
+                } else if tv.as_str() is .Some(s) {
+                    if s != "string" {
+                        return AcpFieldInfo {}
+                    }
+                } else {
+                    return AcpFieldInfo {}
+                }
+            }
+        } else {
+            if container.get_view("type") is .Some(tv) {
+                match tv.as_str() {
+                    .Some(s) => {
+                        if s != "string" {
+                            return AcpFieldInfo {}
+                        }
+                    }
+                    .None => return AcpFieldInfo {},
+                }
+            }
+        }
+        if container.get_view("enum") is .Some(ev) {
+            match acpx_decode_string_list_nonempty(ev) {
+                .Some(items) => {
+                    out.has_enum = true
+                    out.enums = items
+                }
+                .None => return AcpFieldInfo {},
+            }
+        }
+        if container.get_view("enumNames") is .Some(nv) {
+            match acpx_decode_string_list_nonempty(nv) {
+                .Some(items) => {
+                    out.has_enum_names = true
+                    out.enum_names = items
+                }
+                .None => return AcpFieldInfo {},
+            }
+        }
+        if type_s == "string" {
+            if v.get_view("oneOf") is .Some(ov) {
+                match acpx_decode_named_choices(ov) {
+                    .Some(items) => out.one_of = items,
+                    .None => return AcpFieldInfo {},
+                }
+            }
+        } else {
+            if container.get_view("anyOf") is .Some(ov) {
+                match acpx_decode_named_choices(ov) {
+                    .Some(items) => out.one_of = items,
+                    .None => return AcpFieldInfo {},
+                }
+            }
+            if container.get_view("oneOf") is .Some(_) {
+                return AcpFieldInfo {}
+            }
+        }
+    }
+    if type_s == "string" || type_s == "array" {
+        if type_s == "string" {
+            if v.get_view("minLength") is .Some(mv) {
+                match acpx_decode_count(mv) {
+                    .Some(n) => {
+                        out.has_min_len = true
+                        out.min_len = n
+                    }
+                    .None => return AcpFieldInfo {},
+                }
+            }
+            if v.get_view("maxLength") is .Some(mv) {
+                match acpx_decode_count(mv) {
+                    .Some(n) => {
+                        out.has_max_len = true
+                        out.max_len = n
+                    }
+                    .None => return AcpFieldInfo {},
+                }
+            }
+        } else {
+            if v.get_view("minItems") is .Some(mv) {
+                match acpx_decode_count(mv) {
+                    .Some(n) => {
+                        out.has_min_items = true
+                        out.min_items = n
+                    }
+                    .None => return AcpFieldInfo {},
+                }
+            }
+            if v.get_view("maxItems") is .Some(mv) {
+                match acpx_decode_count(mv) {
+                    .Some(n) => {
+                        out.has_max_items = true
+                        out.max_items = n
+                    }
+                    .None => return AcpFieldInfo {},
+                }
+            }
+        }
+    }
+    if type_s == "integer" || type_s == "number" {
+        let low = acpx_read_limit(v, "minimum")
+        if !low.ok {
+            return AcpFieldInfo {}
+        }
+        if low.has {
+            out.has_min = true
+            out.min = low.value
+        }
+        let high = acpx_read_limit(v, "maximum")
+        if !high.ok {
+            return AcpFieldInfo {}
+        }
+        if high.has {
+            out.has_max = true
+            out.max = high.value
+        }
+    }
+    if !acpx_default_ok(v, type_s.clone()) {
+        return AcpFieldInfo {}
+    }
+    out.ok = true
+    out
+}
+
+priv fn acpx_jstr_or_null(v: view std.json.Value, key: str) -> Option<Option<str>> {
+    if v.get_view(key) is .Some(x) {
+        if x.is_null() {
+            return .Some(.None)
+        }
+        if x.as_str() is .Some(s) {
+            return .Some(.Some(s.clone()))
+        }
+        return .None
+    }
+    .Some(.None)
+}
+
+priv fn acpx_within_len(n: u64, has_min: bool, min: u64, has_max: bool, max: u64) -> bool {
+    if has_min && n < min {
+        return false
+    }
+    if has_max && n > max {
+        return false
+    }
+    true
+}
+
+priv fn acpx_within_f(n: f64, has_min: bool, min: f64, has_max: bool, max: f64) -> bool {
+    if has_min && n < min {
+        return false
+    }
+    if has_max && n > max {
+        return false
+    }
+    true
+}
+
+priv fn acpx_valid_text(value: str, has_min: bool, min: u64, has_max: bool, max: u64) -> bool {
+    if value.trim().is_empty() {
+        return false
+    }
+    acpx_within_len(acpx_char_count(value), has_min, min, has_max, max)
+}
+
+priv fn acpx_field_possible(f: AcpFieldInfo) -> bool {
+    if f.type_str == "string" {
+        let low = if f.has_min_len && f.min_len > 1 { f.min_len } else { 1 }
+        if f.has_max_len && low > f.max_len {
+            return false
+        }
+    } else if f.type_str == "array" {
+        let low = if f.has_min_items && f.min_items > 1 { f.min_items } else { 1 }
+        if f.has_max_items && low > f.max_items {
+            return false
+        }
+    } else if f.type_str == "integer" || f.type_str == "number" {
+        if f.has_min && f.has_max && f.min > f.max {
+            return false
+        }
+    }
+    true
+}
+
+priv fn acpx_field_choices(f: AcpFieldInfo) -> Option<Vec<AcpFormChoice>> {
+    if f.type_str == "boolean" {
+        return .Some([
+            AcpFormChoice { label: "true", value: "true" },
+            AcpFormChoice { label: "false", value: "false" },
+        ])
+    }
+    if f.type_str == "integer" || f.type_str == "number" {
+        return .Some([])
+    }
+    if (f.one_of.len() > 0) && f.has_enum {
+        return .None
+    }
+    if f.has_enum_names {
+        if !f.has_enum || f.enum_names.len() != f.enums.len() {
+            return .None
+        }
+    }
+    let list: Vec<AcpFormChoice> = []
+    if f.one_of.len() > 0 {
+        let i: u64 = 0
+        while i < f.one_of.len() {
+            let item = f.one_of[i].clone()
+            let label = if item.label.is_empty() { item.value.clone() } else { item.label.clone() }
+            list.push(AcpFormChoice {
+                label: label,
+                value: item.value.clone(),
+                description: item.description.clone(),
+            })
+            i += 1
+        }
+    } else if f.has_enum {
+        let i: u64 = 0
+        while i < f.enums.len() {
+            let value = f.enums[i].clone()
+            let label = if f.has_enum_names { f.enum_names[i].clone() } else { value.clone() }
+            list.push(AcpFormChoice { label: label, value: value })
+            i += 1
+        }
+    }
+    if f.type_str == "array" && list.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        let c = list[i].clone()
+        if c.label.trim().is_empty() || acpx_sensitive(c.label.clone()) ||
+            acpx_sensitive(c.value.clone()) || acpx_sensitive(c.description.clone())
+        {
+            return .None
+        }
+        // Duplicate labels or values are ambiguous.
+        let j: u64 = 0
+        while j < i {
+            if list[j].label == c.label || list[j].value == c.value {
+                return .None
+            }
+            j += 1
+        }
+        if f.type_str == "string" &&
+            !acpx_valid_text(c.value.clone(), f.has_min_len, f.min_len, f.has_max_len, f.max_len)
+        {
+            return .None
+        }
+        i += 1
+    }
+    if f.type_str == "array" && f.has_min_items && f.min_items > list.len() {
+        return .None
+    }
+    .Some(list)
+}
+
+pub fn acpx_parse_form(params: view std.json.Value) -> AcpFormParsed {
+    let out = AcpFormParsed {}
+    if !params.is_object() {
+        return out
+    }
+    if params.get_view("mode") is .None || acpx_str_or(params, "mode", "") != "form" {
+        return out
+    }
+    let message = match params.get_view("message") {
+        .Some(mv) => match mv.as_str() {
+            .Some(s) => {
+                if s.trim().is_empty() {
+                    return out
+                }
+                s.clone()
+            }
+            .None => return out,
+        },
+        .None => return out,
+    }
+    if acpx_sensitive(message.clone()) {
+        return out
+    }
+    let schema = match acpx_opt_obj(params, "requestedSchema") {
+        .Some(s) => s,
+        .None => return out,
+    }
+    let allowed_schema_keys: Vec<str> = [
+        "type", "$schema", "properties", "required", "additionalProperties",
+    ]
+    let skeys = acpx_obj_keys(schema)
+    let ski: u64 = 0
+    while ski < skeys.len() {
+        if !acpx_contains_str(allowed_schema_keys, skeys[ski].clone()) {
+            return out
+        }
+        ski += 1
+    }
+    if schema.get_view("type") is .Some(tv) {
+        if tv.is_null() {
+            // optional literal allows absent but null is not "object"
+            return out
+        }
+        if tv.as_str() is .Some(s) {
+            if s != "object" {
+                return out
+            }
+        } else {
+            return out
+        }
+    }
+    if schema.get_view("$schema") is .Some(sv) {
+        if sv.as_str() is .None {
+            return out
+        }
+    }
+    if schema.get_view("additionalProperties") is .Some(av) {
+        if av.as_bool() is .Some(b) {
+            if b {
+                return out
+            }
+        } else {
+            return out
+        }
+    }
+    let properties = match acpx_opt_obj(schema, "properties") {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let pkeys = acpx_obj_keys(properties)
+    if pkeys.is_empty() {
+        return out
+    }
+    let required_list: Vec<str> = []
+    if schema.get_view("required") is .Some(rv) {
+        if rv.is_null() {
+            // optional nullable
+        } else if rv.is_array() {
+            let i: u64 = 0
+            while i < rv.len() {
+                if rv.at_view(i) is .Some(item) {
+                    match acpx_nonempty_text(item) {
+                        .Some(s) => required_list.push(s),
+                        .None => return out,
+                    }
+                } else {
+                    return out
+                }
+                i += 1
+            }
+        } else {
+            return out
+        }
+    }
+    // Duplicate required entries are invalid.
+    let ri: u64 = 0
+    while ri < required_list.len() {
+        let j: u64 = 0
+        while j < ri {
+            if required_list[j] == required_list[ri] {
+                return out
+            }
+            j += 1
+        }
+        if properties.get_view(required_list[ri].clone()) is .None {
+            return out
+        }
+        ri += 1
+    }
+    let proto_keys: Vec<str> = [
+        "constructor", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf",
+        "propertyIsEnumerable", "toLocaleString", "__proto__",
+    ]
+    let fields: Vec<AcpFormField> = []
+    let pi: u64 = 0
+    while pi < pkeys.len() {
+        let key = pkeys[pi].clone()
+        if properties.get_view(key.clone()) is .Some(pv) {
+            let info = acpx_decode_field(pv)
+            if !info.ok {
+                return out
+            }
+            if acpx_contains_str(proto_keys, key.clone()) {
+                return out
+            }
+            if acpx_sensitive(key.clone()) || acpx_sensitive(info.title.clone()) ||
+                acpx_sensitive(info.desc.clone())
+            {
+                return out
+            }
+            if key.ends_with("_custom") &&
+                properties.get_view(key[0..key.len() - 7].clone()) is .Some(_)
+            {
+                pi += 1
+                continue
+            }
+            if !acpx_field_possible(info) {
+                return out
+            }
+            let choices = match acpx_field_choices(info) {
+                .Some(c) => c,
+                .None => return out,
+            }
+            let custom_key = "${key}_custom"
+            let has_custom = properties.get_view(custom_key.clone()) is .Some(_)
+            let custom_info = if has_custom {
+                match acpx_opt_obj(properties, custom_key.clone()) {
+                    .Some(_) => {
+                        // Decode the custom companion strictly as a string field.
+                        let maybe_custom = if properties.get_view(custom_key.clone()) is .Some(cv) {
+                            acpx_decode_field(cv)
+                        } else {
+                            AcpFieldInfo {}
+                        }
+                        maybe_custom
+                    }
+                    .None => return out,
+                }
+            } else {
+                AcpFieldInfo {}
+            }
+            if has_custom {
+                let c = custom_info.clone()
+                if !c.ok || c.type_str != "string" || c.one_of.len() > 0 || c.has_enum ||
+                    c.has_enum_names || choices.is_empty() ||
+                    (info.type_str != "string" && info.type_str != "array") ||
+                    properties.get_view("${custom_key}_custom") is .Some(_)
+                {
+                    return out
+                }
+            }
+            let product_field = if has_custom {
+                custom_info.clone()
+            } else {
+                info.clone()
+            }
+            let required_key = acpx_contains_str(required_list, key.clone())
+            let custom_required = has_custom &&
+                acpx_contains_str(required_list, custom_key.clone())
+            let title_trim = info.title.trim()
+            let desc_trim = info.desc.trim()
+            let base_title = if !title_trim.is_empty() {
+                title_trim.clone()
+            } else if !desc_trim.is_empty() {
+                desc_trim.clone()
+            } else {
+                key.clone()
+            }
+            let question = if info.title_present && info.desc_present {
+                "$base_title\n${info.desc}"
+            } else {
+                base_title
+            }
+            fields.push(AcpFormField {
+                id: key.clone(),
+                type_str: info.type_str.clone(),
+                question: question,
+                required: required_key,
+                custom_required: custom_required,
+                numeric: if info.type_str == "integer" || info.type_str == "number" {
+                    info.type_str.clone()
+                } else {
+                    ""
+                },
+                has_min: info.has_min,
+                min: info.min,
+                has_max: info.has_max,
+                max: info.max,
+                has_min_len: info.has_min_len,
+                min_len: info.min_len,
+                has_max_len: info.has_max_len,
+                max_len: info.max_len,
+                has_min_items: info.has_min_items,
+                min_items: info.min_items,
+                has_max_items: info.has_max_items,
+                max_items: info.max_items,
+                multiple: info.type_str == "array",
+                other: choices.is_empty() || has_custom,
+                choices: choices,
+                custom_key: if has_custom { custom_key } else { "" },
+                custom_has_min_len: product_field.has_min_len && has_custom,
+                custom_min_len: if has_custom { product_field.min_len } else { 0 },
+                custom_has_max_len: product_field.has_max_len && has_custom,
+                custom_max_len: if has_custom { product_field.max_len } else { 0 },
+            })
+        }
+        pi += 1
+    }
+    if fields.is_empty() {
+        return out
+    }
+    out.ok = true
+    out.message = message
+    out.fields = fields
+    out.required = required_list
+    out
+}
+
+pub fn acpx_form_summary(form: AcpFormParsed) -> str {
+    let lines: Vec<str> = []
+    if !form.message.trim().is_empty() {
+        lines.push(form.message.trim().clone())
+    }
+    let i: u64 = 0
+    while i < form.fields.len() {
+        let f = form.fields[i].clone()
+        let block = f.question.clone()
+        let j: u64 = 0
+        while j < f.choices.len() {
+            block.push("\n- ${f.choices[j].label}")
+            j += 1
+        }
+        lines.push(block)
+        i += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+// --- Answer handling ------------------------------------------------------------------------
+
+priv fn acpx_answers_from_value(v: view std.json.Value) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if v.is_null() {
+        return .None
+    }
+    if v.is_array() {
+        let i: u64 = 0
+        while i < v.len() {
+            if v.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    out.push(s.clone())
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+            i += 1
+        }
+        return .Some(out)
+    }
+    if v.as_str() is .Some(s) {
+        out.push(s.clone())
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn acpx_content_set(
+    mut content: Vec<(str, AcpContentVal)>,
+    key: str,
+    value: AcpContentVal,
+) {
+    let i: u64 = 0
+    while i < content.len() {
+        if content[i].0 == key {
+            return
+        }
+        i += 1
+    }
+    content.push((key.clone(), value.clone()))
+}
+
+priv fn acpx_content_has(content: Vec<(str, AcpContentVal)>, key: str) -> bool {
+    let i: u64 = 0
+    while i < content.len() {
+        if content[i].0 == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn acpx_form_answer(form: AcpFormParsed, text: str, allow: bool) -> AcpAnswerResult {
+    let out = AcpAnswerResult {}
+    let trimmed = text.trim()
+    if trimmed == "deny" {
+        out.ok = true
+        out.action = "deny"
+        return out
+    }
+    if trimmed == "cancel" || trimmed == "skip" {
+        out.ok = true
+        out.action = "cancel"
+        return out
+    }
+    if !form.ok {
+        out.ok = true
+        out.action = "cancel"
+        return out
+    }
+    // Given answers: { "answers": {...} } or direct mapping.
+    let given: Option<std.json.Value> = .None
+    let parsed_json = acpx_parse_obj(trimmed.clone())
+    if parsed_json is .Some(root) {
+        if root.get_view("answers") is .Some(inner) {
+            if inner.is_object() {
+                given = .Some(inner.to_owned())
+            } else {
+                out.ok = true
+                out.action = "cancel"
+                return out
+            }
+        } else {
+            given = .Some(root)
+        }
+    } else if !trimmed.is_empty() {
+        // A plain answer text is the user's actual answer, even when allow is false.
+        // Attach it to the first question.
+        let w = std.json.Writer.new()
+        w.begin_object()
+        let first_id = if form.fields.is_empty() { "" } else { form.fields[0].id.clone() }
+        if !first_id.is_empty() {
+            w.key(first_id)
+            w.begin_array()
+            w.str(trimmed.clone())
+            w.end_array()
+        }
+        w.end_object()
+        let raw = w.finish()
+        given = acpx_parse_obj(raw)
+    }
+    let .Some(given_obj) = given else {
+        out.ok = true
+        out.action = "cancel"
+        return out
+    }
+    // Every given key must belong to a question.
+    let gkeys = acpx_obj_keys(given_obj)
+    let gki: u64 = 0
+    while gki < gkeys.len() {
+        let key = gkeys[gki].clone()
+        let known = false
+        let fi: u64 = 0
+        while fi < form.fields.len() {
+            if form.fields[fi].id == key {
+                known = true
+            }
+            fi += 1
+        }
+        if !known {
+            out.ok = true
+            out.action = "cancel"
+            return out
+        }
+        gki += 1
+    }
+    let content: Vec<(str, AcpContentVal)> = []
+    let fi: u64 = 0
+    while fi < form.fields.len() {
+        let f = form.fields[fi].clone()
+        let selected: Vec<str> = []
+        if given_obj.get_view(f.id.clone()) is .Some(sv) {
+            match acpx_answers_from_value(sv) {
+                .Some(list) => {
+                    let si: u64 = 0
+                    while si < list.len() {
+                        selected.push(list[si].clone())
+                        si += 1
+                    }
+                }
+                .None => {
+                    out.ok = true
+                    out.action = "cancel"
+                    return out
+                }
+            }
+        }
+        if !selected.is_empty() {
+            if (!f.multiple && selected.len() > 1) {
+                out.ok = true
+                out.action = "cancel"
+                return out
+            }
+            let di: u64 = 0
+            while di < selected.len() {
+                let dj: u64 = 0
+                while dj < di {
+                    if selected[dj] == selected[di] {
+                        out.ok = true
+                        out.action = "cancel"
+                        return out
+                    }
+                    dj += 1
+                }
+                di += 1
+            }
+        }
+        let matched: Vec<str> = []
+        let si: u64 = 0
+        while si < selected.len() {
+            let label = selected[si].clone()
+            let found = false
+            let ci: u64 = 0
+            while ci < f.choices.len() {
+                if f.choices[ci].label == label {
+                    matched.push(f.choices[ci].value.clone())
+                    found = true
+                    break
+                }
+                ci += 1
+            }
+            if !found {
+                if !f.custom_key.is_empty() {
+                    if acpx_content_has(content, f.custom_key) ||
+                        !acpx_valid_text(
+                            label.clone(),
+                            f.custom_has_min_len,
+                            f.custom_min_len,
+                            f.custom_has_max_len,
+                            f.custom_max_len,
+                        )
+                    {
+                        out.ok = true
+                        out.action = "cancel"
+                        return out
+                    }
+                    acpx_content_set(mut content, f.custom_key, .S { v: label.clone() })
+                } else if f.choices.is_empty() {
+                    matched.push(label.clone())
+                } else {
+                    out.ok = true
+                    out.action = "cancel"
+                    return out
+                }
+            }
+            si += 1
+        }
+        if matched.is_empty() {
+            fi += 1
+            continue
+        }
+        let first = matched[0].clone()
+        if f.type_str == "array" {
+            if !acpx_within_len(
+                matched.len(),
+                f.has_min_items,
+                f.min_items,
+                f.has_max_items,
+                f.max_items,
+            ) {
+                out.ok = true
+                out.action = "cancel"
+                return out
+            }
+            acpx_content_set(mut content, f.id.clone(), .A { v: matched })
+        } else if f.type_str == "boolean" {
+            acpx_content_set(mut content, f.id.clone(), .B { v: first == "true" })
+        } else if f.type_str == "integer" || f.type_str == "number" {
+            let parsed = try {
+                Option.Some(std.num.parse_f64(first.clone())?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            let .Some(number) = parsed else {
+                out.ok = true
+                out.action = "cancel"
+                return out
+            }
+            if number != number {
+                out.ok = true
+                out.action = "cancel"
+                return out
+            }
+            if !acpx_within_f(number, f.has_min, f.min, f.has_max, f.max) {
+                out.ok = true
+                out.action = "cancel"
+                return out
+            }
+            if f.type_str == "integer" {
+                let is_whole = number >= -9007199254740991.0 && number <= 9007199254740991.0
+                let i_val = if is_whole { number.to_i64() } else { 0 }
+                if !is_whole || i_val.to_f64() != number {
+                    out.ok = true
+                    out.action = "cancel"
+                    return out
+                }
+                acpx_content_set(mut content, f.id.clone(), .I { v: i_val })
+            } else {
+                acpx_content_set(mut content, f.id.clone(), .N { v: number })
+            }
+        } else {
+            if !acpx_valid_text(
+                first.clone(),
+                f.has_min_len,
+                f.min_len,
+                f.has_max_len,
+                f.max_len,
+            ) {
+                out.ok = true
+                out.action = "cancel"
+                return out
+            }
+            acpx_content_set(mut content, f.id.clone(), .S { v: first })
+        }
+        fi += 1
+    }
+    // Required fields (including required custom companions) must all be present.
+    let ri: u64 = 0
+    while ri < form.required.len() {
+        if !acpx_content_has(content.clone(), form.required[ri].clone()) {
+            out.ok = true
+            out.action = "cancel"
+            return out
+        }
+        ri += 1
+    }
+    out.ok = true
+    out.action = "accept"
+    out.content = content
+    out
+}
+
+priv fn acpx_write_content_value(mut w: std.json.Writer, val: AcpContentVal) {
+    match val {
+        .S { v } => w.str(v),
+        .B { v } => w.bool(v),
+        .I { v } => w.i64(v),
+        .N { v } => w.f64(v),
+        .A { v } => {
+            w.begin_array()
+            let i: u64 = 0
+            while i < v.len() {
+                w.str(v[i])
+                i += 1
+            }
+            w.end_array()
+        }
+    }
+}
+
+pub fn acpx_form_result_line(id: AcpId, result: AcpAnswerResult) -> str {
+    let rw = std.json.Writer.new()
+    rw.begin_object()
+    if result.action == "accept" {
+        rw.field_str("action", "accept")
+        rw.key("content")
+        rw.begin_object()
+        let i: u64 = 0
+        while i < result.content.len() {
+            let (key, val) = result.content[i].clone()
+            rw.key(key)
+            acpx_write_content_value(mut rw, val)
+            i += 1
+        }
+        rw.end_object()
+    } else if result.action == "deny" {
+        rw.field_str("action", "decline")
+    } else {
+        rw.field_str("action", "cancel")
+    }
+    rw.end_object()
+    acpx_result_line(id, move rw)
+}
+
+pub fn acpx_form_cancel_line(id: AcpId) -> str {
+    let rw = std.json.Writer.new()
+    rw.begin_object()
+    rw.field_str("action", "cancel")
+    rw.end_object()
+    acpx_result_line(id, move rw)
+}

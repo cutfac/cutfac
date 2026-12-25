@@ -1,0 +1,647 @@
+namespace cutfac.desktop
+
+// The desktop app's own log. It stays on this Mac unless the person sends it with feedback.
+// Every line is JSON and only safe, allowlisted operation names can enter it: never a video,
+// prompt, chat, file path, key or other user payload.
+
+/// The most of the log that feedback carries, in bytes. The newest days win.
+pub const LOGS_FEEDBACK_LIMIT: u64 = 1048576
+
+/// A top-level operation that took at least this long is kept even when it went well.
+pub const LOGS_SLOW_MS: u64 = 1000
+
+priv const LOGS_KEEP_DAYS: i64 = 7
+priv const LOGS_KEEP_BYTES: u64 = 52428800
+
+/// One day log in the folder.
+@derive(Eq, Show)
+pub struct LogDay {
+    pub name: str
+    pub file: str
+    pub day: str
+}
+
+priv const LOGS_TOOLS: [str; 29] = [
+    "workspace_overview",
+    "list_items",
+    "get_item",
+    "create_item",
+    "update_item",
+    "list_open_feedback",
+    "resolve_feedback",
+    "update_brief",
+    "list_formats",
+    "check_line_timing",
+    "save_variant",
+    "compose",
+    "render",
+    "review_media",
+    "verify_item",
+    "get_format",
+    "check_format",
+    "list_learned",
+    "learn_source",
+    "send_feedback_to_cutfac",
+    "add_video_reference",
+    "check_style_frames",
+    "get_skill",
+    "learn",
+    "save_format",
+    "get_item_planning",
+    "save_item_planning",
+    "import_video",
+    "list_imports",
+]
+
+priv const LOGS_ROUTES: [str; 34] = [
+    "GET /api/health",
+    "GET /api/workspace",
+    "GET /api/items",
+    "POST /api/items",
+    "GET /api/item",
+    "GET /api/item/planning",
+    "POST /api/item/planning",
+    "GET /api/item/composition",
+    "POST /api/item/composition",
+    "GET /api/item/history",
+    "POST /api/item/undo",
+    "POST /api/item/redo",
+    "POST /api/item/feedback/decide",
+    "POST /api/item/adopt/preview",
+    "GET /api/item/verify",
+    "GET /api/feedback",
+    "POST /api/feedback",
+    "POST /api/feedback/resolve",
+    "GET /api/formats",
+    "GET /api/format",
+    "GET /api/formats/check",
+    "GET /api/learned",
+    "POST /api/learned",
+    "GET /api/brief",
+    "POST /api/brief",
+    "GET /api/events",
+    "GET /api/file",
+    "POST /api/team-feedback",
+    "GET /api/team-feedback/logs",
+    "GET /api/error-reports",
+    "POST /api/error-reports",
+    "POST /api/error-reports/install-id",
+    "POST /api/usage/onboarding-finished",
+    "GET /api/version",
+]
+
+priv const LOGS_OPERATIONS: [str; 96] = [
+    "render.run",
+    "render.item",
+    "items.get",
+    "items.create",
+    "items.update",
+    "items.list",
+    "feedback.add",
+    "feedback.resolve",
+    "server.feedback",
+    "server.prune",
+    "server.itemDetail",
+    "server.itemSummary",
+    "server.sceneTrack",
+    "server.workspaceFile",
+    "server.addReferences",
+    "server.importSummary",
+    "server.importDetail",
+    "teamFeedback.send",
+    "errorReports.set",
+    "errorReports.resetInstallId",
+    "errorReports.send",
+    "usage.track",
+    "mcp.render",
+    "mcp.render.probe",
+    "mcp.render.validate",
+    "mcp.render.admit",
+    "mcp.render.startDesktop",
+    "mcp.render.startLocal",
+    "mcp.render.checkOwner",
+    "mcp.render.notify",
+    "mcp.pointerDetails",
+    "runGuard.guardRun",
+    "runGuard.guardWrite",
+    "cli.init",
+    "cli.serve",
+    "cli.learn",
+    "cli.agents",
+    "cli.codexCleanup",
+    "cli.syncSkillCopies",
+    "cli.scaffold",
+    "cli.connectAgents",
+    "cli.defaultWebDir",
+    "cli.printAgentSetup",
+    "desktop.load_profile",
+    "desktop.save_profile",
+    "desktop.sharing",
+    "desktop.save_sharing",
+    "desktop.recent_logs",
+    "desktop.send_feedback",
+    "desktop.log_operation",
+    "desktop.usage",
+    "privacy.sharing",
+    "privacy.save",
+    "feedback.send",
+    "feedback.recent_logs",
+    "logs.operation",
+    "logs.write",
+    "license.set",
+    "license.refresh",
+    "license.deactivate",
+    "updates.check",
+    "updates.install",
+    "dictation.start",
+    "dictation.stop",
+    "dictation.cancel",
+    "dictation.poll",
+    "dictation.correct",
+    "setup.prepare",
+    "setup.finish",
+    "workspace.open",
+    "workspace.create",
+    "workspace.switch",
+    "plan.work_on",
+    "plan.create_item",
+    "export.save",
+    "app.launch",
+    "app.quit",
+    "app.load",
+    "agent.run",
+    "agent.reply",
+    "agent.connect",
+    "edit.accept",
+    "edit.import",
+    "composition.save",
+    "composition.load",
+    "history.undo",
+    "history.redo",
+    "media.render",
+    "media.review",
+    "media.verify",
+    "item.create",
+    "item.get",
+    "item.list",
+    "item.update",
+    "format.check",
+    "learned.create",
+]
+
+/// Whether `process` is one of the three processes the desktop app logs.
+pub fn logs_process_ok(process: str) -> bool {
+    process == "app" || process == "server" || process == "mcp"
+}
+
+priv fn logs_in_list(list: [str], value: str) -> bool {
+    for item in list {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn logs_tool_ok(name: str) -> bool {
+    logs_in_list(LOGS_TOOLS, name)
+}
+
+priv fn logs_route_ok(name: str) -> bool {
+    logs_in_list(LOGS_ROUTES, name)
+}
+
+/// The safe canonical operation name, or empty when `operation` is not on the allowlist.
+/// Allowlisting is the privacy boundary: arbitrary strings, prompts and paths never reach a log.
+pub fn logs_safe_operation(operation: str) -> str {
+    if operation.is_empty() || operation.len() > 128 { return "" }
+    if logs_in_list(LOGS_OPERATIONS, operation) || logs_in_list(LOGS_TOOLS, operation) ||
+        logs_route_ok(operation) {
+        return operation.clone()
+    }
+    if operation == "McpServer.tools/call" || operation == "tools/call" {
+        return operation.clone()
+    }
+    let mcp = "McpServer.tools/call "
+    if operation.starts_with(mcp) {
+        let tail = operation[mcp.len()..operation.len()]
+        if logs_tool_ok(tail) { return operation.clone() }
+        return ""
+    }
+    let tools = "tools/call "
+    if operation.starts_with(tools) {
+        let tail = operation[tools.len()..operation.len()]
+        if logs_tool_ok(tail) { return operation.clone() }
+        return ""
+    }
+    let mcp_dot = "mcp."
+    if operation.starts_with(mcp_dot) {
+        let tail = operation[mcp_dot.len()..operation.len()]
+        if logs_tool_ok(tail) { return operation.clone() }
+        return ""
+    }
+    let tool_dot = "tool."
+    if operation.starts_with(tool_dot) {
+        let tail = operation[tool_dot.len()..operation.len()]
+        if logs_tool_ok(tail) { return operation.clone() }
+        return ""
+    }
+    let server = "server."
+    if operation.starts_with(server) {
+        let tail = operation[server.len()..operation.len()]
+        if logs_route_ok(tail) { return operation.clone() }
+        return ""
+    }
+    ""
+}
+
+/// Epoch milliseconds from the wall clock (not the monotonic clock).
+pub fn logs_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    ns.to_u64() / 1000000
+}
+
+priv fn logs_timestamp(ms: u64) -> std.time.Timestamp {
+    let max_ms: u64 = 9223372036854
+    let safe = if ms > max_ms { max_ms } else { ms }
+    std.time.Timestamp { ns: (safe * 1000000).to_i64() }
+}
+
+/// The UTC day `ms` falls on, formatted as `YYYY-MM-DD`.
+pub fn logs_date(ms: u64) -> str {
+    std.time.format_date(std.time.utc(logs_timestamp(ms)).date)
+}
+
+priv fn logs_cutoff_date(ms: u64) -> str {
+    let date = std.time.utc(logs_timestamp(ms)).date
+    std.time.format_date(std.time.add_days(date, -LOGS_KEEP_DAYS))
+}
+
+/// Shows the account's home folder as `~`, as the log and feedback preview do.
+pub fn logs_scrub_home(text: str, home: str) -> str {
+    if text.is_empty() || home.len() <= 1 { return text.clone() }
+    text.replace(home, "~")
+}
+
+/// Splits `app-2026-10-28.log` into process and day when the name is ours.
+pub fn logs_split_name(name: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < name.len() && name.byte(i) != 45 { i += 1 }
+    if i == 0 || i + 1 >= name.len() { return .None }
+    let process = name[0..i].clone()
+    if !logs_process_ok(process) { return .None }
+    let rest = name[i + 1..name.len()].clone()
+    if rest.len() != 14 || !rest.ends_with(".log") { return .None }
+    let day = rest[0..10].clone()
+    let _ = std.time.parse_date(day) ?? return .None
+    .Some((process, day))
+}
+
+priv fn logs_validate_dir(dir: str) -> bool {
+    dir.starts_with("/") && dir.len() >= 2 && !dir.contains("\0") && !dir.contains("/../") &&
+        !dir.ends_with("/..") && !dir.contains("/./") && !dir.ends_with("/.")
+}
+
+// Validates every ancestor with lstat so a redirected parent directory can never send
+// writes, deletes or reads outside the desktop log folder. New dirs are private 0700.
+priv fn logs_guard_io(dir: str, create: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !logs_validate_dir(dir) { return false }
+    let parts = dir.split("/")
+    let path = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone()
+        i += 1
+        if part.is_empty() || part == "." { continue }
+        path = "$path/$part"
+        let stat = try {
+            std.sys.Fs.lstat(path)?
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                if !create { return false }
+                try {
+                    std.sys.Fs.create_dir_mode(path, 448)?
+                    std.sys.Fs.lstat(path)?
+                } catch {
+                    std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.lstat(path)?
+                    other => fail other
+                }
+            }
+            other => fail other
+        }
+        if !(stat.kind is .Dir) { return false }
+    }
+    !path.is_empty()
+}
+
+priv fn logs_guard_folder(dir: str, create: bool) -> bool needs { std.sys.Fs } {
+    logs_guard_io(dir, create) ?? false
+}
+
+priv fn logs_regular(stat: std.sys.Stat) -> bool {
+    stat.kind is .File && stat.nlink <= 1 &&
+        (stat.mode == 0 || (stat.nlink == 1 && (stat.mode & 63u16) == 0))
+}
+
+/// This app's own log files in `dir`, newest day first; other files are ignored.
+/// Rejects redirected ancestors or non-directory log folders.
+pub fn logs_day_files(dir: str) -> Vec<LogDay> needs { std.sys.Fs } {
+    if !logs_guard_folder(dir, false) { return [] }
+    logs_list_days(dir) ?? []
+}
+
+priv fn logs_list_days(dir: str) -> Vec<LogDay> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<LogDay> = []
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        if entry.kind != .File { continue }
+        if logs_split_name(entry.name) is .Some(parts) {
+            found.push(LogDay {
+                name: entry.name.clone(),
+                file: std.path.join(dir, entry.name),
+                day: parts.1.clone(),
+            })
+        }
+    }
+    found.sort_by(|a: LogDay, b: LogDay| -> std.Ordering {
+        let day_order = std.text.cmp(b.day, a.day)
+        if day_order != .Equal { day_order } else { std.text.cmp(a.name, b.name) }
+    })
+    move found
+}
+
+/// Removes old days and oldest files until existing bytes plus `incoming` fit `limit`.
+pub fn logs_prune_limit_for(dir: str, now_ms: u64, limit: u64, incoming: u64) -> bool
+    needs { std.sys.Fs } {
+    if incoming > limit { return false }
+    if !logs_guard_folder(dir, false) { return false }
+    let lock = lock_records(dir) ?? return false
+    defer unlock_records(move lock)
+    logs_prune_locked(dir, now_ms, limit - incoming) ?? false
+}
+
+// The directory lock covers all processes and days, not just the append target.
+// A failed scan or unlink cannot be treated as free space.
+priv fn logs_prune_locked(dir: str, now_ms: u64, cap: u64) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let oldest = logs_cutoff_date(now_ms)
+    let days = logs_list_days(dir)?
+    let kept: u64 = 0
+    for log in days {
+        let info = std.sys.Fs.lstat(log.file)?
+        if !logs_regular(info) { return false }
+        if log.day < oldest || info.len > cap - kept {
+            std.sys.Fs.remove(log.file)?
+        } else {
+            kept += info.len
+        }
+    }
+    true
+}
+
+/// Removes days past a week, then the oldest days until what is left fits `limit` bytes.
+pub fn logs_prune_limit(dir: str, now_ms: u64, limit: u64) needs { std.sys.Fs } {
+    let _ = logs_prune_limit_for(dir, now_ms, limit, 0)
+}
+
+/// Removes days past a week, then the oldest days until the folder holds 50 MB or less.
+pub fn logs_prune(dir: str, now_ms: u64) needs { std.sys.Fs } {
+    logs_prune_limit(dir, now_ms, LOGS_KEEP_BYTES)
+}
+
+/// One JSON log line for an operation. Only safe names and numbers go in.
+pub fn logs_format_line(process: str, operation: str, elapsed_ms: u64, failed: bool,
+    now_ms: u64) -> str {
+    let level = if failed { "ERROR" } else { "INFO" }
+    let message = if failed {
+        "$operation took ${elapsed_ms}ms and failed"
+    } else {
+        "$operation took ${elapsed_ms}ms"
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"time_ms\":")
+    out.push_u64(now_ms)
+    out.push_str(",\"level\":")
+    out.push_str(std.json.encode(level))
+    out.push_str(",\"message\":")
+    out.push_str(std.json.encode(message))
+    out.push_str(",\"process\":")
+    out.push_str(std.json.encode(process))
+    out.push_str(",\"operation\":")
+    out.push_str(std.json.encode(operation))
+    out.push_str(",\"elapsed_ms\":")
+    out.push_u64(elapsed_ms)
+    out.push_str(",\"failed\":")
+    out.push_str(if failed { "true" } else { "false" })
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+// Append to a regular private log file without following links or clobbering existing text.
+priv fn logs_append_io(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    if !logs_guard_folder(dir, true) {
+        fail std.sys.IoError { path, kind: .Invalid }
+    }
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateNoFollow, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !logs_regular(info) {
+        fail std.sys.IoError { path, kind: .Invalid }
+    }
+    let bytes = std.bytes.of_str(text)
+    let all = bytes.view_of()
+    let written: u64 = 0
+    while written < bytes.len() {
+        let wrote = std.sys.Fs.write_at(fd, info.len + written, all[written..bytes.len()])?
+        if wrote == 0 {
+            fail std.sys.IoError { path, kind: .Other { code: 5 } }
+        }
+        written += wrote
+    }
+}
+
+priv fn logs_append(dir: str, name: str, text: str, now_ms: u64) needs { std.sys.Fs } {
+    if text.len() > LOGS_KEEP_BYTES || !logs_validate_dir(dir) { return }
+    let lock = lock_records(dir) ?? return
+    defer unlock_records(move lock)
+    let ready = logs_prune_locked(dir, now_ms, LOGS_KEEP_BYTES - text.len()) ?? false
+    if !ready { return }
+    let _ = logs_append_io(dir, name, text) ?? ()
+}
+
+/// Writes one operation to `dir` when it is worth keeping: failed, slow, or an agent call.
+/// The caller passes `now_ms` and `home`, so tests stay isolated and deterministic.
+pub fn logs_operation_in(dir: str, process: str, operation: str, elapsed_ms: u64, failed: bool,
+    now_ms: u64, home: str) needs { std.sys.Fs } {
+    if !logs_process_ok(process) { return }
+    let safe = logs_safe_operation(operation)
+    if safe.is_empty() { return }
+    if !(failed || elapsed_ms >= LOGS_SLOW_MS || process == "mcp") { return }
+    if dir.is_empty() { return }
+    let line = logs_format_line(process, safe, elapsed_ms, failed, now_ms)
+    let scrubbed = logs_scrub_home(line, home)
+    let day = logs_date(now_ms)
+    let name = "$process-$day.log"
+    logs_append(dir, name, scrubbed, now_ms)
+}
+
+/// Logs one top-level operation for the app, server or agent tools. Never throws, never logs
+/// user payloads, and sends an error report only when this is a verified release with consent.
+pub fn log_operation(process: str, operation: str, elapsed_ms: u64, failed: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative, PrivacyKit } {
+    if !logs_process_ok(process) { return }
+    let safe = logs_safe_operation(operation)
+    if safe.is_empty() { return }
+    if !(failed || elapsed_ms >= LOGS_SLOW_MS || process == "mcp") { return }
+    let now_ms = logs_now_ms()
+    let dir = logs_dir()
+    if !dir.is_empty() {
+        logs_operation_in(dir, process, safe, elapsed_ms, failed, now_ms, account_home())
+    }
+    if failed {
+        privacy_operation_failed(process, safe, now_ms)
+    }
+}
+
+/// Rebuilds one stored JSON line only when it matches the exact safe operation record.
+/// Arbitrary text, extra fields, user payloads, wrong process or wrong day are rejected.
+pub fn logs_canonical_line(raw_line: str, process: str, day: str) -> Option<str> {
+    if raw_line.is_empty() || raw_line.len() > 512 { return .None }
+    let parsed = std.json.Value.parse(raw_line) ?? std.json.Value.Null
+    if !parsed.is_object() || parsed.len() != 7 { return .None }
+    let .Some(time_view) = parsed.get_view("time_ms") else { return .None }
+    let .Some(elapsed_view) = parsed.get_view("elapsed_ms") else { return .None }
+    let .Some(level_view) = parsed.get_view("level") else { return .None }
+    let .Some(message_view) = parsed.get_view("message") else { return .None }
+    let .Some(process_view) = parsed.get_view("process") else { return .None }
+    let .Some(operation_view) = parsed.get_view("operation") else { return .None }
+    let .Some(failed_view) = parsed.get_view("failed") else { return .None }
+    let .Some(time_ms) = time_view.as_u64() else { return .None }
+    let .Some(elapsed_ms) = elapsed_view.as_u64() else { return .None }
+    let .Some(failed) = failed_view.as_bool() else { return .None }
+    let .Some(level) = level_view.as_str() else { return .None }
+    let .Some(message) = message_view.as_str() else { return .None }
+    let .Some(process_name) = process_view.as_str() else { return .None }
+    let .Some(operation_raw) = operation_view.as_str() else { return .None }
+    if process_name != process { return .None }
+    let operation = logs_safe_operation(operation_raw)
+    if operation.is_empty() { return .None }
+    if logs_date(time_ms) != day { return .None }
+    let expected_level = if failed { "ERROR" } else { "INFO" }
+    let expected_message = if failed {
+        "$operation took ${elapsed_ms}ms and failed"
+    } else {
+        "$operation took ${elapsed_ms}ms"
+    }
+    if level != expected_level || message != expected_message { return .None }
+    let expected = logs_format_line(process, operation, elapsed_ms, failed, time_ms)
+    if expected != "$raw_line\n" { return .None }
+    .Some(expected)
+}
+
+/// Reads the newest tail of a regular log file through a no-follow descriptor, bounded.
+priv fn logs_safe_tail(path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    if max_bytes == 0 { return "" }
+    let opened = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? }
+    let fd = match opened {
+        .Ok(handle) => handle,
+        .Err(_) => return "",
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = try { std.sys.Fs.stat_fd(fd)? }
+    let info = match stat {
+        .Ok(value) => value,
+        .Err(_) => return "",
+    }
+    if !logs_regular(info) { return "" }
+    let len = info.len
+    let start = if len > max_bytes { len - max_bytes } else { 0 }
+    let count = len - start
+    if count == 0 { return "" }
+    let read = try { std.sys.Fs.read_exact_at(fd, start, count)? }
+    let raw = match read {
+        .Ok(value) => value,
+        .Err(_) => return "",
+    }
+    if !std.bytes.is_valid_utf8(raw) { return "" }
+    let text = std.bytes.to_str(raw) ?? ""
+    if start == 0 { return text }
+    let next = text.find("\n") ?? return ""
+    if next + 1 >= text.len() { return "" }
+    text[next + 1..text.len()].clone()
+}
+
+/// The newest canonical log lines, oldest day first, bounded to exactly the feedback limit
+/// including day headers and separators. Only valid allowlisted operation lines survive and
+/// days older than a week (or past the 50 MB cap) are pruned before anything can be attached.
+pub fn logs_recent_in(dir: str, home: str, now_ms: u64) -> str needs { std.sys.Fs } {
+    if !logs_guard_folder(dir, false) { return "" }
+    let _ = logs_prune_limit_for(dir, now_ms, LOGS_KEEP_BYTES, 0)
+    let oldest = logs_cutoff_date(now_ms)
+    let today = logs_date(now_ms)
+    let sections: Vec<str> = []
+    let used: u64 = 0
+    for log in logs_day_files(dir) {
+        if log.day < oldest || log.day > today { continue }
+        let .Some(parts) = logs_split_name(log.name) else { continue }
+        let header = "# ${log.name}\n"
+        let sep: u64 = if sections.is_empty() { 0 } else { 1 }
+        let base = sep + header.len()
+        if used + base >= LOGS_FEEDBACK_LIMIT { break }
+        let room = LOGS_FEEDBACK_LIMIT - used - base
+        let tail = logs_safe_tail(log.file, room)
+        if tail.is_empty() { continue }
+        let lines: Vec<str> = []
+        for raw_line in tail.split("\n") {
+            if raw_line.is_empty() { continue }
+            if logs_canonical_line(raw_line, parts.0, parts.1) is .Some(canonical) {
+                lines.push(canonical)
+            }
+        }
+        if lines.is_empty() { continue }
+        let section = std.bytes.Bytes.with_capacity(base + room)
+        section.push_str(header)
+        for line in lines {
+            section.push_str(line)
+        }
+        let text = section.to_str() ?? ""
+        used += text.len() + sep
+        sections.push(text)
+    }
+    if sections.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(used)
+    let i = sections.len()
+    let first = true
+    while i > 0 {
+        i -= 1
+        if !first { out.push_str("\n") }
+        out.push_str(sections[i])
+        first = false
+    }
+    let logs = logs_scrub_home(out.to_str() ?? "", home)
+    if logs.trim().is_empty() { return "" }
+    logs
+}
+
+/// How many lines of `logs` are at error level or above, for the feedback dialog's count.
+pub fn logs_error_count(logs: str) -> u64 {
+    let count: u64 = 0
+    for line in logs.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let cur = std.json.Cursor.new(trimmed)
+        let level = cur.str_or("level", "") ?? ""
+        if level == "ERROR" || level == "FATAL" { count += 1 }
+    }
+    count
+}
+
+/// The desktop app's recent log, scrubbed and bounded for the feedback preview.
+/// Delivery callers schedule any network work off the UI thread; no background thread is started.
+pub fn recent_logs() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative } {
+    let dir = logs_dir()
+    if dir.is_empty() { return "" }
+    logs_recent_in(dir, account_home(), logs_now_ms())
+}

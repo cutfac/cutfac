@@ -1,0 +1,147 @@
+namespace cutfac.core
+
+// Shared agent wire protocol state and dispatch. The protocol is pure: it parses the synthetic
+// line streams a CLI writes and builds the newline-terminated wires written back to its stdin.
+
+@derive(Eq, Show, std.Json)
+pub struct AgentProtocol {
+    pub input: RunRequest
+    pub root: str = ""
+    pub cli_bin: str = ""
+    pub run_id: str = ""
+    pub mode: str = ""
+    pub args: Vec<str> = []
+    pub initial: str = ""
+    pub session: str = ""
+    pub turn: str = ""
+    pub stage: str = ""
+    pub pending: str = ""
+    pub counter: u64 = 0
+    pub env: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentSignal {
+    /// A store event kind, or "send" when `text` is wire data for the agent's stdin.
+    pub kind: str = ""
+    pub text: str = ""
+    pub request_id: str = ""
+}
+
+
+/// Whether this request is a real template-import turn, matched to the canonical request shape
+/// the import workflow produces. A normal item whose id merely starts with `import-` is not.
+pub fn agent_is_import(input: RunRequest) -> bool {
+    let item = input.item
+    if item.len() != 15 || !item.starts_with("import-") {
+        return false
+    }
+    let i: u64 = 0
+    while i < 8 {
+        let b = item.byte(7 + i)
+        let hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !hex {
+            return false
+        }
+        i += 1
+    }
+    if !input.feedback.is_empty() {
+        return false
+    }
+    let id = item[7..15]
+    let prefix = "import:$id:"
+    if !input.request_key.starts_with(prefix) {
+        return false
+    }
+    input.request_key.len() > prefix.len()
+}
+
+/// The CLI accepts an empty request id only for canonical import turns.
+priv fn agent_mcp_mountable(p: AgentProtocol) -> bool {
+    !p.input.feedback.trim().is_empty() || agent_is_import(p.input)
+}
+
+/// Arguments that launch this workspace's Cutfac MCP server for one run.
+pub fn agent_mcp_args(p: AgentProtocol) -> Vec<str> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("item", p.input.item)
+    w.field_str("request", p.input.feedback)
+    w.field_str("run", p.run_id)
+    w.end_object()
+    let payload = w.finish()
+    let args: Vec<str> = [
+        "mcp",
+        "--workspace",
+        p.root.clone(),
+        "--run",
+        payload,
+        "--no-feedback",
+    ]
+    args
+}
+
+/// Build one run's protocol state from its request, then let its agent adapter populate args and
+/// the first stdin wire. Trusted nonsecret Antigravity sign-in booleans are passed as env
+/// assignments to <code>acp_setup</code>, which consumes them before building the child env.
+pub fn agent_protocol_with_auth(
+    input: RunRequest,
+    root: str,
+    cli_bin: str,
+    run_id: str,
+    mode: str,
+    has_key: bool,
+    signed_in: bool,
+) -> AgentProtocol fails { WorkspaceError } {
+    let p = AgentProtocol {
+        input: input.clone(),
+        root: root.clone(),
+        cli_bin: cli_bin.clone(),
+        run_id: run_id.clone(),
+        mode: mode.clone(),
+    }
+    p.session = if p.input.session.is_empty() { "" } else { p.input.session.clone() }
+    if p.input.agent is .Antigravity {
+        if has_key {
+            p.env.push("CUTFAC_ANTIGRAVITY_HAS_API_KEY=1")
+        }
+        if signed_in {
+            p.env.push("CUTFAC_ANTIGRAVITY_SIGNED_IN=1")
+        }
+    }
+    match p.input.agent {
+        .Claude => claude_setup(mut p)?
+        .Codex => codex_setup(mut p)?
+        .OpenCode | .Antigravity => acp_setup(mut p)?
+    }
+    p
+}
+
+/// Build one run's protocol state with no trusted Antigravity auth hints.
+pub fn agent_protocol(
+    input: RunRequest,
+    root: str,
+    cli_bin: str,
+    run_id: str,
+    mode: str,
+) -> AgentProtocol fails { WorkspaceError } {
+    agent_protocol_with_auth(input, root, cli_bin, run_id, mode, false, false)?
+}
+
+/// Parse one line of agent stdout into store events and wire replies.
+pub fn agent_receive(mut p: AgentProtocol, line: str) -> Vec<AgentSignal> fails { WorkspaceError } {
+    match p.input.agent {
+        .Claude => claude_receive(mut p, line)?
+        .Codex => codex_receive(mut p, line)?
+        .OpenCode | .Antigravity => acp_receive(mut p, line)?
+    }
+}
+
+/// Turn one user control into the wire data it sends to the agent's stdin, or "" when none.
+pub fn agent_control(mut p: AgentProtocol, action: RunAction) -> str fails { WorkspaceError } {
+    match p.input.agent {
+        .Claude => claude_control(mut p, action)?
+        .Codex => codex_control(mut p, action)?
+        .OpenCode | .Antigravity => acp_control(mut p, action)?
+    }
+}

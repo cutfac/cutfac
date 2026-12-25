@@ -1,0 +1,1434 @@
+namespace cutfac.core
+
+pub const LEARN_MAX_SCREENSHOTS: u64 = 8
+
+@derive(Eq, Show, std.Json)
+pub struct LearnListing {
+    pub source: str = "web"
+    pub url: str = ""
+    pub name: str = ""
+    pub title: str = ""
+    pub summary: str = ""
+    pub description: str = ""
+    pub developer: str = ""
+    pub icon: str = ""
+    pub image: str = ""
+    pub screenshots: Vec<str> = []
+    pub app_store_link: str = ""
+    pub google_play_link: str = ""
+}
+
+pub struct LearnPictures {
+    pub icon: str = ""
+    pub images: Vec<str> = []
+}
+
+pub struct LearnPictureResult {
+    pub file: str = ""
+    pub warning: str = ""
+}
+
+pub struct LearnPath {
+    pub stored: str = ""
+    pub full: str = ""
+}
+
+pub struct LearnListingTry {
+    pub listing: Option<LearnListing> = .None
+    pub error: str = ""
+}
+
+pub struct LearnDownloadTry {
+    pub download: Option<LearnDownload> = .None
+    pub error: str = ""
+}
+
+struct LearnPlayApp {
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub image: Option<str> = .None
+    pub author: Option<str> = .None
+}
+
+pub fn learn_error_message(err: WorkspaceError) -> str {
+    match err {
+        .NotFound { message } => message.clone()
+        .PathEscape { .. } => "path leaves the workspace"
+        .InvalidConfig { message } => message.clone()
+        .Io { message } => message.clone()
+    }
+}
+
+pub fn learn_is_url_input(text: str) -> bool {
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() { return false }
+    let first = trimmed.byte(0)
+    let first_alpha = (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+    if !first_alpha { return false }
+    let i: u64 = 1
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+            b == 43 || b == 45 || b == 46
+        if !ok { break }
+        i += 1
+    }
+    if i + 2 < trimmed.len() && trimmed.byte(i) == 58 && trimmed.byte(i + 1) == 47 &&
+        trimmed.byte(i + 2) == 47 {
+        return true
+    }
+    false
+}
+
+fn learn_is_w_byte(b: u8) -> bool {
+    b == 119 || b == 87
+}
+
+pub fn learn_starts_www(text: str) -> bool {
+    let trimmed = text.trim().clone()
+    if trimmed.len() < 4 { return false }
+    learn_is_w_byte(trimmed.byte(0)) && learn_is_w_byte(trimmed.byte(1)) &&
+        learn_is_w_byte(trimmed.byte(2)) && trimmed.byte(3) == 46
+}
+
+pub fn learn_clean_path(ws: Workspace, text: str) -> LearnPath fails { WorkspaceError } {
+    let given = text.trim().clone()
+    if given.is_empty() {
+        fail .InvalidConfig { message: "A source needs a path or a link" }
+    }
+    if given == "~" || given.starts_with("~/") {
+        fail .InvalidConfig { message: "Write the full path instead of $given" }
+    }
+    let full = if given.starts_with("/") {
+        std.path.normalize(given)
+    } else {
+        std.path.normalize(std.path.join(ws.root, given))
+    }
+    let root_trim = ws.root.clone()
+    let root_end = root_trim.len()
+    let mut_root_end = root_end
+    while mut_root_end > 1 && root_trim.byte(mut_root_end - 1) == 47 {
+        mut_root_end -= 1
+    }
+    let root = root_trim[0..mut_root_end].clone()
+    let stored = if full == root {
+        "."
+    } else if full.starts_with("$root/") {
+        full[(root.len() + 1)..full.len()].clone()
+    } else {
+        full.clone()
+    }
+    LearnPath { stored, full }
+}
+
+fn learn_strip_extension(name: str) -> str {
+    if !name.contains(".") { return name.clone() }
+    let dot = name.rfind(".") ?? name.len()
+    name[0..dot].clone()
+}
+
+fn learn_is_text_name(name: str) -> bool {
+    let ext = learn_extension(name)
+    ext == "md" || ext == "markdown" || ext == "txt"
+}
+
+fn learn_is_readme_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name.clone())
+    if lower == "readme" { return true }
+    if lower.starts_with("readme.") {
+        let rest = lower[7..lower.len()].clone()
+        return rest == "md" || rest == "markdown" || rest == "txt"
+    }
+    false
+}
+
+fn learn_read_text_prefix(abs_path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(abs_path.clone(), max_bytes)?
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let view = bytes.view_of()
+    let safe = if bytes.len() == 0 { 0 } else { std.bytes.utf8_safe_prefix_len(view, bytes.len()) }
+    if safe == 0 { return "" }
+    std.text.from_utf8_slice(view[0..safe]) ?? ""
+}
+
+fn learn_is_system_alias(path: str) -> bool {
+    path == "/var" || path == "/tmp" || path == "/etc"
+}
+
+/// Validate every component of an external absolute source path, rejecting symlinks and special files.
+fn learn_validate_external_path(full: str) -> std.sys.Stat needs { std.sys.Fs } fails { WorkspaceError } {
+    if !full.starts_with("/") {
+        fail .InvalidConfig { message: "A source path must be absolute or inside the workspace" }
+    }
+    let parts = full.split("/")
+    let segs: Vec<str> = []
+    let p: u64 = 0
+    while p < parts.len() {
+        let seg = parts[p].clone()
+        if !seg.is_empty() && seg != "." {
+            segs.push(seg)
+        }
+        p += 1
+    }
+    if segs.is_empty() {
+        fail .InvalidConfig { message: "Nothing to read at ${full}" }
+    }
+    let cur = ""
+    let final_stat: Option<std.sys.Stat> = .None
+    let i: u64 = 0
+    while i < segs.len() {
+        cur = "$cur/${segs[i]}"
+        let inspected: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur.clone())?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .NotFound {
+                    fail .InvalidConfig { message: "Nothing to read at ${full}" }
+                }
+                fail .InvalidConfig { message: "Could not inspect source path" }
+            }
+        }
+        let .Some(st) = inspected else {
+            fail .InvalidConfig { message: "Nothing to read at ${full}" }
+        }
+        if st.kind == .Symlink {
+            if !learn_is_system_alias(cur.clone()) {
+                fail .InvalidConfig { message: "Source path contains a symbolic link" }
+            }
+        } else if i + 1 < segs.len() {
+            if st.kind != .Dir {
+                fail .InvalidConfig { message: "Source path has a non-directory component" }
+            }
+        } else {
+            if st.kind != .File && st.kind != .Dir {
+                fail .InvalidConfig { message: "Unsupported source file type" }
+            }
+            final_stat = .Some(st)
+        }
+        i += 1
+    }
+    let .Some(st) = final_stat else {
+        fail .InvalidConfig { message: "Nothing to read at ${full}" }
+    }
+    st
+}
+
+// ---- HTML + listing parsing ----
+
+priv fn learn_is_html_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn learn_is_tag_end_boundary(b: u8) -> bool {
+    learn_is_html_ws(b) || b == 62 || b == 47
+}
+
+priv fn learn_parse_hex_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let digit = if b >= 48 && b <= 57 {
+            b - 48
+        } else if b >= 97 && b <= 102 {
+            b - 87
+        } else if b >= 65 && b <= 70 {
+            b - 55
+        } else {
+            return .None
+        }
+        value = value * 16 + digit.to_u64()
+        i += 1
+    }
+    .Some(value)
+}
+
+pub fn learn_decode_entities(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    let len = text.len()
+    while i < len {
+        if text.byte(i) == 38 {
+            let search_end = if i + 16 < len { i + 16 } else { len }
+            let semi = std.text.find_sub_in(text, i + 1, search_end, ";")
+            if semi is .Some(e) && e > i + 1 {
+                let code = text[(i + 1)..e].clone()
+                let lower = std.text.ascii_lower_str(code.clone())
+                let decoded = ""
+                let found = true
+                if lower == "amp" {
+                    decoded = "&"
+                } else if lower == "lt" {
+                    decoded = "<"
+                } else if lower == "gt" {
+                    decoded = ">"
+                } else if lower == "quot" {
+                    decoded = "\""
+                } else if lower == "apos" {
+                    decoded = "'"
+                } else if lower == "nbsp" {
+                    decoded = " "
+                } else if code.starts_with("#x") || code.starts_with("#X") {
+                    let hex = code[2..code.len()].clone()
+                    if learn_parse_hex_u64(hex) is .Some(cp) && cp <= 0x10FFFF {
+                        decoded = std.text.from_scalar(cp.to_u32())
+                    } else {
+                        found = false
+                    }
+                } else if code.starts_with("#") {
+                    let dec = code[1..code.len()].clone()
+                    let parsed = try { std.num.parse_u64(dec)? } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => 0
+                    }
+                    if parsed > 0 && parsed <= 0x10FFFF {
+                        decoded = std.text.from_scalar(parsed.to_u32())
+                    } else {
+                        found = false
+                    }
+                } else {
+                    found = false
+                }
+                if found {
+                    out.push_str(decoded)
+                    i = e + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn learn_attr(tag: str, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(tag.clone())
+    let needle = "${std.text.ascii_lower_str(name)}="
+    let pos: u64 = 1
+    while pos + needle.len() <= lower.len() {
+        let before = lower.byte(pos - 1)
+        if learn_is_html_ws(before) &&
+            std.text.matches_at(lower, pos, needle) {
+            let qpos = pos + needle.len()
+            if qpos < tag.len() {
+                let quote = tag.byte(qpos)
+                if quote == 34 || quote == 39 {
+                    let close = std.text.find_sub_in(tag, qpos + 1, tag.len(), if quote == 34 { "\"" } else { "'" })
+                    if close is .Some(end) {
+                        let raw = tag[(qpos + 1)..end].clone()
+                        return .Some(learn_decode_entities(raw))
+                    }
+                    return .None
+                }
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+pub fn learn_meta(html: str, key: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(html.clone())
+    let pos: u64 = 0
+    let len = html.len()
+    loop {
+        let hit = std.text.find_sub_in(lower, pos, len, "<meta")
+        let .Some(s) = hit else { return .None }
+        let after = s + 5
+        if after < len && !learn_is_tag_end_boundary(lower.byte(after)) {
+            pos = after
+            continue
+        }
+        let gt = std.text.find_sub_in(lower, after, len, ">")
+        let .Some(g) = gt else { return .None }
+        let tag = html[s..(g + 1)].clone()
+        let prop = learn_attr(tag.clone(), "property")
+        let name_attr = learn_attr(tag.clone(), "name")
+        let matches = (prop is .Some(p) && p == key) || (name_attr is .Some(n) && n == key)
+        if matches {
+            if learn_attr(tag, "content") is .Some(content) {
+                let trimmed = content.trim().clone()
+                if !trimmed.is_empty() {
+                    return .Some(trimmed)
+                }
+            }
+        }
+        pos = g + 1
+    }
+    .None
+}
+
+pub fn learn_link_href(html: str, rel: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(html.clone())
+    let pos: u64 = 0
+    let len = html.len()
+    loop {
+        let hit = std.text.find_sub_in(lower, pos, len, "<link")
+        let .Some(s) = hit else { return .None }
+        let after = s + 5
+        if after < len && !learn_is_tag_end_boundary(lower.byte(after)) {
+            pos = after
+            continue
+        }
+        let gt = std.text.find_sub_in(lower, after, len, ">")
+        let .Some(g) = gt else { return .None }
+        let tag = html[s..(g + 1)].clone()
+        if learn_attr(tag.clone(), "rel") is .Some(rel_value) {
+            let rel_lower = std.text.ascii_lower_str(rel_value)
+            let parts = rel_lower.split_whitespace()
+            let mut_match = false
+            let i: u64 = 0
+            while i < parts.len() {
+                if parts[i] == rel {
+                    mut_match = true
+                    break
+                }
+                i += 1
+            }
+            if mut_match {
+                if learn_attr(tag, "href") is .Some(href) {
+                    let trimmed = href.trim().clone()
+                    if !trimmed.is_empty() {
+                        return .Some(trimmed)
+                    }
+                }
+            }
+        }
+        pos = g + 1
+    }
+    .None
+}
+
+pub fn learn_html_text(html: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(html.len())
+    let i: u64 = 0
+    let len = html.len()
+    while i < len {
+        if html.byte(i) == 60 {
+            let gt = std.text.find_sub_in(html, i + 1, len, ">")
+            let .Some(g) = gt else {
+                out.push_byte(html.byte(i))
+                i += 1
+                continue
+            }
+            let inner = std.text.ascii_lower_str(html[(i + 1)..g].clone())
+            let trimmed = inner.trim().clone()
+            if trimmed == "br" || trimmed == "br/" || trimmed == "br /" ||
+                trimmed.starts_with("br ") || trimmed.starts_with("br/") {
+                out.push_byte(10)
+            }
+            i = g + 1
+            continue
+        }
+        out.push_byte(html.byte(i))
+        i += 1
+    }
+    let raw = out.to_str() ?? ""
+    let decoded = learn_decode_entities(raw)
+    decoded.trim().clone()
+}
+
+fn learn_title_tag_content(html: str) -> str {
+    let lower = std.text.ascii_lower_str(html.clone())
+    let open = std.text.find_sub_in(lower, 0, lower.len(), "<title")
+    let .Some(s) = open else { return "" }
+    let gt = std.text.find_sub_in(lower, s, lower.len(), ">")
+    let .Some(g) = gt else { return "" }
+    let close = std.text.find_sub_in(lower, g + 1, lower.len(), "</title>")
+    let .Some(c) = close else { return "" }
+    html[(g + 1)..c].clone()
+}
+
+fn learn_has_id_digits(url: str) -> bool {
+    let i: u64 = 0
+    while i + 2 < url.len() {
+        if url.byte(i) == 105 && url.byte(i + 1) == 100 {
+            let b = url.byte(i + 2)
+            if b >= 48 && b <= 57 { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn learn_parse_web_html(html: str, url: str) -> LearnListing {
+    let og_title = learn_meta(html.clone(), "og:title")
+    let title_raw = match og_title {
+        .Some(t) => t
+        .None => learn_html_text(learn_title_tag_content(html.clone()))
+    }
+    let title = title_raw.trim().clone()
+    let summary = if learn_meta(html.clone(), "og:description") is .Some(t) {
+        t
+    } else if learn_meta(html.clone(), "description") is .Some(d) {
+        d
+    } else {
+        ""
+    }
+    let name = if learn_meta(html.clone(), "og:site_name") is .Some(site) {
+        site
+    } else if title.is_empty() {
+        ""
+    } else {
+        learn_short_name(title.clone())
+    }
+    let icon_raw = if learn_link_href(html.clone(), "apple-touch-icon") is .Some(h) {
+        h
+    } else if learn_link_href(html.clone(), "icon") is .Some(h) {
+        h
+    } else {
+        ""
+    }
+    let image_raw = if learn_meta(html.clone(), "og:image") is .Some(img) { img } else { "" }
+    let mut_icon = ""
+    if !icon_raw.is_empty() {
+        if learn_url_join(url, icon_raw.clone()) is .Some(abs) {
+            mut_icon = abs
+        }
+    }
+    let mut_image = ""
+    if !image_raw.is_empty() {
+        if learn_url_join(url, image_raw.clone()) is .Some(abs) {
+            mut_image = abs
+        }
+    }
+
+    let lower = std.text.ascii_lower_str(html.clone())
+    let pos: u64 = 0
+    let app_link = ""
+    let play_link = ""
+    while pos < lower.len() {
+        let hit = std.text.find_sub_in(lower, pos, lower.len(), "href=\"")
+        let .Some(h) = hit else { break }
+        let val_start = h + 6
+        let end_hit = std.text.find_sub_in(lower, val_start, lower.len(), "\"")
+        let .Some(e) = end_hit else { break }
+        let raw_link = learn_decode_entities(html[val_start..e].clone())
+        let parsed_link = learn_parse_url(raw_link.clone())
+        if parsed_link is .Some(lu) && lu.scheme == "https" {
+            if app_link.is_empty() && lu.host == "apps.apple.com" &&
+                learn_has_id_digits(raw_link.clone()) {
+                app_link = raw_link.clone()
+            }
+            if play_link.is_empty() && lu.host == "play.google.com" &&
+                (std.text.contains(raw_link.clone(), "?id=") || std.text.contains(raw_link.clone(), "&id=")) {
+                play_link = raw_link.clone()
+            }
+        }
+        pos = e + 1
+    }
+
+    LearnListing {
+        source: "web",
+        url: url.clone(),
+        name,
+        title,
+        summary: summary.clone(),
+        description: summary,
+        developer: "",
+        icon: mut_icon,
+        image: mut_image,
+        screenshots: [],
+        app_store_link: app_link,
+        google_play_link: play_link,
+    }
+}
+
+fn learn_value_str(obj: view std.json.Value, key: str) -> Option<str> {
+    let .Some(val) = obj.get_view(key) else { return .None }
+    if val.is_str() {
+        return .Some(val.as_str() ?? "")
+    }
+    .None
+}
+
+fn learn_value_str_or_empty(obj: view std.json.Value, key: str) -> str {
+    match learn_value_str(obj, key) {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+fn learn_upgrade_shot(url: str) -> str {
+    let len = url.len()
+    if len == 0 { return url.clone() }
+    let last_slash = learn_rfind_byte(url, 47)
+    let slash = match last_slash {
+        .Some(v) => v
+        .None => 0
+    }
+    let seg_start = if last_slash is .Some(_) { slash + 1 } else { 0 }
+    let dot = std.text.find_sub_in(url, seg_start, len, ".")
+    let .Some(d) = dot else { return url.clone() }
+    let seg = url[seg_start..d].clone()
+    // expects <digits>x<digits>bb
+    if !seg.ends_with("bb") { return url.clone() }
+    let core = seg[0..(seg.len() - 2)].clone()
+    let xpos = std.text.find_sub_in(core, 0, core.len(), "x")
+    let .Some(x) = xpos else { return url.clone() }
+    let left = core[0..x].clone()
+    let right = core[(x + 1)..core.len()].clone()
+    if left.is_empty() || right.is_empty() { return url.clone() }
+    let mut_i: u64 = 0
+    while mut_i < left.len() {
+        let b = left.byte(mut_i)
+        if b < 48 || b > 57 { return url.clone() }
+        mut_i += 1
+    }
+    mut_i = 0
+    while mut_i < right.len() {
+        let b = right.byte(mut_i)
+        if b < 48 || b > 57 { return url.clone() }
+        mut_i += 1
+    }
+    let ext = url[(d + 1)..len].clone()
+    let prefix = url[0..seg_start].clone()
+    "${prefix}1290x0w.$ext"
+}
+
+pub fn learn_parse_app_store_lookup(json_text: str, url: str) -> Option<LearnListing> {
+    let root = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(results) = root.get_view("results") else { return .None }
+    if !results.is_array() || results.len() == 0 { return .None }
+    let .Some(first) = results.at_view(0) else { return .None }
+    if !first.is_object() { return .None }
+    let name = learn_value_str_or_empty(first, "trackName")
+    let raw_url = learn_value_str(first, "trackViewUrl") ?? ""
+    let view_url = if std.text.find_sub_in(raw_url, 0, raw_url.len(), "?") is .Some(q) {
+        raw_url[0..q].clone()
+    } else if raw_url.is_empty() {
+        url.clone()
+    } else {
+        raw_url
+    }
+    let description = learn_value_str_or_empty(first, "description")
+    let seller = learn_value_str(first, "sellerName") ?? ""
+    let artist = learn_value_str(first, "artistName") ?? ""
+    let developer = if seller.is_empty() { artist } else { seller }
+    let icon = learn_value_str(first, "artworkUrl512") ?? ""
+    let shots: Vec<str> = []
+    if first.get_view("screenshotUrls") is .Some(list) && list.is_array() {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(shot) {
+                    shots.push(learn_upgrade_shot(shot))
+                }
+            }
+            i += 1
+        }
+    }
+    .Some(LearnListing {
+        source: "appStore",
+        url: view_url,
+        name: name.clone(),
+        title: "",
+        summary: learn_first_sentence(description.clone()),
+        description,
+        developer,
+        icon,
+        image: "",
+        screenshots: shots,
+        app_store_link: "",
+        google_play_link: "",
+    })
+}
+
+fn learn_play_app_from_value(value: view std.json.Value) -> Option<LearnPlayApp> {
+    if !value.is_object() { return .None }
+    let kind = learn_value_str(value, "@type") ?? ""
+    if kind != "SoftwareApplication" { return .None }
+    let author: Option<str> = match value.get_view("author") {
+        .Some(obj) => learn_value_str(obj, "name"),
+        .None => .None
+    }
+    .Some(LearnPlayApp {
+        name: learn_value_str(value, "name"),
+        description: learn_value_str(value, "description"),
+        image: learn_value_str(value, "image"),
+        author,
+    })
+}
+
+fn learn_play_app(html: str) -> Option<LearnPlayApp> {
+    let lower = std.text.ascii_lower_str(html.clone())
+    let pos: u64 = 0
+    let len = html.len()
+    loop {
+        let hit = std.text.find_sub_in(lower, pos, len, "<script")
+        let .Some(s) = hit else { return .None }
+        let gt = std.text.find_sub_in(lower, s + 7, len, ">")
+        let .Some(g) = gt else { return .None }
+        let open_tag = lower[s..(g + 1)].clone()
+        let content_start = g + 1
+        let close = std.text.find_sub_in(lower, content_start, len, "</script>")
+        let .Some(c) = close else { return .None }
+        if std.text.contains(open_tag, "application/ld+json") {
+            let content = html[content_start..c].clone()
+            let parsed = try { std.json.Value.parse(content)? } catch {
+                std.json.Bad { .. } => return .None
+            }
+            if parsed.is_array() {
+                let i: u64 = 0
+                while i < parsed.len() {
+                    if parsed.at_view(i) is .Some(item) {
+                        if learn_play_app_from_value(item) is .Some(app) {
+                            return .Some(app)
+                        }
+                    }
+                    i += 1
+                }
+            } else if learn_play_app_from_value(parsed) is .Some(app) {
+                return .Some(app)
+            }
+        }
+        pos = c + 9
+        if pos >= len { return .None }
+    }
+    .None
+}
+
+fn learn_play_shot_upsize(src: str) -> str {
+    let last_slash = learn_rfind_byte(src, 47)
+    let last_eq = learn_rfind_byte(src, 61)
+    let .Some(eq) = last_eq else { return src.clone() }
+    if last_slash is .Some(slash) && eq < slash {
+        return src.clone()
+    }
+    let prefix = src[0..eq].clone()
+    "$prefix=h2048"
+}
+
+pub fn learn_parse_play_html(html: str, url: str) -> LearnListing {
+    let app = learn_play_app(html.clone())
+    let app_name: Option<str> = match app { .Some(a) => a.name.clone(), .None => .None }
+    let app_desc: Option<str> = match app { .Some(a) => a.description.clone(), .None => .None }
+    let app_image: Option<str> = match app { .Some(a) => a.image.clone(), .None => .None }
+    let app_author: Option<str> = match app { .Some(a) => a.author.clone(), .None => .None }
+
+    let lower = std.text.ascii_lower_str(html.clone())
+    let full_description: Option<str> = .None
+    if std.text.find_sub_in(lower, 0, lower.len(), "data-g-id=\"description\"") is .Some(at) {
+        let gt = std.text.find_sub_in(lower, at, lower.len(), ">")
+        if gt is .Some(g) {
+            let close = std.text.find_sub_in(lower, g + 1, lower.len(), "</div>")
+            if close is .Some(c) {
+                full_description = .Some(learn_html_text(html[(g + 1)..c].clone()))
+            }
+        }
+    }
+
+    let shots: Vec<str> = []
+    let pos: u64 = 0
+    while pos < lower.len() {
+        let hit = std.text.find_sub_in(lower, pos, lower.len(), "<img")
+        let .Some(s) = hit else { break }
+        let after = s + 4
+        if after < lower.len() && !learn_is_tag_end_boundary(lower.byte(after)) {
+            pos = after
+            continue
+        }
+        let gt = std.text.find_sub_in(lower, after, lower.len(), ">")
+        let .Some(g) = gt else { break }
+        let tag_lower = lower[s..(g + 1)].clone()
+        if std.text.contains(tag_lower, "data-screenshot-index") {
+            let tag = html[s..(g + 1)].clone()
+            if learn_attr(tag, "src") is .Some(src) {
+                let trimmed = src.trim().clone()
+                if !trimmed.is_empty() {
+                    let upscaled = learn_play_shot_upsize(trimmed)
+                    if !shots.contains(upscaled.clone()) {
+                        shots.push(upscaled)
+                    }
+                }
+            }
+        }
+        pos = g + 1
+    }
+
+    let mut_name = ""
+    if app_name is .Some(n) {
+        mut_name = n
+    }
+    if mut_name.is_empty() {
+        if learn_meta(html.clone(), "og:title") is .Some(og) {
+            let suffix = " - Apps on Google Play"
+            if og.ends_with(suffix) {
+                mut_name = og[0..(og.len() - suffix.len())].clone()
+            } else {
+                mut_name = og
+            }
+        }
+    }
+    let mut_desc = if full_description is .Some(full) {
+        full.clone()
+    } else if app_desc is .Some(d) {
+        d.clone()
+    } else {
+        ""
+    }
+    let mut_summary = if app_desc is .Some(d) {
+        d.clone()
+    } else {
+        learn_first_sentence(mut_desc.clone())
+    }
+    let mut_dev = if app_author is .Some(author_name) { author_name.clone() } else { "" }
+    let mut_icon = if app_image is .Some(img) && !img.is_empty() { "$img=s512" } else { "" }
+
+    LearnListing {
+        source: "googlePlay",
+        url: url.clone(),
+        name: mut_name,
+        title: "",
+        summary: mut_summary,
+        description: mut_desc,
+        developer: mut_dev,
+        icon: mut_icon,
+        image: "",
+        screenshots: shots,
+        app_store_link: "",
+        google_play_link: "",
+    }
+}
+
+fn learn_app_store_id(url: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 2 < url.len() {
+        if url.byte(i) == 105 && url.byte(i + 1) == 100 {
+            let b = url.byte(i + 2)
+            if b >= 48 && b <= 57 {
+                let start = i + 2
+                let mut_end = start
+                while mut_end < url.len() {
+                    let c = url.byte(mut_end)
+                    if c >= 48 && c <= 57 {
+                        mut_end += 1
+                    } else {
+                        break
+                    }
+                }
+                return .Some(url[start..mut_end].clone())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn learn_app_store_country(url: str) -> str {
+    let marker = "apps.apple.com/"
+    let hit = std.text.find_sub_in(url, 0, url.len(), marker)
+    let .Some(at) = hit else { return "us" }
+    let start = at + marker.len()
+    if start + 3 <= url.len() {
+        let seg = url[start..(start + 3)].clone()
+        if seg.byte(2) == 47 {
+            let c0 = seg.byte(0)
+            let c1 = seg.byte(1)
+            if c0 >= 97 && c0 <= 122 && c1 >= 97 && c1 <= 122 {
+                return seg[0..2].clone()
+            }
+        }
+    }
+    "us"
+}
+
+fn learn_query_param(query: str, key: str) -> Option<str> {
+    let pairs = query.split("&")
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs[i].clone()
+        if !pair.is_empty() {
+            let eq = std.text.find_sub_in(pair, 0, pair.len(), "=")
+            let name = match eq {
+                .Some(at) => pair[0..at].clone()
+                .None => pair.clone()
+            }
+            if name == key {
+                if eq is .Some(at) {
+                    return .Some(pair[(at + 1)..pair.len()].clone())
+                }
+                return .Some("")
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn learn_fetch_listing(
+    ws: Workspace,
+    url: str,
+    tools: LearnTools,
+) -> LearnListing needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let parsed = learn_parse_url(url)
+    let .Some(u) = parsed else {
+        fail .InvalidConfig { message: "Not a URL: $url" }
+    }
+    let source = learn_detect_source(url)
+    if source == "appStore" {
+        let id = learn_app_store_id(url)
+        let .Some(app_id) = id else {
+            fail .InvalidConfig { message: "No app id in App Store URL: $url" }
+        }
+        let country = learn_app_store_country(url)
+        let lookup_url = "https://itunes.apple.com/lookup?id=$app_id&country=$country"
+        let body = learn_fetch_text(ws, lookup_url, tools)?
+        let listing = learn_parse_app_store_lookup(body, url)
+        let .Some(found) = listing else {
+            fail .Io { message: "App Store lookup found nothing for $url" }
+        }
+        return found
+    }
+    if source == "googlePlay" {
+        let package: Option<str> = match u.query {
+            .Some(q) => learn_query_param(q, "id")
+            .None => .None
+        }
+        let .Some(pkg) = package else {
+            fail .InvalidConfig { message: "No package id in Google Play URL: $url" }
+        }
+        if pkg.is_empty() {
+            fail .InvalidConfig { message: "No package id in Google Play URL: $url" }
+        }
+        let encoded = encode_uri_component(pkg)
+        let page = "https://play.google.com/store/apps/details?id=$encoded&hl=en&gl=US"
+        let body = learn_fetch_text(ws, page, tools)?
+        return learn_parse_play_html(body, url)
+    }
+    let body = learn_fetch_text(ws, url.clone(), tools)?
+    learn_parse_web_html(body, url)
+}
+
+fn learn_try_fetch_listing(
+    ws: Workspace,
+    url: str,
+    tools: LearnTools,
+) -> LearnListingTry needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let outcome: Option<LearnListing> = try {
+        .Some(learn_fetch_listing(ws, url, tools)?)
+    } catch {
+        WorkspaceError.NotFound { message } => {
+            return LearnListingTry { listing: .None, error: message }
+        }
+        WorkspaceError.PathEscape { .. } => {
+            return LearnListingTry { listing: .None, error: "path leaves the workspace" }
+        }
+        WorkspaceError.InvalidConfig { message } => {
+            return LearnListingTry { listing: .None, error: message }
+        }
+        WorkspaceError.Io { message } => {
+            return LearnListingTry { listing: .None, error: message }
+        }
+    }
+    LearnListingTry { listing: outcome, error: "" }
+}
+
+fn learn_try_download_video(
+    ws: Workspace,
+    dir_rel: str,
+    url: str,
+    tools: LearnTools,
+) -> LearnDownloadTry needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let outcome: Option<LearnDownload> = try {
+        .Some(learn_download_video(ws, dir_rel, url, tools)?)
+    } catch {
+        WorkspaceError.NotFound { message } => {
+            return LearnDownloadTry { download: .None, error: message }
+        }
+        WorkspaceError.PathEscape { .. } => {
+            return LearnDownloadTry { download: .None, error: "path leaves the workspace" }
+        }
+        WorkspaceError.InvalidConfig { message } => {
+            return LearnDownloadTry { download: .None, error: message }
+        }
+        WorkspaceError.Io { message } => {
+            return LearnDownloadTry { download: .None, error: message }
+        }
+    }
+    LearnDownloadTry { download: outcome, error: "" }
+}
+
+// ---- pictures ----
+
+fn learn_picture_ext(content_type: str) -> str {
+    if content_type == "image/png" { return "png" }
+    if content_type == "image/jpeg" || content_type == "image/jpg" { return "jpg" }
+    if content_type == "image/webp" { return "webp" }
+    if content_type == "image/gif" { return "gif" }
+    if content_type == "application/octet-stream" || content_type.is_empty() { return "jpg" }
+    ""
+}
+
+fn learn_save_picture(
+    ws: Workspace,
+    url: str,
+    stem: str,
+    dir_rel: str,
+    tools: LearnTools,
+) -> LearnPictureResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let temp_rel = learn_temp_file(ws, dir_rel, "pic-$stem")?
+    defer learn_ws_remove_file_quiet(ws, temp_rel.clone())
+    let fetched = learn_fetch_to(ws, url.clone(), temp_rel.clone(), tools)?
+    let safe_url = learn_url_for_log(url)
+    let result = LearnPictureResult { file: "", warning: "" }
+    if !fetched.ok {
+        result.warning = "Could not download $safe_url: ${learn_sanitize_log(fetched.error)}"
+    } else {
+        let ext = learn_picture_ext(fetched.content_type.clone())
+        if ext.is_empty() {
+            result.warning = "Could not download $safe_url: $safe_url: not a picture the board can show (${fetched.content_type})"
+        } else {
+            let bytes = try {
+                learn_ws_read_bytes(ws, temp_rel.clone())?
+            } catch {
+                WorkspaceError.NotFound { .. } => {
+                    result.warning = "Could not download $safe_url: could not read the picture"
+                    Vec.new<u8>()
+                }
+                WorkspaceError.PathEscape { .. } => {
+                    result.warning = "Could not download $safe_url: could not read the picture"
+                    Vec.new<u8>()
+                }
+                WorkspaceError.InvalidConfig { .. } => {
+                    result.warning = "Could not download $safe_url: could not read the picture"
+                    Vec.new<u8>()
+                }
+                WorkspaceError.Io { .. } => {
+                    result.warning = "Could not download $safe_url: could not read the picture"
+                    Vec.new<u8>()
+                }
+            }
+            if bytes.len() > 0 {
+                let file = "$stem.$ext"
+                learn_ws_write_bytes(ws, "$dir_rel/$file", bytes)?
+                if learn_ws_nonempty_file(ws, "$dir_rel/$file")? {
+                    result.file = file
+                } else {
+                    result.warning = "Could not download $safe_url: empty picture"
+                }
+            } else if result.warning.is_empty() {
+                result.warning = "Could not download $safe_url: empty picture"
+            }
+        }
+    }
+    result
+}
+
+pub fn learn_save_pictures(
+    ws: Workspace,
+    listing: LearnListing,
+    dir_rel: str,
+    tools: LearnTools,
+    mut warnings: Vec<str>,
+) -> LearnPictures needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let assets_url: Vec<str> = []
+    let assets_stem: Vec<str> = []
+    if !listing.icon.is_empty() {
+        assets_url.push(listing.icon.clone())
+        assets_stem.push("icon")
+    }
+    if !listing.image.is_empty() {
+        assets_url.push(listing.image.clone())
+        assets_stem.push("image")
+    }
+    let max_shots = if listing.screenshots.len() < LEARN_MAX_SCREENSHOTS {
+        listing.screenshots.len()
+    } else {
+        LEARN_MAX_SCREENSHOTS
+    }
+    let s: u64 = 0
+    while s < max_shots {
+        let n = s + 1
+        let stem = if n < 10 { "shot-0$n" } else { "shot-$n" }
+        assets_url.push(listing.screenshots[s].clone())
+        assets_stem.push(stem)
+        s += 1
+    }
+    let result = LearnPictures {}
+    let i: u64 = 0
+    while i < assets_url.len() {
+        let saved = learn_save_picture(ws, assets_url[i], assets_stem[i], dir_rel, tools) ?? LearnPictureResult {
+            file: "", warning: "Could not save ${assets_stem[i]}: unsafe or unreadable picture",
+        }
+        if !saved.file.is_empty() {
+            if assets_stem[i] == "icon" {
+                result.icon = saved.file
+            } else {
+                result.images.push(saved.file)
+            }
+        } else if !saved.warning.is_empty() {
+            warnings.push(saved.warning)
+        }
+        i += 1
+    }
+    result
+}
+
+// ---- local files and folders ----
+
+fn learn_basename(path: str) -> str {
+    let trimmed = path.trim().clone()
+    if trimmed.is_empty() { return "" }
+    let slash = learn_rfind_byte(trimmed, 47)
+    match slash {
+        .Some(at) => trimmed[(at + 1)..trimmed.len()].clone()
+        .None => trimmed
+    }
+}
+
+fn learn_is_simple_ext(ext: str) -> bool {
+    if ext.is_empty() || ext.len() > 8 { return false }
+    let i: u64 = 0
+    while i < ext.len() {
+        let b = ext.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 122)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn learn_copy_from_abs(
+    ws: Workspace,
+    src_full: str,
+    dst_rel: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let dst = learn_abs(ws, dst_rel.clone())?
+    try {
+        std.sys.Fs.copy_file(src_full, dst)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not copy the source file" }
+    }
+    if !learn_ws_nonempty_file(ws, dst_rel)? {
+        fail .Io { message: "The copied file was empty" }
+    }
+}
+
+fn learn_local_folder(
+    ws: Workspace,
+    full: str,
+    stored: str,
+    tools: LearnTools,
+) -> LearnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let entries = try {
+        std.sys.Fs.list(full.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail .InvalidConfig { message: "Nothing to read at the source folder" }
+    }
+    let readme = ""
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        if entry.kind == .File && learn_is_readme_name(entry.name.clone()) {
+            readme = entry.name.clone()
+            break
+        }
+        i += 1
+    }
+    let text = if readme.is_empty() {
+        ""
+    } else {
+        learn_read_text_prefix("$full/$readme", 65536)
+    }
+    let summary = learn_summarize(text)
+    let raw_title = match summary.title {
+        .Some(t) => t
+        .None => learn_basename(full.clone())
+    }
+    let title = learn_one_line(raw_title)
+    let created = learn_claim_learned(ws, title.clone(), "folder", "")?
+    let id = created.id.clone()
+    let dir_rel = learn_learned_rel(ws, id.clone())
+    errdefer learn_remove_dir_quiet(ws, dir_rel.clone())
+    let added = "${std.sys.Clock.now()}"
+    let doc = LearnDoc {
+        id: id.clone(),
+        kind: "folder",
+        title: title.clone(),
+        description: summary.description,
+        source_path: stored.clone(),
+        added_at: added,
+    }
+    learn_write_learned(ws, dir_rel.clone(), doc.clone())?
+    learn_add_about_section(ws, id.clone(), dir_rel.clone(), doc)?
+    let abs_dir = learn_abs(ws, dir_rel)?
+    LearnOutcome {
+        learned: LearnedSummary { id, kind: "folder", title, abs_dir, unread: true },
+        warnings: [],
+    }
+}
+
+fn learn_local_file(
+    ws: Workspace,
+    full: str,
+    name: str,
+    stored: str,
+    upload: bool,
+    tools: LearnTools,
+) -> LearnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let ext = learn_extension(name.clone())
+    let video = learn_is_video_name(name.clone())
+    let image = learn_is_image_name(name.clone())
+    let text = if learn_is_text_name(name.clone()) {
+        learn_read_text_prefix(full.clone(), 65536)
+    } else {
+        ""
+    }
+    let summary = learn_summarize(text)
+    let raw_title = match summary.title {
+        .Some(t) => t
+        .None => learn_strip_extension(name.clone())
+    }
+    let title = learn_one_line(raw_title)
+    let kind = if video { "video" } else { "file" }
+    let created = learn_claim_learned(ws, title.clone(), kind.clone(), "")?
+    let id = created.id.clone()
+    let dir_rel = learn_learned_rel(ws, id.clone())
+    errdefer learn_remove_dir_quiet(ws, dir_rel.clone())
+    let warnings: Vec<str> = []
+    let added = "${std.sys.Clock.now()}"
+    let final_doc = LearnDoc {
+        id: id.clone(),
+        kind: kind.clone(),
+        title: title.clone(),
+        description: summary.description,
+        source_path: if upload { "" } else { stored.clone() },
+        images: [],
+        added_at: added.clone(),
+    }
+    if video {
+        let video_name = "source.$ext"
+        learn_copy_from_abs(ws, full.clone(), "$dir_rel/$video_name")?
+        let looked = learn_look_at_video(ws, dir_rel.clone(), video_name.clone(), tools, mut warnings)
+        final_doc.video = video_name
+        final_doc.probe = looked.probe
+    } else if image {
+        let image_name = "image.$ext"
+        learn_copy_from_abs(ws, full.clone(), "$dir_rel/$image_name")?
+        final_doc.images.push(image_name)
+    } else if upload {
+        let target_name = if learn_is_simple_ext(ext.clone()) { "file.$ext" } else { "file" }
+        learn_copy_from_abs(ws, full.clone(), "$dir_rel/$target_name")?
+    }
+    learn_write_learned(ws, dir_rel.clone(), final_doc.clone())?
+    learn_write_warnings(ws, dir_rel.clone(), warnings.clone())?
+    learn_add_about_section(ws, id.clone(), dir_rel.clone(), final_doc)?
+    let abs_dir = learn_abs(ws, dir_rel)?
+    LearnOutcome {
+        learned: LearnedSummary { id, kind: kind, title, abs_dir, unread: true },
+        warnings,
+    }
+}
+
+/// Copy a staged upload inside the workspace into a learned folder, including its notes.
+pub fn learn_uploaded(
+    ws: Workspace,
+    staged_rel: str,
+    tools: LearnTools,
+) -> LearnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    if staged_rel.is_empty() || staged_rel.starts_with("/") || staged_rel.contains("\\") {
+        fail .InvalidConfig { message: "Not a staged upload path" }
+    }
+    let st = ws.stat(staged_rel.clone())?
+    if st.kind != .File {
+        fail .InvalidConfig { message: "An uploaded source must be a regular file" }
+    }
+    if st.len == 0 {
+        fail .InvalidConfig { message: "The uploaded file is empty" }
+    }
+    let full = learn_abs(ws, staged_rel.clone())?
+    let name = learn_basename(full.clone())
+    learn_local_file(ws, full, name, "", true, tools)?
+}
+
+// ---- URL learning ----
+
+fn learn_source_url(
+    ws: Workspace,
+    given: str,
+    tools: LearnTools,
+) -> LearnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let url = learn_clean_url(given)?
+    let source = learn_detect_source(url.clone())
+    let store = source != "web"
+    let video = !store && is_video_link(url.clone())
+    let warnings: Vec<str> = []
+
+    let listing_opt: Option<LearnListing> = .None
+    if video {
+        let tried = learn_try_fetch_listing(ws, url.clone(), tools.clone())
+        if tried.listing is .Some(found) {
+            listing_opt = .Some(found)
+        } else {
+            warnings.push("Could not read the page: ${learn_sanitize_log(tried.error)}")
+        }
+    } else {
+        listing_opt = .Some(learn_fetch_listing(ws, url.clone(), tools.clone())?)
+    }
+
+    let hostname = learn_url_host(url.clone())
+    let initial_title = if listing_opt is .Some(listing) {
+        if !listing.title.is_empty() {
+            listing.title.clone()
+        } else if !listing.name.is_empty() {
+            listing.name.clone()
+        } else {
+            hostname
+        }
+    } else {
+        hostname
+    }
+    let initial_raw = if initial_title.is_empty() { "untitled" } else { initial_title.clone() }
+    let claimed_title = learn_one_line(initial_raw.clone())
+    let initial_kind = if store { "app" } else if video { "video" } else { "page" }
+    let created = learn_claim_learned(ws, claimed_title.clone(), initial_kind, url.clone())?
+    let id = created.id.clone()
+    let dir_rel = learn_learned_rel(ws, id.clone())
+    errdefer learn_remove_dir_quiet(ws, dir_rel.clone())
+
+    let saved: Option<LearnDownload> = .None
+    let looked = LearnLooked {}
+    if video {
+        let trial = learn_try_download_video(ws, dir_rel.clone(), url.clone(), tools.clone())
+        if trial.download is .Some(download) {
+            saved = .Some(download.clone())
+            looked = learn_look_at_video(ws, dir_rel.clone(), download.video.clone(), tools.clone(), mut warnings)
+        } else if listing_opt is .None {
+            fail .Io { message: trial.error }
+        } else {
+            warnings.push("Saved as a page without the video: ${learn_sanitize_log(trial.error)}")
+        }
+    }
+
+    let pictures = LearnPictures {}
+    if listing_opt is .Some(listing) {
+        pictures = learn_save_pictures(ws, listing.clone(), dir_rel.clone(), tools.clone(), mut warnings)?
+    }
+
+    let doc = LearnDoc {}
+    doc.id = id.clone()
+    doc.kind = if store {
+        "app"
+    } else if saved is .Some(_) {
+        "video"
+    } else {
+        "page"
+    }
+    let raw_title = if saved is .Some(download) && listing_opt is .None && download.title is .Some(t) && !t.is_empty() {
+        t.clone()
+    } else if listing_opt is .Some(listing) {
+        if !listing.title.is_empty() {
+            listing.title.clone()
+        } else if !listing.name.is_empty() {
+            listing.name.clone()
+        } else {
+            initial_title.clone()
+        }
+    } else {
+        initial_title.clone()
+    }
+    doc.title = learn_one_line(raw_title)
+    if listing_opt is .Some(listing) {
+        doc.description = if store { listing.description.clone() } else { listing.summary.clone() }
+        if !listing.developer.is_empty() {
+            doc.site = listing.developer.clone()
+        } else if !listing.name.is_empty() && listing.name != initial_title {
+            doc.site = listing.name.clone()
+        }
+        if !listing.app_store_link.is_empty() {
+            doc.links.push(listing.app_store_link.clone())
+        }
+        if !listing.google_play_link.is_empty() {
+            doc.links.push(listing.google_play_link.clone())
+        }
+    }
+    doc.source_url = url.clone()
+    doc.icon = pictures.icon.clone()
+    let img_i: u64 = 0
+    while img_i < pictures.images.len() {
+        doc.images.push(pictures.images[img_i].clone())
+        img_i += 1
+    }
+    if saved is .Some(download) {
+        doc.video = download.video.clone()
+        doc.probe = looked.probe
+    }
+    doc.added_at = "${std.sys.Clock.now()}"
+    learn_write_learned(ws, dir_rel.clone(), doc.clone())?
+    learn_write_warnings(ws, dir_rel.clone(), warnings.clone())?
+    learn_add_about_section(ws, id.clone(), dir_rel.clone(), doc)?
+    let abs_dir = learn_abs(ws, dir_rel)?
+    LearnOutcome {
+        learned: LearnedSummary {
+            id,
+            kind: doc.kind,
+            title: doc.title,
+            abs_dir,
+            unread: true,
+        },
+        warnings,
+    }
+}
+
+fn learn_source_local(
+    ws: Workspace,
+    source: str,
+    tools: LearnTools,
+    allow_external: bool,
+) -> LearnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let cleaned = learn_clean_path(ws, source)?
+    let inside = !cleaned.stored.starts_with("/")
+    if inside {
+        if cleaned.stored.starts_with(".cutfac/uploads/") {
+            return learn_uploaded(ws, cleaned.stored, tools)?
+        }
+        let guarded = learn_abs(ws, cleaned.stored.clone())?
+        let st = ws.stat(cleaned.stored.clone())?
+        if st.kind == .Dir {
+            return learn_local_folder(ws, guarded, cleaned.stored, tools)?
+        }
+        if st.kind != .File {
+            fail .InvalidConfig { message: "Unsupported source file type" }
+        }
+        let name = learn_basename(guarded.clone())
+        return learn_local_file(ws, guarded, name, cleaned.stored, false, tools)?
+    }
+    if !allow_external {
+        fail .InvalidConfig { message: "External local paths require explicit local input" }
+    }
+    let st = learn_validate_external_path(cleaned.full.clone())?
+    if st.kind == .Dir {
+        return learn_local_folder(ws, cleaned.full.clone(), cleaned.full.clone(), tools)?
+    }
+    let name = learn_basename(cleaned.full.clone())
+    learn_local_file(ws, cleaned.full.clone(), name, cleaned.full, false, tools)?
+}
+
+pub fn learn_source_dispatch(
+    ws: Workspace,
+    source: str,
+    tools: LearnTools,
+    allow_external: bool,
+) -> LearnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let trimmed = source.trim().clone()
+    if trimmed.is_empty() {
+        fail .InvalidConfig { message: "A source needs a path or a link" }
+    }
+    if learn_is_url_input(trimmed.clone()) {
+        return learn_source_url(ws, trimmed, tools)?
+    }
+    if learn_starts_www(trimmed.clone()) {
+        return learn_source_url(ws, "https://$trimmed", tools)?
+    }
+    learn_source_local(ws, trimmed, tools, allow_external)?
+}

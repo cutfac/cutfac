@@ -1,0 +1,312 @@
+namespace cutfac.desktop
+
+// The app's workspace library: one folder (`~/Movies/Cutfac Dev` by default) whose `workspaces`
+// folder holds one plain folder per workspace. No path component used here may be a symlink: the
+// library chain is vetted before listing or writing, and linked entries are skipped or refused.
+
+const LIBRARY_WORKSPACES: str = "workspaces"
+const LIBRARY_NAME_CHARS: u64 = 64
+const LIBRARY_NAME_BYTES: u64 = 200
+const LIBRARY_MAX_TRIES: u64 = 9
+
+/// One workspace in the app's library.
+@derive(Eq, Show, std.Json)
+pub struct LibraryEntry {
+    pub name: str,
+    pub path: str,
+}
+
+priv fn library_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail .Io { message: "Could not inspect $path" }
+            }
+        }
+    }
+}
+
+/// True when every existing component of `path` is a plain directory (no symlinked ancestor).
+/// Missing trailing components are fine: they would be created below plain directories.
+priv fn library_plain_chain(path: str) -> bool needs { std.sys.Fs } {
+    if !prof_absolute(path) { return false }
+    let parts = path.split("/")
+    let cur = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone()
+        i += 1
+        if part.is_empty() { continue }
+        cur = "$cur/$part"
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur.clone())?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound { return true }
+                return false
+            }
+        }
+        let .Some(stat) = st else { return true }
+        if stat.kind is .Symlink { return false }
+        if !(stat.kind is .Dir) { return false }
+    }
+    true
+}
+
+/// Trim and validate a workspace folder name: one plain path segment, no controls or hidden dot.
+pub fn clean_workspace_name(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > LIBRARY_NAME_BYTES { return .None }
+    if t.byte(0) == 46 { return .None }
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 32 || b == 127 || b == 47 || b == 92 || b == 58 {
+            return .None
+        }
+        i += 1
+    }
+    let chars: u64 = 0
+    for _ in t.chars() {
+        chars += 1
+        if chars > LIBRARY_NAME_CHARS { return .None }
+    }
+    if chars == 0 { return .None }
+    .Some(t.clone())
+}
+
+/// `name`, then `name 2` .. `name 9`, each fitted to the character limit (onboarding only).
+priv fn library_candidate(base: str, index: u64) -> str {
+    if index == 0 { return base.clone() }
+    let suffix = " ${index + 1}"
+    let out = std.bytes.Bytes.with_capacity(base.len() + suffix.len())
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < base.len() {
+        if used + 1 + suffix.len() > LIBRARY_NAME_CHARS { break }
+        let decoded = std.text.decode_char(base, at)
+        let next = at + decoded.len
+        out.push_str(base[at..next])
+        used += 1
+        at = next
+    }
+    out.push_str(suffix)
+    out.to_str() ?? base.clone()
+}
+
+/// Whether `dir` is a plain folder (not a link) with at least one non-hidden entry.
+priv fn library_occupied(dir: str) -> bool needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not read $dir" }
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        if !entries[i].name.starts_with(".") { return true }
+        i += 1
+    }
+    false
+}
+
+/// Validate the library, workspaces folder and target candidate chain; returns the workspaces dir.
+priv fn library_checked_workspaces(library: str) -> str needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let lib = prof_strip_slashes(library)
+    if !library_plain_chain(lib.clone()) {
+        fail .PathEscape { path: lib.clone() }
+    }
+    let workspaces = std.path.join(lib, LIBRARY_WORKSPACES)
+    if !library_plain_chain(workspaces.clone()) {
+        fail .PathEscape { path: workspaces }
+    }
+    workspaces
+}
+
+/// Onboarding-only: make or reuse a workspace named `name`, advancing to `name 2` .. on collision.
+/// Returns the plain folder path and whether it was newly initialized.
+priv fn library_ensure(library: str, name: str, agent: str) -> (str, bool) needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let workspaces = library_checked_workspaces(library)?
+    let i: u64 = 0
+    while i < LIBRARY_MAX_TRIES {
+        let candidate = library_candidate(name, i)
+        let target = std.path.join(workspaces, candidate)
+        match library_lstat(target.clone())? {
+            .None => {
+                let created = cutfac.core.init_workspace(target.clone(), candidate, agent.clone())?
+                return (target, created)
+            }
+            .Some(st) => {
+                if st.kind is .Dir {
+                    if cutfac.core.is_workspace_root(target.clone()) {
+                        return (target, false)
+                    }
+                    if !(library_occupied(target.clone())?) {
+                        let created = cutfac.core.init_workspace(target.clone(), candidate, agent.clone())?
+                        return (target, created)
+                    }
+                }
+                // A file, symlink or occupied other folder: never touch it, try the next name.
+            }
+        }
+        i += 1
+    }
+    fail .Io { message: "No free workspace folder named $name in $library" }
+}
+
+/// Strict creation for the workspace switcher: never reopens an existing workspace and never
+/// invents another name. A taken name (workspace, occupied folder, file or link) is refused.
+priv fn library_create_new(library: str, name: str, agent: str) -> str needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let workspaces = library_checked_workspaces(library)?
+    let target = std.path.join(workspaces, name.clone())
+    match library_lstat(target.clone())? {
+        .None => {
+            let created = cutfac.core.init_workspace(target.clone(), name.clone(), agent)?
+            if !created {
+                fail .InvalidConfig { message: "A workspace named $name already exists in the library" }
+            }
+            target
+        }
+        .Some(st) => {
+            if st.kind is .Dir && !(cutfac.core.is_workspace_root(target.clone())) {
+                if library_occupied(target.clone())? {
+                    fail .InvalidConfig { message: "A folder named $name already exists in the workspace library" }
+                }
+                // An empty (or dot-only) folder of that name can hold the new workspace.
+                let created = cutfac.core.init_workspace(target.clone(), name.clone(), agent)?
+                if !created {
+                    fail .InvalidConfig { message: "A workspace named $name already exists in the library" }
+                }
+                target
+            } else {
+                fail .InvalidConfig { message: "A workspace named $name already exists in the library" }
+            }
+        }
+    }
+}
+
+/// Workspaces in the profile's library, sorted by name. Only plain workspace folders are listed.
+pub fn list_workspaces(p: Profile) -> Vec<LibraryEntry> needs { std.sys.Fs, HostNative } {
+    let found: Vec<LibraryEntry> = []
+    let library = prof_effective_library(p)
+    if library.is_empty() { return found }
+    let lib = prof_strip_slashes(library)
+    if !library_plain_chain(lib.clone()) { return found }
+    let workspaces = std.path.join(lib, LIBRARY_WORKSPACES)
+    let dir_stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(workspaces.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(dst) = dir_stat else { return found }
+    if !(dst.kind is .Dir) { return found }
+    let entries = try {
+        std.sys.Fs.list(workspaces.clone())?
+    } catch {
+        std.sys.IoError { .. } => return found
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        let raw_name = entries[i].name.clone()
+        let name = clean_workspace_name(raw_name.clone())
+        i += 1
+        let .Some(valid_name) = name else { continue }
+        if valid_name != raw_name { continue }
+        let target = std.path.join(workspaces, raw_name)
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(target.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(stat) = st else { continue }
+        if !(stat.kind is .Dir) { continue }
+        if cutfac.core.is_workspace_root(target.clone()) {
+            found.push(LibraryEntry { name: raw_name, path: target })
+        }
+    }
+    found.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    found
+}
+
+/// Switch to an existing workspace folder and remember the page shown in each workspace.
+/// The folder must already be a plain workspace root; a missing or linked path never opens.
+/// `p` changes only after the profile is saved, so a failure leaves the previous UI state.
+pub fn switch_workspace(mut p: Profile, path: str) -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || !prof_absolute(trimmed) {
+        fail .NotFound { message: "No workspace found at $path" }
+    }
+    let clean = prof_strip_slashes(trimmed)
+    let st = library_lstat(clean.clone())?
+    let .Some(stat) = st else {
+        fail .NotFound { message: "No workspace found at $clean" }
+    }
+    if !(stat.kind is .Dir) {
+        fail .NotFound { message: "No workspace folder at $clean" }
+    }
+    if !cutfac.core.is_workspace_root(clean.clone()) {
+        fail .NotFound { message: "No cutfac.yaml in $clean" }
+    }
+    let ws = cutfac.core.open_workspace(clean)?
+    let dir = prof_dir_of(p.dir)?
+    let extra = prof_live_page_refs(p)
+    let remembered = prof_saved_page(dir, ws.root.clone())?
+    let page = remembered ?? "#/new"
+    let next = Profile {
+        workspace: ws.root.clone(),
+        prepared: "",
+        page,
+        step: "empty",
+        draft: Draft {},
+        ..p.clone()
+    }
+    prof_persist(next.clone(), extra)?
+    p.workspace = next.workspace
+    p.prepared = next.prepared
+    p.page = next.page
+    p.step = next.step
+    p.draft = Draft {}
+    ws
+}
+
+/// Make a new workspace named `name` in the profile's library and open it. A name already taken
+/// (an existing workspace or another folder) fails instead of reopening or picking a new name.
+/// `p` changes only after the profile is saved.
+pub fn create_workspace(mut p: Profile, name: str, agent: str) -> cutfac.core.Workspace needs { std.sys.Fs, HostNative } fails { cutfac.core.WorkspaceError } {
+    let .Some(clean) = clean_workspace_name(name) else {
+        fail .InvalidConfig { message: "Workspace name is invalid" }
+    }
+    let library = prof_effective_library(p)
+    if library.is_empty() {
+        if p.library.trim().is_empty() {
+            fail .Io { message: "No workspace library folder is available" }
+        }
+        fail .PathEscape { path: p.library.clone() }
+    }
+    let dir = prof_dir_of(p.dir)?
+    let chosen = prof_agent(agent)
+    let agent_cfg = if chosen.is_empty() { "claude" } else { chosen }
+    let extra = prof_live_page_refs(p)
+    let target = library_create_new(library, clean, agent_cfg)?
+    let ws = cutfac.core.open_workspace(target)?
+    let remembered = prof_saved_page(dir, ws.root.clone())?
+    let page = remembered ?? "#/new"
+    let next = Profile {
+        workspace: ws.root.clone(),
+        prepared: "",
+        page,
+        step: "empty",
+        draft: Draft {},
+        ..p.clone()
+    }
+    prof_persist(next.clone(), extra)?
+    p.workspace = next.workspace
+    p.prepared = next.prepared
+    p.page = next.page
+    p.step = next.step
+    p.draft = Draft {}
+    ws
+}

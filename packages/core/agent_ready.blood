@@ -1,0 +1,1107 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// Agent readiness and explicit local Codex connection
+
+/// Where an agent CLI stands on this machine, as checked by running only `program --version`.
+/// `state` is one of `missing`, `outdated` or `ready`: Cutfac never runs a sign-in or account
+/// check here, so a signed-out CLI reports `ready` and lets a run say so itself.
+/// `version` is the release the CLI printed, empty when it is missing or doesn't say.
+/// `fix` is the command that moves the CLI toward ready: the official installer when missing, the
+/// matching update command when outdated, and empty when ready.
+@derive(Eq, Show, std.Json)
+pub struct AgentReadiness {
+    pub agent: str
+    pub state: str
+    pub version: str
+    pub fix: str
+}
+
+const AR_VERSION_TIMEOUT_NS: u64 = 5_000_000_000
+const AR_QUERY_TIMEOUT_NS: u64 = 10_000_000_000
+const AR_MUTATE_TIMEOUT_NS: u64 = 30_000_000_000
+
+priv struct AgentReadyLaunch {
+    command: str
+    args: Vec<str>
+}
+
+priv struct AgentReadyOutput {
+    spawned: bool
+    ok: bool
+    timed_out: bool
+    stdout: str
+    stderr: str
+}
+
+priv struct AgentReadyEntry {
+    name: str
+    has_launch: bool
+    command: str
+    args: Vec<str>
+}
+
+priv struct AgentReadyList {
+    ok: bool
+    entries: Vec<AgentReadyEntry>
+    detail: str
+}
+
+priv struct AgentReadyProbe {
+    status: str
+    has_launch: bool
+    command: str
+    args: Vec<str>
+    detail: str
+}
+
+priv struct AgentReadyPick {
+    ok: bool
+    name: str
+    already: bool
+    detail: str
+}
+
+priv struct AgentReadyChange {
+    ok: bool
+    detail: str
+}
+
+priv struct AgentReadyBrew {
+    kind: str
+    name: str
+}
+
+priv fn ar_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn ar_strip_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+priv fn ar_clean_text(text: str) -> str {
+    let flat = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    flat.trim().clone()
+}
+
+priv fn ar_run(program: str, args: Vec<str>, timeout_ns: u64) -> AgentReadyOutput needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let outcome = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return AgentReadyOutput {
+                spawned: false,
+                ok: false,
+                timed_out: false,
+                stdout: "",
+                stderr: "",
+            }
+        }
+    }
+    let code: i64 = match outcome.status {
+        std.sys.Exit.Code { code } => code.to_i64()
+        std.sys.Exit.Signal { number } => -(number.to_i64())
+        std.sys.Exit.Unknown => -1
+    }
+    AgentReadyOutput {
+        spawned: true,
+        ok: code == 0 && !outcome.timed_out,
+        timed_out: outcome.timed_out,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+    }
+}
+
+/// Program output only for matching a known, non-secret error phrase; never shown to the caller.
+priv fn ar_output_text(out: AgentReadyOutput) -> str {
+    let joined = "${out.stdout}${out.stderr}"
+    ar_clean_text(joined)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Readiness checks
+
+priv fn ar_install_command(agent: AgentName) -> str {
+    match agent {
+        .Claude => "curl -fsSL https://claude.ai/install.sh | bash",
+        .Codex => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        .OpenCode => "curl -fsSL https://opencode.ai/v2/install | bash",
+        .Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+    }
+}
+
+priv fn ar_min_version(agent: AgentName) -> str {
+    match agent {
+        .Claude => "2.1.257",
+        .Codex => "0.128.0",
+        .OpenCode => "2.4.5",
+        .Antigravity => "1.6.0",
+    }
+}
+
+/// The first `major.minor.patch` release in `text`, as the CLIs print in `--version`.
+/// A number inside a longer dotted address or a longer digit run is not a release.
+priv fn ar_parse_version(text: str) -> str {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if ar_is_digit(b) {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                let pb = text.byte(i - 1)
+                !ar_is_digit(pb) && pb != 46
+            }
+            if prev_ok {
+                let j: u64 = i
+                while j < n && ar_is_digit(text.byte(j)) {
+                    j += 1
+                }
+                if j < n && text.byte(j) == 46 {
+                    let k: u64 = j + 1
+                    let k0 = k
+                    while k < n && ar_is_digit(text.byte(k)) {
+                        k += 1
+                    }
+                    if k > k0 && k < n && text.byte(k) == 46 {
+                        let m: u64 = k + 1
+                        let m0 = m
+                        while m < n && ar_is_digit(text.byte(m)) {
+                            m += 1
+                        }
+                        if m > m0 {
+                            let ok = true
+                            if m < n && text.byte(m) == 46 && m + 1 < n && ar_is_digit(text.byte(m + 1)) {
+                                ok = false
+                            }
+                            if ok {
+                                return text[i..m].clone()
+                            }
+                        }
+                    }
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn ar_version_part(version: str, part: u64) -> u64 {
+    let seg: u64 = 0
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i < version.len() {
+        let b = version.byte(i)
+        if ar_is_digit(b) {
+            if digits < 12 {
+                cur = cur * 10 + (b - 48).to_u64()
+            }
+            digits += 1
+        } else if b == 46 {
+            if seg == part {
+                return cur
+            }
+            seg += 1
+            cur = 0
+            digits = 0
+        } else {
+            break
+        }
+        i += 1
+    }
+    if seg == part { cur } else { 0 }
+}
+
+priv fn ar_is_older(version: str, minimum: str) -> bool {
+    let a0 = ar_version_part(version, 0)
+    let b0 = ar_version_part(minimum, 0)
+    if a0 != b0 {
+        return a0 < b0
+    }
+    let a1 = ar_version_part(version, 1)
+    let b1 = ar_version_part(minimum, 1)
+    if a1 != b1 {
+        return a1 < b1
+    }
+    ar_version_part(version, 2) < ar_version_part(minimum, 2)
+}
+
+priv fn ar_valid_brew_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first = name.byte(0)
+    let first_ok = ar_is_digit(first) ||
+        (first >= 65 && first <= 90) ||
+        (first >= 97 && first <= 122)
+    if !first_ok {
+        return false
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = ar_is_digit(b) ||
+            (b >= 65 && b <= 90) ||
+            (b >= 97 && b <= 122) ||
+            b == 64 || b == 43 || b == 46 || b == 95 || b == 45
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A Homebrew cask or formula folder in `path`: `(cask|formula, name)`.
+priv fn ar_brew_install(path: str) -> Option<AgentReadyBrew> {
+    let markers: Vec<str> = ["/Caskroom/", "/Cellar/"]
+    let k: u64 = 0
+    while k < markers.len() {
+        let marker = markers[k].clone()
+        let at = try {
+            std.text.find(path, marker)?
+        } catch {
+            NotFound { .. } => path.len()
+        }
+        if at < path.len() {
+            let rest = path[at + marker.len()..].clone()
+            let parts = rest.split("/")
+            if parts.len() >= 2 {
+                let name = parts[0].clone()
+                if ar_valid_brew_name(name.clone()) {
+                    let kind = if k == 0 { "cask" } else { "formula" }
+                    return .Some(AgentReadyBrew { kind, name })
+                }
+            }
+        }
+        k += 1
+    }
+    .None
+}
+
+/// The command that updates `agent` at `version`, installed at `program` when it tells.
+priv fn ar_update_command(agent: AgentName, version: str, program: str) -> str {
+    match ar_brew_install(program.clone()) {
+        .Some(brew) => {
+            if brew.kind == "cask" {
+                return "brew upgrade --cask ${brew.name}"
+            }
+            return "brew upgrade ${brew.name}"
+        }
+        .None => {}
+    }
+    match agent {
+        .OpenCode => "opencode upgrade",
+        .Antigravity => "agy update",
+        .Claude => "claude update",
+        .Codex => {
+            if !ar_is_older(version.clone(), "0.126.0") {
+                return "codex update"
+            }
+            if program.contains("/.codex/packages/standalone/") {
+                return "curl -fsSL https://chatgpt.com/codex/install.sh | sh"
+            }
+            if program.contains("/.bun/") {
+                return "bun install -g @openai/codex@latest"
+            }
+            "npm install -g @openai/codex@latest"
+        }
+    }
+}
+
+/// What an agent CLI at the trusted `program` needs right now, from `program --version` alone.
+/// Never fails: a program that cannot be started reads as missing with the install command.
+pub fn check_agent_program(agent: AgentName, program: str) -> AgentReadiness needs { std.sys.Process } {
+    let name = agent.as_str()
+    let trimmed = program.trim().clone()
+    if trimmed.is_empty() {
+        return AgentReadiness {
+            agent: name,
+            state: "missing",
+            version: "",
+            fix: ar_install_command(agent),
+        }
+    }
+    let args: Vec<str> = ["--version"]
+    let out = ar_run(trimmed.clone(), args, AR_VERSION_TIMEOUT_NS)
+    if !out.spawned {
+        return AgentReadiness {
+            agent: name,
+            state: "missing",
+            version: "",
+            fix: ar_install_command(agent),
+        }
+    }
+    let version = ""
+    if out.ok {
+        version = ar_parse_version(out.stdout.clone())
+    }
+    if !version.is_empty() && ar_is_older(version.clone(), ar_min_version(agent)) {
+        return AgentReadiness {
+            agent: name,
+            state: "outdated",
+            version: version.clone(),
+            fix: ar_update_command(agent, version.clone(), trimmed.clone()),
+        }
+    }
+    AgentReadiness {
+        agent: name,
+        state: "ready",
+        version: version.clone(),
+        fix: "",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Codex config through the trusted Codex CLI, serialized by the app-owned settings lock
+
+priv fn ar_refused(detail: str) -> AgentConnectResult {
+    AgentConnectResult {
+        agent: "codex",
+        ok: false,
+        detail: detail.clone(),
+    }
+}
+
+priv fn ar_in_temp_path(path: str) -> bool {
+    let p = ar_strip_slashes(path)
+    let exact: Vec<str> = [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ]
+    let i: u64 = 0
+    while i < exact.len() {
+        if p == exact[i] {
+            return true
+        }
+        i += 1
+    }
+    let prefixes: Vec<str> = [
+        "/tmp/",
+        "/private/tmp/",
+        "/var/tmp/",
+        "/private/var/tmp/",
+        "/var/folders/",
+        "/private/var/folders/",
+    ]
+    let j: u64 = 0
+    while j < prefixes.len() {
+        if p.starts_with(prefixes[j]) {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+/// Whether two canonical folders are the same or one holds the other.
+priv fn ar_paths_overlap(a: str, b: str) -> bool {
+    let left = ar_strip_slashes(a)
+    let right = ar_strip_slashes(b)
+    if left == right || left == "/" || right == "/" {
+        return true
+    }
+    if left.starts_with("$right/") || right.starts_with("$left/") {
+        return true
+    }
+    false
+}
+
+/// `preferred` marked with `root`'s real path, the name a workspace takes when the preferred
+/// name is another server's.
+priv fn ar_marked_name(root_real: str, preferred: str) -> str {
+    let digest = text_revision(root_real.clone())
+    "$preferred-${digest[0..6]}"
+}
+
+priv fn ar_launch_of_object(obj: view std.json.Value) -> Option<AgentReadyLaunch> {
+    let command = ""
+    match obj.get_view("command") {
+        .Some(cv) => {
+            match cv.as_str() {
+                .Some(text) => {
+                    command = text.clone()
+                }
+                .None => {
+                    return .None
+                }
+            }
+        }
+        .None => {
+            return .None
+        }
+    }
+    let args: Vec<str> = []
+    match obj.get_view("args") {
+        .Some(av) => {
+            if !av.is_array() {
+                return .None
+            }
+            let i: u64 = 0
+            while i < av.len() {
+                match av.at_view(i) {
+                    .Some(item) => {
+                        match item.as_str() {
+                            .Some(text) => {
+                                args.push(text.clone())
+                            }
+                            .None => {
+                                return .None
+                            }
+                        }
+                    }
+                    .None => {
+                        return .None
+                    }
+                }
+                i += 1
+            }
+        }
+        .None => {
+            return .None
+        }
+    }
+    .Some(AgentReadyLaunch { command, args })
+}
+
+priv struct AgentReadyServer {
+    has_launch: bool
+    command: str
+    args: Vec<str>
+}
+
+/// Validates one `--json` server object strictly. `enabled` must be a boolean and `transport` an
+/// object with a known string `type`: `stdio` or `streamable_http`. Only an enabled `stdio`
+/// transport with a non-empty command and string args is compatible and launchable; a disabled
+/// server or a `streamable_http` server with a string URL occupies its name but isn't ours to
+/// reuse. Unknown transport types or any other shape are unvalidated (`None`).
+priv fn ar_parse_server(item: view std.json.Value) -> Option<AgentReadyServer> {
+    let enabled = false
+    match item.get_view("enabled") {
+        .Some(ev) => {
+            match ev.as_bool() {
+                .Some(flag) => {
+                    enabled = flag
+                }
+                .None => {
+                    return .None
+                }
+            }
+        }
+        .None => {
+            return .None
+        }
+    }
+    let transport = match item.get_view("transport") {
+        .Some(tr) => tr
+        .None => return .None
+    }
+    if !transport.is_object() {
+        return .None
+    }
+    let kind = ""
+    match transport.get_view("type") {
+        .Some(tv) => {
+            match tv.as_str() {
+                .Some(text) => {
+                    kind = text.clone()
+                }
+                .None => {
+                    return .None
+                }
+            }
+        }
+        .None => {
+            return .None
+        }
+    }
+    if kind == "streamable_http" {
+        let url = ""
+        match transport.get_view("url") {
+            .Some(uv) => {
+                match uv.as_str() {
+                    .Some(text) => {
+                        url = text.clone()
+                    }
+                    .None => {
+                        return .None
+                    }
+                }
+            }
+            .None => {
+                return .None
+            }
+        }
+        if url.trim().is_empty() {
+            return .None
+        }
+        return .Some(AgentReadyServer { has_launch: false, command: "", args: [] })
+    }
+    if kind != "stdio" {
+        return .None
+    }
+    match ar_launch_of_object(transport) {
+        .Some(l) => {
+            if l.command.trim().is_empty() {
+                return .None
+            }
+            .Some(AgentReadyServer {
+                has_launch: enabled,
+                command: l.command,
+                args: l.args,
+            })
+        }
+        .None => .None,
+    }
+}
+
+priv fn ar_same_launch(command: str, args: Vec<str>, launch: AgentReadyLaunch) -> bool {
+    if command != launch.command {
+        return false
+    }
+    if args.len() != launch.args.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] != launch.args[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ar_codex_name_owned(name: str) -> bool {
+    (name.starts_with("cutfac-") && name.len() > 7) ||
+    (name.starts_with("content-factory-") && name.len() > 16)
+}
+
+/// The servers in a strict `mcp list --json` answer. Any element that isn't an object with a
+/// non-empty string name, repeats a name, or has an unvalidated enabled/transport shape makes the
+/// whole list unreadable: a malformed answer is never empty and duplicates are never success.
+priv fn ar_parse_list(raw: str) -> Option<Vec<AgentReadyEntry>> {
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !root.is_array() {
+        return .None
+    }
+    let entries: Vec<AgentReadyEntry> = []
+    let names: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < root.len() {
+        match root.at_view(i) {
+            .Some(item) => {
+                if !item.is_object() {
+                    return .None
+                }
+                let name = ""
+                match item.get_view("name") {
+                    .Some(nv) => {
+                        match nv.as_str() {
+                            .Some(text) => {
+                                name = text.clone()
+                            }
+                            .None => {
+                                return .None
+                            }
+                        }
+                    }
+                    .None => {
+                        return .None
+                    }
+                }
+                if name.is_empty() || names.contains(name.clone()) {
+                    return .None
+                }
+                names.insert(name.clone())
+                match ar_parse_server(item) {
+                    .Some(srv) => {
+                        entries.push(AgentReadyEntry {
+                            name: name.clone(),
+                            has_launch: srv.has_launch,
+                            command: srv.command,
+                            args: srv.args,
+                        })
+                    }
+                    .None => {
+                        return .None
+                    }
+                }
+            }
+            .None => {
+                return .None
+            }
+        }
+        i += 1
+    }
+    .Some(entries)
+}
+
+/// Ask Codex for one server with `mcp get <name> --json`. A name is free only when the CLI exits
+/// non-zero with the exact `No MCP server named '<name>' found.` sentence for this name; every
+/// other non-zero answer (including descriptions of some other server) is an error, never free.
+priv fn ar_probe_name(program: str, name: str) -> AgentReadyProbe needs { std.sys.Process } {
+    let args: Vec<str> = ["mcp", "get", name.clone(), "--json"]
+    let out = ar_run(program, args, AR_QUERY_TIMEOUT_NS)
+    if !out.spawned {
+        return AgentReadyProbe {
+            status: "error",
+            has_launch: false,
+            command: "",
+            args: [],
+            detail: "Could not run Codex to check server names; connect again.",
+        }
+    }
+    if out.timed_out {
+        return AgentReadyProbe {
+            status: "error",
+            has_launch: false,
+            command: "",
+            args: [],
+            detail: "Codex did not answer while checking server names; connect again.",
+        }
+    }
+    if !out.ok {
+        let fingerprint = std.text.lower(ar_output_text(out))
+        let expected_missing = std.text.lower("No MCP server named '$name' found.")
+        if fingerprint == expected_missing {
+            return AgentReadyProbe {
+                status: "free",
+                has_launch: false,
+                command: "",
+                args: [],
+                detail: "",
+            }
+        }
+        return AgentReadyProbe {
+            status: "error",
+            has_launch: false,
+            command: "",
+            args: [],
+            detail: "Couldn't check whether Codex already has this workspace's server name; connect again.",
+        }
+    }
+    let parsed = try {
+        std.json.Value.parse(out.stdout.clone())?
+    } catch {
+        std.json.Bad { .. } => {
+            return AgentReadyProbe {
+                status: "error",
+                has_launch: false,
+                command: "",
+                args: [],
+                detail: "Codex returned an unreadable server entry; connect again.",
+            }
+        }
+    }
+    let unreadable = "Codex returned an unreadable server entry; connect again."
+    if !parsed.is_object() {
+        return AgentReadyProbe {
+            status: "error",
+            has_launch: false,
+            command: "",
+            args: [],
+            detail: unreadable.clone(),
+        }
+    }
+    let returned_name = ""
+    match parsed.get_view("name") {
+        .Some(nv) => {
+            match nv.as_str() {
+                .Some(text) => {
+                    returned_name = text.clone()
+                }
+                .None => {
+                    returned_name = ""
+                }
+            }
+        }
+        .None => {
+            returned_name = ""
+        }
+    }
+    if returned_name != name {
+        return AgentReadyProbe {
+            status: "error",
+            has_launch: false,
+            command: "",
+            args: [],
+            detail: unreadable.clone(),
+        }
+    }
+    match ar_parse_server(parsed) {
+        .Some(srv) => AgentReadyProbe {
+            status: "found",
+            has_launch: srv.has_launch,
+            command: srv.command,
+            args: srv.args,
+            detail: "",
+        },
+        .None => AgentReadyProbe {
+            status: "error",
+            has_launch: false,
+            command: "",
+            args: [],
+            detail: unreadable.clone(),
+        },
+    }
+}
+
+/// `mcp list --json`, the independent view of every server Codex has. A failed command, a
+/// timeout, unreadable JSON or an unexpected element shape all refuse: never treated as empty.
+priv fn ar_list_entries(program: str) -> AgentReadyList needs { std.sys.Process } {
+    let args: Vec<str> = ["mcp", "list", "--json"]
+    let out = ar_run(program, args, AR_QUERY_TIMEOUT_NS)
+    let unreadable = "Couldn't read Codex's config, so Cutfac left it alone."
+    if !out.spawned {
+        return AgentReadyList {
+            ok: false,
+            entries: [],
+            detail: "Could not run Codex to read its config; connect again.",
+        }
+    }
+    if out.timed_out {
+        return AgentReadyList {
+            ok: false,
+            entries: [],
+            detail: unreadable.clone(),
+        }
+    }
+    if !out.ok {
+        return AgentReadyList {
+            ok: false,
+            entries: [],
+            detail: unreadable.clone(),
+        }
+    }
+    match ar_parse_list(out.stdout.clone()) {
+        .Some(entries) => AgentReadyList { ok: true, entries, detail: "" },
+        .None => AgentReadyList {
+            ok: false,
+            entries: [],
+            detail: unreadable.clone(),
+        },
+    }
+}
+
+/// Whether `entries` has `name`: `free` when none has it, `ours` when every entry with that name
+/// is this workspace's launch, or `taken` for any other server (including unknown shapes).
+priv fn ar_entry_state(entries: Vec<AgentReadyEntry>, name: str, launch: AgentReadyLaunch) -> str {
+    let seen = false
+    let ours = true
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == name {
+            let matches = entries[i].has_launch &&
+                ar_same_launch(entries[i].command, entries[i].args, launch)
+            if !seen {
+                seen = true
+                ours = matches
+            } else if !matches {
+                ours = false
+            }
+        }
+        i += 1
+    }
+    if !seen {
+        return "free"
+    }
+    if ours {
+        return "ours"
+    }
+    "taken"
+}
+
+/// A Cutfac-named server already holding exactly this workspace's launch, when there is one.
+priv fn ar_existing_ours(entries: Vec<AgentReadyEntry>, launch: AgentReadyLaunch) -> str {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].has_launch &&
+            ar_codex_name_owned(entries[i].name.clone()) &&
+            ar_same_launch(entries[i].command, entries[i].args, launch) {
+            return entries[i].name.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+/// The first candidate the list says is ours or free and `mcp get` positively confirms free (or
+/// already ours). A name the list has is never probed as free, so a failing get can't free it.
+priv fn ar_pick_name(
+    program: str,
+    entries: Vec<AgentReadyEntry>,
+    preferred: str,
+    marked: str,
+    launch: AgentReadyLaunch,
+) -> AgentReadyPick needs { std.sys.Process } {
+    let candidates: Vec<str> = [preferred.clone(), marked.clone()]
+    let i: u64 = 0
+    while i < candidates.len() {
+        let cand = candidates[i].clone()
+        let state = ar_entry_state(entries, cand, launch)
+        if state == "ours" {
+            return AgentReadyPick { ok: true, name: cand.clone(), already: true, detail: "" }
+        }
+        if state == "free" {
+            let probe = ar_probe_name(program, cand.clone())
+            if probe.status == "error" {
+                return AgentReadyPick {
+                    ok: false,
+                    name: "",
+                    already: false,
+                    detail: probe.detail,
+                }
+            }
+            if probe.status == "found" {
+                if probe.has_launch && ar_same_launch(probe.command, probe.args, launch) {
+                    // The strict list said the name is free but get found our launch: the two
+                    // views disagree, so get alone never proves registration.
+                    return AgentReadyPick {
+                        ok: false,
+                        name: "",
+                        already: false,
+                        detail: "Codex's server list and entry disagree; connect again.",
+                    }
+                }
+            } else {
+                return AgentReadyPick { ok: true, name: cand.clone(), already: false, detail: "" }
+            }
+        }
+        i += 1
+    }
+    AgentReadyPick {
+        ok: false,
+        name: "",
+        already: false,
+        detail: "Left Codex's config alone: other servers there already have the names Cutfac would give this workspace (\"$preferred\" and \"$marked\").",
+    }
+}
+
+priv fn ar_add(program: str, name: str, launch: AgentReadyLaunch) -> AgentReadyChange needs { std.sys.Process } {
+    let args: Vec<str> = ["mcp", "add", name.clone(), "--", launch.command.clone()]
+    let i: u64 = 0
+    while i < launch.args.len() {
+        args.push(launch.args[i].clone())
+        i += 1
+    }
+    let out = ar_run(program, args, AR_MUTATE_TIMEOUT_NS)
+    if !out.spawned {
+        return AgentReadyChange {
+            ok: false,
+            detail: "Could not run Codex to register this workspace; connect again.",
+        }
+    }
+    if out.timed_out {
+        return AgentReadyChange {
+            ok: false,
+            detail: "Codex did not answer while registering this workspace; connect again.",
+        }
+    }
+    if !out.ok {
+        return AgentReadyChange {
+            ok: false,
+            detail: "Codex refused to register this workspace; connect again.",
+        }
+    }
+    AgentReadyChange { ok: true, detail: "" }
+}
+
+priv fn ar_register_codex(
+    ws: Workspace,
+    cli_bin: str,
+    program: str,
+    root_real: str,
+) -> AgentConnectResult needs { std.sys.Clock, std.sys.Process } {
+    let root = root_real.clone()
+    let command = if cli_bin.trim().is_empty() {
+        "cutfac"
+    } else {
+        cli_bin.trim().clone()
+    }
+    let args: Vec<str> = ["mcp", "--workspace", root.clone()]
+    let launch = AgentReadyLaunch { command, args }
+    let preferred = codex_server_name(ws.config.name.clone(), root.clone())
+    let marked = ar_marked_name(root_real.clone(), preferred.clone())
+
+    let listed = ar_list_entries(program)
+    if !listed.ok {
+        return ar_refused(listed.detail)
+    }
+
+    // An entry already holding exactly this workspace's launch is left untouched: adding again
+    // would rewrite it and drop any edits the user made to its approvals or settings.
+    let existing = ar_existing_ours(listed.entries, launch.clone())
+    if !existing.is_empty() {
+        return AgentConnectResult {
+            agent: "codex",
+            ok: true,
+            detail: "already registered \"$existing\" in Codex's config",
+        }
+    }
+
+    let final_name = ""
+    let attempts: u64 = 0
+    while attempts < 3 {
+        let pick = ar_pick_name(program, listed.entries, preferred, marked, launch)
+        if !pick.ok {
+            return ar_refused(pick.detail)
+        }
+        if pick.already {
+            final_name = pick.name.clone()
+            break
+        }
+
+        // Re-read the whole list immediately before changing anything, and only add when the
+        // fresh list still has the chosen name free (or already ours, which is never re-added).
+        let fresh = ar_list_entries(program)
+        if !fresh.ok {
+            return ar_refused(fresh.detail)
+        }
+        let state = ar_entry_state(fresh.entries, pick.name, launch)
+        if state == "ours" {
+            final_name = pick.name.clone()
+            break
+        }
+        if state != "free" {
+            listed = fresh
+            attempts += 1
+            continue
+        }
+
+        let added = ar_add(program, pick.name, launch)
+        if !added.ok {
+            return ar_refused(added.detail)
+        }
+
+        // Check after: the same strict list must now show our launch under that name.
+        let after = ar_list_entries(program)
+        if !after.ok {
+            return ar_refused(after.detail)
+        }
+        if ar_entry_state(after.entries, pick.name, launch) == "ours" {
+            final_name = pick.name.clone()
+            break
+        }
+        listed = after
+        attempts += 1
+    }
+    if final_name.is_empty() {
+        return ar_refused("Another program kept changing Codex's config while Cutfac registered this workspace; connect again.")
+    }
+
+    // Cleanup is deliberately skipped: removing an old Cutfac-named entry could erase a user's
+    // own server or its extra config. A stale entry is harmless; Cutfac's runs bring their own.
+    AgentConnectResult {
+        agent: "codex",
+        ok: true,
+        detail: "registered \"$final_name\" in Codex's config",
+    }
+}
+
+/// Register this workspace's Cutfac MCP server in the user's Codex config through the trusted
+/// `program` (the Codex CLI), serialized by an advisory lock in the app-owned `settings` workspace.
+///
+/// Deliberately explicit local opt-in: it never searches PATH, installs, logs in or prompts, and
+/// leaves Codex's config alone for temporary workspace or settings roots, when the config can't be
+/// read, and when both names Cutfac would give the workspace already belong to other servers.
+/// Existing entries are never clobbered: another server's entry is kept and the workspace takes
+/// its marked name, or the connection is refused; a matching entry is not re-added, and no entry
+/// is ever removed. Every list is a strict `mcp list --json` answer, rechecked under the lock
+/// before any change and after it; a name is only free when `mcp get --json` positively says so.
+/// Error results carry no raw program output, stderr or command line.
+/// An unsafe workspace or settings path fails with `WorkspaceError`; all other refusals come back
+/// as `AgentConnectResult { ok: false, detail }`.
+pub fn connect_codex(
+    ws: Workspace,
+    cli_bin: str,
+    program: str,
+    settings: Workspace,
+) -> AgentConnectResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let trimmed_program = program.trim().clone()
+    if trimmed_program.is_empty() {
+        return ar_refused("codex CLI not found on PATH")
+    }
+    let ws_base = ar_strip_slashes(ws.root.clone())
+    let settings_base = ar_strip_slashes(settings.root.clone())
+    if settings_base.is_empty() {
+        fail .InvalidConfig { message: "Settings workspace root is empty" }
+    }
+    let _ = ws.checked_path("")?
+    let ws_real = try {
+        std.sys.Fs.resolve(ws_base.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail .InvalidConfig { message: "Could not resolve the workspace root" }
+    }
+    if ar_in_temp_path(ws_real.clone()) || ar_in_temp_path(ws_base.clone()) {
+        return ar_refused("Left Codex's config alone: this workspace is in a temporary folder. Cutfac's own runs still reach it.")
+    }
+
+    // Canonicalize the app-owned settings folder too, refusing unresolved roots, paths that go
+    // through a symlink or alias, and any overlap with the workspace by either legal spelling.
+    let _ = settings.checked_path("")?
+    let settings_real = try {
+        std.sys.Fs.resolve(settings_base.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail .InvalidConfig { message: "Could not resolve the settings root" }
+    }
+    let settings_lex = if settings_base.starts_with("/") {
+        settings_base.clone()
+    } else {
+        let cwd_real = try {
+            std.sys.Fs.resolve(".")?
+        } catch {
+            std.sys.IoError { .. } => fail .InvalidConfig { message: "Could not resolve the working folder" }
+        }
+        if cwd_real == "/" {
+            "/$settings_base"
+        } else {
+            "$cwd_real/$settings_base"
+        }
+    }
+    if settings_lex != settings_real {
+        fail .InvalidConfig {
+            message: "Settings workspace must not go through a symlink or alias",
+        }
+    }
+    if ar_in_temp_path(settings_real) {
+        return ar_refused("Left Codex's config alone: the app settings folder is temporary. Choose a persistent settings folder.")
+    }
+    if ar_paths_overlap(settings_real.clone(), ws_real.clone()) {
+        fail .InvalidConfig {
+            message: "Codex connection needs an app-owned settings folder outside the workspace",
+        }
+    }
+    let canonical_settings = Workspace {
+        root: settings_real.clone(),
+        config: WorkspaceConfig { name: settings.config.name.clone() },
+    }
+    let lock = canonical_settings.lock_edit()?
+    defer unlock_edit(move lock)
+    ar_register_codex(ws, cli_bin, trimmed_program, ws_real)
+}

@@ -1,0 +1,380 @@
+namespace cutfac.core
+
+// glTF 2.0 model animation/scene setup and per-frame draw emission.
+//
+// `sp_animate_setup` validates nodes, transforms, mesh/primitive offsets and
+// animation samplers once, charges the shared model budget before allocating
+// baked tables, and precomputes rest-pose world bounds for normalizeHeight.
+// `sp_model_draws` never reparses JSON or copies buffers: it selects the
+// default/named clip, resolves offset/speed/loop/clamp time, samples baked
+// keyframes, traverses the validated node order, applies normalizeHeight inside
+// the object wrapper, and emits one draw per glTF mesh primitive instance.
+
+const SPA_NODE_BYTES: u64 = 768
+const SPA_OFFSET_BYTES: u64 = 8
+const SPA_CLIP_BYTES: u64 = 256
+const SPA_CHANNEL_BYTES: u64 = 128
+const SPA_SAMPLE_BYTES: u64 = 16
+const SPA_LIMIT: u64 = 1_000_000_000_000_000
+const SPA_MAX_MESHES: u64 = 262_144
+const SPA_MAX_DRAWS: u64 = 65_536
+
+struct SpAnimation {
+    ready: bool = false
+    node_count: u64 = 0
+    parent: Vec<i64> = []
+    mesh_of_node: Vec<i64> = []
+    has_matrix: Vec<bool> = []
+    rest_pos: Vec<SpV> = []
+    rest_rot: Vec<SpQuat> = []
+    rest_scale: Vec<SpV> = []
+    rest_local: Vec<SpMatrix> = []
+    order: Vec<u64> = []
+    mesh_offsets: Vec<u64> = []
+    clips: Vec<SpAnimClip> = []
+    bounds_min: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    bounds_max: SpV = SpV { x: 0.0, y: 0.0, z: 0.0 }
+    has_bounds: bool = false
+    draw_count: u64 = 0
+    static_world: Vec<SpMatrix> = []
+    slot: Vec<u64> = []
+    selected_clip: u64 = 0
+}
+
+// ---- Shared JSON and arithmetic helpers -----------------------------------
+
+fn spa_err(message: str) -> WorkspaceError {
+    WorkspaceError.InvalidConfig { message: message.clone() }
+}
+
+fn spa_fields(v: view std.json.Value, allowed: Vec<str>, label: str) fails { WorkspaceError } {
+    spj_check_keys(v, allowed, label)?
+    if v.get_view("extensions") is .Some(ext) {
+        if !ext.is_object() || ext.len() != 0 {
+            fail spa_err("$label: extensions are not supported")
+        }
+    }
+    if v.get_view("name") is .Some(name) {
+        if name.as_str_view() is .None {
+            fail spa_err("$label: name must be a string")
+        }
+    }
+}
+
+fn spa_checked_add(a: u64, b: u64, what: str) -> u64 fails { WorkspaceError } {
+    if a > SPA_LIMIT || b > SPA_LIMIT || a > SPA_LIMIT - b {
+        fail spa_err("$what exceeds the supported size")
+    }
+    a + b
+}
+
+fn spa_checked_mul(a: u64, b: u64, what: str) -> u64 fails { WorkspaceError } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > SPA_LIMIT || b > SPA_LIMIT || a > SPA_LIMIT / b {
+        fail spa_err("$what exceeds the supported size")
+    }
+    a * b
+}
+
+fn spa_f64_value(v: view std.json.Value, what: str) -> f64 fails { WorkspaceError } {
+    if v.is_number() {
+        if v.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) {
+                return n
+            }
+        }
+        if v.as_u64() is .Some(n) {
+            return n.to_f64()
+        }
+        if v.as_i64() is .Some(n) {
+            return n.to_f64()
+        }
+    }
+    fail spa_err("$what must be a finite number")
+}
+
+fn spa_u64_value(v: view std.json.Value, what: str) -> u64 fails { WorkspaceError } {
+    if v.is_number() {
+        if v.as_u64() is .Some(n) {
+            return n
+        }
+        if v.as_i64() is .Some(n) {
+            if n >= 0 {
+                return n.to_u64()
+            }
+        }
+    }
+    fail spa_err("$what must be a non-negative integer")
+}
+
+fn spa_opt_u64(v: view std.json.Value, key: str, what: str) -> Option<u64> fails { WorkspaceError } {
+    if v.get_view(key) is .Some(found) {
+        if found.is_number() {
+            if found.as_u64() is .Some(n) {
+                return .Some(n)
+            }
+            if found.as_i64() is .Some(n) {
+                if n >= 0 {
+                    return .Some(n.to_u64())
+                }
+            }
+        }
+        fail spa_err("$what: $key must be a non-negative integer")
+    }
+    .None
+}
+
+fn spa_req_u64(v: view std.json.Value, key: str, what: str) -> u64 fails { WorkspaceError } {
+    let opt = spa_opt_u64(v, key, what)?
+    if opt is .Some(n) {
+        return n
+    }
+    fail spa_err("$what: missing $key")
+}
+
+fn spa_opt_str(v: view std.json.Value, key: str, what: str) -> Option<str> fails { WorkspaceError } {
+    if v.get_view(key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+        fail spa_err("$what: $key must be a string")
+    }
+    .None
+}
+
+// ---- Setup ----------------------------------------------------------------
+
+fn spa_check_offsets(doc: SpDocument, offsets: Vec<u64>, asset: SpAsset) -> u64 fails { WorkspaceError } {
+    let mesh_count: u64 = 0
+    if doc.root.get_view("meshes") is .Some(meshes) {
+        if !meshes.is_array() {
+            fail spa_err("glTF: meshes must be an array")
+        }
+        mesh_count = meshes.len()
+    }
+    if mesh_count > SPA_MAX_MESHES {
+        fail spa_err("glTF: mesh count $mesh_count exceeds the cap")
+    }
+    let expected_len = spa_checked_add(mesh_count, 1, "mesh offsets")?
+    if offsets.len() != expected_len || offsets[0] != 0 {
+        fail spa_err(
+            "glTF: mesh offsets length ${offsets.len()} does not match mesh count $mesh_count"
+        )
+    }
+    let total = asset.meshes.len()
+    let i: u64 = 0
+    while i < offsets.len() {
+        let cur = offsets[i]
+        if cur > total {
+            fail spa_err("glTF: mesh offset $cur exceeds primitive count $total")
+        }
+        if i > 0 && cur < offsets[i - 1] {
+            fail spa_err("glTF: mesh offsets must be non-decreasing")
+        }
+        i += 1
+    }
+    let last = offsets[offsets.len() - 1]
+    if last != total {
+        fail spa_err("glTF: mesh offsets end at $last but asset has $total primitives")
+    }
+    mesh_count
+}
+
+/// Validate, charge and attach glTF node/scene/animation state to `asset`.
+/// `offsets[i]..offsets[i+1]` names the flattened `asset.meshes` primitives of
+/// glTF mesh `i`; `remaining` is forwarded unchanged to every `sp_charge`.
+fn sp_animate_setup(
+    doc: SpDocument,
+    obj: SpObject,
+    offsets: Vec<u64>,
+    mut asset: SpAsset,
+    remaining: u64,
+) -> () fails { WorkspaceError } {
+    if !doc.root.is_object() {
+        fail spa_err("glTF: root must be an object")
+    }
+    if doc.root.get_view("asset") is .Some(asset_obj) {
+        if !asset_obj.is_object() {
+            fail spa_err("glTF: asset must be an object")
+        }
+        if spa_opt_str(asset_obj, "version", "glTF asset")? is .Some(version) {
+            if version != "2.0" {
+                fail spa_err("glTF: unsupported asset version $version (only 2.0)")
+            }
+        }
+    }
+    let mesh_count = spa_check_offsets(doc, offsets, asset)?
+    let node_count = spn_count_nodes(doc)?
+    let measure = spc_measure(doc, node_count, obj.clip_name)?
+
+    let node_bytes = spa_checked_mul(node_count, SPA_NODE_BYTES, "node tables")?
+    let offset_bytes = spa_checked_mul(offsets.len(), SPA_OFFSET_BYTES, "mesh offsets")?
+    let clip_bytes = spa_checked_mul(measure.clips, SPA_CLIP_BYTES, "animation clips")?
+    let channel_bytes = spa_checked_mul(measure.channels, SPA_CHANNEL_BYTES, "animation channels")?
+    let time_bytes = spa_checked_mul(measure.time_count, SPA_SAMPLE_BYTES, "animation keys")?
+    let value_bytes = spa_checked_mul(measure.value_count, SPA_SAMPLE_BYTES, "animation values")?
+    let total = spa_checked_add(node_bytes, offset_bytes, "model tables")?
+    total = spa_checked_add(total, clip_bytes, "model tables")?
+    total = spa_checked_add(total, channel_bytes, "model tables")?
+    total = spa_checked_add(total, time_bytes, "model tables")?
+    total = spa_checked_add(total, value_bytes, "model tables")?
+    total = spa_checked_add(total, measure.name_bytes, "model tables")?
+    sp_charge(mut asset, total, remaining)?
+
+    let anim = SpAnimation {}
+    anim.node_count = node_count
+    anim.selected_clip = measure.selected_clip
+    spn_fill_nodes(doc, mut anim, mesh_count)?
+    let clips = spc_build_clips(doc, anim)?
+    anim.clips = clips
+    let mesh_offsets: Vec<u64> = Vec.with_capacity<u64>(offsets.len())
+    let oi: u64 = 0
+    while oi < offsets.len() {
+        mesh_offsets.push(offsets[oi])
+        oi += 1
+    }
+    anim.mesh_offsets = mesh_offsets
+
+    let usage = spn_instance_cost(anim, asset)?
+    sp_charge(mut asset, usage.work, remaining)?
+    let info = spn_measure_scene(mut anim, asset)?
+    anim.bounds_min = info.min
+    anim.bounds_max = info.max
+    anim.has_bounds = info.has_bounds
+    anim.draw_count = usage.draw_count
+    anim.ready = true
+    asset.animation = anim
+    ()
+}
+
+// ---- Per-frame draws ------------------------------------------------------
+
+fn spa_draw_model(
+    anim: SpAnimation,
+    obj: SpObject,
+    object_index: u64,
+    wrapper: SpMatrix,
+    elapsed_seconds: f64,
+    mut draws: Vec<SpDraw>,
+) -> () fails { WorkspaceError } {
+    let n = anim.order.len()
+    let has_clip = anim.clips.len() > 0
+    let clip_i: u64 = if obj.clip_name.is_empty() { 0 } else { anim.selected_clip }
+    if !obj.clip_name.is_empty() && (!has_clip || anim.clips[clip_i].name != obj.clip_name) {
+        // A direct caller can still switch clips on the prepared asset.
+        clip_i = 0
+        while clip_i < anim.clips.len() && anim.clips[clip_i].name != obj.clip_name {
+            clip_i += 1
+        }
+        if clip_i == anim.clips.len() { fail spa_err("glTF: animation clip '${obj.clip_name}' not found") }
+    }
+
+    let active_nodes: u64 = if has_clip { n } else { 0 }
+    let pose_pos = Vec.with_capacity<SpV>(active_nodes)
+    let pose_rot = Vec.with_capacity<SpQuat>(active_nodes)
+    let pose_scale = Vec.with_capacity<SpV>(active_nodes)
+    if has_clip {
+        let .Some(clip) = anim.clips.get_view(clip_i) else {
+            fail spa_err("glTF: animation clip index $clip_i is missing")
+        }
+        let raw_time = obj.clip_offset + elapsed_seconds * obj.clip_speed
+        let sample_time = spc_resolve_time(raw_time, clip.duration, obj.clip_loop)
+        let pi: u64 = 0
+        while pi < n {
+            let node = anim.order[pi]
+            pose_pos.push(anim.rest_pos[node])
+            pose_rot.push(anim.rest_rot[node])
+            pose_scale.push(anim.rest_scale[node])
+            pi += 1
+        }
+        let ci: u64 = 0
+        while ci < clip.channels.len() {
+            let ch = clip.channels[ci]
+            let target = anim.slot[ch.node]
+            if ch.path == 0 {
+                pose_pos[target] = spc_eval_vec3(clip, ch, sample_time)
+            } else if ch.path == 1 {
+                pose_rot[target] = spc_eval_quat(clip, ch, sample_time)?
+            } else {
+                pose_scale[target] = spc_eval_vec3(clip, ch, sample_time)
+            }
+            ci += 1
+        }
+    }
+
+    let norm = spn_fit_matrix(anim, obj.normalize_height)
+    let outer = sp_compose(wrapper, norm)
+    if !spn_matrix_finite(outer) {
+        fail spa_err("glTF: model transform is non-finite")
+    }
+    let world = Vec.with_capacity<SpMatrix>(active_nodes)
+    let oi: u64 = 0
+    while oi < anim.order.len() {
+        let u = anim.order[oi]
+        let w = if !has_clip {
+            anim.static_world[anim.slot[u]]
+        } else {
+            let local = if anim.has_matrix[u] {
+                anim.rest_local[u]
+            } else {
+                spn_quat_matrix(pose_pos[oi], pose_rot[oi], pose_scale[oi])
+            }
+            let p = anim.parent[u]
+            let composed = if p < 0 { local } else { sp_compose(world[anim.slot[p.to_u64()]], local) }
+            if !spn_matrix_finite(composed) {
+                fail spa_err("glTF: animated world transform is non-finite")
+            }
+            world.push(composed)
+            composed
+        }
+        let mi = anim.mesh_of_node[u]
+        if mi >= 0 {
+            let m = mi.to_u64()
+            if anim.mesh_offsets.len() == 0 || m + 1 >= anim.mesh_offsets.len() {
+                fail spa_err("glTF: node mesh mapping is missing")
+            }
+            let start = anim.mesh_offsets[m]
+            let end = anim.mesh_offsets[m + 1]
+            let final_matrix = sp_compose(outer, w)
+            if !spn_matrix_finite(final_matrix) {
+                fail spa_err("glTF: transformed draw matrix is non-finite")
+            }
+            let j = start
+            while j < end {
+                draws.push(SpDraw {
+                    object_index,
+                    mesh_index: j,
+                    matrix: final_matrix,
+                    cast: obj.cast,
+                    receive: obj.receive,
+                })
+                j += 1
+            }
+        }
+        oi += 1
+    }
+    ()
+}
+
+fn sp_model_draws(
+    asset: SpAsset,
+    obj: SpObject,
+    object_index: u64,
+    wrapper: SpMatrix,
+    elapsed_seconds: f64,
+    mut draws: Vec<SpDraw>,
+) -> () fails { WorkspaceError } {
+    if !asset.animation.ready {
+        fail spa_err("glTF: model animation setup is incomplete")
+    }
+    if !obj.visible {
+        return ()
+    }
+    if draws.len() > SPA_MAX_DRAWS || asset.animation.draw_count > SPA_MAX_DRAWS - draws.len() {
+        fail spa_err("glTF: aggregate panel draw count exceeds the cap")
+    }
+    spa_draw_model(asset.animation, obj, object_index, wrapper, elapsed_seconds, mut draws)?
+    ()
+}

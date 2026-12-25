@@ -1,0 +1,133 @@
+namespace cutfac.server
+
+// The picker accepts only a same-origin POST from the local board. Unlike
+// the JSON route, ordinary HTML forms do not require a CORS preflight.
+priv fn sample_loopback(host: str) -> bool {
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if host == name { return true }
+        if host.starts_with("$name:") {
+            let port = host[(name.len() + 1)..host.len()]
+            if port.is_empty() || port.len() > 5 { return false }
+            let value = 0u64
+            for i in 0..port.len() {
+                let b = port.byte(i)
+                if b < 48 || b > 57 { return false }
+                value = value * 10 + (b - 48).to_u64()
+            }
+            return value >= 1 && value <= 65535
+        }
+    }
+    false
+}
+
+priv fn sample_form_content_type(raw: str) -> bool {
+    let lower = ascii_lower(raw.trim())
+    if lower == "application/x-www-form-urlencoded" { return true }
+    let semi = std.text.find(lower, ";") ?? return false
+    if lower[0..semi].trim() != "application/x-www-form-urlencoded" { return false }
+    let rest = lower[(semi + 1)..lower.len()].trim()
+    rest.starts_with("charset=") && rest[8..rest.len()].trim() == "utf-8"
+}
+
+priv fn sample_pick_guard(headers: Vec<(str, str)>) -> Option<HttpReply> {
+    let fields: Vec<(str, str)> = []
+    for header in headers {
+        let key = ascii_lower(header.0.trim())
+        if key == "host" || key == "origin" || key == "content-type" || key == "sec-fetch-site" {
+            if web_has(fields, key) {
+                return .Some(sample_pick_error_page(false, 403, "Duplicate security header."))
+            }
+            fields.push((key, header.1.clone()))
+        }
+    }
+    if !web_has(fields, "host") {
+        return .Some(sample_pick_error_page(false, 403, "Missing Host header."))
+    }
+    if !web_has(fields, "origin") {
+        return .Some(sample_pick_error_page(false, 403, "Missing Origin header."))
+    }
+    if !web_has(fields, "content-type") {
+        return .Some(sample_pick_error_page(false, 400, "Missing Content-Type header."))
+    }
+    let host = ascii_lower(web_get(fields, "host").trim())
+    if !sample_loopback(host) {
+        return .Some(sample_pick_error_page(false, 403, "Host must be a local loopback address."))
+    }
+    if ascii_lower(web_get(fields, "origin").trim()) != "http://$host" {
+        return .Some(sample_pick_error_page(false, 403, "Origin does not match this local server."))
+    }
+    if web_has(fields, "sec-fetch-site") && ascii_lower(web_get(fields, "sec-fetch-site").trim()) != "same-origin" {
+        return .Some(sample_pick_error_page(false, 403, "Cross-site requests are not allowed."))
+    }
+    if !sample_form_content_type(web_get(fields, "content-type")) {
+        return .Some(sample_pick_error_page(false, 400, "Expected an application/x-www-form-urlencoded form."))
+    }
+    .None
+}
+
+// Use the board's strict UTF-8 / percent decoder. Exactly three fields are
+// permitted, with each name present once even after percent-decoding.
+priv fn sample_parse_pick_form(body: str) -> Option<SampleRequestBody> {
+    let pairs = body.split("&")
+    if pairs.len() != 3 { return .None }
+    let fields: Vec<(str, str)> = []
+    for pair in pairs {
+        let eq = std.text.find(pair, "=") ?? return .None
+        let key = web_route_decode_part(pair[0..eq])?
+        let value = web_route_decode_part(pair[(eq + 1)..pair.len()])?
+        fields.push((key, value))
+    }
+    if !web_has(fields, "id") || !web_has(fields, "lang") || !web_has(fields, "title") {
+        return .None
+    }
+    .Some(SampleRequestBody {
+        id: web_get(fields, "id"),
+        lang: web_get(fields, "lang"),
+        title: web_get(fields, "title"),
+    })
+}
+
+priv fn sample_post_pick(ws: cutfac.core.Workspace, headers: Vec<(str, str)>, body: str) -> HttpReply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    if sample_pick_guard(headers) is .Some(reply) { return reply }
+    let .Some(form) = sample_parse_pick_form(body) else {
+        return sample_pick_error_page(false, 400, "Send the sample picker form again.")
+    }
+    let ko = form.lang == "ko"
+    if form.lang != "en" && !ko {
+        return sample_pick_error_page(ko, 400, web_t(ko, "Invalid language.", "언어가 올바르지 않아요."))
+    }
+    if form.id.is_empty() {
+        return sample_pick_error_page(ko, 400, web_t(ko, "Pick a sample first.", "먼저 샘플을 골라 주세요."))
+    }
+    if form.title.trim().is_empty() {
+        return sample_pick_error_page(ko, 400, web_t(ko, "The sample needs a title.", "샘플 제목이 필요해요."))
+    }
+    match sample_create(ws, form) {
+        .Ok(item_id) => HttpReply {
+            status: 303,
+            content_type: "text/plain; charset=utf-8",
+            body: "",
+            extra_headers: [
+                ("Location", web_url("/item", item_id, ko)),
+                ("Cache-Control", "no-store"),
+            ],
+        }
+        .Err(reply) => {
+            let message = match reply.status {
+                402 => web_t(
+                    ko,
+                    "Only the first sample on a Mac is free. The free version has used all of its videos on this Mac, so another sample can't start. Enter a license key in Cutfac › License Key… to make new videos.",
+                    "샘플은 Mac마다 처음 하나만 무료예요. 이 Mac에서 무료 버전의 영상 수를 모두 써서 다른 샘플을 시작할 수 없어요. 새 영상을 만들려면 Cutfac › License Key…에서 라이선스 키를 입력해 주세요.",
+                ),
+                400 => web_t(ko, "That sample isn't available. Pick one of the samples shown.", "그 샘플을 쓸 수 없어요. 표시된 샘플 중에서 골라 주세요."),
+                _ => web_t(
+                    ko,
+                    "The sample couldn't be installed. Check your workspace; a partial practice item may remain.",
+                    "샘플을 설치하지 못했어요. 작업 공간을 확인해 주세요. 일부만 만들어진 항목이 남아 있을 수 있어요.",
+                ),
+            }
+            sample_pick_error_page(ko, reply.status, message)
+        }
+    }
+}

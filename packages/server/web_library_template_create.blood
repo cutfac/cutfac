@@ -1,0 +1,395 @@
+namespace cutfac.server
+
+priv fn wlib_aspect_ok(aspect: str) -> bool {
+    aspect == "9x16" || aspect == "4x5" || aspect == "3x4" || aspect == "1x1" || aspect == "16x9"
+}
+
+/// YAML double-quoted scalar for one value. Control characters are rejected before calling this.
+priv fn wlib_yaml_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn wlib_format_yaml(
+    title: str,
+    description: str,
+    aspect: str,
+    require_audio: bool,
+    has_duration: bool,
+    min_text: str,
+    max_text: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("title: ")
+    out.push_str(wlib_yaml_quote(title))
+    out.push_byte(10)
+    out.push_str("description: ")
+    out.push_str(wlib_yaml_quote(description))
+    out.push_byte(10)
+    out.push_str("summary: ")
+    out.push_str(wlib_yaml_quote(description))
+    out.push_byte(10)
+    out.push_str("aspects:")
+    out.push_byte(10)
+    out.push_str("  - ")
+    out.push_str(wlib_yaml_quote(aspect))
+    out.push_byte(10)
+    out.push_str("requireAudio: ")
+    if require_audio {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_byte(10)
+    if has_duration {
+        out.push_str("duration: { min: ")
+        out.push_str(min_text)
+        out.push_str(", max: ")
+        out.push_str(max_text)
+        out.push_str(" }")
+        out.push_byte(10)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wlib_parse_seconds(raw: str) -> Option<f64> {
+    if raw.is_empty() || raw.len() > 16 || wlib_has_bad_control(raw, false) {
+        return .None
+    }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw)?) } catch {
+        std.Malformed { .. } => .None
+    }
+    if parsed is .Some(v) {
+        if v >= 0.01 && v <= 3600.0 { return .Some(v) }
+    }
+    .None
+}
+
+priv fn wlib_num_text(v: f64) -> str {
+    let hundredths = (v * 100.0 + 0.5).to_u64()
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac == 0 {
+        "$whole"
+    } else if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+// Reserve an empty directory while holding the workspace lock. The reservation
+// excludes other web creates; save_format is an upsert with its own edit lock
+// and must only run after this helper returns.
+priv fn wlib_reserve_template(
+    ws: cutfac.core.Workspace,
+    title: str,
+    chosen: str,
+) -> Option<str> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let parent = ws.config.paths.formats.clone()
+    let base = if chosen.is_empty() { cutfac.core.slugify(title) } else { chosen.clone() }
+    if !wlib_safe_rel(parent) || !wlib_safe_id(base) {
+        fail .InvalidConfig { message: "Invalid template folder" }
+    }
+    let lock = ws.lock_edit()?
+    defer cutfac.core.unlock_edit(move lock)
+    let n: u64 = 1
+    while n <= 1000 {
+        let id = if n == 1 { base.clone() } else { "$base-$n" }
+        let dir = "$parent/$id"
+        if !wlib_safe_id(id) || !wlib_safe_rel(dir) {
+            fail .InvalidConfig { message: "Invalid template folder" }
+        }
+        let _ = ws.checked_path(dir)?
+        if !ws.exists(dir)? {
+            ws.mkdir(dir)?
+            if ws.stat(dir)?.kind != .Dir || !ws.list_dir(dir)?.is_empty() { return .None }
+            return .Some(id)
+        }
+        if !chosen.is_empty() { return .None }
+        n += 1
+    }
+    .None
+}
+
+priv fn wlib_template_post(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+) -> HttpReply needs { std.sys.Fs } {
+    let allowed: Vec<str> = [
+        "action", "id", "lang", "title", "description", "summary", "readme",
+        "aspect", "require_audio", "min_seconds", "max_seconds", "template_item", "template_id",
+    ]
+    if !wlib_only_keys(p, allowed) {
+        return web_error(
+            ko,
+            400,
+            "The template form contained fields this page does not use. Reload /templates and try again.",
+            "템플릿 양식에 이 페이지가 쓰지 않는 항목이 들어 있어요. 템플릿 페이지를 새로고침하고 다시 시도해 주세요.",
+        )
+    }
+    let title = web_get(p, "title").trim().clone()
+    if title.is_empty() {
+        return web_error(
+            ko,
+            400,
+            "Enter a title for the template.",
+            "템플릿 제목을 입력해 주세요.",
+        )
+    }
+    if !wlib_one_line_ok(title, WLIB_TITLE_MAX) {
+        return web_error(
+            ko,
+            400,
+            "The template title must be a single line without control characters and not too long. Shorten it and try again.",
+            "템플릿 제목은 제어 문자 없는 한 줄이어야 하고 너무 길면 안 돼요. 줄여서 다시 시도해 주세요.",
+        )
+    }
+
+    let description_raw = if web_get(p, "description").trim().is_empty() {
+        web_get(p, "summary")
+    } else {
+        web_get(p, "description")
+    }
+    let description = description_raw.trim().clone()
+    if !wlib_one_line_ok(description, WLIB_DESC_MAX) {
+        return web_error(
+            ko,
+            400,
+            "The summary must be a single line without control characters and not too long. Shorten it and try again.",
+            "설명은 제어 문자 없는 한 줄이어야 하고 너무 길면 안 돼요. 줄여서 다시 시도해 주세요.",
+        )
+    }
+
+    let readme_raw = web_get(p, "readme").clone()
+    if !wlib_multiline_ok(readme_raw, WLIB_README_MAX) {
+        return web_error(
+            ko,
+            400,
+            "The README is too large or contains control characters other than newlines and tabs. Shorten it and try again.",
+            "README가 너무 길거나 줄바꿈·탭 외의 제어 문자가 들어 있어요. 줄여서 다시 시도해 주세요.",
+        )
+    }
+    let readme_out = if readme_raw.trim().is_empty() { "" } else { readme_raw.trim().clone() }
+
+    let aspect_raw = web_get(p, "aspect").trim().clone()
+    let aspect = if aspect_raw.is_empty() { "9x16" } else { aspect_raw.clone() }
+    if !wlib_aspect_ok(aspect) {
+        return web_error(
+            ko,
+            400,
+            "Choose one of the offered aspect ratios, then try again.",
+            "제공된 화면비 중 하나를 고르고 다시 시도해 주세요.",
+        )
+    }
+
+    let audio_raw = web_get(p, "require_audio").trim().clone()
+    let require_audio = true
+    if !audio_raw.is_empty() {
+        if audio_raw == "1" || audio_raw == "true" {
+            require_audio = true
+        } else if audio_raw == "0" || audio_raw == "false" {
+            require_audio = false
+        } else {
+            return web_error(
+                ko,
+                400,
+                "The audio choice was not recognised. Reload the Templates page and try again.",
+                "오디오 선택을 알아보지 못했어요. 템플릿 페이지를 새로고침하고 다시 시도해 주세요.",
+            )
+        }
+    }
+
+    let min_raw = web_get(p, "min_seconds").trim().clone()
+    let max_raw = web_get(p, "max_seconds").trim().clone()
+    if (min_raw.is_empty()) != (max_raw.is_empty()) {
+        return web_error(
+            ko,
+            400,
+            "Enter both the shortest and longest lengths, or leave both blank.",
+            "최소 길이와 최대 길이를 모두 입력하거나, 둘 다 비워 주세요.",
+        )
+    }
+    let has_duration = !min_raw.is_empty()
+    let min_val: f64 = 0.0
+    let max_val: f64 = 0.0
+    if has_duration {
+        let min_parsed = wlib_parse_seconds(min_raw)
+        let max_parsed = wlib_parse_seconds(max_raw)
+        let .Some(lo) = min_parsed else {
+            return web_error(
+                ko,
+                400,
+                "Enter a shortest length in seconds between 0.01 and 3600, as a plain number such as 8 or 12.5.",
+                "최소 길이는 8, 12.5처럼 0.01초에서 3600초 사이의 숫자로 적어 주세요.",
+            )
+        }
+        let .Some(hi) = max_parsed else {
+            return web_error(
+                ko,
+                400,
+                "Enter a longest length in seconds between 0.01 and 3600, as a plain number such as 8 or 12.5.",
+                "최대 길이는 8, 12.5처럼 0.01초에서 3600초 사이의 숫자로 적어 주세요.",
+            )
+        }
+        if lo > hi {
+            return web_error(
+                ko,
+                400,
+                "The shortest length cannot be longer than the longest length. Swap them and try again.",
+                "최소 길이는 최대 길이보다 길 수 없어요. 값을 바꿔 다시 시도해 주세요.",
+            )
+        }
+        min_val = lo
+        max_val = hi
+    }
+    let min_text = wlib_num_text(min_val)
+    let max_text = wlib_num_text(max_val)
+
+    let template_item = web_get(p, "template_item").trim().clone()
+    if !template_item.is_empty() {
+        let item_state: u64 = 0
+        try {
+            let _ = cutfac.core.get_item(ws, template_item)?;
+            item_state = 1
+        } catch {
+            cutfac.core.WorkspaceError.NotFound { .. } => { item_state = 2 }
+            cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } => { item_state = 3 }
+            cutfac.core.WorkspaceError.Io { .. } => { item_state = 4 }
+        }
+        if item_state == 2 {
+            return web_error(
+                ko,
+                404,
+                "The video chosen to start from no longer exists. Reload the Templates page and choose another, or start from scratch.",
+                "시작점으로 고른 영상이 더 이상 없어요. 템플릿 페이지를 새로고침하고 다른 영상을 고르거나 처음부터 만들어 주세요.",
+            )
+        }
+        if item_state == 3 {
+            return web_error(
+                ko,
+                400,
+                "The chosen video id is not valid. Reload the Templates page and choose again.",
+                "고른 영상 아이디가 올바르지 않아요. 템플릿 페이지를 새로고침하고 다시 골라 주세요.",
+            )
+        }
+        if item_state != 1 {
+            return web_error(
+                ko,
+                500,
+                "The chosen video could not be checked. Reload the Templates page and try again.",
+                "고른 영상을 확인하지 못했어요. 템플릿 페이지를 새로고침하고 다시 시도해 주세요.",
+            )
+        }
+    }
+
+    let template_id_field = web_get(p, "template_id").trim().clone()
+    let hidden_id = web_get(p, "id").trim().clone()
+    if !template_id_field.is_empty() && !hidden_id.is_empty() && template_id_field != hidden_id {
+        return web_error(
+            ko,
+            400,
+            "Two different template ids were sent. Reload the Templates page and save again with one folder name.",
+            "서로 다른 템플릿 아이디 두 개가 전달됐어요. 템플릿 페이지를 새로고침하고 폴더 이름 하나로 다시 저장해 주세요.",
+        )
+    }
+    let chosen = if !template_id_field.is_empty() { template_id_field } else { hidden_id }
+    if !chosen.is_empty() && !wlib_safe_id(chosen) {
+        return web_error(
+            ko,
+            400,
+            "That folder name is not valid. Use a name without slashes or a leading dot, or leave it blank.",
+            "폴더 이름이 올바르지 않아요. 슬래시나 맨 앞 점이 없는 이름을 쓰거나 비워 두세요.",
+        )
+    }
+
+    let yaml_text = wlib_format_yaml(
+        title,
+        description,
+        aspect,
+        require_audio,
+        has_duration,
+        min_text,
+        max_text,
+    )
+    let reserved = try {
+        wlib_reserve_template(ws, title, chosen)?
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(
+            ko, 400,
+            "Check the templates folder and choose a valid folder name.",
+            "템플릿 폴더를 확인하고 올바른 폴더 이름을 선택하세요.",
+        )
+        cutfac.core.WorkspaceError.Io { .. } | cutfac.core.WorkspaceError.NotFound { .. } => return web_error(
+            ko, 500,
+            "Can’t create the template folder. Check workspace permissions and try again.",
+            "템플릿 폴더를 만들 수 없어요. 워크스페이스 권한을 확인하고 다시 시도하세요.",
+        )
+    }
+    let .Some(target_id) = reserved else {
+        return web_error(
+            ko, 409,
+            "That template folder is in use. Choose another name or leave the folder name blank.",
+            "이미 사용 중인 템플릿 폴더예요. 다른 이름을 입력하거나 폴더 이름을 비워 두세요.",
+        )
+    }
+    let detail = try {
+        cutfac.core.save_format(
+            ws,
+            target_id,
+            yaml_text,
+            readme_out,
+            template_item,
+        )?
+    } catch {
+        cutfac.core.WorkspaceError.InvalidConfig { .. } => return web_error(
+            ko,
+            400,
+            "The template details were not accepted, so nothing was saved. Check the title, summary and lengths, then try again.",
+            "템플릿 내용이 받아들여지지 않아 저장하지 않았어요. 제목, 설명, 길이를 확인하고 다시 시도해 주세요.",
+        )
+        cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(
+            ko,
+            400,
+            "The template folder would be outside the workspace, so nothing was saved. Check the title and folder name.",
+            "템플릿 폴더가 워크스페이스 밖에 생기게 되어 저장하지 않았어요. 제목과 폴더 이름을 확인해 주세요.",
+        )
+        cutfac.core.WorkspaceError.NotFound { .. } => return web_error(
+            ko,
+            404,
+            "Something needed to save the template was not found. Reload the Templates page and try again.",
+            "템플릿을 저장하는 데 필요한 항목을 찾지 못했어요. 템플릿 페이지를 새로고침하고 다시 시도해 주세요.",
+        )
+        cutfac.core.WorkspaceError.Io { .. } => return web_error(
+            ko,
+            500,
+            "The template could not be written. Check that the workspace is writable, then try again.",
+            "템플릿을 쓰지 못했어요. 워크스페이스에 쓸 수 있는지 확인한 뒤 다시 시도해 주세요.",
+        )
+    }
+    let saved_id = detail.id.trim().clone()
+    let final_id = if saved_id.is_empty() || !wlib_safe_id(saved_id) { target_id.clone() } else { saved_id.clone() }
+    let lang = wlib_lang(ko)
+    web_redirect("/templates?format=${web_u(final_id)}&lang=$lang")
+}

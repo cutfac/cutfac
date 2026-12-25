@@ -1,0 +1,620 @@
+namespace cutfac.core
+
+// Sample catalog, copy, and resource-boundary regression tests. Real sample bytes are exercised
+// through the public APIs; security cases build throwaway roots under target/ and never touch
+// a real user workspace or settings.
+
+priv fn sample_test_rejected_list(lang: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        let _ = list_samples(lang)?
+        false
+    } catch {
+        WorkspaceError.InvalidConfig { message } => message == "Unsupported sample language: $lang"
+        e => fail e
+    }
+}
+
+priv fn sample_test_rejected_preview(id: str, lang: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        let _ = sample_preview(id, lang)?
+        false
+    } catch {
+        WorkspaceError.NotFound { message } => message == "No sample named $id"
+        WorkspaceError.InvalidConfig { message } => message == "Unsupported sample language: $lang"
+        e => fail e
+    }
+}
+
+priv fn sample_test_rejected_copy(ws: Workspace, item_id: str, id: str, lang: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        copy_sample(ws, item_id, id, lang)?
+        false
+    } catch {
+        WorkspaceError.InvalidConfig { message } => message.starts_with("Refusing to overwrite existing sample file:")
+        e => fail e
+    }
+}
+
+priv fn sample_test_dir(prefix: str) -> std.test.TempDir from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.path.join(std.sys.Fs.resolve(".")?, "target")
+    std.sys.Fs.make_dir_all(base)?
+    std.test.TempDir.new_in(base, prefix)?
+}
+
+priv fn sample_test_workspace(t: std.test.TempDir) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let root = std.path.join(std.test.TempDir.path(t), "studio")
+    let created = init_workspace(root, "Samples", "claude")?
+    assert created
+    open_workspace(root)?
+}
+
+priv fn sample_test_make_item(ws: Workspace, id: str) needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, id)?
+    ws.mkdir(dir)?
+    ws.write_text("$dir/item.yaml", "title: Practice sample\n")?
+    ()
+}
+
+priv fn sample_test_copy_asset(src_root: str, dst_root: str, rel: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = sample_join(src_root, rel)
+    let dst = sample_join(dst_root, rel)
+    let parent = std.path.parent(dst) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(dst, std.sys.Fs.read(src)?)?
+    ()
+}
+
+priv fn sample_test_copy_catalog(src_root: str, dst_root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = [
+        "samples.json",
+        "bold/copy.en.json",
+        "bold/copy.ko.json",
+        "calm/copy.en.json",
+        "calm/copy.ko.json",
+        "playful/copy.en.json",
+        "playful/copy.ko.json",
+    ]
+    for file in files {
+        sample_test_copy_asset(src_root, dst_root, file)?
+    }
+    ()
+}
+
+priv fn sample_test_rewrite_whitespace(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 10 {
+            bytes[i] = 32
+            break
+        }
+        i += 1
+    }
+    std.sys.Fs.write(path, bytes)?
+    ()
+}
+
+test "official sample catalog keeps oracle order and localized titles" {
+    provide { std.sys.Host } {
+        let en = list_samples("en")?
+        let ko = list_samples("ko")?
+        assert en.len() == 3
+        assert ko.len() == 3
+
+        let ids: Vec<str> = ["bold", "calm", "playful"]
+        let en_titles: Vec<str> = ["VOLT", "HALO", "Steady"]
+        let ko_titles: Vec<str> = ["VOLT", "HALO", "꾸준"]
+        let i: u64 = 0
+        while i < ids.len() {
+            assert en[i].id == ids[i]
+            assert ko[i].id == ids[i]
+            assert en[i].title == en_titles[i]
+            assert ko[i].title == ko_titles[i]
+            i += 1
+        }
+        assert sample_test_rejected_list("fr")?
+    }
+}
+
+test "anchored executable lookup checks bundle and target parents before cwd and fails closed" {
+    provide { std.sys.Host } {
+        let t = sample_test_dir("cutfac-sample-anchor-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let real_root = sample_root_or_fail("")?
+
+        // App bundle layout: Contents/MacOS/cutfac -> Contents/Resources/samples.
+        let bundle = std.path.join(base, "Cutfac.app")
+        let bundle_exe = std.path.join(bundle, "Contents/MacOS/cutfac")
+        let bundle_samples = std.path.join(bundle, "Contents/Resources/samples")
+        std.sys.Fs.make_dir_all(std.path.join(bundle, "Contents/MacOS"))?
+        sample_test_copy_catalog(real_root, bundle_samples)?
+        let bundle_en = list_samples_at(bundle_exe, "en")?
+        assert bundle_en.len() == 3
+        assert bundle_en[2].id == "playful" && bundle_en[2].title == "Steady"
+
+        // The anchored package is consulted before cwd: tampering it fails even though cwd has
+        // the valid checkout samples.
+        sample_test_rewrite_whitespace(sample_join(bundle_samples, "samples.json"))?
+        let rejected_bundle = try {
+            let _ = list_samples_at(bundle_exe, "en")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("integrity check")
+            e => fail e
+        }
+        assert rejected_bundle
+
+        // A bundle missing its own Resources/samples must fail even when valid-looking samples
+        // sit beside MacOS or Contents, and cwd has the valid checkout.
+        let missing_bundle = std.path.join(base, "Missing.app")
+        let missing_exe = std.path.join(missing_bundle, "Contents/MacOS/cutfac")
+        std.sys.Fs.make_dir_all(std.path.join(missing_bundle, "Contents/MacOS"))?
+        std.sys.Fs.make_dir_all(std.path.join(missing_bundle, "Contents/Resources"))?
+        sample_test_copy_catalog(
+            real_root,
+            std.path.join(missing_bundle, "Contents/MacOS/samples"),
+        )?
+        sample_test_copy_catalog(
+            real_root,
+            std.path.join(missing_bundle, "Contents/samples"),
+        )?
+        let missing_reason_ok = try {
+            let _ = list_samples_at(missing_exe, "en")?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } => true
+            e => fail e
+        }
+        assert missing_reason_ok
+
+        // Symlinks in the executable's ancestor chain (the .app itself or Resources) fail closed.
+        let real_bundle = std.path.join(base, "Real.app")
+        std.sys.Fs.make_dir_all(std.path.join(real_bundle, "Contents/MacOS"))?
+        sample_test_copy_catalog(
+            real_root,
+            std.path.join(real_bundle, "Contents/Resources/samples"),
+        )?
+        let linked_bundle = std.path.join(base, "Linked.app")
+        std.sys.Fs.symlink(real_bundle, linked_bundle)?
+        let linked_exe = std.path.join(linked_bundle, "Contents/MacOS/cutfac")
+        let linked_reason_ok = try {
+            let _ = list_samples_at(linked_exe, "en")?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            e => fail e
+        }
+        assert linked_reason_ok
+
+        let symlink_app = std.path.join(base, "ResourceLink.app")
+        std.sys.Fs.make_dir_all(std.path.join(symlink_app, "Contents/MacOS"))?
+        let external_resources = std.path.join(base, "external-resources")
+        sample_test_copy_catalog(
+            real_root,
+            std.path.join(external_resources, "samples"),
+        )?
+        std.sys.Fs.symlink(
+            external_resources,
+            std.path.join(symlink_app, "Contents/Resources"),
+        )?
+        let resource_link_exe = std.path.join(symlink_app, "Contents/MacOS/cutfac")
+        let resource_link_ok = try {
+            let _ = list_samples_at(resource_link_exe, "en")?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            e => fail e
+        }
+        assert resource_link_ok
+
+        // Executable in target/: samples beside target and in target/../samples.
+        let dist = std.path.join(base, "dist")
+        let target_exe = std.path.join(dist, "target/cutfac")
+        let target_samples = std.path.join(dist, "samples")
+        std.sys.Fs.make_dir_all(std.path.join(dist, "target"))?
+        sample_test_copy_catalog(real_root, target_samples)?
+        sample_test_copy_asset(real_root, target_samples, "calm/preview.en.mp4")?
+        let target_ko = list_samples_at(target_exe, "ko")?
+        assert target_ko.len() == 3
+        assert target_ko[2].title == "꾸준"
+        let preview = sample_preview_at(target_exe, "calm", "en")?
+        assert preview.len() == 2348540
+
+        let preview_path = sample_join(target_samples, "calm/preview.en.mp4")
+        let preview_bytes = std.sys.Fs.read(preview_path)?
+        let byte100 = preview_bytes[100]
+        preview_bytes[100] = byte100 ^ 1
+        std.sys.Fs.write(preview_path, preview_bytes)?
+        let rejected_preview = try {
+            let _ = sample_preview_at(target_exe, "calm", "en")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("integrity check")
+            e => fail e
+        }
+        assert rejected_preview
+
+        let rejected_relative = try {
+            let _ = list_samples_at("target/cutfac", "en")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            e => fail e
+        }
+        assert rejected_relative
+    }
+}
+
+test "sample preview returns exact localized MP4 bytes and rejects unknown choices" {
+    provide { std.sys.Host } {
+        let preview = sample_preview("playful", "ko")?
+        assert preview.len() == 1931495
+        assert std.enc.hex_32(std.crypto.sha256(preview.view_of())) ==
+            "637b1fa1574c669668de3ec9e67908717ecd0d22208fb6448660b5cce6666f15"
+        assert preview[4] == 102 && preview[5] == 116 && preview[6] == 121 && preview[7] == 112
+
+        assert sample_test_rejected_preview("missing", "en")?
+        assert sample_test_rejected_preview("../bold", "en")?
+        assert sample_test_rejected_preview("bold", "fr")?
+    }
+}
+
+test "copy_sample installs localized editable files, protects edits, and writes nothing on refusal" {
+    provide { std.sys.Host } {
+        let t = sample_test_dir("cutfac-sample-copy-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = sample_test_workspace(t)?
+
+        sample_test_make_item(ws, "practice-playful")?
+        copy_sample(ws, "practice-playful", "playful", "ko")?
+
+        let dir = "items/practice-playful"
+        assert ws.exists("$dir/[9x16] playful.mp4")?
+        assert ws.exists("$dir/src/copy.json")?
+        assert ws.exists("$dir/src/film.json")?
+        assert ws.exists("$dir/src/fonts/Jua.ttf")?
+        assert ws.exists("$dir/src/fonts/OFL-Jua.txt")?
+        assert ws.exists("$dir/src/fonts/Pretendard-Bold.otf")?
+        assert ws.exists("$dir/src/fonts/OFL-Pretendard.txt")?
+        assert !(ws.exists("$dir/src/index.html")?)
+        assert !(ws.exists("$dir/src/render.mjs")?)
+        assert !(ws.exists("$dir/src/motion.js")?)
+        assert !(ws.exists("$dir/src/package.json")?)
+
+        let preview = sample_preview("playful", "ko")?
+        assert ws.read_bytes("$dir/[9x16] playful.mp4")? == preview
+
+        let copy = std.json.decode<SampleCopy>(ws.read_text("$dir/src/copy.json")?)?
+        assert copy.title == "꾸준"
+        assert ws.read_bytes("$dir/src/fonts/OFL-Jua.txt")?.len() == 4342
+
+        let film_text = ws.read_text("$dir/src/film.json")?
+        let film = std.json.Value.parse(film_text)?
+        if film.get_view("version") is .Some(version) {
+            assert version.as_u64() is .Some(1)
+        } else {
+            assert false
+        }
+
+        ws.write_text("$dir/src/film.json", "{\"edited\":true}")?
+        assert sample_test_rejected_copy(ws, "practice-playful", "playful", "ko")?
+        assert ws.read_text("$dir/src/film.json")? == "{\"edited\":true}"
+
+        sample_test_make_item(ws, "practice-blocked")?
+        ws.write_text("items/practice-blocked/src/copy.json", "{\"title\":\"mine\"}")?
+        assert sample_test_rejected_copy(ws, "practice-blocked", "playful", "ko")?
+        assert ws.read_text("items/practice-blocked/src/copy.json")? == "{\"title\":\"mine\"}"
+        assert !(ws.exists("items/practice-blocked/[9x16] playful.mp4")?)
+        assert !(ws.exists("items/practice-blocked/src/film.json")?)
+    }
+}
+
+test "prepare_sample verifies before the item exists and install_sample_checked enforces item ownership" {
+    provide { std.sys.Host } {
+        let t = sample_test_dir("cutfac-sample-prepare-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = sample_test_workspace(t)?
+
+        let prepared = prepare_sample("", "playful", "en")?
+        assert prepared_sample_matches(prepared, "playful")
+        assert !prepared_sample_matches(prepared, "calm")
+        assert !prepared_sample_matches(prepared, "sample-playful")
+        assert !(ws.exists("items/practice-prepared")?)
+        assert !(ws.exists("items/practice-prepared/[9x16] playful.mp4")?)
+
+        let dir = "items/practice-prepared"
+        let expected_yaml = "title: Practice sample\n"
+        {
+            // The reservation owns the lock through initial YAML publication.
+            // The subsequent checked installation acquires its own edit lock.
+            let lock = ws.lock_edit()?
+            defer unlock_edit(move lock)
+            ws.mkdir(dir)?
+            let id = ws.sample_write_new("$dir/item.yaml", std.bytes.of_str(expected_yaml))?
+            assert ws.stat("$dir/item.yaml")?.file_id() == .Some(id)
+        }
+        install_sample_checked(ws, "practice-prepared", prepared, expected_yaml)?
+        assert ws.exists("$dir/[9x16] playful.mp4")?
+        assert ws.exists("$dir/src/copy.json")?
+        assert ws.exists("$dir/src/film.json")?
+        assert ws.exists("$dir/src/fonts/Jua.ttf")?
+        assert ws.read_text("$dir/item.yaml")? == expected_yaml
+        let copy = std.json.decode<SampleCopy>(ws.read_text("$dir/src/copy.json")?)?
+        assert copy.title == "Steady"
+
+        sample_test_make_item(ws, "practice-stale")?
+        let stale = prepare_sample("", "calm", "ko")?
+        let stale_rejected = try {
+            install_sample_checked(ws, "practice-stale", stale, "title: Changed elsewhere\n")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("changed before sample install")
+            e => fail e
+        }
+        assert stale_rejected
+        assert !(ws.exists("items/practice-stale/[9x16] calm.mp4")?)
+        assert !(ws.exists("items/practice-stale/src/film.json")?)
+        assert ws.read_text("items/practice-stale/item.yaml")? == "title: Practice sample\n"
+
+        let orphan = prepare_sample("", "calm", "en")?
+        let orphan_rejected = try {
+            install_sample(ws, "missing-practice-item", orphan)?
+            false
+        } catch {
+            WorkspaceError.NotFound { .. } => true
+            e => fail e
+        }
+        assert orphan_rejected
+        assert !(ws.exists("items/missing-practice-item")?)
+    }
+}
+
+test "sample resources reject symlinks, hash-tampered catalogs, and non-allowlisted paths" {
+    provide { std.sys.Host } {
+        let t = sample_test_dir("cutfac-sample-guard-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let real_root = sample_root_or_fail("")?
+
+        let linked_root = std.path.join(base, "linked-samples")
+        std.sys.Fs.symlink(real_root, linked_root)?
+        let rejected_root = try {
+            validate_sample_root(linked_root)?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            e => fail e
+        }
+        assert rejected_root
+
+        let holder = std.path.join(base, "holder")
+        std.sys.Fs.make_dir_all(holder)?
+        std.sys.Fs.symlink(real_root, std.path.join(holder, "samples"))?
+        let rejected_probe = try {
+            let _ = sample_probe_candidate(holder, "samples")?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            e => fail e
+        }
+        assert rejected_probe
+
+        let manifest_root = std.path.join(base, "manifest-link")
+        std.sys.Fs.make_dir_all(manifest_root)?
+        std.sys.Fs.symlink(
+            std.path.join(real_root, "samples.json"),
+            std.path.join(manifest_root, "samples.json"),
+        )?
+        let rejected_manifest = try {
+            validate_sample_root(manifest_root)?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            e => fail e
+        }
+        assert rejected_manifest
+
+        // Same byte size and same parsed JSON, but a whitespace byte differs: only SHA-256 catches it.
+        let fake_root = std.path.join(base, "tampered")
+        sample_test_copy_asset(real_root, fake_root, "samples.json")?
+        sample_test_rewrite_whitespace(std.path.join(fake_root, "samples.json"))?
+        let rejected_hash = try {
+            validate_sample_root(fake_root)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("integrity check")
+            e => fail e
+        }
+        assert rejected_hash
+
+        let extra_root = std.path.join(base, "extra")
+        std.sys.Fs.make_dir_all(std.path.join(extra_root, "bold"))?
+        std.sys.Fs.write(
+            std.path.join(extra_root, "bold/index.html"),
+            std.bytes.of_str("secret"),
+        )?
+        let rejected_extra = try {
+            let _ = read_pinned_asset(extra_root, "bold/index.html")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("Unknown sample resource")
+            e => fail e
+        }
+        assert rejected_extra
+        let rejected_path = try {
+            let _ = read_pinned_asset(extra_root, "bold/../samples.json")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("Unknown sample resource")
+            e => fail e
+        }
+        assert rejected_path
+    }
+}
+
+// Forward real filesystem operations. A second writer wins the last publication
+// in the rollback case. In either case, replace the already-published copy just
+// after its descriptor returns data, before the installer can trust the read.
+priv layer SampleReadRace(
+    target: str,
+    replacement: str,
+    collision: str,
+    rollback: bool,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(src: std.path.OsPath, dst: std.path.OsPath) fails { std.sys.IoError } {
+        if rollback && dst.eq_bytes(collision) {
+            std.sys.Fs.write(collision, std.bytes.of_str("other writer"))?
+        }
+        std.sys.Fs.link_os(src, dst)?
+    }
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if n > 0 && (!rollback || std.sys.Fs.exists(collision)?) &&
+            std.sys.Fs.exists(replacement)? && std.sys.Fs.exists(target)? {
+            let original = std.sys.Fs.stat_fd(fd)?.file_id()
+            if original == std.sys.Fs.lstat(target)?.file_id() &&
+                original != std.sys.Fs.lstat(replacement)?.file_id() {
+                std.sys.Fs.rename(replacement, target)?
+            }
+        }
+        n
+    }
+    ..
+}
+
+priv fn sample_test_substitution(rollback: bool) needs { std.sys.Fs } fails { WorkspaceError, std.sys.IoError } {
+    let t = sample_test_dir("cutfac-sample-race-")?
+    defer std.test.TempDir.close_quiet(move t)
+    let ws = sample_test_workspace(t)?
+    sample_test_make_item(ws, "practice")?
+    let dir = "items/practice"
+    let yaml = ws.read_text("$dir/item.yaml")?
+    let target = "$dir/src/copy.json"
+    let replacement = "$dir/user-copy.json"
+    let collision = "$dir/src/film.json"
+    let prepared = prepare_sample("", "playful", "en")?
+    let bytes = read_pinned_asset(sample_root_or_fail("")?, "playful/copy.en.json")?
+    ws.write_bytes(replacement, bytes)?
+    let replacement_id = ws.stat(replacement)?.file_id()
+    let dest = ws.checked_path(target)?
+    let other = ws.checked_path(replacement)?
+    let late = ws.checked_path(collision)?
+    let refused = provide { SampleReadRace(dest, other, late, rollback) } {
+        try {
+            install_sample_checked(ws, "practice", prepared, yaml)?
+            false
+        } catch {
+            WorkspaceError.Io { message } =>
+                !rollback && message == "Published sample file identity or bytes changed: $target",
+            WorkspaceError.InvalidConfig { message } =>
+                rollback && message == "Refusing to overwrite existing sample file: $collision",
+            e => fail e
+        }
+    }
+    assert !(ws.exists(replacement)?)
+    assert refused
+    assert ws.exists(target)?
+    assert replacement_id.is_some() && ws.stat(target)?.file_id() == replacement_id
+    assert ws.read_bytes(target)? == bytes
+    assert !(ws.exists("$dir/[9x16] playful.mp4")?)
+    assert ws.read_text("$dir/item.yaml")? == yaml
+    if rollback {
+        assert ws.read_text(collision)? == "other writer"
+        assert !(ws.exists("$dir/src/fonts/Jua.ttf")?)
+    } else {
+        assert !(ws.exists(collision)?)
+    }
+}
+
+test "sample publication rejects a same-byte replacement during verification" {
+    provide { std.sys.Host } {
+        sample_test_substitution(false)?
+    }
+}
+
+test "sample rollback preserves a same-byte replacement during cleanup after a late conflict" {
+    provide { std.sys.Host } {
+        sample_test_substitution(true)?
+    }
+}
+
+test "sample publication never replaces a file that exists before or appears at publish time" {
+    provide { std.sys.Host } {
+        let t = sample_test_dir("cutfac-sample-publish-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = sample_test_workspace(t)?
+        sample_test_make_item(ws, "practice-publish")?
+
+        let prepared = prepare_sample("", "calm", "en")?
+        let target = "items/practice-publish/[9x16] calm.mp4"
+        ws.write_bytes(target, std.bytes.of_str("user-file"))?
+        let blocked = try {
+            install_sample(ws, "practice-publish", prepared)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message == "Refusing to overwrite existing sample file: $target"
+            e => fail e
+        }
+        assert blocked
+        assert ws.read_text(target)? == "user-file"
+
+        // Directly exercise the exclusive publisher: it fails Exists on an existing leaf and
+        // leaves both that file and the directory free of temporary artifacts.
+        let lock = ws.lock_edit()?
+        defer unlock_edit(move lock)
+        let direct_blocked = try {
+            let _ = ws.sample_write_new(target, std.bytes.of_str("replacement"))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message == "Refusing to overwrite existing sample file: $target"
+            e => fail e
+        }
+        assert direct_blocked
+        assert ws.read_text(target)? == "user-file"
+        let entries = ws.list_dir("items/practice-publish")?
+        let i: u64 = 0
+        while i < entries.len() {
+            assert !entries[i].name.starts_with(".cutfac-sample-")
+            i += 1
+        }
+    }
+}
+
+test "sample notes give native editing guidance without retired tooling" {
+    let notes = sample_notes("playful")
+    assert notes.contains("[9x16] playful.mp4")
+    assert notes.contains("[9x16] playful-edit.mp4")
+    assert notes.contains("src/copy.json")
+    assert notes.contains("src/fonts")
+    assert notes.contains("src/film.json")
+    assert notes.contains("compose tool")
+    assert notes.contains("render tool")
+    assert notes.contains("independent")
+    assert notes.contains("unchanged")
+    assert notes.contains("only the first practice sample is free")
+    assert notes.contains("each later sample copy counts like a new video")
+    assert !notes.contains("spending a free video")
+
+    let retired: Vec<str> = [
+        "render.mjs",
+        "motion.js",
+        "index.html",
+        "package.json",
+        "Node",
+        "npm",
+        "Playwright",
+    ]
+    let i: u64 = 0
+    while i < retired.len() {
+        assert !notes.contains(retired[i])
+        i += 1
+    }
+    let calm = sample_notes("calm")
+    assert calm.contains("[9x16] calm.mp4")
+    assert calm.contains("[9x16] calm-edit.mp4")
+    assert !calm.contains("playful")
+}

@@ -1,0 +1,526 @@
+namespace cutfac.core
+
+@derive(Eq, Show, std.Json)
+pub struct VariantApplyOutcome {
+    pub variant: Variant
+    pub applied: bool
+    pub taken: u64
+    pub revision: str
+}
+
+// Paths on disk in item.yaml are item-relative. Only the return value of the native
+// save/pick APIs uses a workspace-relative file name.
+priv struct VarTarget {
+    dir: str
+    media: str
+    live: str
+    before: str
+    before_rev: str
+    after: str
+    after_rev: str
+}
+
+priv fn var_find_feedback(doc: ItemDoc, feedback_id: str) -> Option<u64> {
+    if !fb_safe_component(feedback_id) || !film_path_ok(feedback_id) { return .None }
+    let index: Option<u64> = .None
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if doc.feedback[i].id == feedback_id {
+            if index.is_some() { return .None }
+            index = .Some(i)
+        }
+        i += 1
+    }
+    index
+}
+
+priv fn var_take(fb: Feedback, key: str) -> Variant fails { WorkspaceError } {
+    let wanted = key.trim()
+    let found: Option<Variant> = .None
+    for v in fb.variants_saved {
+        if !wanted.is_empty() && (v.label.trim() == wanted || v.id == wanted) {
+            if found.is_some() {
+                fail .InvalidConfig { message: "Ambiguous take: $wanted" }
+            }
+            found = .Some(v.clone())
+        }
+    }
+    let .Some(take) = found else {
+        fail .NotFound { message: "No version $wanted on ${fb.id}" }
+    }
+    if !fb_safe_component(take.id) || !film_path_ok(take.id) || take.label.trim().is_empty() {
+        fail .InvalidConfig { message: "Invalid saved take identity" }
+    }
+    take
+}
+
+priv fn var_draft_file(file: str, revision: str) -> bool {
+    !revision.is_empty() && film_rev_id_ok(revision) &&
+        (file == "$FILM_HISTORY_DIR/$revision.json" ||
+         file == "$FILM_HISTORY_REVISIONS_DIR/${file_key(revision)}.json")
+}
+
+priv fn var_item_file(dir: str, path: str) -> str {
+    if path.starts_with("$dir/") { path[dir.len() + 1..].clone() } else { path.clone() }
+}
+
+priv fn var_context(fb: Feedback) -> std.json.Value {
+    fm_get(meta_parse_object(fb.raw_json), "context") ?? meta_empty_obj()
+}
+
+priv fn var_target(
+    ws: Workspace, item: str, fb: Feedback, requested: str,
+) -> VarTarget needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item)?
+    let media = if !requested.is_empty() { requested.clone() }
+        else if !fb.variants_media.is_empty() { fb.variants_media.clone() }
+        else { fb.media.clone() }
+    if !fb_safe_component(media) || !film_path_ok(media) || !fb_is_media_name(media) ||
+        (!fb.media.is_empty() && media != fb.media) ||
+        (!fb.variants_media.is_empty() && media != fb.variants_media) {
+        fail .InvalidConfig { message: "Not the media file of this request: $media" }
+    }
+    let ids = Set.new<str>()
+    let labels = Set.new<str>()
+    for saved in fb.variants_saved {
+        let name = saved.label.trim().clone()
+        if name.is_empty() || !fb_safe_component(saved.id) || !film_path_ok(saved.id) ||
+            ids.contains(saved.id) || labels.contains(name) || ids.contains(name) || labels.contains(saved.id) {
+            fail .InvalidConfig { message: "Invalid or ambiguous saved version identity" }
+        }
+        let _ = ids.insert(saved.id.clone())
+        let _ = labels.insert(name)
+    }
+    let live = ""
+    let _ = ws.checked_path("$dir/composition.json")?
+    if ws.exists("$dir/composition.json")? {
+        let .Some(current) = film_store_load_live(ws, item) else {
+            fail .InvalidConfig { message: "Invalid composition.json" }
+        }
+        if current.output == media {
+            live = current.revision.clone()
+        } else if fp_same_path_ci(current.output, media) {
+            fail .InvalidConfig { message: "Use the film's exact output name" }
+        }
+    }
+    let ctx = var_context(fb)
+    let before_rev = fm_get_str(ctx, "beforeRevision") ?? (fm_get_str(ctx, "revision") ?? "")
+    let after_rev = fm_get_str(ctx, "afterRevision") ?? ""
+    let before = var_item_file(dir, fm_get_str(ctx, "before") ?? "")
+    let after = var_item_file(dir, fm_get_str(ctx, "after") ?? "")
+    if live.is_empty() && (!before_rev.is_empty() || !after_rev.is_empty() || !fb.variants_combined.is_empty()) {
+        fail .InvalidConfig { message: "This request's film is no longer live" }
+    }
+    let prefix = "edits/${fb.id}"
+    let ext = fb_extension(media)
+    if !before.is_empty() && before != "$prefix/before.$ext" && !var_draft_file(before, before_rev) {
+        fail .PathEscape { path: before }
+    }
+    if !after.is_empty() && !var_draft_file(after, after_rev) {
+        let valid = after == "$prefix/after.$ext"
+        if after.starts_with("$prefix/after-") && after.ends_with(".$ext") {
+            let name = after[prefix.len() + 1..]
+            valid = fb_safe_component(name) && film_path_ok(name)
+        }
+        for v in fb.variants_saved {
+            if fb_safe_component(v.id) && v.label == fb.variants_picked && after == "$prefix/kept-${v.id}.$ext" {
+                valid = true
+            }
+        }
+        if !valid { fail .PathEscape { path: after } }
+    }
+    VarTarget { dir, media, live, before, before_rev, after, after_rev }
+}
+
+priv fn var_media_bytes(ws: Workspace, rel: str) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    let bytes = ws.read_bytes(rel)?
+    if bytes.is_empty() || hist_bytes_look_json(bytes) {
+        fail .InvalidConfig { message: "Empty or non-media content in $rel" }
+    }
+    bytes
+}
+
+priv fn var_source(
+    ws: Workspace, target: VarTarget, fb: Feedback, take: Variant,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let file = var_item_file(target.dir, take.file)
+    let ext = fb_extension(target.media)
+    if take.revision.is_empty() != target.live.is_empty() ||
+        (!take.revision.is_empty() && !film_rev_id_ok(take.revision)) {
+        fail .InvalidConfig { message: "The saved version does not belong to this live film" }
+    }
+    if !var_draft_file(file, take.revision) &&
+        file != "edits/${fb.id}/variants/${take.id}.$ext" {
+        fail .PathEscape { path: take.file.clone() }
+    }
+    let rel = "${target.dir}/$file"
+    let st = ws.stat(rel)?
+    if st.kind != .File || st.len == 0 { fail .NotFound { message: "Missing saved take: $file" } }
+    if !var_draft_file(file, take.revision) {
+        let digest = fm_get_str(meta_parse_object(take.raw_json), "digest") ?? ""
+        let bytes = var_media_bytes(ws, rel)?
+        if !digest.is_empty() && digest != film_rev_sha256_vec(bytes) {
+            fail .InvalidConfig { message: "The saved media copy changed" }
+        }
+    }
+    rel
+}
+
+priv fn var_revision(
+    ws: Workspace, item: str, comp: Composition,
+) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    try {
+        film_live_revision(ws, item, comp)?
+    } catch {
+        _ => fail .InvalidConfig { message: "The film or a referenced asset is unavailable" }
+    }
+}
+
+// A compose read after an outside source edit can describe a new, valid live
+// revision that has not yet been written to history. Remember *that take*,
+// never using it to fill a missing request baseline.
+priv fn var_remember_take(
+    ws: Workspace, item: str, target: VarTarget,
+) needs { std.sys.Fs } fails { WorkspaceError } {
+    let revision = target.live.clone()
+    if ws.exists(film_rev_snapshot_rel(ws, item, revision))? { return }
+    if ws.exists(film_rev_meta_rel(ws, item, revision))? {
+        fail .InvalidConfig { message: "Incomplete saved film revision $revision" }
+    }
+    let .Some(live) = film_store_load_live(ws, item) else { fail .InvalidConfig { message: "No live film" } }
+    if live.revision != revision || live.output != target.media {
+        fail .InvalidConfig { message: "STALE_REVISION:film:${live.revision} Read the film again." }
+    }
+    let assets = try { film_hist_collect_assets(ws, item, live.film, true)? } catch {
+        _ => fail .InvalidConfig { message: "Could not pin the current film sources" }
+    }
+    if assets != live.assets {
+        fail .InvalidConfig { message: "The sources changed while saving the take" }
+    }
+    for asset in assets {
+        if asset.digest == "missing" { fail .InvalidConfig { message: "Missing film source: ${asset.src}" } }
+    }
+    film_hist_write_snapshot(ws, item, revision, std.json.Value.encode(live.film), move assets)?
+}
+
+// The history reader validates native and main snapshots, then relinks any
+// changed source to its verified pin without touching the workspace.
+priv fn var_film(
+    ws: Workspace, item: str, media: str, revision: str,
+) -> Composition needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(snap) = film_hist_open_snapshot(ws, item, revision) else {
+        fail .NotFound { message: "Missing or invalid film revision $revision" }
+    }
+    if film_rev_dom_output(snap.film) != media {
+        fail .InvalidConfig { message: "The saved film has a different output" }
+    }
+    let .Some(value) = film_hist_restore_film(ws, item, move snap)? else {
+        fail .InvalidConfig { message: "Could not restore film $revision" }
+    }
+    try {
+        decode_composition(std.json.Value.encode(value))?
+    } catch {
+        _ => fail .InvalidConfig { message: "Invalid saved film $revision" }
+    }
+}
+
+priv fn var_matches_film(
+    ws: Workspace, item: str, target: VarTarget, revision: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if revision.is_empty() || target.live.is_empty() { return false }
+    if revision == target.live { return true }
+    // Pre-Blood revisions and restored pins may have a different live fingerprint.
+    let film = var_film(ws, item, target.media, revision)?
+    var_revision(ws, item, film)? == target.live
+}
+
+priv fn var_require_baseline(
+    ws: Workspace, item: str, target: VarTarget,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if !target.live.is_empty() {
+        if target.before_rev.is_empty() {
+            fail .InvalidConfig { message: "The request has no saved before film revision" }
+        }
+        let _ = var_film(ws, item, target.media, target.before_rev)?
+    } else if target.before.is_empty() {
+        fail .InvalidConfig { message: "The request has no saved before media" }
+    }
+    if !target.before.is_empty() && !var_draft_file(target.before, target.before_rev) {
+        let _ = var_media_bytes(ws, "${target.dir}/${target.before}")?
+    }
+}
+
+// Only a stored result, the selected baseline, or a still-pending saved take
+// can authorize replacement. Never turn an arbitrary read of live into consent.
+priv fn var_require_current(
+    ws: Workspace, item: str, fb: Feedback, target: VarTarget,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let film = !target.live.is_empty()
+    let result = fb.decision != "restored" &&
+        (fb.decision == "approved" || !target.after.is_empty() || !target.after_rev.is_empty())
+    let file = if result { target.after.clone() } else { target.before.clone() }
+    let revision = if result { target.after_rev.clone() } else { target.before_rev.clone() }
+    let media_rel = "${target.dir}/${target.media}"
+    if film {
+        if var_matches_film(ws, item, target, revision)? { return }
+    } else if !file.is_empty() && snap_files_equal(ws, media_rel, "${target.dir}/$file")? {
+        return
+    }
+    if !result && fb.decision.is_empty() {
+        for v in fb.variants_saved {
+            if film && v.revision != target.live { continue }
+            let source = try { var_source(ws, target, fb, var_take(fb, v.id)?)? } catch {
+                WorkspaceError.NotFound { .. } => continue
+                err => fail err
+            }
+            if film {
+                let _ = var_film(ws, item, target.media, v.revision)?
+                return
+            }
+            if snap_files_equal(ws, media_rel, source)? { return }
+        }
+    }
+    if film {
+        fail .InvalidConfig { message: "STALE_REVISION:film:${target.live} A newer film is open." }
+    }
+    fail .InvalidConfig { message: "The media changed since this request. Review it again." }
+}
+
+priv fn var_save_doc(ws: Workspace, item: str, doc: ItemDoc) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let current = read_item_raw(ws, item)?
+    if doc.raw_yaml != current {
+        fail .InvalidConfig { message: "STALE_REVISION:item:${text_revision(current)} Read the item again and retry." }
+    }
+    save_item_unlocked(ws, item, doc)?
+}
+
+// Include the prior document (and therefore the replaced identity) in the next
+// id. Replacement cannot cycle back to the first name even under a fixed clock.
+priv fn var_next_id(
+    ws: Workspace, dir: str, fb: Feedback, label: str, raw: str, media: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let seed = "${text_revision(raw)}:${fb.id}:$label:$media:${std.sys.Clock.now()}"
+    let prefix = truncate_bytes(slugify(label), 80)
+    let ext = fb_extension(media)
+    let n: u64 = 0
+    while n < 10000 {
+        let hash = text_revision("$seed:$n")
+        let id = "$prefix-${hash[0..24]}"
+        let used = false
+        for v in fb.variants_saved {
+            if v.id == id || v.label == id { used = true }
+        }
+        if !used && !(ws.exists("$dir/edits/${fb.id}/variants/$id.$ext")?) { return id }
+        n += 1
+    }
+    fail .Io { message: "Could not allocate a take identity" }
+}
+
+pub fn save_variant(
+    ws: Workspace, item_id: str, feedback_id: str, label: str, media: str, revision: str,
+) -> Variant needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let doc = get_item(ws, item_id)?
+    let .Some(fi) = var_find_feedback(doc, feedback_id) else {
+        fail .NotFound { message: "No feedback $feedback_id on $item_id" }
+    }
+    let fb = doc.feedback[fi].clone()
+    let title = label.trim().clone()
+    if title.is_empty() { fail .InvalidConfig { message: "A version needs a label" } }
+    if !fb.decision.is_empty() || fb.status != "open" || meta_has(meta_parse_object(fb.raw_json), "waiting") {
+        fail .InvalidConfig { message: "$feedback_id is not open for new versions" }
+    }
+    let target = var_target(ws, item_id, fb, media)?
+    let dir = target.dir.clone()
+    let name = target.media.clone()
+    let previous: Option<u64> = .None
+    let i: u64 = 0
+    while i < fb.variants_saved.len() {
+        let v = fb.variants_saved[i]
+        if v.id == title || v.revision.is_empty() != target.live.is_empty() {
+            fail .InvalidConfig { message: "This take conflicts with a saved version" }
+        }
+        if v.label.trim() == title { previous = .Some(i) }
+        i += 1
+    }
+    if previous.is_none() && fb.variants_saved.len() >= MAX_VARIANTS {
+        fail .InvalidConfig { message: "A request holds at most $MAX_VARIANTS versions" }
+    }
+    if !target.live.is_empty() && revision != target.live {
+        fail .InvalidConfig { message: "STALE_REVISION:film:${target.live} Send the current compose revision." }
+    }
+    if !fb.media.is_empty() { var_require_baseline(ws, item_id, target)? }
+    let id = var_next_id(ws, dir, fb, title, doc.raw_yaml, name)?
+    let file = "edits/$feedback_id/variants/$id.${fb_extension(name)}"
+    let base = ""
+    if !target.live.is_empty() {
+        base = target.before_rev.clone()
+        var_remember_take(ws, item_id, target)?
+        let snapshot = var_film(ws, item_id, name, revision)?
+        if var_revision(ws, item_id, snapshot)? != revision {
+            fail .InvalidConfig { message: "The film changed while saving the version" }
+        }
+        if !film_rev_is_published(ws, item_id, revision, name) {
+            file = "$FILM_HISTORY_DIR/$revision.json"
+            if !(ws.exists("$dir/$file")?) {
+                fail .NotFound { message: "Compose the film before saving this version" }
+            }
+        }
+        // A draft request pins its starting revision even without a rendered
+        // master. Store a pointer to that already-validated snapshot, never a
+        // copy of today's live bytes or a guess from directory order.
+        if !base.is_empty() && target.before.is_empty() {
+            let pinned = hist_film_file(ws, item_id, base)?
+            if ws.exists("$dir/$pinned")? {
+                doc.feedback[fi] = snap_with_context(fb, "before", pinned, base)
+            }
+        }
+    }
+    let now = persistence_now_iso()
+    let take = Variant {
+        id, label: title, file: file.clone(), saved_at: now.clone(), revision: target.live.clone(), base,
+    }
+    let path = "$dir/$file"
+    let copied = !var_draft_file(file, target.live)
+    let written = ""
+    if copied {
+        let bytes = var_media_bytes(ws, "$dir/$name")?
+        written = film_rev_sha256_vec(bytes)
+        take.raw_json = std.json.Value.encode(fm_set(meta_empty_obj(), "digest", fm_val_str(written)))
+        ws.write_bytes(path, bytes)?
+    }
+    if previous is .Some(index) {
+        doc.feedback[fi].variants_saved[index] = take.clone()
+    } else {
+        doc.feedback[fi].variants_saved.push(take.clone())
+    }
+    doc.feedback[fi].variants_media = name.clone()
+    doc.updated = now
+    try {
+        let final_target = var_target(ws, item_id, fb, name)?
+        if final_target.live != target.live || (copied && !(snap_files_equal(ws, path, "$dir/$name")?)) {
+            fail WorkspaceError.InvalidConfig { message: "The take changed while saving" }
+        }
+        var_save_doc(ws, item_id, doc)?
+    } catch {
+        err => {
+            if copied && var_written(film_rev_read_bytes(ws, path), written) {
+                let _ = film_rev_remove_quiet(ws, path)
+            }
+            fail err
+        }
+    }
+    if previous is .Some(index) {
+        let old = fb.variants_saved[index]
+        let owned = "edits/$feedback_id/variants/${old.id}.${fb_extension(name)}"
+        if fb_safe_component(old.id) && old.file == owned && old.file != file {
+            let _ = film_rev_remove_quiet(ws, "$dir/$owned")
+        }
+    }
+    take.file = path
+    take
+}
+
+pub fn pick_variant(
+    ws: Workspace, item_id: str, feedback_id: str, label: str,
+) -> Variant needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let doc = get_item(ws, item_id)?
+    let .Some(fi) = var_find_feedback(doc, feedback_id) else {
+        fail .NotFound { message: "No feedback $feedback_id on $item_id" }
+    }
+    let fb = doc.feedback[fi].clone()
+    let take = var_take(fb, label)?
+    let target = var_target(ws, item_id, fb, "")?
+    let file = var_source(ws, target, fb, take)?
+    if fb.decision == "approved" && fb.variants_picked == take.label && fb.variants_combined.is_empty() {
+        take.file = file
+        return take
+    }
+    if !fb.media.is_empty() { var_require_baseline(ws, item_id, target)? }
+    var_require_current(ws, item_id, fb, target)?
+    let landing = VarLanding { label: take.label.clone() }
+    if !take.revision.is_empty() {
+        let film = var_film(ws, item_id, target.media, take.revision)?
+        landing.result_revision = var_revision(ws, item_id, film)?
+        landing.film = .Some(film)
+    }
+    if !var_draft_file(var_item_file(target.dir, file), take.revision) {
+        landing.master = "edits/$feedback_id/kept-${take.id}.${fb_extension(target.media)}"
+    }
+    let _ = var_commit(ws, item_id, doc, fi, target, landing)?
+    take.file = file
+    take
+}
+
+pub fn decide_feedback(
+    ws: Workspace, item_id: str, feedback_id: str, decision: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    if decision != "approved" && decision != "restored" { return false }
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let doc = get_item(ws, item_id)?
+    let .Some(fi) = var_find_feedback(doc, feedback_id) else { return false }
+    let fb = doc.feedback[fi].clone()
+    if fb.media.is_empty() && fb.variants_media.is_empty() { return false }
+    let target = var_target(ws, item_id, fb, "")?
+    let pending = !fb.variants_saved.is_empty() && fb.decision.is_empty()
+    if decision == "approved" && (pending || fb.decision == "restored") { return false }
+    if decision == "restored" && fb.decision == "restored" {
+        var_require_baseline(ws, item_id, target)?
+        var_require_current(ws, item_id, fb, target)?
+        return true
+    }
+    if !pending && target.after.is_empty() && target.after_rev.is_empty() { return false }
+    var_require_baseline(ws, item_id, target)?
+    if pending {
+        let valid = for saved in fb.variants_saved {
+            try {
+                let v = var_take(fb, saved.id)?
+                let _ = var_source(ws, target, fb, v)?
+                if !v.revision.is_empty() { let _ = var_film(ws, item_id, target.media, v.revision)? }
+                break true
+            } catch {
+                WorkspaceError.NotFound { .. } => continue
+                err => fail err
+            }
+        } else { false }
+        if !valid { return false }
+    } else {
+        if !target.live.is_empty() {
+            let _ = var_film(ws, item_id, target.media, target.after_rev)?
+            if target.before_rev == target.after_rev && fb.variants_saved.is_empty() { return false }
+        } else {
+            let after = "${target.dir}/${target.after}"
+            let _ = var_media_bytes(ws, after)?
+            if fb.variants_saved.is_empty() && snap_files_equal(ws, after, "${target.dir}/${target.before}")? {
+                return false
+            }
+        }
+    }
+    var_require_current(ws, item_id, fb, target)?
+    if fb.decision == decision { return true }
+    if decision == "approved" {
+        doc.updated = persistence_now_iso()
+        doc.feedback[fi] = var_verdict(fb, VarLanding {}, target.after_rev, doc.updated)
+        var_save_doc(ws, item_id, doc)?
+    } else {
+        let landing = VarLanding { restore: true }
+        if !target.before_rev.is_empty() {
+            let film = var_film(ws, item_id, target.media, target.before_rev)?
+            landing.result_revision = var_revision(ws, item_id, film)?
+            landing.film = .Some(film)
+        }
+        if !var_draft_file(target.before, target.before_rev) { landing.master = target.before.clone() }
+        let _ = var_commit(ws, item_id, doc, fi, target, landing)?
+    }
+    true
+}
+
+pub fn restore_before(
+    ws: Workspace, item_id: str, feedback_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    decide_feedback(ws, item_id, feedback_id, "restored")?
+}

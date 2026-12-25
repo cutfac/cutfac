@@ -1,0 +1,1803 @@
+// Independent black-box acceptance gate for the local API's live SSE lifecycle.
+//
+// Run with an isolated compiler store:
+//   blood --db <private-db> run tools/acceptance/events.blood -- /absolute/native/cutfac
+//
+// The fixture is a fresh TempDir. The child sees only a sanitized environment,
+// and the server is bound to an ephemeral 127.0.0.1 port. No repository source,
+// user workspace, agent configuration, or network destination is used.
+//
+// The gate ports the public behavior of the legacy serve lifecycle test and
+// extends it to prove a real live subscription:
+//   1. init --no-connect creates the workspace;
+//   2. GET /api/events answers 200 text/event-stream and emits a first event;
+//   3. a concurrent health read succeeds while that subscription stays open;
+//   4. /api/workspace canonically identifies the disposable fixture, scoped
+//      lsof proves the own child owns the loopback listener, the child is
+//      live, and a pre-POST drain confirms the target path is absent before
+//      POST /api/items creates new-witness;
+//   5. the real fixture item.yaml is persisted and a later change event's
+//      Value.parse-validated items array contains an exact new-witness or
+//      new-witness/item.yaml entry (data:workspace notices are ignored);
+//   6. health is still live after that event, draining before and after both
+//      blocking health reads before taking the baseline or signaling;
+//   7. SIGTERM is sent while still subscribed, then clean SSE EOF is required;
+//   8. EOF and server exit are observed within 2500 ms on the actual clock,
+//      with no panic, only allowed stderr, and a graceful exit code (legacy
+//      130 is accepted, signal death is not).
+
+namespace acceptance
+
+const INIT_TIMEOUT_NS: u64 = 20_000_000_000
+const HTTP_TIMEOUT_NS: u64 = 4_000_000_000
+const READY_TIMEOUT_NS: u64 = 30_000_000_000
+const FIRST_EVENT_TIMEOUT_NS: u64 = 10_000_000_000
+const CHANGE_EVENT_TIMEOUT_NS: u64 = 10_000_000_000
+const SHUTDOWN_TIMEOUT_NS: u64 = 2_500_000_000
+const KILL_WAIT_NS: u64 = 1_000_000_000
+const CURL_CLEANUP_WAIT_NS: u64 = 1_000_000_000
+const DRAIN_WINDOW_NS: u64 = 100_000_000
+const DRAIN_QUIET_NS: u64 = 10_000_000
+const MAX_SSE_BYTES: u64 = 1_048_576
+const MAX_SSE_EVENTS: u64 = 4096
+
+struct GateError {
+    message: str
+}
+
+fn gate_error(label: str, detail: str) -> GateError {
+    GateError { message: "$label: $detail" }
+}
+
+struct Dirs {
+    root: str
+    home: str
+    tmp: str
+    cwd: str
+    ws: str
+}
+
+fn Dirs.child_env(d: Dirs) -> Vec<str> {
+    let env: Vec<str> = [
+        "HOME=${d.home}",
+        "TMPDIR=${d.tmp}",
+        "CUTFAC_DESKTOP_DATA=${d.home}/desktop",
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+        "LANG=en_US.UTF-8",
+        "LC_ALL=en_US.UTF-8",
+        "NO_COLOR=1",
+        "DO_NOT_TRACK=1",
+        "PWD=${d.cwd}",
+    ]
+    env
+}
+
+struct Evidence {
+    facts: Vec<str>
+    failures: Vec<str>
+    term_sent: bool
+    term_ns: u64
+    sse_eof_after_term: bool
+    sse_clean_eof: bool
+}
+
+fn Evidence.new() -> Evidence {
+    Evidence {
+        facts: Vec.new<str>(),
+        failures: Vec.new<str>(),
+        term_sent: false,
+        term_ns: 0,
+        sse_eof_after_term: false,
+        sse_clean_eof: false,
+    }
+}
+
+fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "code($code)",
+        .Signal { number } => "signal($number)",
+        .Unknown => "unknown".clone(),
+    }
+}
+
+fn exit_is_code(exit: std.sys.Exit, wanted: u8) -> bool {
+    match exit {
+        .Code { code } => code == wanted,
+        _ => false,
+    }
+}
+
+fn exit_allowed(exit: std.sys.Exit) -> bool {
+    // Native clean shutdowns exit 0. The archived Bun sidecar intentionally
+    // exits 130 after its SIGTERM cleanup. Death by signal is never clean.
+    match exit {
+        .Code { code } => code == 0u8 || code == 130u8,
+        _ => false,
+    }
+}
+
+fn safe_label(s: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if s.len() < max_len { s.len() } else { max_len })
+    let n = if s.len() < max_len { s.len() } else { max_len }
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        let safe = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+            || b == 47u8
+            || b == 58u8
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte(63u8)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn normalized_media_type(value: str) -> str {
+    let end = try {
+        std.text.find(value, ";")?
+    } catch {
+        std.NotFound { .. } => value.len()
+    }
+    ascii_lower(value[0..end].trim())
+}
+
+fn known_native_startup_line(port: u16) -> str {
+    "Cutfac local API listening on http://127.0.0.1:$port"
+}
+
+fn stderr_policy_ok(stderr: str, port: u16) -> bool {
+    if stderr.is_empty() {
+        return true
+    }
+    stderr.trim() == known_native_startup_line(port)
+}
+
+fn panic_marker(text: str) -> bool {
+    let l = ascii_lower(text)
+    l.contains("panic")
+        || l.contains("segmentation fault")
+        || l.contains("fatal error")
+        || l.contains("blood failure")
+        || l.contains("unhandled exception")
+        || l.contains("core dumped")
+        || l.contains("backtrace")
+}
+
+fn add_fact(mut ev: Evidence, fact: str) {
+    ev.facts.push(fact.clone())
+}
+
+fn add_failure(mut ev: Evidence, failure: str) {
+    ev.failures.push(failure.clone())
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn fs_mkdir(path: str) -> Result<(), GateError> needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(path)?
+    }
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(gate_error("fixture", "mkdir $path failed: ${e.kind.message()}"))
+    }
+}
+
+fn make_command(
+    program: str,
+    args: Vec<str>,
+    d: Dirs,
+    timeout_ns: u64,
+) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd.cwd = d.cwd.clone()
+    cmd.env = .Some(Dirs.child_env(d))
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+fn reserve_port() -> Result<u16, GateError> needs { std.sys.Net } {
+    let listen_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    }
+    match listen_res {
+        .Err(e) => .Err(gate_error("port", "could not reserve loopback port: ${e.kind.message()}"))
+        .Ok(listener) => {
+            let port_res: Result<u16, std.sys.IoError> = try {
+                std.sys.Net.local_port(listener)?
+            }
+            std.sys.Net.close_quiet(move listener)
+            match port_res {
+                .Ok(port) => .Ok(port)
+                .Err(e) => .Err(gate_error("port", "could not read reserved loopback port: ${e.kind.message()}"))
+            }
+        }
+    }
+}
+
+struct HttpResponse {
+    status: u64
+    content_type: str
+    body: str
+}
+
+fn parse_http_status(header_block: str) -> Option<u64> {
+    let lines = header_block.split("\r\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let first = lines[0].trim()
+    let sp = try {
+        std.text.find(first, " ")?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let rest = first[(sp + 1)..first.len()].trim()
+    let end = try {
+        std.text.find(rest, " ")?
+    } catch {
+        std.NotFound { .. } => rest.len()
+    }
+    let code_text = rest[0..end].trim()
+    let code = try {
+        std.text.parse_u64(code_text)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow {} => return .None
+    }
+    .Some(code)
+}
+
+fn header_value(header_block: str, wanted_name: str) -> Option<str> {
+    let lines = header_block.split("\r\n")
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let colon = try {
+                std.text.find(line, ":")?
+            } catch {
+                std.NotFound { .. } => line.len()
+            }
+            if colon < line.len() {
+                let name = ascii_lower(line[0..colon].trim())
+                if name == wanted_name {
+                    return .Some(line[(colon + 1)..line.len()].trim().clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn parse_curl_output(out: std.sys.Output, label: str) -> Result<HttpResponse, GateError> {
+    if out.timed_out {
+        return .Err(gate_error(label, "curl request timed out"))
+    }
+    if !exit_is_code(out.status, 0u8) {
+        return .Err(gate_error(
+            label,
+            "curl failed (${exit_text(out.status)}) stderr_bytes=${out.stderr.len()}",
+        ))
+    }
+    let sep = "\r\n\r\n"
+    let idx = try {
+        std.text.find(out.stdout, sep)?
+    } catch {
+        std.NotFound { .. } => return .Err(gate_error(label, "HTTP response headers were incomplete (stdout_bytes=${out.stdout.len()})"))
+    }
+    let header_block = out.stdout[0..idx].clone()
+    let body = out.stdout[(idx + 4)..out.stdout.len()].clone()
+    let status = match parse_http_status(header_block) {
+        .Some(code) => code
+        .None => return .Err(gate_error(label, "could not parse HTTP status line (header_bytes=${header_block.len()})")),
+    }
+    let content_type = match header_value(header_block, "content-type") {
+        .Some(v) => v
+        .None => "".clone(),
+    }
+    .Ok(HttpResponse { status, content_type, body })
+}
+
+fn curl_request_args(method: str, path: str, body: Option<str>, port: u16) -> Vec<str> {
+    let args: Vec<str> = [
+        "-q",
+        "--noproxy",
+        "*",
+        "-sS",
+        "-i",
+        "--http1.1",
+        "--max-time",
+        "4",
+        "-X",
+        method.clone(),
+    ]
+    if body is .Some(payload) {
+        args.push("--data-binary")
+        args.push(payload.clone())
+        args.push("-H")
+        args.push("Content-Type: application/json")
+    }
+    args.push("http://127.0.0.1:$port$path")
+    args
+}
+
+fn http_request(
+    d: Dirs,
+    port: u16,
+    method: str,
+    path: str,
+    body: Option<str>,
+    label: str,
+) -> Result<HttpResponse, GateError> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = make_command("/usr/bin/curl", curl_request_args(method, path, body, port), d, HTTP_TIMEOUT_NS)
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try {
+        std.sys.Process.run_status(cmd)?
+    }
+    match run_res {
+        .Err(e) => .Err(gate_error(label, "could not run curl: ${e.kind.message()}")),
+        .Ok(out) => parse_curl_output(out, label),
+    }
+}
+
+fn json_string_field(body: str, key: str) -> Option<str> {
+    let root = std.json.Cursor.new(body)
+    let kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if kind != .Object {
+        return .None
+    }
+    let field = try {
+        root.field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    try {
+        .Some(field.as_str()?.clone())
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+fn json_bool_field(body: str, key: str) -> Option<bool> {
+    let root = std.json.Cursor.new(body)
+    let kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if kind != .Object {
+        return .None
+    }
+    let field = try {
+        root.field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    try {
+        .Some(field.as_bool()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+fn health_ok(resp: HttpResponse) -> bool {
+    if resp.status != 200 {
+        return false
+    }
+    match json_bool_field(resp.body, "ok") {
+        .Some(ok) => ok
+        .None => false,
+    }
+}
+
+struct ChangeMatch {
+    valid: bool
+    id_exact: bool
+    path_exact: bool
+}
+
+fn parse_change_items(data: str, item_id: str) -> ChangeMatch {
+    let out = ChangeMatch { valid: false, id_exact: false, path_exact: false }
+    let doc = try {
+        std.json.Value.parse(data.clone())?
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    if !doc.is_object() {
+        return out
+    }
+    let items = try {
+        doc.get("items")?
+    } catch {
+        std.NotFound { .. } => return out,
+    }
+    if !items.is_array() {
+        return out
+    }
+    out.valid = true
+    let wanted_path = "$item_id/item.yaml"
+    let i: u64 = 0
+    while i < items.len() {
+        let elem = try {
+            items.at(i)?
+        } catch {
+            std.NotFound { .. } => {
+                out.valid = false
+                return out
+            }
+        }
+        let value = match elem.as_str() {
+            .Some(v) => v.clone()
+            .None => {
+                out.valid = false
+                return out
+            }
+        }
+        if value == item_id {
+            out.id_exact = true
+        } else if value == wanted_path {
+            out.path_exact = true
+        }
+        i += 1
+    }
+    out
+}
+
+fn pre_mutation_had_target(events: Vec<SseEvent>, baseline: u64, item_id: str) -> bool {
+    let i: u64 = 0
+    while i < baseline && i < events.len() {
+        if events[i].event == "change" && events[i].data.trim() != "workspace" {
+            let m = parse_change_items(events[i].data.clone(), item_id)
+            if m.valid && (m.id_exact || m.path_exact) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn own_child_running(mut child: std.sys.IoChild, label: str) -> Result<(), GateError> needs { std.sys.Process } {
+    let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        child.try_wait()?
+    }
+    match wait_res {
+        .Ok(.Some(exit)) => .Err(gate_error(label, "own server child already exited (${exit_text(exit)})")),
+        .Ok(.None) => .Ok(()),
+        .Err(e) => .Err(gate_error(label, "could not poll own server child: ${e.kind.message()}")),
+    }
+}
+
+fn verify_listener_owner(
+    d: Dirs,
+    server_pid: u64,
+    port: u16,
+) -> Result<(), GateError> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-nP",
+        "-a",
+        "-p",
+        "$server_pid",
+        "-iTCP@127.0.0.1:$port",
+        "-sTCP:LISTEN",
+        "-Fn",
+    ]
+    let cmd = make_command("/usr/sbin/lsof", args, d, 15_000_000_000u64)
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try {
+        std.sys.Process.run_status(cmd)?
+    }
+    let out = match run_res {
+        .Ok(o) => o
+        .Err(e) => return .Err(gate_error("listener", "could not run scoped lsof for own child: ${e.kind.message()}")),
+    }
+    if out.timed_out {
+        return .Err(gate_error("listener", "scoped lsof for own child timed out"))
+    }
+    if !exit_is_code(out.status, 0u8) {
+        return .Err(gate_error("listener", "scoped lsof did not prove own child pid $server_pid owns listener 127.0.0.1:$port (${exit_text(out.status)})"))
+    }
+    let wanted_pid = "p$server_pid"
+    let wanted_endpoint = "127.0.0.1:$port"
+    let lines = out.stdout.split("\n")
+    let pid_seen = false
+    let endpoint_seen = false
+    for raw in lines {
+        let line = raw.trim()
+        if line == wanted_pid {
+            pid_seen = true
+        } else if line.starts_with("n") && line.contains(wanted_endpoint) {
+            endpoint_seen = true
+        }
+    }
+    if pid_seen && endpoint_seen {
+        .Ok(())
+    } else {
+        .Err(gate_error("listener", "scoped lsof output did not identify own pid $server_pid listening on 127.0.0.1:$port"))
+    }
+}
+
+fn wait_ready(
+    mut child: std.sys.IoChild,
+    d: Dirs,
+    port: u16,
+    mut ev: Evidence,
+) -> () needs { std.sys.Clock, std.sys.Process } fails { GateError } {
+    let started = now_ns()
+    let deadline = started + READY_TIMEOUT_NS
+    let last_error = "no probe completed".clone()
+    loop {
+        let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            child.try_wait()?
+        }
+        match wait_res {
+            .Ok(.Some(exit)) => fail gate_error("ready", "server exited before health became ready (${exit_text(exit)})"),
+            .Ok(.None) => {}
+            .Err(e) => fail gate_error("ready", "could not poll server while waiting for readiness: ${e.kind.message()}"),
+        }
+        if now_ns() >= deadline {
+            fail gate_error("ready", "health was not ready within ${READY_TIMEOUT_NS / 1000000} ms ($last_error)")
+        }
+        let probe: Result<HttpResponse, GateError> = try {
+            http_request(d, port, "GET", "/api/health", .None, "ready health")?
+        }
+        match probe {
+            .Ok(resp) => {
+                if health_ok(resp) {
+                    let ready_ms = (now_ns() - started) / 1000000
+                    add_fact(mut ev, "ready: GET /api/health status=${resp.status} ok=true elapsed_ms=$ready_ms (polled, not fixed sleep)")
+                    return
+                }
+                last_error = "health response was not 200 with ok=true: status=${resp.status} body_bytes=${resp.body.len()}".clone()
+            }
+            .Err(e) => {
+                last_error = e.message.clone()
+            }
+        }
+        sleep_ms(25)
+    }
+}
+
+struct SseEvent {
+    event: str
+    data: str
+}
+
+struct SseOutput {
+    pending: std.bytes.Bytes
+    events: Vec<SseEvent>
+    headers_done: bool
+    status: u64
+    content_type: str
+    header_failure: str
+    parse_failure: str
+    raw_offset: u64
+}
+
+fn SseOutput.new() -> SseOutput {
+    SseOutput {
+        pending: std.bytes.Bytes.with_capacity(1024),
+        events: Vec.new<SseEvent>(),
+        headers_done: false,
+        status: 0,
+        content_type: "".clone(),
+        header_failure: "".clone(),
+        parse_failure: "".clone(),
+        raw_offset: 0,
+    }
+}
+
+struct Boundary {
+    idx: u64
+    sep: u64
+}
+
+fn find_event_boundary(buf: std.bytes.Bytes) -> Option<Boundary> {
+    let n = buf.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 3 < n
+            && buf.byte(i) == 13
+            && buf.byte(i + 1) == 10
+            && buf.byte(i + 2) == 13
+            && buf.byte(i + 3) == 10
+        {
+            return .Some(Boundary { idx: i, sep: 4 })
+        }
+        if i + 1 < n && buf.byte(i) == 10 && buf.byte(i + 1) == 10 {
+            return .Some(Boundary { idx: i, sep: 2 })
+        }
+        i += 1
+    }
+    .None
+}
+
+fn parse_sse_block(block: str) -> Option<SseEvent> {
+    let lines = block.split("\n")
+    let event_name = "".clone()
+    let data = "".clone()
+    let has_event = false
+    let has_data = false
+    for raw_line in lines {
+        let line = raw_line.trim_end()
+        if line.starts_with("event:") {
+            event_name = line[6..line.len()].trim().clone()
+            has_event = true
+        } else if line.starts_with("data:") {
+            let part = line[5..line.len()].clone()
+            let value = if part.starts_with(" ") { part[1..part.len()].clone() } else { part }
+            if has_data {
+                data.push("\n")
+                data.push(value)
+            } else {
+                data = value
+            }
+            has_data = true
+        }
+    }
+    if has_event && has_data {
+        .Some(SseEvent { event: event_name, data })
+    } else {
+        .None
+    }
+}
+
+fn sse_ingest(mut s: SseOutput, raw: std.bytes.Bytes) {
+    if !s.headers_done {
+        let sep = std.bytes.of_str("\r\n\r\n")
+        let idx = std.bytes.find(raw.view_of(), 0, raw.len(), sep.view_of())
+        if idx >= raw.len() {
+            return
+        }
+        let header_text = try {
+            raw.to_str_range(0, idx)?
+        } catch {
+            std.Malformed { .. } => {
+                s.header_failure = "SSE response headers were not valid UTF-8".clone()
+                s.headers_done = true
+                s.raw_offset = idx + 4
+                return
+            }
+        }
+        match parse_http_status(header_text) {
+            .Some(code) => s.status = code
+            .None => s.header_failure = "could not parse SSE status line".clone(),
+        }
+        match header_value(header_text, "content-type") {
+            .Some(v) => s.content_type = v
+            .None => s.content_type = "".clone(),
+        }
+        s.headers_done = true
+        s.raw_offset = idx + 4
+    }
+    while s.raw_offset < raw.len() {
+        s.pending.push_byte(raw.byte(s.raw_offset))
+        s.raw_offset += 1
+    }
+    loop {
+        let boundary = match find_event_boundary(s.pending) {
+            .Some(b) => b
+            .None => break,
+        }
+        let block = try {
+            s.pending.to_str_range(0, boundary.idx)?
+        } catch {
+            std.Malformed { .. } => {
+                s.parse_failure = "SSE event block was not valid UTF-8".clone()
+                break
+            }
+        }
+        s.pending.consume(boundary.idx + boundary.sep)
+        match parse_sse_block(block) {
+            .Some(ev) => s.events.push(ev)
+            .None => {}
+        }
+    }
+}
+
+fn curl_read_step(
+    mut c: std.sys.IoChild,
+    mut raw: std.bytes.Bytes,
+    wait_ns: u64,
+) -> (u64, bool, bool) needs { std.sys.Process } fails { GateError } {
+    let read_res: Result<u64, std.sys.IoError> = try {
+        c.read_stdout_within(mut raw, wait_ns)?
+    }
+    match read_res {
+        .Ok(0) => (0, true, false),
+        .Ok(n) => (n, false, false),
+        .Err(e) => {
+            if e.kind == .TimedOut || e.kind == .WouldBlock {
+                (0, false, true)
+            } else {
+                fail gate_error("sse", "reading curl stdout failed: ${e.kind.message()}")
+            }
+        }
+    }
+}
+
+fn drain_curl(
+    mut c: std.sys.IoChild,
+    mut raw: std.bytes.Bytes,
+    mut sse: SseOutput,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { GateError } {
+    let hard_deadline = now_ns() + DRAIN_WINDOW_NS
+    let last_data_ns = now_ns()
+    loop {
+        let now = now_ns()
+        if now >= hard_deadline {
+            fail gate_error("sse", "drain reached hard deadline without ${DRAIN_QUIET_NS / 1000000} ms of observed quiet (continuous events, partial frames, or comments)")
+        }
+        let remaining = hard_deadline - now
+        let wait_ns = if remaining < DRAIN_QUIET_NS { remaining } else { DRAIN_QUIET_NS }
+        let (n, at_eof, timed) = curl_read_step(mut c, mut raw, wait_ns)?
+        if n > 0 {
+            last_data_ns = now_ns()
+            if raw.len() > MAX_SSE_BYTES {
+                fail gate_error("sse", "SSE output exceeded the bounded ${MAX_SSE_BYTES} byte buffer (continuous events)")
+            }
+            sse_ingest(mut sse, raw)
+            if sse.events.len() > MAX_SSE_EVENTS {
+                fail gate_error("sse", "SSE event count exceeded the bounded ${MAX_SSE_EVENTS} event buffer")
+            }
+            continue
+        }
+        if at_eof {
+            return true
+        }
+        if timed {
+            let now2 = now_ns()
+            if now2 >= last_data_ns && now2 - last_data_ns >= DRAIN_QUIET_NS {
+                return false
+            }
+        }
+    }
+}
+
+fn spawn_sse_curl(d: Dirs, port: u16) -> std.sys.IoChild needs { std.sys.Process } fails { GateError } {
+    let args: Vec<str> = [
+        "-q",
+        "--noproxy",
+        "*",
+        "-sS",
+        "-i",
+        "-N",
+        "--http1.1",
+        "-H",
+        "Accept: text/event-stream",
+        "http://127.0.0.1:$port/api/events",
+    ]
+    let cmd = make_command("/usr/bin/curl", args, d, 0u64)
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    }
+    match spawn_res {
+        .Ok(child) => child
+        .Err(e) => fail gate_error("sse", "could not spawn curl for /api/events: ${e.kind.message()}"),
+    }
+}
+
+fn residual_clean(residual: std.bytes.Bytes) -> bool {
+    if residual.len() == 0 {
+        return true
+    }
+    let text = try {
+        residual.to_str_range(0, residual.len())?
+    } catch {
+        std.Malformed { .. } => return false
+    }
+    text.trim().is_empty()
+}
+
+fn drive_sse(
+    mut curl_child: std.sys.IoChild,
+    mut server_child: std.sys.IoChild,
+    d: Dirs,
+    port: u16,
+    mut ev: Evidence,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { GateError } {
+    let server_pid = server_child.pid().to_u64()
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let sse = SseOutput.new()
+    let stream_eof = false
+
+    let first_deadline = now_ns() + FIRST_EVENT_TIMEOUT_NS
+    let got_first = false
+    loop {
+        if sse.headers_done && sse.events.len() > 0 {
+            got_first = true
+            break
+        }
+        let now = now_ns()
+        if now >= first_deadline {
+            break
+        }
+        let remaining = first_deadline - now
+        let (n, at_eof, _timed) = curl_read_step(mut curl_child, mut raw, remaining)?
+        if n > 0 {
+            if raw.len() > MAX_SSE_BYTES {
+                fail gate_error("sse", "SSE output exceeded the bounded ${MAX_SSE_BYTES} byte buffer before the first event")
+            }
+            sse_ingest(mut sse, raw)
+            if sse.events.len() > MAX_SSE_EVENTS {
+                fail gate_error("sse", "SSE event count exceeded the bounded ${MAX_SSE_EVENTS} event buffer")
+            }
+            continue
+        }
+        if at_eof {
+            stream_eof = true
+            break
+        }
+    }
+
+    if sse.header_failure.len() > 0 {
+        fail gate_error("sse", sse.header_failure.clone())
+    }
+    if !sse.headers_done {
+        fail gate_error("sse", "timed out waiting for GET /api/events response headers")
+    }
+    if sse.status != 200 {
+        fail gate_error("sse", "GET /api/events returned status ${sse.status}, want 200")
+    }
+    let normalized_ct = normalized_media_type(sse.content_type.clone())
+    if normalized_ct != "text/event-stream" {
+        fail gate_error("sse", "GET /api/events normalized media type was '${safe_label(normalized_ct, 80)}', want exact text/event-stream")
+    }
+    if !got_first {
+        if stream_eof {
+            fail gate_error("sse", "GET /api/events reached EOF before any complete SSE event")
+        }
+        fail gate_error("sse", "timed out waiting for the first complete SSE event")
+    }
+    let first = sse.events[0]
+    add_fact(
+        mut ev,
+        "sse: GET /api/events status=200 content_type_exact=text/event-stream first_event=${safe_label(first.event.clone(), 32)}",
+    )
+
+    // Bounded drain before the concurrent health read distinguishes a live
+    // idle subscription from a finite snapshot. Drain again after the blocking
+    // health request before taking the mutation baseline.
+    if !stream_eof {
+        if drain_curl(mut curl_child, mut raw, mut sse)? {
+            stream_eof = true
+        }
+    }
+    let open_before_health = !stream_eof
+    if !open_before_health {
+        add_failure(
+            mut ev,
+            "subscription: SSE stream reached EOF after the initial snapshot; no live subscription remained for the concurrent health read",
+        )
+    }
+    match own_child_running(mut server_child, "health(open)") {
+        .Ok(_) => {}
+        .Err(e) => fail GateError { message: e.message.clone() },
+    }
+    let health_open_res: Result<HttpResponse, GateError> = try {
+        http_request(d, port, "GET", "/api/health", .None, "health while subscribed")?
+    }
+    let health_open_ok = match health_open_res {
+        .Ok(resp) => {
+            if health_ok(resp) {
+                true
+            } else {
+                add_failure(mut ev, "health(open): GET /api/health was not ready: status=${resp.status} body_bytes=${resp.body.len()}")
+                false
+            }
+        }
+        .Err(e) => {
+            add_failure(mut ev, "health(open): ${e.message}")
+            false
+        }
+    }
+    if !stream_eof {
+        if drain_curl(mut curl_child, mut raw, mut sse)? {
+            stream_eof = true
+        }
+    }
+    let open_after_health = !stream_eof
+    if open_before_health && !open_after_health {
+        add_failure(
+            mut ev,
+            "subscription: SSE stream reached EOF during/after the concurrent health read; no live subscription remained before mutation",
+        )
+    }
+    add_fact(
+        mut ev,
+        "health(open): GET /api/health health_ok=$health_open_ok stream_open_before=$open_before_health stream_open_after=$open_after_health",
+    )
+
+    match own_child_running(mut server_child, "workspace identity") {
+        .Ok(_) => {}
+        .Err(e) => fail GateError { message: e.message.clone() },
+    }
+    let workspace_res: Result<HttpResponse, GateError> = try {
+        http_request(d, port, "GET", "/api/workspace", .None, "workspace identity")?
+    }
+    let workspace = match workspace_res {
+        .Ok(resp) => resp
+        .Err(e) => fail GateError { message: e.message.clone() },
+    }
+    if workspace.status != 200 {
+        fail gate_error("workspace", "GET /api/workspace returned status ${workspace.status}, want 200")
+    }
+    let api_root = match json_string_field(workspace.body, "root") {
+        .Some(r) => r
+        .None => fail gate_error("workspace", "GET /api/workspace response lacked a string root field (body_bytes=${workspace.body.len()})"),
+    }
+    if api_root.is_empty() {
+        fail gate_error("workspace", "GET /api/workspace returned an empty root")
+    }
+    let expected_res: Result<str, std.sys.IoError> = try {
+        std.path.resolve(d.ws)?
+    }
+    let expected_root = match expected_res {
+        .Ok(r) => r
+        .Err(e) => fail gate_error("workspace", "could not canonicalize disposable fixture root: ${e.kind.message()}"),
+    }
+    let actual_res: Result<str, std.sys.IoError> = try {
+        std.path.resolve(api_root)?
+    }
+    let actual_root = match actual_res {
+        .Ok(r) => r
+        .Err(e) => fail gate_error("workspace", "could not canonicalize GET /api/workspace root: ${e.kind.message()}"),
+    }
+    if actual_root != expected_root {
+        fail gate_error("workspace", "GET /api/workspace root does not canonicalize to the disposable fixture; refusing mutation")
+    }
+    add_fact(mut ev, "workspace: GET /api/workspace status=200 canonical_root_matches_fixture=true")
+    match own_child_running(mut server_child, "listener ownership") {
+        .Ok(_) => {}
+        .Err(e) => fail GateError { message: e.message.clone() },
+    }
+    let owner_res = verify_listener_owner(d, server_pid, port)
+    match owner_res {
+        .Ok(_) => add_fact(mut ev, "listener: scoped_lsof_owns_own_pid=$server_pid endpoint=127.0.0.1:$port"),
+        .Err(e) => fail GateError { message: e.message.clone() },
+    }
+    match own_child_running(mut server_child, "pre-mutation drain") {
+        .Ok(_) => {}
+        .Err(e) => fail GateError { message: e.message.clone() },
+    }
+
+    // Bounded drain immediately before baseline/POST so the workspace and
+    // listener-identity requests cannot leave stale queued events or EOF.
+    if !stream_eof {
+        if drain_curl(mut curl_child, mut raw, mut sse)? {
+            stream_eof = true
+        }
+    }
+    if open_after_health && stream_eof {
+        add_failure(
+            mut ev,
+            "subscription: SSE stream reached EOF during/after workspace/listener verification; no live subscription remained before baseline or mutation",
+        )
+    }
+    if sse.pending.len() != 0 || sse.parse_failure.len() != 0 {
+        fail gate_error("sse", "pre-mutation SSE frame boundary was not clean before baseline (residual_bytes=${sse.pending.len()} parse_failure=${sse.parse_failure.len() != 0})")
+    }
+    let baseline_events = sse.events.len()
+    let item_rel = "items/new-witness/item.yaml"
+    let item_path = "${d.ws}/$item_rel"
+    if fs_exists(item_path) {
+        fail gate_error("mutation", "target fixture path $item_rel already existed before POST; refusing mutation")
+    }
+    add_fact(mut ev, "mutation: pre_post_drain=true baseline_events=$baseline_events target_absent=true")
+    match own_child_running(mut server_child, "mutation") {
+        .Ok(_) => {}
+        .Err(e) => fail GateError { message: e.message.clone() },
+    }
+
+    let post_started = now_ns()
+    let post_body = "{\"title\":\"New witness\"}".clone()
+    let post_res: Result<HttpResponse, GateError> = try {
+        http_request(
+            d,
+            port,
+            "POST",
+            "/api/items",
+            .Some(post_body),
+            "POST /api/items",
+        )?
+    }
+    let post = match post_res {
+        .Ok(resp) => resp
+        .Err(e) => fail GateError { message: e.message.clone() },
+    }
+    if post.status < 200 || post.status >= 300 {
+        fail gate_error("mutation", "POST /api/items returned status ${post.status} (body_bytes=${post.body.len()})")
+    }
+    let item_id = match json_string_field(post.body, "id") {
+        .Some(id) => id
+        .None => fail gate_error("mutation", "POST /api/items response had no string id (body_bytes=${post.body.len()})"),
+    }
+    if item_id != "new-witness" {
+        fail gate_error("mutation", "POST /api/items created id '${safe_label(item_id, 64)}', want exact new-witness")
+    }
+    add_fact(mut ev, "mutation: POST /api/items status=${post.status} created_item_id=new-witness")
+
+    if !fs_exists(item_path) {
+        fail gate_error("mutation", "created fixture file $item_rel was not persisted")
+    }
+    let item_text = try {
+        std.sys.Fs.read_text(item_path)?
+    } catch {
+        std.sys.IoError { .. } => fail gate_error("mutation", "created fixture file $item_rel could not be read"),
+        std.Malformed { .. } => fail gate_error("mutation", "created fixture file $item_rel was not valid UTF-8"),
+    }
+    if item_text.trim().is_empty() {
+        fail gate_error("mutation", "created fixture file $item_rel was empty")
+    }
+    if !item_text.contains("New witness") {
+        fail gate_error("mutation", "created fixture file $item_rel lacked the created title marker")
+    }
+    add_fact(mut ev, "mutation: fixture_item_yaml_persisted=true file=$item_rel bytes=${item_text.len()}")
+
+    if pre_mutation_had_target(sse.events, baseline_events, item_id.clone()) {
+        add_failure(mut ev, "mutation: exact new-witness items entry already appeared before mutation; a later distinct event is not proven")
+    }
+
+    let id_found = false
+    let path_found = false
+    let match_index: u64 = 0
+    let match_ns: u64 = 0
+    let scan_index = baseline_events
+    let change_count: u64 = 0
+    let ignored_workspace_notices: u64 = 0
+    let invalid_change_seen = false
+    let change_deadline = now_ns() + CHANGE_EVENT_TIMEOUT_NS
+    loop {
+        // Examine every event observed after the mutation, parsing each
+        // candidate change with Value.parse. Legacy data:workspace notices
+        // are unrelated notifications and are ignored, never matched.
+        while scan_index < sse.events.len() {
+            let event_index = scan_index
+            scan_index += 1
+            if sse.events[event_index].event == "change" {
+                if sse.events[event_index].data.trim() == "workspace" {
+                    ignored_workspace_notices += 1
+                } else {
+                    change_count += 1
+                    let parsed = parse_change_items(sse.events[event_index].data.clone(), item_id.clone())
+                    if !parsed.valid {
+                        if !invalid_change_seen {
+                            invalid_change_seen = true
+                            add_failure(
+                                mut ev,
+                                "subscription: later event: change payload was malformed or lacked a valid JSON items string array",
+                            )
+                        }
+                    } else if parsed.id_exact || parsed.path_exact {
+                        if !id_found && !path_found {
+                            match_index = event_index
+                            match_ns = now_ns()
+                        }
+                        if parsed.id_exact {
+                            id_found = true
+                        }
+                        if parsed.path_exact {
+                            path_found = true
+                        }
+                    }
+                }
+            }
+        }
+        if id_found || path_found || stream_eof {
+            break
+        }
+        let now = now_ns()
+        if now >= change_deadline {
+            break
+        }
+        let (n, at_eof, _timed) = curl_read_step(mut curl_child, mut raw, change_deadline - now)?
+        if n > 0 {
+            if raw.len() > MAX_SSE_BYTES {
+                fail gate_error("sse", "SSE output exceeded the bounded ${MAX_SSE_BYTES} byte buffer while waiting for a later change event")
+            }
+            sse_ingest(mut sse, raw)
+            if sse.events.len() > MAX_SSE_EVENTS {
+                fail gate_error("sse", "SSE event count exceeded the bounded ${MAX_SSE_EVENTS} event buffer")
+            }
+            if sse.parse_failure.len() > 0 {
+                add_failure(mut ev, "subscription: ${sse.parse_failure}")
+                break
+            }
+            continue
+        }
+        if at_eof {
+            stream_eof = true
+            break
+        }
+    }
+    if id_found || path_found {
+        let observed = if id_found && path_found {
+            "new-witness,new-witness/item.yaml"
+        } else if id_found {
+            "new-witness"
+        } else {
+            "new-witness/item.yaml"
+        }
+        let after_ms = if match_ns >= post_started { (match_ns - post_started) / 1000000 } else { 0u64 }
+        add_fact(
+            mut ev,
+            "sse: later_event=change observed_entries=$observed exact_id_entry=$id_found exact_item_yaml_entry=$path_found event_sequence=${match_index + 1} distinct_from_pre_mutation=true after_post_ms=$after_ms candidate_changes=$change_count ignored_workspace_notices=$ignored_workspace_notices",
+        )
+    } else {
+        if stream_eof {
+            add_failure(
+                mut ev,
+                "subscription: SSE stream reached EOF before a later event: change exposed an exact new-witness item id or exact new-witness/item.yaml child path in parsed JSON items (matched=false candidate_changes=$change_count ignored_workspace_notices=$ignored_workspace_notices) (one-shot snapshot, not a live update stream)",
+            )
+        } else {
+            add_failure(
+                mut ev,
+                "subscription: timed out after ${CHANGE_EVENT_TIMEOUT_NS / 1000000} ms waiting for later event: change exposing an exact new-witness item id or exact new-witness/item.yaml child path (matched=false candidate_changes=$change_count ignored_workspace_notices=$ignored_workspace_notices)",
+            )
+        }
+    }
+
+    // Health must remain live after the mutation/event, independently of the
+    // SSE stream. Drain before and after the blocking read before killing.
+    if !stream_eof {
+        if drain_curl(mut curl_child, mut raw, mut sse)? {
+            stream_eof = true
+        }
+    }
+    let open_before_live = !stream_eof
+    match own_child_running(mut server_child, "health(live)") {
+        .Ok(_) => {}
+        .Err(e) => fail GateError { message: e.message.clone() },
+    }
+    let health_live_res: Result<HttpResponse, GateError> = try {
+        http_request(d, port, "GET", "/api/health", .None, "health after change")?
+    }
+    let health_live_ok = match health_live_res {
+        .Ok(resp) => {
+            if health_ok(resp) {
+                true
+            } else {
+                add_failure(mut ev, "health(live): GET /api/health was not ready after mutation: status=${resp.status} body_bytes=${resp.body.len()}")
+                false
+            }
+        }
+        .Err(e) => {
+            add_failure(mut ev, "health(live): ${e.message}")
+            false
+        }
+    }
+    if !stream_eof {
+        if drain_curl(mut curl_child, mut raw, mut sse)? {
+            stream_eof = true
+        }
+    }
+    let open_after_live = !stream_eof
+    if open_before_live && !open_after_live {
+        add_failure(
+            mut ev,
+            "subscription: SSE stream reached EOF during/after the post-mutation health read; no live subscription remained before SIGTERM",
+        )
+    }
+    add_fact(
+        mut ev,
+        "health(live): GET /api/health health_ok=$health_live_ok stream_open_before=$open_before_live stream_open_after=$open_after_live",
+    )
+
+    let subscribed_at_term = !stream_eof
+    if !subscribed_at_term {
+        add_failure(mut ev, "shutdown: SSE stream had already reached EOF before SIGTERM; cannot signal a live subscriber")
+    }
+    match own_child_running(mut server_child, "shutdown") {
+        .Ok(_) => {}
+        .Err(e) => {
+            add_failure(mut ev, "shutdown: refusing SIGTERM because own server child is not running (${e.message})")
+            return
+        }
+    }
+    let term_ns = now_ns()
+    let kill_res: Result<(), std.os.Errno> = try {
+        std.sys.Process.kill(server_pid, std.os.SIGTERM)?
+    }
+    match kill_res {
+        .Ok(_) => {
+            ev.term_sent = true
+            ev.term_ns = term_ns
+            add_fact(mut ev, "shutdown: SIGTERM sent to server pid $server_pid while_subscribed=$subscribed_at_term")
+        }
+        .Err(e) => {
+            add_failure(mut ev, "shutdown: SIGTERM failed: ${e.message()}")
+            return
+        }
+    }
+
+    let eof_deadline = term_ns + SHUTDOWN_TIMEOUT_NS
+    let eof_after_term = false
+    let eof_within = false
+    let eof_ms: u64 = 0
+    while !stream_eof {
+        let now = now_ns()
+        if now >= eof_deadline {
+            break
+        }
+        let (n, at_eof, _timed) = curl_read_step(mut curl_child, mut raw, eof_deadline - now)?
+        if n > 0 {
+            if raw.len() > MAX_SSE_BYTES {
+                fail gate_error("sse", "SSE output exceeded the bounded ${MAX_SSE_BYTES} byte buffer after SIGTERM")
+            }
+            sse_ingest(mut sse, raw)
+            if sse.events.len() > MAX_SSE_EVENTS {
+                fail gate_error("sse", "SSE event count exceeded the bounded ${MAX_SSE_EVENTS} event buffer")
+            }
+            continue
+        }
+        if at_eof {
+            stream_eof = true
+            eof_after_term = true
+            let observed_at = now_ns()
+            let elapsed = if observed_at >= term_ns { observed_at - term_ns } else { 0u64 }
+            eof_ms = elapsed / 1000000
+            eof_within = elapsed <= SHUTDOWN_TIMEOUT_NS
+            break
+        }
+    }
+    if eof_after_term {
+        let clean_transport = sse.header_failure.is_empty()
+            && sse.parse_failure.is_empty()
+            && residual_clean(sse.pending)
+        ev.sse_eof_after_term = eof_within
+        ev.sse_clean_eof = eof_within && clean_transport
+        add_fact(
+            mut ev,
+            "sse: eof_after_sigterm=true eof_within_2500ms=$eof_within eof_ms=$eof_ms clean_transport=$clean_transport residual_bytes=${sse.pending.len()}",
+        )
+        if !eof_within {
+            add_failure(
+                mut ev,
+                "shutdown: SSE EOF was observed at ${eof_ms} ms after SIGTERM, beyond the ${SHUTDOWN_TIMEOUT_NS / 1000000} ms bound",
+            )
+        }
+        if !clean_transport {
+            let detail = if sse.parse_failure.len() > 0 { sse.parse_failure.clone() } else { "partial SSE frame/chunk remained at EOF".clone() }
+            add_failure(mut ev, "shutdown: SSE EOF after SIGTERM was not clean: $detail")
+        }
+    } else if stream_eof {
+        add_failure(mut ev, "shutdown: SSE EOF was observed before SIGTERM, so there was no clean shutdown EOF while subscribed")
+        add_fact(mut ev, "sse: eof_before_sigterm=true")
+    } else {
+        add_failure(
+            mut ev,
+            "shutdown: timed out after ${SHUTDOWN_TIMEOUT_NS / 1000000} ms waiting for SSE EOF after SIGTERM",
+        )
+        add_fact(mut ev, "sse: eof_after_sigterm=false timeout=true")
+    }
+}
+
+fn finalize_curl(
+    move curl_child: std.sys.IoChild,
+    mut ev: Evidence,
+) -> () needs { std.sys.Clock, std.sys.Process } {
+    let pid = curl_child.pid().to_u64()
+    let now = now_ns()
+    let deadline = if ev.term_sent {
+        ev.term_ns + SHUTDOWN_TIMEOUT_NS
+    } else {
+        now + CURL_CLEANUP_WAIT_NS
+    }
+    let remaining = if deadline > now { deadline - now } else { 0u64 }
+    let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        curl_child.wait_within(remaining)?
+    }
+    let exited = false
+    match wait_res {
+        .Ok(.Some(_)) => exited = true
+        .Ok(.None) => add_failure(mut ev, "sse: curl client did not exit within the shutdown/cleanup bound")
+        .Err(e) => add_failure(mut ev, "sse: waiting for curl client failed: ${e.kind.message()}"),
+    }
+    if !exited {
+        let poll_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            curl_child.try_wait()?
+        }
+        let running = match poll_res {
+            .Ok(.None) => true
+            .Ok(.Some(_)) => false
+            .Err(e) => {
+                add_failure(mut ev, "sse: could not poll curl client before cleanup: ${e.kind.message()}")
+                curl_child.abort()
+                return
+            }
+        }
+        if running {
+            let term_res: Result<(), std.os.Errno> = try {
+                std.sys.Process.kill(pid, std.os.SIGTERM)?
+            }
+            let _ = term_res
+            let wr: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                curl_child.wait_within(250_000_000u64)?
+            }
+            let second_exit = match wr {
+                .Ok(.Some(_)) => true
+                _ => false,
+            }
+            if !second_exit {
+                let recheck: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                    curl_child.try_wait()?
+                }
+                let still_running = match recheck {
+                    .Ok(.None) => true
+                    .Ok(.Some(_)) => false
+                    .Err(e) => {
+                        add_failure(mut ev, "sse: could not poll curl client before SIGKILL; aborting owned handle instead of signaling pid: ${e.kind.message()}")
+                        curl_child.abort()
+                        return
+                    }
+                }
+                if still_running {
+                    let kill_res: Result<(), std.os.Errno> = try {
+                        std.sys.Process.kill(pid, std.sys.SIGKILL)?
+                    }
+                    let _ = kill_res
+                    let wr2: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                        curl_child.wait_within(750_000_000u64)?
+                    }
+                    let third_exit = match wr2 {
+                        .Ok(.Some(_)) => true
+                        _ => false,
+                    }
+                    if !third_exit {
+                        curl_child.abort()
+                        add_failure(mut ev, "sse: curl client had to be aborted after bounded SIGTERM/SIGKILL cleanup")
+                        return
+                    }
+                }
+            }
+        }
+    }
+    let close_res: Result<std.sys.Output, std.sys.IoError> = try {
+        curl_child.close()?
+    }
+    match close_res {
+        .Ok(out) => {
+            let ok = exit_is_code(out.status, 0u8)
+            add_fact(mut ev, "sse: curl_exit=${exit_text(out.status)} stderr_bytes=${out.stderr.len()}")
+            if !ok {
+                add_failure(
+                    mut ev,
+                    "sse: curl SSE client exit was not code(0): ${exit_text(out.status)} stderr_bytes=${out.stderr.len()}",
+                )
+            }
+        }
+        .Err(e) => add_failure(mut ev, "sse: closing curl client failed: ${e.kind.message()}"),
+    }
+}
+
+fn run_sse_session(
+    d: Dirs,
+    port: u16,
+    mut server_child: std.sys.IoChild,
+    mut ev: Evidence,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let spawned: Result<std.sys.IoChild, GateError> = try {
+        spawn_sse_curl(d, port)?
+    }
+    let curl_child = match spawned {
+        .Ok(child) => child
+        .Err(e) => {
+            add_failure(mut ev, e.message)
+            return
+        }
+    }
+    let drive_res: Result<(), GateError> = try {
+        drive_sse(mut curl_child, mut server_child, d, port, mut ev)?
+    }
+    match drive_res {
+        .Ok(_) => {}
+        .Err(e) => add_failure(mut ev, e.message),
+    }
+    finalize_curl(move curl_child, mut ev)
+}
+
+fn finalize_server(
+    move child: std.sys.IoChild,
+    port: u16,
+    mut ev: Evidence,
+) -> () needs { std.sys.Clock, std.sys.Process } {
+    let pid = child.pid().to_u64()
+    let cleanup_only = !ev.term_sent
+    let existing_exit: Option<std.sys.Exit> = .None
+    let cleanup_signaled = false
+    if cleanup_only {
+        // Never signal a child that try_wait already proves was reaped; a
+        // recycled pid could belong to an unrelated process.
+        let poll_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            child.try_wait()?
+        }
+        match poll_res {
+            .Ok(.Some(exit)) => {
+                existing_exit = .Some(exit)
+                add_fact(mut ev, "cleanup: server already exited (${exit_text(exit)}); no cleanup signal sent")
+            }
+            .Ok(.None) => {
+                let term_res: Result<(), std.os.Errno> = try {
+                    std.sys.Process.kill(pid, std.os.SIGTERM)?
+                }
+                match term_res {
+                    .Ok(_) => {
+                        cleanup_signaled = true
+                        ev.term_ns = now_ns()
+                        add_fact(mut ev, "cleanup: SIGTERM sent to running own server pid $pid")
+                    }
+                    .Err(e) => {
+                        add_failure(mut ev, "cleanup: SIGTERM failed: ${e.message()}")
+                        child.abort()
+                        return
+                    }
+                }
+            }
+            .Err(e) => {
+                add_failure(mut ev, "cleanup: could not poll server before cleanup signal: ${e.kind.message()}")
+                child.abort()
+                return
+            }
+        }
+    }
+
+    let exited: Option<std.sys.Exit> = .None
+    if existing_exit is .Some(exit) {
+        exited = .Some(exit)
+    } else {
+        let deadline = ev.term_ns + SHUTDOWN_TIMEOUT_NS
+        let now1 = now_ns()
+        let remaining = if deadline > now1 { deadline - now1 } else { 0u64 }
+        let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            child.wait_within(remaining)?
+        }
+        match wait_res {
+            .Ok(opt) => exited = opt
+            .Err(e) => add_failure(mut ev, "shutdown: waiting for server exit failed: ${e.kind.message()}"),
+        }
+    }
+
+    let exit_was_bounded = false
+    match exited {
+        .Some(exit) => {
+            let observed_at = now_ns()
+            let elapsed = if ev.term_ns > 0u64 && observed_at >= ev.term_ns {
+                observed_at - ev.term_ns
+            } else {
+                0u64
+            }
+            let exit_ms = elapsed / 1000000
+            exit_was_bounded = true
+            if cleanup_only {
+                if cleanup_signaled {
+                    add_fact(mut ev, "cleanup: server exit=${exit_text(exit)} after_cleanup_signal_ms=$exit_ms")
+                }
+            } else {
+                let timely = elapsed <= SHUTDOWN_TIMEOUT_NS
+                add_fact(
+                    mut ev,
+                    "server: exit=${exit_text(exit)} exit_within_2500ms=$timely exit_after_sigterm_ms=$exit_ms",
+                )
+                if !timely {
+                    add_failure(
+                        mut ev,
+                        "shutdown: server exit was observed at ${exit_ms} ms after SIGTERM, beyond the ${SHUTDOWN_TIMEOUT_NS / 1000000} ms bound",
+                    )
+                }
+            }
+            if !cleanup_only && !exit_allowed(exit) {
+                add_failure(
+                    mut ev,
+                    "shutdown: server exit was ${exit_text(exit)}, want code(0) or legacy code(130); signal death or other codes are not clean shutdown",
+                )
+            }
+        }
+        .None => {
+            if cleanup_only {
+                add_failure(mut ev, "cleanup: server did not exit within ${SHUTDOWN_TIMEOUT_NS / 1000000} ms after cleanup SIGTERM; forcing SIGKILL")
+            } else {
+                add_failure(mut ev, "shutdown: server did not exit within ${SHUTDOWN_TIMEOUT_NS / 1000000} ms after SIGTERM")
+            }
+        }
+    }
+    if !exit_was_bounded {
+        let recheck: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            child.try_wait()?
+        }
+        let still_running = match recheck {
+            .Ok(.None) => true
+            .Ok(.Some(exit)) => {
+                exit_was_bounded = true
+                if cleanup_only {
+                    add_fact(mut ev, "cleanup: server exited after the cleanup wait bound (${exit_text(exit)}); no SIGKILL sent")
+                } else {
+                    add_failure(mut ev, "shutdown: server exited late (${exit_text(exit)}) only after the 2500 ms wait bound")
+                }
+                false
+            }
+            .Err(e) => {
+                add_failure(mut ev, "cleanup: could not poll server before SIGKILL; aborting owned handle instead of signaling pid: ${e.kind.message()}")
+                child.abort()
+                return
+            }
+        }
+        if still_running {
+            let kill_res: Result<(), std.os.Errno> = try {
+                std.sys.Process.kill(pid, std.sys.SIGKILL)?
+            }
+            let _ = kill_res
+            let wr: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                child.wait_within(KILL_WAIT_NS)?
+            }
+            match wr {
+                .Ok(.Some(exit)) => {
+                    exit_was_bounded = true
+                    add_fact(mut ev, "cleanup: server forced exit=${exit_text(exit)} after SIGKILL")
+                }
+                .Ok(.None) => {}
+                .Err(e) => add_failure(mut ev, "cleanup: wait after SIGKILL failed: ${e.kind.message()}"),
+            }
+        }
+    }
+    if !exit_was_bounded {
+        add_failure(mut ev, "cleanup: server still running after bounded SIGKILL; aborting and reaping")
+        child.abort()
+        return
+    }
+
+    let close_res: Result<std.sys.Output, std.sys.IoError> = try {
+        child.close()?
+    }
+    match close_res {
+        .Ok(out) => {
+            let stderr_ok = stderr_policy_ok(out.stderr.clone(), port)
+            let stderr_policy = if out.stderr.is_empty() {
+                "empty"
+            } else if stderr_ok {
+                "known_native_startup_line"
+            } else {
+                "unexpected"
+            }
+            add_fact(
+                mut ev,
+                "server: output status=${exit_text(out.status)} stdout_bytes=${out.stdout.len()} stderr_bytes=${out.stderr.len()} stderr_policy=$stderr_policy",
+            )
+            if !cleanup_only && !exit_allowed(out.status) {
+                // The wait status and close status should agree; checking both
+                // keeps the gate fail-closed if a child wrapper ever diverges.
+                add_failure(
+                    mut ev,
+                    "shutdown: reaped server output status was ${exit_text(out.status)}, want code(0) or legacy code(130)",
+                )
+            }
+            if !stderr_ok {
+                add_failure(
+                    mut ev,
+                    "shutdown: unexpected server stderr content (bytes=${out.stderr.len()}; allowed only empty or the known native loopback startup line)",
+                )
+            }
+            let panic_stdout = panic_marker(out.stdout)
+            let panic_stderr = panic_marker(out.stderr)
+            if panic_stdout || panic_stderr {
+                add_failure(
+                    mut ev,
+                    "shutdown: panic/fatal marker in server output (stdout_marker=$panic_stdout stderr_marker=$panic_stderr)",
+                )
+            } else {
+                add_fact(mut ev, "shutdown: no_panic_marker_in_server_output=true")
+            }
+        }
+        .Err(e) => add_failure(mut ev, "shutdown: closing server child failed: ${e.kind.message()}"),
+    }
+}
+
+fn run_init(bin: str, d: Dirs, mut ev: Evidence) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = ["init", d.ws.clone(), "--no-connect"]
+    let cmd = make_command(bin, args, d, INIT_TIMEOUT_NS)
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try {
+        std.sys.Process.run_status(cmd)?
+    }
+    let out = match run_res {
+        .Ok(o) => o
+        .Err(e) => {
+            add_failure(mut ev, "init: could not run binary: ${e.kind.message()}")
+            return false
+        }
+    }
+    if out.timed_out {
+        add_failure(mut ev, "init: timed out after ${INIT_TIMEOUT_NS / 1000000} ms")
+        return false
+    }
+    if !exit_is_code(out.status, 0u8) {
+        add_failure(mut ev, "init: exit=${exit_text(out.status)} stdout_bytes=${out.stdout.len()} stderr_bytes=${out.stderr.len()}")
+        return false
+    }
+    let workspace_file = "${d.ws}/cutfac.yaml"
+    if !fs_exists(workspace_file) {
+        add_failure(mut ev, "init: exit=code(0) but $workspace_file was not created")
+        return false
+    }
+    add_fact(mut ev, "init: exit=code(0) workspace_file=cutfac.yaml created=true")
+    true
+}
+
+fn run_acceptance(bin: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    let tmp_res: Result<std.r#test.TempDir, std.sys.IoError> = try {
+        std.r#test.TempDir.with_prefix("cutfac-events-")?
+    }
+    let tmp = match tmp_res {
+        .Ok(t) => t
+        .Err(e) => {
+            std.sys.Stdio.eprintln("events acceptance: FAIL could not create TempDir: ${e.kind.message()}")
+            return 1
+        }
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = tmp.path().clone()
+    let d = Dirs {
+        root: root.clone(),
+        home: "$root/home",
+        tmp: "$root/tmp",
+        cwd: "$root/cwd",
+        ws: "$root/ws",
+    }
+    let ev = Evidence.new()
+
+    match fs_mkdir(d.home) {
+        .Ok(_) => {}
+        .Err(e) => { add_failure(mut ev, e.message); return report(bin, ev) }
+    }
+    match fs_mkdir("${d.home}/desktop") {
+        .Ok(_) => {}
+        .Err(e) => { add_failure(mut ev, e.message); return report(bin, ev) }
+    }
+    match fs_mkdir(d.tmp) {
+        .Ok(_) => {}
+        .Err(e) => { add_failure(mut ev, e.message); return report(bin, ev) }
+    }
+    match fs_mkdir(d.cwd) {
+        .Ok(_) => {}
+        .Err(e) => { add_failure(mut ev, e.message); return report(bin, ev) }
+    }
+
+    if !run_init(bin, d, mut ev) {
+        return report(bin, ev)
+    }
+
+    let port_res = reserve_port()
+    let port = match port_res {
+        .Ok(p) => p
+        .Err(e) => { add_failure(mut ev, e.message); return report(bin, ev) }
+    }
+    add_fact(mut ev, "port: ephemeral_loopback=127.0.0.1:$port")
+    let args: Vec<str> = [
+        "serve",
+        "--workspace",
+        d.ws.clone(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "$port",
+    ]
+    let cmd = make_command(bin, args, d, 0u64)
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    }
+    let child = match spawn_res {
+        .Ok(c) => c
+        .Err(e) => {
+            add_failure(mut ev, "serve: could not spawn server: ${e.kind.message()}")
+            return report(bin, ev)
+        }
+    }
+    let server_pid = child.pid().to_u64()
+    add_fact(mut ev, "serve: spawned pid=$server_pid cwd=${d.cwd} sanitized_env=true CUTFAC_DESKTOP_DATA=fixture_home_desktop")
+
+    let ready_res: Result<(), GateError> = try {
+        wait_ready(mut child, d, port, mut ev)?
+    }
+    let ready_ok = match ready_res {
+        .Ok(_) => true
+        .Err(e) => {
+            add_failure(mut ev, e.message)
+            false
+        }
+    }
+    if ready_ok {
+        run_sse_session(d, port, mut child, mut ev)
+    }
+    finalize_server(move child, port, mut ev)
+    report(bin, ev)
+}
+
+fn report(bin: str, ev: Evidence) -> u8 needs { std.sys.Stdio } {
+    let out = "events acceptance: binary=$bin\n"
+    std.sys.Stdio.eprintln(out)
+    let i: u64 = 0
+    while i < ev.facts.len() {
+        std.sys.Stdio.eprintln("  evidence: ${ev.facts[i]}")
+        i += 1
+    }
+    if ev.failures.len() == 0 {
+        std.sys.Stdio.eprintln("events acceptance: PASS (all live-SSE and shutdown assertions held)")
+        0
+    } else {
+        let j: u64 = 0
+        while j < ev.failures.len() {
+            std.sys.Stdio.eprintln("  FAILURE: ${ev.failures[j]}")
+            j += 1
+        }
+        std.sys.Stdio.eprintln("events acceptance: FAIL (${ev.failures.len()} failed assertions)")
+        1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: blood --db <private-db> run tools/acceptance/events.blood -- /absolute/native/cutfac")
+            2
+        } else if !args[0].starts_with("/") {
+            std.sys.Stdio.eprintln("events acceptance: FAIL binary argument must be an absolute path: ${args[0]}")
+            2
+        } else if !(std.sys.Fs.exists(args[0]) ?? false) {
+            std.sys.Stdio.eprintln("events acceptance: FAIL binary does not exist: ${args[0]}")
+            2
+        } else {
+            run_acceptance(args[0])
+        }
+    }
+}

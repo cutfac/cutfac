@@ -1,0 +1,2045 @@
+namespace cutfac.core
+
+// Template imports: a link, brief, or learn job whose agent runs through the run store under
+// the subject item "import-<id>". Nothing here spawns a process or runs downloaded code.
+//
+// Turn creation is one critical section under the run-registry fence (run lock first, then the
+// workspace edit lock): the turn is validated, the run is queued with queue_run_locked, and the
+// import record is written with the run id, consent and baseline before the registry lock is
+// released, so the pump can never claim a run whose import record is not settled yet. Nothing
+// is reserved in the record ahead of queueing, and any error in the section rolls back both the
+// run store and the record.
+
+const IMPORT_STORE_DIR: str = ".cutfac/imports"
+const IMPORT_TURN_KINDS: Vec<str> = ["start", "reply", "allow"]
+const IMPORT_KINDS: Vec<str> = ["link", "brief", "learn"]
+const IMPORT_ACTIVE_STATUSES: Vec<str> = ["queued", "running", "waiting"]
+const IMPORT_TERMINAL_STATUSES: Vec<str> = ["done", "failed", "stopped"]
+const IMPORT_SKILL_FOLDERS: Vec<str> = [".agents/skills", ".claude/skills"]
+const IMPORT_RECORD_KEYS: Vec<str> = [
+    "id", "agent", "kind", "link", "locale", "allowed", "closed", "created", "updated",
+    "skills", "formats", "baseline_skills", "baseline_formats", "turns", "settled_runs",
+    "watched",
+]
+const IMPORT_TURN_KEYS: Vec<str> = ["id", "kind", "body", "run_id", "attachments"]
+const IMPORT_WATCH_KEYS: Vec<str> = ["run_id", "writable", "skills", "formats"]
+const IMPORT_MAX_ATTACHMENTS: u64 = 32
+const IMPORT_MAX_ATTACHMENT_BYTES: u64 = 512
+const IMPORT_MIRROR_MAX_FILES: u64 = 512
+const IMPORT_MIRROR_MAX_FILE_BYTES: u64 = 8388608
+const IMPORT_MIRROR_MAX_TOTAL_BYTES: u64 = 67108864
+const IMPORT_MIRROR_MAX_DEPTH: u64 = 16
+
+/// One queued import run and the install state just before it was queued, so settlement can
+/// attribute only the skills and formats that appeared during that run, once.
+priv struct ImpWatch {
+    run_id: str
+    writable: bool
+    skills: Vec<str>
+    formats: Vec<str>
+}
+
+priv struct ImpDoc {
+    rec: ImportRecord
+    baseline_present: bool
+    baseline_skills: Vec<str>
+    baseline_formats: Vec<str>
+    settled_runs: Vec<str>
+    watched: Vec<ImpWatch>
+}
+
+/// A read-only copy of one subject's runs from the run store (same index in both vectors).
+priv struct ImpStoreView {
+    runs: Vec<AgentRun>
+    keys: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+priv fn imp_item(id: str) -> str {
+    "import-$id"
+}
+
+priv fn imp_record_path(id: str) -> str {
+    "$IMPORT_STORE_DIR/$id.yaml"
+}
+
+priv fn imp_owner(id: str) -> str {
+    "$IMPORT_STORE_DIR/$id"
+}
+
+priv fn imp_is_id(id: str) -> bool {
+    if id.len() != 8 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 8 {
+        let b = id.byte(i)
+        let hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !hex {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn imp_is_safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 {
+        return false
+    }
+    if name == "." || name == ".." || name.starts_with(".") {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == 47 || b == 92 || b == 0 || b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn imp_contains(items: Vec<str>, value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn imp_sorted_unique(items: Vec<str>) -> Vec<str> {
+    let sorted = items.clone()
+    sorted.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < sorted.len() {
+        if out.is_empty() || out[out.len() - 1] != sorted[i] {
+            out.push(sorted[i].clone())
+        }
+        i += 1
+    }
+    move out
+}
+
+priv fn imp_diff(current: Vec<str>, baseline: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < current.len() {
+        if !imp_contains(baseline, current[i]) && !imp_contains(out, current[i]) {
+            out.push(current[i].clone())
+        }
+        i += 1
+    }
+    imp_sorted_unique(out)
+}
+
+priv fn imp_has_active_status(status: str) -> bool {
+    imp_contains(IMPORT_ACTIVE_STATUSES, status)
+}
+
+priv fn imp_is_terminal_status(status: str) -> bool {
+    imp_contains(IMPORT_TERMINAL_STATUSES, status)
+}
+
+/// A Claude Code session id: lowercase 8-4-4-4-12 hex UUID, as its CLI emits and accepts.
+priv fn imp_is_session_uuid(raw: str) -> bool {
+    if raw.len() != 36 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 36 {
+        let b = raw.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 {
+                return false
+            }
+        } else {
+            let hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+            if !hex {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Link validation: http(s) only, and never a link that carries a credential
+// ---------------------------------------------------------------------------
+
+priv fn imp_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn imp_is_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn imp_find_byte(s: str, want: u8) -> i64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == want {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn imp_hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        return (b - 48).to_i64()
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87).to_i64()
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55).to_i64()
+    }
+    -1
+}
+
+/// Decode %HH escapes in a URL component (parameter names may encode letters to dodge filters).
+priv fn imp_percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            let hi = imp_hex_val(s.byte(i + 1))
+            let lo = imp_hex_val(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn imp_normalize_param(name: str) -> str {
+    let decoded = imp_percent_decode(name)
+    let out = std.bytes.Bytes.with_capacity(decoded.len())
+    let i: u64 = 0
+    while i < decoded.len() {
+        let b = decoded.byte(i)
+        if b != 45 && b != 95 {
+            let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+            out.push_byte(lower)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn imp_secret_param(name: str) -> bool {
+    let norm = imp_normalize_param(name)
+    match norm {
+        "token" | "accesstoken" | "authtoken" | "apitoken" | "idtoken" | "refreshtoken"
+        | "privatetoken" | "password" | "passwd" | "secret" | "clientsecret" | "apikey"
+        | "secretkey" | "privatekey" => true
+        _ => false
+    }
+}
+
+/// Whether an &-separated parameter list (between start and end) names a credential. Names are
+/// percent-decoded before comparing, so `%74oken` is treated as `token`.
+priv fn imp_params_have_secret(link: str, start: u64, end: u64) -> bool {
+    let pos = if start < end && link.byte(start) == 63 { start + 1 } else { start }
+    while pos < end {
+        let seg_end = pos
+        while seg_end < end && link.byte(seg_end) != 38 {
+            seg_end += 1
+        }
+        let name_end = pos
+        while name_end < seg_end && link.byte(name_end) != 61 {
+            name_end += 1
+        }
+        if name_end > pos {
+            let name = link[pos..name_end]
+            if imp_secret_param(name) {
+                return true
+            }
+        }
+        pos = if seg_end < end { seg_end + 1 } else { end }
+    }
+    false
+}
+
+priv fn imp_find_from(link: str, needle: str, from: u64) -> u64 {
+    std.text.find_from(link, needle, from) ?? link.len()
+}
+
+priv fn imp_token_occurrence(
+    link: str,
+    prefix: str,
+    min_rest: u64,
+    allow_dash: bool,
+    allow_us: bool,
+) -> bool {
+    let from: u64 = 0
+    while from + prefix.len() <= link.len() {
+        let idx = imp_find_from(link, prefix, from)
+        if idx + prefix.len() > link.len() {
+            return false
+        }
+        let before_ok = if idx == 0 { true } else { !imp_is_alnum(link.byte(idx - 1)) }
+        if before_ok {
+            let j = idx + prefix.len()
+            let count: u64 = 0
+            let scanning = true
+            while j < link.len() && scanning {
+                let b = link.byte(j)
+                if imp_is_alnum(b) || (allow_dash && b == 45) || (allow_us && b == 95) {
+                    count += 1
+                    j += 1
+                } else {
+                    scanning = false
+                }
+            }
+            if count >= min_rest {
+                return true
+            }
+        }
+        from = idx + 1
+    }
+    false
+}
+
+priv fn imp_link_has_token(link: str) -> bool {
+    imp_token_occurrence(link, "ghp_", 36, false, false) ||
+    imp_token_occurrence(link, "gho_", 36, false, false) ||
+    imp_token_occurrence(link, "ghu_", 36, false, false) ||
+    imp_token_occurrence(link, "ghs_", 36, false, false) ||
+    imp_token_occurrence(link, "ghr_", 36, false, false) ||
+    imp_token_occurrence(link, "github_pat_", 22, false, true) ||
+    imp_token_occurrence(link, "glpat-", 20, true, true) ||
+    imp_token_occurrence(link, "xoxa-", 10, true, false) ||
+    imp_token_occurrence(link, "xoxb-", 10, true, false) ||
+    imp_token_occurrence(link, "xoxp-", 10, true, false) ||
+    imp_token_occurrence(link, "xoxo-", 10, true, false) ||
+    imp_token_occurrence(link, "xoxs-", 10, true, false) ||
+    imp_token_occurrence(link, "xoxr-", 10, true, false) ||
+    imp_token_occurrence(link, "sk-ant-", 20, true, true) ||
+    imp_token_occurrence(link, "sk-proj-", 20, true, true) ||
+    imp_token_occurrence(link, "rk_live_", 20, false, false) ||
+    imp_token_occurrence(link, "sk_live_", 20, false, false) ||
+    imp_token_occurrence(link, "AIza", 35, true, true) ||
+    imp_token_occurrence(link, "hf_", 34, false, false) ||
+    imp_token_occurrence(link, "npm_", 36, false, false)
+}
+
+priv fn imp_link_has_secret(link: str) -> bool {
+    let q = imp_find_byte(link, 63)
+    let h = imp_find_byte(link, 35)
+    let len = link.len().to_i64()
+    if q >= 0 {
+        let start = (q + 1).to_u64()
+        let end_i = if h > q { h } else { len }
+        if end_i > q && imp_params_have_secret(link, start, end_i.to_u64()) {
+            return true
+        }
+    }
+    if h >= 0 {
+        let start = (h + 1).to_u64()
+        if len > h && imp_params_have_secret(link, start, len.to_u64()) {
+            return true
+        }
+    }
+    if imp_link_has_token(link) {
+        return true
+    }
+    // Tokens hidden behind percent-encoding are still tokens.
+    let decoded = imp_percent_decode(link)
+    decoded != link && imp_link_has_token(decoded)
+}
+
+/// Validate and normalize a user-supplied web link. Only http(s) URLs without embedded
+/// credentials or secret-looking parameters/tokens are accepted; surrounding whitespace is
+/// trimmed and inner whitespace/control bytes are refused.
+priv fn imp_validate_link(raw: str) -> str fails { WorkspaceError } {
+    let link = raw.trim()
+    if link.is_empty() {
+        fail .InvalidConfig { message: "The link must be an http(s) URL" }
+    }
+    let bad = false
+    let i: u64 = 0
+    while i < link.len() {
+        let b = link.byte(i)
+        if b <= 32 || b == 127 {
+            bad = true
+            break
+        }
+        i += 1
+    }
+    if bad {
+        fail .InvalidConfig { message: "The link must be an http(s) URL without spaces or control characters" }
+    }
+    let lower = imp_lower_ascii(link)
+    let rest = ""
+    if lower.starts_with("http://") {
+        rest = link[7..].clone()
+    } else if lower.starts_with("https://") {
+        rest = link[8..].clone()
+    } else {
+        fail .InvalidConfig { message: "The link must be an http(s) URL" }
+    }
+    let auth_end = rest.len()
+    let j: u64 = 0
+    while j < rest.len() {
+        let b = rest.byte(j)
+        if b == 47 || b == 63 || b == 35 {
+            auth_end = j
+            break
+        }
+        j += 1
+    }
+    if auth_end == 0 {
+        fail .InvalidConfig { message: "The link must be an http(s) URL with a host" }
+    }
+    let authority = rest[0..auth_end]
+    if authority.starts_with(":") {
+        fail .InvalidConfig { message: "The link must be an http(s) URL with a host" }
+    }
+    if authority.contains("@") {
+        fail .InvalidConfig { message: "The link carries a password or token. Remove it, or make the page public and share that link." }
+    }
+    if link.contains("\\") {
+        fail .InvalidConfig { message: "The link must be an http(s) URL" }
+    }
+    if imp_link_has_secret(link) {
+        fail .InvalidConfig { message: "The link carries a password or token. Remove it, or make the page public and share that link." }
+    }
+    link.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Import record YAML (owned by this module, under .cutfac/imports/<id>.yaml)
+// ---------------------------------------------------------------------------
+
+priv fn imp_yaml_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 || b == 127 {
+            out.push_str("\\x")
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+            out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn imp_push_str_list(mut out: std.bytes.Bytes, key: str, items: Vec<str>) {
+    if items.is_empty() {
+        out.push_str("$key: []\n")
+        return
+    }
+    out.push_str("$key:\n")
+    let i: u64 = 0
+    while i < items.len() {
+        out.push_str("  - ")
+        out.push_str(imp_yaml_quote(items[i]))
+        out.push_byte(10)
+        i += 1
+    }
+}
+
+priv fn imp_push_watch(mut out: std.bytes.Bytes, w: ImpWatch) {
+    out.push_str("  - run_id: ")
+    out.push_str(imp_yaml_quote(w.run_id))
+    out.push_byte(10)
+    out.push_str("    writable: ")
+    out.push_str(if w.writable { "true" } else { "false" })
+    out.push_byte(10)
+    if w.skills.is_empty() {
+        out.push_str("    skills: []\n")
+    } else {
+        out.push_str("    skills:\n")
+        let i: u64 = 0
+        while i < w.skills.len() {
+            out.push_str("      - ")
+            out.push_str(imp_yaml_quote(w.skills[i]))
+            out.push_byte(10)
+            i += 1
+        }
+    }
+    if w.formats.is_empty() {
+        out.push_str("    formats: []\n")
+    } else {
+        out.push_str("    formats:\n")
+        let j: u64 = 0
+        while j < w.formats.len() {
+            out.push_str("      - ")
+            out.push_str(imp_yaml_quote(w.formats[j]))
+            out.push_byte(10)
+            j += 1
+        }
+    }
+}
+
+priv fn imp_format_yaml(doc: ImpDoc) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let r = doc.rec
+    out.push_str("id: ")
+    out.push_str(imp_yaml_quote(r.id))
+    out.push_byte(10)
+    out.push_str("agent: ")
+    out.push_str(imp_yaml_quote(r.agent.as_str()))
+    out.push_byte(10)
+    out.push_str("kind: ")
+    out.push_str(imp_yaml_quote(r.kind))
+    out.push_byte(10)
+    out.push_str("link: ")
+    out.push_str(imp_yaml_quote(r.link))
+    out.push_byte(10)
+    out.push_str("locale: ")
+    out.push_str(imp_yaml_quote(r.locale))
+    out.push_byte(10)
+    out.push_str("allowed: ")
+    out.push_str(if r.allowed { "true" } else { "false" })
+    out.push_byte(10)
+    out.push_str("closed: ")
+    out.push_str(if r.closed { "true" } else { "false" })
+    out.push_byte(10)
+    out.push_str("created: ${r.created}\n")
+    out.push_str("updated: ${r.updated}\n")
+    imp_push_str_list(mut out, "skills", r.skills)
+    imp_push_str_list(mut out, "formats", r.formats)
+    if doc.baseline_present {
+        imp_push_str_list(mut out, "baseline_skills", doc.baseline_skills)
+        imp_push_str_list(mut out, "baseline_formats", doc.baseline_formats)
+    }
+    imp_push_str_list(mut out, "settled_runs", doc.settled_runs)
+    if doc.watched.is_empty() {
+        out.push_str("watched: []\n")
+    } else {
+        out.push_str("watched:\n")
+        let w: u64 = 0
+        while w < doc.watched.len() {
+            imp_push_watch(mut out, doc.watched[w])
+            w += 1
+        }
+    }
+    if r.turns.is_empty() {
+        out.push_str("turns: []\n")
+    } else {
+        out.push_str("turns:\n")
+        let i: u64 = 0
+        while i < r.turns.len() {
+            let t = r.turns[i]
+            out.push_str("  - id: ")
+            out.push_str(imp_yaml_quote(t.id))
+            out.push_byte(10)
+            out.push_str("    kind: ")
+            out.push_str(imp_yaml_quote(t.kind))
+            out.push_byte(10)
+            out.push_str("    body: ")
+            out.push_str(imp_yaml_quote(t.body))
+            out.push_byte(10)
+            out.push_str("    run_id: ")
+            out.push_str(imp_yaml_quote(t.run_id))
+            out.push_byte(10)
+            if t.attachments.is_empty() {
+                out.push_str("    attachments: []\n")
+            } else {
+                out.push_str("    attachments:\n")
+                let a: u64 = 0
+                while a < t.attachments.len() {
+                    out.push_str("      - ")
+                    out.push_str(imp_yaml_quote(t.attachments[a]))
+                    out.push_byte(10)
+                    a += 1
+                }
+            }
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn imp_y_str(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: str) -> str {
+    let .Some(child) = doc.get(node, key) else { return fallback.clone() }
+    doc.as_str(child) ?? fallback.clone()
+}
+
+priv fn imp_y_bool(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: bool) -> bool {
+    let .Some(child) = doc.get(node, key) else { return fallback }
+    let raw = (doc.as_str(child) ?? "").trim()
+    if raw == "true" { return true }
+    if raw == "false" { return false }
+    fallback
+}
+
+priv fn imp_y_str_list(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(seq) = doc.get(node, key) else { return move out }
+    let count = doc.child_count(seq)
+    let i: u64 = 0
+    while i < count {
+        if doc.at(seq, i) is .Some(item) {
+            if doc.as_str(item) is .Some(s) {
+                out.push(s.clone())
+            }
+        }
+        i += 1
+    }
+    move out
+}
+
+priv fn imp_y_key(doc: yaml.Doc, node: yaml.NodeId, pair: u64) -> str {
+    if doc.at(node, pair * 2) is .Some(k) {
+        if doc.as_str(k) is .Some(s) {
+            return s.clone()
+        }
+    }
+    ""
+}
+
+priv fn imp_y_has_unknown(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>) -> bool {
+    let pairs = doc.pair_count(node)
+    let i: u64 = 0
+    while i < pairs {
+        let key = imp_y_key(doc, node, i)
+        if key.is_empty() || !imp_contains(allowed, key) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn imp_parse_yaml(id: str, raw: str) -> ImpDoc fails { WorkspaceError } {
+    let doc = try {
+        yaml.Doc.parse(raw)?
+    } catch {
+        _ => fail .InvalidConfig { message: "Import $id is not valid YAML" }
+    }
+    let .Some(root) = doc.doc_root(0) else {
+        fail .InvalidConfig { message: "Import $id is empty" }
+    }
+    // Records written by the older TypeScript build (turn.run, turn.at, nested baseline, session,
+    // ISO timestamps) or any other foreign shape are refused outright instead of being read
+    // partially and rewritten without those fields.
+    if imp_y_has_unknown(doc, root, IMPORT_RECORD_KEYS) {
+        fail .InvalidConfig { message: "Import $id uses an older or unsupported record format; it was left unchanged" }
+    }
+    let .Some(created_node) = doc.get(root, "created") else {
+        fail .InvalidConfig { message: "Import $id uses an older or unsupported record format; it was left unchanged" }
+    }
+    let created_raw = (doc.as_str(created_node) ?? "").trim()
+    let created = try {
+        std.num.parse_u64(created_raw)?
+    } catch {
+        _ => fail .InvalidConfig { message: "Import $id uses an older or unsupported record format; it was left unchanged" }
+    }
+    let .Some(updated_node) = doc.get(root, "updated") else {
+        fail .InvalidConfig { message: "Import $id uses an older or unsupported record format; it was left unchanged" }
+    }
+    let updated_raw = (doc.as_str(updated_node) ?? "").trim()
+    let updated = try {
+        std.num.parse_u64(updated_raw)?
+    } catch {
+        _ => fail .InvalidConfig { message: "Import $id uses an older or unsupported record format; it was left unchanged" }
+    }
+    let agent_raw = imp_y_str(doc, root, "agent", "")
+    let .Some(agent) = parse_agent_name(agent_raw) else {
+        fail .InvalidConfig { message: "Import $id names an unknown agent" }
+    }
+    let kind = imp_y_str(doc, root, "kind", "link")
+    if !imp_contains(IMPORT_KINDS, kind) {
+        fail .InvalidConfig { message: "Import $id has an unknown kind" }
+    }
+    let turns: Vec<ImportTurn> = []
+    if doc.get(root, "turns") is .Some(seq) {
+        let count = doc.child_count(seq)
+        let i: u64 = 0
+        while i < count {
+            if doc.at(seq, i) is .Some(turn_node) {
+                if imp_y_has_unknown(doc, turn_node, IMPORT_TURN_KEYS) {
+                    fail .InvalidConfig { message: "Import $id uses an older or unsupported turn format; it was left unchanged" }
+                }
+                let t_id = imp_y_str(doc, turn_node, "id", "")
+                let t_kind = imp_y_str(doc, turn_node, "kind", "reply")
+                if t_id.is_empty() || !imp_contains(IMPORT_TURN_KINDS, t_kind) {
+                    fail .InvalidConfig { message: "Import $id has an invalid turn" }
+                }
+                let t_body = imp_y_str(doc, turn_node, "body", "")
+                let t_run = imp_y_str(doc, turn_node, "run_id", "")
+                let t_atts = imp_y_str_list(doc, turn_node, "attachments")
+                turns.push(ImportTurn {
+                    id: t_id,
+                    kind: t_kind,
+                    body: t_body,
+                    run_id: t_run,
+                    attachments: t_atts,
+                })
+            }
+            i += 1
+        }
+    }
+    let has_bs = doc.get(root, "baseline_skills") is .Some(_)
+    let has_bf = doc.get(root, "baseline_formats") is .Some(_)
+    if has_bs != has_bf {
+        fail .InvalidConfig { message: "Import $id has incomplete baseline data" }
+    }
+    let baseline_present = has_bs
+    let baseline_skills: Vec<str> = if baseline_present { imp_y_str_list(doc, root, "baseline_skills") } else { [] }
+    let baseline_formats: Vec<str> = if baseline_present { imp_y_str_list(doc, root, "baseline_formats") } else { [] }
+    let settled_runs = imp_y_str_list(doc, root, "settled_runs")
+    let watched: Vec<ImpWatch> = []
+    if doc.get(root, "watched") is .Some(wseq) {
+        let wcount = doc.child_count(wseq)
+        let wi: u64 = 0
+        while wi < wcount {
+            if doc.at(wseq, wi) is .Some(wnode) {
+                if imp_y_has_unknown(doc, wnode, IMPORT_WATCH_KEYS) {
+                    fail .InvalidConfig { message: "Import $id has an unsupported watch entry" }
+                }
+                let run_id = imp_y_str(doc, wnode, "run_id", "")
+                if run_id.is_empty() {
+                    fail .InvalidConfig { message: "Import $id has a watch entry without a run" }
+                }
+                watched.push(ImpWatch {
+                    run_id,
+                    writable: imp_y_bool(doc, wnode, "writable", false),
+                    skills: imp_y_str_list(doc, wnode, "skills"),
+                    formats: imp_y_str_list(doc, wnode, "formats"),
+                })
+            }
+            wi += 1
+        }
+    }
+    let rec = ImportRecord {
+        id: id.clone(),
+        agent,
+        kind,
+        link: imp_y_str(doc, root, "link", ""),
+        locale: imp_y_str(doc, root, "locale", ""),
+        allowed: imp_y_bool(doc, root, "allowed", false),
+        closed: imp_y_bool(doc, root, "closed", false),
+        turns,
+        skills: imp_y_str_list(doc, root, "skills"),
+        formats: imp_y_str_list(doc, root, "formats"),
+        created,
+        updated,
+    }
+    ImpDoc {
+        rec,
+        baseline_present,
+        baseline_skills,
+        baseline_formats,
+        settled_runs,
+        watched,
+    }
+}
+
+priv fn imp_read_doc(ws: Workspace, id: str) -> ImpDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    if !imp_is_id(id) {
+        fail .NotFound { message: "No import $id" }
+    }
+    let path = imp_record_path(id)
+    if !(ws.exists(path)?) {
+        fail .NotFound { message: "No import $id" }
+    }
+    let raw = ws.read_text(path)?
+    imp_parse_yaml(id, raw)?
+}
+
+priv fn imp_write_doc(ws: Workspace, doc: ImpDoc) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.mkdir(IMPORT_STORE_DIR)?
+    ws.write_text(imp_record_path(doc.rec.id), imp_format_yaml(doc))?
+    ()
+}
+
+priv fn imp_new_id(ws: Workspace, seed: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let n: u64 = 0
+    while n < 1000000 {
+        let id = fnv1a("$seed:$n")[0..8].clone()
+        if !(ws.exists(imp_record_path(id))?) {
+            return id
+        }
+        n += 1
+    }
+    fail .Io { message: "Could not allocate an import id" }
+}
+
+priv fn imp_new_turn_id(rec: ImportRecord, kind: str, now: u64) -> str {
+    let n: u64 = 0
+    while n < 1000000 {
+        let id = "t${fnv1a("${rec.id}:$kind:$now:$n")[0..10]}"
+        let used = false
+        let i: u64 = 0
+        while i < rec.turns.len() {
+            if rec.turns[i].id == id {
+                used = true
+                break
+            }
+            i += 1
+        }
+        if !used {
+            return id
+        }
+        n += 1
+    }
+    "t0000000000"
+}
+
+// ---------------------------------------------------------------------------
+// Run store snapshots (read only; callers hold the run lock when they need a fence)
+// ---------------------------------------------------------------------------
+
+priv fn imp_view_runs(store: RunStore, subject: str) -> ImpStoreView {
+    let runs: Vec<AgentRun> = []
+    let keys: Vec<str> = []
+    if run_find_item(store, subject) is .Some(ii) {
+        let recs = store.items[ii].runs
+        let i: u64 = 0
+        while i < recs.len() {
+            runs.push(recs[i].run.clone())
+            keys.push(recs[i].input.request_key.clone())
+            i += 1
+        }
+    }
+    ImpStoreView { runs, keys }
+}
+
+priv fn imp_has_active_run(runs: Vec<AgentRun>) -> bool {
+    let i: u64 = 0
+    while i < runs.len() {
+        if imp_has_active_status(runs[i].status.clone()) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn imp_run_status(runs: Vec<AgentRun>, run_id: str) -> str {
+    let i: u64 = 0
+    while i < runs.len() {
+        if runs[i].id == run_id {
+            return runs[i].status.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn imp_rules_heard(rec: ImportRecord, runs: Vec<AgentRun>) -> bool {
+    if import_prompt_allowed_from_start(rec.kind, rec.link) {
+        return true
+    }
+    let i: u64 = 0
+    while i < rec.turns.len() {
+        if rec.turns[i].kind == "allow" && !rec.turns[i].run_id.is_empty() {
+            let rid = rec.turns[i].run_id.clone()
+            let j: u64 = 0
+            while j < runs.len() {
+                if runs[j].id == rid && runs[j].status == "done" {
+                    return true
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The most recent resumable Claude session recorded in the run history. Values that are not
+/// real lowercase UUIDs are ignored, so a truncated or bogus value is never resumed.
+priv fn imp_latest_session(runs: Vec<AgentRun>) -> str {
+    let best_at: u64 = 0
+    let best = ""
+    let i: u64 = 0
+    while i < runs.len() {
+        let r = runs[i]
+        let candidate = r.session.clone()
+        if imp_is_session_uuid(candidate.clone()) &&
+            (best.is_empty() || r.started_at >= best_at) {
+            best = candidate
+            best_at = r.started_at
+        }
+        i += 1
+    }
+    move best
+}
+
+priv fn imp_replies_for(rec: ImportRecord, runs: Vec<AgentRun>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < rec.turns.len() {
+        let reply = ""
+        let rid = rec.turns[i].run_id.clone()
+        if !rid.is_empty() {
+            let j: u64 = 0
+            while j < runs.len() {
+                if runs[j].id == rid {
+                    if runs[j].status == "done" && !runs[j].reply.is_empty() {
+                        reply = runs[j].reply.clone()
+                    }
+                    break
+                }
+                j += 1
+            }
+        }
+        out.push(move reply)
+        i += 1
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Skills and formats detection (never runs anything; copies regular files only)
+// ---------------------------------------------------------------------------
+
+priv fn imp_folder_skills(ws: Workspace, folder: str) -> Vec<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let out: Vec<str> = []
+    let entries = ws.list_dir(folder)?
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries[i].kind {
+            .Dir => {
+                let name = entries[i].name.clone()
+                if imp_is_safe_name(name) && (ws.exists("$folder/$name/SKILL.md")?) {
+                    out.push(name)
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    move out
+}
+
+priv fn imp_installed_skills(ws: Workspace) -> Vec<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let all: Vec<str> = []
+    let f: u64 = 0
+    while f < IMPORT_SKILL_FOLDERS.len() {
+        let names = imp_folder_skills(ws, IMPORT_SKILL_FOLDERS[f].clone())?
+        let i: u64 = 0
+        while i < names.len() {
+            all.push(names[i].clone())
+            i += 1
+        }
+        f += 1
+    }
+    imp_sorted_unique(all)
+}
+
+priv fn imp_format_ids(ws: Workspace) -> Vec<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let out: Vec<str> = []
+    let dir = ws.config.paths.formats
+    let entries = ws.list_dir(dir)?
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries[i].kind {
+            .Dir => {
+                let name = entries[i].name.clone()
+                if imp_is_safe_name(name) && (ws.exists("$dir/$name/format.yaml")?) {
+                    out.push(name)
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    imp_sorted_unique(out)
+}
+
+priv fn imp_path_safe(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } {
+    let checked = try { ws.checked_path(rel)? }
+    checked.is_ok()
+}
+
+/// Collect the regular files under a skill folder (relative paths), skipping hidden entries.
+priv fn imp_collect_files(
+    ws: Workspace,
+    root_rel: str,
+    rel: str,
+    depth: u64,
+    mut out: Vec<str>,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if depth > IMPORT_MIRROR_MAX_DEPTH {
+        return false
+    }
+    let dir_rel = if rel.is_empty() { root_rel.clone() } else { "$root_rel/$rel" }
+    let entries = ws.list_dir(dir_rel)?
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        if name.starts_with(".") {
+            i += 1
+            continue
+        }
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+            return false
+        }
+        match entries[i].kind {
+            .Dir => {
+                if !imp_collect_files(ws, root_rel, child_rel.clone(), depth + 1, mut out)? {
+                    return false
+                }
+            }
+            .File => {
+                out.push(child_rel)
+                if out.len() > IMPORT_MIRROR_MAX_FILES {
+                    return false
+                }
+            }
+            _ => {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Copy one newly installed skill folder to the other skill folder, byte for byte, never
+/// overwriting anything and refusing symlinks or oversized trees. Runs no downloaded code.
+priv fn imp_mirror_skill(
+    ws: Workspace,
+    name: str,
+    from_folder: str,
+    to_folder: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    if !imp_is_safe_name(name) {
+        return false
+    }
+    let src_rel = "$from_folder/$name"
+    let dst_rel = "$to_folder/$name"
+    if ws.exists(dst_rel)? {
+        return false
+    }
+    if !imp_path_safe(ws, from_folder) || !imp_path_safe(ws, src_rel) {
+        return false
+    }
+    let files: Vec<str> = []
+    let ok = imp_collect_files(ws, src_rel, "", 0, mut files)?
+    if !ok || files.len() == 0 || files.len() > IMPORT_MIRROR_MAX_FILES {
+        return false
+    }
+    // Read every file first, so a symlink, IO error, or size limit leaves no partial copy.
+    let datas: Vec<Vec<u8>> = []
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < files.len() {
+        let file_rel = "$src_rel/${files[i]}"
+        if !imp_path_safe(ws, file_rel) {
+            return false
+        }
+        let bytes = ws.read_bytes(file_rel)?
+        if bytes.len() > IMPORT_MIRROR_MAX_FILE_BYTES {
+            return false
+        }
+        total += bytes.len()
+        if total > IMPORT_MIRROR_MAX_TOTAL_BYTES {
+            return false
+        }
+        datas.push(move bytes)
+        i += 1
+    }
+    ws.mkdir(dst_rel)?
+    if !imp_path_safe(ws, dst_rel) {
+        return false
+    }
+    let j: u64 = 0
+    while j < files.len() {
+        let rel = files[j].clone()
+        let dst_file = "$dst_rel/$rel"
+        if ws.exists(dst_file)? {
+            return false
+        }
+        let last_slash: i64 = -1
+        let k: u64 = 0
+        while k < rel.len() {
+            if rel.byte(k) == 47 {
+                last_slash = k.to_i64()
+            }
+            k += 1
+        }
+        if last_slash >= 0 {
+            let parent_rel = "$dst_rel/${rel[0..last_slash.to_u64()]}"
+            ws.mkdir(parent_rel)?
+            if !imp_path_safe(ws, parent_rel) {
+                return false
+            }
+        }
+        if !imp_path_safe(ws, dst_rel) {
+            return false
+        }
+        if ws.exists(dst_file)? {
+            return false
+        }
+        ws.write_bytes(dst_file, datas[j].clone())?
+        j += 1
+    }
+    true
+}
+
+/// Mirror one newly installed skill from whichever skill folder has it to any folder missing it.
+priv fn imp_mirror_new_skill(ws: Workspace, name: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    if !imp_is_safe_name(name) {
+        return
+    }
+    let src = ""
+    let f: u64 = 0
+    while f < IMPORT_SKILL_FOLDERS.len() {
+        let folder = IMPORT_SKILL_FOLDERS[f].clone()
+        if (ws.exists("$folder/$name/SKILL.md")?) {
+            src = folder
+            break
+        }
+        f += 1
+    }
+    if src.is_empty() {
+        return
+    }
+    let g: u64 = 0
+    while g < IMPORT_SKILL_FOLDERS.len() {
+        let folder = IMPORT_SKILL_FOLDERS[g].clone()
+        if folder != src && !(ws.exists("$folder/$name")?) {
+            // A failed copy is skipped; nothing is overwritten.
+            let _ = imp_mirror_skill(ws, name, src, folder) ?? false
+        }
+        g += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Record validation, recovery, and settlement helpers
+// ---------------------------------------------------------------------------
+
+/// Revalidate attachment references against `.cutfac/imports/<id>/files/`. Each input may be
+/// written relative to the import folder ("files/logo.png") or to its files folder
+/// ("logo.png"); stored values are normalized to "files/<path>". Path escapes, symlinks,
+/// control characters, and missing files are rejected.
+priv fn imp_validate_attachments(
+    ws: Workspace,
+    id: str,
+    attachments: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let out: Vec<str> = []
+    if attachments.len() > IMPORT_MAX_ATTACHMENTS {
+        fail .InvalidConfig { message: "Too many attachments (at most $IMPORT_MAX_ATTACHMENTS)" }
+    }
+    let owner = imp_owner(id)
+    let i: u64 = 0
+    while i < attachments.len() {
+        let raw = attachments[i].trim().clone()
+        let bad = raw.is_empty() || raw.len() > IMPORT_MAX_ATTACHMENT_BYTES ||
+            raw.starts_with("/") || raw.starts_with("~") || raw.contains("\\")
+        if bad {
+            fail .InvalidConfig { message: "Invalid attachment path" }
+        }
+        let c: u64 = 0
+        while c < raw.len() {
+            let b = raw.byte(c)
+            if b < 32 || b == 127 {
+                fail .InvalidConfig { message: "Invalid attachment path" }
+            }
+            c += 1
+        }
+        let rel = if raw.starts_with("files/") {
+            raw[6..].clone()
+        } else {
+            raw.clone()
+        }
+        if rel.is_empty() || rel.starts_with("/") || rel.ends_with("/") {
+            fail .InvalidConfig { message: "Invalid attachment path: $raw" }
+        }
+        let segs = rel.split("/")
+        let clean = true
+        let s: u64 = 0
+        while s < segs.len() {
+            let seg = segs[s].clone()
+            if seg.is_empty() || seg == "." || seg == ".." {
+                clean = false
+                break
+            }
+            s += 1
+        }
+        if !clean {
+            fail .InvalidConfig { message: "Invalid attachment path: $raw" }
+        }
+        let normalized = "files/$rel"
+        if imp_contains(out, normalized) {
+            i += 1
+            continue
+        }
+        let full_rel = "$owner/$normalized"
+        if !(ws.exists(full_rel)?) {
+            fail .InvalidConfig { message: "Attachment not found: $normalized" }
+        }
+        if !imp_path_safe(ws, full_rel) {
+            fail .InvalidConfig { message: "Invalid attachment path: $raw" }
+        }
+        out.push(move normalized)
+        i += 1
+    }
+    move out
+}
+
+/// Drop stale unstarted turns (run_id "") and adopt any that actually queued a run before a
+/// crash (matched by the turn's request key), dropping watches whose turn is gone. Returns the
+/// cleaned document and whether anything changed.
+priv fn imp_recover_doc(
+    ws: Workspace,
+    id: str,
+    doc: ImpDoc,
+    view: ImpStoreView,
+) -> (ImpDoc, bool) needs { std.sys.Fs } fails { WorkspaceError } {
+    let changed = false
+    let allowed = doc.rec.allowed
+    let baseline_present = doc.baseline_present
+    let baseline_skills = doc.baseline_skills.clone()
+    let baseline_formats = doc.baseline_formats.clone()
+    let turns: Vec<ImportTurn> = []
+    let i: u64 = 0
+    while i < doc.rec.turns.len() {
+        let t = doc.rec.turns[i]
+        if !t.run_id.is_empty() {
+            turns.push(t.clone())
+            i += 1
+            continue
+        }
+        changed = true
+        let req_key = "import:$id:${t.id}"
+        let adopted = ""
+        let k: u64 = 0
+        while k < view.keys.len() {
+            if view.keys[k] == req_key {
+                adopted = view.runs[k].id.clone()
+                break
+            }
+            k += 1
+        }
+        if adopted.is_empty() {
+            i += 1
+            continue
+        }
+        let wt = ImportTurn {
+            id: t.id.clone(),
+            kind: t.kind.clone(),
+            body: t.body.clone(),
+            run_id: adopted.clone(),
+            attachments: t.attachments.clone(),
+        }
+        if wt.kind == "allow" {
+            allowed = true
+            if !baseline_present {
+                baseline_present = true
+                baseline_skills = imp_installed_skills(ws)?
+                baseline_formats = imp_format_ids(ws)?
+            }
+        }
+        turns.push(wt)
+        i += 1
+    }
+    if turns.len() != doc.rec.turns.len() {
+        changed = true
+    } else {
+        let j: u64 = 0
+        while j < turns.len() {
+            if turns[j].run_id != doc.rec.turns[j].run_id || turns[j].id != doc.rec.turns[j].id {
+                changed = true
+                break
+            }
+            j += 1
+        }
+    }
+    // Align watches with the surviving turns, in turn order; synthesize one for a recovered turn.
+    let watched: Vec<ImpWatch> = []
+    let run_ids: Vec<str> = []
+    let t: u64 = 0
+    while t < turns.len() {
+        let rid = turns[t].run_id.clone()
+        run_ids.push(rid.clone())
+        if imp_contains(doc.settled_runs, rid) {
+            t += 1
+            continue
+        }
+        let existing: Option<ImpWatch> = .None
+        let w: u64 = 0
+        while w < doc.watched.len() {
+            if doc.watched[w].run_id == rid {
+                existing = .Some(ImpWatch {
+                    run_id: doc.watched[w].run_id.clone(),
+                    writable: doc.watched[w].writable,
+                    skills: doc.watched[w].skills.clone(),
+                    formats: doc.watched[w].formats.clone(),
+                })
+                break
+            }
+            w += 1
+        }
+        if existing is .Some(found) {
+            watched.push(found)
+        } else {
+            changed = true
+            let kind = turns[t].kind.clone()
+            let writable = allowed && doc.rec.kind != "learn" &&
+                (kind != "start" || import_prompt_allowed_from_start(doc.rec.kind, doc.rec.link))
+            let before_skills = if writable && baseline_present {
+                baseline_skills.clone()
+            } else {
+                imp_installed_skills(ws)?
+            }
+            let before_formats = if writable && baseline_present {
+                baseline_formats.clone()
+            } else {
+                imp_format_ids(ws)?
+            }
+            watched.push(ImpWatch {
+                run_id: rid,
+                writable,
+                skills: before_skills,
+                formats: before_formats,
+            })
+        }
+        t += 1
+    }
+    if watched.len() != doc.watched.len() {
+        changed = true
+    } else {
+        let wj: u64 = 0
+        while wj < watched.len() {
+            if watched[wj].run_id != doc.watched[wj].run_id ||
+                watched[wj].writable != doc.watched[wj].writable ||
+                watched[wj].skills != doc.watched[wj].skills ||
+                watched[wj].formats != doc.watched[wj].formats {
+                changed = true
+                break
+            }
+            wj += 1
+        }
+    }
+    // Settled markers for turns that no longer exist are dropped along with the turns.
+    let settled: Vec<str> = []
+    let s: u64 = 0
+    while s < doc.settled_runs.len() {
+        if imp_contains(run_ids, doc.settled_runs[s]) {
+            settled.push(doc.settled_runs[s].clone())
+        } else {
+            changed = true
+        }
+        s += 1
+    }
+    if settled.len() != doc.settled_runs.len() {
+        changed = true
+    }
+    let rec = ImportRecord {
+        id: doc.rec.id.clone(),
+        agent: doc.rec.agent,
+        kind: doc.rec.kind.clone(),
+        link: doc.rec.link.clone(),
+        locale: doc.rec.locale.clone(),
+        allowed,
+        closed: doc.rec.closed,
+        turns,
+        skills: doc.rec.skills.clone(),
+        formats: doc.rec.formats.clone(),
+        created: doc.rec.created,
+        updated: doc.rec.updated,
+    }
+    let cleaned = ImpDoc {
+        rec,
+        baseline_present,
+        baseline_skills,
+        baseline_formats,
+        settled_runs: settled,
+        watched,
+    }
+    (cleaned, changed)
+}
+
+/// Check that a record is internally consistent before it can drive or absorb a writable turn:
+/// the link is still a valid http(s) URL, Allow consent is tied to an actual Allow turn and
+/// baseline (or to an allowed-from-start kind), the start turn matches the source, every prior
+/// attachment is valid, and watches line up one-for-one with queued runs.
+priv fn imp_check_consistency(
+    ws: Workspace,
+    doc: ImpDoc,
+    check_attachments: bool,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let r = doc.rec
+    if r.agent == .Antigravity {
+        fail .InvalidConfig { message: "Antigravity cannot run template imports yet because it does not enforce a read-only tool sandbox." }
+    }
+    if !imp_contains(IMPORT_KINDS, r.kind) {
+        fail .InvalidConfig { message: "Import ${r.id} has an unknown kind" }
+    }
+    if r.kind == "link" && r.link.is_empty() {
+        fail .InvalidConfig { message: "Import ${r.id} is missing its link" }
+    }
+    if !r.link.is_empty() {
+        let normalized = imp_validate_link(r.link)?
+        if normalized != r.link {
+            fail .InvalidConfig { message: "Import ${r.id} has an invalid or altered link; refusing to continue" }
+        }
+    }
+    let base_allowed = import_prompt_allowed_from_start(r.kind, r.link)
+    let allow_turns: u64 = 0
+    let run_ids: Vec<str> = []
+    let i: u64 = 0
+    while i < r.turns.len() {
+        let t = r.turns[i]
+        if !imp_contains(IMPORT_TURN_KINDS, t.kind) {
+            fail .InvalidConfig { message: "Import ${r.id} has an invalid turn kind" }
+        }
+        if i == 0 && t.kind != "start" {
+            fail .InvalidConfig { message: "Import ${r.id} does not start with a start turn" }
+        }
+        if i > 0 && t.kind == "start" {
+            fail .InvalidConfig { message: "Import ${r.id} has more than one start turn" }
+        }
+        if t.kind == "start" && t.body != r.link {
+            fail .InvalidConfig { message: "Import ${r.id} start turn does not match its source link; refusing to continue" }
+        }
+        if t.kind == "reply" && t.body.trim().is_empty() {
+            fail .InvalidConfig { message: "Import ${r.id} has an empty reply turn" }
+        }
+        if t.kind == "allow" {
+            allow_turns += 1
+        }
+        if t.run_id.is_empty() {
+            fail .InvalidConfig { message: "Import ${r.id} has an unqueued turn; retry to recover it" }
+        }
+        if imp_contains(run_ids, t.run_id) {
+            fail .InvalidConfig { message: "Import ${r.id} reuses a run id" }
+        }
+        run_ids.push(t.run_id.clone())
+        if check_attachments {
+            let normalized = imp_validate_attachments(ws, r.id, t.attachments)?
+            if normalized != t.attachments {
+                fail .InvalidConfig { message: "Import ${r.id} has non-normalized or altered attachments; refusing to continue" }
+            }
+        }
+        i += 1
+    }
+    if allow_turns > 1 {
+        fail .InvalidConfig { message: "Import ${r.id} has more than one Allow turn" }
+    }
+    if base_allowed {
+        if !r.allowed {
+            fail .InvalidConfig { message: "Import ${r.id} consent state is inconsistent" }
+        }
+        if allow_turns > 0 {
+            fail .InvalidConfig { message: "Import ${r.id} cannot have an Allow turn for this kind" }
+        }
+    } else {
+        if r.allowed && allow_turns != 1 {
+            fail .InvalidConfig { message: "Import ${r.id} claims consent without a matching Allow turn; refusing to write" }
+        }
+        if !r.allowed && allow_turns != 0 {
+            fail .InvalidConfig { message: "Import ${r.id} has an Allow turn without recorded consent" }
+        }
+    }
+    if r.allowed != doc.baseline_present {
+        fail .InvalidConfig { message: "Import ${r.id} consent baseline is inconsistent; refusing to continue" }
+    }
+    // Watches belong only to unsettled runs, in turn order.
+    let pending: Vec<str> = []
+    let p: u64 = 0
+    while p < run_ids.len() {
+        if !imp_contains(doc.settled_runs, run_ids[p]) {
+            pending.push(run_ids[p].clone())
+        }
+        p += 1
+    }
+    if doc.watched.len() != pending.len() {
+        fail .InvalidConfig { message: "Import ${r.id} watch list is inconsistent; refusing to continue" }
+    }
+    let watch_ids: Vec<str> = []
+    let w: u64 = 0
+    while w < doc.watched.len() {
+        let wid = doc.watched[w].run_id.clone()
+        if wid.is_empty() || imp_contains(watch_ids, wid.clone()) {
+            fail .InvalidConfig { message: "Import ${r.id} watch list is inconsistent; refusing to continue" }
+        }
+        if !imp_contains(run_ids, wid.clone()) {
+            fail .InvalidConfig { message: "Import ${r.id} watches an unknown run; refusing to continue" }
+        }
+        if doc.watched[w].run_id != pending[w] {
+            fail .InvalidConfig { message: "Import ${r.id} watch list is out of order; refusing to continue" }
+        }
+        watch_ids.push(wid)
+        w += 1
+    }
+    let settled_ids: Vec<str> = []
+    let s: u64 = 0
+    while s < doc.settled_runs.len() {
+        let sid = doc.settled_runs[s].clone()
+        if !imp_contains(run_ids, sid.clone()) || imp_contains(settled_ids, sid.clone()) {
+            fail .InvalidConfig { message: "Import ${r.id} settlement record is inconsistent; refusing to continue" }
+        }
+        settled_ids.push(sid)
+        s += 1
+    }
+    ()
+}
+
+/// While the caller holds the run-registry lock and the workspace edit lock: clear a paused
+/// subject so a fresh user turn can run.
+priv fn imp_unpause_locked(ws: Workspace, subject: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let store = run_load(ws)?
+    if run_find_item(store, subject) is .Some(ii) {
+        if !store.items[ii].paused {
+            return
+        }
+        let next = RunStore {
+            version: store.version,
+            next_id: store.next_id,
+            next_order: store.next_order,
+            items: store.items.clone(),
+        }
+        next.items[ii].paused = false
+        run_save(ws, next)?
+    }
+}
+
+/// Bind the original kind, agent and source at creation; add the turn id on Allow.
+/// Persisted trusted grants (outside the workspace) are keyed by this string, so editing the
+/// workspace import record cannot mint a writable link import on its own.
+priv fn imp_allow_binding(rec: ImportRecord, turn_id: str) -> str {
+    let fields: Vec<str> = ["cutfac.import.v2", rec.kind.clone(), rec.agent.as_str(), rec.link.clone(), turn_id.clone()]
+    std.json.encode(fields)
+}
+
+priv fn imp_allow_turn_id(rec: ImportRecord) -> str {
+    let i: u64 = 0
+    while i < rec.turns.len() {
+        if rec.turns[i].kind == "allow" {
+            return rec.turns[i].id.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn imp_require_binding(ws: Workspace, rec: ImportRecord) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let binding = imp_allow_binding(rec, imp_allow_turn_id(rec))
+    if !run_import_granted(ws, rec.id, binding)? {
+        fail .InvalidConfig { message: "This import's source or Allow is not trusted; create a new import" }
+    }
+}
+
+// Skill and format directories are workspace-wide. A second import must not
+// change them until the first one's install delta has been recorded.
+priv fn imp_require_install_slot(ws: Workspace, id: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let records = list_imports(ws)?
+    let i: u64 = 0
+    while i < records.len() {
+        let other = records[i]
+        if other.id != id && !other.closed && other.allowed && other.kind != "learn" {
+            let doc = imp_read_doc(ws, other.id)?
+            let j: u64 = 0
+            while j < doc.watched.len() {
+                if doc.watched[j].writable && !imp_contains(doc.settled_runs, doc.watched[j].run_id) {
+                    fail .InvalidConfig { message: "Settle import ${other.id} before starting another install" }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn create_import(
+    ws: Workspace,
+    input: NewImport,
+) -> ImportRecord needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    if input.agent == .Antigravity {
+        fail .InvalidConfig { message: "Antigravity cannot run template imports yet because it does not enforce a read-only tool sandbox." }
+    }
+    let kind_raw = input.kind.trim()
+    let kind = if kind_raw.is_empty() { "link" } else { kind_raw.clone() }
+    if !imp_contains(IMPORT_KINDS, kind) {
+        fail .InvalidConfig { message: "Unknown import kind: $kind" }
+    }
+    let raw_link = input.link.trim()
+    let link = if kind != "link" && raw_link.is_empty() {
+        ""
+    } else {
+        imp_validate_link(raw_link)?
+    }
+    let locale = input.locale.trim().clone()
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let now = std.sys.Clock.now()
+    let seed = "${now}:${input.agent.as_str()}:$kind:$link:$locale"
+    let id = imp_new_id(ws, seed)?
+    let allowed = import_prompt_allowed_from_start(kind, link)
+    let base_skills: Vec<str> = if allowed { imp_installed_skills(ws)? } else { [] }
+    let base_formats: Vec<str> = if allowed { imp_format_ids(ws)? } else { [] }
+    let rec = ImportRecord {
+        id: id.clone(),
+        agent: input.agent,
+        kind,
+        link,
+        locale,
+        allowed,
+        closed: false,
+        turns: [],
+        skills: [],
+        formats: [],
+        created: now,
+        updated: now,
+    }
+    ws.mkdir(imp_owner(id))?
+    let doc = ImpDoc {
+        rec: rec.clone(),
+        baseline_present: allowed,
+        baseline_skills: base_skills,
+        baseline_formats: base_formats,
+        settled_runs: [],
+        watched: [],
+    }
+    run_grant_import(ws, id, imp_allow_binding(rec, ""))?
+    imp_write_doc(ws, doc)?
+    rec
+}
+
+pub fn get_import(ws: Workspace, id: str) -> ImportRecord needs { std.sys.Fs } fails { WorkspaceError } {
+    let doc = imp_read_doc(ws, id)?
+    doc.rec
+}
+
+pub fn list_imports(ws: Workspace) -> Vec<ImportRecord> needs { std.sys.Fs } fails { WorkspaceError } {
+    let out: Vec<ImportRecord> = []
+    let entries = ws.list_dir(IMPORT_STORE_DIR)?
+    let i: u64 = 0
+    while i < entries.len() {
+        let is_dir = match entries[i].kind {
+            .Dir => true,
+            _ => false,
+        }
+        if !is_dir {
+            let name = entries[i].name.clone()
+            if name.ends_with(".yaml") {
+                let id = name[0..name.len() - 5].clone()
+                if imp_is_id(id) {
+                    let parsed = try { imp_read_doc(ws, id)? }
+                    if parsed is .Ok(found) {
+                        out.push(found.rec)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    // Most recently updated first; ties by creation time, then id, descending.
+    out.sort_by(|a: ImportRecord, b: ImportRecord| -> std.Ordering {
+        if a.updated != b.updated {
+            if a.updated > b.updated { .Less } else { .Greater }
+        } else if a.created != b.created {
+            if a.created > b.created { .Less } else { .Greater }
+        } else {
+            std.text.cmp(b.id, a.id)
+        }
+    })
+    move out
+}
+
+/// Record the user's next turn and queue its run. Everything happens under the run-registry
+/// lock (acquired first) and the workspace edit lock, so the pump cannot claim the run before
+/// the import record carries its run id, consent, baseline, and watch snapshot; on any error
+/// both the run store and the import record are restored.
+pub fn import_turn(
+    ws: Workspace,
+    id: str,
+    kind: str,
+    body: str,
+    attachments: Vec<str>,
+) -> AgentRun needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let rlock = run_lock_acquire(ws)?
+    defer unlock_edit(move rlock)
+    let wlock = ws.lock_edit()?
+    defer unlock_edit(move wlock)
+    let doc_orig = imp_read_doc(ws, id)?
+    let raw_orig = ws.read_bytes(imp_record_path(id))?
+    let store_before = run_load(ws)?
+    let view_before = imp_view_runs(store_before, imp_item(id))
+    let queued_id = ""
+    let attempt: Result<AgentRun, WorkspaceError> = try {
+        let (doc, _recovered) = imp_recover_doc(ws, id, doc_orig.clone(), view_before)?
+        if doc.rec.closed {
+            fail .InvalidConfig { message: "This import is closed" }
+        }
+        imp_check_consistency(ws, doc.clone(), true)?
+        let rec = doc.rec.clone()
+        imp_require_binding(ws, rec)?
+        let turn_kind = kind.trim().clone()
+        if !imp_contains(IMPORT_TURN_KINDS, turn_kind) {
+            fail .InvalidConfig { message: "Unknown import turn kind: $turn_kind" }
+        }
+        if turn_kind == "start" {
+            if rec.turns.len() > 0 {
+                fail .InvalidConfig { message: "This import has already started" }
+            }
+        } else {
+            if rec.turns.len() == 0 {
+                fail .InvalidConfig { message: "This import has not started" }
+            }
+            if turn_kind == "allow" && rec.allowed {
+                fail .InvalidConfig { message: "Installs are already allowed for this import" }
+            }
+        }
+        let stored_body = if turn_kind == "start" {
+            rec.link.clone()
+        } else {
+            body.trim().clone()
+        }
+        if turn_kind == "reply" && stored_body.is_empty() {
+            fail .InvalidConfig { message: "Write a reply first" }
+        }
+        let checked_atts = imp_validate_attachments(ws, id, attachments)?
+        let runs = view_before.runs.clone()
+        if imp_has_active_run(runs) {
+            fail .InvalidConfig { message: "An agent is already working on this import" }
+        }
+        let turn_id = imp_new_turn_id(rec.clone(), turn_kind.clone(), std.sys.Clock.now())
+        let before_skills = imp_installed_skills(ws)?
+        let before_formats = imp_format_ids(ws)?
+        let allowed_after = rec.allowed || turn_kind == "allow"
+        if allowed_after && rec.kind != "learn" {
+            imp_require_install_slot(ws, id)?
+        }
+        let pending_turn = ImportTurn {
+            id: turn_id.clone(),
+            kind: turn_kind.clone(),
+            body: stored_body.clone(),
+            run_id: "",
+            attachments: checked_atts.clone(),
+        }
+        let rec_prompt = ImportRecord {
+            id: rec.id.clone(),
+            agent: rec.agent,
+            kind: rec.kind.clone(),
+            link: rec.link.clone(),
+            locale: rec.locale.clone(),
+            allowed: rec.allowed,
+            closed: rec.closed,
+            turns: rec.turns.clone(),
+            skills: rec.skills.clone(),
+            formats: rec.formats.clone(),
+            created: rec.created,
+            updated: rec.updated,
+        }
+        rec_prompt.turns.push(pending_turn.clone())
+        let folder = ws.checked_path(imp_owner(id))?
+        let heard = imp_rules_heard(rec_prompt.clone(), runs)
+        let session = if rec.agent == .Claude { imp_latest_session(runs) } else { "" }
+        let base_prompt = if session.is_empty() {
+            let replies = imp_replies_for(rec_prompt.clone(), runs)
+            import_prompt_fresh_prompt(rec_prompt.clone(), pending_turn.clone(), folder.clone(), heard, replies)
+        } else {
+            import_prompt_turn_message(rec_prompt.clone(), pending_turn.clone(), folder, heard)
+        }
+        // A resumed Claude install-phase turn keeps the validated source URL as the first URL in
+        // its prompt, so the CLI sandbox allows the link's host as well as the code hosts.
+        let prompt = if !session.is_empty() && !rec.link.is_empty() && allowed_after &&
+            rec.kind != "learn" {
+            "${rec.link}\n\n$base_prompt"
+        } else {
+            base_prompt
+        }
+        let req = RunRequest {
+            item: imp_item(id),
+            prompt,
+            agent: rec.agent,
+            feedback: "",
+            model: "",
+            effort: "",
+            session,
+            request_key: "import:$id:$turn_id",
+            read_only: !allowed_after,
+            import_link: rec.link.clone(),
+        }
+        let run = queue_run_locked(ws, req)?
+        queued_id = run.id.clone()
+        imp_unpause_locked(ws, imp_item(id))?
+        let run_id = run.id.clone()
+        let final_turn = ImportTurn {
+            id: turn_id.clone(),
+            kind: turn_kind.clone(),
+            body: stored_body,
+            run_id: run_id.clone(),
+            attachments: checked_atts,
+        }
+        let final_turns = rec.turns.clone()
+        final_turns.push(final_turn)
+        let is_allow = turn_kind == "allow"
+        let baseline_now = doc.baseline_present || is_allow
+        let final_rec = ImportRecord {
+            id: rec.id.clone(),
+            agent: rec.agent,
+            kind: rec.kind.clone(),
+            link: rec.link.clone(),
+            locale: rec.locale.clone(),
+            allowed: rec.allowed || is_allow,
+            closed: false,
+            turns: final_turns,
+            skills: rec.skills.clone(),
+            formats: rec.formats.clone(),
+            created: rec.created,
+            updated: std.sys.Clock.now(),
+        }
+        let watched = doc.watched.clone()
+        watched.push(ImpWatch {
+            run_id: run_id.clone(),
+            writable: allowed_after && rec.kind != "learn",
+            skills: before_skills.clone(),
+            formats: before_formats.clone(),
+        })
+        let final_doc = ImpDoc {
+            rec: final_rec,
+            baseline_present: baseline_now,
+            baseline_skills: if is_allow && !doc.baseline_present { before_skills } else { doc.baseline_skills.clone() },
+            baseline_formats: if is_allow && !doc.baseline_present { before_formats } else { doc.baseline_formats.clone() },
+            settled_runs: doc.settled_runs.clone(),
+            watched,
+        }
+        imp_write_doc(ws, final_doc)?
+        if is_allow {
+            let binding = imp_allow_binding(rec, turn_id.clone())
+            run_grant_import(ws, id, binding)?
+        }
+        move run
+    }
+    match attempt {
+        .Ok(run) => move run,
+        .Err(err) => {
+            if queued_id.is_empty() {
+                fail err
+            }
+            // Roll both sides back: the queued run is removed (still under the registry fence,
+            // so nothing could have claimed it) and the record is restored byte for byte.
+            let revoke = try { run_forget_authority(ws, queued_id)? }
+            let restore_runs = try { run_save(ws, store_before)? }
+            let restore_doc = try { ws.write_bytes(imp_record_path(id), raw_orig.clone())? }
+            if revoke.is_err() || restore_runs.is_err() || restore_doc.is_err() {
+                fail .Io { message: "Could not fully roll back the import; check the run history before retrying" }
+            }
+            fail err
+        }
+    }
+}
+
+priv fn imp_mark_closed(ws: Workspace, id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let doc = imp_read_doc(ws, id)?
+    if doc.rec.closed {
+        return
+    }
+    let now = std.sys.Clock.now()
+    let next_rec = ImportRecord {
+        id: doc.rec.id.clone(),
+        agent: doc.rec.agent,
+        kind: doc.rec.kind.clone(),
+        link: doc.rec.link.clone(),
+        locale: doc.rec.locale.clone(),
+        allowed: doc.rec.allowed,
+        closed: true,
+        turns: doc.rec.turns.clone(),
+        skills: doc.rec.skills.clone(),
+        formats: doc.rec.formats.clone(),
+        created: doc.rec.created,
+        updated: now,
+    }
+    let next_doc = ImpDoc {
+        rec: next_rec,
+        baseline_present: doc.baseline_present,
+        baseline_skills: doc.baseline_skills.clone(),
+        baseline_formats: doc.baseline_formats.clone(),
+        settled_runs: doc.settled_runs.clone(),
+        watched: doc.watched.clone(),
+    }
+    imp_write_doc(ws, next_doc)?
+}
+
+pub fn close_import(ws: Workspace, id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    imp_mark_closed(ws, id)?
+    // A workspace edit must not be able to replay an Allow after close.
+    let revoke = try { run_forget_authority(ws, id)? }
+    // Leave no agent working for a closed import.
+    let runs = run_history(ws, imp_item(id))?
+    let i: u64 = 0
+    while i < runs.len() {
+        if imp_has_active_status(runs[i].status.clone()) {
+            try {
+                cancel_run(ws, imp_item(id), runs[i].id.clone())?
+            } catch {
+                _ => {
+                    let current = run_history(ws, imp_item(id))?
+                    if imp_has_active_status(imp_run_status(current, runs[i].id.clone())) {
+                        fail .Io { message: "Could not cancel the active import run; retry close" }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if revoke is .Err(err) { fail err }
+}
+
+/// Refresh installs for an import. Each queued run is settled at most once, after it reaches a
+/// terminal status; only the skills and formats that appeared during that run (between its
+/// watch snapshot and the next watch's snapshot, or current state for the newest watch) are
+/// recorded and mirrored. Closed and learn imports, and calls with nothing new to settle, make
+/// no writes.
+pub fn settle_import(
+    ws: Workspace,
+    id: str,
+) -> ImportRecord needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let doc = imp_read_doc(ws, id)?
+    if doc.rec.closed || doc.rec.kind == "learn" {
+        return doc.rec.clone()
+    }
+    let store = run_load(ws)?
+    let view = imp_view_runs(store, imp_item(id))
+    let (doc_r, recovered) = imp_recover_doc(ws, id, doc.clone(), view)?
+    imp_check_consistency(ws, doc_r.clone(), false)?
+    imp_require_binding(ws, doc_r.rec)?
+    let changed = recovered
+    let skills = doc_r.rec.skills.clone()
+    let formats = doc_r.rec.formats.clone()
+    let settled = doc_r.settled_runs.clone()
+    let kept: Vec<ImpWatch> = []
+    let watched = doc_r.watched.clone()
+    let i: u64 = 0
+    while i < watched.len() {
+        let w = watched[i].clone()
+        let status = imp_run_status(view.runs, w.run_id)
+        let terminal = imp_is_terminal_status(status)
+        let already = imp_contains(settled, w.run_id.clone())
+        if terminal && already {
+            // Already settled once; drop the completed watch without settling it again.
+            changed = true
+            i += 1
+            continue
+        }
+        if !terminal {
+            kept.push(w)
+            i += 1
+            continue
+        }
+        // The next watch's snapshot was taken when no run was active, so it is the exact state
+        // after this run; the newest watch compares against the current workspace state.
+        let after_skills = if i + 1 < watched.len() {
+            watched[i + 1].skills.clone()
+        } else {
+            imp_installed_skills(ws)?
+        }
+        let after_formats = if i + 1 < watched.len() {
+            watched[i + 1].formats.clone()
+        } else {
+            imp_format_ids(ws)?
+        }
+        if w.writable && doc_r.rec.allowed {
+            let new_skills = imp_diff(after_skills, w.skills.clone())
+            let sn: u64 = 0
+            while sn < new_skills.len() {
+                let name = new_skills[sn].clone()
+                if !imp_contains(skills, name.clone()) {
+                    imp_mirror_new_skill(ws, name.clone())?
+                    skills.push(name)
+                }
+                sn += 1
+            }
+            let new_formats = imp_diff(after_formats, w.formats.clone())
+            let fn_i: u64 = 0
+            while fn_i < new_formats.len() {
+                let fname = new_formats[fn_i].clone()
+                if !imp_contains(formats, fname.clone()) {
+                    formats.push(fname)
+                }
+                fn_i += 1
+            }
+        }
+        settled.push(w.run_id.clone())
+        changed = true
+        i += 1
+    }
+    if !changed {
+        return doc_r.rec.clone()
+    }
+    skills = imp_sorted_unique(skills)
+    formats = imp_sorted_unique(formats)
+    let now = std.sys.Clock.now()
+    let next_rec = ImportRecord {
+        id: doc_r.rec.id.clone(),
+        agent: doc_r.rec.agent,
+        kind: doc_r.rec.kind.clone(),
+        link: doc_r.rec.link.clone(),
+        locale: doc_r.rec.locale.clone(),
+        allowed: doc_r.rec.allowed,
+        closed: doc_r.rec.closed,
+        turns: doc_r.rec.turns.clone(),
+        skills,
+        formats,
+        created: doc_r.rec.created,
+        updated: now,
+    }
+    let next_doc = ImpDoc {
+        rec: next_rec.clone(),
+        baseline_present: doc_r.baseline_present,
+        baseline_skills: doc_r.baseline_skills.clone(),
+        baseline_formats: doc_r.baseline_formats.clone(),
+        settled_runs: settled,
+        watched: kept,
+    }
+    imp_write_doc(ws, next_doc)?
+    next_rec
+}

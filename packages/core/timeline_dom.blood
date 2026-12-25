@@ -1,0 +1,359 @@
+namespace cutfac.core
+
+// JSON DOM helpers for timeline edits. Pure; preserves unrelated members and order.
+
+priv fn tl_dom_has(v: view std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+priv fn tl_dom_get(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(_) => .Some(v.get(key) ?? .Null),
+        .None => .None,
+    }
+}
+
+priv fn tl_dom_get_req(v: view std.json.Value, key: str) -> std.json.Value fails { CompositionError } {
+    match tl_dom_get(v, key) {
+        .Some(x) => x,
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    match tl_dom_get(v, key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn tl_dom_req_str(v: view std.json.Value, key: str) -> str fails { CompositionError } {
+    match tl_dom_opt_str(v, key) {
+        .Some(x) => x,
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_opt_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    match tl_dom_get(v, key) {
+        .Some(x) => {
+            if x.as_u64() is .Some(n) {
+                return .Some(n)
+            }
+            if x.as_f64() is .Some(f) {
+                if f >= 0.0 && f <= 9007199254740992.0 && std.f64.floor(f) == f {
+                    return .Some(f.to_u64())
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn tl_dom_req_u64(v: view std.json.Value, key: str) -> u64 fails { CompositionError } {
+    match tl_dom_opt_u64(v, key) {
+        .Some(x) => x,
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_opt_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    match tl_dom_get(v, key) {
+        .Some(x) => {
+            if x.as_i64() is .Some(n) {
+                return .Some(n)
+            }
+            if x.as_f64() is .Some(f) {
+                if f >= -9007199254740992.0 && f <= 9007199254740992.0 &&
+                    std.f64.floor(f) == f {
+                    return .Some(f.to_i64())
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn tl_dom_req_i64(v: view std.json.Value, key: str) -> i64 fails { CompositionError } {
+    match tl_dom_opt_i64(v, key) {
+        .Some(x) => x,
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_opt_f64(v: view std.json.Value, key: str) -> Option<f64> {
+    match tl_dom_get(v, key) {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn tl_dom_req_f64(v: view std.json.Value, key: str) -> f64 fails { CompositionError } {
+    match tl_dom_opt_f64(v, key) {
+        .Some(x) => x,
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_opt_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    match tl_dom_get(v, key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn tl_dom_req_bool(v: view std.json.Value, key: str) -> bool fails { CompositionError } {
+    match tl_dom_opt_bool(v, key) {
+        .Some(x) => x,
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_opt_str_checked(
+    v: view std.json.Value,
+    key: str,
+) -> Option<str> fails { CompositionError } {
+    if !tl_dom_has(v, key) {
+        return .None
+    }
+    match tl_dom_opt_str(v, key) {
+        .Some(s) => .Some(s),
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_opt_u64_checked(
+    v: view std.json.Value,
+    key: str,
+) -> Option<u64> fails { CompositionError } {
+    if !tl_dom_has(v, key) {
+        return .None
+    }
+    match tl_dom_opt_u64(v, key) {
+        .Some(n) => .Some(n),
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_opt_i64_checked(
+    v: view std.json.Value,
+    key: str,
+) -> Option<i64> fails { CompositionError } {
+    if !tl_dom_has(v, key) {
+        return .None
+    }
+    match tl_dom_opt_i64(v, key) {
+        .Some(n) => .Some(n),
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_opt_bool_checked(
+    v: view std.json.Value,
+    key: str,
+) -> Option<bool> fails { CompositionError } {
+    if !tl_dom_has(v, key) {
+        return .None
+    }
+    match tl_dom_opt_bool(v, key) {
+        .Some(b) => .Some(b),
+        .None => fail CompositionError.SceneNotFound { id: key.clone() },
+    }
+}
+
+priv fn tl_dom_set(
+    move v: std.json.Value,
+    key: str,
+    move value: std.json.Value,
+) -> std.json.Value {
+    match move v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            let found: u64 = n
+            while i < n && found == n {
+                if std.buf.get(keys, i).clone() == key {
+                    found = i
+                } else {
+                    i += 1
+                }
+            }
+            if found < n {
+                std.buf.set(mut values, found, move value)
+            } else {
+                std.buf.push(mut keys, key.clone())
+                std.buf.push(mut values, move value)
+            }
+            .Object { keys: keys, values: values }
+        }
+        other => other,
+    }
+}
+
+priv fn tl_dom_remove(move v: std.json.Value, key: str) -> std.json.Value {
+    match move v {
+        .Object { keys, values } => {
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            let rk = Vec.new<str>()
+            let rv = Vec.new<std.json.Value>()
+            while std.buf.len(keys) > 0 {
+                rk.push(std.buf.pop(mut keys))
+                rv.push(std.buf.pop(mut values))
+            }
+            while rk.len() > 0 {
+                let k = std.Vec.try_pop(mut rk) ?? ""
+                let x = std.Vec.try_pop(mut rv) ?? .Null
+                if k != key {
+                    std.buf.push(mut nk, k)
+                    std.buf.push(mut nv, x)
+                }
+            }
+            .Object { keys: nk, values: nv }
+        }
+        other => other,
+    }
+}
+
+priv fn tl_dom_set_u64(move v: std.json.Value, key: str, n: u64) -> std.json.Value {
+    tl_dom_set(move v, key, std.json.Value.from_u64(n))
+}
+
+priv fn tl_dom_set_i64(move v: std.json.Value, key: str, n: i64) -> std.json.Value {
+    tl_dom_set(move v, key, std.json.Value.from_i64(n))
+}
+
+priv fn tl_dom_set_f64(move v: std.json.Value, key: str, n: f64) -> std.json.Value {
+    tl_dom_set(move v, key, std.json.Value.from_f64(n))
+}
+
+priv fn tl_dom_set_bool(move v: std.json.Value, key: str, b: bool) -> std.json.Value {
+    tl_dom_set(move v, key, .Bool { value: b })
+}
+
+priv fn tl_dom_set_str(move v: std.json.Value, key: str, s: str) -> std.json.Value {
+    tl_dom_set(move v, key, .Str { value: s.clone() })
+}
+
+priv fn tl_clone(v: view std.json.Value) -> std.json.Value {
+    std.json.Value.parse(v.encode()) ?? .Null
+}
+
+priv fn tl_list_items(move v: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    match move v {
+        .List { items } => {
+            while std.buf.len(items) > 0 {
+                out.push(std.buf.pop(mut items))
+            }
+            out.reverse()
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn tl_make_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    while items.len() > 0 {
+        let x = std.Vec.remove(mut items, 0) ?? .Null
+        std.buf.push(mut b, x)
+    }
+    .List { items: b }
+}
+
+priv fn tl_make_object(
+    move keys: Vec<str>,
+    move values: Vec<std.json.Value>,
+) -> std.json.Value {
+    let kb = std.buf.new<str>()
+    let vb = std.buf.new<std.json.Value>()
+    while keys.len() > 0 && values.len() > 0 {
+        let k = std.Vec.remove(mut keys, 0) ?? ""
+        let v = std.Vec.remove(mut values, 0) ?? .Null
+        std.buf.push(mut kb, k)
+        std.buf.push(mut vb, v)
+    }
+    .Object { keys: kb, values: vb }
+}
+
+priv fn tl_names_has(v: view Vec<str>, name: str) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn tl_empty_list() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+/// Canonical text insensitive to object member order and numeric spelling.
+priv fn tl_canon(move v: std.json.Value) -> str {
+    match move v {
+        .Null => "n"
+        .Bool { value } => {
+            if value { "bt" } else { "bf" }
+        }
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text) ?? 0.0
+            "d${std.json.Value.from_f64(f).encode()}"
+        }
+        .Str { value } => {
+            let q = std.json.Value.Str { value: value }.encode()
+            "s${q}"
+        }
+        .List { items } => {
+            let tmp = Vec.new<std.json.Value>()
+            while std.buf.len(items) > 0 {
+                tmp.push(std.buf.pop(mut items))
+            }
+            tmp.reverse()
+            let entries = Vec.new<str>()
+            while tmp.len() > 0 {
+                let x = std.Vec.remove(mut tmp, 0) ?? .Null
+                entries.push(tl_canon(move x))
+            }
+            "l[${std.text.join(entries, ",")}]"
+        }
+        .Object { keys, values } => {
+            let rk = Vec.new<str>()
+            let rv = Vec.new<std.json.Value>()
+            while std.buf.len(keys) > 0 {
+                rk.push(std.buf.pop(mut keys))
+                rv.push(std.buf.pop(mut values))
+            }
+            rk.reverse()
+            rv.reverse()
+            let entries = Vec.new<str>()
+            let i: u64 = 0
+            while i < rk.len() {
+                let k = rk[i].clone()
+                let val = std.Vec.remove(mut rv, 0) ?? .Null
+                let kq = std.json.Value.Str { value: k }.encode()
+                entries.push("${kq}:${tl_canon(move val)}")
+                i += 1
+            }
+            entries.sort()
+            "o{${std.text.join(entries, ",")}}"
+        }
+    }
+}
+
+priv fn tl_semantic_eq(move a: std.json.Value, move b: std.json.Value) -> bool {
+    tl_canon(a) == tl_canon(b)
+}
+
+priv fn tl_opt_eq(move a: Option<std.json.Value>, move b: Option<std.json.Value>) -> bool {
+    match (move a, move b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => tl_semantic_eq(x, y),
+        _ => false,
+    }
+}

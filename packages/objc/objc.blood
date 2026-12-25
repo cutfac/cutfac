@@ -1,0 +1,45 @@
+// Extracted from Blood v0.0.22 pkg/objc/{objc,block}.blood (MIT, see LICENSE).
+namespace objc;
+
+@derive(Copy)
+@repr(transparent) pub struct ObjcSel { priv raw: u64 }
+
+@repr(transparent) priv linear struct BlockRaw { priv raw: u64 }
+/// Repeatable heap block (`_Block_copy`, linear owner; `Pinned` in `own/types.blood`).
+@repr(transparent) pub linear struct ObjcBlock<Sig> { priv raw: u64 }
+
+/// Namespace-private seal token preventing external namespaces from spoofing `BlockRuntime`.
+@derive(Copy)
+priv struct BlockRuntimeSeal {}
+
+pub extern service BlockSys {
+    fn copy_raw(blk: BlockRaw) -> Option<BlockRaw> = "_Block_copy";
+    fn release_raw(blk: BlockRaw) = "_Block_release";
+}
+
+/// Sealed Objective-C block runtime service.
+pub service BlockRuntime {
+    priv fn _block_seal() -> BlockRuntimeSeal;
+    fn copy_ptr(move blk: BlockRaw) -> Option<BlockRaw>;
+    fn release_ptr(move blk: BlockRaw);
+}
+
+pub layer DarwinBlockRuntime: BlockRuntime needs { BlockSys } {
+    fn _block_seal() -> BlockRuntimeSeal { BlockRuntimeSeal {} }
+    fn copy_ptr(move blk: BlockRaw) -> Option<BlockRaw> {
+        let out = BlockSys.copy_raw(blk)
+        let BlockRaw { raw } = blk
+        let _ = raw
+        out
+    }
+    fn release_ptr(move blk: BlockRaw) {
+        BlockSys.release_raw(blk)
+        let BlockRaw { raw } = blk
+        let _ = raw
+    }
+}
+
+pub fn block_release<Sig>(move b: ObjcBlock<Sig>) needs { BlockRuntime } {
+    let ObjcBlock { raw } = b
+    BlockRuntime.release_ptr(move BlockRaw { raw })
+}

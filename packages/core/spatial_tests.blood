@@ -1,0 +1,769 @@
+namespace cutfac.core
+
+// Boundary coverage for the public spatial panel contract:
+// validate_spatial_panel / prepare_spatial_panel / render_prepared_spatial_panel /
+// render_spatial_panel. Pixels are straight RGBA8, row-major, top-left origin.
+
+priv fn spt_covered(px: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= px.len() {
+        if px[i + 3] > 0 {
+            n += 1
+        }
+        i += 4
+    }
+    n
+}
+
+priv fn spt_opaque(px: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= px.len() {
+        if px[i + 3] >= 240 {
+            n += 1
+        }
+        i += 4
+    }
+    n
+}
+
+priv fn spt_px(px: Vec<u8>, w: u64, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = (y * w + x) * 4
+    (px[o], px[o + 1], px[o + 2], px[o + 3])
+}
+
+priv fn spt_bbox(px: Vec<u8>, w: u64, h: u64) -> (u64, u64, u64, u64) {
+    let min_x = w
+    let max_x: u64 = 0
+    let min_y = h
+    let max_y: u64 = 0
+    let any = false
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let (_, _, _, a) = spt_px(px, w, x, y)
+            if a >= 64 {
+                any = true
+                if x < min_x {
+                    min_x = x
+                }
+                if x > max_x {
+                    max_x = x
+                }
+                if y < min_y {
+                    min_y = y
+                }
+                if y > max_y {
+                    max_y = y
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if !any {
+        return (0, 0, 0, 0)
+    }
+    (min_x, max_x, min_y, max_y)
+}
+
+priv fn spt_centroid_x(px: Vec<u8>, w: u64, h: u64) -> f64 {
+    let sum: f64 = 0.0
+    let weight: f64 = 0.0
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let (_, _, _, a) = spt_px(px, w, x, y)
+            if a >= 64 {
+                let wf = a.to_f64()
+                sum += x.to_f64() * wf
+                weight += wf
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if weight <= 0.0 {
+        return -1.0
+    }
+    sum / weight
+}
+
+priv fn spt_mean_luma(px: Vec<u8>) -> f64 {
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    let i: u64 = 0
+    while i + 4 <= px.len() {
+        if px[i + 3] >= 128 {
+            sum += 0.2126 * px[i].to_f64() + 0.7152 * px[i + 1].to_f64() +
+                0.0722 * px[i + 2].to_f64()
+            count += 1.0
+        }
+        i += 4
+    }
+    if count <= 0.0 {
+        return -1.0
+    }
+    sum / count
+}
+
+priv fn spt_mean_rgb(px: Vec<u8>) -> (f64, f64, f64) {
+    let r: f64 = 0.0
+    let g: f64 = 0.0
+    let b: f64 = 0.0
+    let count: f64 = 0.0
+    let i: u64 = 0
+    while i + 4 <= px.len() {
+        if px[i + 3] >= 128 {
+            r += px[i].to_f64()
+            g += px[i + 1].to_f64()
+            b += px[i + 2].to_f64()
+            count += 1.0
+        }
+        i += 4
+    }
+    if count <= 0.0 {
+        return (-1.0, -1.0, -1.0)
+    }
+    (r / count, g / count, b / count)
+}
+
+priv fn spt_max_diff(a: Vec<u8>, b: Vec<u8>) -> u64 {
+    if a.len() != b.len() {
+        return 255
+    }
+    let worst: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        let av = a[i].to_u64()
+        let bv = b[i].to_u64()
+        let d = if av >= bv { av - bv } else { bv - av }
+        if d > worst {
+            worst = d
+        }
+        i += 1
+    }
+    worst
+}
+
+priv fn spt_diff_pixels(a: Vec<u8>, b: Vec<u8>, tolerance: u64) -> u64 {
+    if a.len() != b.len() {
+        return 1_000_000
+    }
+    let pixels: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= a.len() {
+        let d0 = spt_abs_diff(a[i], b[i])
+        let d1 = spt_abs_diff(a[i + 1], b[i + 1])
+        let d2 = spt_abs_diff(a[i + 2], b[i + 2])
+        let d3 = spt_abs_diff(a[i + 3], b[i + 3])
+        if d0 > tolerance || d1 > tolerance || d2 > tolerance || d3 > tolerance {
+            pixels += 1
+        }
+        i += 4
+    }
+    pixels
+}
+
+priv fn spt_abs_diff(a: u8, b: u8) -> u64 {
+    let av = a.to_u64()
+    let bv = b.to_u64()
+    if av >= bv { av - bv } else { bv - av }
+}
+
+priv fn spt_rejects_layer(raw: str) -> bool {
+    try {
+        validate_spatial_panel(raw)?
+        false
+    } catch {
+        WorkspaceError.InvalidConfig { .. } => true
+        WorkspaceError.NotFound { .. } |
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.Io { .. } => false
+    }
+}
+
+priv fn spt_korean(chars: u64) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < chars {
+        parts.push("가")
+        i += 1
+    }
+    std.text.join(parts, "")
+}
+
+priv fn spt_clip_name_layer(name: str) -> str {
+    "{\"kind\":\"scene3d\",\"id\":\"x\",\"width\":32,\"height\":32,\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0]},\"objects\":[{\"kind\":\"glb\",\"id\":\"m\",\"src\":\"m.glb\",\"clipName\":\"$name\"}]}"
+}
+
+priv fn spt_padded_layer(raw: str, pad: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len() + pad)
+    let i: u64 = 0
+    while i < pad {
+        b.push_byte(32)
+        i += 1
+    }
+    b.push_str(raw)
+    b.to_str() ?? ""
+}
+
+priv fn spt_many_objects(n: u64) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        parts.push("{\"kind\":\"primitive\",\"id\":\"o$i\",\"shape\":\"box\"}")
+        i += 1
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn spt_many_ambient(n: u64) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        parts.push("{\"kind\":\"ambient\",\"intensity\":0.2}")
+        i += 1
+    }
+    std.text.join(parts, ",")
+}
+
+test "spatial primitives render all five shapes, solid at center, and torus keeps its hole" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Shapes", "claude")?
+        let ws = open_workspace("/studio")?
+        let shapes: Vec<(str, str)> = [
+            ("box", "[1.2,1.2,1.2]"),
+            ("sphere", "[1.2,1.2,1.2]"),
+            ("cylinder", "[1.2,1.2,1.2]"),
+            ("torus", "[2.4,0.6,2.4]"),
+            ("plane", "[1.8,1.8,1]"),
+        ]
+        let i: u64 = 0
+        while i < shapes.len() {
+            let (shape, size) = shapes[i].clone()
+            let raw = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":128,\"height\":128,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,3],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":[{\"kind\":\"primitive\",\"id\":\"p\",\"shape\":\"$shape\",\"size\":$size,\"material\":{\"color\":\"#ff3020\",\"metalness\":0.0,\"roughness\":1.0}}]}"
+            let px = render_spatial_panel(ws, "panel-1", raw, 0.0, 0.0)?
+            assert px.len() == 128 * 128 * 4
+            let opaque = spt_opaque(px)
+            assert opaque > 300
+            let (_, _, _, ca) = spt_px(px, 128, 64, 64)
+            if shape == "torus" {
+                // The center and its immediate neighborhood are the documented torus hole.
+                let y: u64 = 62
+                while y <= 66 {
+                    let x: u64 = 62
+                    while x <= 66 {
+                        let (_, _, _, a) = spt_px(px, 128, x, y)
+                        assert a == 0
+                        x += 1
+                    }
+                    y += 1
+                }
+                let ring = spt_covered(px)
+                assert ring > 800
+            } else {
+                assert ca >= 240
+            }
+            i += 1
+        }
+    }
+}
+
+test "spatial lighting drives brightness and colored lights tint the material" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Lights", "claude")?
+        let ws = open_workspace("/studio")?
+        let head = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":96,\"height\":96,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"lights\":"
+        let tail = ",\"objects\":[{\"kind\":\"primitive\",\"id\":\"p\",\"shape\":\"box\",\"size\":[1.5,1.5,1.5],\"material\":{\"color\":\"#ffffff\",\"metalness\":0.0,\"roughness\":1.0}}]}"
+        let dark = render_spatial_panel(
+            ws, "panel-1", "$head[]$tail", 0.0, 0.0,
+        )?
+        let lit = render_spatial_panel(
+            ws, "panel-1", "$head[{\"kind\":\"ambient\",\"intensity\":1.0}]$tail", 0.0, 0.0,
+        )?
+        assert spt_opaque(dark) > 500
+        assert spt_opaque(lit) > 500
+        let dark_luma = spt_mean_luma(dark)
+        let lit_luma = spt_mean_luma(lit)
+        assert lit_luma > dark_luma + 20.0
+
+        let red = render_spatial_panel(
+            ws, "panel-1", "$head[{\"kind\":\"ambient\",\"color\":\"#ff0000\",\"intensity\":1.0}]$tail", 0.0, 0.0,
+        )?
+        let (rr, rg, rb) = spt_mean_rgb(red)
+        assert rr > rg + 40.0 && rr > rb + 40.0
+
+        let blue = render_spatial_panel(
+            ws, "panel-1", "$head[{\"kind\":\"ambient\",\"color\":\"#0000ff\",\"intensity\":1.0}]$tail", 0.0, 0.0,
+        )?
+        let (br, bg, bb) = spt_mean_rgb(blue)
+        assert bb > br + 40.0 && bb > bg + 40.0
+    }
+}
+
+test "spatial depth hides the farther object regardless of order and visibility reveals it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Depth", "claude")?
+        let ws = open_workspace("/studio")?
+        let head = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":96,\"height\":96,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":["
+        let near = "{\"kind\":\"primitive\",\"id\":\"near\",\"shape\":\"box\",\"size\":[1.4,1.4,0.4],\"position\":[0,0,0.4],\"material\":{\"color\":\"#ff0000\",\"roughness\":1.0}}"
+        let far = "{\"kind\":\"primitive\",\"id\":\"far\",\"shape\":\"box\",\"size\":[1.4,1.4,0.4],\"position\":[0,0,-0.4],\"material\":{\"color\":\"#0000ff\",\"roughness\":1.0}}"
+        // Near object is submitted first: a painter-only renderer would overwrite it with the far blue box.
+        let px = render_spatial_panel(ws, "panel-1", "$head$near,$far]}", 0.0, 0.0)?
+        assert spt_opaque(px) > 500
+        let (r, g, b, a) = spt_px(px, 96, 48, 48)
+        let _ = g
+        assert a >= 240
+        assert r > b + 40
+        let reversed = render_spatial_panel(ws, "panel-1", "$head$far,$near]}", 0.0, 0.0)?
+        assert spt_max_diff(px, reversed) == 0
+
+        let hidden_near = "{\"kind\":\"primitive\",\"id\":\"near\",\"shape\":\"box\",\"size\":[1.4,1.4,0.4],\"position\":[0,0,0.4],\"visible\":false,\"material\":{\"color\":\"#ff0000\",\"roughness\":1.0}}"
+        let px2 = render_spatial_panel(ws, "panel-1", "$head$hidden_near,$far]}", 0.0, 0.0)?
+        let (r2, g2, b2, a2) = spt_px(px2, 96, 48, 48)
+        let _ = g2
+        assert a2 >= 240
+        assert b2 > r2 + 40
+    }
+}
+
+test "spatial near clipping removes geometry in front of the near plane and keeps farther geometry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Near", "claude")?
+        let ws = open_workspace("/studio")?
+        let head = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":96,\"height\":96,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,3],\"target\":[0,0,0],\"near\":1.0,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":["
+        let clipped = "{\"kind\":\"primitive\",\"id\":\"near\",\"shape\":\"box\",\"size\":[1,1,0.2],\"position\":[0,0,2.5],\"material\":{\"color\":\"#ff3020\"}}"
+        let visible = "{\"kind\":\"primitive\",\"id\":\"mid\",\"shape\":\"box\",\"size\":[1,1,0.2],\"position\":[0,0,1.0],\"material\":{\"color\":\"#ff3020\"}}"
+        let p_clip = render_spatial_panel(ws, "panel-1", "$head$clipped]}", 0.0, 0.0)?
+        assert spt_covered(p_clip) == 0
+        let p_vis = render_spatial_panel(ws, "panel-1", "$head$visible]}", 0.0, 0.0)?
+        assert spt_opaque(p_vis) > 300
+        let p_both = render_spatial_panel(ws, "panel-1", "$head$clipped,$visible]}", 0.0, 0.0)?
+        assert spt_opaque(p_both) > 300
+    }
+}
+
+test "spatial near plane clips the nearer half of a tilted single-sided plane" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Near Cross", "claude")?
+        let ws = open_workspace("/studio")?
+        let head = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":128,\"height\":128,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0],\"near\":"
+        let tail = ",\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":[{\"kind\":\"primitive\",\"id\":\"span\",\"shape\":\"plane\",\"size\":[1.2,1,1],\"position\":[0,0,2],\"rotation\":[0,0.7853981634,0],\"material\":{\"color\":\"#ff3020\",\"roughness\":1.0}}]}"
+        // At near=2 the left half is too close; both triangles cross the cut.
+        let clipped = render_spatial_panel(ws, "panel-1", "${head}2.0$tail", 0.0, 0.0)?
+        let whole = render_spatial_panel(ws, "panel-1", "${head}0.1$tail", 0.0, 0.0)?
+        assert clipped.len() == 128 * 128 * 4
+        assert whole.len() == 128 * 128 * 4
+        let covered_clipped = spt_covered(clipped)
+        let covered_whole = spt_covered(whole)
+        assert covered_clipped > 1000
+        assert covered_clipped * 4 < covered_whole * 3
+        assert spt_px(whole, 128, 48, 64).3 >= 240
+        assert spt_px(whole, 128, 80, 64).3 >= 240
+        assert spt_px(clipped, 128, 48, 64).3 == 0
+        assert spt_px(clipped, 128, 80, 64).3 >= 240
+        assert spt_bbox(clipped, 128, 128).0 == 64
+    }
+}
+
+test "spatial alpha is straight at half opacity and has no seam across the shared triangle edge" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Alpha", "claude")?
+        let ws = open_workspace("/studio")?
+        let head = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":64,\"height\":64,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,3],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":[{\"kind\":\"primitive\",\"id\":\"p\",\"shape\":\"plane\",\"size\":[1.8,1.8,1],\"material\":{\"color\":\"#ff3020\",\"roughness\":1.0,\"opacity\":"
+        let solid = render_spatial_panel(ws, "panel-1", "${head}1.0}}]}", 0.0, 0.0)?
+        let half = render_spatial_panel(ws, "panel-1", "${head}0.5}}]}", 0.0, 0.0)?
+        assert spt_covered(solid) > 1500
+        let (sr, sg, sb, sa) = spt_px(solid, 64, 32, 28)
+        let (hr, hg, hb, ha) = spt_px(half, 64, 32, 28)
+        assert sa >= 250
+        assert ha >= 127 && ha <= 128
+        // Straight alpha keeps the unmultiplied material color: premultiplied 50% red would darken RGB by half.
+        assert sr > 40
+        assert spt_abs_diff(sr, hr) <= 2
+        assert spt_abs_diff(sg, hg) <= 2
+        assert spt_abs_diff(sb, hb) <= 2
+
+        // The diagonal shared by the two triangles must neither double-blend nor open a seam.
+        let y: u64 = 16
+        while y <= 48 {
+            let x: u64 = 16
+            while x <= 48 {
+                let (_, _, _, a) = spt_px(half, 64, x, y)
+                assert a >= 127 && a <= 128
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+test "spatial wireframe draws edges only and invisible objects draw nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Wire", "claude")?
+        let ws = open_workspace("/studio")?
+        let head = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":64,\"height\":64,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,3],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":[{\"kind\":\"primitive\",\"id\":\"p\",\"shape\":\"plane\",\"size\":[1.8,1.8,1],\"material\":{\"color\":\"#ff3020\",\"roughness\":1.0,\"wireframe\":"
+        let solid = render_spatial_panel(ws, "panel-1", "${head}false}}]}", 0.0, 0.0)?
+        let wire = render_spatial_panel(ws, "panel-1", "${head}true}}]}", 0.0, 0.0)?
+        let solid_cov = spt_covered(solid)
+        let wire_cov = spt_covered(wire)
+        assert solid_cov > 1500
+        assert wire_cov > 0
+        assert wire_cov * 3 < solid_cov
+        let (_, _, _, wa) = spt_px(wire, 64, 20, 28)
+        assert wa == 0
+        let (_, _, _, sa) = spt_px(solid, 64, 20, 28)
+        assert sa >= 240
+
+        let hidden_raw = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":64,\"height\":64,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,3],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":[{\"kind\":\"primitive\",\"id\":\"p\",\"shape\":\"box\",\"size\":[1.4,1.4,1.4],\"visible\":false,\"material\":{\"color\":\"#ff3020\"}}]}"
+        let p_hidden = render_spatial_panel(ws, "panel-1", hidden_raw, 0.0, 0.0)?
+        assert spt_covered(p_hidden) == 0
+    }
+}
+
+test "spatial shadows darken a receiving plane when the caster shadow is enabled" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Shadows", "claude")?
+        let ws = open_workspace("/studio")?
+        let head = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":128,\"height\":128,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,3.2,4.2],\"target\":[0,0.3,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":0.3},{\"kind\":\"directional\",\"position\":[2.5,5,3],\"target\":[0,0,0],\"intensity\":2.0,\"castShadow\":true,\"shadowMapSize\":256,\"shadowBounds\":4.0}],\"objects\":[{\"kind\":\"primitive\",\"id\":\"ground\",\"shape\":\"plane\",\"size\":[4,4,1],\"rotation\":[-1.5707963,0,0],\"receiveShadow\":true,\"material\":{\"color\":\"#ffffff\",\"metalness\":0.0,\"roughness\":1.0}},{\"kind\":\"primitive\",\"id\":\"box\",\"shape\":\"box\",\"size\":[0.9,0.9,0.9],\"position\":[0,0.8,0],\"castShadow\":"
+        let unshadowed = render_spatial_panel(ws, "panel-1", "${head}false,\"receiveShadow\":false,\"material\":{\"color\":\"#ff3020\",\"roughness\":1.0}}]}", 0.0, 0.0)?
+        let shadowed = render_spatial_panel(ws, "panel-1", "${head}true,\"receiveShadow\":false,\"material\":{\"color\":\"#ff3020\",\"roughness\":1.0}}]}", 0.0, 0.0)?
+        assert spt_covered(unshadowed) > 3000
+        assert spt_covered(shadowed) > 3000
+        let mean_before = spt_mean_luma(unshadowed)
+        let mean_after = spt_mean_luma(shadowed)
+        assert mean_after < mean_before - 0.5
+        let darker: u64 = 0
+        let i: u64 = 0
+        while i + 4 <= unshadowed.len() {
+            if unshadowed[i + 3] >= 128 && shadowed[i + 3] >= 128 {
+                let l0 = 0.2126 * unshadowed[i].to_f64() + 0.7152 * unshadowed[i + 1].to_f64() +
+                    0.0722 * unshadowed[i + 2].to_f64()
+                let l1 = 0.2126 * shadowed[i].to_f64() + 0.7152 * shadowed[i + 1].to_f64() +
+                    0.0722 * shadowed[i + 2].to_f64()
+                if l1 + 8.0 < l0 {
+                    darker += 1
+                }
+            }
+            i += 4
+        }
+        assert darker > 20
+    }
+}
+
+test "spatial camera orbits match equivalent direct poses and object transforms move pixels" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Camera", "claude")?
+        let ws = open_workspace("/studio")?
+        let objects = "[{\"kind\":\"primitive\",\"id\":\"red\",\"shape\":\"box\",\"size\":[0.9,0.9,0.3],\"position\":[0.7,0.4,0],\"material\":{\"color\":\"#ff3020\",\"roughness\":1.0}},{\"kind\":\"primitive\",\"id\":\"blue\",\"shape\":\"sphere\",\"size\":[0.9,0.9,0.9],\"position\":[-0.6,-0.3,0.1],\"material\":{\"color\":\"#2040ff\",\"roughness\":1.0}}]"
+        let base = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":96,\"height\":96,\"background\":\"transparent\",\"environment\":\"none\",\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"camera\":"
+        let direct0 = render_spatial_panel(
+            ws, "panel-1",
+            "$base{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"objects\":$objects}",
+            0.0, 0.0,
+        )?
+        let orbit0 = render_spatial_panel(
+            ws, "panel-1",
+            "$base{\"fov\":45,\"position\":[9,9,9],\"target\":[9,9,9],\"near\":0.1,\"far\":100,\"orbit\":{\"target\":[0,0,0],\"radius\":4,\"azimuthDeg\":0,\"elevationDeg\":0}},\"objects\":$objects}",
+            0.0, 0.0,
+        )?
+        assert spt_max_diff(direct0, orbit0) <= 2
+
+        let direct90 = render_spatial_panel(
+            ws, "panel-1",
+            "$base{\"fov\":45,\"position\":[4,0,0],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"objects\":$objects}",
+            0.0, 0.0,
+        )?
+        let orbit90 = render_spatial_panel(
+            ws, "panel-1",
+            "$base{\"fov\":45,\"position\":[9,9,9],\"target\":[9,9,9],\"near\":0.1,\"far\":100,\"orbit\":{\"target\":[0,0,0],\"radius\":4,\"azimuthDeg\":90,\"elevationDeg\":0}},\"objects\":$objects}",
+            0.0, 0.0,
+        )?
+        assert spt_max_diff(direct90, orbit90) <= 2
+        assert spt_diff_pixels(direct0, direct90, 4) > 50
+
+        let directTilt = render_spatial_panel(
+            ws, "panel-1",
+            "$base{\"fov\":45,\"position\":[0,2,3.4641016151377544],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"objects\":$objects}",
+            0.0, 0.0,
+        )?
+        let orbitTilt = render_spatial_panel(
+            ws, "panel-1",
+            "$base{\"fov\":45,\"position\":[9,9,9],\"target\":[9,9,9],\"near\":0.1,\"far\":100,\"orbit\":{\"target\":[0,0,0],\"radius\":4,\"azimuthDeg\":0,\"elevationDeg\":30}},\"objects\":$objects}",
+            0.0, 0.0,
+        )?
+        assert spt_max_diff(directTilt, orbitTilt) <= 2
+
+        // Object position, scale and rotation change pixels in the expected direction.
+        let head = "{\"kind\":\"scene3d\",\"id\":\"stage\",\"width\":96,\"height\":96,\"background\":\"transparent\",\"environment\":\"none\",\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0],\"near\":0.1,\"far\":100},\"lights\":[{\"kind\":\"ambient\",\"intensity\":1.0}],\"objects\":[{\"kind\":\"primitive\",\"id\":\"p\",\"shape\":\"box\",\"size\":[1.0,0.8,0.2],\"material\":{\"color\":\"#ffffff\",\"roughness\":1.0},"
+        let left = render_spatial_panel(ws, "panel-1", "$head\"position\":[-0.8,0,0]}]}", 0.0, 0.0)?
+        let right = render_spatial_panel(ws, "panel-1", "$head\"position\":[0.8,0,0]}]}", 0.0, 0.0)?
+        let cx_left = spt_centroid_x(left, 96, 96)
+        let cx_right = spt_centroid_x(right, 96, 96)
+        assert cx_left > 0.0 && cx_right > 0.0
+        assert cx_right > cx_left + 20.0
+
+        let small = render_spatial_panel(ws, "panel-1", "$head\"scale\":[1,1,1]}]}", 0.0, 0.0)?
+        let wide = render_spatial_panel(ws, "panel-1", "$head\"scale\":[1.9,1,1]}]}", 0.0, 0.0)?
+        let small_bbox = spt_bbox(small, 96, 96)
+        let wide_bbox = spt_bbox(wide, 96, 96)
+        assert (wide_bbox.1 - wide_bbox.0) > (small_bbox.1 - small_bbox.0) + 10
+        assert spt_opaque(wide) * 3 > spt_opaque(small) * 4
+
+        let flat = render_spatial_panel(ws, "panel-1", "$head\"rotation\":[0,0,0]}]}", 0.0, 0.0)?
+        let turned = render_spatial_panel(ws, "panel-1", "$head\"rotation\":[0,0,0.7]}]}", 0.0, 0.0)?
+        assert spt_diff_pixels(flat, turned, 8) > 40
+    }
+}
+
+test "spatial prepared panel is reusable, samples eased progress, ignores elapsed for primitives, and rejects bad samples" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Prepared", "claude")?
+        let ws = open_workspace("/studio")?
+        let raw = r##"{
+          "kind": "scene3d", "id": "stage", "width": 96, "height": 64,
+          "easing": "easeIn",
+          "background": "transparent", "environment": "none",
+          "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0], "near": 0.1, "far": 100 },
+          "lights": [{ "kind": "ambient", "intensity": 1.0 }],
+          "objects": [{
+            "kind": "primitive", "id": "p", "shape": "box", "size": [0.7, 0.7, 0.2],
+            "position": [-1, 0, 0], "toPosition": [1, 0, 0],
+            "material": { "color": "#ffffff", "roughness": 1.0 }
+          }]
+        }"##
+        let panel = prepare_spatial_panel(ws, "panel-1", raw)?
+        let p0 = render_prepared_spatial_panel(panel, 0.0, 0.0)?
+        let p_mid = render_prepared_spatial_panel(panel, 0.5, 0.0)?
+        let p1 = render_prepared_spatial_panel(panel, 1.0, 0.0)?
+        assert p0.len() == 96 * 64 * 4
+        let c0 = spt_centroid_x(p0, 96, 64)
+        let cm = spt_centroid_x(p_mid, 96, 64)
+        let c1 = spt_centroid_x(p1, 96, 64)
+        assert c0 > 0.0 && c1 > c0 + 20.0
+        assert cm > c0 + 8.0 && cm < c1 - 8.0
+        // Progress is already eased by the caller; easeIn must not run again.
+        let quarter = render_prepared_spatial_panel(panel, 0.25, 0.0)?
+        let cq = spt_centroid_x(quarter, 96, 64)
+        let expected = c0 + (c1 - c0) * 0.25
+        assert cq > expected - 1.0 && cq < expected + 1.0
+
+        let p0_again = render_prepared_spatial_panel(panel, 0.0, 0.0)?
+        let p0_late = render_prepared_spatial_panel(panel, 0.0, 123.5)?
+        assert spt_max_diff(p0, p0_again) == 0
+        assert spt_max_diff(p0, p0_late) == 0
+        let p0_direct = render_spatial_panel(ws, "panel-1", raw, 0.0, 0.0)?
+        assert spt_max_diff(p0, p0_direct) == 0
+
+        // Already-eased spring progress above 1 extrapolates instead of being clamped or re-eased.
+        let over = render_prepared_spatial_panel(panel, 1.25, 0.0)?
+        assert spt_centroid_x(over, 96, 64) > c1 + 4.0
+
+        let nan_failed = try {
+            let _ = render_prepared_spatial_panel(panel, std.f64.NAN, 0.0)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert nan_failed
+        let inf_failed = try {
+            let _ = render_prepared_spatial_panel(panel, 0.0, std.f64.INFINITY)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert inf_failed
+        let range_failed = try {
+            let _ = render_prepared_spatial_panel(panel, 2.5, 0.0)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert range_failed
+    }
+}
+
+test "spatial validation accepts valid layers and rejects malformed, unsafe, duplicate, and over-budget input" {
+    let valid = r##"{
+      "kind": "scene3d", "id": "stage", "width": 96, "height": 96,
+      "background": "transparent", "environment": "none",
+      "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0], "near": 0.1, "far": 100 },
+      "lights": [{ "kind": "ambient", "intensity": 1.0 }],
+      "objects": [{
+        "kind": "primitive", "id": "p", "shape": "box", "size": [1, 1, 1],
+        "material": { "color": "#ff3020", "metalness": 0.1, "roughness": 0.5, "opacity": 1.0, "wireframe": false }
+      }]
+    }"##
+    validate_spatial_panel(valid)?
+    validate_spatial_panel(r##"{
+      "kind": "scene3d", "id": "empty", "width": 32, "height": 32,
+      "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0] },
+      "objects": []
+    }"##)?
+    validate_spatial_panel(r##"{
+      "kind": "scene3d", "id": "orbit", "width": 64, "height": 64,
+      "camera": {
+        "fov": 40, "position": [9, 9, 9], "target": [9, 9, 9],
+        "orbit": { "target": [0, 0, 0], "radius": 4, "azimuthDeg": 0, "elevationDeg": 0 },
+        "toOrbit": { "target": [1, 0, 0], "radius": 5, "azimuthDeg": 90, "elevationDeg": 20 }
+      },
+      "objects": [{ "kind": "primitive", "id": "p", "shape": "torus" }]
+    }"##)?
+    validate_spatial_panel(r##"{
+      "kind": "scene3d", "id": "lights", "width": 64, "height": 64,
+      "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0] },
+      "lights": [
+        { "kind": "ambient" },
+        { "kind": "hemisphere", "position": [0, 2, 0] },
+        { "kind": "directional", "position": [2, 4, 2] },
+        { "kind": "point", "position": [0, 2, 2] },
+        { "kind": "spot", "position": [0, 3, 2], "target": [0, 0, 0] }
+      ],
+      "objects": [{ "kind": "primitive", "id": "p", "shape": "sphere" }]
+    }"##)?
+
+    let invalid: Vec<str> = [
+        "{",
+        "[]",
+        "null",
+        r##"{"kind":"box","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":0,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":4097,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]}}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":0,"position":[0,0,4],"target":[0,0,0]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":176,"position":[0,0,4],"target":[0,0,0]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,4]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0],"up":[0,0,0]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0],"up":[0,0,1]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0],"near":1.0,"far":1.0},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0],"toOrbit":{"target":[0,0,0],"radius":4,"azimuthDeg":0,"elevationDeg":0}},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0],"orbit":{"target":[0,0,0],"radius":4,"azimuthDeg":0,"elevationDeg":0},"toPosition":[0,1,4]},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0],"orbit":{"target":[0,0,0],"radius":0,"azimuthDeg":0,"elevationDeg":0}},"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"primitive","id":"p","shape":"cone"}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"mesh","id":"p","shape":"box"}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"primitive","id":"p","shape":"box"},{"kind":"primitive","id":"p","shape":"sphere"}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"primitive","id":"bad id","shape":"box"}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"primitive","id":"p","shape":"box","size":[0,1,1]}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"primitive","id":"p","shape":"box","material":{"opacity":2}}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"primitive","id":"p","shape":"box","material":{"wireframe":"yes"}}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"lights":[{"kind":"laser"}],"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"lights":[{"kind":"directional"}],"objects":[]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"glb","id":"m","src":"../escape.glb"}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"glb","id":"m","src":"/abs.glb"}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"glb","id":"m","src":"https://example.org/m.glb"}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"glb","id":"m","src":"m.glb","clipSpeed":17}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"glb","id":"m","src":"m.glb","clipOffset":4000}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"glb","id":"m","src":"m.glb","clipName":""}]}"##,
+        r##"{"kind":"scene3d","id":"x","width":32,"height":32,"camera":{"fov":45,"position":[0,0,4],"target":[0,0,0]},"objects":[{"kind":"glb","id":"m","src":"m.glb","wireframe":true}]}"##,
+    ]
+    let i: u64 = 0
+    while i < invalid.len() {
+        assert spt_rejects_layer(invalid[i])
+        i += 1
+    }
+
+    let many_objects = "{\"kind\":\"scene3d\",\"id\":\"x\",\"width\":32,\"height\":32,\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0]},\"objects\":[${spt_many_objects(33)}]}"
+    assert spt_rejects_layer(many_objects)
+    let ok_objects = "{\"kind\":\"scene3d\",\"id\":\"x\",\"width\":32,\"height\":32,\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0]},\"objects\":[${spt_many_objects(32)}]}"
+    validate_spatial_panel(ok_objects)?
+
+    let many_lights = "{\"kind\":\"scene3d\",\"id\":\"x\",\"width\":32,\"height\":32,\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0]},\"lights\":[${spt_many_ambient(9)}],\"objects\":[]}"
+    assert spt_rejects_layer(many_lights)
+    let ok_lights = "{\"kind\":\"scene3d\",\"id\":\"x\",\"width\":32,\"height\":32,\"camera\":{\"fov\":45,\"position\":[0,0,4],\"target\":[0,0,0]},\"lights\":[${spt_many_ambient(8)}],\"objects\":[]}"
+    validate_spatial_panel(ok_lights)?
+
+    // Layer JSON has a 64 KiB byte budget; padding whitespace counts.
+    let near_budget = spt_padded_layer(valid, 65_536 - valid.len() - 16)
+    validate_spatial_panel(near_budget)?
+    let over_budget = spt_padded_layer(valid, 65_536)
+    assert spt_rejects_layer(over_budget)
+}
+
+test "spatial validation regression cases cover default far, spring camera paths, Unicode names, and clip name units" {
+    validate_spatial_panel(r##"{
+      "kind": "scene3d", "id": "near-only", "width": 32, "height": 32,
+      "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0], "near": 1000 },
+      "objects": []
+    }"##)?
+
+    let spring_ok = r##"{
+      "kind": "scene3d", "id": "spring", "width": 16, "height": 16,
+      "background": "transparent", "environment": "none", "easing": "spring",
+      "camera": {
+        "fov": 45, "position": [0, 0, 10], "target": [0, 0, 0],
+        "toPosition": [0, 0, 0.5], "near": 0.1, "far": 100
+      },
+      "objects": []
+    }"##
+    validate_spatial_panel(spring_ok)?
+    assert spt_rejects_layer(r##"{
+      "kind": "scene3d", "id": "spring-end", "width": 16, "height": 16, "easing": "spring",
+      "camera": {
+        "fov": 45, "position": [0, 0, 10], "target": [0, 0, 0],
+        "toPosition": [0, 0, 0], "near": 0.1, "far": 100
+      },
+      "objects": []
+    }"##)
+    assert spt_rejects_layer(r##"{
+      "kind": "scene3d", "id": "end", "width": 16, "height": 16,
+      "camera": {
+        "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0],
+        "toPosition": [0, 0, 0], "near": 0.1, "far": 100
+      },
+      "objects": []
+    }"##)
+
+    validate_spatial_panel(r##"{
+      "kind": "scene3d", "id": "arabic", "width": 16, "height": 16,
+      "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0] },
+      "objects": [{ "kind": "primitive", "id": "قمر", "shape": "box" }]
+    }"##)?
+    assert spt_rejects_layer(r##"{
+      "kind": "scene3d", "id": "symbol", "width": 16, "height": 16,
+      "camera": { "fov": 45, "position": [0, 0, 4], "target": [0, 0, 0] },
+      "objects": [{ "kind": "primitive", "id": "×", "shape": "box" }]
+    }"##)
+
+    // 86 Korean characters are 86 UTF-16 units (258 UTF-8 bytes), which fits a 256-unit name.
+    let clip86 = spt_korean(86)
+    validate_spatial_panel(spt_clip_name_layer(clip86))?
+    let clip256 = spt_korean(256)
+    validate_spatial_panel(spt_clip_name_layer(clip256))?
+    let clip257 = spt_korean(257)
+    assert spt_rejects_layer(spt_clip_name_layer(clip257))
+
+    // The spring path passes through the target between frames; frame sampling rejects that exact pose.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = init_workspace("/studio", "Spatial Validation Regression", "claude")?
+        let ws = open_workspace("/studio")?
+        let panel = prepare_spatial_panel(ws, "panel-1", spring_ok)?
+        let ok_frame = render_prepared_spatial_panel(panel, 1.0, 0.0)?
+        assert ok_frame.len() == 16 * 16 * 4
+        let crossing = 10.0 / 9.5
+        let degenerate_failed = try {
+            let _ = render_prepared_spatial_panel(panel, crossing, 0.0)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.Io { .. } => false
+        }
+        assert degenerate_failed
+    }
+}

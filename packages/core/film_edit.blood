@@ -1,0 +1,722 @@
+namespace cutfac.core
+
+// Pure film edit entry point: main command and patch execution over the JSON DOM.
+
+priv fn tl_validate_main_dom(v: view std.json.Value) -> () fails { CompositionError } {
+    let raw = v.encode()
+    let _ = decode_composition(raw)?
+    ()
+}
+
+priv fn tl_scene_layers_bounded(scene: view std.json.Value) -> bool {
+    match scene.get_view("layers") {
+        .Some(layers) => layers.is_array() && layers.len() <= 48,
+        .None => false,
+    }
+}
+
+priv fn tl_prefix_chars(s: str, limit: u64) -> str {
+    let b = std.text.Builder.new()
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= limit {
+            break
+        }
+        std.text.Builder.push_char(mut b, c)
+        n += 1
+    }
+    std.text.Builder.finish(move b)
+}
+
+priv fn tl_next_scene_id(mut used: Vec<str>, scene: view std.json.Value) -> str {
+    let base = ""
+    match tl_dom_get(scene, "clip") {
+        .Some(clip) => {
+            base = tl_dom_opt_str(clip, "id") ?? ""
+        }
+        .None => {}
+    }
+    if base.is_empty() {
+        base = tl_dom_opt_str(scene, "id") ?? ""
+    }
+    let prefix = tl_prefix_chars(base, 70)
+    loop (index: u64 = 2) {
+        let id = "$prefix-${index}"
+        if !tl_names_has(used, id) {
+            used.push(id.clone())
+            break id
+        }
+        continue(index + 1)
+    }
+}
+
+priv fn tl_volume_track_is_voice(cmd: view std.json.Value) -> bool fails { CompositionError } {
+    if !tl_dom_has(cmd, "track") {
+        return false
+    }
+    let track = tl_dom_req_str(cmd, "track")?
+    if track == "voice" {
+        return true
+    }
+    if track != "clip" {
+        fail CompositionError.SceneNotFound { id: "track" }
+    }
+    false
+}
+
+priv fn tl_validate_volume(cmd: view std.json.Value) -> () fails { CompositionError } {
+    let _ = tl_volume_track_is_voice(cmd)?
+    let level = tl_dom_req_f64(cmd, "level")?
+    if level < 0.0 || level > 1.0 {
+        fail CompositionError.SceneNotFound { id: "level" }
+    }
+    ()
+}
+
+priv fn tl_volume_key(
+    scene: view std.json.Value,
+    cmd: view std.json.Value,
+) -> str fails { CompositionError } {
+    if tl_volume_track_is_voice(cmd)? {
+        "audio"
+    } else if tl_dom_has(scene, "clipAudio") {
+        "clipAudio"
+    } else {
+        "video"
+    }
+}
+
+priv fn tl_volume_changed(
+    scene: view std.json.Value,
+    cmd: view std.json.Value,
+) -> bool fails { CompositionError } {
+    let key = tl_volume_key(scene, cmd)?
+    let .Some(current) = tl_dom_get(scene, key) else {
+        return false
+    }
+    let level = tl_dom_req_f64(cmd, "level")?
+    let cur = tl_dom_opt_f64(current, "volume") ?? 1.0
+    cur != level
+}
+
+priv fn tl_apply_volume_owned(
+    move scene: std.json.Value,
+    cmd: view std.json.Value,
+) -> std.json.Value fails { CompositionError } {
+    let key = tl_volume_key(scene, cmd)?
+    let .Some(current) = tl_dom_get(scene, key) else {
+        return scene
+    }
+    let level = tl_dom_req_f64(cmd, "level")?
+    let updated = tl_dom_set_f64(current, "volume", level)
+    tl_dom_set(scene, key, updated)
+}
+
+priv fn tl_replace_scene(
+    scene: view std.json.Value,
+    cmd: view std.json.Value,
+    offset: u64,
+) -> std.json.Value fails { CompositionError } {
+    let src = tl_dom_req_str(cmd, "src")?
+    if src.is_empty() {
+        fail CompositionError.SceneNotFound { id: "src" }
+    }
+    let cmd_offset = tl_dom_opt_u64_checked(cmd, "offset")? ?? 0
+    let keep_audio = tl_dom_opt_bool_checked(cmd, "keepAudio")? ?? true
+    let keep_layers = tl_dom_opt_bool_checked(cmd, "keepLayers")? ?? true
+    let old_video = tl_dom_get(scene, "video")
+    let old_clip_audio = tl_dom_get(scene, "clipAudio")
+    let sound: Option<std.json.Value> = if keep_audio {
+        match old_clip_audio {
+            .Some(v) => .Some(v),
+            .None => match old_video {
+                .Some(v) => .Some(v),
+                .None => Option.None,
+            },
+        }
+    } else {
+        Option.None
+    }
+    let silent = sound.is_none()
+    let out = tl_dom_remove(tl_clone(scene), "clipAudio")
+    let k = Vec.new<str>()
+    let v = Vec.new<std.json.Value>()
+    k.push("src")
+    v.push(.Str { value: src })
+    k.push("offset")
+    v.push(std.json.Value.from_u64(cmd_offset + offset))
+    if silent && keep_audio {
+        k.push("volume")
+        v.push(std.json.Value.from_u64(0))
+    }
+    let new_video = tl_make_object(move k, move v)
+    let out = tl_dom_set(out, "video", new_video)
+    let out = match sound {
+        .Some(s) => tl_dom_set(out, "clipAudio", s),
+        .None => out,
+    }
+    if !keep_layers {
+        tl_dom_set(out, "layers", tl_empty_list())
+    } else {
+        out
+    }
+}
+
+priv fn tl_splice(
+    move film: std.json.Value,
+    cmd: view std.json.Value,
+) -> std.json.Value fails { CompositionError } {
+    let kind = tl_dom_req_str(cmd, "kind")?
+    if kind != "split" && kind != "insert" && kind != "delete" && kind != "trim" &&
+        kind != "speed" && kind != "replace" && kind != "volume" {
+        fail CompositionError.SceneNotFound { id: kind }
+    }
+    let scenes = tl_film_scenes(film)?
+    let count: u64 = 0
+    let used = Vec.new<str>()
+    let scen_i: u64 = 0
+    while scen_i < scenes.len() {
+        let sc = scenes[scen_i]
+        let sid = tl_scene_id(sc)?
+        used.push(sid)
+        match tl_dom_get(sc, "clip") {
+            .Some(clip) => {
+                let cid = tl_dom_opt_str(clip, "id") ?? ""
+                if !cid.is_empty() {
+                    used.push(cid)
+                }
+            }
+            .None => {}
+        }
+        count += tl_scene_frames(sc)?
+        scen_i += 1
+    }
+    let range_from: u64 = 0
+    let range_until: u64 = 0
+    if kind == "split" || kind == "insert" {
+        let at = tl_dom_req_u64(cmd, "at")?
+        if at > tl_max_frame() || at > count {
+            fail CompositionError.InvalidRange { from: at, until: at }
+        }
+        if kind == "split" && (at == 0 || at >= count) {
+            fail CompositionError.InvalidRange { from: at, until: at }
+        }
+        range_from = at
+        range_until = at
+    } else {
+        let (from, until) = tl_read_frame_range(cmd, count)?
+        if kind == "delete" && from == 0 && until == count {
+            fail CompositionError.InvalidRange { from: from, until: until }
+        }
+        range_from = from
+        range_until = until
+    }
+    let insert_opt: Option<std.json.Value> = if kind == "insert" {
+        let sc = tl_dom_get_req(cmd, "scene")?
+        if !sc.is_object() || !tl_scene_layers_bounded(sc) {
+            fail CompositionError.SceneNotFound { id: "scene" }
+        }
+        if tl_dom_has(sc, "clip") {
+            fail CompositionError.SceneNotFound { id: "scene" }
+        }
+        let sid = tl_scene_id(sc)?
+        if sid.is_empty() || tl_names_has(used, sid) {
+            fail CompositionError.SceneNotFound { id: sid }
+        }
+        used.push(sid.clone())
+        .Some(sc)
+    } else {
+        Option.None
+    }
+    let rate = 0.0
+    if kind == "speed" {
+        let r = tl_dom_req_f64(cmd, "rate")?
+        if r < 0.5 || r > 2.0 {
+            fail CompositionError.SceneNotFound { id: "rate" }
+        }
+        rate = r
+    } else if kind == "replace" {
+        let src = tl_dom_req_str(cmd, "src")?
+        if src.is_empty() {
+            fail CompositionError.SceneNotFound { id: "src" }
+        }
+        let off_opt = tl_dom_opt_u64_checked(cmd, "offset")? ?? 0
+        if off_opt > tl_max_frame() {
+            fail CompositionError.SceneNotFound { id: "offset" }
+        }
+        let _ka = tl_dom_opt_bool_checked(cmd, "keepAudio")?
+        let _kl = tl_dom_opt_bool_checked(cmd, "keepLayers")?
+        if tl_dom_has(cmd, "stamp") {
+            let st = tl_dom_req_str(cmd, "stamp")?
+            if st.is_empty() {
+                fail CompositionError.SceneNotFound { id: "stamp" }
+            }
+        }
+    } else if kind == "volume" {
+        tl_validate_volume(cmd)?
+    }
+    let fps_pair: (u64, u64) = if kind == "speed" {
+        tl_film_fps(film)?
+    } else {
+        (30, 1)
+    }
+    let fps_num = fps_pair.0
+    let fps_den = fps_pair.1
+    let shots = tl_timeline(move scenes)?
+    let out_scenes = Vec.new<std.json.Value>()
+    let edited = false
+    for shot in move shots {
+        let scene = shot.scene
+        let frames = tl_scene_frames(scene)?
+        let scene_id = tl_scene_id(scene)?
+        if range_from == shot.from && insert_opt is .Some(_) {
+            match insert_opt {
+                .Some(ins) => out_scenes.push(tl_clone(ins)),
+                .None => {}
+            }
+        }
+        if range_from >= shot.until || range_until <= shot.from {
+            if kind != "trim" {
+                out_scenes.push(scene)
+            }
+            continue
+        }
+        let start = if range_from > shot.from { range_from - shot.from } else { 0 }
+        let raw_end = range_until - shot.from
+        let end = if raw_end < frames { raw_end } else { frames }
+        if kind == "volume" && !tl_volume_changed(scene, cmd)? {
+            out_scenes.push(scene)
+            continue
+        }
+        if start > 0 && kind != "trim" {
+            out_scenes.push(tl_slice_clip(scene, 0, start, scene_id)?)
+        }
+        if start == end && insert_opt is .Some(_) && kind != "trim" {
+            match insert_opt {
+                .Some(ins) => out_scenes.push(tl_clone(ins)),
+                .None => {}
+            }
+        }
+        if start < end && kind != "delete" {
+            let clip_id = if start == 0 || kind == "trim" {
+                scene_id.clone()
+            } else {
+                tl_next_scene_id(mut used, scene)
+            }
+            let clip = tl_slice_clip(scene, start, end, clip_id)?
+            if kind == "volume" {
+                out_scenes.push(tl_apply_volume_owned(clip, cmd)?)
+            } else if kind == "replace" {
+                let offset = shot.from + start - range_from
+                out_scenes.push(tl_replace_scene(clip, cmd, offset)?)
+            } else if kind == "speed" {
+                out_scenes.push(tl_retime_clip(clip, rate, fps_num, fps_den)?)
+            } else {
+                out_scenes.push(clip)
+            }
+        }
+        if end < frames && kind != "trim" {
+            let right_id = tl_next_scene_id(mut used, scene)
+            out_scenes.push(tl_slice_clip(scene, end, frames, right_id)?)
+        }
+        edited = true
+    }
+    if kind == "insert" && range_from == count && insert_opt is .Some(_) {
+        match insert_opt {
+            .Some(ins) => out_scenes.push(tl_clone(ins)),
+            .None => {}
+        }
+    }
+    if !edited && kind == "split" {
+        fail CompositionError.InvalidRange { from: range_from, until: range_until }
+    }
+    if !edited && kind == "volume" {
+        fail CompositionError.SceneNotFound { id: "volume" }
+    }
+    let out_film = tl_dom_set(film, "scenes", tl_make_list(out_scenes))
+    if kind == "trim" && range_from > 0 {
+        match tl_dom_get(out_film, "music") {
+            .Some(music) => {
+                let old = tl_dom_opt_u64(music, "offset") ?? 0
+                let updated = tl_dom_set_u64(music, "offset", old + range_from)
+                return tl_dom_set(out_film, "music", updated)
+            }
+            .None => {}
+        }
+    }
+    out_film
+}
+
+priv fn tl_apply_patch(
+    move film: std.json.Value,
+    patch: view std.json.Value,
+) -> std.json.Value fails { CompositionError } {
+    let before = tl_clone(film)
+    let total = tl_film_total(film)?
+    let (range_from, range_until) = tl_read_frame_range(patch, total)?
+    let patch_scenes_val = tl_dom_get_req(patch, "scenes")?
+    if !patch_scenes_val.is_array() {
+        fail CompositionError.SceneNotFound { id: "scenes" }
+    }
+    let patch_count = patch_scenes_val.len()
+    if patch_count < 1 || patch_count > 256 {
+        fail CompositionError.SceneNotFound { id: "scenes" }
+    }
+    let patch_scenes = tl_list_items(patch_scenes_val)
+    let shots = tl_timeline_of_film(before)?
+    let update_ids = Vec.new<str>()
+    let update_values = Vec.new<std.json.Value>()
+    let patched_ids = Vec.new<str>()
+    let mut_patch = patch_scenes
+    while mut_patch.len() > 0 {
+        let pscene = std.Vec.remove(mut mut_patch, 0) ?? .Null
+        if !pscene.is_object() || !tl_scene_layers_bounded(pscene) {
+            fail CompositionError.SceneNotFound { id: "scenes" }
+        }
+        let sid = tl_scene_id(pscene)?
+        if sid.is_empty() || tl_names_has(update_ids, sid) {
+            fail CompositionError.SceneNotFound { id: sid }
+        }
+        let found: Option<u64> = .None
+        let si: u64 = 0
+        while si < shots.len() {
+            if (tl_dom_opt_str(shots[si].scene, "id") ?? "") == sid {
+                found = .Some(si)
+            }
+            si += 1
+        }
+        let .Some(idx) = found else {
+            fail CompositionError.SceneNotFound { id: sid }
+        }
+        let shot = shots[idx]
+        let shot_frames = tl_scene_frames(shot.scene)?
+        let pframes = tl_scene_frames(pscene)?
+        let clip_same = tl_opt_eq(tl_dom_get(shot.scene, "clip"), tl_dom_get(pscene, "clip"))
+        if !clip_same || pframes != shot_frames {
+            fail CompositionError.InvalidRange { from: range_from, until: range_until }
+        }
+        if !(shot.from < range_until && shot.until > range_from) {
+            fail CompositionError.InvalidRange { from: range_from, until: range_until }
+        }
+        update_ids.push(sid.clone())
+        update_values.push(pscene)
+        patched_ids.push(sid.clone())
+    }
+    let original_scenes = tl_film_scenes(film)?
+    let out_scenes = Vec.new<std.json.Value>()
+    while original_scenes.len() > 0 {
+        let scene = std.Vec.remove(mut original_scenes, 0) ?? .Null
+        let sid = tl_scene_id(scene)?
+        let uidx = tl_find_name_index(update_ids, sid)
+        match uidx {
+            .Some(ui) => {
+                let updated = std.Vec.remove(mut update_values, ui) ?? .Null
+                let _ = std.Vec.try_remove(mut update_ids, ui)
+                out_scenes.push(updated)
+            }
+            .None => out_scenes.push(scene),
+        }
+    }
+    let edited = tl_dom_set(film, "scenes", tl_make_list(out_scenes))
+    tl_validate_main_dom(edited)?
+    tl_check_patch_layers(before, edited, shots, range_from, range_until, patched_ids)?
+    let changes = tl_list_items(film_changes(before, edited))
+    let ci: u64 = 0
+    while ci < changes.len() {
+        let cf = tl_dom_req_u64(changes[ci], "from")?
+        let cu = tl_dom_req_u64(changes[ci], "until")?
+        if cf < range_from || cu > range_until {
+            fail CompositionError.InvalidRange { from: cf, until: cu }
+        }
+        ci += 1
+    }
+    edited
+}
+
+priv fn tl_find_name_index(names: view Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn tl_apply_fade(
+    move scene: std.json.Value,
+    kind: str,
+    count: u64,
+    offset: Option<u64>,
+) -> std.json.Value {
+    if kind == "fadeIn" {
+        if count == 0 {
+            let out = tl_dom_remove(scene, "fadeIn")
+            return tl_dom_remove(out, "fadeInOffset")
+        }
+        let out = tl_dom_set_u64(scene, "fadeIn", count)
+        return match offset {
+            .Some(off) => {
+                if off > 0 {
+                    tl_dom_set_u64(out, "fadeInOffset", off)
+                } else {
+                    tl_dom_remove(out, "fadeInOffset")
+                }
+            }
+            .None => tl_dom_remove(out, "fadeInOffset"),
+        }
+    }
+    if count == 0 {
+        let out = tl_dom_remove(scene, "fadeOut")
+        return tl_dom_remove(out, "fadeOutOffset")
+    }
+    let out = tl_dom_set_u64(scene, "fadeOut", count)
+    match offset {
+        .Some(off) => {
+            if off > 0 {
+                tl_dom_set_u64(out, "fadeOutOffset", off)
+            } else {
+                tl_dom_remove(out, "fadeOutOffset")
+            }
+        }
+        .None => tl_dom_remove(out, "fadeOutOffset"),
+    }
+}
+
+priv fn tl_first_fade_count(cmd: view std.json.Value) -> Option<u64> fails { CompositionError } {
+    let names = ["frames", "count", "duration", "length", "amount", "fade"]
+    let i: u64 = 0
+    while i < 6 {
+        let key = names[i]
+        if tl_dom_has(cmd, key) {
+            return .Some(tl_dom_req_u64(cmd, key)?)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn tl_fade_offset(cmd: view std.json.Value, kind: str) -> Option<u64> fails { CompositionError } {
+    if tl_dom_has(cmd, "offset") {
+        return .Some(tl_dom_req_u64(cmd, "offset")?)
+    }
+    let key = if kind == "fadeIn" { "fadeInOffset" } else { "fadeOutOffset" }
+    if tl_dom_has(cmd, key) {
+        return .Some(tl_dom_req_u64(cmd, key)?)
+    }
+    Option.None
+}
+
+priv fn tl_edit_fade(
+    move film: std.json.Value,
+    cmd: view std.json.Value,
+) -> std.json.Value fails { CompositionError } {
+    let kind = tl_dom_req_str(cmd, "kind")?
+    let total = tl_film_total(film)?
+    let shots = tl_timeline_of_film(film)?
+    let scene_id_opt: Option<str> = if tl_dom_has(cmd, "sceneId") {
+        let sid = tl_dom_req_str(cmd, "sceneId")?
+        if sid.is_empty() {
+            fail CompositionError.SceneNotFound { id: "sceneId" }
+        }
+        Option.Some(sid)
+    } else {
+        Option.None
+    }
+    let has_range = tl_dom_has(cmd, "range")
+    let range_from: u64 = 0
+    let range_until: u64 = 0
+    if has_range {
+        let (fr, un) = tl_read_frame_range(cmd, total)?
+        range_from = fr
+        range_until = un
+    }
+    let explicit_count = tl_first_fade_count(cmd)?
+    let offset_opt = tl_fade_offset(cmd, kind)?
+    let target: Option<u64> = .None
+    let count: u64 = 0
+    if has_range {
+        let rlen = range_until - range_from
+        match explicit_count {
+            .Some(c) => {
+                if c != rlen {
+                    fail CompositionError.InvalidRange { from: range_from, until: range_until }
+                }
+            }
+            .None => {}
+        }
+        count = rlen
+        match scene_id_opt {
+            .Some(sid) => {
+                let found: Option<u64> = .None
+                let i: u64 = 0
+                while i < shots.len() {
+                    if (tl_dom_opt_str(shots[i].scene, "id") ?? "") == sid {
+                        found = .Some(i)
+                    }
+                    i += 1
+                }
+                let .Some(ti) = found else {
+                    fail CompositionError.SceneNotFound { id: sid }
+                }
+                let shot = shots[ti]
+                if kind == "fadeIn" {
+                    if !(range_from == shot.from && range_until <= shot.until) {
+                        fail CompositionError.InvalidRange { from: range_from, until: range_until }
+                    }
+                } else {
+                    if !(range_until == shot.until && range_from >= shot.from) {
+                        fail CompositionError.InvalidRange { from: range_from, until: range_until }
+                    }
+                }
+                target = .Some(ti)
+            }
+            .None => {
+                if kind == "fadeIn" {
+                    let i: u64 = 0
+                    while i < shots.len() {
+                        let shot = shots[i]
+                        if range_from == shot.from && range_from < shot.until &&
+                            range_until <= shot.until {
+                            target = .Some(i)
+                        }
+                        i += 1
+                    }
+                } else {
+                    let i: u64 = 0
+                    while i < shots.len() {
+                        let shot = shots[i]
+                        if range_until == shot.until && range_from >= shot.from &&
+                            range_from < shot.until {
+                            target = .Some(i)
+                        }
+                        i += 1
+                    }
+                }
+                if target is .None {
+                    fail CompositionError.InvalidRange { from: range_from, until: range_until }
+                }
+            }
+        }
+    } else {
+        let .Some(sid) = scene_id_opt else {
+            fail CompositionError.SceneNotFound { id: "sceneId" }
+        }
+        let found: Option<u64> = .None
+        let i: u64 = 0
+        while i < shots.len() {
+            if (tl_dom_opt_str(shots[i].scene, "id") ?? "") == sid {
+                found = .Some(i)
+            }
+            i += 1
+        }
+        let .Some(ti) = found else {
+            fail CompositionError.SceneNotFound { id: sid }
+        }
+        let .Some(c) = explicit_count else {
+            fail CompositionError.SceneNotFound { id: "frames" }
+        }
+        count = c
+        target = .Some(ti)
+    }
+    let .Some(ti) = target else {
+        fail CompositionError.SceneNotFound { id: "range" }
+    }
+    if has_range {
+        let count_key = if kind == "fadeIn" { "fadeIn" } else { "fadeOut" }
+        let offset_key = if kind == "fadeIn" { "fadeInOffset" } else { "fadeOutOffset" }
+        let old_count = tl_dom_opt_u64(shots[ti].scene, count_key) ?? 0
+        let old_offset = tl_dom_opt_u64(shots[ti].scene, offset_key) ?? 0
+        let raw_old = if old_count > old_offset { old_count - old_offset } else { 0 }
+        let scene_frames = tl_scene_frames(shots[ti].scene)?
+        let old_footprint = if raw_old < scene_frames { raw_old } else { scene_frames }
+        if old_footprint > count {
+            fail CompositionError.InvalidRange { from: range_from, until: range_until }
+        }
+    }
+    if count > 0 {
+        match offset_opt {
+            .Some(off) => {
+                if off >= count {
+                    fail CompositionError.InvalidRange { from: off, until: count }
+                }
+            }
+            .None => {}
+        }
+    }
+    let final_offset: Option<u64> = offset_opt
+    let scenes = tl_film_scenes(film)?
+    let out_scenes = Vec.new<std.json.Value>()
+    let i: u64 = 0
+    while i < scenes.len() {
+        let scene = scenes[i].clone()
+        if i == ti {
+            out_scenes.push(tl_apply_fade(scene, kind, count, final_offset))
+        } else {
+            out_scenes.push(scene)
+        }
+        i += 1
+    }
+    tl_dom_set(film, "scenes", tl_make_list(out_scenes))
+}
+
+priv fn tl_edit_command(
+    move film: std.json.Value,
+    cmd: view std.json.Value,
+) -> std.json.Value fails { CompositionError } {
+    let kind = tl_dom_req_str(cmd, "kind")?
+    if kind == "split" || kind == "insert" || kind == "delete" || kind == "trim" ||
+        kind == "speed" || kind == "replace" || kind == "volume" {
+        return tl_splice(film, cmd)?
+    }
+    if kind == "move" || kind == "resize" || kind == "text" || kind == "removeLayer" ||
+        kind == "caption" {
+        return tl_edit_layers(film, cmd)?
+    }
+    if kind == "fadeIn" || kind == "fadeOut" {
+        return tl_edit_fade(film, cmd)?
+    }
+    fail CompositionError.SceneNotFound { id: kind }
+}
+
+pub fn edit_film(
+    film: std.json.Value,
+    request: std.json.Value,
+) -> std.json.Value fails { CompositionError } {
+    if !film.is_object() || !request.is_object() {
+        fail CompositionError.SceneNotFound { id: "request" }
+    }
+    tl_validate_main_dom(film)?
+    let cmd_present = match tl_dom_get(request, "command") {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
+    let patch_present = match tl_dom_get(request, "patch") {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
+    if cmd_present && patch_present {
+        fail CompositionError.SceneNotFound { id: "command" }
+    }
+    if !cmd_present && !patch_present {
+        fail CompositionError.SceneNotFound { id: "request" }
+    }
+    let edited = if cmd_present {
+        let cmd = match tl_dom_get(request, "command") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        let film_owned = tl_clone(film)
+        tl_edit_command(film_owned, cmd)?
+    } else {
+        let patch = match tl_dom_get(request, "patch") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        tl_apply_patch(tl_clone(film), patch)?
+    }
+    let raw = edited.encode()
+    let comp = decode_composition(raw)?
+    film_normalized(comp)?
+}

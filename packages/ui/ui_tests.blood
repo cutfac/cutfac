@@ -1,309 +1,496 @@
 namespace cutfac.ui
 
-test "build_initial_state loads planning, composition, history, formats, learned, and brief from MemFs" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let _ = cutfac.core.init_workspace("/studio", "Demo Studio", "claude")?
-        let ws = cutfac.core.open_workspace("/studio")?
-        let (id1, _) = cutfac.core.create_item(ws, "Launch Teaser", "reel", "3-second hook", "First cut")?
-        let _ = cutfac.core.add_feedback(ws, id1, "Make caption larger", "clip.mp4", 0.0, 2.0, 2)?
-        let (_, _) = cutfac.core.create_item(ws, "Behind the Scenes", "short", "Quick intro", "Second cut")?
-        let _ = cutfac.core.update_brief(ws, "# Studio Brief\nShip sharp 9x16 demos.")?
+priv fn shell_test_workspace() -> (cutfac.core.Workspace, str, str, str) needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/shell-demo", "Shell Demo", "claude")?
+    let ws = cutfac.core.open_workspace("/shell-demo")?
+    let (archived_id, _) = cutfac.core.create_item(ws, "Archived Teaser", "reel", "old hook", "")?
+    let _ = cutfac.core.update_item(ws, archived_id, .None, .Some("archived"), .None, .None)?
+    let (active_id, _) = cutfac.core.create_item(ws, "Launch Teaser", "reel", "3-second hook", "first")?
+    ws.write_text("items/$active_id/intro.mp4", "synthetic-media-a")?
+    ws.write_text("items/$active_id/alt.mp4", "synthetic-media-b")?
+    let (second_id, _) = cutfac.core.create_item(ws, "Second Reel", "short", "second hook", "second")?
+    ws.write_text("items/$second_id/second.mp4", "synthetic-media-c")?
+    let _ = cutfac.core.update_brief(ws, "# Shell Brief\nShip sharp cuts.")?
+    ws.mkdir("formats/reel-9x16")?
+    ws.write_text("formats/reel-9x16/format.yaml", "title: \"9x16 Reel\"\ndescription: \"Vertical demo\"\n")?
+    (ws, archived_id, active_id, second_id)
+}
 
-        let plan = cutfac.core.PlanningDoc {
-            rev: 2
-            cuts: [
-                cutfac.core.StoryCut { id: "scene-1", seconds: 2.0, line: "Real planning hook", visual: "Opening shot" },
-                cutfac.core.StoryCut { id: "scene-2", seconds: 3.0, line: "Show the finished reel", visual: "Demo card" },
-            ]
+priv fn shell_index_of(s: StudioState, id: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        if s.items[i].id == id {
+            return i
         }
-        let _ = cutfac.core.save_planning(ws, id1, plan)?
+        i += 1u64
+    }
+    s.items.len()
+}
 
-        let comp = cutfac.core.Composition {
-            fps: 30
-            width: 1080
-            height: 1920
-            scenes: [
-                cutfac.core.Scene {
-                    id: "scene-1"
-                    frames: 45
-                    source: "intro.mp4"
-                    captions: [
-                        cutfac.core.CaptionLayer { id: "cap-1", text: "Real planning hook" },
-                    ]
-                },
-            ]
+test "build_initial_state loads real workspace, prefers active playable item and defaults" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, archived_id, active_id, _second_id) = shell_test_workspace()?
+            let s = build_initial_state(ws)
+
+            assert s.workspace_name == "Shell Demo"
+            assert s.workspace_root == "/shell-demo"
+            assert s.items.len() == 3u64
+            assert s.items[s.selected_index].id == active_id
+            assert s.selected_id() != archived_id
+            assert s.items[s.selected_index].status != "archived"
+            assert s.selected_doc.is_some()
+            let .Some(doc) = s.selected_doc.clone() else { assert false }
+            assert doc.title == "Launch Teaser"
+            assert doc.hook == "3-second hook"
+            assert s.active_tab == .Board
+            assert s.ko == false
+            assert s.brief.contains("Ship sharp cuts.")
+            assert s.formats.len() == 1u64
+            assert s.formats[0].id == "reel-9x16"
+            assert s.selected_history.versions.is_empty()
+            assert s.selected_composition.is_none()
+            assert s.media_files.len() == 2u64
+            assert s.media == s.media_files[0]
+            assert s.playhead == 0.0
+            assert s.duration == 0.0
+            assert !s.playing
+            assert s.range_start == -1.0 && s.range_end == -1.0
+            assert s.r#region.is_none()
+            assert s.media_serial >= 1u64
+            assert s.seek_serial >= 1u64
+            assert !s.chat.active
+            assert s.board.loaded
+            assert s.status_banner.contains("Loaded")
         }
-        let _ = cutfac.core.save_composition(ws, id1, comp, .None)?
-
-        let _ = cutfac.core.record_media_snapshot(ws, id1, "clip.mp4", "Initial cut", "")?
-        let _ = cutfac.core.record_media_snapshot(ws, id1, "clip.mp4", "Tighter captions", "fb-1")?
-
-        ws.mkdir("formats/reel-9x16")?
-        ws.write_text("formats/reel-9x16/format.yaml", "title: \"9x16 Reel\"\ndescription: \"Fast vertical product demo\"\n")?
-        let _ = cutfac.core.create_learned(ws, cutfac.core.CreateLearnedInput {
-            id: "hook-pacing"
-            kind: "reference"
-            title: "Hook Pacing Study"
-            source_url: "https://example.com/hook"
-        })?
-
-        let state = build_initial_state(ws)
-        assert state.workspace_name == "Demo Studio"
-        assert state.workspace_root == "/studio"
-        assert state.items.len() == 2
-        assert state.selected_index == 0
-        assert state.selected_doc.is_some()
-        assert state.active_tab == .Board
-        assert state.cuts.len() == 2
-        assert state.cuts[0].id == "scene-1"
-        assert state.cuts[0].line == "Real planning hook"
-        assert state.selected_composition.is_some()
-        let .Some(loaded_comp) = state.selected_composition.clone() else { assert false }
-        assert loaded_comp.scenes.len() == 1
-        assert state.selected_history.versions.len() == 2
-        assert state.selected_history.cursor == 2
-        assert state.formats.len() == 1
-        assert state.formats[0].title == "9x16 Reel"
-        assert state.learned.len() == 1
-        assert state.learned[0].title == "Hook Pacing Study"
-        assert state.brief.contains("Ship sharp 9x16 demos.")
-        assert state.open_feedback_count() == 1
-
-        // Item 2 has no planning.json, so selecting it falls back to starter cuts.
-        update_state(mut state, .SelectItem(1))
-        assert state.cuts.len() == 3
-        assert state.selected_composition.is_none()
-        assert state.selected_history.versions.is_empty()
     }
 }
 
-test "update_state handles all 6 tabs, adopt preview, feedback approve/restore, add scene, and undo/redo" {
-    let doc0 = cutfac.core.ItemDoc {
-        title: "Launch Teaser"
-        status: "drafting"
-        hook: "3-second hook"
-        feedback: [
-            cutfac.core.Feedback { id: "fb-1", at: "1", body: "Tighten intro", status: "open" },
-            cutfac.core.Feedback { id: "fb-2", at: "2", body: "Boost contrast", status: "open" },
-        ]
+test "shell selection opens Editor from Board, keeps viewed modes, and routes chat draft to disk" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _archived_id, active_id, second_id) = shell_test_workspace()?
+            let s = build_initial_state(ws)
+            let active_idx = s.selected_index
+            let other_idx = shell_index_of(s, second_id)
+            assert active_idx != other_idx
+            assert s.active_tab == .Board
+
+            // Chat draft routing reaches the real workspace draft file without invoking an agent.
+            update_studio(ws, mut s, .Chat(.Draft("keep draft from shell")))
+            assert s.chat.draft == "keep draft from shell"
+            let saved = cutfac.core.load_chat_draft(ws, active_id)?
+            assert saved == "keep draft from shell"
+            assert !s.chat.active
+
+            // Selecting an item from Board opens the playable Editor instead of only changing the banner.
+            update_studio(ws, mut s, .SelectItem(active_idx))
+            assert s.active_tab == .Editor
+            assert s.selected_id() == active_id
+            assert s.selected_doc.is_some()
+            assert !s.media.is_empty()
+            assert s.media_files.len() == 2u64
+            let banner = s.status_banner.clone()
+            assert banner.contains("Launch Teaser")
+
+            // Invalid indices are ignored rather than corrupting selection or tab.
+            update_studio(ws, mut s, .SelectItem(99u64))
+            assert s.selected_id() == active_id
+            assert s.active_tab == .Editor
+            assert s.status_banner == banner
+
+            // Timeline, Editor and Storyboard modes are intentionally kept while switching items.
+            update_studio(ws, mut s, .SetTab(3u8))
+            assert s.active_tab == .Timeline
+            update_studio(ws, mut s, .SelectItem(other_idx))
+            assert s.selected_id() == second_id
+            assert s.active_tab == .Timeline
+            assert !s.media.is_empty()
+            update_studio(ws, mut s, .SetTab(2u8))
+            update_studio(ws, mut s, .SelectItem(active_idx))
+            assert s.selected_id() == active_id
+            assert s.active_tab == .Storyboard
+            update_studio(ws, mut s, .SetTab(1u8))
+            update_studio(ws, mut s, .SelectItem(other_idx))
+            assert s.selected_id() == second_id
+            assert s.active_tab == .Editor
+
+            // Returning to Board and selecting again opens Editor.
+            update_studio(ws, mut s, .SetTab(0u8))
+            assert s.active_tab == .Board
+            update_studio(ws, mut s, .SelectItem(active_idx))
+            assert s.active_tab == .Editor
+            assert s.selected_id() == active_id
+
+            update_studio(ws, mut s, .Menu("back"))
+            assert s.active_tab == .Board
+            update_studio(ws, mut s, .Menu("forward"))
+            assert s.active_tab == .Editor && s.selected_id() == active_id
+            update_studio(ws, mut s, .NewPrompt("봄 신제품"))
+            assert s.active_tab == .Board && s.board.show_create
+            update_studio(ws, mut s, .NewPrompt("Do not overwrite"))
+            assert s.board.hook == "봄 신제품"
+            assert cutfac.core.list_items(ws)?.len() == 3
+        }
     }
-    let doc1 = cutfac.core.ItemDoc {
-        title: "Product Walkthrough"
-        status: "review"
-        hook: "Show the board first"
-    }
-    let comp0 = cutfac.core.Composition {
-        fps: 30
-        width: 1080
-        height: 1920
-        scenes: [
-            cutfac.core.Scene {
-                id: "cut-1"
-                frames: 45
-                source: "intro.mp4"
-                captions: [cutfac.core.CaptionLayer { id: "c1", text: "Intro" }]
-            },
-        ]
-    }
-    let hist0 = cutfac.core.HistoryDoc {
-        cursor: 2
-        versions: [
-            cutfac.core.HistoryVersion { id: "v1", at: "1", label: "First pass", media: "clip.mp4", snapshot_path: "v1-clip.mp4" },
-            cutfac.core.HistoryVersion { id: "v2", at: "2", label: "Caption fix", media: "clip.mp4", snapshot_path: "v2-clip.mp4" },
-        ]
-    }
-    let s = StudioState {
-        workspace_name: "Demo Studio"
-        workspace_root: "/studio"
-        items: [
-            cutfac.core.ItemSummary {
-                id: "launch-teaser"
-                title: "Launch Teaser"
-                status: "drafting"
-                format: "reel"
-                media_count: 1
-                open_feedback: 2
-                awaiting_decision: 0
-            },
-            cutfac.core.ItemSummary {
-                id: "product-walkthrough"
-                title: "Product Walkthrough"
-                status: "review"
-                format: "short"
-                media_count: 0
-                open_feedback: 0
-                awaiting_decision: 0
-            },
-        ]
-        item_docs: [doc0.clone(), doc1]
-        selected_index: 0
-        selected_doc: .Some(doc0)
-        selected_composition: .Some(comp0)
-        selected_history: hist0
-        formats: [cutfac.core.FormatSummary { id: "reel", title: "9x16 Reel", description: "Vertical clip" }]
-        learned: [cutfac.core.LearnedSummary { id: "ref-1", kind: "reference", title: "Pacing Notes", abs_dir: "/studio/learned/ref-1", unread: true }]
-        active_tab: .Board
-        cuts: [
-            cutfac.core.StoryCut { id: "cut-1", seconds: 2.0, line: "Intro line" },
-            cutfac.core.StoryCut { id: "cut-2", seconds: 1.5, line: "Second beat" },
-        ]
-        brief: "# Brief"
-        status_banner: "Ready"
-    }
-
-    // Switch through all 6 tabs
-    update_state(mut s, .SetTab(0))
-    assert s.active_tab == .Board
-    update_state(mut s, .SetTab(1))
-    assert s.active_tab == .Editor
-    update_state(mut s, .SetTab(2))
-    assert s.active_tab == .Storyboard
-    update_state(mut s, .SetTab(3))
-    assert s.active_tab == .Timeline
-    update_state(mut s, .SetTab(4))
-    assert s.active_tab == .Formats
-    update_state(mut s, .SetTab(5))
-    assert s.active_tab == .Brief
-
-    // Status cycle
-    update_state(mut s, .CycleStatus)
-    assert s.items[0].status == "review"
-    let .Some(d_after_cycle) = s.selected_doc.clone() else { assert false }
-    assert d_after_cycle.status == "review"
-
-    // Resolve, Approve, Restore feedback
-    update_state(mut s, .ResolveFirstFeedback)
-    assert s.items[0].open_feedback == 1
-    let .Some(d_after_fb) = s.selected_doc.clone() else { assert false }
-    assert !d_after_fb.feedback[0].is_open()
-    assert d_after_fb.feedback[1].is_open()
-
-    update_state(mut s, .ApproveFirstFeedback)
-    let .Some(d_after_app) = s.selected_doc.clone() else { assert false }
-    assert d_after_app.feedback[0].decision == "approved"
-
-    update_state(mut s, .RestoreFirstFeedback)
-    let .Some(d_after_res) = s.selected_doc.clone() else { assert false }
-    assert d_after_res.feedback[0].decision == "restored"
-
-    // PreviewAdopt
-    update_state(mut s, .PreviewAdopt)
-    let .Some(preview) = s.adopt_preview.clone() else { assert false }
-    assert preview.replaceable_scenes.len() == 1
-    assert preview.replaceable_scenes[0] == "cut-1"
-    assert preview.missing_cuts.len() == 1
-    assert preview.missing_cuts[0] == "cut-2"
-    assert preview.total_frames_before == 45
-    assert preview.total_frames_after == 105
-
-    // AddSampleScene
-    update_state(mut s, .AddSampleScene)
-    let .Some(comp_after) = s.selected_composition.clone() else { assert false }
-    assert comp_after.scenes.len() == 2
-    assert comp_after.scenes[1].id == "scene-2"
-    assert s.adopt_preview.is_none()
-
-    // StepUndo and StepRedo
-    assert s.can_undo()
-    assert !s.can_redo()
-    update_state(mut s, .StepUndo)
-    assert s.selected_history.cursor == 1
-    assert !s.can_undo()
-    assert s.can_redo()
-    update_state(mut s, .StepRedo)
-    assert s.selected_history.cursor == 2
-    assert s.can_undo()
-    assert !s.can_redo()
-
-    // Quick cut & item selection & quit
-    update_state(mut s, .AddQuickCut)
-    assert s.cuts.len() == 3
-    assert s.cuts[2].id == "cut-3"
-
-    update_state(mut s, .SelectItem(1))
-    assert s.selected_index == 1
-    let .Some(d_sel) = s.selected_doc.clone() else { assert false }
-    assert d_sel.title == "Product Walkthrough"
-
-    update_state(mut s, .Quit)
-    assert s.status_banner == "Closing Cutfac Studio"
 }
 
-test "draw_studio renders all six tabs in headless dark window" {
-    let doc = cutfac.core.ItemDoc {
-        title: "Launch Teaser"
-        status: "drafting"
-        hook: "3-second hook"
-        feedback: [
-            cutfac.core.Feedback { id: "fb-1", at: "1", body: "Tighten intro", status: "open" },
-        ]
-    }
-    let comp = cutfac.core.Composition {
-        fps: 30
-        width: 1080
-        height: 1920
-        scenes: [
-            cutfac.core.Scene {
-                id: "cut-1"
-                frames: 75
-                source: "intro.mp4"
-                captions: [cutfac.core.CaptionLayer { id: "cap-1", text: "Short hook" }]
-            },
-        ]
-    }
-    let hist = cutfac.core.HistoryDoc {
-        cursor: 2
-        versions: [
-            cutfac.core.HistoryVersion { id: "v1", at: "1", label: "Draft 1", media: "clip.mp4", snapshot_path: "v1.mp4" },
-            cutfac.core.HistoryVersion { id: "v2", at: "2", label: "Draft 2", media: "clip.mp4", snapshot_path: "v2.mp4" },
-        ]
-    }
-    let s = StudioState {
-        workspace_name: "Demo Studio"
-        workspace_root: "/studio"
-        items: [
-            cutfac.core.ItemSummary {
-                id: "launch-teaser"
-                title: "Launch Teaser"
-                status: "drafting"
-                format: "reel"
-                media_count: 1
-                open_feedback: 1
-                awaiting_decision: 0
-            },
-        ]
-        item_docs: [doc.clone()]
-        selected_index: 0
-        selected_doc: .Some(doc)
-        selected_composition: .Some(comp)
-        selected_history: hist
-        formats: [
-            cutfac.core.FormatSummary { id: "reel", title: "9x16 Reel", description: "Vertical demo" },
-        ]
-        learned: [
-            cutfac.core.LearnedSummary { id: "hook-study", kind: "reference", title: "Hook Study", abs_dir: "/studio/learned/hook-study", unread: true },
-        ]
-        active_tab: .Board
-        cuts: [
-            cutfac.core.StoryCut { id: "cut-1", seconds: 2.5, line: "Short hook" },
-            cutfac.core.StoryCut { id: "cut-2", seconds: 1.0, line: "This subtitle line is far too long to read cleanly inside one second" },
-        ]
-        brief: "# Workspace Brief"
-        status_banner: "Ready"
-    }
+test "refresh keeps same-item drafts and media, restores resume, and retains last good docs when workspace vanishes" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _archived_id, active_id, second_id) = shell_test_workspace()?
+            let s = build_initial_state(ws)
+            let active_idx = s.selected_index
+            let other_idx = shell_index_of(s, second_id)
+            assert s.selected_id() == active_id
 
-    update_state(mut s, .PreviewAdopt)
+            // Choose a valid non-default media when available.
+            let alt = "intro.mp4"
+            update_studio(ws, mut s, .Edit(.SelectMedia(alt.clone())))
+            assert s.media == alt
+            s.playhead = 2.5
+            s.range_start = 0.5
+            s.range_end = 1.5
+            s.r#region = .Some(cutfac.core.Region { x: 0.1, y: 0.2, w: 0.3, h: 0.4, at: 2.0 })
+            s.chat.draft = "unsent shell draft"
+            s.board.title = "Draft title"
+            let seek_before = s.seek_serial
+            let media_serial_before = s.media_serial
 
-    let w = ui.Scene.open<StudioMsg>(256, 1200.0, 780.0)
-    let sh = ui.Window.headless(.Dark)
+            let _ = cutfac.core.update_item(
+                ws,
+                active_id,
+                .Some("Launch Teaser v2"),
+                .Some("review"),
+                .None,
+                .None,
+            )?
+            let _ = cutfac.core.update_brief(ws, "# Shell Brief\nUpdated externally.")?
 
-    let tab_ix: u8 = 0
-    while tab_ix < 6 {
-        update_state(mut s, .SetTab(tab_ix))
-        w.invalidate()
-        let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
-        assert !(kind is .Idle)
-        tab_ix += 1
+            refresh_studio(ws, mut s, active_id)
+            assert s.selected_id() == active_id
+            let .Some(doc) = s.selected_doc.clone() else { assert false }
+            assert doc.title == "Launch Teaser v2"
+            assert doc.status == "review"
+            assert s.brief.contains("Updated externally.")
+            assert s.media == alt
+            assert s.playhead == 2.5
+            assert s.range_start == 0.5 && s.range_end == 1.5
+            assert s.r#region.is_some()
+            assert s.chat.draft == "unsent shell draft"
+            assert s.board.title == "Draft title"
+            assert s.seek_serial == seek_before
+            assert s.media_serial == media_serial_before
+            assert s.items[s.selected_index].status == "review"
+            assert s.items[s.selected_index].revision == cutfac.core.text_revision(cutfac.core.read_item_raw(ws, active_id)?)
+
+            // Switching away remembers the editor selection, switching back restores it paused.
+            update_studio(ws, mut s, .SetTab(1u8))
+            update_studio(ws, mut s, .SelectItem(other_idx))
+            assert s.selected_id() != active_id
+            assert s.playhead == 0.0
+            assert !s.playing
+            update_studio(ws, mut s, .SelectItem(active_idx))
+            assert s.selected_id() == active_id
+            assert s.playhead == 2.5
+            assert s.media == alt
+            assert s.range_start == 0.5 && s.range_end == 1.5
+            assert s.r#region.is_some()
+            assert !s.playing
+
+            // A missing workspace root surfaces an error and keeps the last good item view.
+            let broken = cutfac.core.Workspace {
+                root: "/gone-shell-workspace"
+                config: cutfac.core.WorkspaceConfig { name: "Shell Demo" }
+            }
+            refresh_studio(broken, mut s, active_id)
+            assert s.status_banner.contains("Refresh failed")
+            let .Some(doc2) = s.selected_doc.clone() else { assert false }
+            assert doc2.title == "Launch Teaser v2"
+            assert s.selected_id() == active_id
+            assert s.media == alt
+            assert s.brief.contains("Updated externally.")
+            assert s.playhead == 2.5
+            assert s.r#region.is_some()
+        }
     }
-    w.close()
+}
+
+// A non-editing activation or pointer event only. Field editing must use the
+// real runner below, which updates the controlled value before redrawing it.
+priv fn dispatch_studio_input(
+    ws: cutfac.core.Workspace,
+    mut scene: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    event: ui.Input,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    let sent: Option<StudioMsg> = .None
+    scene.input_with(mut sent, event, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+        out = .Some(move msg)
+        move cmds
+    })
+    if move sent is .Some(msg) { update_studio(ws, mut s, move msg) }
+}
+
+test "draw_studio renders every tab responsively and activating an item tab opens Editor" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _archived_id, active_id, second_id) = shell_test_workspace()?
+            let s = build_initial_state(ws)
+            let active_idx = s.selected_index
+
+            let widths = [1200.0f32, 900.0f32, 760.0f32, 480.0f32]
+            let heights = [780.0f32, 600.0f32, 520.0f32, 800.0f32]
+            let si: u64 = 0u64
+            while si < widths.len() {
+                let ww = widths[si]
+                let hh = heights[si]
+                let w = ui.Scene.open<StudioMsg>(2048u64, ww, hh)
+                let sh = ui.Window.headless(.Dark)
+                let tab: u8 = 0u8
+                while tab < 8u8 {
+                    update_studio(ws, mut s, .SetTab(tab))
+                    w.invalidate()
+                    let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+                    assert !(kind is .Idle)
+                    let root = ui.key("root")
+                    let brand = w.rect_of(root.child("header").child("brand")) ?? ui.Rect.zero()
+                    assert brand.w > 0.0 && brand.x >= 90.0
+                    let stage = root.child("body").child("stage")
+                    let pane = w.rect_of(stage) ?? ui.Rect.zero()
+                    assert pane.w > 0.0 && pane.h > 0.0 && pane.y >= 35.0 && pane.right() <= ww && pane.bottom() <= hh
+                    if tab == 1 && ww >= 760.0 {
+                        let panes = stage.child("video-workspace")
+                        let edit = w.rect_of(panes.child("edit-pane")) ?? ui.Rect.zero()
+                        let chat = w.rect_of(panes.child("chat-pane")) ?? ui.Rect.zero()
+                        assert edit.w >= 360.0 && edit.h >= 320.0 && edit.right() <= chat.x
+                        assert chat.w >= 260.0 && chat.right() <= ww
+                    }
+                    tab += 1u8
+                }
+                w.close()
+                si += 1u64
+            }
+
+            // Real input routing: click the Editor nav tab, then click an open item tab from Board.
+            let w = ui.Scene.open<StudioMsg>(2048u64, 1200.0, 780.0)
+            let sh = ui.Window.headless(.Dark)
+            update_studio(ws, mut s, .SetTab(0u8))
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+            let editor_tab = ui.key("root").child("nav").child("nav-tab-1")
+            dispatch_studio_input(ws, mut w, mut s, .Activate { id: editor_tab })
+            assert s.active_tab == .Editor
+
+            update_studio(ws, mut s, .SetTab(0u8))
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+            let item_tab = ui.key("root").child("open-tabs").child("item-tab-$active_idx")
+            dispatch_studio_input(ws, mut w, mut s, .Activate { id: item_tab })
+            assert s.active_tab == .Editor
+            assert s.selected_id() == active_id
+            assert s.selected_doc.is_some()
+            assert !s.media.is_empty()
+            w.invalidate()
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+            assert !(kind is .Idle)
+            w.close()
+
+            // A physical click must reach a different, visible poster at the minimum
+            // window size, not just find an offscreen accessibility activation.
+            let wg = ui.Scene.open<StudioMsg>(2048u64, 760.0, 520.0)
+            let shg = ui.Window.headless(.Dark)
+            update_studio(ws, mut s, .SetTab(0u8))
+            wg.invalidate()
+            let _ = wg.step_with(s, mut shg, ui.OutlineText {}, draw_studio)
+            let card_id = ui.key("root").child("body").child("stage").child("board-root")
+                .child("gallery-scroll").child("grow-0").child("gcell-1").child("card-$second_id")
+            let rect = wg.rect_of(card_id.child("cover")) ?? ui.Rect.zero()
+            assert rect.w > 40.0 && rect.h > 40.0
+            assert rect.x >= 0.0 && rect.right() <= 760.0 && rect.y > 35.0 && rect.bottom() <= 520.0
+            let x = rect.x + rect.w * 0.5
+            let y = rect.y + rect.h * 0.5
+            dispatch_studio_input(ws, mut wg, mut s, .Move { x, y })
+            dispatch_studio_input(ws, mut wg, mut s, .Down { x, y })
+            dispatch_studio_input(ws, mut wg, mut s, .Up { x, y })
+            assert s.active_tab == .Editor
+            assert s.selected_id() == second_id && s.media == "second.mp4"
+            wg.invalidate()
+            let kind_g = wg.step_with(s, mut shg, ui.OutlineText {}, draw_studio)
+            assert !(kind_g is .Idle)
+            wg.close()
+        }
+    }
+}
+
+test "native menu undo and redo edit the focused chat draft, not the video" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _, id, _) = shell_test_workspace()?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .SelectItem(s.selected_index))
+            let r = ui.app.Runner.open_headless<ui.app.Main, StudioMsg>(.Scale1x)
+            defer r.close()
+            let profile = cutfac.desktop.Profile {}
+            let tick = StudioTicks {}
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert !studio_field_history(mut r, mut s, false)
+            let .Some(ix) = r.find_slot(ui.app.MAIN) else { assert false; return }
+            let leased = r.take_slot(ix)
+            if move leased is .Some(slot) {
+                defer r.restore_slot(ix, move slot)
+                let composer = ui.key("root").child("body").child("stage").child("video-workspace")
+                    .child("chat-pane").child("chat-root").child("chat-composer").child("chat-input")
+                let field = composer.child("chat-draft-$id-${s.chat.target_created}")
+                dispatch_studio_input(ws, mut slot.session.scene, mut s, .Focus { id: field })
+                assert slot.sh.post_event(ui.engine.EV_KEY, 0, '봄', 0)
+            }
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert cutfac.core.load_chat_draft(ws, id)? == "봄"
+            assert studio_field_history(mut r, mut s, false)
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert s.chat.draft.is_empty() && cutfac.core.load_chat_draft(ws, id)?.is_empty()
+            assert studio_field_history(mut r, mut s, true)
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert s.chat.draft == "봄" && cutfac.core.load_chat_draft(ws, id)? == "봄"
+            assert !s.chat.active && !ws.exists("items/$id/composition.json")?
+            update_studio(ws, mut s, .Menu("feedback"))
+            assert s.platform.open && s.platform.section == .Feedback
+            assert !s.platform.feedback.logs && s.platform.queued.is_empty()
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            let panel = r.take_slot(ix)
+            if move panel is .Some(slot) {
+                defer r.restore_slot(ix, move slot)
+                dispatch_studio_input(ws, mut slot.session.scene, mut s, .Key { key: .Escape })
+            }
+            assert !s.platform.open && s.chat.draft == "봄"
+        }
+    }
+}
+
+test "desktop workspace routing keeps trust tied to an isolated profile and the reviewed bytes" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _, _, other) = shell_test_workspace()?
+            std.sys.Fs.make_dir_all("/shell-profile")?
+            let profile = cutfac.desktop.Profile { dir: "/shell-profile", workspace: ws.root.clone() }
+            let s = build_initial_state(ws)
+            s.platform.profile = profile.clone()
+            restore_studio_page(ws, mut s, "#/item/${cutfac.core.encode_uri_component(other)}")
+            assert s.selected_id() == other && s.active_tab == .Editor && !s.playing
+            ws.mkdir(".claude")?
+            ws.write_text(".claude/settings.json", "{\"hooks\":{\"PreToolUse\":[]}}")?
+            update_studio(ws, mut s, .ReviewTrust)
+            let .Some(shown) = s.trust.clone() else { assert false }
+            assert shown.needed
+            ws.write_text(".claude/settings.json", "{\"hooks\":{\"PostToolUse\":[]}}")?
+            update_studio(ws, mut s, .TrustSettings(shown.fingerprint.clone()))
+            let settings = cutfac.core.Workspace { root: "/shell-profile/settings", config: ws.config.clone() }
+            let latest = cutfac.core.trust_status(ws, settings)?
+            assert latest.needed && !s.status_banner.is_empty()
+            update_studio(ws, mut s, .ReviewTrust)
+            update_studio(ws, mut s, .TrustSettings(latest.fingerprint.clone()))
+            assert !cutfac.core.trust_status(ws, settings)?.needed
+            assert !ws.exists("settings/workspaces.json")?
+            let bad = cutfac.desktop.Profile { workspace: "${ws.root}/items", ..profile.clone() }
+            let blocked = try {
+                let _ = studio_switch_workspace(bad, bad.workspace, profile.dir)?
+                false
+            } catch {
+                cutfac.core.WorkspaceError.InvalidConfig { .. } => true
+                other_error => fail other_error
+            }
+            assert blocked
+            let _ = cutfac.core.init_workspace("/shell-second", "Second", "queue")?
+            let next = cutfac.desktop.Profile { workspace: "/shell-second", ..profile.clone() }
+            assert studio_switch_workspace(next, next.workspace, profile.dir)?.root == "/shell-second"
+        }
+    }
+}
+
+test "malformed composition keeps last good on same item, same-name media replacement bumps serial, and recreated item drops stale state" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _archived_id, active_id, _second_id) = shell_test_workspace()?
+            let comp = cutfac.core.Composition {
+                fps: 24u64
+                width: 360u64
+                height: 640u64
+                scenes: [
+                    cutfac.core.Scene {
+                        id: "a"
+                        frames: 24u64
+                        source: "alt.mp4"
+                        captions: [cutfac.core.CaptionLayer { id: "cap", text: "첫 장면" }]
+                    },
+                ]
+            }
+            let _ = cutfac.core.save_composition(ws, active_id, comp, .None)?
+            let comp_raw = ws.read_text("items/$active_id/composition.json")?
+            let s = build_initial_state(ws)
+            assert s.selected_id() == active_id
+            assert s.selected_composition.is_some()
+            let .Some(first_comp) = s.selected_composition.clone() else { assert false }
+            assert first_comp.scenes.len() == 1u64
+            assert first_comp.scenes[0].id == "a"
+
+            // Malformed external composition save: keep the last good composition and show an error.
+            ws.write_text("items/$active_id/composition.json", "{ not valid json")?
+            refresh_studio(ws, mut s, active_id)
+            assert s.selected_id() == active_id
+            assert s.selected_composition.is_some()
+            let .Some(kept) = s.selected_composition.clone() else { assert false }
+            assert kept.scenes.len() == 1u64 && kept.scenes[0].id == "a"
+            assert s.status_banner.contains("composition.json")
+
+            // Restoring the captured valid bytes clears the warning.
+            ws.write_text("items/$active_id/composition.json", comp_raw)?
+            refresh_studio(ws, mut s, active_id)
+            assert s.selected_composition.is_some()
+            assert !s.status_banner.contains("composition.json")
+
+            // Same-name media replacement is detected by checked-path size/mtime signature.
+            let alt = "alt.mp4"
+            s.media = alt.clone()
+            refresh_media_signature(ws, mut s)
+            s.playhead = 1.25
+            let serial0 = s.media_serial
+            let seek0 = s.seek_serial
+            ws.write_text("items/$active_id/$alt", "same-name-replacement-different-size")?
+            refresh_studio(ws, mut s, active_id)
+            assert s.media == alt
+            assert s.media_serial == serial0 + 1u64
+            assert s.seek_serial == seek0 + 1u64
+            assert s.playhead == 0.0
+
+            // Recreated item with the same id but a new created stamp counts as an item change.
+            s.chat.draft = "stale draft for old item"
+            s.playhead = 3.0
+            let alt_serial = s.media_serial
+            ws.write_text(
+                "items/$active_id/item.yaml",
+                "title: \"Launch Teaser Reborn\"\nstatus: drafting\nformat: reel\ncreated: \"recreated-999\"\n",
+            )?
+            refresh_studio(ws, mut s, active_id)
+            let .Some(new_doc) = s.selected_doc.clone() else { assert false }
+            assert new_doc.title == "Launch Teaser Reborn"
+            assert new_doc.created == "recreated-999"
+            assert s.chat.draft.is_empty()
+            assert s.media_serial > alt_serial
+            assert s.playhead == 0.0
+
+            let sig0 = workspace_quick_signature(ws, s)
+            let _ = cutfac.core.update_brief(ws, "changed brief for signature\n")?
+            let sig1 = workspace_quick_signature(ws, s)
+            assert sig0 != sig1
+        }
+    }
 }

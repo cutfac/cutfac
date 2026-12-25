@@ -1,0 +1,1488 @@
+namespace cutfac.core
+
+// Internal format document model, validation, and canonical YAML emission.
+// All helpers are package-private and prefixed `fl_` to stay clear of other core files.
+
+priv struct FlChoice {
+    id: str = ""
+    has_id: bool = false
+    title: str = ""
+    has_title: bool = false
+    summary: str = ""
+    preview: str = ""
+    has_preview: bool = false
+    files: Vec<str> = []
+}
+
+priv struct FlInput {
+    id: str = ""
+    has_id: bool = false
+    title: str = ""
+    has_title: bool = false
+    description: str = ""
+    has_default: bool = false
+    default: str = ""
+    required: bool = false
+    choices: Vec<FlChoice> = []
+}
+
+priv struct FlSkill {
+    name: str = ""
+    has_name: bool = false
+    source: str = ""
+    has_source: bool = false
+}
+
+priv struct FlFormat {
+    title: str = ""
+    has_title: bool = false
+    summary: str = ""
+    has_summary_field: bool = false
+    description: str = ""
+    has_description_field: bool = false
+    references: Vec<str> = []
+    aspects: Vec<str> = []
+    has_duration: bool = false
+    duration_min: f64 = 0.0
+    duration_max: f64 = 0.0
+    has_fps: bool = false
+    fps: f64 = 0.0
+    require_audio: bool = true
+    hook_rules: Vec<str> = []
+    structure: Vec<str> = []
+    has_render: bool = false
+    render: str = ""
+    checklist: Vec<str> = []
+    has_source: bool = false
+    source_url: str = ""
+    source_author: str = ""
+    source_license: str = ""
+    skills: Vec<FlSkill> = []
+    required_programs: Vec<str> = []
+    inputs: Vec<FlInput> = []
+    has_metadata: bool = false
+}
+
+priv struct FlReadResult {
+    f: FlFormat = FlFormat {}
+    issues: Vec<str> = []
+    fatal: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Predicates shared by save, get, and check
+// ---------------------------------------------------------------------------
+
+priv fn fl_is_simple_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." { return false }
+    if id.len() > 255 { return false }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        if b == 47 || b == 92 || b == 0 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn fl_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn fl_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn fl_is_alnum(b: u8) -> bool {
+    fl_is_ascii_alpha(b) || fl_is_ascii_digit(b)
+}
+
+priv fn fl_is_word(b: u8) -> bool {
+    fl_is_alnum(b) || b == 95
+}
+
+priv fn fl_is_format_path(path: str) -> bool {
+    if path.is_empty() || path.byte(0) == 47 { return false }
+    if path.contains("\\") { return false }
+    if path.len() >= 2 && path.byte(1) == 58 && fl_is_ascii_alpha(path.byte(0)) { return false }
+    let parts = path.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone()
+        if part == ".." || part.is_empty() { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn fl_is_valid_input_id(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !fl_is_alnum(b) && b != 45 && b != 95 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn fl_is_valid_skill_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    let prev_dash = true
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b >= 97 && b <= 122) || fl_is_ascii_digit(b) {
+            prev_dash = false
+        } else if b == 45 {
+            if prev_dash { return false }
+            prev_dash = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    !prev_dash
+}
+
+priv fn fl_is_valid_program_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !fl_is_alnum(b) && b != 46 && b != 95 && b != 43 && b != 45 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn fl_is_valid_aspect(s: str) -> bool {
+    match s {
+        "9x16" | "4x5" | "3x4" | "1x1" | "16x9" => true
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+priv fn fl_hex_digit(nib: u8) -> u8 {
+    if nib < 10 { 48 + nib } else { 87 + nib }
+}
+
+priv fn fl_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            let n: u64 = b.to_u64()
+            out.push_byte(fl_hex_digit(((n >> 4) & 15).to_u8()))
+            out.push_byte(fl_hex_digit((n & 15).to_u8()))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn fl_display_description(f: FlFormat) -> str {
+    if !f.description.is_empty() { return f.description.clone() }
+    f.summary.clone()
+}
+
+// ---------------------------------------------------------------------------
+// YAML field readers
+// ---------------------------------------------------------------------------
+
+priv fn fl_read_opt_string(
+    doc: yaml.Doc,
+    parent: yaml.NodeId,
+    key: str,
+    label: str,
+    mut issues: Vec<str>,
+) -> Option<str> {
+    let .Some(node) = doc.get(parent, key) else { return .None }
+    if doc.kind(node) != .Scalar {
+        issues.push("\"$label\" must be a string")
+        return .None
+    }
+    if doc.is_null(node) { return .None }
+    match doc.as_str(node) {
+        .Some(s) => .Some(s)
+        .None => {
+            issues.push("\"$label\" must be a string")
+            .None
+        }
+    }
+}
+
+priv fn fl_read_required_string(
+    doc: yaml.Doc,
+    parent: yaml.NodeId,
+    key: str,
+    label: str,
+    mut issues: Vec<str>,
+) -> Option<str> {
+    let .Some(node) = doc.get(parent, key) else {
+        issues.push("\"$label\" is required")
+        return .None
+    }
+    if doc.kind(node) != .Scalar {
+        issues.push("\"$label\" must be a string")
+        return .None
+    }
+    if doc.is_null(node) {
+        issues.push("\"$label\" is required")
+        return .None
+    }
+    match doc.as_str(node) {
+        .Some(s) => .Some(s)
+        .None => {
+            issues.push("\"$label\" must be a string")
+            .None
+        }
+    }
+}
+
+priv fn fl_read_bool(
+    doc: yaml.Doc,
+    parent: yaml.NodeId,
+    key: str,
+    label: str,
+    fallback: bool,
+    mut issues: Vec<str>,
+) -> bool {
+    let .Some(node) = doc.get(parent, key) else { return fallback }
+    if doc.kind(node) != .Scalar {
+        issues.push("\"$label\" must be true or false")
+        return fallback
+    }
+    if doc.is_null(node) { return fallback }
+    match doc.as_bool(node) {
+        .Some(v) => v
+        .None => {
+            issues.push("\"$label\" must be true or false")
+            fallback
+        }
+    }
+}
+
+priv fn fl_read_string_list(
+    doc: yaml.Doc,
+    parent: yaml.NodeId,
+    key: str,
+    label: str,
+    mut issues: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(node) = doc.get(parent, key) else { return out }
+    if doc.is_null(node) { return out }
+    if doc.kind(node) != .Seq {
+        issues.push("\"$label\" must be a list")
+        return out
+    }
+    let count = doc.child_count(node)
+    let i: u64 = 0
+    while i < count {
+        if doc.at(node, i) is .Some(item) {
+            if doc.kind(item) != .Scalar || doc.is_null(item) {
+                issues.push("\"$label\" must be a list of strings")
+            } else {
+                match doc.as_str(item) {
+                    .Some(s) => out.push(s)
+                    .None => issues.push("\"$label\" must be a list of strings")
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn fl_read_aspects(doc: yaml.Doc, root: yaml.NodeId, mut issues: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(node) = doc.get(root, "aspects") else {
+        out.push("9x16")
+        return out
+    }
+    if doc.is_null(node) {
+        out.push("9x16")
+        return out
+    }
+    if doc.kind(node) != .Seq {
+        issues.push("\"aspects\" must be a list")
+        return out
+    }
+    let count = doc.child_count(node)
+    let i: u64 = 0
+    while i < count {
+        if doc.at(node, i) is .Some(item) {
+            if doc.kind(item) != .Scalar || doc.is_null(item) {
+                issues.push("\"aspects\" must be a list of strings")
+            } else {
+                match doc.as_str(item) {
+                    .Some(raw) => {
+                        if fl_is_valid_aspect(raw) {
+                            out.push(raw)
+                        } else {
+                            issues.push("aspect \"$raw\" is not one of 9x16, 4x5, 3x4, 1x1, 16x9")
+                        }
+                    }
+                    .None => issues.push("\"aspects\" must be a list of strings")
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn fl_read_skill(
+    doc: yaml.Doc,
+    item: yaml.NodeId,
+    i: u64,
+    mut issues: Vec<str>,
+) -> FlSkill {
+    let sk = FlSkill {}
+    let base = "skills[$i]"
+    let name_label = "$base.name"
+    let name_opt = fl_read_required_string(doc, item, "name", name_label, mut issues)
+    if name_opt is .Some(v) {
+        sk.name = v
+        sk.has_name = true
+    }
+    let source_label = "$base.source"
+    let source_opt = fl_read_opt_string(doc, item, "source", source_label, mut issues)
+    if source_opt is .Some(v) {
+        sk.source = v
+        sk.has_source = true
+    }
+    sk
+}
+
+priv fn fl_read_choice(
+    doc: yaml.Doc,
+    item: yaml.NodeId,
+    base: str,
+    j: u64,
+    mut issues: Vec<str>,
+) -> FlChoice {
+    let c = FlChoice {}
+    let cbase = "$base.choices[$j]"
+    let id_label = "$cbase.id"
+    let id_opt = fl_read_required_string(doc, item, "id", id_label, mut issues)
+    if id_opt is .Some(v) {
+        c.id = v
+        c.has_id = true
+    }
+    let title_label = "$cbase.title"
+    let title_opt = fl_read_required_string(doc, item, "title", title_label, mut issues)
+    if title_opt is .Some(v) {
+        c.title = v
+        c.has_title = true
+    }
+    let summary_label = "$cbase.summary"
+    let summary_opt = fl_read_opt_string(doc, item, "summary", summary_label, mut issues)
+    if summary_opt is .Some(v) { c.summary = v }
+    let preview_label = "$cbase.preview"
+    let preview_opt = fl_read_opt_string(doc, item, "preview", preview_label, mut issues)
+    if preview_opt is .Some(v) {
+        c.preview = v
+        c.has_preview = true
+    }
+    let files_label = "$cbase.files"
+    c.files = fl_read_string_list(doc, item, "files", files_label, mut issues)
+    c
+}
+
+priv fn fl_read_input(
+    doc: yaml.Doc,
+    item: yaml.NodeId,
+    i: u64,
+    mut issues: Vec<str>,
+) -> FlInput {
+    let inp = FlInput {}
+    let base = "inputs[$i]"
+    let id_label = "$base.id"
+    let id_opt = fl_read_required_string(doc, item, "id", id_label, mut issues)
+    if id_opt is .Some(v) {
+        inp.id = v
+        inp.has_id = true
+    }
+    let title_label = "$base.title"
+    let title_opt = fl_read_required_string(doc, item, "title", title_label, mut issues)
+    if title_opt is .Some(v) {
+        inp.title = v
+        inp.has_title = true
+    }
+    let desc_label = "$base.description"
+    let desc_opt = fl_read_opt_string(doc, item, "description", desc_label, mut issues)
+    if desc_opt is .Some(v) { inp.description = v }
+    let def_label = "$base.default"
+    let def_opt = fl_read_opt_string(doc, item, "default", def_label, mut issues)
+    if def_opt is .Some(v) {
+        inp.has_default = true
+        inp.default = v
+    }
+    let req_label = "$base.required"
+    inp.required = fl_read_bool(doc, item, "required", req_label, false, mut issues)
+
+    if doc.get(item, "choices") is .Some(cnode) {
+        if doc.is_null(cnode) {
+            // no choices
+        } else if doc.kind(cnode) != .Seq {
+            issues.push("\"$base.choices\" must be a list")
+        } else {
+            let count = doc.child_count(cnode)
+            let j: u64 = 0
+            while j < count {
+                if doc.at(cnode, j) is .Some(citem) {
+                    if doc.kind(citem) != .Map {
+                        issues.push("\"$base.choices[$j]\" must be a map")
+                    } else {
+                        let c = fl_read_choice(doc, citem, base, j, mut issues)
+                        inp.choices.push(c)
+                    }
+                }
+                j += 1
+            }
+        }
+    }
+    inp
+}
+
+priv fn fl_read_format(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+    mut issues: Vec<str>,
+) -> FlFormat {
+    let f = FlFormat {}
+
+    if doc.get(root, "title") is .Some(tnode) {
+        if doc.kind(tnode) != .Scalar {
+            issues.push("\"title\" must be a string")
+        } else if doc.is_null(tnode) {
+            issues.push("format.yaml is missing a title")
+        } else {
+            match doc.as_str(tnode) {
+                .Some(t) => {
+                    if t.trim().is_empty() {
+                        issues.push("format.yaml is missing a title")
+                    } else {
+                        f.title = t
+                        f.has_title = true
+                    }
+                }
+                .None => issues.push("\"title\" must be a string")
+            }
+        }
+    } else {
+        issues.push("format.yaml is missing a title")
+    }
+
+    if doc.get(root, "summary") is .Some(sn) {
+        if !doc.is_null(sn) { f.has_summary_field = true }
+    }
+    let sum_opt = fl_read_opt_string(doc, root, "summary", "summary", mut issues)
+    if sum_opt is .Some(v) { f.summary = v }
+    if doc.get(root, "description") is .Some(dn) {
+        if !doc.is_null(dn) { f.has_description_field = true }
+    }
+    let desc_opt = fl_read_opt_string(doc, root, "description", "description", mut issues)
+    if desc_opt is .Some(v) { f.description = v }
+
+    f.references = fl_read_string_list(doc, root, "references", "references", mut issues)
+    f.aspects = fl_read_aspects(doc, root, mut issues)
+
+    if doc.get(root, "duration") is .Some(dnode) {
+        if !doc.is_null(dnode) {
+            if doc.kind(dnode) != .Map {
+                issues.push("\"duration\" must be a map with min and max")
+            } else {
+                let min_opt: Option<f64> = .None
+                let max_opt: Option<f64> = .None
+                if doc.get(dnode, "min") is .Some(mn) {
+                    match doc.as_f64(mn) {
+                        .Some(v) => min_opt = .Some(v)
+                        .None => issues.push("\"duration.min\" must be a number")
+                    }
+                } else {
+                    issues.push("\"duration.min\" is required")
+                }
+                if doc.get(dnode, "max") is .Some(mx) {
+                    match doc.as_f64(mx) {
+                        .Some(v) => max_opt = .Some(v)
+                        .None => issues.push("\"duration.max\" must be a number")
+                    }
+                } else {
+                    issues.push("\"duration.max\" is required")
+                }
+                if min_opt is .Some(mn) {
+                    if max_opt is .Some(mx) {
+                        f.has_duration = true
+                        f.duration_min = mn
+                        f.duration_max = mx
+                    }
+                }
+            }
+        }
+    }
+
+    if doc.get(root, "fps") is .Some(fnode) {
+        if !doc.is_null(fnode) {
+            match doc.as_f64(fnode) {
+                .Some(v) => {
+                    f.has_fps = true
+                    f.fps = v
+                }
+                .None => issues.push("\"fps\" must be a number")
+            }
+        }
+    }
+
+    f.require_audio = fl_read_bool(doc, root, "requireAudio", "requireAudio", true, mut issues)
+    f.hook_rules = fl_read_string_list(doc, root, "hookRules", "hookRules", mut issues)
+    f.structure = fl_read_string_list(doc, root, "structure", "structure", mut issues)
+
+    let render_opt = fl_read_opt_string(doc, root, "render", "render", mut issues)
+    if render_opt is .Some(v) {
+        f.render = v
+        f.has_render = true
+    }
+    f.checklist = fl_read_string_list(doc, root, "checklist", "checklist", mut issues)
+
+    if doc.get(root, "source") is .Some(snode) {
+        if !doc.is_null(snode) {
+            if doc.kind(snode) != .Map {
+                issues.push("\"source\" must be a map")
+            } else {
+                f.has_source = true
+                let url_opt = fl_read_opt_string(doc, snode, "url", "source.url", mut issues)
+                if url_opt is .Some(v) { f.source_url = v }
+                let author_opt = fl_read_opt_string(doc, snode, "author", "source.author", mut issues)
+                if author_opt is .Some(v) { f.source_author = v }
+                let license_opt = fl_read_opt_string(doc, snode, "license", "source.license", mut issues)
+                if license_opt is .Some(v) { f.source_license = v }
+            }
+        }
+    }
+
+    if doc.get(root, "skills") is .Some(sknode) {
+        if !doc.is_null(sknode) {
+            if doc.kind(sknode) != .Seq {
+                issues.push("\"skills\" must be a list")
+            } else {
+                let count = doc.child_count(sknode)
+                let i: u64 = 0
+                while i < count {
+                    if doc.at(sknode, i) is .Some(item) {
+                        if doc.kind(item) != .Map {
+                            issues.push("\"skills[$i]\" must be a map")
+                        } else {
+                            let sk = fl_read_skill(doc, item, i, mut issues)
+                            f.skills.push(sk)
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+
+    f.required_programs = fl_read_string_list(doc, root, "requires", "requires", mut issues)
+
+    if doc.get(root, "inputs") is .Some(inode) {
+        if !doc.is_null(inode) {
+            if doc.kind(inode) != .Seq {
+                issues.push("\"inputs\" must be a list")
+            } else {
+                let count = doc.child_count(inode)
+                let i: u64 = 0
+                while i < count {
+                    if doc.at(inode, i) is .Some(item) {
+                        if doc.kind(item) != .Map {
+                            issues.push("\"inputs[$i]\" must be a map")
+                        } else {
+                            let inp = fl_read_input(doc, item, i, mut issues)
+                            f.inputs.push(inp)
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+
+    if doc.get(root, "metadata") is .Some(mnode) {
+        if !doc.is_null(mnode) {
+            if doc.kind(mnode) != .Map {
+                issues.push("\"metadata\" must be a map")
+            } else {
+                f.has_metadata = true
+            }
+        }
+    }
+
+    f
+}
+
+priv fn fl_parse_text(raw: str) -> FlReadResult {
+    let doc = try {
+        yaml.Doc.parse(raw)?
+    } catch {
+        yaml.Error { .. } => return FlReadResult { fatal: "format.yaml is not valid YAML" }
+    }
+    let .Some(root) = doc.doc_root(0) else {
+        return FlReadResult { fatal: "format.yaml is empty" }
+    }
+    if doc.kind(root) != .Map {
+        return FlReadResult { fatal: "format.yaml must be a map" }
+    }
+    let issues: Vec<str> = []
+    let f = fl_read_format(doc, root, mut issues)
+    FlReadResult { f, issues, fatal: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Spec problems (valid doc, values that cannot work)
+// ---------------------------------------------------------------------------
+
+priv fn fl_push_unique(mut out: Vec<str>, value: str) {
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i] == value { return }
+        i += 1
+    }
+    out.push(value.clone())
+}
+
+priv fn fl_format_files(f: FlFormat) -> Vec<str> {
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < f.inputs.len() {
+        let inp = f.inputs[i].clone()
+        let j: u64 = 0
+        while j < inp.choices.len() {
+            let ch = inp.choices[j].clone()
+            if ch.has_preview { fl_push_unique(mut files, ch.preview) }
+            let k: u64 = 0
+            while k < ch.files.len() {
+                let p = ch.files[k].clone()
+                fl_push_unique(mut files, p)
+                k += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    files
+}
+
+priv fn fl_duplicate_ids(ids: Vec<str>) -> Vec<str> {
+    let seen: Vec<str> = []
+    let dups: Vec<str> = []
+    let i: u64 = 0
+    while i < ids.len() {
+        let id = ids[i].clone()
+        let found = false
+        let j: u64 = 0
+        while j < seen.len() {
+            if seen[j] == id {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if found {
+            fl_push_unique(mut dups, id)
+        } else {
+            seen.push(id)
+        }
+        i += 1
+    }
+    dups
+}
+
+priv fn fl_spec_issues(f: FlFormat) -> Vec<str> {
+    let issues: Vec<str> = []
+
+    if f.has_duration && f.duration_min > f.duration_max {
+        issues.push("duration.min is longer than duration.max")
+    }
+
+    let i: u64 = 0
+    while i < f.skills.len() {
+        let name = f.skills[i].name.clone()
+        if f.skills[i].has_name && !fl_is_valid_skill_name(name) {
+            issues.push("Skill name \"$name\" must be lowercase words joined by hyphens")
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < f.required_programs.len() {
+        let program = f.required_programs[i].clone()
+        if !fl_is_valid_program_name(program) {
+            issues.push("\"$program\" is not a program name; list just the name")
+        }
+        i += 1
+    }
+
+    let input_ids: Vec<str> = []
+    i = 0
+    while i < f.inputs.len() {
+        if f.inputs[i].has_id {
+            input_ids.push(f.inputs[i].id.clone())
+        }
+        i += 1
+    }
+    let dup_inputs = fl_duplicate_ids(input_ids)
+    i = 0
+    while i < dup_inputs.len() {
+        let id = dup_inputs[i].clone()
+        issues.push("Input \"$id\" appears twice")
+        i += 1
+    }
+
+    i = 0
+    while i < f.inputs.len() {
+        let inp = f.inputs[i].clone()
+        if inp.has_id && !fl_is_valid_input_id(inp.id) {
+            issues.push("Input id \"${inp.id}\" may use only letters, digits, - and _")
+        }
+
+        let choice_ids: Vec<str> = []
+        let j: u64 = 0
+        while j < inp.choices.len() {
+            if inp.choices[j].has_id {
+                choice_ids.push(inp.choices[j].id.clone())
+            }
+            j += 1
+        }
+        let dup_choices = fl_duplicate_ids(choice_ids)
+        j = 0
+        while j < dup_choices.len() {
+            let cid = dup_choices[j].clone()
+            issues.push("Choice \"$cid\" appears twice")
+            j += 1
+        }
+
+        if inp.has_default && choice_ids.len() > 0 {
+            let matches = false
+            j = 0
+            while j < choice_ids.len() {
+                if choice_ids[j] == inp.default {
+                    matches = true
+                    break
+                }
+                j += 1
+            }
+            if !matches {
+                issues.push("Default \"${inp.default}\" is not one of the choices")
+            }
+        }
+        i += 1
+    }
+
+    let files = fl_format_files(f)
+    i = 0
+    while i < files.len() {
+        let path = files[i].clone()
+        if !fl_is_format_path(path) {
+            issues.push("\"$path\" must be a path inside the format folder")
+        }
+        i += 1
+    }
+
+    issues
+}
+
+// ---------------------------------------------------------------------------
+// Secret-bearing links (mirror of main's carriesSecret)
+// ---------------------------------------------------------------------------
+
+priv fn fl_is_secret_param(raw: str) -> bool {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b != 45 && b != 95 {
+            let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+            out.push_byte(lb)
+        }
+        i += 1
+    }
+    let name = out.to_str() ?? ""
+    match name {
+        "token" | "accesstoken" | "authtoken" | "apitoken" | "idtoken" | "refreshtoken" |
+        "privatetoken" | "password" | "passwd" | "secret" | "clientsecret" | "apikey" |
+        "secretkey" | "privatekey" => true
+        _ => false
+    }
+}
+
+priv fn fl_hex_val(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    255u8
+}
+
+/// Decode a query/fragment component the way URLSearchParams does (`+` is space, `%XX` is a byte).
+priv fn fl_form_decode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 && i + 2 < n {
+            let hi = fl_hex_val(raw.byte(i + 1))
+            let lo = fl_hex_val(raw.byte(i + 2))
+            if hi != 255u8 && lo != 255u8 {
+                let code = (hi.to_u64() << 4u64) | lo.to_u64()
+                out.push_byte(code.to_u8())
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn fl_params_have_secret(qs: str) -> bool {
+    let n = qs.len()
+    // URLSearchParams strips one leading '?' before decoding parameter names.
+    let start: u64 = if qs.starts_with("?") { 1 } else { 0 }
+    let i = start
+    while i <= n {
+        let at_end = i == n
+        let at_amp = if at_end { false } else { qs.byte(i) == 38 }
+        if at_end || at_amp {
+            let end = i
+            let eq = end
+            let j = start
+            while j < end {
+                if qs.byte(j) == 61 {
+                    eq = j
+                    break
+                }
+                j += 1
+            }
+            if eq > start {
+                let key = qs[start..eq].clone()
+                let decoded = fl_form_decode(key)
+                let trimmed = decoded.trim().clone()
+                if fl_is_secret_param(trimmed) { return true }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fl_starts_at(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if s.byte(pos + i) != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+// mode 0 alnum, 1 word, 2 word or dash
+priv fn fl_count_chars(s: str, pos: u64, mode: u8) -> u64 {
+    let n: u64 = 0
+    let i = pos
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = if mode == 0u8 {
+            fl_is_alnum(b)
+        } else if mode == 1u8 {
+            fl_is_word(b)
+        } else {
+            fl_is_word(b) || b == 45
+        }
+        if !ok { break }
+        n += 1
+        i += 1
+    }
+    n
+}
+
+priv fn fl_carries_token(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let prev_alnum = if i == 0 { false } else { fl_is_alnum(s.byte(i - 1)) }
+        if !prev_alnum {
+            if fl_starts_at(s, i, "ghp_") || fl_starts_at(s, i, "gho_") ||
+               fl_starts_at(s, i, "ghu_") || fl_starts_at(s, i, "ghs_") ||
+               fl_starts_at(s, i, "ghr_") {
+                if fl_count_chars(s, i + 4, 0) >= 36 { return true }
+            }
+            if fl_starts_at(s, i, "github_pat_") && fl_count_chars(s, i + 11, 1) >= 22 {
+                return true
+            }
+            if fl_starts_at(s, i, "glpat-") && fl_count_chars(s, i + 6, 2) >= 20 {
+                return true
+            }
+            if fl_starts_at(s, i, "xoxa-") || fl_starts_at(s, i, "xoxb-") ||
+               fl_starts_at(s, i, "xoxp-") || fl_starts_at(s, i, "xoxo-") ||
+               fl_starts_at(s, i, "xoxs-") || fl_starts_at(s, i, "xoxr-") {
+                if fl_count_chars(s, i + 5, 2) >= 10 { return true }
+            }
+            if fl_starts_at(s, i, "sk-ant-") && fl_count_chars(s, i + 7, 2) >= 20 {
+                return true
+            }
+            if fl_starts_at(s, i, "sk-proj-") && fl_count_chars(s, i + 8, 2) >= 20 {
+                return true
+            }
+            if fl_starts_at(s, i, "rk_live_") || fl_starts_at(s, i, "sk_live_") {
+                if fl_count_chars(s, i + 8, 0) >= 20 { return true }
+            }
+            if fl_starts_at(s, i, "AIza") && fl_count_chars(s, i + 4, 2) >= 35 {
+                return true
+            }
+            if fl_starts_at(s, i, "hf_") && fl_count_chars(s, i + 3, 0) >= 34 {
+                return true
+            }
+            if fl_starts_at(s, i, "npm_") && fl_count_chars(s, i + 4, 0) >= 36 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fl_carries_secret(link: str) -> bool {
+    let s = link.trim()
+    let n = s.len()
+    // Require a scheme:// authority, as URL.parse does for links; bare owner/repo is fine.
+    let scheme_end: u64 = 0
+    let has_scheme = false
+    if n >= 4 && fl_is_ascii_alpha(s.byte(0)) {
+        let i: u64 = 0
+        while i + 2 < n {
+            if s.byte(i) == 58 && s.byte(i + 1) == 47 && s.byte(i + 2) == 47 {
+                scheme_end = i
+                has_scheme = true
+                break
+            }
+            let b = s.byte(i)
+            if !fl_is_alnum(b) && b != 43 && b != 45 && b != 46 { break }
+            i += 1
+        }
+    }
+    if !has_scheme { return false }
+
+    let auth_start = scheme_end + 3
+    let auth_end = n
+    let j = auth_start
+    while j < n {
+        let b = s.byte(j)
+        if b == 47 || b == 63 || b == 35 {
+            auth_end = j
+            break
+        }
+        j += 1
+    }
+
+    // userinfo before '@' in the authority
+    j = auth_start
+    while j < auth_end {
+        if s.byte(j) == 64 { return true }
+        j += 1
+    }
+
+    // fragment start
+    let hash_pos = n
+    j = auth_start
+    while j < n {
+        if s.byte(j) == 35 {
+            hash_pos = j
+            break
+        }
+        j += 1
+    }
+    // query start before fragment
+    let query_pos = n
+    j = auth_start
+    while j < hash_pos {
+        if s.byte(j) == 63 {
+            query_pos = j
+            break
+        }
+        j += 1
+    }
+
+    if query_pos < n {
+        let query = s[query_pos + 1..hash_pos].clone()
+        if fl_params_have_secret(query) { return true }
+    }
+    if hash_pos < n {
+        let fragment = s[hash_pos + 1..n].clone()
+        if fl_params_have_secret(fragment) { return true }
+    }
+    fl_carries_token(s)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical emission of format.yaml (known fields only, metadata kept as flow)
+// ---------------------------------------------------------------------------
+
+priv fn fl_plain_safe(s: str) -> bool {
+    if s.is_empty() { return false }
+    let n = s.len()
+    let first = s.byte(0)
+    if first == 45 || first == 63 || first == 58 || first == 44 || first == 91 ||
+       first == 93 || first == 123 || first == 125 || first == 35 || first == 38 ||
+       first == 42 || first == 33 || first == 124 || first == 62 || first == 39 ||
+       first == 34 || first == 37 || first == 64 || first == 96 || first == 32 {
+        return false
+    }
+    if s.byte(n - 1) == 32 { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < 32 || b == 127 || b == 35 { return false }
+        if b == 58 {
+            if i + 1 == n || s.byte(i + 1) == 32 { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn fl_plain_or_quote(s: str) -> str {
+    if fl_plain_safe(s) { return s.clone() }
+    fl_quote(s)
+}
+
+priv fn fl_tagged_scalar(tag: str, raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    out.push_str(tag)
+    out.push_byte(32)
+    if fl_plain_safe(raw) {
+        out.push_str(raw)
+    } else {
+        let q = fl_quote(raw)
+        out.push_str(q)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fl_scalar_text(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let raw = doc.as_str(id) ?? ""
+    if doc.tag(id) is .Some(tb) {
+        let tag = std.text.from_utf8_lossy(tb)
+        if tag == "tag:yaml.org,2002:str" { return fl_tagged_scalar("!!str", raw) }
+        if tag == "tag:yaml.org,2002:int" { return fl_tagged_scalar("!!int", raw) }
+        if tag == "tag:yaml.org,2002:float" { return fl_tagged_scalar("!!float", raw) }
+        if tag == "tag:yaml.org,2002:bool" { return fl_tagged_scalar("!!bool", raw) }
+        if tag == "tag:yaml.org,2002:null" { return fl_tagged_scalar("!!null", raw) }
+    }
+    if doc.is_null(id) { return "null" }
+    if doc.scalar_style(id) == .Plain {
+        match doc.as_bool(id) {
+            .Some(v) => return if v { "true" } else { "false" }
+            .None => {}
+        }
+        match doc.as_f64(id) {
+            .Some(_) => return raw.clone()
+            .None => {}
+        }
+        return fl_plain_or_quote(raw)
+    }
+    fl_quote(raw)
+}
+
+priv fn fl_node_is_inline(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    if doc.kind(id) is .Scalar { return true }
+    if doc.kind(id) is .Seq { return doc.child_count(id) == 0 }
+    if doc.kind(id) is .Map { return doc.pair_count(id) == 0 }
+    true
+}
+
+priv fn fl_emit_inline_node(doc: yaml.Doc, id: yaml.NodeId, mut out: std.bytes.Bytes) {
+    if doc.kind(id) is .Seq {
+        out.push_str("[]")
+        return
+    }
+    if doc.kind(id) is .Map {
+        out.push_str("{}")
+        return
+    }
+    let text = fl_scalar_text(doc, id)
+    out.push_str(text)
+}
+
+priv fn fl_emit_block_node(
+    doc: yaml.Doc,
+    node: yaml.NodeId,
+    indent: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let .Some(id) = doc.resolve(node) else {
+        out.push_str("null")
+        return
+    }
+    if fl_node_is_inline(doc, id) {
+        fl_emit_inline_node(doc, id, mut out)
+        return
+    }
+    if doc.kind(id) is .Map {
+        let count = doc.pair_count(id)
+        let i: u64 = 0
+        while i < count {
+            if i > 0 {
+                out.push_byte(10)
+                fl_indent(mut out, indent)
+            }
+            if doc.at(id, i * 2) is .Some(kn) {
+                let kid = doc.resolve(kn) ?? kn
+                if doc.kind(kid) is .Scalar {
+                    let kt = fl_scalar_text(doc, kid)
+                    out.push_str(kt)
+                } else {
+                    let kraw = doc.as_str(kn) ?? ""
+                    let kt = fl_plain_or_quote(kraw)
+                    out.push_str(kt)
+                }
+            }
+            out.push_byte(58)
+            if doc.at(id, i * 2 + 1) is .Some(vn) {
+                let .Some(vid) = doc.resolve(vn) else {
+                    out.push_str(" null")
+                    i += 1
+                    continue
+                }
+                if fl_node_is_inline(doc, vid) {
+                    out.push_byte(32)
+                    fl_emit_inline_node(doc, vid, mut out)
+                } else {
+                    out.push_byte(10)
+                    fl_indent(mut out, indent + 2)
+                    fl_emit_block_node(doc, vid, indent + 2, mut out)
+                }
+            }
+            i += 1
+        }
+        return
+    }
+    if doc.kind(id) is .Seq {
+        let count = doc.child_count(id)
+        let i: u64 = 0
+        while i < count {
+            if i > 0 {
+                out.push_byte(10)
+                fl_indent(mut out, indent)
+            }
+            out.push_str("- ")
+            if doc.at(id, i) is .Some(cn) {
+                let .Some(cid) = doc.resolve(cn) else {
+                    out.push_str("null")
+                    i += 1
+                    continue
+                }
+                if fl_node_is_inline(doc, cid) {
+                    fl_emit_inline_node(doc, cid, mut out)
+                } else if doc.kind(cid) is .Map {
+                    fl_emit_block_node(doc, cid, indent + 2, mut out)
+                } else {
+                    out.push_byte(10)
+                    fl_indent(mut out, indent + 2)
+                    fl_emit_block_node(doc, cid, indent + 2, mut out)
+                }
+            }
+            i += 1
+        }
+        return
+    }
+    out.push_str("null")
+}
+
+priv fn fl_indent(mut out: std.bytes.Bytes, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(32)
+        i += 1
+    }
+}
+
+priv fn fl_emit_kv_str(mut out: std.bytes.Bytes, indent: u64, key: str, value: str) {
+    out.push_byte(10)
+    fl_indent(mut out, indent)
+    out.push_str(key)
+    out.push_str(": ")
+    let q = fl_quote(value)
+    out.push_str(q)
+}
+
+priv fn fl_emit_kv_raw(mut out: std.bytes.Bytes, indent: u64, key: str, raw: str) {
+    out.push_byte(10)
+    fl_indent(mut out, indent)
+    out.push_str(key)
+    out.push_str(": ")
+    out.push_str(raw)
+}
+
+priv fn fl_emit_kv_list(mut out: std.bytes.Bytes, indent: u64, key: str, items: Vec<str>) {
+    out.push_byte(10)
+    fl_indent(mut out, indent)
+    out.push_str(key)
+    out.push_byte(58)
+    if items.is_empty() {
+        out.push_str(" []")
+    } else {
+        let i: u64 = 0
+        while i < items.len() {
+            out.push_byte(10)
+            fl_indent(mut out, indent + 2)
+            out.push_str("- ")
+            let value = items[i].clone()
+            let q = fl_quote(value)
+            out.push_str(q)
+            i += 1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FlMetaBudget {
+    visits: u64 = 0
+    bytes: u64 = 0
+}
+
+priv const FL_META_MAX_DEPTH: u64 = 32
+priv const FL_META_MAX_VISITS: u64 = 4000
+priv const FL_META_MAX_BYTES: u64 = 131072
+
+priv fn fl_meta_validate(
+    doc: yaml.Doc,
+    node: yaml.NodeId,
+    depth: u64,
+    mut budget: FlMetaBudget,
+) -> bool {
+    if depth > FL_META_MAX_DEPTH { return false }
+    if budget.visits >= FL_META_MAX_VISITS { return false }
+    budget.visits += 1
+    let .Some(id) = doc.resolve(node) else { return false }
+    if doc.kind(id) is .Scalar {
+        let raw = doc.as_str(id) ?? ""
+        budget.bytes += raw.len() + 8
+        if budget.bytes > FL_META_MAX_BYTES { return false }
+        return true
+    }
+    if doc.kind(id) is .Seq {
+        let count = doc.child_count(id)
+        let i: u64 = 0
+        while i < count {
+            let .Some(child) = doc.at(id, i) else { return false }
+            if !fl_meta_validate(doc, child, depth + 1, mut budget) { return false }
+            i += 1
+        }
+        return true
+    }
+    if doc.kind(id) is .Map {
+        let count = doc.pair_count(id)
+        let i: u64 = 0
+        while i < count {
+            let .Some(kn) = doc.at(id, i * 2) else { return false }
+            let .Some(vn) = doc.at(id, i * 2 + 1) else { return false }
+            if !fl_meta_validate(doc, kn, depth + 1, mut budget) { return false }
+            if !fl_meta_validate(doc, vn, depth + 1, mut budget) { return false }
+            i += 1
+        }
+        return true
+    }
+    false
+}
+
+priv fn fl_emit_format(f: FlFormat, doc: yaml.Doc, metadata_node: Option<yaml.NodeId>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    fl_emit_kv_str(mut out, 0, "title", f.title)
+
+    if f.has_summary_field {
+        fl_emit_kv_str(mut out, 0, "summary", f.summary)
+    }
+    if f.has_description_field {
+        fl_emit_kv_str(mut out, 0, "description", f.description)
+    }
+
+    fl_emit_kv_list(mut out, 0, "references", f.references)
+    fl_emit_kv_list(mut out, 0, "aspects", f.aspects)
+
+    if f.has_duration {
+        out.push_byte(10)
+        fl_indent(mut out, 0)
+        out.push_str("duration:")
+        let mn = f.duration_min
+        let mx = f.duration_max
+        fl_emit_kv_raw(mut out, 2, "min", "$mn")
+        fl_emit_kv_raw(mut out, 2, "max", "$mx")
+    }
+
+    if f.has_fps {
+        let fp = f.fps
+        fl_emit_kv_raw(mut out, 0, "fps", "$fp")
+    }
+
+    let audio = if f.require_audio { "true" } else { "false" }
+    fl_emit_kv_raw(mut out, 0, "requireAudio", audio)
+    fl_emit_kv_list(mut out, 0, "hookRules", f.hook_rules)
+    fl_emit_kv_list(mut out, 0, "structure", f.structure)
+
+    if f.has_render || !f.render.is_empty() {
+        fl_emit_kv_str(mut out, 0, "render", f.render)
+    }
+
+    fl_emit_kv_list(mut out, 0, "checklist", f.checklist)
+
+    if f.has_source {
+        let any = !f.source_url.is_empty() || !f.source_author.is_empty() || !f.source_license.is_empty()
+        if !any {
+            fl_emit_kv_raw(mut out, 0, "source", "{}")
+        } else {
+            out.push_byte(10)
+            fl_indent(mut out, 0)
+            out.push_str("source:")
+            if !f.source_url.is_empty() {
+                fl_emit_kv_str(mut out, 2, "url", f.source_url)
+            }
+            if !f.source_author.is_empty() {
+                fl_emit_kv_str(mut out, 2, "author", f.source_author)
+            }
+            if !f.source_license.is_empty() {
+                fl_emit_kv_str(mut out, 2, "license", f.source_license)
+            }
+        }
+    }
+
+    if f.skills.is_empty() {
+        fl_emit_kv_raw(mut out, 0, "skills", "[]")
+    } else {
+        out.push_byte(10)
+        fl_indent(mut out, 0)
+        out.push_str("skills:")
+        let i: u64 = 0
+        while i < f.skills.len() {
+            let sk = f.skills[i].clone()
+            out.push_byte(10)
+            fl_indent(mut out, 2)
+            out.push_str("- name: ")
+            let nq = fl_quote(sk.name)
+            out.push_str(nq)
+            if sk.has_source {
+                fl_emit_kv_str(mut out, 4, "source", sk.source)
+            }
+            i += 1
+        }
+    }
+
+    fl_emit_kv_list(mut out, 0, "requires", f.required_programs)
+
+    if f.inputs.is_empty() {
+        fl_emit_kv_raw(mut out, 0, "inputs", "[]")
+    } else {
+        out.push_byte(10)
+        fl_indent(mut out, 0)
+        out.push_str("inputs:")
+        let i: u64 = 0
+        while i < f.inputs.len() {
+            let inp = f.inputs[i].clone()
+            out.push_byte(10)
+            fl_indent(mut out, 2)
+            out.push_str("- id: ")
+            let iq = fl_quote(inp.id)
+            out.push_str(iq)
+            fl_emit_kv_str(mut out, 4, "title", inp.title)
+            if !inp.description.is_empty() {
+                fl_emit_kv_str(mut out, 4, "description", inp.description)
+            }
+            if inp.has_default {
+                fl_emit_kv_str(mut out, 4, "default", inp.default)
+            }
+            let req = if inp.required { "true" } else { "false" }
+            fl_emit_kv_raw(mut out, 4, "required", req)
+            if inp.choices.is_empty() {
+                fl_emit_kv_raw(mut out, 4, "choices", "[]")
+            } else {
+                out.push_byte(10)
+                fl_indent(mut out, 4)
+                out.push_str("choices:")
+                let j: u64 = 0
+                while j < inp.choices.len() {
+                    let ch = inp.choices[j].clone()
+                    out.push_byte(10)
+                    fl_indent(mut out, 6)
+                    out.push_str("- id: ")
+                    let cq = fl_quote(ch.id)
+                    out.push_str(cq)
+                    fl_emit_kv_str(mut out, 8, "title", ch.title)
+                    if !ch.summary.is_empty() {
+                        fl_emit_kv_str(mut out, 8, "summary", ch.summary)
+                    }
+                    if ch.has_preview {
+                        fl_emit_kv_str(mut out, 8, "preview", ch.preview)
+                    }
+                    fl_emit_kv_list(mut out, 8, "files", ch.files)
+                    j += 1
+                }
+            }
+            i += 1
+        }
+    }
+
+    if f.has_metadata {
+        out.push_byte(10)
+        fl_indent(mut out, 0)
+        out.push_str("metadata:")
+        if metadata_node is .Some(mnode) {
+            let .Some(mid) = doc.resolve(mnode) else {
+                out.push_str(" {}")
+                out.push_byte(10)
+                return out.to_str() ?? ""
+            }
+            if fl_node_is_inline(doc, mid) {
+                out.push_byte(32)
+                fl_emit_inline_node(doc, mid, mut out)
+            } else {
+                out.push_byte(10)
+                fl_indent(mut out, 2)
+                fl_emit_block_node(doc, mid, 2, mut out)
+            }
+        } else {
+            out.push_str(" {}")
+        }
+    }
+
+    out.push_byte(10)
+    out.to_str() ?? ""
+}

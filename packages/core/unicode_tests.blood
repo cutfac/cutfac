@@ -1,0 +1,156 @@
+namespace cutfac.core
+
+test "slugify normalizes marks, compatibility forms, and non-Latin scripts" {
+    assert slugify("Cafe\u{0301}") == "cafe"
+    assert slugify("E\u{0301}\u{0327}") == "e"
+    assert slugify("A\u{0308}B") == "ab"
+    assert slugify("ﬃ") == "ffi"
+    assert slugify("ＡＢＣ１２３") == "abc123"
+    assert slugify("㍿") == "株式会社"
+    assert slugify("№") == "No"
+    assert slugify("①⑳") == "120"
+    assert slugify("½") == "1-2"
+    assert slugify("Ⅷ") == "viii"
+    assert slugify("𝔸𝒜𝐀") == "AAA"
+    assert slugify("Привет, мир!") == "привет-мир"
+    assert slugify("Ελληνικά") == "ελληνικα"
+    assert slugify("ΟΣ") == "ος"
+    assert slugify("ᾈ") == "α"
+    assert slugify("العربية ١٢٣") == "العربية-١٢٣"
+    assert slugify("日本語テスト") == "日本語テスト"
+    assert slugify("हिन्दी") == "हनद"
+    assert slugify("กี่") == "ก"
+}
+
+test "slugify recomposes decomposed Hangul and compatibility Jamo" {
+    assert slugify("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}") == "한글"
+    assert slugify("\u{1100}\u{1161}\u{11A8}") == "각"
+    assert slugify("한글") == "한글"
+    assert slugify("ㅎㅏㄴ") == "하\u{1102}"
+}
+
+test "slugify applies JS final sigma with Cased and Case_Ignorable" {
+    assert slugify("Ο\u{200D}Σ") == "ο-ς"
+    assert slugify("𝔸Σ") == "Aς"
+    assert slugify("AΣB") == "aσb"
+    assert slugify("Σ") == "σ"
+    // U+A7DD is unassigned in Unicode 17. Lowercasing it with Unicode 18
+    // would produce U+0277, a valid letter even under the older filter.
+    assert slugify("\u{A7DC}\u{A7DD}Σ") == "\u{019B}-σ"
+}
+
+test "slugify preserves Unicode 17 letters but separates unassigned neighbors" {
+    assert slugify("\u{0556}\u{0558}\u{0559}") == "\u{0586}-\u{0559}"
+    assert slugify("\u{107BA}\u{107BB}\u{10D50}") == "\u{1DF1E}-\u{10D70}"
+    assert slugify("\u{2B81D}\u{2B81E}\u{2B820}") == "\u{2B81D}-\u{2B820}"
+    assert slugify("\u{33479}\u{3D000}A\u{3D89F}Z") == "\u{33479}-a-z"
+}
+
+test "slugify treats Unicode whitespace and symbols as separators within limits" {
+    assert slugify(" \u{00A0}\u{2003}\u{3000}!!! ") == "untitled"
+    assert slugify("a\u{00A0}b\u{2003}c") == "a-b-c"
+    // Negative squared A is cased and alphabetic, but a Symbol, not a Letter.
+    assert slugify("A\u{1F170}Σ") == "a-ς"
+    assert slugify("a\u{FE70}b") == "a-b"
+    assert slugify("\u{FE70}") == "untitled"
+    assert slugify("a\u{FF9E}b") == "ab"
+    assert slugify("a${"𠀀".repeat(80)}") == "a${"𠀀".repeat(29)}\u{FFFD}"
+    assert slugify("a${"𠀀".repeat(80)}").len() == 120
+    assert slugify("𠀀".repeat(80)) == "𠀀".repeat(30)
+    assert slugify("가".repeat(100)) == "가".repeat(50)
+    assert slugify("a".repeat(70)) == "a".repeat(60)
+    assert slugify("${"a".repeat(59)}-b") == "a".repeat(59)
+    assert slugify("𠀀".repeat(80)).len() <= MAX_SLUG_BYTES
+}
+
+test "truncate_bytes cuts only at UTF-8 character boundaries" {
+    assert truncate_bytes("가나다", 4) == "가"
+    assert truncate_bytes("😀😀", 5) == "😀"
+    assert truncate_bytes("abc", 10) == "abc"
+    assert truncate_bytes("abc", 0) == ""
+}
+
+test "file_key matches JS encodeURIComponent and FNV-1a truncation" {
+    assert fnv1a("") == "cbf29ce484222325"
+    assert fnv1a("hello") == "a430d84680aabd0b"
+    assert fnv1a("한글") == "5900dac74a762e41"
+    assert encode_uri_component("reels/my clip") == "reels%2Fmy%20clip"
+    assert file_key("reels/my clip") == "reels%2Fmy%20clip"
+    assert file_key("!*()~'.-_") == "!*()~'.-_"
+    assert file_key("a".repeat(200)) == "a".repeat(200)
+
+    let long_a = "a".repeat(201)
+    assert file_key(long_a) == "${"a".repeat(183)}-${fnv1a(long_a)}"
+
+    let mixed = "a${"é".repeat(100)}"
+    let mixed_prefix = "a${"%C3%A9".repeat(30)}"
+    assert file_key(mixed) == "$mixed_prefix-${fnv1a(mixed)}"
+
+    let escaped = "%EC".repeat(100)
+    let key = file_key(escaped)
+    assert key.len() <= MAX_KEY_BYTES
+    assert key.ends_with("-${fnv1a(escaped)}")
+
+    let base = "곡".repeat(100)
+    assert file_key("$base가") != file_key("$base나")
+}
+
+test "line timing uses JS Unicode whitespace and East Asian scripts" {
+    assert line_seconds("Ready, set go!") == 1.0
+    assert line_seconds("Go, 가!") == 1.0
+    assert line_seconds("Go, か!") == 1.0
+    assert line_seconds("Go, カ!") == 1.0
+    assert line_seconds("Go, 字!") == 1.0
+    assert line_seconds("Go, ﾊ!") == 1.0
+    assert line_seconds("Go, \u{A960}!") == 1.0
+    assert line_seconds("Go, \u{20000}!") == 1.0
+    assert line_seconds("  지금\n\t  출발!  ") == 1.0
+    assert line_seconds("Go\u{00A0}now") == 6.0 / 14.0
+    assert line_seconds("\u{00A0}Go\u{00A0}\u{00A0}\u{00A0}now\u{00A0}") == 6.0 / 14.0
+    assert line_seconds("Go, ー!") == 6.0 / 14.0
+    assert line_seconds("ー") == 1.0 / 14.0
+    assert line_seconds("\u{0085}a") == 2.0 / 14.0
+    assert line_seconds("\u{180E}a") == 2.0 / 14.0
+    assert line_seconds("\u{FEFF}a") == 1.0 / 14.0
+    assert line_seconds("\u{200B}a") == 2.0 / 14.0
+    assert line_seconds(" \n ") == 0.0
+}
+
+test "line overrun and voice rate guard non-finite and round positive rates" {
+    assert line_overrun("가".repeat(98), 10.0).is_none()
+    assert line_overrun("가".repeat(99), 10.0).is_none()
+    assert line_overrun("가".repeat(100), 10.0) == .Some(16.7)
+    assert line_overrun("가".repeat(10), 1.02).is_none()
+    assert line_overrun(" \n ", 1.0).is_none()
+
+    let inf = std.f64.INFINITY
+    let nan = std.f64.NAN
+    assert line_overrun("지금 출발!", inf).is_none()
+    assert line_overrun("지금 출발!", nan).is_none()
+    assert line_overrun("지금 출발!", -inf).is_none()
+    assert line_overrun("지금 출발!", 0.0).is_none()
+
+    assert voice_rate("지금 출발!", 2.0) == 1.0
+    assert voice_rate("지금 출발!", 0.8) == 1.25
+    assert voice_rate("지금 출발!", 0.5) == 1.65
+    assert voice_rate("지금 출발!", inf) == 1.0
+    assert voice_rate("지금 출발!", nan) == 1.0
+}
+
+test "property: Unicode slug and key always fit limits" (seed: u64, mut random: std.Tape) {
+    let buf = std.bytes.Bytes.with_capacity(128)
+    let count = 1 + random.pick(64)
+    let i: u64 = 0
+    while i < count {
+        let cp = random.pick(0x110000).to_u32()
+        let safe = if cp >= 0xD800 && cp <= 0xDFFF { 0x41 } else { cp }
+        buf.push_str(std.text.from_scalar(safe))
+        i += 1
+    }
+    let s = buf.to_str() ?? ""
+    let slug = slugify(s)
+    assert !slug.is_empty()
+    assert slug.len() <= MAX_SLUG_BYTES
+    assert file_key(s).len() <= MAX_KEY_BYTES
+    assert fnv1a(s).len() == 16
+}

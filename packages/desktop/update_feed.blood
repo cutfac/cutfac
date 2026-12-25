@@ -1,0 +1,132 @@
+namespace cutfac.desktop
+
+const UPDATE_LIMIT: u64 = 268435456
+
+struct UpdateOffer {
+    version: str
+    file: str
+    digest: str
+    size: u64
+    released: u64
+}
+
+priv fn update_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn update_identifiers(s: str, build: bool) -> bool {
+    let parts = s.split(".")
+    for p in parts {
+        if p.is_empty() || (!build && update_digits(p) && p.len() > 1 && p.starts_with("0")) {
+            return false
+        }
+        let i: u64 = 0
+        while i < p.len() {
+            let c = p.byte(i)
+            if !(c == 45 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+                return false
+            }
+            i += 1
+        }
+    }
+    !s.is_empty()
+}
+
+// First three components are numbers, the rest are prerelease identifiers.
+// Keep numbers as decimal strings: SemVer doesn't impose an integer width.
+priv fn update_semver(s: str) -> Vec<str> {
+    if s.is_empty() || s.len() > 128 { return [] }
+    let split = s.split("+")
+    if split.len() > 2 || (split.len() == 2 && !update_identifiers(split[1], true)) { return [] }
+    let v = split[0].clone()
+    let i: u64 = 0
+    while i < v.len() && v.byte(i) != 45 { i += 1 }
+    let parts = v[0..i].clone().split(".")
+    if parts.len() != 3 { return [] }
+    for n in parts {
+        if !update_digits(n) || (n.len() > 1 && n.starts_with("0")) { return [] }
+    }
+    if i < v.len() {
+        let pre = v[i + 1..v.len()].clone()
+        if !update_identifiers(pre, false) { return [] }
+        for p in pre.split(".") { parts.push(p.clone()) }
+    }
+    parts
+}
+
+priv fn update_newer(candidate: str, installed: str) -> bool {
+    let a = update_semver(candidate)
+    let b = update_semver(installed)
+    if a.is_empty() || b.is_empty() { return false }
+    let i: u64 = 0
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            let numeric = update_digits(a[i])
+            if numeric != update_digits(b[i]) { return !numeric }
+            if numeric && a[i].len() != b[i].len() { return a[i].len() > b[i].len() }
+            return a[i] > b[i]
+        }
+        i += 1
+    }
+    if i == 3 { a.len() < b.len() } else { a.len() > b.len() }
+}
+
+priv fn update_unique(doc: yaml.Doc, node: yaml.NodeId) -> bool {
+    let keys: Vec<str> = []
+    if doc.pair_count(node) == 0 || doc.pair_count(node) > 32 { return false }
+    let i: u64 = 0
+    while i < doc.pair_count(node) {
+        let .Some(key) = doc.at(node, 2 * i) else { return false }
+        let name = doc.as_str(key) ?? ""
+        if name.is_empty() { return false }
+        for seen in keys { if seen == name { return false } }
+        keys.push(move name)
+        i += 1
+    }
+    true
+}
+
+priv fn update_scalar(doc: yaml.Doc, node: yaml.NodeId, key: str) -> str {
+    let .Some(n) = doc.get(node, key) else { return "" }
+    doc.as_str(n) ?? ""
+}
+
+priv fn update_feed(raw: str) -> Option<UpdateOffer> {
+    if raw.len() > 32768 { return .None }
+    let doc = yaml.Doc.parse(raw) ?? yaml.Doc.new()
+    let .Some(root) = doc.doc_root(0) else { return .None }
+    if doc.doc_count() != 1 || !update_unique(doc, root) { return .None }
+    let version = update_scalar(doc, root, "version")
+    if update_semver(version).is_empty() { return .None }
+    let date = update_scalar(doc, root, "releaseDate")
+    let time = std.time.parse_rfc3339(date) ?? std.time.Timestamp { ns: 0 }
+    if time.ns <= 0 { return .None }
+    let released = time.ns.to_u64() / 1000000
+    let file = "cutfac-$version-arm64.zip"
+    let .Some(files) = doc.get(root, "files") else { return .None }
+    if !(doc.kind(files) is .Seq) || doc.child_count(files) > 16 { return .None }
+    let offer: Option<UpdateOffer> = .None
+    let i: u64 = 0
+    while i < doc.child_count(files) {
+        let .Some(entry) = doc.at(files, i) else { return .None }
+        if !update_unique(doc, entry) { return .None }
+        if update_scalar(doc, entry, "url") == file {
+            if offer.is_some() { return .None }
+            let digest = update_scalar(doc, entry, "sha512")
+            let decoded = std.enc.base64_decode_vec(digest, .Standard) ?? []
+            let bytes = update_scalar(doc, entry, "size")
+            let size = std.num.parse_u64(bytes) ?? 0
+            if decoded.len() != 64 || std.enc.base64_str(decoded, .Standard) != digest ||
+                !update_digits(bytes) || size == 0 || size > UPDATE_LIMIT { return .None }
+            offer = .Some(UpdateOffer { version: version.clone(), file: file.clone(), digest, size, released })
+        }
+        i += 1
+    }
+    offer
+}

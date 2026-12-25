@@ -1,0 +1,1196 @@
+namespace cutfac
+
+@derive(Eq, Show)
+pub struct CodexEntry {
+    pub name: str
+    pub command: str
+    pub args: Vec<str>
+    pub root: str
+}
+
+@derive(Eq, Show)
+pub struct CleanupVerdict {
+    pub entry: CodexEntry
+    pub remove: bool
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub enum CodexParse {
+    Ok { entries: Vec<CodexEntry> }
+    Err { message: str }
+}
+
+@derive(Eq, Show)
+pub enum CleanupPlan {
+    Run { apply: bool }
+    Usage { message: str }
+}
+
+@derive(Eq, Show)
+pub enum CodexConfigRead {
+    Ok { file: str, entries: Vec<CodexEntry> }
+    Err { message: str }
+}
+
+@derive(Eq, Show)
+pub enum CodexFile {
+    Ok { file: str }
+    Err { message: str }
+}
+
+priv enum TomlVal {
+    S { value: str }
+    A { values: Vec<str> }
+    Other
+    Bad
+}
+
+priv fn cl_hex_val(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 {
+        return .Some((b - 48).to_u32())
+    }
+    if b >= 65 && b <= 70 {
+        return .Some((b - 55).to_u32())
+    }
+    if b >= 97 && b <= 102 {
+        return .Some((b - 87).to_u32())
+    }
+    .None
+}
+
+priv fn cl_push_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+/// Parse a TOML scalar (`"..."`, `'...'`) at `start`; returns (value, index after closing quote).
+priv fn cl_parse_quoted(raw: str, start: u64) -> Option<(str, u64)> {
+    if start >= raw.len() {
+        return .None
+    }
+    let quote = raw.byte(start)
+    if quote == 39 {
+        let i = start + 1
+        while i < raw.len() {
+            if raw.byte(i) == 39 {
+                return .Some((raw[start + 1..i].clone(), i + 1))
+            }
+            i += 1
+        }
+        return .None
+    }
+    if quote != 34 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() - start)
+    let i = start + 1
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 34 {
+            return .Some((out.to_str() ?? "", i + 1))
+        }
+        if b == 92 {
+            if i + 1 >= raw.len() {
+                return .None
+            }
+            let esc = raw.byte(i + 1)
+            if esc == 34 {
+                out.push_byte(34)
+                i += 2
+            } else if esc == 92 {
+                out.push_byte(92)
+                i += 2
+            } else if esc == 47 {
+                out.push_byte(47)
+                i += 2
+            } else if esc == 110 {
+                out.push_byte(10)
+                i += 2
+            } else if esc == 114 {
+                out.push_byte(13)
+                i += 2
+            } else if esc == 116 {
+                out.push_byte(9)
+                i += 2
+            } else if esc == 98 {
+                out.push_byte(8)
+                i += 2
+            } else if esc == 102 {
+                out.push_byte(12)
+                i += 2
+            } else if esc == 117 {
+                if i + 6 > raw.len() {
+                    return .None
+                }
+                let cp = 0u32
+                let k: u64 = 0
+                while k < 4 {
+                    let .Some(n) = cl_hex_val(raw.byte(i + 2 + k)) else {
+                        return .None
+                    }
+                    cp = cp * 16 + n
+                    k += 1
+                }
+                cl_push_codepoint(mut out, cp)
+                i += 6
+            } else {
+                return .None
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .None
+}
+
+/// Parse one single-line TOML value. Unhandled scalar forms are `.Other`; unterminated or
+/// trailing-junk strings/arrays are `.Bad`.
+priv fn cl_parse_value(raw: str) -> TomlVal {
+    let start = 0
+    while start < raw.len() && (raw.byte(start) == 32 || raw.byte(start) == 9) {
+        start += 1
+    }
+    if start >= raw.len() {
+        return TomlVal.Bad
+    }
+    let b = raw.byte(start)
+    if b == 34 || b == 39 {
+        let quoted = cl_parse_quoted(raw, start)
+        let .Some(q) = quoted else {
+            return TomlVal.Bad
+        }
+        let value = q.0
+        let tail = q.1
+        while tail < raw.len() && (raw.byte(tail) == 32 || raw.byte(tail) == 9) {
+            tail += 1
+        }
+        if tail < raw.len() && raw.byte(tail) != 35 {
+            return TomlVal.Bad
+        }
+        return TomlVal.S { value }
+    }
+    if b == 91 {
+        let values: Vec<str> = []
+        let i = start + 1
+        while i < raw.len() {
+            let c = raw.byte(i)
+            if c == 32 || c == 9 || c == 44 {
+                i += 1
+                continue
+            }
+            if c == 93 {
+                let end = i + 1
+                let rest = end
+                while rest < raw.len() && (raw.byte(rest) == 32 || raw.byte(rest) == 9) {
+                    rest += 1
+                }
+                if rest < raw.len() && raw.byte(rest) != 35 {
+                    return TomlVal.Bad
+                }
+                return TomlVal.A { values }
+            }
+            if c == 34 || c == 39 {
+                let item = cl_parse_quoted(raw, i)
+                let .Some(pair) = item else {
+                    return TomlVal.Bad
+                }
+                values.push(pair.0)
+                i = pair.1
+                continue
+            }
+            return TomlVal.Bad
+        }
+        return TomlVal.Bad
+    }
+    TomlVal.Other
+}
+
+/// `name = value` -> the trimmed value text when the key matches.
+priv fn cl_key_value(line: str, key: str) -> Option<str> {
+    let eq_pos = 0
+    let found = false
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 61 {
+            eq_pos = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        return .None
+    }
+    let left = line[0..eq_pos].trim()
+    if left != key {
+        return .None
+    }
+    .Some(line[eq_pos + 1..line.len()].trim().clone())
+}
+
+fn cl_is_entry_name(name: str) -> bool {
+    let prefix = ""
+    if name.starts_with("cutfac-") {
+        prefix = "cutfac-"
+    } else if name.starts_with("content-factory-") {
+        prefix = "content-factory-"
+    } else {
+        return false
+    }
+    if name.len() <= prefix.len() {
+        return false
+    }
+    let i: u64 = prefix.len()
+    let has_alnum = false
+    while i < name.len() {
+        let b = name.byte(i)
+        let lower = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        if !(lower || digit || b == 45) {
+            return false
+        }
+        if lower || digit {
+            has_alnum = true
+        }
+        i += 1
+    }
+    has_alnum
+}
+
+priv fn cl_has_triple_quote(text: str) -> bool {
+    let dq = "\"\"\""
+    let sq = "'''"
+    find_sub(text.clone(), dq).is_some() || find_sub(text.clone(), sq).is_some()
+}
+
+/// True when a `key = value` line opens a multiline array/inline table/string or unterminated
+/// scalar this narrow parser does not implement. Such configs are rejected whole.
+priv fn cl_ambiguous_value_line(line: str) -> bool {
+    let eq: i64 = -1
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 61 {
+            eq = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if eq < 0 {
+        return false
+    }
+    let start = eq.to_u64() + 1
+    if start >= line.len() {
+        return true
+    }
+    let rhs = line[start..line.len()].trim().clone()
+    if rhs.is_empty() {
+        return true
+    }
+    let first = rhs.byte(0)
+    if first == 91 {
+        let clo = find_sub(rhs.clone(), "]")
+        let .Some(pos) = clo else { return true }
+        let tail = rhs[pos + 1..rhs.len()].trim().clone()
+        if !tail.is_empty() && !tail.starts_with("#") {
+            return true
+        }
+        return false
+    }
+    if first == 123 {
+        let clo = find_sub(rhs.clone(), "}")
+        let .Some(pos) = clo else { return true }
+        let tail = rhs[pos + 1..rhs.len()].trim().clone()
+        return !tail.is_empty() && !tail.starts_with("#")
+    }
+    if first == 34 || first == 39 {
+        return cl_parse_quoted(rhs.clone(), 0).is_none()
+    }
+    false
+}
+
+/// A whole table header on one line: `[name]` or `[[name]]`, optionally followed by a comment.
+priv fn cl_header_inner(line: str) -> Option<str> {
+    let start: u64 = 1
+    let closing = "]"
+    if line.starts_with("[[") {
+        start = 2
+        closing = "]]"
+    }
+    let close = find_sub(line.clone(), closing.clone())
+    let .Some(pos) = close else { return .None }
+    if pos < start {
+        return .None
+    }
+    let inner = line[start..pos].trim().clone()
+    let tail_start = pos + closing.len()
+    if tail_start < line.len() {
+        let tail = line[tail_start..line.len()].trim().clone()
+        if !tail.is_empty() && !tail.starts_with("#") {
+            return .None
+        }
+    }
+    .Some(inner)
+}
+
+priv fn cl_make_entry(
+    active: bool,
+    name: str,
+    command: str,
+    has_command: bool,
+    args: Vec<str>,
+    has_args: bool,
+) -> Option<CodexEntry> {
+    if !active || !has_command || !has_args || args.len() < 3 {
+        return .None
+    }
+    let n = args.len()
+    if args[n - 3] != "mcp" || args[n - 2] != "--workspace" {
+        return .None
+    }
+    let root = args[n - 1].clone()
+    if !root.starts_with("/") {
+        return .None
+    }
+    .Some(CodexEntry {
+        name: name.clone(),
+        command: command.clone(),
+        args: args.clone(),
+        root,
+    })
+}
+
+/// Extract Cutfac's registered MCP servers from Codex's config.toml. The parser is deliberately
+/// narrow: only top-level single-line `[mcp_servers.<canonical-name>]` tables with single-line
+/// `command` and `args` values are accepted. Multiline strings, multiline arrays/tables and any
+/// malformed header are rejected whole (fail closed) so ambiguous content is never rewritten.
+pub fn parse_codex_entries(text: str) -> CodexParse {
+    if cl_has_triple_quote(text.clone()) {
+        return CodexParse.Err { message: "ambiguous TOML" }
+    }
+    let entries: Vec<CodexEntry> = []
+    let seen_headers: Vec<str> = []
+    let lines = text.split("\n")
+    let cur_active = false
+    let cur_name = ""
+    let cur_command = ""
+    let has_command = false
+    let cur_args: Vec<str> = []
+    let has_args = false
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim().clone()
+        i += 1
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") {
+            if cl_header_inner(line.clone()) is .None {
+                return CodexParse.Err { message: "ambiguous TOML" }
+            }
+            let .Some(inner) = cl_header_inner(line.clone()) else {
+                return CodexParse.Err { message: "ambiguous TOML" }
+            }
+            let mut_seen = false
+            let hi: u64 = 0
+            while hi < seen_headers.len() {
+                if seen_headers[hi] == inner {
+                    mut_seen = true
+                }
+                hi += 1
+            }
+            if mut_seen {
+                return CodexParse.Err { message: "ambiguous TOML" }
+            }
+            seen_headers.push(inner.clone())
+            if cl_make_entry(
+                cur_active,
+                cur_name.clone(),
+                cur_command.clone(),
+                has_command,
+                cur_args.clone(),
+                has_args,
+            ) is .Some(entry) {
+                entries.push(move entry)
+            }
+            cur_active = false
+            cur_name = ""
+            cur_command = ""
+            has_command = false
+            cur_args = []
+            has_args = false
+            if !line.starts_with("[[") && inner.starts_with("mcp_servers.") &&
+                inner.len() > 12 {
+                let raw_name = inner[12..inner.len()].trim().clone()
+                let name = if raw_name.starts_with("\"") && raw_name.ends_with("\"") &&
+                    raw_name.len() >= 2 {
+                    raw_name[1..raw_name.len() - 1].clone()
+                } else {
+                    raw_name
+                }
+                if cl_is_entry_name(name.clone()) {
+                    cur_active = true
+                    cur_name = name
+                }
+            }
+            continue
+        }
+        if cl_ambiguous_value_line(line.clone()) {
+            return CodexParse.Err { message: "ambiguous TOML" }
+        }
+        if !cur_active {
+            continue
+        }
+        if cl_key_value(line.clone(), "command") is .Some(raw_cmd) {
+            if has_command {
+                return CodexParse.Err { message: "ambiguous TOML" }
+            }
+            match cl_parse_value(raw_cmd) {
+                .S { value } => {
+                    cur_command = value
+                    has_command = true
+                }
+                .Bad => {
+                    return CodexParse.Err { message: "malformed command value" }
+                }
+                _ => {
+                    cur_command = ""
+                    has_command = false
+                }
+            }
+            continue
+        }
+        if cl_key_value(line.clone(), "args") is .Some(raw_args) {
+            if has_args {
+                return CodexParse.Err { message: "ambiguous TOML" }
+            }
+            match cl_parse_value(raw_args) {
+                .A { values } => {
+                    cur_args = values
+                    has_args = true
+                }
+                .Bad => {
+                    return CodexParse.Err { message: "malformed args value" }
+                }
+                _ => {
+                    cur_args = []
+                    has_args = false
+                }
+            }
+            continue
+        }
+    }
+    if cl_make_entry(
+        cur_active,
+        cur_name,
+        cur_command,
+        has_command,
+        cur_args,
+        has_args,
+    ) is .Some(entry) {
+        entries.push(move entry)
+    }
+    CodexParse.Ok { entries }
+}
+
+pub fn codex_entry_same_launch(a: CodexEntry, b: CodexEntry) -> bool {
+    if a.name != b.name || a.command != b.command || a.args.len() != b.args.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.args.len() {
+        if a.args[i] != b.args[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// `cutfac codex-cleanup [--apply]`.
+pub fn plan_codex_cleanup(args: Vec<str>) -> CleanupPlan {
+    let spec = OptSpec { value_flags: [], bool_flags: ["--apply"] }
+    let parsed = match parse_cli(args, spec) {
+        .Err { message } => return CleanupPlan.Usage { message }
+        .Ok { parsed } => parsed
+    }
+    if parsed.positionals.len() > 0 {
+        return CleanupPlan.Usage { message: "unexpected argument" }
+    }
+    CleanupPlan.Run { apply: parsed.has("--apply") }
+}
+
+priv fn cl_trim_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+fn cl_within(dir: str, folder: str) -> bool {
+    if folder.is_empty() {
+        return false
+    }
+    let clean_folder = cl_trim_slashes(folder)
+    if clean_folder.is_empty() || clean_folder == "/" {
+        return false
+    }
+    let clean_dir = cl_trim_slashes(dir)
+    clean_dir.starts_with("$clean_folder/")
+}
+
+fn cl_in_temp(root: str, temp_roots: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < temp_roots.len() {
+        if cl_within(root, temp_roots[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn cl_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// `/Volumes/<name>...` -> `/Volumes/<name>` (matched case-insensitively), else None.
+fn cl_volume_of(root: str) -> Option<str> {
+    if !root.starts_with("/") {
+        return .None
+    }
+    let rest = root[1..root.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() < 2 {
+        return .None
+    }
+    if cl_lower(parts[0].clone()) != "volumes" {
+        return .None
+    }
+    let name = parts[1].clone()
+    if name.is_empty() {
+        return .None
+    }
+    .Some("/${parts[0]}/${name}")
+}
+
+@derive(Copy, Eq)
+priv enum Presence {
+    Here
+    Missing
+    Unknown
+}
+
+// A prefix alone is not proof of a temporary workspace. Keep aliases, dot segments,
+// unreadable ancestors and missing parents, even if the spelling starts with /tmp/.
+priv fn cl_presence(path: str, expected: std.sys.FileKind) -> Presence needs { std.sys.Fs } {
+    if !path.starts_with("/") || path == "/" || path.ends_with("/") ||
+        path.contains("//") || path.contains("\\") { return Presence.Unknown }
+    let i: u64 = 1
+    let start: u64 = 1
+    while i <= path.len() {
+        if i < path.len() && path.byte(i) != 47 {
+            if path.byte(i) < 32 || path.byte(i) == 127 { return Presence.Unknown }
+            i += 1
+            continue
+        }
+        let part = path[start..i]
+        if part == "." || part == ".." || part.is_empty() { return Presence.Unknown }
+        let leaf = i == path.len()
+        let st = try {
+            std.sys.Fs.lstat(path[0..i].clone())?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if leaf && kind == std.sys.IoKind.NotFound { return Presence.Missing }
+                return Presence.Unknown
+            }
+        }
+        if leaf {
+            if st.kind != expected { return Presence.Unknown }
+        } else if st.kind != .Dir {
+            return Presence.Unknown
+        }
+        i += 1
+        start = i
+    }
+    Presence.Here
+}
+
+fn cl_is_script(path: str) -> bool {
+    path.ends_with(".js") || path.ends_with(".ts") || path.ends_with(".mjs") ||
+    path.ends_with(".cjs") || path.ends_with(".mts") || path.ends_with(".cts")
+}
+
+fn cl_launch_file(entry: CodexEntry) -> Option<str> {
+    let n = entry.args.len()
+    if n >= 3 {
+        let limit = n - 3
+        let i: u64 = 0
+        while i < limit {
+            let a = entry.args[i].clone()
+            if a.starts_with("/") && cl_is_script(a.clone()) {
+                return .Some(a)
+            }
+            i += 1
+        }
+    }
+    if entry.command.starts_with("/") {
+        return .Some(entry.command.clone())
+    }
+    .None
+}
+
+priv fn cl_judge_one(entry: CodexEntry, temp_roots: Vec<str>) -> CleanupVerdict needs { std.sys.Fs } {
+    let root_presence = cl_presence(entry.root.clone(), .Dir)
+    if root_presence != Presence.Unknown && cl_in_temp(entry.root.clone(), temp_roots.clone()) {
+        return CleanupVerdict { entry: entry.clone(), remove: true, reason: "temporary folder" }
+    }
+    match root_presence {
+        Presence.Unknown => {
+            return CleanupVerdict { entry: entry.clone(), remove: false, reason: "could not check" }
+        }
+        Presence.Missing => {
+            if cl_volume_of(entry.root.clone()) is .Some(vol) {
+                match cl_presence(vol, .Dir) {
+                    Presence.Missing => {
+                        return CleanupVerdict {
+                            entry: entry.clone(),
+                            remove: false,
+                            reason: "volume not mounted",
+                        }
+                    }
+                    Presence.Unknown => {
+                        return CleanupVerdict {
+                            entry: entry.clone(),
+                            remove: false,
+                            reason: "could not check",
+                        }
+                    }
+                    Presence.Here => ()
+                }
+            }
+            let parent = path_dirname(entry.root.clone())
+            if cl_presence(parent, .Dir) == Presence.Here {
+                return CleanupVerdict { entry: entry.clone(), remove: true, reason: "missing root" }
+            }
+            return CleanupVerdict { entry: entry.clone(), remove: false, reason: "could not check" }
+        }
+        Presence.Here => ()
+    }
+    let launch_opt = cl_launch_file(entry.clone())
+    match launch_opt {
+        .None => CleanupVerdict { entry: entry.clone(), remove: false, reason: "live" }
+        .Some(launch) => {
+            match cl_presence(launch.clone(), .File) {
+                Presence.Here => CleanupVerdict { entry: entry.clone(), remove: false, reason: "live" }
+                Presence.Unknown => {
+                    CleanupVerdict { entry: entry.clone(), remove: false, reason: "could not check" }
+                }
+                Presence.Missing => {
+                    let parent = path_dirname(launch)
+                    if cl_presence(parent, .Dir) == Presence.Here {
+                        CleanupVerdict { entry: entry.clone(), remove: true, reason: "launch missing" }
+                    } else {
+                        CleanupVerdict { entry: entry.clone(), remove: false, reason: "could not check" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Judge each Cutfac entry in the user's Codex config as live or dead.
+pub fn judge_codex_entries(
+    entries: Vec<CodexEntry>,
+    temp_roots: Vec<str>,
+) -> Vec<CleanupVerdict> needs { std.sys.Fs } {
+    let out: Vec<CleanupVerdict> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(cl_judge_one(entries[i], temp_roots))
+        i += 1
+    }
+    out
+}
+
+pub fn default_temp_roots() -> Vec<str> needs { std.sys.Env } {
+    // TMPDIR is arbitrary process input, not authority to remove a live registration.
+    ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders"]
+}
+
+fn cl_join(dir: str, leaf: str) -> str {
+    let end = dir.len()
+    while end > 1 && dir.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let head = dir[0..end].clone()
+    "$head/$leaf"
+}
+
+/// Locate Codex's config without trimming environment values, so the same path identifies the
+/// same config on every read. Never opens or creates files.
+pub fn codex_config_file() -> CodexFile needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("CODEX_HOME") {
+        .Some(given) => {
+            if given.is_empty() {
+                return CodexFile.Err {
+                    message: "CODEX_HOME does not lead to a folder; Codex won't use it",
+                }
+            }
+            let dir = try {
+                std.sys.Fs.resolve(given)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    return CodexFile.Err {
+                        message: "CODEX_HOME does not lead to a folder; Codex won't use it",
+                    }
+                }
+            }
+            if cl_presence(dir.clone(), .Dir) != Presence.Here {
+                return CodexFile.Err {
+                    message: "CODEX_HOME does not lead to a folder; Codex won't use it",
+                }
+            }
+            CodexFile.Ok { file: cl_join(dir, "config.toml") }
+        }
+        .None => {
+            let .Some(home) = std.sys.Env.var("HOME") else {
+                return CodexFile.Err {
+                    message: "Could not find Codex's config: neither CODEX_HOME nor HOME is set",
+                }
+            }
+            if !home.starts_with("/") {
+                return CodexFile.Err {
+                    message: "Could not find Codex's config: neither CODEX_HOME nor HOME is set",
+                }
+            }
+            let dir = cl_join(home, ".codex")
+            let resolved = try {
+                std.sys.Fs.resolve(dir.clone())?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != std.sys.IoKind.NotFound {
+                        return CodexFile.Err { message: "Could not resolve the Codex home" }
+                    }
+                    return CodexFile.Ok { file: cl_join(dir, "config.toml") }
+                }
+            }
+            let dir_missing = try {
+                let _ = std.sys.Fs.lstat(resolved.clone())?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind == std.sys.IoKind.NotFound
+            }
+            if dir_missing {
+                return CodexFile.Ok { file: cl_join(dir, "config.toml") }
+            }
+            if cl_presence(resolved.clone(), .Dir) != Presence.Here {
+                return CodexFile.Err { message: "Could not verify the Codex home" }
+            }
+            CodexFile.Ok { file: cl_join(resolved, "config.toml") }
+        }
+    }
+}
+
+/// Read Codex's config from CODEX_HOME or `$HOME/.codex/config.toml`. A missing file means no
+/// entries. Dangling links, non-regular files, unreadable or ambiguous configs fail closed with
+/// fixed diagnostics so nothing is guessed or partially removed.
+pub fn read_codex_config() -> CodexConfigRead needs { std.sys.Fs, std.sys.Env } {
+    let file = match codex_config_file() {
+        .Err { message } => return CodexConfigRead.Err { message }
+        .Ok { file } => file
+    }
+    let kind_opt: Option<std.sys.FileKind> = try {
+        let st = std.sys.Fs.lstat(file.clone())?
+        .Some(st.kind)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                return CodexConfigRead.Ok { file, entries: [] }
+            }
+            return CodexConfigRead.Err { message: "Could not inspect the Codex config" }
+        }
+    }
+    let .Some(lkind) = kind_opt else {
+        return CodexConfigRead.Err { message: "Could not inspect the Codex config" }
+    }
+    if lkind == std.sys.FileKind.Symlink {
+        try {
+            let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file.clone()))?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound {
+                    return CodexConfigRead.Err {
+                        message: "Codex config is a dangling link; Cutfac leaves it alone",
+                    }
+                }
+                return CodexConfigRead.Err { message: "Could not read the Codex config" }
+            }
+        }
+        return CodexConfigRead.Err { message: "Codex config is a link; Cutfac leaves it alone" }
+    } else if lkind != std.sys.FileKind.File {
+        return CodexConfigRead.Err {
+            message: "Codex config is not a regular file; Cutfac leaves it alone",
+        }
+    }
+    let text = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file.clone(), 16_777_216)?
+        std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                return CodexConfigRead.Ok { file, entries: [] }
+            }
+            return CodexConfigRead.Err { message: "Could not read the Codex config" }
+        }
+        std.Malformed { .. } => {
+            return CodexConfigRead.Err {
+                message: "Couldn't parse the Codex config, so Cutfac left it alone",
+            }
+        }
+    }
+    match parse_codex_entries(text) {
+        .Ok { entries } => CodexConfigRead.Ok { file, entries }
+        .Err { .. } => CodexConfigRead.Err {
+            message: "Couldn't parse the Codex config, so Cutfac left it alone",
+        },
+    }
+}
+
+fn cl_list_has(items: Vec<str>, name: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cl_action(apply: bool, v: CleanupVerdict, changed: Vec<str>, failed: Vec<(str, str)>) -> str {
+    let name = v.entry.name.clone()
+    if !v.remove {
+        return "kept: ${v.reason}"
+    }
+    if !apply {
+        return "would remove: ${v.reason}"
+    }
+    if cl_list_has(changed, name.clone()) {
+        return "kept: it changed while the cleanup ran"
+    }
+    let i: u64 = 0
+    while i < failed.len() {
+        if failed[i].0 == name {
+            return "could not remove: ${v.reason}"
+        }
+        i += 1
+    }
+    "removed: ${v.reason}"
+}
+
+/// Human report lines for a dry run or applied cleanup, matching the original CLI wording.
+pub fn cleanup_report_lines(
+    file: str,
+    verdicts: Vec<CleanupVerdict>,
+    apply: bool,
+    changed: Vec<str>,
+    failed: Vec<(str, str)>,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    let shown_file = sanitize_text(file.clone(), 300)
+    if verdicts.len() == 0 {
+        lines.push("No entries of Cutfac's in $shown_file")
+        return lines
+    }
+    lines.push("Cutfac's entries in $shown_file:")
+    let dead: u64 = 0
+    let any_dead: bool = false
+    let i: u64 = 0
+    while i < verdicts.len() {
+        let v = verdicts[i].clone()
+        if v.remove {
+            dead += 1
+            any_dead = true
+        }
+        let action = cl_action(apply, v, changed, failed)
+        lines.push("  ${v.entry.name} → ${sanitize_text(v.entry.root.clone(), 300)}  [$action]")
+        i += 1
+    }
+    let f: u64 = 0
+    while f < failed.len() {
+        lines.push("  ${failed[f].0}: ${failed[f].1}")
+        f += 1
+    }
+    let kept_count: u64 = verdicts.len() - dead + changed.len()
+    if !apply {
+        lines.push("")
+        lines.push("$dead would be removed, $kept_count kept.")
+        if any_dead {
+            lines.push("Run `cutfac codex-cleanup --apply` to remove them.")
+        }
+        return lines
+    }
+    let removed: u64 = dead - failed.len() - changed.len()
+    lines.push("")
+    if failed.len() == 0 {
+        lines.push("$removed removed, $kept_count kept.")
+    } else {
+        lines.push("$removed removed, $kept_count kept, ${failed.len()} could not be removed.")
+    }
+    lines
+}
+
+fn cl_print_report(lines: Vec<str>) -> bool needs { std.sys.Stdio } {
+    let i: u64 = 0
+    while i < lines.len() {
+        if !print_line(lines[i].clone()) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Dry run without any process capability: list what would change and why.
+pub fn codex_cleanup_dry() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match read_codex_config() {
+        .Err { message } => runtime_error("codex-cleanup", message)
+        .Ok { file, entries } => {
+            let verdicts = judge_codex_entries(entries, default_temp_roots())
+            let lines = cleanup_report_lines(file, verdicts, false, [], [])
+            if cl_print_report(lines) { 0 } else { 1 }
+        }
+    }
+}
+
+fn cl_exit_ok(outcome: std.sys.Output) -> bool {
+    let code: i64 = match outcome.status {
+        std.sys.Exit.Code { code } => code.to_i64()
+        std.sys.Exit.Signal { number } => -(number.to_i64())
+        std.sys.Exit.Unknown => -1
+    }
+    code == 0
+}
+
+fn cl_run_codex_remove(name: str, home: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "CODEX_HOME=$home")
+    std.sys.arg(mut cmd, "codex")
+    std.sys.arg(mut cmd, "mcp")
+    std.sys.arg(mut cmd, "remove")
+    std.sys.arg(mut cmd, name)
+    std.sys.Process.run_status(cmd)?
+}
+
+// Lock the physical home, not config.toml (which Codex can atomically replace) or
+// a TMPDIR-dependent name. Recheck the directory identity before each subprocess.
+priv fn cl_home_matches(home: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    if cl_presence(home.clone(), .Dir) != Presence.Here { return false }
+    try {
+        let held = std.sys.Fs.stat_fd(fd)?
+        let current = std.sys.Fs.lstat(home)?
+        let .Some(identity) = held.file_id() else { return false }
+        held.kind == .Dir && current.kind == .Dir && current.file_id() == .Some(identity)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn codex_lock_acquire(home: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(home.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = fd_opt else { return .None }
+    if !cl_home_matches(home.clone(), fd) {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let locked = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked || !cl_home_matches(home, fd) {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+priv fn codex_lock_release(move fd: std.os.Fd) -> () needs { std.sys.Fs } {
+    let unlocked = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = unlocked
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// `cutfac codex-cleanup [--apply]`: list or remove Cutfac's dead Codex config entries.
+pub fn cmd_codex_cleanup(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if wants_help(args) {
+        let _ = print_line(command_usage("codex-cleanup"))
+        return 0
+    }
+    match plan_codex_cleanup(args) {
+        .Usage { message } => usage_error("codex-cleanup", message)
+        .Run { apply } => {
+            if !apply {
+                return codex_cleanup_dry()
+            }
+            let planned_file = match codex_config_file() {
+                .Err { message } => return runtime_error("codex-cleanup", message),
+                .Ok { file } => file,
+            }
+            let home = path_dirname(planned_file.clone())
+            let .Some(lock_fd) = codex_lock_acquire(home.clone()) else {
+                return runtime_error("codex-cleanup", "could not lock the Codex config; nothing was removed")
+            }
+            defer codex_lock_release(move lock_fd)
+
+            let file = ""
+            let entries: Vec<CodexEntry> = []
+            match read_codex_config() {
+                .Err { message } => return runtime_error("codex-cleanup", message),
+                .Ok { file: read_file, entries: read_entries } => {
+                    if read_file != planned_file {
+                        return runtime_error("codex-cleanup", "Codex config location changed; nothing was removed")
+                    }
+                    file = read_file
+                    entries = read_entries
+                }
+            }
+            let temps = default_temp_roots()
+            let verdicts = judge_codex_entries(entries.clone(), temps.clone())
+            let changed: Vec<str> = []
+            let failed: Vec<(str, str)> = []
+            let i: u64 = 0
+            while i < verdicts.len() {
+                let v = verdicts[i].clone()
+                i += 1
+                if !v.remove {
+                    continue
+                }
+                // Re-read and re-judge under the lock right before each removal; anything changed
+                // meanwhile is kept, and failures use fixed diagnostics with no process output.
+                let reread = read_codex_config()
+                let current: Vec<CodexEntry> = match reread {
+                    .Err { .. } => {
+                        failed.push((v.entry.name.clone(), "could not re-read the Codex config"))
+                        continue
+                    }
+                    .Ok { file: fresh_file, entries: fresh } => {
+                        if fresh_file != file {
+                            failed.push((v.entry.name.clone(), "Codex config location changed"))
+                            continue
+                        }
+                        fresh
+                    }
+                }
+                let same: Option<CodexEntry> = find_same_entry(current, v.entry)
+                let .Some(found) = same else {
+                    changed.push(v.entry.name.clone())
+                    continue
+                }
+                let again = judge_codex_entries([found], temps)
+                if again.len() == 0 || !again[0].remove {
+                    changed.push(v.entry.name.clone())
+                    continue
+                }
+                if !cl_home_matches(home.clone(), lock_fd) {
+                    failed.push((v.entry.name.clone(), "Codex home changed"))
+                    continue
+                }
+                let outcome = try {
+                    cl_run_codex_remove(v.entry.name.clone(), home.clone())?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        failed.push((v.entry.name.clone(), "could not run codex"))
+                        continue
+                    }
+                }
+                if outcome.timed_out {
+                    failed.push((v.entry.name.clone(), "codex timed out"))
+                    continue
+                }
+                if !cl_exit_ok(outcome) {
+                    failed.push((v.entry.name.clone(), "codex mcp remove failed"))
+                    continue
+                }
+                // Exit zero alone is not proof that this specific registration disappeared.
+                let removed = match read_codex_config() {
+                    .Ok { file: after_file, entries: after } => {
+                        after_file == file && cl_home_matches(home.clone(), lock_fd) &&
+                            find_same_entry(after, v.entry).is_none()
+                    }
+                    .Err { .. } => false
+                }
+                if !removed {
+                    failed.push((v.entry.name.clone(), "could not verify removal"))
+                }
+            }
+            let lines = cleanup_report_lines(file, verdicts, true, changed, failed.clone())
+            let _ = cl_print_report(lines)
+            if failed.len() > 0 {
+                let names = std.bytes.Bytes.with_capacity(64)
+                let k: u64 = 0
+                while k < failed.len() {
+                    if k > 0 {
+                        names.push_str(", ")
+                    }
+                    names.push_str(failed[k].0.clone())
+                    k += 1
+                }
+                std.sys.Stdio.eprintln(
+                    "cutfac codex-cleanup: Codex couldn't remove ${names.to_str() ?? ""}",
+                )
+                return 1
+            }
+            0
+        }
+    }
+}
+
+fn find_same_entry(entries: Vec<CodexEntry>, target: CodexEntry) -> Option<CodexEntry> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if codex_entry_same_launch(entries[i], target) {
+            return .Some(entries[i].clone())
+        }
+        i += 1
+    }
+    .None
+}

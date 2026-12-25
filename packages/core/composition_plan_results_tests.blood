@@ -1,0 +1,689 @@
+namespace cutfac.core
+
+// Focused tests for applying planning results to the lossless planning book through
+// planning_json: ideas/outline/concepts, storyboard revisions and alternatives,
+// selection guards, canvas rows, idempotency and guarded style-frame pins.
+
+priv fn cpr_t_json(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) ?? .Null
+}
+
+priv fn cpr_t_q(s: str) -> str {
+    std.json.encode(s.clone())
+}
+
+priv fn cpr_t_push_str(mut b: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        b.push_byte(s.byte(i))
+        i += 1
+    }
+}
+
+priv fn cpr_t_push_bytes(mut b: std.bytes.Bytes, bytes: Vec<u8>) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        b.push_byte(bytes[i])
+        i += 1
+    }
+}
+
+priv fn cpr_t_push_be32(mut b: std.bytes.Bytes, n: u64) {
+    b.push_byte(((n >> 24) & 255).to_u8())
+    b.push_byte(((n >> 16) & 255).to_u8())
+    b.push_byte(((n >> 8) & 255).to_u8())
+    b.push_byte((n & 255).to_u8())
+}
+
+priv fn cpr_t_png_chunk(mut b: std.bytes.Bytes, typ: str, data: Vec<u8>) {
+    cpr_t_push_be32(mut b, data.len())
+    let crc_buf = std.bytes.Bytes.with_capacity(4 + data.len())
+    cpr_t_push_str(mut crc_buf, typ.clone())
+    cpr_t_push_bytes(mut crc_buf, data.clone())
+    let crc = std.hash.crc32(crc_buf.view_of())
+    cpr_t_push_str(mut b, typ)
+    cpr_t_push_bytes(mut b, data)
+    cpr_t_push_be32(mut b, crc.to_u64())
+}
+
+priv fn cpr_t_png(width: u64, height: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    b.push_byte(137)
+    b.push_byte(80)
+    b.push_byte(78)
+    b.push_byte(71)
+    b.push_byte(13)
+    b.push_byte(10)
+    b.push_byte(26)
+    b.push_byte(10)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    cpr_t_push_be32(mut ihdr, width)
+    cpr_t_push_be32(mut ihdr, height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    cpr_t_png_chunk(mut b, "IHDR", std.bytes.Bytes.into_vec(move ihdr))
+    // Filter byte 0 and three black RGB bytes per pixel for every scanline.
+    let raw: Vec<u8> = []
+    while raw.len() < (1 + 3 * width) * height {
+        raw.push(0)
+    }
+    let zlib = std.compress.deflate.deflate_zlib(raw.view_of())
+    cpr_t_png_chunk(mut b, "IDAT", zlib)
+    let empty: Vec<u8> = []
+    cpr_t_png_chunk(mut b, "IEND", empty)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cpr_t_rev(ws: Workspace, id: str) -> str needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let root = cpr_t_json(planning_json(ws, id, "{}")?)
+    pj_get_str(root, "revision") ?? ""
+}
+
+priv fn cpr_t_conflict(ws: Workspace, id: str, req: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = planning_json(ws, id, req)?
+        ""
+    } catch {
+        PlanningError.Conflict { message } => message
+        PlanningError.CanvasFull { .. } |
+        PlanningError.ItemNotFound { .. } |
+        PlanningError.OutOfSelection { .. } |
+        PlanningError.CannotRemoveRow { .. } => "planning"
+        WorkspaceError.NotFound { .. } => "workspace"
+        WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } |
+        WorkspaceError.Io { .. } => "workspace"
+    }
+}
+
+priv fn cpr_t_seed(
+    ws: Workspace,
+    id: str,
+    created: str,
+    versions: Vec<std.json.Value>,
+    current: str,
+    canvas_items: Option<Vec<std.json.Value>>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let o = std.json.object()
+    o.push("version", pj_u64(1))
+    o.push("created", pj_str(created))
+    o.push("revision", pj_u64(1))
+    o.push("current", pj_str(current))
+    o.push("versions", pj_list(versions))
+    o.push("drafts", pj_empty_list())
+    if canvas_items is .Some(items) {
+        let cv = std.json.object()
+        cv.push("items", pj_list(items))
+        o.push("canvas", cv.finish())
+    }
+    ws.write_text("items/$id/planning.json", std.json.encode(o.finish()))?
+    ()
+}
+
+priv fn cpr_t_board_version(id: str, feedback_id: str, plan: std.json.Value) -> std.json.Value {
+    let value = std.json.object()
+    value.push("kind", pj_str("board"))
+    value.push("plan", plan)
+    let o = std.json.object()
+    o.push("id", pj_str(id))
+    o.push("feedbackId", pj_str(feedback_id))
+    o.push("index", pj_u64(0))
+    o.push("at", pj_str("t0"))
+    o.push("value", value.finish())
+    o.finish()
+}
+
+priv fn cpr_t_layer(id: str, src: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", pj_str("image"))
+    o.push("id", pj_str(id))
+    o.push("src", pj_str(src))
+    o.push("x", pj_u64(80))
+    o.push("y", pj_u64(45))
+    o.push("width", pj_u64(40))
+    o.push("height", pj_u64(40))
+    o.finish()
+}
+
+priv fn cpr_t_frame(background: str, src: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("width", pj_u64(160))
+    o.push("height", pj_u64(90))
+    o.push("background", pj_str(background))
+    o.push("layers", pj_list([cpr_t_layer("art", src)]))
+    o.finish()
+}
+
+priv fn cpr_t_still(scene: str, digest: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("src", pj_str("history/compositions/assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"))
+    o.push("width", pj_u64(160))
+    o.push("height", pj_u64(90))
+    o.push("scene", pj_str(scene))
+    o.push("revision", pj_str("rev-1"))
+    o.push("digest", pj_str(digest))
+    o.push("time", pj_f64(0.0))
+    o.finish()
+}
+
+priv fn cpr_t_figures() -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", pj_str("label"))
+    o.push("kind", pj_str("text"))
+    o.push("x", pj_f64(0.1))
+    o.push("y", pj_f64(0.8))
+    o.push("text", pj_str("Here"))
+    pj_list([o.finish()])
+}
+
+priv fn cpr_t_shot(
+    id: str,
+    visual: str,
+    line: str,
+    drawing: Option<str>,
+    with_still: bool,
+    with_frame: bool,
+) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", pj_str(id))
+    o.push("seconds", pj_f64(2.0))
+    o.push("sketch", pj_str(""))
+    if drawing is .Some(d) {
+        o.push("drawing", pj_str(d))
+    }
+    o.push("figures", cpr_t_figures())
+    o.push("visual", pj_str(visual))
+    o.push("line", pj_str(line))
+    o.push("purpose", pj_str("Beat"))
+    if with_frame {
+        o.push("frame", cpr_t_frame("#101943", "history/compositions/assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"))
+    }
+    if with_still {
+        o.push("still", cpr_t_still(id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+    }
+    o.finish()
+}
+
+priv fn cpr_t_plan(with_still: bool, with_frame: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("title", pj_str("Return"))
+    o.push("why", pj_str("Waiting"))
+    o.push("shots", pj_list([
+        cpr_t_shot("s1", "Platform", "Go", .Some("M0 0 L10 10"), with_still, with_frame),
+        cpr_t_shot("s2", "Steps", "Stay", .None, with_still, false),
+    ]))
+    o.finish()
+}
+
+priv fn cpr_t_add_fb(ws: Workspace, id: str, body: str, raw_json: str) -> Feedback needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    add_feedback_full(ws, id, Feedback {
+        id: "",
+        at: "",
+        body: body.clone(),
+        raw_json: raw_json.clone(),
+    })?
+}
+
+priv fn cpr_t_versions(book: std.json.Value) -> Vec<std.json.Value> {
+    sj_book_versions(book)
+}
+
+priv fn cpr_t_rows(book: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if pj_get(book.clone(), "canvas") is .Some(cv) {
+        if pj_get(cv, "items") is .Some(items) {
+            let list = pj_array_items(items) ?? []
+            let i: u64 = 0
+            while i < list.len() {
+                if pj_get_str(list[i].clone(), "kind") == .Some("row") {
+                    out.push(list[i].clone())
+                }
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn cpr_t_canvas_items(book: std.json.Value) -> Vec<std.json.Value> {
+    if pj_get(book.clone(), "canvas") is .Some(cv) {
+        if pj_get(cv, "items") is .Some(items) {
+            return pj_array_items(items) ?? []
+        }
+    }
+    []
+}
+
+test "planning_json applies ideas, outline and concepts results against saved feedback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Plan Results", "", "", "")?
+
+        // Ideas feedback, applied and then replayed unchanged.
+        let ideas_fb = cpr_t_add_fb(ws, id.clone(), "Suggest ideas", "{\"creative\":{\"kind\":\"ideas\"}}")?
+        assert get_item(ws, id.clone())?.feedback[0].raw_json.contains("creative")
+        let rev0 = cpr_t_rev(ws, id.clone())?
+        let ideas_req = "{\"revision\":${cpr_t_q(rev0)},\"feedbackId\":${cpr_t_q(ideas_fb.id)},\"result\":{\"ideas\":[{\"title\":\"Spring\",\"hook\":\"Bud\",\"premise\":\"Growth\",\"why\":\"Bright\",\"seconds\":4,\"basis\":\"notes\"}],\"recommendation\":{\"number\":1,\"reason\":\"First\"}}}"
+        let applied = cpr_t_json(planning_json(ws, id.clone(), ideas_req.clone())?)
+        let book1 = pj_get(applied.clone(), "planning") ?? .Null
+        assert pj_get_str(book1.clone(), "current") == .Some("${ideas_fb.id}/0/result")
+        let versions1 = cpr_t_versions(book1.clone())
+        assert versions1.len() == 1
+        let v1 = versions1[0].clone()
+        assert pj_get_str(v1.clone(), "id") == .Some("${ideas_fb.id}/0/result")
+        assert pj_get_str(v1.clone(), "feedbackId") == .Some(ideas_fb.id.clone())
+        assert pj_get_str(v1.clone(), "at") == .Some(ideas_fb.at.clone())
+        let value1 = pj_get(v1, "value") ?? .Null
+        assert pj_get_str(value1.clone(), "kind") == .Some("ideas")
+        let first_idea = pj_list_at(pj_get(value1.clone(), "ideas") ?? .Null, 0) ?? .Null
+        assert pj_get_str(first_idea, "basis") == .Some("notes")
+        assert pj_get_str(pj_get(value1, "recommendation") ?? .Null, "reason") == .Some("First")
+        let rev1 = pj_get_str(applied.clone(), "revision") ?? ""
+        let file1 = ws.read_text("items/$id/planning.json")?
+
+        // Idempotent replay returns the same revision token and bytes.
+        let replay_req = "{\"revision\":${cpr_t_q(rev1.clone())},\"feedbackId\":${cpr_t_q(ideas_fb.id)},\"result\":{\"ideas\":[{\"title\":\"Spring\",\"hook\":\"Bud\",\"premise\":\"Growth\",\"why\":\"Bright\",\"seconds\":4,\"basis\":\"notes\"}],\"recommendation\":{\"number\":1,\"reason\":\"First\"}}}"
+        let replay = cpr_t_json(planning_json(ws, id.clone(), replay_req)?)
+        assert pj_get_str(replay, "revision") == .Some(rev1.clone())
+        assert ws.read_text("items/$id/planning.json")? == file1
+        assert cpr_t_versions(cpr_t_json(file1.clone())).len() == 1
+
+        // Wrong result kind for the saved request is refused without a write.
+        let mismatch = cpr_t_conflict(ws, id.clone(), "{\"revision\":${cpr_t_q(rev1.clone())},\"feedbackId\":${cpr_t_q(ideas_fb.id)},\"result\":{\"outline\":{\"title\":\"T\",\"hook\":\"H\",\"cast\":\"C\",\"story\":\"S\",\"look\":\"L\",\"script\":\"Q\"}}}")
+        assert !mismatch.is_empty() && mismatch != "workspace"
+        assert ws.read_text("items/$id/planning.json")? == file1
+
+        // Outline creative request stores the complete outline value.
+        let outline_fb = cpr_t_add_fb(ws, id.clone(), "Outline", "{\"creative\":{\"kind\":\"outline\"}}")?
+        let outline_req = "{\"revision\":${cpr_t_q(rev1.clone())},\"feedbackId\":${cpr_t_q(outline_fb.id)},\"result\":{\"outline\":{\"title\":\"Return\",\"hook\":\"Open\",\"cast\":\"Two\",\"story\":\"Whole\",\"look\":\"Warm\",\"script\":\"Go\\nStay\",\"sound\":\"Music\",\"drawing\":\"M0 0 L8 8\"}}}"
+        let outlined = cpr_t_json(planning_json(ws, id.clone(), outline_req)?)
+        let book2 = pj_get(outlined.clone(), "planning") ?? .Null
+        assert pj_get_str(book2.clone(), "current") == .Some("${outline_fb.id}/0/result")
+        let v2 = cpr_t_versions(book2)[1].clone()
+        let ov = pj_get(v2, "value") ?? .Null
+        assert pj_get_str(ov.clone(), "kind") == .Some("outline")
+        let outline_val = pj_get(ov, "outline") ?? .Null
+        assert pj_get_str(outline_val.clone(), "sound") == .Some("Music")
+        assert pj_get_str(outline_val, "drawing") == .Some("M0 0 L8 8")
+        let rev2 = pj_get_str(outlined, "revision") ?? ""
+
+        // /storyboard message yields board versions with stable generated shot IDs.
+        let board_fb = cpr_t_add_fb(ws, id.clone(), "/storyboard\nSpring", "")?
+        let concept = "{\"title\":\"Harbor\",\"why\":\"Quiet\",\"shots\":[{\"seconds\":2,\"sketch\":\"\",\"visual\":\"Pier\",\"line\":\"Go\",\"purpose\":\"Opening\"},{\"seconds\":2,\"sketch\":\"\",\"visual\":\"Boat\",\"line\":\"Stay\",\"purpose\":\"Next\"}]}"
+        let board_req = "{\"revision\":${cpr_t_q(rev2.clone())},\"feedbackId\":${cpr_t_q(board_fb.id)},\"result\":{\"concepts\":[${concept}]}}"
+        let boarded = cpr_t_json(planning_json(ws, id.clone(), board_req)?)
+        let book3 = pj_get(boarded.clone(), "planning") ?? .Null
+        assert pj_get_str(book3.clone(), "current") == .Some("${board_fb.id}/0/result")
+        let versions3 = cpr_t_versions(book3.clone())
+        assert versions3.len() == 3
+        let v3 = versions3[2].clone()
+        let p3 = sj_version_plan(v3) ?? .Null
+        let shots3 = sj_plan_shots(p3)
+        assert shots3.len() == 2
+        let sid0 = pj_get_str(shots3[0].clone(), "id") ?? ""
+        let sid1 = pj_get_str(shots3[1].clone(), "id") ?? ""
+        assert !sid0.is_empty() && !sid1.is_empty() && sid0 != sid1
+        // A second concept with explicit IDs keeps them and gets an independent version.
+        let rev3 = pj_get_str(boarded, "revision") ?? ""
+        let concepts_fb = cpr_t_add_fb(ws, id.clone(), "/storyboard", "")?
+        let c2 = "{\"title\":\"Second\",\"why\":\"Other\",\"shots\":[{\"id\":\"alpha\",\"seconds\":1,\"sketch\":\"\",\"visual\":\"A\",\"line\":\"\",\"purpose\":\"P\"}]}"
+        let concepts_req = "{\"revision\":${cpr_t_q(rev3.clone())},\"feedbackId\":${cpr_t_q(concepts_fb.id)},\"result\":{\"concepts\":[${concept},${c2}]}}"
+        let concepts = cpr_t_json(planning_json(ws, id.clone(), concepts_req)?)
+        let book4 = pj_get(concepts.clone(), "planning") ?? .Null
+        // An unrelated existing board stays current; the new concepts are not selected over it.
+        assert pj_get_str(book4.clone(), "current") == .Some("${board_fb.id}/0/result")
+        let versions4 = cpr_t_versions(book4.clone())
+        assert versions4.len() == 5
+        let c2v = versions4[4].clone()
+        assert pj_get_str(c2v.clone(), "id") == .Some("${concepts_fb.id}/1/result")
+        assert pj_get_str(c2v.clone(), "feedbackId") == .Some(concepts_fb.id)
+        let c2p = sj_version_plan(c2v) ?? .Null
+        let c2shots = sj_plan_shots(c2p)
+        assert pj_get_str(c2shots[0].clone(), "id") == .Some("alpha")
+
+        // A concept result cannot inject a frame or still; only sketch fields are accepted.
+        let inject_fb = cpr_t_add_fb(ws, id.clone(), "/storyboard", "")?
+        let rev_mid = cpr_t_rev(ws, id.clone())?
+        let injected = "{\"title\":\"Fake\",\"why\":\"Injected\",\"shots\":[{\"seconds\":1,\"sketch\":\"\",\"visual\":\"V\",\"line\":\"\",\"purpose\":\"P\",\"frame\":{\"width\":160,\"height\":90,\"background\":\"#101943\",\"layers\":[{\"kind\":\"image\",\"id\":\"art\",\"src\":\"history/compositions/assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png\",\"x\":80,\"y\":45,\"width\":40,\"height\":40}]}}]}"
+        let inject_req = "{\"revision\":${cpr_t_q(rev_mid)},\"feedbackId\":${cpr_t_q(inject_fb.id)},\"result\":{\"concepts\":[${injected}]}}"
+        let before_inject = ws.read_text("items/$id/planning.json")?
+        let inject_msg = cpr_t_conflict(ws, id.clone(), inject_req)
+        assert inject_msg.contains("without frame or still")
+        assert ws.read_text("items/$id/planning.json")? == before_inject
+
+        // Closed requests and absent feedback refuse new results.
+        let closed_fb = cpr_t_add_fb(ws, id.clone(), "Suggest", "{\"creative\":{\"kind\":\"ideas\"}}")?
+        let _ = resolve_feedback(ws, id.clone(), closed_fb.id.clone(), "Done")?
+        let rev4 = cpr_t_rev(ws, id.clone())?
+        let closed_msg = cpr_t_conflict(ws, id.clone(), "{\"revision\":${cpr_t_q(rev4.clone())},\"feedbackId\":${cpr_t_q(closed_fb.id)},\"result\":{\"ideas\":[{\"title\":\"A\",\"hook\":\"B\",\"premise\":\"C\",\"why\":\"D\",\"seconds\":1}]}}")
+        assert closed_msg == "This request is already resolved. Ask for more in a new request."
+        let absent_msg = cpr_t_conflict(ws, id.clone(), "{\"revision\":${cpr_t_q(rev4.clone())},\"feedbackId\":\"fb-missing\",\"result\":{\"ideas\":[{\"title\":\"A\",\"hook\":\"B\",\"premise\":\"C\",\"why\":\"D\",\"seconds\":1}]}}")
+        assert !absent_msg.is_empty() && absent_msg != "workspace"
+        assert !doc.created.is_empty()
+    }
+}
+
+test "storyboard changes keep stable ids, figures, frames and still semantics" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Story Changes", "", "", "")?
+        let plan = cpr_t_plan(true, true)
+        cpr_t_seed(ws, id.clone(), doc.created.clone(), [cpr_t_board_version("v1", "base-fb", plan.clone())], "v1", .Some([{
+            let r = std.json.object()
+            r.push("id", pj_str("main"))
+            r.push("kind", pj_str("row"))
+            r.push("x", pj_u64(0))
+            r.push("y", pj_u64(0))
+            r.push("version", pj_str("v1"))
+            r.finish()
+        }]))?
+        let sb = std.json.object()
+        sb.push("base", pj_str("v1"))
+        sb.push("selected", pj_list([pj_u64(1)]))
+        sb.push("plan", plan.clone())
+        let raw = std.json.object()
+        raw.push("storyboard", sb.finish())
+        let fb = cpr_t_add_fb(ws, id.clone(), "Change the opening", std.json.encode(raw.finish()))?
+        let rev = cpr_t_rev(ws, id.clone())?
+        let change = "{\"changes\":[{\"number\":1,\"id\":\"s1\",\"seconds\":1.5,\"sketch\":\"\",\"visual\":\"Face\",\"line\":\"Wait\",\"purpose\":\"Beat\"}]}"
+        let req = "{\"revision\":${cpr_t_q(rev)},\"feedbackId\":${cpr_t_q(fb.id)},\"result\":${change}}"
+        let out = cpr_t_json(planning_json(ws, id.clone(), req)?)
+        let book = pj_get(out.clone(), "planning") ?? .Null
+        assert pj_get_str(book.clone(), "current") == .Some("${fb.id}/0/result")
+        let versions = cpr_t_versions(book.clone())
+        assert versions.len() == 2
+        let nv = versions[1].clone()
+        assert pj_get_str(nv.clone(), "parent") == .Some("v1")
+        assert pj_get_str(nv.clone(), "id") == .Some("${fb.id}/0/result")
+        let np = sj_version_plan(nv) ?? .Null
+        let shots = sj_plan_shots(np)
+        assert shots.len() == 2
+        let s1 = shots[0].clone()
+        assert pj_get_str(s1.clone(), "id") == .Some("s1")
+        assert pj_get_str(s1.clone(), "line") == .Some("Wait")
+        assert pj_get_str(s1.clone(), "visual") == .Some("Face")
+        assert pj_get(s1.clone(), "frame") is .Some(_)
+        assert pj_get(s1.clone(), "still") is .None
+        assert pj_get(s1.clone(), "figures") is .Some(_)
+        assert pj_get(s1.clone(), "drawing") is .None
+        let s2 = shots[1].clone()
+        assert pj_get_str(s2.clone(), "line") == .Some("Stay")
+        assert pj_get(s2.clone(), "still") is .Some(_)
+        let rows = cpr_t_rows(book.clone())
+        assert rows.len() == 1
+        assert pj_get_str(rows[0].clone(), "version") == .Some("${fb.id}/0/result")
+
+        // A bad shot subset is refused and leaves the file and versions untouched.
+        let before = ws.read_text("items/$id/planning.json")?
+        let rev_after = pj_get_str(out, "revision") ?? ""
+        let bad_sb = std.json.object()
+        bad_sb.push("base", pj_str("v1"))
+        bad_sb.push("selected", pj_list([pj_u64(1)]))
+        bad_sb.push("plan", plan.clone())
+        let bad_raw = std.json.object()
+        bad_raw.push("storyboard", bad_sb.finish())
+        let bad_fb = cpr_t_add_fb(ws, id.clone(), "Wrong cut", std.json.encode(bad_raw.finish()))?
+        let bad_req = "{\"revision\":${cpr_t_q(rev_after.clone())},\"feedbackId\":${cpr_t_q(bad_fb.id)},\"result\":{\"changes\":[{\"number\":2,\"id\":\"s2\",\"seconds\":1.5,\"sketch\":\"\",\"visual\":\"Wrong\",\"line\":\"No\",\"purpose\":\"Beat\"}]}}"
+        let bad_msg = cpr_t_conflict(ws, id.clone(), bad_req)
+        assert bad_msg == "The result does not match this planning request. Only change the requested shots."
+        assert ws.read_text("items/$id/planning.json")? == before
+
+        // Stale base is refused as well.
+        let stale_sb = std.json.object()
+        stale_sb.push("base", pj_str("gone-version"))
+        stale_sb.push("selected", pj_list([pj_u64(1)]))
+        stale_sb.push("plan", plan.clone())
+        let stale_raw = std.json.object()
+        stale_raw.push("storyboard", stale_sb.finish())
+        let stale_fb = cpr_t_add_fb(ws, id.clone(), "Stale base", std.json.encode(stale_raw.finish()))?
+        let stale_req = "{\"revision\":${cpr_t_q(rev_after)},\"feedbackId\":${cpr_t_q(stale_fb.id)},\"result\":{\"changes\":[{\"number\":1,\"id\":\"s1\",\"seconds\":1.5,\"sketch\":\"\",\"visual\":\"Face\",\"line\":\"Wait\",\"purpose\":\"Beat\"}]}}"
+        let stale_msg = cpr_t_conflict(ws, id.clone(), stale_req)
+        assert !stale_msg.is_empty() && stale_msg != "workspace"
+        assert ws.read_text("items/$id/planning.json")? == before
+    }
+}
+
+test "storyboard alternatives stack rows below the source, redraw independently, and enforce variant count" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Story Options", "", "", "")?
+        let plan = cpr_t_plan(true, true)
+        let row = std.json.object()
+        row.push("id", pj_str("main"))
+        row.push("kind", pj_str("row"))
+        row.push("x", pj_u64(0))
+        row.push("y", pj_u64(0))
+        row.push("version", pj_str("v1"))
+        row.push("rev", pj_u64(1))
+        let in_way = std.json.object()
+        in_way.push("id", pj_str("in-way"))
+        in_way.push("kind", pj_str("note"))
+        in_way.push("x", pj_u64(0))
+        in_way.push("y", pj_u64(440))
+        in_way.push("text", pj_str("in-way"))
+        in_way.push("rev", pj_u64(1))
+        let beside = std.json.object()
+        beside.push("id", pj_str("beside"))
+        beside.push("kind", pj_str("note"))
+        beside.push("x", pj_u64(700))
+        beside.push("y", pj_u64(440))
+        beside.push("text", pj_str("beside"))
+        beside.push("rev", pj_u64(1))
+        cpr_t_seed(ws, id.clone(), doc.created.clone(), [cpr_t_board_version("v1", "base-fb", plan.clone())], "v1", .Some([row.finish(), in_way.finish(), beside.finish()]))?
+        let sb = std.json.object()
+        sb.push("base", pj_str("v1"))
+        sb.push("selected", pj_list([pj_u64(1)]))
+        sb.push("variants", pj_u64(2))
+        sb.push("plan", plan.clone())
+        let raw = std.json.object()
+        raw.push("storyboard", sb.finish())
+        let fb = cpr_t_add_fb(ws, id.clone(), "Two options", std.json.encode(raw.finish()))?
+        let rev = cpr_t_rev(ws, id.clone())?
+        let alt1 = "{\"title\":\"Quiet\",\"changes\":[{\"number\":1,\"id\":\"s1\",\"seconds\":2,\"sketch\":\"\",\"visual\":\"Face\",\"line\":\"Option A\",\"purpose\":\"Beat\"}]}"
+        let alt2 = "{\"changes\":[{\"number\":1,\"id\":\"s1\",\"seconds\":2,\"sketch\":\"\",\"visual\":\"Platform\",\"drawing\":\"M0 0 L10 10\",\"line\":\"Option B\",\"purpose\":\"New beat\"}]}"
+        let req = "{\"revision\":${cpr_t_q(rev)},\"feedbackId\":${cpr_t_q(fb.id)},\"result\":{\"alternatives\":[${alt1},${alt2}]}}"
+        let out = cpr_t_json(planning_json(ws, id.clone(), req)?)
+        let book = pj_get(out.clone(), "planning") ?? .Null
+        let options = cpr_t_versions(book.clone())
+        let keep: Vec<std.json.Value> = []
+        let i: u64 = 0
+        while i < options.len() {
+            let v = options[i].clone()
+            if pj_get_str(v.clone(), "feedbackId") == .Some(fb.id.clone()) {
+                keep.push(v)
+            }
+            i += 1
+        }
+        assert keep.len() == 2
+        assert pj_get_str(keep[0].clone(), "id") == .Some("${fb.id}/0/result")
+        assert pj_get_str(keep[1].clone(), "id") == .Some("${fb.id}/1/result")
+        let p0 = sj_version_plan(keep[0].clone()) ?? .Null
+        let p1 = sj_version_plan(keep[1].clone()) ?? .Null
+        assert pj_get_str(p0.clone(), "title") == .Some("Quiet")
+        assert pj_get_str(p1.clone(), "title") == .Some("Return · 2")
+        let s0 = sj_plan_shots(p0)[0].clone()
+        let s1 = sj_plan_shots(p1)[0].clone()
+        assert pj_get_str(s0.clone(), "line") == .Some("Option A")
+        assert pj_get(s0.clone(), "frame") is .None
+        assert pj_get(s0.clone(), "still") is .None
+        assert pj_get(s0, "figures") is .Some(_)
+        assert pj_get_str(s1.clone(), "line") == .Some("Option B")
+        assert pj_get(s1.clone(), "frame") is .Some(_)
+        assert pj_get(s1.clone(), "still") is .None
+        // Source row stays on its base; option rows stack below it and push the in-way note down.
+        let rows = cpr_t_rows(book.clone())
+        assert rows.len() == 3
+        assert pj_get_str(rows[0].clone(), "version") == .Some("v1")
+        assert pj_get_str(rows[1].clone(), "version") == .Some("${fb.id}/0/result")
+        assert pj_get_str(rows[2].clone(), "version") == .Some("${fb.id}/1/result")
+        assert pj_get_f64(rows[1].clone(), "y") == .Some(440.0)
+        assert pj_get_f64(rows[2].clone(), "y") == .Some(880.0)
+        let items = cpr_t_canvas_items(book.clone())
+        let j: u64 = 0
+        while j < items.len() {
+            let it = items[j].clone()
+            if pj_get_str(it.clone(), "id") == .Some("in-way") {
+                assert pj_get_f64(it, "y") == .Some(1320.0)
+            }
+            if pj_get_str(it.clone(), "id") == .Some("beside") {
+                assert pj_get_f64(it, "y") == .Some(440.0)
+            }
+            j += 1
+        }
+        // Replay is idempotent.
+        let rev_after = pj_get_str(out, "revision") ?? ""
+        let file_after = ws.read_text("items/$id/planning.json")?
+        let replay_req = "{\"revision\":${cpr_t_q(rev_after)},\"feedbackId\":${cpr_t_q(fb.id)},\"result\":{\"alternatives\":[${alt1},${alt2}]}}"
+        let replay = cpr_t_json(planning_json(ws, id.clone(), replay_req)?)
+        assert pj_get_str(replay, "revision") == .Some(rev_after.clone())
+        assert ws.read_text("items/$id/planning.json")? == file_after
+        assert cpr_t_versions(book).len() == 3
+
+        // Requesting three variants but returning two is refused with the count guidance.
+        let sb3 = std.json.object()
+        sb3.push("base", pj_str("v1"))
+        sb3.push("selected", pj_list([pj_u64(1)]))
+        sb3.push("variants", pj_u64(3))
+        sb3.push("plan", plan)
+        let raw3 = std.json.object()
+        raw3.push("storyboard", sb3.finish())
+        let fb3 = cpr_t_add_fb(ws, id.clone(), "Three options", std.json.encode(raw3.finish()))?
+        let req3 = "{\"revision\":${cpr_t_q(rev_after.clone())},\"feedbackId\":${cpr_t_q(fb3.id)},\"result\":{\"alternatives\":[${alt1},${alt2}]}}"
+        let msg = cpr_t_conflict(ws, id.clone(), req3)
+        assert msg == "Return alternatives with exactly 3 distinct takes matching the selected shots."
+        assert ws.read_text("items/$id/planning.json")? == file_after
+    }
+}
+
+test "style frames pin artwork, update the selected shot and refuse bad selections atomically" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Style Result", "", "", "")?
+        let plan = cpr_t_plan(true, false)
+        cpr_t_seed(ws, id.clone(), doc.created.clone(), [cpr_t_board_version("v1", "base-fb", plan.clone())], "v1", .None)?
+        let sb = std.json.object()
+        sb.push("base", pj_str("v1"))
+        sb.push("selected", pj_list([pj_u64(2)]))
+        sb.push("styleFrames", pj_bool(true))
+        sb.push("plan", plan.clone())
+        let raw = std.json.object()
+        raw.push("storyboard", sb.finish())
+        let fb = cpr_t_add_fb(ws, id.clone(), "Paint the boat", std.json.encode(raw.finish()))?
+        let folder = "artwork/${file_key(fb.id)}"
+        let working = "$folder/paint.png"
+        let png = cpr_t_png(20, 20)
+        ws.mkdir("items/$id/$folder")?
+        ws.write_bytes("items/$id/$working", png.clone())?
+        let rev = cpr_t_rev(ws, id.clone())?
+        let req = "{\"revision\":${cpr_t_q(rev)},\"feedbackId\":${cpr_t_q(fb.id)},\"result\":{\"frames\":[{\"number\":2,\"width\":180,\"height\":320,\"background\":\"#162031\",\"visual\":\"New boat\",\"layers\":[{\"id\":\"hull\",\"src\":${cpr_t_q(working.clone())},\"opacity\":0.2,\"motion\":\"camera\"}]}]}}"
+        let pinned = style_asset_path(style_sha256_hex(png.view_of()), "png")
+        let original = ws.read_text("items/$id/planning.json")?
+        let capped = planning_set_revision(cpr_t_json(original), 18446744073709551613)
+        ws.write_text("items/$id/planning.json", std.json.encode(capped))?
+        let capped_req = pj_set(cpr_t_json(req), "revision", pj_str(cpr_t_rev(ws, id.clone())?))
+        assert cpr_t_conflict(ws, id.clone(), std.json.encode(capped_req)) == "Invalid planning revision."
+        assert !ws.exists("items/$id/$pinned")?
+        ws.write_text("items/$id/planning.json", original)?
+        let out = cpr_t_json(planning_json(ws, id.clone(), req)?)
+        let book = pj_get(out.clone(), "planning") ?? .Null
+        let versions = cpr_t_versions(book.clone())
+        assert versions.len() == 2
+        let nv = versions[1].clone()
+        let np = sj_version_plan(nv) ?? .Null
+        let shots = sj_plan_shots(np)
+        let s2 = shots[1].clone()
+        assert pj_get_str(s2.clone(), "id") == .Some("s2")
+        assert pj_get_str(s2.clone(), "visual") == .Some("New boat")
+        assert pj_get(s2.clone(), "still") is .None
+        let frame = pj_get(s2, "frame") ?? .Null
+        assert pj_get_str(frame.clone(), "background") == .Some("#162031")
+        let layers = pj_get(frame, "layers") ?? .Null
+        let layer = pj_list_at(layers, 0) ?? .Null
+        assert pj_get_str(layer.clone(), "id") == .Some("hull")
+        assert pj_get_str(layer.clone(), "src") == .Some(pinned.clone())
+        assert pj_get_u64(layer.clone(), "x") == .Some(90)
+        assert pj_get_u64(layer.clone(), "y") == .Some(160)
+        assert pj_get_u64(layer.clone(), "width") == .Some(180)
+        assert pj_get(layer.clone(), "opacity") is .None
+        assert pj_get(layer, "motion") is .None
+        assert ws.exists("items/$id/$pinned")?
+        assert ws.read_bytes("items/$id/$pinned")? == png
+        let rev_after = pj_get_str(out, "revision") ?? ""
+        let file_after = ws.read_text("items/$id/planning.json")?
+
+        // Replay is idempotent.
+        let replay_req = "{\"revision\":${cpr_t_q(rev_after.clone())},\"feedbackId\":${cpr_t_q(fb.id)},\"result\":{\"frames\":[{\"number\":2,\"width\":180,\"height\":320,\"background\":\"#162031\",\"visual\":\"New boat\",\"layers\":[{\"id\":\"hull\",\"src\":${cpr_t_q(working.clone())},\"opacity\":0.2,\"motion\":\"camera\"}]}]}}"
+        let replay = cpr_t_json(planning_json(ws, id.clone(), replay_req)?)
+        assert pj_get_str(replay, "revision") == .Some(rev_after.clone())
+        assert ws.read_text("items/$id/planning.json")? == file_after
+
+        // Identical JSON is not an identical result if the working image changed.
+        let replacement = cpr_t_png(22, 22)
+        let other_pin = style_asset_path(style_sha256_hex(replacement.view_of()), "png")
+        ws.write_bytes("items/$id/$working", replacement)?
+        assert cpr_t_conflict(ws, id, replay_req).contains("plan changed elsewhere")
+        assert !ws.exists("items/$id/$other_pin")?
+        assert ws.read_bytes("items/$id/$pinned")? == png
+        assert ws.read_text("items/$id/planning.json")? == file_after
+
+        // Wrong shot number and a foreign path are refused before writing any pin.
+        let bad_sb = std.json.object()
+        bad_sb.push("base", pj_str("v1"))
+        bad_sb.push("selected", pj_list([pj_u64(1)]))
+        bad_sb.push("styleFrames", pj_bool(true))
+        bad_sb.push("plan", plan.clone())
+        let bad_raw = std.json.object()
+        bad_raw.push("storyboard", bad_sb.finish())
+        let bad_fb = cpr_t_add_fb(ws, id.clone(), "Paint cut 1", std.json.encode(bad_raw.finish()))?
+        let bad_work = "artwork/${file_key(bad_fb.id)}/paint.png"
+        ws.mkdir("items/$id/artwork/${file_key(bad_fb.id)}")?
+        ws.write_bytes("items/$id/$bad_work", png.clone())?
+        let wrong_req = "{\"revision\":${cpr_t_q(rev_after.clone())},\"feedbackId\":${cpr_t_q(bad_fb.id)},\"result\":{\"frames\":[{\"number\":2,\"width\":180,\"height\":320,\"background\":\"#162031\",\"layers\":[{\"id\":\"hull\",\"src\":${cpr_t_q(bad_work.clone())}}]}]}}"
+        let wrong = cpr_t_conflict(ws, id.clone(), wrong_req)
+        assert wrong.contains("selected shot")
+        assert ws.read_text("items/$id/planning.json")? == file_after
+        assert ws.exists("items/$id/$pinned")?
+        assert ws.read_bytes("items/$id/$pinned")? == png
+
+        let foreign_req = "{\"revision\":${cpr_t_q(rev_after.clone())},\"feedbackId\":${cpr_t_q(bad_fb.id)},\"result\":{\"frames\":[{\"number\":1,\"width\":180,\"height\":320,\"background\":\"#162031\",\"layers\":[{\"id\":\"hull\",\"src\":\"references/other.png\"}]}]}}"
+        let foreign = cpr_t_conflict(ws, id.clone(), foreign_req)
+        assert foreign.contains("artwork/")
+        assert ws.read_text("items/$id/planning.json")? == file_after
+
+        // A conflicting second target fails before any new pin from the same result is written.
+        let png_a = cpr_t_png(24, 24)
+        let png_b = cpr_t_png(26, 26)
+        let digest_a = style_sha256_hex(png_a.view_of())
+        let digest_b = style_sha256_hex(png_b.view_of())
+        let pin_a = style_asset_path(digest_a, "png")
+        let pin_b = style_asset_path(digest_b, "png")
+        let pair_sb = std.json.object()
+        pair_sb.push("base", pj_str("v1"))
+        pair_sb.push("selected", pj_list([pj_u64(1), pj_u64(2)]))
+        pair_sb.push("styleFrames", pj_bool(true))
+        pair_sb.push("plan", plan.clone())
+        let pair_raw = std.json.object()
+        pair_raw.push("storyboard", pair_sb.finish())
+        let pair_fb = cpr_t_add_fb(ws, id.clone(), "Paint both", std.json.encode(pair_raw.finish()))?
+        let pair_folder = "artwork/${file_key(pair_fb.id)}"
+        let src_a = "$pair_folder/a.png"
+        let src_b = "$pair_folder/b.png"
+        ws.mkdir("items/$id/$pair_folder")?
+        ws.write_bytes("items/$id/$src_a", png_a)?
+        ws.write_bytes("items/$id/$src_b", png_b)?
+        ws.mkdir("items/$id/history/compositions/assets")?
+        ws.write_text("items/$id/$pin_b", "damaged")?
+        let pair_req = "{\"revision\":${cpr_t_q(rev_after.clone())},\"feedbackId\":${cpr_t_q(pair_fb.id)},\"result\":{\"frames\":[{\"number\":1,\"width\":180,\"height\":320,\"background\":\"#162031\",\"layers\":[{\"id\":\"one\",\"src\":${cpr_t_q(src_a.clone())}}]},{\"number\":2,\"width\":180,\"height\":320,\"background\":\"#162031\",\"layers\":[{\"id\":\"two\",\"src\":${cpr_t_q(src_b.clone())}}]}]}}"
+        let pair_msg = cpr_t_conflict(ws, id.clone(), pair_req)
+        assert pair_msg.contains("Storyboard image changed")
+        assert !ws.exists("items/$id/$pin_a")?
+        assert ws.read_text("items/$id/planning.json")? == file_after
+    }
+}

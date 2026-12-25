@@ -1,0 +1,214 @@
+namespace cutfac.core
+
+priv fn ve_test_film(scenes: str) -> Composition fails { CompositionError } {
+    let header = r#"{"version":1,"width":320,"height":180,"output":"out.mp4","fps":{"num":30,"den":1},"scenes":["#
+    decode_composition("$header$scenes]}")?
+}
+
+priv fn ve_test_edit(film: Composition, command: str) -> Composition fails { CompositionError } {
+    let request = fm_set(std.json.object().finish(), "command", fsel_json_value(command))
+    let edited = edit_film(film_normalized(film)?, request)?
+    decode_composition(std.json.Value.encode(edited))?
+}
+
+priv const VE_TEST_SHOT: str = r##"{"id":"S","frames":90,"background":"#101f3b","fadeIn":60,"fadeOut":20,"video":{"src":"a.mp4","offset":11,"speed":1.5,"phase":0.25},"clipAudio":{"src":"a.mp4","offset":10,"volume":0.6},"audio":{"src":"voice.wav","offset":5},"layers":[{"id":"title","kind":"text","text":"old","size":24,"color":"#ffffff","x":100,"y":90,"from":10,"until":80,"originId":"caption","opacity":0.8},{"id":"rule","kind":"box","color":"#e34624","width":100,"height":8,"x":100,"y":120,"toX":300,"easing":"easeInOut","motion":{"from":0,"until":90}}]}"##
+
+test "variant engine keeps independent edits and resolves just the conflicting title" {
+    let base = ve_test_film(VE_TEST_SHOT)?
+    let mine = ve_test_film(VE_TEST_SHOT.replace("old", "내 제목").replace("voice.wav", "manual.wav"))?
+    let variant = ve_test_film(VE_TEST_SHOT.replace("old", "시안").replace("300", "280").replace("#101f3b", "#224466"))?
+    let preview = merge_variant_options(base, mine, variant, 0, 90, [], false)
+    assert preview.status == "ready" && preview.items.len() == 1 && preview.taken == 2
+    let conflict = preview.items[0]
+    assert conflict.id == "layer:S@0.0000000:title" && conflict.scene == "S"
+    assert conflict.kind == "conflict" && conflict.part == "layer" && conflict.choice == "mine"
+    assert conflict.layer_id == "title" && conflict.layer_kind == "text"
+    assert conflict.mine_text == "내 제목" && conflict.theirs_text == "시안"
+    assert conflict.mine_from == 0 && conflict.mine_until == 90 && conflict.theirs_until == 90
+    assert preview.film.scenes[0].captions[0].text == "내 제목"
+    let choice = VariantMergeChoice { id: conflict.id.clone(), side: "theirs" }
+    let picked = merge_variant_options(base, mine, variant, 0, 90, [choice], false)
+    assert picked.taken == 3 && picked.items[0].choice == "theirs"
+    let expected = ve_test_film(VE_TEST_SHOT.replace("old", "시안").replace("300", "280").replace("#101f3b", "#224466").replace("voice.wav", "manual.wav"))?
+    assert picked.film == expected
+    assert picked.changes == [VariantMergeRange { from: 0, until: 90 }]
+}
+
+test "variant engine rejects unknown, duplicate, invalid and stale choices" {
+    let base = ve_test_film(VE_TEST_SHOT)?
+    let variant = ve_test_film(VE_TEST_SHOT.replace("old", "new"))?
+    let nope = VariantMergeChoice { id: "nope", side: "theirs" }
+    let unknown = merge_variant_options(base, base, variant, 0, 90, [nope], false)
+    assert unknown.status == "unavailable" && unknown.reason == "invalid"
+    assert unknown.message == "Check the preview again: nope is no longer a choice."
+    let edge = VariantMergeChoice { id: "layer:S@0.0000000:title", side: "mine" }
+    let bad = VariantMergeChoice { id: edge.id.clone(), side: "both" }
+    assert merge_variant_options(base, base, variant, 0, 45, [bad], false).status == "unavailable"
+    assert merge_variant_options(base, base, variant, 0, 45, [edge.clone(), edge.clone()], false).status == "unavailable"
+    assert merge_variant_options(base, base, variant, 0, 45, [edge.clone()], false).status == "ready"
+    assert merge_variant_options(base, base, variant, 0, 45, [edge], true).status == "unavailable"
+}
+
+test "variant engine splits both edges and advances tracks, fades and linked motion only inside" {
+    let base = ve_test_film(VE_TEST_SHOT)?
+    let variant = ve_test_film(VE_TEST_SHOT.replace("a.mp4", "b.mp4").replace("old", "new").replace("voice.wav", "take.wav"))?
+    let plain = merge_variant_options(base, base, variant, 20, 55, [], false)
+    assert plain.cuts == [20, 55] && plain.items.len() == 3 && plain.taken == 0
+    assert plain.items[0].part == "footage" && plain.items[1].part == "voice" && plain.items[2].part == "layer"
+    assert plain.items[0].kind == "edge" && plain.film == base
+    let split = merge_variant_options(base, base, variant, 20, 55, [], true)
+    assert split.status == "ready" && split.items.is_empty() && split.taken == 3
+    assert split.cuts == [20, 55] && split.changes == [VariantMergeRange { from: 20, until: 55 }]
+    let scenes = split.film.scenes
+    assert scenes.len() == 3 && scenes[0].id == "S" && scenes[1].id == "S-2" && scenes[2].id == "S-3"
+    assert scenes[0].source == "a.mp4" && scenes[1].source == "b.mp4" && scenes[2].source == "a.mp4"
+    assert scenes[0].captions[0].text == "old" && scenes[1].captions[0].text == "new" && scenes[2].captions[0].text == "old"
+    let middle = vm_scenes(split.film.film)[1].clone()
+    assert fm_get_u64(middle, "fadeInOffset") == .Some(20)
+    assert fm_get_u64(fm_get(middle, "video") ?? .Null, "offset") == .Some(41)
+    assert fm_get_f64(fm_get(middle, "video") ?? .Null, "phase") == .Some(0.25)
+    assert fm_get_u64(fm_get(middle, "clipAudio") ?? .Null, "offset") == .Some(30)
+    assert fm_get_str(fm_get(middle, "audio") ?? .Null, "src") == .Some("take.wav")
+    assert fm_get_u64(fm_get(middle, "audio") ?? .Null, "offset") == .Some(25)
+    let layers = tl_scene_layers(middle)
+    assert tl_dom_opt_bool(layers[0], "linked") == .Some(true)
+    assert fm_get_str(layers[0], "originId") == .Some("caption")
+    assert fm_get_i64(fm_get(layers[1], "motion") ?? .Null, "from") == .Some(-20)
+    assert fm_get_u64(fm_get(layers[1], "motion") ?? .Null, "until") == .Some(70)
+}
+
+test "variant engine uses the changed layer's actual visibility and keeps other assets" {
+    let base = ve_test_film(VE_TEST_SHOT)?
+    let mine = ve_test_film(VE_TEST_SHOT.replace("a.mp4", "manual.mp4"))?
+    let variant = ve_test_film(VE_TEST_SHOT.replace("old", "new"))?
+    let visible = merge_variant_options(base, mine, variant, 10, 80, [], false)
+    assert visible.taken == 1 && visible.items.is_empty() && visible.cuts.is_empty()
+    assert visible.changes == [VariantMergeRange { from: 10, until: 80 }]
+    assert visible.film.scenes[0].source == "manual.mp4" && visible.film.scenes[0].captions[0].text == "new"
+    let outside = merge_variant_options(base, mine, variant, 0, 10, [], false)
+    assert outside.outside == 1 && outside.film == mine && outside.items.is_empty()
+}
+
+test "variant engine matches a replacement across retiming, takes cuts in range and rejoins outside" {
+    let base = Composition { scenes: [Scene { id: "A", frames: 90 }, Scene { id: "B", frames: 90 }] }
+    let variant = ve_test_edit(base, r#"{"kind":"replace","range":{"from":110,"until":160},"src":"replacement.mp4","offset":12}"#)?
+    let mine = ve_test_edit(base, r#"{"kind":"speed","rate":2,"range":{"from":0,"until":90}}"#)?
+    let merged = merge_variant_options(base, mine, variant, 65, 115, [], false)
+    let direct = ve_test_edit(mine, r#"{"kind":"replace","range":{"from":65,"until":115},"src":"replacement.mp4","offset":12}"#)?
+    assert merged.status == "ready" && merged.items.is_empty() && merged.taken == 3 && merged.outside == 0
+    assert merged.film == direct
+    let outside = merge_variant_options(base, mine, variant, 0, 45, [], false)
+    assert outside.film == mine && outside.outside == 3 && outside.taken == 0
+}
+
+test "variant engine rejects moved and repeated shots only where they overlap the range" {
+    let a = Scene { id: "A", frames: 30 }
+    let b = Scene { id: "B", frames: 30 }
+    let c = Scene { id: "C", frames: 30 }
+    let base = Composition { scenes: [a.clone(), b.clone(), c.clone()] }
+    let moved = Composition { scenes: [b, a, c] }
+    assert merge_variant_options(base, base, moved, 0, 30, [], false).reason == "order"
+    let allowed = merge_variant_options(base, base, moved, 60, 90, [], false)
+    assert allowed.status == "ready" && allowed.film == base && allowed.taken == 0
+    let repeat = ve_test_film(r##"{"id":"A","frames":30,"background":"#000000","layers":[]},{"id":"X","frames":30,"clip":{"id":"A","from":0,"until":30},"background":"#000000","layers":[]},{"id":"C","frames":30,"background":"#000000","layers":[]}"##)?
+    let original = ve_test_film(r##"{"id":"A","frames":30,"background":"#000000","layers":[]},{"id":"C","frames":30,"background":"#000000","layers":[]}"##)?
+    let changed = ve_test_film(r##"{"id":"A","frames":30,"background":"#222222","layers":[]},{"id":"C","frames":30,"background":"#000000","layers":[]}"##)?
+    assert merge_variant_options(original, repeat, changed, 0, 30, [], false).reason == "ambiguous"
+    let elsewhere = merge_variant_options(original, repeat, changed, 60, 90, [], false)
+    assert elsewhere.film == repeat && elsewhere.outside == 1 && elsewhere.items.is_empty()
+}
+
+test "variant engine anchors insertions inclusively and keeps a deleted shot pending an explicit choice" {
+    let a = Scene { id: "A", frames: 30 }
+    let b = Scene { id: "B", frames: 30 }
+    let base = Composition { scenes: [a.clone(), b.clone()] }
+    let inserted = Composition { scenes: [a.clone(), Scene { id: "X", frames: 10 }, b.clone()] }
+    assert merge_variant_options(base, base, inserted, 0, 30, [], false).film == inserted
+    assert merge_variant_options(base, base, inserted, 0, 29, [], false).outside == 1
+    let deleted = Composition { scenes: [a] }
+    let partial = merge_variant_options(base, base, deleted, 40, 60, [], false)
+    assert partial.film == base && partial.taken == 0 && partial.items[0].kind == "edge"
+    let mine = base.clone()
+    mine.scenes[1].source = "mine.mp4"
+    let conflict = merge_variant_options(base, mine, deleted, 30, 60, [], false)
+    assert conflict.items[0].kind == "conflict" && conflict.film == mine
+    let take = VariantMergeChoice { id: conflict.items[0].id.clone(), side: "theirs" }
+    assert merge_variant_options(base, mine, deleted, 30, 60, [take], false).film == deleted
+    let restore = merge_variant_options(base, deleted, mine, 0, 30, [], false)
+    assert restore.items[0].mine_until == 0 && restore.items[0].theirs_from == 30
+    assert restore.items[0].kind == "conflict" && restore.film == deleted
+}
+
+test "variant engine orders layers by shared IDs and never offers a music or order split" {
+    let a = r##"{"kind":"box","id":"a","x":10,"y":10,"width":10,"height":10,"color":"#ffffff"}"##
+    let b = a.replace("\"a\"", "\"b\"").replace("ffffff", "222222")
+    let image = r#"{"kind":"image","id":"photo","src":"references/still.png","x":10,"y":10,"width":10,"height":10}"#
+    let scene = r##"{"id":"S","frames":60,"background":"#222222","layers":["##
+    let base = ve_test_film("$scene$a,$b]}")?
+    let mine = ve_test_film("$scene$a,$image,$b]}")?
+    let take = ve_test_film("$scene$b,$a]}")?
+    take.film = fm_set(take.film, "music", fsel_json_value(r#"{"src":"score.m4a","volume":0.4}"#))
+    let partial = merge_variant_options(base, mine, take, 20, 40, [], true)
+    assert partial.status == "ready" && partial.cuts.is_empty() && partial.film == mine
+    assert partial.items.len() == 2 && partial.items[0].part == "order" && partial.items[1].part == "music"
+    let full = merge_variant_options(base, mine, take, 0, 60, [], false)
+    assert full.taken == 2 && full.items.is_empty()
+    let layers = tl_scene_layers(vm_scenes(full.film.film)[0])
+    assert fm_get_str(layers[0], "id") == .Some("b") && fm_get_str(layers[2], "id") == .Some("photo")
+    assert film_sources(full.film.film) == ["score.m4a", "references/still.png"]
+}
+
+test "variant engine declines fractional cuts on retimed footage and preserves the chosen coarse shot" {
+    let base = Composition { scenes: [Scene { id: "B", frames: 90 }] }
+    let sped = ve_test_edit(base, r#"{"kind":"speed","rate":2,"range":{"from":0,"until":90}}"#)?
+    let partial = merge_variant_options(base, base, sped, 15, 45, [], true)
+    assert partial.status == "ready" && partial.cuts.is_empty() && partial.film == base
+    assert partial.items.len() == 1 && partial.items[0].part == "shot" && partial.items[0].kind == "edge"
+    let slowed = ve_test_edit(base, r#"{"kind":"speed","rate":0.75,"range":{"from":0,"until":90}}"#)?
+    let mine = ve_test_edit(slowed, r#"{"kind":"trim","range":{"from":62,"until":120}}"#)?
+    let variant = ve_test_edit(base, r#"{"kind":"speed","rate":1.5,"range":{"from":0,"until":90}}"#)?
+    let preview = merge_variant_options(base, mine, variant, 0, 58, [], false)
+    assert preview.items.len() == 1 && preview.items[0].kind == "conflict" && preview.film == mine
+    assert preview.items[0].mine_until == 58 && preview.items[0].theirs_until == 60
+    let take = VariantMergeChoice { id: preview.items[0].id.clone(), side: "theirs" }
+    let chosen = merge_variant_options(base, mine, variant, 0, 58, [take], false)
+    assert chosen.film == variant && chosen.taken == 1
+}
+
+test "variant engine keeps source ids unique across independently trimmed and split versions" {
+    let base = Composition { scenes: [Scene { id: "S", frames: 90 }] }
+    let trimmed = ve_test_edit(base, r#"{"kind":"delete","range":{"from":0,"until":20}}"#)?
+    let mine = ve_test_edit(trimmed, r#"{"kind":"speed","rate":1.1,"range":{"from":0,"until":70}}"#)?
+    let take = ve_test_edit(base, r#"{"kind":"split","at":45}"#)?
+    let preview = merge_variant_options(base, mine, take, 0, 64, [], false)
+    assert preview.items.len() == 1 && preview.film == mine && preview.film.scenes[0].id == "S-2"
+    let choice = VariantMergeChoice { id: preview.items[0].id.clone(), side: "theirs" }
+    let result = merge_variant_options(base, mine, take, 0, 64, [choice], false)
+    assert result.film.scenes.len() == 2
+    assert result.film.scenes[0].id == "S-3" && result.film.scenes[0].frames == 25
+    assert result.film.scenes[1].id == "S-2" && result.film.scenes[1].frames == 45
+}
+
+test "variant engine preserves both sides' extension metadata on sliced scenes and layers" {
+    let shot = VE_TEST_SHOT.replace("\"frames\":90", r#""frames":90,"clip":{"id":"src","from":0,"until":90,"reel":"original"}"#)
+        .replace("\"motion\":{", r#""motion":{"path":"manual","#)
+    let base = ve_test_film(shot)?
+    let mine = ve_test_film(shot.replace("\"frames\":90", r#""frames":90,"editor":"mine""#))?
+    mine.film = fm_set(mine.film, "workspaceNote", fm_val_str("stay"))
+    let take = ve_test_film(shot.replace("\"frames\":90", r#""frames":90,"slate":"new""#)
+        .replace("\"opacity\":0.8", r#""opacity":0.7,"custom":{"path":"take"}"#))?
+    let result = merge_variant_options(base, mine, take, 25, 60, [], true)
+    assert result.status == "ready" && result.items.is_empty() && result.cuts == [25, 60]
+    assert fm_get_str(result.film.film, "workspaceNote") == .Some("stay")
+    let scenes = vm_scenes(result.film.film)
+    assert scenes.len() == 3 && fm_get_str(scenes[1], "slate") == .Some("new")
+    assert fm_get(scenes[0], "slate").is_none() && fm_get(scenes[2], "slate").is_none()
+    for scene in scenes {
+        assert fm_get_str(scene, "editor") == .Some("mine")
+        assert fm_get_str(fm_get(scene, "clip") ?? .Null, "reel") == .Some("original")
+        let rule = tl_scene_layers(scene)[1].clone()
+        assert fm_get_str(fm_get(rule, "motion") ?? .Null, "path") == .Some("manual")
+    }
+    let title = tl_scene_layers(scenes[1])[0].clone()
+    assert fm_get_str(fm_get(title, "custom") ?? .Null, "path") == .Some("take")
+}

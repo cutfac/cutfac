@@ -1,0 +1,537 @@
+namespace cutfac.server
+
+// Template previews and detail fragments
+priv fn wlib_cover_url(
+    ws: cutfac.core.Workspace,
+    fid: str,
+    detail: cutfac.core.FormatDetail,
+) -> str {
+    let formats_dir = ws.config.paths.formats.clone()
+    let base = "$formats_dir/$fid"
+    let cover = ""
+    let i: u64 = 0
+    while i < detail.previews.len() {
+        let pv = detail.previews[i].clone()
+        if cutfac.core.learn_is_image_name(pv) {
+            let rel = "$base/$pv"
+            if wlib_safe_rel(rel) {
+                let url = web_file(rel)
+                if !url.is_empty() {
+                    cover = url
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    cover
+}
+
+priv fn wlib_previews_html(
+    ws: cutfac.core.Workspace,
+    fid: str,
+    detail: cutfac.core.FormatDetail,
+    title: str,
+    ko: bool,
+) -> str {
+    let formats_dir = ws.config.paths.formats.clone()
+    let base = "$formats_dir/$fid"
+    let inner = std.bytes.Bytes.with_capacity(1024)
+    let shown: u64 = 0
+    let i: u64 = 0
+    while i < detail.previews.len() {
+        let pv = detail.previews[i].clone()
+        let rel = "$base/$pv"
+        if wlib_safe_rel(rel) &&
+            (cutfac.core.learn_is_image_name(pv) || cutfac.core.learn_is_video_name(pv)) {
+            let url = web_file(rel)
+            if !url.is_empty() {
+                let label = web_t(ko, "Preview", "미리보기")
+                let num = shown + 1
+                let alt = "$label $num: $title"
+                if cutfac.core.learn_is_image_name(pv) {
+                    inner.push_str("<img class=\"wlib-preview\" src=\"")
+                    inner.push_str(web_h(url))
+                    inner.push_str("\" alt=\"")
+                    inner.push_str(web_h(alt))
+                    inner.push_str("\" loading=\"lazy\">")
+                } else {
+                    inner.push_str("<video class=\"wlib-preview\" controls preload=\"metadata\" playsinline src=\"")
+                    inner.push_str(web_h(url))
+                    inner.push_str("\" aria-label=\"")
+                    inner.push_str(web_h(alt))
+                    inner.push_str("\">")
+                    inner.push_str(web_t(ko, "Preview video", "미리보기 영상"))
+                    inner.push_str("</video>")
+                }
+                shown += 1
+            }
+        }
+        i += 1
+    }
+    if shown == 0 { return "" }
+    let inner_html = inner.to_str() ?? ""
+    let out = std.bytes.Bytes.with_capacity(inner_html.len() + 160)
+    out.push_str("<div class=\"stack\"><h3>")
+    out.push_str(web_t(ko, "Previews", "미리보기"))
+    out.push_str("</h3><div class=\"wlib-previews\">")
+    out.push_str(inner_html)
+    out.push_str("</div></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_readme_html(ws: cutfac.core.Workspace, fid: str, ko: bool) -> str needs { std.sys.Fs } {
+    let formats_dir = ws.config.paths.formats.clone()
+    let primary = "$formats_dir/$fid/README.md"
+    let secondary = "$formats_dir/$fid/readme.md"
+    if !wlib_safe_rel(primary) || !wlib_safe_rel(secondary) {
+        return ""
+    }
+    let raw_opt = wlib_read_opt(ws, primary)
+    if raw_opt is .None {
+        raw_opt = wlib_read_opt(ws, secondary)
+    }
+    let .Some(raw) = raw_opt else { return "" }
+    if raw.trim().is_empty() { return "" }
+    let clipped = cutfac.core.truncate_bytes(raw, 8000)
+    let was_cut = raw.len() > clipped.len()
+    let out = std.bytes.Bytes.with_capacity(clipped.len() + 128)
+    out.push_str("<div class=\"stack\"><h3>README.md</h3><pre class=\"wlib-readme\">")
+    out.push_str(web_h(clipped))
+    if was_cut {
+        out.push_str("\n…")
+    }
+    out.push_str("</pre></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_tpl_row(
+    ws: cutfac.core.Workspace,
+    f: cutfac.core.FormatSummary,
+    selected: str,
+    ko: bool,
+) -> str needs { std.sys.Fs } {
+    let fid = f.id.clone()
+    if !wlib_safe_id(fid) { return "" }
+    let detail = try cutfac.core.get_format(ws, fid)
+    let check = try cutfac.core.check_format(ws, fid)
+    let check_opt = check.ok()
+
+    let title = f.title.trim().clone()
+    if title.is_empty() { title = fid.clone() }
+    let state = ""
+    let cover = ""
+    if detail is .Ok(d) {
+        if !d.title.trim().is_empty() { title = d.title.trim().clone() }
+        cover = wlib_cover_url(ws, fid, d)
+        if check_opt is .Some(c) {
+            if c.ready {
+                state = web_t(ko, "Ready", "사용 가능")
+            } else {
+                state = web_t(ko, "Needs setup", "설정 필요")
+            }
+        } else {
+            state = web_t(ko, "Needs setup", "설정 필요")
+        }
+    } else {
+        state = web_t(ko, "Cannot be read", "읽을 수 없음")
+    }
+    let desc = f.description.trim().clone()
+    if desc.is_empty() { desc = state.clone() }
+    let shown_desc = cutfac.core.truncate_bytes(desc, 140)
+    let more = if desc.len() > shown_desc.len() { "…" } else { "" }
+
+    let lang = wlib_lang(ko)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("<a class=\"wlib-item\" href=\"/templates?format=${web_u(fid)}&amp;lang=$lang\"")
+    if fid == selected {
+        out.push_str(" aria-current=\"page\"")
+    }
+    out.push_str("><span class=\"wlib-thumb\" aria-hidden=\"true\">")
+    if cover.is_empty() {
+        out.push_str("&#9638;")
+    } else {
+        out.push_str("<img src=\"")
+        out.push_str(web_h(cover))
+        out.push_str("\" alt=\"\">")
+    }
+    out.push_str("</span><span><span class=\"wlib-item-title\">")
+    out.push_str(web_h(title))
+    out.push_str("</span><span class=\"wlib-item-desc\">")
+    out.push_str(web_h(shown_desc))
+    out.push_str(more)
+    out.push_str("</span></span></a>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_tpl_detail(ws: cutfac.core.Workspace, fid: str, ko: bool) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let .Ok(d) = try cutfac.core.get_format(ws, fid) else {
+        out.push_str("<div class=\"panel stack\"><h2>")
+        out.push_str(web_t(ko, "This template could not be read", "이 템플릿을 읽을 수 없어요"))
+        out.push_str("</h2><p class=\"wlib-hint\">")
+        out.push_str(web_t(
+            ko,
+            "Check that its format.yaml is valid YAML and that the template folder is readable, then reload this page.",
+            "format.yaml이 올바른 YAML인지, 템플릿 폴더를 읽을 수 있는지 확인한 뒤 이 페이지를 새로고침해 주세요.",
+        ))
+        out.push_str("</p></div>")
+        return out.to_str() ?? ""
+    }
+
+    let check = try cutfac.core.check_format(ws, fid)
+    let check_opt = check.ok()
+    let title = d.title.trim().clone()
+    if title.is_empty() { title = fid.clone() }
+    let summary = d.description.trim().clone()
+    let ready = false
+    let issues_known = false
+    let issue_count: u64 = 0
+    if check_opt is .Some(c) {
+        issues_known = true
+        ready = c.ready
+        issue_count = c.issues.len()
+    }
+
+    out.push_str("<div class=\"panel stack\"><div class=\"spread row\"><div class=\"wlib-head\"><h2>")
+    out.push_str(web_h(title))
+    out.push_str("</h2>")
+    if summary.is_empty() {
+        out.push_str("<p class=\"wlib-hint\">")
+        out.push_str(web_t(
+            ko,
+            "No summary yet. Add a short description to format.yaml so it is clear what this template makes.",
+            "아직 설명이 없어요. format.yaml에 짧은 설명을 더하면 이 템플릿이 무엇을 만드는지 분명해져요.",
+        ))
+        out.push_str("</p>")
+    } else {
+        out.push_str("<p class=\"wlib-summary muted\">")
+        out.push_str(web_h(summary))
+        out.push_str("</p>")
+    }
+    out.push_str("</div>")
+
+    let lang = wlib_lang(ko)
+    out.push_str("<a class=\"primary\" href=\"/new?format=${web_u(fid)}&amp;lang=$lang\">")
+    out.push_str(web_t(ko, "New video with this template", "이 템플릿으로 새 영상"))
+    out.push_str("</a></div>")
+
+    out.push_str("<div class=\"wlib-meta\">")
+    out.push_str("<span class=\"pill\">")
+    if !issues_known {
+        out.push_str(web_t(ko, "Could not check", "확인하지 못함"))
+    } else if ready {
+        out.push_str(web_t(ko, "Ready", "사용 가능"))
+    } else {
+        out.push_str(web_t(ko, "Needs setup", "설정 필요"))
+    }
+    out.push_str("</span>")
+    if d.has_readme {
+        out.push_str("<span class=\"pill\">README</span>")
+    }
+    if d.has_template {
+        out.push_str("<span class=\"pill\">")
+        out.push_str(web_t(ko, "Template files", "템플릿 파일"))
+        out.push_str("</span>")
+    }
+    out.push_str("</div>")
+
+    if issues_known && issue_count > 0 {
+        let count_text = "$issue_count"
+        out.push_str("<div class=\"wlib-notice stack\"><h3>")
+        out.push_str(web_t(ko, "Finish setting up this template", "이 템플릿 설정을 마무리해 주세요"))
+        out.push_str("</h3><p class=\"wlib-hint\">")
+        out.push_str(web_t(
+            ko,
+            "Cutfac found $count_text thing(s) to check before your agent can rely on this template. Details stay out of this page so links or credentials in template files are not shown. Open the template folder and check:",
+            "에이전트가 이 템플릿을 쓰기 전에 확인할 항목을 $count_text개 찾았어요. 템플릿 파일 안의 링크나 자격 증명을 보여 주지 않도록 자세한 내용은 이 페이지에 표시하지 않아요. 템플릿 폴더를 열어 아래를 확인해 주세요:",
+        ))
+        out.push_str("</p><ul class=\"wlib-issues\"><li>")
+        out.push_str(web_t(
+            ko,
+            "format.yaml has a title and valid fields",
+            "format.yaml에 제목과 올바른 항목이 있는지",
+        ))
+        out.push_str("</li><li>")
+        out.push_str(web_t(
+            ko,
+            "README.md explains how to make a video with it",
+            "README.md에 이 템플릿으로 영상 만드는 방법이 있는지",
+        ))
+        out.push_str("</li><li>")
+        out.push_str(web_t(
+            ko,
+            "template files, previews and choice files exist",
+            "템플릿 파일, 미리보기, 선택지 파일이 있는지",
+        ))
+        out.push_str("</li><li>")
+        out.push_str(web_t(
+            ko,
+            "skills it names are installed and required programs are available",
+            "이 템플릿이 쓰는 스킬이 설치돼 있고 필요한 프로그램을 쓸 수 있는지",
+        ))
+        out.push_str("</li></ul></div>")
+    } else if !issues_known {
+        out.push_str("<div class=\"wlib-notice stack\"><p class=\"wlib-hint\">")
+        out.push_str(web_t(
+            ko,
+            "Readiness could not be checked right now. Reload in a moment, or check format.yaml and its files.",
+            "지금은 준비 상태를 확인하지 못했어요. 잠시 후 새로고침하거나 format.yaml과 파일들을 확인해 주세요.",
+        ))
+        out.push_str("</p></div>")
+    }
+
+    let formats_dir = ws.config.paths.formats.clone()
+    let rel_folder = "$formats_dir/$fid"
+    out.push_str("<dl class=\"wlib-facts\">")
+    out.push_str("<dt>")
+    out.push_str(web_t(ko, "Folder", "폴더"))
+    out.push_str("</dt><dd><code class=\"wlib-code\">")
+    if wlib_safe_rel(rel_folder) {
+        out.push_str(web_h("$rel_folder/"))
+    } else {
+        out.push_str(web_h(fid))
+    }
+    out.push_str("</code></dd>")
+    out.push_str("<dt>README.md</dt><dd>")
+    if d.has_readme {
+        out.push_str(web_t(ko, "Present", "있음"))
+    } else {
+        out.push_str(web_t(ko, "Missing", "없음"))
+    }
+    out.push_str("</dd><dt>")
+    out.push_str(web_t(ko, "Template files", "템플릿 파일"))
+    out.push_str("</dt><dd>")
+    if d.has_template {
+        out.push_str(web_t(ko, "Present", "있음"))
+    } else {
+        out.push_str(web_t(ko, "Missing", "없음"))
+    }
+    out.push_str("</dd></dl>")
+
+    let previews = wlib_previews_html(ws, fid, d, title, ko)
+    if !previews.is_empty() {
+        out.push_str(previews)
+    }
+    if d.has_readme {
+        let readme = wlib_readme_html(ws, fid, ko)
+        if readme.is_empty() {
+            out.push_str("<p class=\"wlib-hint\">")
+            out.push_str(web_t(
+                ko,
+                "README.md is present but could not be read here. Open it in the workspace to check it.",
+                "README.md가 있지만 여기서 읽지 못했어요. 워크스페이스에서 직접 열어 확인해 주세요.",
+            ))
+            out.push_str("</p>")
+        } else {
+            out.push_str(readme)
+        }
+    }
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_tpl_form(ws: cutfac.core.Workspace, ko: bool, open: bool) -> str needs { std.sys.Fs } {
+    let items_opt = wlib_items_opt(ws)
+    let item_opts = std.bytes.Bytes.with_capacity(256)
+    if items_opt is .Some(items) {
+        let i: u64 = 0
+        while i < items.len() {
+            let iid = items[i].id.clone()
+            if wlib_item_dir(ws, iid) is .Some(_) {
+                let ititle = items[i].title.trim().clone()
+                if ititle.is_empty() { ititle = iid.clone() }
+                item_opts.push_str("<option value=\"")
+                item_opts.push_str(web_h(iid))
+                item_opts.push_str("\">")
+                item_opts.push_str(web_h(ititle))
+                item_opts.push_str(" · ")
+                item_opts.push_str(web_h(iid))
+                item_opts.push_str("</option>")
+            }
+            i += 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let open_attr = if open { " open" } else { "" }
+    out.push_str("<details id=\"new-template\" class=\"wlib-details\"${open_attr}><summary>")
+    out.push_str(web_t(ko, "Save a template", "템플릿 저장"))
+    out.push_str("</summary><p class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "Describe the format and give your agent instructions for future videos.",
+        "다음 영상에도 쓸 형식과 제작 방법을 적어 주세요.",
+    ))
+    out.push_str("</p>")
+    out.push_str(web_form("template", "", ko))
+    out.push_str("<div class=\"wlib-field\"><label for=\"tpl-title\">")
+    out.push_str(web_t(ko, "Title", "제목"))
+    out.push_str("</label><input id=\"tpl-title\" name=\"title\" type=\"text\" required maxlength=\"160\" autocomplete=\"off\" placeholder=\"")
+    out.push_str(web_h(web_t(ko, "Garden diorama", "정원 디오라마")))
+    out.push_str("\"></div>")
+    out.push_str("<div class=\"wlib-field\"><label for=\"tpl-description\">")
+    out.push_str(web_t(ko, "Summary", "설명"))
+    out.push_str("</label><input id=\"tpl-description\" name=\"description\" type=\"text\" maxlength=\"600\" autocomplete=\"off\" aria-describedby=\"tpl-description-hint\"><p id=\"tpl-description-hint\" class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "One line on what the template makes, shown on the Templates page.",
+        "템플릿이 무엇을 만드는지 한 줄로 적어 주세요. 템플릿 페이지에 보여요.",
+    ))
+    out.push_str("</p></div>")
+    out.push_str("<div class=\"wlib-grid2\">")
+    out.push_str("<div class=\"wlib-field\"><label for=\"tpl-aspect\">")
+    out.push_str(web_t(ko, "Aspect", "화면비"))
+    out.push_str("</label><select id=\"tpl-aspect\" name=\"aspect\"><option value=\"9x16\" selected>9:16</option><option value=\"4x5\">4:5</option><option value=\"3x4\">3:4</option><option value=\"1x1\">1:1</option><option value=\"16x9\">16:9</option></select></div>")
+    out.push_str("<div class=\"wlib-field\"><label for=\"tpl-audio\">")
+    out.push_str(web_t(ko, "Audio track", "오디오 트랙"))
+    out.push_str("</label><select id=\"tpl-audio\" name=\"require_audio\"><option value=\"1\" selected>")
+    out.push_str(web_t(ko, "Required", "필수"))
+    out.push_str("</option><option value=\"0\">")
+    out.push_str(web_t(ko, "Optional", "선택"))
+    out.push_str("</option></select></div></div>")
+    out.push_str("<div class=\"wlib-grid2\">")
+    out.push_str("<div class=\"wlib-field\"><label for=\"tpl-min\">")
+    out.push_str(web_t(ko, "Shortest (seconds)", "최소 길이(초)"))
+    out.push_str("</label><input id=\"tpl-min\" name=\"min_seconds\" type=\"text\" inputmode=\"decimal\" maxlength=\"10\" autocomplete=\"off\" placeholder=\"8\"></div>")
+    out.push_str("<div class=\"wlib-field\"><label for=\"tpl-max\">")
+    out.push_str(web_t(ko, "Longest (seconds)", "최대 길이(초)"))
+    out.push_str("</label><input id=\"tpl-max\" name=\"max_seconds\" type=\"text\" inputmode=\"decimal\" maxlength=\"10\" autocomplete=\"off\" placeholder=\"14\" aria-describedby=\"tpl-length-hint\"></div></div>")
+    out.push_str("<p id=\"tpl-length-hint\" class=\"wlib-hint\">")
+    out.push_str(web_t(ko, "Optional. Fill both length boxes to add a duration, or leave both blank.", "선택 사항이에요. 길이를 넣으려면 두 칸을 모두 채우고, 아니면 둘 다 비워 두세요."))
+    out.push_str("</p>")
+    out.push_str("<div class=\"wlib-field\"><label for=\"tpl-readme\">")
+    out.push_str(web_t(ko, "How to make a video", "영상 만드는 방법"))
+    out.push_str("</label><textarea id=\"tpl-readme\" name=\"readme\" rows=\"6\" class=\"wlib-textarea wlib-readme-input\" spellcheck=\"true\" aria-describedby=\"tpl-readme-hint\" placeholder=\"")
+    out.push_str(web_h(web_t(ko, "Hook, beats, what to check before review…", "훅, 비트 구성, 검토 전에 확인할 점…")))
+    out.push_str("\"></textarea><p id=\"tpl-readme-hint\" class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "Written for your agent as README.md. Markdown is fine. A template without a README or template files still saves, but will show as needing setup.",
+        "에이전트가 읽을 README.md로 저장돼요. 마크다운을 써도 돼요. README나 템플릿 파일이 없어도 저장되지만 설정이 필요하다고 표시돼요.",
+    ))
+    out.push_str("</p></div>")
+    out.push_str("<div class=\"wlib-field\"><label for=\"tpl-item\">")
+    out.push_str(web_t(ko, "Start from an existing video (optional)", "기존 영상에서 시작(선택)"))
+    out.push_str("</label><select id=\"tpl-item\" name=\"template_item\" aria-describedby=\"tpl-item-hint\"><option value=\"\">")
+    out.push_str(web_t(ko, "Start from scratch", "처음부터 만들기"))
+    out.push_str("</option>")
+    let item_opts_html = item_opts.to_str() ?? ""
+    if !item_opts_html.is_empty() {
+        out.push_str(item_opts_html)
+    }
+    out.push_str("</select><p id=\"tpl-item-hint\" class=\"wlib-hint\">")
+    out.push_str(web_t(ko, "Optional. Copies that video's template files into the new template when you pick one.", "선택 사항이에요. 영상을 고르면 그 영상의 템플릿 파일을 새 템플릿으로 복사해요."))
+    out.push_str("</p></div>")
+    out.push_str("<div class=\"wlib-field\"><label for=\"tpl-id\">")
+    out.push_str(web_t(ko, "Folder name (optional)", "폴더 이름(선택)"))
+    out.push_str("</label><input id=\"tpl-id\" name=\"template_id\" type=\"text\" maxlength=\"60\" autocomplete=\"off\" placeholder=\"garden-diorama\" aria-describedby=\"tpl-id-hint\"><p id=\"tpl-id-hint\" class=\"wlib-hint\">")
+    out.push_str(web_t(
+        ko,
+        "Leave blank to choose an unused folder name based on the title.",
+        "비워 두면 제목을 바탕으로 사용하지 않는 폴더 이름을 정해요.",
+    ))
+    out.push_str("</p></div>")
+    out.push_str("<div class=\"wlib-actions\"><button class=\"primary\" type=\"submit\">")
+    out.push_str(web_t(ko, "Save template", "템플릿 저장"))
+    out.push_str("</button></div></form></details>")
+    out.to_str() ?? ""
+}
+
+priv fn wlib_find_selected(
+    formats: Vec<cutfac.core.FormatSummary>,
+    requested: str,
+) -> str {
+    let first = ""
+    let found = ""
+    let i: u64 = 0
+    while i < formats.len() {
+        let fid = formats[i].id.clone()
+        if wlib_safe_id(fid) {
+            if first.is_empty() {
+                first = fid.clone()
+            }
+            if !requested.is_empty() && fid == requested {
+                found = fid.clone()
+            }
+        }
+        i += 1
+    }
+    if !found.is_empty() { return found }
+    if requested.is_empty() { return first }
+    ""
+}
+
+priv fn wlib_templates_body(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("<div class=\"stack wlib\"><header class=\"wlib-head\"><h1>")
+    out.push_str(web_t(ko, "Templates", "템플릿"))
+    out.push_str("</h1><p class=\"muted\">")
+    out.push_str(web_t(
+        ko,
+        "Reusable recipes your agent follows for a video. Browse what is in this workspace, check what is missing, or save a simple template below.",
+        "에이전트가 영상을 만들 때 따르는 재사용 레시피예요. 이 워크스페이스에 있는 템플릿을 살펴보고, 빠진 것을 확인하거나 아래에서 간단한 템플릿을 저장해 보세요.",
+    ))
+    out.push_str("</p></header>")
+
+    let formats_opt = wlib_formats_opt(ws)
+    let .Some(formats) = formats_opt else {
+        out.push_str("<div class=\"panel stack\"><h2>")
+        out.push_str(web_t(ko, "Could not load templates", "템플릿을 불러오지 못했어요"))
+        out.push_str("</h2><p class=\"wlib-hint\">")
+        out.push_str(web_t(
+            ko,
+            "Reload this page in a moment. If it keeps failing, check that the workspace templates folder is readable.",
+            "잠시 후 이 페이지를 새로고침해 주세요. 계속 실패하면 워크스페이스의 템플릿 폴더를 읽을 수 있는지 확인해 주세요.",
+        ))
+        out.push_str("</p></div></div>")
+        return out.to_str() ?? ""
+    }
+
+    if formats.is_empty() {
+        out.push_str("<div class=\"empty stack\"><h2>")
+        out.push_str(web_t(ko, "No templates yet", "아직 템플릿이 없어요"))
+        out.push_str("</h2><p>")
+        out.push_str(web_t(
+            ko,
+            "A template is a reusable recipe stored in this workspace's templates folder. Save one below, or ask your agent to build one from a video you learned.",
+            "템플릿은 이 워크스페이스의 템플릿 폴더에 저장되는 재사용 레시피예요. 아래에서 저장하거나, 학습한 영상으로 에이전트에게 만들어 달라고 해 보세요.",
+        ))
+        out.push_str("</p></div>")
+        out.push_str(wlib_tpl_form(ws, ko, true))
+    } else {
+        let requested = web_get(p, "format").trim().clone()
+        let selected = wlib_find_selected(formats, requested)
+        let missing_requested = !requested.is_empty() && selected.is_empty()
+
+        out.push_str("<div class=\"wlib-split\"><nav class=\"wlib-list\" aria-label=\"")
+        out.push_str(web_t(ko, "Templates", "템플릿"))
+        out.push_str("\">")
+        let i: u64 = 0
+        while i < formats.len() {
+            out.push_str(wlib_tpl_row(ws, formats[i].clone(), selected, ko))
+            i += 1
+        }
+        out.push_str("</nav><div class=\"stack\">")
+        if missing_requested {
+            out.push_str("<div class=\"panel stack\"><h2>")
+            out.push_str(web_t(ko, "Template not found", "템플릿을 찾을 수 없어요"))
+            out.push_str("</h2><p class=\"wlib-hint\">")
+            out.push_str(web_t(
+                ko,
+                "It may have been renamed or removed. Choose a template from the list, or reload the page.",
+                "이름이 바뀌었거나 삭제됐을 수 있어요. 목록에서 템플릿을 고르거나 페이지를 새로고침해 주세요.",
+            ))
+            out.push_str("</p></div>")
+        } else if !selected.is_empty() {
+            out.push_str(wlib_tpl_detail(ws, selected, ko))
+        }
+        out.push_str("<div class=\"wlib-actions\"><a class=\"button\" href=\"")
+        out.push_str(web_h(web_url("/templates", "", ko)))
+        out.push_str("\">")
+        out.push_str(web_t(ko, "Reload templates", "템플릿 새로고침"))
+        out.push_str("</a></div></div></div>")
+        out.push_str(wlib_tpl_form(ws, ko, false))
+    }
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}

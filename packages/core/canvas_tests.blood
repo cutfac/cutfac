@@ -1,0 +1,790 @@
+namespace cutfac.core
+
+// Focused boundary tests for pure canvas JSON changes and validation.
+
+fn ct_parse(raw: str) -> std.json.Value fails { PlanningError } {
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail .Conflict { message: "test json parse failed" }
+            .Null
+        }
+    }
+}
+
+fn ct_some(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        .Some(x) => x.clone(),
+        .None => .Null
+    }
+}
+
+fn ct_str(v: std.json.Value, key: str) -> str {
+    cvj_str_field(v, key) ?? ""
+}
+
+fn ct_arr_len(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(arr) {
+        if arr.is_array() {
+            return arr.len()
+        }
+    }
+    0
+}
+
+fn ct_items(v: std.json.Value) -> Vec<std.json.Value> {
+    cv_items_of(cv_canvas_of(v))
+}
+
+fn ct_item(v: std.json.Value, id: str) -> std.json.Value {
+    let items = ct_items(v)
+    let .Some(idx) = cv_find_item(items, id) else { return .Null }
+    items[idx].clone()
+}
+
+fn ct_list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if v.get_view(key) is .Some(arr) {
+        return cvj_list_items(arr) ?? []
+    }
+    []
+}
+
+fn ct_bump(book: std.json.Value) -> std.json.Value {
+    let rev = cvj_u64_field(book, "revision") ?? 0
+    cvj_set(book, "revision", cvj_u64(rev + 1))
+}
+
+fn ct_err_conflict_has(err: PlanningError, part: str) -> bool {
+    match err {
+        .Conflict { message: got } => got.contains(part),
+        _ => false
+    }
+}
+
+fn ct_err_conflict(err: PlanningError, message: str) -> bool {
+    match err {
+        .Conflict { message: got } => got == message,
+        _ => false
+    }
+}
+
+fn ct_err_not_found(err: PlanningError, id: str) -> bool {
+    match err {
+        .ItemNotFound { id: got } => got == id,
+        _ => false
+    }
+}
+
+fn ct_err_selection(err: PlanningError, id: str) -> bool {
+    match err {
+        .OutOfSelection { id: got } => got == id,
+        _ => false
+    }
+}
+
+fn ct_err_row(err: PlanningError, id: str) -> bool {
+    match err {
+        .CannotRemoveRow { id: got } => got == id,
+        _ => false
+    }
+}
+
+fn ct_err_full(err: PlanningError, limit: u64) -> bool {
+    match err {
+        .CanvasFull { limit: got } => got == limit,
+        _ => false
+    }
+}
+
+fn ct_fail(book: std.json.Value, request: std.json.Value) -> PlanningError {
+    try {
+        let _ = canvas_change_json(book, request)?
+        PlanningError.Conflict { message: "expected failure" }
+    } catch {
+        other => other
+    }
+}
+
+fn ct_fail_canvas(book: std.json.Value) -> bool {
+    let validation = try validate_canvas_book(book)
+    validation is .Err(_)
+}
+
+test "canvas validation accepts a derived book and rejects malformed canvas books" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[{\"id\":\"v1\",\"feedbackId\":\"f\",\"index\":0,\"at\":\"t\",\"value\":{\"kind\":\"board\",\"plan\":{\"title\":\"T\",\"why\":\"W\",\"shots\":[{\"seconds\":2,\"sketch\":\"\",\"visual\":\"Open\",\"line\":\"Go\",\"purpose\":\"Hook\"}]}}}],\"drafts\":[]}")?
+    validate_canvas_book(book)?
+
+    let with_canvas = cvj_set(book, "canvas", ct_parse("{\"items\":[{\"id\":\"main\",\"kind\":\"row\",\"x\":0,\"y\":0,\"version\":\"v1\"},{\"id\":\"n1\",\"kind\":\"note\",\"x\":10,\"y\":20,\"text\":\"Hook\"},{\"id\":\"f1\",\"kind\":\"arrow\",\"x\":0,\"y\":0,\"start\":{\"x\":0,\"y\":10},\"end\":{\"x\":100,\"y\":10,\"bind\":{\"to\":\"n1\"}}}]}")?)
+    validate_canvas_book(with_canvas)?
+
+    let dup = cvj_set(with_canvas.clone(), "canvas", ct_parse("{\"items\":[{\"id\":\"a\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"\"},{\"id\":\"a\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"\"}]}")?)
+    assert ct_fail_canvas(dup)
+
+    let bad_ref = cvj_set(with_canvas.clone(), "canvas", ct_parse("{\"items\":[{\"id\":\"r\",\"kind\":\"reference\",\"x\":0,\"y\":0,\"path\":\"references/../x.png\"}]}")?)
+    assert ct_fail_canvas(bad_ref)
+    let ok_ref = cvj_set(with_canvas, "canvas", ct_parse("{\"items\":[{\"id\":\"r\",\"kind\":\"reference\",\"x\":0,\"y\":0,\"path\":\"references/photos/a.png\"}]}")?)
+    validate_canvas_book(ok_ref)?
+}
+
+test "board canvas ops derive the main row, stamp items at revision+1, stay lossless, and no-op unchanged" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"current\":\"v1\",\"versions\":[{\"id\":\"v1\",\"feedbackId\":\"f\",\"index\":0,\"at\":\"t\",\"value\":{\"kind\":\"board\",\"plan\":{\"title\":\"T\",\"why\":\"W\",\"shots\":[{\"seconds\":2,\"sketch\":\"\",\"visual\":\"Open\",\"line\":\"Go\",\"purpose\":\"Hook\"}]}}}],\"drafts\":[],\"extra\":{\"keep\":true}}")?
+    let request = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"add\",\"item\":{\"id\":\"n1\",\"kind\":\"note\",\"x\":10,\"y\":20,\"text\":\"Hook\"}}]}}")?
+    let after = canvas_change_json(book.clone(), request)?
+    assert cvj_u64_field(after, "revision") == .Some(1)
+    assert cvj_deep_eq(ct_some(cvj_get(after, "extra")), ct_parse("{\"keep\":true}")?)
+    let canvas = cv_canvas_of(after)
+    assert ct_arr_len(canvas, "items") == 2
+    let row = ct_item(after, "main")
+    assert ct_str(row, "version") == "v1"
+    let note = ct_item(after, "n1")
+    assert cvj_u64_field(note, "rev") == .Some(2)
+    assert cvj_f64_field(note, "x") == .Some(10.0)
+
+    let noop_request = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"remove\",\"id\":\"missing\"},{\"op\":\"move\",\"id\":\"main\",\"x\":0,\"y\":0}]}}")?
+    let unchanged = canvas_change_json(book.clone(), noop_request)?
+    assert cvj_deep_eq(unchanged, book)
+
+    let moved_req = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":30,\"y\":40},{\"op\":\"write\",\"id\":\"n1\",\"text\":\"Later\"}]}}")?
+    let moved = canvas_change_json(ct_bump(after), moved_req)?
+    let moved_note = ct_item(moved, "n1")
+    assert cvj_f64_field(moved_note, "x") == .Some(30.0)
+    assert ct_str(moved_note, "text") == "Later"
+    assert cvj_u64_field(moved_note, "rev") == .Some(3)
+
+    let replay = canvas_change_json(after.clone(), ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"add\",\"item\":{\"id\":\"n1\",\"kind\":\"note\",\"x\":99,\"y\":99,\"text\":\"dup id\"}}]}}")?)?
+    let replay_note = ct_item(replay, "n1")
+    assert cvj_f64_field(replay_note, "x") == .Some(10.0)
+}
+
+test "board canvas guards put kinds, rows, show expectations, versions and the 400 item cap" {
+    let base = "{\"version\":1,\"created\":\"\",\"revision\":1,\"current\":\"v1\",\"versions\":[{\"id\":\"v1\",\"value\":{\"kind\":\"board\"}},{\"id\":\"v2\",\"value\":{\"kind\":\"board\"}},{\"id\":\"i1\",\"value\":{\"kind\":\"ideas\"}}],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"main\",\"kind\":\"row\",\"x\":0,\"y\":0,\"version\":\"v1\"},{\"id\":\"n1\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"a\"}]}}"
+    let book = ct_parse(base)?
+    let row_put = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"put\",\"item\":{\"id\":\"r2\",\"kind\":\"row\",\"x\":0,\"y\":440,\"version\":\"v2\"}}]}}")?
+    assert ct_err_conflict(ct_fail(book.clone(), row_put), "Cannot put a storyboard row.")
+    let kind_put = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"put\",\"item\":{\"id\":\"n1\",\"kind\":\"reference\",\"x\":0,\"y\":0,\"path\":\"references/a.png\"}}]}}")?
+    assert ct_err_conflict(ct_fail(book.clone(), kind_put), "Cannot change an item's kind.")
+    let missing_ver = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"add\",\"item\":{\"id\":\"r2\",\"kind\":\"row\",\"x\":0,\"y\":440,\"version\":\"i1\"}}]}}")?
+    assert ct_err_conflict(ct_fail(book.clone(), missing_ver), "That storyboard version is not available.")
+    let stale_show = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"show\",\"id\":\"main\",\"version\":\"v2\",\"expected\":\"nope\"}]}}")?
+    assert ct_err_conflict(ct_fail(book.clone(), stale_show), "That row changed elsewhere.")
+    let good_show = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"show\",\"id\":\"main\",\"version\":\"v2\",\"expected\":\"v1\"}]}}")?
+    let shown = canvas_change_json(book, good_show)?
+    let shown_row = ct_item(shown, "main")
+    assert ct_str(shown_row, "version") == "v2"
+    assert cvj_u64_field(shown_row, "rev") == .Some(2)
+
+    let book_full = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[]}}")?
+    let ops: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < 400 {
+        ops.push(ct_parse("{\"op\":\"add\",\"item\":{\"id\":\"n$i\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"\"}}")?)
+        i += 1
+    }
+    ops.push(ct_parse("{\"op\":\"add\",\"item\":{\"id\":\"n400\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"\"}}")?)
+    let change = cvj_obj()
+    cvj_put(mut change, "kind", cvj_str("canvas"))
+    cvj_put(mut change, "ops", cvj_list(ops))
+    let req = cvj_obj()
+    cvj_put(mut req, "change", cvj_obj_finish(move change))
+    assert ct_err_full(ct_fail(book_full, cvj_obj_finish(move req)), 400)
+}
+
+test "agent canvas edit applies ops, reports skipped duplicates, replays safely and records shape" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"main\",\"kind\":\"row\",\"x\":0,\"y\":0,\"version\":\"v1\"},{\"id\":\"a\",\"kind\":\"note\",\"x\":1,\"y\":2,\"text\":\"Old\",\"rev\":1}]}}")?
+    let req = ct_parse("{\"feedbackId\":\"Clean Up!\",\"selected\":[\"a\"],\"revision\":1,\"ops\":[{\"op\":\"move\",\"id\":\"a\",\"x\":5,\"y\":6},{\"op\":\"write\",\"id\":\"a\",\"text\":\"New\"},{\"op\":\"resize\",\"id\":\"a\",\"w\":300,\"h\":200},{\"op\":\"add\",\"note\":{\"x\":10,\"y\":20,\"text\":\"Old\"}},{\"op\":\"add\",\"note\":{\"x\":10,\"y\":20,\"text\":\"Fresh\"}}]}")?
+    let after = canvas_change_json(book.clone(), req.clone())?
+    assert cvj_u64_field(after, "revision") == .Some(1)
+    let a = ct_item(after, "a")
+    assert cvj_f64_field(a, "x") == .Some(5.0)
+    assert cvj_f64_field(a, "y") == .Some(6.0)
+    assert ct_str(a, "text") == "New"
+    assert cvj_f64_field(a, "w") == .Some(300.0)
+    assert cvj_u64_field(a, "rev") == .Some(2)
+    let added = ct_item(after, "clean-up-note-1")
+    assert ct_str(added, "text") == "Fresh"
+    assert cvj_u64_field(added, "rev") == .Some(2)
+    let records = cv_records_of(after)
+    assert records.len() == 1
+    assert ct_str(records[0], "feedback") == "Clean Up!"
+    assert cvj_u64_field(records[0], "revision") == .Some(2)
+    assert ct_str(records[0], "at") == ""
+    let skipped = ct_list(records[0], "skipped")
+    assert skipped.len() == 1
+    assert ct_str(skipped[0], "id") == "a"
+    assert ct_str(skipped[0], "reason") == "a note with this text is already on the canvas"
+    let entries = ct_list(records[0], "entries")
+    assert entries.len() == 2
+    let fps = ct_some(cvj_get(records[0], "fingerprints"))
+    assert cvj_str_field(fps, "a") is .Some(fp) && !fp.is_empty()
+
+    let replay = canvas_change_json(after.clone(), req)?
+    assert cvj_deep_eq(replay, after)
+
+    let different = ct_parse("{\"feedbackId\":\"Clean Up!\",\"selected\":[\"a\"],\"revision\":1,\"ops\":[{\"op\":\"move\",\"id\":\"a\",\"x\":60,\"y\":70}]}")?
+    assert ct_err_conflict(ct_fail(after, different), "This request's canvas change is already applied. Ask for more in a new request.")
+}
+
+test "agent edit guards selection, missing items, rows, stale revisions, empty standalone text and cap" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":5,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"main\",\"kind\":\"row\",\"x\":0,\"y\":0,\"version\":\"v1\"},{\"id\":\"a\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"A\",\"rev\":5},{\"id\":\"b\",\"kind\":\"note\",\"x\":10,\"y\":10,\"text\":\"B\",\"rev\":6}]}}")?
+    let missing = ct_parse("{\"feedbackId\":\"f1\",\"selected\":[],\"revision\":5,\"ops\":[{\"op\":\"move\",\"id\":\"ghost\",\"x\":1,\"y\":1}]}")?
+    assert ct_err_not_found(ct_fail(book.clone(), missing), "ghost")
+    let outside = ct_parse("{\"feedbackId\":\"f2\",\"selected\":[\"a\"],\"revision\":5,\"ops\":[{\"op\":\"move\",\"id\":\"b\",\"x\":1,\"y\":1}]}")?
+    assert ct_err_selection(ct_fail(book.clone(), outside), "b")
+    let row_rm = ct_parse("{\"feedbackId\":\"f3\",\"selected\":[],\"revision\":5,\"ops\":[{\"op\":\"remove\",\"id\":\"main\"}]}")?
+    assert ct_err_row(ct_fail(book.clone(), row_rm), "main")
+    let stale = ct_parse("{\"feedbackId\":\"f4\",\"selected\":[],\"revision\":5,\"ops\":[{\"op\":\"move\",\"id\":\"b\",\"x\":99,\"y\":99},{\"op\":\"move\",\"id\":\"a\",\"x\":2,\"y\":3}]}")?
+    let stale_after = canvas_change_json(book.clone(), stale)?
+    let b_after = ct_item(stale_after, "b")
+    assert cvj_f64_field(b_after, "x") == .Some(10.0)
+    let recs = cv_records_of(stale_after)
+    assert recs.len() == 1
+    let sk = ct_list(recs[0], "skipped")
+    assert sk.len() == 1
+    assert ct_str(sk[0], "id") == "b"
+    assert ct_str(sk[0], "reason") == "changed on the board after the request"
+    let empty_text = ct_parse("{\"feedbackId\":\"f5\",\"selected\":[],\"revision\":5,\"ops\":[{\"op\":\"add\",\"figure\":{\"id\":\"t\",\"kind\":\"text\",\"x\":0,\"y\":0,\"text\":\"   \"}}]}")?
+    assert ct_err_conflict_has(ct_fail(book, empty_text), "non-empty text")
+}
+
+test "agent arrow removal freezes pointers and undo restores binding and order" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"note\",\"kind\":\"note\",\"x\":300,\"y\":0,\"text\":\"Reveal\"},{\"id\":\"pan\",\"kind\":\"arrow\",\"x\":40,\"y\":88,\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":20,\"y\":0,\"bind\":{\"to\":\"note\"}}}]}}")?
+    let req = ct_parse("{\"feedbackId\":\"sketch\",\"selected\":[\"note\"],\"revision\":1,\"ops\":[{\"op\":\"remove\",\"id\":\"note\"}]}")?
+    let after = canvas_change_json(book, req)?
+    assert ct_item(after, "note") == .Null
+    let pan = ct_item(after, "pan")
+    let end_obj = ct_some(cvj_get(pan, "end"))
+    assert end_obj == .Null || end_obj.get_view("bind") is .None
+    let end_rel = cvj_f64_field(end_obj, "x") ?? 0.0
+    assert end_rel == 254.5
+    assert cvj_f64_field(pan, "x") == .Some(40.0)
+    assert cvj_f64_field(pan, "y") == .Some(88.0)
+    assert end_obj.get_view("bind").is_none()
+    let undone = canvas_change_json(after, ct_parse("{\"change\":{\"kind\":\"canvas-undo\",\"feedback\":\"sketch\"}}")?)?
+    let items = ct_items(undone)
+    assert items.len() == 2
+    assert ct_str(items[0], "id") == "note"
+    assert ct_str(items[1], "id") == "pan"
+    let upan = ct_item(undone, "pan")
+    let uend = ct_some(cvj_get(upan, "end"))
+    assert uend.get_view("bind") is .Some(_)
+    let urecs = cv_records_of(undone)
+    let undone_obj = ct_some(cvj_get(urecs[0], "undone"))
+    assert cvj_u64_field(undone_obj, "revision") == .Some(2)
+    let second = canvas_change_json(undone.clone(), ct_parse("{\"change\":{\"kind\":\"canvas-undo\",\"feedback\":\"sketch\"}}")?)?
+    assert cvj_deep_eq(second, undone)
+    assert ct_err_conflict(ct_fail(undone, ct_parse("{\"change\":{\"kind\":\"canvas-undo\",\"feedback\":\"missing\"}}")?), "Nothing to undo for that request.")
+}
+
+test "undo restores multiple notes by original index, not removal order" {
+    let book = ct_parse("{\"revision\":1,\"canvas\":{\"items\":[{\"id\":\"a\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"A\"},{\"id\":\"b\",\"kind\":\"note\",\"x\":1,\"y\":0,\"text\":\"B\"},{\"id\":\"c\",\"kind\":\"note\",\"x\":2,\"y\":0,\"text\":\"C\"}]}}")?
+    let req = ct_parse("{\"feedbackId\":\"remove\",\"selected\":[],\"revision\":1,\"ops\":[{\"op\":\"remove\",\"id\":\"b\"},{\"op\":\"remove\",\"id\":\"a\"}]}")?
+    let after = ct_bump(canvas_change_json(book, req)?)
+    assert ct_items(after).len() == 1
+    let undo = ct_parse("{\"change\":{\"kind\":\"canvas-undo\",\"feedback\":\"remove\"}}")?
+    let restored = ct_bump(canvas_change_json(after, undo)?)
+    let items = ct_items(restored)
+    assert items.len() == 3
+    assert ct_str(items[0], "id") == "a" && ct_str(items[1], "id") == "b" && ct_str(items[2], "id") == "c"
+    assert cvj_deep_eq(canvas_change_json(restored, undo)?, restored)
+}
+
+test "undo skips items the user changed after the agent edit and keeps the user move" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"a\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"A\",\"rev\":1},{\"id\":\"b\",\"kind\":\"note\",\"x\":10,\"y\":10,\"text\":\"B\",\"rev\":1}]}}")?
+    let edit = ct_parse("{\"feedbackId\":\"fb\",\"selected\":[],\"revision\":1,\"ops\":[{\"op\":\"move\",\"id\":\"b\",\"x\":50,\"y\":60},{\"op\":\"add\",\"note\":{\"x\":5,\"y\":5,\"text\":\"New\"}}]}")?
+    let applied = canvas_change_json(book, edit)?
+    let user = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"move\",\"id\":\"b\",\"x\":70,\"y\":80},{\"op\":\"move\",\"id\":\"fb-note-1\",\"x\":9,\"y\":9}]}}")?
+    let later = canvas_change_json(ct_bump(applied), user)?
+    let undone = canvas_change_json(later, ct_parse("{\"change\":{\"kind\":\"canvas-undo\",\"feedback\":\"fb\"}}")?)?
+    let b = ct_item(undone, "b")
+    assert cvj_f64_field(b, "x") == .Some(70.0)
+    assert cvj_f64_field(b, "y") == .Some(80.0)
+    let added_note = ct_item(undone, "fb-note-1")
+    assert cvj_f64_field(added_note, "x") == .Some(9.0)
+    let recs = cv_records_of(undone)
+    let undone_obj = ct_some(cvj_get(recs[0], "undone"))
+    let sk = ct_list(undone_obj, "skipped")
+    assert sk.len() == 2
+    assert ct_str(sk[0], "id") == "b"
+    assert ct_str(sk[0], "reason") == "changed after the agent's change"
+}
+
+test "board removal freezes a bound arrow at its previous outline" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"target\",\"kind\":\"note\",\"x\":300,\"y\":0,\"text\":\"\"},{\"id\":\"pointer\",\"kind\":\"arrow\",\"x\":0,\"y\":0,\"start\":{\"x\":0,\"y\":10},\"end\":{\"x\":295,\"y\":10,\"bind\":{\"to\":\"target\"}}}]}}")?
+    let removed = canvas_change_json(book, ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"remove\",\"id\":\"target\"}]}}")?)?
+    let ptr = ct_item(removed, "pointer")
+    let ev = ct_some(cvj_get(ptr, "end"))
+    assert ev.get_view("bind") is .None
+    let end_abs_x = (cvj_f64_field(ptr, "x") ?? 0.0) + (cvj_f64_field(ev, "x") ?? 0.0)
+    assert end_abs_x > 250.0
+    assert end_abs_x < 300.0
+}
+
+test "agent figure edits move, resize, style, write and clear labels while converging duplicates" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"subject\",\"kind\":\"rect\",\"x\":300,\"y\":40,\"w\":160,\"h\":120},{\"id\":\"note\",\"kind\":\"note\",\"x\":300,\"y\":0,\"text\":\"Reveal\"}]}}")?
+    let ops = ct_parse("[{\"op\":\"resize\",\"id\":\"subject\",\"w\":64,\"h\":32},{\"op\":\"style\",\"id\":\"subject\",\"fill\":\"semi\",\"color\":\"blue\"},{\"op\":\"write\",\"id\":\"subject\",\"text\":\"Camera\"},{\"op\":\"add\",\"figure\":{\"id\":\"pan\",\"kind\":\"arrow\",\"start\":{\"x\":10,\"y\":88},\"end\":{\"to\":\"note\"}}}]")?
+    let req = cvj_obj()
+    cvj_put(mut req, "feedbackId", cvj_str("sketch"))
+    cvj_put(mut req, "selected", ct_parse("[\"subject\"]")?)
+    cvj_put(mut req, "revision", cvj_u64(1))
+    cvj_put(mut req, "ops", ops)
+    let after = canvas_change_json(book, cvj_obj_finish(move req))?
+    validate_canvas_book(after)?
+    let subject = ct_item(after, "subject")
+    assert cvj_f64_field(subject, "w") == .Some(64.0)
+    assert cvj_f64_field(subject, "h") == .Some(32.0)
+    assert ct_str(subject, "fill") == "semi"
+    assert ct_str(subject, "color") == "blue"
+    assert ct_str(subject, "text") == "Camera"
+    let pan = ct_item(after, "pan")
+    let pend = ct_some(cvj_get(pan, "end"))
+    assert pend.get_view("bind").is_some()
+    let bind_obj = ct_some(cvj_get(pend, "bind"))
+    assert ct_str(bind_obj, "to") == "note"
+    assert cvj_f64_field(pan, "x") == .Some(10.0)
+    assert cvj_f64_field(pan, "y") == .Some(88.0)
+
+    let clear_req = ct_parse("{\"feedbackId\":\"clear\",\"selected\":[\"subject\",\"pan\"],\"revision\":2,\"ops\":[{\"op\":\"write\",\"id\":\"subject\",\"text\":\"\"},{\"op\":\"style\",\"id\":\"pan\",\"motion\":\"camera\",\"size\":\"l\"},{\"op\":\"connect\",\"id\":\"pan\",\"end\":{\"x\":200,\"y\":88}},{\"op\":\"style\",\"id\":\"pan\",\"motion\":null}]}")?
+    let cleared = canvas_change_json(ct_bump(after), clear_req)?
+    validate_canvas_book(cleared)?
+    let csubject = ct_item(cleared, "subject")
+    assert csubject.get_view("text") is .None
+    let cpan = ct_item(cleared, "pan")
+    let cpend = ct_some(cvj_get(cpan, "end"))
+    assert cpend.get_view("bind") is .None
+    assert cpan.get_view("motion") is .None
+    assert ct_str(cpan, "size") == "l"
+}
+
+test "figure id duplicates converge only for the same geometry and relative rounding matches" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"spot\",\"kind\":\"ellipse\",\"x\":50,\"y\":120,\"w\":55,\"h\":80}]}}")?
+    let add = ct_parse("{\"feedbackId\":\"sketch\",\"selected\":[],\"revision\":1,\"ops\":[{\"op\":\"add\",\"figure\":{\"id\":\"walk\",\"kind\":\"arrow\",\"start\":{\"to\":\"spot\"},\"end\":{\"x\":700.1,\"y\":52.2},\"bend\":2}}]}")?
+    let first = canvas_change_json(book, add.clone())?
+    validate_canvas_book(first)?
+    let again = canvas_change_json(ct_bump(first.clone()), ct_parse("{\"feedbackId\":\"sketch2\",\"selected\":[],\"revision\":2,\"ops\":[{\"op\":\"add\",\"figure\":{\"id\":\"walk\",\"kind\":\"arrow\",\"start\":{\"to\":\"spot\"},\"end\":{\"x\":700.1,\"y\":52.2},\"bend\":2}}]}")?)?
+    let recs = cv_records_of(again)
+    let sk = ct_list(recs[recs.len() - 1], "skipped")
+    assert sk.len() == 1 && ct_str(sk[0], "reason") == "already on the canvas"
+    let diff = ct_parse("{\"feedbackId\":\"sketch3\",\"selected\":[],\"revision\":2,\"ops\":[{\"op\":\"add\",\"figure\":{\"id\":\"walk\",\"kind\":\"arrow\",\"start\":{\"to\":\"spot\"},\"end\":{\"x\":700.2,\"y\":52.2},\"bend\":2}}]}")?
+    assert ct_err_conflict_has(ct_fail(ct_bump(first), diff), "already taken")
+}
+
+test "a selected new figure can be edited and bound in the same call, and moving a bound arrow shifts only its free end" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"note\",\"kind\":\"note\",\"x\":300,\"y\":0,\"text\":\"Reveal\"},{\"id\":\"pan\",\"kind\":\"arrow\",\"x\":40,\"y\":88,\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":20,\"y\":0,\"bind\":{\"to\":\"note\"}}}]}}")?
+    let req = ct_parse("{\"feedbackId\":\"sketch\",\"selected\":[\"pan\"],\"revision\":1,\"ops\":[{\"op\":\"add\",\"figure\":{\"kind\":\"text\",\"id\":\"label\",\"x\":300,\"y\":76.3,\"text\":\"Here\"}},{\"op\":\"resize\",\"id\":\"label\",\"w\":80},{\"op\":\"connect\",\"id\":\"pan\",\"end\":{\"to\":\"label\"}},{\"op\":\"write\",\"id\":\"pan\",\"text\":\"Move\"},{\"op\":\"move\",\"id\":\"label\",\"x\":500,\"y\":76.3}]}")?
+    let after = canvas_change_json(book, req)?
+    validate_canvas_book(after)?
+    let recs = cv_records_of(after)
+    let entries = ct_list(recs[0], "entries")
+    assert entries.len() == 2
+    let pan = ct_item(after, "pan")
+    assert ct_str(pan, "text") == "Move"
+    let pend = ct_some(cvj_get(pan, "end"))
+    assert cvj_f64_field(pend, "x") == .Some(455.0)
+    let label = ct_item(after, "label")
+    assert cvj_f64_field(label, "w") == .Some(80.0)
+
+    let move_book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"note\",\"kind\":\"note\",\"x\":300,\"y\":0,\"text\":\"Reveal\"},{\"id\":\"pan\",\"kind\":\"arrow\",\"x\":40,\"y\":88,\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":20,\"y\":0,\"bind\":{\"to\":\"note\"}}}]}}")?
+    let move_geom = cv_item_to_geom(ct_item(move_book.clone(), "pan"))
+    let bounds = cv_figure_bounds(move_geom, ct_items(move_book.clone()), move_book)
+    let move_op = ct_parse("{\"op\":\"move\",\"id\":\"pan\"}")?
+    let move_op = cvj_set(cvj_set(move_op, "x", cvj_num(bounds.x + 35.0)), "y", cvj_num(bounds.y))
+    let move_req = ct_parse("{\"feedbackId\":\"move\",\"selected\":[\"pan\"],\"revision\":1,\"ops\":[]}")?
+    let move_req = cvj_set(move_req, "ops", cvj_list([move_op]))
+    let moved = canvas_change_json(move_book, move_req)?
+    let mpan = ct_item(moved, "pan")
+    assert cvj_f64_field(mpan, "x") == .Some(75.0)
+    assert cvj_f64_field(mpan, "y") == .Some(88.0)
+    let mend = ct_some(cvj_get(mpan, "end"))
+    assert cvj_f64_field(mend, "x") == .Some(219.5)
+}
+
+test "figures cannot bind missing, removed or connector targets and breaking edits are refused" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"note\",\"kind\":\"note\",\"x\":300,\"y\":0,\"text\":\"Reveal\"},{\"id\":\"pan\",\"kind\":\"arrow\",\"x\":40,\"y\":88,\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":20,\"y\":0,\"bind\":{\"to\":\"note\"}}},{\"id\":\"cutty\",\"kind\":\"cut\",\"x\":0,\"y\":0,\"shot\":{\"seconds\":2,\"sketch\":\"\",\"visual\":\"Open\",\"line\":\"Go\",\"purpose\":\"Hook\"}}]}}")?
+    let missing_bind = ct_parse("{\"feedbackId\":\"a\",\"selected\":[],\"revision\":1,\"ops\":[{\"op\":\"add\",\"figure\":{\"id\":\"b\",\"kind\":\"arrow\",\"start\":{\"x\":0,\"y\":0},\"end\":{\"to\":\"ghost\"}}}]}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), missing_bind), "bind")
+    let wrong_kind = ct_parse("{\"feedbackId\":\"b\",\"selected\":[],\"revision\":1,\"ops\":[{\"op\":\"write\",\"id\":\"cutty\",\"text\":\"x\"}]}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), wrong_kind), "not a note")
+    let cut_on_note = ct_parse("{\"feedbackId\":\"c\",\"selected\":[],\"revision\":1,\"ops\":[{\"op\":\"cut\",\"id\":\"note\",\"line\":\"x\"}]}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), cut_on_note), "not a loose cut")
+    let resize_arrow = ct_parse("{\"feedbackId\":\"d\",\"selected\":[],\"revision\":1,\"ops\":[{\"op\":\"resize\",\"id\":\"pan\",\"w\":50}]}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), resize_arrow), "connect")
+    let bad_note_resize = ct_parse("{\"feedbackId\":\"e\",\"selected\":[],\"revision\":1,\"ops\":[{\"op\":\"resize\",\"id\":\"note\",\"w\":100,\"h\":100}]}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), bad_note_resize), "Resize a note")
+}
+
+test "moving a row re-resolves arrows bound to its cuts without stamping them" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[{\"id\":\"v1\",\"value\":{\"kind\":\"board\",\"plan\":{\"title\":\"T\",\"why\":\"W\",\"shots\":[{\"id\":\"shot1\",\"seconds\":2,\"sketch\":\"\",\"visual\":\"A\",\"line\":\"Go\",\"purpose\":\"One\"},{\"id\":\"shot2\",\"seconds\":2,\"sketch\":\"\",\"visual\":\"B\",\"line\":\"Stay\",\"purpose\":\"Two\"}]}}}],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"main\",\"kind\":\"row\",\"x\":0,\"y\":0,\"version\":\"v1\"},{\"id\":\"pointer\",\"kind\":\"arrow\",\"x\":0,\"y\":220,\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":312.5,\"y\":0,\"bind\":{\"to\":{\"row\":\"main\",\"cut\":\"shot2\"}}},\"rev\":1}]}}")?
+    let moved = canvas_change_json(book, ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"move\",\"id\":\"main\",\"x\":300,\"y\":0}]}}")?)?
+    validate_canvas_book(moved)?
+    let pointer = ct_item(moved, "pointer")
+    let pend = ct_some(cvj_get(pointer, "end"))
+    assert cvj_f64_field(pend, "x") == .Some(612.5)
+    assert cvj_f64_field(pend, "y") == .Some(0.0)
+    assert cvj_f64_field(pointer, "x") == .Some(0.0)
+    assert cvj_f64_field(pointer, "y") == .Some(220.0)
+    assert cvj_u64_field(pointer, "rev") == .Some(1)
+    assert pend.get_view("bind").is_some()
+}
+
+test "switching a row to a shorter board freezes arrows bound to the lost cut at its old outline" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"current\":\"v2\",\"versions\":[{\"id\":\"v2\",\"value\":{\"kind\":\"board\",\"plan\":{\"title\":\"T\",\"why\":\"W\",\"shots\":[{\"id\":\"shot1\",\"seconds\":2,\"sketch\":\"\",\"visual\":\"A\",\"line\":\"Go\",\"purpose\":\"One\"}]}}},{\"id\":\"v1\",\"value\":{\"kind\":\"board\",\"plan\":{\"title\":\"T\",\"why\":\"W\",\"shots\":[{\"id\":\"shot1\",\"seconds\":2,\"sketch\":\"\",\"visual\":\"A\",\"line\":\"Go\",\"purpose\":\"One\"},{\"id\":\"shot2\",\"seconds\":2,\"sketch\":\"\",\"visual\":\"B\",\"line\":\"Stay\",\"purpose\":\"Two\"}]}}}],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"main\",\"kind\":\"row\",\"x\":300,\"y\":0,\"version\":\"v1\"},{\"id\":\"pointer\",\"kind\":\"arrow\",\"x\":0,\"y\":220,\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":612.5,\"y\":0,\"bind\":{\"to\":{\"row\":\"main\",\"cut\":\"shot2\"}}},\"rev\":1}]}}")?
+    let shown = canvas_change_json(book, ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"show\",\"id\":\"main\",\"version\":\"v2\",\"expected\":\"v1\"}]}}")?)?
+    validate_canvas_book(shown)?
+    let pointer = ct_item(shown, "pointer")
+    let pend = ct_some(cvj_get(pointer, "end"))
+    assert pend.get_view("bind").is_none()
+    let abs_end = (cvj_f64_field(pointer, "x") ?? 0.0) + (cvj_f64_field(pend, "x") ?? 0.0)
+    assert abs_end == 612.5
+    assert cvj_u64_field(pointer, "rev") == .Some(2)
+}
+
+test "canvas reference paths accept clean references and local media but reject escapes" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[]}")?
+    for ok_path in ["references/logo.png", "references/photos/2024/b.jpg", "media/clip.mp4", "[9x16] Study.mp4"] {
+        let item = ct_parse("{\"id\":\"r\",\"kind\":\"reference\",\"x\":0,\"y\":0,\"path\":\"$ok_path\"}")?
+        let b = cvj_set(book, "canvas", cvj_set(cvj_obj_finish(cvj_obj()), "items", cvj_list([item])))
+        validate_canvas_book(b)?
+    }
+    for bad_path in ["references/../item.yaml", "references//a", "references/a/", "other/a", "../clip.mp4", "/abs.mp4"] {
+        let item = ct_parse("{\"id\":\"r\",\"kind\":\"reference\",\"x\":0,\"y\":0,\"path\":\"$bad_path\"}")?
+        let o = cvj_obj()
+        cvj_put(mut o, "items", cvj_list([item]))
+        let b = cvj_set(book, "canvas", cvj_obj_finish(move o))
+        assert ct_fail_canvas(b)
+    }
+}
+
+fn ct_item_with_feedback(raw_canvas: str, status: str) -> ItemDoc {
+    ItemDoc {
+        title: "Return"
+        status: "drafting"
+        created: "2026-01-01T00:00:00.000Z"
+        feedback: [Feedback {
+            id: "fb-1"
+            at: "t1"
+            body: "Tidy the note"
+            status: status.clone()
+            raw_json: "{\"canvas\":$raw_canvas}"
+        }]
+    }
+}
+
+fn ct_move_req(extra_canvas: str, top_extra: str) -> std.json.Value fails { PlanningError } {
+    ct_parse("{\"feedbackId\":\"fb-1\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":30,\"y\":40}],\"revision\":\"token-1\"$top_extra,\"canvas\":$extra_canvas}")?
+}
+
+test "canvas_bind_request keeps legacy revision checks and never backfills a restored snapshot" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":2,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"n1\",\"kind\":\"note\",\"x\":1,\"y\":2,\"text\":\"A\",\"rev\":2},{\"id\":\"a1\",\"kind\":\"arrow\",\"x\":0,\"y\":10,\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":100,\"y\":0,\"bind\":{\"to\":\"n1\"}},\"rev\":2},{\"id\":\"n2\",\"kind\":\"note\",\"x\":5,\"y\":6,\"text\":\"B\",\"rev\":2}]}}")?
+    let item = ct_item_with_feedback("{\"selected\":[\"n1\"],\"revision\":2}", "open")
+    let tampered = ct_move_req("{\"selected\":[\"n1\",\"n2\"],\"revision\":999,\"fingerprints\":{}}", ",\"selected\":[\"n2\"],\"fingerprints\":{\"n2\":\"fake\"}")?
+    let bound = canvas_bind_request(item, book.clone(), tampered)?
+    let canvas = ct_some(cvj_get(bound, "canvas"))
+    let selected = ct_list(canvas, "selected")
+    assert selected.len() == 1 && selected[0].as_str() == .Some("n1")
+    assert cvj_u64_field(canvas, "revision") == .Some(2)
+    assert canvas.get_view("fingerprints").is_none()
+    assert bound.get_view("selected").is_none()
+    assert bound.get_view("fingerprints").is_none()
+    assert cvj_str_field(bound, "revision") == .Some("token-1")
+
+    // A restore can leave a lower item revision than the one in the snapshot.
+    let restored = ct_item_with_feedback("{\"selected\":[\"n1\"],\"revision\":7,\"fingerprints\":{\"n1\":\"prior\",\"a1\":\"original arrow\"}}", "open")
+    let delayed = canvas_bind_request(restored, book.clone(), ct_move_req("{}", "")?)?
+    let fps = ct_some(cvj_get(ct_some(cvj_get(delayed, "canvas")), "fingerprints"))
+    assert ct_str(fps, "a1") == "original arrow"
+    let kept = canvas_change_json(book.clone(), delayed)?
+    assert cvj_f64_field(ct_item(kept, "n1"), "x") == .Some(1.0)
+    assert ct_list(cv_records_of(kept)[0], "skipped").len() == 1
+
+    // An unseen arrow now depends on an unchanged note; removing it would detach that arrow.
+    let seen = std.json.encode(canvas_fingerprint_value(ct_item(book, "n1")))
+    let before_arrow = ct_item_with_feedback("{\"selected\":[\"n1\"],\"revision\":7,\"fingerprints\":{\"n1\":$seen}}", "open")
+    let removal = ct_parse("{\"feedbackId\":\"fb-1\",\"ops\":[{\"op\":\"remove\",\"id\":\"n1\"}]}")?
+    let guarded = canvas_bind_request(before_arrow, book.clone(), removal)?
+    let skipped = canvas_change_json(book.clone(), guarded)?
+    assert cvj_deep_eq(cv_canvas_of(skipped), cv_canvas_of(book))
+    assert ct_str(ct_list(cv_records_of(skipped)[0], "skipped")[0], "id") == "n1"
+
+    // Bound moves on unselected dependent arrows are refused by the snapshot scope.
+    let arrow_req = ct_parse("{\"feedbackId\":\"fb-1\",\"ops\":[{\"op\":\"move\",\"id\":\"a1\",\"x\":2,\"y\":2}]}")?
+    let bound_arrow = canvas_bind_request(item.clone(), book.clone(), arrow_req)?
+    assert ct_err_selection(ct_fail(book.clone(), bound_arrow), "a1")
+
+    // Snapshot revision wins: a note moved past the snapshot revision is skipped.
+    let moved_book = canvas_change_json(book, ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":9,\"y\":9}]}}")?)?
+    let moved_book = cvj_set(moved_book, "revision", cvj_u64(3))
+    let stale_bound = canvas_bind_request(item.clone(), moved_book.clone(), ct_move_req("{}", "")?)?
+    let stale_out = canvas_change_json(moved_book, stale_bound)?
+    let n1 = ct_item(stale_out, "n1")
+    assert cvj_f64_field(n1, "x") == .Some(9.0)
+    let recs = cv_records_of(stale_out)
+    let sk = ct_list(recs[0], "skipped")
+    assert sk.len() == 1 && ct_str(sk[0], "id") == "n1"
+}
+
+test "canvas_bind_request rejects malformed missing closed and conflicting request ids" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":2,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"n1\",\"kind\":\"note\",\"x\":1,\"y\":2,\"text\":\"A\",\"rev\":2}]}}")?
+    let req = ct_parse("{\"feedbackId\":\"fb-1\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":3,\"y\":4}]}")?
+
+    let no_snapshot = ct_item_with_feedback("{\"selected\":[\"n1\"]}", "open")
+    assert ct_err_conflict(ct_fail_bind(no_snapshot, book.clone(), req.clone()), "This request's canvas snapshot is malformed.")
+
+    let no_selected = ct_item_with_feedback("{\"revision\":2}", "open")
+    assert ct_err_conflict(ct_fail_bind(no_selected, book.clone(), req.clone()), "This request's canvas snapshot is malformed.")
+
+    let dup_selected = ct_item_with_feedback("{\"selected\":[\"n1\",\"n1\"],\"revision\":2}", "open")
+    assert ct_err_conflict(ct_fail_bind(dup_selected, book.clone(), req.clone()), "This request's canvas snapshot is malformed.")
+
+    let bad_fps = ct_item_with_feedback("{\"selected\":[\"n1\"],\"revision\":2,\"fingerprints\":{\"n1\":5}}", "open")
+    assert ct_err_conflict(ct_fail_bind(bad_fps, book.clone(), req.clone()), "This request's canvas snapshot is malformed.")
+
+    let closed = ct_item_with_feedback("{\"selected\":[\"n1\"],\"revision\":2}", "resolved")
+    assert ct_err_conflict(ct_fail_bind(closed, book.clone(), req.clone()), "This request is already resolved. Ask for more in a new request.")
+
+    let no_canvas = ItemDoc { title: "Return", created: "c", feedback: [Feedback { id: "fb-1", at: "t", body: "b", status: "open", raw_json: "{}" }] }
+    assert ct_err_conflict(ct_fail_bind(no_canvas, book.clone(), req.clone()), "This request is not about the canvas; leave out canvas.")
+
+    let wrong_id = ct_parse("{\"feedbackId\":\"ghost\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":3,\"y\":4}]}")?
+    let open_item = ct_item_with_feedback("{\"selected\":[\"n1\"],\"revision\":2}", "open")
+    assert ct_err_conflict(ct_fail_bind(open_item.clone(), book.clone(), wrong_id), "This request is not on this item. Ask for more in a new request.")
+
+    // Identical recorded ops replay even after the request is closed; different ops conflict.
+    let bound = canvas_bind_request(open_item.clone(), book.clone(), req.clone())?
+    let applied = canvas_change_json(book, bound)?
+    let replay = canvas_bind_request(ct_item_with_feedback("{\"selected\":[\"n1\"],\"revision\":2}", "resolved"), applied.clone(), req.clone())?
+    assert cvj_deep_eq(replay, req)
+    let conflicting = ct_parse("{\"feedbackId\":\"fb-1\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":9,\"y\":9}]}")?
+    assert ct_err_conflict(ct_fail_bind(open_item, applied, conflicting), "This request's canvas change is already applied. Ask for more in a new request.")
+}
+
+fn ct_fail_bind(item: ItemDoc, book: std.json.Value, request: std.json.Value) -> PlanningError {
+    try {
+        let _ = canvas_bind_request(item, book, request)?
+        PlanningError.Conflict { message: "expected failure" }
+    } catch {
+        other => other
+    }
+}
+
+test "board canvas op validation rejects missing fields null expectations and out of range counts before applying" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"n1\",\"kind\":\"note\",\"x\":0,\"y\":0,\"text\":\"A\"}]}}")?
+    let no_x = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\"}]}}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), no_x), "needs x")
+    let no_y = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":1}]}}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), no_y), "needs y")
+    let null_expected = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":1,\"y\":2,\"expected\":null}]}}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), null_expected), "expected must be an object")
+    let bad_expected = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":1,\"y\":2,\"expected\":{\"rev\":\"bad\"}}]}}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), bad_expected), "expected rev")
+    let no_text = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"write\",\"id\":\"n1\"}]}}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), no_text), "needs text")
+    let null_text = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"write\",\"id\":\"n1\",\"text\":null}]}}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), null_text), "text must be a string")
+    let missing_show_expected = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"show\",\"id\":\"main\",\"version\":\"v1\"}]}}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), missing_show_expected), "needs expected")
+    let bad_add = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"add\",\"item\":{\"id\":\"bad\",\"kind\":\"note\",\"x\":0,\"y\":0}}]}}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), bad_add), "needs text")
+    let empty_ops = ct_parse("{\"change\":{\"kind\":\"canvas\",\"ops\":[]}}")?
+    assert ct_err_conflict_has(ct_fail(book.clone(), empty_ops), "out of range")
+    let ops: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < 801 {
+        ops.push(ct_parse("{\"op\":\"move\",\"id\":\"n1\",\"x\":0,\"y\":0}")?)
+        i += 1
+    }
+    let change = cvj_obj()
+    cvj_put(mut change, "kind", cvj_str("canvas"))
+    cvj_put(mut change, "ops", cvj_list(ops))
+    let req = cvj_obj()
+    cvj_put(mut req, "change", cvj_obj_finish(move change))
+    assert ct_err_conflict_has(ct_fail(book, cvj_obj_finish(move req)), "out of range")
+}
+
+test "loose cut ops only change visual line purpose and seconds" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"cutty\",\"kind\":\"cut\",\"x\":0,\"y\":0,\"shot\":{\"id\":\"s1\",\"seconds\":2,\"sketch\":\"open\",\"visual\":\"Platform\",\"line\":\"Go\",\"purpose\":\"Hook\",\"extra\":\"keep\"}}]}}")?
+    let req = ct_parse("{\"feedbackId\":\"fb\",\"selected\":[\"cutty\"],\"revision\":1,\"ops\":[{\"op\":\"cut\",\"id\":\"cutty\",\"line\":\"Changed\",\"seconds\":4,\"visual\":\"New view\",\"shot\":{\"id\":\"evil\"},\"x\":99}]}")?
+    let after = canvas_change_json(book, req)?
+    validate_canvas_book(after)?
+    let cut_item = ct_item(after, "cutty")
+    assert cvj_f64_field(cut_item, "x") == .Some(0.0)
+    let shot = ct_some(cvj_get(cut_item, "shot"))
+    assert ct_str(shot, "id") == "s1"
+    assert ct_str(shot, "sketch") == "open"
+    assert ct_str(shot, "extra") == "keep"
+    assert ct_str(shot, "line") == "Changed"
+    assert cvj_f64_field(shot, "seconds") == .Some(4.0)
+    assert ct_str(shot, "visual") == "New view"
+    assert cvj_f64_field(shot, "x") is .None
+}
+
+test "asset source paths require a separator after the 64 hex digest" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[]}")?
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let shot_ok = "{\"id\":\"s1\",\"seconds\":2,\"sketch\":\"\",\"visual\":\"Open\",\"line\":\"Go\",\"purpose\":\"Hook\",\"frame\":{\"width\":16,\"height\":16,\"background\":\"#000000\",\"layers\":[{\"kind\":\"image\",\"id\":\"art\",\"src\":\"history/compositions/assets/$hex.png\",\"x\":8,\"y\":8,\"width\":16,\"height\":16}]}}"
+    let item_ok = ct_parse("{\"id\":\"c\",\"kind\":\"cut\",\"x\":0,\"y\":0,\"shot\":$shot_ok}")?
+    let canvas_ok = cvj_obj()
+    cvj_put(mut canvas_ok, "items", cvj_list([item_ok]))
+    validate_canvas_book(cvj_set(book.clone(), "canvas", cvj_obj_finish(move canvas_ok)))?
+    let shot_bad = "{\"id\":\"s1\",\"seconds\":2,\"sketch\":\"\",\"visual\":\"Open\",\"line\":\"Go\",\"purpose\":\"Hook\",\"frame\":{\"width\":16,\"height\":16,\"background\":\"#000000\",\"layers\":[{\"kind\":\"image\",\"id\":\"art\",\"src\":\"history/compositions/assets/$hex\",\"x\":8,\"y\":8,\"width\":16,\"height\":16}]}}"
+    let item_bad = ct_parse("{\"id\":\"c\",\"kind\":\"cut\",\"x\":0,\"y\":0,\"shot\":$shot_bad}")?
+    let canvas_bad = cvj_obj()
+    cvj_put(mut canvas_bad, "items", cvj_list([item_bad]))
+    assert ct_fail_canvas(cvj_set(book, "canvas", cvj_obj_finish(move canvas_bad)))
+}
+
+test "frozen arrows keep their extra fields and terminal extras after removal and undo" {
+    let book = ct_parse("{\"version\":1,\"created\":\"\",\"revision\":1,\"versions\":[],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"keep\",\"kind\":\"note\",\"x\":0,\"y\":200,\"text\":\"Keep\"},{\"id\":\"note\",\"kind\":\"note\",\"x\":300,\"y\":0,\"text\":\"Reveal\",\"customNote\":\"keepN\"},{\"id\":\"pan\",\"kind\":\"arrow\",\"x\":40,\"y\":88,\"customArrow\":\"keepA\",\"start\":{\"x\":0,\"y\":0,\"bind\":{\"to\":\"keep\",\"customBind\":\"keepB\"},\"customStart\":\"keepS\"},\"end\":{\"x\":20,\"y\":0,\"bind\":{\"to\":\"note\"},\"customEnd\":\"keepE\"}}]}}")?
+    let after = canvas_change_json(book, ct_parse("{\"feedbackId\":\"sketch\",\"selected\":[\"note\"],\"revision\":1,\"ops\":[{\"op\":\"remove\",\"id\":\"note\"}]}")?)?
+    let pan = ct_item(after, "pan")
+    assert ct_str(pan, "customArrow") == "keepA"
+    let start = ct_some(cvj_get(pan, "start"))
+    assert ct_str(start, "customStart") == "keepS"
+    assert ct_str(ct_some(cvj_get(start, "bind")), "customBind") == "keepB"
+    let end = ct_some(cvj_get(pan, "end"))
+    assert ct_str(end, "customEnd") == "keepE"
+    assert end.get_view("bind").is_none()
+    assert ct_item(after, "note") == .Null
+    let undone = canvas_change_json(after, ct_parse("{\"change\":{\"kind\":\"canvas-undo\",\"feedback\":\"sketch\"}}")?)?
+    let pan2 = ct_item(undone, "pan")
+    assert ct_str(pan2, "customArrow") == "keepA"
+    let start2 = ct_some(cvj_get(pan2, "start"))
+    assert ct_str(start2, "customStart") == "keepS"
+    let end2 = ct_some(cvj_get(pan2, "end"))
+    assert ct_str(end2, "customEnd") == "keepE"
+    assert end2.get_view("bind").is_some()
+    assert ct_str(ct_item(undone, "note"), "customNote") == "keepN"
+}
+
+fn ct_q(s: str) -> str {
+    std.json.encode(s.clone())
+}
+
+fn ct_plan_resp(raw: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => .Null
+    }
+}
+
+fn ct_plan_token(root: std.json.Value) -> str {
+    cvj_str_field(root, "revision") ?? ""
+}
+
+fn ct_plan_book(root: std.json.Value) -> std.json.Value {
+    if root.get_view("planning") is .Some(book) {
+        return book.to_owned()
+    }
+    root.clone()
+}
+
+fn ct_plan_call_conflict(ws: Workspace, id: str, req: str) -> bool needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    try {
+        let _ = planning_json(ws, id, req)?
+        false
+    } catch {
+        PlanningError.Conflict { .. } => true
+        _ => ?
+    }
+}
+
+test "planning_json owner-level canvas ops bind real feedback snapshots, skip stale items and replay without a write" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, doc) = create_item(ws, "Return Plan", "", "", "")?
+        let created_json = std.json.encode(doc.created.clone())
+
+        let version = "{\"id\":\"v1\",\"feedbackId\":\"seed\",\"index\":0,\"at\":\"t0\",\"value\":{\"kind\":\"board\",\"plan\":{\"title\":\"Return\",\"why\":\"Because\",\"shots\":[{\"id\":\"s1\",\"seconds\":2.0,\"sketch\":\"\",\"visual\":\"Platform\",\"line\":\"Go\",\"purpose\":\"Opening\"}]}}}"
+        let book = "{\"version\":1,\"created\":$created_json,\"current\":\"v1\",\"versions\":[$version],\"drafts\":[],\"canvas\":{\"items\":[{\"id\":\"main\",\"kind\":\"row\",\"x\":0,\"y\":0,\"version\":\"v1\"},{\"id\":\"n1\",\"kind\":\"note\",\"x\":1,\"y\":2,\"text\":\"A\",\"rev\":2},{\"id\":\"a1\",\"kind\":\"arrow\",\"x\":0,\"y\":10,\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":100,\"y\":0,\"bind\":{\"to\":\"n1\"}},\"rev\":2}]}}"
+        let read0 = ct_plan_resp(planning_json(ws, id.clone(), "{}")?)
+        let rev0 = ct_plan_token(read0)
+        let saved0 = ct_plan_resp(planning_json(ws, id.clone(), "{\"revision\":${ct_q(rev0.clone())},\"planning\":$book}")?)
+        let token0 = ct_plan_token(saved0)
+        let stored0 = ct_plan_book(saved0)
+        assert (cvj_u64_field(stored0, "revision") ?? 0) == 2
+
+        // A real open canvas feedback snapshot at revision 2.
+        let snap = "{\"canvas\":{\"selected\":[\"n1\"],\"revision\":2}}"
+        let fb1 = add_feedback_full(ws, id.clone(), Feedback {
+            id: "fb-1"
+            at: "t1"
+            body: "Move the note"
+            status: "open"
+            raw_json: snap
+        })?
+        assert fb1.status == "open"
+
+        // Legacy request: selection and revision alone come from saved feedback.
+        let move_req = "{\"revision\":${ct_q(token0.clone())},\"feedbackId\":\"fb-1\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":30,\"y\":40}]}"
+        let moved = ct_plan_resp(planning_json(ws, id.clone(), move_req)?)
+        let token1 = ct_plan_token(moved)
+        let moved_book = ct_plan_book(moved)
+        assert token1 != token0
+        assert (cvj_u64_field(moved_book, "revision") ?? 0) == 3
+        let moved_canvas = cv_canvas_of(moved_book)
+        let n1: std.json.Value = match cv_find_item(cv_items_of(moved_canvas), "n1") {
+            .Some(idx) => cv_items_of(moved_canvas)[idx].clone(),
+            .None => .Null
+        }
+        assert cvj_f64_field(n1, "x") == .Some(30.0) && cvj_f64_field(n1, "y") == .Some(40.0)
+        assert cvj_u64_field(n1, "rev") == .Some(3)
+        let changes = ct_list(moved_book, "canvasChanges")
+        assert changes.len() == 1 && ct_str(changes[0], "feedback") == "fb-1"
+
+        // A second feedback snapshot at revision 3; the user then moves n1 before the agent op.
+        let fb2 = add_feedback_full(ws, id.clone(), Feedback {
+            id: "fb-2"
+            at: "t2"
+            body: "Move the note again"
+            status: "open"
+            raw_json: "{\"canvas\":{\"selected\":[\"n1\"],\"revision\":3,\"fingerprints\":{}}}"
+        })?
+        assert fb2.status == "open"
+        let board_move = "{\"revision\":${ct_q(token1.clone())},\"change\":{\"kind\":\"canvas\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":90,\"y\":90}]}}"
+        let user_moved = ct_plan_resp(planning_json(ws, id.clone(), board_move)?)
+        let token2 = ct_plan_token(user_moved)
+        assert (cvj_u64_field(ct_plan_book(user_moved), "revision") ?? 0) == 4
+
+        let stale_req = "{\"revision\":${ct_q(token2.clone())},\"feedbackId\":\"fb-2\",\"selected\":[\"main\",\"n1\"],\"canvas\":{\"selected\":[\"n1\",\"main\"],\"revision\":999},\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":55,\"y\":66}]}"
+        let stale_out = ct_plan_resp(planning_json(ws, id.clone(), stale_req)?)
+        let token3 = ct_plan_token(stale_out)
+        let stale_book = ct_plan_book(stale_out)
+        assert token3 != token2
+        assert (cvj_u64_field(stale_book, "revision") ?? 0) == 5
+        let after_canvas = cv_canvas_of(stale_book)
+        let after_items = cv_items_of(after_canvas)
+        let after_n1: std.json.Value = match cv_find_item(after_items, "n1") {
+            .Some(idx) => after_items[idx].clone(),
+            .None => .Null
+        }
+        assert cvj_f64_field(after_n1, "x") == .Some(90.0) && cvj_f64_field(after_n1, "y") == .Some(90.0)
+        let after_changes = ct_list(stale_book, "canvasChanges")
+        let last = after_changes[after_changes.len() - 1].clone()
+        assert ct_str(last, "feedback") == "fb-2"
+        let skips = ct_list(last, "skipped")
+        assert skips.len() == 1 && ct_str(skips[0], "id") == "n1"
+
+        // Replay after closing the request: no write, same token, closed request is still required
+        // for any new change.
+        assert resolve_feedback(ws, id.clone(), "fb-2", "Looked at the note")?
+        let replay_same = "{\"revision\":${ct_q(token3.clone())},\"feedbackId\":\"fb-2\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":55,\"y\":66}]}"
+        let replayed = ct_plan_resp(planning_json(ws, id.clone(), replay_same)?)
+        assert ct_plan_token(replayed) == token3
+
+        let closed_new = "{\"revision\":${ct_q(token3.clone())},\"feedbackId\":\"fb-2\",\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":77,\"y\":77}]}"
+        assert ct_plan_call_conflict(ws, id, closed_new)?
+
+        // A request with no stored canvas snapshot cannot supply its own selection/revision.
+        let _ = add_feedback_full(ws, id.clone(), Feedback {
+            id: "fb-3"
+            at: "t3"
+            body: "Plain request"
+            status: "open"
+            raw_json: "{}"
+        })?
+        let spoof = "{\"revision\":${ct_q(token3.clone())},\"feedbackId\":\"fb-3\",\"canvas\":{\"selected\":[\"n1\"],\"revision\":5},\"ops\":[{\"op\":\"move\",\"id\":\"n1\",\"x\":12,\"y\":13}]}"
+        assert ct_plan_call_conflict(ws, id, spoof)?
+    }
+}

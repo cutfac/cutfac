@@ -1,0 +1,203 @@
+namespace cutfac.server
+
+// Storyboard-to-film conversion, caption text and layer validation.
+
+priv const WP_FPS: u64 = 30
+priv const WP_WIDTH: u64 = 1080
+priv const WP_HEIGHT: u64 = 1920
+priv const WP_BACKGROUND: str = "#101827"
+priv const WP_MAX_SCENES: u64 = 256
+priv const WP_MAX_FRAMES: u64 = 108000
+
+priv const WP_CAPTION_ID: str = "web-plan-caption"
+
+/// Normalize a storyboard line or visual into a film text layer that the film validator accepts:
+/// at most 600 characters, at most 5 non-empty lines, no control characters.
+priv fn wp_caption_text(line: str, visual: str) -> Option<str> {
+    let first = wp_caption_source(line)
+    if first.is_some() {
+        return first
+    }
+    wp_caption_source(visual)
+}
+
+// Browser textareas send CRLF for one line break. Do not turn it into an empty
+// line, which the film writer would reject even for a valid multiline edit.
+priv fn wp_caption_normalize(raw: str) -> str {
+    let cleaned = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 13 {
+            cleaned.push_byte(10)
+            if i + 1 < raw.len() && raw.byte(i + 1) == 10 { i += 1 }
+        } else if b == 9 {
+            cleaned.push_byte(32)
+        } else if b == 0xC2 && i + 1 < raw.len() && raw.byte(i + 1) >= 0x80 && raw.byte(i + 1) <= 0x9F {
+            i += 1
+        } else if b == 10 || (b >= 32 && b != 127) {
+            cleaned.push_byte(b)
+        }
+        i += 1
+    }
+    cleaned.to_str() ?? ""
+}
+
+// Never truncate a direct edit. The writer checks length, line count and empty lines.
+priv fn wp_caption_strict(raw: str) -> Option<str> {
+    let text = wp_caption_normalize(raw)
+    let trimmed = text.trim()
+    if !cutfac.core.fv_text_ok(trimmed) {
+        return .None
+    }
+    .Some(trimmed.clone())
+}
+
+priv fn wp_caption_source(raw: str) -> Option<str> {
+    let text = wp_caption_normalize(raw)
+    let parts = text.split("\n")
+    let kept = std.bytes.Bytes.with_capacity(text.len())
+    let lines: u64 = 0
+    let p: u64 = 0
+    while p < parts.len() && lines < 5 {
+        let line = parts[p].trim()
+        if !line.is_empty() {
+            if lines > 0 {
+                kept.push_byte(10)
+            }
+            kept.push_str(line)
+            lines += 1
+        }
+        p += 1
+    }
+    let joined = kept.to_str() ?? ""
+    let prefix = std.text.Builder.new()
+    let count: u64 = 0
+    for ch in joined.chars() {
+        if count == 600 { break }
+        std.text.Builder.push_char(mut prefix, ch)
+        count += 1
+    }
+    let shortened = std.text.Builder.finish(move prefix).trim()
+    if !cutfac.core.fv_text_ok(shortened) { return .None }
+    .Some(shortened.clone())
+}
+
+priv fn wp_caption_layer(caption: str, width: u64, height: u64) -> std.json.Value {
+    let layer = std.json.object()
+    layer.push("kind", wp_sv("text"))
+    layer.push("id", wp_sv(WP_CAPTION_ID))
+    layer.push("text", wp_sv(caption))
+    layer.push("size", wp_uv(64))
+    layer.push("color", wp_sv("#ffffff"))
+    layer.push("x", wp_iv((width / 2).to_i64()))
+    layer.push("y", wp_iv(((height * 4) / 5).to_i64()))
+    layer.finish()
+}
+
+priv fn wp_scene_with_caption(scene: std.json.Value, caption: str, width: u64, height: u64) -> std.json.Value {
+    let layers_in: Vec<std.json.Value> = []
+    if scene.get_view("layers") is .Some(layers_ref) {
+        layers_in = wp_list_items_copy(layers_ref)
+    }
+    let layers_out: Vec<std.json.Value> = []
+    let updated = false
+    for layer in move layers_in {
+        let is_plan_caption = wp_jstr(layer, "kind") == "text" && wp_jstr(layer, "id") == WP_CAPTION_ID
+        if is_plan_caption {
+            if updated { continue }
+            layers_out.push(cutfac.core.fm_set(layer, "text", wp_sv(caption)))
+            updated = true
+        } else {
+            layers_out.push(layer)
+        }
+    }
+    if !updated {
+        layers_out.push(wp_caption_layer(caption, width, height))
+    }
+    cutfac.core.fm_set(scene, "layers", wp_list(layers_out))
+}
+
+// Use the writer's validation rules, including implicit layer ends and clipped motion.
+priv fn wp_layers_fit_film(film: std.json.Value) -> bool {
+    cutfac.core.fv_validate_main(film) ?? return false
+    true
+}
+
+priv fn wp_film_value_from_shots(shots: Vec<WpShot>, output: str, ko: bool) -> Result<std.json.Value, HttpReply> {
+    if shots.is_empty() {
+        return .Err(web_error(ko, 400, "This storyboard has no cuts yet. Add cuts or request a storyboard first.", "이 스토리보드에는 아직 컷이 없습니다. 먼저 컷을 추가하거나 스토리보드를 요청하세요."))
+    }
+    if shots.len() > WP_MAX_SCENES {
+        return .Err(web_error(ko, 400, "This storyboard has too many cuts for one film (limit ${WP_MAX_SCENES}).", "한 필름에 담기에는 컷이 너무 많습니다(최대 ${WP_MAX_SCENES}개)."))
+    }
+    let scenes: Vec<std.json.Value> = []
+    let used: Vec<str> = []
+    let total: u64 = 0
+    let captions: u64 = 0
+    let i: u64 = 0
+    while i < shots.len() {
+        let shot = shots[i]
+        let frames = cutfac.core.seconds_to_frames(shot.seconds, WP_FPS)
+        if frames < 1 {
+            frames = 1
+        }
+        total += frames
+        if total > WP_MAX_FRAMES {
+            return .Err(web_error(ko, 400, "This storyboard is longer than one hour at ${WP_FPS} fps.", "${WP_FPS} fps 기준으로 스토리보드가 한 시간을 넘습니다."))
+        }
+        if !cutfac.core.fv_name_ok(shot.id) {
+            return .Err(web_error(ko, 400, "Shot #${i + 1} has a name that cannot be a film scene id. Use letters, digits, '-' or '_' up to 96 characters.", "${i + 1}번 컷의 이름은 필름 장면 ID로 쓸 수 없습니다. 문자, 숫자, '-', '_'만 사용해 96자 이내로 정리하세요."))
+        }
+        if wp_list_has(used, shot.id) {
+            return .Err(web_error(ko, 400, "Shot #${i + 1} repeats the scene id '${shot.id}'. Make each shot id unique before creating a film.", "${i + 1}번 컷이 장면 ID '${shot.id}'을(를) 반복합니다. 필름을 만들기 전에 각 컷 ID를 고유하게 만드세요."))
+        }
+        used.push(shot.id.clone())
+        let layers: Vec<std.json.Value> = []
+        if wp_caption_text(shot.line, shot.visual) is .Some(caption) {
+            layers.push(wp_caption_layer(caption, WP_WIDTH, WP_HEIGHT))
+            captions += 1
+        }
+        let scene = std.json.object()
+        scene.push("id", wp_sv(shot.id))
+        scene.push("frames", wp_uv(frames))
+        scene.push("background", wp_sv(WP_BACKGROUND))
+        scene.push("layers", wp_list(layers))
+        scenes.push(scene.finish())
+        i += 1
+    }
+    if captions == 0 {
+        return .Err(web_error(ko, 400, "The storyboard cuts have no line or visual text yet. Add a line or visual description before creating a film so it shows real captions.", "스토리보드 컷에 대사나 비주얼 설명이 아직 없습니다. 실제 캡션이 보이도록 대사나 비주얼 설명을 추가한 뒤 필름을 만드세요."))
+    }
+    let fps = std.json.object()
+    fps.push("num", wp_uv(WP_FPS))
+    fps.push("den", wp_uv(1))
+    let film = std.json.object()
+    film.push("version", wp_uv(1))
+    film.push("output", wp_sv(output))
+    film.push("width", wp_uv(WP_WIDTH))
+    film.push("height", wp_uv(WP_HEIGHT))
+    film.push("fps", fps.finish())
+    film.push("scenes", wp_list(scenes))
+    .Ok(film.finish())
+}
+
+priv fn wp_pick_output(ws: cutfac.core.Workspace, id: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = wp_item_dir(ws, id)
+    if dir.is_empty() {
+        return .None
+    }
+    let entries: Vec<std.sys.DirEntry> = ws.list_dir(dir) ?? return .None
+    let names: Vec<str> = []
+    for entry in entries { names.push(wp_ascii_lower(entry.name)) }
+    let candidate = "film.mp4"
+    let n: u64 = 2
+    while wp_list_has(names, candidate) && n < 1000 {
+        candidate = "film-$n.mp4"
+        n += 1
+    }
+    if wp_list_has(names, candidate) {
+        return .None
+    }
+    .Some(candidate)
+}

@@ -1,0 +1,238 @@
+namespace cutfac.server
+
+fn tb_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tb_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+fn tb_normalize_lf(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 13 {
+            if i + 1 < s.len() && s.byte(i + 1) == 10 {
+                i += 1
+            }
+            out.push_byte(10)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tb_find_byte(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn tb_path_only(target: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(target.len())
+    let i: u64 = 0
+    while i < target.len() {
+        let b = target.byte(i)
+        if b == 63 || b == 35 {
+            break
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tb_decode_part(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 {
+            if i + 2 >= raw.len() {
+                return .None
+            }
+            let .Some(hi) = tb_hex_nibble(raw.byte(i + 1)) else {
+                return .None
+            }
+            let .Some(lo) = tb_hex_nibble(raw.byte(i + 2)) else {
+                return .None
+            }
+            let decoded = hi * 16 + lo
+            if decoded == 0 {
+                return .None
+            }
+            out.push_byte(decoded)
+            i += 3
+        } else {
+            if b == 0 {
+                return .None
+            }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+fn tb_parse_form(raw: str) -> Option<Vec<(str, str)>> {
+    if raw.len() > TB_MAX_FORM_BODY {
+        return .None
+    }
+    let out: Vec<(str, str)> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let end = try {
+            std.text.find_from(raw, "&", pos)?
+        } catch {
+            NotFound { .. } => raw.len()
+        }
+        if end > pos {
+            if out.len() >= TB_MAX_FIELDS {
+                return .None
+            }
+            let field = raw[pos..end]
+            let eq = tb_find_byte(field, 61)
+            let kraw = match eq {
+                .Some(at) => field[0..at]
+                .None => field
+            }
+            let vraw = match eq {
+                .Some(at) => field[(at + 1)..field.len()]
+                .None => ""
+            }
+            let .Some(k) = tb_decode_part(kraw) else {
+                return .None
+            }
+            if k.is_empty() {
+                return .None
+            }
+            let .Some(v) = tb_decode_part(vraw) else {
+                return .None
+            }
+            let j: u64 = 0
+            while j < out.len() {
+                if out[j].0 == k {
+                    return .None
+                }
+                j += 1
+            }
+            out.push((k, v))
+        }
+        pos = if end < raw.len() { end + 1 } else { end }
+    }
+    .Some(move out)
+}
+
+fn tb_field(fields: Vec<(str, str)>, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].0 == key {
+            return .Some(fields[i].1.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn tb_fields_allowed(fields: Vec<(str, str)>, allowed: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < fields.len() {
+        let key = fields[i].0
+        let found = false
+        let j: u64 = 0
+        while j < allowed.len() {
+            if allowed[j] == key {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn tb_header_count(headers: Vec<(str, str)>, name: str) -> u64 {
+    let target = tb_ascii_lower(name)
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < headers.len() {
+        if tb_ascii_lower(headers[i].0) == target {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn tb_header_value(headers: Vec<(str, str)>, name: str) -> str {
+    let target = tb_ascii_lower(name)
+    let i: u64 = 0
+    while i < headers.len() {
+        if tb_ascii_lower(headers[i].0) == target {
+            return headers[i].1.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+fn tb_form_content_type_ok(headers: Vec<(str, str)>) -> bool {
+    if tb_header_count(headers, "content-type") != 1 {
+        return false
+    }
+    let lower = tb_ascii_lower(tb_header_value(headers, "content-type").trim())
+    if lower == "application/x-www-form-urlencoded" {
+        return true
+    }
+    let semi = try {
+        std.text.find(lower, ";")?
+    } catch {
+        NotFound { .. } => return false
+    }
+    if lower[0..semi].trim() != "application/x-www-form-urlencoded" {
+        return false
+    }
+    let rest = lower[(semi + 1)..lower.len()].trim()
+    if rest == "charset=utf-8" {
+        return true
+    }
+    if rest.starts_with("charset=") {
+        return rest[8..rest.len()].trim() == "utf-8"
+    }
+    false
+}

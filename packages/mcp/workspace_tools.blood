@@ -1,0 +1,1522 @@
+namespace cutfac.mcp
+
+// Workspace, learn, format, brief, skill and feedback MCP tools. Each tool validates its own
+// arguments and returns the real result from cutfac.core (and cutfac.desktop where licensed
+// feedback/plan state lives); no tool fakes a success when the core refuses or is unavailable.
+
+pub fn workspace_defs() -> Vec<ToolDef> {
+    [
+        ToolDef {
+            name: "workspace_overview",
+            description: r#"The state of the workspace in one call, and the first call of a session: its config, the paths of brief.md and about.md, what was learned for it, item counts by status, formats, and open feedback counts. `notices` lists problems to fix before the task. For the items themselves call list_items; for one format, get_format."#,
+            input_schema_json: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            readonly: true,
+        },
+        ToolDef {
+            name: "learn",
+            description: r#"Learn what the videos are about from a link (a landing page, an App Store or Google Play listing, a video post) or a file or folder on this computer. Saves a first look into the returned folder (pictures, the video with its frames and contact sheet) and adds a section for it to about.md. Then read the source more deeply and rewrite that section with what matters for the videos."#,
+            input_schema_json: r#"{"type":"object","properties":{"source":{"type":"string","description":"a link, or an absolute path to a file or folder"}},"required":["source"],"additionalProperties":false}"#,
+            network: true,
+        },
+        ToolDef {
+            name: "list_formats",
+            description: r#"Every format in the workspace with its format.yaml fields. A format is a reusable recipe for one kind of video. Call it to choose a format before create_item, or to see which format ids exist; get_format then gives one format's README and folder. Returns them all at once, with no paging. A format whose format.yaml doesn't read is left out and named in `notices`."#,
+            input_schema_json: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            readonly: true,
+        },
+        ToolDef {
+            name: "get_format",
+            description: r#"One format with its README and absolute folder. Its skills, inputs, and the files its choices point at are relative to that folder; read them before making an item in it."#,
+            input_schema_json: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+            readonly: true,
+        },
+        ToolDef {
+            name: "save_format",
+            description: r#"Create or replace a format's format.yaml, written from scratch or brought in from a link. Write its README, previews, and choice files into the returned folder, then call check_format."#,
+            input_schema_json: r#"{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"summary":{"type":"string"},"references":{"type":"array","items":{"type":"string"}},"aspects":{"type":"array","items":{"type":"string","enum":["9x16","4x5","3x4","1x1","16x9"]}},"duration":{"type":"object","properties":{"min":{"type":"number"},"max":{"type":"number"}},"required":["min","max"],"additionalProperties":false},"fps":{"type":"number"},"requireAudio":{"type":"boolean"},"hookRules":{"type":"array","items":{"type":"string"}},"structure":{"type":"array","items":{"type":"string"}},"render":{"type":"string"},"checklist":{"type":"array","items":{"type":"string"}},"source":{"type":"object","properties":{"url":{"type":"string"},"author":{"type":"string"},"license":{"type":"string"}},"additionalProperties":false},"skills":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"source":{"type":"string"}},"required":["name"],"additionalProperties":false}},"requires":{"type":"array","items":{"type":"string"}},"inputs":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"default":{"type":"string"},"required":{"type":"boolean"},"choices":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"summary":{"type":"string"},"preview":{"type":"string"},"files":{"type":"array","items":{"type":"string"}}},"required":["id","title"],"additionalProperties":false}}},"required":["id","title"],"additionalProperties":false}},"metadata":{"type":"object"}},"required":["title"],"additionalProperties":false}"#,
+            overwrites: true,
+        },
+        ToolDef {
+            name: "check_format",
+            description: r#"Whether a format is ready to use: mistakes in its format.yaml, and the skills, programs, and files it names that are missing. Lists installed skill and program paths without executing them. Fix every problem it lists; install skills or programs only with the user's consent."#,
+            input_schema_json: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+            readonly: true,
+        },
+        ToolDef {
+            name: "get_skill",
+            description: r#"The cutfac skill this version of Cutfac ships, and the workspace's copies of it. The skill is the guide to making and editing videos with these tools, so read `markdown` when no copy of it is loaded, or when a workspace_overview notice sends you here. Missing and outdated copies are replaced on their own; an edited copy is the user's, so change it only with their consent."#,
+            input_schema_json: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            readonly: true,
+        },
+        ToolDef {
+            name: "update_brief",
+            description: r#"Change the workspace brief (brief.md): what the videos are for, where they go, and the user's own words about them. Call it when the user says something that changes these, then tell them what changed in one line. What you leave out stays as it is."#,
+            input_schema_json: r#"{"type":"object","properties":{"purpose":{"type":"string","enum":["promote","tips","brand","own"],"description":"promote: the user's own product or service; tips: information and tips; brand: the user's personal brand; own: what the body says"},"platforms":{"type":"array","items":{"type":"string","enum":["tiktok","shorts","reels","other"]},"description":"every platform the videos go on; other: somewhere the list doesn't name, which the body says; replaces the list"},"body":{"type":"string","description":"the user's own words about the videos, as markdown; replaces the body"}},"additionalProperties":false}"#,
+            overwrites: true,
+            idempotent: true,
+        },
+        ToolDef {
+            name: "send_feedback_to_cutfac",
+            description: r#"Send feedback about Cutfac itself (a bug, a confusing step, a wish) to the people who make it; they read every one. Call it only when the user asks to send feedback, or takes you up on an offer to report a Cutfac bug. Show them the exact text first and send it once they agree. Write it in their words; leave out file contents, paths, and other private details unless they say to include them. Add a reply email only if they give one. Ask whether to attach the app's recent log, which helps the team find the cause, and pass logs: true only if they agree."#,
+            input_schema_json: r#"{"type":"object","properties":{"message":{"type":"string","description":"what to tell the team, at most 5000 characters"},"email":{"type":"string","description":"where the team can reply"},"logs":{"type":"boolean","description":"attach the app's recent log, once the user agreed: what it did and any errors, never a video, prompt, chat or key"}},"required":["message"],"additionalProperties":false}"#,
+            network: true,
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// JSON input helpers (`wt_` prefix keeps them distinct from sibling tool files).
+
+priv fn wt_json(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn wt_ws_message(err: cutfac.core.WorkspaceError) -> str {
+    match err {
+        .NotFound { message } => message.clone()
+        .PathEscape { path } => "Path escapes workspace root: $path"
+        .InvalidConfig { message } => message.clone()
+        .Io { message } => message.clone()
+    }
+}
+
+priv fn wt_arg_object(args: str) -> Option<std.json.Cursor> {
+    let trimmed = args.trim()
+    if trimmed.is_empty() {
+        return .Some(std.json.Cursor.new("{}"))
+    }
+    let check = std.json.Cursor.new(args)
+    try { check.skip_value()? } catch { std.json.Bad { .. } => return .None }
+    if !check.at_end() {
+        return .None
+    }
+    let c = std.json.Cursor.new(args)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Object {
+        return .None
+    }
+    .Some(c)
+}
+
+priv fn wt_check_keys(
+    tool: str,
+    c: std.json.Cursor,
+    allowed: Vec<str>,
+) -> Option<ToolCallOutcome> {
+    let it = c
+    let seen: Vec<str> = []
+    loop {
+        let f_opt = try { it.next_field()? } catch { std.json.Bad { .. } => return .Some(.InvalidArgs { message: "Malformed arguments for $tool" }) }
+        let .Some(f) = f_opt else { break }
+        let key = try { f.key_str()? } catch { std.json.Bad { .. } => return .Some(.InvalidArgs { message: "Malformed arguments for $tool" }) }
+        if seen.contains(key.clone()) {
+            return .Some(.InvalidArgs { message: "$tool has duplicate argument '$key'" })
+        }
+        seen.push(key.clone())
+        if !allowed.contains(key.clone()) {
+            return .Some(.InvalidArgs { message: "$tool does not accept '$key'" })
+        }
+    }
+    .None
+}
+
+priv fn wt_opt_cursor(
+    c: std.json.Cursor,
+    key: str,
+) -> Option<Option<std.json.Cursor>> {
+    let f = try { c.get_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(fc) = f else { return .Some(.None) }
+    let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k == .Null {
+        // An explicit null is a wrong-typed argument, not an omitted one.
+        return .None
+    }
+    .Some(.Some(fc))
+}
+
+priv fn wt_str_field(
+    c: std.json.Cursor,
+    key: str,
+) -> Option<Option<str>> {
+    match wt_opt_cursor(c, key) {
+        .None => .None
+        .Some(.None) => .Some(.None)
+        .Some(.Some(fc)) => {
+            let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+            if k != .Str {
+                return .None
+            }
+            let s = try { fc.as_str()? } catch { std.json.Bad { .. } => return .None }
+            .Some(.Some(s))
+        }
+    }
+}
+
+priv fn wt_req_nonempty(c: std.json.Cursor, key: str) -> Option<str> {
+    match wt_str_field(c, key) {
+        .Some(.Some(s)) => if s.trim().is_empty() { .None } else { .Some(s) }
+        _ => .None
+    }
+}
+
+priv fn wt_bool_field(
+    c: std.json.Cursor,
+    key: str,
+) -> Option<Option<bool>> {
+    match wt_opt_cursor(c, key) {
+        .None => .None
+        .Some(.None) => .Some(.None)
+        .Some(.Some(fc)) => {
+            let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+            if k != .Bool {
+                return .None
+            }
+            let b = try { fc.as_bool()? } catch { std.json.Bad { .. } => return .None }
+            .Some(.Some(b))
+        }
+    }
+}
+
+priv fn wt_number_field(
+    c: std.json.Cursor,
+    key: str,
+) -> Option<Option<f64>> {
+    match wt_opt_cursor(c, key) {
+        .None => .None
+        .Some(.None) => .Some(.None)
+        .Some(.Some(fc)) => {
+            let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+            if k != .Number {
+                return .None
+            }
+            let n = try { fc.as_f64()? } catch { std.json.Bad { .. } => return .None }
+            if !std.f64.is_finite(n) { return .None }
+            .Some(.Some(n))
+        }
+    }
+}
+
+priv fn wt_raw_of(c: std.json.Cursor) -> Option<str> {
+    let raw = try { c.raw()? } catch { std.json.Bad { .. } => return .None }
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn wt_raw_field_kind(
+    c: std.json.Cursor,
+    key: str,
+    want: std.json.Kind,
+) -> Option<Option<str>> {
+    match wt_opt_cursor(c, key) {
+        .None => .None
+        .Some(.None) => .Some(.None)
+        .Some(.Some(fc)) => {
+            let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .None }
+            if k != want {
+                return .None
+            }
+            match wt_raw_of(fc) {
+                .Some(raw) => .Some(.Some(raw))
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn wt_object_raw_field(
+    c: std.json.Cursor,
+    key: str,
+) -> Option<Option<str>> {
+    wt_raw_field_kind(c, key, .Object)
+}
+
+priv fn wt_array_raw_field(
+    c: std.json.Cursor,
+    key: str,
+) -> Option<Option<str>> {
+    wt_raw_field_kind(c, key, .Array)
+}
+
+priv fn wt_array_items(raw: str) -> Option<Vec<str>> {
+    let it = std.json.Cursor.new(raw)
+    let out: Vec<str> = []
+    loop {
+        let elem = try { it.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(el) = elem else { break }
+        match wt_raw_of(el) {
+            .Some(raw_item) => out.push(raw_item)
+            .None => return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn wt_str_array_field(
+    c: std.json.Cursor,
+    key: str,
+) -> Option<Option<Vec<str>>> {
+    match wt_array_raw_field(c, key) {
+        .None => .None
+        .Some(.None) => .Some(.None)
+        .Some(.Some(raw)) => {
+            let it = std.json.Cursor.new(raw)
+            let out: Vec<str> = []
+            loop {
+                let elem = try { it.next_elem()? } catch { std.json.Bad { .. } => return .None }
+                let .Some(el) = elem else { break }
+                let k = try { el.kind()? } catch { std.json.Bad { .. } => return .None }
+                if k != .Str {
+                    return .None
+                }
+                let s = try { el.as_str()? } catch { std.json.Bad { .. } => return .None }
+                out.push(s)
+            }
+            .Some(.Some(out))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Format reading helpers shared by list_formats and workspace_overview.
+
+priv struct WtFormatView {
+    pub id: str
+    pub title: str
+    pub listed: str
+}
+
+priv struct WtFormatsRead {
+    pub formats: Vec<WtFormatView>
+    pub notices: Vec<str>
+}
+
+priv fn wt_format_notice(id: str, formats_dir: str, issue: str) -> str {
+    let clean = issue.trim().clone()
+    "Format \"$id\" is left out of formats; its format.yaml doesn't read ($formats_dir/$id/format.yaml: $clean). Fix the file, then call check_format with id \"$id\"."
+}
+
+// Decode independently of readiness. A missing dependency or bad default does not
+// make a typed document unreadable, and malformed YAML must never become a stub.
+priv fn wt_read_format_doc(
+    ws: cutfac.core.Workspace,
+    id: str,
+    listed: bool,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = try {
+        cutfac.core.yaml_to_json(ws.read_text("${ws.config.paths.formats}/$id/format.yaml")?)?
+    } catch { e => return .Err(wt_ws_message(e)) }
+    let .Some(c) = wt_arg_object(raw) else { return .Err("format.yaml must be an object") }
+    let list_id: Option<str> = if listed { .Some(id.clone()) } else { .None }
+    match wt_normalize_format(c, list_id) {
+        .Ok { text } => .Ok(text)
+        .InvalidArgs { message } => .Err(message.replace("save_format", "format.yaml"))
+        _ => .Err("Invalid format.yaml")
+    }
+}
+
+priv fn wt_read_formats(
+    ws: cutfac.core.Workspace,
+) -> WtFormatsRead needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let formats_dir = ws.config.paths.formats.clone()
+    let entries = ws.list_dir(formats_dir.clone())?
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if entries[i].kind is .Dir && !name.starts_with(".") {
+            let yaml_rel = "$formats_dir/$name/format.yaml"
+            if ws.exists(yaml_rel)? {
+                names.push(name)
+            }
+        }
+        i += 1
+    }
+    names.sort()
+    let formats: Vec<WtFormatView> = []
+    let notices: Vec<str> = []
+    let j: u64 = 0
+    while j < names.len() {
+        let id = names[j].clone()
+        match wt_read_format_doc(ws, id.clone(), true) {
+            .Ok(listed) => {
+                let title = try { std.json.Cursor.new(listed).field("title")?.as_str()? } catch {
+                    _ => fail .InvalidConfig { message: "Could not read normalized title for $id" }
+                }
+                formats.push(WtFormatView { id: id.clone(), title, listed })
+            }
+            .Err(msg) => notices.push(wt_format_notice(id.clone(), formats_dir.clone(), msg)),
+        }
+        j += 1
+    }
+    WtFormatsRead { formats, notices }
+}
+
+// ---------------------------------------------------------------------------
+// Brief and learn notices.
+
+priv fn wt_learn_notices(unread: Vec<str>, about: str) -> Vec<str> {
+    if unread.is_empty() {
+        return []
+    }
+    let joined = std.text.join(unread, ", ")
+    [
+        "$about has sections no agent has read yet ($joined). Before work that depends on the product, audience, or voice, read each source and its learned folder, rewrite its section with what matters for the videos, and delete the \"> Not read yet\" line. Keep the <!-- learned:id --> line.".clone(),
+    ]
+}
+
+priv fn wt_free_version_note(plan: cutfac.desktop.Plan) -> Option<str> {
+    if plan.edition != "desktop" || plan.paid {
+        return .None
+    }
+    let used = plan.used
+    let limit = plan.limit
+    let used_text = "Cutfac free version: $used of $limit videos used on this Mac."
+    let pricing = "Share https://cutfac.com/pricing for current plans and prices. Say so to the user once, in a sentence, when a video is done or they ask for a new one; don't bring it up again."
+    if used >= limit {
+        return .Some("$used_text New videos need a license. Videos you made in Cutfac stay editable. $pricing")
+    }
+    if limit > 0 && used + 1 == limit {
+        return .Some("$used_text One free video is left. After that, new videos need a license. $pricing")
+    }
+    .Some(used_text)
+}
+
+// ---------------------------------------------------------------------------
+// workspace_overview
+
+priv fn wt_overview_call(
+    ws: cutfac.core.Workspace,
+    c: std.json.Cursor,
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    match wt_check_keys("workspace_overview", c, []) {
+        .Some(bad) => return bad,
+        .None => {}
+    }
+    wt_overview_response(ws, cutfac.desktop.plan_status())
+}
+
+priv fn wt_overview_response(
+    ws: cutfac.core.Workspace,
+    plan: cutfac.desktop.Plan,
+) -> ToolCallOutcome needs { std.sys.Fs } {
+    let items = try { cutfac.core.list_items(ws)? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let formats_read = try { wt_read_formats(ws)? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let learned = try { cutfac.core.list_learned(ws)? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let unread_ids = try { cutfac.core.read_about_unread_ids(ws)? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let brief_opt = try { cutfac.core.read_brief_doc(ws)? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let brief_path = try { ws.checked_path(cutfac.core.BRIEF_FILE.clone())? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let about_path = try { ws.checked_path(cutfac.core.ABOUT_FILE.clone())? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let root_abs = try { ws.checked_path("")? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let skill_notes = skill_notices(ws)
+
+    let drafting: u64 = 0
+    let review: u64 = 0
+    let done: u64 = 0
+    let archived: u64 = 0
+    let open_feedback: u64 = 0
+    let awaiting: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        let status = items[i].status.clone()
+        match status {
+            "drafting" => drafting += 1
+            "review" => review += 1
+            "done" => done += 1
+            "archived" => archived += 1
+            _ => {}
+        }
+        open_feedback += items[i].open_feedback
+        awaiting += items[i].awaiting_decision
+        i += 1
+    }
+
+    let unread_learned: Vec<str> = []
+    let learned_paths: Vec<Option<str>> = []
+    let j: u64 = 0
+    while j < learned.len() {
+        let rel = "${ws.config.paths.learned}/${learned[j].id}"
+        let path: Option<str> = try { .Some(ws.checked_path(rel)?) } catch { _ => .None }
+        if path.is_some() && unread_ids.contains(learned[j].id.clone()) {
+            unread_learned.push(learned[j].id.clone())
+        }
+        learned_paths.push(path)
+        j += 1
+    }
+
+    let notices: Vec<str> = []
+    let k: u64 = 0
+    while k < skill_notes.len() {
+        notices.push(skill_notes[k].clone())
+        k += 1
+    }
+    let brief_notes = cutfac.core.brief_notices(brief_opt.clone(), brief_path.clone())
+    k = 0
+    while k < brief_notes.len() {
+        notices.push(brief_notes[k].clone())
+        k += 1
+    }
+    let learn_notes = wt_learn_notices(unread_learned, about_path.clone())
+    k = 0
+    while k < learn_notes.len() {
+        notices.push(learn_notes[k].clone())
+        k += 1
+    }
+    k = 0
+    while k < formats_read.notices.len() {
+        notices.push(formats_read.notices[k].clone())
+        k += 1
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("root", root_abs)
+    w.key("config")
+    w.begin_object()
+    w.field_str("name", ws.config.name.clone())
+    w.key("paths")
+    w.begin_object()
+    w.field_str("formats", ws.config.paths.formats.clone())
+    w.field_str("items", ws.config.paths.items.clone())
+    w.field_str("learned", ws.config.paths.learned.clone())
+    w.end_object()
+    w.key("agent")
+    w.begin_object()
+    w.field_str("default", ws.config.default_agent.clone())
+    w.end_object()
+    w.end_object()
+    w.key("items")
+    w.begin_object()
+    if drafting > 0 { w.key("drafting"); w.u64(drafting) }
+    if review > 0 { w.key("review"); w.u64(review) }
+    if done > 0 { w.key("done"); w.u64(done) }
+    if archived > 0 { w.key("archived"); w.u64(archived) }
+    w.end_object()
+    w.key("formats")
+    w.begin_array()
+    let f: u64 = 0
+    while f < formats_read.formats.len() {
+        w.begin_object()
+        w.field_str("id", formats_read.formats[f].id.clone())
+        w.field_str("title", formats_read.formats[f].title.clone())
+        w.end_object()
+        f += 1
+    }
+    w.end_array()
+    w.field_str("brief", brief_path)
+    w.field_str("about", about_path)
+    w.key("learned")
+    w.begin_array()
+    let l: u64 = 0
+    while l < learned.len() {
+        let entry = learned[l].clone()
+        let is_unread = unread_ids.contains(entry.id.clone())
+        let .Some(l_abs) = learned_paths[l].clone() else { l += 1; continue }
+        w.begin_object()
+        w.field_str("id", entry.id.clone())
+        w.field_str("kind", entry.kind.clone())
+        w.field_str("title", entry.title.clone())
+        w.field_str("absDir", l_abs)
+        w.field_bool("unread", is_unread)
+        w.end_object()
+        l += 1
+    }
+    w.end_array()
+    w.field_u64("openFeedback", open_feedback)
+    w.field_u64("awaitingDecision", awaiting)
+    w.key("notices")
+    w.begin_array()
+    let n: u64 = 0
+    while n < notices.len() {
+        w.str(notices[n].clone())
+        n += 1
+    }
+    w.end_array()
+    match wt_free_version_note(plan) {
+        .Some(note) => w.field_str("freeVersion", note)
+        .None => {}
+    }
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+// ---------------------------------------------------------------------------
+// learn
+
+priv fn wt_learn_doc_json(doc: cutfac.core.LearnDoc) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", doc.kind.clone())
+    w.field_str("title", doc.title.clone())
+    w.field_str("description", doc.description.clone())
+    if !doc.source_url.is_empty() {
+        w.key("source")
+        w.begin_object()
+        w.field_str("url", doc.source_url.clone())
+        w.end_object()
+    } else if !doc.source_path.is_empty() {
+        w.key("source")
+        w.begin_object()
+        w.field_str("path", doc.source_path.clone())
+        w.end_object()
+    }
+    if !doc.site.is_empty() { w.field_str("site", doc.site.clone()) }
+    if !doc.icon.is_empty() { w.field_str("icon", doc.icon.clone()) }
+    w.key("images")
+    w.begin_array()
+    let i: u64 = 0
+    while i < doc.images.len() {
+        w.str(doc.images[i].clone())
+        i += 1
+    }
+    w.end_array()
+    if !doc.video.is_empty() { w.field_str("video", doc.video.clone()) }
+    w.key("links")
+    w.begin_array()
+    i = 0
+    while i < doc.links.len() {
+        w.str(doc.links[i].clone())
+        i += 1
+    }
+    w.end_array()
+    w.field_str("addedAt", doc.added_at.clone())
+    if doc.probe is .Some(p) {
+        w.key("probe")
+        w.begin_object()
+        w.field_f64("duration", p.duration)
+        w.field_u64("width", p.width)
+        w.field_u64("height", p.height)
+        w.field_f64("fps", p.fps)
+        w.field_bool("hasAudio", p.has_audio)
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn wt_learn_call(
+    ws: cutfac.core.Workspace,
+    c: std.json.Cursor,
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match wt_check_keys("learn", c, ["source"]) {
+        .Some(bad) => return bad,
+        .None => {}
+    }
+    let .Some(source) = wt_req_nonempty(c, "source") else {
+        return .InvalidArgs { message: "learn requires a non-empty string 'source'" }
+    }
+    let outcome = try {
+        cutfac.core.learn_source_outcome(ws, source, cutfac.core.LearnTools {})?
+    } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let summary = outcome.learned.clone()
+    let doc = try { cutfac.core.learn_read_doc(ws, summary.id.clone())? } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let about_path = try { ws.checked_path(cutfac.core.ABOUT_FILE.clone())? } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let preprocess_raw: Option<str> = .None
+    let learned_dir = ws.config.paths.learned.clone()
+    let abs_dir = try { ws.checked_path("$learned_dir/${summary.id}")? } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let pre_rel = "$learned_dir/${summary.id}/preprocess.json"
+    let pre_checked = try {
+        let _p = ws.checked_path(pre_rel.clone())?
+        ws.exists(pre_rel.clone())?
+    } catch {
+        _ => false
+    }
+    if pre_checked {
+        let raw = try { ws.read_text(pre_rel.clone())? } catch { _ => "" }
+        if !raw.trim().is_empty() {
+            let valid = try {
+                let value = std.json.Value.parse(raw)?
+                value.is_object()
+            } catch {
+                _ => false
+            }
+            if valid {
+                preprocess_raw = .Some(raw)
+            }
+        }
+    }
+
+    let doc_raw = wt_learn_doc_json(doc)
+    let doc_writer = std.json.Writer.new()
+    doc_writer.begin_object()
+    doc_writer.field_str("id", summary.id.clone())
+    doc_writer.field_str("absDir", abs_dir)
+    let ok_doc = try { doc_writer.field_raw("doc", doc_raw)?; true } catch { std.json.Bad { .. } => false }
+    let _ = ok_doc
+    if preprocess_raw is .Some(raw_json) {
+        let ok_pre = try { doc_writer.field_raw("preprocess", raw_json)?; true } catch { std.json.Bad { .. } => false }
+        let _ = ok_pre
+    }
+    doc_writer.field_str("about", about_path)
+    doc_writer.key("warnings")
+    doc_writer.begin_array()
+    let i: u64 = 0
+    while i < outcome.warnings.len() {
+        doc_writer.str(outcome.warnings[i].clone())
+        i += 1
+    }
+    doc_writer.end_array()
+    doc_writer.end_object()
+    .Ok { text: doc_writer.finish() }
+}
+
+// ---------------------------------------------------------------------------
+// formats
+
+priv fn wt_list_formats_call(
+    ws: cutfac.core.Workspace,
+    c: std.json.Cursor,
+) -> ToolCallOutcome needs { std.sys.Fs } {
+    match wt_check_keys("list_formats", c, []) {
+        .Some(bad) => return bad,
+        .None => {}
+    }
+    let read = try { wt_read_formats(ws)? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("formats")
+    w.begin_array()
+    let i: u64 = 0
+    while i < read.formats.len() {
+        try { w.raw(read.formats[i].listed.clone())? } catch {
+            _ => return .ToolError { message: "Invalid format document" }
+        }
+        i += 1
+    }
+    w.end_array()
+    w.key("notices")
+    w.begin_array()
+    i = 0
+    while i < read.notices.len() {
+        w.str(read.notices[i].clone())
+        i += 1
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+priv fn wt_get_format_call(
+    ws: cutfac.core.Workspace,
+    c: std.json.Cursor,
+) -> ToolCallOutcome needs { std.sys.Fs } {
+    match wt_check_keys("get_format", c, ["id"]) {
+        .Some(bad) => return bad,
+        .None => {}
+    }
+    let .Some(id) = wt_req_nonempty(c, "id") else {
+        return .InvalidArgs { message: "get_format requires a non-empty string 'id'" }
+    }
+    let detail = try { cutfac.core.get_format(ws, id.clone())? } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let rel_dir = "${ws.config.paths.formats}/$id"
+    let doc = match wt_read_format_doc(ws, id, false) {
+        .Ok(json) => json
+        .Err(message) => return .ToolError { message }
+    }
+    let abs_dir = try { ws.checked_path(rel_dir.clone())? } catch { e => return .ToolError { message: wt_ws_message(e) } }
+    let readme: Option<str> = .None
+    if detail.has_readme {
+        let upper = "$rel_dir/README.md"
+        let lower = "$rel_dir/readme.md"
+        let upper_ok = try {
+            let _p = ws.checked_path(upper.clone())?
+            ws.exists(upper.clone())?
+        } catch { _ => false }
+        let lower_ok = try {
+            let _p = ws.checked_path(lower.clone())?
+            ws.exists(lower.clone())?
+        } catch { _ => false }
+        if upper_ok {
+            readme = try { .Some(ws.read_text(upper)?) } catch { _ => .None }
+        } else if lower_ok {
+            readme = try { .Some(ws.read_text(lower)?) } catch { _ => .None }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", detail.id.clone())
+    w.field_str("dir", rel_dir)
+    w.field_str("absDir", abs_dir)
+    try { w.field_raw("doc", doc)? } catch {
+        _ => return .ToolError { message: "Invalid format document" }
+    }
+    match readme {
+        .Some(text) => w.field_str("readme", text)
+        .None => {}
+    }
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+priv fn wt_must_str(
+    val: Option<Option<str>>,
+    tool: str,
+    key: str,
+) -> Result<Option<str>, ToolCallOutcome> {
+    match val {
+        .Some(v) => .Ok(v.clone())
+        .None => .Err(.InvalidArgs { message: "$tool '$key' must be a string" })
+    }
+}
+
+priv fn wt_require_str_field(
+    c: std.json.Cursor,
+    tool: str,
+    key: str,
+) -> Result<str, ToolCallOutcome> {
+    match wt_str_field(c, key) {
+        .Some(.Some(s)) => .Ok(s)
+        _ => .Err(.InvalidArgs { message: "$tool requires a string '$key'" })
+    }
+}
+
+priv fn wt_validate_str_list(
+    vals: Vec<str>,
+    tool: str,
+    key: str,
+    allowed: Vec<str>,
+) -> Option<ToolCallOutcome> {
+    let i: u64 = 0
+    while i < vals.len() {
+        let v = vals[i].clone()
+        if !allowed.is_empty() && !allowed.contains(v.clone()) {
+            return .Some(.InvalidArgs { message: "$tool '$key' contains unsupported value '$v'" })
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn wt_write_str_array(
+    mut w: std.json.Writer,
+    key: str,
+    vals: Vec<str>,
+) {
+    w.key(key)
+    w.begin_array()
+    let i: u64 = 0
+    while i < vals.len() {
+        w.str(vals[i].clone())
+        i += 1
+    }
+    w.end_array()
+}
+
+priv fn wt_save_format_call(
+    ws: cutfac.core.Workspace,
+    c: std.json.Cursor,
+) -> ToolCallOutcome needs { std.sys.Fs } {
+    let allowed: Vec<str> = [
+        "id",
+        "title",
+        "summary",
+        "references",
+        "aspects",
+        "duration",
+        "fps",
+        "requireAudio",
+        "hookRules",
+        "structure",
+        "render",
+        "checklist",
+        "source",
+        "skills",
+        "requires",
+        "inputs",
+        "metadata",
+    ]
+    match wt_check_keys("save_format", c, allowed) {
+        .Some(bad) => return bad,
+        .None => {}
+    }
+    let id_arg: Option<str> = match wt_must_str(wt_str_field(c, "id"), "save_format", "id") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let id = match id_arg {
+        .Some(v) => {
+            let trimmed = v.trim().clone()
+            if trimmed.is_empty() {
+                return .InvalidArgs { message: "save_format 'id' must not be blank" }
+            }
+            trimmed
+        }
+        .None => ""
+    }
+    let yaml_text = match wt_normalize_format(c, .None) {
+        .Ok { text } => text
+        other => return other
+    }
+    let detail = try { cutfac.core.save_format(ws, id, yaml_text, "", "")? } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let abs_dir = try { ws.checked_path("${ws.config.paths.formats}/${detail.id}")? } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let out = "{\"id\":${wt_json(detail.id)},\"absDir\":${wt_json(abs_dir)}}"
+    .Ok { text: out }
+}
+
+priv fn wt_normalize_format(c: std.json.Cursor, list_id: Option<str>) -> ToolCallOutcome {
+    let title = match wt_require_str_field(c, "save_format", "title") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let summary = match wt_must_str(wt_str_field(c, "summary"), "save_format", "summary") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let references = match wt_str_array_field(c, "references") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'references' must be an array of strings" }
+    }
+    let aspects = match wt_str_array_field(c, "aspects") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'aspects' must be an array of strings" }
+    }
+    if aspects is .Some(vals) {
+        match wt_validate_str_list(vals, "save_format", "aspects", ["9x16", "4x5", "3x4", "1x1", "16x9"]) {
+            .Some(bad) => return bad
+            .None => {}
+        }
+    }
+    let duration_field = match wt_object_raw_field(c, "duration") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'duration' must be an object with min and max" }
+    }
+    let fps_field = match wt_number_field(c, "fps") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'fps' must be a number" }
+    }
+    let require_audio = match wt_bool_field(c, "requireAudio") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'requireAudio' must be a boolean" }
+    }
+    let hook_rules = match wt_str_array_field(c, "hookRules") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'hookRules' must be an array of strings" }
+    }
+    let structure = match wt_str_array_field(c, "structure") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'structure' must be an array of strings" }
+    }
+    let render = match wt_must_str(wt_str_field(c, "render"), "save_format", "render") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let checklist = match wt_str_array_field(c, "checklist") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'checklist' must be an array of strings" }
+    }
+    let source_field = match wt_object_raw_field(c, "source") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'source' must be an object" }
+    }
+    let skills_raw = match wt_array_raw_field(c, "skills") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'skills' must be an array of objects" }
+    }
+    let requires_list = match wt_str_array_field(c, "requires") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'requires' must be an array of strings" }
+    }
+    let inputs_raw = match wt_array_raw_field(c, "inputs") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'inputs' must be an array of objects" }
+    }
+    let metadata_raw = match wt_object_raw_field(c, "metadata") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "save_format 'metadata' must be an object" }
+    }
+
+    // Validate and normalize each nested field before writing normalized YAML (JSON is valid YAML).
+    let duration_out: Option<str> = .None
+    if duration_field is .Some(raw) {
+        let dc = std.json.Cursor.new(raw)
+        match wt_check_keys("save_format.duration", dc, ["min", "max"]) {
+            .Some(bad) => return bad
+            .None => {}
+        }
+        let dmin = match wt_number_field(dc, "min") {
+            .Some(.Some(v)) => v
+            _ => return .InvalidArgs { message: "save_format 'duration.min' must be a number" }
+        }
+        let dmax = match wt_number_field(dc, "max") {
+            .Some(.Some(v)) => v
+            _ => return .InvalidArgs { message: "save_format 'duration.max' must be a number" }
+        }
+        duration_out = .Some("{\"min\":${std.text.show(dmin)},\"max\":${std.text.show(dmax)}}")
+    }
+
+    let source_out: Option<str> = .None
+    if source_field is .Some(raw) {
+        let sc = std.json.Cursor.new(raw)
+        match wt_check_keys("save_format.source", sc, ["url", "author", "license"]) {
+            .Some(bad) => return bad
+            .None => {}
+        }
+        let s_url = match wt_must_str(wt_str_field(sc, "url"), "save_format.source", "url") { .Ok(v) => v, .Err(e) => return e }
+        let s_author = match wt_must_str(wt_str_field(sc, "author"), "save_format.source", "author") { .Ok(v) => v, .Err(e) => return e }
+        let s_license = match wt_must_str(wt_str_field(sc, "license"), "save_format.source", "license") { .Ok(v) => v, .Err(e) => return e }
+        let sw = std.json.Writer.new()
+        sw.begin_object()
+        match s_url { .Some(v) => sw.field_str("url", v), .None => {} }
+        match s_author { .Some(v) => sw.field_str("author", v), .None => {} }
+        match s_license { .Some(v) => sw.field_str("license", v), .None => {} }
+        sw.end_object()
+        source_out = .Some(sw.finish())
+    }
+
+    let skills_out: Option<Vec<str>> = .None
+    if skills_raw is .Some(raw) {
+        let items = match wt_array_items(raw) {
+            .Some(v) => v
+            .None => return .InvalidArgs { message: "save_format 'skills' must be an array of objects" }
+        }
+        let out_items: Vec<str> = []
+        let i: u64 = 0
+        while i < items.len() {
+            let sc = std.json.Cursor.new(items[i].clone())
+            let k = try { sc.kind()? } catch { std.json.Bad { .. } => return .InvalidArgs { message: "save_format 'skills' entries must be objects" } }
+            if k != .Object {
+                return .InvalidArgs { message: "save_format 'skills' entries must be objects" }
+            }
+            match wt_check_keys("save_format.skills", sc, ["name", "source"]) {
+                .Some(bad) => return bad
+                .None => {}
+            }
+            let name = match wt_require_str_field(sc, "save_format.skills", "name") { .Ok(v) => v, .Err(e) => return e }
+            let s_src = match wt_must_str(wt_str_field(sc, "source"), "save_format.skills", "source") { .Ok(v) => v, .Err(e) => return e }
+            let sw = std.json.Writer.new()
+            sw.begin_object()
+            sw.field_str("name", name)
+            match s_src { .Some(v) => sw.field_str("source", v), .None => {} }
+            sw.end_object()
+            out_items.push(sw.finish())
+            i += 1
+        }
+        skills_out = .Some(out_items)
+    }
+
+    let inputs_out: Option<Vec<str>> = .None
+    if inputs_raw is .Some(raw) {
+        let items = match wt_array_items(raw) {
+            .Some(v) => v
+            .None => return .InvalidArgs { message: "save_format 'inputs' must be an array of objects" }
+        }
+        let out_items: Vec<str> = []
+        let i: u64 = 0
+        while i < items.len() {
+            let ic = std.json.Cursor.new(items[i].clone())
+            let k = try { ic.kind()? } catch { std.json.Bad { .. } => return .InvalidArgs { message: "save_format 'inputs' entries must be objects" } }
+            if k != .Object {
+                return .InvalidArgs { message: "save_format 'inputs' entries must be objects" }
+            }
+            let input_allowed: Vec<str> = [
+                "id", "title", "description", "default",
+                "required", "choices",
+            ]
+            match wt_check_keys("save_format.inputs", ic, input_allowed) {
+                .Some(bad) => return bad
+                .None => {}
+            }
+            let in_id = match wt_require_str_field(ic, "save_format.inputs", "id") { .Ok(v) => v, .Err(e) => return e }
+            let in_title = match wt_require_str_field(ic, "save_format.inputs", "title") { .Ok(v) => v, .Err(e) => return e }
+            let in_desc = match wt_must_str(wt_str_field(ic, "description"), "save_format.inputs", "description") { .Ok(v) => v, .Err(e) => return e }
+            let in_default = match wt_must_str(wt_str_field(ic, "default"), "save_format.inputs", "default") { .Ok(v) => v, .Err(e) => return e }
+            let in_required = match wt_bool_field(ic, "required") {
+                .Some(v) => v
+                .None => return .InvalidArgs { message: "save_format.inputs 'required' must be a boolean" }
+            }
+            let choices_raw = match wt_array_raw_field(ic, "choices") {
+                .Some(v) => v
+                .None => return .InvalidArgs { message: "save_format.inputs 'choices' must be an array of objects" }
+            }
+            let choices_out: Option<Vec<str>> = .None
+            if choices_raw is .Some(craw) {
+                let c_items = match wt_array_items(craw) {
+                    .Some(v) => v
+                    .None => return .InvalidArgs { message: "save_format.inputs 'choices' must be an array of objects" }
+                }
+                let c_out: Vec<str> = []
+                let j: u64 = 0
+                while j < c_items.len() {
+                    let cc = std.json.Cursor.new(c_items[j].clone())
+                    let ck = try { cc.kind()? } catch { std.json.Bad { .. } => return .InvalidArgs { message: "save_format.inputs 'choices' entries must be objects" } }
+                    if ck != .Object {
+                        return .InvalidArgs { message: "save_format.inputs 'choices' entries must be objects" }
+                    }
+                    let choice_allowed: Vec<str> = [
+                        "id", "title", "summary",
+                        "preview", "files",
+                    ]
+                    match wt_check_keys("save_format.inputs.choices", cc, choice_allowed) {
+                        .Some(bad) => return bad
+                        .None => {}
+                    }
+                    let ch_id = match wt_require_str_field(cc, "save_format.inputs.choices", "id") { .Ok(v) => v, .Err(e) => return e }
+                    let ch_title = match wt_require_str_field(cc, "save_format.inputs.choices", "title") { .Ok(v) => v, .Err(e) => return e }
+                    let ch_summary = match wt_must_str(wt_str_field(cc, "summary"), "save_format.inputs.choices", "summary") { .Ok(v) => v, .Err(e) => return e }
+                    let ch_preview = match wt_must_str(wt_str_field(cc, "preview"), "save_format.inputs.choices", "preview") { .Ok(v) => v, .Err(e) => return e }
+                    let ch_files = match wt_str_array_field(cc, "files") {
+                        .Some(v) => v
+                        .None => return .InvalidArgs { message: "save_format.inputs.choices 'files' must be an array of strings" }
+                    }
+                    let cw = std.json.Writer.new()
+                    cw.begin_object()
+                    cw.field_str("id", ch_id)
+                    cw.field_str("title", ch_title)
+                    match ch_summary { .Some(v) => cw.field_str("summary", v), .None => {} }
+                    match ch_preview { .Some(v) => cw.field_str("preview", v), .None => {} }
+                    wt_write_str_array(mut cw, "files", ch_files.unwrap_or([]))
+                    cw.end_object()
+                    c_out.push(cw.finish())
+                    j += 1
+                }
+                choices_out = .Some(c_out)
+            }
+            let iw = std.json.Writer.new()
+            iw.begin_object()
+            iw.field_str("id", in_id)
+            iw.field_str("title", in_title)
+            match in_desc { .Some(v) => iw.field_str("description", v), .None => {} }
+            match in_default { .Some(v) => iw.field_str("default", v), .None => {} }
+            iw.field_bool("required", in_required.unwrap_or(false))
+            match choices_out { .Some(vals) => {
+                iw.key("choices")
+                iw.begin_array()
+                let j: u64 = 0
+                while j < vals.len() {
+                    try { iw.raw(vals[j].clone())? } catch {
+                        _ => return .InvalidArgs { message: "Invalid choice document" }
+                    }
+                    j += 1
+                }
+                iw.end_array()
+            }, .None => { iw.key("choices"); iw.begin_array(); iw.end_array() } }
+            iw.end_object()
+            out_items.push(iw.finish())
+            i += 1
+        }
+        inputs_out = .Some(out_items)
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if list_id is .Some(id) { w.field_str("id", id) }
+    w.field_str("title", title)
+    w.field_str("summary", summary.unwrap_or(""))
+    wt_write_str_array(mut w, "references", references.unwrap_or([]))
+    wt_write_str_array(mut w, "aspects", aspects.unwrap_or(["9x16"]))
+    match duration_out { .Some(raw) => {
+        try { w.field_raw("duration", raw)? } catch {
+            _ => return .InvalidArgs { message: "Invalid duration" }
+        }
+    }, .None => {} }
+    match fps_field { .Some(v) => w.field_f64("fps", v), .None => {} }
+    w.field_bool("requireAudio", require_audio.unwrap_or(true))
+    wt_write_str_array(mut w, "hookRules", hook_rules.unwrap_or([]))
+    wt_write_str_array(mut w, "structure", structure.unwrap_or([]))
+    match render { .Some(v) => w.field_str("render", v), .None => {} }
+    wt_write_str_array(mut w, "checklist", checklist.unwrap_or([]))
+    match source_out { .Some(raw) => {
+        try { w.field_raw("source", raw)? } catch {
+            _ => return .InvalidArgs { message: "Invalid source" }
+        }
+    }, .None => {} }
+    match skills_out { .Some(vals) => {
+        w.key("skills")
+        w.begin_array()
+        let i: u64 = 0
+        while i < vals.len() {
+            try { w.raw(vals[i].clone())? } catch {
+                _ => return .InvalidArgs { message: "Invalid skill document" }
+            }
+            i += 1
+        }
+        w.end_array()
+    }, .None => { w.key("skills"); w.begin_array(); w.end_array() } }
+    wt_write_str_array(mut w, "requires", requires_list.unwrap_or([]))
+    match inputs_out { .Some(vals) => {
+        w.key("inputs")
+        w.begin_array()
+        let i: u64 = 0
+        while i < vals.len() {
+            try { w.raw(vals[i].clone())? } catch {
+                _ => return .InvalidArgs { message: "Invalid input document" }
+            }
+            i += 1
+        }
+        w.end_array()
+    }, .None => { w.key("inputs"); w.begin_array(); w.end_array() } }
+    match metadata_raw { .Some(raw) => {
+        try { w.field_raw("metadata", raw)? } catch {
+            _ => return .InvalidArgs { message: "Invalid metadata" }
+        }
+    }, .None => {} }
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+priv fn wt_issue_kind(issue: str, formats_dir: str, id: str) -> str {
+    if issue.starts_with("Skill \"") && issue.contains("\" is not installed") {
+        return "skill"
+    }
+    if issue.ends_with(" is not installed or not on PATH") {
+        return "program"
+    }
+    let prefix = "$formats_dir/$id/"
+    if issue.starts_with(prefix.clone()) && issue.ends_with(" does not exist") {
+        return "file"
+    }
+    "spec"
+}
+
+priv fn wt_issue_subject(issue: str, formats_dir: str, id: str) -> str {
+    if issue.starts_with("Skill \"") && issue.contains("\" is not installed") {
+        let pos = try { issue.find("\" is not installed")? } catch { _ => 0 }
+        if pos > 7 {
+            return issue[7..pos].clone()
+        }
+        return "skills"
+    }
+    let program_suffix = " is not installed or not on PATH"
+    if issue.ends_with(program_suffix) {
+        let end = issue.len() - program_suffix.len()
+        if end > 0 {
+            return issue[0..end].clone()
+        }
+        return "requires"
+    }
+    let prefix = "$formats_dir/$id/"
+    let suffix = " does not exist"
+    if issue.starts_with(prefix.clone()) && issue.ends_with(suffix) {
+        let end = issue.len() - suffix.len()
+        if end >= prefix.len() {
+            return issue[prefix.len()..end].clone()
+        }
+        return prefix.clone()
+    }
+    if issue.starts_with("format.yaml") {
+        return "format.yaml"
+    }
+    if issue.starts_with("README.md") {
+        return "README.md"
+    }
+    if issue == "template is missing" {
+        return "template"
+    }
+    if issue.starts_with("format description") {
+        return "description"
+    }
+    if issue.starts_with("duration.") {
+        return "duration"
+    }
+    if issue.starts_with("Skill name") {
+        return "skills"
+    }
+    if issue.contains("\" is not a program name") {
+        return "requires"
+    }
+    if issue.starts_with("Input ") || issue.starts_with("Choice ") || issue.starts_with("Default ") ||
+        issue.contains("must be a path inside the format folder") {
+        return "inputs"
+    }
+    "format.yaml"
+}
+
+// Only plain names can cross from an untrusted format to PATH or a skill folder.
+priv fn wt_dependency_name(name: str, skill: bool) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    if skill && (name.starts_with("-") || name.ends_with("-") || name.contains("--")) { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let common = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        let program = (b >= 65 && b <= 90) || b == 46 || b == 95 || b == 43
+        if !common && (skill || !program) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn wt_format_dependencies(
+    ws: cutfac.core.Workspace,
+    doc: std.json.Cursor,
+    mut w: std.json.Writer,
+    mut issues: Vec<str>,
+) -> () needs { std.sys.Fs, std.sys.Env } fails { cutfac.core.WorkspaceError, std.json.Bad } {
+    let skills = doc.field("skills")?
+    let seen_skills: Vec<str> = []
+    w.key("skills")
+    w.begin_object()
+    while skills.next_elem()? is .Some(skill) {
+        let name = skill.field("name")?.as_str()?
+        if !wt_dependency_name(name, true) || seen_skills.contains(name) { continue }
+        seen_skills.push(name.clone())
+        let i: u64 = 0
+        while i < SKILL_FOLDERS.len() {
+            let rel = "${SKILL_FOLDERS[i]}/$name/SKILL.md"
+            if ws.exists(rel)? {
+                let path = ws.checked_path(rel)?
+                if ws.stat(rel)?.kind == .File {
+                    w.field_str(name, path)
+                } else {
+                    issues.push("Skill \"$name\" is not installed: SKILL.md must be a file")
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    w.end_object()
+    let programs = doc.field("requires")?
+    let seen_programs: Vec<str> = []
+    w.key("programs")
+    w.begin_object()
+    while programs.next_elem()? is .Some(program) {
+        let name = program.as_str()?
+        if seen_programs.contains(name) { continue }
+        seen_programs.push(name.clone())
+        if name == "." || name == ".." {
+            issues.push("\"$name\" is not a program name; list just the name")
+        }
+        if !wt_dependency_name(name, false) { continue }
+        match std.sys.which(name, std.sys.WhichMode.AllowScripts) {
+            .Some(path) => {
+                w.key(name)
+                w.begin_object()
+                w.field_str("path", path)
+                w.end_object()
+            }
+            .None => issues.push("$name is not installed or not on PATH")
+        }
+    }
+    w.end_object()
+}
+
+priv fn wt_check_format_call(
+    ws: cutfac.core.Workspace,
+    c: std.json.Cursor,
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Env } {
+    match wt_check_keys("check_format", c, ["id"]) {
+        .Some(bad) => return bad,
+        .None => {}
+    }
+    let .Some(id) = wt_req_nonempty(c, "id") else {
+        return .InvalidArgs { message: "check_format requires a non-empty string 'id'" }
+    }
+    let res = try {
+        cutfac.core.check_format(ws, id.clone())?
+    } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let formats_dir = ws.config.paths.formats.clone()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let issues: Vec<str> = []
+    match wt_read_format_doc(ws, id, false) {
+        .Err(message) => {
+            issues.push("format.yaml: $message")
+            w.key("skills"); w.begin_object(); w.end_object()
+            w.key("programs"); w.begin_object(); w.end_object()
+        }
+        .Ok(raw) => {
+            // Core also supports a legacy template layout. These three files/fields
+            // are not requirements of a decoded FormatDoc, even without summary.
+            let j: u64 = 0
+            while j < res.issues.len() {
+                let issue = res.issues[j].clone()
+                if issue != "format description is empty" && issue != "README.md is missing" &&
+                    issue != "template is missing" {
+                    issues.push(issue)
+                }
+                j += 1
+            }
+            try {
+                wt_format_dependencies(ws, std.json.Cursor.new(raw), mut w, mut issues)?
+            } catch {
+                _ => return .ToolError { message: "Could not inspect format dependencies" }
+            }
+        }
+    }
+    w.field_bool("ready", issues.is_empty())
+    w.key("problems")
+    w.begin_array()
+    let i: u64 = 0
+    while i < issues.len() {
+        let issue = issues[i].clone()
+        let kind = wt_issue_kind(issue.clone(), formats_dir.clone(), id.clone())
+        let subject = wt_issue_subject(issue.clone(), formats_dir.clone(), id.clone())
+        w.begin_object()
+        w.field_str("kind", kind)
+        w.field_str("subject", subject)
+        w.field_str("message", issue)
+        w.end_object()
+        i += 1
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+// ---------------------------------------------------------------------------
+// get_skill
+
+priv fn wt_get_skill_call(
+    ws: cutfac.core.Workspace,
+    c: std.json.Cursor,
+) -> ToolCallOutcome needs { std.sys.Fs } {
+    match wt_check_keys("get_skill", c, []) {
+        .Some(bad) => return bad,
+        .None => {}
+    }
+    let json = skill_copies_json(ws)
+    .Ok { text: json }
+}
+
+// ---------------------------------------------------------------------------
+// update_brief
+
+priv fn wt_update_brief_call(
+    ws: cutfac.core.Workspace,
+    c: std.json.Cursor,
+) -> ToolCallOutcome needs { std.sys.Fs } {
+    match wt_check_keys("update_brief", c, ["purpose", "platforms", "body"]) {
+        .Some(bad) => return bad,
+        .None => {}
+    }
+    let purpose = match wt_must_str(wt_str_field(c, "purpose"), "update_brief", "purpose") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if purpose is .Some(p) {
+        if !cutfac.core.is_brief_purpose(p.clone()) {
+            return .InvalidArgs { message: "update_brief 'purpose' must be one of promote, tips, brand, own" }
+        }
+    }
+    let platforms = match wt_str_array_field(c, "platforms") {
+        .Some(v) => v
+        .None => return .InvalidArgs { message: "update_brief 'platforms' must be an array of strings" }
+    }
+    if platforms is .Some(vals) {
+        let i: u64 = 0
+        while i < vals.len() {
+            if !cutfac.core.is_brief_platform(vals[i].clone()) {
+                return .InvalidArgs { message: "update_brief 'platforms' contains unsupported platform '${vals[i]}'" }
+            }
+            i += 1
+        }
+    }
+    let body = match wt_must_str(wt_str_field(c, "body"), "update_brief", "body") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let patch = cutfac.core.BriefPatch { purpose, platforms, body }
+    let brief = try { cutfac.core.patch_brief(ws, patch)? } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let path = try { ws.checked_path(cutfac.core.BRIEF_FILE.clone())? } catch {
+        e => return .ToolError { message: wt_ws_message(e) }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", path)
+    match brief.purpose.clone() {
+        .Some(p) => w.field_str("purpose", p)
+        .None => {}
+    }
+    w.key("platforms")
+    w.begin_array()
+    let i: u64 = 0
+    while i < brief.platforms.len() {
+        w.str(brief.platforms[i].clone())
+        i += 1
+    }
+    w.end_array()
+    w.field_str("body", brief.body.clone())
+    w.end_object()
+    .Ok { text: w.finish() }
+}
+
+// ---------------------------------------------------------------------------
+// send_feedback_to_cutfac
+
+priv fn wt_send_feedback_call(
+    c: std.json.Cursor,
+    agent_info: str,
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    match wt_check_keys("send_feedback_to_cutfac", c, ["message", "email", "logs"]) {
+        .Some(bad) => return bad,
+        .None => {}
+    }
+    let message = match wt_require_str_field(c, "send_feedback_to_cutfac", "message") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let email = match wt_must_str(wt_str_field(c, "email"), "send_feedback_to_cutfac", "email") {
+        .Ok(v) => match v {
+            .Some(s) => s
+            .None => ""
+        }
+        .Err(e) => return e
+    }
+    let logs = match wt_bool_field(c, "logs") {
+        .Some(.Some(v)) => v
+        .Some(.None) => false
+        .None => return .InvalidArgs { message: "send_feedback_to_cutfac 'logs' must be a boolean" }
+    }
+    let trimmed = message.trim().clone()
+    if trimmed.is_empty() {
+        return .ToolError { message: "The feedback is empty." }
+    }
+    let chars = std.text.char_count(trimmed.clone())
+    if chars > cutfac.desktop.FEEDBACK_MAX_CHARS {
+        return .ToolError { message: "Feedback can be at most ${cutfac.desktop.FEEDBACK_MAX_CHARS} characters; this is $chars." }
+    }
+    let sent = cutfac.desktop.send_feedback(trimmed, email, "", "agent", agent_info, logs)
+    if !sent {
+        return .ToolError { message: "Feedback was not sent. Sending feedback is available only in a released Cutfac app build with a connection to the Cutfac team." }
+    }
+    .Ok { text: "{\"ok\":true}" }
+}
+
+// ---------------------------------------------------------------------------
+// workspace_call
+
+pub fn workspace_call(
+    ws: cutfac.core.Workspace,
+    name: str,
+    args: str,
+    mut session: McpSession,
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let known = name == "workspace_overview" || name == "learn" || name == "list_formats" ||
+        name == "get_format" || name == "save_format" || name == "check_format" ||
+        name == "get_skill" || name == "update_brief" || name == "send_feedback_to_cutfac"
+    if !known {
+        return .UnknownTool { name: name.clone() }
+    }
+    let .Some(c) = wt_arg_object(args) else {
+        return .InvalidArgs { message: "Tool arguments must be a JSON object" }
+    }
+    match name {
+        "workspace_overview" => wt_overview_call(ws, c),
+        "learn" => wt_learn_call(ws, c),
+        "list_formats" => wt_list_formats_call(ws, c),
+        "get_format" => wt_get_format_call(ws, c),
+        "save_format" => wt_save_format_call(ws, c),
+        "check_format" => wt_check_format_call(ws, c),
+        "get_skill" => wt_get_skill_call(ws, c),
+        "update_brief" => wt_update_brief_call(ws, c),
+        "send_feedback_to_cutfac" => wt_send_feedback_call(c, session.client_info.clone()),
+        _ => .UnknownTool { name: name.clone() },
+    }
+}

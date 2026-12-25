@@ -1,0 +1,791 @@
+namespace cutfac.core
+
+// ACP server requests from the agent (permission prompts and form elicitations), approval
+// answers, and withdrawal notifications.
+
+@derive(Eq, Show, std.Json)
+pub struct AcpPermOptions {
+    pub ok: bool = false
+    pub once: str = ""
+    pub always: str = ""
+    pub deny: str = ""
+}
+
+fn acpx_ask_remove(asks: Vec<AcpAsk>, request_id: str) -> Vec<AcpAsk> {
+    let kept: Vec<AcpAsk> = []
+    let i: u64 = 0
+    while i < asks.len() {
+        if asks[i].request_id != request_id {
+            kept.push(asks[i].clone())
+        }
+        i += 1
+    }
+    kept
+}
+
+pub fn acpx_ask_find(asks: Vec<AcpAsk>, request_id: str) -> Option<AcpAsk> {
+    let i: u64 = 0
+    while i < asks.len() {
+        if asks[i].request_id == request_id {
+            return .Some(asks[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn acpx_ask_find_wire(asks: Vec<AcpAsk>, wire_key: str) -> Option<AcpAsk> {
+    let i: u64 = 0
+    while i < asks.len() {
+        if asks[i].wire_key == wire_key {
+            return .Some(asks[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn acpx_request_id(p: AgentProtocol, id: AcpId) -> str {
+    if p.run_id.trim().is_empty() {
+        return "acp-${id.key}"
+    }
+    "acp-${p.run_id}-${id.key}"
+}
+
+pub fn acpx_unanswerable_line(id: AcpId) -> str {
+    acpx_error_line(id, -32601, "The Cutfac board doesn't answer this kind of request.")
+}
+
+pub fn acpx_permission_cancel_line(id: AcpId) -> str {
+    let rw = std.json.Writer.new()
+    rw.begin_object()
+    rw.key("outcome")
+    rw.begin_object()
+    rw.field_str("outcome", "cancelled")
+    rw.end_object()
+    rw.end_object()
+    acpx_result_line(id, move rw)
+}
+
+pub fn acpx_parse_permission_options(params: view std.json.Value) -> AcpPermOptions {
+    let out = AcpPermOptions {}
+    let opts = match acpx_opt_arr(params, "options") {
+        .Some(list) => list,
+        .None => return out,
+    }
+    if opts.is_empty() {
+        return out
+    }
+    let seen: Vec<str> = []
+    let once = ""
+    let always = ""
+    let deny = ""
+    let i: u64 = 0
+    while i < opts.len() {
+        if !opts[i].is_object() {
+            return AcpPermOptions {}
+        }
+        let option_id = match acpx_opt_str(opts[i], "optionId") {
+            .Some(s) => s,
+            .None => return AcpPermOptions {},
+        }
+        let kind = match acpx_opt_str(opts[i], "kind") {
+            .Some(s) => s,
+            .None => return AcpPermOptions {},
+        }
+        if option_id.trim().is_empty() || acpx_contains_str(seen, option_id.clone()) {
+            return AcpPermOptions {}
+        }
+        seen.push(option_id.clone())
+        if kind == "allow_once" && once.is_empty() {
+            once = option_id.clone()
+        } else if kind == "allow_always" && always.is_empty() {
+            always = option_id.clone()
+        } else if kind == "reject_once" && deny.is_empty() {
+            deny = option_id.clone()
+        }
+        i += 1
+    }
+    out.ok = true
+    out.once = once
+    out.always = always
+    out.deny = deny
+    out
+}
+
+fn acpx_parse_locations(params: view std.json.Value) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if params.is_null() {
+        return .Some(out)
+    }
+    if params.get_view("locations") is .None {
+        return .Some(out)
+    }
+    let lv = match params.get_view("locations") {
+        .Some(v) => v,
+        .None => return .Some(out),
+    }
+    if lv.is_null() {
+        return .Some(out)
+    }
+    if !lv.is_array() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < lv.len() {
+        if lv.at_view(i) is .Some(item) {
+            if !item.is_object() {
+                return .None
+            }
+            let path = match acpx_opt_str(item, "path") {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            if item.get_view("line") is .Some(ln) {
+                if ln.is_null() {
+                    // nullable finite
+                } else if ln.as_f64() is .None {
+                    return .None
+                }
+            }
+            out.push(path)
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+fn acpx_feedback_title(name: str, title: str) -> bool {
+    let joined = acpx_lower("$name $title")
+    acpx_has(joined, "sendfeedback") || acpx_has(joined, "send_feedback") ||
+    acpx_has(joined, "send feedback") || acpx_has(joined, "send-feedback") ||
+    acpx_has(joined, "send_feedback_to_cutfac")
+}
+
+fn acpx_command_of(input: view std.json.Value) -> Option<str> {
+    if !input.is_object() {
+        return .None
+    }
+    let command = match input.get_view("command") {
+        .Some(cv) => match acpx_arg_items(cv) {
+            .Some(items) => items,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if !acpx_nonblank_parts(command.clone()) {
+        return .None
+    }
+    let args: Vec<str> = if input.get_view("args") is .Some(av) {
+        match acpx_arg_items(av) {
+            .Some(items) => items,
+            .None => return .None,
+        }
+    } else {
+        []
+    }
+    let inspected = acpx_inspect_dispatcher_command(command, args)
+    if inspected.command_ok && !inspected.command.trim().is_empty() {
+        return .Some(inspected.command.clone())
+    }
+    .None
+}
+
+fn acpx_detail_of(
+    raw: view std.json.Value,
+    locations: Vec<str>,
+    root: str,
+) -> Option<str> {
+    let lines: Vec<str> = []
+    let inputs: Vec<std.json.Value> = [raw.to_owned()]
+    if raw.is_object() {
+        if acpx_opt_obj(raw, "arguments") is .Some(nested) {
+            if nested.is_object() {
+                inputs.push(nested)
+            }
+        }
+    }
+    let keys: Vec<str> = ["file_path", "filePath", "path", "paths", "pattern", "url"]
+    let i: u64 = 0
+    while i < inputs.len() {
+        let input = inputs[i].clone()
+        if acpx_command_of(input) is .Some(cmd) {
+            lines.push(cmd)
+        }
+        let k: u64 = 0
+        while k < keys.len() {
+            if input.get_view(keys[k].clone()) is .Some(v) {
+                let key_name = keys[k].clone()
+                if key_name == "url" {
+                    if v.as_str() is .Some(raw_url) {
+                        if acpx_safe_address(raw_url.clone()) is .Some(address) {
+                            lines.push(address)
+                        }
+                    } else if acpx_arg_items(v) is .Some(items) {
+                        let j: u64 = 0
+                        while j < items.len() {
+                            if acpx_safe_address(items[j].clone()) is .Some(address) {
+                                lines.push(address)
+                            }
+                            j += 1
+                        }
+                    }
+                } else {
+                    match acpx_arg_items(v) {
+                        .Some(items) => {
+                            let j: u64 = 0
+                            while j < items.len() {
+                                lines.push(acpx_shown_text(items[j].clone(), root))
+                                j += 1
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            k += 1
+        }
+        i += 1
+    }
+    let li: u64 = 0
+    while li < locations.len() {
+        lines.push(acpx_shown_text(locations[li].clone(), root))
+        li += 1
+    }
+    let safe: Vec<str> = []
+    let si: u64 = 0
+    while si < lines.len() {
+        if !acpx_text_has_secret(lines[si].clone()) && !acpx_sensitive(lines[si].clone()) {
+            safe.push(lines[si].clone())
+        }
+        si += 1
+    }
+    let detail = acpx_tool_lines(safe)
+    if detail.is_empty() {
+        return .None
+    }
+    .Some(detail)
+}
+
+fn acpx_raw_input_object(raw_input: std.json.Value) -> std.json.Value {
+    if raw_input.is_object() {
+        return raw_input.clone()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if raw_input.as_str() is .Some(s) {
+        w.field_str("command", s.clone())
+    } else if raw_input.is_array() {
+        match acpx_arg_items(raw_input) {
+            .Some(items) => {
+                w.key("command")
+                w.begin_array()
+                let i: u64 = 0
+                while i < items.len() {
+                    w.str(items[i])
+                    i += 1
+                }
+                w.end_array()
+            }
+            .None => w.field_null("command"),
+        }
+    } else {
+        w.field_null("command")
+    }
+    w.end_object()
+    acpx_raw_value(w.finish())
+}
+
+fn acpx_notice_line(notice: str) -> str {
+    if notice == "mcp-unverified" {
+        return "MCP target unverified"
+    }
+    if notice == "mcp-conflicting" {
+        return "MCP target or arguments conflict"
+    }
+    if notice == "mcp-command" {
+        return "MCP command metadata present"
+    }
+    if notice == "mcp-address" {
+        return "MCP call reaches a network address"
+    }
+    if notice == "mcp-unrecognized" {
+        return "MCP call contains unrecognized fields"
+    }
+    if notice == "mcp-supplied-args" {
+        return "MCP arguments supplied"
+    }
+    if notice == "mcp-empty-args" {
+        return "MCP arguments empty"
+    }
+    ""
+}
+
+fn acpx_raw_command_hidden(raw: view std.json.Value) -> bool {
+    if !raw.is_object() {
+        return false
+    }
+    let insp = acpx_inspect_mcp_input(raw)
+    if insp.has_command && (insp.commands.is_empty() || insp.has_unrecognized && raw.get_view("args").is_some()) {
+        return true
+    }
+    if insp.has_address && insp.addresses.is_empty() {
+        return true
+    }
+    if acpx_opt_obj(raw, "arguments") is .Some(nested) {
+        if nested.is_object() {
+            return acpx_raw_command_hidden(nested)
+        }
+    }
+    false
+}
+
+fn acpx_permission_action_safe(
+    restricted: bool,
+    inspect: AcpPermInspect,
+    raw_input: std.json.Value,
+    detail_opt: Option<str>,
+    call_kind: str,
+) -> bool {
+    if restricted {
+        let insp = inspect.inspection
+        if insp.target.status != "valid" {
+            return false
+        }
+        if insp.args_state == "conflicting" || insp.args_state == "invalid" {
+            return false
+        }
+        if insp.has_command && insp.commands.is_empty() {
+            return false
+        }
+        if insp.has_address && insp.addresses.is_empty() {
+            return false
+        }
+        if insp.has_unrecognized {
+            return false
+        }
+        return true
+    }
+    if raw_input.is_null() {
+        let execution_like = call_kind == "execute" || call_kind == "edit"
+        if execution_like && detail_opt is .None {
+            return false
+        }
+        return true
+    }
+    let raw = acpx_raw_input_object(raw_input)
+    if acpx_raw_command_hidden(raw) {
+        return false
+    }
+    if detail_opt is .None {
+        return false
+    }
+    true
+}
+
+pub fn acpx_handle_permission(
+    p: AgentProtocol,
+    id: AcpId,
+    params: view std.json.Value,
+    mut state: AcpState,
+    mut signals: Vec<AgentSignal>,
+) {
+    if !state.asks.is_empty() {
+        // One pending ask at a time: decline extras rather than overwrite the pending slot.
+        acpx_push_send(mut signals, acpx_permission_cancel_line(id))
+        return
+    }
+    let opts = acpx_parse_permission_options(params)
+    if !opts.ok {
+        acpx_push_send(mut signals, acpx_permission_cancel_line(id))
+        return
+    }
+    let tool_call = match acpx_opt_obj(params, "toolCall") {
+        .Some(tc) => tc,
+        .None => {
+            acpx_push_send(mut signals, acpx_permission_cancel_line(id))
+            return
+        }
+    }
+    let name_opt: Option<str> = match acpx_opt_str(tool_call, "name") {
+        .Some(n) => {
+            if n.trim().is_empty() {
+                .None
+            } else {
+                .Some(n.trim().clone())
+            }
+        }
+        .None => .None,
+    }
+    let title_opt: Option<str> = match acpx_opt_str(tool_call, "title") {
+        .Some(t) => {
+            if t.trim().is_empty() {
+                .None
+            } else {
+                .Some(t.clone())
+            }
+        }
+        .None => .None,
+    }
+    let call_kind = acpx_opt_str(tool_call, "kind") ?? ""
+    let locations = match acpx_parse_locations(tool_call) {
+        .Some(l) => l,
+        .None => {
+            acpx_push_send(mut signals, acpx_permission_cancel_line(id))
+            return
+        }
+    }
+    let raw_input: std.json.Value = if tool_call.get_view("rawInput") is .Some(rv) {
+        rv.to_owned()
+    } else {
+        std.json.Value.Null
+    }
+    let has_dispatcher = p.input.agent is .Antigravity
+    let mcp_dispatcher = if has_dispatcher { "call_mcp_tool" } else { "" }
+    let dispatcher = has_dispatcher &&
+        (name_opt is .Some(nm) && nm == mcp_dispatcher)
+    let suspected = has_dispatcher && !dispatcher && name_opt is .None && (
+        (raw_input.is_object() && acpx_has_mcp_signal(raw_input)) ||
+        acpx_has_mcp_signal(tool_call))
+    let restricted = dispatcher || suspected
+    let inspect_saved = acpx_inspect_permission(
+        params,
+        raw_input.clone(),
+        locations.clone(),
+        p.root,
+        dispatcher,
+    )
+
+    let detail_opt: Option<str> = .None
+    let notices: Vec<str> = []
+    if restricted {
+        let inspect = inspect_saved.clone()
+        let lines: Vec<str> = []
+        if dispatcher && inspect.inspection.target.status == "valid" {
+            lines.push(inspect.inspection.target.label.clone())
+        }
+        let evidence = acpx_mcp_evidence_lines(inspect.inspection.clone())
+        let ei: u64 = 0
+        while ei < evidence.len() {
+            lines.push(evidence[ei].clone())
+            ei += 1
+        }
+        let pi: u64 = 0
+        while pi < inspect.paths.len() {
+            let path_line = inspect.paths[pi].clone()
+            if !acpx_text_has_secret(path_line.clone()) && !acpx_sensitive(path_line.clone()) {
+                lines.push(path_line)
+            }
+            pi += 1
+        }
+        let detail = acpx_tool_lines(lines)
+        detail_opt = if detail.is_empty() { .None } else { .Some(detail) }
+        notices = acpx_mcp_notices(inspect.inspection.clone())
+    } else {
+        let raw = acpx_raw_input_object(raw_input)
+        detail_opt = acpx_detail_of(raw, locations.clone(), p.root)
+        notices = []
+    }
+
+    let action_safe = acpx_permission_action_safe(
+        restricted,
+        inspect_saved,
+        raw_input,
+        detail_opt,
+        call_kind,
+    )
+    if !restricted && (call_kind == "execute" || name_opt == .Some("shell") ||
+        name_opt == .Some("run_command")) {
+        let raw = acpx_raw_input_object(raw_input)
+        // A title, file path or incidental URL is not disclosure of a shell command.
+        action_safe = action_safe && acpx_command_of(raw) is .Some(command) &&
+            detail_opt is .Some(detail) && detail.contains(command)
+    }
+    if !action_safe {
+        // An unsafe operation is not an approvable request. Explain the refusal using
+        // only our own notice strings, not a provider-supplied title or command.
+        let warning: Vec<str> = ["Permission denied: operation cannot be reviewed safely"]
+        for notice in notices {
+            warning.push(acpx_notice_line(notice))
+        }
+        acpx_push_signal(mut signals, "progress", acpx_tool_lines(warning), "")
+        acpx_push_send(mut signals, acpx_permission_cancel_line(id))
+        return
+    }
+    if !restricted && name_opt is .None && title_opt is .None && detail_opt is .None {
+        acpx_push_send(mut signals, acpx_permission_cancel_line(id))
+        return
+    }
+
+    let name_str = name_opt ?? ""
+    let title_str = title_opt ?? ""
+    let feedback = acpx_feedback_title(name_str.clone(), title_str.clone())
+    let disallowed = restricted || name_opt is .None || name_str.starts_with("cutfac_") || feedback
+    let always_opt = if disallowed { "" } else { opts.always.clone() }
+
+    let summary_lines: Vec<str> = []
+    if restricted {
+        match detail_opt {
+            .Some(d) => summary_lines.push(d),
+            .None => {
+                if !name_str.is_empty() {
+                    summary_lines.push(name_str.clone())
+                } else if !call_kind.is_empty() {
+                    summary_lines.push(call_kind.clone())
+                } else {
+                    summary_lines.push(acpx_agent_title(p))
+                }
+            }
+        }
+        let ni: u64 = 0
+        while ni < notices.len() {
+            let note = acpx_notice_line(notices[ni].clone())
+            if !note.is_empty() && notices[ni] != "mcp-empty-args" {
+                summary_lines.push(note)
+            }
+            ni += 1
+        }
+    } else {
+        let title_safe: Option<str> = match title_opt {
+            .Some(t) => {
+                if acpx_sensitive(t.clone()) || acpx_text_has_secret(t.clone()) || acpx_has_control(t.clone()) {
+                    .None
+                } else {
+                    .Some(t.clone())
+                }
+            }
+            .None => .None,
+        }
+        let name_safe: Option<str> = match name_opt {
+            .Some(n) => {
+                if !acpx_safe_name(n) || acpx_sensitive(n.clone()) || acpx_text_has_secret(n.clone()) {
+                    .None
+                } else {
+                    .Some(n.clone())
+                }
+            }
+            .None => .None,
+        }
+        let heading: Option<str> = if title_safe is .Some(_) {
+            title_safe
+        } else {
+            name_safe
+        }
+        match heading {
+            .Some(h) => {
+                summary_lines.push(h)
+                if detail_opt is .Some(d) {
+                    if d != summary_lines[0] {
+                        summary_lines.push(d)
+                    }
+                }
+            }
+            .None => match detail_opt {
+                .Some(d) => summary_lines.push(d),
+                .None => {
+                    if !call_kind.is_empty() {
+                        summary_lines.push(call_kind.clone())
+                    } else {
+                        summary_lines.push(acpx_agent_title(p))
+                    }
+                }
+            },
+        }
+    }
+    let summary = acpx_tool_lines(summary_lines)
+    let rid = acpx_request_id(p, id)
+    let ask = AcpAsk {
+        request_id: rid.clone(),
+        wire_key: id.key.clone(),
+        is_num: id.is_num,
+        id_num: id.num,
+        id_text: id.text.clone(),
+        method: "session/request_permission",
+        kind: "approval",
+        cancel_line: acpx_permission_cancel_line(id),
+        disallow_always: disallowed,
+        always_option: always_opt.clone(),
+        once_option: opts.once.clone(),
+        deny_option: opts.deny.clone(),
+        raw_params: acpx_encode_view(params),
+    }
+    state.asks.push(ask)
+    acpx_push_signal(mut signals, "approval", summary, rid)
+}
+
+pub fn acpx_handle_elicitation(
+    p: AgentProtocol,
+    id: AcpId,
+    params: view std.json.Value,
+    mut state: AcpState,
+    mut signals: Vec<AgentSignal>,
+) {
+    if !state.asks.is_empty() {
+        acpx_push_send(mut signals, acpx_form_cancel_line(id))
+        return
+    }
+    let form = acpx_parse_form(params)
+    if !form.ok {
+        acpx_push_send(mut signals, acpx_form_cancel_line(id))
+        return
+    }
+    let summary = acpx_form_summary(form.clone())
+    let rid = acpx_request_id(p, id)
+    let ask = AcpAsk {
+        request_id: rid.clone(),
+        wire_key: id.key.clone(),
+        is_num: id.is_num,
+        id_num: id.num,
+        id_text: id.text.clone(),
+        method: "elicitation/create",
+        kind: "question",
+        cancel_line: acpx_form_cancel_line(id),
+        disallow_always: true,
+        form_title: form.message.clone(),
+        raw_params: acpx_encode_view(params),
+    }
+    state.asks.push(ask)
+    acpx_push_signal(mut signals, "question", summary, rid)
+}
+
+pub fn acpx_permission_reply(ask: AcpAsk, text: str, allow: bool) -> str {
+    let id = AcpId {
+        is_num: ask.is_num,
+        num: ask.id_num,
+        text: ask.id_text.clone(),
+        key: ask.wire_key.clone(),
+    }
+    let trimmed = acpx_lower(text.trim())
+    // An approval is affirmative only when the action is affirmative and its text is empty,
+    // "allow", or "always". Form answer payloads (and any other text) are never permission.
+    let choice = "cancel"
+    if allow && (trimmed.is_empty() || trimmed == "allow" || trimmed == "always") {
+        if trimmed == "always" {
+            choice = "always"
+        } else {
+            choice = "allow"
+        }
+    } else if trimmed == "deny" || trimmed == "skip" {
+        choice = "deny"
+    } else if trimmed == "cancel" {
+        choice = "cancel"
+    } else if !allow && trimmed.is_empty() {
+        choice = "deny"
+    }
+    let option_id = ""
+    if choice == "allow" {
+        option_id = ask.once_option.clone()
+    } else if choice == "always" {
+        if !ask.disallow_always && !ask.always_option.is_empty() {
+            option_id = ask.always_option.clone()
+        }
+    } else if choice == "deny" {
+        option_id = ask.deny_option.clone()
+    }
+    if option_id.is_empty() {
+        return acpx_permission_cancel_line(id)
+    }
+    let rw = std.json.Writer.new()
+    rw.begin_object()
+    rw.key("outcome")
+    rw.begin_object()
+    rw.field_str("outcome", "selected")
+    rw.field_str("optionId", option_id)
+    rw.end_object()
+    rw.end_object()
+    acpx_result_line(id, move rw)
+}
+
+pub fn acpx_question_reply(ask: AcpAsk, text: str, allow: bool) -> str {
+    let id = AcpId {
+        is_num: ask.is_num,
+        num: ask.id_num,
+        text: ask.id_text.clone(),
+        key: ask.wire_key.clone(),
+    }
+    let params = acpx_raw_value(ask.raw_params)
+    let form = acpx_parse_form(params)
+    let result = acpx_form_answer(form, text, allow)
+    acpx_form_result_line(id, result)
+}
+
+pub fn acpx_handle_cancel_request(
+    params: view std.json.Value,
+    mut state: AcpState,
+    mut signals: Vec<AgentSignal>,
+) {
+    let id_opt: Option<AcpId> = if params.is_object() {
+        if params.get_view("requestId") is .Some(v) {
+            acpx_id_from_value(v)
+        } else if params.get_view("id") is .Some(v) {
+            acpx_id_from_value(v)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(id) = id_opt else { return }
+    let .Some(ask) = acpx_ask_find_wire(state.asks.clone(), id.key.clone()) else {
+        return
+    }
+    state.asks = acpx_ask_remove(state.asks, ask.request_id.clone())
+    acpx_push_send(mut signals, ask.cancel_line.clone())
+    acpx_push_signal(mut signals, "answered", "", ask.request_id.clone())
+}
+
+pub fn acpx_handle_server_request(
+    p: AgentProtocol,
+    id: AcpId,
+    method: str,
+    params: view std.json.Value,
+    mut state: AcpState,
+    mut signals: Vec<AgentSignal>,
+) {
+    if acpx_contains_str(state.seen, id.key.clone()) {
+        return
+    }
+    state.seen.push(id.key.clone())
+
+    let is_permission = method == "session/request_permission"
+    let is_elicitation = method == "elicitation/create"
+    if !is_permission && !is_elicitation {
+        acpx_push_send(mut signals, acpx_unanswerable_line(id))
+        return
+    }
+    let params_bytes = acpx_encode_view(params).len()
+    if params_bytes > ACP_MAX_REVIEW_BYTES || (!id.is_num &&
+        (!acpx_safe_name(id.text) || acpx_text_has_secret(id.text))) {
+        if is_permission {
+            acpx_push_send(mut signals, acpx_permission_cancel_line(id))
+        } else {
+            acpx_push_send(mut signals, acpx_form_cancel_line(id))
+        }
+        return
+    }
+    if acpx_run_restricted(p) {
+        if is_permission {
+            acpx_push_send(mut signals, acpx_permission_cancel_line(id))
+        } else {
+            acpx_push_send(mut signals, acpx_form_cancel_line(id))
+        }
+        return
+    }
+    let live = p.stage == "prompt" && !p.session.trim().is_empty()
+    let session = acpx_opt_str(params, "sessionId") ?? ""
+    if !live || session.trim().is_empty() || session != p.session {
+        if is_permission {
+            acpx_push_send(mut signals, acpx_permission_cancel_line(id))
+        } else {
+            acpx_push_send(mut signals, acpx_form_cancel_line(id))
+        }
+        return
+    }
+    if is_permission {
+        acpx_handle_permission(p, id, params, mut state, mut signals)
+    } else {
+        acpx_handle_elicitation(p, id, params, mut state, mut signals)
+    }
+}

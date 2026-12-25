@@ -1,0 +1,82 @@
+namespace cutfac.desktop
+
+// Match the link contract's UTF-16 limits, not UTF-8 byte counts.
+priv fn apple_units(text: str) -> u64 {
+    let n: u64 = 0
+    for cp in text.chars() {
+        n += 1
+        if cp > 0xffff { n += 1 }
+    }
+    n
+}
+
+priv fn apple_hex(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    16
+}
+
+priv fn apple_form_value(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 37 {
+            if i + 2 >= text.len() { return "" }
+            let hi = apple_hex(text.byte(i + 1))
+            let lo = apple_hex(text.byte(i + 2))
+            if hi > 15 || lo > 15 { return "" }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(if b == 43 { 32 } else { b })
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn apple_clean_prompt(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 9 || b == 10 || (b >= 32 && b != 127) { out.push_byte(b) }
+        i += 1
+    }
+    let filtered = out.to_str() ?? ""
+    let start: u64 = 0
+    let end: u64 = 0
+    i = 0
+    while i < filtered.len() {
+        let scalar = std.text.decode_char(filtered, i)
+        if !std.text.is_whitespace(scalar.c) && scalar.c != 0xfeff {
+            if end == 0 { start = i }
+            end = i + scalar.len
+        }
+        i += scalar.len
+    }
+    let clean = filtered[start..end].clone()
+    if apple_units(clean) > 8000 { return "" }
+    clean
+}
+
+// Only a draft crosses the UI boundary. Never forward a URL, source, or action.
+priv fn apple_prompt(url: str) -> str {
+    if url.len() > 49152 || apple_units(url) > 16384 { return "" }
+    let end = std.text.find(url, "#") ?? url.len()
+    let start = std.text.find(url, "?") ?? end
+    if start >= end { return "" }
+    let route = std.text.ascii_lower_str(url[0..start].clone())
+    if route != "cutfac://new" && route != "cutfac://new/" { return "" }
+    let fields = url[(start + 1)..end].clone().split("&")
+    for pair in fields {
+        let eq = std.text.find(pair, "=") ?? pair.len()
+        if apple_form_value(pair[0..eq]) == "prompt" {
+            if eq == pair.len() { return "" }
+            return apple_clean_prompt(apple_form_value(pair[(eq + 1)..pair.len()]))
+        }
+    }
+    ""
+}

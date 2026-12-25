@@ -1,0 +1,86 @@
+namespace cutfac.ui
+
+// Only successfully appended speech can become a proofreading request. A
+// result belongs to this workspace, item incarnation and exact draft.
+struct PlatformCorrection {
+    workspace: str = ""
+    item: str = ""
+    created: str = ""
+    draft: str = ""
+    agent: str = ""
+    edit: cutfac.desktop.CorrectionEdit = cutfac.desktop.CorrectionEdit {}
+}
+
+priv fn platform_correction_current(s: StudioState) -> bool {
+    let c = s.platform.correction
+    !c.item.is_empty() && c.workspace == s.workspace_root && c.item == s.selected_id() &&
+    s.selected_doc.is_some() && c.created == platform_current_item_created(s) &&
+    c.draft == s.chat.draft && c.draft == s.chat.draft_disk && !s.chat.draft_conflict
+}
+
+priv fn platform_can_correct(s: StudioState) -> bool {
+    s.platform.profile.auto_correct && s.platform.dictation.status == "done" &&
+    s.platform.correction.edit.id == 0 && platform_correction_current(s) &&
+    cutfac.desktop.correction_request(s.platform.profile, s.chat.agent, s.platform.dictation.text).is_some() &&
+    cutfac.desktop.slash_feedback(s.chat.draft).is_none()
+}
+
+priv fn platform_correction_job(ws: cutfac.core.Workspace, mut s: StudioState, serial: u64) -> Option<DesktopJob> {
+    if !platform_dictation_owned(ws, s) || !platform_can_correct(s) || s.chat.agent != s.platform.correction.agent {
+        s.platform.error_text = tr(s.ko, "The draft or agent changed. The original text was kept.", "초안이나 에이전트가 바뀌어 원문을 유지했습니다.")
+        return .None
+    }
+    let text = s.platform.dictation.text.trim().clone()
+    let edit = cutfac.desktop.track_correction(serial, s.chat.draft, text)
+    if edit.id != serial { return .None }
+    s.platform.correction.edit = move edit
+    // Do not forward the rest of the profile, workspace, or chat draft.
+    .Some(DesktopJob {
+        kind: "correct", serial, text, agent: s.chat.agent.clone(),
+        profile: cutfac.desktop.Profile { auto_correct: s.platform.profile.auto_correct },
+    })
+}
+
+priv fn platform_apply_correction(ws: cutfac.core.Workspace, mut s: StudioState, reply: DesktopReply) -> bool
+    needs { std.sys.Fs } {
+    if s.platform.correction.edit.id != reply.serial || !s.platform.correction.edit.after.is_empty() { return false }
+    if !platform_dictation_owned(ws, s) || !platform_correction_current(s) ||
+        s.chat.agent != s.platform.correction.agent || !s.platform.profile.auto_correct {
+        s.platform.correction = PlatformCorrection {}
+        return true
+    }
+    let before = s.chat.draft.clone()
+    let suggestion = if reply.ok { reply.text.clone() } else { "" }
+    let .Some(after) = cutfac.desktop.apply_correction(mut s.platform.correction.edit, reply.serial, before, suggestion) else {
+        s.platform.notice = tr(s.ko,
+            "No correction applied. Check that the selected CLI is installed and signed in.",
+            "교정을 적용하지 않았습니다. 선택한 CLI가 설치되어 있고 로그인되어 있는지 확인하세요.",
+        )
+        return true
+    }
+    if replace_chat_draft(ws, mut s, before, after) {
+        s.platform.correction.draft = move after
+        s.platform.notice = tr(s.ko, "Corrected the dictation in your draft. Nothing was submitted.", "초안에서 받아쓴 부분만 교정했습니다. 편집 요청은 보내지 않았습니다.")
+    } else {
+        s.platform.correction = PlatformCorrection {}
+        s.platform.error_text = s.chat.error.clone()
+    }
+    true
+}
+
+priv fn platform_undo_correction(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs } {
+    if ws.root != s.workspace_root || !platform_correction_current(s) {
+        s.platform.correction = PlatformCorrection {}
+        s.platform.error_text = tr(s.ko, "Draft changed. Nothing was undone.", "초안이 변경되어 교정을 되돌리지 않았습니다.")
+        return
+    }
+    let current = s.chat.draft.clone()
+    let .Some(before) = cutfac.desktop.undo_correction(mut s.platform.correction.edit, current) else { return }
+    s.platform.correction = PlatformCorrection {}
+    platform_clear_messages(mut s)
+    if replace_chat_draft(ws, mut s, current, before) {
+        s.platform.notice = tr(s.ko, "Restored your original wording.", "받아쓴 원문을 복원했습니다.")
+    } else {
+        s.platform.error_text = s.chat.error.clone()
+    }
+}

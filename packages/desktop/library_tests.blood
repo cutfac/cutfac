@@ -1,0 +1,230 @@
+namespace cutfac.desktop
+
+// Library tests use the in-memory filesystem and explicit isolated folders only.
+
+test "workspace names are validated and create_workspace refuses taken names without reuse or suffixes" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        let library = "/isolated/library"
+        let p = Profile { dir: dir.clone(), library, locale: "en" }
+
+        // Invalid names never create a workspace or change the profile.
+        let long_ascii = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        let korean_buf = std.bytes.Bytes.with_capacity(220)
+        for _ in 0..70 {
+            korean_buf.push_str("가")
+        }
+        let long_korean = korean_buf.to_str() ?? ""
+        for bad in ["", "   ", "a/b", "..", ".hidden",
+            "a:b", "a\\b", long_ascii, long_korean] {
+            let refused = try {
+                create_workspace(mut p, bad.clone(), "claude")?
+                false
+            } catch {
+                cutfac.core.WorkspaceError.InvalidConfig { .. } => true,
+                other => fail other,
+            }
+            assert refused
+            assert p.workspace.is_empty()
+        }
+        assert list_workspaces(p).is_empty()
+
+        // Trimmed name, chosen agent, editor state and page are saved.
+        let ws = create_workspace(mut p, "  Launch videos ", "codex")?
+        assert ws.root == "/isolated/library/workspaces/Launch videos"
+        assert ws.config.default_agent == "codex"
+        assert p.workspace == ws.root && p.prepared.is_empty() && p.page == "#/new"
+        assert p.step == "empty" && p.draft == Draft {}
+        assert list_workspaces(p) == [LibraryEntry {
+            name: "Launch videos",
+            path: "/isolated/library/workspaces/Launch videos",
+        }]
+
+        // Creating the same name again is refused, not reopened and not renamed.
+        let p2 = load_profile(dir)?
+        let refused_same = try {
+            create_workspace(mut p2, "Launch videos", "claude")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => true,
+            other => fail other,
+        }
+        assert refused_same
+        assert p2.workspace == ws.root
+        assert list_workspaces(p2).len() == 1
+
+        // An occupied non-workspace folder is left alone and no suffixed workspace is invented.
+        std.sys.Fs.make_dir_all("/isolated/library/workspaces/Photos")?
+        std.sys.write_text("/isolated/library/workspaces/Photos/notes.txt", "mine")?
+        let refused_occupied = try {
+            create_workspace(mut p2, "Photos", "claude")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => true,
+            other => fail other,
+        }
+        assert refused_occupied
+        assert std.sys.Fs.read_text("/isolated/library/workspaces/Photos/notes.txt")? == "mine"
+        assert !std.sys.Fs.exists("/isolated/library/workspaces/Photos 2")?
+        assert p2.workspace == ws.root
+
+        // An empty or dot-only folder of that name can hold the new workspace.
+        std.sys.Fs.make_dir_all("/isolated/library/workspaces/Dot")?
+        std.sys.write_text("/isolated/library/workspaces/Dot/.keep", "keep")?
+        let ws_dot = create_workspace(mut p2, "Dot", "claude")?
+        assert ws_dot.root == "/isolated/library/workspaces/Dot"
+        assert ws_dot.config.default_agent == "claude"
+        assert std.sys.Fs.exists("/isolated/library/workspaces/Dot/.keep")?
+
+        // A symlink entry is never followed; the outside folder is untouched.
+        std.sys.Fs.make_dir_all("/isolated/outside")?
+        std.sys.write_text("/isolated/outside/keep.txt", "keep")?
+        std.sys.Fs.symlink("/isolated/outside", "/isolated/library/workspaces/Link")?
+        let refused_link = try {
+            create_workspace(mut p2, "Link", "claude")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.InvalidConfig { .. } => true,
+            other => fail other,
+        }
+        assert refused_link
+        assert !std.sys.Fs.exists("/isolated/outside/cutfac.yaml")?
+        assert std.sys.Fs.read_text("/isolated/outside/keep.txt")? == "keep"
+        assert !std.sys.Fs.exists("/isolated/library/workspaces/Link 2")?
+    }
+}
+
+test "library ancestors and the workspaces folder must be plain directories, not symlinks" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/isolated/real-lib/workspaces/Real", "Real", "claude")?
+        std.sys.Fs.symlink("/isolated/real-lib", "/isolated/lib-link")?
+        let linked = Profile { dir: "/isolated/profile", library: "/isolated/lib-link", locale: "en" }
+        assert list_workspaces(linked).is_empty()
+        let refused_lib = try {
+            create_workspace(mut linked, "Other", "claude")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.PathEscape { .. } => true,
+            other => fail other,
+        }
+        assert refused_lib
+        assert !std.sys.Fs.exists("/isolated/real-lib/workspaces/Other")?
+
+        // A symlinked workspaces folder inside a plain library is refused the same way.
+        std.sys.Fs.make_dir_all("/isolated/plain-lib")?
+        std.sys.Fs.symlink("/isolated/real-lib/workspaces", "/isolated/plain-lib/workspaces")?
+        let nested = Profile { dir: "/isolated/profile", library: "/isolated/plain-lib", locale: "en" }
+        assert list_workspaces(nested).is_empty()
+        let refused_ws = try {
+            create_workspace(mut nested, "Other", "claude")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.PathEscape { .. } => true,
+            other => fail other,
+        }
+        assert refused_ws
+        assert !std.sys.Fs.exists("/isolated/real-lib/workspaces/Other")?
+
+        // The real library lists its workspace normally.
+        let real = Profile { dir: "/isolated/profile", library: "/isolated/real-lib", locale: "en" }
+        let entries = list_workspaces(real)
+        assert entries.len() == 1
+        assert entries[0].name == "Real"
+        assert entries[0].path == "/isolated/real-lib/workspaces/Real"
+    }
+}
+
+test "switching workspaces requires an existing plain folder and remembers pages per workspace" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        let a = "/isolated/library/workspaces/Alpha"
+        let b = "/isolated/library/workspaces/Beta"
+        let _ = cutfac.core.init_workspace(a.clone(), "Alpha", "claude")?
+        let _ = cutfac.core.init_workspace(b.clone(), "Beta", "codex")?
+
+        let p = Profile {
+            dir: dir.clone(),
+            library: "/isolated/library",
+            locale: "en",
+            workspace: a.clone(),
+            page: "#/item/a1",
+            step: "empty",
+        }
+        save_profile(p)?
+        p.draft = Draft { agent: "claude", purpose: "promote" }
+        p.step = "make"
+        p.prepared = "/isolated/library/workspaces/Ghost"
+
+        let ws_b = switch_workspace(mut p, b.clone())?
+        assert ws_b.root == b
+        assert p.workspace == b && p.page == "#/new" && p.step == "empty"
+        assert p.draft == Draft {} && p.prepared.is_empty()
+        let saved = load_profile(dir.clone())?
+        assert saved.workspace == b && saved.page == "#/new" && saved.step == "empty"
+        assert saved.draft == Draft {}
+
+        // Remember the Beta page, then switching back restores Alpha's page and vice versa.
+        p.page = "#/item/b1"
+        save_profile(p)?
+        let ws_a = switch_workspace(mut p, a.clone())?
+        assert ws_a.root == a && p.workspace == a && p.page == "#/item/a1"
+        let _ = switch_workspace(mut p, b.clone())?
+        assert p.page == "#/item/b1"
+
+        // Failures (missing, plain folder, file, symlink) leave the profile and disk untouched.
+        std.sys.Fs.make_dir_all("/isolated/plain")?
+        std.sys.write_text("/isolated/file.txt", "x")?
+        std.sys.Fs.symlink(a.clone(), "/isolated/alpha-link")?
+        let before_settings = settings_text(dir.clone())?
+        let before_ws = p.workspace.clone()
+        let before_page = p.page.clone()
+        for bad in ["", "/isolated/missing", "/isolated/plain",
+            "/isolated/file.txt", "/isolated/alpha-link"] {
+            let refused = try {
+                switch_workspace(mut p, bad.clone())?
+                false
+            } catch {
+                cutfac.core.WorkspaceError.NotFound { .. } => true,
+                other => fail other,
+            }
+            assert refused
+            assert p.workspace == before_ws && p.page == before_page
+        }
+        assert settings_text(dir.clone())? == before_settings
+
+        // A folder that is a workspace but linked is still refused.
+        std.sys.Fs.symlink(b.clone(), "/isolated/beta-link")?
+        let refused_link = try {
+            switch_workspace(mut p, "/isolated/beta-link")?
+            false
+        } catch {
+            cutfac.core.WorkspaceError.NotFound { .. } => true,
+            other => fail other,
+        }
+        assert refused_link
+        assert p.workspace == before_ws
+    }
+}
+
+test "list_workspaces returns only plain workspace folders, sorted by name" {
+    provide { HostNative, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = Profile { dir: "/isolated/profile", library: "/isolated/library", locale: "en" }
+        assert list_workspaces(p).is_empty()
+
+        std.sys.Fs.make_dir_all("/isolated/library/workspaces")?
+        let _ = cutfac.core.init_workspace("/isolated/library/workspaces/Launch", "Launch", "claude")?
+        let _ = cutfac.core.init_workspace("/isolated/library/workspaces/b", "b", "claude")?
+        let _ = cutfac.core.init_workspace("/isolated/library/workspaces/A", "A", "claude")?
+        std.sys.Fs.make_dir_all("/isolated/library/workspaces/Not one")?
+        std.sys.Fs.make_dir_all("/isolated/library/workspaces/a:b")?
+        std.sys.Fs.make_dir_all("/isolated/library/workspaces/.hidden")?
+        std.sys.write_text("/isolated/library/workspaces/File", "x")?
+        std.sys.Fs.symlink("/isolated/library/workspaces/Launch", "/isolated/library/workspaces/Link")?
+
+        let got = list_workspaces(p)
+        assert got.len() == 3
+        assert got[0] == LibraryEntry { name: "A", path: "/isolated/library/workspaces/A" }
+        assert got[1] == LibraryEntry { name: "Launch", path: "/isolated/library/workspaces/Launch" }
+        assert got[2] == LibraryEntry { name: "b", path: "/isolated/library/workspaces/b" }
+    }
+}

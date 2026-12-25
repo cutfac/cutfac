@@ -1,0 +1,590 @@
+namespace cutfac.core
+
+// Layer and caption commands over the main film JSON DOM.
+
+priv fn tl_find_layer_index(scene: view std.json.Value, id: str) -> Option<u64> {
+    let layers = tl_scene_layers(scene)
+    let i: u64 = 0
+    while i < layers.len() {
+        if (tl_dom_opt_str(layers[i], "id") ?? "") == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn tl_find_layer_match(
+    scene: view std.json.Value,
+    id: str,
+    kind: str,
+    effective_id: str,
+) -> Option<std.json.Value> {
+    let layers = tl_scene_layers(scene)
+    let i: u64 = 0
+    while i < layers.len() {
+        let layer = layers[i]
+        if (tl_dom_opt_str(layer, "id") ?? "") == id &&
+            (tl_dom_opt_str(layer, "kind") ?? "") == kind &&
+            tl_eff_id(layer) == effective_id {
+            return .Some(tl_clone(layer))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn tl_free_layer_id(used: view Vec<str>) -> str {
+    loop (n: u64 = 1) {
+        let candidate = "caption-$n"
+        if !tl_names_has(used, candidate) {
+            break candidate
+        }
+        continue(n + 1)
+    }
+}
+
+priv fn tl_apply_motion(
+    move piece: std.json.Value,
+    motion: view std.json.Value,
+) -> std.json.Value {
+    if motion.is_null() {
+        return piece
+    }
+    tl_dom_set(piece, "motion", tl_clone(motion))
+}
+
+priv fn tl_layer_range(
+    shots: view Vec<TlShot>,
+    middle: u64,
+    layer: view std.json.Value,
+) -> (u64, u64) fails { CompositionError } {
+    let shot = shots[middle]
+    let frames = tl_scene_frames(shot.scene)?
+    let (sf, su) = tl_layer_span(layer, frames)
+    let range_from = shot.from + sf
+    let range_until = shot.from + su
+    let origin = tl_scene_clip_id(shot.scene) ?? ""
+    let layer_id = tl_dom_opt_str(layer, "id") ?? ""
+    // Each split scene can independently reuse a generated ID for a different layer.
+    let effective_id = tl_eff_id(layer)
+    let layer_kind = tl_dom_opt_str(layer, "kind") ?? ""
+    let layer_linked = tl_dom_opt_bool(layer, "linked") ?? false
+    let layer_text = tl_dom_opt_str(layer, "text") ?? ""
+    let i = middle
+    while i > 0 {
+        i -= 1
+        let adj = shots[i]
+        let .Some(candidate) = tl_find_layer_match(adj.scene, layer_id, layer_kind, effective_id) else {
+            break
+        }
+        let sliced = !origin.is_empty() && (tl_scene_clip_id(adj.scene) ?? "") == origin
+        let linked = layer_kind == "text" && layer_linked &&
+            (tl_dom_opt_bool(candidate, "linked") ?? false) &&
+            (tl_dom_opt_str(candidate, "kind") ?? "") == "text" &&
+            (tl_dom_opt_str(candidate, "text") ?? "") == layer_text
+        if !sliced && !linked {
+            break
+        }
+        let adj_frames = tl_scene_frames(adj.scene)?
+        let (lf, lu) = tl_layer_span(candidate, adj_frames)
+        if adj.from + lu == range_from {
+            range_from = adj.from + lf
+        } else {
+            break
+        }
+    }
+    let i = middle + 1
+    while i < shots.len() {
+        let adj = shots[i]
+        let .Some(candidate) = tl_find_layer_match(adj.scene, layer_id, layer_kind, effective_id) else {
+            break
+        }
+        let sliced = !origin.is_empty() && (tl_scene_clip_id(adj.scene) ?? "") == origin
+        let linked = layer_kind == "text" && layer_linked &&
+            (tl_dom_opt_bool(candidate, "linked") ?? false) &&
+            (tl_dom_opt_str(candidate, "kind") ?? "") == "text" &&
+            (tl_dom_opt_str(candidate, "text") ?? "") == layer_text
+        if !sliced && !linked {
+            break
+        }
+        let adj_frames = tl_scene_frames(adj.scene)?
+        let (lf, lu) = tl_layer_span(candidate, adj_frames)
+        if adj.from + lf == range_until {
+            range_until = adj.from + lu
+            i += 1
+        } else {
+            break
+        }
+    }
+    (range_from, range_until)
+}
+
+priv fn tl_modify_layer(
+    layer: view std.json.Value,
+    cmd: view std.json.Value,
+    kind: str,
+) -> Vec<std.json.Value> fails { CompositionError } {
+    let out = Vec.new<std.json.Value>()
+    if kind == "move" {
+        let dx = tl_dom_req_i64(cmd, "dx")?
+        let dy = tl_dom_req_i64(cmd, "dy")?
+        let x = tl_dom_req_i64(layer, "x")? + dx
+        let y = tl_dom_req_i64(layer, "y")? + dy
+        let piece = tl_clone(layer)
+        let piece = tl_dom_set_i64(piece, "x", x)
+        let piece = tl_dom_set_i64(piece, "y", y)
+        let piece = if tl_dom_has(layer, "toX") {
+            let tx = tl_dom_req_i64(layer, "toX")? + dx
+            tl_dom_set_i64(piece, "toX", tx)
+        } else {
+            piece
+        }
+        let piece = if tl_dom_has(layer, "toY") {
+            let ty = tl_dom_req_i64(layer, "toY")? + dy
+            tl_dom_set_i64(piece, "toY", ty)
+        } else {
+            piece
+        }
+        out.push(piece)
+    } else if kind == "resize" {
+        let layer_kind = tl_dom_opt_str(layer, "kind") ?? ""
+        if layer_kind != "text" {
+            let width = tl_dom_req_u64(cmd, "width")?
+            let height = tl_dom_req_u64(cmd, "height")?
+            let piece = tl_clone(layer)
+            let piece = tl_dom_set_u64(piece, "width", width)
+            let piece = tl_dom_set_u64(piece, "height", height)
+            out.push(piece)
+        }
+    } else if kind == "text" {
+        let layer_kind = tl_dom_opt_str(layer, "kind") ?? ""
+        if layer_kind == "text" {
+            let text = tl_dom_req_str(cmd, "text")?
+            let piece = tl_clone(layer)
+            let piece = tl_dom_set_str(piece, "text", text)
+            out.push(piece)
+        }
+    } else if kind == "caption" {
+        out.push(tl_dom_get_req(cmd, "caption")?)
+    }
+    out
+}
+
+priv fn tl_replace_layer(
+    scene: view std.json.Value,
+    selected_idx: u64,
+    cmd: view std.json.Value,
+    kind: str,
+    start: u64,
+    end: u64,
+) -> std.json.Value fails { CompositionError } {
+    let frames = tl_scene_frames(scene)?
+    let layers = tl_scene_layers(scene)
+    let used = Vec.new<str>()
+    let u: u64 = 0
+    while u < layers.len() {
+        let lid = tl_dom_opt_str(layers[u], "id") ?? ""
+        used.push(lid)
+        u += 1
+    }
+    let selected = layers[selected_idx]
+    let (span_from, span_until) = tl_layer_span(selected, frames)
+    let from = if start > span_from { start } else { span_from }
+    let until = if end < span_until { end } else { span_until }
+    let origin_id = tl_dom_opt_str(selected, "originId") ?? (tl_dom_opt_str(selected, "id") ?? "")
+    let sliced = span_from < from || until < span_until
+    let moving = tl_has_motion(selected)
+    let motion_val = if sliced && moving {
+        match tl_dom_get(selected, "motion") {
+            .Some(m) => m,
+            .None => {
+                let k = Vec.new<str>()
+                let v = Vec.new<std.json.Value>()
+                k.push("from")
+                v.push(std.json.Value.from_i64(span_from.to_i64()))
+                k.push("until")
+                v.push(std.json.Value.from_i64(span_until.to_i64()))
+                tl_make_object(move k, move v)
+            }
+        }
+    } else {
+        std.json.Value.Null
+    }
+    let out_layers = Vec.new<std.json.Value>()
+    let mut_layers = layers
+    let i: u64 = 0
+    while mut_layers.len() > 0 {
+        let layer = std.Vec.remove(mut mut_layers, 0) ?? .Null
+        if i != selected_idx {
+            out_layers.push(layer)
+        } else {
+            let left_base = tl_clone(layer)
+            let right_base = tl_clone(layer)
+            if span_from < from {
+                let left = tl_apply_motion(left_base, motion_val)
+                let left = tl_dom_set_str(left, "originId", origin_id)
+                let new_id = tl_free_layer_id(used)
+                used.push(new_id.clone())
+                let left = tl_dom_set_str(left, "id", new_id)
+                let left = tl_dom_set_u64(left, "until", from)
+                out_layers.push(left)
+            }
+            let reps = tl_modify_layer(layer, cmd, kind)?
+            let r: u64 = 0
+            while r < reps.len() {
+                let rep = reps[r]
+                let piece = tl_apply_motion(tl_clone(rep), motion_val)
+                let piece = tl_dom_set_u64(piece, "from", from)
+                let piece = tl_dom_set_u64(piece, "until", until)
+                out_layers.push(piece)
+                r += 1
+            }
+            if until < span_until {
+                let right = tl_apply_motion(right_base, motion_val)
+                let right = tl_dom_set_str(right, "originId", origin_id)
+                let new_id = tl_free_layer_id(used)
+                used.push(new_id.clone())
+                let right = tl_dom_set_str(right, "id", new_id)
+                let right = tl_dom_set_u64(right, "from", until)
+                out_layers.push(right)
+            }
+        }
+        i += 1
+    }
+    let out_scene = tl_clone(scene)
+    tl_dom_set(out_scene, "layers", tl_make_list(out_layers))
+}
+
+priv fn tl_validate_caption(
+    cap: view std.json.Value,
+    film_width: u64,
+) -> () fails { CompositionError } {
+    if !cap.is_object() {
+        fail CompositionError.SceneNotFound { id: "caption" }
+    }
+    let kind = tl_dom_req_str(cap, "kind")?
+    if kind != "text" {
+        fail CompositionError.SceneNotFound { id: "caption" }
+    }
+    let id = tl_dom_req_str(cap, "id")?
+    if id.is_empty() || !fv_name_ok(id.clone()) {
+        fail CompositionError.SceneNotFound { id: id }
+    }
+    let x = tl_dom_req_i64(cap, "x")?
+    let y = tl_dom_req_i64(cap, "y")?
+    if x < -16384 || x > 16384 || y < -16384 || y > 16384 {
+        fail CompositionError.InvalidRange { from: 0, until: 0 }
+    }
+    let text = tl_dom_req_str(cap, "text")?
+    if !fv_text_ok(text.clone()) {
+        fail CompositionError.SceneNotFound { id: id }
+    }
+    let size = tl_dom_req_u64(cap, "size")?
+    if size < 4 || size > 512 {
+        fail CompositionError.InvalidRange { from: 4, until: 512 }
+    }
+    let color = tl_dom_req_str(cap, "color")?
+    if !fv_color_ok(color) {
+        fail CompositionError.InvalidRange { from: 0, until: 0 }
+    }
+    if !fv_text_height_ok(text, size, film_width) {
+        fail CompositionError.InvalidRange { from: 0, until: 0 }
+    }
+    if tl_dom_has(cap, "linked") {
+        let _ = tl_dom_opt_bool_checked(cap, "linked")?
+    }
+    if tl_dom_has(cap, "from") {
+        let f = tl_dom_req_u64(cap, "from")?
+        if f > tl_max_frame() {
+            fail CompositionError.InvalidRange { from: f, until: f }
+        }
+    }
+    if tl_dom_has(cap, "until") {
+        let u = tl_dom_req_u64(cap, "until")?
+        if u > tl_max_frame() {
+            fail CompositionError.InvalidRange { from: 0, until: u }
+        }
+    }
+    ()
+}
+
+priv fn tl_eff_id(layer: view std.json.Value) -> str {
+    match tl_dom_opt_str(layer, "originId") {
+        .Some(s) => s,
+        .None => tl_dom_opt_str(layer, "id") ?? "",
+    }
+}
+
+priv fn tl_layer_descriptor(layer: view std.json.Value, eff: str) -> std.json.Value {
+    let cleaned = tl_clone(layer)
+    let cleaned = tl_dom_remove(cleaned, "id")
+    let cleaned = tl_dom_remove(cleaned, "originId")
+    let cleaned = tl_dom_remove(cleaned, "from")
+    let cleaned = tl_dom_remove(cleaned, "until")
+    let cleaned = tl_dom_remove(cleaned, "motion")
+    let keys = Vec.new<str>()
+    let values = Vec.new<std.json.Value>()
+    keys.push("eff")
+    values.push(.Str { value: eff.clone() })
+    keys.push("data")
+    values.push(cleaned)
+    tl_make_object(keys, values)
+}
+
+priv fn tl_active_layer_descriptors(
+    scene: view std.json.Value,
+    frames: u64,
+    from: u64,
+    until: u64,
+) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    let layers = tl_scene_layers(scene)
+    let i: u64 = 0
+    while i < layers.len() {
+        let layer = layers[i]
+        let (lf, lu) = tl_layer_span(layer, frames)
+        if lf < until && lu > from {
+            out.push(tl_layer_descriptor(layer, tl_eff_id(layer)))
+        }
+        i += 1
+    }
+    tl_make_list(out)
+}
+
+priv fn tl_patch_check_scene_layers(
+    before_scene: view std.json.Value,
+    after_scene: view std.json.Value,
+    sel_from: u64,
+    sel_until: u64,
+    frames: u64,
+) -> () fails { CompositionError } {
+    let edges = Vec.new<u64>()
+    edges.push(0)
+    edges.push(frames)
+    edges.push(sel_from)
+    edges.push(sel_until)
+    let before_layers = tl_scene_layers(before_scene)
+    let i: u64 = 0
+    while i < before_layers.len() {
+        let (lf, lu) = tl_layer_span(before_layers[i], frames)
+        edges.push(lf)
+        edges.push(lu)
+        i += 1
+    }
+    let after_layers = tl_scene_layers(after_scene)
+    let j: u64 = 0
+    while j < after_layers.len() {
+        let (lf, lu) = tl_layer_span(after_layers[j], frames)
+        edges.push(lf)
+        edges.push(lu)
+        j += 1
+    }
+    edges.sort()
+    let k: u64 = 0
+    while k + 1 < edges.len() {
+        let seg_from = edges[k]
+        let seg_until = edges[k + 1]
+        k += 1
+        if seg_until <= seg_from {
+            continue
+        }
+        if seg_from >= sel_from && seg_until <= sel_until {
+            continue
+        }
+        if seg_until <= sel_from || seg_from >= sel_until {
+            let before_desc = tl_active_layer_descriptors(
+                before_scene,
+                frames,
+                seg_from,
+                seg_until,
+            )
+            let after_desc = tl_active_layer_descriptors(
+                after_scene,
+                frames,
+                seg_from,
+                seg_until,
+            )
+            if tl_canon(before_desc) != tl_canon(after_desc) {
+                fail CompositionError.InvalidRange { from: sel_from, until: sel_until }
+            }
+        }
+    }
+    ()
+}
+
+priv fn tl_check_patch_layers(
+    before: view std.json.Value,
+    after: view std.json.Value,
+    shots: view Vec<TlShot>,
+    range_from: u64,
+    range_until: u64,
+    patched_ids: view Vec<str>,
+) -> () fails { CompositionError } {
+    let after_scenes = tl_film_scenes(after)?
+    let i: u64 = 0
+    while i < shots.len() && i < after_scenes.len() {
+        let shot = shots[i]
+        let sid = tl_scene_id(shot.scene)?
+        if tl_names_has(patched_ids, sid) {
+            let frames = tl_scene_frames(shot.scene)?
+            let sel_from = if range_from > shot.from { range_from - shot.from } else { 0 }
+            let raw_until = if range_until > shot.from { range_until - shot.from } else { 0 }
+            let sel_until = if raw_until < frames { raw_until } else { frames }
+            tl_patch_check_scene_layers(shot.scene, after_scenes[i], sel_from, sel_until, frames)?
+        }
+        i += 1
+    }
+    ()
+}
+
+priv fn tl_edit_layers(
+    move film: std.json.Value,
+    cmd: view std.json.Value,
+) -> std.json.Value fails { CompositionError } {
+    let kind = tl_dom_req_str(cmd, "kind")?
+    if kind != "move" && kind != "resize" && kind != "text" && kind != "removeLayer" &&
+        kind != "caption" {
+        fail CompositionError.SceneNotFound { id: kind }
+    }
+    let total = tl_film_total(film)?
+    let (range_from, range_until) = tl_read_frame_range(cmd, total)?
+    let scene_id_opt = tl_dom_opt_str_checked(cmd, "sceneId")?
+    if scene_id_opt is .Some(s) && s.is_empty() {
+        fail CompositionError.SceneNotFound { id: "sceneId" }
+    }
+    let caption_base = if kind == "caption" {
+        tl_dom_get_req(cmd, "caption")?
+    } else {
+        std.json.Value.Null
+    }
+    if kind == "caption" {
+        let film_width = tl_dom_req_u64(film, "width")?
+        tl_validate_caption(caption_base, film_width)?
+    }
+    let id = if kind == "caption" {
+        tl_dom_req_str(caption_base, "id")?
+    } else {
+        tl_dom_req_str(cmd, "layerId")?
+    }
+    if id.is_empty() {
+        fail CompositionError.SceneNotFound { id: id }
+    }
+    if kind != "caption" && scene_id_opt is .None {
+        fail CompositionError.SceneNotFound { id: "sceneId" }
+    }
+    if kind == "move" {
+        let dx = tl_dom_req_i64(cmd, "dx")?
+        let dy = tl_dom_req_i64(cmd, "dy")?
+        if dx < -32768 || dx > 32768 || dy < -32768 || dy > 32768 {
+            fail CompositionError.SceneNotFound { id: "dx" }
+        }
+    } else if kind == "resize" {
+        let w = tl_dom_req_u64(cmd, "width")?
+        let h = tl_dom_req_u64(cmd, "height")?
+        if w < 1 || w > 4096 || h < 1 || h > 4096 {
+            fail CompositionError.SceneNotFound { id: "width" }
+        }
+    } else if kind == "text" {
+        let _text = tl_dom_req_str(cmd, "text")?
+    }
+    let insert = kind == "caption" && scene_id_opt is .None
+    let shots = tl_timeline_of_film(film)?
+    let middle: Option<u64> = match scene_id_opt {
+        .Some(sid) => {
+            let found: Option<u64> = .None
+            let i: u64 = 0
+            while i < shots.len() {
+                if (tl_dom_opt_str(shots[i].scene, "id") ?? "") == sid {
+                    found = .Some(i)
+                }
+                i += 1
+            }
+            found
+        }
+        .None => .None,
+    }
+    let first_layer: Option<std.json.Value> = match middle {
+        .Some(m) => {
+            let .Some(idx) = tl_find_layer_index(shots[m].scene, id) else {
+                fail CompositionError.SceneNotFound { id: id.clone() }
+            }
+            let layers = tl_scene_layers(shots[m].scene)
+            .Some(tl_clone(layers[idx]))
+        }
+        .None => .None,
+    }
+    if !insert && first_layer is .None {
+        fail CompositionError.SceneNotFound { id: id }
+    }
+    match first_layer {
+        .Some(first) => {
+            let first_kind = tl_dom_opt_str(first, "kind") ?? ""
+            if (kind == "resize" && first_kind == "text") ||
+                ((kind == "caption" || kind == "text") && first_kind != "text") {
+                fail CompositionError.SceneNotFound { id: id.clone() }
+            }
+        }
+        .None => {}
+    }
+    let scope_from = range_from
+    let scope_until = range_until
+    if middle is .Some(m) && first_layer is .Some(first) {
+        let (sf, su) = tl_layer_range(shots, m, first)?
+        scope_from = sf
+        scope_until = su
+    }
+    let crosses = false
+    let ci: u64 = 0
+    while ci < shots.len() {
+        if range_from < shots[ci].until && shots[ci].until < range_until {
+            crosses = true
+        }
+        ci += 1
+    }
+    let out_scenes = Vec.new<std.json.Value>()
+    let matched = false
+    for shot in move shots {
+        let sframes = tl_scene_frames(shot.scene)?
+        if shot.from >= range_until || shot.until <= range_from {
+            out_scenes.push(shot.scene)
+            continue
+        }
+        let start = if range_from > shot.from { range_from - shot.from } else { 0 }
+        let raw_stop = range_until - shot.from
+        let stop = if raw_stop < sframes { raw_stop } else { sframes }
+        if insert {
+            let cap = tl_clone(caption_base)
+            let cap = tl_dom_set_u64(cap, "from", start)
+            let cap = tl_dom_set_u64(cap, "until", stop)
+            let cap = if crosses { tl_dom_set_bool(cap, "linked", true) } else { cap }
+            let layers = tl_scene_layers(shot.scene)
+            layers.push(cap)
+            let out_scene = tl_clone(shot.scene)
+            out_scenes.push(tl_dom_set(out_scene, "layers", tl_make_list(layers)))
+            continue
+        }
+        let idx_opt = tl_find_layer_index(shot.scene, id)
+        let .Some(idx) = idx_opt else {
+            out_scenes.push(shot.scene)
+            continue
+        }
+        if shot.from >= scope_until || shot.until <= scope_from {
+            out_scenes.push(shot.scene)
+            continue
+        }
+        let layers_now = tl_scene_layers(shot.scene)
+        let (span_from, span_until) = tl_layer_span(layers_now[idx], sframes)
+        if span_from >= stop || span_until <= start {
+            out_scenes.push(shot.scene)
+            continue
+        }
+        matched = true
+        out_scenes.push(tl_replace_layer(shot.scene, idx, cmd, kind, start, stop)?)
+    }
+    if !insert && !matched {
+        fail CompositionError.SceneNotFound { id: id }
+    }
+    tl_dom_set(film, "scenes", tl_make_list(out_scenes))
+}
+

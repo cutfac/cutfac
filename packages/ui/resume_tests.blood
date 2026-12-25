@@ -1,0 +1,595 @@
+namespace cutfac.ui
+
+priv fn rt_profile(root: str) -> cutfac.desktop.Profile {
+    cutfac.desktop.Profile {
+        dir: "/fixture-profile"
+        workspace: root.clone()
+    }
+}
+
+priv fn rt_fixture_profile() needs { std.sys.Fs } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
+    std.sys.Fs.make_dir_all("/fixture-profile")?
+    let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+    let _ = cutfac.core.init_workspace("/other", "Other", "claude")?
+    let _ = cutfac.core.init_workspace("/bad", "Bad", "claude")?
+}
+
+priv fn rt_resume_dir() -> str {
+    "/fixture-profile/editors"
+}
+
+priv fn rt_resume_name(root: str) -> str {
+    "resume-${cutfac.core.file_key(root)}.json"
+}
+
+priv fn rt_read_resume(root: str) -> str needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    cutfac.desktop.read_record(rt_resume_dir(), rt_resume_name(root), RESUME_MAX_BYTES)?
+}
+
+priv fn rt_state(
+    root: str,
+    item_id: str,
+    created: str,
+    files: Vec<str>,
+) -> StudioState needs { std.sys.Fs } {
+    let s = StudioState {
+        workspace_name: "Resume Tests"
+        workspace_root: root.clone()
+        platform: PlatformState { profile: rt_profile(root) }
+    }
+    rt_select(mut s, item_id, created, files)
+    s
+}
+
+priv fn rt_select(
+    mut s: StudioState,
+    item_id: str,
+    created: str,
+    files: Vec<str>,
+) needs { std.sys.Fs } {
+    let count = files.len()
+    let first = if count == 0u64 { "" } else { files[0].clone() }
+    s.items = [
+        cutfac.core.ItemSummary {
+            id: item_id.clone()
+            title: "Video"
+            status: "drafting"
+            format: ""
+            media_count: count
+            open_feedback: 0u64
+            awaiting_decision: 0u64
+        },
+    ]
+    s.selected_index = 0u64
+    s.selected_doc = .Some(cutfac.core.ItemDoc {
+        title: "Video"
+        created: created.clone()
+    })
+    s.media_files = files.clone()
+    s.media = first
+    let ready = try {
+        let ws = cutfac.core.open_workspace(s.workspace_root)?
+        let dir = cutfac.core.item_dir(ws, item_id)?
+        let i: u64 = 0
+        while i < count {
+            let rel = "$dir/${files[i]}"
+            if !ws.exists(rel)? {
+                ws.write_text(rel, "fixture media")?
+            }
+            i += 1
+        }
+        refresh_media_signature(ws, mut s)
+        true
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. }
+        | cutfac.core.WorkspaceError.InvalidConfig { .. }
+        | cutfac.core.WorkspaceError.Io { .. }
+        | cutfac.core.WorkspaceError.PathEscape { .. } => false
+    }
+    assert ready
+    s.playhead = 0.0
+    s.duration = 10.0
+    s.playing = false
+    s.range_start = -1.0
+    s.range_end = -1.0
+    s.region = .None
+}
+
+test "per-item resume round trips through fixture profile and pauses on restart" {
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let files: Vec<str> = ["clip.mp4", "references/take.mp4"]
+        let s = rt_state("/studio", "item-a", "100", files.clone())
+        s.media = "references/take.mp4"
+        refresh_media_signature(cutfac.core.open_workspace("/studio")?, mut s)
+        s.playhead = 4.25
+        s.range_start = 1.0
+        s.range_end = 6.5
+        s.region = .Some(cutfac.core.Region { x: 0.1, y: 0.2, w: 0.3, h: 0.4, at: 2.5 })
+        s.playing = true
+        s.chat.draft = "unsent draft stays local"
+        s.chat.queued = 2u64
+        s.status_banner = "local banner marker"
+        remember_editor(mut s)
+        assert s.resume.items.len() == 1u64
+        assert s.resume.items[0].id == "item-a"
+        assert s.resume.items[0].created == "100"
+
+        let raw = rt_read_resume("/studio")?
+        assert raw.contains("item-a")
+        assert !raw.contains("unsent draft")
+        assert !raw.contains("local banner")
+        assert !raw.contains("request")
+        assert !raw.contains("draft")
+
+        let r = rt_state("/studio", "item-a", "100", files)
+        r.playing = true
+        r.chat.draft = "keep my draft"
+        r.active_tab = .Editor
+        restore_editor(mut r)
+        assert !r.playing
+        assert r.playhead == 4.25
+        assert r.media == "references/take.mp4"
+        assert r.range_start == 1.0
+        assert r.range_end == 6.5
+        let .Some(reg) = r.region else { assert false; return }
+        assert reg.x == 0.1
+        assert reg.y == 0.2
+        assert reg.w == 0.3
+        assert reg.h == 0.4
+        assert reg.at == 2.5
+        assert r.seek_serial == 1u64
+        assert r.chat.draft == "keep my draft"
+        assert r.chat.queued == 0u64
+        assert r.chat.run_id.is_empty()
+        assert r.chat.run_status.is_empty()
+        assert r.chat.target_item.is_empty()
+        assert r.active_tab == .Editor
+    }
+}
+
+test "resume does not restore stale selection when media is gone or changed" {
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let files: Vec<str> = ["clip.mp4", "references/take.mp4"]
+        let s = rt_state("/studio", "item-m", "10", files.clone())
+        s.media = "references/take.mp4"
+        let ws = cutfac.core.open_workspace("/studio")?
+        refresh_media_signature(ws, mut s)
+        s.playhead = 2.0
+        s.range_start = 0.5
+        s.range_end = 1.5
+        s.region = .Some(cutfac.core.Region { x: 0.1, y: 0.1, w: 0.2, h: 0.2, at: 1.0 })
+        remember_editor(mut s)
+
+        // Change the nondefault file in place without changing the item or the media list.
+        ws.write_text("items/item-m/references/take.mp4", "replacement bytes")?
+        let replaced = rt_state("/studio", "item-m", "10", files.clone())
+        restore_editor(mut replaced)
+        assert replaced.media == "clip.mp4"
+        assert replaced.playhead == 0.0 && replaced.range_start == -1.0
+        assert replaced.range_end == -1.0 && replaced.region.is_none()
+        assert replaced.seek_serial == 0u64
+
+        // Same item after the reference was removed: fresh media and selection stay untouched.
+        let r = rt_state("/studio", "item-m", "10", ["clip.mp4"])
+        restore_editor(mut r)
+        assert r.media == "clip.mp4"
+        assert r.playhead == 0.0
+        assert r.range_start == -1.0
+        assert r.range_end == -1.0
+        assert r.region.is_none()
+        assert r.seek_serial == 0u64
+
+        // Capture drops a stale choice instead of persisting it.
+        let s2 = rt_state("/studio", "item-n", "11", files.clone())
+        s2.media = "deleted.mp4"
+        s2.playhead = 1.0
+        s2.range_start = 0.2
+        s2.range_end = 0.8
+        remember_editor(mut s2)
+        let r2 = rt_state("/studio", "item-n", "11", files.clone())
+        restore_editor(mut r2)
+        assert r2.media == "clip.mp4"
+        assert r2.playhead == 0.0
+        assert r2.range_start == -1.0
+        assert r2.range_end == -1.0
+        assert r2.region.is_none()
+        assert r2.seek_serial == 0u64
+
+        // Media list changed to another file: saved path is missing, so no stale position returns.
+        let r3 = rt_state("/studio", "item-m", "10", ["other.mp4", "clip.mp4"])
+        r3.playhead = 7.0
+        restore_editor(mut r3)
+        assert r3.media == "other.mp4"
+        assert r3.playhead == 7.0
+        assert r3.range_start == -1.0
+        assert r3.region.is_none()
+
+        // The displayed default was replaced before the switch, not after capture.
+        let old = rt_state("/studio", "item-default", "12", ["clip.mp4"])
+        old.playhead = 4.5
+        ws.write_text("items/item-default/clip.mp4", "new")?
+        remember_editor(mut old)
+        let current = rt_state("/studio", "item-default", "12", ["clip.mp4"])
+        restore_editor(mut current)
+        assert current.playhead == 0.0 && current.seek_serial == 0u64
+
+        assert !resume_media_available("../escape.mp4", ["../escape.mp4", "clip.mp4"])
+        assert !resume_media_available("/etc/passwd", ["clip.mp4"])
+        assert !resume_media_available("", ["clip.mp4"])
+        assert resume_media_available("clip.mp4", ["clip.mp4"])
+    }
+}
+
+test "resume normalizes playhead range and region" {
+    assert normalize_resume_playhead(-4.0, 10.0) == 0.0
+    assert normalize_resume_playhead(12.0, 10.0) == 10.0
+    assert normalize_resume_playhead(5.0, 0.0) == 5.0
+    assert normalize_resume_playhead(std.f64.NAN, 10.0) == 0.0
+    assert normalize_resume_playhead(std.f64.INFINITY, 10.0) == 0.0
+
+    let (s1, e1) = normalize_resume_range(8.0, 20.0, 10.0)
+    assert s1 == 8.0 && e1 == 10.0
+    let (s2, e2) = normalize_resume_range(5.0, 2.0, 10.0)
+    assert s2 == -1.0 && e2 == -1.0
+    let (s3, e3) = normalize_resume_range(12.0, 20.0, 10.0)
+    assert s3 == -1.0 && e3 == -1.0
+    let (s4, e4) = normalize_resume_range(-1.0, -1.0, 10.0)
+    assert s4 == -1.0 && e4 == -1.0
+
+    let maybe = normalize_resume_region(
+        .Some(cutfac.core.Region { x: 0.8, y: 0.9, w: 0.5, h: 0.5, at: 99.0 }),
+        10.0,
+    )
+    let .Some(norm) = maybe else { assert false; return }
+    assert norm.x == 0.8
+    assert norm.y == 0.9
+    assert norm.w > 0.19 && norm.w < 0.21
+    assert norm.h > 0.09 && norm.h < 0.11
+    assert norm.at == 10.0
+    assert norm.is_valid()
+    let late = normalize_resume_region(
+        .Some(cutfac.core.Region { x: 0.1, y: 0.1, w: 0.2, h: 0.2, at: -3.0 }),
+        0.0,
+    )
+    let .Some(norm2) = late else { assert false; return }
+    assert norm2.at == 0.0
+    let nan_box = normalize_resume_region(
+        .Some(cutfac.core.Region { x: std.f64.NAN, y: 0.1, w: 0.2, h: 0.2, at: 0.0 }),
+        10.0,
+    )
+    assert nan_box.is_none()
+    let flat = normalize_resume_region(
+        .Some(cutfac.core.Region { x: 0.1, y: 0.1, w: 0.0, h: 0.2, at: 0.0 }),
+        10.0,
+    )
+    assert flat.is_none()
+
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let files: Vec<str> = ["clip.mp4"]
+        let s = rt_state("/studio", "item-z", "1", files.clone())
+        s.playhead = 99.0
+        s.range_start = 8.0
+        s.range_end = 20.0
+        s.region = .Some(cutfac.core.Region { x: 0.9, y: 0.9, w: 0.5, h: 0.5, at: 99.0 })
+        remember_editor(mut s)
+        let stored = s.resume.items[0].clone()
+        assert stored.playhead == 10.0
+        assert stored.range_start == 8.0
+        assert stored.range_end == 10.0
+        let .Some(sr) = stored.region_rect else { assert false; return }
+        assert sr.at == 10.0
+        assert sr.x + sr.w <= 1.0001
+
+        let r = rt_state("/studio", "item-z", "1", files)
+        r.duration = 10.0
+        restore_editor(mut r)
+        assert r.playhead == 10.0
+        assert r.range_start == 8.0
+        assert r.range_end == 10.0
+        let .Some(rr) = r.region else { assert false; return }
+        assert rr.at == 10.0
+        assert rr.is_valid()
+    }
+}
+
+test "resume entries stay isolated per item within a workspace" {
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let files: Vec<str> = ["clip.mp4", "references/take.mp4"]
+        let s = rt_state("/studio", "item-a", "100", files.clone())
+        s.media = "references/take.mp4"
+        refresh_media_signature(cutfac.core.open_workspace("/studio")?, mut s)
+        s.playhead = 7.5
+        s.range_start = 2.0
+        s.range_end = 4.0
+        s.region = .Some(cutfac.core.Region { x: 0.2, y: 0.3, w: 0.2, h: 0.2, at: 3.0 })
+        remember_editor(mut s)
+
+        rt_select(mut s, "item-b", "200", files.clone())
+        restore_editor(mut s)
+        assert s.playhead == 0.0
+        assert s.range_start == -1.0
+        assert s.range_end == -1.0
+        assert s.region.is_none()
+        assert s.media == "clip.mp4"
+
+        s.media = "references/take.mp4"
+        refresh_media_signature(cutfac.core.open_workspace("/studio")?, mut s)
+        s.playhead = 1.25
+        remember_editor(mut s)
+
+        rt_select(mut s, "item-a", "100", files)
+        restore_editor(mut s)
+        assert s.playhead == 7.5
+        assert s.media == "references/take.mp4"
+        assert s.range_start == 2.0
+        assert s.range_end == 4.0
+        assert s.region.is_some()
+        assert s.resume.items.len() == 2u64
+        assert s.resume.items[0].id == "item-b"
+        assert s.resume.items[1].id == "item-a"
+    }
+}
+
+test "recreated item with same id does not inherit old resume selection" {
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let files: Vec<str> = ["clip.mp4", "references/take.mp4"]
+        let s = rt_state("/studio", "same-id", "100", files.clone())
+        s.media = "references/take.mp4"
+        refresh_media_signature(cutfac.core.open_workspace("/studio")?, mut s)
+        s.playhead = 8.0
+        s.range_start = 1.0
+        s.range_end = 3.0
+        s.region = .Some(cutfac.core.Region { x: 0.1, y: 0.1, w: 0.2, h: 0.2, at: 1.0 })
+        remember_editor(mut s)
+
+        let recreated = rt_state("/studio", "same-id", "200", files.clone())
+        restore_editor(mut recreated)
+        assert recreated.playhead == 0.0
+        assert recreated.range_start == -1.0
+        assert recreated.range_end == -1.0
+        assert recreated.region.is_none()
+        assert recreated.media == "clip.mp4"
+
+        recreated.media = "references/take.mp4"
+        refresh_media_signature(cutfac.core.open_workspace("/studio")?, mut recreated)
+        recreated.playhead = 2.0
+        remember_editor(mut recreated)
+        assert recreated.resume.items.len() == 1u64
+        assert recreated.resume.items[0].created == "200"
+
+        let restart = rt_state("/studio", "same-id", "200", files.clone())
+        restore_editor(mut restart)
+        assert restart.playhead == 2.0
+        assert restart.media == "references/take.mp4"
+
+        let newer = rt_state("/studio", "same-id", "300", files)
+        restore_editor(mut newer)
+        assert newer.playhead == 0.0
+        assert newer.range_start == -1.0
+        assert newer.region.is_none()
+        assert newer.media == "clip.mp4"
+    }
+}
+
+test "resume isolates workspaces and rejects mismatched profile or envelope data" {
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let files: Vec<str> = ["clip.mp4"]
+        let studio = rt_state("/studio", "item-a", "100", files.clone())
+        studio.playhead = 5.0
+        remember_editor(mut studio)
+
+        // Same profile directory, another workspace: separate persisted views.
+        let other = rt_state("/other", "item-a", "100", files.clone())
+        restore_editor(mut other)
+        assert other.playhead == 0.0
+        other.playhead = 3.0
+        remember_editor(mut other)
+
+        let studio_restart = rt_state("/studio", "item-a", "100", files.clone())
+        restore_editor(mut studio_restart)
+        assert studio_restart.playhead == 5.0
+        let other_restart = rt_state("/other", "item-a", "100", files.clone())
+        restore_editor(mut other_restart)
+        assert other_restart.playhead == 3.0
+
+        // Profile workspace mismatch fails closed: no persisted read or write.
+        let mismatched = rt_state("/other", "item-m", "1", files.clone())
+        mismatched.platform.profile = rt_profile("/studio")
+        mismatched.playhead = 9.0
+        remember_editor(mut mismatched)
+        assert mismatched.resume.items.len() == 1u64
+        let check_studio = rt_state("/studio", "item-m", "1", files.clone())
+        restore_editor(mut check_studio)
+        assert check_studio.playhead == 0.0
+
+        // Empty/default profile still remembers in memory for item switches, never touches disk.
+        let unattached = rt_state("/studio", "item-u", "1", files.clone())
+        unattached.platform.profile = cutfac.desktop.Profile {}
+        unattached.playhead = 9.0
+        remember_editor(mut unattached)
+        assert unattached.resume.items.len() == 1u64
+        rt_select(mut unattached, "item-u2", "2", files.clone())
+        restore_editor(mut unattached)
+        assert unattached.playhead == 0.0
+        unattached.playhead = 2.0
+        remember_editor(mut unattached)
+        rt_select(mut unattached, "item-u", "1", files.clone())
+        restore_editor(mut unattached)
+        assert unattached.playhead == 9.0
+        assert unattached.resume.items.len() == 2u64
+        let unattached_disk = rt_state("/studio", "item-u", "1", files.clone())
+        restore_editor(mut unattached_disk)
+        assert unattached_disk.playhead == 0.0
+
+        // Envelope workspace mismatch in our own record is ignored.
+        let wrong_env = ResumeEnvelope {
+            version: RESUME_VERSION
+            workspace: "/studio"
+            items: [
+                EditorResume {
+                    workspace: "/studio"
+                    id: "item-e"
+                    created: "55"
+                    media: "clip.mp4"
+                    playhead: 6.0
+                    range_start: -1.0
+                    range_end: -1.0
+                    region_rect: .None
+                },
+            ]
+        }
+        cutfac.desktop.write_record(
+            rt_resume_dir(),
+            rt_resume_name("/other"),
+            std.json.encode(wrong_env),
+        )?
+        let wrong_restart = rt_state("/other", "item-e", "55", files)
+        restore_editor(mut wrong_restart)
+        assert wrong_restart.playhead == 0.0
+    }
+}
+
+test "resume keeps the main v1 editors envelope and unknown fields intact across restart" {
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let original = "{\"version\":1,\"workspace\":\"/studio\",\"items\":[{\"id\":\"old-item\",\"created\":\"9\",\"time\":4.5,\"media\":\"old.mp4\"}],\"tabs\":[\"old-item\"],\"routes\":[[\"old-item\",\"#/cut\"]],\"futureField\":{\"keep\":true,\"unknown\":[1,2,3]}}"
+        cutfac.desktop.save_editors(rt_profile("/studio"), original)?
+
+        let files: Vec<str> = ["clip.mp4"]
+        let s = rt_state("/studio", "new-item", "10", files.clone())
+        s.playhead = 6.0
+        remember_editor(mut s)
+
+        let after_save = cutfac.desktop.load_editors(rt_profile("/studio")) ?? ""
+        assert after_save == original
+        assert rt_read_resume("/studio")?.contains("new-item")
+
+        let fresh = rt_state("/studio", "new-item", "10", files)
+        restore_editor(mut fresh)
+        assert fresh.playhead == 6.0
+        let after_restart = cutfac.desktop.load_editors(rt_profile("/studio")) ?? ""
+        assert after_restart == original
+    }
+}
+
+test "resume never overwrites failed or unsupported persisted data" {
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let files: Vec<str> = ["clip.mp4"]
+        let dir = rt_resume_dir()
+
+        let unsupported = "{\"version\":2,\"workspace\":\"/studio\",\"items\":[]}"
+        cutfac.desktop.write_record(dir, rt_resume_name("/studio"), unsupported)?
+        let s = rt_state("/studio", "item-a", "1", files.clone())
+        s.playhead = 4.0
+        remember_editor(mut s)
+        assert (cutfac.desktop.read_record(dir, rt_resume_name("/studio"), RESUME_MAX_BYTES) ?? "") == unsupported
+
+        let wrong_ws = "{\"version\":1,\"workspace\":\"/studio\",\"items\":[]}"
+        cutfac.desktop.write_record(dir, rt_resume_name("/other"), wrong_ws)?
+        let o = rt_state("/other", "item-b", "2", files.clone())
+        o.playhead = 5.0
+        remember_editor(mut o)
+        assert (cutfac.desktop.read_record(dir, rt_resume_name("/other"), RESUME_MAX_BYTES) ?? "") == wrong_ws
+
+        let bad = "not-json{"
+        cutfac.desktop.write_record(dir, rt_resume_name("/bad"), bad)?
+        let b = rt_state("/bad", "item-c", "3", files)
+        b.playhead = 6.0
+        remember_editor(mut b)
+        assert (cutfac.desktop.read_record(dir, rt_resume_name("/bad"), RESUME_MAX_BYTES) ?? "") == bad
+
+        // Restore on unsupported data leaves fresh state untouched and does not crash.
+        let r = rt_state("/studio", "item-a", "1", ["clip.mp4"])
+        restore_editor(mut r)
+        assert r.playhead == 0.0
+        assert r.range_start == -1.0
+    }
+}
+
+test "resume supports nested and Korean item ids and media paths safely" {
+    assert resume_id_safe("story/city")
+    assert resume_id_safe("스토리/도시")
+    assert resume_id_safe("story/한글/에피소드")
+    assert !resume_id_safe("../escape")
+    assert !resume_id_safe("story/../city")
+    assert !resume_id_safe("story//city")
+    assert !resume_id_safe("/story")
+    assert !resume_id_safe("story\\city")
+    assert !resume_id_safe("")
+    assert resume_media_safe("references/한글 포맷.mp4")
+    assert resume_media_safe("formats/한글/아웃트로.mp4")
+    assert !resume_media_safe("references/../secret.mp4")
+    assert !resume_media_safe("references//x.mp4")
+    assert !resume_media_safe("/abs.mp4")
+
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let files: Vec<str> = [
+            "references/한글 포맷.mp4",
+            "formats/한글/아웃트로.mp4",
+        ]
+        let s = rt_state("/studio", "story/시티", "77", files.clone())
+        s.media = "formats/한글/아웃트로.mp4"
+        refresh_media_signature(cutfac.core.open_workspace("/studio")?, mut s)
+        s.playhead = 3.25
+        s.range_start = 1.0
+        s.range_end = 2.0
+        s.region = .Some(cutfac.core.Region { x: 0.2, y: 0.2, w: 0.3, h: 0.3, at: 1.5 })
+        remember_editor(mut s)
+        assert s.resume.items[0].id == "story/시티"
+        let raw = rt_read_resume("/studio")?
+        assert raw.contains("story/시티")
+
+        let r = rt_state("/studio", "story/시티", "77", files)
+        restore_editor(mut r)
+        assert r.media == "formats/한글/아웃트로.mp4"
+        assert r.playhead == 3.25
+        assert r.range_start == 1.0
+        assert r.range_end == 2.0
+        assert r.region.is_some()
+    }
+}
+
+test "resume keeps only the 48 most recent views" {
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let files: Vec<str> = ["clip.mp4"]
+        let s = rt_state("/studio", "item-0", "c0", files.clone())
+        s.duration = 100.0
+        let i: u64 = 0
+        while i < 50u64 {
+            let id = "item-$i"
+            let created = "c$i"
+            rt_select(mut s, id, created, files)
+            s.duration = 100.0
+            s.playhead = i.to_f64()
+            remember_editor(mut s)
+            i += 1u64
+        }
+        assert s.resume.items.len() == 48u64
+        assert s.resume.items[0].id == "item-49"
+        assert s.resume.items[47].id == "item-2"
+
+        let oldest_evicted = rt_state("/studio", "item-1", "c1", files.clone())
+        oldest_evicted.duration = 100.0
+        restore_editor(mut oldest_evicted)
+        assert oldest_evicted.playhead == 0.0
+
+        let boundary = rt_state("/studio", "item-2", "c2", files.clone())
+        boundary.duration = 100.0
+        restore_editor(mut boundary)
+        assert boundary.playhead == 2.0
+
+        let newest = rt_state("/studio", "item-49", "c49", files)
+        newest.duration = 100.0
+        restore_editor(mut newest)
+        assert newest.playhead == 49.0
+    }
+}

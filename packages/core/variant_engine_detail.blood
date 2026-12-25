@@ -1,0 +1,301 @@
+namespace cutfac.core
+
+@derive(Copy, Eq)
+priv enum VeLocation { Inside, Outside, Edge }
+
+priv struct VeContext {
+    range: VariantMergeRange
+    choices: Vec<VariantMergeChoice>
+    items: Vec<VariantMergeItem> = []
+    positions: Vec<u64> = []
+    taken: u64 = 0
+    outside: u64 = 0
+}
+
+priv fn ve_point(point: u64, range: VariantMergeRange) -> bool {
+    range.from <= point && point <= range.until
+}
+
+priv fn ve_judge(spans: Vec<VariantMergeRange>, range: VariantMergeRange) -> VeLocation {
+    let inside = true
+    let overlap = false
+    for span in spans {
+        if span.from < range.from || span.until > range.until { inside = false }
+        if span.from < range.until && range.from < span.until { overlap = true }
+    }
+    if !overlap { .Outside } else if inside { .Inside } else { .Edge }
+}
+
+priv fn ve_location(a: VeAlignment, indices: Vec<u64>, range: VariantMergeRange, point: u64) -> VeLocation {
+    if indices.is_empty() {
+        return if ve_point(point, range) { .Inside } else { .Outside }
+    }
+    let spans: Vec<VariantMergeRange> = []
+    for index in indices {
+        let piece = a.pieces[index]
+        spans.push(VariantMergeRange { from: piece.from, until: piece.until })
+    }
+    ve_judge(spans, range)
+}
+
+priv fn ve_item(a: VeAlignment, unit: VeUnit, part: str) -> VariantMergeItem {
+    let item = VariantMergeItem { id: "$part:${unit.key}", kind: "", part: part.clone(), scene: "" }
+    if !unit.theirs.is_empty() {
+        let first = a.pieces[unit.theirs[0]]
+        item.scene = a.shots[first.shot].id.clone()
+        item.theirs_from = first.from
+        item.theirs_until = a.pieces[unit.theirs[unit.theirs.len() - 1]].until
+    }
+    if !unit.mine.is_empty() {
+        let first = a.pieces[unit.mine[0]]
+        item.scene = a.shots[first.shot].id.clone()
+        item.mine_from = first.from
+        item.mine_until = a.pieces[unit.mine[unit.mine.len() - 1]].until
+    }
+    item
+}
+
+// Only a change with no local edit and fully inside the range is automatic.
+// Keep the choice list in stable timeline order, including absent-side items.
+priv fn ve_decide(
+    mut ctx: VeContext, move item: VariantMergeItem, conflict: bool, location: VeLocation, point: u64,
+) -> bool {
+    if location == .Outside {
+        ctx.outside += 1
+        return false
+    }
+    if location == .Inside && !conflict {
+        ctx.taken += 1
+        return true
+    }
+    item.kind = if conflict { "conflict" } else { "edge" }
+    for choice in ctx.choices {
+        if choice.id == item.id { item.choice = choice.side.clone() }
+    }
+    let take = item.choice == "theirs"
+    if take { ctx.taken += 1 }
+    let at = if item.mine_until == 0 { point } else { item.mine_from }
+    let i = ctx.items.len()
+    ctx.items.push(item)
+    ctx.positions.push(at)
+    while i > 0 && ctx.positions[i - 1] > at {
+        ctx.positions.swap(i - 1, i)
+        ctx.items.swap(i - 1, i)
+        i -= 1
+    }
+    take
+}
+
+priv fn ve_fields_equal(a: std.json.Value, b: std.json.Value, fields: Vec<str>) -> bool {
+    for key in fields {
+        if !fsel_opt_val_eq(fm_get(a, key), fm_get(b, key)) { return false }
+    }
+    true
+}
+
+priv fn ve_copy_fields(target: std.json.Value, source: std.json.Value, fields: Vec<str>) -> std.json.Value {
+    let out = target.clone()
+    for key in fields {
+        if fm_get(source, key) is .Some(value) {
+            out = tl_dom_set(out, key, value)
+        } else if tl_dom_has(out, key) {
+            out = tl_dom_remove(out, key)
+        }
+    }
+    out
+}
+
+// Single-scene changedRanges: track or full look changes touch the shot,
+// while fades, layer visibility and stacking can affect only a few frames.
+priv fn ve_touched(
+    change: VariantMergeItem, base: std.json.Value, modified: std.json.Value, range: VariantMergeRange,
+) -> VeLocation {
+    let spans: Vec<VariantMergeRange> = []
+    if ve_fields_equal(base, modified, [
+        "video", "clipAudio", "audio", "background", "grade", "blur", "fadeInOffset", "fadeOutOffset",
+    ]) {
+        let edits = fchg_layer_changes(fsel_parse_scene(base), fsel_parse_scene(modified), change.mine_from.to_f64(), [])
+        for edit in edits {
+            spans.push(VariantMergeRange { from: fsel_frame_u64(edit.from), until: fsel_frame_u64(edit.until) })
+        }
+    }
+    if spans.is_empty() {
+        spans.push(VariantMergeRange { from: change.mine_from, until: change.mine_until })
+    }
+    ve_judge(spans, range)
+}
+
+priv fn ve_layer_ids(layers: Vec<std.json.Value>) -> Vec<str> {
+    [fm_get_str(layer, "id") ?? "" for layer in layers]
+}
+
+priv fn ve_layer(layers: Vec<std.json.Value>, id: str) -> std.json.Value {
+    for layer in layers {
+        if fm_get_str(layer, "id") == .Some(id.clone()) { return layer.clone() }
+    }
+    .Null
+}
+
+priv fn ve_replaced(
+    layers: Vec<std.json.Value>, id: str, replacement: std.json.Value,
+) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let found = false
+    for layer in layers {
+        if fm_get_str(layer, "id") == .Some(id.clone()) {
+            found = true
+            if !replacement.is_null() { out.push(replacement.clone()) }
+        } else {
+            out.push(layer.clone())
+        }
+    }
+    if !found && !replacement.is_null() { out.push(replacement.clone()) }
+    out
+}
+
+// Slots come from the chosen order, values from the individual decisions.
+// The other side's unique layers follow their nearest surviving predecessor.
+priv fn ve_reorder(
+    layers: Vec<std.json.Value>, primary: Vec<str>, secondary: Vec<str>,
+) -> Vec<std.json.Value> {
+    let ids = ve_layer_ids(layers)
+    let order = [id.clone() for id in primary if ids.contains(id)]
+    let next: u64 = 0
+    for id in secondary {
+        if !ids.contains(id) { continue }
+        if order.contains(id) {
+            next = (order.index_of(id) ?? 0) + 1
+        } else {
+            let i = order.len()
+            order.push(id.clone())
+            while i > next {
+                order.swap(i - 1, i)
+                i -= 1
+            }
+            next += 1
+        }
+    }
+    [ve_layer(layers, id) for id in order]
+}
+
+priv fn ve_layers(
+    mut ctx: VeContext, a: VeAlignment, unit: VeUnit, base: std.json.Value,
+    mine: std.json.Value, theirs: std.json.Value,
+) -> std.json.Value {
+    let b = tl_scene_layers(base)
+    let c = tl_scene_layers(mine)
+    let v = tl_scene_layers(theirs)
+    let bid = ve_layer_ids(b)
+    let cid = ve_layer_ids(c)
+    let vid = ve_layer_ids(v)
+    let ids = cid.clone()
+    for id in bid { if !ids.contains(id) { ids.push(id.clone()) } }
+    for id in vid { if !ids.contains(id) { ids.push(id.clone()) } }
+    let values: Vec<std.json.Value> = []
+    for id in ids {
+        let before = ve_layer(b, id)
+        let current = ve_layer(c, id)
+        let variant = ve_layer(v, id)
+        let apply = false
+        if !fsel_val_eq(before, variant) && !fsel_val_eq(current, variant) {
+            let item = ve_item(a, unit, "layer")
+            item.id = "${item.id}:$id"
+            item.layer_id = id.clone()
+            item.layer_kind = fm_get_str(current, "kind") ?? fm_get_str(variant, "kind") ?? fm_get_str(before, "kind") ?? ""
+            item.mine_text = fm_get_str(current, "text") ?? ""
+            item.theirs_text = fm_get_str(variant, "text") ?? ""
+            let modified = fm_set(base, "layers", fm_list(ve_replaced(b, id, variant)))
+            let location = ve_touched(item, base, modified, ctx.range)
+            apply = ve_decide(mut ctx, item, !fsel_val_eq(before, current), location, 0)
+        }
+        let value = if apply { variant } else { current }
+        if !value.is_null() { values.push(value) }
+    }
+    let common = [id.clone() for id in cid if bid.contains(id) && vid.contains(id)]
+    let original_order = [id.clone() for id in bid if common.contains(id)]
+    let new_order = [id.clone() for id in vid if common.contains(id)]
+    if new_order != original_order && new_order != common {
+        let item = ve_item(a, unit, "order")
+        let modified = fm_set(base, "layers", fm_list(ve_reorder(b, vid, bid)))
+        let location = ve_touched(item, base, modified, ctx.range)
+        if ve_decide(mut ctx, item, original_order != common, location, 0) {
+            return fm_list(ve_reorder(values, vid, cid))
+        }
+    }
+    fm_list(ve_reorder(values, cid, vid))
+}
+
+// Main films may carry editor fields absent from the native Scene projection.
+// Diff only the keys the take actually changed: an unrelated current annotation
+// must survive even when a metadata conflict is explicitly resolved as theirs.
+priv fn ve_extra_keys(mut out: Vec<str>, raw: std.json.Value) {
+    let known: Vec<str> = [
+        "id", "frames", "layers", "video", "clipAudio", "audio", "background",
+        "grade", "blur", "fadeIn", "fadeOut", "fadeInOffset", "fadeOutOffset",
+    ]
+    let .Object { keys, .. } = raw.clone() else { return }
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if known.contains(key) || out.contains(key) { continue }
+        if key == "clip" && (fm_get(raw, key) ?? .Null).len() <= 3 { continue }
+        out.push(key)
+    }
+}
+
+priv fn ve_detail(
+    mut ctx: VeContext, a: VeAlignment, unit: VeUnit, base: std.json.Value,
+    mine: std.json.Value, theirs: std.json.Value,
+    b: std.json.Value, c: std.json.Value, v: std.json.Value,
+) -> std.json.Value {
+    let out = mine.clone()
+    for part in ["footage", "voice", "look"] {
+        let fields: Vec<str> = if part == "footage" { ["video", "clipAudio"] }
+            else if part == "voice" { ["audio"] }
+            else { ["background", "grade", "blur", "fadeIn", "fadeOut", "fadeInOffset", "fadeOutOffset"] }
+        if ve_fields_equal(b, v, fields) || ve_fields_equal(c, v, fields) { continue }
+        let item = ve_item(a, unit, part)
+        let modified = ve_copy_fields(base, theirs, fields)
+        let location = ve_touched(item, base, modified, ctx.range)
+        if ve_decide(mut ctx, item, !ve_fields_equal(c, b, fields), location, 0) {
+            out = ve_copy_fields(out, theirs, fields)
+        }
+    }
+    let extras: Vec<str> = []
+    ve_extra_keys(mut extras, base)
+    ve_extra_keys(mut extras, theirs)
+    let edited: Vec<str> = []
+    for key in extras {
+        if !fsel_opt_val_eq(fm_get(b, key), fm_get(v, key)) && !fsel_opt_val_eq(fm_get(c, key), fm_get(v, key)) {
+            edited.push(key.clone())
+        }
+    }
+    if !edited.is_empty() {
+        let location = ve_location(a, unit.mine, ctx.range, 0)
+        if ve_decide(mut ctx, ve_item(a, unit, "shot"), !ve_fields_equal(c, b, edited), location, 0) {
+            out = ve_copy_fields(out, theirs, edited)
+        }
+    }
+    let layers = ve_layers(mut ctx, a, unit, base, mine, theirs)
+    tl_dom_set(out, "layers", layers)
+}
+
+priv fn ve_music(
+    mut ctx: VeContext, base: std.json.Value, current: std.json.Value, variant: std.json.Value,
+    total: u64, other_total: u64,
+) -> std.json.Value {
+    let b = fm_get(base, "music")
+    let c = fm_get(current, "music")
+    let v = fm_get(variant, "music")
+    if !fsel_opt_val_eq(b, v) && !fsel_opt_val_eq(c, v) {
+        let item = VariantMergeItem {
+            id: "music", part: "music", scene: "", kind: "",
+            mine_until: if c.is_some() { total } else { 0 },
+            theirs_until: if v.is_some() { other_total } else { 0 },
+        }
+        let location = ve_judge([VariantMergeRange { from: 0, until: total }], ctx.range)
+        if ve_decide(mut ctx, item, !fsel_opt_val_eq(b, c), location, 0) {
+            return ve_copy_fields(current, variant, ["music"])
+        }
+    }
+    current.clone()
+}

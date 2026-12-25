@@ -1,0 +1,204 @@
+namespace cutfac.server
+
+/// History, controls, events and the displayed token must share one snapshot.
+/// A missing item has an empty queue; an unreadable registry is not empty.
+priv fn chatx_run_state(ws: cutfac.core.Workspace, id: str) -> Option<cutfac.core.RunItemState> needs { std.sys.Fs } {
+    let .Ok(store) = try cutfac.core.run_load(ws) else { return .None }
+    if cutfac.core.run_find_item(store, id) is .Some(ix) {
+        return .Some(store.items[ix].clone())
+    }
+    .Some(cutfac.core.RunItemState { item: id.clone() })
+}
+
+priv fn chatx_paused_queue(state: cutfac.core.RunItemState) -> bool {
+    if !state.paused || !state.active.is_empty() { return false }
+    for rec in state.runs {
+        if rec.run.status == "queued" { return true }
+    }
+    false
+}
+
+priv fn chatx_active_status(status: str) -> bool {
+    status == "queued" || status == "running" || status == "waiting"
+}
+
+priv fn chatx_control_id(p: Vec<(str, str)>, key: str) -> str {
+    let alias = "${key}_id"
+    if web_has(p, key) && web_has(p, alias) { return "" }
+    if web_has(p, key) { web_get(p, key) } else { web_get(p, alias) }
+}
+
+priv fn chatx_control_record(
+    ws: cutfac.core.Workspace,
+    id: str,
+    run_id: str,
+    ko: bool,
+) -> Result<cutfac.core.RunRecord, HttpReply> needs { std.sys.Fs } {
+    if !chatx_token_ok(run_id) {
+        return .Err(web_error(ko, 400, "That run is not valid.", "올바르지 않은 실행입니다."))
+    }
+    let .Some(state) = chatx_run_state(ws, id) else {
+        return .Err(web_error(ko, 409, "The run queue could not be read. Reload and try again.", "실행 대기열을 읽지 못했습니다. 새로고침 후 다시 시도하세요."))
+    }
+    let .Some(ix) = cutfac.core.run_find_run(state, run_id) else {
+        return .Err(web_error(ko, 404, "That run was not found on this item.", "이 항목에서 실행을 찾을 수 없습니다."))
+    }
+    .Ok(state.runs[ix].clone())
+}
+
+priv fn chatx_post_resume(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
+    let confirm = web_get(p, "confirm")
+    if confirm.is_empty() {
+        return web_error(ko, 403, "Tick the confirmation box to resume the paused queue.", "일시중지된 대기열을 재개하려면 확인란을 선택하세요.")
+    }
+    if confirm != "resume" {
+        return web_error(ko, 400, "Confirm resume with confirm=resume.", "재개를 확인하려면 confirm=resume 값을 보내세요.")
+    }
+    let stale = web_error(ko, 409, "The queue changed. Reload before resuming.", "대기열이 변경되었습니다. 새로고침 후 재개하세요.")
+    let .Some(state) = chatx_run_state(ws, id) else { return stale }
+    let token = web_get(p, "form_token")
+    if !state.paused || !state.active.is_empty() || token != chatx_run_token(state.runs.len(), cutfac.core.text_revision(doc.raw_yaml)) {
+        return stale
+    }
+    let queued = false
+    let i: u64 = 0
+    while i < state.runs.len() {
+        let rec = state.runs[i]
+        if rec.run.status == "queued" {
+            let authorized = cutfac.core.run_authorized(ws, rec) ?? false
+            if !authorized || !chatx_agent_permitted(ws, rec.input.agent) {
+                return web_error(ko, 403, "Review run authorization and workspace trust before resuming.", "재개하기 전에 실행 권한과 작업 공간 신뢰를 확인하세요.")
+            }
+            queued = true
+        }
+        i += 1
+    }
+    if !queued { return stale }
+    if web_admit(ws, id, ko) is .Some(err) { return err }
+    let _ = try {
+        cutfac.core.continue_runs(ws, id)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, "The queue could not be resumed. Reload and try again.", "대기열을 재개하지 못했습니다. 새로고침 후 다시 시도하세요.")
+    }
+    chatx_redirect(ws, id, ko, p)
+}
+
+priv fn chatx_post_cancel(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let run_id = chatx_control_id(p, "run")
+    let rec = match chatx_control_record(ws, id, run_id, ko) {
+        .Ok(found) => found,
+        .Err(reply) => return reply,
+    }
+    let fail_en = "The run could not be cancelled. Reload and try again."
+    let fail_kr = "실행을 취소하지 못했습니다. 새로고침 후 다시 시도하세요."
+    if !chatx_active_status(rec.run.status) {
+        return web_error(ko, 409, "That run has already finished.", "이미 끝난 실행입니다.")
+    }
+    let _ = try {
+        cutfac.core.cancel_run(ws, id, run_id)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, fail_en, fail_kr)
+    }
+    chatx_redirect(ws, id, ko, p)
+}
+
+priv fn chatx_post_steer(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let run_id = chatx_control_id(p, "run")
+    let text = chatx_textarea_value(p, "text").trim().clone()
+    if text.is_empty() {
+        return web_error(ko, 400, "Enter a message for the run.", "실행에 보낼 메시지를 입력하세요.")
+    }
+    if chatx_too_long(text, 2000) {
+        return web_error(ko, 400, "The message is too long. Keep it under 2000 characters.", "메시지가 너무 깁니다. 2000자 이내로 입력하세요.")
+    }
+    let fail_en = "The message could not be sent. Reload and try again."
+    let fail_kr = "메시지를 보내지 못했습니다. 새로고침 후 다시 시도하세요."
+    let rec = match chatx_control_record(ws, id, run_id, ko) {
+        .Ok(found) => found,
+        .Err(reply) => return reply,
+    }
+    if rec.draining || (rec.run.status != "running" && rec.run.status != "waiting") {
+        return web_error(ko, 409, "Only an active run can receive guidance. Reload to see its current state.", "실행 중인 작업에만 지시를 보낼 수 있습니다. 새로고침해 현재 상태를 확인하세요.")
+    }
+    let _ = try {
+        cutfac.core.steer_run(ws, id, run_id, text)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, fail_en, fail_kr)
+    }
+    chatx_redirect(ws, id, ko, p)
+}
+
+priv fn chatx_post_answer(
+    ws: cutfac.core.Workspace,
+    p: Vec<(str, str)>,
+    ko: bool,
+    id: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let run_id = chatx_control_id(p, "run")
+    let req_id = chatx_control_id(p, "request")
+    if !chatx_token_ok(req_id) {
+        return web_error(ko, 400, "Reload the page before answering.", "응답하기 전에 페이지를 새로고침하세요.")
+    }
+    let fail_en = "The answer could not be sent. Reload and try again."
+    let fail_kr = "답변을 보내지 못했습니다. 새로고침 후 다시 시도하세요."
+    let rec = match chatx_control_record(ws, id, run_id, ko) {
+        .Ok(found) => found,
+        .Err(reply) => return reply,
+    }
+    let run = rec.run
+    let is_approval = run.pending_kind == "approval"
+    // A submitted control remains pending until the runner acknowledges it.
+    // Don't offer or accept a different decision during that interval.
+    if rec.draining || run.status != "waiting" || run.pending_id != req_id ||
+        (!is_approval && run.pending_kind != "question") || chatx_vec_has(rec.answered, req_id) {
+        return web_error(ko, 409, "The agent is no longer waiting for this answer. Reload to see the latest state.", "에이전트가 더 이상 이 응답을 기다리지 않습니다. 새로고침해 최신 상태를 확인하세요.")
+    }
+    let answer = chatx_textarea_value(p, "answer").trim().clone()
+    if chatx_too_long(answer, 2000) {
+        return web_error(ko, 400, "The answer is too long. Keep it under 2000 characters.", "답변이 너무 깁니다. 2000자 이내로 입력하세요.")
+    }
+    let allow = false
+    if is_approval {
+        if web_has(p, "answer") {
+            return web_error(ko, 400, "Approval answers are allow or deny only and cannot include text.", "승인 응답은 허용 또는 거부만 보낼 수 있으며 텍스트를 포함할 수 없습니다.")
+        }
+        let choice = web_get(p, "allow")
+        if choice == "allow" {
+            if !chatx_approval_visible(run.pending_text, chatx_redact(run.pending_text)) {
+                return web_error(ko, 403, "The full operation is not visible. You can only deny this request.", "작업 내용을 모두 볼 수 없어 이 요청은 거부만 할 수 있습니다.")
+            }
+            allow = true
+        } else if choice != "deny" {
+            return web_error(ko, 400, "Choose Allow once or Deny for this approval.", "승인은 한 번 허용 또는 거부 중에서 선택하세요.")
+        }
+    } else {
+        if web_has(p, "allow") {
+            return web_error(ko, 400, "Approval choices do not apply to a question.", "질문에는 승인 선택을 적용하지 않습니다.")
+        }
+        if answer.is_empty() {
+            return web_error(ko, 400, "Enter an answer for the agent.", "에이전트에게 보낼 답변을 입력하세요.")
+        }
+    }
+    let _ = try {
+        cutfac.core.answer_run(ws, id, run_id, req_id, answer, allow)?
+    } catch {
+        err => return chatx_workspace_error(ko, err, fail_en, fail_kr)
+    }
+    chatx_redirect(ws, id, ko, p)
+}

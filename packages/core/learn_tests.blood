@@ -1,0 +1,758 @@
+namespace cutfac.core
+
+priv fn learn_test_exe(
+    path: str,
+    script: str,
+) -> () needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let parent = std.path.parent(path.clone()) ?? ""
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io { message: "Could not create test bin folder" }
+        }
+    }
+    try {
+        std.sys.write_text(path.clone(), script)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not write test program" }
+    }
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path.clone())
+    let run = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not chmod test program" }
+    }
+    let ok = match run.status {
+        std.sys.Exit.Code { code } => code == 0
+        std.sys.Exit.Signal { .. } => false
+        std.sys.Exit.Unknown => false
+    }
+    if !ok {
+        fail .Io { message: "Could not chmod test program" }
+    }
+    if !learn_ws_nonempty_file_for_test(path)? {
+        fail .Io { message: "Test program is missing or empty" }
+    }
+}
+
+priv fn learn_ws_nonempty_file_for_test(path: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st_opt is .Some(st) {
+        return st.kind == .File
+    }
+    false
+}
+
+priv fn learn_test_fixture(
+    dir: str,
+    name: str,
+    body: str,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let path = "$dir/$name"
+    try {
+        std.sys.write_text(path, body)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not write fixture $name" }
+    }
+}
+
+priv fn learn_test_curl_script() -> str {
+    r#"#!/bin/sh
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w|-A|--max-time|--proto|--proto-redir) shift 2 ;;
+    --disable|--globoff|-sS|-L|--fail) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+fixtures="$(dirname "$0")/../responses"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+case "$out" in
+  "$root"/*) ;;
+  *) exit 5 ;;
+esac
+case "$url" in
+  "https://fernly.app/")
+    cp "$fixtures/landing.html" "$out"
+    printf '200\ntext/html; charset=utf-8' ;;
+  "https://fernly.app/favicon.png")
+    cp "$fixtures/favicon.png" "$out"
+    printf '200\nimage/png' ;;
+  "https://fernly.app/og.png")
+    cp "$fixtures/og.png" "$out"
+    printf '200\nimage/png' ;;
+  "https://itunes.apple.com/lookup?id=123456&country=us")
+    cp "$fixtures/lookup.json" "$out"
+    printf '200\napplication/json' ;;
+  "https://is1.mzstatic.com/icon/512x512bb.jpg")
+    cp "$fixtures/favicon.png" "$out"
+    printf '200\nimage/png' ;;
+  "https://is1.mzstatic.com/a/shot1.jpg/1290x0w.jpg")
+    cp "$fixtures/og.png" "$out"
+    printf '200\nimage/png' ;;
+  "https://www.youtube.com/shorts/abc")
+    cp "$fixtures/short.html" "$out"
+    printf '200\ntext/html; charset=utf-8' ;;
+  "https://i.ytimg.com/vi/abc/hq.jpg")
+    cp "$fixtures/og.png" "$out"
+    printf '200\nimage/png' ;;
+  "https://www.youtube.com/watch?v=gone")
+    echo "curl: (22) The requested URL returned error: 404" >&2
+    exit 22 ;;
+  "https://leaf.app/")
+    cp "$fixtures/leaf.html" "$out"
+    printf '200\ntext/html; charset=utf-8' ;;
+  "https://leaf.app/icon.svg")
+    cp "$fixtures/icon.svg" "$out"
+    printf '200\nimage/svg+xml' ;;
+  "https://leaf.app/og.png")
+    cp "$fixtures/og.png" "$out"
+    printf '200\nimage/png' ;;
+  *)
+    echo "curl: (22) The requested URL returned error: 404" >&2
+    exit 22 ;;
+esac
+"#
+}
+
+test "learn summarize takes the first heading and first real paragraph" {
+    let readme_lines: Vec<str> = [
+        "---",
+        "title: ignored",
+        "---",
+        "<!-- comment -->",
+        "<p align=\"center\"><img src=\"logo.png\"></p>",
+        "",
+        "# **Fernly**",
+        "",
+        "[![CI](https://ci/badge.svg)](https://ci)",
+        "",
+        "Care for your plants with [smart reminders](https://x).",
+        "One plant at a time.",
+        "",
+        "## Install",
+    ]
+    let readme = std.text.join(readme_lines, "\n")
+    let summary = learn_summarize(readme)
+    assert summary.title is .Some(t) && t == "Fernly"
+    assert summary.description ==
+        "Care for your plants with smart reminders. One plant at a time."
+
+    let empty = learn_summarize("")
+    assert empty.title.is_none()
+    assert empty.description == ""
+
+    let long = learn_summarize("x".repeat(600))
+    assert long.description == "${"x".repeat(499)}…"
+}
+
+test "learn text helpers clip, short-name, and sentence" {
+    assert learn_short_name("Duolingo: Language Lessons") == "Duolingo"
+    assert learn_short_name("Notely - Quick Notes") == "Notely"
+    assert learn_short_name("Fernly — Plant care") == "Fernly"
+    assert learn_short_name("Fernly") == "Fernly"
+    assert learn_first_sentence("Line one. More\nnext") == "Line one."
+    assert learn_short_name("Fernly | Plant care") == "Fernly"
+}
+
+test "video links and links in text" {
+    let yes: Vec<str> = [
+        "https://www.youtube.com/watch?v=abc",
+        "https://youtube.com/shorts/abc",
+        "https://m.youtube.com/live/abc",
+        "https://youtu.be/abc",
+        "https://www.tiktok.com/@fernly/video/123",
+        "https://vm.tiktok.com/ZM123/",
+        "https://www.instagram.com/reel/abc/",
+        "https://www.instagram.com/share/AbC_123/",
+        "https://www.instagram.com/share/reel/abc/",
+        "https://vimeo.com/12345",
+        "https://x.com/someone/status/123",
+        "https://www.facebook.com/reel/123",
+        "https://cdn.example.com/clip.mp4",
+    ]
+    let i: u64 = 0
+    while i < yes.len() {
+        assert is_video_link(yes[i].clone())
+        i += 1
+    }
+    let no: Vec<str> = [
+        "https://www.youtube.com/@fernly",
+        "https://youtu.be/",
+        "https://www.tiktok.com/@fernly",
+        "https://www.instagram.com/fernly/",
+        "https://www.instagram.com/share/",
+        "https://vimeo.com/channels",
+        "https://x.com/someone",
+        "https://fernly.app/",
+        "not a link",
+    ]
+    i = 0
+    while i < no.len() {
+        assert !is_video_link(no[i].clone())
+        i += 1
+    }
+    let found = links_in("Like this (https://youtu.be/abc), and https://example.com/a?b=1. Again: https://youtu.be/abc")
+    assert found.len() == 2
+    assert found[0] == "https://youtu.be/abc"
+    assert found[1] == "https://example.com/a?b=1"
+    let korean = links_in("참고: https://www.tiktok.com/@a/video/123」 끝")
+    assert korean.len() == 1
+    assert korean[0] == "https://www.tiktok.com/@a/video/123"
+    assert links_in("no links, just www.example.com").is_empty()
+}
+
+test "URL cleanup refuses logins and tokens" {
+    assert learn_clean_url(" https://Fernly.app ")? == "https://fernly.app/"
+    assert learn_clean_url("https://fernly.app/favicon.png")? == "https://fernly.app/favicon.png"
+    let login = try { learn_clean_url("https://me:pass@fernly.app/")? }
+    assert login.is_err()
+    let token = "${"ghp"}${"_"}${"a".repeat(36)}"
+    let with_token = try { learn_clean_url("https://example.com/?t=$token")? }
+    assert with_token.is_err()
+    let ftp = try { learn_clean_url("ftp://example.com/file")? }
+    assert ftp.is_err()
+    let encoded = try { learn_clean_url("https://example.com/?access%5Ftoken=x")? }
+    assert encoded.is_err()
+    let fragment_query = try { learn_clean_url("https://example.com/?lang=en#?access%5Ftoken=x")? }
+    assert fragment_query is .Err(.InvalidConfig { message }) && message.contains("login or token")
+}
+
+test "listing parsers read web, Play, and App Store pages" {
+    assert learn_detect_source("https://apps.apple.com/kr/app/x/id1") == "appStore"
+    assert learn_detect_source("https://play.google.com/store/apps/details?id=a.b") == "googlePlay"
+    assert learn_detect_source("https://fernly.app") == "web"
+
+    let landing = r#"<html><head>
+<title>Fernly | Plant care reminders</title>
+<meta content="Fernly — Plant care one reminder at a time" property="og:title"/>
+<meta property="og:description" content="  ">
+<meta name="description" content="Care for your plants in two minutes a day &amp; never miss a watering."/>
+<meta property="og:image" content="/og.png">
+<link rel="icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/touch.png">
+</head><body>
+<a href="https://apps.apple.com/us/app/fernly/id123456">App Store</a>
+<a href="https://play.google.com/store/apps/details?id=app.fernly&amp;hl=en">Google Play</a>
+</body></html>"#
+    let web = learn_parse_web_html(landing, "https://fernly.app/")
+    assert web.name == "Fernly"
+    assert web.title == "Fernly — Plant care one reminder at a time"
+    assert web.summary == "Care for your plants in two minutes a day & never miss a watering."
+    assert web.image == "https://fernly.app/og.png"
+    assert web.icon == "https://fernly.app/touch.png"
+    assert web.app_store_link == "https://apps.apple.com/us/app/fernly/id123456"
+    assert web.google_play_link == "https://play.google.com/store/apps/details?id=app.fernly&hl=en"
+
+    let lookup = r#"{"results":[{"trackName":"Fernly: Plant Care","trackViewUrl":"https://apps.apple.com/us/app/fernly/id123456?uo=4","description":"Learn what each plant needs. Reminders keep watering on time.","sellerName":"Fernly Labs","artworkUrl512":"https://is1.mzstatic.com/icon/512x512bb.jpg","screenshotUrls":["https://is1.mzstatic.com/a/shot1.jpg/392x696bb.jpg"]}]}"#
+    let app = learn_parse_app_store_lookup(lookup, "https://apps.apple.com/us/app/fernly/id123456")
+    assert app is .Some(listing) && listing.name == "Fernly: Plant Care"
+    assert app is .Some(l2) && l2.url == "https://apps.apple.com/us/app/fernly/id123456"
+    assert app is .Some(l3) && l3.summary == "Learn what each plant needs."
+    assert app is .Some(l4) && l4.screenshots.len() == 1 && l4.screenshots[0] == "https://is1.mzstatic.com/a/shot1.jpg/1290x0w.jpg"
+    assert learn_parse_app_store_lookup("{\"results\":[]}", "https://apps.apple.com").is_none()
+
+    let play_html = r#"<script type="application/ld+json">{"@type":"SoftwareApplication","name":"Fernly: Plant Care","description":"Plant care, one reminder at a time.","applicationCategory":"LIFESTYLE","image":"https://play-lh.googleusercontent.com/icon","author":{"name":"Fernly Labs"}}</script>
+<div data-g-id="description" inert>Line one &amp; more.<br><br>Line two.</div>
+<img src="https://play-lh.googleusercontent.com/shotA=w526-h296" alt="Screenshot image" data-screenshot-index="0">
+<img src="https://play-lh.googleusercontent.com/shotA=w526-h296" alt="Screenshot image" data-screenshot-index="0">"#
+    let play = learn_parse_play_html(play_html, "https://play.google.com/store/apps/details?id=app.fernly")
+    assert play.summary == "Plant care, one reminder at a time."
+    assert play.description == "Line one & more.\n\nLine two."
+    assert play.developer == "Fernly Labs"
+    assert play.icon == "https://play-lh.googleusercontent.com/icon=s512"
+    assert play.screenshots.len() == 1
+    assert play.screenshots[0] == "https://play-lh.googleusercontent.com/shotA=h2048"
+}
+
+test "local folder and file learning writes metadata and about section" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+
+    let folder = tmp.join("fernly-app")?
+    std.sys.Fs.make_dir_all(folder.clone())?
+    std.sys.write_text("$folder/README.md", "# Fernly\n\nA plant care tracker.\n")?
+    std.sys.write_text("$folder/main.ts", "export {}\n")?
+
+    let learned = learn_source(ws, folder.clone())?
+    assert learned.id == "fernly"
+    assert learned.kind == "folder"
+    assert learned.title == "Fernly"
+    assert learned.unread
+    let doc = learn_read_doc(ws, learned.id.clone())?
+    assert doc.description == "A plant care tracker."
+    assert doc.source_path == folder.clone()
+    assert learn_ws_exists(ws, "learned/fernly/learned.yaml")?
+    assert !learn_ws_exists(ws, "learned/fernly/main.ts")?
+    let about = ws.read_text("about.md")?
+    assert about.contains("## Fernly\n<!-- learned:fernly -->\n")
+    assert about.contains("> Not read yet: an agent should read")
+    assert about.contains("- Folder: $folder\n- Saved: learned/fernly/")
+
+    let note = tmp.join("plan.md")?
+    std.sys.write_text(note.clone(), "# Launch plan\n\nShip the spring update in May.\n")?
+    let note_learned = learn_source(ws, note.clone())?
+    assert note_learned.id == "launch-plan"
+    assert note_learned.kind == "file"
+    let note_doc = learn_read_doc(ws, note_learned.id.clone())?
+    assert note_doc.title == "Launch plan"
+    assert note_doc.description == "Ship the spring update in May."
+    assert note_doc.source_path == note.clone()
+
+    let again = learn_source(ws, note.clone())?
+    assert again.id == "launch-plan-2"
+
+    let missing_path = tmp.join("nope")?
+    let missing = try { learn_source(ws, missing_path.clone())? }
+    assert missing.is_err()
+
+    let folder_again = learn_source(ws, folder.clone())?
+    assert folder_again.id == "fernly-2"
+    }
+}
+
+test "learn URL landing page stores metadata, pictures, and an unread section" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+    let bin = tmp.join("bin")?
+    let responses = tmp.join("responses")?
+    std.sys.Fs.make_dir_all(bin.clone())?
+    std.sys.Fs.make_dir_all(responses.clone())?
+
+    learn_test_exe("$bin/curl", learn_test_curl_script())?
+    let landing = r#"<html><head>
+<title>Fernly | Plant care reminders</title>
+<meta content="Fernly — Plant care one reminder at a time" property="og:title"/>
+<meta name="description" content="Care for your plants in two minutes a day &amp; never miss a watering.">
+<link rel="icon" href="/favicon.png">
+<meta property="og:image" content="/og.png">
+</head><body><a href="https://apps.apple.com/us/app/fernly/id123456">App Store</a></body></html>"#
+    learn_test_fixture(responses.clone(), "landing.html", landing)?
+    learn_test_fixture(responses.clone(), "favicon.png", "PNGICON")?
+    learn_test_fixture(responses.clone(), "og.png", "PNGIMAGE")?
+    let tools = LearnTools { curl: "$bin/curl", yt_dlp: "/nonexistent/yt-dlp", whisper: "/nonexistent/whisper" }
+    let outcome = learn_source_outcome(ws, "https://fernly.app", tools)?
+    assert outcome.warnings.is_empty()
+    let learned = outcome.learned
+    assert learned.id == "fernly"
+    assert learned.kind == "page"
+    assert learned.title == "Fernly — Plant care one reminder at a time"
+    assert learned.unread
+    let doc = learn_read_doc(ws, learned.id.clone())?
+    assert doc.kind == "page"
+    assert doc.title == "Fernly — Plant care one reminder at a time"
+    assert doc.description == "Care for your plants in two minutes a day & never miss a watering."
+    assert doc.source_url == "https://fernly.app/"
+    assert doc.site == "Fernly"
+    assert doc.icon == "icon.png"
+    assert doc.images.len() == 1 && doc.images[0] == "image.png"
+    assert doc.links.len() == 1 && doc.links[0] == "https://apps.apple.com/us/app/fernly/id123456"
+    assert learn_ws_exists(ws, "learned/fernly/icon.png")?
+    assert learn_ws_exists(ws, "learned/fernly/image.png")?
+    let about = ws.read_text("about.md")?
+    assert about.contains("## Fernly — Plant care one reminder at a time\n<!-- learned:fernly -->\n> Not read yet: ")
+    assert about.contains("- Link: https://fernly.app/\n- By: Fernly\n- Also: https://apps.apple.com/us/app/fernly/id123456\n- Saved: learned/fernly/\n\nCare for your plants")
+    }
+}
+
+test "learn URL app store listing keeps full description, icon, and screenshots" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+    let bin = tmp.join("bin")?
+    let responses = tmp.join("responses")?
+    std.sys.Fs.make_dir_all(bin.clone())?
+    std.sys.Fs.make_dir_all(responses.clone())?
+    learn_test_exe("$bin/curl", learn_test_curl_script())?
+    let lookup = r#"{"results":[{"trackName":"Fernly: Plant Care","trackViewUrl":"https://apps.apple.com/us/app/fernly/id123456?uo=4","description":"Learn what each plant needs. Reminders keep watering on time.","sellerName":"Fernly Labs","artworkUrl512":"https://is1.mzstatic.com/icon/512x512bb.jpg","screenshotUrls":["https://is1.mzstatic.com/a/shot1.jpg/392x696bb.jpg"]}]}"#
+    learn_test_fixture(responses.clone(), "lookup.json", lookup)?
+    learn_test_fixture(responses.clone(), "favicon.png", "PNGICON")?
+    learn_test_fixture(responses.clone(), "og.png", "PNGIMAGE")?
+    let tools = LearnTools { curl: "$bin/curl", yt_dlp: "/nonexistent/yt-dlp", whisper: "/nonexistent/whisper" }
+    let learned = learn_source_with_tools(ws, "https://apps.apple.com/us/app/fernly/id123456", tools)?
+    assert learned.id == "fernly"
+    assert learned.kind == "app"
+    assert learned.title == "Fernly: Plant Care"
+    let doc = learn_read_doc(ws, learned.id.clone())?
+    assert doc.description == "Learn what each plant needs. Reminders keep watering on time."
+    assert doc.site == "Fernly Labs"
+    assert doc.icon == "icon.png"
+    assert doc.images.len() == 1 && doc.images[0] == "shot-01.png"
+    assert doc.source_url == "https://apps.apple.com/us/app/fernly/id123456"
+    }
+}
+
+test "learn URL rejects unsafe pictures with a warning and leaves a video page when yt-dlp is missing" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+    let bin = tmp.join("bin")?
+    let responses = tmp.join("responses")?
+    std.sys.Fs.make_dir_all(bin.clone())?
+    std.sys.Fs.make_dir_all(responses.clone())?
+    learn_test_exe("$bin/curl", learn_test_curl_script())?
+    let leaf = r#"<html><head>
+<title>Leaf | Plant notes</title>
+<meta content="Leaf — Plant notes" property="og:title"/>
+<meta name="description" content="Notes about leaves.">
+<link rel="icon" href="/icon.svg">
+<meta property="og:image" content="/og.png">
+</head><body></body></html>"#
+    let short = r#"<html><head>
+<title>Repotting in 30s - YouTube</title>
+<meta property="og:title" content="Repotting in 30s">
+<meta property="og:image" content="https://i.ytimg.com/vi/abc/hq.jpg">
+</head><body></body></html>"#
+    learn_test_fixture(responses.clone(), "leaf.html", leaf)?
+    learn_test_fixture(responses.clone(), "short.html", short)?
+    learn_test_fixture(responses.clone(), "icon.svg", "<svg/>")?
+    learn_test_fixture(responses.clone(), "og.png", "PNGIMAGE")?
+    learn_test_fixture(responses.clone(), "favicon.png", "PNGICON")?
+    let tools = LearnTools { curl: "$bin/curl", yt_dlp: "/nonexistent/yt-dlp", whisper: "/nonexistent/whisper" }
+    let leaf_outcome = learn_source_outcome(ws, "https://leaf.app", tools.clone())?
+    assert leaf_outcome.warnings.len() == 1
+    assert leaf_outcome.warnings[0] == "Could not download https://leaf.app/icon.svg: https://leaf.app/icon.svg: not a picture the board can show (image/svg+xml)"
+    let leaf_doc = learn_read_doc(ws, leaf_outcome.learned.id.clone())?
+    assert leaf_doc.icon.is_empty()
+    assert leaf_doc.images.len() == 1 && leaf_doc.images[0] == "image.png"
+
+    let short_outcome = learn_source_outcome(ws, "https://www.youtube.com/shorts/abc", tools.clone())?
+    assert short_outcome.learned.kind == "page"
+    assert short_outcome.learned.title == "Repotting in 30s"
+    assert short_outcome.warnings.len() == 1
+    assert short_outcome.warnings[0] == "Saved as a page without the video: yt-dlp is required to download videos from links (brew install yt-dlp)."
+    let short_doc = learn_read_doc(ws, short_outcome.learned.id.clone())?
+    assert short_doc.video.is_empty()
+    assert short_doc.images.len() == 1 && short_doc.images[0] == "image.png"
+
+    let before = ws.read_text("about.md")?
+    let failed = try { learn_source_outcome(ws, "https://www.youtube.com/watch?v=gone", tools.clone())? }
+    assert failed.is_err()
+    let learned_entries = ws.list_dir("learned")?
+    let mut_count: u64 = 0
+    let i: u64 = 0
+    while i < learned_entries.len() {
+        if !learned_entries[i].name.starts_with(".") {
+            mut_count += 1
+        }
+        i += 1
+    }
+    assert mut_count == 2
+    assert ws.read_text("about.md")? == before
+    }
+}
+
+priv fn learn_test_ffmpeg(path: str, with_audio: bool) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = if with_audio {
+        [
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=180x320:rate=30:duration=1.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=16000:duration=1.2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            path.clone(),
+        ]
+    } else {
+        [
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=180x320:rate=30:duration=2",
+            "-pix_fmt",
+            "yuv420p",
+            path.clone(),
+        ]
+    }
+    let run = learn_run_command("ffmpeg", args, "")
+    run.ok
+}
+
+test "learn local video preprocesses with real ffmpeg and fake whisper" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    let tmp_root = tmp.path().clone()
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+    let synth = tmp.join("clip.mp4")?
+    assert learn_test_ffmpeg(synth.clone(), false)
+    let tools_missing = LearnTools { whisper: "/nonexistent/cutfac-whisper" }
+    let learned = learn_source_with_tools(ws, synth.clone(), tools_missing.clone())?
+    assert learned.id == "clip"
+    assert learned.kind == "video"
+    assert learned.title == "clip"
+    let doc = learn_read_doc(ws, learned.id.clone())?
+    assert doc.video == "source.mp4"
+    assert doc.source_path == synth.clone()
+    assert doc.probe is .Some(p) && p.width == 180 && p.height == 320 && !p.has_audio && p.duration > 1.5
+    assert learn_ws_exists(ws, "learned/clip/source.mp4")?
+    assert learn_ws_exists(ws, "learned/clip/contact.jpg")?
+    assert learn_ws_exists(ws, "learned/clip/frames/t000.0.jpg")?
+    assert learn_ws_exists(ws, "learned/clip/preprocess.json")?
+    let pre = ws.read_text("learned/clip/preprocess.json")?
+    assert pre.contains("\"contactSheet\": \"contact.jpg\"")
+    assert pre.contains("\"frames\": [")
+    assert !pre.contains("No local Whisper found")
+
+    let quiet = tmp.join("quiet.mp4")?
+    assert learn_test_ffmpeg(quiet.clone(), true)
+    let quiet_learned = learn_source_with_tools(ws, quiet.clone(), tools_missing)?
+    assert quiet_learned.id == "quiet"
+    let quiet_pre = ws.read_text("learned/quiet/preprocess.json")?
+    assert quiet_pre.contains("\"audio\": \"audio.wav\"")
+    assert !quiet_pre.contains("\"transcript\"")
+    assert quiet_pre.contains("No local Whisper found")
+    assert learn_ws_exists(ws, "learned/quiet/audio.wav")?
+
+    let voice = tmp.join("voice.mp4")?
+    assert learn_test_ffmpeg(voice.clone(), true)
+    let whisper_path = tmp.join("bin/whisper")?
+    let whisper_script = "#!/bin/sh\nout=\"\"\nwhile [ \"$$#\" -gt 0 ]; do\n  case \"$$1\" in\n    --output_dir) out=\"$$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$$out\" in\n  \"$tmp_root\"/*) ;;\n  *) exit 2 ;;\nesac\nprintf '1\\n00:00:00,000 --> 00:00:01,000\\nHello\\n' > \"$$out/audio.srt\" || exit 3\n"
+    learn_test_exe(whisper_path.clone(), whisper_script)?
+    let tools_whisper = LearnTools { whisper: whisper_path.clone() }
+    let voice_learned = learn_source_with_tools(ws, voice.clone(), tools_whisper)?
+    assert voice_learned.id == "voice"
+    assert voice_learned.kind == "video"
+    let voice_doc = learn_read_doc(ws, voice_learned.id.clone())?
+    assert voice_doc.probe is .Some(vp) && vp.has_audio
+    let voice_pre = ws.read_text("learned/voice/preprocess.json")?
+    assert voice_pre.contains("\"audio\": \"audio.wav\"")
+    assert voice_pre.contains("\"transcript\": \"audio.srt\"")
+    assert learn_ws_exists(ws, "learned/voice/audio.wav")?
+    assert learn_ws_exists(ws, "learned/voice/audio.srt")?
+    }
+}
+
+test "learn URL video downloads with fake yt-dlp and preprocesses with real ffmpeg" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+    let bin = tmp.join("bin")?
+    let responses = tmp.join("responses")?
+    std.sys.Fs.make_dir_all(bin.clone())?
+    std.sys.Fs.make_dir_all(responses.clone())?
+    learn_test_exe("$bin/curl", learn_test_curl_script())?
+    let short = r#"<html><head>
+<title>Repotting in 30s - YouTube</title>
+<meta property="og:title" content="Repotting in 30s">
+<meta property="og:image" content="https://i.ytimg.com/vi/abc/hq.jpg">
+</head><body></body></html>"#
+    learn_test_fixture(responses.clone(), "short.html", short)?
+    learn_test_fixture(responses.clone(), "og.png", "PNGIMAGE")?
+    let synth = tmp.join("clip.mp4")?
+    assert learn_test_ffmpeg(synth.clone(), false)
+    let ytdlp_script = "#!/bin/sh\ncase \"$$(pwd)\" in\n  \"$studio\"/learned/*) ;;\n  *) exit 4 ;;\nesac\ncp \"$synth\" source.mp4 || exit 3\necho \"Repotting in 30s\"\n"
+    learn_test_exe("$bin/yt-dlp", ytdlp_script)?
+    let tools = LearnTools {
+        curl: "$bin/curl".clone(),
+        yt_dlp: "$bin/yt-dlp".clone(),
+        whisper: "/nonexistent/cutfac-whisper",
+    }
+    let outcome = learn_source_outcome(ws, "https://www.youtube.com/shorts/abc", tools)?
+    assert outcome.warnings.is_empty()
+    assert outcome.learned.kind == "video"
+    assert outcome.learned.title == "Repotting in 30s"
+    let doc = learn_read_doc(ws, outcome.learned.id.clone())?
+    assert doc.video == "source.mp4"
+    assert doc.probe is .Some(p) && p.width == 180 && p.height == 320
+    assert doc.images.len() == 1 && doc.images[0] == "image.png"
+    assert learn_ws_exists(ws, "learned/repotting-in-30s/source.mp4")?
+    assert learn_ws_exists(ws, "learned/repotting-in-30s/contact.jpg")?
+    ws.write_text("learned/repotting-in-30s/source.mp4", "keep")?
+    let retry = try { learn_download_video(ws, "learned/repotting-in-30s", "https://youtu.be/abc", tools)? }
+    assert retry.is_err()
+    assert ws.read_text("learned/repotting-in-30s/source.mp4")? == "keep"
+    }
+}
+
+test "add_linked_video names files from the title and cleans temp downloads" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+    ws.mkdir("items/rice")?
+    ws.write_text("items/rice/item.yaml", "title: \"Rice\"\nstatus: drafting\n")?
+    let bin = tmp.join("bin")?
+    std.sys.Fs.make_dir_all(bin.clone())?
+    let ok_script = "#!/bin/sh\ncase \"$$(pwd)\" in\n  \"$studio\"/items/rice/.downloads/*) ;;\n  *) exit 4 ;;\nesac\nprintf 'clip' > source.mp4 || exit 3\necho \"How to Cook Rice!\"\n"
+    learn_test_exe("$bin/yt-dlp-ok", ok_script)?
+    let ok_tools = LearnTools { yt_dlp: "$bin/yt-dlp-ok".clone() }
+    let first = learn_add_linked_video_with(ws, "rice", "https://youtu.be/abc", ok_tools.clone())?
+    assert first.path == "references/how-to-cook-rice.mp4"
+    assert ws.read_text("items/rice/references/how-to-cook-rice.mp4")? == "clip"
+    let second = learn_add_linked_video_with(ws, "rice", "https://youtu.be/abc", ok_tools.clone())?
+    assert second.path == "references/how-to-cook-rice-2.mp4"
+    assert ws.list_dir("items/rice/.downloads")?.is_empty()
+
+    let fail_script = r#"#!/bin/sh
+echo "ERROR: Video unavailable" >&2
+exit 1
+"#
+    learn_test_exe("$bin/yt-dlp-fail", fail_script)?
+    let fail_tools = LearnTools { yt_dlp: "$bin/yt-dlp-fail".clone() }
+    let failed = try { learn_add_linked_video_with(ws, "rice", "https://youtu.be/gone", fail_tools)? }
+    assert failed.is_err()
+    assert ws.list_dir("items/rice/.downloads")?.is_empty()
+    assert !learn_ws_exists(ws, "items/rice/references/how-to-cook-rice-3.mp4")?
+    }
+}
+
+test "uploaded and staged files are copied durably and external paths need explicit input" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+    let tools = LearnTools { whisper: "/nonexistent/cutfac-whisper" }
+    ws.mkdir(".cutfac/uploads/test/learn")?
+    let stage_one = ".cutfac/uploads/test/learn/plan.md"
+    ws.write_text(stage_one.clone(), "# Launch plan\n\nShip the spring update in May.\n")?
+    let uploaded = learn_uploaded(ws, stage_one.clone(), tools.clone())?
+    assert uploaded.learned.id == "launch-plan"
+    assert uploaded.learned.kind == "file"
+    let doc = learn_read_doc(ws, uploaded.learned.id.clone())?
+    assert doc.source_path.is_empty()
+    assert doc.source_url.is_empty()
+    assert learn_ws_exists(ws, "learned/launch-plan/file.md")?
+    assert ws.read_text("learned/launch-plan/file.md")? == ws.read_text(stage_one.clone())?
+    assert learn_ws_exists(ws, "learned/launch-plan/notes.md")?
+    assert ws.read_text("about.md")?.contains("- Uploaded file\n")
+
+    let stage_two = ".cutfac/uploads/test/learn/notes.txt"
+    ws.write_text(stage_two.clone(), "# Quick notes\n\nKeep it short.\n")?
+    let outcome = learn_source_outcome(ws, stage_two.clone(), tools.clone())?
+    assert outcome.learned.id == "quick-notes"
+    let doc_two = learn_read_doc(ws, outcome.learned.id.clone())?
+    assert doc_two.source_path.is_empty()
+    assert learn_ws_exists(ws, "learned/quick-notes/file.txt")?
+    assert learn_ws_exists(ws, "learned/quick-notes/notes.md")?
+
+    let outside = tmp.join("outside.md")?
+    std.sys.write_text(outside.clone(), "# Outside\n\nNot allowed remotely.\n")?
+    let rejected = try { learn_source_outcome(ws, outside.clone(), tools.clone())? }
+    assert rejected.is_err()
+    let explicit = learn_source(ws, outside.clone())?
+    assert explicit.id == "outside"
+    }
+}
+
+test "inside-workspace sources are remote-safe while external symlinks are refused" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+    let tools = LearnTools { whisper: "/nonexistent/cutfac-whisper" }
+    ws.mkdir("notes")?
+    ws.write_text("notes/welcome.md", "# Welcome\n\nInside the workspace.\n")?
+    let outcome = learn_source_outcome(ws, "notes/welcome.md", tools.clone())?
+    assert outcome.learned.id == "welcome"
+    let doc = learn_read_doc(ws, outcome.learned.id.clone())?
+    assert doc.source_path == "notes/welcome.md"
+    assert !learn_ws_exists(ws, "learned/welcome/file.md")?
+    assert ws.read_text("about.md")?.contains("- File: notes/welcome.md")
+
+    let real = tmp.join("real")?
+    std.sys.Fs.make_dir_all(real.clone())?
+    std.sys.write_text("$real/README.md", "# Real\n\nA real folder.\n")?
+    let link = tmp.join("alias")?
+    std.sys.Fs.symlink(real.clone(), link.clone())?
+    let linked = try { learn_source(ws, link.clone())? }
+    assert linked.is_err()
+    let linked_remote = try { learn_source_outcome(ws, link.clone(), tools.clone())? }
+    assert linked_remote.is_err()
+
+    let real_file = tmp.join("real.md")?
+    std.sys.write_text(real_file.clone(), "# Real file\n\nText.\n")?
+    let link_file = tmp.join("link.md")?
+    std.sys.Fs.symlink(real_file.clone(), link_file.clone())?
+    let linked_file = try { learn_source(ws, link_file.clone())? }
+    assert linked_file.is_err()
+    }
+}
+
+test "get, unread state, and forget clean up safely" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("cutfac-learn-")?
+    defer tmp.close_quiet()
+    let studio = tmp.join("studio")?
+    let _ = init_workspace(studio.clone(), "Demo", "claude")?
+    let ws = open_workspace(studio)?
+    let first = tmp.join("a.md")?
+    let second = tmp.join("b.md")?
+    std.sys.write_text(first.clone(), "# First\n\nOne.\n")?
+    std.sys.write_text(second.clone(), "# Second\n\nTwo.\n")?
+    let one = learn_source(ws, first.clone())?
+    let two = learn_source(ws, second.clone())?
+    assert get_learned(ws, one.id.clone())?.unread
+    assert get_learned(ws, two.id.clone())?.unread
+
+    let about = ws.read_text("about.md")?
+    let read = std.text.replace(about, "<!-- learned:first -->\n> Not read yet: an agent should read the source, rewrite this section with what matters for the videos, and delete this line.\n", "<!-- learned:first -->\n")
+    ws.write_text("about.md", "${read}\n## Voice\n\nPlayful.\n")?
+    assert !get_learned(ws, one.id.clone())?.unread
+    assert get_learned(ws, two.id.clone())?.unread
+
+    forget_learned(ws, two.id.clone())?
+    let left = ws.read_text("about.md")?
+    assert left.contains("<!-- learned:first -->")
+    assert !left.contains("learned:second")
+    assert left.ends_with("## Voice\n\nPlayful.\n")
+    assert !learn_ws_exists(ws, "learned/second")?
+    let gone = try { get_learned(ws, two.id.clone())? }
+    assert gone.is_err()
+    let escape = try { get_learned(ws, "../escape")? }
+    assert escape.is_err()
+    let forgotten_escape = try { forget_learned(ws, "../escape")? }
+    assert forgotten_escape.is_err()
+    }
+}
+

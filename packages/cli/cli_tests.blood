@@ -1,16 +1,999 @@
 namespace cutfac
 
-test "help text lists all primary commands" {
+test "CLI early exits leave cwd and explicit targets untouched" {
+    provide {
+        std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Signals.Test,
+        std.sys.Random.Fixed, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore,
+        std.sim.NetEnv, std.tasks.PoolTasks, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative
+    } {
+        std.sys.Env.TestControl.set("HOME", "/sandbox/home")
+        std.sys.Env.TestControl.set("PATH", "")
+        std.sys.Env.TestControl.set("CODEX_HOME", "/sandbox/codex")
+        std.sys.Env.TestControl.set("CUTFAC_ACP_BOARD", "1")
+        std.sys.Fs.make_dir_all("/sandbox")?
+        let commands: Vec<str> = [
+            "init", "agent-setup", "studio", "trial", "serve", "mcp", "learn",
+            "overview", "items", "formats", "learned", "verify", "render", "review",
+            "undo", "redo", "codex-cleanup", "agents", "bench",
+        ]
+        let i: u64 = 0
+        while i < commands.len() {
+            let cmd = commands[i].clone()
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            assert run_cli([cmd.clone(), "--help"]) == 0
+            let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+            assert out.starts_with("Usage: cutfac $cmd")
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            assert dispatch_command(cmd.clone(), ["-h"], "/sandbox/cutfac") == 0
+            assert (std.sys.Stdio.CaptureControl.stdout_text() ?? "") == out
+            i += 1
+        }
+        assert run_cli(["init", "/sandbox/new", "--connect", "--help"]) == 0
+        assert (std.sys.Stdio.CaptureControl.stderr_text() ?? "") == ""
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        i = 0
+        while i < commands.len() {
+            assert run_cli([commands[i].clone(), "--unknown"]) == 2
+            i += 1
+        }
+        assert run_cli(["init", "/sandbox/new", "--name", "-x"]) == 2
+        assert run_cli(["init", "/sandbox/new", "--name"]) == 2
+        assert run_cli(["init", "/sandbox/new", "--", "--help"]) == 2
+        assert run_cli(["serve", "--port=65536", "--port=0"]) == 2
+        let ports: Vec<str> = ["-1", "65536", "1844674407370955161600000000000001", "１２", "3.5"]
+        let j: u64 = 0
+        while j < ports.len() {
+            assert run_cli(["serve", "--workspace", "/sandbox/new", "--port", ports[j].clone()]) == 2
+            assert run_cli(["trial", "--workspace", "/sandbox/new", "--port=${ports[j]}"]) == 2
+            j += 1
+        }
+        assert (std.sys.Stdio.CaptureControl.stdout_text() ?? "") == ""
+        assert std.sys.Fs.list("/sandbox")?.is_empty()
+        assert !std.sys.Fs.exists("cutfac.yaml")?
+        assert !std.sys.Fs.exists(".agents")?
+        assert !std.sys.Fs.exists(".claude")?
+    }
+}
+
+test "help text lists all primary commands and flags" {
     let h = help_text()
     assert h.contains("cutfac init")
+    assert h.contains("--items DIR")
+    assert h.contains("--no-connect")
+    assert h.contains("cutfac agent-setup")
     assert h.contains("cutfac studio")
+    assert h.contains("cutfac trial --workspace DIR")
     assert h.contains("cutfac serve")
+    assert h.contains("--web-dir DIR")
     assert h.contains("cutfac mcp")
+    assert h.contains("--run JSON")
+    assert h.contains("cutfac learn <source>")
     assert h.contains("cutfac verify")
     assert h.contains("cutfac render")
     assert h.contains("cutfac review")
     assert h.contains("cutfac undo")
+    assert h.contains("cutfac codex-cleanup")
+    assert h.contains("cutfac agents")
     assert h.contains("cutfac bench")
+    assert command_usage("trial").contains("Usage: cutfac trial --workspace DIR")
+    assert command_usage("serve").contains("--web-dir DIR")
+}
+
+test "invocation routing keeps plain help and sends bundle launches to the desktop flow" {
+    let plain = resolve_invocation([], false)
+    assert plain == Invocation.Help
+    assert resolve_invocation(["--help"], false) == Invocation.Help
+    assert resolve_invocation(["help"], false) == Invocation.Help
+    assert resolve_invocation(["--version"], false) == Invocation.Version
+    assert resolve_invocation(["-V"], false) == Invocation.Version
+
+    let builder_empty = resolve_invocation([], true)
+    assert builder_empty == Invocation.Desktop { profile_dir: "" }
+    let builder_psn = resolve_invocation(["-psn_0_12345"], true)
+    assert builder_psn == Invocation.Desktop { profile_dir: "" }
+    let builder_data = resolve_invocation(["-psn_0_12345", "--user-data-dir", "/tmp/cutfac-profile"], true)
+    assert builder_data == Invocation.Desktop { profile_dir: "/tmp/cutfac-profile" }
+    let builder_eq = resolve_invocation(["--user-data-dir=/tmp/cutfac-profile"], true)
+    assert builder_eq == Invocation.Desktop { profile_dir: "/tmp/cutfac-profile" }
+    let builder_ws = resolve_invocation(["--workspace", "/work/demo"], true)
+    assert builder_ws == Invocation.Command { name: "studio", args: ["--workspace", "/work/demo"] }
+    let builder_both = resolve_invocation(["--workspace", "/w", "--user-data-dir", "/p"], true)
+    assert builder_both == Invocation.Usage { message: "option --user-data-dir cannot be combined with --workspace" }
+    let builder_missing = resolve_invocation(["--user-data-dir"], true)
+    assert builder_missing == Invocation.Usage { message: "option --user-data-dir requires a value" }
+    let builder_unknown = resolve_invocation(["--bogus"], true)
+    assert builder_unknown == Invocation.Usage { message: "unknown option" }
+    let builder_rel = resolve_invocation(["--user-data-dir", "relative/profile"], true)
+    assert builder_rel == Invocation.Usage { message: "option --user-data-dir requires an absolute directory path" }
+    let builder_rel_eq = resolve_invocation(["--user-data-dir=relative/profile"], true)
+    assert builder_rel_eq == Invocation.Usage { message: "option --user-data-dir requires an absolute directory path" }
+
+    // Finder process serial numbers mean nothing to the unbundled CLI and are never dropped there.
+    let unbundled_psn = resolve_invocation(["-psn_0_12345"], false)
+    assert unbundled_psn == Invocation.Usage { message: "unknown option" }
+
+    let studio = resolve_invocation(["studio", "--user-data-dir=/tmp/p"], true)
+    assert studio == Invocation.Command { name: "studio", args: ["--user-data-dir=/tmp/p"] }
+    let init = resolve_invocation(["init", "/work/demo", "--no-connect"], true)
+    assert init == Invocation.Command { name: "init", args: ["/work/demo", "--no-connect"] }
+    let unknown = resolve_invocation(["frobnicate"], false)
+    assert unknown == Invocation.Command { name: "frobnicate", args: [] }
+}
+
+test "option parser supports both flag forms, ordering, terminator, and rejects bad input" {
+    let spec = OptSpec {
+        value_flags: ["--workspace", "--port"],
+        bool_flags: ["--apply", "--json"],
+    }
+    let parsed = match parse_cli(
+        [
+            "first",
+            "--workspace=/w",
+            "--apply",
+            "second",
+            "--port",
+            "0",
+            "--workspace",
+            "/last",
+            "--",
+            "--literal",
+        ],
+        spec.clone(),
+    ) {
+        .Err { message } => { assert message == "unexpected error"; ParsedCli {} }
+        .Ok { parsed } => parsed
+    }
+    assert parsed.positionals.len() == 3
+    assert parsed.positionals[0] == "first"
+    assert parsed.positionals[1] == "second"
+    assert parsed.positionals[2] == "--literal"
+    assert parsed.has("--apply")
+    assert !parsed.has("--json")
+    assert parsed.value("--workspace") == .Some("/last")
+    assert parsed.value("--port") == .Some("0")
+
+    match parse_cli(["--port"], spec.clone()) {
+        .Err { message } => assert message == "option --port requires a value"
+        .Ok { .. } => assert false
+    }
+    match parse_cli(["--port", "--apply"], spec.clone()) {
+        .Err { message } => assert message == "option --port requires a value"
+        .Ok { .. } => assert false
+    }
+    match parse_cli(["--apply=yes"], spec.clone()) {
+        .Err { message } => assert message == "option --apply does not take a value"
+        .Ok { .. } => assert false
+    }
+    match parse_cli(["--unknown"], spec.clone()) {
+        .Err { message } => assert message == "unknown option"
+        .Ok { .. } => assert false
+    }
+    match parse_cli(["-x"], spec.clone()) {
+        .Err { message } => assert message == "unknown option"
+        .Ok { .. } => assert false
+    }
+    match parse_cli(["--workspace="], spec.clone()) {
+        .Err { message } => assert message == "option --workspace requires a value"
+        .Ok { .. } => assert false
+    }
+    assert wants_help(["--apply", "--help"])
+    assert wants_help(["-h"])
+    assert !wants_help(["--", "--help"])
+}
+
+test "port and relative folder validation" {
+    assert parse_port("0") == .Some(0u16)
+    assert parse_port("4317") == .Some(4317u16)
+    assert parse_port("65535") == .Some(65535u16)
+    assert parse_port("65536") == .None
+    assert parse_port("-1") == .None
+    assert parse_port("abc") == .None
+    assert parse_port("") == .None
+    assert parse_port("43 17") == .None
+
+    assert valid_relative_folder("clips") == .Some("clips")
+    assert valid_relative_folder("media/clips/") == .Some("media/clips")
+    assert valid_relative_folder("/abs") == .None
+    assert valid_relative_folder("../escape") == .None
+    assert valid_relative_folder("a/../b") == .None
+    assert valid_relative_folder(".") == .None
+    assert valid_relative_folder("") == .None
+    assert valid_relative_folder("a//b") == .None
+}
+
+test "init plan validates options and defaults" {
+    match plan_init([]) {
+        .Run { dir, name_opt, items_opt, agent, connect } => {
+            assert dir == "."
+            assert name_opt == .None
+            assert items_opt == .None
+            assert agent == "claude"
+            assert connect
+        }
+        .Usage { .. } => assert false
+    }
+    match plan_init(["/work/demo", "--name", "Demo", "--items", "clips/media", "--agent", "opencode", "--no-connect"]) {
+        .Run { dir, name_opt, items_opt, agent, connect } => {
+            assert dir == "/work/demo"
+            assert name_opt == .Some("Demo")
+            assert items_opt == .Some("clips/media")
+            assert agent == "opencode"
+            assert !connect
+        }
+        .Usage { .. } => assert false
+    }
+    // Last of --no-connect / --connect wins.
+    match plan_init(["/w", "--no-connect", "--connect"]) {
+        .Run { connect, .. } => assert connect
+        .Usage { .. } => assert false
+    }
+    match plan_init(["/w", "--connect", "--no-connect"]) {
+        .Run { connect, .. } => assert !connect
+        .Usage { .. } => assert false
+    }
+    match plan_init(["/w", "--agent", "gemini"]) {
+        .Usage { message } => assert message.contains("invalid agent")
+        .Run { .. } => assert false
+    }
+    match plan_init(["/w", "--items", "../outside"]) {
+        .Usage { message } => assert message.contains("invalid --items")
+        .Run { .. } => assert false
+    }
+    match plan_init(["/w", "--name", "   "]) {
+        .Usage { message } => assert message.contains("--name")
+        .Run { .. } => assert false
+    }
+    match plan_init(["/a", "/b"]) {
+        .Usage { message } => assert message.contains("unexpected argument")
+        .Run { .. } => assert false
+    }
+    match plan_init(["/w", "--unknown"]) {
+        .Usage { message } => assert message == "unknown option"
+        .Run { .. } => assert false
+    }
+}
+
+test "init creates a custom workspace, syncs the skill and prints setup with --no-connect" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let code = cmd_init(
+            ["/studio", "--name", "Demo Studio", "--agent", "codex", "--items", "clips", "--no-connect"],
+            "cutfac",
+        )
+        assert code == 0
+        let config = std.sys.Fs.read_text("/studio/cutfac.yaml") ?? ""
+        assert config.contains("name: Demo Studio")
+        assert config.contains("items: clips")
+        assert config.contains("default: codex")
+        assert std.sys.Fs.exists("/studio/clips") ?? false
+        assert std.sys.Fs.exists("/studio/formats") ?? false
+        assert std.sys.Fs.exists("/studio/items") ?? false
+        // --no-connect prints setup and leaves machine-local agent config files unwritten.
+        assert !(std.sys.Fs.exists("/studio/.mcp.json") ?? true)
+        assert std.sys.Fs.exists("/studio/.agents/skills/cutfac/SKILL.md") ?? false
+        assert std.sys.Fs.exists("/studio/.claude/skills/cutfac/SKILL.md") ?? false
+        let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out.contains("Created /studio/cutfac.yaml")
+        assert out.contains("Connect your agent (run inside /studio):")
+        assert out.contains("claude mcp add --scope project cutfac -- cutfac mcp --workspace /studio")
+        assert out.contains("opencode mcp add cutfac -- cutfac mcp --workspace /studio")
+        assert out.contains("[mcp_servers.cutfac-demo-studio]")
+        assert out.contains("command = \"cutfac\"")
+        assert out.contains("args = [\"mcp\", \"--workspace\", \"/studio\"]")
+        assert out.contains("\"--no-feedback\"")
+        assert out.contains("\"mcpServers\":{\"cutfac-demo-studio\":")
+        assert !out.contains("Connecting agents:")
+
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        let again = cmd_init(["/studio", "--name", "Other", "--items", "other", "--no-connect"], "cutfac")
+        assert again == 0
+        let still = std.sys.Fs.read_text("/studio/cutfac.yaml") ?? ""
+        assert still.contains("name: Demo Studio")
+        assert still.contains("items: clips")
+        let out2 = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out2.contains("/studio is already a workspace")
+        assert !out2.contains("Created /studio/cutfac.yaml")
+    }
+}
+
+test "init with default connect writes agent files and prints the board hint" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let code = cmd_init(["/team", "--name", "Team"], "cutfac")
+        assert code == 0
+        assert std.sys.Fs.exists("/team/.mcp.json") ?? false
+        assert std.sys.Fs.exists("/team/opencode.json") ?? false
+        assert std.sys.Fs.exists("/team/.agents/mcp_config.json") ?? false
+        let mcp_json = std.sys.Fs.read_text("/team/.mcp.json") ?? ""
+        assert mcp_json.contains("\"cutfac\"")
+        assert mcp_json.contains("/team")
+        let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out.contains("Connecting agents:")
+        assert out.contains("✓ claude")
+        assert out.contains("✓ opencode")
+        assert out.contains("✓ antigravity")
+        assert !out.contains("✓ codex")
+        assert out.contains("codex mcp add")
+        assert out.contains("Open the board:  cutfac serve --workspace /team")
+    }
+}
+
+test "init bad input exits 2 without creating the workspace" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let bad_agent = cmd_init(["/bad", "--agent", "bogus"], "cutfac")
+        assert bad_agent == 2
+        assert !(std.sys.Fs.exists("/bad") ?? true)
+        let err = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert err.contains("cutfac init: invalid agent")
+        std.sys.Stdio.CaptureControl.clear_stderr()
+
+        let bad_items = cmd_init(["/bad2", "--items", "/abs"], "cutfac")
+        assert bad_items == 2
+        assert !(std.sys.Fs.exists("/bad2") ?? true)
+        let err2 = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert err2.contains("invalid --items")
+
+        let unknown = cmd_init(["/bad3", "--bogus"], "cutfac")
+        assert unknown == 2
+        let missing = cmd_init(["/bad4", "--name"], "cutfac")
+        assert missing == 2
+        assert !(std.sys.Fs.exists("/bad4") ?? true)
+    }
+}
+
+test "agent-setup prints setup or connects and reports missing workspaces" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let _ = cmd_init(["/demo", "--no-connect"], "cutfac")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+
+        let printed = cmd_agent_setup(["--workspace", "/demo"], "cutfac")
+        assert printed == 0
+        let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out.contains("Connect your agent (run inside /demo):")
+        assert !(std.sys.Fs.exists("/demo/.mcp.json") ?? true)
+        std.sys.Stdio.CaptureControl.clear_stdout()
+
+        let connected = cmd_agent_setup(["--workspace", "/demo", "--connect"], "cutfac")
+        assert connected == 0
+        let out2 = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out2.contains("Connecting agents:")
+        assert out2.contains("✓ claude")
+        assert std.sys.Fs.exists("/demo/.mcp.json") ?? false
+
+        let missing = cmd_agent_setup(["--workspace", "/nowhere"], "cutfac")
+        assert missing == 1
+        let err = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert err.contains("no Cutfac workspace found")
+
+        let bad = cmd_agent_setup(["--bogus"], "cutfac")
+        assert bad == 2
+    }
+}
+
+test "codex cleanup parses owned entries and rejects malformed values" {
+    let text = "# user note\n[mcp_servers.cutfac-live]\ncommand = \"/opt/cutfac/bin\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n\n[mcp_servers.\"content-factory-old\"]\ncommand = \"/opt/cutfac/bin\"\nargs = [\"mcp\", \"--workspace\", \"/work/old\"]\n\n[mcp_servers.github]\ncommand = \"node\"\nargs = [\"server.js\"]\n\n[mcp_servers.cutfac-handmade]\ncommand = \"node\"\nargs = [\"/gone/server.js\"]\n\n[mcp_servers.cutfac-runner]\ncommand = \"/opt/cutfac/bin\"\nargs = [\"mcp\", \"--workspace\", \"/w\", \"--run\", \"{}\"]\n"
+    match parse_codex_entries(text) {
+        .Err { .. } => assert false
+        .Ok { entries } => {
+            assert entries.len() == 2
+            assert entries[0].name == "cutfac-live"
+            assert entries[0].root == "/work/live"
+            assert entries[0].command == "/opt/cutfac/bin"
+            assert entries[0].args.len() == 3
+            assert entries[1].name == "content-factory-old"
+            assert entries[1].root == "/work/old"
+        }
+    }
+    // A non-absolute workspace or an entry missing args is never treated as Cutfac's.
+    match parse_codex_entries("[mcp_servers.cutfac-rel]\ncommand = \"/bin/cutfac\"\nargs = [\"mcp\", \"--workspace\", \"relative\"]\n") {
+        .Ok { entries } => assert entries.len() == 0
+        .Err { .. } => assert false
+    }
+    match parse_codex_entries("[mcp_servers.cutfac-broken]\ncommand = \"/bin/cutfac\"\nargs = [\"mcp\", \n") {
+        .Ok { .. } => assert false
+        .Err { .. } => ()
+    }
+    // Escaped strings in TOML values survive.
+    match parse_codex_entries("[mcp_servers.cutfac-esc]\ncommand = \"/bin/\\\"cutfac\\\"\"\nargs = [\"mcp\", \"--workspace\", \"/work/esc\"]\n") {
+        .Ok { entries } => {
+            assert entries.len() == 1
+            assert entries[0].command == "/bin/\"cutfac\""
+        }
+        .Err { .. } => assert false
+    }
+}
+
+test "codex cleanup dry run lists live and dead entries with reasons" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/test")
+        std.sys.Env.TestControl.unset("CODEX_HOME")
+        std.sys.Fs.make_dir_all("/home/test/.codex")?
+        std.sys.Fs.make_dir_all("/work/live")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/opt/cutfac")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        let config = "# keep me\n[mcp_servers.cutfac-live]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n\n[mcp_servers.cutfac-gone]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/gone\"]\n\n[mcp_servers.cutfac-qa]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/tmp/qa\"]\n\n[mcp_servers.cutfac-launch]\ncommand = \"/opt/cutfac/missing-cli\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n\n[mcp_servers.cutfac-unclear]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/missing-parent/ws\"]\n\n[mcp_servers.handmade]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n"
+        std.sys.write_text("/home/test/.codex/config.toml", config)?
+        let code = codex_cleanup_dry()
+        assert code == 0
+        let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out.contains("Cutfac's entries in /home/test/.codex/config.toml:")
+        assert out.contains("  cutfac-live → /work/live  [kept: live]")
+        assert out.contains("  cutfac-gone → /work/gone  [would remove: missing root]")
+        assert out.contains("  cutfac-qa → /tmp/qa  [would remove: temporary folder]")
+        assert out.contains("  cutfac-launch → /work/live  [would remove: launch missing]")
+        assert out.contains("  cutfac-unclear → /missing-parent/ws  [kept: could not check]")
+        assert !out.contains("handmade")
+        assert out.contains("3 would be removed, 2 kept.")
+        assert out.contains("Run `cutfac codex-cleanup --apply` to remove them.")
+
+        // Dry run never rewrites the user's config.
+        let after = std.sys.Fs.read_text("/home/test/.codex/config.toml") ?? ""
+        assert after == config
+    }
+}
+
+test "codex cleanup handles missing config and bad CODEX_HOME truthfully" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/test")
+        std.sys.Env.TestControl.unset("CODEX_HOME")
+        let none = codex_cleanup_dry()
+        assert none == 0
+        let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out.contains("No entries of Cutfac's in /home/test/.codex/config.toml")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+
+        std.sys.Env.TestControl.set("CODEX_HOME", "/missing-codex-home")
+        let bad = codex_cleanup_dry()
+        assert bad == 1
+        let out2 = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out2 == ""
+        let err = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert err.contains("CODEX_HOME does not lead to a folder")
+    }
+}
+
+test "serve and trial plans validate flags, host, port and explicit trial workspace" {
+    match plan_serve([]) {
+        .Run { workspace, host, port, web_dir } => {
+            assert workspace == "."
+            assert host == "127.0.0.1"
+            assert port == 4317u16
+            assert web_dir == ""
+        }
+        .Usage { .. } => assert false
+    }
+    match plan_serve(["--workspace=/w", "--host", "0.0.0.0", "--port=0", "--web-dir", "web"]) {
+        .Run { workspace, host, port, web_dir } => {
+            assert workspace == "/w"
+            assert host == "0.0.0.0"
+            assert port == 0u16
+            assert web_dir == "web"
+        }
+        .Usage { .. } => assert false
+    }
+    match plan_serve(["--port", "65536"]) {
+        .Usage { message } => assert message == "invalid port (expected 0-65535)"
+        .Run { .. } => assert false
+    }
+    match plan_serve(["--port", "abc"]) {
+        .Usage { message } => assert message == "invalid port (expected 0-65535)"
+        .Run { .. } => assert false
+    }
+    match plan_serve(["--port"]) {
+        .Usage { message } => assert message.contains("option --port requires a value")
+        .Run { .. } => assert false
+    }
+    match plan_serve(["extra"]) {
+        .Usage { message } => assert message.contains("unexpected argument")
+        .Run { .. } => assert false
+    }
+    match plan_serve(["--web-dir", "x", "--bogus"]) {
+        .Usage { message } => assert message == "unknown option"
+        .Run { .. } => assert false
+    }
+
+    match plan_trial([]) {
+        .Usage { message } => assert message == "trial requires --workspace <dir>"
+        .Run { .. } => assert false
+    }
+    match plan_trial(["/positional"]) {
+        .Usage { message } => assert message.contains("unexpected argument")
+        .Run { .. } => assert false
+    }
+    match plan_trial(["--workspace", ""]) {
+        .Usage { message } => assert message == "trial requires --workspace <dir>"
+        .Run { .. } => assert false
+    }
+    match plan_trial(["--workspace", "/w", "--port", "4318"]) {
+        .Run { workspace, host, port, web_dir } => {
+            assert workspace == "/w"
+            assert host == "127.0.0.1"
+            assert port == 4318u16
+            assert web_dir == ""
+        }
+        .Usage { .. } => assert false
+    }
+    match plan_trial(["--workspace", "/w", "--web-dir", "x"]) {
+        .Usage { message } => assert message == "unknown option"
+        .Run { .. } => assert false
+    }
+}
+
+test "mcp plan validates run tokens and board mode" {
+    match plan_mcp([], false) {
+        .Run { workspace, run_json, feedback } => {
+            assert workspace == "."
+            assert run_json == ""
+            assert feedback
+        }
+        _ => assert false
+    }
+    match plan_mcp(["--workspace=/w", "--no-feedback", "--run", "{\"item\":\"it\",\"request\":\"r\",\"run\":\"run-1\"}"], false) {
+        .Run { workspace, run_json, feedback } => {
+            assert workspace == "/w"
+            assert run_json.contains("run-1")
+            assert !feedback
+        }
+        _ => assert false
+    }
+    match plan_mcp(["--run", "not-json"], false) {
+        .Usage { message } => assert message == "invalid --run token"
+        _ => assert false
+    }
+    match plan_mcp(["--run", "{}"], false) {
+        .Usage { message } => assert message == "invalid --run token"
+        _ => assert false
+    }
+    match plan_mcp(["--run"], false) {
+        .Usage { message } => assert message == "option --run requires a value"
+        _ => assert false
+    }
+    assert plan_mcp([], true) == McpPlan.BoardRequired
+    match plan_mcp(["--run", "{\"item\":\"it\",\"request\":\"r\",\"run\":\"run-1\"}"], true) {
+        .Run { feedback, .. } => assert !feedback
+        _ => assert false
+    }
+    match plan_mcp(["extra"], false) {
+        .Usage { message } => assert message.contains("unexpected argument")
+        _ => assert false
+    }
+}
+
+test "studio plan selects explicit workspace or desktop flow and rejects bad flags" {
+    assert plan_studio([]) == StudioPlan.Desktop { profile_dir: "" }
+    assert plan_studio(["--user-data-dir", "/tmp/profile"]) == StudioPlan.Desktop { profile_dir: "/tmp/profile" }
+    assert plan_studio(["--user-data-dir=/tmp/profile"]) == StudioPlan.Desktop { profile_dir: "/tmp/profile" }
+    assert plan_studio(["--workspace", "/work/demo"]) == StudioPlan.Workspace { workspace: "/work/demo" }
+    assert plan_studio(["--bogus"]) == StudioPlan.Usage { message: "unknown option" }
+    assert plan_studio(["extra"]) == StudioPlan.Usage { message: "unexpected argument" }
+    assert plan_studio(["--workspace", "/w", "--user-data-dir", "/p"]) == StudioPlan.Usage { message: "option --user-data-dir cannot be combined with --workspace" }
+    assert plan_studio(["--user-data-dir", "relative"]) == StudioPlan.Usage { message: "option --user-data-dir requires an absolute directory path" }
+    assert plan_studio(["--workspace"]) == StudioPlan.Usage { message: "option --workspace requires a value" }
+}
+
+test "learn and legacy command plans validate arguments" {
+    match plan_learn(["https://example.com/post", "--workspace", "/w"]) {
+        .Run { workspace, source } => {
+            assert workspace == "/w"
+            assert source == "https://example.com/post"
+        }
+        .Usage { .. } => assert false
+    }
+    match plan_learn(["--workspace", "/w"]) {
+        .Usage { message } => assert message.contains("missing <source>")
+        .Run { .. } => assert false
+    }
+    match plan_learn(["--bogus"]) {
+        .Usage { message } => assert message == "unknown option"
+        .Run { .. } => assert false
+    }
+    match plan_item_arg(["item-1", "--workspace", "/w"], command_usage("undo")) {
+        .Run { workspace, item_id } => {
+            assert workspace == "/w"
+            assert item_id == "item-1"
+        }
+        .Usage { .. } => assert false
+    }
+    match plan_item_arg([], command_usage("undo")) {
+        .Usage { message } => assert message.contains("missing <item_id>")
+        .Run { .. } => assert false
+    }
+    match plan_render(["item-1"]) {
+        .Run { output_name, .. } => assert output_name == "[9x16] video.mp4"
+        .Usage { .. } => assert false
+    }
+    match plan_render(["item-1", "--output", "out.mp4"]) {
+        .Run { output_name, .. } => assert output_name == "out.mp4"
+        .Usage { .. } => assert false
+    }
+    match plan_review(["--workspace", "/w", "item-1", "clip.mp4"]) {
+        .Run { workspace, item_id, file_name } => {
+            assert workspace == "/w"
+            assert item_id == "item-1"
+            assert file_name == "clip.mp4"
+        }
+        .Usage { .. } => assert false
+    }
+    match plan_review(["item-1"]) {
+        .Usage { message } => assert message.contains("missing <item_id> <file>")
+        .Run { .. } => assert false
+    }
+    match plan_workspace_only([]) {
+        .Run { workspace } => assert workspace == "."
+        .Usage { .. } => assert false
+    }
+    match plan_bench(["extra"]) {
+        .Usage { message } => assert message.contains("unexpected argument")
+        .Run => assert false
+    }
+    assert plan_bench([]) == BenchPlan.Run
+    assert plan_agents(["--json"]) == AgentsPlan.Run { json: true }
+    assert plan_agents([]) == AgentsPlan.Run { json: false }
+    match plan_agents(["--apply"]) {
+        .Usage { message } => assert message == "unknown option"
+        .Run { .. } => assert false
+    }
+    assert plan_codex_cleanup([]) == CleanupPlan.Run { apply: false }
+    assert plan_codex_cleanup(["--apply"]) == CleanupPlan.Run { apply: true }
+    match plan_codex_cleanup(["x"]) {
+        .Usage { .. } => ()
+        .Run { .. } => assert false
+    }
+}
+
+test "read-only commands report workspace errors and JSON results without panicking" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let missing = cmd_overview(["--workspace", "/nowhere"])
+        assert missing == 1
+        let err = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert err.contains("cutfac overview: no Cutfac workspace found")
+        std.sys.Stdio.CaptureControl.clear_stderr()
+
+        let _ = cmd_init(["/studio", "--name", "Demo", "--no-connect"], "cutfac")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+
+        let code = cmd_overview(["--workspace", "/studio"])
+        assert code == 0
+        let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out.contains("\"total_items\":0")
+        assert out.contains("\"name\":\"Demo\"")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+
+        assert cmd_items(["--workspace", "/studio"]) == 0
+        assert (std.sys.Stdio.CaptureControl.stdout_text() ?? "").trim() == "[]"
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert cmd_formats(["--workspace", "/studio"]) == 0
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert cmd_learned(["--workspace", "/studio"]) == 0
+        std.sys.Stdio.CaptureControl.clear_stdout()
+
+        assert cmd_undo(["--workspace", "/studio", "no-such-item"]) == 0
+        let undo_out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert undo_out.contains("Nothing to undo")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+
+        assert cmd_items(["--bogus"]) == 2
+        assert cmd_items(["extra"]) == 2
+        assert cmd_verify([]) == 2
+        assert cmd_agent_setup(["--bogus"], "cutfac") == 2
+        let bad_overview = cmd_overview(["--workspace"])
+        assert bad_overview == 2
+    }
+}
+
+test "agent rows format and serialize the core readiness record" {
+    let ready = cutfac.core.AgentReadiness {
+        agent: "opencode",
+        state: "ready",
+        version: "2.4.5",
+        fix: "",
+    }
+    let missing = cutfac.core.AgentReadiness {
+        agent: "claude",
+        state: "missing",
+        version: "",
+        fix: "curl -fsSL https://claude.ai/install.sh | bash",
+    }
+    let outdated = cutfac.core.AgentReadiness {
+        agent: "codex",
+        state: "outdated",
+        version: "0.127.0",
+        fix: "npm install -g @openai/codex@latest",
+    }
+    let rows: Vec<cutfac.core.AgentReadiness> = [ready, missing, outdated]
+    let json = agent_rows_json(rows)
+    assert json == "[{\"agent\":\"opencode\",\"state\":\"ready\",\"version\":\"2.4.5\"},{\"agent\":\"claude\",\"state\":\"missing\",\"fix\":\"curl -fsSL https://claude.ai/install.sh | bash\"},{\"agent\":\"codex\",\"state\":\"outdated\",\"version\":\"0.127.0\",\"fix\":\"npm install -g @openai/codex@latest\"}]"
+    let lines = format_agent_rows(rows)
+    assert lines.len() == 3
+    assert lines[0].contains("✓ opencode 2.4.5")
+    assert lines[0].contains("ready")
+    assert lines[1].contains("– claude")
+    assert lines[1].contains("not installed: curl -fsSL https://claude.ai/install.sh | bash")
+    assert lines[2].contains("– codex 0.127.0")
+    assert lines[2].contains("needs an update: npm install -g @openai/codex@latest")
+    assert agent_state_label("ready") == "ready"
+    assert agent_state_label("missing") == "not installed"
+}
+
+test "agent binary lookup checks PATH entries without executing anything" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.Fs.make_dir_all("/opt/bin")?
+        std.sys.write_text("/opt/bin/codex", "#!/bin/sh\n")?
+        assert find_binary("codex", "/usr/local/bin:/opt/bin") == .Some("/opt/bin/codex")
+        assert find_binary("codex", "/usr/local/bin::") == .None
+        assert find_binary("claude", "") == .None
+        // A directory with the binary's name on PATH is not executable eligibility.
+        std.sys.Fs.make_dir_all("/dir/bin/codex")?
+        assert find_binary("codex", "/dir/bin:/opt/bin") == .Some("/opt/bin/codex")
+    }
+}
+
+test "init preserves a populated custom items folder and never deletes default items" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/studio/clips")?
+        std.sys.write_text("/studio/clips/keep.txt", "keep")?
+        std.sys.Fs.make_dir_all("/studio/items")?
+        std.sys.write_text("/studio/items/unrelated.txt", "unrelated")?
+        let code = cmd_init(["/studio", "--name", "Studio", "--items", "clips", "--no-connect"], "cutfac")
+        assert code == 0
+        assert (std.sys.Fs.read_text("/studio/clips/keep.txt") ?? "") == "keep"
+        let cfg = std.sys.Fs.read_text("/studio/cutfac.yaml") ?? ""
+        assert cfg.contains("items: clips")
+        // The default items folder and any pre-existing files in it are left untouched.
+        assert std.sys.Fs.exists("/studio/items") ?? false
+        assert (std.sys.Fs.read_text("/studio/items/unrelated.txt") ?? "") == "unrelated"
+    }
+}
+
+test "init rejects reserved, regular-file and symlink items paths before writing config" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let reserved = cmd_init(["/r", "--items", "cutfac.yaml", "--no-connect"], "cutfac")
+        assert reserved == 1
+        assert !(std.sys.Fs.exists("/r/cutfac.yaml") ?? true)
+        let reserved_fmt = cmd_init(["/r2", "--items", "formats/items", "--no-connect"], "cutfac")
+        assert reserved_fmt == 1
+        assert !(std.sys.Fs.exists("/r2/cutfac.yaml") ?? true)
+        let collisions: Vec<str> = [".Factory/cache", ".agents/mcp_config.json", "opencode.json", ".mcp.json"]
+        let i: u64 = 0
+        while i < collisions.len() {
+            assert cmd_init(["/reserved", "--items", collisions[i].clone(), "--no-connect"], "cutfac") == 1
+            assert !(std.sys.Fs.exists("/reserved/cutfac.yaml") ?? true)
+            i += 1
+        }
+
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.write_text("/b/clips", "not a directory")?
+        let file_hit = cmd_init(["/b", "--items", "clips", "--no-connect"], "cutfac")
+        assert file_hit == 1
+        assert !(std.sys.Fs.exists("/b/cutfac.yaml") ?? true)
+        assert (std.sys.Fs.read_text("/b/clips") ?? "") == "not a directory"
+
+        std.sys.Fs.make_dir_all("/c/real")?
+        std.sys.Fs.symlink("/c/real", "/c/links")?
+        let link_hit = cmd_init(["/c", "--items", "links", "--no-connect"], "cutfac")
+        assert link_hit == 1
+        assert !(std.sys.Fs.exists("/c/cutfac.yaml") ?? true)
+
+        let err = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert !err.contains("clips")
+        assert !err.contains("links")
+    }
+}
+
+test "manual setup avoids conflicting Antigravity names and adds --no-feedback" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/studio/.agents")?
+        let existing = "{\"mcpServers\":{\"cutfac-studio\":{\"command\":\"cutfac\",\"args\":[\"mcp\",\"--workspace\",\"/other\",\"--no-feedback\"]}}}\n"
+        std.sys.write_text("/studio/.agents/mcp_config.json", existing)?
+        let code = cmd_init(["/studio", "--name", "Studio", "--no-connect"], "cutfac")
+        assert code == 0
+        let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out.contains("\"mcpServers\":{\"cutfac-studio-2\":")
+        assert out.contains("\"--no-feedback\"")
+        assert out.contains("claude mcp add --scope project cutfac -- cutfac mcp --workspace /studio")
+    }
+}
+
+test "codex cleanup rejects ambiguous multiline TOML fail closed" {
+    let triple_dq = "notes = \"\"\"\n[mcp_servers.cutfac-fake]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n\"\"\"\n"
+    match parse_codex_entries(triple_dq) {
+        .Err { .. } => ()
+        .Ok { .. } => assert false
+    }
+    let triple_sq = "notes = '''\n[mcp_servers.cutfac-fake]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n'''\n"
+    match parse_codex_entries(triple_sq) {
+        .Err { .. } => ()
+        .Ok { .. } => assert false
+    }
+    let multiline_args = "[mcp_servers.cutfac-live]\ncommand = \"cutfac\"\nargs = [\n  \"mcp\", \"--workspace\", \"/work/live\"\n]\n"
+    match parse_codex_entries(multiline_args) {
+        .Err { .. } => ()
+        .Ok { .. } => assert false
+    }
+    let multiline_other = "[mcp_servers.cutfac-live]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\nnotes = [\n  \"a\"\n]\n"
+    match parse_codex_entries(multiline_other) {
+        .Err { .. } => ()
+        .Ok { .. } => assert false
+    }
+    let bad_header = "[mcp_servers.cutfac-live] junk\ncommand = \"cutfac\"\n"
+    match parse_codex_entries(bad_header) {
+        .Err { .. } => ()
+        .Ok { .. } => assert false
+    }
+    // Non-canonical names (uppercase/underscore/dot) are never owned.
+    let odd = "[mcp_servers.cutfac-Bad_Name]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n"
+    match parse_codex_entries(odd) {
+        .Ok { entries } => assert entries.len() == 0
+        .Err { .. } => assert false
+    }
+    // Duplicate tables or duplicate command/args keys are not valid TOML; reject whole.
+    let dup_table = "[mcp_servers.cutfac-live]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n\n[mcp_servers.cutfac-live]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n"
+    match parse_codex_entries(dup_table) {
+        .Err { .. } => ()
+        .Ok { .. } => assert false
+    }
+    let dup_key = "[mcp_servers.cutfac-live]\ncommand = \"cutfac\"\ncommand = \"other\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n"
+    match parse_codex_entries(dup_key) {
+        .Err { .. } => ()
+        .Ok { .. } => assert false
+    }
+}
+
+test "codex cleanup protects root TMPDIR and dangling symlinks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/test")
+        std.sys.Env.TestControl.unset("CODEX_HOME")
+        std.sys.Env.TestControl.set("TMPDIR", "/")
+        std.sys.Fs.make_dir_all("/home/test/.codex")?
+        std.sys.Fs.make_dir_all("/work/live")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.symlink("/missing-target", "/backup")?
+        std.sys.Fs.symlink("/missing-root-target", "/dangling-root")?
+        let config = "[mcp_servers.cutfac-live]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n\n[mcp_servers.cutfac-link]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/backup/ws\"]\n\n[mcp_servers.cutfac-dangle]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/dangling-root\"]\n"
+        std.sys.write_text("/home/test/.codex/config.toml", config)?
+        let code = codex_cleanup_dry()
+        assert code == 0
+        let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out.contains("  cutfac-live → /work/live  [kept: live]")
+        assert out.contains("  cutfac-link → /backup/ws  [kept: could not check]")
+        assert out.contains("  cutfac-dangle → /dangling-root  [kept: could not check]")
+        assert out.contains("0 would be removed, 3 kept.")
+        assert !out.contains("temporary folder")
+
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Env.TestControl.set("TMPDIR", "/work")
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.symlink("/work", "/tmp/link")?
+        let tricky = "[mcp_servers.cutfac-dot]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/tmp/../work/live\"]\n[mcp_servers.cutfac-alias]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/tmp/link/live\"]\n"
+        std.sys.write_text("/home/test/.codex/config.toml", "$config\n$tricky")?
+        assert codex_cleanup_dry() == 0
+        let kept = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert kept.contains("0 would be removed, 5 kept.")
+    }
+}
+
+test "codex cleanup rejects a dangling config link and fixed diagnostics hide env" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/test")
+        std.sys.Env.TestControl.unset("CODEX_HOME")
+        std.sys.Fs.make_dir_all("/home/test/.codex")?
+        std.sys.Fs.symlink("/missing-target.toml", "/home/test/.codex/config.toml")?
+        let code = codex_cleanup_dry()
+        assert code == 1
+        let err = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert err.contains("dangling link")
+        assert !err.contains("missing-target")
+        assert (std.sys.Stdio.CaptureControl.stdout_text() ?? "") == ""
+
+        std.sys.Env.TestControl.set("CODEX_HOME", "/secret-codex-home")
+        let bad = codex_cleanup_dry()
+        assert bad == 1
+        let err2 = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert err2.contains("CODEX_HOME does not lead to a folder")
+        assert !err2.contains("secret-codex-home")
+    }
+}
+
+test "codex cleanup refuses ambiguous config without modifying it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/test")
+        std.sys.Env.TestControl.unset("CODEX_HOME")
+        std.sys.Fs.make_dir_all("/home/test/.codex")?
+        let config = "notes = \"\"\"\n[mcp_servers.cutfac-fake]\ncommand = \"cutfac\"\nargs = [\"mcp\", \"--workspace\", \"/work/live\"]\n\"\"\"\n"
+        std.sys.write_text("/home/test/.codex/config.toml", config)?
+        let code = codex_cleanup_dry()
+        assert code == 1
+        let err = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert err.contains("Couldn't parse the Codex config")
+        assert (std.sys.Stdio.CaptureControl.stdout_text() ?? "") == ""
+        assert (std.sys.Fs.read_text("/home/test/.codex/config.toml") ?? "") == config
+    }
+}
+
+test "diagnostics never echo raw argv or credential-bearing values" {
+    let secret = "https://user:topsecret@example.com/post?token=topsecret"
+    let inv = resolve_invocation(["--user-data-dir", secret.clone()], true)
+    match inv {
+        .Usage { message } => assert !message.contains("topsecret")
+        _ => assert false
+    }
+    match parse_cli(["--token=topsecret"], OptSpec {}) {
+        .Err { message } => {
+            assert message == "unknown option"
+            assert !message.contains("topsecret")
+        }
+        .Ok { .. } => assert false
+    }
+    match plan_learn([secret.clone(), "extra"]) {
+        .Usage { message } => {
+            assert message == "unexpected argument"
+            assert !message.contains("topsecret")
+        }
+        .Run { .. } => assert false
+    }
+    match plan_mcp(["--run", secret.clone()], false) {
+        .Usage { message } => {
+            assert message == "invalid --run token"
+            assert !message.contains("topsecret")
+        }
+        _ => assert false
+    }
+    match plan_serve(["--port", secret.clone()]) {
+        .Usage { message } => {
+            assert message == "invalid port (expected 0-65535)"
+            assert !message.contains("topsecret")
+        }
+        .Run { .. } => assert false
+    }
+    match plan_init(["/w", secret.clone()]) {
+        .Usage { message } => {
+            assert message == "unexpected argument"
+            assert !message.contains("topsecret")
+        }
+        .Run { .. } => assert false
+    }
+    match plan_studio(["--user-data-dir", "relative/topsecret"]) {
+        .Usage { message } => assert !message.contains("topsecret")
+        _ => assert false
+    }
+}
+
+test "custom items validation rejects reserved names, files, and symlinks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root/clips")?
+        std.sys.write_text("/root/clips/keep.txt", "keep")?
+        assert validate_custom_items("/root", "clips") == .None
+        assert validate_custom_items("/root", "clips/nested") == .None
+        assert validate_custom_items("/root", "cutfac.yaml") is .Some(_)
+        assert validate_custom_items("/root", "FORMATS") is .Some(_)
+        assert validate_custom_items("/root", "items/extra") is .Some(_)
+        std.sys.write_text("/root/afile", "x")?
+        assert validate_custom_items("/root", "afile") is .Some(_)
+        assert validate_custom_items("/root", "afile/inner") is .Some(_)
+        std.sys.Fs.symlink("/root/clips", "/root/alink")?
+        assert validate_custom_items("/root", "alink") is .Some(_)
+    }
+}
+
+test "learn source resolution keeps links and absolute paths unchanged" {
+    provide { std.sys.MemFs } {
+        let url = "https://user:topsecret@example.com/post?token=topsecret"
+        assert resolve_learn_source(url) == url
+        assert resolve_learn_source("https://example.com/a") == "https://example.com/a"
+        assert resolve_learn_source("www.example.com/a") == "https://www.example.com/a"
+        assert resolve_learn_source("/abs/note.md") == "/abs/note.md"
+        let local = resolve_learn_source("note.md")
+        assert local.ends_with("note.md")
+        assert !local.contains("://")
+    }
+}
+
+test "learn relative paths resolve against the process working directory" {
+    provide { std.sys.Host } {
+        let cwd = std.sys.Fs.resolve(".")?
+        assert cwd.starts_with("/")
+        assert resolve_learn_source(".") == cwd
+    }
 }
 
 test "cli end-to-end across core, server, mcp, and ui in MemFs" {

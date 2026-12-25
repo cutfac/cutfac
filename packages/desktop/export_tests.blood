@@ -1,0 +1,69 @@
+namespace cutfac.desktop
+
+test "desktop export admits only regular media inside the workspace" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys } {
+        std.sys.Fs.make_dir_all("target")?
+        let t = std.test.TempDir.new_in(std.path.join(std.sys.cwd()?, "target"), "export-source-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let root = "$base/studio"
+        let ws = cutfac.core.Workspace { root: root.clone(), config: cutfac.core.WorkspaceConfig { name: "Synthetic" } }
+        std.sys.Fs.make_dir_all("$root/folder.mp4")?
+        std.sys.write_text("$base/outside.mp4", "outside")?
+        std.sys.write_text("$root/readme.txt", "text")?
+        std.sys.write_text("$root/clip.MOV", "clip")?
+        std.sys.write_text("$root/empty.mp4", "")?
+        let parent = std.os.DirFd.open_dir(base)?
+        defer std.os.DirFd.close_quiet(move parent)
+        parent.link_at_bytes("outside.mp4", parent, "studio/hardlink.mp4", 0)?
+        std.sys.Fs.symlink("clip.MOV", "$root/link.mov")?
+        std.sys.Fs.symlink("..", "$root/alias")?
+        for rel in ["../outside.mp4", "alias/outside.mp4", "link.mov", "hardlink.mp4", "empty.mp4", "readme.txt", "folder.mp4", "missing.mov"] {
+            let accepted = try {
+                let fd = export_source(ws, rel)?
+                std.os.close_quiet(move fd)
+                true
+            } catch {
+                cutfac.core.WorkspaceError.PathEscape { .. } => false
+                cutfac.core.WorkspaceError.Io { .. } => false
+                other => fail other
+            }
+            assert !accepted
+        }
+        let fd = export_source(ws, "clip.MOV")?
+        std.os.close_quiet(move fd)
+    }
+}
+
+test "desktop export publishes private bytes once and binds reveal to that file" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, ExportKit } {
+        std.sys.Fs.make_dir_all("target")?
+        let t = std.test.TempDir.new_in(std.path.join(std.sys.cwd()?, "target"), "export-publish-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.test.TempDir.path(t)
+        let ws = cutfac.core.Workspace { root: root.clone(), config: cutfac.core.WorkspaceConfig { name: "Synthetic" } }
+        std.sys.write_text("$root/clip.mp4", "video\0bytes")?
+        let source = export_source(ws, "clip.mp4")?
+        defer std.os.close_quiet(move source)
+        let path = "$root/완료.mp4"
+        let receipt = export_publish(source, path)?
+        assert std.sys.Fs.read_text(path)? == "video\0bytes"
+        assert (std.sys.Fs.lstat(path)?.mode & 0o777) == 0o600
+        assert export_matches(receipt, path)
+        assert !export_matches("", path)
+        assert !export_matches(receipt, "$root/clip.mp4")
+        std.sys.write_text("$root/other.mp4", "other writer")?
+        std.sys.Fs.rename("$root/other.mp4", path)?
+        assert !export_matches(receipt, path)
+        std.sys.Fs.symlink("완료.mp4", "$root/link.mp4")?
+        std.sys.Fs.symlink(".", "$root/alias")?
+        for target in [path.clone(), "$root/link.mp4", "$root/alias/new.mp4"] {
+            let next = export_source(ws, "clip.mp4")?
+            defer std.os.close_quiet(move next)
+            assert (export_publish(next, target) ?? "").is_empty()
+        }
+        assert std.sys.Fs.read_text(path)? == "other writer"
+        assert std.sys.Fs.lstat("$root/link.mp4")?.kind == .Symlink
+        assert std.sys.Fs.list(root)?.len() == 4
+    }
+}

@@ -1,0 +1,1759 @@
+namespace cutfac.core
+
+// Canvas geometry: item/figure conversion, binding lookup, connector resolution, figure edits and
+// row binding synchronization. Mirrors the core canvas rules on the JSON planning book.
+
+pub const CV_CUT_WIDTH: f64 = 266.0
+pub const CV_CUT_HEIGHT: f64 = 312.0
+pub const CV_CUT_GAP: f64 = 36.0
+pub const CV_ROW_PAD: f64 = 16.0
+pub const CV_ROW_HEADER: f64 = 64.0
+pub const CV_NOTE_WIDTH: f64 = 240.0
+pub const CV_NOTE_HEIGHT: f64 = 176.0
+pub const CV_REFERENCE_WIDTH: f64 = 220.0
+pub const CV_REFERENCE_HEIGHT: f64 = 176.0
+pub const CV_ROW_STEP: f64 = 440.0
+pub const CV_PI: f64 = 3.141592653589793
+
+pub struct CvStyle {
+    pub color: str = "ink"
+    pub size: str = "m"
+    pub fill: str = "none"
+}
+
+pub struct CvTarget {
+    pub is_row: bool = false
+    pub item: str = ""
+    pub row: str = ""
+    pub cut: str = ""
+}
+
+pub struct CvBind {
+    pub target: CvTarget = CvTarget {}
+    pub has_anchor: bool = false
+    pub ax: f64 = 0.0
+    pub ay: f64 = 0.0
+    pub exact: bool = false
+}
+
+pub struct CvTerm {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub has_bind: bool = false
+    pub bind: CvBind = CvBind {}
+}
+
+pub struct CvGeom {
+    pub id: str = ""
+    pub kind: str = ""
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub has_w: bool = false
+    pub h: f64 = 0.0
+    pub text: str = ""
+    pub has_text: bool = false
+    pub style: CvStyle = CvStyle {}
+    pub start: CvTerm = CvTerm {}
+    pub end: CvTerm = CvTerm {}
+    pub bend: f64 = 0.0
+    pub has_motion: bool = false
+    pub motion: str = ""
+}
+
+pub struct CvBox {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub outline: str = "rect"
+    pub radius: f64 = 0.0
+    pub stroke: f64 = 1.0
+    pub target: CvTarget = CvTarget {}
+}
+
+@derive(Copy)
+pub struct CvPoint {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct CvRect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+pub struct CvCurve {
+    pub sx: f64 = 0.0
+    pub sy: f64 = 0.0
+    pub ex: f64 = 0.0
+    pub ey: f64 = 0.0
+    pub has_arc: bool = false
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub r: f64 = 0.0
+    pub sweep_pos: bool = true
+    pub angle: f64 = 0.0
+    pub length: f64 = 0.0
+    pub extrema: Vec<f64> = []
+}
+
+pub struct CvResolved {
+    pub start: CvPoint = CvPoint {}
+    pub end: CvPoint = CvPoint {}
+    pub bounds: CvRect = CvRect {}
+}
+
+pub fn cv_target_key(t: CvTarget) -> str {
+    if t.is_row {
+        "cut:${t.row}:${t.cut}"
+    } else {
+        "item:${t.item}"
+    }
+}
+
+pub fn cv_same_target(a: CvTarget, b: CvTarget) -> bool {
+    if a.is_row != b.is_row {
+        return false
+    }
+    if a.is_row {
+        return a.row == b.row && a.cut == b.cut
+    }
+    a.item == b.item
+}
+
+fn cv_figure_stroke(size: str) -> f64 {
+    if size == "s" { 1.5 } else if size == "l" { 4.0 } else if size == "xl" { 7.0 } else { 2.5 }
+}
+
+fn cv_figure_font(size: str) -> f64 {
+    if size == "s" { 14.0 } else if size == "l" { 26.0 } else if size == "xl" { 36.0 } else { 18.0 }
+}
+
+fn cv_parse_binding(bind: view std.json.Value) -> CvBind {
+    let out = CvBind {}
+    if bind.get_view("to") is .Some(to) {
+        if to.as_str() is .Some(s) {
+            out.target = CvTarget { item: s }
+        } else if to.is_object() {
+            out.target = CvTarget {
+                is_row: true
+                row: cvj_str_field(to, "row") ?? ""
+                cut: cvj_str_field(to, "cut") ?? ""
+            }
+        }
+    }
+    if bind.get_view("at") is .Some(at) {
+        if at.is_object() {
+            out.has_anchor = true
+            out.ax = cvj_f64_field(at, "x") ?? 0.0
+            out.ay = cvj_f64_field(at, "y") ?? 0.0
+        }
+    }
+    if cvj_bool_field(bind, "exact") == .Some(true) {
+        out.exact = true
+    }
+    out
+}
+
+fn cv_parse_terminal(term: view std.json.Value, ox: f64, oy: f64) -> CvTerm {
+    let out = CvTerm {}
+    out.x = ox + (cvj_f64_field(term, "x") ?? 0.0)
+    out.y = oy + (cvj_f64_field(term, "y") ?? 0.0)
+    if term.get_view("bind") is .Some(bind) {
+        if !bind.is_null() {
+            out.has_bind = true
+            out.bind = cv_parse_binding(bind)
+        }
+    }
+    out
+}
+
+pub fn cv_item_to_geom(item: view std.json.Value) -> CvGeom {
+    let kind = cvj_str_field(item, "kind") ?? ""
+    let g = CvGeom {
+        id: cvj_str_field(item, "id") ?? ""
+        kind: kind.clone()
+    }
+    g.style = CvStyle {
+        color: cvj_str_field(item, "color") ?? "ink"
+        size: cvj_str_field(item, "size") ?? "m"
+        fill: if (kind == "rect" || kind == "ellipse") {
+            cvj_str_field(item, "fill") ?? "none"
+        } else { "none" }
+    }
+    if kind == "arrow" || kind == "line" {
+        let ox = cvj_f64_field(item, "x") ?? 0.0
+        let oy = cvj_f64_field(item, "y") ?? 0.0
+        if item.get_view("start") is .Some(start) {
+            g.start = cv_parse_terminal(start, ox, oy)
+        }
+        if item.get_view("end") is .Some(end) {
+            g.end = cv_parse_terminal(end, ox, oy)
+        }
+        g.bend = cvj_f64_field(item, "bend") ?? 0.0
+        if kind == "arrow" {
+            if item.get_view("text") is .Some(text) {
+                if text.as_str() is .Some(s) {
+                    g.has_text = true
+                    g.text = s
+                }
+            }
+            if item.get_view("motion") is .Some(motion) {
+                if motion.as_str() is .Some(m) {
+                    g.has_motion = true
+                    g.motion = m
+                }
+            }
+        }
+        return g
+    }
+    g.x = cvj_f64_field(item, "x") ?? 0.0
+    g.y = cvj_f64_field(item, "y") ?? 0.0
+    if item.get_view("w") is .Some(wv) {
+        if wv.as_f64() is .Some(w) {
+            g.has_w = true
+            g.w = w
+        }
+    }
+    g.h = cvj_f64_field(item, "h") ?? 0.0
+    if item.get_view("text") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            g.has_text = true
+            g.text = s
+        }
+    }
+    g
+}
+
+fn cv_bind_json(bind: CvBind) -> std.json.Value {
+    let o = cvj_obj()
+    if bind.target.is_row {
+        let to = cvj_obj()
+        cvj_put(mut to, "row", cvj_str(bind.target.row))
+        cvj_put(mut to, "cut", cvj_str(bind.target.cut))
+        cvj_put(mut o, "to", cvj_obj_finish(move to))
+    } else {
+        cvj_put(mut o, "to", cvj_str(bind.target.item))
+    }
+    if bind.has_anchor {
+        let at = cvj_obj()
+        cvj_put(mut at, "x", cvj_num(bind.ax))
+        cvj_put(mut at, "y", cvj_num(bind.ay))
+        cvj_put(mut o, "at", cvj_obj_finish(move at))
+    }
+    if bind.exact {
+        cvj_put(mut o, "exact", cvj_bool(true))
+    }
+    cvj_obj_finish(move o)
+}
+
+fn cv_terminal_json(term: CvTerm, origin_x: f64, origin_y: f64, arrow: bool) -> std.json.Value {
+    let o = cvj_obj()
+    let rx = term.x - origin_x
+    let ry = term.y - origin_y
+    cvj_put(mut o, "x", cvj_num(rx))
+    cvj_put(mut o, "y", cvj_num(ry))
+    if arrow && term.has_bind {
+        cvj_put(mut o, "bind", cv_bind_json(term.bind))
+    }
+    cvj_obj_finish(move o)
+}
+
+/// Convert a geometry to the stored CanvasFigure JSON object (schema field order, no rev).
+pub fn cv_geom_to_item(geom: CvGeom) -> std.json.Value {
+    let o = cvj_obj()
+    cvj_put(mut o, "id", cvj_str(geom.id))
+    if geom.kind != "arrow" && geom.kind != "line" {
+        cvj_put(mut o, "x", cvj_num(geom.x))
+        cvj_put(mut o, "y", cvj_num(geom.y))
+    } else {
+        let ox = if geom.start.x < geom.end.x { geom.start.x } else { geom.end.x }
+        let oy = if geom.start.y < geom.end.y { geom.start.y } else { geom.end.y }
+        cvj_put(mut o, "x", cvj_num(ox))
+        cvj_put(mut o, "y", cvj_num(oy))
+    }
+    if geom.style.color != "ink" {
+        cvj_put(mut o, "color", cvj_str(geom.style.color))
+    }
+    if geom.style.size != "m" {
+        cvj_put(mut o, "size", cvj_str(geom.style.size))
+    }
+    cvj_put(mut o, "kind", cvj_str(geom.kind))
+    if geom.kind == "rect" || geom.kind == "ellipse" {
+        cvj_put(mut o, "w", cvj_num(geom.w))
+        cvj_put(mut o, "h", cvj_num(geom.h))
+        if geom.style.fill != "none" {
+            cvj_put(mut o, "fill", cvj_str(geom.style.fill))
+        }
+        if geom.has_text && !geom.text.trim().is_empty() {
+            cvj_put(mut o, "text", cvj_str(geom.text))
+        }
+        return cvj_obj_finish(move o)
+    }
+    if geom.kind == "text" {
+        cvj_put(mut o, "text", cvj_str(geom.text))
+        if geom.has_w {
+            cvj_put(mut o, "w", cvj_num(geom.w))
+        }
+        return cvj_obj_finish(move o)
+    }
+    if geom.kind == "arrow" {
+        if geom.has_motion {
+            cvj_put(mut o, "motion", cvj_str(geom.motion))
+        }
+        let ox = if geom.start.x < geom.end.x { geom.start.x } else { geom.end.x }
+        let oy = if geom.start.y < geom.end.y { geom.start.y } else { geom.end.y }
+        cvj_put(mut o, "start", cv_terminal_json(geom.start, ox, oy, true))
+        cvj_put(mut o, "end", cv_terminal_json(geom.end, ox, oy, true))
+        if geom.bend != 0.0 {
+            cvj_put(mut o, "bend", cvj_num(geom.bend))
+        }
+        if geom.has_text && !geom.text.trim().is_empty() {
+            cvj_put(mut o, "text", cvj_str(geom.text))
+        }
+        return cvj_obj_finish(move o)
+    }
+    // line
+    let ox = if geom.start.x < geom.end.x { geom.start.x } else { geom.end.x }
+    let oy = if geom.start.y < geom.end.y { geom.start.y } else { geom.end.y }
+    cvj_put(mut o, "start", cv_terminal_json(geom.start, ox, oy, false))
+    cvj_put(mut o, "end", cv_terminal_json(geom.end, ox, oy, false))
+    if geom.bend != 0.0 {
+        cvj_put(mut o, "bend", cvj_num(geom.bend))
+    }
+    cvj_obj_finish(move o)
+}
+
+// ---------------------------------------------------------------------------
+// Outline math
+
+fn cv_rect_distance(x: f64, y: f64, radius: f64) -> f64 {
+    let dx = x + radius
+    let dy = y + radius
+    let px = if dx > 0.0 { dx } else { 0.0 }
+    let py = if dy > 0.0 { dy } else { 0.0 }
+    let inner = if dx > dy { dx } else { dy }
+    let m = if inner < 0.0 { inner } else { 0.0 }
+    std.f64.hypot(px, py) + m - radius
+}
+
+fn cv_corner(box: CvBox) -> f64 {
+    if box.outline != "roundrect" {
+        return 0.0
+    }
+    let r = box.radius
+    let half_w = box.w / 2.0
+    let half_h = box.h / 2.0
+    if r > half_w { r = half_w }
+    if r > half_h { r = half_h }
+    r
+}
+
+fn cv_ellipse_distance(x: f64, y: f64, a: f64, b: f64) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        let px = if x - a > 0.0 { x - a } else { 0.0 }
+        let py = if y - b > 0.0 { y - b } else { 0.0 }
+        return std.f64.hypot(px, py)
+    }
+    if a == b {
+        return std.f64.hypot(x, y) - a
+    }
+    let lo: f64 = 0.0
+    let hi: f64 = CV_PI / 2.0
+    let i: u64 = 0
+    while i < 32 {
+        let t = (lo + hi) / 2.0
+        let ct = std.f64.cos(t)
+        let st = std.f64.sin(t)
+        let slope = (a * x) / ct - (b * y) / st + b * b - a * a
+        if slope < 0.0 {
+            lo = t
+        } else {
+            hi = t
+        }
+        i += 1
+    }
+    let angle = (lo + hi) / 2.0
+    let distance = std.f64.hypot(a * std.f64.cos(angle) - x, b * std.f64.sin(angle) - y)
+    let inside = (x / a) * (x / a) + (y / b) * (y / b) < 1.0
+    if inside { -distance } else { distance }
+}
+
+pub fn cv_outline_distance(box: CvBox, point: CvPoint) -> f64 {
+    let a = box.w / 2.0
+    let b = box.h / 2.0
+    let dx = abs_f64(point.x - box.x - a)
+    let dy = abs_f64(point.y - box.y - b)
+    if box.outline == "ellipse" {
+        cv_ellipse_distance(dx, dy, a, b)
+    } else {
+        cv_rect_distance(dx - a, dy - b, cv_corner(box))
+    }
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+pub fn cv_inside_outline(box: CvBox, point: CvPoint, gap: f64) -> bool {
+    let a = box.w / 2.0 + gap
+    let b = box.h / 2.0 + gap
+    let dx = abs_f64(point.x - (box.x + box.w / 2.0))
+    let dy = abs_f64(point.y - (box.y + box.h / 2.0))
+    if dx > a || dy > b {
+        return false
+    }
+    if box.outline == "rect" || a == 0.0 || b == 0.0 {
+        return true
+    }
+    if box.outline == "ellipse" {
+        return (dx / a) * (dx / a) + (dy / b) * (dy / b) <= 1.0
+    }
+    cv_rect_distance(dx - a, dy - b, cv_corner(box) + gap) <= 0.0
+}
+
+fn cv_half_width(box: CvBox, y: f64) -> f64 {
+    let a = box.w / 2.0
+    let b = box.h / 2.0
+    let dy = abs_f64(y - box.y - b)
+    if box.outline == "ellipse" && b > 0.0 {
+        let q = 1.0 - (dy / b) * (dy / b)
+        let sq = if q > 0.0 { std.f64.sqrt(q) } else { 0.0 }
+        return a * sq
+    }
+    let r = cv_corner(box)
+    let inside = dy - b + r
+    let q = if inside > 0.0 { inside } else { 0.0 }
+    let rad = r * r - q * q
+    let sq = if rad > 0.0 { std.f64.sqrt(rad) } else { 0.0 }
+    a - r + sq
+}
+
+pub fn cv_outlines_overlap(a: CvBox, b: CvBox) -> bool {
+    let mut_top = if a.y > b.y { a.y } else { b.y }
+    let mut_bottom = if a.y + a.h < b.y + b.h { a.y + a.h } else { b.y + b.h }
+    let dx = abs_f64((a.x + a.w / 2.0) - (b.x + b.w / 2.0))
+    if mut_bottom < mut_top || dx > (a.w + b.w) / 2.0 {
+        return false
+    }
+    if a.outline == "rect" && b.outline == "rect" {
+        return true
+    }
+    let i: u64 = 0
+    while i < 32 {
+        let step = (mut_bottom - mut_top) / 3.0
+        let left = cv_half_width(a, mut_top + step) + cv_half_width(b, mut_top + step) - dx
+        let right = cv_half_width(a, mut_bottom - step) + cv_half_width(b, mut_bottom - step) - dx
+        if left >= 0.0 || right >= 0.0 {
+            return true
+        }
+        if left > right {
+            mut_bottom = mut_bottom - step
+        } else {
+            mut_top = mut_top + step
+        }
+        i += 1
+    }
+    false
+}
+
+fn cv_bind_point(box: CvBox, has_anchor: bool, ax: f64, ay: f64) -> CvPoint {
+    let fx = if has_anchor { ax } else { 0.5 }
+    let fy = if has_anchor { ay } else { 0.5 }
+    CvPoint { x: box.x + fx * box.w, y: box.y + fy * box.h }
+}
+
+fn cv_text_box(geom: CvGeom) -> CvRect {
+    let font = cv_figure_font(geom.style.size)
+    let base = if geom.has_w { geom.w / font } else { 999999999.0 }
+    let limit = base
+    let widest: f64 = 0.6
+    let width: f64 = 0.0
+    let count: u64 = 1
+    let mut_widest = widest
+    let mut_width = width
+    let mut_count = count
+    for raw in geom.text.chars() {
+        let em = if cv_is_wide(raw) { 1.0 } else { 0.6 }
+        if raw == 10u32 || (mut_width > 0.0 && mut_width + em > limit + 1e-9) {
+            mut_count += 1
+            mut_width = 0.0
+        }
+        if raw != 10u32 {
+            mut_width += em
+            if mut_width > mut_widest {
+                mut_widest = mut_width
+            }
+        }
+    }
+    let w = if geom.has_w { geom.w } else { mut_widest * font }
+    let h = mut_count.to_f64() * 1.3 * font
+    CvRect { x: geom.x, y: geom.y, w, h }
+}
+
+fn cv_is_wide(cp: u32) -> bool {
+    (cp >= 0x3000 && cp <= 0x30ff) ||
+    (cp >= 0x31f0 && cp <= 0x31ff) ||
+    (cp >= 0xff01 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0x20000 && cp <= 0x2fa1f) ||
+    (cp >= 0x1100 && cp <= 0x11ff) ||
+    (cp >= 0x3130 && cp <= 0x318f) ||
+    (cp >= 0xa960 && cp <= 0xa97f) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xd7b0 && cp <= 0xd7ff)
+}
+
+// ---------------------------------------------------------------------------
+// Book canvas access and lookup
+
+pub fn cv_canvas_of(book: view std.json.Value) -> std.json.Value {
+    if book.get_view("canvas") is .Some(canvas) {
+        if !canvas.is_null() && canvas.is_object() {
+            return canvas.to_owned()
+        }
+    }
+    let current = cvj_str_field(book, "current") ?? ""
+    let mut_board_id = ""
+    let versions = if book.get_view("versions") is .Some(v) {
+        cvj_list_items(v) ?? []
+    } else { [] }
+    let i: u64 = 0
+    while i < versions.len() {
+        let kind = if versions[i].get_view("value") is .Some(val) {
+            cvj_str_field(val, "kind") ?? ""
+        } else { "" }
+        if kind == "board" {
+            mut_board_id = cvj_str_field(versions[i], "id") ?? ""
+            if !current.is_empty() && mut_board_id == current {
+                break
+            }
+        }
+        i += 1
+    }
+    let items: Vec<std.json.Value> = []
+    if !mut_board_id.is_empty() {
+        let row = cvj_obj()
+        cvj_put(mut row, "id", cvj_str("main"))
+        cvj_put(mut row, "kind", cvj_str("row"))
+        cvj_put(mut row, "x", cvj_num(0.0))
+        cvj_put(mut row, "y", cvj_num(0.0))
+        cvj_put(mut row, "version", cvj_str(mut_board_id))
+        items.push(cvj_obj_finish(move row))
+    }
+    let canvas = cvj_obj()
+    cvj_put(mut canvas, "items", cvj_list(items))
+    cvj_obj_finish(move canvas)
+}
+
+pub fn cv_book_without_drafts(book: view std.json.Value) -> std.json.Value {
+    let out = book.to_owned()
+    cvj_set(out, "drafts", cvj_list([]))
+}
+
+pub fn cv_row_plan(book: view std.json.Value, version_id: str) -> Option<std.json.Value> {
+    if book.get_view("drafts") is .Some(drafts_view) {
+        if cvj_list_items(drafts_view) is .Some(drafts) {
+            let i: u64 = 0
+            while i < drafts.len() {
+                if cvj_str_field(drafts[i], "base") is .Some(base) && base == version_id {
+                    if drafts[i].get_view("value") is .Some(value) {
+                        if cvj_str_field(value, "kind") is .Some(kind) && kind == "board" {
+                            if value.get_view("plan") is .Some(plan) {
+                                return .Some(plan.to_owned())
+                            }
+                        }
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    if book.get_view("versions") is .Some(versions_view) {
+        if cvj_list_items(versions_view) is .Some(versions) {
+            let i: u64 = 0
+            while i < versions.len() {
+                if cvj_str_field(versions[i], "id") is .Some(id) && id == version_id {
+                    if versions[i].get_view("value") is .Some(value) {
+                        if cvj_str_field(value, "kind") is .Some(kind) && kind == "board" {
+                            if value.get_view("plan") is .Some(plan) {
+                                return .Some(plan.to_owned())
+                            }
+                        }
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    .None
+}
+
+pub fn cv_find_item(items: Vec<std.json.Value>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if cvj_str_field(items[i], "id") is .Some(found) {
+            if found == id { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn cv_lookup_box(items: Vec<std.json.Value>, book: view std.json.Value, target: CvTarget) -> Option<CvBox> {
+    if target.is_row {
+        let .Some(idx) = cv_find_item(items, target.row) else { return .None }
+        let item = items[idx]
+        if (cvj_str_field(item, "kind") ?? "") != "row" {
+            return .None
+        }
+        let version = cvj_str_field(item, "version") ?? ""
+        let .Some(plan) = cv_row_plan(book, version) else { return .None }
+        let shots = if plan.get_view("shots") is .Some(sv) {
+            cvj_list_items(sv) ?? []
+        } else { [] }
+        let mut_cut_idx: i64 = -1
+        let i: u64 = 0
+        while i < shots.len() {
+            if cvj_str_field(shots[i], "id") is .Some(sid) && sid == target.cut {
+                mut_cut_idx = i.to_i64()
+                break
+            }
+            i += 1
+        }
+        if mut_cut_idx < 0 {
+            return .None
+        }
+        let ci = mut_cut_idx.to_u64()
+        let rx = cvj_f64_field(item, "x") ?? 0.0
+        let ry = cvj_f64_field(item, "y") ?? 0.0
+        let x = rx + CV_ROW_PAD + ci.to_f64() * (CV_CUT_WIDTH + CV_CUT_GAP)
+        let y = ry + CV_ROW_HEADER
+        return .Some(CvBox {
+            x, y,
+            w: CV_CUT_WIDTH,
+            h: CV_CUT_HEIGHT,
+            outline: "roundrect",
+            radius: 24.0,
+            stroke: 1.0,
+            target: target.clone()
+        })
+    }
+    let .Some(idx) = cv_find_item(items, target.item) else { return .None }
+    let item = items[idx]
+    let kind = cvj_str_field(item, "kind") ?? ""
+    if kind == "row" {
+        return .None
+    }
+    let x = cvj_f64_field(item, "x") ?? 0.0
+    let y = cvj_f64_field(item, "y") ?? 0.0
+    if kind == "note" || kind == "reference" || kind == "cut" {
+        let w = if kind == "note" {
+            cvj_f64_field(item, "w") ?? CV_NOTE_WIDTH
+        } else if kind == "reference" {
+            CV_REFERENCE_WIDTH
+        } else {
+            CV_CUT_WIDTH
+        }
+        let h = if kind == "note" {
+            cvj_f64_field(item, "h") ?? CV_NOTE_HEIGHT
+        } else if kind == "reference" {
+            CV_REFERENCE_HEIGHT
+        } else {
+            CV_CUT_HEIGHT
+        }
+        return .Some(CvBox {
+            x, y, w, h, outline: "roundrect", radius: 24.0, stroke: 1.0, target: target.clone()
+        })
+    }
+    if kind == "rect" || kind == "ellipse" || kind == "text" {
+        let geom = cv_item_to_geom(item)
+        if kind == "text" {
+            let tb = cv_text_box(geom)
+            return .Some(CvBox {
+                x: tb.x, y: tb.y, w: tb.w, h: tb.h,
+                outline: "rect", radius: 0.0, stroke: 0.0, target: target.clone()
+            })
+        }
+        return .Some(CvBox {
+            x: geom.x, y: geom.y, w: geom.w, h: geom.h,
+            outline: kind, radius: 0.0, stroke: cv_figure_stroke(geom.style.size), target: target.clone()
+        })
+    }
+    .None
+}
+
+fn cv_lookup_box_prev(prior: Vec<std.json.Value>, before: view std.json.Value, saved_before: view std.json.Value, target: CvTarget) -> Option<CvBox> {
+    if cv_lookup_box(prior, before, target) is .Some(found) {
+        return .Some(found)
+    }
+    cv_lookup_box(prior, saved_before, target)
+}
+
+fn cv_bind_box(items: Vec<std.json.Value>, book: view std.json.Value, term: CvTerm) -> Option<CvBox> {
+    if !term.has_bind {
+        return .None
+    }
+    cv_lookup_box(items, book, term.bind.target)
+}
+
+// ---------------------------------------------------------------------------
+// Connector resolution
+
+fn cv_direction(sx: f64, sy: f64, ex: f64, ey: f64) -> CvPoint {
+    let dx = ex - sx
+    let dy = ey - sy
+    let len = std.f64.hypot(dx, dy)
+    if len == 0.0 {
+        return CvPoint { x: 1.0, y: 0.0 }
+    }
+    CvPoint { x: dx / len, y: dy / len }
+}
+
+fn cv_progress(has_arc: bool, cx: f64, cy: f64, sweep_pos: bool, sx: f64, sy: f64, px: f64, py: f64) -> f64 {
+    if !has_arc {
+        return 0.0
+    }
+    let from = std.f64.atan2(sy - cy, sx - cx)
+    let to = std.f64.atan2(py - cy, px - cx)
+    let angle = if sweep_pos { to - from } else { from - to }
+    if angle < 0.0 { angle + 2.0 * CV_PI } else { angle }
+}
+
+fn cv_curve_at(c: CvCurve, t: f64) -> CvPoint {
+    if t == 0.0 {
+        return CvPoint { x: c.sx, y: c.sy }
+    }
+    if t == 1.0 {
+        return CvPoint { x: c.ex, y: c.ey }
+    }
+    if !c.has_arc {
+        return CvPoint { x: c.sx + (c.ex - c.sx) * t, y: c.sy + (c.ey - c.sy) * t }
+    }
+    let turn = c.angle * t * (if c.sweep_pos { 1.0 } else { -1.0 })
+    let sin = std.f64.sin(turn)
+    let half = std.f64.sin(turn / 2.0)
+    let cos_minus_one = -2.0 * half * half
+    let dx = c.sx - c.cx
+    let dy = c.sy - c.cy
+    CvPoint {
+        x: c.sx + dx * cos_minus_one - dy * sin
+        y: c.sy + dy * cos_minus_one + dx * sin
+    }
+}
+
+fn cv_sorted_push(mut v: Vec<f64>, x: f64) {
+    let pos = v.len()
+    let i: u64 = 0
+    while i < v.len() {
+        if x < v[i] {
+            pos = i
+            break
+        }
+        i += 1
+    }
+    let out: Vec<f64> = []
+    let j: u64 = 0
+    while j < v.len() {
+        if j == pos {
+            out.push(x)
+        }
+        out.push(v[j])
+        j += 1
+    }
+    if pos == v.len() {
+        out.push(x)
+    }
+    v.clear()
+    let k: u64 = 0
+    while k < out.len() {
+        v.push(out[k])
+        k += 1
+    }
+}
+
+fn cv_make_curve(sx: f64, sy: f64, ex: f64, ey: f64, bend: f64) -> CvCurve {
+    let chord = std.f64.hypot(ex - sx, ey - sy)
+    if abs_f64(bend) < 4.0 || chord == 0.0 {
+        return CvCurve {
+            sx, sy, ex, ey,
+            has_arc: false,
+            angle: 0.0,
+            length: chord,
+            extrema: []
+        }
+    }
+    let unit = cv_direction(sx, sy, ex, ey)
+    let ab = abs_f64(bend)
+    let r = ab / 2.0 + (chord * chord) / (8.0 * ab)
+    let sign = if bend > 0.0 { 1.0 } else { -1.0 }
+    let offset = bend - sign * r
+    let cx = (sx + ex) / 2.0 + offset * unit.y
+    let cy = (sy + ey) / 2.0 - offset * unit.x
+    let sweep_pos = bend > 0.0
+    let angle = cv_progress(true, cx, cy, sweep_pos, sx, sy, ex, ey)
+    let length = r * angle
+    let extrema: Vec<f64> = []
+    let approx: Vec<f64> = [0.0]
+    let _ = approx
+    let pts: Vec<(f64, f64)> = []
+    let _ = pts
+    // Cardinal extremes: right, bottom, left, top.
+    let cand_x: Vec<f64> = [cx + r, cx, cx - r, cx]
+    let cand_y: Vec<f64> = [cy, cy + r, cy, cy - r]
+    let mut_extrema = extrema
+    let i: u64 = 0
+    while i < 4 {
+        let t = cv_progress(true, cx, cy, sweep_pos, sx, sy, cand_x[i], cand_y[i]) / angle
+        if t > 0.0 && t < 1.0 {
+            cv_sorted_push(mut mut_extrema, t)
+        }
+        i += 1
+    }
+    CvCurve {
+        sx, sy, ex, ey,
+        has_arc: true,
+        cx, cy, r,
+        sweep_pos,
+        angle,
+        length,
+        extrema: mut_extrema
+    }
+}
+
+fn cv_clamp_between(value: f64, a: f64, b: f64) -> f64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+pub fn cv_first_entry(curve: CvCurve, box: CvBox, gap: f64, reverse: bool) -> Option<f64> {
+    let center_x = box.x + box.w / 2.0
+    let center_y = box.y + box.h / 2.0
+    let mut_t = if reverse { 1.0 } else { 0.0 }
+    let mut_p = cv_curve_at(curve, mut_t)
+    if cv_inside_outline(box, mut_p, gap) {
+        return .Some(mut_t)
+    }
+    if !curve.has_arc {
+        let t_end = 1.0 - mut_t
+        let end_p = cv_curve_at(curve, t_end)
+        let dx = abs_f64(mut_p.x - center_x) - box.w / 2.0 - gap
+        let dy = abs_f64(mut_p.y - center_y) - box.h / 2.0 - gap
+        let ex_diff = abs_f64(end_p.x - mut_p.x)
+        let ey_diff = abs_f64(end_p.y - mut_p.y)
+        let term_x = if dx <= 0.0 {
+            0.0
+        } else if ex_diff == 0.0 {
+            1000000000.0
+        } else {
+            dx / ex_diff
+        }
+        let term_y = if dy <= 0.0 {
+            0.0
+        } else if ey_diff == 0.0 {
+            1000000000.0
+        } else {
+            dy / ey_diff
+        }
+        let entry = if term_x > term_y { term_x } else { term_y }
+        if entry > 1.0 {
+            return .None
+        }
+        let at = if reverse { 1.0 - entry } else { entry }
+        let p_at = cv_curve_at(curve, at)
+        if cv_inside_outline(box, p_at, gap) {
+            return .Some(at)
+        }
+    }
+    // Stops: extrema in path order, then the far end.
+    let mut_stops: Vec<f64> = []
+    if reverse {
+        let n = curve.extrema.len()
+        let i: u64 = 0
+        while i < n {
+            mut_stops.push(curve.extrema[n - 1 - i])
+            i += 1
+        }
+        mut_stops.push(0.0)
+    } else {
+        let i: u64 = 0
+        while i < curve.extrema.len() {
+            mut_stops.push(curve.extrema[i])
+            i += 1
+        }
+        mut_stops.push(1.0)
+    }
+    let mut_subdivisions: u64 = 0
+    let si: u64 = 0
+    while si < mut_stops.len() {
+        let stop = mut_stops[si]
+        let next_p = cv_curve_at(curve, stop)
+        // Iterative DFS visit matching the recursive left-first search.
+        let stack_lo: Vec<f64> = [mut_t]
+        let stack_hi: Vec<f64> = [stop]
+        let stack_ax: Vec<f64> = [mut_p.x]
+        let stack_ay: Vec<f64> = [mut_p.y]
+        let stack_bx: Vec<f64> = [next_p.x]
+        let stack_by: Vec<f64> = [next_p.y]
+        while !stack_lo.is_empty() {
+            let top = stack_lo.len() - 1
+            let lo = stack_lo[top]
+            let hi = stack_hi[top]
+            let ax = stack_ax[top]
+            let ay = stack_ay[top]
+            let bx = stack_bx[top]
+            let by = stack_by[top]
+            stack_lo.pop() ?? 0.0
+            stack_hi.pop() ?? 0.0
+            stack_ax.pop() ?? 0.0
+            stack_ay.pop() ?? 0.0
+            stack_bx.pop() ?? 0.0
+            stack_by.pop() ?? 0.0
+            let cx = cv_clamp_between(center_x, ax, bx)
+            let cy = cv_clamp_between(center_y, ay, by)
+            let closest = CvPoint { x: cx, y: cy }
+            if !cv_inside_outline(box, closest, gap) {
+                continue
+            }
+            mut_subdivisions += 1
+            let bp = CvPoint { x: bx, y: by }
+            if mut_subdivisions > 256 && !cv_inside_outline(box, bp, gap) {
+                continue
+            }
+            if abs_f64(hi - lo) * curve.length < 1e-7 {
+                return .Some(hi)
+            }
+            let t = (lo + hi) / 2.0
+            let p = cv_curve_at(curve, t)
+            // Push right first so left is visited first.
+            stack_lo.push(t)
+            stack_hi.push(hi)
+            stack_ax.push(p.x)
+            stack_ay.push(p.y)
+            stack_bx.push(bx)
+            stack_by.push(by)
+            stack_lo.push(lo)
+            stack_hi.push(t)
+            stack_ax.push(ax)
+            stack_ay.push(ay)
+            stack_bx.push(p.x)
+            stack_by.push(p.y)
+        }
+        mut_t = stop
+        mut_p = next_p
+        si += 1
+    }
+    .None
+}
+
+fn cv_arrow_head(sx: f64, sy: f64, tip: CvPoint, has_arc: bool, cx: f64, cy: f64, r: f64, sweep_pos: bool, length: f64, stroke: f64) -> (CvPoint, CvPoint) {
+    let unit = if !has_arc {
+        cv_direction(sx, sy, tip.x, tip.y)
+    } else {
+        let sign = if sweep_pos { 1.0 } else { -1.0 }
+        CvPoint { x: sign * (cy - tip.y) / r, y: sign * (tip.x - cx) / r }
+    }
+    let mut_size = 5.0 * stroke
+    let min_size = 2.0 * stroke
+    let len_part = length / 5.0
+    if mut_size < min_size {
+        mut_size = min_size
+    }
+    if mut_size > len_part {
+        mut_size = len_part
+    }
+    // Math.min(5*stroke, Math.max(2*stroke, length/5))
+    let mut_size2 = 5.0 * stroke
+    let m = if len_part > 2.0 * stroke { len_part } else { 2.0 * stroke }
+    if m < mut_size2 {
+        mut_size2 = m
+    }
+    let size = mut_size2
+    let angle = 28.0 * CV_PI / 180.0
+    let spread = std.f64.sin(angle) * size
+    let cos_a = std.f64.cos(angle)
+    let x = tip.x - unit.x * cos_a * size
+    let y = tip.y - unit.y * cos_a * size
+    let left = CvPoint { x: x + unit.y * spread, y: y - unit.x * spread }
+    let right = CvPoint { x: x - unit.y * spread, y: y + unit.x * spread }
+    (left, right)
+}
+
+fn cv_resolved_from_curve(kind: str, style: CvStyle, curve: CvCurve, from: f64, to: f64) -> CvResolved {
+    let start = cv_curve_at(curve, from)
+    let end = cv_curve_at(curve, to)
+    let stroke = cv_figure_stroke(style.size)
+    let seg_len = curve.length * (to - from)
+    let mut_min_x = if start.x < end.x { start.x } else { end.x }
+    let mut_max_x = if start.x > end.x { start.x } else { end.x }
+    let mut_min_y = if start.y < end.y { start.y } else { end.y }
+    let mut_max_y = if start.y > end.y { start.y } else { end.y }
+    let i: u64 = 0
+    while i < curve.extrema.len() {
+        let t = curve.extrema[i]
+        if t > from && t < to {
+            let p = cv_curve_at(curve, t)
+            if p.x < mut_min_x { mut_min_x = p.x }
+            if p.x > mut_max_x { mut_max_x = p.x }
+            if p.y < mut_min_y { mut_min_y = p.y }
+            if p.y > mut_max_y { mut_max_y = p.y }
+        }
+        i += 1
+    }
+    if kind == "arrow" {
+        let (left, right) = cv_arrow_head(start.x, start.y, end, curve.has_arc, curve.cx, curve.cy, curve.r, curve.sweep_pos, seg_len, stroke)
+        let pts: Vec<CvPoint> = [left, right]
+        let j: u64 = 0
+        while j < pts.len() {
+            let p = pts[j]
+            if p.x < mut_min_x { mut_min_x = p.x }
+            if p.x > mut_max_x { mut_max_x = p.x }
+            if p.y < mut_min_y { mut_min_y = p.y }
+            if p.y > mut_max_y { mut_max_y = p.y }
+            j += 1
+        }
+    }
+    let bounds = CvRect {
+        x: mut_min_x - stroke / 2.0
+        y: mut_min_y - stroke / 2.0
+        w: mut_max_x - mut_min_x + stroke
+        h: mut_max_y - mut_min_y + stroke
+    }
+    CvResolved { start, end, bounds }
+}
+
+fn cv_resolve_with_boxes(geom: CvGeom, start_box: Option<CvBox>, end_box: Option<CvBox>) -> CvResolved {
+    let start_aim = CvPoint { x: geom.start.x, y: geom.start.y }
+    let end_aim = CvPoint { x: geom.end.x, y: geom.end.y }
+    let mut_start_point = start_aim
+    let mut_end_point = end_aim
+    let mut_start_exact = false
+    let mut_end_exact = false
+    let mut_start_gap = 5.0
+    let mut_end_gap = 5.0
+    if geom.start.has_bind {
+        if start_box is .Some(sb) {
+            mut_start_point = cv_bind_point(sb, geom.start.bind.has_anchor, geom.start.bind.ax, geom.start.bind.ay)
+            mut_start_exact = geom.start.bind.exact
+            mut_start_gap = 5.0 + sb.stroke / 2.0
+        }
+    }
+    if geom.end.has_bind {
+        if end_box is .Some(eb) {
+            mut_end_point = cv_bind_point(eb, geom.end.bind.has_anchor, geom.end.bind.ax, geom.end.bind.ay)
+            mut_end_exact = geom.end.bind.exact
+            mut_end_gap = 5.0 + eb.stroke / 2.0
+        }
+    }
+    let mut_start_box_opt: Option<CvBox> = .None
+    let mut_end_box_opt: Option<CvBox> = .None
+    if geom.start.has_bind {
+        if start_box is .Some(sb) { mut_start_box_opt = .Some(sb.clone()) }
+    }
+    if geom.end.has_bind {
+        if end_box is .Some(eb) { mut_end_box_opt = .Some(eb.clone()) }
+    }
+
+    let stub_from_point = mut_start_point
+    // stub(origin_opt)
+    let mut_stub_result: Option<CvResolved> = .None
+    let pre_stub = (mut_start_point.x == mut_end_point.x && mut_start_point.y == mut_end_point.y) ||
+        (if mut_start_box_opt is .Some(sb) && mut_end_box_opt is .Some(eb) {
+            cv_same_target(sb.target, eb.target) || cv_outlines_overlap(sb, eb)
+        } else { false }) ||
+        (if mut_start_box_opt is .Some(sb) {
+            cv_inside_outline(sb, mut_end_point, if mut_start_exact { 0.0 } else { mut_start_gap })
+        } else { false }) ||
+        (if mut_end_box_opt is .Some(eb) {
+            cv_inside_outline(eb, mut_start_point, if mut_end_exact { 0.0 } else { mut_end_gap })
+        } else { false })
+
+    if pre_stub {
+        let unit = cv_direction(mut_start_point.x, mut_start_point.y, mut_end_point.x, mut_end_point.y)
+        let dx = unit.x * 10.0
+        let dy = unit.y * 10.0
+        let seg_sx: f64 = 0.0
+        let seg_sy: f64 = 0.0
+        let seg_ex: f64 = 0.0
+        let seg_ey: f64 = 0.0
+        if mut_start_box_opt is .Some(_) && mut_end_box_opt is .None {
+            seg_sx = mut_end_point.x - dx
+            seg_sy = mut_end_point.y - dy
+            seg_ex = mut_end_point.x
+            seg_ey = mut_end_point.y
+        } else {
+            seg_sx = stub_from_point.x
+            seg_sy = stub_from_point.y
+            seg_ex = stub_from_point.x + dx
+            seg_ey = stub_from_point.y + dy
+        }
+        let curve = cv_make_curve(seg_sx, seg_sy, seg_ex, seg_ey, 0.0)
+        mut_stub_result = .Some(cv_resolved_from_curve(geom.kind, geom.style, curve, 0.0, 1.0))
+    }
+    if mut_stub_result is .Some(resolved) {
+        return resolved
+    }
+
+    let curve = cv_make_curve(mut_start_point.x, mut_start_point.y, mut_end_point.x, mut_end_point.y, geom.bend)
+    let from_opt: Option<f64> = if mut_start_box_opt is .None || mut_start_exact {
+        .Some(0.0)
+    } else {
+        match mut_start_box_opt {
+            .Some(sb) => cv_first_entry(curve, sb, mut_start_gap, true),
+            .None => .None
+        }
+    }
+    let to_opt: Option<f64> = if mut_end_box_opt is .None || mut_end_exact {
+        .Some(1.0)
+    } else {
+        match mut_end_box_opt {
+            .Some(eb) => cv_first_entry(curve, eb, mut_end_gap, false),
+            .None => .None
+        }
+    }
+    if from_opt is .None || to_opt is .None {
+        // stub from start point
+        let unit = cv_direction(mut_start_point.x, mut_start_point.y, mut_end_point.x, mut_end_point.y)
+        let dx = unit.x * 10.0
+        let dy = unit.y * 10.0
+        let seg_sx: f64 = 0.0
+        let seg_sy: f64 = 0.0
+        let seg_ex: f64 = 0.0
+        let seg_ey: f64 = 0.0
+        if mut_start_box_opt is .Some(_) && mut_end_box_opt is .None {
+            seg_sx = mut_end_point.x - dx
+            seg_sy = mut_end_point.y - dy
+            seg_ex = mut_end_point.x
+            seg_ey = mut_end_point.y
+        } else {
+            seg_sx = mut_start_point.x
+            seg_sy = mut_start_point.y
+            seg_ex = mut_start_point.x + dx
+            seg_ey = mut_start_point.y + dy
+        }
+        let sc = cv_make_curve(seg_sx, seg_sy, seg_ex, seg_ey, 0.0)
+        return cv_resolved_from_curve(geom.kind, geom.style, sc, 0.0, 1.0)
+    }
+    let .Some(from) = from_opt else { return cv_resolved_from_curve(geom.kind, geom.style, cv_make_curve(0.0, 0.0, 1.0, 0.0, 0.0), 0.0, 0.5) }
+    let .Some(to) = to_opt else { return cv_resolved_from_curve(geom.kind, geom.style, cv_make_curve(0.0, 0.0, 1.0, 0.0, 0.0), 0.0, 0.5) }
+    if (to - from) * curve.length < 10.0 {
+        let p = cv_curve_at(curve, from)
+        let unit = cv_direction(mut_start_point.x, mut_start_point.y, mut_end_point.x, mut_end_point.y)
+        let dx = unit.x * 10.0
+        let dy = unit.y * 10.0
+        let seg_sx: f64 = 0.0
+        let seg_sy: f64 = 0.0
+        let seg_ex: f64 = 0.0
+        let seg_ey: f64 = 0.0
+        if mut_start_box_opt is .Some(_) && mut_end_box_opt is .None {
+            seg_sx = mut_end_point.x - dx
+            seg_sy = mut_end_point.y - dy
+            seg_ex = mut_end_point.x
+            seg_ey = mut_end_point.y
+        } else {
+            seg_sx = p.x
+            seg_sy = p.y
+            seg_ex = p.x + dx
+            seg_ey = p.y + dy
+        }
+        let sc = cv_make_curve(seg_sx, seg_sy, seg_ex, seg_ey, 0.0)
+        return cv_resolved_from_curve(geom.kind, geom.style, sc, 0.0, 1.0)
+    }
+    cv_resolved_from_curve(geom.kind, geom.style, curve, from, to)
+}
+
+pub fn cv_resolve_connector(geom: CvGeom, items: Vec<std.json.Value>, book: view std.json.Value) -> CvResolved {
+    let sb: Option<CvBox> = if geom.start.has_bind {
+        cv_lookup_box(items, book, geom.start.bind.target)
+    } else { .None }
+    let eb: Option<CvBox> = if geom.end.has_bind {
+        cv_lookup_box(items, book, geom.end.bind.target)
+    } else { .None }
+    cv_resolve_with_boxes(geom, sb, eb)
+}
+
+fn cv_resolve_connector_prev(geom: CvGeom, prior: Vec<std.json.Value>, before: view std.json.Value, saved_before: view std.json.Value) -> CvResolved {
+    let sb: Option<CvBox> = if geom.start.has_bind {
+        cv_lookup_box_prev(prior, before, saved_before, geom.start.bind.target)
+    } else { .None }
+    let eb: Option<CvBox> = if geom.end.has_bind {
+        cv_lookup_box_prev(prior, before, saved_before, geom.end.bind.target)
+    } else { .None }
+    cv_resolve_with_boxes(geom, sb, eb)
+}
+
+pub fn cv_figure_bounds(geom: CvGeom, items: Vec<std.json.Value>, book: view std.json.Value) -> CvRect {
+    if geom.kind == "text" {
+        return cv_text_box(geom)
+    }
+    if geom.kind == "arrow" || geom.kind == "line" {
+        return cv_resolve_connector(geom, items, book).bounds
+    }
+    CvRect { x: geom.x, y: geom.y, w: geom.w, h: geom.h }
+}
+
+// ---------------------------------------------------------------------------
+// Figure storage and edits
+
+fn cv_without_blank_label(geom: CvGeom) -> CvGeom {
+    if geom.kind == "text" || geom.kind == "line" {
+        return geom.clone()
+    }
+    if geom.has_text && geom.text.trim().is_empty() {
+        let out = geom.clone()
+        out.has_text = false
+        out.text = ""
+        return out
+    }
+    geom.clone()
+}
+
+fn cv_stored_geom(geom: CvGeom, items: Vec<std.json.Value>, book: view std.json.Value) -> CvGeom {
+    let g = cv_without_blank_label(geom)
+    if g.kind != "arrow" {
+        return g
+    }
+    let visible = cv_resolve_connector(g, items, book)
+    let out = g.clone()
+    if out.start.has_bind {
+        out.start.x = visible.start.x
+        out.start.y = visible.start.y
+    }
+    if out.end.has_bind {
+        out.end.x = visible.end.x
+        out.end.y = visible.end.y
+    }
+    out
+}
+
+pub fn cv_stored_item(geom: CvGeom, items: Vec<std.json.Value>, book: view std.json.Value) -> std.json.Value {
+    let stored = cv_stored_geom(geom, items, book)
+    cv_geom_to_item(stored)
+}
+
+pub fn cv_resolved_figure(item: std.json.Value, items: Vec<std.json.Value>, book: view std.json.Value) -> std.json.Value {
+    let geom = cv_item_to_geom(item)
+    cv_stored_item(geom, items, book)
+}
+
+fn cv_compare_end(existing: CvTerm, added: CvTerm) -> CvTerm {
+    let dx = existing.x - added.x
+    let dy = existing.y - added.y
+    if existing.has_bind || std.f64.hypot(dx, dy) < 1e-9 {
+        let out = existing.clone()
+        out.x = added.x
+        out.y = added.y
+        return out
+    }
+    existing.clone()
+}
+
+pub fn cv_matches_figure(existing: std.json.Value, added_item: std.json.Value) -> bool {
+    let a = cv_item_to_geom(existing)
+    let b = cv_item_to_geom(added_item)
+    if a.kind != "arrow" || b.kind != "arrow" {
+        return cvj_deep_eq(cv_geom_to_item(a), added_item)
+    }
+    if a.has_motion != b.has_motion {
+        return false
+    }
+    if a.has_motion && a.motion != b.motion {
+        return false
+    }
+    let aligned = a.clone()
+    aligned.start = cv_compare_end(a.start, b.start)
+    aligned.end = cv_compare_end(a.end, b.end)
+    cvj_deep_eq(cv_geom_to_item(aligned), cv_geom_to_item(b))
+}
+
+fn cv_terminal_from_input(term_in: view std.json.Value, items: Vec<std.json.Value>, book: view std.json.Value, allow_bind: bool) -> CvTerm fails { PlanningError } {
+    let out = CvTerm {}
+    if term_in.get_view("to") is .Some(to_view) {
+        if !to_view.is_null() {
+            if !allow_bind {
+                cvj_fail("Lines cannot bind. Give x and y for each end or draw an arrow.")?
+            }
+            let target = CvTarget {}
+            if to_view.as_str() is .Some(s) {
+                target = CvTarget { item: s }
+            } else if to_view.is_object() {
+                target = CvTarget {
+                    is_row: true
+                    row: cvj_str_field(to_view, "row") ?? ""
+                    cut: cvj_str_field(to_view, "cut") ?? ""
+                }
+            }
+            if cv_lookup_box(items, book, target) is .None {
+                let to_json = std.json.encode(to_view.to_owned())
+                cvj_fail("Cannot bind an arrow to $to_json. Use a note, reference, loose cut, rect, ellipse or text id already on the canvas, or {row, cut} with a shot id from that row.")?
+            }
+            out.x = cvj_f64_field(term_in, "x") ?? 0.0
+            out.y = cvj_f64_field(term_in, "y") ?? 0.0
+            out.has_bind = true
+            let bind = CvBind { target }
+            if term_in.get_view("at") is .Some(at) {
+                if at.is_object() {
+                    bind.has_anchor = true
+                    bind.ax = cvj_f64_field(at, "x") ?? 0.0
+                    bind.ay = cvj_f64_field(at, "y") ?? 0.0
+                }
+            }
+            out.bind = bind
+            return out
+        }
+    }
+    out.x = cvj_f64_field(term_in, "x") ?? 0.0
+    out.y = cvj_f64_field(term_in, "y") ?? 0.0
+    out
+}
+
+pub fn cv_add_figure_item(id: str, input: view std.json.Value, items: Vec<std.json.Value>, book: view std.json.Value) -> std.json.Value fails { PlanningError } {
+    let kind = cvj_str_field(input, "kind") ?? ""
+    if kind == "text" {
+        let text = cvj_str_field(input, "text") ?? ""
+        if text.trim().is_empty() {
+            cvj_fail("Give a text figure non-empty text.")?
+        }
+    }
+    if kind != "arrow" && kind != "line" {
+        let geom = cv_item_to_geom(input)
+        geom.id = id.clone()
+        return cv_stored_item(geom, items, book)
+    }
+    let .Some(start_in) = input.get_view("start") else {
+        cvj_fail("An arrow needs a start.")?
+        return .Null
+    }
+    let .Some(end_in) = input.get_view("end") else {
+        cvj_fail("An arrow needs an end.")?
+        return .Null
+    }
+    let allow_bind = kind == "arrow"
+    let start = cv_terminal_from_input(start_in, items, book, allow_bind)?
+    let end = cv_terminal_from_input(end_in, items, book, allow_bind)?
+    let style = CvStyle {
+        color: cvj_str_field(input, "color") ?? "ink"
+        size: cvj_str_field(input, "size") ?? "m"
+        fill: "none"
+    }
+    let geom = CvGeom {
+        id: id.clone()
+        kind: kind.clone()
+        style
+        start
+        end
+        bend: cvj_f64_field(input, "bend") ?? 0.0
+    }
+    if kind == "arrow" {
+        if input.get_view("text") is .Some(tv) {
+            if tv.as_str() is .Some(text) {
+                geom.has_text = true
+                geom.text = text
+            }
+        }
+        if input.get_view("motion") is .Some(mv) {
+            if mv.as_str() is .Some(m) {
+                geom.has_motion = true
+                geom.motion = m
+            }
+        }
+    }
+    cv_stored_item(geom, items, book)
+}
+
+fn cv_nozzle_shift_term(term: CvTerm, dx: f64, dy: f64) -> CvTerm {
+    let out = term.clone()
+    if !out.has_bind {
+        out.x = out.x + dx
+        out.y = out.y + dy
+    }
+    out
+}
+
+pub fn cv_edit_figure_item(target_item: std.json.Value, op: view std.json.Value, items: Vec<std.json.Value>, book: view std.json.Value) -> std.json.Value fails { PlanningError } {
+    let geom = cv_item_to_geom(target_item)
+    let kind = cvj_str_field(op, "op") ?? ""
+    let id = cvj_str_field(op, "id") ?? ""
+    if kind == "move" {
+        let nx = cvj_f64_field(op, "x") ?? 0.0
+        let ny = cvj_f64_field(op, "y") ?? 0.0
+        if geom.kind != "arrow" && geom.kind != "line" {
+            geom.x = nx
+            geom.y = ny
+            return cv_stored_item(geom, items, book)
+        }
+        let bounds = cv_figure_bounds(geom, items, book)
+        let dx = nx - bounds.x
+        let dy = ny - bounds.y
+        geom.start = cv_nozzle_shift_term(geom.start, dx, dy)
+        geom.end = cv_nozzle_shift_term(geom.end, dx, dy)
+        return cv_stored_item(geom, items, book)
+    }
+    if kind == "resize" {
+        if geom.kind == "arrow" || geom.kind == "line" {
+            cvj_fail("Use connect to change the ends of $id instead of resizing it.")?
+        }
+        let nw = cvj_f64_field(op, "w") ?? 0.0
+        if geom.kind == "text" {
+            geom.has_w = true
+            geom.w = nw
+            return cv_stored_item(geom, items, book)
+        }
+        if op.get_view("h") is .None {
+            cvj_fail("Give both w and h to resize $id.")?
+        }
+        geom.w = nw
+        geom.h = cvj_f64_field(op, "h") ?? 0.0
+        return cv_stored_item(geom, items, book)
+    }
+    if kind == "write" {
+        if geom.kind == "line" {
+            cvj_fail("Lines have no label. Add text or use an arrow.")?
+        }
+        let text = cvj_str_field(op, "text") ?? ""
+        if geom.kind == "text" && text.trim().is_empty() {
+            cvj_fail("Give a text figure non-empty text, or use remove to delete it.")?
+        }
+        if cvj_char_len(text) > 2000 {
+            cvj_fail("Keep figure text to 2000 characters or fewer.")?
+        }
+        geom.has_text = true
+        geom.text = text
+        return cv_stored_item(geom, items, book)
+    }
+    if kind == "style" {
+        let style = geom.style.clone()
+        if cvj_str_field(op, "color") is .Some(c) {
+            style.color = c
+        }
+        if cvj_str_field(op, "size") is .Some(s) {
+            style.size = s
+        }
+        let has_motion_op = op.get_view("motion").is_some()
+        if has_motion_op && geom.kind != "arrow" {
+            cvj_fail("Only arrows support a motion tag.")?
+        }
+        if op.get_view("fill") is .Some(fv) {
+            if !fv.is_null() {
+                if geom.kind != "rect" && geom.kind != "ellipse" {
+                    cvj_fail("Only a rect or ellipse can have a fill.")?
+                }
+                style.fill = fv.as_str() ?? "none"
+            }
+        }
+        geom.style = style
+        if geom.kind == "arrow" && has_motion_op {
+            if op.get_view("motion") is .Some(mv) {
+                if mv.is_null() {
+                    geom.has_motion = false
+                    geom.motion = ""
+                } else if mv.as_str() is .Some(m) {
+                    geom.has_motion = true
+                    geom.motion = m
+                }
+            }
+        }
+        return cv_stored_item(geom, items, book)
+    }
+    if kind == "connect" {
+        if geom.kind != "arrow" && geom.kind != "line" {
+            cvj_fail("Use connect only on an arrow or line, not $id.")?
+        }
+        let allow_bind = geom.kind == "arrow"
+        if geom.kind == "line" {
+            let mut_has_bind_to = false
+            if op.get_view("start") is .Some(sv) {
+                if sv.get_view("to") is .Some(tv) {
+                    if !tv.is_null() { mut_has_bind_to = true }
+                }
+            }
+            if op.get_view("end") is .Some(ev) {
+                if ev.get_view("to") is .Some(tv) {
+                    if !tv.is_null() { mut_has_bind_to = true }
+                }
+            }
+            if mut_has_bind_to {
+                cvj_fail("Lines cannot bind. Give x and y for each end or draw an arrow.")?
+            }
+        }
+        if op.get_view("start") is .Some(sv) {
+            if !sv.is_null() {
+                geom.start = cv_terminal_from_input(sv, items, book, allow_bind)?
+            }
+        }
+        if op.get_view("end") is .Some(ev) {
+            if !ev.is_null() {
+                geom.end = cv_terminal_from_input(ev, items, book, allow_bind)?
+            }
+        }
+        if op.get_view("bend") is .Some(bv) {
+            if !bv.is_null() {
+                geom.bend = bv.as_f64() ?? geom.bend
+            }
+        }
+        return cv_stored_item(geom, items, book)
+    }
+    cvj_fail("Unsupported figure op $kind.")?
+    .Null
+}
+
+// ---------------------------------------------------------------------------
+// Freezing bound ends and row binding sync
+
+fn cv_freeze_geom_with(geom: CvGeom, removed_keys: Vec<str>, prior: Vec<std.json.Value>, before: view std.json.Value, saved_before: view std.json.Value) -> Option<CvGeom> {
+    if geom.kind != "arrow" {
+        return .None
+    }
+    let mut_freeze_start = false
+    let mut_freeze_end = false
+    if geom.start.has_bind {
+        let key = cv_target_key(geom.start.bind.target)
+        let i: u64 = 0
+        while i < removed_keys.len() {
+            if removed_keys[i] == key {
+                mut_freeze_start = true
+                break
+            }
+            i += 1
+        }
+    }
+    if geom.end.has_bind {
+        let key = cv_target_key(geom.end.bind.target)
+        let i: u64 = 0
+        while i < removed_keys.len() {
+            if removed_keys[i] == key {
+                mut_freeze_end = true
+                break
+            }
+            i += 1
+        }
+    }
+    if !mut_freeze_start && !mut_freeze_end {
+        return .None
+    }
+    let visible = cv_resolve_connector_prev(geom, prior, before, saved_before)
+    let out = geom.clone()
+    if mut_freeze_start {
+        out.start = CvTerm {
+            x: visible.start.x
+            y: visible.start.y
+            has_bind: false
+            bind: CvBind {}
+        }
+    }
+    if mut_freeze_end {
+        out.end = CvTerm {
+            x: visible.end.x
+            y: visible.end.y
+            has_bind: false
+            bind: CvBind {}
+        }
+    }
+    .Some(out)
+}
+
+pub fn cv_freeze_arrow_geom(geom: CvGeom, removed_keys: Vec<str>, lookup_items: Vec<std.json.Value>, book: view std.json.Value) -> Option<CvGeom> {
+    if geom.kind != "arrow" {
+        return .None
+    }
+    let mut_freeze_start = false
+    let mut_freeze_end = false
+    if geom.start.has_bind {
+        let key = cv_target_key(geom.start.bind.target)
+        let i: u64 = 0
+        while i < removed_keys.len() {
+            if removed_keys[i] == key {
+                mut_freeze_start = true
+                break
+            }
+            i += 1
+        }
+    }
+    if geom.end.has_bind {
+        let key = cv_target_key(geom.end.bind.target)
+        let i: u64 = 0
+        while i < removed_keys.len() {
+            if removed_keys[i] == key {
+                mut_freeze_end = true
+                break
+            }
+            i += 1
+        }
+    }
+    if !mut_freeze_start && !mut_freeze_end {
+        return .None
+    }
+    let visible = cv_resolve_connector(geom, lookup_items, book)
+    let out = geom.clone()
+    if mut_freeze_start {
+        out.start = CvTerm {
+            x: visible.start.x
+            y: visible.start.y
+            has_bind: false
+            bind: CvBind {}
+        }
+    }
+    if mut_freeze_end {
+        out.end = CvTerm {
+            x: visible.end.x
+            y: visible.end.y
+            has_bind: false
+            bind: CvBind {}
+        }
+    }
+    .Some(out)
+}
+
+pub fn cv_frozen_arrows(items: Vec<std.json.Value>, removed_ids: Vec<str>, book: view std.json.Value) -> Vec<std.json.Value> {
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    while i < removed_ids.len() {
+        keys.push("item:${removed_ids[i]}")
+        i += 1
+    }
+    let out: Vec<std.json.Value> = []
+    let j: u64 = 0
+    while j < items.len() {
+        let geom = cv_item_to_geom(items[j])
+        if geom.kind == "arrow" {
+            if cv_freeze_geom_with(geom, keys, items, book, book) is .Some(frozen) {
+                out.push(cv_stored_item(frozen, items, book))
+            }
+        }
+        j += 1
+    }
+    out
+}
+
+fn cv_opt_key_eq(a: view std.json.Value, ak: str, b: view std.json.Value, bk: str) -> bool {
+    let ah = a.get_view(ak)
+    let bh = b.get_view(bk)
+    if ah.is_none() && bh.is_none() {
+        return true
+    }
+    if ah is .Some(av) && bh is .Some(bv) {
+        if av.is_null() && bv.is_null() {
+            return true
+        }
+        return cvj_deep_eq(av, bv)
+    }
+    false
+}
+
+pub fn cv_sync_row_bindings(before: view std.json.Value, next: std.json.Value) -> std.json.Value {
+    if next.get_view("canvas") is .None {
+        return next.clone()
+    }
+    let .Some(next_canvas_view) = next.get_view("canvas") else {
+        return next.clone()
+    }
+    if next_canvas_view.is_null() || !next_canvas_view.is_object() {
+        return next.clone()
+    }
+    if cv_opt_key_eq(before, "canvas", next, "canvas") && cv_opt_key_eq(before, "drafts", next, "drafts") {
+        return next.clone()
+    }
+    let prior: Vec<std.json.Value> = if before.get_view("canvas") is .Some(cv) {
+        if cv.is_object() {
+            if cv.get_view("items") is .Some(its) { cvj_list_items(its) ?? [] } else { [] }
+        } else { [] }
+    } else { [] }
+    let next_canvas = next_canvas_view.to_owned()
+    let next_items: Vec<std.json.Value> = if next_canvas.get_view("items") is .Some(its) {
+        cvj_list_items(its) ?? []
+    } else { [] }
+    let before_saved = cv_book_without_drafts(before)
+    let stamp = (cvj_u64_field(before, "revision") ?? 0) + 1
+    let changed_ids: Vec<str> = []
+    let changed_items: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < next_items.len() {
+        let item = next_items[i]
+        if (cvj_str_field(item, "kind") ?? "") != "arrow" {
+            i += 1
+            continue
+        }
+        let geom = cv_item_to_geom(item)
+        let mut_written = true
+        if cv_find_item(prior, cvj_str_field(item, "id") ?? "") is .Some(piece_idx) {
+            mut_written = !cvj_deep_eq(prior[piece_idx], item)
+        }
+        let mut_lost: Vec<str> = []
+        let mut_moved = false
+        let terms: Vec<CvTerm> = [geom.start.clone(), geom.end.clone()]
+        let ti: u64 = 0
+        while ti < terms.len() {
+            let term = terms[ti]
+            if term.has_bind {
+                let target = term.bind.target
+                if !target.is_row {
+                    let gone = cv_lookup_box(next_items, next, target) is .None
+                    let prev_exists = cv_lookup_box_prev(prior, before, before_saved, target) is .Some(_)
+                    if gone && (mut_written || prev_exists) {
+                        mut_lost.push(cv_target_key(target))
+                    }
+                } else {
+                    let old = cv_lookup_box_prev(prior, before, before_saved, target)
+                    if old is .Some(old_box) {
+                        let live = cv_lookup_box(next_items, next, target)
+                        if live is .None {
+                            mut_lost.push(cv_target_key(target))
+                        } else if live is .Some(live_box) {
+                            if old_box.x != live_box.x || old_box.y != live_box.y {
+                                mut_moved = true
+                            }
+                        }
+                    }
+                }
+            }
+            ti += 1
+        }
+        if mut_moved || !mut_lost.is_empty() {
+            let frozen = cv_freeze_geom_with(geom, mut_lost, prior, before, before_saved)
+            let base_geom = if frozen is .Some(fg) { fg } else { geom }
+            let stored = cv_stored_item(base_geom, next_items, next)
+            let merged = cvj_merge_object(item, stored)
+            if frozen is .Some(_) {
+                merged = cvj_set(merged, "rev", cvj_u64(stamp))
+            }
+            changed_ids.push(cvj_str_field(item, "id") ?? "")
+            changed_items.push(merged)
+        }
+        i += 1
+    }
+    if changed_ids.is_empty() {
+        return next.clone()
+    }
+    let new_items: Vec<std.json.Value> = []
+    let j: u64 = 0
+    while j < next_items.len() {
+        let id = cvj_str_field(next_items[j], "id") ?? ""
+        let mut_found: i64 = -1
+        let k: u64 = 0
+        while k < changed_ids.len() {
+            if changed_ids[k] == id {
+                mut_found = k.to_i64()
+                break
+            }
+            k += 1
+        }
+        if mut_found >= 0 {
+            new_items.push(changed_items[mut_found.to_u64()].clone())
+        } else {
+            new_items.push(next_items[j].clone())
+        }
+        j += 1
+    }
+    let new_canvas = cvj_set(next_canvas, "items", cvj_list(new_items))
+    cvj_set(next, "canvas", new_canvas)
+}

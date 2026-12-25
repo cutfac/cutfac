@@ -1,0 +1,858 @@
+namespace cutfac.server
+
+priv fn agent_t_setup() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Agent Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn agent_t_route(
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    let host = AgentRouteHost {
+        settings: cutfac.core.Workspace { root: "/synthetic/settings", config: ws.config.clone() },
+        desktop: false,
+        program: "/bin/cutfac",
+    }
+    route_agents_in(host, ws, method, path, query, body)
+}
+
+priv fn agent_t_reply(
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, cutfac.desktop.DesktopWorker } {
+    match agent_t_route(ws, method, path, query, body) {
+        .Some(reply) => reply,
+        .None => HttpReply { status: 0, content_type: "", body: "" }
+    }
+}
+
+priv fn agent_t_id(body: str) -> str {
+    let got = try {
+        let c = std.json.Cursor.new(body)
+        let s = c.field("feedbackId")?.as_str()?.clone()
+        s
+    } catch {
+        _ => ""
+    }
+    got
+}
+
+test "unhandled routes decline with None and missing ids fail cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = agent_t_setup()?
+        assert agent_t_route(ws, "GET", "/api/unknown", "", "").is_none()
+        assert agent_t_route(ws, "GET", "/api/item/edit", "", "").is_none()
+        assert agent_t_route(ws, "POST", "/api/agents", "", "{}").is_none()
+
+        let missing_id = agent_t_reply(ws, "GET", "/api/import", "", "")
+        assert missing_id.status == 400
+        assert missing_id.body.contains("error")
+
+        let unknown_import = agent_t_reply(ws, "GET", "/api/import", "id=zzzzzzzz", "")
+        assert unknown_import.status == 404
+    }
+}
+
+test "trust and permissions keep settings outside the project and reject stale fingerprints" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = agent_t_setup()?
+        ws.mkdir(".claude")?
+        ws.write_text(
+            ".claude/settings.json",
+            "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"./check.sh\"}]}]}}",
+        )?
+
+        let first = agent_t_reply(ws, "GET", "/api/trust", "", "")
+        assert first.status == 200
+        assert !(std.sys.Fs.exists("/synthetic/settings")?)
+        assert first.body.contains("\"needed\":true")
+        let c1 = std.json.Cursor.new(first.body)
+        let fingerprint = c1.field("fingerprint")?.as_str()?.clone()
+        assert !fingerprint.is_empty()
+
+        let (clip, _) = cutfac.core.create_item(ws, "Trust Clip", "", "", "")?
+        let blocked = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit",
+            "id=$clip",
+            "{\"agent\":\"claude\",\"body\":\"Edit before trust\"}",
+        )
+        assert blocked.status == 409
+        assert (cutfac.core.get_item(ws, clip)?).feedback.len() == 0
+
+        let stale = agent_t_reply(
+            ws,
+            "POST",
+            "/api/trust",
+            "",
+            "{\"fingerprint\":\"not-the-settings\"}",
+        )
+        assert stale.status == 409
+
+        let trusted = agent_t_reply(
+            ws,
+            "POST",
+            "/api/trust",
+            "",
+            "{\"fingerprint\":${std.json.encode(fingerprint)}}",
+        )
+        assert trusted.status == 200
+        assert trusted.body.contains("\"needed\":false")
+        let again = agent_t_reply(ws, "GET", "/api/trust", "", "")
+        assert again.status == 200
+        assert again.body.contains("\"needed\":false")
+        assert !(ws.exists(".cutfac/workspaces.json") ?? true)
+
+        let perms = agent_t_reply(ws, "GET", "/api/agent-permissions", "", "")
+        assert perms.status == 200
+        assert perms.body.contains("\"agent\":\"claude\"")
+        assert perms.body.contains("\"mode\":\"follow\"")
+
+        let set = agent_t_reply(
+            ws,
+            "POST",
+            "/api/agent-permissions",
+            "",
+            "{\"agent\":\"claude\",\"mode\":\"edit\"}",
+        )
+        assert set.status == 200
+        assert set.body.contains("\"mode\":\"edit\"")
+        let after = agent_t_reply(ws, "GET", "/api/agent-permissions", "", "")
+        assert after.body.contains("\"mode\":\"edit\"")
+
+        let bad_mode = agent_t_reply(
+            ws,
+            "POST",
+            "/api/agent-permissions",
+            "",
+            "{\"agent\":\"claude\",\"mode\":\"root\"}",
+        )
+        assert bad_mode.status == 400
+        let bad_agent = agent_t_reply(
+            ws,
+            "POST",
+            "/api/agent-permissions",
+            "",
+            "{\"agent\":\"nobody\",\"mode\":\"edit\"}",
+        )
+        assert bad_agent.status == 400
+
+        let settings = agent_t_reply(ws, "GET", "/api/settings", "", "")
+        assert settings.status == 200
+        assert settings.body.contains("\"default_agent\":\"claude\"")
+        assert settings.body.contains("\"trust\"")
+        assert settings.body.contains("\"permissions\"")
+
+        let agents0 = agent_t_reply(ws, "GET", "/api/agents", "", "")
+        assert agents0.status == 200
+        assert agents0.body.contains("\"agent\":\"claude\"")
+        assert agents0.body.contains("\"connected\":false")
+
+        let connect = agent_t_reply(ws, "POST", "/api/agents/connect", "", "{\"agent\":\"claude\"}")
+        assert connect.status == 200
+        assert connect.body.contains("\"ok\":true")
+        assert ws.exists(".mcp.json")?
+        let agents1 = agent_t_reply(ws, "GET", "/api/agents", "", "")
+        assert agents1.body.contains("\"connected\":true")
+
+        let update = agent_t_reply(ws, "POST", "/api/agents/update", "", "{\"agent\":\"claude\"}")
+        assert update.status == 400
+
+        let mcp = agent_t_reply(ws, "GET", "/api/mcp-servers", "", "")
+        assert mcp.status == 200
+        assert mcp.body.contains("\"servers\":[]")
+        let mcp_post = agent_t_reply(ws, "POST", "/api/mcp-servers", "", "{}")
+        assert mcp_post.status == 400
+    }
+}
+
+test "edit requests validate, replay keys before attachments, and enforce stale owners and film revisions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = agent_t_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Clip", "", "", "")?
+        let path = "/api/item/edit"
+        let query = "id=$id"
+
+        let bad_agent = agent_t_reply(ws, "POST", path, query, "{\"agent\":\"nobody\",\"body\":\"Go\"}")
+        assert bad_agent.status == 400
+        let blank = agent_t_reply(ws, "POST", path, query, "{\"agent\":\"queue\",\"body\":\"   \"}")
+        assert blank.status == 400
+        let bad_model = agent_t_reply(ws, "POST", path, query, "{\"agent\":\"claude\",\"body\":\"Go\",\"model\":\"--dangerous\"}")
+        assert bad_model.status == 400
+        let bad_effort = agent_t_reply(ws, "POST", path, query, "{\"agent\":\"claude\",\"body\":\"Go\",\"effort\":\"HIGH\"}")
+        assert bad_effort.status == 400
+        assert (cutfac.core.get_item(ws, id)?).feedback.len() == 0
+
+        let first = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Make it louder\",\"requestKey\":\"same-key\"}",
+        )
+        assert first.status == 200
+        let feedback_id = agent_t_id(first.body.clone())
+        assert first.body.contains("\"sent\":\"queue\"")
+        assert first.body.contains("\"warnings\"")
+        assert (cutfac.core.get_item(ws, id)?).feedback.len() == 1
+
+        let replay = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"claude\",\"body\":\"Make it louder\",\"requestKey\":\"same-key\"}",
+        )
+        assert replay.status == 200
+        assert agent_t_id(replay.body.clone()) == feedback_id
+        assert replay.body.contains("\"sent\":\"queue\"")
+        assert (cutfac.core.run_history(ws, id.clone())?).is_empty()
+        assert (cutfac.core.get_item(ws, id)?).feedback.len() == 1
+
+        let stale_owner = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Change\",\"ifMatch\":{\"owner\":\"other-owner\"}}",
+        )
+        assert stale_owner.status == 409
+        assert stale_owner.body.contains("\"part\":\"owner\"")
+        let current_owner = cutfac.core.get_item(ws, id)?.created
+        assert stale_owner.body.contains(current_owner.clone())
+
+        let stale_film = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Change\",\"revision\":\"wrong-film\"}",
+        )
+        assert stale_film.status == 409
+        assert stale_film.body.contains("\"part\":\"film\"")
+        assert (cutfac.core.get_item(ws, id)?).feedback.len() == 1
+
+        // A replay key wins before attachment validation, even after the reference is gone.
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/logo.png", "png")?
+        let with_ref = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Use the logo\",\"requestKey\":\"with-ref\",\"attachments\":[\"references/logo.png\"]}",
+        )
+        assert with_ref.status == 200
+        let ref_fb = agent_t_id(with_ref.body.clone())
+        ws.remove_file("items/$id/references/logo.png")?
+        let ref_replay = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Use the logo\",\"requestKey\":\"with-ref\",\"attachments\":[\"references/logo.png\"]}",
+        )
+        assert ref_replay.status == 200
+        assert agent_t_id(ref_replay.body.clone()) == ref_fb
+        assert (cutfac.core.get_item(ws, id)?).feedback.len() == 2
+        let ref_missing = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Use the logo\",\"requestKey\":\"new-ref\",\"attachments\":[\"references/gone.png\"]}",
+        )
+        assert ref_missing.status == 404
+        assert (cutfac.core.get_item(ws, id)?).feedback.len() == 2
+
+        // Pointers are validated before new admission, but a replay still returns its first result.
+        let (source, _) = cutfac.core.create_item(ws, "Source", "", "", "")?
+        let self_ptr = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Use it\",\"pointers\":[{\"kind\":\"item\",\"item\":{\"id\":\"$id\"}}]}",
+        )
+        assert self_ptr.status == 400
+        let missing_ptr = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Use it\",\"pointers\":[{\"kind\":\"item\",\"item\":{\"id\":\"gone\"}}]}",
+        )
+        assert missing_ptr.status == 404
+        let ptr_ok = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Use it\",\"requestKey\":\"ptr-key\",\"pointers\":[{\"kind\":\"item\",\"item\":{\"id\":\"$source\"}}]}",
+        )
+        assert ptr_ok.status == 200
+        assert ptr_ok.body.contains("\"pointers\"")
+        let ptr_fb = agent_t_id(ptr_ok.body.clone())
+        let source_dir = cutfac.core.item_dir(ws, source.clone())?
+        let source_yaml = "$source_dir/item.yaml"
+        ws.remove_file(source_yaml)?
+        let ptr_replay = agent_t_reply(
+            ws,
+            "POST",
+            path,
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Use it\",\"requestKey\":\"ptr-key\",\"pointers\":[{\"kind\":\"item\",\"item\":{\"id\":\"$source\"}}]}",
+        )
+        assert ptr_replay.status == 200
+        assert agent_t_id(ptr_replay.body.clone()) == ptr_fb
+        assert (cutfac.core.get_item(ws, id)?).feedback.len() == 3
+
+        let prompt = agent_t_reply(
+            ws,
+            "GET",
+            "/api/item/edit/prompt",
+            "id=$id&feedbackId=$feedback_id",
+            "",
+        )
+        assert prompt.status == 200
+        assert prompt.body.contains("Make it louder")
+    }
+}
+
+test "edit run, stop, reword, cancel and approval controls update the durable run store" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = agent_t_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Clip", "", "", "")?
+        let query = "id=$id"
+        let edit = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit",
+            query,
+            "{\"agent\":\"queue\",\"body\":\"First edit\",\"requestKey\":\"edit-1\"}",
+        )
+        assert edit.status == 200
+        let feedback_id = agent_t_id(edit.body.clone())
+
+        let stop_idle = agent_t_reply(ws, "POST", "/api/item/edit/stop", query, "{}")
+        assert stop_idle.status == 200
+        assert stop_idle.body == "{\"ok\":true,\"stopped\":false}"
+        let continue_idle = agent_t_reply(ws, "POST", "/api/item/edit/continue", query, "{}")
+        assert continue_idle.status == 400
+
+        let run = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/run",
+            query,
+            "{\"feedbackId\":\"$feedback_id\",\"agent\":\"claude\"}",
+        )
+        assert run.status == 200
+        assert run.body == "{\"ok\":true}"
+        let runs1 = cutfac.core.run_history(ws, id.clone())?
+        assert runs1.len() == 1
+        assert runs1[0].status == "queued"
+        assert runs1[0].feedback == feedback_id
+
+        let run_again = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/run",
+            query,
+            "{\"feedbackId\":\"$feedback_id\",\"agent\":\"claude\"}",
+        )
+        assert run_again.status == 409
+
+        let reword = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/reword",
+            query,
+            "{\"feedbackId\":\"$feedback_id\",\"body\":\"Changed edit\"}",
+        )
+        assert reword.status == 200
+        assert (cutfac.core.get_item(ws, id.clone())?).feedback[0].body == "Changed edit"
+        let running = match cutfac.core.claim_run(ws)? {
+            .Some(job) => job,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let reword_active = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/reword",
+            query,
+            "{\"runId\":\"${running.run.id}\",\"body\":\"Too late\"}",
+        )
+        assert reword_active.status == 400
+
+        let waiting = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/approval",
+            query,
+            "{\"request\":\"missing\",\"answer\":\"allow\"}",
+        )
+        assert waiting.status == 200
+        assert waiting.body == "{\"answered\":false}"
+        let bad_answer = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/approval",
+            query,
+            "{\"request\":\"r1\",\"answer\":\"maybe\"}",
+        )
+        assert bad_answer.status == 400
+        let missing_req = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/approval",
+            query,
+            "{\"answer\":\"allow\"}",
+        )
+        assert missing_req.status == 400
+
+        cutfac.core.record_run_event(ws, id.clone(), running.run.id.clone(), "approval", "Bash ffmpeg", "r1")?
+        let not_allowed = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/approval",
+            query,
+            "{\"request\":\"r1\",\"answer\":\"deny\"}",
+        )
+        assert not_allowed.status == 200
+        assert not_allowed.body == "{\"answered\":true}"
+        let duplicate_answer = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/approval",
+            query,
+            "{\"request\":\"r1\",\"answer\":\"allow\"}",
+        )
+        assert duplicate_answer.status == 200
+        assert duplicate_answer.body == "{\"answered\":false}"
+        let actions = cutfac.core.take_actions(ws, id.clone(), running.run.id.clone())?
+        assert actions.len() == 1
+        assert actions[0].kind == "answer"
+        assert !actions[0].allow
+
+        let stop = agent_t_reply(ws, "POST", "/api/item/edit/stop", query, "{}")
+        assert stop.status == 200
+        assert stop.body == "{\"ok\":true,\"stopped\":true}"
+        let runs2 = cutfac.core.run_history(ws, id.clone())?
+        assert runs2[0].status == "stopped"
+
+        // Cancel a queued request and continue the paused line.
+        let edit2 = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit",
+            query,
+            "{\"agent\":\"queue\",\"body\":\"Second edit\",\"requestKey\":\"edit-2\"}",
+        )
+        assert edit2.status == 200
+        let feedback2 = agent_t_id(edit2.body.clone())
+        let run2 = cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+            item: id.clone(),
+            prompt: "prompt",
+            agent: .Claude,
+            feedback: feedback2.clone(),
+            model: "",
+            effort: "",
+            session: "",
+            request_key: "run-2",
+            read_only: false,
+        })?
+        let cancel_missing = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/cancel",
+            query,
+            "{\"feedbackId\":\"none\"}",
+        )
+        assert cancel_missing.status == 400
+        let cancel = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit/cancel",
+            query,
+            "{\"feedbackId\":\"$feedback2\"}",
+        )
+        assert cancel.status == 200
+        let runs3 = cutfac.core.run_history(ws, id.clone())?
+        assert runs3[1].status == "stopped"
+        let _ = run2
+    }
+}
+
+test "feedback add, resolve and decide routes keep item state honest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = agent_t_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Comment Clip", "", "", "")?
+        let query = "id=$id"
+
+        let added = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/feedback",
+            query,
+            "{\"body\":\"Bigger captions\",\"requestKey\":\"comment-1\"}",
+        )
+        assert added.status == 200
+        let doc1 = cutfac.core.get_item(ws, id.clone())?
+        assert doc1.feedback.len() == 1
+        let fb_id = doc1.feedback[0].id.clone()
+
+        let resolved = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/feedback/resolve",
+            query,
+            "{\"feedbackId\":\"$fb_id\"}",
+        )
+        assert resolved.status == 200
+        let doc2 = cutfac.core.get_item(ws, id.clone())?
+        assert doc2.feedback[0].status == "resolved"
+        assert doc2.feedback[0].resolution == "Resolved in the web UI"
+
+        ws.write_text("items/$id/video.mp4", "before-bytes")?
+        let edit_fb = cutfac.core.add_feedback(ws, id.clone(), "Tighter cut", "video.mp4", 0.0, 2.0, 2)?
+        let edit_fb_id = edit_fb.id.clone()
+        ws.write_text("items/$id/video.mp4", "after-bytes")?
+        let _ = cutfac.core.save_variant(ws, id.clone(), edit_fb_id.clone(), "Option A", "video.mp4", "")?
+        let _ = cutfac.core.pick_variant(ws, id.clone(), edit_fb_id.clone(), "Option A")?
+
+        let bad_decision = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/feedback/decide",
+            query,
+            "{\"feedbackId\":\"$edit_fb_id\",\"decision\":\"maybe\"}",
+        )
+        assert bad_decision.status == 400
+        let decided = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/feedback/decide",
+            query,
+            "{\"feedbackId\":\"$edit_fb_id\",\"decision\":\"approved\"}",
+        )
+        assert decided.status == 200
+        assert decided.body.contains("\"decided\":true")
+        let doc3 = cutfac.core.get_item(ws, id.clone())?
+        assert doc3.feedback[1].decision == "approved"
+
+        let missing = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/feedback/resolve",
+            query,
+            "{\"feedbackId\":\"fb-gone\"}",
+        )
+        assert missing.status == 404
+    }
+}
+
+test "steer controls the active run but pointers and shot scope queue a new request" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = agent_t_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Steer Clip", "", "", "")?
+        let query = "id=$id"
+        let (source, _) = cutfac.core.create_item(ws, "Source", "", "", "")?
+
+        let first = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit",
+            query,
+            "{\"agent\":\"claude\",\"body\":\"First\",\"requestKey\":\"first\"}",
+        )
+        assert first.status == 200
+        let first_fb = agent_t_id(first.body.clone())
+        let claimed = match cutfac.core.claim_run(ws)? {
+            .Some(job) => job,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert claimed.run.feedback == first_fb
+
+        let steered = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit",
+            query,
+            "{\"agent\":\"claude\",\"body\":\"Louder\",\"delivery\":\"steer\",\"requestKey\":\"steer-1\"}",
+        )
+        assert steered.status == 200
+        assert steered.body.contains("\"steered\":true")
+        let steered_again = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit",
+            query,
+            "{\"agent\":\"claude\",\"body\":\"Louder\",\"delivery\":\"steer\",\"requestKey\":\"steer-1\"}",
+        )
+        assert steered_again.status == 200
+        assert steered_again.body.contains("\"steered\":true")
+        let actions = cutfac.core.take_actions(ws, id.clone(), claimed.run.id.clone())?
+        assert actions.len() == 1
+        assert actions[0].kind == "steer"
+        assert actions[0].text == "Louder"
+
+        let with_ptr = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit",
+            query,
+            "{\"agent\":\"claude\",\"body\":\"Use video\",\"delivery\":\"steer\",\"pointers\":[{\"kind\":\"item\",\"item\":{\"id\":\"$source\"}}]}",
+        )
+        assert with_ptr.status == 200
+        assert !with_ptr.body.contains("\"steered\":true")
+        let runs = cutfac.core.run_history(ws, id.clone())?
+        assert runs.len() == 2
+        assert runs[1].status == "queued"
+
+        let cut_prod = cutfac.core.request_edit(ws, id.clone(), cutfac.core.EditRequest {
+            body: "Produce a cut",
+            media: "",
+            timecode: -1.0,
+            end: -1.0,
+            r#region: .None,
+            variants_wanted: 1,
+            request_key: "prod",
+            attachments: [],
+        })?
+        let shot_body = "{\"agent\":\"claude\",\"body\":\"Warm the boat\",\"delivery\":\"steer\",\"shot\":{\"production\":\"${cut_prod.id}\",\"shot\":\"leave\",\"number\":1}}"
+        let shot = agent_t_reply(ws, "POST", "/api/item/edit", query, shot_body)
+        assert shot.status == 200
+        assert !shot.body.contains("\"steered\":true")
+        assert cutfac.core.run_history(ws, id.clone())?.len() == 3
+
+        let bad_shot = agent_t_reply(
+            ws,
+            "POST",
+            "/api/item/edit",
+            query,
+            "{\"agent\":\"claude\",\"body\":\"Warm gone\",\"delivery\":\"steer\",\"shot\":{\"production\":\"fb-gone\",\"shot\":\"gone\",\"number\":1}}",
+        )
+        assert bad_shot.status == 400
+    }
+}
+
+test "imports create, list, reply with consent, stop and close with turn records" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, cutfac.desktop.DesktopWorker } {
+        let ws = agent_t_setup()?
+        let empty = agent_t_reply(ws, "GET", "/api/imports", "", "")
+        assert empty.status == 200
+        assert empty.body == "[]"
+
+        let bad_link = agent_t_reply(
+            ws,
+            "POST",
+            "/api/imports",
+            "",
+            "{\"agent\":\"claude\",\"link\":\"file:///etc/passwd\"}",
+        )
+        assert bad_link.status == 400
+        assert agent_t_reply(ws, "GET", "/api/imports", "", "").body == "[]"
+
+        let created = agent_t_reply(
+            ws,
+            "POST",
+            "/api/imports",
+            "",
+            "{\"agent\":\"claude\",\"link\":\"https://example.com/pack\",\"locale\":\"ko\"}",
+        )
+        assert created.status == 200
+        let cc = std.json.Cursor.new(created.body.clone())
+        let id = cc.field("id")?.as_str()?.clone()
+        assert created.body.contains("\"running\":true")
+        assert created.body.contains("\"dir\":\".cutfac/imports/$id\"")
+        assert created.body.contains("\"doc\"")
+        assert created.body.contains("https://example.com/pack")
+
+        let listed = agent_t_reply(ws, "GET", "/api/imports", "", "")
+        assert listed.status == 200
+        assert listed.body.contains("\"id\":\"$id\"")
+
+        let detail = agent_t_reply(ws, "GET", "/api/import", "id=$id", "")
+        assert detail.status == 200
+        assert detail.body.contains("https://example.com/pack")
+
+        let blank_reply = agent_t_reply(
+            ws,
+            "POST",
+            "/api/import/reply",
+            "id=$id",
+            "{\"body\":\"   \"}",
+        )
+        assert blank_reply.status == 400
+        let busy_reply = agent_t_reply(
+            ws,
+            "POST",
+            "/api/import/reply",
+            "id=$id",
+            "{\"body\":\"Install it\"}",
+        )
+        assert busy_reply.status == 400
+
+        let stopped = agent_t_reply(ws, "POST", "/api/import/stop", "id=$id", "{}")
+        assert stopped.status == 200
+        let runs = cutfac.core.run_history(ws, "import-$id")?
+        assert runs.len() == 1
+        assert runs[0].status == "stopped"
+
+        let closed = agent_t_reply(ws, "POST", "/api/import/close", "id=$id", "{}")
+        assert closed.status == 200
+        assert closed.body.contains("\"closed\":true")
+        let closed_reply = agent_t_reply(
+            ws,
+            "POST",
+            "/api/import/reply",
+            "id=$id",
+            "{\"body\":\"After close\"}",
+        )
+        assert closed_reply.status == 400
+        let _ = closed_reply
+    }
+}
+
+test "stream_tick emits workspace, run, agent, render and composition changes once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = agent_t_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Stream Clip", "", "", "")?
+
+        let initial = stream_tick(ws, "/api/events", "", "")
+        let (state0, frames0, done0) = initial
+        assert !done0
+        assert frames0.contains("event: change\ndata: workspace")
+        let quiet = stream_tick(ws, "/api/events", "", state0.clone())
+        assert quiet.1.is_empty()
+        assert !quiet.2
+
+        ws.write_text("items/$id/note.txt", "hello")?
+        let changed = stream_tick(ws, "/api/events", "", quiet.0.clone())
+        assert changed.1.contains("event: change\ndata: {\"items\":[\"$id/note.txt\"]}")
+        let unchanged = stream_tick(ws, "/api/events", "", changed.0.clone())
+        assert unchanged.1.is_empty()
+
+        ws.write_text("brief.md", "# Brief changed")?
+        let brief = stream_tick(ws, "/api/events", "", unchanged.0.clone())
+        assert brief.1.contains("event: change\ndata: workspace")
+
+        let item_event = stream_tick(ws, "/api/events", "id=$id", "")
+        assert item_event.1.contains("event: render\ndata: null")
+        assert item_event.1.contains("event: composition\ndata: null")
+
+        ws.mkdir(".cutfac/renders")?
+        ws.write_text(".cutfac/renders/${cutfac.core.file_key(id.clone())}.json", "{\"status\":\"running\",\"item\":\"$id\"}")?
+        let render_tick_state = stream_tick(ws, "/api/events", "id=$id", item_event.0.clone())
+        assert render_tick_state.1.contains("event: render\ndata: {\"status\":\"running\"")
+
+        let film = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":24,"den":1},"scenes":[{"id":"a","frames":24,"background":"#101010","layers":[]}]}"##
+        let _ = cutfac.core.compose_json(ws, id.clone(), "{\"film\":$film}")?
+        let comp = stream_tick(ws, "/api/events", "id=$id", render_tick_state.0.clone())
+        assert comp.1.contains("event: composition\ndata: {")
+        assert comp.1.contains("\"film\":{")
+        assert comp.1.contains("\"revision\":")
+
+        let run = cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+            item: id.clone(),
+            prompt: "prompt",
+            agent: .Claude,
+            feedback: "fb-x",
+            model: "",
+            effort: "",
+            session: "",
+            request_key: "k",
+            read_only: false,
+        })?
+        let claimed = match cutfac.core.claim_run(ws)? {
+            .Some(job) => job,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let named = stream_tick(ws, "/api/item/run", "id=$id", "")
+        assert !named.2
+        assert named.1.contains("event: run\ndata: fb-x")
+        assert named.1.contains("event: agent\ndata: ")
+        assert named.1.contains("\"type\":\"start\"")
+        assert named.1.contains("\"subject\":\"fb-x\"")
+        assert named.1.contains("\"agent\":\"claude\"")
+        let repeated = stream_tick(ws, "/api/item/run", "id=$id", named.0.clone())
+        assert repeated.1.is_empty()
+        cutfac.core.record_run_event(ws, id.clone(), claimed.run.id.clone(), "text", "hello there", "")?
+        let delta = stream_tick(ws, "/api/item/run", "id=$id", repeated.0.clone())
+        assert delta.1.contains("hello there")
+        assert !delta.1.contains("\"type\":\"start\"")
+        cutfac.core.record_run_event(ws, id.clone(), claimed.run.id.clone(), "done", "Earlier reply", "")?
+        let _ = cutfac.core.queue_run(ws, cutfac.core.RunRequest {
+            item: id.clone(), prompt: "next", agent: .Claude, feedback: "fb-y",
+        })?
+        let .Some(second) = cutfac.core.claim_run(ws)? else { assert false; return }
+        cutfac.core.record_run_event(ws, id.clone(), second.run.id.clone(), "session", "private-resume-id", "")?
+        let reconnect = stream_tick(ws, "/api/item/run", "id=$id", "")
+        assert reconnect.1.contains("event: run\ndata: fb-y")
+        assert !reconnect.1.contains("Earlier reply")
+        assert !reconnect.1.contains("private-resume-id")
+
+        let invalid_run = stream_tick(ws, "/api/item/run", "id=missing", "")
+        assert invalid_run.2
+
+        let render_missing = stream_tick(ws, "/api/item/render", "id=missing", "")
+        assert render_missing.2
+        let render_ok = stream_tick(ws, "/api/item/render", "id=$id", "")
+        assert !render_ok.2
+        assert render_ok.1.contains("event: render")
+        let _ = run
+    }
+}
+
+test "import run stream reports turns and completion without settling on GET" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = agent_t_setup()?
+        let rec = cutfac.core.create_import(ws, cutfac.core.NewImport {
+            agent: .Claude,
+            kind: "brief",
+            link: "",
+            locale: "en",
+        })?
+        let run = cutfac.core.import_turn(ws, rec.id.clone(), "start", "", [])?
+        let claimed = match cutfac.core.claim_run(ws)? {
+            .Some(job) => job,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let first = stream_tick(ws, "/api/import/run", "id=${rec.id}", "")
+        assert !first.2
+        assert first.1.contains("event: run\ndata: ")
+        assert first.1.contains("event: agent\ndata: ")
+        assert first.1.contains("\"type\":\"start\"")
+        cutfac.core.record_run_event(ws, "import-${rec.id}", claimed.run.id.clone(), "done", "Done.", "")?
+        let before = cutfac.core.get_import(ws, rec.id.clone())?
+        let terminal = stream_tick(ws, "/api/import/run", "id=${rec.id}", first.0.clone())
+        assert terminal.1.contains("\"type\":\"done\"")
+        assert terminal.1.contains("\"reply\":\"Done.\"")
+        assert !terminal.1.contains("\"type\":\"start\"")
+        assert std.json.encode(cutfac.core.get_import(ws, rec.id.clone())?) == std.json.encode(before)
+        let missing = stream_tick(ws, "/api/import/run", "id=zzzzzzzz", "")
+        assert missing.2
+        let _ = run
+    }
+}

@@ -1,0 +1,215 @@
+namespace cutfac.core
+
+// ---------------------------------------------------------------------------------------------
+// Pure validation: exact access pattern, UTF-16 bounds, URL safety, asset names
+
+test "trial validation enforces exact access, UTF-16 bounds, URL safety, and asset names" {
+    // Access is exactly 48 lowercase ASCII hex characters.
+    let key_a = tr_access_a()
+    assert valid_trial_access(key_a)
+    assert valid_trial_access(tr_repeat("0123456789abcdef", 3))
+    let empty = ""
+    assert !valid_trial_access(empty)
+    assert !valid_trial_access(tr_repeat("a", 47))
+    assert !valid_trial_access(tr_repeat("a", 49))
+    assert !valid_trial_access(tr_repeat("A", 48))
+    assert !valid_trial_access(tr_repeat("g", 48))
+    assert !valid_trial_access("${tr_repeat("a", 47)}-")
+
+    // Order: valid base, every allowed style/channel, and no unknown values.
+    let base = tr_test_order()
+    assert valid_trial_order(base)
+    let styles = ["전후 비교", "3초 퀴즈", "도구 추천"]
+    let channels = ["Instagram", "TikTok", "YouTube Shorts"]
+    let si: u64 = 0
+    while si < styles.len() {
+        let oi = base
+        oi.style = styles[si].clone()
+        assert valid_trial_order(oi)
+        si += 1
+    }
+    let ci: u64 = 0
+    while ci < channels.len() {
+        let order = tr_order_with_channel(channels[ci].clone())
+        assert valid_trial_order(order)
+        ci += 1
+    }
+    let bad_style = tr_test_order()
+    bad_style.style = "Teaser"
+    assert !valid_trial_order(bad_style)
+    let bad_channel = tr_order_with_channel("Facebook")
+    assert !valid_trial_order(bad_channel)
+
+    // UTF-16 code units, not bytes or scalar values: an astral emoji counts as two.
+    let aud120 = tr_test_order()
+    aud120.audience = tr_repeat("a", 120)
+    assert valid_trial_order(aud120)
+    let aud121 = tr_test_order()
+    aud121.audience = tr_repeat("a", 121)
+    assert !valid_trial_order(aud121)
+    let aud_emoji_ok = tr_test_order()
+    aud_emoji_ok.audience = tr_repeat("😀", 60)
+    assert valid_trial_order(aud_emoji_ok)
+    let aud_emoji_bad = tr_test_order()
+    aud_emoji_bad.audience = tr_repeat("😀", 61)
+    assert !valid_trial_order(aud_emoji_bad)
+
+    let notes600 = tr_test_order()
+    notes600.notes = tr_repeat("n", 600)
+    assert valid_trial_order(notes600)
+    let notes601 = tr_test_order()
+    notes601.notes = tr_repeat("n", 601)
+    assert !valid_trial_order(notes601)
+    let notes_emoji_ok = tr_test_order()
+    notes_emoji_ok.notes = tr_repeat("😀", 300)
+    assert valid_trial_order(notes_emoji_ok)
+    let notes_emoji_bad = tr_test_order()
+    notes_emoji_bad.notes = tr_repeat("😀", 301)
+    assert !valid_trial_order(notes_emoji_bad)
+
+    // Product URL: https, dotted host, no credentials/query/fragment/whitespace/control.
+    let good_urls: Vec<str> = [
+        "https://example.org",
+        "HTTPS://Example.ORG/Path",
+        "https://127.0.0.1:8443/a",
+        "https://한국.kr/a",
+        "https://example.org?",
+        "https://example.org#",
+        "https://example.org/path/to/video",
+        "https://example.org:",
+        "https://:@example.org",
+        "https://example.org/path?#",
+        "https://1",
+        "https://127.1",
+        "https://0x7f.1",
+        "https://2130706433",
+        "https://010.1",
+        "https://１２７．０．０．１",
+        "https://１２７。０。０。１",
+    ]
+    let gi: u64 = 0
+    while gi < good_urls.len() {
+        assert valid_trial_order(tr_order_with_product(good_urls[gi].clone()))
+        gi += 1
+    }
+    let bad_urls: Vec<str> = [
+        "",
+        "example.org",
+        "http://example.org",
+        "ftp://example.org",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "https://",
+        "https://localhost",
+        "https://[::1]",
+        "https://.no-dot-host?x",
+        "https://example.org/a b",
+        " https://example.org",
+        "https://example.org\n",
+        "https://example.org/a\tb",
+        "https://example.org/한국\u{A0}",
+        "https://example.org/ ",
+        "https://example.org/\u{2028}",
+        "https://example.org/\u{FEFF}",
+        "https://example.org/\u{000B}",
+        "https://example.org/\u{0085}",
+        "https://user:pass@example.org",
+        "https://user@example.org",
+        "https://:pass@example.org",
+        "https://user%3Apass@example.org",
+        "https://example.org@evil.example",
+        "https://example.org/path?x=1",
+        "https://example.org/path#frag",
+        "https://example.org/path#?",
+        "https://example.org:99999",
+        "https://example.org:8080x",
+        "https://999.999.999.999",
+        "https://1.2.3.256",
+        "https://example.999",
+        "https://1.2.3.4.5",
+        "https://a.1.2.3",
+        "https://08.1",
+        "https://a.0x1",
+        "https://999。999。999。999",
+        "https://９９９．９９９．９９９．９９９",
+        "https://Key.example.org",
+    ]
+    let bi: u64 = 0
+    while bi < bad_urls.len() {
+        assert !valid_trial_order(tr_order_with_product(bad_urls[bi].clone()))
+        bi += 1
+    }
+
+    // Credential-shaped tokens are refused anywhere in the link unless preceded by alnum.
+    let token_tails: Vec<str> = [
+        "ghp_${tr_repeat("a", 36)}",
+        "github_pat_${tr_repeat("b", 22)}",
+        "glpat-${tr_repeat("c", 20)}",
+        "xoxb-${tr_repeat("d", 10)}",
+        "sk-ant-${tr_repeat("e", 20)}",
+        "sk-proj-${tr_repeat("f", 20)}",
+        "sk_live_${tr_repeat("g", 20)}",
+        "rk_live_${tr_repeat("h", 20)}",
+        "AIza${tr_repeat("i", 35)}",
+        "hf_${tr_repeat("j", 34)}",
+        "npm_${tr_repeat("k", 36)}",
+    ]
+    let ti: u64 = 0
+    while ti < token_tails.len() {
+        let link = "https://example.org/${token_tails[ti]}"
+        assert !valid_trial_order(tr_order_with_product(link))
+        ti += 1
+    }
+    assert valid_trial_order(tr_order_with_product("https://example.org/xghp_${tr_repeat("a", 36)}"))
+    let host_token = "https://ghp_${tr_repeat("a", 36)}.example.org"
+    assert !valid_trial_order(tr_order_with_product(host_token))
+    let encoded_host_token = "https://%67hp_${tr_repeat("a", 36)}.example.org"
+    assert !valid_trial_order(tr_order_with_product(encoded_host_token))
+    let upper_host_token = "https://GHP_${tr_repeat("A", 36)}.example.org"
+    assert !valid_trial_order(tr_order_with_product(upper_host_token))
+    let width_host_token = "https://ＧＨＰ_${tr_repeat("Ａ", 36)}。example.org"
+    assert !valid_trial_order(tr_order_with_product(width_host_token))
+
+    // Product length is measured in UTF-16 code units too (500 OK, 501 refused).
+    let prefix = "https://example.org/"
+    let path_ok = tr_repeat("a", 500 - prefix.len())
+    let url500 = "$prefix$path_ok"
+    assert valid_trial_order(tr_order_with_product(url500))
+    let url501 = "$prefix${tr_repeat("a", 501 - prefix.len())}"
+    assert !valid_trial_order(tr_order_with_product(url501))
+    let emoji_url_ok = "https://example.org/${tr_repeat("😀", 240)}"
+    assert valid_trial_order(tr_order_with_product(emoji_url_ok))
+    let emoji_url_bad = "https://example.org/${tr_repeat("😀", 241)}"
+    assert !valid_trial_order(tr_order_with_product(emoji_url_bad))
+
+    // Asset names: 1..80 ASCII base characters, one dot, exact media extension.
+    assert valid_trial_asset("a.mp4")
+    assert valid_trial_asset("clip_1-final.png")
+    assert valid_trial_asset("A.jpg")
+    assert valid_trial_asset("x.webp")
+    let base80 = tr_repeat("a", 80)
+    assert valid_trial_asset("$base80.mp4")
+    assert !valid_trial_asset("${tr_repeat("a", 81)}.mp4")
+    let bad_assets: Vec<str> = [
+        "",
+        ".mp4",
+        "a",
+        "a.mov",
+        "a.MP4",
+        "a.jpeg",
+        "a..jpg",
+        "a/b.jpg",
+        "../a.jpg",
+        "a b.jpg",
+        "a.jpg ",
+        " a.jpg",
+        "a.jpg\n",
+        "é.jpg",
+        "a.${tr_repeat("x", 3)}",
+    ]
+    let ai: u64 = 0
+    while ai < bad_assets.len() {
+        assert !valid_trial_asset(bad_assets[ai].clone())
+        ai += 1
+    }
+}

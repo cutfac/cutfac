@@ -1,0 +1,146 @@
+namespace cutfac.core
+
+pub fn history_revision(ws: Workspace, item_id: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item_id)?
+    let paths = ["$dir/history/history.yaml", "$dir/history/history.json"]
+    for path in paths {
+        let _ = ws.checked_path(path)?
+        if ws.exists(path)? { return text_revision(ws.read_text(path)?) }
+    }
+    "none"
+}
+
+priv fn hist_check_tokens(
+    ws: Workspace, id: str, owner: Option<str>, history: Option<str>, film: Option<str>,
+) needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, id)?
+    if owner is .Some(expected) {
+        let current = get_item(ws, id)?.created.clone()
+        if expected != current {
+            fail .InvalidConfig { message: "STALE_REVISION:owner:$current The item was replaced." }
+        }
+    }
+    if history is .Some(expected) {
+        let current = history_revision(ws, id)?
+        if expected != current {
+            fail .InvalidConfig { message: "STALE_REVISION:history:$current Read history again and retry." }
+        }
+    }
+    if film is .Some(expected) {
+        let current = match film_store_load_live(ws, id) {
+            .Some(live) => live.revision.clone(),
+            .None => "none",
+        }
+        if expected != current {
+            fail .InvalidConfig { message: "STALE_REVISION:film:$current Read the film again and retry." }
+        }
+    }
+    // Fail before placing bytes or a film when either destination is unusable.
+    let paths = ["$dir/history/history.yaml", "$dir/history/history.json"]
+    for path in paths {
+        let _ = ws.checked_path(path)?
+        if ws.exists(path)? && ws.stat(path)?.kind != .File {
+            fail .Io { message: "Expected a history file at $path" }
+        }
+    }
+}
+
+priv fn hist_sync(
+    ws: Workspace, id: str, base: HistoryDoc, at: str,
+) -> HistoryDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    let created: Vec<str> = []
+    try {
+        let (updated, changed) = hist_capture_outside(ws, id, base, at, mut created)?
+        if changed { hist_save_unlocked(ws, id, updated)? }
+        updated
+    } catch {
+        err => {
+            for path in created { let _ = hist_try_remove_file(ws, path) }
+            fail err
+        }
+    }
+}
+
+priv fn hist_step_id(doc: HistoryDoc, undo: bool) -> Option<str> {
+    if undo && doc.cursor == 0 { return .None }
+    let idx = if undo { doc.cursor - 1 } else { doc.cursor }
+    if doc.legacy {
+        if idx >= doc.versions.len() || (undo && idx == 0) { return .None }
+        return .Some(doc.versions[idx].id.clone())
+    }
+    if idx >= doc.entries.len() { return .None }
+    .Some(doc.entries[idx].id.clone())
+}
+
+priv fn hist_step(
+    ws: Workspace, item_id: str, undo: bool,
+    owner: Option<str>, history: Option<str>, film: Option<str>, entry: Option<str>, now: str,
+) -> Option<HistoryVersion> needs { std.sys.Fs } fails { WorkspaceError } {
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    let dir = item_dir(ws, item_id)?
+    hist_check_tokens(ws, item_id, owner, history, film)?
+    let loaded = load_history_checked(ws, item_id)?
+    if entry.is_some() && entry != hist_step_id(loaded, undo) {
+        let current = history_revision(ws, item_id)?
+        fail .InvalidConfig { message: "STALE_REVISION:history:$current The next history entry changed." }
+    }
+    // The original API has only Fs. Use the persisted history stamp there;
+    // checked callers provide the actual wall-clock time.
+    let at = now.clone()
+    if at.is_empty() {
+        let path = if ws.exists("$dir/history/history.yaml")? {
+            "$dir/history/history.yaml"
+        } else { "$dir/history/history.json" }
+        if ws.exists(path)? {
+            at = it_iso_fraction_ms(std.time.format_rfc3339(ws.stat(path)?.modified))
+        }
+    }
+    let base = hist_to_main(loaded)
+    let doc = hist_sync(ws, item_id, base, at)?
+    let captured = doc.versions.len() != base.versions.len()
+    if entry.is_some() && captured {
+        let current = history_revision(ws, item_id)?
+        fail .InvalidConfig { message: "STALE_REVISION:history:$current An external change was recorded." }
+    }
+    if loaded.legacy && !captured && !hist_cross_media(loaded, "") {
+        if hist_step_id(loaded, undo).is_none() { return .None }
+        let cursor = if undo { loaded.cursor - 1 } else { loaded.cursor + 1 }
+        let target = loaded.versions[cursor - 1].clone()
+        let after = if undo { loaded.versions[loaded.cursor - 1].clone() } else { target.clone() }
+        let change = HistoryEntry {
+            kind: "media", media: target.media.clone(), cause: "edit",
+            feedback_id: hist_version_feedback(after),
+        }
+        return .Some(hist_apply_media_landing(ws, item_id, dir, loaded, change, target.id, cursor, undo, at)?)
+    }
+    if hist_step_id(doc, undo).is_none() { return .None }
+    let index = if undo { doc.cursor - 1 } else { doc.cursor }
+    let cursor = if undo { index } else { index + 1 }
+    let change = doc.entries[index].clone()
+    if change.kind == "details" {
+        hist_apply_details_landing(ws, item_id, doc, change, undo, cursor, at)?
+        return .Some(hist_detail_token(change))
+    }
+    let expected = if undo { change.to.clone() } else { change.from.clone() }
+    let target = if undo { change.from.clone() } else { change.to.clone() }
+    let .Some(head) = doc.heads.lookup(change.media) else {
+        fail .InvalidConfig { message: "Missing history head for ${change.media}" }
+    }
+    if head.version != expected {
+        fail .InvalidConfig { message: "History head does not match entry ${change.id}" }
+    }
+    .Some(hist_apply_media_landing(ws, item_id, dir, doc, change, target, cursor, undo, at)?)
+}
+
+pub fn undo_media_checked(
+    ws: Workspace, item_id: str, owner: Option<str>, history: Option<str>, film: Option<str>, entry: Option<str>,
+) -> Option<HistoryVersion> needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    hist_step(ws, item_id, true, owner, history, film, entry, persistence_now_iso())?
+}
+
+pub fn redo_media_checked(
+    ws: Workspace, item_id: str, owner: Option<str>, history: Option<str>, film: Option<str>, entry: Option<str>,
+) -> Option<HistoryVersion> needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    hist_step(ws, item_id, false, owner, history, film, entry, persistence_now_iso())?
+}

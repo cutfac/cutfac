@@ -1,0 +1,178 @@
+namespace cutfac.desktop
+
+test "count parser accepts strict lines and keeps legacy time-only lines" {
+    let lines: Vec<str> = [
+        "1700000000000 made a@1",
+        "1700000000001 seen b@2",
+        "1700000000002 sample s@1",
+        "2026-10-01T09:00:00.000Z",
+        "2026-10-02T09:00:00.000Z",
+        "10 made bad key",
+        "10 made good@3 extra",
+        "10 seen",
+        "10 sample bad\tkey",
+        "",
+        "   ",
+    ]
+    let count = quota_parse(lines)
+    assert count.made.len() == 1
+    assert count.made.contains("a@1")
+    assert count.seen.len() == 1
+    assert count.seen.contains("b@2")
+    assert count.samples.len() == 1
+    assert count.samples.contains("s@1")
+    assert count.unnamed == 6
+    assert quota_used(count) == 7
+    assert quota_counted(count, "a@1")
+    assert quota_counted(count, "b@2")
+    assert quota_counted(count, "s@1")
+    assert !quota_counted(count, "c@3")
+}
+
+test "tokens reject whitespace controls and oversized keys" {
+    assert quota_token_valid("video@1700000000000")
+    assert quota_token_valid("장면-1@0")
+    assert !quota_token_valid("")
+    assert !quota_token_valid("bad key")
+    assert !quota_token_valid("bad\nkey")
+    assert !quota_token_valid("bad\rkey")
+    assert !quota_token_valid("bad\tkey")
+    assert !quota_token_valid("bad\0key")
+    let big = std.bytes.Bytes.with_capacity(600)
+    for _ in 0..600 { big.push_byte(97) }
+    assert !quota_token_valid(big.to_str() ?? "")
+}
+
+test "free plan caps the count at three and paid has no count" {
+    let open = quota_open_plan()
+    assert open.edition == "open-source"
+    assert !open.paid && open.used == 0 && open.limit == 0
+    let paid = quota_plan_of(true, ["1 made a@1", "2 made b@2", "3 made c@3", "4 made d@4"])
+    assert paid.edition == "desktop" && paid.paid && paid.used == 0 && paid.limit == 0
+    let free2 = quota_plan_of(false, ["1 made a@1", "2 made b@2", "3 sample s@1"])
+    assert free2.edition == "desktop" && !free2.paid && free2.used == 2 && free2.limit == 3
+    let full = quota_plan_of(false, [
+        "1 made a@1", "2 made b@2", "3 made c@3", "4 made d@4", "5 seen e@5", "6 seen f@6",
+    ])
+    assert full.used == 3 && full.limit == 3
+    assert quota_plan_of(false, ["legacy one", "legacy two", "1 seen a@1"]).used == 2
+    assert quota_plan_of(false, ["1 seen a@1", "2 seen a@1", "legacy"]).used == 1
+}
+
+test "keychain copy merges high-water lines and never shrinks" {
+    let m1 = quota_merge_lines("20 made b@2\n", .Some(["10 made a@1"]))
+    assert m1.lines.len() == 2
+    assert m1.lines[0] == "10 made a@1"
+    assert m1.lines[1] == "20 made b@2"
+    assert m1.grew
+    let .Some(copied1) = m1.copy.clone() else { assert false; return }
+    assert copied1.len() == 2
+
+    let m2 = quota_merge_lines("20 made b@2\n", .Some(["10 made a@1", "20 made b@2"]))
+    assert !m2.grew && m2.lines.len() == 2
+
+    let m3 = quota_merge_lines("", .Some(["10 made a@1", "20 made b@2"]))
+    assert !m3.grew && m3.lines.len() == 2
+
+    let m4 = quota_merge_lines("10 made a@1\n10 made a@1\n", .None)
+    assert m4.copy.is_none() && !m4.grew && m4.lines.len() == 2
+
+    let m5 = quota_merge_lines("10 made a@1\n10 made a@1\n", .Some([]))
+    assert m5.grew && m5.lines.len() == 1
+
+    let m6 = quota_merge_lines("", .Some(["10 made a@1\n20 made evil@2"]))
+    assert m6.lines.len() == 0 && !m6.grew
+}
+
+test "pending reservations count one slot and stay out of the keychain copy" {
+    let count = quota_parse([
+        "10 pending reserve-1",
+        "20 made a@2",
+        "30 seen b@3",
+        "40 sample s@4",
+        "legacy",
+    ])
+    assert count.reserved.len() == 1
+    assert count.made.len() == 1 && count.seen.len() == 1 && count.samples.len() == 1
+    assert count.unnamed == 1
+    assert quota_used(count) == 3
+
+    let merged = quota_merge_lines(
+        "10 pending reserve-1\n20 made a@2\n", .Some(["30 made old@3"])
+    )
+    assert merged.lines.len() == 3
+    assert merged.lines[0] == "30 made old@3"
+    assert merged.lines[1] == "10 pending reserve-1"
+    assert merged.lines[2] == "20 made a@2"
+    assert merged.grew
+    let .Some(copy) = merged.copy else { assert false; return }
+    assert copy.len() == 2 && copy[0] == "30 made old@3" && copy[1] == "20 made a@2"
+
+    let kept_pending = quota_merge_lines(
+        "10 pending reserve-1\n", .Some(["20 made a@2", "30 pending reserve-old"])
+    )
+    assert !kept_pending.grew && kept_pending.lines.len() == 2
+    let .Some(copy2) = kept_pending.copy else { assert false; return }
+    assert copy2.len() == 1 && copy2[0] == "20 made a@2"
+}
+
+test "paid status requires real time and validated release for app bundles" {
+    assert quota_license_context_ok(1000, 0, false)
+    assert !quota_license_context_ok(1000, 0, true)
+    assert quota_license_context_ok(1000, 1000, true)
+    assert !quota_license_context_ok(0, 1000, true)
+    assert !quota_license_context_ok(0, 1000, false)
+}
+
+test "plan wire omits counts where there are none" {
+    assert quota_plan_json(quota_open_plan()) == "{\"edition\":\"open-source\"}"
+    assert quota_plan_json(quota_plan_of(true, [])) == "{\"edition\":\"desktop\",\"paid\":true}"
+    let free = Plan { edition: "desktop", paid: false, used: 2, limit: 3 }
+    assert quota_plan_json(free) == "{\"edition\":\"desktop\",\"paid\":false,\"used\":2,\"limit\":3}"
+}
+
+test "plan status reads records under the lock and fails closed without a count" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/isolated/profile"
+        let lock = lock_records(dir)?
+        defer unlock_records(move lock)
+        write_record(dir, "videos.log", "10 made a@1\nlegacy\n")?
+        let (plan, update) = quota_status_locked(
+            dir, false, true, .Some(["10 made a@1", "20 made b@2"])
+        )
+        assert plan.used == 3 && plan.limit == 3 && !plan.paid
+        let .Some(copied) = update else { assert false; return }
+        assert copied.len() == 3 && copied[1] == "20 made b@2"
+
+        write_record(dir, "videos.log", "")?
+        let (lost, no_update) = quota_status_locked(
+            dir, false, true, .Some(["10 made a@1", "20 made b@2"])
+        )
+        assert lost.used == 2 && no_update.is_none()
+
+        write_record(dir, "videos.log", "10 made a@4\n")?
+        let (grew, copy2) = quota_status_locked(dir, false, true, .Some([]))
+        assert grew.used == 1 && copy2.is_some()
+        let (grew_again, copy3) = quota_status_locked(
+            dir, false, true, .Some(["10 made a@4"])
+        )
+        assert grew_again.used == 1 && copy3.is_none()
+
+        let (paid, _) = quota_status_locked(dir, true, true, .None)
+        assert paid.edition == "desktop" && paid.paid && paid.used == 0 && paid.limit == 0
+
+        std.sys.Fs.make_dir_all("/closed/videos.log")?
+        let (closed, _) = quota_status_locked("/closed", false, true, .None)
+        assert closed.edition == "desktop" && !closed.paid
+        assert closed.used == 3 && closed.limit == 3
+        let (paid_closed, _) = quota_status_locked("/closed", true, true, .None)
+        assert paid_closed.edition == "desktop" && paid_closed.paid
+        let (copy_saved, _) = quota_status_locked(
+            "/closed", false, true, .Some(["10 made a@1", "20 made b@2"])
+        )
+        assert copy_saved.used == 2 && !copy_saved.paid
+
+        let (source, _) = quota_status_locked("", false, false, .None)
+        assert source.edition == "open-source" && !source.paid
+    }
+}

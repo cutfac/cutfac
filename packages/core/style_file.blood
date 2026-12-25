@@ -1,0 +1,514 @@
+namespace cutfac.core
+
+// Real style-frame image checks and pinned asset storage.
+// All filesystem access goes through the guarded Workspace: reads use read_bytes, writes use
+// write_bytes (atomic, nofollow), directories use mkdir, and paths are item-relative.
+
+pub const STYLE_IMAGE_MAX_BYTES: u64 = 32 * 1024 * 1024
+pub const STYLE_IMAGE_MAX_PIXELS: u64 = 4096 * 4096
+
+@derive(Eq, Show)
+pub struct ProdImageInfo {
+    pub width: u64
+    pub height: u64
+    pub ext: str
+    pub digest: str
+    pub painted_src: str
+}
+
+priv fn sf_be16(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() * 256 + bytes[at + 1].to_u64()
+}
+
+priv fn sf_be32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() * 16777216 + bytes[at + 1].to_u64() * 65536 + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+}
+
+priv fn sf_le16(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256
+}
+
+priv fn sf_le24(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256 + bytes[at + 2].to_u64() * 65536
+}
+
+priv fn sf_le32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256 + bytes[at + 2].to_u64() * 65536 + bytes[at + 3].to_u64() * 16777216
+}
+
+// Row strides and counts for a plain PNG or the seven Adam7 passes, excluding empty passes.
+priv fn sf_png_rows(w: u64, h: u64, bits: u64, interlaced: bool) -> Vec<(u64, u64)> {
+    if !interlaced { return [(1 + (w * bits + 7) / 8, h)] }
+    let passes: Vec<(u64, u64, u64, u64)> = [
+        (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+        (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+    ]
+    let rows: Vec<(u64, u64)> = []
+    for pass in passes {
+        let (x, y, dx, dy) = pass
+        if w > x && h > y {
+            let columns = (w - x + dx - 1) / dx
+            rows.push((1 + (columns * bits + 7) / 8, (h - y + dy - 1) / dy))
+        }
+    }
+    rows
+}
+
+/// A complete PNG: signature, CRC-checked IHDR, one zlib stream across all IDAT chunks, IEND.
+priv fn sf_png_info(bytes: [u8]) -> Option<(u64, u64)> {
+    let total = bytes.len()
+    if total < 57 {
+        return .None
+    }
+    if bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71 ||
+        bytes[4] != 13 || bytes[5] != 10 || bytes[6] != 26 || bytes[7] != 10 {
+        return .None
+    }
+    let pos: u64 = 8
+    let width: u64 = 0
+    let height: u64 = 0
+    let seen_ihdr = false
+    let rows: Vec<(u64, u64)> = []
+    let palette_required = false
+    let has_palette = false
+    let seen_idat = false
+    let seen_iend = false
+    let idat = std.bytes.Bytes.with_capacity(256)
+    let idat_started = false
+    let idat_done = false
+    let chunks: u64 = 0
+    while pos + 12 <= total && chunks < 4096 {
+        let length = sf_be32(bytes, pos)
+        if length > 0x7fffffff || pos + 12 + length > total {
+            return .None
+        }
+        let type_end = pos + 8
+        let crc_at = type_end + length
+        let stored = sf_be32(bytes, crc_at)
+        let computed = std.hash.crc32(bytes[pos + 4..crc_at])
+        if computed.to_u64() != stored {
+            return .None
+        }
+        let t0 = bytes[pos + 4]
+        let t1 = bytes[pos + 5]
+        let t2 = bytes[pos + 6]
+        let t3 = bytes[pos + 7]
+        let is_idat = t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84
+        let is_iend = t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68
+        if !seen_ihdr {
+            if !(t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82) || length != 13 {
+                return .None
+            }
+            width = sf_be32(bytes, type_end)
+            height = sf_be32(bytes, type_end + 4)
+            let depth = bytes[type_end + 8].to_u64()
+            let color = bytes[type_end + 9].to_u64()
+            let compression = bytes[type_end + 10].to_u64()
+            let filter = bytes[type_end + 11].to_u64()
+            let interlace = bytes[type_end + 12].to_u64()
+            let depth_ok = depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+            let color_ok = color <= 6 && color != 1 && color != 5
+            if !depth_ok || !color_ok || compression != 0 || filter != 0 ||
+                (color == 3 && depth == 16) || (color != 0 && color != 3 && depth < 8) ||
+                (interlace != 0 && interlace != 1) || width == 0 || height == 0 {
+                return .None
+            }
+            let channels: u64 = if color == 6 { 4 } else if color == 2 { 3 } else if color == 4 { 2 } else { 1 }
+            rows = sf_png_rows(width, height, depth * channels, interlace == 1)
+            palette_required = color == 3
+            seen_ihdr = true
+        } else if is_idat {
+            if idat_done || (palette_required && !has_palette) {
+                return .None
+            }
+            let j: u64 = 0
+            while j < length {
+                idat.push_byte(bytes[type_end + j])
+                j += 1
+            }
+            seen_idat = true
+            idat_started = true
+        } else {
+            if t0 == 80 && t1 == 76 && t2 == 84 && t3 == 69 {
+                if has_palette || seen_idat || length == 0 || length > 768 || length % 3 != 0 { return .None }
+                has_palette = true
+            } else if !is_iend && (t0 & 32) == 0 {
+                return .None
+            }
+            if idat_started {
+                idat_done = true
+            }
+            if is_iend {
+                if length != 0 || !seen_ihdr || !seen_idat {
+                    return .None
+                }
+                seen_iend = true
+                pos = crc_at + 4
+                break
+            }
+        }
+        pos = crc_at + 4
+        chunks += 1
+    }
+    if !(seen_ihdr && seen_idat && seen_iend) || pos != total {
+        return .None
+    }
+    if width * height <= STYLE_IMAGE_MAX_PIXELS {
+        let raw: Vec<u8> = []
+        let expected: u64 = 0
+        for row in rows {
+            let (stride, count) = row
+            expected += stride * count
+        }
+        let option = std.compress.deflate.Options { max_out: expected }
+        let consumed = try {
+            let inflated = std.compress.deflate.inflate_zlib_consumed_into(
+                idat.view_of(),
+                option,
+                mut raw,
+            )?
+            inflated.consumed
+        } catch {
+            std.compress.deflate.Error.Malformed |
+            std.compress.deflate.Error.Truncated |
+            std.compress.deflate.Error.OutputTooLarge |
+            std.compress.deflate.Error.ChecksumMismatch |
+            std.compress.deflate.Error.BlockLimit |
+            std.compress.deflate.Error.UnsupportedDictionary => return .None
+        }
+        if consumed != idat.len() || raw.len() != expected {
+            return .None
+        }
+        let offset: u64 = 0
+        for row in rows {
+            let (stride, count) = row
+            let end = offset + stride * count
+            while offset < end {
+                if raw[offset] > 4 { return .None }
+                offset += stride
+            }
+        }
+    }
+    .Some((width, height))
+}
+
+/// A complete JPEG: SOI, frame header, scan header, entropy bytes and EOI.
+priv fn sf_jpeg_info(bytes: [u8]) -> Option<(u64, u64)> {
+    let total = bytes.len()
+    if total < 16 || bytes[0] != 255 || bytes[1] != 216 {
+        return .None
+    }
+    let pos: u64 = 2
+    let width: u64 = 0
+    let height: u64 = 0
+    let seen_sof = false
+    let seen_sos = false
+    let components: u64 = 0
+    let quantized = false
+    let coded = false
+    let guard: u64 = 0
+    while pos + 1 < total && guard < 4096 {
+        if bytes[pos] != 255 {
+            return .None
+        }
+        while pos < total && bytes[pos] == 255 {
+            pos += 1
+        }
+        if pos >= total {
+            return .None
+        }
+        let marker = bytes[pos].to_u64()
+        pos += 1
+        if marker == 217 {
+            if !seen_sof || !seen_sos || pos != total || !quantized || !coded {
+                return .None
+            }
+            return .Some((width, height))
+        }
+        if marker == 1 || (marker >= 208 && marker <= 215) {
+            guard += 1
+            continue
+        }
+        if marker == 0 || marker == 216 || marker == 218 && !seen_sof {
+            return .None
+        }
+        if pos + 2 > total {
+            return .None
+        }
+        let length = sf_be16(bytes, pos)
+        if length < 2 || pos + length > total {
+            return .None
+        }
+        if marker == 219 && length >= 67 { quantized = true }
+        if (marker == 196 && length >= 20) || (marker == 204 && length >= 4) { coded = true }
+        let sof = marker == 192 || marker == 193 || marker == 194 || marker == 195 ||
+            marker == 197 || marker == 198 || marker == 199 || marker == 201 ||
+            marker == 202 || marker == 203 || marker == 205 || marker == 206 || marker == 207
+        if sof {
+            if length < 9 || pos + 7 > total || seen_sof {
+                return .None
+            }
+            height = sf_be16(bytes, pos + 3)
+            width = sf_be16(bytes, pos + 5)
+            components = bytes[pos + 7].to_u64()
+            if width == 0 || height == 0 || components == 0 || length != 8 + components * 3 {
+                return .None
+            }
+            seen_sof = true
+        }
+        if marker == 218 {
+            if !seen_sof || length < 8 {
+                return .None
+            }
+            let channels = bytes[pos + 2].to_u64()
+            if channels == 0 || channels > components || length != 6 + channels * 2 { return .None }
+            seen_sos = true
+            pos += length
+            let entropy = false
+            // Scan entropy-coded bytes for the next real marker, allowing byte stuffing and RST.
+            while pos < total {
+                if bytes[pos] != 255 {
+                    entropy = true
+                    pos += 1
+                    continue
+                }
+                if pos + 1 >= total {
+                    return .None
+                }
+                let nxt = bytes[pos + 1]
+                if nxt == 0 || (nxt >= 208 && nxt <= 215) {
+                    if nxt == 0 { entropy = true }
+                    pos += 2
+                    continue
+                }
+                if nxt == 255 {
+                    pos += 1
+                    continue
+                }
+                break
+            }
+            if pos >= total || !entropy {
+                return .None
+            }
+            guard += 1
+            continue
+        }
+        pos += length
+        guard += 1
+    }
+    .None
+}
+
+/// A complete RIFF WebP: RIFF size spans the file, chunks fit, and an actual VP8/VP8L image
+/// chunk follows any VP8X canvas header.
+priv fn sf_webp_info(bytes: [u8]) -> Option<(u64, u64)> {
+    let total = bytes.len()
+    if total < 28 {
+        return .None
+    }
+    if bytes[0] != 82 || bytes[1] != 73 || bytes[2] != 70 || bytes[3] != 70 ||
+        bytes[8] != 87 || bytes[9] != 69 || bytes[10] != 66 || bytes[11] != 80 {
+        return .None
+    }
+    let riff_size = sf_le32(bytes, 4)
+    if riff_size + 8 != total {
+        return .None
+    }
+    let pos: u64 = 12
+    let width: u64 = 0
+    let height: u64 = 0
+    let has_image = false
+    let chunks: u64 = 0
+    while pos + 8 <= total && chunks < 512 {
+        let c0 = bytes[pos]
+        let c1 = bytes[pos + 1]
+        let c2 = bytes[pos + 2]
+        let c3 = bytes[pos + 3]
+        let size = sf_le32(bytes, pos + 4)
+        let payload = pos + 8
+        if payload + size > total {
+            return .None
+        }
+        if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 88 {
+            if size != 10 || chunks != 0 || (bytes[payload] & 194) != 0 {
+                return .None
+            }
+            width = sf_le24(bytes, payload + 4) + 1
+            height = sf_le24(bytes, payload + 7) + 1
+        } else if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 32 {
+            if has_image || size <= 10 || bytes[payload + 3] != 157 || bytes[payload + 4] != 1 || bytes[payload + 5] != 42 {
+                return .None
+            }
+            let tag = sf_le24(bytes, payload)
+            let partition = tag >> 5
+            if (tag & 25) != 16 || partition == 0 || partition + 10 >= size { return .None }
+            let w = sf_le16(bytes, payload + 6) & 16383
+            let h = sf_le16(bytes, payload + 8) & 16383
+            if w == 0 || h == 0 || (width != 0 && (w != width || h != height)) {
+                return .None
+            }
+            width = w
+            height = h
+            has_image = true
+        } else if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 76 {
+            if has_image || size < 9 || bytes[payload] != 47 {
+                return .None
+            }
+            let bits = sf_le32(bytes, payload + 1)
+            if (bits >> 29) != 0 { return .None }
+            let w = (bits & 16383) + 1
+            let h = ((bits >> 14) & 16383) + 1
+            if w == 0 || h == 0 || (width != 0 && (w != width || h != height)) {
+                return .None
+            }
+            width = w
+            height = h
+            has_image = true
+        } else if chunks == 0 {
+            return .None
+        }
+        let padded = if size % 2 == 1 { size + 1 } else { size }
+        if payload + padded > total {
+            return .None
+        }
+        pos = payload + padded
+        chunks += 1
+    }
+    if !has_image || width == 0 || height == 0 || pos != total {
+        return .None
+    }
+    .Some((width, height))
+}
+
+/// Probe complete image bytes against their extension. Fails PlanningError.Conflict when invalid.
+pub fn style_probe_bytes(bytes: [u8], ext: str, src: str) -> (u64, u64) fails { PlanningError } {
+    if bytes.len() > STYLE_IMAGE_MAX_BYTES {
+        fail .Conflict { message: "Style frame image is larger than 32 MiB: $src." }
+    }
+    let parsed: Option<(u64, u64)> = .None
+    if ext == "png" {
+        parsed = sf_png_info(bytes)
+    } else if ext == "jpg" || ext == "jpeg" {
+        parsed = sf_jpeg_info(bytes)
+    } else if ext == "webp" {
+        parsed = sf_webp_info(bytes)
+    } else {
+        fail .Conflict { message: "Use a readable PNG, JPEG or WebP image for $src." }
+    }
+    let .Some(size) = parsed else {
+        fail .Conflict { message: "Use a readable PNG, JPEG or WebP image for $src." }
+    }
+    let (w, h) = size
+    if w == 0 || h == 0 || w * h > STYLE_IMAGE_MAX_PIXELS {
+        fail .Conflict { message: "Provide a still image whose format matches its extension, up to 16 megapixels: $src." }
+    }
+    (w, h)
+}
+
+pub fn style_sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn style_asset_path(digest: str, ext: str) -> str {
+    "history/compositions/assets/$digest.$ext"
+}
+
+fn sf_image_ok(src: str) -> bool {
+    sj_local_file_ok(src) && film_path_ok(src)
+}
+
+/// Read an item-local image with the guarded workspace helpers.
+priv fn sf_read_image(ws: Workspace, item_id: str, src: str, missing: str) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    if !sf_image_ok(src) {
+        fail .Conflict { message: "Invalid artwork path $src." }
+    }
+    let base = item_dir(ws, item_id)?
+    let rel = "$base/$src"
+    if !(ws.exists(rel.clone())? ) {
+        fail .Conflict { message: missing.clone() }
+    }
+    ws.read_bytes(rel)?
+}
+
+/// Validate an existing pinned asset: the file must exist, match its name's digest and parse.
+pub fn style_check_asset(ws: Workspace, item_id: str, src: str) -> () needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    if !sj_style_asset_src_ok(src) {
+        fail .Conflict { message: "Storyboard image must be pinned artwork: $src." }
+    }
+    let bytes = sf_read_image(ws, item_id, src, "Missing storyboard image $src. Restore it or regenerate the shot.")?
+    let digest = style_sha256_hex(bytes.view_of())
+    let expected = sj_style_asset_digest(src)
+    if digest != expected {
+        fail .Conflict { message: "Storyboard image changed. Restore the approved image or make a new style frame." }
+    }
+    let ext = sj_extension(src)
+    let _ = style_probe_bytes(bytes.view_of(), ext, src)?
+}
+
+/// Check every image layer source of a plan is present and unchanged, optionally skipping one
+/// newly inspected pin that is not stored yet.
+pub fn style_check_plan_artwork_except(ws: Workspace, item_id: str, plan: std.json.Value, skip_src: str) -> () needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let shots = sj_plan_shots(plan)
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < shots.len() {
+        if sj_get(shots[i], "frame") is .Some(frame) {
+            if !frame.is_null() {
+                if sj_get(frame, "layers") is .Some(layers) {
+                    let layer_list = pj_array_items(layers) ?? []
+                    let j: u64 = 0
+                    while j < layer_list.len() {
+                        if sj_get_str(layer_list[j], "src") is .Some(src) {
+                            if src != skip_src && !seen.contains(src) {
+                                seen.insert(src.clone())
+                                style_check_asset(ws, item_id, src)?
+                            }
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn style_check_plan_artwork(ws: Workspace, item_id: str, plan: std.json.Value) -> () needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    style_check_plan_artwork_except(ws, item_id, plan, "")?
+}
+
+/// Read and probe a new item-local image without storing anything yet.
+pub fn style_load_new_image(ws: Workspace, item_id: str, src: str) -> (ProdImageInfo, Vec<u8>) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let ext = sj_extension(src)
+    if ext != "png" && ext != "jpg" && ext != "jpeg" && ext != "webp" {
+        fail .Conflict { message: "Use a PNG, JPEG or WebP image for $src." }
+    }
+    let bytes = sf_read_image(ws, item_id, src, "Missing artwork image $src.")?
+    if bytes.len() > STYLE_IMAGE_MAX_BYTES {
+        fail .Conflict { message: "Style frame image is larger than 32 MiB: $src." }
+    }
+    let (width, height) = style_probe_bytes(bytes.view_of(), ext, src)?
+    let digest = style_sha256_hex(bytes.view_of())
+    let pinned = style_asset_path(digest, ext)
+    (ProdImageInfo { width, height, ext, digest, painted_src: pinned }, bytes)
+}
+
+/// Store the inspected bytes under their pinned asset name without overwriting legacy artwork.
+pub fn style_store_image(ws: Workspace, item_id: str, info: ProdImageInfo, bytes: Vec<u8>) needs { std.sys.Fs } fails { WorkspaceError, PlanningError } {
+    let base = item_dir(ws, item_id)?
+    let rel = "$base/${info.painted_src}"
+    if ws.exists(rel.clone())? {
+        let existing = ws.read_bytes(rel.clone())?
+        if style_sha256_hex(existing.view_of()) == info.digest {
+            return
+        }
+        // A damaged pin is restored only from bytes whose digest matches the pin name.
+        if style_sha256_hex(bytes.view_of()) != info.digest {
+            fail .Conflict { message: "Storyboard image changed. Restore the approved image or make a new style frame." }
+        }
+        ws.write_bytes(rel, bytes)?
+        return
+    }
+    ws.mkdir("$base/history/compositions/assets")?
+    ws.write_bytes(rel, bytes)?
+}

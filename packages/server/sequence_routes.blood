@@ -1,0 +1,19 @@
+namespace cutfac.server
+
+// Engine scene-sequence and film-row routes. Delegated from route_engine after route_pixels;
+// unhandled methods/paths return .None so other owners keep their routes.
+
+pub fn route_sequences(
+    ws: cutfac.core.Workspace,
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+) -> Option<HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopWorker } {
+    match (method, path) {
+        ("POST", "/api/item/scene/trim") => .Some(seq_trim_post(ws, query, body))
+        ("POST", "/api/item/scenes/apply") => .Some(seq_apply_post(ws, query, body))
+        ("POST", "/api/item/film-row") => .Some(seq_film_row_post(ws, query, body))
+        _ => .None
+    }
+}

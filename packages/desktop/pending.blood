@@ -1,0 +1,208 @@
+namespace cutfac.desktop
+
+// The dialog owns one pending value. Editing or closing it invalidates that
+// value; the worker receives the approved snapshot, never live form fields.
+priv struct FeedbackDraft {
+    message: str
+    email: str
+    locale: str
+    via: str
+    agent: str
+}
+
+pub struct PendingFeedback {
+    priv draft: Option<FeedbackDraft>
+}
+
+pub struct ConfirmedFeedback {
+    priv draft: FeedbackDraft
+    priv logs: bool
+    priv reviewed_logs: Option<str> = .None
+}
+
+// Match the original command's Unicode whitespace, including the JS BOM.
+priv fn pending_space(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c == 65279
+}
+
+priv fn pending_trim(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end {
+        let d = std.text.decode_char(text, start)
+        if !pending_space(d.c) { break }
+        start += d.len
+    }
+    while start < end {
+        let i = std.text.char_start_before(text, end)
+        if !pending_space(std.text.decode_char(text, i).c) { break }
+        end = i
+    }
+    text[start..end].clone()
+}
+
+/// Intercept before ANY agent action. Even empty or oversized feedback is
+/// still a command: validation belongs to the dialog, not the dispatcher.
+pub fn slash_feedback(input: str) -> Option<str> {
+    let text = pending_trim(input)
+    let command = "/feedback"
+    if !text.starts_with(command) { return .None }
+    if text.len() == command.len() { return .Some("") }
+    if !pending_space(std.text.decode_char(text, command.len()).c) { return .None }
+    .Some(pending_trim(text[command.len()..]))
+}
+
+pub fn pending_feedback(message: str, email: str, locale: str, via: str, agent: str)
+    -> Option<PendingFeedback> {
+    if !feedback_valid_via(via) { return .None }
+    let .Some(text) = feedback_trim_message(message) else { return .None }
+    let draft = FeedbackDraft {
+        message: text,
+        email: email.trim(),
+        locale: locale.clone(),
+        via: via.clone(),
+        agent: agent.clone(),
+    }
+    .Some(PendingFeedback { draft: .Some(move draft) })
+}
+
+pub fn cancel_feedback(mut pending: PendingFeedback) {
+    pending.draft = .None
+}
+
+/// Compatibility path for consent to current logs without a preview.
+/// For a reviewed board preview use confirm_reviewed_feedback instead.
+pub fn confirm_feedback(mut pending: PendingFeedback, with_logs: bool) -> Option<ConfirmedFeedback> {
+    let .Some(draft) = std.mem.replace(mut pending.draft, .None) else { return .None }
+    let logs = feedback_logs_allowed(draft.via, with_logs)
+    .Some(ConfirmedFeedback { draft: move draft, logs })
+}
+
+/// Seal exactly the preview shown to the user. Empty means no attachment.
+/// Even a rejected confirmation consumes the pending dialog.
+pub fn confirm_reviewed_feedback(mut pending: PendingFeedback, reviewed_logs: str)
+    -> Option<ConfirmedFeedback> {
+    let .Some(draft) = std.mem.replace(mut pending.draft, .None) else { return .None }
+    let logs = !reviewed_logs.is_empty()
+    if logs && (draft.via != "board" || !feedback_valid_preview(reviewed_logs)) { return .None }
+    .Some(ConfirmedFeedback {
+        draft: move draft,
+        logs,
+        reviewed_logs: .Some(reviewed_logs.clone()),
+    })
+}
+
+pub fn perform_feedback(confirmation: ConfirmedFeedback) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative } {
+    if !is_release() { return false }
+    let available = confirmation.logs && privacy_available()
+    let settings = if available { privacy_settings_here() } else { PrivacySettings {} }
+    // One canonical read. The pure builder checks and encodes that same value.
+    let recent = if confirmation.logs { recent_logs() } else { "" }
+    let .Some(payload) = feedback_confirmed_payload(confirmation, recent, app_version(), available,
+        settings) else { return false }
+    let reply = release_multipart(FEEDBACK_URL, payload.content_type, payload.body)
+    reply.status == 200
+}
+
+/// Carry only the consent decision, selected agent and dictated suffix.
+pub struct CorrectionRequest {
+    priv opted_in: bool
+    priv agent: str
+    priv transcript: str
+}
+
+/// Issue a ticket only on an explicit user action authorizing proofreading.
+/// The profile preference alone is not consent. Never call for passive
+/// recognition or a /feedback draft (check the whole draft before its suffix).
+pub fn correction_request(p: Profile, agent: str, transcript: str) -> Option<CorrectionRequest> {
+    if !corr_allowed(p, agent, transcript) { return .None }
+    let text = pending_trim(transcript)
+    if text.is_empty() || text.starts_with("/") { return .None }
+    .Some(CorrectionRequest {
+        opted_in: p.auto_correct,
+        agent: agent.clone(),
+        transcript: transcript.clone(),
+    })
+}
+
+priv fn pending_correction_reply(original: str, move result: Option<str>) -> Option<str> {
+    let .Some(text) = move result else { return .None }
+    // safe_correction trims the returned text, including an echoed input.
+    if text == original || text == original.trim() { return .None }
+    .Some(move text)
+}
+
+pub fn perform_correction(request: CorrectionRequest) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostNative } {
+    let p = Profile { auto_correct: request.opted_in }
+    let result = correct_dictation(p, request.agent, request.transcript)
+    pending_correction_reply(request.transcript, move result)
+}
+
+/// Public display fields are not authority to edit. Retain an opaque witness
+/// for both the pending replacement and the subsequent one-shot Undo.
+pub struct CorrectionSnapshot {
+    priv id: u64
+    priv before: str
+    priv transcript: str
+    priv after: str
+}
+
+pub struct CorrectionEdit {
+    pub id: u64 = 0
+    pub before: str = ""
+    pub after: str = ""
+    pub snapshot: Option<CorrectionSnapshot> = .None
+}
+
+pub fn track_correction(id: u64, before: str, transcript: str) -> CorrectionEdit {
+    if id == 0 || transcript.trim().is_empty() || !before.ends_with(transcript) ||
+        slash_feedback(before).is_some() { return CorrectionEdit {} }
+    CorrectionEdit {
+        id,
+        before: before.clone(),
+        snapshot: .Some(CorrectionSnapshot {
+            id,
+            before: before.clone(),
+            transcript: transcript.clone(),
+            after: "",
+        }),
+    }
+}
+
+pub fn apply_correction(mut edit: CorrectionEdit, id: u64, current: str, suggestion: str)
+    -> Option<str> {
+    // A reply for another job or a duplicate must not consume the active
+    // job or its Undo. A matching reply is final, including on rejection.
+    if id == 0 || edit.id != id || !edit.after.is_empty() { return .None }
+    let .Some(snapshot) = std.mem.replace(mut edit.snapshot, .None) else { return .None }
+    let matches = snapshot.id == id && snapshot.after.is_empty() &&
+        snapshot.before == edit.before && current == snapshot.before
+    edit = CorrectionEdit {}
+    if !matches || suggestion.len() > CORR_MAX_RESPONSE_BYTES { return .None }
+    let result = safe_correction(snapshot.transcript, corr_transcript_json(suggestion))
+    let .Some(text) = pending_correction_reply(snapshot.transcript, move result)
+        else { return .None }
+    let prefix = current.len() - snapshot.transcript.len()
+    let updated = current[0..prefix].clone()
+    updated.push(text)
+    if slash_feedback(updated).is_some() { return .None }
+    snapshot.after = updated.clone()
+    edit = CorrectionEdit {
+        id,
+        before: snapshot.before.clone(),
+        after: updated.clone(),
+        snapshot: .Some(move snapshot),
+    }
+    .Some(updated)
+}
+
+pub fn undo_correction(mut edit: CorrectionEdit, current: str) -> Option<str> {
+    if edit.after.is_empty() { return .None }
+    let .Some(snapshot) = std.mem.replace(mut edit.snapshot, .None) else { return .None }
+    let matches = edit.id == snapshot.id && edit.before == snapshot.before &&
+        edit.after == snapshot.after && current == snapshot.after
+    edit = CorrectionEdit {}
+    if matches { .Some(snapshot.before) } else { .None }
+}

@@ -1,0 +1,808 @@
+namespace cutfac.core
+
+// Local regression tests for the import workflow. Everything runs in an isolated MemFs with a
+// fixed clock and the run store's own queue records; no real agents, providers, accounts,
+// network, settings, or credentials are touched.
+
+const IMP_TEST_UUID_1: str = "5f0c6a52-6f1e-4c43-9d2a-0c1d2e3f4a5b"
+const IMP_TEST_UUID_2: str = "6a1d7b63-7e2f-4d54-8e3b-1d2e3f4a5b6c"
+
+priv fn imp_test_ws(root: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = init_workspace(root, "Import Tests", "claude")?
+    open_workspace(root)?
+}
+
+priv fn imp_test_claim(ws: Workspace) -> RunJob needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let .Some(job) = claim_run(ws)? else {
+        fail .NotFound { message: "no queued run" }
+    }
+    job
+}
+
+/// Claim the oldest queued run and finish it as done, optionally recording a session and reply.
+priv fn imp_test_done(
+    ws: Workspace,
+    subject: str,
+    session: str,
+    reply: str,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let job = imp_test_claim(ws)?
+    if !session.is_empty() {
+        record_run_event(ws, subject, job.run.id.clone(), "session", session, "")?
+    }
+    if !reply.is_empty() {
+        record_run_event(ws, subject, job.run.id.clone(), "text", reply, "")?
+    }
+    record_run_event(ws, subject, job.run.id.clone(), "done", "", "")?
+}
+
+priv fn imp_test_fail_run(
+    ws: Workspace,
+    subject: str,
+    error: str,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
+    let job = imp_test_claim(ws)?
+    record_run_event(ws, subject, job.run.id.clone(), "failed", error, "")?
+}
+
+priv fn imp_test_watch(id: str, writable: bool, skills: Vec<str>, formats: Vec<str>) -> ImpWatch {
+    ImpWatch { run_id: id.clone(), writable, skills: skills.clone(), formats: formats.clone() }
+}
+
+test "imports reject antigravity, bad links, encoded credentials, and bad kinds" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imp_test_ws("/studio")?
+
+        // Antigravity does not enforce a read-only sandbox, so imports refuse it.
+        let antigravity = try { create_import(ws, NewImport { agent: .Antigravity, link: "https://example.com/pack" })? }
+        assert antigravity is .Err(.InvalidConfig { .. })
+        assert list_imports(ws)?.is_empty()
+
+        let bad_link = try { create_import(ws, NewImport { agent: .Claude, link: "file:///etc/passwd" })? }
+        assert bad_link is .Err(.InvalidConfig { message }) && message.contains("http(s)")
+
+        let bad_links: Vec<str> = []
+        bad_links.push("example.com/pack")
+        bad_links.push("https://example.com/pack?token=abc")
+        bad_links.push("https://example.com/pack?api_key=abc")
+        bad_links.push("https://example.com/pack?password=hunter2")
+        bad_links.push("https://example.com/pack#access_token=abc")
+        bad_links.push("https://example.com/pack?lang=en#?access_token=abc")
+        // Percent-encoded parameter names are decoded before comparing.
+        bad_links.push("https://example.com/pack?api%5Fkey=abc")
+        bad_links.push("https://example.com/pack#%74oken=abc")
+        bad_links.push("https://user:pass@example.com/pack")
+        bad_links.push("https://example.com/pa\nck")
+        bad_links.push("https://example.com/pack with space")
+        bad_links.push("https://example.com/ghp_012345678901234567890123456789012345")
+        bad_links.push("https://example.com/sk-ant-0123456789012345678901234")
+        bad_links.push("https://")
+        bad_links.push("https:///only-path")
+        let bi: u64 = 0
+        while bi < bad_links.len() {
+            let rejected = try { create_import(ws, NewImport { agent: .Claude, link: bad_links[bi].clone() })? }
+            assert rejected is .Err(.InvalidConfig { .. })
+            bi += 1
+        }
+        let secret = try { create_import(ws, NewImport { agent: .Claude, link: "https://example.com/pack?%74oken=abc" })? }
+        assert secret is .Err(.InvalidConfig { message }) && message.contains("password or token")
+        assert list_imports(ws)?.is_empty()
+
+        // Signed links and ordinary parameters are fine; surrounding space is trimmed.
+        let linked = create_import(ws, NewImport { agent: .Claude, link: "  https://example.com/pack?X-Amz-Signature=abc&tokenizer=1  ", locale: "ko" })?
+        assert linked.link == "https://example.com/pack?X-Amz-Signature=abc&tokenizer=1"
+        assert linked.kind == "link"
+        assert linked.locale == "ko"
+        assert !linked.allowed && !linked.closed
+        assert linked.turns.is_empty() && linked.skills.is_empty() && linked.formats.is_empty()
+        assert linked.id.len() == 8
+        assert get_import(ws, linked.id.clone())?.id == linked.id
+
+        // A brief without a link and a learn import may write from the start.
+        let learned = create_import(ws, NewImport { agent: .OpenCode, kind: "learn" })?
+        assert learned.kind == "learn" && learned.link.is_empty() && learned.allowed
+        let brief = create_import(ws, NewImport { agent: .Codex, kind: "brief" })?
+        assert brief.kind == "brief" && brief.link.is_empty() && brief.allowed
+        let brief_ref = create_import(ws, NewImport { agent: .Codex, kind: "brief", link: "https://example.com/kit" })?
+        assert brief_ref.kind == "brief" && brief_ref.link == "https://example.com/kit" && !brief_ref.allowed
+        let learn_ref = create_import(ws, NewImport { agent: .Claude, kind: "learn", link: "https://example.com/notes" })?
+        assert learn_ref.link == "https://example.com/notes"
+
+        let bad_kind = try { create_import(ws, NewImport { agent: .Claude, kind: "video" })? }
+        assert bad_kind is .Err(.InvalidConfig { .. })
+
+        // Imports are found by id only; anything else is not found.
+        let ids = list_imports(ws)?
+        assert ids.len() == 5
+        let escaped = try { get_import(ws, "../cutfac")? }
+        assert escaped is .Err(.NotFound { .. })
+        let missing = try { get_import(ws, "zzzzzzzz")? }
+        assert missing is .Err(.NotFound { .. })
+
+        // A corrupt record is skipped by list_imports rather than breaking the board.
+        ws.write_text(".cutfac/imports/0badf00d.yaml", "agent: [not a record")?
+        let listed = list_imports(ws)?
+        assert listed.len() == 5
+    }
+}
+
+test "import consent, baseline capture, and turn ordering" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imp_test_ws("/studio")?
+        ws.write_text(".claude/skills/kept/SKILL.md", "# kept\n")?
+        ws.write_text("formats/existing/format.yaml", "name: Existing\n")?
+
+        let rec = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/pack" })?
+        let subject = "import-${rec.id}"
+
+        // Allow before the link is sent is refused, and nothing is recorded.
+        let early = try { import_turn(ws, rec.id, "allow", "", [])? }
+        assert early is .Err(.InvalidConfig { message }) && message.contains("not started")
+        assert get_import(ws, rec.id.clone())?.turns.is_empty()
+
+        // The start turn queues a read-only run, records the link as the body, and keeps consent off.
+        let started = import_turn(ws, rec.id.clone(), "start", "", [])?
+        assert started.status == "queued"
+        assert started.item == subject
+        let after_start = get_import(ws, rec.id.clone())?
+        assert after_start.turns.len() == 1
+        assert after_start.turns[0].kind == "start"
+        assert after_start.turns[0].body == "https://example.com/pack"
+        assert after_start.turns[0].run_id == started.id
+        assert !after_start.allowed
+
+        // A second start and any allow/reply while the first run is active are refused unrecorded.
+        let again = try { import_turn(ws, rec.id, "start", "", [])? }
+        assert again is .Err(.InvalidConfig { message }) && message.contains("already started")
+        let busy = try { import_turn(ws, rec.id, "allow", "", [])? }
+        assert busy is .Err(.InvalidConfig { message }) && message.contains("already working")
+        let busy_reply = try { import_turn(ws, rec.id, "reply", "hi", [])? }
+        assert busy_reply is .Err(.InvalidConfig { message }) && message.contains("already working")
+        assert get_import(ws, rec.id.clone())?.turns.len() == 1
+
+        // Until Allow, settling records nothing and copies nothing.
+        ws.write_text(".agents/skills/premature/SKILL.md", "# premature\n")?
+        let before = settle_import(ws, rec.id.clone())?
+        assert before.skills.is_empty() && before.formats.is_empty()
+        assert !ws.exists(".claude/skills/premature")?
+
+        // Finish the read run; nothing installed yet.
+        imp_test_done(ws, subject.clone(), IMP_TEST_UUID_1, "It needs one skill.")?
+        let read_done = get_import(ws, rec.id.clone())?
+        assert !read_done.allowed && read_done.turns[0].run_id == started.id
+
+        // The Allow turn records consent and a baseline of what already exists.
+        let allow_run = import_turn(ws, rec.id.clone(), "allow", "Skip the fonts", [])?
+        let after_allow = get_import(ws, rec.id.clone())?
+        assert after_allow.allowed
+        assert after_allow.turns.len() == 2
+        assert after_allow.turns[1].kind == "allow"
+        assert after_allow.turns[1].run_id == allow_run.id
+        assert after_allow.turns[1].body == "Skip the fonts"
+        let settled_imm = settle_import(ws, rec.id.clone())?
+        assert settled_imm.skills.is_empty() && settled_imm.formats.is_empty()
+
+        // A second Allow is refused even after its run ends.
+        imp_test_done(ws, subject.clone(), IMP_TEST_UUID_2, "Installed.")?
+        let twice = try { import_turn(ws, rec.id, "allow", "", [])? }
+        assert twice is .Err(.InvalidConfig { message }) && message.contains("already allowed")
+
+        // Closing refuses further turns; existing turns stay readable.
+        close_import(ws, rec.id.clone())?
+        let closed = try { import_turn(ws, rec.id, "reply", "one more", [])? }
+        assert closed is .Err(.InvalidConfig { message }) && message.contains("closed")
+        assert get_import(ws, rec.id.clone())?.closed
+        assert get_import(ws, rec.id.clone())?.turns.len() == 2
+    }
+}
+
+test "import attachments stay under the import files folder and invalid ones record nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imp_test_ws("/studio")?
+        let rec = create_import(ws, NewImport { agent: .Codex, link: "https://example.com/pack" })?
+        let files_dir = ".cutfac/imports/${rec.id}/files"
+        ws.mkdir("$files_dir/photos")?
+        ws.write_text("$files_dir/brief.md", "# brief")?
+        ws.write_text("$files_dir/photos/a.jpg", "jpg-bytes")?
+
+        let bad_lists: Vec<Vec<str>> = []
+        let b0: Vec<str> = ["../secret.md"]
+        let b1: Vec<str> = ["files/../../secret.md"]
+        let b2: Vec<str> = ["/etc/passwd"]
+        let b3: Vec<str> = ["files/"]
+        let b4: Vec<str> = ["files/missing.png"]
+        let b5: Vec<str> = ["files/brief.md\nfiles/x"]
+        let b6: Vec<str> = ["files\\brief.md"]
+        bad_lists.push(move b0)
+        bad_lists.push(move b1)
+        bad_lists.push(move b2)
+        bad_lists.push(move b3)
+        bad_lists.push(move b4)
+        bad_lists.push(move b5)
+        bad_lists.push(move b6)
+        let bi: u64 = 0
+        while bi < bad_lists.len() {
+            let rejected = try { import_turn(ws, rec.id, "start", "", bad_lists[bi])? }
+            assert rejected is .Err(.InvalidConfig { .. })
+            bi += 1
+        }
+        assert get_import(ws, rec.id.clone())?.turns.is_empty()
+        assert run_history(ws, "import-${rec.id}")?.is_empty()
+
+        // Both "files/x" and "x" name the same attachment; stored values are normalized.
+        let run = import_turn(ws, rec.id.clone(), "start", "", ["files/brief.md", "photos", "brief.md"])?
+        let stored = get_import(ws, rec.id.clone())?
+        assert stored.turns.len() == 1
+        assert stored.turns[0].attachments == ["files/brief.md", "files/photos"]
+        assert stored.turns[0].run_id == run.id
+        let job = imp_test_claim(ws)?
+        assert job.input.item == "import-${rec.id}"
+        assert job.input.import_link == "https://example.com/pack"
+        assert job.input.read_only
+        assert job.input.prompt.contains("/studio/.cutfac/imports/${rec.id}/files/brief.md")
+        assert job.input.prompt.contains("/studio/.cutfac/imports/${rec.id}/files/photos")
+        record_run_event(ws, "import-${rec.id}", run.id.clone(), "done", "Read it.", "")?
+
+        // A reply turn must carry text; attachments alone are refused.
+        let blank = try { import_turn(ws, rec.id, "reply", "   ", ["files/brief.md"])? }
+        assert blank is .Err(.InvalidConfig { message }) && message.contains("Write a reply first")
+        assert get_import(ws, rec.id.clone())?.turns.len() == 1
+
+        // A valid reply with an attachment queues normally, still read-only before Allow.
+        let reply = import_turn(ws, rec.id.clone(), "reply", "Use this brief", ["photos/a.jpg"])?
+        assert reply.status == "queued"
+        let after = get_import(ws, rec.id.clone())?
+        assert after.turns.len() == 2
+        assert after.turns[1].attachments == ["files/photos/a.jpg"]
+        let reply_job = imp_test_claim(ws)?
+        assert reply_job.input.read_only
+        assert reply_job.input.request_key == "import:${rec.id}:${after.turns[1].id}"
+        record_run_event(ws, "import-${rec.id}", reply.id.clone(), "done", "Thanks.", "")?
+    }
+}
+
+test "import runs carry prompts, read-only consent, import_link, and one active turn at a time" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imp_test_ws("/studio")?
+        let link = "https://example.com/pack"
+        let rec = create_import(ws, NewImport { agent: .Claude, link: link.clone(), locale: "ko-KR" })?
+        let subject = "import-${rec.id}"
+
+        let started = import_turn(ws, rec.id.clone(), "start", "", [])?
+        let job = imp_test_claim(ws)?
+        assert job.run.id == started.id
+        assert job.input.item == subject
+        assert job.input.agent == .Claude
+        assert job.input.import_link == link
+        assert job.input.read_only
+        assert job.input.feedback.is_empty() && job.input.model.is_empty() && job.input.effort.is_empty()
+        assert job.input.session.is_empty()
+        let turn_id = get_import(ws, rec.id.clone())?.turns[0].id
+        assert job.input.request_key == "import:${rec.id}:${turn_id}"
+        assert job.input.prompt.contains(link)
+        assert job.input.prompt.contains("press Allow")
+        assert job.input.prompt.contains("Write to the user in Korean.")
+
+        // While running, any other turn is refused and not recorded.
+        let refused = try { import_turn(ws, rec.id, "reply", "hello", [])? }
+        assert refused is .Err(.InvalidConfig { message }) && message.contains("already working")
+        assert get_import(ws, rec.id.clone())?.turns.len() == 1
+
+        record_run_event(ws, subject.clone(), started.id.clone(), "session", IMP_TEST_UUID_1, "")?
+        record_run_event(ws, subject.clone(), started.id.clone(), "done", "Needs a skill.", "")?
+
+        // Allow queues a writable run that resumes Claude's valid session, keeps the validated
+        // source URL first for the CLI sandbox, and carries the allow rules.
+        let allow_run = import_turn(ws, rec.id.clone(), "allow", "", [])?
+        let allow_job = imp_test_claim(ws)?
+        assert allow_job.run.id == allow_run.id
+        assert !allow_job.input.read_only
+        assert allow_job.input.import_link == link
+        assert allow_job.input.session == IMP_TEST_UUID_1
+        assert allow_job.input.prompt.starts_with("$link\n\n")
+        assert allow_job.input.prompt.contains("The user pressed Allow on the board")
+        assert allow_job.input.prompt.contains("git clone")
+        assert !allow_job.input.prompt.contains("still blocked")
+        record_run_event(ws, subject.clone(), allow_run.id.clone(), "session", IMP_TEST_UUID_2, "")?
+        record_run_event(ws, subject.clone(), allow_run.id.clone(), "done", "Installed.", "")?
+
+        // A reply after Allow is writable, resumes the latest valid session, and keeps the source
+        // URL first so the sandbox still allows the link's host.
+        let reply = import_turn(ws, rec.id.clone(), "reply", "Make it shorter", [])?
+        let reply_job = imp_test_claim(ws)?
+        assert reply_job.run.id == reply.id
+        assert !reply_job.input.read_only
+        assert reply_job.input.import_link == link
+        assert reply_job.input.session == IMP_TEST_UUID_2
+        assert reply_job.input.prompt == "$link\n\nMake it shorter"
+        record_run_event(ws, subject, reply.id.clone(), "done", "Shorter.", "")?
+        let _ = settle_import(ws, rec.id.clone())?
+
+        // A brief import with a reference reads first: read-only until Allow.
+        let ref_brief = create_import(ws, NewImport { agent: .Claude, kind: "brief", link: "https://example.com/kit" })?
+        let ref_run = import_turn(ws, ref_brief.id.clone(), "start", "", [])?
+        let ref_job = imp_test_claim(ws)?
+        assert ref_job.run.id == ref_run.id
+        assert ref_job.input.read_only
+        assert ref_job.input.import_link == "https://example.com/kit"
+        assert ref_job.input.prompt.contains("https://example.com/kit as the reference")
+        assert ref_job.input.prompt.contains("press Allow")
+        assert ref_job.input.prompt.contains("```question")
+        record_run_event(ws, "import-${ref_brief.id}", ref_job.run.id.clone(), "done", "Needs a skill.", "")?
+        let ref_allow = import_turn(ws, ref_brief.id.clone(), "allow", "", [])?
+        let ref_allow_job = imp_test_claim(ws)?
+        assert ref_allow_job.run.id == ref_allow.id
+        assert !ref_allow_job.input.read_only
+        assert ref_allow_job.input.import_link == "https://example.com/kit"
+        record_run_event(ws, "import-${ref_brief.id}", ref_allow_job.run.id.clone(), "done", "Installed.", "")?
+        let _ = settle_import(ws, ref_brief.id.clone())?
+
+        // A brief import with no link writes from the start and teaches the board question blocks.
+        let brief = create_import(ws, NewImport { agent: .Codex, kind: "brief", locale: "ko" })?
+        let brief_run = import_turn(ws, brief.id.clone(), "start", "", [])?
+        let brief_job = imp_test_claim(ws)?
+        assert brief_job.run.id == brief_run.id
+        assert !brief_job.input.read_only
+        assert brief_job.input.import_link.is_empty()
+        assert brief_job.input.session.is_empty()
+        assert brief_job.input.prompt.contains("no reference")
+        assert brief_job.input.prompt.contains("```question")
+        assert brief_job.input.prompt.contains("```settled")
+        assert brief_job.input.prompt.contains("Write to the user in Korean.")
+        assert !brief_job.input.prompt.contains("press Allow")
+        record_run_event(ws, "import-${brief.id}", brief_job.run.id.clone(), "done", "Which product?", "")?
+
+        // Learn imports write only about.md, writable from the start, with idea blocks.
+        let learn = create_import(ws, NewImport { agent: .OpenCode, kind: "learn" })?
+        let learn_run = import_turn(ws, learn.id.clone(), "start", "", [])?
+        let learn_job = imp_test_claim(ws)?
+        assert learn_job.run.id == learn_run.id
+        assert !learn_job.input.read_only
+        assert learn_job.input.import_link.is_empty()
+        assert learn_job.input.prompt.contains("Write only about.md")
+        assert learn_job.input.prompt.contains("```ideas")
+        assert learn_job.input.prompt.contains("- tiktok 15 | Fix it by talking | ")
+        assert !learn_job.input.prompt.contains("press Allow")
+        record_run_event(ws, "import-${learn.id}", learn_job.run.id.clone(), "done", "Learned.", "")?
+    }
+}
+
+test "import settlement mirrors each terminal run once and never unrelated later skills" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        init_workspace("/studio", "Demo", "codex")?
+        let ws = open_workspace("/studio")?
+        ws.write_text(".claude/skills/kept/SKILL.md", "# kept\n")?
+        ws.write_text("formats/existing/format.yaml", "name: Existing\n")?
+
+        // Codex has no resumable session, so each turn replays history and the allow rules.
+        let rec = create_import(ws, NewImport { agent: .Codex, link: "https://example.com/pack" })?
+        let subject = "import-${rec.id}"
+        let started = import_turn(ws, rec.id.clone(), "start", "", [])?
+        let first_job = imp_test_claim(ws)?
+        assert first_job.input.session.is_empty()
+        assert first_job.input.import_link == "https://example.com/pack"
+        record_run_event(ws, subject.clone(), started.id.clone(), "text", "It needs one skill.", "")?
+        record_run_event(ws, subject.clone(), started.id.clone(), "done", "", "")?
+        // Settling after the read-only start run records nothing and copies nothing.
+        let after_start = settle_import(ws, rec.id.clone())?
+        assert after_start.skills.is_empty() && after_start.formats.is_empty()
+
+        let allow_run = import_turn(ws, rec.id.clone(), "allow", "", [])?
+        let allow_job = imp_test_claim(ws)?
+        assert allow_job.input.session.is_empty()
+        assert !allow_job.input.read_only
+        assert allow_job.input.prompt.contains("The user pressed Allow on the board")
+        assert allow_job.input.prompt.contains("You: It needs one skill.")
+        record_run_event(ws, subject.clone(), allow_run.id.clone(), "done", "Installed.", "")?
+
+        // New skill appears only in .agents/skills; new format appears under formats/.
+        ws.write_text(".agents/skills/foo/SKILL.md", "# foo\n")?
+        ws.write_text(".agents/skills/foo/scripts/run.sh", "echo foo\n")?
+        ws.write_text("formats/new/format.yaml", "name: New\n")?
+        // A destination that already exists must never be overwritten by the mirror.
+        ws.write_text(".agents/skills/bar/SKILL.md", "# agent bar\n")?
+        ws.write_text(".claude/skills/bar/SKILL.md", "# user edited bar\n")?
+        ws.write_text("notes.txt", "keep")?
+
+        let settled = settle_import(ws, rec.id.clone())?
+        assert settled.allowed
+        assert settled.skills == ["bar", "foo"]
+        assert settled.formats == ["new"]
+        assert ws.read_text(".claude/skills/foo/SKILL.md")? == "# foo\n"
+        assert ws.read_text(".claude/skills/foo/scripts/run.sh")? == "echo foo\n"
+        assert ws.read_text(".claude/skills/bar/SKILL.md")? == "# user edited bar\n"
+        assert !ws.exists(".agents/skills/kept/SKILL.md")?
+        assert ws.read_text(".claude/skills/kept/SKILL.md")? == "# kept\n"
+        assert ws.read_text("notes.txt")? == "keep"
+
+        // Settling again with no new terminal run does not write or mirror anything.
+        let raw_settled = ws.read_text(".cutfac/imports/${rec.id}.yaml")?
+        ws.write_text(".agents/skills/later/SKILL.md", "# later unrelated\n")?
+        let repeated = settle_import(ws, rec.id.clone())?
+        assert repeated.skills == ["bar", "foo"]
+        assert repeated.formats == ["new"]
+        assert !ws.exists(".claude/skills/later")?
+        assert ws.read_text(".cutfac/imports/${rec.id}.yaml")? == raw_settled
+
+        // A later reply run's settlement only counts what appeared during that run: the
+        // unrelated "later" skill was present before the run started and stays untouched.
+        let reply = import_turn(ws, rec.id.clone(), "reply", "Make it shorter", [])?
+        let reply_job = imp_test_claim(ws)?
+        assert reply_job.run.id == reply.id
+        assert reply_job.input.session.is_empty()
+        assert !reply_job.input.read_only
+        assert reply_job.input.prompt.contains("You: It needs one skill.")
+        assert reply_job.input.prompt.contains("You: Installed.")
+        assert reply_job.input.prompt.contains("User: (pressed Allow)")
+        assert reply_job.input.prompt.contains("The user added: Make it shorter")
+        assert reply_job.input.prompt.contains("The user pressed Allow on the board")
+        ws.write_text(".agents/skills/third/SKILL.md", "# third during reply\n")?
+        ws.write_text("formats/third/format.yaml", "name: Third\n")?
+        record_run_event(ws, subject.clone(), reply.id.clone(), "text", "Done.", "")?
+        record_run_event(ws, subject.clone(), reply.id.clone(), "done", "", "")?
+
+        let settled2 = settle_import(ws, rec.id.clone())?
+        assert settled2.skills == ["bar", "foo", "third"]
+        assert settled2.formats == ["new", "third"]
+        assert ws.read_text(".claude/skills/third/SKILL.md")? == "# third during reply\n"
+        assert !ws.exists(".claude/skills/later")?
+        let raw_settled2 = ws.read_text(".cutfac/imports/${rec.id}.yaml")?
+        let again = settle_import(ws, rec.id.clone())?
+        assert again.skills == ["bar", "foo", "third"]
+        assert ws.read_text(".cutfac/imports/${rec.id}.yaml")? == raw_settled2
+
+        // An invalid session value is ignored for Claude: it is never resumed, and the next turn
+        // gets a fresh transcript prompt instead.
+        let claude_rec = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/two" })?
+        let claude_subject = "import-${claude_rec.id}"
+        let c_start = import_turn(ws, claude_rec.id.clone(), "start", "", [])?
+        let c_start_job = imp_test_claim(ws)?
+        assert c_start_job.run.id == c_start.id
+        record_run_event(ws, claude_subject.clone(), c_start.id.clone(), "session", "sess-a", "")?
+        record_run_event(ws, claude_subject.clone(), c_start.id.clone(), "done", "Ready.", "")?
+        let c_allow = import_turn(ws, claude_rec.id.clone(), "allow", "", [])?
+        let c_allow_job = imp_test_claim(ws)?
+        assert c_allow_job.run.id == c_allow.id
+        assert c_allow_job.input.session.is_empty()
+        assert !c_allow_job.input.read_only
+        assert c_allow_job.input.prompt.contains("The conversation so far:")
+        assert c_allow_job.input.prompt.contains("You: Ready.")
+        assert c_allow_job.input.prompt.contains("The user pressed Allow on the board")
+        record_run_event(ws, claude_subject.clone(), c_allow.id.clone(), "done", "Installed.", "")?
+
+        // A failed Allow run leaves the import paused, and a fresh user reply resumes it; its
+        // fresh prompt still carries the rules because no run heard them successfully.
+        let rec2 = create_import(ws, NewImport { agent: .Codex, link: "https://example.com/three" })?
+        let subject2 = "import-${rec2.id}"
+        let start2 = import_turn(ws, rec2.id.clone(), "start", "", [])?
+        imp_test_done(ws, subject2.clone(), "", "Ready.")?
+        let overlap = try { import_turn(ws, rec2.id.clone(), "allow", "", [])? }
+        assert overlap.is_err()
+        assert get_import(ws, rec2.id.clone())?.turns.len() == 1
+        let _ = settle_import(ws, claude_rec.id.clone())?
+        let allow2 = import_turn(ws, rec2.id.clone(), "allow", "", [])?
+        imp_test_fail_run(ws, subject2.clone(), "crashed")?
+        let reply2 = import_turn(ws, rec2.id.clone(), "reply", "Try again", [])?
+        let job2 = imp_test_claim(ws)?
+        assert job2.input.session.is_empty()
+        assert job2.input.prompt.contains("The user pressed Allow on the board")
+        assert job2.input.prompt.contains("The user added: Try again")
+        let turns2 = get_import(ws, rec2.id.clone())?.turns
+        assert turns2.len() == 3
+        assert turns2[0].run_id == start2.id
+        assert turns2[1].run_id == allow2.id
+        assert turns2[2].run_id == reply2.id
+        record_run_event(ws, subject2, reply2.id.clone(), "done", "Done.", "")?
+    }
+}
+
+test "untrusted Allow, altered links, and altered attachments are refused without writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imp_test_ws("/studio")?
+        let rec = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/pack" })?
+        let subject = "import-${rec.id}"
+        let _ = import_turn(ws, rec.id, "start", "", [])?
+        imp_test_done(ws, subject.clone(), "", "Needs a skill.")?
+
+        // A hand-edited record may claim allowed:true with an Allow turn and watch, but without
+        // a trusted grant from an actual user Allow it cannot run a writable turn.
+        let doc = imp_read_doc(ws, rec.id.clone())?
+        let fake_turns = doc.rec.turns.clone()
+        fake_turns.push(ImportTurn { id: "tfakeallow", kind: "allow", body: "", run_id: "run-9999", attachments: [] })
+        let fake_watches = doc.watched.clone()
+        fake_watches.push(imp_test_watch("run-9999", true, doc.baseline_skills.clone(), doc.baseline_formats.clone()))
+        let tampered = ImpDoc {
+            rec: ImportRecord {
+                id: doc.rec.id.clone(),
+                agent: doc.rec.agent,
+                kind: doc.rec.kind.clone(),
+                link: doc.rec.link.clone(),
+                locale: doc.rec.locale.clone(),
+                allowed: true,
+                closed: false,
+                turns: fake_turns,
+                skills: doc.rec.skills.clone(),
+                formats: doc.rec.formats.clone(),
+                created: doc.rec.created,
+                updated: doc.rec.updated,
+            },
+            baseline_present: true,
+            baseline_skills: doc.baseline_skills.clone(),
+            baseline_formats: doc.baseline_formats.clone(),
+            settled_runs: doc.settled_runs.clone(),
+            watched: fake_watches,
+        }
+        imp_write_doc(ws, tampered)?
+        let raw_tampered = ws.read_text(".cutfac/imports/${rec.id}.yaml")?
+        let runs_before = run_history(ws, subject.clone())?
+        let untrusted = try { import_turn(ws, rec.id, "reply", "write now", [])? }
+        assert untrusted is .Err(.InvalidConfig { message }) && message.contains("not trusted")
+        assert run_history(ws, subject.clone())?.len() == runs_before.len()
+        assert ws.read_text(".cutfac/imports/${rec.id}.yaml")? == raw_tampered
+        let untrusted_settle = try { settle_import(ws, rec.id)? }
+        assert untrusted_settle is .Err(.InvalidConfig { message }) && message.contains("not trusted")
+        assert ws.read_text(".cutfac/imports/${rec.id}.yaml")? == raw_tampered
+
+        // A link altered to a non-http(s) or credential-carrying URL is refused without a write.
+        let rec_link = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/good" })?
+        let link_start = import_turn(ws, rec_link.id.clone(), "start", "", [])?
+        imp_test_done(ws, "import-${rec_link.id}", "", "Ready.")?
+        let raw_link = ws.read_text(".cutfac/imports/${rec_link.id}.yaml")?
+        let swapped = raw_link.replace("https://example.com/good", "https://example.com/other")
+        ws.write_text(".cutfac/imports/${rec_link.id}.yaml", swapped)?
+        let swap_attempt = try { import_turn(ws, rec_link.id.clone(), "allow", "", [])? }
+        assert swap_attempt.is_err()
+        let altered = raw_link.replace("https://example.com/good", "https://example.com/good?token=secret")
+        ws.write_text(".cutfac/imports/${rec_link.id}.yaml", altered)?
+        let altered_before = ws.read_text(".cutfac/imports/${rec_link.id}.yaml")?
+        let link_refused = try { import_turn(ws, rec_link.id, "allow", "", [])? }
+        assert link_refused is .Err(.InvalidConfig { message }) && message.contains("password or token")
+        assert ws.read_text(".cutfac/imports/${rec_link.id}.yaml")? == altered_before
+        assert run_history(ws, "import-${rec_link.id}")?.len() == 1
+        assert link_start.id == run_history(ws, "import-${rec_link.id}")?[0].id
+
+        // Prior attachments are revalidated: a deleted or rewritten attachment refuses new turns.
+        let rec_att = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/att" })?
+        let files_dir = ".cutfac/imports/${rec_att.id}/files"
+        ws.mkdir(files_dir)?
+        ws.write_text("$files_dir/logo.png", "png")?
+        let att_start = import_turn(ws, rec_att.id.clone(), "start", "", ["files/logo.png"])?
+        imp_test_done(ws, "import-${rec_att.id}", "", "Got it.")?
+        ws.remove_file("$files_dir/logo.png")?
+        let att_before = ws.read_text(".cutfac/imports/${rec_att.id}.yaml")?
+        let deleted = try { import_turn(ws, rec_att.id, "allow", "", [])? }
+        assert deleted is .Err(.InvalidConfig { message }) && message.contains("Attachment not found")
+        assert ws.read_text(".cutfac/imports/${rec_att.id}.yaml")? == att_before
+        assert run_history(ws, "import-${rec_att.id}")?.len() == 1
+        assert att_start.id == run_history(ws, "import-${rec_att.id}")?[0].id
+
+        // Editing the recorded attachment path to escape the files folder is also refused.
+        ws.write_text("$files_dir/logo.png", "png")?
+        let escaped_raw = att_before.replace("files/logo.png", "files/../logo.png")
+        ws.write_text(".cutfac/imports/${rec_att.id}.yaml", escaped_raw)?
+        let escaped_before = ws.read_text(".cutfac/imports/${rec_att.id}.yaml")?
+        let att_escaped = try { import_turn(ws, rec_att.id, "allow", "", [])? }
+        assert att_escaped is .Err(.InvalidConfig { message }) &&
+            (message.contains("Invalid attachment") || message.contains("not normalized"))
+        assert ws.read_text(".cutfac/imports/${rec_att.id}.yaml")? == escaped_before
+        assert run_history(ws, "import-${rec_att.id}")?.len() == 1
+    }
+}
+
+test "legacy TypeScript import records fail closed and stale reserved turns recover" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imp_test_ws("/studio")?
+
+        // An older TypeScript-era record (turn.at/turn.run, nested baseline, session, ISO dates)
+        // is refused everywhere and never rewritten.
+        let legacy = ".cutfac/imports/0a1b2c3d.yaml"
+        let legacy_raw = "kind: \"link\"\nlink: \"https://example.com/pack\"\nagent: \"claude\"\nallowed: false\nturns:\n  - id: \"t1\"\n    at: \"2026-10-13T00:00:00.000Z\"\n    kind: \"start\"\n    body: \"https://example.com/pack\"\n    run:\n      agent: \"claude\"\n      status: \"done\"\n      startedAt: \"2026-10-13T00:00:00.000Z\"\n      reply: \"ok\"\nbaseline:\n  skills: []\n  formats: []\nsession: \"5f0c6a52-6f1e-4c43-9d2a-0c1d2e3f4a5b\"\nskills: []\nformats: []\nclosed: false\ncreated: \"2026-10-13T00:00:00.000Z\"\nupdated: \"2026-10-13T00:00:00.000Z\"\n"
+        ws.write_text(legacy, legacy_raw)?
+        let legacy_get = try { get_import(ws, "0a1b2c3d")? }
+        assert legacy_get is .Err(.InvalidConfig { .. })
+        assert list_imports(ws)?.is_empty()
+        let legacy_start = try { import_turn(ws, "0a1b2c3d", "start", "", [])? }
+        assert legacy_start is .Err(.InvalidConfig { .. })
+        let legacy_close = try { close_import(ws, "0a1b2c3d")? }
+        assert legacy_close is .Err(.InvalidConfig { .. })
+        let legacy_settle = try { settle_import(ws, "0a1b2c3d")? }
+        assert legacy_settle is .Err(.InvalidConfig { .. })
+        assert ws.read_text(legacy)? == legacy_raw
+        assert ws.exists(".cutfac/imports/0a1b2c3d/files")? == false
+
+        // A stale reserved turn (empty run_id) left by an interrupted queue is removed on the
+        // next turn, which still queues normally.
+        let rec = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/pack" })?
+        let subject = "import-${rec.id}"
+        import_turn(ws, rec.id.clone(), "start", "", [])?
+        imp_test_done(ws, subject.clone(), "", "Ready.")?
+        let doc = imp_read_doc(ws, rec.id.clone())?
+        let turns = doc.rec.turns.clone()
+        turns.push(ImportTurn { id: "tstale", kind: "reply", body: "lost message", run_id: "", attachments: [] })
+        let stale_doc = ImpDoc {
+            rec: ImportRecord {
+                id: doc.rec.id.clone(),
+                agent: doc.rec.agent,
+                kind: doc.rec.kind.clone(),
+                link: doc.rec.link.clone(),
+                locale: doc.rec.locale.clone(),
+                allowed: doc.rec.allowed,
+                closed: false,
+                turns,
+                skills: doc.rec.skills.clone(),
+                formats: doc.rec.formats.clone(),
+                created: doc.rec.created,
+                updated: doc.rec.updated,
+            },
+            baseline_present: doc.baseline_present,
+            baseline_skills: doc.baseline_skills.clone(),
+            baseline_formats: doc.baseline_formats.clone(),
+            settled_runs: doc.settled_runs.clone(),
+            watched: doc.watched.clone(),
+        }
+        imp_write_doc(ws, stale_doc)?
+        let fresh = import_turn(ws, rec.id.clone(), "reply", "Use this instead", [])?
+        let recovered = get_import(ws, rec.id.clone())?
+        assert recovered.turns.len() == 2
+        assert recovered.turns[0].kind == "start"
+        assert recovered.turns[1].kind == "reply"
+        assert recovered.turns[1].body == "Use this instead"
+        assert recovered.turns[1].run_id == fresh.id
+        let job = imp_test_claim(ws)?
+        assert job.run.id == fresh.id
+        assert job.input.prompt.contains("Use this instead")
+        assert !job.input.prompt.contains("lost message")
+        record_run_event(ws, subject, fresh.id.clone(), "done", "Done.", "")?
+
+        // A turn that queued a run before a crash but never recorded its run_id is adopted by
+        // request key during settlement instead of being lost.
+        let rec2 = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/crash" })?
+        let subject2 = "import-${rec2.id}"
+        let s2 = import_turn(ws, rec2.id.clone(), "start", "", [])?
+        imp_test_done(ws, subject2.clone(), "", "Ready.")?
+        let manual = queue_run(ws, RunRequest {
+            item: subject2.clone(),
+            prompt: "recovered run",
+            agent: .Claude,
+            request_key: "import:${rec2.id}:tcrash",
+            read_only: true,
+        })?
+        let manual_job = imp_test_claim(ws)?
+        assert manual_job.run.id == manual.id
+        record_run_event(ws, subject2.clone(), manual.id.clone(), "done", "Recovered.", "")?
+        let d2 = imp_read_doc(ws, rec2.id.clone())?
+        let turns2 = d2.rec.turns.clone()
+        turns2.push(ImportTurn { id: "tcrash", kind: "reply", body: "queued before crash", run_id: "", attachments: [] })
+        let crash_doc = ImpDoc {
+            rec: ImportRecord {
+                id: d2.rec.id.clone(),
+                agent: d2.rec.agent,
+                kind: d2.rec.kind.clone(),
+                link: d2.rec.link.clone(),
+                locale: d2.rec.locale.clone(),
+                allowed: d2.rec.allowed,
+                closed: false,
+                turns: turns2,
+                skills: d2.rec.skills.clone(),
+                formats: d2.rec.formats.clone(),
+                created: d2.rec.created,
+                updated: d2.rec.updated,
+            },
+            baseline_present: d2.baseline_present,
+            baseline_skills: d2.baseline_skills.clone(),
+            baseline_formats: d2.baseline_formats.clone(),
+            settled_runs: d2.settled_runs.clone(),
+            watched: d2.watched.clone(),
+        }
+        imp_write_doc(ws, crash_doc)?
+        let settled = settle_import(ws, rec2.id.clone())?
+        assert settled.turns.len() == 2
+        assert settled.turns[0].run_id == s2.id
+        assert settled.turns[1].run_id == manual.id
+        let raw_after = ws.read_text(".cutfac/imports/${rec2.id}.yaml")?
+        assert raw_after.contains(manual.id)
+        let again = settle_import(ws, rec2.id.clone())?
+        assert again.turns[1].run_id == manual.id
+        assert ws.read_text(".cutfac/imports/${rec2.id}.yaml")? == raw_after
+    }
+}
+
+test "closed and learn imports settle without writes or mirrors; closing cancels runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imp_test_ws("/studio")?
+
+        // A learn import installs nothing, so settling it never writes or mirrors skills.
+        let learn = create_import(ws, NewImport { agent: .Claude, kind: "learn" })?
+        let learn_subject = "import-${learn.id}"
+        let learn_run = import_turn(ws, learn.id.clone(), "start", "", [])?
+        imp_test_done(ws, learn_subject, "", "Learned.")?
+        ws.write_text("about.md", "# About\n")?
+        ws.write_text(".agents/skills/learner/SKILL.md", "# learner\n")?
+        let learn_raw = ws.read_text(".cutfac/imports/${learn.id}.yaml")?
+        let learn_settled = settle_import(ws, learn.id.clone())?
+        assert learn_settled.skills.is_empty() && learn_settled.formats.is_empty()
+        assert !ws.exists(".claude/skills/learner")?
+        assert ws.read_text(".cutfac/imports/${learn.id}.yaml")? == learn_raw
+        assert learn_run.id == get_import(ws, learn.id.clone())?.turns[0].run_id
+
+        // Closing an unstarted import leaves it closed with no turns.
+        let empty = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/empty" })?
+        close_import(ws, empty.id.clone())?
+        let empty_after = get_import(ws, empty.id.clone())?
+        assert empty_after.closed && empty_after.turns.is_empty()
+        close_import(ws, empty.id.clone())?
+        assert get_import(ws, empty.id.clone())?.closed
+
+        // Closing while a turn's run is active stops it; no run stays active.
+        let rec = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/pack" })?
+        let subject = "import-${rec.id}"
+        let run = import_turn(ws, rec.id.clone(), "start", "", [])?
+        let job = imp_test_claim(ws)?
+        assert job.run.id == run.id
+        assert run_history(ws, subject.clone())?.len() == 1
+        close_import(ws, rec.id.clone())?
+        let closed = get_import(ws, rec.id.clone())?
+        assert closed.closed
+        let runs = run_history(ws, subject.clone())?
+        assert runs.len() == 1
+        assert runs[0].status == "stopped"
+        assert claim_run(ws)?.is_none()
+
+        // A closed import ignores settlement: no mirror, no write, even if skills appeared.
+        ws.write_text(".agents/skills/afterclose/SKILL.md", "# after close\n")?
+        let closed_raw = ws.read_text(".cutfac/imports/${rec.id}.yaml")?
+        let closed_settled = settle_import(ws, rec.id.clone())?
+        assert closed_settled.skills.is_empty()
+        assert !ws.exists(".claude/skills/afterclose")?
+        assert ws.read_text(".cutfac/imports/${rec.id}.yaml")? == closed_raw
+
+        let refused = try { import_turn(ws, rec.id, "reply", "after close", [])? }
+        assert refused is .Err(.InvalidConfig { message }) && message.contains("closed")
+        assert get_import(ws, rec.id.clone())?.turns.len() == 1
+
+        // Closing also stops a queued run that was never claimed.
+        let queued = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/queued" })?
+        let queued_run = import_turn(ws, queued.id.clone(), "start", "", [])?
+        assert queued_run.status == "queued"
+        close_import(ws, queued.id.clone())?
+        let queued_runs = run_history(ws, "import-${queued.id}")?
+        assert queued_runs.len() == 1 && queued_runs[0].status == "stopped"
+        assert claim_run(ws)?.is_none()
+
+        // Closing an import whose run already finished still works and keeps its history.
+        let done = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/done" })?
+        let done_run = import_turn(ws, done.id.clone(), "start", "", [])?
+        imp_test_done(ws, "import-${done.id}", "", "Done.")?
+        close_import(ws, done.id.clone())?
+        assert get_import(ws, done.id.clone())?.closed
+        let done_runs = run_history(ws, "import-${done.id}")?
+        assert done_runs.len() == 1 && done_runs[0].id == done_run.id && done_runs[0].status == "done"
+    }
+}
+
+test "import records round-trip quotes, newlines, tabs, and non-ASCII turn bodies" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imp_test_ws("/studio")?
+        let rec = create_import(ws, NewImport { agent: .Claude, link: "https://example.com/pak?q=a&b=c", locale: "ko" })?
+        let started = import_turn(ws, rec.id.clone(), "start", "", [])?
+        imp_test_done(ws, "import-${rec.id}", "", "Needs a skill.")?
+        let tricky = "Skip \"fonts\"\nKeep\ttabs — 한글 그대로"
+        let reply = import_turn(ws, rec.id.clone(), "reply", tricky, [])?
+        let stored = get_import(ws, rec.id.clone())?
+        assert stored.link == "https://example.com/pak?q=a&b=c"
+        assert stored.turns.len() == 2
+        assert stored.turns[0].body == "https://example.com/pak?q=a&b=c"
+        assert stored.turns[0].run_id == started.id
+        assert stored.turns[1].body == "Skip \"fonts\"\nKeep\ttabs — 한글 그대로"
+        assert stored.turns[1].run_id == reply.id
+        let job = imp_test_claim(ws)?
+        assert job.run.id == reply.id
+        assert job.input.prompt.contains("Skip \"fonts\"")
+        assert job.input.prompt.contains("한글 그대로")
+        record_run_event(ws, "import-${rec.id}", reply.id.clone(), "done", "ok", "")?
+        // The list survives a reread and keeps the same values.
+        let listed = list_imports(ws)?
+        assert listed.len() == 1
+        assert listed[0].turns[1].body == tricky
+    }
+}

@@ -1,0 +1,519 @@
+namespace cutfac
+
+/// Option specification for the small hand-written CLI parser. Every command declares the
+/// flags it accepts so unknown options fail with exit 2 instead of being ignored.
+@derive(Eq, Show)
+pub struct OptSpec {
+    pub value_flags: Vec<str> = []
+    pub bool_flags: Vec<str> = []
+}
+
+/// Parsed command arguments in first-seen order. For repeated options the last value wins via
+/// `ParsedCli.value`; boolean toggles keep order through `ParsedCli.toggle`.
+@derive(Eq, Show)
+pub struct ParsedCli {
+    pub positionals: Vec<str> = []
+    pub values: Vec<(str, str)> = []
+    pub present: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub enum ParseCli {
+    Ok { parsed: ParsedCli }
+    Err { message: str }
+}
+
+pub fn ParsedCli.value(p: ParsedCli, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i < p.values.len() {
+        if p.values[i].0 == name {
+            found = .Some(p.values[i].1.clone())
+        }
+        i += 1
+    }
+    found
+}
+
+pub fn ParsedCli.has(p: ParsedCli, name: str) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < p.present.len() {
+        if p.present[i] == name {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+/// The value of the last of two opposing boolean flags, or `fallback` when neither was given.
+pub fn ParsedCli.toggle(p: ParsedCli, on: str, off: str, fallback: bool) -> bool {
+    let state = fallback
+    let i: u64 = 0
+    while i < p.present.len() {
+        let tok = p.present[i].clone()
+        if tok == on {
+            state = true
+        }
+        if tok == off {
+            state = false
+        }
+        i += 1
+    }
+    state
+}
+
+fn cli_vec_has(items: Vec<str>, name: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cli_find_eq(tok: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < tok.len() {
+        if tok.byte(i) == 61 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parse command arguments with `--flag value`, `--flag=value`, boolean flags, positionals and a
+/// `--` terminator. Unknown flags, attached values on boolean flags and missing option values
+/// are reported instead of throwing or silently continuing.
+pub fn parse_cli(args: Vec<str>, spec: OptSpec) -> ParseCli {
+    let parsed = ParsedCli {}
+    let opts = true
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if opts && tok == "--" {
+            opts = false
+            i += 1
+            continue
+        }
+        if opts && tok.starts_with("--") && tok.len() > 2 {
+            let eq_opt = cli_find_eq(tok)
+            let name = match eq_opt {
+                .Some(pos) => tok[0..pos].clone()
+                .None => tok.clone()
+            }
+            let attached: Option<str> = match eq_opt {
+                .Some(pos) => .Some(tok[pos + 1..tok.len()].clone())
+                .None => .None
+            }
+            if cli_vec_has(spec.bool_flags, name) {
+                match attached {
+                    .Some(_) => {
+                        return ParseCli.Err {
+                            message: "option $name does not take a value",
+                        }
+                    }
+                    .None => {
+                        parsed.present.push(move name)
+                        i += 1
+                        continue
+                    }
+                }
+            }
+            if cli_vec_has(spec.value_flags, name) {
+                match attached {
+                    .Some(v) => {
+                        if v.is_empty() {
+                            return ParseCli.Err {
+                                message: "option $name requires a value",
+                            }
+                        }
+                        parsed.present.push(name.clone())
+                        parsed.values.push((name, v))
+                    }
+                    .None => {
+                        if i + 1 >= args.len() {
+                            return ParseCli.Err {
+                                message: "option $name requires a value",
+                            }
+                        }
+                        let nxt = args[i + 1].clone()
+                        // Never swallow an unknown short option as data. A literal leading
+                        // dash is still available via --name=-x or after the terminator.
+                        if nxt.starts_with("-") && nxt != "-" {
+                            return ParseCli.Err {
+                                message: "option $name requires a value",
+                            }
+                        }
+                        parsed.present.push(name.clone())
+                        parsed.values.push((name, nxt))
+                        i += 1
+                    }
+                }
+                i += 1
+                continue
+            }
+            return ParseCli.Err { message: "unknown option" }
+        }
+        if opts && tok.starts_with("-") && tok != "-" {
+            return ParseCli.Err { message: "unknown option" }
+        }
+        parsed.positionals.push(move tok)
+        i += 1
+    }
+    ParseCli.Ok { parsed }
+}
+
+pub fn wants_help(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if tok == "--" {
+            return false
+        }
+        if tok == "--help" || tok == "-h" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// A numeric TCP port: decimal digits only, 0..65535. `0` lets the OS pick a free port.
+pub fn parse_port(raw: str) -> Option<u16> {
+    if raw.is_empty() {
+        return .None
+    }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        // n is at most 65535 on entry, even for arbitrarily long inputs.
+        n = n * 10 + (b - 48).to_u64()
+        if n > 65535 { return .None }
+        i += 1
+    }
+    .Some(n.to_u16())
+}
+
+/// A workspace-relative folder for `paths.items`: non-empty, relative, no `..`, `.` or empty
+/// segments. Rejects absolute paths and traversal before anything is written.
+pub fn valid_relative_folder(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let end = trimmed.len()
+    let cut = end
+    while cut > 0 && trimmed.byte(cut - 1) == 47 {
+        cut -= 1
+    }
+    let rel = trimmed[0..cut].clone()
+    if rel.is_empty() || rel.starts_with("/") || rel == "." {
+        return .None
+    }
+    let parts = rel.split("/")
+    let clean: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .None
+        }
+        if seg.contains("\\") {
+            return .None
+        }
+        clean.push(move seg)
+        i += 1
+    }
+    if clean.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(clean, "/"))
+}
+
+pub fn write_raw_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s)
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Write `s` followed by a newline. Returns false when stdout could not accept it.
+pub fn print_line(s: str) -> bool needs { std.sys.Stdio } {
+    write_raw_stdout("$s\n")
+}
+
+pub fn print_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    write_raw_stdout(s)
+}
+
+pub fn usage_error(cmd: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("cutfac $cmd: $message")
+    2
+}
+
+pub fn runtime_error(cmd: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("cutfac $cmd: $message")
+    1
+}
+
+/// Fixed, redacted diagnostics for core workspace failures. Core messages can embed paths,
+/// item ids or user-supplied sources from argv, so only the category is shown.
+pub fn ws_error_message(err: cutfac.core.WorkspaceError) -> str {
+    match err {
+        .NotFound { .. } => "not found"
+        .InvalidConfig { .. } => "invalid configuration"
+        .Io { .. } => "I/O error"
+        .PathEscape { .. } => "path escape blocked"
+    }
+}
+
+/// Fixed diagnostics for opening a workspace without echoing the requested directory.
+pub fn open_ws_error_message(err: cutfac.core.WorkspaceError) -> str {
+    match err {
+        .NotFound { .. } => "no Cutfac workspace found (cutfac.yaml missing)"
+        .InvalidConfig { .. } => "cutfac.yaml is invalid"
+        .Io { .. } => "could not open the workspace"
+        .PathEscape { .. } => "workspace path is not allowed"
+    }
+}
+
+pub fn report_open_ws_error(prefix: str, err: cutfac.core.WorkspaceError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$prefix: ${open_ws_error_message(err)}")
+    1
+}
+
+/// Remove control characters and cap display text so scraped titles or names cannot inject
+/// terminal escapes. UTF-8 continuation bytes are kept intact up to the byte limit.
+pub fn sanitize_text(s: str, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if s.len() < max_bytes { s.len() } else { max_bytes })
+    let i: u64 = 0
+    while i < s.len() {
+        if out.len() >= max_bytes {
+            break
+        }
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            if b == 10 || b == 13 || b == 9 {
+                out.push_byte(32)
+            }
+            i += 1
+            continue
+        }
+        if b < 128 {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let need: u64 = if (b & 224) == 192 {
+            2
+        } else if (b & 240) == 224 {
+            3
+        } else if (b & 248) == 240 {
+            4
+        } else {
+            1
+        }
+        if out.len() + need > max_bytes {
+            break
+        }
+        let j: u64 = 0
+        while j < need && i + j < s.len() {
+            out.push_byte(s.byte(i + j))
+            j += 1
+        }
+        i += need
+    }
+    out.to_str() ?? ""
+}
+
+pub fn report_ws_error(prefix: str, err: cutfac.core.WorkspaceError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$prefix: ${ws_error_message(err)}")
+    1
+}
+
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            let hi = b >> 4
+            let lo = b & 15
+            out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+            out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+fn shell_safe(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+    b == 95 || b == 46 || b == 47 || b == 45
+}
+
+/// Quote one argument for a POSIX shell only when it needs quoting.
+pub fn shell_arg(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let safe = true
+    let i: u64 = 0
+    while i < s.len() {
+        if !shell_safe(s.byte(i)) {
+            safe = false
+        }
+        i += 1
+    }
+    if safe {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte(39)
+    let j: u64 = 0
+    while j < s.len() {
+        let b = s.byte(j)
+        if b == 39 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+        j += 1
+    }
+    out.push_byte(39)
+    out.to_str() ?? "''"
+}
+
+pub fn toml_string(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+/// First byte index at or after `from` where `needle` appears in `haystack`.
+pub fn find_from(haystack: str, needle: str, from: u64) -> Option<u64> {
+    let n = needle.len()
+    if n == 0 {
+        return .Some(from)
+    }
+    if haystack.len() < n || from > haystack.len() - n {
+        return .None
+    }
+    let last = haystack.len() - n
+    let i = from
+    while i <= last {
+        if haystack[i..i + n] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_sub(haystack: str, needle: str) -> Option<u64> {
+    find_from(haystack, needle, 0)
+}
+
+pub fn pad_end(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    let n = width - s.len()
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(32)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Last path component without resolving it. Trailing separators are ignored.
+pub fn path_basename(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let trimmed = p[0..end]
+    let start = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) == 47 {
+            start = i + 1
+        }
+        i += 1
+    }
+    let base = trimmed[start..trimmed.len()].clone()
+    if base.is_empty() || base == "." || base == ".." {
+        return "cutfac"
+    }
+    base
+}
+
+pub fn path_dirname(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let trimmed = p[0..end]
+    let last: i64 = -1
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) == 47 {
+            last = i.to_i64()
+        }
+        i += 1
+    }
+    if last < 0 {
+        return "."
+    }
+    let cut = last.to_u64()
+    if cut == 0 {
+        return "/"
+    }
+    trimmed[0..cut].clone()
+}

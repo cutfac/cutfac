@@ -1,5 +1,26 @@
 # Onboarding
 
+## Current Blood port
+
+This checkout is a Blood 0.0.22 port in progress, not parity with the pre-port product. Build/run steps and
+snapshot caveats are in [`README.md` Quick start](../README.md#quick-start); use fresh workspaces or copies only.
+Package membership can vary; see [`packages/cli`](../packages/cli/) and [`packages/ui`](../packages/ui/).
+
+At snapshot `009339e7d4`, onboarding is the CLI (`init`) rather than the pre-port in-app wizard. `init` creates a
+workspace scaffold (`cutfac.yaml`, `brief.md`, `about.md`, `items/`, `formats/`, `learned/`). The default workspace
+name is `cutfac` and the default agent is `claude` (stored in `cutfac.yaml`). Without `--no-connect` it overwrites
+agent config files (`.mcp.json`, `opencode.json`, `.agents/mcp_config.json`); `--no-connect` skips writing them and
+prints how to connect an agent later. On an existing workspace it reports that it exists instead of recreating the
+scaffold.
+
+Workspace compatibility is not proven: files may be changed, truncated, or fail to round-trip, and paths or runtime
+guards may differ from the pre-port app. Keep protected copies/backups and use only disposable workspaces or copies.
+
+## Pre-port reference contract (680c47787e)
+
+Historical pre-port contract preserved for porting; not this port's behavior. Paths and implementation notes below
+refer only to the `680c47787e` tree.
+
 The first launch of the Mac app takes someone from a fresh install to a board that is ready for
 their first video, in a few steps inside the app's own window.
 
@@ -40,14 +61,19 @@ under the two ways to start. The following steps keep the language menu in the t
 
 ### Before the workspace
 
-Steps 1 to 5 run before there is a workspace, so before there is a server. Electron serves the
-built board on its own `cutfac://` scheme, which keeps storage and fetch as a web origin does, and
-answers those steps itself over the preload bridge. Agent detection runs as a CLI command that
-needs no workspace (`cutfac agents --json`), so the server and Electron share one implementation.
+Steps 1 to 5 run in the app window and need no existing workspace or server. In the pre-port
+Electron app (`680c47787e`), Electron served the built board on its own `cutfac://` scheme, which
+kept storage and fetch as a web origin does, and answered those steps itself over the preload
+bridge. Agent detection ran as a CLI command that needs no workspace, so the server and Electron
+shared one implementation.
 The app keeps the answers in its settings, where they last through the relaunch screen recording
-asks for. When step 3 ends, the app makes the workspace and starts its server in the background,
-without showing it: it saves the brief, learns each website and folder into `about.md`, and starts
-a learn run, in which the agent reads what `about.md` lists and writes it in, and nothing else.
+asks for. When step 3 ends, while permissions and sharing choices are still unanswered, the app
+makes the workspace and starts its server in the background without showing it: it saves the
+brief and learns each source not learned yet into `about.md`, unless the brief was skipped with no
+sources, which bypasses learning and reading. It starts a learn run only when a supported ready
+agent (not Antigravity) is available, some learned material is still unread, and no reading is
+already underway; in that run the agent reads what `about.md` lists and writes it in, and nothing
+else.
 If Antigravity is the selected agent, sources are still learned into `about.md` but stay unread;
 Cutfac doesn't switch to another provider for the reading.
 Answering again, or reopening the app, adds only what is new: a source learned already isn't
@@ -110,8 +136,12 @@ sessions. New standalone Antigravity connections go in the workspace's `.agents/
 not global config. Board runs pass Cutfac's server to Antigravity directly per run with
 `--no-feedback` and run ownership, and check for unsafe Cutfac registrations; Antigravity also
 loads its own servers, plugins, skills, hooks and permission rules, so Cutfac doesn't isolate it
-or promise a sandbox. Step 2 only checks, and step 5 connects every agent that is ready, as the
-Connect button does today.
+or promise a sandbox. Step 2 only checks. In the desktop app only, once a workspace opens, the
+board automatically connects installed, recent-enough agents that are not already connected, even
+signed-out ones, but only when no agent is already connected and setup has not been persisted as
+deferred. Choosing "Set up later" in the agent step lets the guided flow continue and does not
+block that automatic connection, while "Skip setup" on a later step or "Skip to the editor"
+persists the deferral and skips it.
 
 ### Permissions
 

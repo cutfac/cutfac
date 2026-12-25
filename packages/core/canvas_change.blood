@@ -1,0 +1,1537 @@
+namespace cutfac.core
+
+// Pure canvas changes on the main planning book JSON:
+// - board ops (`change.kind == "canvas"`)
+// - agent canvas edit ops (top-level `ops` + `feedbackId`/`selected`)
+// - undo of a recorded canvas change (`change.kind == "canvas-undo"`)
+// The returned book never has its top-level `revision` advanced; the planning writer owns that.
+
+pub fn cv_is_figure_kind(kind: str) -> bool {
+    kind == "rect" || kind == "ellipse" || kind == "text" || kind == "arrow" || kind == "line"
+}
+
+pub struct CvRestore {
+    pub index: u64 = 0
+    pub item: std.json.Value = .Null
+}
+
+pub struct CvStaleItem {
+    pub id: str = ""
+    pub index: u64 = 0
+    pub item: std.json.Value = .Null
+}
+
+fn cv_is_figure_field(key: str) -> bool {
+    key == "id" || key == "kind" || key == "x" || key == "y" || key == "rev" ||
+    key == "color" || key == "size" || key == "fill" || key == "text" ||
+    key == "w" || key == "h" || key == "start" || key == "end" ||
+    key == "bend" || key == "motion"
+}
+
+fn cv_in_names(names: Vec<str>, key: str) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cv_copy_extra(target: std.json.Value, base: std.json.Value, known: Vec<str>) -> std.json.Value {
+    let out = base.clone()
+    match target.clone() {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i]
+                if !cv_in_names(known, k) {
+                    out = cvj_set(out.clone(), k.clone(), std.buf.view_of(values)[i].clone())
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn cv_merge_bind_extra(target: std.json.Value, base: std.json.Value) -> std.json.Value {
+    let out = cv_copy_extra(target.clone(), base.clone(), ["to", "at", "exact"])
+    if target.get_view("to") is .Some(tto) && base.get_view("to") is .Some(bto) {
+        if tto.is_object() && bto.is_object() {
+            let merged = cv_copy_extra(tto.to_owned(), bto.to_owned(), ["row", "cut"])
+            out = cvj_set(out.clone(), "to", merged)
+        }
+    }
+    if target.get_view("at") is .Some(tat) && base.get_view("at") is .Some(bat) {
+        if tat.is_object() && bat.is_object() {
+            let merged = cv_copy_extra(tat.to_owned(), bat.to_owned(), ["x", "y"])
+            out = cvj_set(out.clone(), "at", merged)
+        }
+    }
+    out
+}
+
+fn cv_merge_terminal_extra(target: std.json.Value, base: std.json.Value) -> std.json.Value {
+    let out = cv_copy_extra(target.clone(), base.clone(), ["x", "y", "bind", "to", "at", "exact"])
+    if target.get_view("bind") is .Some(tb) && base.get_view("bind") is .Some(bb) {
+        if tb.is_object() && bb.is_object() {
+            let merged = cv_merge_bind_extra(tb.to_owned(), bb.to_owned())
+            out = cvj_set(out.clone(), "bind", merged)
+        }
+    }
+    out
+}
+
+fn cv_merge_figure_extra(target: std.json.Value, edited: std.json.Value) -> std.json.Value {
+    let out = cv_copy_extra(target.clone(), edited.clone(), ["id", "kind", "x", "y", "rev", "color", "size", "fill", "text", "w", "h", "start", "end", "bend", "motion"])
+    let names: Vec<str> = ["start", "end"]
+    let i: u64 = 0
+    while i < names.len() {
+        let key = names[i].clone()
+        if target.get_view(key.clone()) is .Some(tt) && out.get_view(key.clone()) is .Some(bb) {
+            if tt.is_object() && bb.is_object() {
+                let merged = cv_merge_terminal_extra(tt.to_owned(), bb.to_owned())
+                out = cvj_set(out.clone(), key, merged)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn cv_cut_patch(op: view std.json.Value) -> std.json.Value {
+    let out = cvj_obj()
+    let names: Vec<str> = ["visual", "line", "purpose", "seconds"]
+    let i: u64 = 0
+    while i < names.len() {
+        let key = names[i].clone()
+        if op.get_view(key.clone()) is .Some(found) {
+            if !found.is_null() {
+                cvj_put(mut out, key, found.to_owned())
+            }
+        }
+        i += 1
+    }
+    cvj_obj_finish(move out)
+}
+
+fn cv_find_str(xs: Vec<str>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn cv_items_of(canvas: view std.json.Value) -> Vec<std.json.Value> {
+    if canvas.is_object() {
+        if canvas.get_view("items") is .Some(its) {
+            return cvj_list_items(its) ?? []
+        }
+    }
+    []
+}
+
+fn cv_canvas_with_items(canvas: std.json.Value, items: Vec<std.json.Value>) -> std.json.Value {
+    cvj_set(canvas, "items", cvj_list(items))
+}
+
+fn cv_remove_at(items: Vec<std.json.Value>, idx: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if i != idx {
+            out.push(items[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn cv_insert_at(items: Vec<std.json.Value>, at: u64, item: std.json.Value) -> Vec<std.json.Value> {
+    let target = if at > items.len() { items.len() } else { at }
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if i == target {
+            out.push(item.clone())
+        }
+        out.push(items[i].clone())
+        i += 1
+    }
+    if target == items.len() {
+        out.push(item.clone())
+    }
+    out
+}
+
+fn cv_replace_at(items: Vec<std.json.Value>, idx: u64, item: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if i == idx {
+            out.push(item.clone())
+        } else {
+            out.push(items[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn cv_item_stamp(item: std.json.Value, stamp: u64) -> std.json.Value {
+    cvj_set(item, "rev", cvj_u64(stamp))
+}
+
+fn cv_item_eq_no_rev(a: std.json.Value, b: std.json.Value) -> bool {
+    let x = cvj_remove(a, "rev")
+    let y = cvj_remove(b, "rev")
+    cvj_deep_eq(x, y)
+}
+
+fn cv_records_of(book: view std.json.Value) -> Vec<std.json.Value> {
+    if book.get_view("canvasChanges") is .Some(changes) {
+        if !changes.is_null() {
+            return cvj_list_items(changes) ?? []
+        }
+    }
+    []
+}
+
+fn cv_book_with_records(book: std.json.Value, records: Vec<std.json.Value>) -> std.json.Value {
+    cvj_set(book, "canvasChanges", cvj_list(records))
+}
+
+fn cv_book_versions(book: view std.json.Value) -> Vec<std.json.Value> {
+    if book.get_view("versions") is .Some(versions) {
+        return cvj_list_items(versions) ?? []
+    }
+    []
+}
+
+fn cv_version_is_board(versions: Vec<std.json.Value>, vid: str) -> bool {
+    let i: u64 = 0
+    while i < versions.len() {
+        if cvj_str_field(versions[i], "id") is .Some(id) && id == vid {
+            if versions[i].get_view("value") is .Some(value) {
+                if cvj_str_field(value, "kind") is .Some(kind) && kind == "board" {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn cv_expected_matches(target: Option<std.json.Value>, expected: view std.json.Value) -> bool {
+    if !expected.is_object() {
+        return false
+    }
+    if cvj_bool_field(expected, "absent") == .Some(true) {
+        return target is .None
+    }
+    if cvj_u64_field(expected, "rev") is .Some(rev) {
+        let .Some(item) = target else { return false }
+        return (cvj_u64_field(item, "rev") ?? 0) == rev
+    }
+    false
+}
+
+fn cv_join_ids(ids: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < ids.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(ids[i].clone())
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Board canvas ops (planning change kind canvas)
+
+fn cv_board_op_item_id(op: view std.json.Value) -> str {
+    let kind = cvj_str_field(op, "op") ?? ""
+    if kind == "add" || kind == "put" {
+        if op.get_view("item") is .Some(item) {
+            return cvj_str_field(item, "id") ?? ""
+        }
+        return ""
+    }
+    cvj_str_field(op, "id") ?? ""
+}
+
+fn cv_apply_board_canvas_ops(canvas: std.json.Value, ops: Vec<std.json.Value>, versions: Vec<std.json.Value>, stamp: u64) -> std.json.Value fails { PlanningError } {
+    let items = cv_items_of(canvas)
+    let mut_items = items.clone()
+    let mut_changed = false
+    let oi: u64 = 0
+    while oi < ops.len() {
+        let op = ops[oi].clone()
+        let kind = cvj_str_field(op, "op") ?? ""
+        let item_id = cv_board_op_item_id(op)
+        let idx_opt = cv_find_item(mut_items, item_id)
+        let has_expected = op.get_view("expected").is_some() && kind != "add" && kind != "show"
+        if has_expected {
+            let .Some(expected) = op.get_view("expected") else { cvj_fail("Expected value missing.")?; return canvas.clone() }
+            let target_opt: Option<std.json.Value> = match idx_opt {
+                .Some(i) => .Some(mut_items[i].clone()),
+                .None => .None
+            }
+            if !cv_expected_matches(target_opt, expected) {
+                cvj_fail("That item changed on the board.")?
+            }
+        }
+        if kind == "add" {
+            let .Some(item_view) = op.get_view("item") else {
+                cvj_fail("A canvas add needs an item.")?
+                return canvas.clone()
+            }
+            let item = item_view.to_owned()
+            if idx_opt is .None {
+                let item_kind = cvj_str_field(item, "kind") ?? ""
+                if item_kind == "row" {
+                    let ver = cvj_str_field(item, "version") ?? ""
+                    if !cv_version_is_board(versions, ver) {
+                        cvj_fail("That storyboard version is not available.")?
+                    }
+                }
+                mut_items.push(cv_item_stamp(item, stamp))
+                mut_changed = true
+            }
+            oi += 1
+            continue
+        }
+        if kind == "put" {
+            let .Some(item_view) = op.get_view("item") else {
+                cvj_fail("A canvas put needs an item.")?
+                return canvas.clone()
+            }
+            let item = item_view.to_owned()
+            let item_kind = cvj_str_field(item, "kind") ?? ""
+            if item_kind == "row" {
+                cvj_fail("Cannot put a storyboard row.")?
+            }
+            if idx_opt is .Some(idx) {
+                let target = mut_items[idx].clone()
+                if (cvj_str_field(target, "kind") ?? "") == "row" {
+                    cvj_fail("Cannot put a storyboard row.")?
+                }
+                if (cvj_str_field(target, "kind") ?? "") != item_kind {
+                    cvj_fail("Cannot change an item's kind.")?
+                }
+                let want_idx = if cvj_u64_field(op, "index") is .Some(want) { want } else { idx }
+                let max_idx = mut_items.len() - 1
+                let next_idx = if want_idx > max_idx { max_idx } else { want_idx }
+                if next_idx != idx {
+                    let removed_items = cv_remove_at(mut_items, idx)
+                    mut_items = cv_insert_at(removed_items, next_idx, cv_item_stamp(item, stamp))
+                    mut_changed = true
+                } else if !cv_item_eq_no_rev(target, item) {
+                    mut_items = cv_replace_at(mut_items, idx, cv_item_stamp(item, stamp))
+                    mut_changed = true
+                }
+            } else {
+                let at = cvj_u64_field(op, "index") ?? mut_items.len()
+                mut_items = cv_insert_at(mut_items, at, cv_item_stamp(item, stamp))
+                mut_changed = true
+            }
+            oi += 1
+            continue
+        }
+        if kind == "show" {
+            let version = cvj_str_field(op, "version") ?? ""
+            let expected_ver = cvj_str_field(op, "expected") ?? ""
+            if idx_opt is .None {
+                cvj_fail("That storyboard row was removed.")?
+                return canvas.clone()
+            }
+            let .Some(idx) = idx_opt else { cvj_fail("That storyboard row was removed.")?; return canvas.clone() }
+            let target = mut_items[idx].clone()
+            if (cvj_str_field(target, "kind") ?? "") != "row" {
+                cvj_fail("That storyboard row was removed.")?
+                return canvas.clone()
+            }
+            let current_ver = cvj_str_field(target, "version") ?? ""
+            if current_ver != version {
+                if current_ver != expected_ver {
+                    cvj_fail("That row changed elsewhere.")?
+                    return canvas.clone()
+                }
+                if !cv_version_is_board(versions, version) {
+                    cvj_fail("That storyboard version is not available.")?
+                    return canvas.clone()
+                }
+                mut_items = cv_replace_at(mut_items, idx, cv_item_stamp(cvj_set(target, "version", cvj_str(version)), stamp))
+                mut_changed = true
+            }
+            oi += 1
+            continue
+        }
+        if kind == "move" {
+            if idx_opt is .Some(idx) {
+                let target = mut_items[idx].clone()
+                let nx = cvj_f64_field(op, "x") ?? 0.0
+                let ny = cvj_f64_field(op, "y") ?? 0.0
+                let tx = cvj_f64_field(target, "x") ?? 0.0
+                let ty = cvj_f64_field(target, "y") ?? 0.0
+                if nx != tx || ny != ty {
+                    let moved = cvj_set(cvj_set(target, "x", cvj_num(nx)), "y", cvj_num(ny))
+                    mut_items = cv_replace_at(mut_items, idx, cv_item_stamp(moved, stamp))
+                    mut_changed = true
+                }
+            }
+            oi += 1
+            continue
+        }
+        if kind == "write" {
+            let text = cvj_str_field(op, "text") ?? ""
+            if idx_opt is .Some(idx) {
+                let target = mut_items[idx].clone()
+                if (cvj_str_field(target, "kind") ?? "") == "note" {
+                    if (cvj_str_field(target, "text") ?? "") != text {
+                        let written = cvj_set(target, "text", cvj_str(text))
+                        mut_items = cv_replace_at(mut_items, idx, cv_item_stamp(written, stamp))
+                        mut_changed = true
+                    }
+                }
+            }
+            oi += 1
+            continue
+        }
+        if kind == "remove" {
+            if idx_opt is .Some(idx) {
+                mut_items = cv_remove_at(mut_items, idx)
+                mut_changed = true
+            }
+            oi += 1
+            continue
+        }
+        cvj_fail("Unknown canvas op $kind.")?
+        oi += 1
+    }
+    if mut_items.len() > 400 {
+        fail .CanvasFull { limit: 400 }
+    }
+    if !mut_changed {
+        return canvas.clone()
+    }
+    cv_canvas_with_items(canvas, mut_items)
+}
+
+fn cv_change_canvas(book: std.json.Value, change: view std.json.Value) -> std.json.Value fails { PlanningError } {
+    let .Some(ops_view) = change.get_view("ops") else {
+        cvj_fail("Canvas change needs ops.")?
+        return book.clone()
+    }
+    cvj_validate_board_ops(ops_view)?
+    let .Some(ops) = cvj_list_items(ops_view) else {
+        cvj_fail("Canvas change ops must be an array.")?
+        return book.clone()
+    }
+    let canvas = cv_canvas_of(book)
+    let stamp = (cvj_u64_field(book, "revision") ?? 0) + 1
+    let versions = cv_book_versions(book)
+    let next_canvas = cv_apply_board_canvas_ops(canvas, ops, versions, stamp)?
+    if cvj_deep_eq(next_canvas, canvas) {
+        return book.clone()
+    }
+    let next = cvj_set(book.clone(), "canvas", next_canvas)
+    cv_sync_row_bindings(book, next)
+}
+
+// ---------------------------------------------------------------------------
+// Agent canvas edit
+
+fn cv_fingerprints_of(request: view std.json.Value) -> Option<std.json.Value> {
+    if request.get_view("canvas") is .Some(canvas) {
+        if canvas.is_object() {
+            if canvas.get_view("fingerprints") is .Some(fps) {
+                if !fps.is_null() && fps.is_object() {
+                    return .Some(fps.to_owned())
+                }
+            }
+        }
+    }
+    if request.get_view("fingerprints") is .Some(fps) {
+        if !fps.is_null() {
+            if fps.is_object() {
+                return .Some(fps.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+fn cv_selected_of(request: view std.json.Value) -> Vec<str> fails { PlanningError } {
+    let source: Option<std.json.Value> = if request.get_view("canvas") is .Some(canvas) {
+        if canvas.is_object() {
+            if canvas.get_view("selected") is .Some(sel) {
+                if !sel.is_null() { .Some(sel.to_owned()) } else { .None }
+            } else { .None }
+        } else { .None }
+    } else if request.get_view("selected") is .Some(sel) {
+        if sel.is_null() { .None } else { .Some(sel.to_owned()) }
+    } else { .None }
+    let .Some(sel) = source else { return [] }
+    let .Some(items) = cvj_list_items(sel) else {
+        cvj_fail("Canvas selected must be an array of ids.")?
+        return []
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < items.len() {
+        let id = items[i].as_str() ?? ""
+        if !cvj_valid_id(id) || seen.contains(id) {
+            cvj_fail("Canvas selected must hold unique valid ids.")?
+            return []
+        }
+        seen.insert(id.clone())
+        out.push(id)
+        i += 1
+    }
+    out
+}
+
+fn cv_request_rev(book: view std.json.Value, request: view std.json.Value) -> u64 {
+    if request.get_view("canvas") is .Some(canvas) {
+        if canvas.is_object() {
+            if cvj_u64_field(canvas, "revision") is .Some(r) {
+                return r
+            }
+        }
+    }
+    if cvj_u64_field(request, "revision") is .Some(r) {
+        return r
+    }
+    cvj_u64_field(book, "revision") ?? 0
+}
+
+fn cv_request_at(request: view std.json.Value) -> str {
+    if cvj_str_field(request, "at") is .Some(at) {
+        return at
+    }
+    ""
+}
+
+fn cv_note_text(item: view std.json.Value) -> str {
+    cvj_str_field(item, "text") ?? ""
+}
+
+fn cv_note_by_text_find(entries: Vec<(str, str)>, text: str) -> Option<str> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].0 == text {
+            return .Some(entries[i].1.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn cv_note_by_text_drop_id(entries: Vec<(str, str)>, id: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let dropped = false
+    let i: u64 = 0
+    while i < entries.len() {
+        if !dropped && entries[i].1 == id {
+            dropped = true
+        } else {
+            out.push((entries[i].0.clone(), entries[i].1.clone()))
+        }
+        i += 1
+    }
+    out
+}
+
+fn cv_note_by_text_contains(entries: Vec<(str, str)>, text: str) -> bool {
+    cv_note_by_text_find(entries, text).is_some()
+}
+
+fn cv_next_id(feedback: str, kind: str, taken: Vec<str>) -> str {
+    let prefix = "${slugify(feedback)}-$kind-"
+    let n: u64 = 1
+    let candidate = "$prefix$n"
+    while cv_find_str(taken, candidate).is_some() {
+        n += 1
+        candidate = "$prefix$n"
+    }
+    candidate
+}
+
+fn cv_is_stale_item(original_items: Vec<std.json.Value>, id: str, request_rev: u64, fps: Option<std.json.Value>) -> bool {
+    let .Some(idx) = cv_find_item(original_items, id) else {
+        return false
+    }
+    let item = original_items[idx]
+    if (cvj_u64_field(item, "rev") ?? 0) > request_rev {
+        return true
+    }
+    if fps is .Some(fps_val) {
+        if fps_val.get_view(id) is .Some(seen) {
+            if seen.as_str() is .Some(s) {
+                return s != canvas_fingerprint_value(item)
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn cv_blocked_removals(original_items: Vec<std.json.Value>, request_rev: u64, fps: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < original_items.len() {
+        let item = original_items[i]
+        if (cvj_str_field(item, "kind") ?? "") == "arrow" {
+            let id = cvj_str_field(item, "id") ?? ""
+            if cv_is_stale_item(original_items, id, request_rev, fps) {
+                let geom = cv_item_to_geom(item)
+                if geom.start.has_bind && !geom.start.bind.target.is_row {
+                    let t = geom.start.bind.target.item
+                    if cv_find_str(out, t).is_none() {
+                        out.push(t)
+                    }
+                }
+                if geom.end.has_bind && !geom.end.bind.target.is_row {
+                    let t = geom.end.bind.target.item
+                    if cv_find_str(out, t).is_none() {
+                        out.push(t)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn cv_changes_find(entries: Vec<std.json.Value>, id: str) -> Option<u64> {
+    cv_find_item(entries, id)
+}
+
+fn cv_changes_set(entries: Vec<std.json.Value>, id: str, change: str, index: u64, before: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let entry = cvj_obj()
+    cvj_put(mut entry, "id", cvj_str(id))
+    cvj_put(mut entry, "change", cvj_str(change))
+    cvj_put(mut entry, "index", cvj_u64(index))
+    if before is .Some(b) {
+        cvj_put(mut entry, "before", b.clone())
+    }
+    let value = cvj_obj_finish(move entry)
+    let out: Vec<std.json.Value> = []
+    let found = false
+    let i: u64 = 0
+    while i < entries.len() {
+        if cvj_str_field(entries[i], "id") is .Some(eid) && eid == id {
+            out.push(value.clone())
+            found = true
+        } else {
+            out.push(entries[i].clone())
+        }
+        i += 1
+    }
+    if !found {
+        out.push(value)
+    }
+    out
+}
+
+fn cv_changes_delete(entries: Vec<std.json.Value>, id: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        if !(cvj_str_field(entries[i], "id") is .Some(eid) && eid == id) {
+            out.push(entries[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn cv_skip_value(id: str, reason: str) -> std.json.Value {
+    let o = cvj_obj()
+    cvj_put(mut o, "id", cvj_str(id))
+    cvj_put(mut o, "reason", cvj_str(reason))
+    cvj_obj_finish(move o)
+}
+
+fn cv_apply_canvas_edit(book: std.json.Value, request: view std.json.Value) -> std.json.Value fails { PlanningError } {
+    let .Some(ops_view) = request.get_view("ops") else {
+        cvj_fail("A canvas edit needs ops.")?
+        return book.clone()
+    }
+    cvj_validate_edit_ops(ops_view, "Canvas edit")?
+    let .Some(ops) = cvj_list_items(ops_view) else {
+        cvj_fail("Canvas edit ops must be an array.")?
+        return book.clone()
+    }
+    let feedback = cvj_str_field(request, "feedbackId") ?? ""
+    if feedback.is_empty() {
+        cvj_fail("This request is not on this item. Ask for more in a new request.")?
+    }
+    let records = cv_records_of(book)
+    let existing_record = {
+        let found: Option<std.json.Value> = .None
+        let ri: u64 = 0
+        while ri < records.len() {
+            if cvj_str_field(records[ri], "feedback") is .Some(fb) && fb == feedback {
+                found = .Some(records[ri].clone())
+                break
+            }
+            ri += 1
+        }
+        found
+    }
+    if existing_record is .Some(rec) {
+        if rec.get_view("ops") is .Some(rec_ops) {
+            if cvj_deep_eq(rec_ops, ops_view) {
+                return book.clone()
+            }
+        }
+        cvj_fail("This request's canvas change is already applied. Ask for more in a new request.")?
+    }
+
+    let selected = cv_selected_of(request)?
+    let request_rev = cv_request_rev(book, request)
+    let fps = cv_fingerprints_of(request)
+    let at = cv_request_at(request)
+    let stamp = (cvj_u64_field(book, "revision") ?? 0) + 1
+
+    let canvas = cv_canvas_of(book)
+    let original_items = cv_items_of(canvas)
+    let mut_items = original_items.clone()
+    let selected_set = selected
+
+    let taken: Vec<str> = []
+    let i: u64 = 0
+    while i < original_items.len() {
+        let id = cvj_str_field(original_items[i], "id") ?? ""
+        if cv_find_str(taken, id).is_none() {
+            taken.push(id)
+        }
+        i += 1
+    }
+
+    let blocked = cv_blocked_removals(original_items, request_rev, fps)
+
+    // Collect notes removed by this batch (not stale) so their texts free up.
+    let removed_notes: Vec<str> = []
+    let oi0: u64 = 0
+    while oi0 < ops.len() {
+        let op = ops[oi0].clone()
+        let kind = cvj_str_field(op, "op") ?? ""
+        if kind == "remove" {
+            let id = cvj_str_field(op, "id") ?? ""
+            let stale = cv_is_stale_item(original_items, id, request_rev, fps) ||
+                cv_find_str(blocked, id).is_some()
+            if !stale {
+                if cv_find_item(original_items, id) is .Some(idx0) {
+                    if (cvj_str_field(original_items[idx0], "kind") ?? "") == "note" {
+                        if cv_find_str(removed_notes, id).is_none() {
+                            removed_notes.push(id)
+                        }
+                    }
+                }
+            }
+        }
+        oi0 += 1
+    }
+
+    let note_by_text: Vec<(str, str)> = []
+    let ni: u64 = 0
+    while ni < original_items.len() {
+        let item = original_items[ni]
+        if (cvj_str_field(item, "kind") ?? "") == "note" {
+            let nid = cvj_str_field(item, "id") ?? ""
+            if cv_find_str(removed_notes, nid).is_none() {
+                let text = cv_note_text(item).trim().clone()
+                if cv_note_by_text_find(note_by_text, text).is_none() {
+                    note_by_text.push((text, nid))
+                }
+            }
+        }
+        ni += 1
+    }
+
+    let mut_entries: Vec<std.json.Value> = []
+    let mut_skipped: Vec<std.json.Value> = []
+    let mut_reported: Vec<str> = []
+    let mut_note_by_text = note_by_text.clone()
+    let mut_taken = taken.clone()
+
+    let oi: u64 = 0
+    while oi < ops.len() {
+        let op = ops[oi].clone()
+        let op_kind = cvj_str_field(op, "op") ?? ""
+        if op_kind == "add" {
+            if op.get_view("note") is .Some(note_view) {
+                if !note_view.is_null() && note_view.is_object() {
+                    let text_raw = cvj_str_field(note_view, "text") ?? ""
+                    let text = text_raw.trim().clone()
+                    if cv_note_by_text_find(mut_note_by_text, text) is .Some(existing_id) {
+                        mut_skipped.push(cv_skip_value(existing_id, "a note with this text is already on the canvas"))
+                    } else {
+                        let new_id = cv_next_id(feedback, "note", mut_taken)
+                        mut_note_by_text.push((text.clone(), new_id.clone()))
+                        mut_taken.push(new_id.clone())
+                        let mut_note = note_view.to_owned()
+                        mut_note = cvj_set(mut_note, "id", cvj_str(new_id))
+                        mut_note = cvj_set(mut_note, "kind", cvj_str("note"))
+                        let insert_idx = mut_items.len()
+                        mut_entries = cv_changes_set(mut_entries, new_id, "added", insert_idx, .None)
+                        mut_items.push(cv_item_stamp(mut_note, stamp))
+                    }
+                    oi += 1
+                    continue
+                }
+            }
+            if op.get_view("figure") is .Some(fig_view) {
+                if !fig_view.is_null() && fig_view.is_object() {
+                    let figure = fig_view.to_owned()
+                    let mut_fig_id = cvj_str_field(figure, "id") ?? ""
+                    if mut_fig_id.is_empty() {
+                        mut_fig_id = cv_next_id(feedback, "figure", mut_taken)
+                    }
+                    let added_raw = cv_add_figure_item(mut_fig_id, figure.clone(), mut_items, book)?
+                    let added = cv_merge_figure_extra(figure.clone(), added_raw)
+                    if cv_find_str(mut_taken, mut_fig_id) is .Some(_) {
+                        let existing_item: Option<std.json.Value> = match cv_find_item(mut_items, mut_fig_id) {
+                            .Some(idx) => .Some(mut_items[idx].clone()),
+                            .None => .None
+                        }
+                        let mut_ok = false
+                        if existing_item is .Some(ex) {
+                            let ex_kind = cvj_str_field(ex, "kind") ?? ""
+                            let added_kind = cvj_str_field(added, "kind") ?? ""
+                            if cv_is_figure_kind(ex_kind) && cv_is_figure_kind(added_kind) {
+                                mut_ok = cv_matches_figure(ex, added)
+                            }
+                        }
+                        if !mut_ok {
+                            cvj_fail("Canvas id $mut_fig_id is already taken. Choose a new id or edit the existing item.")?
+                        } else {
+                            mut_skipped.push(cv_skip_value(mut_fig_id, "already on the canvas"))
+                        }
+                    } else {
+                        mut_taken.push(mut_fig_id.clone())
+                        let insert_idx = mut_items.len()
+                        mut_entries = cv_changes_set(mut_entries, mut_fig_id, "added", insert_idx, .None)
+                        mut_items.push(cv_item_stamp(added, stamp))
+                    }
+                    oi += 1
+                    continue
+                }
+            }
+            cvj_fail("A canvas add needs a note or figure.")?
+            oi += 1
+            continue
+        }
+        let op_id = cvj_str_field(op, "id") ?? ""
+        let target_idx_opt = cv_find_item(mut_items, op_id)
+        if target_idx_opt is .None {
+            if cv_find_str(mut_taken, op_id) is .Some(_) {
+                oi += 1
+                continue
+            }
+            let mut_gone = false
+            if fps is .Some(fps_val) {
+                if cvj_has(fps_val, op_id) {
+                    mut_gone = true
+                }
+            }
+            if mut_gone {
+                if cv_find_str(mut_reported, op_id).is_none() {
+                    mut_skipped.push(cv_skip_value(op_id, "changed on the board after the request"))
+                    mut_reported.push(op_id.clone())
+                }
+                oi += 1
+                continue
+            }
+            fail .ItemNotFound { id: op_id.clone() }
+        }
+        let .Some(target_idx) = target_idx_opt else { cvj_fail("Missing canvas item.")?; return book.clone() }
+        let target = mut_items[target_idx].clone()
+        let original_has_id = cv_find_item(original_items, op_id).is_some()
+        if selected_set.len() > 0 && cv_find_str(selected_set, op_id).is_none() && original_has_id {
+            fail .OutOfSelection { id: op_id.clone() }
+        }
+        let stale_op = cv_is_stale_item(original_items, op_id, request_rev, fps) ||
+            (op_kind == "remove" && cv_find_str(blocked, op_id).is_some())
+        if stale_op {
+            if cv_find_str(mut_reported, op_id).is_none() {
+                mut_skipped.push(cv_skip_value(op_id, "changed on the board after the request"))
+                mut_reported.push(op_id.clone())
+            }
+            oi += 1
+            continue
+        }
+        if op_kind == "remove" {
+            if (cvj_str_field(target, "kind") ?? "") == "row" {
+                fail .CannotRemoveRow { id: op_id.clone() }
+            }
+            if (cvj_str_field(target, "kind") ?? "") == "note" {
+                mut_note_by_text = cv_note_by_text_drop_id(mut_note_by_text, op_id)
+            }
+            let frozen = cv_frozen_arrows(mut_items, [op_id.clone()], book)
+            let fi: u64 = 0
+            while fi < frozen.len() {
+                let arrow_item = frozen[fi].clone()
+                let aid = cvj_str_field(arrow_item, "id") ?? ""
+                if cv_find_item(mut_items, aid) is .Some(aidx) {
+                    let current_arrow = mut_items[aidx].clone()
+                    let merged_arrow = cv_merge_figure_extra(current_arrow.clone(), arrow_item.clone())
+                    if !cv_item_eq_no_rev(current_arrow, merged_arrow) {
+                        let before_original: Option<std.json.Value> = if cv_find_item(original_items, aid) is .Some(orig_idx) {
+                            Option.Some(original_items[orig_idx].clone())
+                        } else { Option.None }
+                        if before_original is .Some(b) {
+                            let orig_index = cv_find_item(original_items, aid) ?? 0
+                            mut_entries = cv_changes_set(mut_entries, aid, "changed", orig_index, .Some(b))
+                        }
+                        mut_items = cv_replace_at(mut_items, aidx, cv_item_stamp(merged_arrow, stamp))
+                    }
+                }
+                fi += 1
+            }
+            if cv_find_item(original_items, op_id) is .Some(orig_idx) {
+                let orig_item = original_items[orig_idx].clone()
+                mut_entries = cv_changes_set(mut_entries, op_id, "removed", orig_idx, .Some(orig_item))
+            } else {
+                mut_entries = cv_changes_delete(mut_entries, op_id)
+            }
+            if cv_find_item(mut_items, op_id) is .Some(idx_rm) {
+                mut_items = cv_remove_at(mut_items, idx_rm)
+            }
+            oi += 1
+            continue
+        }
+        // Update operations
+        let target_kind = cvj_str_field(target, "kind") ?? ""
+        let next_item: std.json.Value = .Null
+        if op_kind == "cut" {
+            if target_kind != "cut" {
+                cvj_fail("Canvas item $op_id is a $target_kind, not a loose cut. Change a storyboard row by revising its version.")?
+                return book.clone()
+            }
+            let patch = cv_cut_patch(op)
+            let shot = if target.get_view("shot") is .Some(sv) {
+                cvj_merge_object(sv.to_owned(), patch)
+            } else { patch }
+            next_item = cvj_set(target.clone(), "shot", shot)
+        } else if cv_is_figure_kind(target_kind) {
+            let edited = cv_edit_figure_item(target.clone(), op, mut_items, book)?
+            next_item = cv_merge_figure_extra(target.clone(), edited)
+        } else if op_kind == "move" {
+            let nx = cvj_f64_field(op, "x") ?? 0.0
+            let ny = cvj_f64_field(op, "y") ?? 0.0
+            next_item = cvj_set(cvj_set(target.clone(), "x", cvj_num(nx)), "y", cvj_num(ny))
+        } else if op_kind == "connect" || op_kind == "style" {
+            let what = if op_kind == "connect" { "an arrow or line" } else { "a figure" }
+            cvj_fail("Use $op_kind on $what, not $op_id.")?
+            next_item = target.clone()
+        } else if target_kind != "note" {
+            let action = if op_kind == "resize" { "resized" } else { "rewritten" }
+            cvj_fail("Canvas item $op_id is a $target_kind, not a note or figure that can be $action.")?
+            next_item = target.clone()
+        } else if op_kind == "write" {
+            let text = cvj_str_field(op, "text") ?? ""
+            next_item = cvj_set(target.clone(), "text", cvj_str(text))
+        } else {
+            // resize note
+            let w = cvj_f64_field(op, "w") ?? 0.0
+            let h_opt = cvj_f64_field(op, "h")
+            if w < 120.0 || w > 1600.0 || h_opt is .None {
+                cvj_fail("Resize a note with w 120-1600 and h 80-1600.")?
+                return book.clone()
+            }
+            let .Some(h) = h_opt else { cvj_fail("Resize a note with w 120-1600 and h 80-1600.")?; return book.clone() }
+            if h < 80.0 || h > 1600.0 {
+                cvj_fail("Resize a note with w 120-1600 and h 80-1600.")?
+                return book.clone()
+            }
+            let tw = cvj_f64_field(target, "w") ?? 240.0
+            let th = cvj_f64_field(target, "h") ?? 176.0
+            if tw == w && th == h {
+                next_item = target.clone()
+            } else {
+                next_item = cvj_set(cvj_set(target.clone(), "w", cvj_num(w)), "h", cvj_num(h))
+            }
+        }
+        // replace() semantics
+        let mut_same = true
+        if cv_find_item(mut_items, op_id) is .Some(cur_idx) {
+            mut_same = cv_item_eq_no_rev(mut_items[cur_idx], next_item)
+        }
+        if mut_same {
+            oi += 1
+            continue
+        }
+        if cv_find_item(original_items, op_id) is .Some(orig_idx) {
+            let orig_item = original_items[orig_idx].clone()
+            mut_entries = cv_changes_set(mut_entries, op_id, "changed", orig_idx, .Some(orig_item))
+        }
+        if cv_find_item(mut_items, op_id) is .Some(cur_idx) {
+            mut_items = cv_replace_at(mut_items, cur_idx, cv_item_stamp(next_item, stamp))
+        }
+        oi += 1
+    }
+
+    if mut_items.len() > 400 {
+        fail .CanvasFull { limit: 400 }
+    }
+
+    // Resolve figures among touched items and validate their limits.
+    let ri: u64 = 0
+    while ri < mut_items.len() {
+        let item = mut_items[ri].clone()
+        let id = cvj_str_field(item, "id") ?? ""
+        if cv_changes_find(mut_entries, id).is_some() {
+            let kind = cvj_str_field(item, "kind") ?? ""
+            if cv_is_figure_kind(kind) {
+                let final_item = if kind == "arrow" {
+                    let resolved = cv_resolved_figure(item.clone(), mut_items, book)
+                    let merged = cv_merge_figure_extra(item.clone(), resolved)
+                    cv_item_stamp(merged, stamp)
+                } else {
+                    item.clone()
+                }
+                let validation = try cvj_validate_figure(final_item, kind, "Figure")
+                if validation is .Err(_) {
+                    cvj_fail("Figure $id exceeds the canvas limits. Move its ends closer together.")?
+                }
+                mut_items = cv_replace_at(mut_items, ri, final_item)
+            }
+        }
+        ri += 1
+    }
+
+    let staged = if mut_entries.len() == 0 {
+        canvas.clone()
+    } else {
+        cv_canvas_with_items(canvas.clone(), mut_items)
+    }
+    let next_with_canvas = cvj_set(book.clone(), "canvas", staged)
+    let synced = cv_sync_row_bindings(book, next_with_canvas)
+    let next_canvas = if synced.get_view("canvas") is .Some(cv) {
+        cv.to_owned()
+    } else { staged }
+    let next_items = cv_items_of(next_canvas)
+
+    let fingerprints = cvj_obj()
+    let ei: u64 = 0
+    while ei < mut_entries.len() {
+        let entry = mut_entries[ei].clone()
+        let eid = cvj_str_field(entry, "id") ?? ""
+        let echange = cvj_str_field(entry, "change") ?? ""
+        if echange != "removed" {
+            if cv_find_item(next_items, eid) is .Some(idx) {
+                cvj_put(mut fingerprints, eid, cvj_str(canvas_fingerprint_value(next_items[idx])))
+            }
+        }
+        ei += 1
+    }
+
+    let record_obj = cvj_obj()
+    cvj_put(mut record_obj, "feedback", cvj_str(feedback))
+    cvj_put(mut record_obj, "revision", cvj_u64(stamp))
+    cvj_put(mut record_obj, "at", cvj_str(at))
+    cvj_put(mut record_obj, "ops", ops_view.to_owned())
+    cvj_put(mut record_obj, "entries", cvj_list(mut_entries))
+    cvj_put(mut record_obj, "skipped", cvj_list(mut_skipped))
+    cvj_put(mut record_obj, "fingerprints", cvj_obj_finish(move fingerprints))
+    let record = cvj_obj_finish(move record_obj)
+
+    let mut_records: Vec<std.json.Value> = []
+    let rj: u64 = 0
+    while rj < records.len() {
+        mut_records.push(records[rj].clone())
+        rj += 1
+    }
+    mut_records.push(record)
+    if mut_records.len() > 10 {
+        let trimmed: Vec<std.json.Value> = []
+        let start = mut_records.len() - 10
+        let k: u64 = start
+        while k < mut_records.len() {
+            trimmed.push(mut_records[k].clone())
+            k += 1
+        }
+        mut_records = trimmed
+    }
+    let out = cvj_set(book.clone(), "canvas", next_canvas)
+    cv_book_with_records(out, mut_records)
+}
+
+// ---------------------------------------------------------------------------
+// Undo
+
+fn cv_record_revision(record: view std.json.Value) -> u64 {
+    cvj_u64_field(record, "revision") ?? 0
+}
+
+fn cv_record_undone(record: view std.json.Value) -> bool {
+    if record.get_view("undone") is .Some(undone) {
+        return !undone.is_null()
+    }
+    false
+}
+
+fn cv_record_entries(record: view std.json.Value) -> Vec<std.json.Value> {
+    if record.get_view("entries") is .Some(entries) {
+        return cvj_list_items(entries) ?? []
+    }
+    []
+}
+
+fn cv_undo_as_left(original_canvas_items: Vec<std.json.Value>, item: Option<std.json.Value>, record_rev: u64, fps: Option<std.json.Value>) -> bool {
+    let .Some(it) = item else { return false }
+    let rev_opt = cvj_u64_field(it, "rev")
+    if rev_opt is .None || rev_opt != .Some(record_rev) {
+        return false
+    }
+    if fps is .Some(fps_val) {
+        let id = cvj_str_field(it, "id") ?? ""
+        if fps_val.get_view(id) is .Some(seen) {
+            let .Some(s) = seen.as_str() else { return false }
+            return s == canvas_fingerprint_value(it)
+        }
+        return false
+    }
+    let _ = original_canvas_items
+    true
+}
+
+fn cv_undo_canvas_edit(canvas: std.json.Value, record: std.json.Value, stamp: u64, at: str, book: view std.json.Value) -> (std.json.Value, std.json.Value) fails { PlanningError } {
+    let original_items = cv_items_of(canvas)
+    let mut_items = original_items.clone()
+    let mut_changed = false
+    let record_rev = cv_record_revision(record)
+    let fps: Option<std.json.Value> = if record.get_view("fingerprints") is .Some(fv) {
+        if fv.is_object() { .Some(fv.to_owned()) } else { .None }
+    } else { .None }
+    let entries = cv_record_entries(record)
+    let mut_skipped: Vec<std.json.Value> = []
+    let mut_restore: Vec<CvRestore> = []
+    let mut_removed: Vec<str> = []
+
+    // Blocked removals: arrows in the current canvas that changed after the agent change.
+    let blocked: Vec<str> = []
+    let bi: u64 = 0
+    while bi < original_items.len() {
+        let item = original_items[bi]
+        if (cvj_str_field(item, "kind") ?? "") == "arrow" {
+            let id = cvj_str_field(item, "id") ?? ""
+            let present = cv_find_item(original_items, id) is .Some(_)
+            if present && !cv_undo_as_left(original_items, .Some(item.clone()), record_rev, fps) {
+                let geom = cv_item_to_geom(item)
+                if geom.start.has_bind && !geom.start.bind.target.is_row {
+                    let t = geom.start.bind.target.item
+                    if cv_find_str(blocked, t).is_none() {
+                        blocked.push(t)
+                    }
+                }
+                if geom.end.has_bind && !geom.end.bind.target.is_row {
+                    let t = geom.end.bind.target.item
+                    if cv_find_str(blocked, t).is_none() {
+                        blocked.push(t)
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+
+    let ei: u64 = 0
+    while ei < entries.len() {
+        let entry = entries[ei].clone()
+        let id = cvj_str_field(entry, "id") ?? ""
+        let change = cvj_str_field(entry, "change") ?? ""
+        let idx_opt = cv_find_item(mut_items, id)
+        if change == "added" {
+            if idx_opt is .Some(idx) {
+                let item = mut_items[idx].clone()
+                if cv_undo_as_left(original_items, .Some(item), record_rev, fps) && cv_find_str(blocked, id).is_none() {
+                    mut_removed.push(id.clone())
+                    mut_items = cv_remove_at(mut_items, idx)
+                    mut_changed = true
+                } else {
+                    mut_skipped.push(cv_skip_value(id, "changed after the agent's change"))
+                }
+            } else {
+                mut_skipped.push(cv_skip_value(id, "changed after the agent's change"))
+            }
+            ei += 1
+            continue
+        }
+        if change == "changed" {
+            let before_opt: Option<std.json.Value> = if entry.get_view("before") is .Some(bv) && bv.is_object() {
+                .Some(bv.to_owned())
+            } else { .None }
+            if idx_opt is .None {
+                mut_skipped.push(cv_skip_value(id, "changed after the agent's change"))
+                ei += 1
+                continue
+            }
+            let .Some(idx) = idx_opt else { ei += 1; continue }
+            let current = mut_items[idx].clone()
+            let ok = cv_undo_as_left(original_items, .Some(current.clone()), record_rev, fps)
+            let .Some(before_item) = before_opt else {
+                mut_skipped.push(cv_skip_value(id, "changed after the agent's change"))
+                ei += 1
+                continue
+            }
+            let before_id = cvj_str_field(before_item, "id") ?? ""
+            if !ok || before_id != id {
+                mut_skipped.push(cv_skip_value(id, "changed after the agent's change"))
+                ei += 1
+                continue
+            }
+            let restored = if (cvj_str_field(current, "kind") ?? "") == "row" && (cvj_str_field(before_item, "kind") ?? "") == "row" {
+                let kept = current.clone()
+                let bx = cvj_f64_field(before_item, "x") ?? 0.0
+                let by = cvj_f64_field(before_item, "y") ?? 0.0
+                cvj_set(cvj_set(kept, "x", cvj_num(bx)), "y", cvj_num(by))
+            } else {
+                before_item.clone()
+            }
+            mut_items = cv_replace_at(mut_items, idx, cv_item_stamp(restored, stamp))
+            mut_changed = true
+            ei += 1
+            continue
+        }
+        // removed
+        let before_opt: Option<std.json.Value> = if entry.get_view("before") is .Some(bv) && bv.is_object() {
+            .Some(bv.to_owned())
+        } else { .None }
+        let mut_ok = false
+        if idx_opt is .None {
+            if before_opt is .Some(b) {
+                if (cvj_str_field(b, "id") ?? "") == id {
+                    mut_ok = true
+                }
+            }
+        }
+        if !mut_ok {
+            mut_skipped.push(cv_skip_value(id, "changed after the agent's change"))
+            ei += 1
+            continue
+        }
+        let .Some(before_item) = before_opt else { ei += 1; continue }
+        let eidx = cvj_u64_field(entry, "index") ?? 0
+        mut_restore.push(CvRestore { index: eidx, item: cv_item_stamp(before_item, stamp) })
+        ei += 1
+    }
+
+    let overflow_i = mut_items.len().to_i64() + mut_restore.len().to_i64() - 400
+    if overflow_i > 0 {
+        let overflow = overflow_i.to_u64()
+        let noun = if overflow == 1 { "item" } else { "items" }
+        cvj_fail("A canvas holds at most 400 items. Remove $overflow other $noun before undoing this change.")?
+    }
+
+    if mut_restore.len() > 0 {
+        mut_restore.sort_by(|a: CvRestore, b: CvRestore| -> std.Ordering {
+            if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+        })
+        let ri: u64 = 0
+        while ri < mut_restore.len() {
+            mut_items = cv_insert_at(mut_items, mut_restore[ri].index, mut_restore[ri].item.clone())
+            mut_changed = true
+            ri += 1
+        }
+    }
+
+    if mut_removed.len() > 0 {
+        let keys: Vec<str> = []
+        let ki: u64 = 0
+        while ki < mut_removed.len() {
+            keys.push("item:${mut_removed[ki]}")
+            ki += 1
+        }
+        let wi: u64 = 0
+        while wi < mut_items.len() {
+            let arrow_item = mut_items[wi].clone()
+            if (cvj_str_field(arrow_item, "kind") ?? "") == "arrow" {
+                let geom = cv_item_to_geom(arrow_item)
+                if cv_freeze_arrow_geom(geom, keys, original_items, book) is .Some(frozen) {
+                    let stored = cv_stored_item(frozen, original_items, book)
+                    let merged = cv_merge_figure_extra(arrow_item.clone(), stored)
+                    mut_items = cv_replace_at(mut_items, wi, cv_item_stamp(merged, stamp))
+                    mut_changed = true
+                }
+            }
+            wi += 1
+        }
+    }
+
+    let next_canvas = if mut_changed {
+        cv_canvas_with_items(canvas.clone(), mut_items)
+    } else {
+        canvas.clone()
+    }
+    let undone_obj = cvj_obj()
+    cvj_put(mut undone_obj, "revision", cvj_u64(stamp))
+    cvj_put(mut undone_obj, "at", cvj_str(at))
+    cvj_put(mut undone_obj, "skipped", cvj_list(mut_skipped))
+    let next_record = cvj_set(record.clone(), "undone", cvj_obj_finish(move undone_obj))
+    (next_canvas, next_record)
+}
+
+fn cv_change_canvas_undo(book: std.json.Value, change: view std.json.Value, request: view std.json.Value) -> std.json.Value fails { PlanningError } {
+    let feedback = cvj_str_field(change, "feedback") ?? ""
+    let records = cv_records_of(book)
+    let rec_idx: i64 = -1
+    let ri: u64 = 0
+    while ri < records.len() {
+        if cvj_str_field(records[ri], "feedback") is .Some(fb) && fb == feedback {
+            rec_idx = ri.to_i64()
+        }
+        ri += 1
+    }
+    if rec_idx < 0 {
+        cvj_fail("Nothing to undo for that request.")?
+        return book.clone()
+    }
+    let ridx = rec_idx.to_u64()
+    let record = records[ridx].clone()
+    if cv_record_undone(record) {
+        return book.clone()
+    }
+    let canvas = cv_canvas_of(book)
+    let stamp = (cvj_u64_field(book, "revision") ?? 0) + 1
+    let at = if cvj_str_field(request, "at") is .Some(a) {
+        a
+    } else if cvj_str_field(change, "at") is .Some(a) {
+        a
+    } else { "" }
+    let (next_canvas, next_record) = cv_undo_canvas_edit(canvas, record, stamp, at, book)?
+    let next_records: Vec<std.json.Value> = []
+    let k: u64 = 0
+    while k < records.len() {
+        if k == ridx {
+            next_records.push(next_record.clone())
+        } else {
+            next_records.push(records[k].clone())
+        }
+        k += 1
+    }
+    let next = cvj_set(book.clone(), "canvas", next_canvas)
+    let next = cv_book_with_records(next, next_records)
+    cv_sync_row_bindings(book, next)
+}
+
+// ---------------------------------------------------------------------------
+// Binding a top-level ops request to the feedback request snapshot
+
+fn cv_validate_snapshot_selected(v: view std.json.Value) -> Vec<str> fails { PlanningError } {
+    let .Some(sel_val) = v.get_view("selected") else {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+        return []
+    }
+    if sel_val.is_null() {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+        return []
+    }
+    let .Some(items) = cvj_list_items(sel_val) else {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+        return []
+    }
+    if items.len() > 400 {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+        return []
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < items.len() {
+        let .Some(s) = items[i].as_str() else {
+            cvj_fail("This request's canvas snapshot is malformed.")?
+            return []
+        }
+        if !cvj_valid_id(s) || seen.contains(s) {
+            cvj_fail("This request's canvas snapshot is malformed.")?
+            return []
+        }
+        seen.insert(s.clone())
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+fn cv_validate_snapshot_fingerprints(v: view std.json.Value, key: str) -> Option<std.json.Value> fails { PlanningError } {
+    if v.get_view(key) is .None {
+        return .None
+    }
+    let .Some(fps) = v.get_view(key) else {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+        return .None
+    }
+    if fps.is_null() || !fps.is_object() {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+        return .None
+    }
+    match fps {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.view_of(keys)[i]
+                if !cvj_valid_id(k) {
+                    cvj_fail("This request's canvas snapshot is malformed.")?
+                    return .None
+                }
+                if std.buf.view_of(values)[i].as_str().is_none() {
+                    cvj_fail("This request's canvas snapshot is malformed.")?
+                    return .None
+                }
+                i += 1
+            }
+        }
+        _ => {
+            cvj_fail("This request's canvas snapshot is malformed.")?
+        }
+    }
+    .Some(fps.to_owned())
+}
+
+fn cv_bind_snapshot(snapshot: view std.json.Value) -> std.json.Value fails { PlanningError } {
+    let _ = cv_validate_snapshot_selected(snapshot)?
+    let .Some(rev_val) = snapshot.get_view("revision") else {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+        return .Null
+    }
+    if rev_val.is_null() {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+        return .Null
+    }
+    if rev_val.as_u64().is_none() {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+    }
+    // Missing map means legacy revision-only checks. A missing key in a supplied
+    // map means the request never saw the item, including dependent arrows.
+    let _ = cv_validate_snapshot_fingerprints(snapshot, "fingerprints")?
+    snapshot.to_owned()
+}
+
+pub fn canvas_bind_request(item: ItemDoc, book: std.json.Value, request: std.json.Value) -> std.json.Value fails { PlanningError } {
+    if !request.is_object() {
+        cvj_fail("Canvas request must be an object.")?
+    }
+    let .Some(ops_view) = request.get_view("ops") else {
+        cvj_fail("Invalid planning ops.")?
+        return request.clone()
+    }
+    if !ops_view.is_array() {
+        cvj_fail("Invalid planning ops.")?
+    }
+    let feedback_id = cvj_str_field(request, "feedbackId") ?? ""
+    if feedback_id.is_empty() {
+        cvj_fail("This request is not on this item. Ask for more in a new request.")?
+    }
+    let records = cv_records_of(book)
+    let recorded: Option<std.json.Value> = {
+        let found: Option<std.json.Value> = .None
+        let ri: u64 = 0
+        while ri < records.len() {
+            if cvj_str_field(records[ri], "feedback") is .Some(fb) && fb == feedback_id {
+                found = .Some(records[ri].clone())
+                break
+            }
+            ri += 1
+        }
+        found
+    }
+    if recorded is .Some(rec) {
+        if rec.get_view("ops") is .Some(old_ops) && cvj_deep_eq(old_ops, ops_view) {
+            return request.clone()
+        }
+        cvj_fail("This request's canvas change is already applied. Ask for more in a new request.")?
+    }
+    let matches: Vec<Feedback> = []
+    let fi: u64 = 0
+    while fi < item.feedback.len() {
+        if item.feedback[fi].id == feedback_id {
+            matches.push(item.feedback[fi].clone())
+        }
+        fi += 1
+    }
+    if matches.len() == 0 {
+        cvj_fail("This request is not on this item. Ask for more in a new request.")?
+    }
+    if matches.len() > 1 {
+        cvj_fail("This request's feedback id is ambiguous.")?
+    }
+    let feedback = matches[0].clone()
+    if feedback.status != "open" {
+        cvj_fail("This request is already resolved. Ask for more in a new request.")?
+    }
+    if feedback.raw_json.trim().is_empty() {
+        cvj_fail("This request is not about the canvas; leave out canvas.")?
+    }
+    let root = try {
+        std.json.Value.parse(feedback.raw_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            cvj_fail("This request's canvas snapshot is malformed.")?
+            .Null
+        }
+    }
+    if !root.is_object() {
+        cvj_fail("This request's canvas snapshot is malformed.")?
+    }
+    let .Some(snapshot) = root.get_view("canvas") else {
+        cvj_fail("This request is not about the canvas; leave out canvas.")?
+        return request.clone()
+    }
+    if snapshot.is_null() || !snapshot.is_object() {
+        cvj_fail("This request is not about the canvas; leave out canvas.")?
+        return request.clone()
+    }
+    cvj_validate_edit_ops(ops_view, "Canvas edit")?
+    let bound_canvas = cv_bind_snapshot(snapshot)?
+    let out = request.clone()
+    let out = cvj_remove(out, "selected")
+    let out = cvj_remove(out, "fingerprints")
+    cvj_set(out, "canvas", bound_canvas)
+}
+
+// ---------------------------------------------------------------------------
+// Public entry
+
+pub fn canvas_change_json(book: std.json.Value, request: std.json.Value) -> std.json.Value fails { PlanningError } {
+    if !book.is_object() {
+        cvj_fail("Planning book must be an object.")?
+    }
+    if !request.is_object() {
+        cvj_fail("Canvas request must be an object.")?
+    }
+    if request.get_view("change") is .Some(change) {
+        if change.is_object() {
+            let kind = cvj_str_field(change, "kind") ?? ""
+            if kind == "canvas" {
+                return cv_change_canvas(book, change)?
+            }
+            if kind == "canvas-undo" {
+                return cv_change_canvas_undo(book, change, request)?
+            }
+        }
+    }
+    if request.get_view("ops") is .Some(ops) && !ops.is_null() {
+        return cv_apply_canvas_edit(book, request)?
+    }
+    book.clone()
+}

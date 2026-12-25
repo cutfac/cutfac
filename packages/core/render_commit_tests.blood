@@ -1,0 +1,258 @@
+namespace cutfac.core
+
+// Inject the stop after both publication records are visible, without a timer or
+// any production hook. Delegate the actual write, rename and encode to the host.
+priv layer RcStopOnMarker(move ws: Workspace, move marker: str, move stop: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write(path, bytes)?
+        if path == marker {
+            try {
+                ws.write_text(stop, "")?
+            } catch {
+                _ => fail std.sys.io(std.sys.IoKind.Invalid, stop)
+            }
+        }
+    }
+    ..
+}
+
+// Replace the live file only while FFmpeg is actually decoding. A before/after
+// revision comparison by itself cannot detect this change when it is restored.
+priv layer RcSwapSource(move ws: Workspace, move rel: str, move restore: bool): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "ffmpeg" {
+            return std.sys.Process.run_status(cmd)?
+        }
+        let original = try {
+            let bytes = ws.read_bytes(rel)?
+            ws.write_text(rel, "not a media file")?
+            bytes
+        } catch {
+            _ => fail std.sys.io(std.sys.IoKind.Invalid, rel)
+        }
+        let output = std.sys.Process.run_status(cmd)?
+        if restore {
+            try {
+                ws.write_bytes(rel, original)?
+            } catch {
+                _ => fail std.sys.io(std.sys.IoKind.Invalid, rel)
+            }
+        }
+        output
+    }
+    ..
+}
+
+test "render stop at publication restores both markers and the prior master" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-stop-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("studio")?
+        init_workspace(root, "Stop", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Stop", "", "", "")?
+        let film = r##"{"version":1,"output":"cut.mp4","fps":{"num":30,"den":1},"width":64,"height":48,"scenes":[{"id":"a","frames":4,"background":"#0000ff","layers":[]}]}"##
+        let saved = compose_json(ws, id, "{\"film\":$film}")?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let _ = render_json(ws, id, "{\"composition\":\"$rev\"}")?
+        let per = film_rev_published_file_rel(ws, id, "cut.mp4")
+        let canonical = film_rev_published_rel(ws, id)
+        let old_per = ws.read_text(per)?
+        let old_canonical = ws.read_text(canonical)?
+        let old_video = ws.read_bytes("items/$id/cut.mp4")?
+        let changed = std.text.replace(film, "#0000ff", "#ff0000")
+        let updated = compose_json(ws, id, "{\"revision\":\"$rev\",\"film\":$changed}")?
+        let next = std.json.Cursor.new(updated).field("composition")?.field("revision")?.as_str()?
+        let stop = ".cutfac/renders/${file_key(id)}-${file_key("test")}.stop"
+        let marker = ws.checked_path(canonical)?
+        let stopped = provide { RcStopOnMarker(ws.clone(), marker, stop.clone()) } {
+            try {
+                let _ = render_json(ws, id, "{\"composition\":\"$next\",\"jobId\":\"test\"}")?
+                false
+            } catch {
+                MediaError.CommandFailed { message, .. } => message.contains("cancelled")
+                err => fail err
+            }
+        }
+        assert ws.exists(stop)?
+        assert stopped
+        assert ws.read_text(per)? == old_per
+        assert ws.read_text(canonical)? == old_canonical
+        assert ws.read_bytes("items/$id/cut.mp4")? == old_video
+    }
+}
+
+test "range can refresh its own file but cannot replace an alternate full export" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-marker-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("studio")?
+        init_workspace(root, "Markers", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Markers", "", "", "")?
+        let comp = Composition { width: 64, height: 48, scenes: [Scene { id: "only", frames: 5 }] }
+        // The default preview path is internal. A caller cannot name even
+        // another file in that folder by bypassing the leaf-name contract.
+        let nested = try {
+            let _ = render_composition_range_mp4(ws, id, comp, "review/ranges/other.mp4", 1, 3)?
+            false
+        } catch {
+            WorkspaceError.PathEscape { .. } => true
+            err => fail err
+        }
+        assert nested
+        let _ = render_composition_mp4(ws, id, comp, "alternate.mp4")?
+        let master = ws.read_bytes("items/$id/alternate.mp4")?
+        let _ = render_composition_range_mp4(ws, id, comp, "small.mp4", 1, 3)?
+        let _ = render_composition_range_mp4(ws, id, comp, "small.mp4", 1, 3)?
+        let refused = try {
+            let _ = render_composition_range_mp4(ws, id, comp, "alternate.mp4", 1, 3)?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { .. } => true
+            err => fail err
+        }
+        assert refused
+        assert ws.read_bytes("items/$id/alternate.mp4")? == master
+        assert !film_rev_is_published(ws, id, film_live_revision(ws, id, comp)?, "small.mp4")
+    }
+}
+
+test "range uses draft identity without probing missing or corrupt scenes and keeps NTSC sample boundaries" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-draft-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("studio")?
+        init_workspace(root, "Draft", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Draft", "", "", "")?
+        ws.write_text("items/$id/broken.mp4", "not video")?
+        let saved = compose_json(ws, id, r##"{"film":{"version":1,"output":"draft.mp4","fps":{"num":30000,"den":1001},"width":64,"height":48,"scenes":[
+            {"id":"missing","frames":1,"background":"#000000","layers":[],"video":{"src":"absent.mp4"}},
+            {"id":"live","frames":1,"background":"#ff0000","layers":[]},
+            {"id":"broken","frames":1,"background":"#000000","layers":[],"video":{"src":"broken.mp4"}}
+        ]}}"##)?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let request = "{\"composition\":\"$rev\",\"range\":{\"from\":1,\"until\":2}}"
+        let _ = render_json(ws, id, request)?
+        let reply = render_json(ws, id, request)?
+        let path = std.json.Cursor.new(reply).field("path")?.as_str()?
+        let probe = probe_media(path)?
+        assert probe.frame_count == 1
+        assert probe.fps_num == 30000 && probe.fps_den == 1001
+        assert probe.video_time_base == "1/30000"
+        // round(2 * 1601.6) - round(1 * 1601.6), not round(1 * 1601.6).
+        assert (probe.audio_duration_seconds * 48000.0).round() == 1601.0
+        assert !ws.exists("items/$id/draft.mp4")?
+        ws.write_text("items/$id/absent.mp4", "new source")?
+        let stale = try {
+            let _ = render_json(ws, id, request)?
+            false
+        } catch {
+            CompositionError.StaleRevision { .. } => true
+            err => fail err
+        }
+        assert stale
+    }
+}
+
+test "render decodes pinned bytes and refuses to publish when live source stays changed" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-pinned-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("studio")?
+        init_workspace(root, "Pinned", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Pinned", "", "", "")?
+        let src = "items/$id/tone.wav"
+        let _ = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.25", ws.checked_path(src)?])?
+        let saved = compose_json(ws, id, r##"{"film":{"version":1,"output":"pinned.mp4","fps":{"num":30,"den":1},"width":64,"height":48,"music":{"src":"tone.wav"},"scenes":[{"id":"s","frames":4,"background":"#ffffff","layers":[]}]}}"##)?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let req = "{\"composition\":\"$rev\"}"
+        let reply = provide { RcSwapSource(ws.clone(), src.clone(), true) } { render_json(ws, id, req)? }
+        let path = std.json.Cursor.new(reply).field("path")?.as_str()?
+        assert probe_media(path)?.has_audio
+        let stale = provide { RcSwapSource(ws.clone(), src.clone(), false) } {
+            try {
+                let _ = render_json(ws, id, "{\"composition\":\"$rev\",\"output\":\"unsafe.mp4\"}")?
+                false
+            } catch {
+                CompositionError.StaleRevision { .. } => true
+                err => fail err
+            }
+        }
+        assert stale
+        assert !ws.exists("items/$id/unsafe.mp4")?
+    }
+}
+
+test "signed ffprobe stream starts are not clamped to zero" {
+    let p = parse_ffprobe_json(r#"{"streams":[{"codec_type":"video","start_time":"-0.125000"},{"codec_type":"audio","start_time":"-1.000000"}]}"#)?
+    assert p.video_start_time == -0.125
+    assert p.audio_start_time == -1.0
+}
+
+test "a split inside a held video tail keeps the last picture when audio is much longer" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-hold-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("studio")?
+        init_workspace(root, "Hold", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Hold", "", "", "")?
+        let src = ws.checked_path("items/$id/short.mp4")?
+        let _ = run_tool("ffmpeg", [
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "color=red:s=64x48:r=30:d=0.1[a];color=blue:s=64x48:r=30:d=0.1[b];[a][b]concat=n=2:v=1:a=0",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:v", "libx264",
+            "-r", "30", "-c:a", "aac", src.clone(),
+        ])?
+        let p = probe_media(src)?
+        assert p.video_duration_seconds < 0.3 && p.audio_duration_seconds > 3.9
+        let saved = compose_json(ws, id, r##"{"film":{"version":1,"output":"tail.mp4","fps":{"num":30,"den":1},"width":64,"height":48,"scenes":[{"id":"a","frames":100,"video":{"src":"short.mp4"},"background":"#000000","layers":[]}]}}"##)?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let split = compose_json(ws, id, "{\"revision\":\"$rev\",\"command\":{\"kind\":\"split\",\"at\":90}}")?
+        let next = std.json.Cursor.new(split).field("composition")?.field("revision")?.as_str()?
+        let result = render_json(ws, id, "{\"composition\":\"$next\",\"range\":{\"from\":89,\"until\":92}}")?
+        let path = std.json.Cursor.new(result).field("path")?.as_str()?
+        let rgb = t.join("frames.rgb")?
+        let _ = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-i", path, "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", rgb.clone()])?
+        let pixels = std.sys.Fs.read(rgb)?
+        assert pixels.len() == 64 * 48 * 3 * 3
+        let i: u64 = 0
+        while i < pixels.len() {
+            assert pixels[i] < 60 && pixels[i + 2] > 180
+            i += 64 * 48 * 3
+        }
+    }
+}
+
+test "unknown render intent or visual fields cannot silently publish a different film" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        init_workspace("/studio", "Strict", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Strict", "", "", "")?
+        let film = r##"{"version":1,"output":"strict.mp4","fps":{"num":30,"den":1},"width":64,"height":48,"scenes":[{"id":"a","frames":4,"background":"#0000ff","layers":[]}]}"##
+        let saved = compose_json(ws, id, "{\"film\":$film}")?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let refused = try {
+            let _ = render_json(ws, id, "{\"composition\":\"$rev\",\"ranges\":{\"from\":0,\"until\":1}}")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("ranges")
+            err => fail err
+        }
+        assert refused
+        let changed = std.text.replace(film, "\"layers\":[]", "\"transition\":\"zoom\",\"layers\":[]")
+        ws.write_text(film_rev_live_rel(ws, id), changed)?
+        let next = film_live_revision(ws, id, decode_composition(changed)?)?
+        let unsupported = try {
+            let _ = render_json(ws, id, "{\"composition\":\"$next\"}")?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("transition")
+            err => fail err
+        }
+        assert unsupported
+    }
+}

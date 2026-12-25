@@ -1,0 +1,1591 @@
+namespace cutfac.core
+
+// Safe inspection of MCP tool calls for ACP approval review. Everything stays heuristic and
+// fail-closed: known safe commands/addresses may be shown, secrets and opaque payloads are hidden.
+
+@derive(Eq, Show, std.Json)
+pub struct AcpTarget {
+    pub status: str = "missing"
+    pub label: str = ""
+    pub keys: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AcpInspection {
+    pub target: AcpTarget = AcpTarget {}
+    pub args_state: str = "empty"
+    pub commands: Vec<str> = []
+    pub addresses: Vec<str> = []
+    pub has_command: bool = false
+    pub has_address: bool = false
+    pub has_unrecognized: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AcpPermInspect {
+    pub inspection: AcpInspection = AcpInspection {}
+    pub paths: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AcpLoc {
+    pub kind: str = "empty"
+    pub value: str = ""
+}
+
+struct AcpCmdResult {
+    pub command: str = ""
+    pub command_ok: bool = false
+    pub addresses: Vec<str> = []
+    pub has_address: bool = false
+    pub hidden: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AcpSplit {
+    pub words: Vec<str> = []
+    pub unclosed: bool = false
+}
+
+pub fn acpx_obj_keys(v: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_object() {
+        match v {
+            .Object { keys, .. } => {
+                let i: u64 = 0
+                while i < keys.len() {
+                    out.push(keys[i].clone())
+                    i += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn acpx_mcp_identifier(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 95 || b == 46 || b == 45
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn acpx_inspect_target(raw: view std.json.Value) -> AcpTarget {
+    let out = AcpTarget {}
+    if !raw.is_object() {
+        return out
+    }
+    let pairs: Vec<(str, str)> = [
+        ("ServerName", "ToolName"),
+        ("serverName", "toolName"),
+        ("server_name", "tool_name"),
+        ("server", "tool"),
+    ]
+    let matches: Vec<(str, str)> = []
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    while i < pairs.len() {
+        let (sk, tk) = pairs[i].clone()
+        let has_s = raw.get_view(sk) is .Some(_)
+        let has_t = raw.get_view(tk) is .Some(_)
+        if has_s || has_t {
+            if has_s {
+                keys.push(sk.clone())
+            }
+            if has_t {
+                keys.push(tk.clone())
+            }
+            matches.push((sk, tk))
+        }
+        i += 1
+    }
+    if matches.is_empty() {
+        return out
+    }
+    if matches.len() > 1 {
+        out.status = "conflicting"
+        out.keys = keys
+        return out
+    }
+    let (server_key, tool_key) = matches[0].clone()
+    if raw.get_view(server_key) is .None || raw.get_view(tool_key) is .None {
+        out.status = "partial"
+        out.keys = keys
+        return out
+    }
+    let server = acpx_str_or(raw, server_key, "")
+    let tool = acpx_str_or(raw, tool_key, "")
+    if acpx_mcp_identifier(server) && acpx_mcp_identifier(tool) {
+        out.status = "valid"
+        out.label = "$server / $tool"
+        out.keys = [server_key.clone(), tool_key.clone()]
+        return out
+    }
+    out.status = "invalid"
+    out.keys = keys
+    out
+}
+
+pub fn acpx_has_mcp_signal(raw: view std.json.Value) -> bool {
+    if acpx_inspect_target(raw).status != "missing" {
+        return true
+    }
+    raw.is_object() && (raw.get_view("Arguments") is .Some(_) || raw.get_view("arguments") is .Some(_))
+}
+
+pub fn acpx_arg_items(v: view std.json.Value) -> Option<Vec<str>> {
+    if v.as_str() is .Some(s) {
+        return .Some([s.clone()])
+    }
+    if v.is_array() {
+        let out: Vec<str> = []
+        let i: u64 = 0
+        while i < v.len() {
+            if v.at_view(i) is .Some(e) {
+                if e.as_str() is .Some(s) {
+                    out.push(s.clone())
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+            i += 1
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn acpx_argument_list(v: view std.json.Value) -> Vec<str> {
+    match acpx_arg_items(v) {
+        .Some(items) => items,
+        .None => [],
+    }
+}
+
+priv fn acpx_classify_args(v: view std.json.Value) -> str {
+    if v.is_null() {
+        return "empty"
+    }
+    if v.is_object() {
+        if acpx_obj_keys(v).is_empty() {
+            return "empty"
+        }
+        return "supplied"
+    }
+    "invalid"
+}
+
+priv fn acpx_is_empty_args(v: view std.json.Value) -> bool {
+    if v.is_null() {
+        return true
+    }
+    v.is_object() && acpx_obj_keys(v).is_empty()
+}
+
+pub fn acpx_json_equal(a: view std.json.Value, b: view std.json.Value) -> bool {
+    a.to_owned() == b.to_owned()
+}
+
+// --- Safe text/URL/command handling ---------------------------------------------------------
+
+pub fn acpx_safe_host(raw: str) -> Option<str> {
+    if acpx_has_control(raw) {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    // Host[:port] only (no slash, query, fragment, userinfo or whitespace).
+    let colon: i64 = -1
+    let dots: u64 = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 58 {
+            if colon >= 0 {
+                return .None
+            }
+            colon = i.to_i64()
+        } else if b == 46 {
+            dots += 1
+        } else if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 45)
+        {
+            return .None
+        }
+        i += 1
+    }
+    let host_end = if colon >= 0 { colon.to_u64() } else { trimmed.len() }
+    if host_end == 0 {
+        return .None
+    }
+    let host = trimmed[0..host_end].clone()
+    if host != "localhost" && dots == 0 {
+        return .None
+    }
+    if host.starts_with(".") || host.ends_with(".") || host.starts_with("-") ||
+        host.ends_with("-") || host.contains("..")
+    {
+        return .None
+    }
+    if colon >= 0 {
+        let port_text = trimmed[colon.to_u64() + 1..].clone()
+        if port_text.is_empty() || port_text.len() > 5 {
+            return .None
+        }
+        let port = std.num.parse_u64(port_text) ?? 99999
+        if port > 65535 {
+            return .None
+        }
+    }
+    .Some(trimmed.clone())
+}
+
+priv fn acpx_url_scheme_len(text: str) -> u64 {
+    if text.is_empty() {
+        return 0
+    }
+    let b0 = text.byte(0)
+    let first_ok = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)
+    if !first_ok {
+        return 0
+    }
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 58 {
+            return i + 1
+        }
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 43 || b == 45 || b == 46
+        if !ok {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn acpx_has_url_like(text: str) -> bool {
+    let low = acpx_lower(text)
+    if acpx_has(low, "http://") || acpx_has(low, "https://") || acpx_has(low, "ws://") ||
+        acpx_has(low, "wss://") || acpx_has(low, "ftp://") || acpx_has(low, "file://") ||
+        acpx_has(low, "data:")
+    {
+        return true
+    }
+    // `//` at the start or after whitespace/quote/backtick.
+    let i: u64 = 0
+    while i + 1 < low.len() {
+        if low.byte(i) == 47 && low.byte(i + 1) == 47 {
+            if i == 0 {
+                return true
+            }
+            let prev = low.byte(i - 1)
+            if prev == 32 || prev == 9 || prev == 10 || prev == 34 || prev == 39 || prev == 96 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn acpx_supported_scheme(scheme_lower: str) -> bool {
+    scheme_lower == "http" || scheme_lower == "https" || scheme_lower == "ws" ||
+    scheme_lower == "wss" || scheme_lower == "ftp"
+}
+
+priv fn acpx_url_from(raw: str, relative: bool) -> Option<str> {
+    let rest = if relative { raw[2..].clone() } else {
+        let scheme_len = acpx_url_scheme_len(raw)
+        if scheme_len < 4 {
+            return .None
+        }
+        let scheme_lower = acpx_lower(raw[0..scheme_len - 1].clone())
+        if !acpx_supported_scheme(scheme_lower) {
+            return .None
+        }
+        if raw.len() < scheme_len + 2 || raw.byte(scheme_len) != 47 || raw.byte(scheme_len + 1) != 47 {
+            return .None
+        }
+        let prefix = "$scheme_lower://"
+        let after = raw[scheme_len + 2..].clone()
+        let authority_end = acpx_authority_end(after)
+        let authority = after[0..authority_end].clone()
+        if authority.is_empty() {
+            return .None
+        }
+        let userinfo = false
+        let hostport = authority.clone()
+        let at = acpx_last_byte(authority, 64)
+        if at >= 0 {
+            userinfo = true
+            hostport = authority[at.to_u64() + 1..].clone()
+        }
+        if hostport.is_empty() {
+            return .None
+        }
+        // Validate host[:port] shape without requiring a dot (URL hostnames may be single-label).
+        let port_ok = true
+        let colon: i64 = -1
+        let j: u64 = 0
+        while j < hostport.len() {
+            let b = hostport.byte(j)
+            if b == 58 {
+                if colon >= 0 {
+                    return .None
+                }
+                colon = j.to_i64()
+            } else if !acpx_host_char(b) {
+                return .None
+            }
+            j += 1
+        }
+        if colon >= 0 {
+            let pt = hostport[colon.to_u64() + 1..].clone()
+            if pt.is_empty() || pt.len() > 5 {
+                return .None
+            }
+            let port = std.num.parse_u64(pt) ?? 99999
+            if port > 65535 {
+                port_ok = false
+            }
+        }
+        if !port_ok {
+            return .None
+        }
+        let omitted = userinfo || acpx_has_omitted_parts(after, authority_end)
+        let suffix = if omitted { "/…" } else { "" }
+        return .Some("$prefix$hostport$suffix")
+    }
+    if rest.starts_with("/") {
+        return .None
+    }
+    let authority_end = acpx_authority_end(rest)
+    let authority = rest[0..authority_end].clone()
+    if authority.is_empty() {
+        return .None
+    }
+    let userinfo = false
+    let hostport = authority.clone()
+    let at = acpx_last_byte(authority, 64)
+    if at >= 0 {
+        userinfo = true
+        hostport = authority[at.to_u64() + 1..].clone()
+    }
+    if hostport.is_empty() {
+        return .None
+    }
+    let j: u64 = 0
+    while j < hostport.len() {
+        let b = hostport.byte(j)
+        if b != 58 && !acpx_host_char(b) {
+            return .None
+        }
+        j += 1
+    }
+    let omitted = userinfo || acpx_has_omitted_parts(rest, authority_end)
+    let suffix = if omitted { "/…" } else { "" }
+    .Some("//$hostport$suffix")
+}
+
+priv fn acpx_host_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 45
+}
+
+priv fn acpx_last_byte(text: str, target: u8) -> i64 {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == target {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn acpx_authority_end(after_host: str) -> u64 {
+    let i: u64 = 0
+    while i < after_host.len() {
+        let b = after_host.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            return i
+        }
+        i += 1
+    }
+    after_host.len()
+}
+
+priv fn acpx_has_omitted_parts(after_host: str, authority_end: u64) -> bool {
+    if authority_end >= after_host.len() {
+        return false
+    }
+    let b = after_host.byte(authority_end)
+    if b == 63 || b == 35 {
+        return true
+    }
+    // Path: "/" alone is not omitted; any longer path is.
+    authority_end + 1 < after_host.len()
+}
+
+pub fn acpx_safe_address(raw: str) -> Option<str> {
+    if acpx_has_control(raw) {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("///") {
+        return .None
+    }
+    if acpx_safe_host(trimmed) is .Some(host) {
+        return .Some(host)
+    }
+    if trimmed.starts_with("//") {
+        return acpx_url_from(trimmed, true)
+    }
+    if acpx_url_scheme_len(trimmed) >= 4 {
+        return acpx_url_from(trimmed, false)
+    }
+    .None
+}
+
+pub fn acpx_split_shell(text: str) -> AcpSplit {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.with_capacity(64)
+    let started = false
+    let quote: u8 = 0
+    let unclosed = false
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = text.byte(i)
+        if quote == 39 {
+            if ch == 39 {
+                quote = 0
+            } else {
+                word.push_byte(ch)
+            }
+        } else if quote == 34 {
+            if ch == 34 {
+                quote = 0
+            } else if ch == 92 && i + 1 < text.len() {
+                i += 1
+                word.push_byte(text.byte(i))
+            } else {
+                word.push_byte(ch)
+            }
+        } else if ch == 39 || ch == 34 {
+            quote = ch
+            started = true
+        } else if ch == 92 {
+            if i + 1 >= text.len() {
+                if started {
+                    words.push(word.to_str() ?? "")
+                    word.clear()
+                }
+                unclosed = true
+                break
+            }
+            i += 1
+            word.push_byte(text.byte(i))
+            started = true
+        } else if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            if started {
+                words.push(word.to_str() ?? "")
+                word.clear()
+                started = false
+            }
+        } else {
+            word.push_byte(ch)
+            started = true
+        }
+        i += 1
+    }
+    if quote != 0 {
+        unclosed = true
+    }
+    if started {
+        words.push(word.to_str() ?? "")
+    }
+    AcpSplit { words: words, unclosed: unclosed }
+}
+
+pub fn acpx_is_secret_token(token: str) -> bool {
+    let low = acpx_lower(token)
+    if low.is_empty() {
+        return false
+    }
+    // Bare credential-shaped values and header names, even without a flag.
+    if low.starts_with("sk-") || low.starts_with("sk_") || low.starts_with("pk_") ||
+        low.starts_with("ghp_") || low.starts_with("gho_") || low.starts_with("ghs_") ||
+        low.starts_with("github_pat_") || low.starts_with("xoxb-") || low.starts_with("xoxp-") ||
+        low.starts_with("akia") || low.starts_with("asia") || low.starts_with("aiza") ||
+        low.starts_with("glpat-") || low.starts_with("npm_") || low.starts_with("pypi-") ||
+        low.starts_with("eyj") || low.starts_with("-----begin")
+    {
+        return true
+    }
+    // Long opaque tokens that mix letters and digits (API keys, bearer-like values).
+    if low.len() >= 24 {
+        let has_alpha = false
+        let has_digit = false
+        let shape_ok = true
+        let li: u64 = 0
+        while li < low.len() {
+            let cb = low.byte(li)
+            let is_a = cb >= 97 && cb <= 122
+            let is_d = cb >= 48 && cb <= 57
+            if is_a {
+                has_alpha = true
+            }
+            if is_d {
+                has_digit = true
+            }
+            let allowed = is_a || is_d || cb == 45 || cb == 95 || cb == 46 || cb == 43 ||
+                cb == 47 || cb == 61 || cb == 58
+            if !allowed {
+                shape_ok = false
+            }
+            li += 1
+        }
+        if shape_ok && has_alpha && has_digit {
+            return true
+        }
+    }
+    if low == "bearer" || low == "authorization" || low == "password" || low == "passwd" ||
+        low == "passphrase" || low == "secret" || low == "token" || low == "credential" ||
+        low == "credentials" || low == "cookie" || low == "api_key" || low == "apikey" ||
+        low == "authorization:" || low == "x-api-key:" || low == "cookie:"
+    {
+        return true
+    }
+    // Short secret flags: -H, -u, -b, -K, -E, or -H.../-u...
+    if low.starts_with("-") && !low.starts_with("--") && low.len() >= 2 {
+        let c = low.byte(1)
+        if c == 104 || c == 117 || c == 98 || c == 75 || c == 69 {
+            return true
+        }
+        if c == 72 || c == 85 || c == 107 || c == 101 {
+            return true
+        }
+        if low.len() > 2 {
+            // Combined flags beginning with -H or -u.
+            if c == 104 || c == 117 {
+                return true
+            }
+        }
+    }
+    // Long flags whose name mentions secrets.
+    if low.starts_with("--") {
+        let body = low[2..].clone()
+        let eq = acpx_index_of(body, "=")
+        let flag = if eq >= 0 { body[0..eq.to_u64()].clone() } else { body.clone() }
+        if acpx_secret_flag_word(flag) {
+            return true
+        }
+    }
+    // Authorization scheme with a credential after it.
+    if acpx_has(low, "bearer ") || acpx_has(low, "basic ") || acpx_has(low, "digest ") {
+        return true
+    }
+    // NAME=value where NAME looks credential-like.
+    let eq = acpx_index_of(low, "=")
+    if eq > 0 {
+        let name = low[0..eq.to_u64()].clone()
+        if acpx_secret_name(name) {
+            return true
+        }
+    }
+    // header: value
+    let colon = acpx_index_of(low, ":")
+    if colon > 0 {
+        let name = low[0..colon.to_u64()].clone()
+        if !acpx_has(name, "http") && !acpx_has(name, "://") && acpx_secret_name(name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn acpx_text_has_secret(text: str) -> bool {
+    let i: u64 = 0
+    let token = std.bytes.Bytes.with_capacity(64)
+    while i <= text.len() {
+        let at_end = i == text.len()
+        let b = if at_end { 32 } else { text.byte(i) }
+        let sep = b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 || b == 96
+        if sep || at_end {
+            if token.len() > 0 {
+                let word = token.to_str() ?? ""
+                let trimmed = word.trim()
+                if !trimmed.is_empty() && acpx_is_secret_token(trimmed.clone()) {
+                    return true
+                }
+                token.clear()
+            }
+        } else {
+            token.push_byte(b)
+        }
+        if at_end {
+            break
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn acpx_secret_flag_word(word: str) -> bool {
+    let words: Vec<str> = [
+        "header", "proxy-header", "user", "proxy-user", "token", "secret", "pass", "password",
+        "passwd", "pwd", "key", "api-key", "apikey", "auth", "authorization", "cred",
+        "credential", "cookie", "bearer", "oauth", "netrc", "cert", "cacert", "login",
+        "session", "private",
+    ]
+    // Match exact or token boundary in hyphenated flag names.
+    let parts = word.split("-")
+    let i: u64 = 0
+    while i < parts.len() {
+        if acpx_contains_str(words, parts[i].clone()) {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < words.len() {
+        if word == words[i] || acpx_ends_with(word, words[i]) || acpx_starts_with(word, words[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn acpx_starts_with(text: str, prefix: str) -> bool {
+    text.starts_with(prefix)
+}
+
+priv fn acpx_ends_with(text: str, suffix: str) -> bool {
+    if text.len() < suffix.len() {
+        return false
+    }
+    text[text.len() - suffix.len()..] == suffix
+}
+
+priv fn acpx_secret_name(name: str) -> bool {
+    let words: Vec<str> = [
+        "token", "secret", "pass", "passwd", "pwd", "key", "auth", "cred", "credential",
+        "cookie", "session", "jwt", "sig", "api",
+    ]
+    let low = acpx_lower(name)
+    let i: u64 = 0
+    while i < words.len() {
+        if acpx_has(low, words[i]) {
+            return true
+        }
+        i += 1
+    }
+    // Header names such as x-api-key or authorization.
+    acpx_has(low, "authorization") || acpx_has(low, "api-key") || acpx_has(low, "x-api") ||
+    acpx_has(low, "cookie")
+}
+
+priv fn acpx_interpreters() -> Vec<str> {
+    [
+        "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "ash", "pwsh",
+        "powershell", "cmd", "cmd.exe", "node", "bun", "deno", "python", "python3", "ruby",
+        "perl", "php", "osascript", "eval", "exec",
+    ]
+}
+
+priv fn acpx_basename(token: str) -> str {
+    let slash: i64 = -1
+    let i: u64 = 0
+    while i < token.len() {
+        let b = token.byte(i)
+        if b == 47 || b == 92 {
+            slash = i.to_i64()
+        }
+        i += 1
+    }
+    if slash >= 0 {
+        return acpx_lower(token[slash.to_u64() + 1..].clone())
+    }
+    acpx_lower(token)
+}
+
+priv fn acpx_is_env_assignment(token: str) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    let eq = acpx_index_of(token, "=")
+    if eq <= 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < eq.to_u64() {
+        let b = token.byte(i)
+        if i == 0 {
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) {
+                return false
+            }
+        } else if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn acpx_env_split_flag(arg: str, has_next: bool) -> bool {
+    if arg == "--split-string" {
+        return has_next
+    }
+    if arg.starts_with("--split-string=") {
+        return true
+    }
+    if !arg.starts_with("-") || arg.starts_with("--") {
+        return false
+    }
+    let i: u64 = 1
+    while i < arg.len() {
+        let ch = arg.byte(i)
+        if ch == 117 || ch == 67 {
+            return false
+        }
+        if ch == 83 {
+            if i + 1 < arg.len() || has_next {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn acpx_opaque_interpreter(tokens: Vec<str>) -> bool {
+    let i: u64 = 0
+    let interps = acpx_interpreters()
+    while i < tokens.len() {
+        let token = tokens[i].clone()
+        if acpx_is_env_assignment(token.clone()) {
+            i += 1
+            continue
+        }
+        let base = acpx_basename(token.clone())
+        if base == "env" || base == "sudo" || base == "timeout" || base == "xargs" ||
+            base == "nohup" || base == "nice" || base == "command" || base == "builtin"
+        {
+            i += 1
+            while i < tokens.len() {
+                let arg = tokens[i].clone()
+                if arg == "--" {
+                    i += 1
+                    break
+                }
+                if arg.starts_with("-") && arg.len() > 1 {
+                    if base == "env" && acpx_env_split_flag(arg.clone(), i + 1 < tokens.len()) {
+                        return true
+                    }
+                    let takes_value = arg == "-u" || arg == "-C" || arg == "--unset" ||
+                        arg == "--chdir" || arg == "-g" || arg == "-h" || arg == "-p" ||
+                        arg == "-r" || arg == "-t" || arg == "-T" || arg == "-U" ||
+                        arg == "--user" || arg == "--group" || arg == "-k" || arg == "-s" ||
+                        arg == "--kill-after" || arg == "--signal" || arg == "-I" ||
+                        arg == "-L" || arg == "-n" || arg == "-P" || arg == "-d" ||
+                        arg == "-E" || arg == "-s" || arg == "--max-args" ||
+                        arg == "--max-procs" || arg == "--adjustment"
+                    i += if takes_value { 2 } else { 1 }
+                    continue
+                }
+                if (base == "env" || base == "sudo") && acpx_is_env_assignment(arg.clone()) {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if base == "timeout" && i < tokens.len() {
+                i += 1
+            }
+            continue
+        }
+        if acpx_contains_str(interps, base) && i + 1 < tokens.len() {
+            return true
+        }
+        return false
+    }
+    false
+}
+
+pub fn acpx_inspect_dispatcher_command(command_parts: Vec<str>, arg_parts: Vec<str>) -> AcpCmdResult {
+    let out = AcpCmdResult { command_ok: true }
+    let command_joined = if command_parts.len() == 1 {
+        command_parts[0].clone()
+    } else {
+        std.text.join(command_parts.clone(), " ")
+    }
+    let has_ws = acpx_has(command_joined, " ") || acpx_has(command_joined, "\t") ||
+        acpx_has(command_joined, "\n")
+    let split_valid = command_parts.len() == 1 && (arg_parts.is_empty() || has_ws)
+    let split = if split_valid {
+        acpx_split_shell(command_joined.clone())
+    } else {
+        AcpSplit {}
+    }
+    let raw_parts: Vec<str> = []
+    let rp_i: u64 = 0
+    while rp_i < command_parts.len() {
+        raw_parts.push(command_parts[rp_i].clone())
+        rp_i += 1
+    }
+    let ap_i: u64 = 0
+    while ap_i < arg_parts.len() {
+        raw_parts.push(arg_parts[ap_i].clone())
+        ap_i += 1
+    }
+    let raw_control_url = acpx_any_control_url(raw_parts.clone())
+    let skip_split_urls = split_valid && !command_parts.is_empty() &&
+        acpx_has_control(command_parts[0].clone()) &&
+        acpx_has_url_like(command_parts[0].clone())
+    let hide = (split_valid && split.unclosed) || raw_control_url
+    let tokens: Vec<str> = []
+    if split_valid && !split.unclosed {
+        let wi: u64 = 0
+        while wi < split.words.len() {
+            tokens.push(split.words[wi].clone())
+            wi += 1
+        }
+    } else {
+        let ci: u64 = 0
+        while ci < command_parts.len() {
+            tokens.push(command_parts[ci].clone())
+            ci += 1
+        }
+    }
+    let ai: u64 = 0
+    while ai < arg_parts.len() {
+        tokens.push(arg_parts[ai].clone())
+        ai += 1
+    }
+    if acpx_opaque_interpreter(tokens.clone()) {
+        out.hidden = true
+    }
+    let scan: Vec<str> = if skip_split_urls { arg_parts.clone() } else { tokens.clone() }
+    let si: u64 = 0
+    while si < scan.len() {
+        let token = scan[si].clone()
+        let low = acpx_lower(token.clone())
+        let secret = acpx_is_secret_token(token.clone())
+        let control_url = acpx_has_control(token.clone()) && acpx_has_url_like(token.clone())
+        if secret || out.hidden && acpx_has_control(token.clone()) {
+            if secret {
+                out.hidden = true
+            }
+        }
+        if control_url {
+            out.hidden = true
+            out.has_address = true
+        } else if token.starts_with("//") {
+            acpx_scan_url(token.clone(), mut out)
+        } else if low.starts_with("data:") {
+            out.hidden = true
+        } else {
+            acpx_scan_inline_urls(token.clone(), mut out)
+        }
+        si += 1
+    }
+    if out.hidden || hide {
+        out.hidden = true
+        out.command_ok = false
+        return out
+    }
+    out.command_ok = true
+    out.command = if command_parts.is_empty() {
+        std.text.join(arg_parts, " ")
+    } else if arg_parts.is_empty() {
+        std.text.join(command_parts, " ")
+    } else {
+        let all: Vec<str> = []
+        let i: u64 = 0
+        while i < command_parts.len() {
+            all.push(command_parts[i].clone())
+            i += 1
+        }
+        let j: u64 = 0
+        while j < arg_parts.len() {
+            all.push(arg_parts[j].clone())
+            j += 1
+        }
+        std.text.join(all, " ")
+    }
+    out
+}
+
+priv fn acpx_any_control_url(parts: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < parts.len() {
+        if acpx_has_control(parts[i].clone()) && acpx_has_url_like(parts[i].clone()) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn acpx_add_address(mut out: AcpCmdResult, address: str) {
+    out.has_address = true
+    if !acpx_contains_str(out.addresses, address.clone()) {
+        out.addresses.push(address.clone())
+    }
+}
+
+priv fn acpx_scan_url(raw: str, mut out: AcpCmdResult) {
+    if acpx_safe_address(raw.clone()) is .Some(address) {
+        acpx_add_address(mut out, address.clone())
+        let omitted = acpx_has(address, "…") || acpx_has(raw.clone(), "?") ||
+            acpx_has(raw.clone(), "#") || acpx_has(raw.clone(), "@")
+        if omitted {
+            out.hidden = true
+        }
+    } else {
+        out.hidden = true
+    }
+}
+
+priv fn acpx_scan_inline_urls(token: str, mut out: AcpCmdResult) {
+    let low = acpx_lower(token.clone())
+    let prefixes: Vec<str> = ["https://", "http://", "wss://", "ws://", "ftp://", "file://"]
+    let i: u64 = 0
+    while i < token.len() {
+        let pidx: u64 = 0
+        let matched = false
+        let plen: u64 = 0
+        while pidx < prefixes.len() {
+            let pref = prefixes[pidx].clone()
+            if i + pref.len() <= token.len() {
+                let sub = low[i..i + pref.len()].clone()
+                if sub == pref {
+                    matched = true
+                    plen = pref.len()
+                    break
+                }
+            }
+            pidx += 1
+        }
+        if matched {
+            let start = i
+            let end = i + plen
+            while end < token.len() {
+                let b = token.byte(end)
+                if b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 ||
+                    b == 96 || b == 60 || b == 62
+                {
+                    break
+                }
+                end += 1
+            }
+            let raw = token[start..end].clone()
+            if acpx_safe_address(raw.clone()) is .Some(address) {
+                acpx_add_address(mut out, address.clone())
+                if acpx_has(address, "…") || acpx_has(raw.clone(), "?") ||
+                    acpx_has(raw.clone(), "#") || acpx_has(raw.clone(), "@")
+                {
+                    out.hidden = true
+                }
+            } else {
+                out.hidden = true
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn acpx_safe_dispatcher_location(path: str, root: str) -> AcpLoc {
+    if acpx_has_control(path) {
+        return AcpLoc { kind: "unsafe" }
+    }
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return AcpLoc { kind: "empty" }
+    }
+    if trimmed.starts_with("\\\\") {
+        return AcpLoc { kind: "unsafe" }
+    }
+    let scheme_len = acpx_url_scheme_len(trimmed)
+    if trimmed.starts_with("//") || scheme_len >= 4 {
+        if acpx_safe_address(trimmed.clone()) is .Some(address) {
+            return AcpLoc { kind: "address", value: address }
+        }
+        return AcpLoc { kind: "unsafe" }
+    }
+    let low = acpx_lower(trimmed.clone())
+    if acpx_has(low, "http://") || acpx_has(low, "https://") || acpx_has(low, "ws://") ||
+        acpx_has(low, "wss://") || acpx_has(low, "ftp://") || acpx_has(low, "file://")
+    {
+        return AcpLoc { kind: "unsafe" }
+    }
+    AcpLoc { kind: "path", value: acpx_shown_text(path, root) }
+}
+
+priv fn acpx_consume(mut consumed: Vec<str>, key: str) {
+    if !acpx_contains_str(consumed, key.clone()) {
+        consumed.push(key.clone())
+    }
+}
+
+priv fn acpx_record_command(
+    parts: Vec<str>,
+    arg_parts: Vec<str>,
+    hide_command: bool,
+    mut state: AcpInspection,
+) {
+    let result = acpx_inspect_dispatcher_command(parts, arg_parts)
+    if !hide_command && result.command_ok {
+        let cmd = result.command.clone()
+        if !cmd.trim().is_empty() && !acpx_contains_str(state.commands, cmd.clone()) {
+            state.commands.push(cmd)
+        }
+    }
+    let i: u64 = 0
+    while i < result.addresses.len() {
+        if !acpx_contains_str(state.addresses, result.addresses[i].clone()) {
+            state.addresses.push(result.addresses[i].clone())
+        }
+        i += 1
+    }
+    if result.has_address {
+        state.has_address = true
+    }
+    if result.hidden || hide_command || !result.command_ok {
+        state.has_unrecognized = true
+    }
+}
+
+pub fn acpx_inspect_fields(
+    raw: view std.json.Value,
+    mut consumed: Vec<str>,
+    mut state: AcpInspection,
+) {
+    acpx_inspect_fields_opts(raw, mut consumed, mut state, false)
+}
+
+pub fn acpx_inspect_fields_opts(
+    raw: view std.json.Value,
+    mut consumed: Vec<str>,
+    mut state: AcpInspection,
+    skip_args_leftover: bool,
+) {
+    if !raw.is_object() {
+        state.has_unrecognized = true
+        return
+    }
+    if raw.get_view("command") is .Some(cmd_val) {
+        acpx_consume(mut consumed, "command")
+        state.has_command = true
+        let has_args = raw.get_view("args") is .Some(_)
+        if has_args {
+            acpx_consume(mut consumed, "args")
+        }
+        let command_parts = acpx_argument_list(cmd_val)
+        if acpx_nonblank_parts(command_parts.clone()) {
+            if has_args {
+                if raw.get_view("args") is .Some(args_val) {
+                    if args_val.is_null() {
+                        acpx_record_command(command_parts, [], false, mut state)
+                    } else {
+                        match acpx_arg_items(args_val) {
+                            .Some(items) => acpx_record_command(command_parts, items, false, mut state),
+                            .None => acpx_record_command(command_parts, [], true, mut state),
+                        }
+                    }
+                }
+            } else {
+                acpx_record_command(command_parts, [], false, mut state)
+            }
+        } else {
+            state.has_unrecognized = true
+        }
+    }
+    if raw.get_view("cmd") is .Some(cmd_val) {
+        acpx_consume(mut consumed, "cmd")
+        state.has_command = true
+        let parts = acpx_argument_list(cmd_val)
+        if acpx_nonblank_parts(parts.clone()) {
+            acpx_record_command(parts, [], false, mut state)
+        } else {
+            state.has_unrecognized = true
+        }
+    }
+    let opaque: Vec<str> = ["argv", "shell", "script"]
+    let oi: u64 = 0
+    while oi < opaque.len() {
+        if raw.get_view(opaque[oi]) is .Some(_) {
+            acpx_consume(mut consumed, opaque[oi].clone())
+            state.has_command = true
+            state.has_unrecognized = true
+        }
+        oi += 1
+    }
+    let address_keys: Vec<str> = [
+        "url", "urls", "uri", "endpoint", "href", "host", "hostname",
+    ]
+    let ai: u64 = 0
+    while ai < address_keys.len() {
+        let key = address_keys[ai].clone()
+        if raw.get_view(key.clone()) is .Some(av) {
+            acpx_consume(mut consumed, key.clone())
+            state.has_address = true
+            let items = acpx_argument_list(av)
+            if items.is_empty() {
+                state.has_unrecognized = true
+            } else {
+                let ii: u64 = 0
+                while ii < items.len() {
+                    if acpx_safe_address(items[ii].clone()) is .Some(address) {
+                        if !acpx_contains_str(state.addresses, address.clone()) {
+                            state.addresses.push(address)
+                        }
+                    } else {
+                        state.has_unrecognized = true
+                    }
+                    ii += 1
+                }
+            }
+        }
+        ai += 1
+    }
+    let keys = acpx_obj_keys(raw)
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let leftover_key = keys[ki].clone()
+        let skipped_args = skip_args_leftover && leftover_key == "args"
+        if !skipped_args && !acpx_contains_str(consumed, leftover_key.clone()) {
+            state.has_unrecognized = true
+        }
+        ki += 1
+    }
+}
+
+pub fn acpx_inspect_mcp_input(raw: view std.json.Value) -> AcpInspection {
+    let state = AcpInspection {}
+    if raw.is_null() {
+        return state
+    }
+    if !raw.is_object() {
+        state.has_unrecognized = true
+        return state
+    }
+    let target = acpx_inspect_target(raw)
+    state.target = target.clone()
+    let consumed: Vec<str> = if target.status == "missing" {
+        []
+    } else {
+        target.keys.clone()
+    }
+    let arg_keys: Vec<str> = []
+    if raw.get_view("Arguments") is .Some(_) {
+        acpx_consume(mut consumed, "Arguments")
+        arg_keys.push("Arguments")
+    }
+    if raw.get_view("arguments") is .Some(_) {
+        acpx_consume(mut consumed, "arguments")
+        arg_keys.push("arguments")
+    }
+    if arg_keys.len() == 1 {
+        if raw.get_view(arg_keys[0]) is .Some(av) {
+            state.args_state = acpx_classify_args(av)
+        }
+    } else if arg_keys.len() > 1 {
+        state.args_state = "conflicting"
+        let i: u64 = 0
+        while i < arg_keys.len() {
+            if raw.get_view(arg_keys[i]) is .Some(av) {
+                if acpx_classify_args(av) == "invalid" {
+                    state.has_unrecognized = true
+                }
+            }
+            i += 1
+        }
+    }
+    acpx_inspect_fields(raw, mut consumed, mut state)
+    state
+}
+
+priv fn acpx_args_field_present(raw: view std.json.Value, key: str) -> bool {
+    raw.is_object() && raw.get_view(key) is .Some(_)
+}
+
+priv fn acpx_args_fields_disagree(raw_input: view std.json.Value, args_value: view std.json.Value) -> bool {
+    let keys: Vec<str> = ["Arguments", "arguments"]
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let raw_present = acpx_args_field_present(raw_input, key.clone())
+        let args_present = acpx_args_field_present(args_value, key.clone())
+        if raw_present && args_present {
+            if raw_input.get_view(key.clone()) is .Some(rv) {
+                if args_value.get_view(key) is .Some(av) {
+                    if !acpx_json_equal(rv, av) {
+                        return true
+                    }
+                }
+            }
+        } else if raw_present != args_present {
+            let present_val = if raw_present {
+                raw_input.get_view(key)
+            } else {
+                args_value.get_view(key)
+            }
+            match present_val {
+                .Some(pv) => {
+                    if !acpx_is_empty_args(pv) {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn acpx_mark_opaque_key(mut state: AcpInspection, key: str) {
+    let cmd_keys: Vec<str> = ["command", "args", "cmd", "argv", "shell", "script"]
+    let addr_keys: Vec<str> = [
+        "url", "urls", "uri", "endpoint", "href", "host", "hostname",
+    ]
+    if acpx_contains_str(cmd_keys, key.clone()) {
+        state.has_command = true
+    }
+    if acpx_contains_str(addr_keys, key.clone()) {
+        state.has_address = true
+    }
+}
+
+priv fn acpx_inspect_opaque_meta(meta: view std.json.Value, mut state: AcpInspection) {
+    if meta.is_null() {
+        return
+    }
+    if !meta.is_object() {
+        state.has_unrecognized = true
+        return
+    }
+    let keys = acpx_obj_keys(meta)
+    if !keys.is_empty() {
+        state.has_unrecognized = true
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        acpx_mark_opaque_key(mut state, keys[i].clone())
+        i += 1
+    }
+}
+
+pub fn acpx_inspect_permission(
+    params: view std.json.Value,
+    raw_input: std.json.Value,
+    locations: Vec<str>,
+    root: str,
+    authoritative: bool,
+) -> AcpPermInspect {
+    let out = AcpPermInspect {}
+    let base = acpx_inspect_mcp_input(raw_input)
+    out.inspection = base.clone()
+    if !authoritative {
+        out.inspection.target = AcpTarget {}
+    }
+    let li: u64 = 0
+    while li < locations.len() {
+        let loc = acpx_safe_dispatcher_location(locations[li].clone(), root)
+        if loc.kind == "address" {
+            if !acpx_contains_str(out.inspection.addresses, loc.value.clone()) {
+                out.inspection.addresses.push(loc.value)
+            }
+            out.inspection.has_address = true
+        } else if loc.kind == "path" {
+            out.paths.push(loc.value)
+        } else if loc.kind == "unsafe" {
+            out.inspection.has_unrecognized = true
+        }
+        li += 1
+    }
+    let raw_tool = acpx_opt_obj(params, "toolCall")
+    if raw_tool is .Some(tc) {
+        let standard: Vec<str> = [
+            "toolCallId", "name", "title", "kind", "rawInput", "locations", "status",
+            "content", "rawOutput", "_meta", "sessionUpdate",
+        ]
+        let consumed = standard
+        if tc.get_view("status") is .Some(st) {
+            if !st.is_null() {
+                let ok = match st.as_str() {
+                    .Some(s) => s == "pending" || s == "in_progress" || s == "completed" || s == "failed"
+                    .None => false,
+                }
+                if !ok {
+                    out.inspection.has_unrecognized = true
+                }
+            }
+        }
+        if tc.get_view("sessionUpdate") is .Some(su) {
+            if !su.is_null() {
+                let ok = match su.as_str() {
+                    .Some(s) => s == "tool_call" || s == "tool_call_update"
+                    .None => false,
+                }
+                if !ok {
+                    out.inspection.has_unrecognized = true
+                }
+            }
+        }
+        if tc.get_view("content") is .Some(cv) {
+            if !cv.is_null() {
+                let empty_list = cv.is_array() && cv.len() == 0
+                if !empty_list {
+                    out.inspection.has_unrecognized = true
+                }
+            }
+        }
+        if tc.get_view("rawOutput") is .Some(rv) {
+            if !rv.is_null() {
+                let empty_obj = rv.is_object() && acpx_obj_keys(rv).is_empty()
+                if !empty_obj {
+                    out.inspection.has_unrecognized = true
+                }
+            }
+        }
+        if tc.get_view("_meta") is .Some(meta) {
+            acpx_inspect_opaque_meta(meta, mut out.inspection)
+        }
+        acpx_inspect_fields_opts(tc, mut consumed, mut out.inspection, true)
+        if tc.get_view("args") is .Some(args_val) {
+            if !acpx_contains_str(consumed, "args") || args_val.is_object() {
+                acpx_consume(mut consumed, "args")
+                let has_command_key = tc.get_view("command") is .Some(_)
+                let differs = has_command_key || raw_input.is_null() ||
+                    !acpx_json_equal(args_val, raw_input)
+                if differs {
+                    out.inspection.has_unrecognized = true
+                    let args_insp = acpx_inspect_mcp_input(args_val)
+                    if args_insp.has_command {
+                        out.inspection.has_command = true
+                    }
+                    if args_insp.has_address {
+                        out.inspection.has_address = true
+                    }
+                    let ai2: u64 = 0
+                    while ai2 < args_insp.addresses.len() {
+                        let address = args_insp.addresses[ai2].clone()
+                        if !acpx_contains_str(out.inspection.addresses, address.clone()) {
+                            out.inspection.addresses.push(address)
+                        }
+                        ai2 += 1
+                    }
+                    if authoritative && args_insp.target.status != "missing" {
+                        let matches = out.inspection.target.status == "valid" &&
+                            args_insp.target.status == "valid" &&
+                            out.inspection.target.label == args_insp.target.label
+                        if !matches {
+                            let keys: Vec<str> = []
+                            if out.inspection.target.status != "missing" {
+                                let k0: u64 = 0
+                                while k0 < out.inspection.target.keys.len() {
+                                    keys.push(out.inspection.target.keys[k0].clone())
+                                    k0 += 1
+                                }
+                            }
+                            let k1: u64 = 0
+                            while k1 < args_insp.target.keys.len() {
+                                keys.push(args_insp.target.keys[k1].clone())
+                                k1 += 1
+                            }
+                            out.inspection.target = AcpTarget { status: "conflicting", keys: keys }
+                        }
+                    }
+                    if args_insp.args_state == "conflicting" || args_insp.args_state == "invalid" ||
+                        acpx_args_fields_disagree(raw_input, args_val)
+                    {
+                        out.inspection.args_state = "conflicting"
+                    }
+                }
+            }
+        }
+        let tc_arg_keys: Vec<str> = []
+        if tc.get_view("Arguments") is .Some(_) {
+            acpx_consume(mut consumed, "Arguments")
+            tc_arg_keys.push("Arguments")
+        }
+        if tc.get_view("arguments") is .Some(_) {
+            acpx_consume(mut consumed, "arguments")
+            tc_arg_keys.push("arguments")
+        }
+        if !tc_arg_keys.is_empty() {
+            let ti: u64 = 0
+            while ti < tc_arg_keys.len() {
+                acpx_consume(mut consumed, tc_arg_keys[ti].clone())
+                ti += 1
+            }
+            out.inspection.has_unrecognized = true
+            let has_raw_input_args = raw_input.is_object() &&
+                (raw_input.get_view("Arguments") is .Some(_) ||
+                    raw_input.get_view("arguments") is .Some(_))
+            let statuses: Vec<str> = []
+            let sj: u64 = 0
+            while sj < tc_arg_keys.len() {
+                if tc.get_view(tc_arg_keys[sj].clone()) is .Some(tcv) {
+                    statuses.push(acpx_classify_args(tcv))
+                }
+                sj += 1
+            }
+            if out.inspection.args_state != "conflicting" {
+                let any_nonempty = false
+                let sk: u64 = 0
+                while sk < statuses.len() {
+                    if statuses[sk] != "empty" {
+                        any_nonempty = true
+                    }
+                    sk += 1
+                }
+                if any_nonempty {
+                    if has_raw_input_args || tc_arg_keys.len() > 1 {
+                        out.inspection.args_state = "conflicting"
+                    } else if !statuses.is_empty() {
+                        out.inspection.args_state = statuses[0].clone()
+                    }
+                }
+            }
+        }
+        let i: u64 = 0
+        let tc_keys = acpx_obj_keys(tc)
+        while i < tc_keys.len() {
+            if !acpx_contains_str(consumed, tc_keys[i].clone()) {
+                out.inspection.has_unrecognized = true
+            }
+            i += 1
+        }
+    }
+    if params.get_view("_meta") is .Some(meta) {
+        acpx_inspect_opaque_meta(meta, mut out.inspection)
+    }
+    let pkeys = acpx_obj_keys(params)
+    let pi: u64 = 0
+    while pi < pkeys.len() {
+        let key = pkeys[pi].clone()
+        let standard = key == "sessionId" || key == "toolCall" || key == "options" || key == "_meta"
+        if !standard {
+            out.inspection.has_unrecognized = true
+            acpx_mark_opaque_key(mut out.inspection, key)
+        }
+        pi += 1
+    }
+    out
+}
+
+pub fn acpx_mcp_evidence_lines(inspection: AcpInspection) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < inspection.commands.len() {
+        out.push(inspection.commands[i].clone())
+        i += 1
+    }
+    let ai: u64 = 0
+    while ai < inspection.addresses.len() {
+        let address = inspection.addresses[ai].clone()
+        let shown_in_command = false
+        let ci: u64 = 0
+        while ci < inspection.commands.len() {
+            let command = inspection.commands[ci].clone()
+            let tokens = command.split(" ")
+            let ti: u64 = 0
+            while ti < tokens.len() {
+                if tokens[ti] == address || tokens[ti] == "${address}/" {
+                    shown_in_command = true
+                }
+                ti += 1
+            }
+            ci += 1
+        }
+        if !shown_in_command && !acpx_contains_str(out, address.clone()) {
+            out.push(address)
+        }
+        ai += 1
+    }
+    out
+}
+
+pub fn acpx_mcp_notices(inspection: AcpInspection) -> Vec<str> {
+    let out: Vec<str> = []
+    if inspection.has_command {
+        out.push("mcp-command")
+    }
+    if inspection.has_address {
+        out.push("mcp-address")
+    }
+    if inspection.target.status == "missing" {
+        out.push("mcp-unverified")
+    }
+    if (inspection.target.status != "valid" && inspection.target.status != "missing") ||
+        inspection.args_state == "conflicting"
+    {
+        out.push("mcp-conflicting")
+    }
+    if inspection.has_unrecognized || inspection.args_state == "invalid" {
+        out.push("mcp-unrecognized")
+    }
+    if inspection.args_state == "supplied" {
+        out.push("mcp-supplied-args")
+    }
+    if inspection.target.status == "valid" && inspection.args_state == "empty" &&
+        !inspection.has_command && !inspection.has_address && !inspection.has_unrecognized
+    {
+        out.push("mcp-empty-args")
+    }
+    out
+}
+
+pub fn acpx_mcp_kind(
+    inspection: AcpInspection,
+    call_kind: str,
+    authoritative: bool,
+) -> str {
+    let clean = authoritative && inspection.target.status == "valid" &&
+        !inspection.has_command && !inspection.has_address && !inspection.has_unrecognized &&
+        inspection.args_state != "conflicting" && inspection.args_state != "invalid"
+    if inspection.has_command {
+        return "command"
+    }
+    if clean {
+        if call_kind == "edit" {
+            return "edit"
+        }
+        return "mcp"
+    }
+    if call_kind == "execute" {
+        return "command"
+    }
+    if call_kind == "edit" {
+        return "edit"
+    }
+    if inspection.has_address {
+        return "network"
+    }
+    "tool"
+}

@@ -1,0 +1,81 @@
+namespace cutfac.desktop
+
+// Requests can contain credentials and private drafts. Keep them out of
+// diagnostics and only return the result for the operation that ran.
+pub enum DesktopRequest {
+    CheckUpdates
+    RefreshLicense
+    SetLicense(str)
+    DeactivateLicense
+    Renewal(str)
+    Proofread(CorrectionRequest)
+    Feedback(ConfirmedFeedback)
+    Usage { event: str, first: bool, second: bool, versions: u64 }
+    Log { process: str, operation: str, elapsed_ms: u64, failed: bool }
+}
+
+pub struct DesktopReply {
+    pub id: u64 = 0
+    pub kind: str = ""
+    pub status: str = ""
+    pub text: str = ""
+    pub update: UpdateState = UpdateState {}
+}
+
+@derive(Copy)
+pub struct ServiceSchedule {
+    pub license_ns: Option<u64> = .None
+    pub update_ns: Option<u64> = .None
+}
+
+// Measure from the turn that claimed the work, not the previous deadline.
+// A long suspension costs one check, and a repeated timestamp costs none.
+priv fn service_claim(mut last: Option<u64>, now: u64, interval: u64) -> bool {
+    if last is .Some(at) {
+        if now < at || now - at < interval { return false }
+    }
+    last = .Some(now)
+    true
+}
+
+pub fn service_due(mut state: ServiceSchedule, now_ns: u64) -> (bool, bool) {
+    let license = service_claim(mut state.license_ns, now_ns, 86_400_000_000_000)
+    let updates = service_claim(mut state.update_ns, now_ns, 14_400_000_000_000)
+    (license, updates)
+}
+
+pub fn perform_desktop_job(id: u64, move request: DesktopRequest, mut update: UpdateState) -> Option<DesktopReply>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, DesktopWorker } {
+    match request {
+        .CheckUpdates => {
+            check_updates(mut update, id != 0)
+            // Only the worker retains the private installation receipt.
+            let snapshot = UpdateState {
+                status: update.status.clone(), version: update.version.clone(), checked: update.checked
+            }
+            .Some(DesktopReply { id, kind: "update", status: update.status.clone(), update: move snapshot })
+        }
+        .RefreshLicense => .Some(DesktopReply { id, kind: "license", status: refresh_license() })
+        .SetLicense(key) => .Some(DesktopReply { id, kind: "license", status: set_license(key) })
+        .DeactivateLicense => .Some(DesktopReply { id, kind: "license", status: deactivate_license() })
+        .Renewal(locale) => .Some(DesktopReply { id, kind: "renewal", text: renewal_url(locale) })
+        .Proofread(payload) => {
+            if perform_correction(payload) is .Some(text) {
+                return .Some(DesktopReply { id, kind: "correction", status: "corrected", text })
+            }
+            .Some(DesktopReply { id, kind: "correction", status: "unchanged" })
+        }
+        .Feedback(confirmation) => {
+            let status = if perform_feedback(confirmation) { "sent" } else { "failed" }
+            .Some(DesktopReply { id, kind: "feedback", status })
+        }
+        .Usage { event, first, second, versions } => {
+            usage(event, first, second, versions)
+            .None
+        }
+        .Log { process, operation, elapsed_ms, failed } => {
+            log_operation(process, operation, elapsed_ms, failed)
+            .None
+        }
+    }
+}

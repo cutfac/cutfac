@@ -1,0 +1,146 @@
+namespace cutfac.core
+
+// Most decisions retain the exact source. Only a true combination of fields
+// needs a new scene; retaining provenance lets assembly undo comparison cuts.
+priv struct VeResolution {
+    take: bool = false
+    detail: std.json.Value = .Null
+}
+
+priv struct VeSelected {
+    index: u64
+    point: u64 = 0
+    detail: std.json.Value = .Null
+}
+
+priv fn ve_same_timing(left: VePiece, right: VePiece) -> bool {
+    left.until - left.from == right.until - right.from &&
+        std.f64.floor(left.start * 1e6 + 0.5) == std.f64.floor(right.start * 1e6 + 0.5) &&
+        std.f64.floor(left.end * 1e6 + 0.5) == std.f64.floor(right.end * 1e6 + 0.5)
+}
+
+priv fn ve_resolve(
+    mut ctx: VeContext, a: VeAlignment, unit: VeUnit, point: u64,
+) -> VeResolution fails { CompositionError } {
+    let conflict = false
+    if !unit.coarse && !unit.base.is_empty() && !unit.mine.is_empty() && !unit.theirs.is_empty() {
+        let b = ve_raw(a, unit.base[0])?
+        let c = ve_raw(a, unit.mine[0])?
+        let v = ve_raw(a, unit.theirs[0])?
+        let bv = ve_rounded(b)
+        let cv = ve_rounded(c)
+        let vv = ve_rounded(v)
+        if fsel_val_eq(bv, vv) || fsel_val_eq(cv, vv) { return VeResolution {} }
+        let before = a.pieces[unit.base[0]]
+        if ve_same_timing(before, a.pieces[unit.mine[0]]) && ve_same_timing(before, a.pieces[unit.theirs[0]]) {
+            let scene = ve_detail(mut ctx, a, unit, b, c, v, bv, cv, vv)
+            let value = ve_rounded(scene)
+            if fsel_val_eq(cv, value) { return VeResolution {} }
+            if fsel_val_eq(vv, value) { return VeResolution { take: true } }
+            return VeResolution { detail: scene }
+        }
+        conflict = !fsel_val_eq(bv, cv)
+    } else {
+        // Absence participates in equality: deletion vs. an edit and two
+        // different insertions at the same source are ordinary conflicts.
+        if ve_equal_pieces(a, unit.base, unit.theirs)? || ve_equal_pieces(a, unit.mine, unit.theirs)? {
+            return VeResolution {}
+        }
+        conflict = !ve_equal_pieces(a, unit.base, unit.mine)?
+    }
+    let location = ve_location(a, unit.mine, ctx.range, point)
+    let take = ve_decide(mut ctx, ve_item(a, unit, "shot"), conflict, location, point)
+    VeResolution { take }
+}
+
+priv fn ve_ambiguous(mut ctx: VeContext, a: VeAlignment) -> bool fails { CompositionError } {
+    for unit in a.units {
+        if !unit.ambiguous { continue }
+        if !unit.mine.is_empty() {
+            if ve_location(a, unit.mine, ctx.range, 0) != .Outside { return true }
+        } else if !unit.theirs.is_empty() {
+            let point: u64 = 0
+            for i in 0..unit.theirs[0] {
+                let prev = a.units[a.pieces[i].unit]
+                if !prev.ambiguous && !prev.theirs.is_empty() && prev.theirs[0] == i && !prev.mine.is_empty() {
+                    point = a.pieces[prev.mine[prev.mine.len() - 1]].until
+                }
+            }
+            if ve_point(point, ctx.range) { return true }
+        }
+        if !ve_equal_pieces(a, unit.base, unit.theirs)? { ctx.outside += 1 }
+    }
+    false
+}
+
+priv fn ve_current_end(a: VeAlignment, selected: VeSelected) -> u64 {
+    let piece = a.pieces[selected.index]
+    if a.shots[piece.shot].doc == .Mine { return piece.until }
+    let unit = a.units[piece.unit]
+    if unit.mine.is_empty() { return selected.point }
+    for idx in unit.mine {
+        if std.f64.abs(a.pieces[idx].start - piece.start) < FSEL_EPS { return a.pieces[idx].until }
+    }
+    a.pieces[unit.mine[unit.mine.len() - 1]].until
+}
+
+priv fn ve_neighbor(a: VeAlignment, ordered: Vec<VeSelected>, index: u64) -> Option<u64> {
+    let target = a.pieces[index]
+    let last: Option<u64> = .None
+    let matched: Option<u64> = .None
+    for i in 0..ordered.len() {
+        let other = a.pieces[ordered[i].index]
+        if other.unit != target.unit { continue }
+        if ordered[i].index == index { return .Some(i) }
+        last = .Some(i)
+        if std.f64.abs(other.start - target.start) < FSEL_EPS { matched = .Some(i) }
+    }
+    if matched.is_some() { matched } else { last }
+}
+
+priv fn ve_order(mut ctx: VeContext, a: VeAlignment) -> Vec<VeSelected> fails { CompositionError } {
+    let ordered: Vec<VeSelected> = []
+    let replaced = [false for _ in a.units]
+    // Preserve the current ordering, even for disjoint portions of a coarse
+    // unit separated by an independently inserted shot.
+    for i in 0..a.pieces.len() {
+        let p = a.pieces[i]
+        if a.shots[p.shot].doc != .Mine || replaced[p.unit] { continue }
+        let unit = a.units[p.unit]
+        if unit.ambiguous || unit.mine[0] != i {
+            ordered.push(VeSelected { index: i })
+            continue
+        }
+        let choice = ve_resolve(mut ctx, a, unit, 0)?
+        if choice.take {
+            replaced[p.unit] = true
+            for index in unit.theirs { ordered.push(VeSelected { index }) }
+        } else {
+            ordered.push(VeSelected { index: i, detail: choice.detail })
+        }
+    }
+    // An insertion is an inclusive point in *current* time. Chain adjacent
+    // additions after the last surviving neighbor, not after a deleted one.
+    let next: u64 = 0
+    for i in 0..a.pieces.len() {
+        let p = a.pieces[i]
+        if a.shots[p.shot].doc != .Theirs { continue }
+        let unit = a.units[p.unit]
+        if !unit.ambiguous && unit.mine.is_empty() && unit.theirs[0] == i {
+            let point = if next == 0 { 0 } else { ve_current_end(a, ordered[next - 1]) }
+            if ve_resolve(mut ctx, a, unit, point)?.take {
+                for index in unit.theirs {
+                    let j = ordered.len()
+                    ordered.push(VeSelected { index, point })
+                    while j > next {
+                        ordered.swap(j - 1, j)
+                        j -= 1
+                    }
+                    next += 1
+                }
+            }
+        }
+        if ve_neighbor(a, ordered, i) is .Some(at) { next = at + 1 }
+    }
+    ordered
+}

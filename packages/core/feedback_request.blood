@@ -1,0 +1,717 @@
+namespace cutfac.core
+
+@derive(Eq, Show, std.Json)
+pub struct EditRequest {
+    pub body: str
+    pub media: str = ""
+    pub timecode: f64 = -1.0
+    pub end: f64 = -1.0
+    pub r#region: Option<Region> = .None
+    pub variants_wanted: u64 = 1
+    pub request_key: str = ""
+    pub attachments: Vec<str> = []
+}
+
+/// Read-only projection of one stored request for prompt building. Attachments and live context
+/// come from the feedback entry's raw_json snapshot; targeting fields come from the feedback
+/// struct, which is committed atomically with that snapshot.
+@derive(Eq, Show, std.Json)
+priv struct FbRequestMeta {
+    pub attachments: Vec<str> = []
+    pub body: str = ""
+    pub media: str = ""
+    pub timecode: f64 = -1.0
+    pub end: f64 = -1.0
+    pub r#region: Option<Region> = .None
+    pub variants_wanted: u64 = 1
+    pub request_key: str = ""
+    pub context_revision: str = ""
+    pub has_anchor: bool = false
+}
+
+priv struct FbPrepared {
+    body: str
+    media: str
+    timecode: f64
+    end: f64
+    r#region: Option<Region>
+    variants_wanted: u64
+    attachments: Vec<str>
+    raw_json: str
+}
+
+priv fn fb_max_variants() -> u64 {
+    4
+}
+
+priv fn fb_find_id(list: Vec<Feedback>, feedback_id: str) -> Option<Feedback> {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].id == feedback_id {
+            return .Some(list[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn fb_has_id(list: Vec<Feedback>, feedback_id: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].id == feedback_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The stored request for a key using the item owner's canonical lookup, including followUps.
+priv fn fb_prior_request(
+    ws: Workspace,
+    item: str,
+    key: str,
+) -> Option<Feedback> needs { std.sys.Fs } fails { WorkspaceError } {
+    if key.is_empty() {
+        return .None
+    }
+    let doc = get_item(ws, item)?
+    let raw = doc.raw_yaml.clone()
+    match it_key_owner(doc.clone(), raw, key) {
+        .Some(idx) => {
+            if idx < doc.feedback.len() {
+                .Some(doc.feedback[idx].clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn fb_key(raw: str) -> str fails { WorkspaceError } {
+    let trimmed = raw.trim().clone()
+    if !raw.is_empty() && trimmed.is_empty() {
+        fail .InvalidConfig { message: "A request key cannot be blank" }
+    }
+    if meta_utf16_len(trimmed) > 96 {
+        fail .InvalidConfig { message: "A request key can be at most 96 UTF-16 code units" }
+    }
+    trimmed
+}
+
+priv fn fb_safe_component(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A clean top-level file name inside the item folder, or None when the media target is unsafe.
+priv fn fb_clean_media(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.starts_with("/") || raw.contains("\\") {
+        return .None
+    }
+    let parts = raw.split("/")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg == ".." {
+            return .None
+        }
+        if !seg.is_empty() && seg != "." {
+            out.push(seg)
+        }
+        i += 1
+    }
+    if out.len() != 1 {
+        return .None
+    }
+    let name = out[0].clone()
+    if name.starts_with(".") {
+        return .None
+    }
+    .Some(name)
+}
+
+priv fn fb_extension(name: str) -> str {
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 46 {
+            last = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(dot) = last else {
+        return ""
+    }
+    if dot + 1 >= name.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() - dot - 1)
+    let j = dot + 1
+    while j < name.len() {
+        let b = name.byte(j)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        j += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fb_is_video_name(name: str) -> bool {
+    let ext = fb_extension(name)
+    ext == "mp4" || ext == "mov" || ext == "webm" || ext == "m4v"
+}
+
+priv fn fb_is_image_name(name: str) -> bool {
+    let ext = fb_extension(name)
+    ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "gif"
+}
+
+priv fn fb_is_media_name(name: str) -> bool {
+    fb_is_video_name(name) || fb_is_image_name(name)
+}
+
+/// A clean item-relative attachment path under `references/`, or None when it escapes.
+priv fn fb_clean_attachment(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.starts_with("/") || raw.contains("\\") {
+        return .None
+    }
+    let parts = raw.split("/")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg == ".." {
+            return .None
+        }
+        if !seg.is_empty() && seg != "." {
+            out.push(seg)
+        }
+        i += 1
+    }
+    if out.len() < 2 {
+        return .None
+    }
+    if out[0] != "references" {
+        return .None
+    }
+    let j: u64 = 0
+    while j < out.len() {
+        if out[j].is_empty() || out[j] == "." || out[j] == ".." {
+            return .None
+        }
+        j += 1
+    }
+    .Some(std.text.join(out, "/"))
+}
+
+priv fn fb_clean_attachments(
+    ws: Workspace,
+    item: str,
+    raw: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item)?
+    let clean: Vec<str> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let path = raw[i].clone()
+        let .Some(normalized) = fb_clean_attachment(path.clone()) else {
+            fail .InvalidConfig { message: "Attachments live in references/: $path" }
+        }
+        let rel = "$dir/$normalized"
+        let _ = ws.checked_path(rel.clone())?
+        if !(ws.exists(rel.clone())?) {
+            fail .NotFound { message: "Attached file not found: $path" }
+        }
+        clean.push(normalized)
+        i += 1
+    }
+    clean
+}
+
+priv fn fb_parse_json_obj(raw: str) -> Option<std.json.Value> {
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(root) = parsed else {
+        return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    .Some(root)
+}
+
+/// Attachments recorded in the feedback entry's raw_json. Paths are normalized and refused when
+/// they do not stay under references/.
+priv fn fb_raw_attachments(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(root) = fb_parse_json_obj(raw) else {
+        return out
+    }
+    let .Some(arr) = root.get_view("attachments") else {
+        return out
+    }
+    if !arr.is_array() {
+        return out
+    }
+    let i: u64 = 0
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if fb_clean_attachment(s.clone()) is .Some(clean) {
+                    out.push(clean)
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Live composition revision and whether a selection anchor is pinned in raw_json context.
+priv fn fb_raw_context(raw: str) -> (str, bool) {
+    let rev = ""
+    let has_anchor = false
+    let .Some(root) = fb_parse_json_obj(raw) else {
+        return (rev, has_anchor)
+    }
+    let .Some(ctx) = root.get_view("context") else {
+        return (rev, has_anchor)
+    }
+    if !ctx.is_object() {
+        return (rev, has_anchor)
+    }
+    if ctx.get_view("revision") is .Some(rv) {
+        if rv.as_str() is .Some(s) {
+            rev = s.clone()
+        }
+    }
+    if ctx.get_view("anchor") is .Some(av) {
+        if !av.is_null() {
+            has_anchor = true
+        }
+    }
+    (rev, has_anchor)
+}
+
+priv fn fb_meta_from_feedback(fb: Feedback) -> FbRequestMeta {
+    let (rev, has_anchor) = fb_raw_context(fb.raw_json.clone())
+    FbRequestMeta {
+        attachments: fb_raw_attachments(fb.raw_json.clone()),
+        body: fb.body.clone(),
+        media: fb.media.clone(),
+        timecode: fb.timecode,
+        end: fb.end,
+        r#region: fb.r#region,
+        variants_wanted: fb.variants_wanted,
+        request_key: fb.request_key.clone(),
+        context_revision: rev,
+        has_anchor,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live composition pinning metadata for raw_json
+
+@derive(Eq, Show, std.Json)
+priv struct FbLive {
+    pub film: std.json.Value
+    pub revision: str
+    pub output: str
+}
+
+/// Read the live composition through public film APIs and compute its current content-aware
+/// revision, without requiring an exported master.
+priv fn fb_live_composition(ws: Workspace, item: str) -> Option<FbLive> needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(comp) = load_composition(ws, item.clone()) else {
+        return .None
+    }
+    let film_opt: Option<std.json.Value> = try {
+        .Some(film_normalized(comp.clone())?)
+    } catch {
+        CompositionError.InvalidFps { .. } | CompositionError.InvalidRange { .. } |
+        CompositionError.SceneNotFound { .. } | CompositionError.StaleRevision { .. } => .None
+    }
+    let .Some(film) = film_opt else {
+        return .None
+    }
+    let output = film_rev_dom_output(film.clone())
+    if output.is_empty() {
+        return .None
+    }
+    let dir = item_dir(ws, item)?
+    let sources = film_sources(film.clone())
+    let stamps: Vec<str> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        let bytes_opt = film_rev_read_bytes(ws, "$dir/$src")
+        match bytes_opt {
+            .Some(bytes) => stamps.push(film_rev_sha256_vec(bytes)),
+            .None => stamps.push("missing"),
+        }
+        i += 1
+    }
+    let revision = film_rev_compute(comp, film.clone(), stamps)
+    .Some(FbLive { film, revision, output })
+}
+
+priv fn fb_write_anchor_span(mut w: std.json.Writer, span: FselAnchorSpan) {
+    w.begin_object()
+    w.field_str("id", span.id.clone())
+    w.field_f64("from", span.from)
+    w.field_f64("until", span.until)
+    w.end_object()
+}
+
+priv fn fb_write_focus(mut w: std.json.Writer, focus: FselFocus) {
+    w.begin_object()
+    w.field_str("id", focus.id.clone())
+    w.field_str("kind", focus.kind.clone())
+    w.field_f64("x", focus.x)
+    w.field_f64("y", focus.y)
+    w.field_f64("w", focus.w)
+    w.field_f64("h", focus.h)
+    if focus.width_y is .Some(v) {
+        w.field_f64("widthY", v)
+    }
+    if focus.height_x is .Some(v) {
+        w.field_f64("heightX", v)
+    }
+    w.end_object()
+}
+
+/// Canonical selection anchor serialized for raw_json context, keeping clip-relative spans for
+/// split or retimed scenes from film_selection_dom.
+priv fn fb_anchor_json(anchor: FselAnchor) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("fps")
+    w.begin_object()
+    w.field_u64("num", anchor.fps_num)
+    w.field_u64("den", anchor.fps_den)
+    w.end_object()
+    w.key("spans")
+    w.begin_array()
+    let i: u64 = 0
+    while i < anchor.spans.len() {
+        fb_write_anchor_span(mut w, anchor.spans[i].clone())
+        i += 1
+    }
+    w.end_array()
+    if anchor.mark.clone() is .Some(mark) {
+        w.key("mark")
+        fb_write_anchor_span(mut w, mark)
+    }
+    if anchor.layer.clone() is .Some(layer) {
+        w.key("layer")
+        fb_write_focus(mut w, layer)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Metadata committed with add_feedback_full: attachments and pinned live context/anchor.
+priv fn fb_build_raw_json(
+    attachments: Vec<str>,
+    context_revision: str,
+    anchor_json: str,
+) -> str {
+    let has_context = !context_revision.is_empty()
+    if attachments.is_empty() && !has_context {
+        return ""
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !attachments.is_empty() {
+        w.key("attachments")
+        w.begin_array()
+        let a: u64 = 0
+        while a < attachments.len() {
+            w.str(attachments[a].clone())
+            a += 1
+        }
+        w.end_array()
+    }
+    if has_context {
+        w.key("context")
+        w.begin_object()
+        w.field_str("revision", context_revision.clone())
+        if !anchor_json.is_empty() {
+            let anchor_opt: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse(anchor_json)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if anchor_opt is .Some(anchor_val) {
+                w.key("anchor")
+                w.value(anchor_val)
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn fb_new_id(ws: Workspace, doc: ItemDoc, item: str, key: str, body: str, stamp: u64) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item)?
+    let salt = fnv1a("$item|$key|$body|${doc.feedback.len()}|$stamp")
+    let base = "fb-$stamp-$salt"
+    if !fb_has_id(doc.feedback, base) && !(ws.exists("$dir/edits/$base")?) {
+        return base
+    }
+    let n: u64 = 2
+    loop {
+        let candidate = "$base-$n"
+        if !fb_has_id(doc.feedback, candidate) && !(ws.exists("$dir/edits/$candidate")?) {
+            return candidate
+        }
+        n += 1
+    }
+    base
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admission and storage
+
+priv fn fb_prepare(
+    ws: Workspace,
+    item: str,
+    input: EditRequest,
+) -> FbPrepared needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = item_dir(ws, item.clone())?
+
+    let body = input.body.trim().clone()
+    if body.is_empty() {
+        fail .InvalidConfig { message: "A request needs a message" }
+    }
+
+    let wanted = input.variants_wanted
+    if wanted == 0 || wanted > fb_max_variants() {
+        fail .InvalidConfig { message: "Variants wanted must be between 1 and 4" }
+    }
+
+    let timecode = input.timecode
+    let end = input.end
+    let timecode_set = timecode >= 0.0
+    let end_set = end >= 0.0
+    if timecode_set {
+        if !std.f64.is_finite(timecode) {
+            fail .InvalidConfig { message: "Timecode must be a finite number of seconds" }
+        }
+    } else if timecode != -1.0 {
+        fail .InvalidConfig { message: "Timecode must be zero or more seconds" }
+    }
+    if end_set {
+        if !std.f64.is_finite(end) {
+            fail .InvalidConfig { message: "Range end must be a finite number of seconds" }
+        }
+        if !timecode_set || !(end > timecode) {
+            fail .InvalidConfig { message: "Range end must come after its start" }
+        }
+    } else if end != -1.0 {
+        fail .InvalidConfig { message: "Range end must be zero or more seconds" }
+    }
+
+    let media_raw = input.media.clone()
+    let media_clean = if media_raw.trim().is_empty() {
+        ""
+    } else {
+        let .Some(clean) = fb_clean_media(media_raw.trim().clone()) else {
+            fail .InvalidConfig { message: "Media must be a file name in the item folder" }
+        }
+        clean
+    }
+
+    // A live composition targets its output even when the MP4 has not been exported yet.
+    let live_target = false
+    let live_output = ""
+    let live_rev = ""
+    let live_film: Option<std.json.Value> = .None
+    if fb_live_composition(ws, item.clone())? is .Some(live) {
+        live_output = live.output.clone()
+        live_rev = live.revision.clone()
+        live_film = .Some(live.film.clone())
+        live_target = media_clean.is_empty() ||
+            (!live_output.is_empty() && media_clean == live_output)
+    }
+    let media = if live_target && !live_output.is_empty() {
+        live_output.clone()
+    } else {
+        media_clean.clone()
+    }
+
+    if !live_target && !media.is_empty() {
+        let rel = "$dir/$media"
+        let media_abs = ws.checked_path(rel)?
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(media_abs)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(info) = st else {
+            fail .InvalidConfig { message: "No media named $media on $item" }
+        }
+        if info.kind != .File {
+            fail .InvalidConfig { message: "No media named $media on $item" }
+        }
+        if !fb_is_media_name(media.clone()) {
+            fail .InvalidConfig { message: "No media named $media on $item" }
+        }
+    }
+
+    let region_opt: Option<Region> = .None
+    if input.r#region is .Some(reg) {
+        if !std.f64.is_finite(reg.x) || !std.f64.is_finite(reg.y) ||
+            !std.f64.is_finite(reg.w) || !std.f64.is_finite(reg.h) ||
+            !std.f64.is_finite(reg.at) {
+            fail .InvalidConfig { message: "Region must be finite" }
+        }
+        if !reg.is_valid() {
+            fail .InvalidConfig { message: "Region is out of bounds" }
+        }
+        region_opt = .Some(reg)
+    }
+
+    if media.is_empty() && timecode_set {
+        fail .InvalidConfig { message: "A range needs the media file it is on" }
+    }
+    if media.is_empty() && region_opt is .Some(_) {
+        fail .InvalidConfig { message: "A range or box needs the media file it is on" }
+    }
+
+    let attachments = fb_clean_attachments(ws, item.clone(), input.attachments.clone())?
+
+    let context_rev = ""
+    let anchor_json = ""
+    if live_target {
+        context_rev = live_rev.clone()
+        if live_film.clone() is .Some(film_value) {
+            let fsel_film = fsel_parse_film(film_value)
+            let tc_opt: Option<f64> = if timecode_set { .Some(timecode) } else { .None }
+            let end_opt: Option<f64> = if end_set { .Some(end) } else { .None }
+            let fsel_region: Option<FselRegion> = .None
+            if region_opt is .Some(reg) {
+                fsel_region = .Some(FselRegion {
+                    x: reg.x,
+                    y: reg.y,
+                    w: reg.w,
+                    h: reg.h,
+                    at: reg.at,
+                })
+            }
+            if fsel_anchor_selection(fsel_film, tc_opt, end_opt, fsel_region) is .Some(anchor) {
+                anchor_json = fb_anchor_json(anchor)
+            }
+        }
+    }
+    let raw_json = fb_build_raw_json(attachments.clone(), context_rev.clone(), anchor_json)
+
+    FbPrepared {
+        body,
+        media,
+        timecode: if timecode_set { timecode } else { -1.0 },
+        end: if end_set { end } else { -1.0 },
+        r#region: region_opt,
+        variants_wanted: wanted,
+        attachments,
+        raw_json,
+    }
+}
+
+/// Record a real targeted request with attachments, range/region targeting, variants and pinned
+/// live composition revision/anchor. Validation and attachment admission happen before the item
+/// is changed, so a failed send leaves the item and any chat draft untouched. A repeated request
+/// key returns the winner (including a key inside followUps) without revalidating or clearing a
+/// newer draft. Attachments and context are committed in the same item write.
+pub fn request_edit(
+    ws: Workspace,
+    item: str,
+    input: EditRequest,
+) -> Feedback needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let key = fb_key(input.request_key.clone())?
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    let doc = get_item(ws, item.clone())?
+
+    // Canonical duplicate lookup, admission and commit all use this one edit lock.
+    if !key.is_empty() {
+        if it_key_owner(doc.clone(), doc.raw_yaml.clone(), key.clone()) is .Some(idx) {
+            if idx < doc.feedback.len() {
+                return doc.feedback[idx].clone()
+            }
+        }
+    }
+
+    // Revalidate targets, attachments and live composition with the lock held, so a reference
+    // removed concurrently cannot disappear between admission and commit.
+    let prepared = fb_prepare(ws, item.clone(), input.clone())?
+
+    let generated = fb_new_id(
+        ws,
+        doc.clone(),
+        item.clone(),
+        key.clone(),
+        prepared.body.clone(),
+        std.sys.Clock.now(),
+    )?
+    let now = it_now()
+    let fb = Feedback {
+        id: generated.clone(),
+        at: now.clone(),
+        body: prepared.body.clone(),
+        author: "you",
+        status: "open",
+        media: prepared.media.clone(),
+        timecode: prepared.timecode,
+        end: prepared.end,
+        r#region: prepared.r#region,
+        variants_wanted: prepared.variants_wanted,
+        variants_media: if prepared.variants_wanted > 1 { prepared.media.clone() } else { "" },
+        request_key: key,
+        raw_json: prepared.raw_json.clone(),
+    }
+    it_validate_feedback(fb.clone())?
+
+    // A failed copy must not acknowledge a request without a rollback baseline.
+    // Commit the context, attachments and request together, under the same lock.
+    fb = snap_with_baseline(ws, item, fb)?
+    let mut_doc = doc.clone()
+    mut_doc.feedback.push(fb.clone())
+    if mut_doc.status == "done" {
+        mut_doc.status = "review"
+    }
+    mut_doc.updated = now
+    let current = read_item_raw(ws, item)?
+    if current != doc.raw_yaml {
+        fail .InvalidConfig { message: "STALE_REVISION:item:${text_revision(current)} Read the item again and retry." }
+    }
+    save_item_unlocked(ws, item.clone(), mut_doc)?
+
+    let saved_doc = get_item(ws, item.clone())?
+    let .Some(stored) = fb_find_id(saved_doc.feedback.clone(), generated.clone()) else {
+        fail .Io { message: "Feedback was not persisted on $item" }
+    }
+
+    // Only a newly committed request clears its own unchanged draft, still under the same lock.
+    let _ = chat_clear_matching_draft_locked(ws, item, prepared.body.clone())?
+    stored
+}

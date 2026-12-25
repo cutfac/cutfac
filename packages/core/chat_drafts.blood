@@ -1,0 +1,51 @@
+namespace cutfac.core
+
+priv fn chat_draft_rel(ws: Workspace, item: str) -> str fails { WorkspaceError } {
+    let dir = item_dir(ws, item)?
+    "$dir/.chat-draft"
+}
+
+/// Keep the unsent message for an item beside its workspace files. The body is stored exactly;
+/// saving an empty body clears the draft. The write/clear runs under the workspace edit lock.
+pub fn save_chat_draft(ws: Workspace, item: str, body: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = get_item(ws, item.clone())?
+    let rel = chat_draft_rel(ws, item)?
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+    if body.is_empty() {
+        if ws.exists(rel.clone())? {
+            ws.remove_file(rel)?
+        }
+        return
+    }
+    ws.write_text(rel, body)?
+}
+
+/// The saved draft for an item, or an empty string when no draft exists. Only a missing draft is
+/// reported as empty; guards and I/O failures other than NotFound still fail.
+pub fn load_chat_draft(ws: Workspace, item: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let rel = chat_draft_rel(ws, item)?
+    if !(ws.exists(rel.clone())?) {
+        return ""
+    }
+    ws.read_text(rel)?
+}
+
+/// Clear the draft only when it still holds exactly what was submitted. The caller already holds
+/// the workspace edit lock (request admission and commit share it); never lock here.
+priv fn chat_clear_matching_draft_locked(
+    ws: Workspace,
+    item: str,
+    body: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let rel = chat_draft_rel(ws, item)?
+    if !(ws.exists(rel.clone())?) {
+        return false
+    }
+    let text = ws.read_text(rel.clone())?
+    if text.trim() != body.trim() {
+        return false
+    }
+    ws.remove_file(rel)?
+    true
+}

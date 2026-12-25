@@ -1,0 +1,134 @@
+namespace cutfac.desktop
+
+// The GUI lock is separate from short-lived record locks. Never replace or
+// unlink it: every contender must lock the same inode, even after a crash.
+pub fn claim_instance(p: Profile) -> std.os.Fd from {} needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    store_validate_dir(p.dir)?
+    try {
+        store_folder(p.dir, true)?
+        let path = std.path.OsPath.from_str("${p.dir}/.desktop.lock")
+        let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 384)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        if !store_regular(std.sys.Fs.stat_fd(fd)?) { fail .Io { message: "Unsafe desktop lock" } }
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        move fd
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Cannot lock desktop profile; Cutfac may already be open" }
+        other => fail other
+    }
+}
+
+pub fn release_instance(move lock: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move lock)
+}
+
+pub struct Ask {
+    pub id: str
+    pub title: str
+    pub about: str
+}
+
+priv struct LifeNotice {
+    id: str
+    about: str
+    token: str = ""
+}
+
+pub struct Attention {
+    pub inner: NoticeState = NoticeState {}
+}
+
+pub struct NoticeState {
+    priv workspace: str = ""
+    priv active: Vec<LifeNotice> = []
+    priv listening: bool = false
+}
+
+priv struct LifeDelivery {
+    index: u64
+    body: str
+}
+
+priv struct LifeChanges {
+    notify: Vec<LifeDelivery> = []
+    remove: Vec<str> = []
+}
+
+priv fn life_index(notices: Vec<LifeNotice>, id: str, about: str) -> Option<u64> {
+    for i in 0..notices.len() {
+        if notices[i].id == id && notices[i].about == about { return .Some(i) }
+    }
+    .None
+}
+
+// Only a short, single-line title goes to Notification Center. Suppress
+// obvious pasted credentials, local paths and URLs instead of previewing them.
+priv fn life_preview(title: str) -> str {
+    let out = std.text.Builder.new()
+    let gap = false
+    let size = 0u64
+    for cp in title.chars() {
+        if size >= 120 { break }
+        if cp <= 32 || (cp >= 127 && cp <= 160) || cp == 0x1680 ||
+            (cp >= 0x2000 && cp <= 0x200b) || cp == 0x2028 || cp == 0x2029 ||
+            cp == 0x202f || cp == 0x205f || cp == 0x3000 {
+            gap = size > 0
+            continue
+        }
+        if cp == 0x061c || cp == 0x200e || cp == 0x200f || cp == 0xfeff ||
+            (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f) { continue }
+        if gap {
+            if size + 1 >= 120 { break }
+            std.text.Builder.push_str(mut out, " ")
+            size += 1
+            gap = false
+        }
+        std.text.Builder.push_char(mut out, cp)
+        size += 1
+    }
+    let text = std.text.Builder.finish(move out)
+    let lower = std.text.ascii_lower_str(text)
+    for marker in ["://", "/users/", "~/", "bearer ", "token=", "password=", "api_key=", "sk-proj-", "-----begin "] {
+        if lower.contains(marker) { return "" }
+    }
+    text
+}
+
+// Track foreground and muted questions too: losing focus or granting access
+// later must not replay them. Never retain titles in the routing state.
+priv fn life_changes(mut a: Attention, workspace: str, asking: Vec<Ask>, away: bool) -> LifeChanges {
+    let changes = LifeChanges {}
+    let next: Vec<LifeNotice> = []
+    let same = workspace == a.inner.workspace
+    for ask in asking {
+        if workspace.is_empty() || ask.id.is_empty() || (ask.about != "question" && ask.about != "approval") { continue }
+        if life_index(next, ask.id, ask.about).is_some() { continue }
+        if same {
+            if life_index(a.inner.active, ask.id, ask.about) is .Some(i) {
+                next.push(a.inner.active[i].clone())
+                continue
+            }
+        }
+        if away { changes.notify.push(LifeDelivery { index: next.len(), body: life_preview(ask.title) }) }
+        next.push(LifeNotice { id: ask.id.clone(), about: ask.about.clone() })
+    }
+    for old in a.inner.active {
+        if !old.token.is_empty() && (!same || life_index(next, old.id, old.about).is_none()) {
+            changes.remove.push(old.token.clone())
+        }
+    }
+    a.inner.workspace = workspace.clone()
+    a.inner.active = move next
+    changes
+}
+
+priv fn life_route(mut a: Attention, workspace: str, token: str) -> str {
+    if token.is_empty() || workspace.is_empty() || workspace != a.inner.workspace { return "" }
+    for i in 0..a.inner.active.len() {
+        if a.inner.active[i].token == token {
+            a.inner.active[i].token = ""
+            return a.inner.active[i].id.clone()
+        }
+    }
+    ""
+}

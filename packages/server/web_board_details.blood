@@ -1,0 +1,369 @@
+namespace cutfac.server
+
+// ---------------------------------------------------------------------------
+// Form fields and forms
+// ---------------------------------------------------------------------------
+
+priv fn wb_field_title(value: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(600)
+    let placeholder = web_t(ko, "e.g. Why streaks fail on day 3", "예: 3일 만에 습관이 무너지는 이유")
+    out.push_str("<div class=\"wb-field\"><label for=\"wb-title\">${web_h(web_t(ko, "Title", "제목"))} <span class=\"wb-req\" aria-hidden=\"true\">*</span></label>")
+    out.push_str("<input id=\"wb-title\" name=\"title\" type=\"text\" value=\"${web_h(value)}\" required maxlength=\"200\" autocomplete=\"off\" aria-describedby=\"wb-title-hint\" placeholder=\"${web_h(placeholder)}\">")
+    out.push_str("<p class=\"wb-hint\" id=\"wb-title-hint\">${web_h(web_t(ko, "Shown on the board and in the editor. Up to 200 characters.", "보드와 편집기에 표시됩니다. 최대 200자."))}</p></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_field_status(selected: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(700)
+    out.push_str("<div class=\"wb-field\"><label for=\"wb-status\">${web_h(web_t(ko, "Status", "상태"))} <span class=\"wb-req\" aria-hidden=\"true\">*</span></label>")
+    out.push_str("<select id=\"wb-status\" name=\"status\" required aria-describedby=\"wb-status-hint\">")
+    let statuses: Vec<str> = ["drafting", "review", "done", "archived"]
+    let i: u64 = 0
+    while i < statuses.len() {
+        let s = statuses[i].clone()
+        let sel = if s == selected { " selected" } else { "" }
+        out.push_str("<option value=\"$s\"$sel>${web_h(wb_status_label(s, ko))}</option>")
+        i += 1
+    }
+    out.push_str("</select>")
+    out.push_str("<p class=\"wb-hint\" id=\"wb-status-hint\">${web_h(web_t(ko, "Archived videos stay on the board under Archived.", "보관된 영상은 보관함에서 계속 볼 수 있습니다."))}</p></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_field_format(formats: Vec<cutfac.core.FormatSummary>, selected: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(900)
+    out.push_str("<div class=\"wb-field\"><label for=\"wb-format\">${web_h(web_t(ko, "Template", "템플릿"))}</label>")
+    out.push_str("<select id=\"wb-format\" name=\"format\" aria-describedby=\"wb-format-hint\">")
+    let none_sel = if selected.is_empty() { " selected" } else { "" }
+    out.push_str("<option value=\"\"$none_sel>${web_h(web_t(ko, "No template", "템플릿 없음"))}</option>")
+    let found_selected = false
+    let i: u64 = 0
+    while i < formats.len() {
+        let fid = formats[i].id.clone()
+        let title = formats[i].title.clone()
+        if title.is_empty() {
+            title = fid.clone()
+        }
+        let sel = if fid == selected { " selected" } else { "" }
+        if fid == selected {
+            found_selected = true
+        }
+        out.push_str("<option value=\"${web_h(fid)}\"$sel>${web_h(title)}</option>")
+        i += 1
+    }
+    if !selected.is_empty() && !found_selected {
+        out.push_str("<option value=\"${web_h(selected)}\" selected>${web_h(selected)}</option>")
+    }
+    out.push_str("</select>")
+    out.push_str("<p class=\"wb-hint\" id=\"wb-format-hint\">${web_h(web_t(ko, "Templates come from the workspace formats folder.", "템플릿은 워크스페이스 formats 폴더에서 가져옵니다."))}</p></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_field_hook(value: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(500)
+    let placeholder = web_t(ko, "The first line or angle of the video", "영상의 첫 문장이나 각도")
+    out.push_str("<div class=\"wb-field\"><label for=\"wb-hook\">${web_h(web_t(ko, "Hook", "훅"))}</label>")
+    out.push_str("<textarea id=\"wb-hook\" name=\"hook\" rows=\"2\" maxlength=\"300\" placeholder=\"${web_h(placeholder)}\" aria-describedby=\"wb-hook-hint\">${web_h(value)}</textarea>")
+    out.push_str("<p class=\"wb-hint\" id=\"wb-hook-hint\">${web_h(web_t(ko, "Optional. Up to 300 characters.", "선택 사항입니다. 최대 300자."))}</p></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_field_notes(value: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(600)
+    let placeholder = web_t(ko, "What is this video for? Notes for you and your agent.", "이 영상의 목적은 무엇인가요? 나와 에이전트를 위한 메모.")
+    out.push_str("<div class=\"wb-field\"><label for=\"wb-notes\">${web_h(web_t(ko, "Notes", "메모"))}</label>")
+    // HTML discards the first newline after the opening textarea tag.
+    out.push_str("<textarea id=\"wb-notes\" name=\"notes\" rows=\"7\" maxlength=\"20000\" placeholder=\"${web_h(placeholder)}\" aria-describedby=\"wb-notes-hint\">\n${web_h(value)}</textarea>")
+    out.push_str("<p class=\"wb-hint\" id=\"wb-notes-hint\">${web_h(web_t(ko, "Optional. Up to 20,000 characters. Unknown fields in item.yaml are kept.", "선택 사항입니다. 최대 20,000자. item.yaml의 알 수 없는 필드는 유지됩니다."))}</p></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_inputs_html(inputs: WbFmtInputs, ko: bool) -> str {
+    if inputs.state != "ok" {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(1800)
+    out.push_str("<fieldset class=\"wb-inputs\"><legend>${web_h(web_t(ko, "Template inputs", "템플릿 입력값"))}</legend>")
+    out.push_str("<p class=\"wb-hint wb-legend-hint\">${web_h(web_t(ko, "Values for this template. Blank fields fall back to the template default.", "이 템플릿에 들어갈 값입니다. 비워 두면 템플릿 기본값이 사용됩니다."))}</p>")
+    let i: u64 = 0
+    while i < inputs.items.len() {
+        let inp = inputs.items[i]
+        let fid = "wb-in-$i"
+        let field_name = "input_${inp.id}"
+        out.push_str("<div class=\"wb-field\"><label for=\"$fid\">${web_h(inp.title)}")
+        if inp.required {
+            out.push_str(" <span class=\"wb-req\" aria-hidden=\"true\">*</span>")
+        }
+        out.push_str("</label>")
+        if inp.choices.len() > 0 {
+            let req_attr = if inp.required { " required" } else { "" }
+            let hint_attr = if !inp.description.is_empty() { " aria-describedby=\"$fid-hint\"" } else { "" }
+            out.push_str("<select id=\"$fid\" name=\"${web_h(field_name)}\"$req_attr$hint_attr>")
+            let blank_label = if inp.required {
+                web_t(ko, "Choose…", "선택하세요")
+            } else {
+                web_t(ko, "Not set", "지정 안 함")
+            }
+            let blank_sel = if inp.has_default && !inp.default_value.is_empty() { "" } else { " selected" }
+            out.push_str("<option value=\"\"$blank_sel>${web_h(blank_label)}</option>")
+            let c: u64 = 0
+            while c < inp.choices.len() {
+                let ch = inp.choices[c]
+                let sel = if inp.has_default && inp.default_value == ch.id { " selected" } else { "" }
+                out.push_str("<option value=\"${web_h(ch.id)}\"$sel>${web_h(ch.title)}</option>")
+                c += 1
+            }
+            out.push_str("</select>")
+        } else {
+            let val = if inp.has_default { inp.default_value.clone() } else { "" }
+            let req_attr = if inp.required && !inp.has_default { " required" } else { "" }
+            let hint_attr = if !inp.description.is_empty() { " aria-describedby=\"$fid-hint\"" } else { "" }
+            out.push_str("<input id=\"$fid\" type=\"text\" name=\"${web_h(field_name)}\" value=\"${web_h(val)}\" maxlength=\"1000\" autocomplete=\"off\" placeholder=\"${web_h(inp.title)}\"$req_attr$hint_attr>")
+        }
+        if !inp.description.is_empty() {
+            out.push_str("<p class=\"wb-hint\" id=\"$fid-hint\">${web_h(inp.description)}</p>")
+        }
+        out.push_str("</div>")
+        i += 1
+    }
+    out.push_str("</fieldset>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_steps_html(step: u64, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(420)
+    out.push_str("<div class=\"row spread\">")
+    out.push_str("<ol class=\"wb-steps\" aria-label=\"${web_h(web_t(ko, "Create video steps", "영상 만들기 단계"))}\">")
+    let one_cur = if step == 1 { " aria-current=\"step\"" } else { "" }
+    out.push_str("<li$one_cur>1. ${web_h(web_t(ko, "Template", "템플릿"))}</li>")
+    let two_cur = if step == 2 { " aria-current=\"step\"" } else { "" }
+    out.push_str("<li$two_cur>2. ${web_h(web_t(ko, "Details", "상세"))}</li></ol>")
+    out.push_str(web_sample_link(ko))
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_fixed_template_html(fmt: str, fmt_title: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(520)
+    out.push_str("<div class=\"wb-field\"><span class=\"wb-fixed-label\" id=\"wb-fixed-template\">${web_h(web_t(ko, "Template", "템플릿"))}</span>")
+    out.push_str("<div class=\"wb-fixed-row\" role=\"group\" aria-labelledby=\"wb-fixed-template\"><strong>${web_h(fmt_title)}</strong>")
+    out.push_str("<a class=\"button wb-small\" href=\"${web_h(web_url("/new", "", ko))}\">${web_h(web_t(ko, "Change template", "템플릿 변경"))}</a></div>")
+    out.push_str(web_hidden("format", fmt))
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_choose_form(formats: Vec<cutfac.core.FormatSummary>, notice: str, ko: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(1500)
+    out.push_str("<form class=\"wb-form wb-choose\" method=\"get\" action=\"/new\">")
+    out.push_str(web_hidden("lang", wb_lang(ko)))
+    if !notice.is_empty() {
+        out.push_str("<p class=\"wb-notice\" role=\"status\">${web_h(notice)}</p>")
+    }
+    out.push_str("<div class=\"wb-field\"><label for=\"wb-choose-format\">${web_h(web_t(ko, "Template", "템플릿"))}</label>")
+    out.push_str("<select id=\"wb-choose-format\" name=\"format\" aria-describedby=\"wb-choose-hint\">")
+    out.push_str("<option value=\"\">${web_h(web_t(ko, "No template", "템플릿 없음"))}</option>")
+    let i: u64 = 0
+    while i < formats.len() {
+        let fid = formats[i].id.clone()
+        let title = formats[i].title.clone()
+        if title.is_empty() {
+            title = fid.clone()
+        }
+        out.push_str("<option value=\"${web_h(fid)}\">${web_h(title)}</option>")
+        i += 1
+    }
+    out.push_str("</select>")
+    out.push_str("<p class=\"wb-hint\" id=\"wb-choose-hint\">${web_h(web_t(ko, "Pick a template first so its inputs can load on the next step. You can also start without a template.", "템플릿을 먼저 고르면 다음 단계에서 입력값을 불러옵니다. 템플릿 없이 시작할 수도 있습니다."))}</p></div>")
+    out.push_str("<div class=\"wb-actions\"><button type=\"submit\" class=\"primary\">${web_h(web_t(ko, "Continue to details", "상세로 계속"))}</button>")
+    out.push_str("<a class=\"button\" href=\"${web_h(web_url("/", "", ko))}\">${web_h(web_t(ko, "Cancel", "취소"))}</a></div>")
+    out.push_str("</form>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_create_form(
+    chosen_fmt: str,
+    fmt_title: str,
+    inputs: WbFmtInputs,
+    notice: str,
+    ko: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(3000)
+    out.push_str(web_form("create", "", ko))
+    out.push_str("<div class=\"wb-form\">")
+    if !notice.is_empty() {
+        out.push_str("<p class=\"wb-notice\" role=\"status\">${web_h(notice)}</p>")
+    }
+    out.push_str(wb_field_title("", ko))
+    out.push_str(wb_fixed_template_html(chosen_fmt, fmt_title, ko))
+    out.push_str(wb_inputs_html(inputs, ko))
+    out.push_str(wb_field_hook("", ko))
+    out.push_str(wb_field_notes("", ko))
+    out.push_str("<div class=\"wb-actions\">")
+    out.push_str("<button type=\"submit\" class=\"primary\">${web_h(web_t(ko, "Create video", "영상 만들기"))}</button>")
+    out.push_str("<a class=\"button\" href=\"${web_h(web_url("/", "", ko))}\">${web_h(web_t(ko, "Cancel", "취소"))}</a>")
+    out.push_str("</div></div></form>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_edit_form(
+    id: str,
+    doc: cutfac.core.ItemDoc,
+    revision: str,
+    formats: Vec<cutfac.core.FormatSummary>,
+    cancel_url: str,
+    ko: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2800)
+    out.push_str(web_form("update", id, ko))
+    out.push_str("<div class=\"wb-form\">")
+    out.push_str(wb_field_title(doc.title, ko))
+    out.push_str(wb_field_status(doc.status, ko))
+    out.push_str(wb_field_format(formats, doc.format, ko))
+    out.push_str(wb_field_hook(doc.hook, ko))
+    out.push_str(wb_field_notes(doc.notes, ko))
+    out.push_str(web_hidden("revision", revision))
+    out.push_str("<div class=\"wb-actions\">")
+    out.push_str("<button type=\"submit\" class=\"primary\">${web_h(web_t(ko, "Save changes", "변경 사항 저장"))}</button>")
+    out.push_str("<a class=\"button\" href=\"${web_h(cancel_url)}\">${web_h(web_t(ko, "Cancel", "취소"))}</a>")
+    out.push_str("</div></div></form>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_missing_fragment(ko: bool, en: str, kr: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(700)
+    out.push_str(wb_style())
+    out.push_str("<div class=\"wb-form-page\"><div class=\"panel stack\">")
+    out.push_str("<h1>${web_h(web_t(ko, en, kr))}</h1>")
+    out.push_str("<p class=\"muted\">${web_h(web_t(ko, "The link may be out of date, or the file may have moved.", "링크가 오래되었거나 파일이 이동했을 수 있습니다."))}</p>")
+    out.push_str("<p><a class=\"primary\" href=\"${web_h(web_url("/", "", ko))}\">${web_h(web_t(ko, "Back to board", "보드로 돌아가기"))}</a></p>")
+    out.push_str("</div></div>")
+    out.to_str() ?? ""
+}
+
+priv fn wb_new_view(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> str needs { std.sys.Fs } {
+    if web_has(p, "id") {
+        return wb_missing_fragment(ko, "Open the video on the board to edit its details.", "보드에서 영상을 열어 상세 정보를 수정하세요.")
+    }
+    let formats = wb_load_formats(ws)
+    let out = std.bytes.Bytes.with_capacity(5200)
+    out.push_str(wb_style())
+
+    // No format parameter opens the picker; an explicit empty value skips templates.
+    let cleaned_fmt = wb_clean_text(web_get(p, "format"), false) ?? ""
+    let chosen = cleaned_fmt.trim().clone()
+    let unknown = !chosen.is_empty() && !wb_format_exists(formats, chosen)
+    if !web_has(p, "format") || unknown {
+        out.push_str("<div class=\"wb-form-page\">")
+        out.push_str("<a class=\"wb-back\" href=\"${web_h(web_url("/", "", ko))}\">← ${web_h(web_t(ko, "Back to board", "보드로 돌아가기"))}</a>")
+        out.push_str(wb_steps_html(1, ko))
+        out.push_str("<h1>${web_h(web_t(ko, "New video", "새 영상"))}</h1>")
+        let picker_notice = if unknown {
+            web_t(ko, "That template is not available. Choose one from the list or create the video without a template.", "선택한 템플릿을 사용할 수 없습니다. 목록에서 고르거나 템플릿 없이 영상을 만드세요.")
+        } else {
+            out.push_str("<p class=\"muted wb-form-intro\">${web_h(web_t(ko, "First choose a template. The next step shows its inputs together with the video details.", "먼저 템플릿을 고르세요. 다음 단계에서 템플릿 입력값과 영상 정보를 함께 입력합니다."))}</p>")
+            ""
+        }
+        out.push_str("<div class=\"panel\">")
+        out.push_str(wb_choose_form(formats, picker_notice, ko))
+        out.push_str("</div></div>")
+        return out.to_str() ?? ""
+    }
+
+    // Step 2: details form for the chosen template; the template is fixed for this POST.
+    let inputs = if chosen.is_empty() { wb_no_inputs() } else { wb_format_inputs(ws, chosen) }
+    let fmt_title = if chosen.is_empty() { web_t(ko, "No template", "템플릿 없음") } else { wb_format_title(formats, chosen) }
+    let notice = if inputs.state == "unreadable" {
+        web_t(ko, "This template's inputs could not be read here. Fix its format.yaml or choose another template before creating.", "이 템플릿의 입력값을 읽을 수 없습니다. format.yaml을 고치거나 다른 템플릿을 선택한 뒤 만드세요.")
+    } else {
+        ""
+    }
+    out.push_str("<div class=\"wb-form-page\">")
+    out.push_str("<a class=\"wb-back\" href=\"${web_h(web_url("/new", "", ko))}\">← ${web_h(web_t(ko, "Back to template", "템플릿 선택으로"))}</a>")
+    out.push_str(wb_steps_html(2, ko))
+    out.push_str("<h1>${web_h(web_t(ko, "New video", "새 영상"))}</h1>")
+    out.push_str("<p class=\"muted wb-form-intro\">${web_h(web_t(ko, "Fill in the template inputs and the video details. To use a different template, go back and pick it first.", "템플릿 입력값과 영상 정보를 입력하세요. 다른 템플릿을 쓰려면 먼저 돌아가서 선택하세요."))}</p>")
+    out.push_str("<div class=\"panel\">")
+    out.push_str(wb_create_form(chosen, fmt_title, inputs, notice, ko))
+    out.push_str("</div></div>")
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Editor Details tab (shared metadata summary + checked edit form)
+// ---------------------------------------------------------------------------
+
+pub fn web_details(
+    ws: cutfac.core.Workspace,
+    id: str,
+    doc: cutfac.core.ItemDoc,
+    ko: bool,
+) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(4200)
+    out.push_str(wb_style())
+    out.push_str("<div class=\"stack wb-details\">")
+
+    let formats = wb_load_formats(ws)
+    let fmt_label = if doc.format.is_empty() { web_t(ko, "No template", "템플릿 없음") } else { wb_format_title(formats, doc.format) }
+    let open_count: u64 = 0
+    let awaiting_count: u64 = 0
+    let total_fb: u64 = 0
+    let fi: u64 = 0
+    while fi < doc.feedback.len() {
+        let fb = doc.feedback[fi].clone()
+        if fb.is_open() {
+            open_count += 1
+        }
+        if fb.awaits_decision() {
+            awaiting_count += 1
+        }
+        total_fb += 1
+        fi += 1
+    }
+    let media = web_media(ws, id)
+    let media_count = media.len()
+    let created_text = if doc.created.is_empty() { web_t(ko, "Not recorded", "기록 없음") } else { doc.created.clone() }
+    let updated_text = if doc.updated.is_empty() { web_t(ko, "Not recorded", "기록 없음") } else { doc.updated.clone() }
+    let fb_summary = if total_fb == 0 {
+        web_t(ko, "No feedback yet", "아직 피드백이 없습니다")
+    } else {
+        web_t(ko, "${open_count} open · ${awaiting_count} awaiting decision", "열림 ${open_count}개 · 결정 대기 ${awaiting_count}개")
+    }
+    let media_en = if media_count == 1 { "1 media file" } else { "${media_count} media files" }
+    let media_label = web_t(ko, media_en, "미디어 파일 ${media_count}개")
+
+    out.push_str("<section class=\"panel\" aria-labelledby=\"wb-details-summary\">")
+    out.push_str("<div class=\"wb-panel-head\"><h3 id=\"wb-details-summary\">${web_h(web_t(ko, "Details", "상세"))}</h3></div>")
+    out.push_str("<dl class=\"wb-dl\">")
+    out.push_str("<dt>${web_h(web_t(ko, "Video id", "영상 ID"))}</dt><dd><code>${web_h(id)}</code></dd>")
+    out.push_str("<dt>${web_h(web_t(ko, "Status", "상태"))}</dt><dd>${wb_status_html(doc.status, ko)}</dd>")
+    out.push_str("<dt>${web_h(web_t(ko, "Template", "템플릿"))}</dt><dd>${web_h(fmt_label)}</dd>")
+    out.push_str("<dt>${web_h(web_t(ko, "Created", "생성"))}</dt><dd>${web_h(created_text)}</dd>")
+    out.push_str("<dt>${web_h(web_t(ko, "Updated", "수정"))}</dt><dd>${web_h(updated_text)}</dd>")
+    out.push_str("<dt>${web_h(web_t(ko, "Feedback", "피드백"))}</dt><dd>${web_h(fb_summary)}</dd>")
+    out.push_str("<dt>${web_h(web_t(ko, "Media", "미디어"))}</dt><dd>${web_h(media_label)}</dd>")
+    if !doc.hook.trim().is_empty() {
+        out.push_str("<dt>${web_h(web_t(ko, "Hook", "훅"))}</dt><dd>${web_h(doc.hook)}</dd>")
+    }
+    out.push_str("</dl></section>")
+
+    // The revision must describe the same raw text the displayed doc was read from.
+    let raw_opt: Option<str> = if !doc.raw_yaml.is_empty() { .Some(doc.raw_yaml.clone()) } else { wb_read_raw(ws, id) }
+    match raw_opt {
+        .Some(raw) => {
+            let revision = cutfac.core.text_revision(raw)
+            out.push_str("<section class=\"panel\" aria-labelledby=\"wb-details-edit\">")
+            out.push_str("<div class=\"wb-panel-head\"><h3 id=\"wb-details-edit\">${web_h(web_t(ko, "Edit details", "상세 편집"))}</h3>")
+            out.push_str("<p class=\"wb-hint\">${web_h(web_t(ko, "Changes are saved only if the video has not changed since this page loaded. Unknown item fields are kept.", "이 페이지를 연 뒤 영상이 바뀌지 않은 경우에만 저장됩니다. 알 수 없는 항목 필드는 유지됩니다."))}</p></div>")
+            out.push_str(wb_edit_form(id, doc, revision, formats, wb_details_url(id, ko), ko))
+            out.push_str("</section>")
+        }
+        .None => {
+            out.push_str("<section class=\"panel\" aria-labelledby=\"wb-details-unavailable\">")
+            out.push_str("<h3 id=\"wb-details-unavailable\">${web_h(web_t(ko, "Editing unavailable", "편집할 수 없음"))}</h3>")
+            out.push_str("<p class=\"wb-hint\">${web_h(web_t(ko, "The item file could not be read, so no edit form is shown and nothing can be overwritten.", "항목 파일을 읽을 수 없어 편집 양식을 표시하지 않으며 아무것도 덮어쓰지 않습니다."))}</p></section>")
+        }
+    }
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
