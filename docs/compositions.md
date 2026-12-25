@@ -145,200 +145,8 @@ folder and call `compose` to validate the saved document. Use the tool for concu
 
 ### Look, transforms and 3D
 
-These optional fields use the WebGPU compositor. Any film containing one takes the GPU path;
-films without them keep the existing paths (see [GPU films](#gpu-films)).
-
-- Scene `grade` applies to the whole frame, including video and every layer: `exposure` -4 to 4
-  (default 0), `contrast` 0–3 (default 1), `saturation` 0–3 (default 1), `temperature` -1 to 1
-  (default 0; cool to warm), `tint` -1 to 1 (default 0; green to magenta) and `vignette` 0–1
-  (default 0). Scene `blur` takes `{ radius }` from 0 to 64 pixels and blurs the whole frame.
-  `grade` and `blur` belong to the whole scene, so a partial patch cannot change them unless it
-  covers the scene.
-- Every layer accepts `scaleX` and `scaleY` (default 1), targets `toScaleX` and `toScaleY`, all
-  from 0.01 to 16; `rotation` (default 0) and `toRotation` in degrees from -3600 to 3600; and
-  `anchorX` and `anchorY` from 0 to 1 (default 0.5), the pivot for scale and rotation. They
-  interpolate between the first and last visible frames like `x`/`y`, using the layer's `easing`,
-  which adds `"spring"` to the existing curves. `spring` can overshoot before settling on its
-  target.
-- A `box` accepts `radius` from 0 to 2048 pixels; `gradient: { to, angle? }` for a linear
-  gradient from `color` to `to` at `angle` in degrees, -360 to 360 (default 0);
-  `border: { color, width }` with width up to 128 pixels; and
-  `shadow: { color, blur, offsetX?, offsetY?, opacity? }` with blur up to 256, offsets -512 to
-  512 (default 0) and opacity 0 to 1 (default 1).
-- An `image` accepts `radius` from 0 to 2048 pixels for rounded corners and `fit`: `"stretch"`
-  (default), `"cover"` to fill and crop, or `"contain"` to letterbox inside its rectangle.
-- A `scene3d` layer draws a 3D view into its layer panel (`x` and `y` give the center; `width` and
-  `height` are canvas pixels) and accepts the layer transforms above. `background` is
-  `"transparent"` (default) or `#RRGGBB`. `environment` is `"studio"` (default) or `"none"`.
-  `toneMappingExposure` from 0.1 to 4 (default 1) sets tone-mapping exposure for the panel. It
-  is separate from scene `grade.exposure` (-4 to 4, default 0), which grades the whole frame.
-- Every `scene3d` layer requires `camera`, with required `fov` (1 to 175 degrees), `position`
-  and `target` (3D vectors that must differ). Optional camera fields are `up` (default
-  `[0, 1, 0]`, non-zero and not parallel to the view), `near` and `far` clipping planes (defaults
-  0.1 and 1000; `far` must exceed `near`), and `orbit: { target, radius, azimuthDeg,
-  elevationDeg }`. `orbit` places the camera around `orbit.target` instead of the static
-  `position` and `target`; `toOrbit` requires `orbit`, and `orbit` cannot be combined with
-  `toPosition` or `toTarget`. Without `orbit`, `toPosition` and `toTarget` animate the camera
-  across the layer's motion with its easing; `toOrbit` animates the orbit the same way.
-- `lights` is optional and takes up to 8 entries of kind `ambient`, `hemisphere`, `directional`,
-  `point` or `spot`. `objects` is required and may be empty; it takes up to 32 entries, each with
-  a unique stable `id`, optional `visible`, and transform `position`, `rotation` (XYZ Euler
-  radians), `scale` (a number or `[x, y, z]`, each component with magnitude 0.001 to 1000) with
-  targets `toPosition`, `toRotation` and `toScale`, plus `castShadow` and `receiveShadow`. Field
-  shapes for lights, transforms and materials are in
-  [gpu-scene3d-types.ts](../web/src/lib/gpu/gpu-scene3d-types.ts).
-- A `primitive` object uses `shape`: `"box"`, `"sphere"`, `"cylinder"`, `"torus"` or `"plane"`,
-  optional `size: [x, y, z]` and PBR `material`: `color`, `metalness`, `roughness`, `emissive`,
-  `emissiveIntensity`, `opacity`, `wireframe`.
-- A `glb` object uses an item-relative `src` ending in `.glb` or `.gltf`. The file must be
-  self-contained: buffers and images embedded in GLB chunks or data URIs, with no external URLs
-  or sidecar files. The file may be at most 128 MiB, with at most 256 images and 256 textures;
-  embedded images must be static PNG, JPEG or WebP (no animated images), at most 8192 pixels per
-  side and at most 32 Mi pixels total per model. Live models share an estimated 512 MiB memory
-  budget, separate from the 512 MiB per-export MP4 cap. Optional fields are `clipName` (the first
-  clip when omitted; a missing named clip is an error), `clipSpeed` (-16 to 16, default 1),
-  `clipOffset` in seconds (-3600 to 3600, default 0), `clipLoop` (default true) and
-  `normalizeHeight` (0.001 to 1000), which scales the model to that height, rests its base on
-  `y = 0` and centers it in X/Z. Clip time is `clipOffset + elapsed × clipSpeed`, where elapsed
-  runs from the layer's motion origin; `clipLoop: false` clamps at the clip end. Speed commands
-  recalculate `clipSpeed` and `clipOffset`; preserve the returned values, not the originals. Put
-  user-supplied models under `references/` and treat them as immutable.
-
-The example below is self-contained: it needs no images, footage or model files. Save the
-resulting JSON as `composition.json` and call `compose` to validate it, or pass `film` to
-`saveFilm` from a local script. Replace the primitive with a `glb` object or add images to use
-user assets.
-
-```ts
-import { defineScene, defineVideo } from "./src/core/composition.ts";
-
-const film = defineVideo({
-  version: 1,
-  output: "[9x16] Look and turntable.mp4",
-  width: 1080,
-  height: 1920,
-  fps: { num: 30, den: 1 },
-  scenes: [
-    defineScene({
-      id: "look",
-      frames: 60,
-      background: "#101f3b",
-      grade: {
-        exposure: 0.35,
-        contrast: 1.15,
-        saturation: 1.2,
-        temperature: 0.15,
-        tint: -0.1,
-        vignette: 0.45,
-      },
-      blur: { radius: 6 },
-      layers: [
-        {
-          kind: "box",
-          id: "card",
-          x: 540,
-          y: 960,
-          width: 760,
-          height: 440,
-          color: "#ffb000",
-          radius: 48,
-          gradient: { to: "#ff4d6d", angle: 90 },
-          border: { color: "#fff8e7", width: 12 },
-          shadow: { color: "#000000", blur: 36, offsetY: 24, opacity: 0.5 },
-          rotation: -12,
-          toRotation: 12,
-          scaleX: 0.8,
-          toScaleX: 1,
-          anchorX: 0.5,
-          anchorY: 0.5,
-          easing: "spring",
-        },
-        {
-          kind: "text",
-          id: "label",
-          x: 540,
-          y: 960,
-          text: "Look\nand motion",
-          size: 92,
-          color: "#ffffff",
-          scaleY: 0.8,
-          toScaleY: 1,
-          easing: "spring",
-        },
-      ],
-    }),
-    defineScene({
-      id: "turntable",
-      frames: 90,
-      background: "#18314b",
-      layers: [
-        {
-          kind: "scene3d",
-          id: "stage",
-          x: 540,
-          y: 960,
-          width: 1080,
-          height: 1080,
-          background: "transparent",
-          environment: "studio",
-          toneMappingExposure: 1.2,
-          camera: {
-            fov: 40,
-            position: [0, 2.2, 5],
-            target: [0, 0.5, 0],
-            orbit: { target: [0, 0.5, 0], radius: 5, azimuthDeg: 0, elevationDeg: 15 },
-            toOrbit: { target: [0, 0.5, 0], radius: 5, azimuthDeg: 120, elevationDeg: 15 },
-          },
-          lights: [
-            { kind: "ambient", intensity: 0.8 },
-            { kind: "directional", position: [3, 4, 5], intensity: 2 },
-          ],
-          objects: [
-            {
-              kind: "primitive",
-              id: "ring",
-              shape: "torus",
-              size: [1.6, 0.5, 1.6],
-              position: [0, 0.6, 0],
-              rotation: [0.25, 0, 0],
-              toRotation: [0.25, 3.14, 0],
-              material: { color: "#f23012", metalness: 0.4, roughness: 0.3 },
-            },
-          ],
-        },
-      ],
-    }),
-  ],
-});
-```
-
-To use user media, add entries such as these; the image and model paths are relative to the item
-folder:
-
-```ts
-const imageLayer = {
-  kind: "image",
-  id: "photo",
-  src: "references/photo.png",
-  x: 540,
-  y: 960,
-  width: 640,
-  height: 640,
-  radius: 32,
-  fit: "cover",
-} as const;
-
-const modelObject = {
-  kind: "glb",
-  id: "toy",
-  src: "references/toy.glb",
-  clipName: "Spin",
-  clipSpeed: 1,
-  clipOffset: 0,
-  clipLoop: true,
-  normalizeHeight: 2,
-} as const;
-```
+See the [field reference and examples](composition-look.md) for scene grading, layer transforms,
+box and image styling, and 3D panels. These optional fields use the [GPU renderer](#gpu-films).
 
 ## Agent workflow
 
@@ -357,23 +165,28 @@ const modelObject = {
    For a new film, a global rearrangement or new project settings, send the complete `film`.
    Use `composition.revision` from that response. Saves leave the last MP4 alone.
    After a conflict, read again before modifying the film.
-3. For a film without GPU features, to check one frame call
-   `render({ id, composition: revision, range: { from: 360, until: 361 } })` using the **new**
-   revision. For a clip, extend `until`. Pass the returned `output` to `review_media` as `file`,
-   with clip-relative times. Use `times: [0], transitions: []` for a still. These reviews live
-   under `review/ranges/` and leave the master alone. For GPU features, see
-   [GPU films](#gpu-films).
-4. When the user requests a complete file: for a film without GPU features, call
-   `render({ id, composition: revision, focus: 360 })` (focus is optional). If the job is running,
-   call `render({ id })` to wait. Check `reuse.encoded` and `reuse.reused` on success. Verify the
-   item and inspect the changed material and neighboring frames.
-5. Derive each take from the same starting film, passing the latest revision to `compose` each
-   time. Call `save_variant` after each save; `revision` is optional and defaults to the revision
-   that MCP session's last `compose` returned, so it fails only if someone else edited in between
-   (then compose again). To take only part of a take, the agent recomposes that range from the
-   original; picking part of a saved version is a board action. Call `resolve_feedback` once at
-   the end. The board shows the original while the user compares the takes. For a new project the
-   first selection establishes the film. A file-based renderer still supplies rendered versions.
+3. Use the exact **live** revision for `render`, including for [GPU films](#gpu-films).
+   `render({ id, composition: revision, range: { from: 360, until: 361 }, focus: 360 })`
+   makes a one-frame review MP4. Extend `until` for a clip. The range is in global frames
+   `[from, until)`; `focus` is an optional frame. While `status` is `running`, repeat
+   `render({ id })` to wait up to 40 seconds per call. On success report `revision`, `digest`,
+   `mixed`, `reuse.encoded` and `reuse.reused` when available. Inspect the returned `output`
+   with `review_media({ id, file: output, times: [0], transitions: [] })` for a still or use
+   clip-relative seconds for a longer range. These files under `review/ranges/` never replace
+   the master. Don't call `verify_item` on a range or count it as delivery.
+4. For alternatives, derive each take from the same original using the latest revision.
+   Call `save_variant` before the next edit; its optional `revision` defaults to this session's
+   last `compose` revision. On conflict read again. Review matching clips while each take is
+   live and compare them. To keep only part, recompose that range from the original. Resolve
+   the comparison once after all takes; the board shows the original until the user picks.
+   Picking or restoring a take makes it live. Read `compose` again before rendering it; a
+   saved revision alone isn't a render target. File renderers still supply rendered versions.
+5. Only for a user-requested final MP4, call `render({ id, composition: revision, publish: true })`.
+   `publish: true` writes the local master; it is required for full GPU renders and must never
+   accompany `range`. Older CPU calls may omit it. Wait as above. After success, call
+   `check_style_frames` with the production `feedbackId` for approved artwork, `verify_item`
+   and `review_media` on the master, including the changed material and neighboring frames.
+   Fix any problems and repeat before reporting completion.
 
 For a live request the attached still and up to six seconds of video come from the selected
 revision. The box can refer to a frame outside that clip. Use the complete range in `selections`
@@ -456,15 +269,17 @@ back to rendering from the revision if the master or extract fails verification.
 
 ## How it works
 
-The board, MCP server and exporter decode the same Effect Schema. The board runs a display-sized
-Canvas 2D preview from frame positions, synchronized native media and caption bitmaps. One
-96 MiB budget splits between layer bitmaps (72 MiB) and paused video frames (24 MiB).
-Editors in one workspace share completed images and frames within these limits. Switching
-cancels outstanding bitmap requests. Closing the workspace releases its images.
-Comparison panes share a further 48 MiB. The loader reserves space for visible layers before
-prefetch, cancels obsolete requests and closes evicted bitmaps. Zooming the window changes
-the working resolution. Exports use the full requested size. Native decoders, temporary
-buffers and browser surfaces remain platform-managed.
+The board, MCP server and exporter decode the same Effect Schema. Under sustained load the
+board may render a large preview at lower resolution during playback. Positions, sizes and
+hit targets stay in film coordinates. Pausing restores display resolution. Exports always
+use the full requested size.
+
+Editors in one workspace share cache budgets of 72 MiB for layer bitmaps and 64 MiB for
+video frames, separate from the sheets and stills below. Comparison panes share a further
+48 MiB for their own layer bitmaps and video frames. These are image caches, not GPU memory
+limits. The loader reserves space for visible layers before prefetch,
+cancels obsolete requests and closes evicted bitmaps. Switching editors cancels outstanding
+bitmap requests. Closing the workspace releases its images.
 
 The editor can show a temporary source picture under the current overlays. A 12-second
 overview sheet samples 10 frames per second at up to 224 pixels per frame on the longer edge.
@@ -474,14 +289,35 @@ timeline thumbnail. The editor skips that fallback for clicks, zoomed timelines 
 seeks. The workspace shares up to 48 MiB of decoded sheets across its editors. The server runs at most
 two extractions and retains up to twelve compressed sheets of at most 2 MiB each for a minute.
 
-A paused seek first checks the exact frame cache. A dedicated worker uses
-[Mediabunny](../web/public/third-party-notices.txt) and WebCodecs to decode from a random
-access point for unrotated, square-pixel AVC MP4 or M4V sources up to 1920 × 1088 coded
-pixels or equivalent. It drops only disposable AVC slices before the target. Compressed
-reads use an 8 MiB cache. Hovering over a paused timeline can prepare one target without
-moving the playhead. A newer seek cancels the previous one and discards late frames.
-The native player handles playback and other sources, and starts a fallback seek if the
-worker takes over 120 ms. Temporary previews never enter the exact frame cache or the MP4.
+Playback and seeking can use AVC (H.264) in MP4, M4V or MOV and VP9 in WebM up to
+3840 × 2160 or 2160 × 3840. [Mediabunny](../web/public/third-party-notices.txt) demuxes
+the actual track. WebCodecs must support its validated configuration. The preview matches
+source presentation timestamps to the playhead after applying clip offset and speed.
+Not every transform or variable-frame-rate source supports exact matching. Unsupported or
+too costly sources use native playback where playable. This isn't a WebGPU failure.
+
+The main playhead takes priority. Each renderer shares two playback workers (including
+standby and probing) and one scrub worker, each with at most one decoder. Posters and
+thumbnail strips come last. A paused seek checks the exact frame cache first and
+discards late results. Temporary pictures and unconfirmed native frames never enter that
+cache or the MP4.
+
+Comparison panes share a clock. Panes showing the same source frame share the picture even
+when you switch the sound. Retimed tracks and MOV or WebM files get first use of the playback
+workers. For extra views, Cutfac checks the timestamps of up to two native frames per feed,
+with at most three such feeds. When several UHD clips start or loop between keyframes,
+the first matching pictures can arrive late.
+
+Each playback worker limits frames in transfer and in its ring buffer together to 12 frames
+and 95.625 MiB. Pending and live frames together have a 191.25 MiB ceiling per worker,
+counted as RGBA. Previews sharing a GPU device share 256 MiB for compositing, 256 MiB for
+estimated scene targets and 512 MiB for modeled live GLB data, with one GLB parse at a time.
+These budgets aren't measurements or caps on total RAM. They don't cover browser, native
+decoder or driver allocations, or control when garbage collection runs. Unit tests cover
+the transfer window, the ring and the three GPU budgets. The Metal check below measures only
+what the main thread sees: total texture size, decoded frames, and each playback worker's
+delivered frames not yet credited back. It can't see frames still inside a worker or split
+GPU memory into these categories.
 
 When an editor leaves the screen it stops playback and releases its media elements. A shared
 24 MiB cache retains recent stills by revision, frame and pending layer state. The six most
@@ -498,9 +334,9 @@ superseded by a newer update.
 Only the local service rasterizes the escaped caption text with the bundled font and
 [resvg-wasm](../web/public/third-party-notices.txt). The preview and encoder use the same
 transparent PNG geometry. Video decoding, color conversion and image resampling can introduce
-small pixel differences. The MP4 is the reference for final review. The exporter targets
-SDR, converting each part to limited-range BT.709 YUV 4:2:0. Use SDR sources. HDR tone
-mapping is not supported.
+small pixel differences. Check the exported MP4 for the final colors. Cutfac exports
+limited-range BT.709 SDR YUV 4:2:0. It converts supported HLG and PQ footage tagged as such
+to SDR rather than preserving HDR.
 
 Every saved film revision refers to pinned sources by content hash. The workspace memoizes
 a hash only when the file's identity includes a device, inode, high-resolution change time,
@@ -546,20 +382,36 @@ only removes reusable work. Retain `history/`, `edits/` and the item files.
 
 ### GPU films
 
-A scene uses the GPU renderer when it has `grade` or `blur`, or when a layer uses `spring`,
-transforms, styled box or image fields, or `scene3d`. Presence selects the path even at a neutral
-value; remove those fields to return to the FFmpeg pipeline above.
+A film uses the GPU renderer when any scene has `grade` or `blur`, or when any layer uses `spring`,
+transforms, styled box or image fields, or `scene3d`. Presence selects the path for the whole film,
+including ordinary scenes; remove those fields to return to the FFmpeg pipeline above.
 
-The preview draws those scenes with WebGPU. Cutfac Desktop's GPU renderer draws frames with
-WebGPU and encodes H.264 with WebCodecs (up to 512 MiB per export), while sound uses the existing
-audio path. Browsers without WebGPU cannot preview GPU scenes. Rendering or exporting them
-requires Cutfac Desktop: the CLI and a standalone headless server have no GPU renderer, so
-`render` reports that the film needs Cutfac Desktop.
+The preview draws those scenes with WebGPU. Cutfac Desktop's GPU renderer renders every segment of
+a GPU film, including ordinary scenes, with WebGPU and encodes H.264 with WebCodecs. Sound stays on
+the existing audio path as one continuous AAC track. Full exports and requested ranges are split
+at scene and visible-layer boundaries and about three seconds at the normal rate; single-frame
+stills are not split. Each encoded chunk stays within a strict 32 MiB limit, retrying in smaller
+chunks if it would exceed that. Stills follow the same compatibility and reuse checks. The board's
+render state reports `mixed` when a new AAC track was mixed rather than reused. Browsers without
+WebGPU cannot preview GPU scenes.
 
-Cutfac Desktop refuses export while an agent run is active: finish the agent run first, then
-export from Cutfac Desktop. Defer output-dependent verify/review (and `check_style_frames` for a
-production) until the MP4 exists, and do not claim the video done until export completes. A frame
-fits at most 8 visible 3D layers, whose panels cover at most 4096 × 4096 pixels in total and hold
+GPU exports reuse only verified compatible pictures whose dependencies match, across edits,
+reorders and variants, within the same cache budget as the FFmpeg path. They use the existing
+render and export flows; there is no separate GPU command or agent path.
+
+On macOS, `compose` can report `desktopRender` for a GPU film. `true` means a live Desktop
+bridge is authorized for this item, not that the hardware can encode it. Desktop must have the
+same canonical workspace open under the same OS user. The owning agent can use MCP `render`
+during its run; a terminal agent can use it when no conflicting run is live. Only public board
+export and download are blocked during the run. The agent needs no direct GPU or filesystem access
+to the bridge.
+
+If Desktop is missing, open that workspace in Cutfac Desktop on the same Mac. If authorization
+expired, check the workspace and run ownership and read `compose` again before retrying.
+If WebGPU or H.264 encoding is unavailable, use a compatible Mac or ask before changing the
+look to avoid GPU features. Keep the draft and report the blocker, not a completed render.
+
+A frame fits at most 8 visible 3D layers, whose panels cover at most 4096 × 4096 pixels in total and hold
 at most 32 GLB models combined, within the per-layer limits above.
 
 ## Reproduce locally
@@ -592,3 +444,49 @@ include persistence and reading the live revision. UI drawing and model inferenc
 The paired study feeds the same titles and timing to the
 sample browser renderer and this engine. They use different rasterizers and encoder presets.
 The sample's clip-only row omits final assembly. Timings exclude agent response time.
+
+Check mixed 4K playback on macOS with real Metal hardware and FFmpeg built with `libx264`
+and `libvpx` (both VP8 and VP9):
+
+```sh
+bun tools/webgpu-milestone6-verify.ts
+```
+
+The strict default run uses an isolated synthetic 4K30 film with UHD AVC MP4 and 720p
+MOV and WebM footage. The AVC MOV has B-frames and a variable frame rate and plays at
+1.25×. The VP9 WebM starts at presentation timestamp (PTS) zero and plays at 0.75×.
+
+Two separate 240 × 160 fixtures check metadata only at packet read, not at export:
+`matrix-turn.mov` has 90° rotation and a 4:3 pixel aspect ratio, and `matrix-delay.webm`
+starts VP9 at +250 ms. VP8 WebM exercises native playback in the GPU `CompositionPreview`,
+not exact frame matching. These cases don't establish support for every profile or size.
+
+Playback measurements count distinct canvas paints verified against source stamps and PTS,
+not display scanout. An edit's held paint is the first canvas paint after the edit. It shows
+the optimistic draft or the saved revision, whichever reaches the canvas first. The run reports
+which one it was and whether it came before or after the save committed.
+
+The three-pane check starts with matching clips, then shifts the in-points by one and two
+seconds. It switches sound between panes, loops the selection and checks every submitted
+picture against its source stamp, even before the player confirms it. Timing includes startup.
+
+The run also checks history and full and range exports through Desktop. Add `--preview` to
+skip exports or `--baseline` for diagnostics only on this checkout, not a legacy engine.
+
+Check the MCP `render` loop through Desktop on macOS:
+
+```sh
+bun tools/webgpu-milestone5-verify.ts
+bun tools/webgpu-milestone5-verify.ts --dev
+```
+
+The GPU chunk and cache check runs on macOS in a fresh isolated temporary workspace and app bundle:
+
+```sh
+bun tools/webgpu-milestone4-verify.ts
+bun tools/webgpu-milestone4-verify.ts --dev
+bun tools/webgpu-milestone4-verify.ts --large
+```
+
+`--dev` uses the development sidecar and Vite server. `--large` includes an export over 512 MiB
+checked in a scoped temporary workspace.
