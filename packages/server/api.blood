@@ -5,6 +5,8 @@ pub struct HttpReply {
     pub status: u16
     pub content_type: str
     pub body: str
+    pub body_bytes: Vec<u8> = []
+    pub extra_headers: Vec<(str, str)> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -18,6 +20,31 @@ priv struct ItemDetail {
     pub created: str
     pub updated: str
     pub feedback: Vec<cutfac.core.Feedback>
+}
+
+@derive(std.Json)
+priv struct SavePlanningRequest {
+    pub id: str
+    pub planning: cutfac.core.PlanningDoc
+}
+
+@derive(std.Json)
+priv struct SaveCompositionRequest {
+    pub id: str
+    pub composition: cutfac.core.Composition
+    pub expectedRevision: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CompositionResponse {
+    pub composition: Option<cutfac.core.Composition>
+    pub revision: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HistoryActionResponse {
+    pub ok: bool
+    pub version: Option<cutfac.core.HistoryVersion>
 }
 
 priv fn item_detail_json(id: str, doc: cutfac.core.ItemDoc) -> str {
@@ -168,6 +195,113 @@ priv fn url_decode(s: str) -> str {
         }
     }
     out.to_str() ?? s.clone()
+}
+
+priv fn url_decode_path(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            if hex_val(s.byte(i + 1)) is .Some(hi) {
+                if hex_val(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+            out.push_byte(b)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn mime_type_for_path(path: str) -> str {
+    let lower = ascii_lower(path)
+    if lower.ends_with(".mp4") { return "video/mp4" }
+    if lower.ends_with(".mov") { return "video/quicktime" }
+    if lower.ends_with(".webm") { return "video/webm" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".webp") { return "image/webp" }
+    if lower.ends_with(".gif") { return "image/gif" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".wav") { return "audio/wav" }
+    if lower.ends_with(".mp3") { return "audio/mpeg" }
+    if lower.ends_with(".m4a") { return "audio/mp4" }
+    if lower.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lower.ends_with(".md") { return "text/markdown; charset=utf-8" }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") { return "text/yaml; charset=utf-8" }
+    if lower.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if lower.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lower.ends_with(".js") { return "application/javascript; charset=utf-8" }
+    "application/octet-stream"
+}
+
+pub fn parse_byte_range(header: str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 { return .None }
+    let trimmed = ascii_lower(header.trim())
+    if !trimmed.starts_with("bytes=") { return .None }
+    let spec = trimmed[6..trimmed.len()].trim()
+    if spec.is_empty() { return .None }
+    let dash = try { std.text.find(spec, "-")? } catch { NotFound { .. } => return .None }
+    let start_str = spec[0..dash].trim()
+    let end_str = spec[(dash + 1)..spec.len()].trim()
+    if start_str.is_empty() && end_str.is_empty() { return .None }
+
+    if start_str.is_empty() {
+        let suffix = try {
+            std.text.parse_u64(end_str)?
+        } catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if suffix == 0 { return .None }
+        if suffix >= total_len {
+            return .Some((0, total_len - 1))
+        }
+        return .Some((total_len - suffix, total_len - 1))
+    }
+
+    let start = try {
+        std.text.parse_u64(start_str)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if start >= total_len { return .None }
+
+    if end_str.is_empty() {
+        return .Some((start, total_len - 1))
+    }
+
+    let end = try {
+        std.text.parse_u64(end_str)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if start > end { return .None }
+    let clamped_end = if end >= total_len { total_len - 1 } else { end }
+    .Some((start, clamped_end))
+}
+
+priv fn find_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    let target = ascii_lower(name)
+    let i: u64 = 0
+    while i < headers.len() {
+        let (k, v) = headers[i].clone()
+        if ascii_lower(k) == target {
+            return .Some(v)
+        }
+        i += 1
+    }
+    .None
 }
 
 priv fn split_target(target: str) -> (str, str) {
@@ -348,6 +482,331 @@ priv fn handle_list_formats(ws: cutfac.core.Workspace) -> HttpReply needs { std.
     json_reply(200, std.json.encode(formats))
 }
 
+priv fn guard_item_id(ws: cutfac.core.Workspace, id: str) -> Option<HttpReply> {
+    let items_dir = ws.config.paths.items
+    try {
+        let _ = ws.resolve("$items_dir/$id")?
+        .None
+    } catch {
+        err => .Some(workspace_error_reply(err, "Invalid item id"))
+    }
+}
+
+priv fn handle_get_item_planning(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(id) = query_param(query, "id") else {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return error_reply(400, "Missing id query parameter")
+    }
+    if guard_item_id(ws, trimmed) is .Some(err_reply) {
+        return err_reply
+    }
+    let doc = cutfac.core.load_planning(ws, trimmed)
+    json_reply(200, std.json.encode(doc))
+}
+
+priv fn handle_save_item_planning(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    let req = try {
+        std.json.decode<SavePlanningRequest>(body)?
+    } catch {
+        std.json.Bad { .. } => return error_reply(400, "Invalid planning payload")
+    }
+    let id = req.id.trim()
+    if id.is_empty() {
+        return error_reply(400, "Missing id")
+    }
+    let rev = try {
+        cutfac.core.save_planning(ws, id, req.planning)?
+    } catch {
+        err => return workspace_error_reply(err, "Could not save planning")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("rev", rev)
+    w.end_object()
+    json_reply(200, w.finish())
+}
+
+priv fn handle_get_item_composition(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(id) = query_param(query, "id") else {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return error_reply(400, "Missing id query parameter")
+    }
+    if guard_item_id(ws, trimmed) is .Some(err_reply) {
+        return err_reply
+    }
+    let resp = match cutfac.core.load_composition(ws, trimmed) {
+        .Some(comp) => {
+            let rev = comp.revision_digest()
+            CompositionResponse {
+                composition: .Some(comp),
+                revision: .Some(rev),
+            }
+        }
+        .None => CompositionResponse {
+            composition: .None,
+            revision: .None,
+        }
+    }
+    json_reply(200, std.json.encode(resp))
+}
+
+priv fn handle_save_item_composition(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    let req = try {
+        std.json.decode<SaveCompositionRequest>(body)?
+    } catch {
+        std.json.Bad { .. } => return error_reply(400, "Invalid composition payload")
+    }
+    let id = req.id.trim()
+    if id.is_empty() {
+        return error_reply(400, "Missing id")
+    }
+    let rev = try {
+        cutfac.core.save_composition(ws, id, req.composition, req.expectedRevision)?
+    } catch {
+        cutfac.core.CompositionError.StaleRevision { expected, actual } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("error", "Stale composition revision")
+            w.field_str("expected", expected)
+            w.field_str("actual", actual)
+            w.end_object()
+            return json_reply(409, w.finish())
+        }
+        cutfac.core.CompositionError.InvalidFps { fps } => {
+            return error_reply(400, "Invalid fps: $fps")
+        }
+        cutfac.core.CompositionError.InvalidRange { from, until } => {
+            return error_reply(400, "Invalid range: $from..$until")
+        }
+        cutfac.core.CompositionError.SceneNotFound { id: scene_id } => {
+            return error_reply(404, "Scene not found: $scene_id")
+        }
+        err => return workspace_error_reply(err, "Could not save composition")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("revision", rev)
+    w.end_object()
+    json_reply(200, w.finish())
+}
+
+priv fn handle_get_item_history(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(id) = query_param(query, "id") else {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return error_reply(400, "Missing id query parameter")
+    }
+    if guard_item_id(ws, trimmed) is .Some(err_reply) {
+        return err_reply
+    }
+    let doc = cutfac.core.load_history(ws, trimmed)
+    json_reply(200, std.json.encode(doc))
+}
+
+priv fn handle_item_undo(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(cur) = parse_json_object(body) else {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let id = try { cur.str_or("id", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid id field") }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return error_reply(400, "Missing id")
+    }
+    if guard_item_id(ws, trimmed) is .Some(err_reply) {
+        return err_reply
+    }
+    let ver = try {
+        cutfac.core.undo_media(ws, trimmed)?
+    } catch {
+        err => return workspace_error_reply(err, "Could not undo media")
+    }
+    let resp = HistoryActionResponse {
+        ok: ver.is_some(),
+        version: ver,
+    }
+    json_reply(200, std.json.encode(resp))
+}
+
+priv fn handle_item_redo(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(cur) = parse_json_object(body) else {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let id = try { cur.str_or("id", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid id field") }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return error_reply(400, "Missing id")
+    }
+    if guard_item_id(ws, trimmed) is .Some(err_reply) {
+        return err_reply
+    }
+    let ver = try {
+        cutfac.core.redo_media(ws, trimmed)?
+    } catch {
+        err => return workspace_error_reply(err, "Could not redo media")
+    }
+    let resp = HistoryActionResponse {
+        ok: ver.is_some(),
+        version: ver,
+    }
+    json_reply(200, std.json.encode(resp))
+}
+
+priv fn handle_decide_feedback(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cur) = parse_json_object(body) else {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let item = try { cur.str_or("item", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid item field") }
+    if item.trim().is_empty() {
+        return error_reply(400, "Missing item")
+    }
+    let feedback_id = try {
+        match cur.opt_str("feedbackId")? {
+            .Some(id) => id
+            .None => cur.str_or("feedback_id", "")?
+        }
+    } catch {
+        std.json.Bad { .. } => return error_reply(400, "Invalid feedbackId field")
+    }
+    if feedback_id.trim().is_empty() {
+        return error_reply(400, "Missing feedbackId")
+    }
+    let decision = try { cur.str_or("decision", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid decision field") }
+    let norm_decision = decision.trim()
+    if norm_decision != "approved" && norm_decision != "restored" {
+        return error_reply(400, "Invalid decision: must be approved or restored")
+    }
+    let decided = try {
+        cutfac.core.decide_feedback(ws, item.trim(), feedback_id.trim(), norm_decision)?
+    } catch {
+        err => return workspace_error_reply(err, "Item not found")
+    }
+    if !decided {
+        return error_reply(404, "Feedback not found")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("decided", true)
+    w.field_str("decision", norm_decision)
+    w.end_object()
+    json_reply(200, w.finish())
+}
+
+priv fn handle_adopt_preview(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(cur) = parse_json_object(body) else {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let id = try { cur.str_or("id", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid id field") }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return error_reply(400, "Missing id")
+    }
+    if guard_item_id(ws, trimmed) is .Some(err_reply) {
+        return err_reply
+    }
+    let comp = cutfac.core.load_composition(ws, trimmed) ?? cutfac.core.Composition {}
+    let planning = cutfac.core.load_planning(ws, trimmed)
+    let preview = cutfac.core.preview_adopt(comp, planning.cuts)
+    json_reply(200, std.json.encode(preview))
+}
+
+priv fn handle_verify_item(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(id) = query_param(query, "id") else {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let report = try {
+        cutfac.core.verify_item_media(ws, trimmed)?
+    } catch {
+        err => return workspace_error_reply(err, "Item not found")
+    }
+    json_reply(200, std.json.encode(report))
+}
+
+priv fn handle_get_format(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(id) = query_param(query, "id") else {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let detail = try {
+        cutfac.core.get_format(ws, trimmed)?
+    } catch {
+        err => return workspace_error_reply(err, "Format not found")
+    }
+    json_reply(200, std.json.encode(detail))
+}
+
+priv fn handle_check_format(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(id) = query_param(query, "id") else {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let result = try {
+        cutfac.core.check_format(ws, trimmed)?
+    } catch {
+        err => return workspace_error_reply(err, "Format not found")
+    }
+    json_reply(200, std.json.encode(result))
+}
+
+priv fn handle_list_learned(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let learned = try {
+        cutfac.core.list_learned(ws)?
+    } catch {
+        err => return workspace_error_reply(err, "Learned items unavailable")
+    }
+    json_reply(200, std.json.encode(learned))
+}
+
+priv fn handle_create_learned(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cur) = parse_json_object(body) else {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let id = try { cur.str_or("id", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid id field") }
+    let kind = try { cur.str_or("kind", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid kind field") }
+    let title = try { cur.str_or("title", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid title field") }
+    let source_url = try {
+        match cur.opt_str("sourceUrl")? {
+            .Some(u) => u
+            .None => cur.str_or("source_url", "")?
+        }
+    } catch {
+        std.json.Bad { .. } => return error_reply(400, "Invalid sourceUrl field")
+    }
+    if id.trim().is_empty() && title.trim().is_empty() {
+        return error_reply(400, "Missing id or title")
+    }
+    let input = cutfac.core.CreateLearnedInput {
+        id,
+        kind,
+        title,
+        source_url,
+    }
+    let summary = try {
+        cutfac.core.create_learned(ws, input)?
+    } catch {
+        err => return workspace_error_reply(err, "Could not create learned item")
+    }
+    json_reply(201, std.json.encode(summary))
+}
+
 priv fn handle_get_brief(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
     let brief_body = cutfac.core.read_brief(ws)
     let brief_path = ws.resolve(cutfac.core.BRIEF_FILE) ?? cutfac.core.BRIEF_FILE
@@ -388,6 +847,92 @@ priv fn handle_update_brief(ws: cutfac.core.Workspace, body: str) -> HttpReply n
     json_reply(200, w.finish())
 }
 
+priv fn handle_events(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let ov = try {
+        cutfac.core.workspace_overview(ws)?
+    } catch {
+        err => return workspace_error_reply(err, "Workspace overview unavailable")
+    }
+    let summary_json = std.json.encode(ov)
+    let out = std.bytes.Bytes.with_capacity(128 + summary_json.len())
+    out.push_str("event: change\ndata: workspace\n\n")
+    out.push_str("event: workspace\ndata: ")
+    out.push_str(summary_json)
+    out.push_str("\n\n")
+    HttpReply {
+        status: 200,
+        content_type: "text/event-stream",
+        body: out.to_str() ?? "event: change\ndata: workspace\n\n",
+        extra_headers: [("Cache-Control", "no-cache")],
+    }
+}
+
+priv fn handle_get_file(
+    ws: cutfac.core.Workspace,
+    path: str,
+    headers: Vec<(str, str)>,
+) -> HttpReply needs { std.sys.Fs } {
+    let raw_rel = path[7..path.len()].clone()
+    let rel = url_decode_path(raw_rel)
+    if rel.is_empty() {
+        return error_reply(404, "File not found")
+    }
+    let full = try {
+        ws.resolve(rel)?
+    } catch {
+        cutfac.core.WorkspaceError.PathEscape { path: bad } => return error_reply(403, "Forbidden path: $bad")
+        err => return workspace_error_reply(err, "File not found")
+    }
+    let exists = std.sys.Fs.exists(full) ?? false
+    if !exists {
+        return error_reply(404, "File not found")
+    }
+    let bytes = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => return error_reply(404, "File not found")
+    }
+    let mime = mime_type_for_path(rel)
+    let total = bytes.len()
+    if find_header(headers, "range") is .Some(range_hdr) {
+        if !range_hdr.trim().is_empty() {
+            match parse_byte_range(range_hdr, total) {
+                .None => {
+                    return HttpReply {
+                        status: 416,
+                        content_type: "application/json; charset=utf-8",
+                        body: "{\"error\":\"Range not satisfiable\"}",
+                        extra_headers: [
+                            ("Content-Range", "bytes */$total"),
+                            ("Accept-Ranges", "bytes"),
+                        ],
+                    }
+                }
+                .Some((start, end)) => {
+                    let chunk = bytes.slice(start, end + 1)
+                    return HttpReply {
+                        status: 206,
+                        content_type: mime,
+                        body: "",
+                        body_bytes: chunk,
+                        extra_headers: [
+                            ("Content-Range", "bytes $start-$end/$total"),
+                            ("Accept-Ranges", "bytes"),
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    HttpReply {
+        status: 200,
+        content_type: mime,
+        body: "",
+        body_bytes: bytes,
+        extra_headers: [("Accept-Ranges", "bytes")],
+    }
+}
+
 priv fn html_escape(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
@@ -423,20 +968,31 @@ priv fn status_page_html(ws: cutfac.core.Workspace) -> str {
     out.push_str("<li><code>GET /api/workspace</code></li>")
     out.push_str("<li><code>GET /api/items</code> / <code>POST /api/items</code></li>")
     out.push_str("<li><code>GET /api/item?id=...</code></li>")
+    out.push_str("<li><code>GET /api/item/planning?id=...</code> / <code>POST /api/item/planning</code></li>")
+    out.push_str("<li><code>GET /api/item/composition?id=...</code> / <code>POST /api/item/composition</code></li>")
+    out.push_str("<li><code>GET /api/item/history?id=...</code> / <code>POST /api/item/undo</code> / <code>POST /api/item/redo</code></li>")
+    out.push_str("<li><code>POST /api/item/feedback/decide</code> / <code>POST /api/item/adopt/preview</code> / <code>GET /api/item/verify?id=...</code></li>")
     out.push_str("<li><code>GET /api/feedback</code> / <code>POST /api/feedback</code> / <code>POST /api/feedback/resolve</code></li>")
-    out.push_str("<li><code>GET /api/formats</code></li>")
+    out.push_str("<li><code>GET /api/formats</code> / <code>GET /api/format?id=...</code> / <code>GET /api/formats/check?id=...</code></li>")
+    out.push_str("<li><code>GET /api/learned</code> / <code>POST /api/learned</code></li>")
     out.push_str("<li><code>GET /api/brief</code> / <code>POST /api/brief</code></li>")
+    out.push_str("<li><code>GET /api/events</code> (SSE)</li>")
+    out.push_str("<li><code>GET /files/&lt;path&gt;</code> (Byte-Range media)</li>")
     out.push_str("</ul></body></html>")
     out.to_str() ?? ""
 }
 
-pub fn dispatch_request(
+pub fn dispatch_request_with_headers(
     ws: cutfac.core.Workspace,
     method: str,
     target: str,
+    headers: Vec<(str, str)>,
     body: str,
 ) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
     let (path, query) = split_target(target)
+    if method == "GET" && path.starts_with("/files/") {
+        return handle_get_file(ws, path, headers)
+    }
     match (method, path) {
         ("GET", "/") => html_reply(200, status_page_html(ws))
         ("GET", "/api/health") => json_reply(200, "{\"ok\":true}")
@@ -444,12 +1000,27 @@ pub fn dispatch_request(
         ("GET", "/api/items") => handle_list_items(ws)
         ("POST", "/api/items") => handle_create_item(ws, body)
         ("GET", "/api/item") => handle_get_item(ws, query)
+        ("GET", "/api/item/planning") => handle_get_item_planning(ws, query)
+        ("POST", "/api/item/planning") => handle_save_item_planning(ws, body)
+        ("GET", "/api/item/composition") => handle_get_item_composition(ws, query)
+        ("POST", "/api/item/composition") => handle_save_item_composition(ws, body)
+        ("GET", "/api/item/history") => handle_get_item_history(ws, query)
+        ("POST", "/api/item/undo") => handle_item_undo(ws, body)
+        ("POST", "/api/item/redo") => handle_item_redo(ws, body)
+        ("POST", "/api/item/feedback/decide") => handle_decide_feedback(ws, body)
+        ("POST", "/api/item/adopt/preview") => handle_adopt_preview(ws, body)
+        ("GET", "/api/item/verify") => handle_verify_item(ws, query)
         ("GET", "/api/feedback") => handle_list_feedback(ws)
         ("POST", "/api/feedback") => handle_add_feedback(ws, body)
         ("POST", "/api/feedback/resolve") => handle_resolve_feedback(ws, body)
         ("GET", "/api/formats") => handle_list_formats(ws)
+        ("GET", "/api/format") => handle_get_format(ws, query)
+        ("GET", "/api/formats/check") => handle_check_format(ws, query)
+        ("GET", "/api/learned") => handle_list_learned(ws)
+        ("POST", "/api/learned") => handle_create_learned(ws, body)
         ("GET", "/api/brief") => handle_get_brief(ws)
         ("POST", "/api/brief") => handle_update_brief(ws, body)
+        ("GET", "/api/events") => handle_events(ws)
         _ => {
             if path == "/api" || path.starts_with("/api/") {
                 error_reply(404, "No such API route")
@@ -458,4 +1029,13 @@ pub fn dispatch_request(
             }
         }
     }
+}
+
+pub fn dispatch_request(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    dispatch_request_with_headers(ws, method, target, [], body)
 }

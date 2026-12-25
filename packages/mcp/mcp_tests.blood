@@ -13,173 +13,377 @@ priv fn extract_tool_text(resp: str) -> str fails { std.json.Bad } {
     first.field("text")?.as_str()?
 }
 
+priv fn extract_tool_is_error(resp: str) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(resp)
+    c.field("result")?.field("isError")?.as_bool()?
+}
+
 test "initialize negotiates supported and fallback protocol versions and handles notifications/ping" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let ws = setup_workspace()?
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
 
-        let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}"
-        let .Some(init_resp) = handle_jsonrpc_line(ws, init_req) else { assert false; return }
-        let c = std.json.Cursor.new(init_resp)
-        assert c.field("jsonrpc")?.as_str()? == "2.0"
-        assert c.field("id")?.as_u64()? == 1
-        let res = c.field("result")?
-        assert res.field("protocolVersion")?.as_str()? == "2025-03-26"
-        assert res.field("serverInfo")?.field("name")?.as_str()? == "cutfac"
+            let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}"
+            let .Some(init_resp) = handle_jsonrpc_line(ws, init_req) else { assert false; return }
+            let c = std.json.Cursor.new(init_resp)
+            assert c.field("jsonrpc")?.as_str()? == "2.0"
+            assert c.field("id")?.as_u64()? == 1
+            let res = c.field("result")?
+            assert res.field("protocolVersion")?.as_str()? == "2025-03-26"
+            assert res.field("serverInfo")?.field("name")?.as_str()? == "cutfac"
 
-        let fallback_req = "{\"jsonrpc\":\"2.0\",\"id\":\"init-2\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2020-01-01\"}}"
-        let .Some(fb_resp) = handle_jsonrpc_line(ws, fallback_req) else { assert false; return }
-        let fc = std.json.Cursor.new(fb_resp)
-        assert fc.field("id")?.as_str()? == "init-2"
-        assert fc.field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25"
+            let fallback_req = "{\"jsonrpc\":\"2.0\",\"id\":\"init-2\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2020-01-01\"}}"
+            let .Some(fb_resp) = handle_jsonrpc_line(ws, fallback_req) else { assert false; return }
+            let fc = std.json.Cursor.new(fb_resp)
+            assert fc.field("id")?.as_str()? == "init-2"
+            assert fc.field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25"
 
-        let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
-        assert handle_jsonrpc_line(ws, notif).is_none()
+            let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+            assert handle_jsonrpc_line(ws, notif).is_none()
 
-        let ping_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
-        let .Some(ping_resp) = handle_jsonrpc_line(ws, ping_req) else { assert false; return }
-        let pc = std.json.Cursor.new(ping_resp)
-        assert pc.field("id")?.as_u64()? == 2
-        assert pc.field("result")?.kind()? == .Object
+            let ping_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+            let .Some(ping_resp) = handle_jsonrpc_line(ws, ping_req) else { assert false; return }
+            let pc = std.json.Cursor.new(ping_resp)
+            assert pc.field("id")?.as_u64()? == 2
+            assert pc.field("result")?.kind()? == .Object
+        }
     }
 }
 
-test "tools/list advertises all ten core tools" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let ws = setup_workspace()?
-        let req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}"
-        let .Some(resp) = handle_jsonrpc_line(ws, req) else { assert false; return }
-        let c = std.json.Cursor.new(resp)
-        let tools = c.field("result")?.field("tools")?
-        let count: u64 = 0
-        let found_overview = false
-        let found_timing = false
-        while tools.next_elem()? is .Some(elem) {
-            let name = elem.field("name")?.as_str()?
-            if name == "workspace_overview" { found_overview = true }
-            if name == "check_line_timing" { found_timing = true }
-            assert elem.field("inputSchema")?.kind()? == .Object
-            count += 1
+test "tools/list advertises all nineteen Cutfac tools" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}"
+            let .Some(resp) = handle_jsonrpc_line(ws, req) else { assert false; return }
+            let c = std.json.Cursor.new(resp)
+            let tools = c.field("result")?.field("tools")?
+            let count: u64 = 0
+            let found_overview = false
+            let found_timing = false
+            let found_save_variant = false
+            let found_compose = false
+            let found_render = false
+            let found_review_media = false
+            let found_verify_item = false
+            let found_get_format = false
+            let found_check_format = false
+            let found_list_learned = false
+            let found_learn_source = false
+            while tools.next_elem()? is .Some(elem) {
+                let name = elem.field("name")?.as_str()?
+                if name == "workspace_overview" { found_overview = true }
+                if name == "check_line_timing" { found_timing = true }
+                if name == "save_variant" { found_save_variant = true }
+                if name == "compose" { found_compose = true }
+                if name == "render" { found_render = true }
+                if name == "review_media" { found_review_media = true }
+                if name == "verify_item" { found_verify_item = true }
+                if name == "get_format" { found_get_format = true }
+                if name == "check_format" { found_check_format = true }
+                if name == "list_learned" { found_list_learned = true }
+                if name == "learn_source" { found_learn_source = true }
+                assert elem.field("inputSchema")?.kind()? == .Object
+                count += 1
+            }
+            assert count == 19
+            assert found_overview
+            assert found_timing
+            assert found_save_variant
+            assert found_compose
+            assert found_render
+            assert found_review_media
+            assert found_verify_item
+            assert found_get_format
+            assert found_check_format
+            assert found_list_learned
+            assert found_learn_source
         }
-        assert count == 10
-        assert found_overview
-        assert found_timing
     }
 }
 
 test "workspace_overview, create_item, get_item, update_item, and list_items filters" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let ws = setup_workspace()?
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
 
-        let ov_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_overview\",\"arguments\":{}}}"
-        let .Some(ov_resp) = handle_jsonrpc_line(ws, ov_req) else { assert false; return }
-        let ov_text = extract_tool_text(ov_resp)?
-        let ov_c = std.json.Cursor.new(ov_text)
-        assert ov_c.field("total_items")?.as_u64()? == 0
-        assert ov_c.field("config")?.field("name")?.as_str()? == "Test Studio"
+            let ov_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_overview\",\"arguments\":{}}}"
+            let .Some(ov_resp) = handle_jsonrpc_line(ws, ov_req) else { assert false; return }
+            let ov_text = extract_tool_text(ov_resp)?
+            let ov_c = std.json.Cursor.new(ov_text)
+            assert ov_c.field("total_items")?.as_u64()? == 0
+            assert ov_c.field("config")?.field("name")?.as_str()? == "Test Studio"
 
-        let create_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"create_item\",\"arguments\":{\"title\":\"Launch Teaser\",\"format\":\"reel\",\"hook\":\"3s hook\",\"notes\":\"first cut\"}}}"
-        let .Some(create_resp) = handle_jsonrpc_line(ws, create_req) else { assert false; return }
-        let create_text = extract_tool_text(create_resp)?
-        let create_c = std.json.Cursor.new(create_text)
-        let item_id = create_c.field("id")?.as_str()?
-        assert item_id == "launch-teaser"
-        assert create_c.field("item")?.field("status")?.as_str()? == "drafting"
+            let create_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"create_item\",\"arguments\":{\"title\":\"Launch Teaser\",\"format\":\"reel\",\"hook\":\"3s hook\",\"notes\":\"first cut\"}}}"
+            let .Some(create_resp) = handle_jsonrpc_line(ws, create_req) else { assert false; return }
+            let create_text = extract_tool_text(create_resp)?
+            let create_c = std.json.Cursor.new(create_text)
+            let item_id = create_c.field("id")?.as_str()?
+            assert item_id == "launch-teaser"
+            assert create_c.field("item")?.field("status")?.as_str()? == "drafting"
 
-        let get_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_item\",\"arguments\":{\"id\":\"launch-teaser\"}}}"
-        let .Some(get_resp) = handle_jsonrpc_line(ws, get_req) else { assert false; return }
-        let get_c = std.json.Cursor.new(extract_tool_text(get_resp)?)
-        assert get_c.field("item")?.field("title")?.as_str()? == "Launch Teaser"
-        assert get_c.field("item")?.field("hook")?.as_str()? == "3s hook"
+            let get_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_item\",\"arguments\":{\"id\":\"launch-teaser\"}}}"
+            let .Some(get_resp) = handle_jsonrpc_line(ws, get_req) else { assert false; return }
+            let get_c = std.json.Cursor.new(extract_tool_text(get_resp)?)
+            assert get_c.field("item")?.field("title")?.as_str()? == "Launch Teaser"
+            assert get_c.field("item")?.field("hook")?.as_str()? == "3s hook"
 
-        let upd_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_item\",\"arguments\":{\"id\":\"launch-teaser\",\"status\":\"review\"}}}"
-        let .Some(upd_resp) = handle_jsonrpc_line(ws, upd_req) else { assert false; return }
-        let upd_c = std.json.Cursor.new(extract_tool_text(upd_resp)?)
-        assert upd_c.field("item")?.field("status")?.as_str()? == "review"
+            let upd_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_item\",\"arguments\":{\"id\":\"launch-teaser\",\"status\":\"review\"}}}"
+            let .Some(upd_resp) = handle_jsonrpc_line(ws, upd_req) else { assert false; return }
+            let upd_c = std.json.Cursor.new(extract_tool_text(upd_resp)?)
+            assert upd_c.field("item")?.field("status")?.as_str()? == "review"
 
-        let list_match = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{\"status\":\"review\",\"format\":\"reel\"}}}"
-        let .Some(lm_resp) = handle_jsonrpc_line(ws, list_match) else { assert false; return }
-        let lm_c = std.json.Cursor.new(extract_tool_text(lm_resp)?)
-        assert lm_c.index(0)?.field("id")?.as_str()? == "launch-teaser"
+            let list_match = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{\"status\":\"review\",\"format\":\"reel\"}}}"
+            let .Some(lm_resp) = handle_jsonrpc_line(ws, list_match) else { assert false; return }
+            let lm_c = std.json.Cursor.new(extract_tool_text(lm_resp)?)
+            assert lm_c.index(0)?.field("id")?.as_str()? == "launch-teaser"
 
-        let list_miss = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{\"status\":\"done\"}}}"
-        let .Some(miss_resp) = handle_jsonrpc_line(ws, list_miss) else { assert false; return }
-        let miss_c = std.json.Cursor.new(extract_tool_text(miss_resp)?)
-        assert miss_c.next_elem()?.is_none()
+            let list_miss = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{\"status\":\"done\"}}}"
+            let .Some(miss_resp) = handle_jsonrpc_line(ws, list_miss) else { assert false; return }
+            let miss_c = std.json.Cursor.new(extract_tool_text(miss_resp)?)
+            assert miss_c.next_elem()?.is_none()
+        }
     }
 }
 
 test "list_open_feedback, resolve_feedback, update_brief, and list_formats" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let ws = setup_workspace()?
-        let (id, _) = cutfac.core.create_item(ws, "Demo Video", "", "", "")?
-        let fb = cutfac.core.add_feedback(ws, id, "Make captions larger", "v1.mp4", 0.0, 2.0, 2)?
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
+            let (id, _) = cutfac.core.create_item(ws, "Demo Video", "", "", "")?
+            let fb = cutfac.core.add_feedback(ws, id, "Make captions larger", "v1.mp4", 0.0, 2.0, 2)?
 
-        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_open_feedback\",\"arguments\":{}}}"
-        let .Some(open_resp) = handle_jsonrpc_line(ws, open_req) else { assert false; return }
-        let open_c = std.json.Cursor.new(extract_tool_text(open_resp)?)
-        assert open_c.index(0)?.field("item_id")?.as_str()? == id
-        assert open_c.index(0)?.field("feedback")?.field("id")?.as_str()? == fb.id
+            let open_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_open_feedback\",\"arguments\":{}}}"
+            let .Some(open_resp) = handle_jsonrpc_line(ws, open_req) else { assert false; return }
+            let open_c = std.json.Cursor.new(extract_tool_text(open_resp)?)
+            assert open_c.index(0)?.field("item_id")?.as_str()? == id
+            assert open_c.index(0)?.field("feedback")?.field("id")?.as_str()? == fb.id
 
-        let fb_id = fb.id.clone()
-        let res_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"resolve_feedback\",\"arguments\":{\"item\":\"$id\",\"feedbackId\":\"$fb_id\",\"resolution\":\"Bumped caption size to 64px\"}}}"
-        let .Some(res_resp) = handle_jsonrpc_line(ws, res_req) else { assert false; return }
-        let res_c = std.json.Cursor.new(extract_tool_text(res_resp)?)
-        assert res_c.field("resolved")?.as_bool()?
+            let fb_id = fb.id.clone()
+            let res_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"resolve_feedback\",\"arguments\":{\"item\":\"$id\",\"feedbackId\":\"$fb_id\",\"resolution\":\"Bumped caption size to 64px\"}}}"
+            let .Some(res_resp) = handle_jsonrpc_line(ws, res_req) else { assert false; return }
+            let res_c = std.json.Cursor.new(extract_tool_text(res_resp)?)
+            assert res_c.field("resolved")?.as_bool()?
 
-        let open_after = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_open_feedback\",\"arguments\":{}}}"
-        let .Some(after_resp) = handle_jsonrpc_line(ws, open_after) else { assert false; return }
-        let after_c = std.json.Cursor.new(extract_tool_text(after_resp)?)
-        assert after_c.next_elem()?.is_none()
+            let open_after = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_open_feedback\",\"arguments\":{}}}"
+            let .Some(after_resp) = handle_jsonrpc_line(ws, open_after) else { assert false; return }
+            let after_c = std.json.Cursor.new(extract_tool_text(after_resp)?)
+            assert after_c.next_elem()?.is_none()
 
-        let brief_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_brief\",\"arguments\":{\"body\":\"# Updated Brief\\nShort vertical tips.\"}}}"
-        let .Some(brief_resp) = handle_jsonrpc_line(ws, brief_req) else { assert false; return }
-        let brief_c = std.json.Cursor.new(extract_tool_text(brief_resp)?)
-        assert brief_c.field("updated")?.as_bool()?
-        assert cutfac.core.read_brief(ws).starts_with("# Updated Brief")
+            let brief_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_brief\",\"arguments\":{\"body\":\"# Updated Brief\\nShort vertical tips.\"}}}"
+            let .Some(brief_resp) = handle_jsonrpc_line(ws, brief_req) else { assert false; return }
+            let brief_c = std.json.Cursor.new(extract_tool_text(brief_resp)?)
+            assert brief_c.field("updated")?.as_bool()?
+            assert cutfac.core.read_brief(ws).starts_with("# Updated Brief")
 
-        let fmts_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_formats\",\"arguments\":{}}}"
-        let .Some(fmts_resp) = handle_jsonrpc_line(ws, fmts_req) else { assert false; return }
-        let fmts_c = std.json.Cursor.new(extract_tool_text(fmts_resp)?)
-        assert fmts_c.kind()? == .Array
+            let fmts_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_formats\",\"arguments\":{}}}"
+            let .Some(fmts_resp) = handle_jsonrpc_line(ws, fmts_req) else { assert false; return }
+            let fmts_c = std.json.Cursor.new(extract_tool_text(fmts_resp)?)
+            assert fmts_c.kind()? == .Array
+        }
     }
 }
 
 test "check_line_timing reports fit and overrun accurately" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let ws = setup_workspace()?
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
 
-        let short_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check_line_timing\",\"arguments\":{\"line\":\"Hello world\",\"seconds\":2.0}}}"
-        let .Some(short_resp) = handle_jsonrpc_line(ws, short_req) else { assert false; return }
-        let sc = std.json.Cursor.new(extract_tool_text(short_resp)?)
-        assert sc.field("fits")?.as_bool()?
-        assert sc.field("voice_rate")?.as_f64()? == 1.0
+            let short_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check_line_timing\",\"arguments\":{\"line\":\"Hello world\",\"seconds\":2.0}}}"
+            let .Some(short_resp) = handle_jsonrpc_line(ws, short_req) else { assert false; return }
+            let sc = std.json.Cursor.new(extract_tool_text(short_resp)?)
+            assert sc.field("fits")?.as_bool()?
+            assert sc.field("voice_rate")?.as_f64()? == 1.0
 
-        let long_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"check_line_timing\",\"arguments\":{\"line\":\"이 자막은 일 초 안에 절대 읽을 수 없을 정도로 아주 깁니다\",\"seconds\":1.0}}}"
-        let .Some(long_resp) = handle_jsonrpc_line(ws, long_req) else { assert false; return }
-        let lc = std.json.Cursor.new(extract_tool_text(long_resp)?)
-        assert !lc.field("fits")?.as_bool()?
-        assert lc.field("needed_seconds")?.as_f64()? > 1.65
+            let long_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"check_line_timing\",\"arguments\":{\"line\":\"이 자막은 일 초 안에 절대 읽을 수 없을 정도로 아주 깁니다\",\"seconds\":1.0}}}"
+            let .Some(long_resp) = handle_jsonrpc_line(ws, long_req) else { assert false; return }
+            let lc = std.json.Cursor.new(extract_tool_text(long_resp)?)
+            assert !lc.field("fits")?.as_bool()?
+            assert lc.field("needed_seconds")?.as_f64()? > 1.65
+        }
     }
 }
 
 test "unknown tool, unknown method, and malformed JSON return JSON-RPC errors" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let ws = setup_workspace()?
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
 
-        let unknown_tool = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}"
-        let .Some(ut_resp) = handle_jsonrpc_line(ws, unknown_tool) else { assert false; return }
-        let utc = std.json.Cursor.new(ut_resp)
-        assert utc.field("id")?.as_u64()? == 99
-        assert utc.field("error")?.field("code")?.as_i64()? == ERR_INVALID_PARAMS
+            let unknown_tool = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}"
+            let .Some(ut_resp) = handle_jsonrpc_line(ws, unknown_tool) else { assert false; return }
+            let utc = std.json.Cursor.new(ut_resp)
+            assert utc.field("id")?.as_u64()? == 99
+            assert utc.field("error")?.field("code")?.as_i64()? == ERR_INVALID_PARAMS
 
-        let unknown_method = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"resources/list\"}"
-        let .Some(um_resp) = handle_jsonrpc_line(ws, unknown_method) else { assert false; return }
-        let umc = std.json.Cursor.new(um_resp)
-        assert umc.field("error")?.field("code")?.as_i64()? == ERR_METHOD_NOT_FOUND
+            let unknown_method = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"resources/list\"}"
+            let .Some(um_resp) = handle_jsonrpc_line(ws, unknown_method) else { assert false; return }
+            let umc = std.json.Cursor.new(um_resp)
+            assert umc.field("error")?.field("code")?.as_i64()? == ERR_METHOD_NOT_FOUND
 
-        let bad_json = "{not valid json"
-        let .Some(bj_resp) = handle_jsonrpc_line(ws, bad_json) else { assert false; return }
-        let bjc = std.json.Cursor.new(bj_resp)
-        assert bjc.field("error")?.field("code")?.as_i64()? == ERR_PARSE
+            let bad_json = "{not valid json"
+            let .Some(bj_resp) = handle_jsonrpc_line(ws, bad_json) else { assert false; return }
+            let bjc = std.json.Cursor.new(bj_resp)
+            assert bjc.field("error")?.field("code")?.as_i64()? == ERR_PARSE
+        }
+    }
+}
+
+test "save_variant attaches a variant snapshot to an item feedback entry" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
+            let (id, _) = cutfac.core.create_item(ws, "Variant Clip", "", "", "")?
+            ws.write_text("items/$id/cut.mp4", "mp4-data")?
+            let fb = cutfac.core.add_feedback(ws, id, "Try punchier hook", "cut.mp4", 0.0, 2.0, 2)?
+            let fb_id = fb.id.clone()
+
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"save_variant\",\"arguments\":{\"item\":\"$id\",\"feedbackId\":\"$fb_id\",\"label\":\"Option A\",\"media\":\"cut.mp4\",\"revision\":\"rev-1\"}}}"
+            let .Some(resp) = handle_jsonrpc_line(ws, req) else { assert false; return }
+            assert !extract_tool_is_error(resp)?
+            let vc = std.json.Cursor.new(extract_tool_text(resp)?)
+            assert vc.field("label")?.as_str()? == "Option A"
+            assert vc.field("revision")?.as_str()? == "rev-1"
+            let saved_file = vc.field("file")?.as_str()?
+            assert saved_file.contains("option-a-cut.mp4")
+            assert ws.exists(saved_file)?
+        }
+    }
+}
+
+test "compose saves, reads, and rejects stale revisions" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
+            let (id, _) = cutfac.core.create_item(ws, "Compose Clip", "", "", "")?
+
+            // Initial read with no composition saved yet
+            let read0_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\"}}}"
+            let .Some(read0_resp) = handle_jsonrpc_line(ws, read0_req) else { assert false; return }
+            assert !extract_tool_is_error(read0_resp)?
+            let r0c = std.json.Cursor.new(extract_tool_text(read0_resp)?)
+            assert r0c.field("revision")?.as_str()? == ""
+
+            // Save first composition
+            let save1_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\",\"composition\":{\"fps\":30,\"width\":1080,\"height\":1920,\"scenes\":[{\"id\":\"s1\",\"frames\":90,\"source\":\"\",\"captions\":[]}]}}}}"
+            let .Some(save1_resp) = handle_jsonrpc_line(ws, save1_req) else { assert false; return }
+            assert !extract_tool_is_error(save1_resp)?
+            let s1c = std.json.Cursor.new(extract_tool_text(save1_resp)?)
+            let rev1 = s1c.field("revision")?.as_str()?
+            assert !rev1.is_empty()
+
+            // Read back composition + revision
+            let read1_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\"}}}"
+            let .Some(read1_resp) = handle_jsonrpc_line(ws, read1_req) else { assert false; return }
+            assert !extract_tool_is_error(read1_resp)?
+            let r1c = std.json.Cursor.new(extract_tool_text(read1_resp)?)
+            assert r1c.field("revision")?.as_str()? == rev1
+            assert r1c.field("composition")?.field("fps")?.as_u64()? == 30
+
+            // Stale expectedRevision fails with tool error
+            let stale_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\",\"expectedRevision\":\"stale-rev\",\"composition\":{\"fps\":60,\"width\":1080,\"height\":1920,\"scenes\":[{\"id\":\"s1\",\"frames\":120,\"source\":\"\",\"captions\":[]}]}}}}"
+            let .Some(stale_resp) = handle_jsonrpc_line(ws, stale_req) else { assert false; return }
+            assert extract_tool_is_error(stale_resp)?
+            let stale_msg = extract_tool_text(stale_resp)?
+            assert stale_msg.contains("Stale")
+
+            // Matching expectedRevision succeeds
+            let save2_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"compose\",\"arguments\":{\"item\":\"$id\",\"expectedRevision\":\"$rev1\",\"composition\":{\"fps\":60,\"width\":1080,\"height\":1920,\"scenes\":[{\"id\":\"s1\",\"frames\":120,\"source\":\"\",\"captions\":[]}]}}}}"
+            let .Some(save2_resp) = handle_jsonrpc_line(ws, save2_req) else { assert false; return }
+            assert !extract_tool_is_error(save2_resp)?
+            let rev2 = std.json.Cursor.new(extract_tool_text(save2_resp)?).field("revision")?.as_str()?
+            assert rev2 != rev1
+        }
+    }
+}
+
+test "verify_item, render missing-comp guard, and review_media missing-file guard" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
+            let (id, _) = cutfac.core.create_item(ws, "Verify Clip", "", "", "")?
+
+            // Without media, verify_item reports ok=false
+            let v1_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_item\",\"arguments\":{\"item\":\"$id\"}}}"
+            let .Some(v1_resp) = handle_jsonrpc_line(ws, v1_req) else { assert false; return }
+            assert !extract_tool_is_error(v1_resp)?
+            let v1c = std.json.Cursor.new(extract_tool_text(v1_resp)?)
+            assert !(v1c.field("ok")?.as_bool()?)
+
+            // Render without composition returns tool error (no ffmpeg spawned)
+            let render_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"render\",\"arguments\":{\"item\":\"$id\"}}}"
+            let .Some(render_resp) = handle_jsonrpc_line(ws, render_req) else { assert false; return }
+            assert extract_tool_is_error(render_resp)?
+
+            // review_media on missing file returns tool error (no ffmpeg spawned)
+            let rev_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"review_media\",\"arguments\":{\"item\":\"$id\",\"file\":\"missing.mp4\"}}}"
+            let .Some(rev_resp) = handle_jsonrpc_line(ws, rev_req) else { assert false; return }
+            assert extract_tool_is_error(rev_resp)?
+
+            // Add media + valid composition -> verify_item reports ok=true
+            ws.write_text("items/$id/final.mp4", "mp4-bytes")?
+            let comp = cutfac.core.Composition {
+                fps: 30,
+                scenes: [cutfac.core.Scene { id: "s1", frames: 60 }],
+            }
+            let _ = cutfac.core.save_composition(ws, id, comp, .None)?
+
+            let v2_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_item\",\"arguments\":{\"item\":\"$id\"}}}"
+            let .Some(v2_resp) = handle_jsonrpc_line(ws, v2_req) else { assert false; return }
+            assert !extract_tool_is_error(v2_resp)?
+            let v2c = std.json.Cursor.new(extract_tool_text(v2_resp)?)
+            assert v2c.field("ok")?.as_bool()?
+        }
+    }
+}
+
+test "get_format, check_format, learn_source, and list_learned" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = setup_workspace()?
+
+            // Create an incomplete format first
+            ws.mkdir("formats/reel-v1")?
+            ws.write_text("formats/reel-v1/format.yaml", "title: \"Reel V1\"\ndescription: \"\"\n")?
+
+            let gf_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_format\",\"arguments\":{\"id\":\"reel-v1\"}}}"
+            let .Some(gf_resp) = handle_jsonrpc_line(ws, gf_req) else { assert false; return }
+            assert !extract_tool_is_error(gf_resp)?
+            let gfc = std.json.Cursor.new(extract_tool_text(gf_resp)?)
+            assert gfc.field("id")?.as_str()? == "reel-v1"
+            assert gfc.field("title")?.as_str()? == "Reel V1"
+
+            let cf1_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"check_format\",\"arguments\":{\"id\":\"reel-v1\"}}}"
+            let .Some(cf1_resp) = handle_jsonrpc_line(ws, cf1_req) else { assert false; return }
+            assert !extract_tool_is_error(cf1_resp)?
+            let cf1c = std.json.Cursor.new(extract_tool_text(cf1_resp)?)
+            assert !(cf1c.field("ready")?.as_bool()?)
+
+            // Complete the format and re-check
+            ws.write_text("formats/reel-v1/format.yaml", "title: \"Reel V1\"\ndescription: \"9x16 vertical reel\"\n")?
+            ws.write_text("formats/reel-v1/README.md", "# Reel V1\n")?
+            ws.write_text("formats/reel-v1/template.yaml", "fps: 30\n")?
+
+            let cf2_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"check_format\",\"arguments\":{\"id\":\"reel-v1\"}}}"
+            let .Some(cf2_resp) = handle_jsonrpc_line(ws, cf2_req) else { assert false; return }
+            assert !extract_tool_is_error(cf2_resp)?
+            let cf2c = std.json.Cursor.new(extract_tool_text(cf2_resp)?)
+            assert cf2c.field("ready")?.as_bool()?
+
+            // learn_source + list_learned
+            let ls_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"learn_source\",\"arguments\":{\"id\":\"pacing-study\",\"kind\":\"video\",\"title\":\"Fast Pacing Study\",\"sourceUrl\":\"https://example.com/study\"}}}"
+            let .Some(ls_resp) = handle_jsonrpc_line(ws, ls_req) else { assert false; return }
+            assert !extract_tool_is_error(ls_resp)?
+            let lsc = std.json.Cursor.new(extract_tool_text(ls_resp)?)
+            assert lsc.field("id")?.as_str()? == "pacing-study"
+            assert lsc.field("kind")?.as_str()? == "video"
+            assert lsc.field("title")?.as_str()? == "Fast Pacing Study"
+
+            let ll_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_learned\",\"arguments\":{}}}"
+            let .Some(ll_resp) = handle_jsonrpc_line(ws, ll_req) else { assert false; return }
+            assert !extract_tool_is_error(ll_resp)?
+            let llc = std.json.Cursor.new(extract_tool_text(ll_resp)?)
+            assert llc.index(0)?.field("id")?.as_str()? == "pacing-study"
+            assert llc.index(0)?.field("title")?.as_str()? == "Fast Pacing Study"
+        }
     }
 }

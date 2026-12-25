@@ -10,6 +10,42 @@ priv fn status_tone(status: str) -> ui.kit.BadgeTone {
     }
 }
 
+priv fn decision_tone(decision: str) -> ui.kit.BadgeTone {
+    match decision {
+        "approved" => .Ok
+        "restored" => .Warn
+        _ => .Neutral
+    }
+}
+
+priv fn format_tenths(val: f64) -> str {
+    let tenths = (val * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+priv fn format_hundredths(val: f64) -> str {
+    let hundredths = (val * 100.0 + 0.5).to_u64()
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn frame_delta_text(before: u64, after: u64) -> str {
+    if after >= before {
+        let diff = after - before
+        "+$diff frames"
+    } else {
+        let diff = before - after
+        "-$diff frames"
+    }
+}
+
 priv fn draw_top_bar(s: StudioState, mut v: ui.View<StudioMsg>) {
     let t = ui.Theme.dark()
     let bar_st = v.style(ui.Style {
@@ -25,21 +61,25 @@ priv fn draw_top_bar(s: StudioState, mut v: ui.View<StudioMsg>) {
         color: .Some(t.muted)
     })
 
-    v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
-        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+    v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.text("title", "Cutfac Studio", title_st)
             v.text("workspace", s.workspace_name, ws_st)
         }
 
-        let labels = ["Board", "Editor", "Storyboard", "Brief"]
+        let labels = ["Board", "Editor", "Storyboard", "Timeline", "Formats", "Brief"]
         ui.kit.tabs(mut v, "tabs", labels, s.active_tab.index(), .Pill, .Dark, |ix: u64| {
             StudioMsg.SetTab(ix.to_u8())
         })
 
-        v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let item_count = s.items.len()
+            let fmt_count = s.formats.len()
             let open_fb = s.open_feedback_count()
             let fb_tone: ui.kit.BadgeTone = if open_fb > 0 { .Warn } else { .Ok }
-            ui.kit.badge(mut v, "open-fb", "$open_fb open feedback", fb_tone, .Dark)
+            ui.kit.badge(mut v, "items-count", "$item_count items", .Neutral, .Dark)
+            ui.kit.badge(mut v, "open-fb", "$open_fb fb", fb_tone, .Dark)
+            ui.kit.badge(mut v, "formats-count", "$fmt_count formats", .Link, .Dark)
             ui.kit.button(
                 mut v,
                 "quit",
@@ -147,7 +187,9 @@ priv fn draw_board_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
         ui.kit.card_titled(mut v, "workspace-card", s.workspace_name, s.workspace_root, .Subtle, .Dark) { mut v =>
             let total = s.items.len()
             let cuts_n = s.cuts.len()
-            v.text("stats", "$total items tracked · $cuts_n storyboard cuts loaded", body_st)
+            let fmt_n = s.formats.len()
+            let learned_n = s.learned.len()
+            v.text("stats", "$total items · $cuts_n cuts · $fmt_n formats · $learned_n learned sources", body_st)
         }
     }
 }
@@ -163,11 +205,11 @@ priv fn draw_editor_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
         color: .Some(t.muted)
     })
 
-    v.col("editor-stage", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+    v.scroll("editor-stage", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
         ui.kit.section_heading(mut v, "editor-heading", "VIDEO EDITOR", .Dark)
         let .Some(doc) = s.selected_doc.clone() else {
             ui.kit.card_toned(mut v, "no-selection", .Outlined, .Dark) { mut v =>
-                v.text("empty", "Select an item from the sidebar to inspect its hook and feedback.", muted_st)
+                v.text("empty", "Select an item from the sidebar to inspect its hook, history, and feedback.", muted_st)
             }
             return
         }
@@ -191,8 +233,48 @@ priv fn draw_editor_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
             }
         }
 
+        let ver_total = s.selected_history.versions.len()
+        let ver_cursor = s.selected_history.cursor
+        let hist_sub = if ver_total == 0 {
+            "No snapshots recorded yet"
+        } else {
+            "Version $ver_cursor of $ver_total"
+        }
+        ui.kit.card_titled(mut v, "history-card", "Version History", hist_sub, .Default, .Dark) { mut v =>
+            v.row("history-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                let current_label = if ver_cursor > 0 && ver_cursor <= ver_total {
+                    let cur = s.selected_history.versions[ver_cursor - 1].clone()
+                    let cid = cur.id
+                    let clabel = cur.label
+                    "$cid · $clabel"
+                } else {
+                    "Current workspace media"
+                }
+                v.text("history-current", current_label, body_st)
+                v.row("undo-redo", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    ui.kit.button(
+                        mut v,
+                        "undo-btn",
+                        "Undo",
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !s.can_undo() },
+                        .Dark,
+                        StudioMsg.StepUndo,
+                    )
+                    ui.kit.button(
+                        mut v,
+                        "redo-btn",
+                        "Redo",
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !s.can_redo() },
+                        .Dark,
+                        StudioMsg.StepRedo,
+                    )
+                }
+            }
+        }
+
         ui.kit.card_titled(mut v, "feedback-card", "Feedback", "Point-and-change notes", .Default, .Dark) { mut v =>
             let has_open = false
+            let has_any = !doc.feedback.is_empty()
             let k: u64 = 0
             while k < doc.feedback.len() {
                 if doc.feedback[k].is_open() {
@@ -202,7 +284,7 @@ priv fn draw_editor_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
                 k += 1
             }
 
-            if doc.feedback.is_empty() {
+            if !has_any {
                 v.text("no-fb", "No feedback notes on this item.", muted_st)
             } else {
                 v.col("fb-list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
@@ -211,22 +293,45 @@ priv fn draw_editor_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
                         let fb = doc.feedback[j].clone()
                         v.row_ix(j, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                             v.text("body", fb.body, body_st)
-                            let tone: ui.kit.BadgeTone = if fb.is_open() { .Warn } else { .Ok }
-                            ui.kit.badge(mut v, "fb-status", fb.status, tone, .Dark)
+                            v.row("fb-badges", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                let tone: ui.kit.BadgeTone = if fb.is_open() { .Warn } else { .Ok }
+                                ui.kit.badge(mut v, "fb-status", fb.status, tone, .Dark)
+                                if !fb.decision.is_empty() {
+                                    ui.kit.badge(mut v, "fb-decision", fb.decision, decision_tone(fb.decision), .Dark)
+                                }
+                            }
                         }
                         j += 1
                     }
                 }
             }
 
-            ui.kit.button(
-                mut v,
-                "resolve-fb",
-                "Resolve First Open Feedback",
-                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !has_open },
-                .Dark,
-                StudioMsg.ResolveFirstFeedback,
-            )
+            v.row("fb-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "resolve-fb",
+                    "Resolve",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !has_open },
+                    .Dark,
+                    StudioMsg.ResolveFirstFeedback,
+                )
+                ui.kit.button(
+                    mut v,
+                    "approve-fb",
+                    "Approve",
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: !has_any },
+                    .Dark,
+                    StudioMsg.ApproveFirstFeedback,
+                )
+                ui.kit.button(
+                    mut v,
+                    "restore-fb",
+                    "Restore",
+                    ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: !has_any },
+                    .Dark,
+                    StudioMsg.RestoreFirstFeedback,
+                )
+            }
         }
     }
 }
@@ -245,14 +350,44 @@ priv fn draw_storyboard_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
     v.col("storyboard-stage", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
         v.row("sb-header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
             ui.kit.section_heading(mut v, "sb-heading", "STORYBOARD CUTS", .Dark)
-            ui.kit.button(
-                mut v,
-                "add-cut",
-                "+ Add Quick Cut",
-                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
-                .Dark,
-                StudioMsg.AddQuickCut,
-            )
+            v.row("sb-actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "preview-adopt",
+                    "Preview Adopt",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    .Dark,
+                    StudioMsg.PreviewAdopt,
+                )
+                ui.kit.button(
+                    mut v,
+                    "add-cut",
+                    "+ Add Cut",
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                    .Dark,
+                    StudioMsg.AddQuickCut,
+                )
+            }
+        }
+
+        if s.adopt_preview is .Some(preview) {
+            let repl_n = preview.replaceable_scenes.len()
+            let miss_n = preview.missing_cuts.len()
+            let shift_n = preview.shifted_scenes.len()
+            let before_f = preview.total_frames_before
+            let after_f = preview.total_frames_after
+            let delta = frame_delta_text(before_f, after_f)
+            let repl_list = if repl_n == 0 { "none" } else { std.text.join(preview.replaceable_scenes, ", ") }
+            let miss_list = if miss_n == 0 { "none" } else { std.text.join(preview.missing_cuts, ", ") }
+            ui.kit.card_titled(mut v, "adopt-preview-card", "Adopt Preview", "Frames: $before_f -> $after_f ($delta)", .Subtle, .Dark) { mut v =>
+                v.row("adopt-badges", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.badge(mut v, "repl-badge", "$repl_n replaceable", .Ok, .Dark)
+                    ui.kit.badge(mut v, "miss-badge", "$miss_n missing cuts", .Warn, .Dark)
+                    ui.kit.badge(mut v, "shift-badge", "$shift_n shifted", .Neutral, .Dark)
+                }
+                v.text("adopt-repl", "Replaceable scenes: $repl_list", visual_st)
+                v.text("adopt-miss", "Missing cuts: $miss_list", visual_st)
+            }
         }
 
         v.scroll("cuts-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
@@ -260,15 +395,24 @@ priv fn draw_storyboard_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
             while i < s.cuts.len() {
                 let cut = s.cuts[i].clone()
                 let overrun = cutfac.core.line_overrun(cut.line, cut.seconds)
+                let rate = cutfac.core.voice_rate(cut.line, cut.seconds)
+                let rate_str = format_hundredths(rate)
+                let rate_tone: ui.kit.BadgeTone = if rate > 1.25 { .Warn } else { .Neutral }
                 v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
                     ui.kit.card_toned(mut v, "cut-card", .Default, .Dark) { mut v =>
                         v.row("cut-top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                            let sec = cut.seconds
+                            let sec = format_tenths(cut.seconds)
                             let cut_id = cut.id
-                            v.text("cut-id", "$cut_id · $sec s", visual_st)
-                            match overrun {
-                                .Some(needed) => ui.kit.badge(mut v, "timing", "Overrun · needs $needed s", .Danger, .Dark)
-                                .None => ui.kit.badge(mut v, "timing", "Timing OK", .Ok, .Dark)
+                            v.text("cut-id", "$cut_id · ${sec}s", visual_st)
+                            v.row("cut-badges", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                ui.kit.badge(mut v, "rate", "${rate_str}x voice", rate_tone, .Dark)
+                                match overrun {
+                                    .Some(needed) => {
+                                        let need_s = format_tenths(needed)
+                                        ui.kit.badge(mut v, "timing", "Overrun · needs ${need_s}s", .Danger, .Dark)
+                                    }
+                                    .None => ui.kit.badge(mut v, "timing", "Timing OK", .Ok, .Dark)
+                                }
                             }
                         }
                         v.text("cut-line", cut.line, line_st)
@@ -278,6 +422,157 @@ priv fn draw_storyboard_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
                     }
                 }
                 i += 1
+            }
+        }
+    }
+}
+
+priv fn draw_timeline_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+
+    v.col("timeline-stage", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.row("tl-header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            ui.kit.section_heading(mut v, "tl-heading", "COMPOSITION TIMELINE", .Dark)
+            ui.kit.button(
+                mut v,
+                "add-scene",
+                "+ Add Scene",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                .Dark,
+                StudioMsg.AddSampleScene,
+            )
+        }
+
+        let .Some(comp) = s.selected_composition.clone() else {
+            ui.kit.card_toned(mut v, "no-comp", .Outlined, .Dark) { mut v =>
+                v.text("empty-comp", "No composition.json loaded for this item. Click '+ Add Scene' to start a 1080x1920 timeline.", muted_st)
+            }
+            return
+        }
+
+        let w = comp.width
+        let h = comp.height
+        let fps = comp.fps
+        let total_frames = comp.total_frames()
+        let dur_str = format_tenths(comp.duration_seconds())
+        let rev = comp.revision_digest()
+
+        ui.kit.card_titled(mut v, "comp-summary", "${w}x${h} · ${fps} fps", "Duration: ${dur_str}s ($total_frames frames) · rev $rev", .Subtle, .Dark) { mut v =>
+            let sc_count = comp.scenes.len()
+            v.text("comp-scenes-count", "$sc_count scenes in timeline", muted_st)
+        }
+
+        v.scroll("scenes-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            if comp.scenes.is_empty() {
+                v.text("no-scenes", "Composition has no scenes yet.", muted_st)
+            } else {
+                let i: u64 = 0
+                while i < comp.scenes.len() {
+                    let sc = comp.scenes[i].clone()
+                    let range_text = match comp.scene_range(sc.id) {
+                        .Some((start_f, end_f)) => "frames $start_f..$end_f (${sc.frames}f)"
+                        .None => "${sc.frames}f"
+                    }
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        ui.kit.card_toned(mut v, "scene-card", .Default, .Dark) { mut v =>
+                            v.row("scene-top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                let sid = sc.id
+                                let src = if sc.source.is_empty() { "generated" } else { sc.source }
+                                v.text("scene-id", "$sid · $src", body_st)
+                                ui.kit.badge(mut v, "scene-range", range_text, .Link, .Dark)
+                            }
+                            if sc.captions.is_empty() {
+                                v.text("no-cap", "No captions", muted_st)
+                            } else {
+                                v.col("scene-caps", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                    let j: u64 = 0
+                                    while j < sc.captions.len() {
+                                        let cap = sc.captions[j].clone()
+                                        let ctext = cap.text
+                                        let csize = cap.font_size
+                                        v.row_ix(j, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                            v.text("cap-text", "Caption (${csize}px): $ctext", muted_st)
+                                        }
+                                        j += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_formats_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+
+    v.scroll("formats-stage", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        ui.kit.section_heading(mut v, "formats-heading", "WORKSPACE FORMATS", .Dark)
+        if s.formats.is_empty() {
+            ui.kit.card_toned(mut v, "no-formats", .Outlined, .Dark) { mut v =>
+                v.text("empty-fmt", "No format templates found under formats/.", muted_st)
+            }
+        } else {
+            v.col("formats-list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                let i: u64 = 0
+                while i < s.formats.len() {
+                    let fmt = s.formats[i].clone()
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        ui.kit.card_titled(mut v, "fmt-card", fmt.title, fmt.id, .Default, .Dark) { mut v =>
+                            let desc = if fmt.description.is_empty() {
+                                "Reusable video format template."
+                            } else {
+                                fmt.description
+                            }
+                            v.text("fmt-desc", desc, body_st)
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+
+        ui.kit.section_heading(mut v, "learned-heading", "LEARNED SOURCES", .Dark)
+        if s.learned.is_empty() {
+            ui.kit.card_toned(mut v, "no-learned", .Outlined, .Dark) { mut v =>
+                v.text("empty-learned", "No learned references recorded under learned/.", muted_st)
+            }
+        } else {
+            v.col("learned-list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                let j: u64 = 0
+                while j < s.learned.len() {
+                    let item = s.learned[j].clone()
+                    v.col_ix(j, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        ui.kit.card_titled(mut v, "learned-card", item.title, item.abs_dir, .Default, .Dark) { mut v =>
+                            v.row("learned-meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                ui.kit.badge(mut v, "learned-kind", item.kind, .Link, .Dark)
+                                let read_label = if item.unread { "Unread" } else { "Read" }
+                                let read_tone: ui.kit.BadgeTone = if item.unread { .Warn } else { .Ok }
+                                ui.kit.badge(mut v, "learned-unread", read_label, read_tone, .Dark)
+                            }
+                        }
+                    }
+                    j += 1
+                }
             }
         }
     }
@@ -332,6 +627,8 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                     .Board => draw_board_stage(s, mut v)
                     .Editor => draw_editor_stage(s, mut v)
                     .Storyboard => draw_storyboard_stage(s, mut v)
+                    .Timeline => draw_timeline_stage(s, mut v)
+                    .Formats => draw_formats_stage(s, mut v)
                     .Brief => draw_brief_stage(s, mut v)
                 }
             }

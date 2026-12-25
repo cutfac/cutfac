@@ -1,0 +1,233 @@
+namespace cutfac.core
+
+@derive(Eq, Show, std.Json)
+pub struct FormatDetail {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub abs_dir: str
+    pub has_readme: bool
+    pub has_template: bool
+    pub previews: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FormatCheckResult {
+    pub id: str
+    pub ready: bool
+    pub issues: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreateLearnedInput {
+    pub id: str
+    pub kind: str
+    pub title: str
+    pub source_url: str = ""
+}
+
+priv fn fl_y_str(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: str) -> str {
+    let .Some(child) = doc.get(node, key) else { return fallback.clone() }
+    doc.as_str(child) ?? fallback.clone()
+}
+
+priv fn fl_y_bool(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: bool) -> bool {
+    let .Some(child) = doc.get(node, key) else { return fallback }
+    let raw = (doc.as_str(child) ?? "").trim()
+    if raw == "true" { return true }
+    if raw == "false" { return false }
+    fallback
+}
+
+priv fn fl_yaml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn is_preview_media(name: str) -> bool {
+    name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
+    name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") ||
+    name.ends_with(".webp") || name.ends_with(".gif")
+}
+
+pub fn get_format(ws: Workspace, id: str) -> FormatDetail needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = ws.config.paths.formats
+    let rel_dir = "$dir/$id"
+    let abs_dir = ws.resolve(rel_dir)?
+    if !(ws.exists(rel_dir)?) {
+        fail .NotFound { message: "Format $id not found" }
+    }
+
+    let title = id.clone()
+    let description = ""
+    let yaml_rel = "$rel_dir/format.yaml"
+    if ws.exists(yaml_rel)? {
+        let raw = ws.read_text(yaml_rel) ?? ""
+        let ydoc = yaml.Doc.parse(raw) ?? yaml.Doc.new()
+        if ydoc.doc_root(0) is .Some(root) {
+            title = fl_y_str(ydoc, root, "title", id)
+            description = fl_y_str(ydoc, root, "description", "")
+        }
+    }
+
+    let has_readme = (ws.exists("$rel_dir/README.md")?) || (ws.exists("$rel_dir/readme.md")?)
+    let has_template = (ws.exists("$rel_dir/template")?) ||
+        (ws.exists("$rel_dir/template.yaml")?) ||
+        (ws.exists("$rel_dir/composition.json")?) ||
+        (ws.exists("$rel_dir/src")?)
+
+    let previews: Vec<str> = []
+    let entries = ws.list_dir(rel_dir)?
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if is_preview_media(name) {
+            previews.push(move name)
+        }
+        i += 1
+    }
+    let previews_dir = "$rel_dir/previews"
+    if ws.exists(previews_dir)? {
+        let p_entries = ws.list_dir(previews_dir)?
+        let j: u64 = 0
+        while j < p_entries.len() {
+            let pname = p_entries[j].name.clone()
+            if is_preview_media(pname) {
+                previews.push("previews/$pname")
+            }
+            j += 1
+        }
+    }
+
+    FormatDetail {
+        id: id.clone(),
+        title,
+        description,
+        abs_dir,
+        has_readme,
+        has_template,
+        previews,
+    }
+}
+
+pub fn check_format(ws: Workspace, id: str) -> FormatCheckResult needs { std.sys.Fs } fails { WorkspaceError } {
+    let detail = get_format(ws, id)?
+    let dir = ws.config.paths.formats
+    let issues: Vec<str> = []
+    if !(ws.exists("$dir/$id/format.yaml")?) {
+        issues.push("format.yaml is missing")
+    }
+    if detail.description.trim().is_empty() {
+        issues.push("format description is empty")
+    }
+    if !detail.has_readme {
+        issues.push("README.md is missing")
+    }
+    if !detail.has_template {
+        issues.push("template is missing")
+    }
+    FormatCheckResult {
+        id: id.clone(),
+        ready: issues.is_empty(),
+        issues,
+    }
+}
+
+pub fn list_learned(ws: Workspace) -> Vec<LearnedSummary> needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = ws.config.paths.learned
+    let entries = ws.list_dir(dir)?
+    let out: Vec<LearnedSummary> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if !name.starts_with(".") {
+            let rel_dir = "$dir/$name"
+            let abs_dir = ws.resolve(rel_dir) ?? ""
+            let kind = "reference"
+            let title = name.clone()
+            let unread = true
+            let yaml_rel = "$rel_dir/learned.yaml"
+            if ws.exists(yaml_rel) ?? false {
+                let raw = ws.read_text(yaml_rel) ?? ""
+                let ydoc = yaml.Doc.parse(raw) ?? yaml.Doc.new()
+                if ydoc.doc_root(0) is .Some(root) {
+                    kind = fl_y_str(ydoc, root, "kind", "reference")
+                    title = fl_y_str(ydoc, root, "title", name)
+                    unread = fl_y_bool(ydoc, root, "unread", true)
+                }
+            }
+            out.push(LearnedSummary {
+                id: name,
+                kind,
+                title,
+                abs_dir,
+                unread,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn create_learned(ws: Workspace, input: CreateLearnedInput) -> LearnedSummary needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let dir = ws.config.paths.learned
+    let id = if input.id.trim().is_empty() { slugify(input.title) } else { slugify(input.id) }
+    let kind = if input.kind.trim().is_empty() { "reference" } else { input.kind.trim().clone() }
+    let title = if input.title.trim().is_empty() { id.clone() } else { input.title.clone() }
+    let rel_dir = "$dir/$id"
+    ws.mkdir(rel_dir)?
+
+    let now = std.sys.Clock.now()
+    let yml = std.bytes.Bytes.with_capacity(256)
+    yml.push_str("id: ")
+    yml.push_str(fl_yaml_escape(id))
+    yml.push_str("\nkind: ")
+    yml.push_str(fl_yaml_escape(kind))
+    yml.push_str("\ntitle: ")
+    yml.push_str(fl_yaml_escape(title))
+    yml.push_str("\nunread: true\ncreated: ")
+    yml.push_str(fl_yaml_escape("$now"))
+    yml.push_byte(10)
+    if !input.source_url.is_empty() {
+        yml.push_str("sourceUrl: ")
+        yml.push_str(fl_yaml_escape(input.source_url))
+        yml.push_byte(10)
+    }
+    ws.write_text("$rel_dir/learned.yaml", yml.to_str() ?? "")?
+
+    let notes = std.bytes.Bytes.with_capacity(128)
+    notes.push_str("# ")
+    notes.push_str(title)
+    notes.push_str("\n\n")
+    if !input.source_url.is_empty() {
+        notes.push_str("Source: ")
+        notes.push_str(input.source_url)
+        notes.push_byte(10)
+    }
+    ws.write_text("$rel_dir/notes.md", notes.to_str() ?? "")?
+
+    let abs_dir = ws.resolve(rel_dir)?
+    LearnedSummary {
+        id,
+        kind,
+        title,
+        abs_dir,
+        unread: true,
+    }
+}

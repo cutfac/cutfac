@@ -1,0 +1,237 @@
+namespace cutfac.core
+
+test "history snapshot, undo, redo, and redo tail truncation in MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Launch Clip", "", "", "")?
+
+        assert load_history(ws, id).versions.is_empty()
+        assert undo_media(ws, id)?.is_none()
+        assert redo_media(ws, id)?.is_none()
+
+        ws.write_text("items/$id/video.mp4", "frame-data-v1")?
+        let v1 = record_media_snapshot(ws, id, "video.mp4", "Initial cut", "")?
+        assert v1.id == "v1"
+        assert ws.read_text(v1.snapshot_path)? == "frame-data-v1"
+
+        ws.write_text("items/$id/video.mp4", "frame-data-v2")?
+        let v2 = record_media_snapshot(ws, id, "video.mp4", "Tighter hook", "fb-1")?
+        assert v2.id == "v2"
+        assert v2.feedback_id == "fb-1"
+
+        ws.write_text("items/$id/video.mp4", "frame-data-v3")?
+        let v3 = record_media_snapshot(ws, id, "video.mp4", "Color grade", "")?
+        assert v3.id == "v3"
+
+        let doc = load_history(ws, id)
+        assert doc.cursor == 3
+        assert doc.versions.len() == 3
+
+        let undone = undo_media(ws, id)?
+        assert undone is .Some(u) && u.id == "v2"
+        assert ws.read_text("items/$id/video.mp4")? == "frame-data-v2"
+
+        let undone2 = undo_media(ws, id)?
+        assert undone2 is .Some(u) && u.id == "v1"
+        assert ws.read_text("items/$id/video.mp4")? == "frame-data-v1"
+
+        assert undo_media(ws, id)?.is_none()
+
+        let redone = redo_media(ws, id)?
+        assert redone is .Some(r) && r.id == "v2"
+        assert ws.read_text("items/$id/video.mp4")? == "frame-data-v2"
+
+        // Recording a new snapshot while cursor == 2 truncates v3
+        ws.write_text("items/$id/video.mp4", "frame-data-alt")?
+        let v3_alt = record_media_snapshot(ws, id, "video.mp4", "Alt ending", "")?
+        assert v3_alt.id == "v3"
+        let doc2 = load_history(ws, id)
+        assert doc2.cursor == 3
+        assert doc2.versions.len() == 3
+        assert doc2.versions[2].label == "Alt ending"
+        assert redo_media(ws, id)?.is_none()
+    }
+}
+
+test "save_variant copies snapshot, updates or appends, and decide_feedback persists" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Variant Test", "", "", "")?
+        let fb = add_feedback(ws, id, "Try punchier caption", "video.mp4", 0.0, 2.0, 2)?
+
+        ws.write_text("items/$id/video.mp4", "variant-a-bytes")?
+        let va = save_variant(ws, id, fb.id, "Option A", "video.mp4", "rev-1")?
+        assert va.label == "Option A"
+        assert va.file == "items/$id/history/variants/option-a-video.mp4"
+        assert ws.read_text(va.file)? == "variant-a-bytes"
+
+        // Updating same label replaces in place, adding new label appends
+        ws.write_text("items/$id/video.mp4", "variant-a-v2")?
+        let va2 = save_variant(ws, id, fb.id, "Option A", "video.mp4", "rev-2")?
+        assert va2.revision == "rev-2"
+        assert ws.read_text(va2.file)? == "variant-a-v2"
+
+        ws.write_text("items/$id/video.mp4", "variant-b-bytes")?
+        let vb = save_variant(ws, id, fb.id, "Option B", "video.mp4", "rev-3")?
+        assert vb.file == "items/$id/history/variants/option-b-video.mp4"
+
+        let raw_yaml = ws.read_text("items/$id/item.yaml")?
+        assert raw_yaml.contains("variantsSaved:")
+        assert raw_yaml.contains("Option A")
+        assert raw_yaml.contains("Option B")
+
+        assert !decide_feedback(ws, id, fb.id, "invalid")?
+        assert !decide_feedback(ws, id, "missing-fb", "approved")?
+        assert decide_feedback(ws, id, fb.id, "approved")?
+
+        let reloaded = get_item(ws, id)?
+        assert reloaded.feedback.len() == 1
+        assert reloaded.feedback[0].decision == "approved"
+
+        assert decide_feedback(ws, id, fb.id, "restored")?
+        let reloaded2 = get_item(ws, id)?
+        assert reloaded2.feedback[0].decision == "restored"
+    }
+}
+
+test "preview_adopt computes replaceable scenes, shifted scenes, missing cuts, and frames" {
+    let comp = Composition {
+        fps: 30,
+        scenes: [
+            Scene { id: "hook", frames: 60 },
+            Scene { id: "body", frames: 90 },
+            Scene { id: "outro", frames: 30 },
+        ],
+    }
+    let cuts: Vec<StoryCut> = [
+        StoryCut { id: "hook", seconds: 3.0, line: "New longer hook" },
+        StoryCut { id: "body", seconds: 3.0, line: "Same body" },
+        StoryCut { id: "cta", seconds: 2.0, line: "Brand new CTA" },
+    ]
+    let preview = preview_adopt(comp, cuts)
+    assert preview.total_frames_before == 180
+    assert preview.total_frames_after == 270
+    assert preview.replaceable_scenes.len() == 2
+    assert preview.replaceable_scenes[0] == "hook"
+    assert preview.replaceable_scenes[1] == "body"
+    assert preview.shifted_scenes.len() == 2
+    assert preview.shifted_scenes[0] == "body"
+    assert preview.shifted_scenes[1] == "outro"
+    assert preview.missing_cuts.len() == 1
+    assert preview.missing_cuts[0] == "cta"
+}
+
+test "sync_skill handles missing, current, edited, and updated states" {
+    provide { std.sys.MemFs } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        let r1 = sync_skill(ws, "# Cutfac Skill v1\n")?
+        assert r1.len() == 2
+        assert r1[0].status == "installed"
+        assert r1[1].status == "installed"
+        assert ws.exists(".cutfac/skill.sha")?
+
+        let r2 = sync_skill(ws, "# Cutfac Skill v1\n")?
+        assert r2[0].status == "current"
+        assert r2[1].status == "current"
+
+        // User edits Claude skill, leaves Agents skill untouched
+        ws.write_text(".claude/skills/cutfac/SKILL.md", "# Custom User Skill\n")?
+        let r3 = sync_skill(ws, "# Cutfac Skill v2\n")?
+        assert r3[0].status == "edited"
+        assert r3[1].status == "updated"
+        assert ws.read_text(".claude/skills/cutfac/SKILL.md")? == "# Custom User Skill\n"
+        assert ws.read_text(".agents/skills/cutfac/SKILL.md")? == "# Cutfac Skill v2\n"
+    }
+}
+
+test "connect_workspace_agents, codex_server_name, mcp_launch_spec, and build_agent_args" {
+    assert codex_server_name("My Studio", "/studio") == "cutfac-my-studio"
+    let kr_name = codex_server_name("숏폼 스튜디오", "/studio/kr")
+    assert kr_name.starts_with("cutfac-")
+    assert kr_name.len() == 13
+
+    let spec = mcp_launch_spec("/usr/local/bin/cutfac", "/studio")
+    assert spec.command == "/usr/local/bin/cutfac"
+    assert spec.args.len() == 3
+    assert spec.args[0] == "mcp"
+
+    let claude_args = build_agent_args(.Claude, "fix hook", "claude-sonnet", "high")
+    assert claude_args.len() == 6
+    assert claude_args[0] == "-p"
+    let codex_args = build_agent_args(.Codex, "fix hook", "o3", "medium")
+    assert codex_args[0] == "exec"
+    let oc_args = build_agent_args(.OpenCode, "fix hook", "sonnet", "")
+    assert oc_args[0] == "run"
+    let agy_args = build_agent_args(.Antigravity, "fix hook", "pro", "low")
+    assert agy_args[0] == "-p"
+
+    provide { std.sys.MemFs } {
+        init_workspace("/studio", "My Studio", "claude")?
+        let ws = open_workspace("/studio")?
+        let res = connect_workspace_agents(ws, "cutfac")?
+        assert res.len() == 4
+        assert ws.exists(".mcp.json")?
+        assert ws.exists("opencode.json")?
+        assert ws.exists(".agents/mcp_config.json")?
+        assert ws.read_text(".mcp.json")?.contains("mcpServers")
+        assert ws.read_text("opencode.json")?.contains("\"type\":\"local\"")
+        assert res[3].agent == "codex"
+        assert res[3].detail.contains("cutfac-my-studio")
+    }
+}
+
+test "get_format, check_format, create_learned, and list_learned in MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        // Incomplete format
+        ws.mkdir("formats/hook-reel")?
+        ws.write_text("formats/hook-reel/format.yaml", "title: \"Hook Reel\"\n")?
+        let check1 = check_format(ws, "hook-reel")?
+        assert !check1.ready
+        assert check1.issues.len() == 3
+
+        // Complete format with README, template, description, and previews
+        ws.write_text("formats/hook-reel/format.yaml", "title: \"Hook Reel\"\ndescription: \"Fast 9:16 opener\"\n")?
+        ws.write_text("formats/hook-reel/README.md", "# Hook Reel\n")?
+        ws.write_text("formats/hook-reel/template.yaml", "fps: 30\n")?
+        ws.write_text("formats/hook-reel/preview.mp4", "mp4")?
+        ws.mkdir("formats/hook-reel/previews")?
+        ws.write_text("formats/hook-reel/previews/frame.png", "png")?
+
+        let detail = get_format(ws, "hook-reel")?
+        assert detail.title == "Hook Reel"
+        assert detail.description == "Fast 9:16 opener"
+        assert detail.has_readme
+        assert detail.has_template
+        assert detail.previews.len() == 2
+
+        let check2 = check_format(ws, "hook-reel")?
+        assert check2.ready
+        assert check2.issues.is_empty()
+
+        // Learned items
+        assert list_learned(ws)?.is_empty()
+        let created = create_learned(ws, CreateLearnedInput {
+            id: "viral-hook-study",
+            kind: "tiktok",
+            title: "Viral Hook Study",
+            source_url: "https://example.com/clip",
+        })?
+        assert created.id == "viral-hook-study"
+        assert created.kind == "tiktok"
+        assert created.unread
+        assert ws.exists("learned/viral-hook-study/learned.yaml")?
+        assert ws.exists("learned/viral-hook-study/notes.md")?
+
+        let all_learned = list_learned(ws)?
+        assert all_learned.len() == 1
+        assert all_learned[0].title == "Viral Hook Study"
+        assert all_learned[0].unread
+    }
+}

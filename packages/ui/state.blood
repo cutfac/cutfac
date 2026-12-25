@@ -5,6 +5,8 @@ pub enum StudioTab {
     Board
     Editor
     Storyboard
+    Timeline
+    Formats
     Brief
 }
 
@@ -13,7 +15,9 @@ pub fn StudioTab.index(t: StudioTab) -> u64 {
         .Board => 0
         .Editor => 1
         .Storyboard => 2
-        .Brief => 3
+        .Timeline => 3
+        .Formats => 4
+        .Brief => 5
     }
 }
 
@@ -22,7 +26,9 @@ pub fn StudioTab.from_index(ix: u8) -> StudioTab {
         0 => .Board
         1 => .Editor
         2 => .Storyboard
-        3 => .Brief
+        3 => .Timeline
+        4 => .Formats
+        5 => .Brief
         _ => .Board
     }
 }
@@ -32,6 +38,8 @@ pub fn StudioTab.label(t: StudioTab) -> str {
         .Board => "Board"
         .Editor => "Editor"
         .Storyboard => "Storyboard"
+        .Timeline => "Timeline"
+        .Formats => "Formats"
         .Brief => "Brief"
     }
 }
@@ -43,6 +51,12 @@ pub enum StudioMsg {
     CycleStatus
     AddQuickCut
     ResolveFirstFeedback
+    PreviewAdopt
+    ApproveFirstFeedback
+    RestoreFirstFeedback
+    AddSampleScene
+    StepUndo
+    StepRedo
     Quit
 }
 
@@ -52,8 +66,16 @@ pub struct StudioState {
     pub workspace_root: str
     pub items: Vec<cutfac.core.ItemSummary> = []
     pub item_docs: Vec<cutfac.core.ItemDoc> = []
+    pub item_cuts: Vec<Vec<cutfac.core.StoryCut>> = []
+    pub item_compositions: Vec<Option<cutfac.core.Composition>> = []
+    pub item_histories: Vec<cutfac.core.HistoryDoc> = []
     pub selected_index: u64 = 0
     pub selected_doc: Option<cutfac.core.ItemDoc> = .None
+    pub selected_composition: Option<cutfac.core.Composition> = .None
+    pub selected_history: cutfac.core.HistoryDoc = cutfac.core.HistoryDoc {}
+    pub adopt_preview: Option<cutfac.core.AdoptPreview> = .None
+    pub formats: Vec<cutfac.core.FormatSummary> = []
+    pub learned: Vec<cutfac.core.LearnedSummary> = []
     pub active_tab: StudioTab = .Board
     pub cuts: Vec<cutfac.core.StoryCut> = []
     pub brief: str = ""
@@ -76,6 +98,14 @@ pub fn StudioState.selected_summary(s: StudioState) -> Option<cutfac.core.ItemSu
     } else {
         .None
     }
+}
+
+pub fn StudioState.can_undo(s: StudioState) -> bool {
+    !s.selected_history.versions.is_empty() && s.selected_history.cursor > 1
+}
+
+pub fn StudioState.can_redo(s: StudioState) -> bool {
+    s.selected_history.cursor < s.selected_history.versions.len()
 }
 
 priv fn next_status(raw: str) -> str {
@@ -125,9 +155,34 @@ priv fn doc_for_index(s: StudioState, idx: u64) -> Option<cutfac.core.ItemDoc> {
     .None
 }
 
+priv fn find_feedback_to_decide(doc: cutfac.core.ItemDoc, target_decision: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if !doc.feedback[i].is_open() && doc.feedback[i].decision.is_empty() {
+            return .Some(i)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < doc.feedback.len() {
+        if doc.feedback[j].decision != target_decision {
+            return .Some(j)
+        }
+        j += 1
+    }
+    .None
+}
+
 pub fn build_initial_state(ws: cutfac.core.Workspace) -> StudioState needs { std.sys.Fs } {
     let items = cutfac.core.list_items(ws) ?? []
+    let formats = cutfac.core.list_formats(ws) ?? []
+    let learned = cutfac.core.list_learned(ws) ?? []
+
     let item_docs: Vec<cutfac.core.ItemDoc> = []
+    let item_cuts: Vec<Vec<cutfac.core.StoryCut>> = []
+    let item_compositions: Vec<Option<cutfac.core.Composition>> = []
+    let item_histories: Vec<cutfac.core.HistoryDoc> = []
+
     let i: u64 = 0
     while i < items.len() {
         let id = items[i].id.clone()
@@ -137,6 +192,21 @@ pub fn build_initial_state(ws: cutfac.core.Workspace) -> StudioState needs { std
             format: items[i].format.clone()
         }
         item_docs.push(move loaded)
+
+        let plan = cutfac.core.load_planning(ws, id)
+        let cuts_for_item = if plan.cuts.is_empty() {
+            default_sample_cuts()
+        } else {
+            plan.cuts
+        }
+        item_cuts.push(move cuts_for_item)
+
+        let comp = cutfac.core.load_composition(ws, id)
+        item_compositions.push(move comp)
+
+        let hist = cutfac.core.load_history(ws, id)
+        item_histories.push(move hist)
+
         i += 1
     }
 
@@ -145,13 +215,29 @@ pub fn build_initial_state(ws: cutfac.core.Workspace) -> StudioState needs { std
     } else {
         .None
     }
+    let cuts = if !item_cuts.is_empty() {
+        item_cuts[0].clone()
+    } else {
+        default_sample_cuts()
+    }
+    let selected_composition: Option<cutfac.core.Composition> = if !item_compositions.is_empty() {
+        item_compositions[0].clone()
+    } else {
+        .None
+    }
+    let selected_history = if !item_histories.is_empty() {
+        item_histories[0].clone()
+    } else {
+        cutfac.core.HistoryDoc {}
+    }
 
     let brief = cutfac.core.read_brief(ws)
     let count = items.len()
+    let fmt_count = formats.len()
     let status_banner = if count == 0 {
-        "Workspace ready — no items yet"
+        "Workspace ready — no items yet ($fmt_count formats)"
     } else {
-        "Loaded $count workspace items"
+        "Loaded $count items · $fmt_count formats"
     }
 
     StudioState {
@@ -159,10 +245,18 @@ pub fn build_initial_state(ws: cutfac.core.Workspace) -> StudioState needs { std
         workspace_root: ws.root.clone()
         items
         item_docs
+        item_cuts
+        item_compositions
+        item_histories
         selected_index: 0
         selected_doc
+        selected_composition
+        selected_history
+        adopt_preview: .None
+        formats
+        learned
         active_tab: .Board
-        cuts: default_sample_cuts()
+        cuts
         brief
         status_banner
     }
@@ -174,6 +268,16 @@ pub fn update_state(mut s: StudioState, move msg: StudioMsg) {
             if idx < s.items.len() {
                 s.selected_index = idx
                 s.selected_doc = doc_for_index(s, idx)
+                if idx < s.item_cuts.len() {
+                    s.cuts = s.item_cuts[idx].clone()
+                }
+                if idx < s.item_compositions.len() {
+                    s.selected_composition = s.item_compositions[idx].clone()
+                }
+                if idx < s.item_histories.len() {
+                    s.selected_history = s.item_histories[idx].clone()
+                }
+                s.adopt_preview = .None
                 let title = s.items[idx].title.clone()
                 s.status_banner = "Selected: $title"
             }
@@ -209,6 +313,10 @@ pub fn update_state(mut s: StudioState, move msg: StudioMsg) {
                 visual: "B-roll clip"
             }
             s.cuts.push(move cut)
+            if s.selected_index < s.item_cuts.len() {
+                s.item_cuts[s.selected_index] = s.cuts.clone()
+            }
+            s.adopt_preview = .None
             s.status_banner = "Added cut-$next_num"
         }
         .ResolveFirstFeedback => {
@@ -239,6 +347,127 @@ pub fn update_state(mut s: StudioState, move msg: StudioMsg) {
                 s.items[s.selected_index].open_feedback -= 1
             }
             s.status_banner = "Resolved feedback $resolved_id"
+        }
+        .PreviewAdopt => {
+            let comp = s.selected_composition.clone() ?? cutfac.core.Composition {}
+            let preview = cutfac.core.preview_adopt(comp, s.cuts)
+            let repl = preview.replaceable_scenes.len()
+            let miss = preview.missing_cuts.len()
+            s.adopt_preview = .Some(move preview)
+            s.status_banner = "Adopt preview: $repl replaceable, $miss new cuts"
+        }
+        .ApproveFirstFeedback => {
+            let .Some(doc) = s.selected_doc.clone() else {
+                s.status_banner = "No item selected"
+                return
+            }
+            let .Some(fb_idx) = find_feedback_to_decide(doc, "approved") else {
+                s.status_banner = "No feedback to approve"
+                return
+            }
+            let was_open = doc.feedback[fb_idx].is_open()
+            let was_awaiting = doc.feedback[fb_idx].awaits_decision()
+            if was_open {
+                doc.feedback[fb_idx].status = "resolved"
+                doc.feedback[fb_idx].resolution = "Approved in Studio"
+            }
+            doc.feedback[fb_idx].decision = "approved"
+            let fb_id = doc.feedback[fb_idx].id.clone()
+            s.selected_doc = .Some(doc.clone())
+            if s.selected_index < s.item_docs.len() {
+                s.item_docs[s.selected_index] = move doc
+            }
+            if s.selected_index < s.items.len() {
+                if was_open && s.items[s.selected_index].open_feedback > 0 {
+                    s.items[s.selected_index].open_feedback -= 1
+                }
+                if was_awaiting && s.items[s.selected_index].awaiting_decision > 0 {
+                    s.items[s.selected_index].awaiting_decision -= 1
+                }
+            }
+            s.status_banner = "Approved feedback $fb_id"
+        }
+        .RestoreFirstFeedback => {
+            let .Some(doc) = s.selected_doc.clone() else {
+                s.status_banner = "No item selected"
+                return
+            }
+            let .Some(fb_idx) = find_feedback_to_decide(doc, "restored") else {
+                s.status_banner = "No feedback to restore"
+                return
+            }
+            let was_awaiting = doc.feedback[fb_idx].awaits_decision()
+            doc.feedback[fb_idx].decision = "restored"
+            let fb_id = doc.feedback[fb_idx].id.clone()
+            s.selected_doc = .Some(doc.clone())
+            if s.selected_index < s.item_docs.len() {
+                s.item_docs[s.selected_index] = move doc
+            }
+            if was_awaiting && s.selected_index < s.items.len() && s.items[s.selected_index].awaiting_decision > 0 {
+                s.items[s.selected_index].awaiting_decision -= 1
+            }
+            s.status_banner = "Restored feedback $fb_id"
+        }
+        .AddSampleScene => {
+            let comp = s.selected_composition.clone() ?? cutfac.core.Composition {}
+            let next_num = comp.scenes.len() + 1
+            let fps = if comp.fps == 0 { 30 } else { comp.fps }
+            let frames = cutfac.core.seconds_to_frames(2.5, fps)
+            let scene = cutfac.core.Scene {
+                id: "scene-$next_num"
+                frames
+                source: "clip-$next_num.mp4"
+                captions: [
+                    cutfac.core.CaptionLayer {
+                        id: "cap-$next_num"
+                        text: "Scene $next_num caption"
+                    },
+                ]
+            }
+            comp.scenes.push(move scene)
+            s.selected_composition = .Some(comp.clone())
+            if s.selected_index < s.item_compositions.len() {
+                s.item_compositions[s.selected_index] = .Some(move comp)
+            }
+            s.adopt_preview = .None
+            s.status_banner = "Added scene-$next_num"
+        }
+        .StepUndo => {
+            let total = s.selected_history.versions.len()
+            if total == 0 {
+                s.status_banner = "No history versions to undo"
+                return
+            }
+            let cur = if s.selected_history.cursor > total { total } else { s.selected_history.cursor }
+            if cur <= 1 {
+                s.status_banner = "Already at earliest version"
+                return
+            }
+            let next_cursor = cur - 1
+            s.selected_history.cursor = next_cursor
+            if s.selected_index < s.item_histories.len() {
+                s.item_histories[s.selected_index].cursor = next_cursor
+            }
+            let ver = s.selected_history.versions[next_cursor - 1].clone()
+            let vid = ver.id
+            let vlabel = ver.label
+            s.status_banner = "Undid to $vid ($vlabel)"
+        }
+        .StepRedo => {
+            let total = s.selected_history.versions.len()
+            if s.selected_history.cursor >= total {
+                s.status_banner = "Already at latest version"
+                return
+            }
+            let next_cursor = s.selected_history.cursor + 1
+            s.selected_history.cursor = next_cursor
+            if s.selected_index < s.item_histories.len() {
+                s.item_histories[s.selected_index].cursor = next_cursor
+            }
+            let ver = s.selected_history.versions[next_cursor - 1].clone()
+            let vid = ver.id
+            let vlabel = ver.label
+            s.status_banner = "Redid to $vid ($vlabel)"
         }
         .Quit => {
             s.status_banner = "Closing Cutfac Studio"

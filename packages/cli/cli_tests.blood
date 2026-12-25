@@ -6,14 +6,20 @@ test "help text lists all primary commands" {
     assert h.contains("cutfac studio")
     assert h.contains("cutfac serve")
     assert h.contains("cutfac mcp")
+    assert h.contains("cutfac verify")
+    assert h.contains("cutfac render")
+    assert h.contains("cutfac review")
+    assert h.contains("cutfac undo")
     assert h.contains("cutfac bench")
 }
 
-test "cli init and overview work end-to-end in MemFs" {
+test "cli end-to-end across core, server, mcp, and ui in MemFs" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let created = cutfac.core.init_workspace("/demo", "Demo", "claude")?
         assert created
         let ws = cutfac.core.open_workspace("/demo")?
+        let conns = cutfac.core.connect_workspace_agents(ws, "cutfac")?
+        assert conns.len() == 4
         let (id, _) = cutfac.core.create_item(ws, "First Short", "", "Hook", "")?
         assert id == "first-short"
         let ov = cutfac.core.workspace_overview(ws)?
@@ -21,5 +27,7 @@ test "cli init and overview work end-to-end in MemFs" {
         let reply = cutfac.server.dispatch_request(ws, "GET", "/api/workspace", "")
         assert reply.status == 200
         assert reply.body.contains("Demo")
+        let ui_state = cutfac.ui.build_initial_state(ws)
+        assert ui_state.items.len() == 1
     }
 }

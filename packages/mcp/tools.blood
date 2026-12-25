@@ -37,6 +37,34 @@ pub struct LineTimingOutput {
     pub voice_rate: f64
 }
 
+@derive(Eq, Show, std.Json)
+pub struct ComposeReadOutput {
+    pub item: str
+    pub composition: Option<cutfac.core.Composition>
+    pub revision: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ComposeSaveOutput {
+    pub revision: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RenderOutput {
+    pub item: str
+    pub output: str
+    pub path: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReviewMediaOutput {
+    pub item: str
+    pub file: str
+    pub contact_sheet: str
+    pub cols: u64
+    pub rows: u64
+}
+
 pub fn list_tool_defs() -> Vec<ToolDef> {
     [
         ToolDef {
@@ -89,6 +117,51 @@ pub fn list_tool_defs() -> Vec<ToolDef> {
             description: "Check whether a spoken or subtitle line fits within a target duration in seconds.",
             input_schema_json: "{\"type\":\"object\",\"properties\":{\"line\":{\"type\":\"string\"},\"seconds\":{\"type\":\"number\"}},\"required\":[\"line\",\"seconds\"],\"additionalProperties\":false}",
         },
+        ToolDef {
+            name: "save_variant",
+            description: "Save a named media variant attached to a feedback item.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"item\":{\"type\":\"string\"},\"feedbackId\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"media\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\"}},\"required\":[\"item\",\"feedbackId\",\"label\",\"media\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "compose",
+            description: "Read or save an item's composition.json with optional optimistic revision checking.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"item\":{\"type\":\"string\"},\"composition\":{\"type\":\"object\",\"properties\":{\"fps\":{\"type\":\"integer\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"scenes\":{\"type\":\"array\"}}},\"expectedRevision\":{\"type\":\"string\"}},\"required\":[\"item\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "render",
+            description: "Render an item's composition.json into an MP4 video file using ffmpeg.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"item\":{\"type\":\"string\"},\"output\":{\"type\":\"string\"}},\"required\":[\"item\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "review_media",
+            description: "Build a tiled contact sheet JPEG from an item's media file into items/<id>/review/contact.jpg.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"item\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"},\"cols\":{\"type\":\"integer\"},\"rows\":{\"type\":\"integer\"}},\"required\":[\"item\",\"file\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "verify_item",
+            description: "Verify an item's item.yaml, media files, composition.json, and open feedback.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"item\":{\"type\":\"string\"}},\"required\":[\"item\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "get_format",
+            description: "Read detailed metadata, template presence, and previews for a workspace format.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "check_format",
+            description: "Check whether a workspace format has all required files and is ready for use.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "list_learned",
+            description: "List all learned reference entries in the workspace.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "learn_source",
+            description: "Create a new learned reference entry in the workspace.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"sourceUrl\":{\"type\":\"string\"}},\"required\":[\"id\",\"kind\",\"title\"],\"additionalProperties\":false}",
+        },
     ]
 }
 
@@ -134,11 +207,15 @@ priv fn req_f64(c: std.json.Cursor, key: str) -> Option<f64> {
     try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
 }
 
+priv fn opt_u64_arg(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
 pub fn call_tool(
     ws: cutfac.core.Workspace,
     name: str,
     args_json: str,
-) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let .Some(args) = parse_args_object(args_json) else {
         return .InvalidArgs { message: "Tool arguments must be a JSON object" }
     }
@@ -311,6 +388,222 @@ pub fn call_tool(
                 voice_rate: rate,
             }
             .Ok { text: std.json.encode(out) }
+        }
+        "save_variant" => {
+            let .Some(item) = req_str(args, "item") else {
+                return .InvalidArgs { message: "save_variant requires a non-empty string 'item'" }
+            }
+            let .Some(feedback_id) = req_str(args, "feedbackId") else {
+                return .InvalidArgs { message: "save_variant requires a non-empty string 'feedbackId'" }
+            }
+            let .Some(label) = req_str(args, "label") else {
+                return .InvalidArgs { message: "save_variant requires a non-empty string 'label'" }
+            }
+            let .Some(media) = req_str(args, "media") else {
+                return .InvalidArgs { message: "save_variant requires a non-empty string 'media'" }
+            }
+            let revision = opt_str_arg(args, "revision") ?? ""
+            try {
+                let variant = cutfac.core.save_variant(ws, item, feedback_id, label, media, revision)?
+                .Ok { text: std.json.encode(variant) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "compose" => {
+            let .Some(item) = req_str(args, "item") else {
+                return .InvalidArgs { message: "compose requires a non-empty string 'item'" }
+            }
+            let expected_rev = opt_str_arg(args, "expectedRevision")
+            let comp_field = try { args.opt_field("composition")? } catch {
+                std.json.Bad { .. } => return .InvalidArgs { message: "compose 'composition' field is malformed" }
+            }
+            let has_comp = false
+            let comp_raw = ""
+            if comp_field is .Some(cc) {
+                let ckind = try { cc.kind()? } catch {
+                    std.json.Bad { .. } => return .InvalidArgs { message: "compose 'composition' field is invalid JSON" }
+                }
+                if ckind != .Null {
+                    if ckind != .Object {
+                        return .InvalidArgs { message: "compose 'composition' must be a JSON object" }
+                    }
+                    let raw_bytes = try { cc.raw()? } catch {
+                        std.json.Bad { .. } => return .InvalidArgs { message: "compose 'composition' could not be read" }
+                    }
+                    comp_raw = try { std.text.from_utf8_slice(raw_bytes)? } catch {
+                        std.Malformed { .. } => return .InvalidArgs { message: "compose 'composition' contains invalid UTF-8" }
+                    }
+                    has_comp = true
+                }
+            }
+            if !has_comp {
+                let current = cutfac.core.load_composition(ws, item)
+                let rev = match current {
+                    .Some(c) => c.revision_digest()
+                    .None => ""
+                }
+                let out = ComposeReadOutput {
+                    item,
+                    composition: current,
+                    revision: rev,
+                }
+                return .Ok { text: std.json.encode(out) }
+            }
+            let comp = try {
+                std.json.decode<cutfac.core.Composition>(comp_raw)?
+            } catch {
+                std.json.Bad { .. } => return .InvalidArgs { message: "compose 'composition' does not match Composition schema" }
+            }
+            try {
+                let rev = cutfac.core.save_composition(ws, item, comp, expected_rev)?
+                let out = ComposeSaveOutput { revision: rev }
+                .Ok { text: std.json.encode(out) }
+            } catch {
+                cutfac.core.WorkspaceError.NotFound { message }
+                | cutfac.core.WorkspaceError.InvalidConfig { message }
+                | cutfac.core.WorkspaceError.Io { message } => .ToolError { message: message.clone() }
+                cutfac.core.WorkspaceError.PathEscape { path } => .ToolError { message: "Path escapes workspace root: $path" }
+                cutfac.core.CompositionError.InvalidFps { fps } => .ToolError { message: "Invalid composition fps: $fps" }
+                cutfac.core.CompositionError.InvalidRange { from, until } => .ToolError { message: "Invalid composition range: $from..$until" }
+                cutfac.core.CompositionError.SceneNotFound { id } => .ToolError { message: "Scene not found: $id" }
+                cutfac.core.CompositionError.StaleRevision { expected, actual } => .ToolError { message: "Stale composition revision: expected '$expected', actual '$actual'" }
+            }
+        }
+        "render" => {
+            let .Some(item) = req_str(args, "item") else {
+                return .InvalidArgs { message: "render requires a non-empty string 'item'" }
+            }
+            let output_arg = opt_str_arg(args, "output") ?? "[9x16] video.mp4"
+            let output_name = if output_arg.trim().is_empty() { "[9x16] video.mp4" } else { output_arg.trim().clone() }
+            let .Some(comp) = cutfac.core.load_composition(ws, item) else {
+                return .ToolError { message: "No composition.json found for item '$item'" }
+            }
+            try {
+                let out_path = cutfac.core.render_composition_mp4(ws, item, comp, output_name)?
+                let out = RenderOutput {
+                    item,
+                    output: output_name,
+                    path: out_path,
+                }
+                .Ok { text: std.json.encode(out) }
+            } catch {
+                cutfac.core.WorkspaceError.NotFound { message }
+                | cutfac.core.WorkspaceError.InvalidConfig { message }
+                | cutfac.core.WorkspaceError.Io { message } => .ToolError { message: message.clone() }
+                cutfac.core.WorkspaceError.PathEscape { path } => .ToolError { message: "Path escapes workspace root: $path" }
+                cutfac.core.CompositionError.InvalidFps { fps } => .ToolError { message: "Invalid composition fps: $fps" }
+                cutfac.core.CompositionError.InvalidRange { from, until } => .ToolError { message: "Invalid composition range: $from..$until" }
+                cutfac.core.CompositionError.SceneNotFound { id } => .ToolError { message: "Scene not found: $id" }
+                cutfac.core.CompositionError.StaleRevision { expected, actual } => .ToolError { message: "Stale composition revision: expected '$expected', actual '$actual'" }
+                cutfac.core.MediaError.ToolUnavailable { tool } => .ToolError { message: "Required media tool not available: $tool" }
+                cutfac.core.MediaError.CommandFailed { tool, message } => .ToolError { message: "$tool failed: $message" }
+                cutfac.core.MediaError.ParseFailed { message } => .ToolError { message: "Media parse error: $message" }
+            }
+        }
+        "review_media" => {
+            let .Some(item) = req_str(args, "item") else {
+                return .InvalidArgs { message: "review_media requires a non-empty string 'item'" }
+            }
+            let .Some(file) = req_str(args, "file") else {
+                return .InvalidArgs { message: "review_media requires a non-empty string 'file'" }
+            }
+            let cols = opt_u64_arg(args, "cols") ?? 4
+            let rows = opt_u64_arg(args, "rows") ?? 4
+            let items_dir = ws.config.paths.items
+            let input_rel = "$items_dir/$item/$file"
+            let review_dir = "$items_dir/$item/review"
+            let output_rel = "$review_dir/contact.jpg"
+            try {
+                let input_path = ws.resolve(input_rel)?
+                if !(ws.exists(input_rel)?) {
+                    return .ToolError { message: "Media file '$file' not found on item '$item'" }
+                }
+                ws.mkdir(review_dir)?
+                let output_path = ws.resolve(output_rel)?
+                cutfac.core.build_contact_sheet(input_path, output_path, cols, rows)?
+                let out = ReviewMediaOutput {
+                    item,
+                    file,
+                    contact_sheet: output_path,
+                    cols,
+                    rows,
+                }
+                .Ok { text: std.json.encode(out) }
+            } catch {
+                cutfac.core.WorkspaceError.NotFound { message }
+                | cutfac.core.WorkspaceError.InvalidConfig { message }
+                | cutfac.core.WorkspaceError.Io { message } => .ToolError { message: message.clone() }
+                cutfac.core.WorkspaceError.PathEscape { path } => .ToolError { message: "Path escapes workspace root: $path" }
+                cutfac.core.MediaError.ToolUnavailable { tool } => .ToolError { message: "Required media tool not available: $tool" }
+                cutfac.core.MediaError.CommandFailed { tool, message } => .ToolError { message: "$tool failed: $message" }
+                cutfac.core.MediaError.ParseFailed { message } => .ToolError { message: "Media parse error: $message" }
+            }
+        }
+        "verify_item" => {
+            let .Some(item) = req_str(args, "item") else {
+                return .InvalidArgs { message: "verify_item requires a non-empty string 'item'" }
+            }
+            try {
+                let report = cutfac.core.verify_item_media(ws, item)?
+                .Ok { text: std.json.encode(report) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "get_format" => {
+            let .Some(id) = req_str(args, "id") else {
+                return .InvalidArgs { message: "get_format requires a non-empty string 'id'" }
+            }
+            try {
+                let detail = cutfac.core.get_format(ws, id)?
+                .Ok { text: std.json.encode(detail) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "check_format" => {
+            let .Some(id) = req_str(args, "id") else {
+                return .InvalidArgs { message: "check_format requires a non-empty string 'id'" }
+            }
+            try {
+                let res = cutfac.core.check_format(ws, id)?
+                .Ok { text: std.json.encode(res) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "list_learned" => {
+            try {
+                let learned = cutfac.core.list_learned(ws)?
+                .Ok { text: std.json.encode(learned) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "learn_source" => {
+            let .Some(id) = req_str(args, "id") else {
+                return .InvalidArgs { message: "learn_source requires a non-empty string 'id'" }
+            }
+            let .Some(kind) = req_str(args, "kind") else {
+                return .InvalidArgs { message: "learn_source requires a non-empty string 'kind'" }
+            }
+            let .Some(title) = req_str(args, "title") else {
+                return .InvalidArgs { message: "learn_source requires a non-empty string 'title'" }
+            }
+            let source_url = opt_str_arg(args, "sourceUrl") ?? ""
+            let input = cutfac.core.CreateLearnedInput {
+                id,
+                kind,
+                title,
+                source_url,
+            }
+            try {
+                let summary = cutfac.core.create_learned(ws, input)?
+                .Ok { text: std.json.encode(summary) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
         }
         _ => .UnknownTool { name: name.clone() }
     }

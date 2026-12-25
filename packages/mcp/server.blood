@@ -10,7 +10,7 @@ priv fn dispatch_tools_call(
     ws: cutfac.core.Workspace,
     id_raw: str,
     params_raw: Option<str>,
-) -> str needs { std.sys.Fs, std.sys.Clock } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let .Some(raw) = params_raw else {
         return format_error_response(.Some(id_raw.clone()), ERR_INVALID_PARAMS, "tools/call requires params object")
     }
@@ -55,7 +55,7 @@ priv fn dispatch_tools_call(
 pub fn handle_jsonrpc_line(
     ws: cutfac.core.Workspace,
     line: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if line.trim().is_empty() {
         return .None
     }
@@ -115,7 +115,7 @@ priv fn handle_stdio_frame(
     ws: cutfac.core.Workspace,
     buf: std.bytes.Bytes,
     line_end: u64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let line = try {
         buf.to_str_range(0, line_end)?
     } catch {
@@ -126,7 +126,7 @@ priv fn handle_stdio_frame(
 
 pub fn serve_stdio(
     ws: cutfac.core.Workspace,
-) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.with_capacity(4096)
     loop {
         while find_newline(buf) is .Some(nl) {

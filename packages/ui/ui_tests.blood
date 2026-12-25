@@ -1,6 +1,6 @@
 namespace cutfac.ui
 
-test "build_initial_state loads workspace items, selected doc, and brief from MemFs" {
+test "build_initial_state loads planning, composition, history, formats, learned, and brief from MemFs" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let _ = cutfac.core.init_workspace("/studio", "Demo Studio", "claude")?
         let ws = cutfac.core.open_workspace("/studio")?
@@ -9,6 +9,44 @@ test "build_initial_state loads workspace items, selected doc, and brief from Me
         let (_, _) = cutfac.core.create_item(ws, "Behind the Scenes", "short", "Quick intro", "Second cut")?
         let _ = cutfac.core.update_brief(ws, "# Studio Brief\nShip sharp 9x16 demos.")?
 
+        let plan = cutfac.core.PlanningDoc {
+            rev: 2
+            cuts: [
+                cutfac.core.StoryCut { id: "scene-1", seconds: 2.0, line: "Real planning hook", visual: "Opening shot" },
+                cutfac.core.StoryCut { id: "scene-2", seconds: 3.0, line: "Show the finished reel", visual: "Demo card" },
+            ]
+        }
+        let _ = cutfac.core.save_planning(ws, id1, plan)?
+
+        let comp = cutfac.core.Composition {
+            fps: 30
+            width: 1080
+            height: 1920
+            scenes: [
+                cutfac.core.Scene {
+                    id: "scene-1"
+                    frames: 45
+                    source: "intro.mp4"
+                    captions: [
+                        cutfac.core.CaptionLayer { id: "cap-1", text: "Real planning hook" },
+                    ]
+                },
+            ]
+        }
+        let _ = cutfac.core.save_composition(ws, id1, comp, .None)?
+
+        let _ = cutfac.core.record_media_snapshot(ws, id1, "clip.mp4", "Initial cut", "")?
+        let _ = cutfac.core.record_media_snapshot(ws, id1, "clip.mp4", "Tighter captions", "fb-1")?
+
+        ws.mkdir("formats/reel-9x16")?
+        ws.write_text("formats/reel-9x16/format.yaml", "title: \"9x16 Reel\"\ndescription: \"Fast vertical product demo\"\n")?
+        let _ = cutfac.core.create_learned(ws, cutfac.core.CreateLearnedInput {
+            id: "hook-pacing"
+            kind: "reference"
+            title: "Hook Pacing Study"
+            source_url: "https://example.com/hook"
+        })?
+
         let state = build_initial_state(ws)
         assert state.workspace_name == "Demo Studio"
         assert state.workspace_root == "/studio"
@@ -16,13 +54,30 @@ test "build_initial_state loads workspace items, selected doc, and brief from Me
         assert state.selected_index == 0
         assert state.selected_doc.is_some()
         assert state.active_tab == .Board
-        assert state.cuts.len() >= 3
+        assert state.cuts.len() == 2
+        assert state.cuts[0].id == "scene-1"
+        assert state.cuts[0].line == "Real planning hook"
+        assert state.selected_composition.is_some()
+        let .Some(loaded_comp) = state.selected_composition.clone() else { assert false }
+        assert loaded_comp.scenes.len() == 1
+        assert state.selected_history.versions.len() == 2
+        assert state.selected_history.cursor == 2
+        assert state.formats.len() == 1
+        assert state.formats[0].title == "9x16 Reel"
+        assert state.learned.len() == 1
+        assert state.learned[0].title == "Hook Pacing Study"
         assert state.brief.contains("Ship sharp 9x16 demos.")
         assert state.open_feedback_count() == 1
+
+        // Item 2 has no planning.json, so selecting it falls back to starter cuts.
+        update_state(mut state, .SelectItem(1))
+        assert state.cuts.len() == 3
+        assert state.selected_composition.is_none()
+        assert state.selected_history.versions.is_empty()
     }
 }
 
-test "update_state handles selection, tab switching, status cycling, quick cuts, feedback resolution, and quit" {
+test "update_state handles all 6 tabs, adopt preview, feedback approve/restore, add scene, and undo/redo" {
     let doc0 = cutfac.core.ItemDoc {
         title: "Launch Teaser"
         status: "drafting"
@@ -36,6 +91,26 @@ test "update_state handles selection, tab switching, status cycling, quick cuts,
         title: "Product Walkthrough"
         status: "review"
         hook: "Show the board first"
+    }
+    let comp0 = cutfac.core.Composition {
+        fps: 30
+        width: 1080
+        height: 1920
+        scenes: [
+            cutfac.core.Scene {
+                id: "cut-1"
+                frames: 45
+                source: "intro.mp4"
+                captions: [cutfac.core.CaptionLayer { id: "c1", text: "Intro" }]
+            },
+        ]
+    }
+    let hist0 = cutfac.core.HistoryDoc {
+        cursor: 2
+        versions: [
+            cutfac.core.HistoryVersion { id: "v1", at: "1", label: "First pass", media: "clip.mp4", snapshot_path: "v1-clip.mp4" },
+            cutfac.core.HistoryVersion { id: "v2", at: "2", label: "Caption fix", media: "clip.mp4", snapshot_path: "v2-clip.mp4" },
+        ]
     }
     let s = StudioState {
         workspace_name: "Demo Studio"
@@ -63,52 +138,124 @@ test "update_state handles selection, tab switching, status cycling, quick cuts,
         item_docs: [doc0.clone(), doc1]
         selected_index: 0
         selected_doc: .Some(doc0)
+        selected_composition: .Some(comp0)
+        selected_history: hist0
+        formats: [cutfac.core.FormatSummary { id: "reel", title: "9x16 Reel", description: "Vertical clip" }]
+        learned: [cutfac.core.LearnedSummary { id: "ref-1", kind: "reference", title: "Pacing Notes", abs_dir: "/studio/learned/ref-1", unread: true }]
         active_tab: .Board
-        cuts: [cutfac.core.StoryCut { id: "cut-1", seconds: 2.0, line: "Intro line" }]
+        cuts: [
+            cutfac.core.StoryCut { id: "cut-1", seconds: 2.0, line: "Intro line" },
+            cutfac.core.StoryCut { id: "cut-2", seconds: 1.5, line: "Second beat" },
+        ]
         brief: "# Brief"
         status_banner: "Ready"
     }
 
+    // Switch through all 6 tabs
+    update_state(mut s, .SetTab(0))
+    assert s.active_tab == .Board
     update_state(mut s, .SetTab(1))
     assert s.active_tab == .Editor
+    update_state(mut s, .SetTab(2))
+    assert s.active_tab == .Storyboard
+    update_state(mut s, .SetTab(3))
+    assert s.active_tab == .Timeline
+    update_state(mut s, .SetTab(4))
+    assert s.active_tab == .Formats
+    update_state(mut s, .SetTab(5))
+    assert s.active_tab == .Brief
 
+    // Status cycle
     update_state(mut s, .CycleStatus)
     assert s.items[0].status == "review"
     let .Some(d_after_cycle) = s.selected_doc.clone() else { assert false }
     assert d_after_cycle.status == "review"
 
+    // Resolve, Approve, Restore feedback
     update_state(mut s, .ResolveFirstFeedback)
     assert s.items[0].open_feedback == 1
     let .Some(d_after_fb) = s.selected_doc.clone() else { assert false }
     assert !d_after_fb.feedback[0].is_open()
     assert d_after_fb.feedback[1].is_open()
 
+    update_state(mut s, .ApproveFirstFeedback)
+    let .Some(d_after_app) = s.selected_doc.clone() else { assert false }
+    assert d_after_app.feedback[0].decision == "approved"
+
+    update_state(mut s, .RestoreFirstFeedback)
+    let .Some(d_after_res) = s.selected_doc.clone() else { assert false }
+    assert d_after_res.feedback[0].decision == "restored"
+
+    // PreviewAdopt
+    update_state(mut s, .PreviewAdopt)
+    let .Some(preview) = s.adopt_preview.clone() else { assert false }
+    assert preview.replaceable_scenes.len() == 1
+    assert preview.replaceable_scenes[0] == "cut-1"
+    assert preview.missing_cuts.len() == 1
+    assert preview.missing_cuts[0] == "cut-2"
+    assert preview.total_frames_before == 45
+    assert preview.total_frames_after == 105
+
+    // AddSampleScene
+    update_state(mut s, .AddSampleScene)
+    let .Some(comp_after) = s.selected_composition.clone() else { assert false }
+    assert comp_after.scenes.len() == 2
+    assert comp_after.scenes[1].id == "scene-2"
+    assert s.adopt_preview.is_none()
+
+    // StepUndo and StepRedo
+    assert s.can_undo()
+    assert !s.can_redo()
+    update_state(mut s, .StepUndo)
+    assert s.selected_history.cursor == 1
+    assert !s.can_undo()
+    assert s.can_redo()
+    update_state(mut s, .StepRedo)
+    assert s.selected_history.cursor == 2
+    assert s.can_undo()
+    assert !s.can_redo()
+
+    // Quick cut & item selection & quit
+    update_state(mut s, .AddQuickCut)
+    assert s.cuts.len() == 3
+    assert s.cuts[2].id == "cut-3"
+
     update_state(mut s, .SelectItem(1))
     assert s.selected_index == 1
     let .Some(d_sel) = s.selected_doc.clone() else { assert false }
     assert d_sel.title == "Product Walkthrough"
 
-    update_state(mut s, .AddQuickCut)
-    assert s.cuts.len() == 2
-    assert s.cuts[1].id == "cut-2"
-
-    update_state(mut s, .SetTab(2))
-    assert s.active_tab == .Storyboard
-
-    update_state(mut s, .SetTab(3))
-    assert s.active_tab == .Brief
-
     update_state(mut s, .Quit)
     assert s.status_banner == "Closing Cutfac Studio"
 }
 
-test "draw_studio renders all four tabs in headless dark window" {
+test "draw_studio renders all six tabs in headless dark window" {
     let doc = cutfac.core.ItemDoc {
         title: "Launch Teaser"
         status: "drafting"
         hook: "3-second hook"
         feedback: [
             cutfac.core.Feedback { id: "fb-1", at: "1", body: "Tighten intro", status: "open" },
+        ]
+    }
+    let comp = cutfac.core.Composition {
+        fps: 30
+        width: 1080
+        height: 1920
+        scenes: [
+            cutfac.core.Scene {
+                id: "cut-1"
+                frames: 75
+                source: "intro.mp4"
+                captions: [cutfac.core.CaptionLayer { id: "cap-1", text: "Short hook" }]
+            },
+        ]
+    }
+    let hist = cutfac.core.HistoryDoc {
+        cursor: 2
+        versions: [
+            cutfac.core.HistoryVersion { id: "v1", at: "1", label: "Draft 1", media: "clip.mp4", snapshot_path: "v1.mp4" },
+            cutfac.core.HistoryVersion { id: "v2", at: "2", label: "Draft 2", media: "clip.mp4", snapshot_path: "v2.mp4" },
         ]
     }
     let s = StudioState {
@@ -128,6 +275,14 @@ test "draw_studio renders all four tabs in headless dark window" {
         item_docs: [doc.clone()]
         selected_index: 0
         selected_doc: .Some(doc)
+        selected_composition: .Some(comp)
+        selected_history: hist
+        formats: [
+            cutfac.core.FormatSummary { id: "reel", title: "9x16 Reel", description: "Vertical demo" },
+        ]
+        learned: [
+            cutfac.core.LearnedSummary { id: "hook-study", kind: "reference", title: "Hook Study", abs_dir: "/studio/learned/hook-study", unread: true },
+        ]
         active_tab: .Board
         cuts: [
             cutfac.core.StoryCut { id: "cut-1", seconds: 2.5, line: "Short hook" },
@@ -137,11 +292,13 @@ test "draw_studio renders all four tabs in headless dark window" {
         status_banner: "Ready"
     }
 
+    update_state(mut s, .PreviewAdopt)
+
     let w = ui.Scene.open<StudioMsg>(256, 1200.0, 780.0)
     let sh = ui.Window.headless(.Dark)
 
     let tab_ix: u8 = 0
-    while tab_ix < 4 {
+    while tab_ix < 6 {
         update_state(mut s, .SetTab(tab_ix))
         w.invalidate()
         let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)

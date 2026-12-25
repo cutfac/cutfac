@@ -1,0 +1,263 @@
+namespace cutfac.core
+
+@derive(Eq, Show, std.Json)
+pub struct McpLaunchSpec {
+    pub command: str
+    pub args: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SkillSyncReport {
+    pub path: str
+    pub status: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentConnectResult {
+    pub agent: str
+    pub ok: bool
+    pub detail: str
+}
+
+priv fn ascii_slug(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let prev_dash = true
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+        let is_alnum = (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57)
+        if is_alnum {
+            out.push_byte(lower)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45)
+            prev_dash = true
+        }
+        i += 1
+    }
+    let raw = out.to_str() ?? ""
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == 45 {
+        end -= 1
+    }
+    raw[0..end].clone()
+}
+
+pub fn codex_server_name(ws_name: str, ws_root: str) -> str {
+    let clean = ascii_slug(ws_name)
+    let hash_full = fnv1a(if ws_root.is_empty() { ws_name } else { ws_root })
+    let suffix = hash_full[0..6]
+    if clean.is_empty() || clean == "cutfac" || clean == "workspace" {
+        return "cutfac-$suffix"
+    }
+    if clean.len() > 40 {
+        let short = clean[0..32]
+        return "cutfac-$short-$suffix"
+    }
+    "cutfac-$clean"
+}
+
+pub fn mcp_launch_spec(cli_bin: str, ws_root: str) -> McpLaunchSpec {
+    let cmd = if cli_bin.trim().is_empty() { "cutfac" } else { cli_bin.clone() }
+    let args: Vec<str> = ["mcp", "--workspace", ws_root.clone()]
+    McpLaunchSpec { command: cmd, args }
+}
+
+priv struct SkillSyncTarget {
+    dir_rel: str
+    file_rel: str
+    skill_content: str
+    prev_hash: str
+    new_hash: str
+}
+
+priv fn sync_single_skill(
+    ws: Workspace,
+    t: SkillSyncTarget,
+) -> SkillSyncReport needs { std.sys.Fs } fails { WorkspaceError } {
+    if !(ws.exists(t.file_rel)?) {
+        ws.mkdir(t.dir_rel)?
+        ws.write_text(t.file_rel, t.skill_content)?
+        return SkillSyncReport { path: t.file_rel.clone(), status: "installed" }
+    }
+    let existing = ws.read_text(t.file_rel)?
+    let existing_hash = fnv1a(existing)
+    if existing_hash == t.new_hash {
+        return SkillSyncReport { path: t.file_rel.clone(), status: "current" }
+    }
+    if !t.prev_hash.is_empty() && existing_hash == t.prev_hash {
+        ws.write_text(t.file_rel, t.skill_content)?
+        return SkillSyncReport { path: t.file_rel.clone(), status: "updated" }
+    }
+    SkillSyncReport { path: t.file_rel.clone(), status: "edited" }
+}
+
+pub fn sync_skill(ws: Workspace, skill_content: str) -> Vec<SkillSyncReport> needs { std.sys.Fs } fails { WorkspaceError } {
+    let new_hash = fnv1a(skill_content)
+    let sha_rel = "$STATE_DIR/skill.sha"
+    let prev_hash = (ws.read_text(sha_rel) ?? "").trim().clone()
+
+    let reports: Vec<SkillSyncReport> = []
+    let r1 = sync_single_skill(
+        ws,
+        SkillSyncTarget {
+            dir_rel: ".claude/skills/cutfac",
+            file_rel: ".claude/skills/cutfac/SKILL.md",
+            skill_content: skill_content.clone(),
+            prev_hash: prev_hash.clone(),
+            new_hash: new_hash.clone(),
+        },
+    )?
+    let r2 = sync_single_skill(
+        ws,
+        SkillSyncTarget {
+            dir_rel: ".agents/skills/cutfac",
+            file_rel: ".agents/skills/cutfac/SKILL.md",
+            skill_content: skill_content.clone(),
+            prev_hash: prev_hash.clone(),
+            new_hash: new_hash.clone(),
+        },
+    )?
+
+    let should_save_sha = r1.status == "installed" || r1.status == "updated" ||
+        r2.status == "installed" || r2.status == "updated" ||
+        (prev_hash.is_empty() && r1.status == "current" && r2.status == "current")
+    if should_save_sha {
+        ws.mkdir(STATE_DIR)?
+        ws.write_text(sha_rel, new_hash)?
+    }
+
+    reports.push(move r1)
+    reports.push(move r2)
+    reports
+}
+
+@derive(std.Json)
+priv struct McpServersMap {
+    pub cutfac: McpLaunchSpec
+}
+
+@derive(std.Json)
+priv struct McpServersFile {
+    pub mcpServers: McpServersMap
+}
+
+@derive(std.Json)
+priv struct OpenCodeServerEntry {
+    pub r#type: str
+    pub command: Vec<str>
+}
+
+@derive(std.Json)
+priv struct OpenCodeMcpMap {
+    pub cutfac: OpenCodeServerEntry
+}
+
+@derive(std.Json)
+priv struct OpenCodeFile {
+    pub mcp: OpenCodeMcpMap
+}
+
+priv fn format_mcp_servers_json(spec: McpLaunchSpec) -> str {
+    let doc = McpServersFile {
+        mcpServers: McpServersMap { cutfac: spec.clone() },
+    }
+    std.json.encode(doc)
+}
+
+priv fn format_opencode_json(spec: McpLaunchSpec) -> str {
+    let cmd_vec: Vec<str> = [spec.command.clone()]
+    let i: u64 = 0
+    while i < spec.args.len() {
+        cmd_vec.push(spec.args[i].clone())
+        i += 1
+    }
+    let doc = OpenCodeFile {
+        mcp: OpenCodeMcpMap {
+            cutfac: OpenCodeServerEntry {
+                r#type: "local",
+                command: move cmd_vec,
+            },
+        },
+    }
+    std.json.encode(doc)
+}
+
+pub fn connect_workspace_agents(ws: Workspace, cli_bin: str) -> Vec<AgentConnectResult> needs { std.sys.Fs } fails { WorkspaceError } {
+    let spec = mcp_launch_spec(cli_bin, ws.root)
+    let mcp_json = format_mcp_servers_json(spec)
+    let opencode_json = format_opencode_json(spec)
+
+    ws.write_text(".mcp.json", mcp_json)?
+    ws.write_text("opencode.json", opencode_json)?
+    ws.mkdir(".agents")?
+    ws.write_text(".agents/mcp_config.json", mcp_json)?
+
+    let srv = codex_server_name(ws.config.name, ws.root)
+    let cmd = spec.command
+    let root = ws.root
+
+    let results: Vec<AgentConnectResult> = [
+        AgentConnectResult { agent: "claude", ok: true, detail: "wrote .mcp.json" },
+        AgentConnectResult { agent: "opencode", ok: true, detail: "wrote opencode.json" },
+        AgentConnectResult { agent: "antigravity", ok: true, detail: "wrote .agents/mcp_config.json" },
+        AgentConnectResult {
+            agent: "codex",
+            ok: true,
+            detail: "codex mcp add $srv -- $cmd mcp --workspace $root",
+        },
+    ]
+    results
+}
+
+pub fn build_agent_args(agent: AgentName, prompt: str, model: str, effort: str) -> Vec<str> {
+    let args: Vec<str> = []
+    match agent {
+        .Claude => {
+            args.push("-p")
+            args.push(prompt.clone())
+            if !model.is_empty() {
+                args.push("--model")
+                args.push(model.clone())
+            }
+            if !effort.is_empty() {
+                args.push("--effort")
+                args.push(effort.clone())
+            }
+        }
+        .Codex => {
+            args.push("exec")
+            if !model.is_empty() {
+                args.push("--model")
+                args.push(model.clone())
+            }
+            if !effort.is_empty() {
+                args.push("-c")
+                args.push("model_reasoning_effort=$effort")
+            }
+            args.push(prompt.clone())
+        }
+        .OpenCode => {
+            args.push("run")
+            if !model.is_empty() {
+                args.push("--model")
+                args.push(model.clone())
+            }
+            args.push(prompt.clone())
+        }
+        .Antigravity => {
+            args.push("-p")
+            args.push(prompt.clone())
+            if !model.is_empty() {
+                args.push("--model")
+                args.push(model.clone())
+            }
+            if !effort.is_empty() {
+                args.push("--effort")
+                args.push(effort.clone())
+            }
+        }
+    }
+    args
+}

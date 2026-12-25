@@ -11,20 +11,24 @@ priv fn reason_phrase(status: u16) -> str {
         200 => "OK"
         201 => "Created"
         204 => "No Content"
+        206 => "Partial Content"
         400 => "Bad Request"
         403 => "Forbidden"
         404 => "Not Found"
         405 => "Method Not Allowed"
+        409 => "Conflict"
         413 => "Payload Too Large"
+        416 => "Range Not Satisfiable"
         500 => "Internal Server Error"
         _ => "OK"
     }
 }
 
-pub fn format_http_response(reply: HttpReply) -> str {
+pub fn format_http_response_bytes(reply: HttpReply) -> Vec<u8> {
     let reason = reason_phrase(reply.status)
-    let len = reply.body.len()
-    let out = std.bytes.Bytes.with_capacity(128 + len)
+    let use_bytes = !reply.body_bytes.is_empty()
+    let len = if use_bytes { reply.body_bytes.len() } else { reply.body.len() }
+    let out = std.bytes.Bytes.with_capacity(192 + len)
     out.push_str("HTTP/1.1 ")
     out.push_str("${reply.status} ")
     out.push_str(reason)
@@ -32,9 +36,27 @@ pub fn format_http_response(reply: HttpReply) -> str {
     out.push_str(reply.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_str("$len")
+    let i: u64 = 0
+    while i < reply.extra_headers.len() {
+        let (k, v) = reply.extra_headers[i].clone()
+        out.push_str("\r\n")
+        out.push_str(k)
+        out.push_str(": ")
+        out.push_str(v)
+        i += 1
+    }
     out.push_str("\r\nConnection: close\r\n\r\n")
-    out.push_str(reply.body)
-    out.to_str() ?? ""
+    if use_bytes {
+        out.push_bytes(reply.body_bytes)
+    } else {
+        out.push_str(reply.body)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn format_http_response(reply: HttpReply) -> str {
+    let raw = format_http_response_bytes(reply)
+    std.text.from_utf8(raw) ?? ""
 }
 
 priv fn ascii_lower_hdr(s: str) -> str {
@@ -90,7 +112,7 @@ priv fn parse_content_length(header_block: str) -> Option<u64> {
     .None
 }
 
-pub fn parse_http_request(raw: str) -> Option<(str, str, str, str)> {
+pub fn parse_http_request_with_headers(raw: str) -> Option<(str, str, str, Vec<(str, str)>, str)> {
     let .Some((head_end, sep_len)) = find_header_end(raw) else {
         return .None
     }
@@ -112,6 +134,7 @@ pub fn parse_http_request(raw: str) -> Option<(str, str, str, str)> {
     }
 
     let host = ""
+    let headers: Vec<(str, str)> = []
     let content_len: Option<u64> = .None
     let i: u64 = 1
     while i < lines.len() {
@@ -121,6 +144,7 @@ pub fn parse_http_request(raw: str) -> Option<(str, str, str, str)> {
             if colon < line.len() {
                 let name = ascii_lower_hdr(line[0..colon].trim())
                 let val = line[(colon + 1)..line.len()].trim()
+                headers.push((name.clone(), val.clone()))
                 if name == "host" {
                     host = val
                 } else if name == "content-length" {
@@ -136,6 +160,13 @@ pub fn parse_http_request(raw: str) -> Option<(str, str, str, str)> {
     let body = match content_len {
         .Some(n) => if n < rest.len() { rest[0..n].clone() } else { rest }
         .None => rest
+    }
+    .Some((method, target, host, headers, body))
+}
+
+pub fn parse_http_request(raw: str) -> Option<(str, str, str, str)> {
+    let .Some((method, target, host, _, body)) = parse_http_request_with_headers(raw) else {
+        return .None
     }
     .Some((method, target, host, body))
 }
@@ -205,13 +236,13 @@ pub fn serve_http(
             std.sys.IoError { .. } => break
         }
         let raw = read_http_request(client)
-        let reply = match parse_http_request(raw) {
+        let reply = match parse_http_request_with_headers(raw) {
             .None => HttpReply {
                 status: 400,
                 content_type: "application/json; charset=utf-8",
                 body: "{\"error\":\"Malformed HTTP request\"}",
             }
-            .Some((method, target, req_host, req_body)) => {
+            .Some((method, target, req_host, req_headers, req_body)) => {
                 if !is_allowed_host(req_host, display_host) {
                     HttpReply {
                         status: 403,
@@ -219,11 +250,11 @@ pub fn serve_http(
                         body: "{\"error\":\"Forbidden host\"}",
                     }
                 } else {
-                    dispatch_request(ws, method, target, req_body)
+                    dispatch_request_with_headers(ws, method, target, req_headers, req_body)
                 }
             }
         }
-        let wire = format_http_response(reply)
+        let wire = format_http_response_bytes(reply)
         std.sys.Net.send(client, wire) ?? ()
         std.sys.Net.close_quiet(move client)
     }

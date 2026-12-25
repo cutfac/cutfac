@@ -1,0 +1,82 @@
+namespace cutfac.core
+
+/// Load `items/<item_id>/composition.json` if present and valid JSON.
+pub fn load_composition(ws: Workspace, item_id: str) -> Option<Composition> needs { std.sys.Fs } {
+    let items_dir = ws.config.paths.items
+    let rel = "$items_dir/$item_id/composition.json"
+    let raw = ws.read_text(rel) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.json.decode<Composition>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Validate and save `items/<item_id>/composition.json`, optionally guarding against stale
+/// revisions, and pin an immutable snapshot under `history/compositions/<rev>.json`.
+/// Returns the new revision digest.
+pub fn save_composition(
+    ws: Workspace,
+    item_id: str,
+    comp: Composition,
+    expected_rev: Option<str>,
+) -> str needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    validate_composition(comp)?
+
+    if expected_rev is .Some(expected) {
+        let actual = match load_composition(ws, item_id) {
+            .Some(live) => live.revision_digest()
+            .None => ""
+        }
+        if expected != actual {
+            fail CompositionError.StaleRevision {
+                expected: expected.clone(),
+                actual,
+            }
+        }
+    }
+
+    let items_dir = ws.config.paths.items
+    let item_dir = "$items_dir/$item_id"
+    let history_dir = "$item_dir/history/compositions"
+    ws.mkdir(item_dir)?
+    ws.mkdir(history_dir)?
+
+    let rev = comp.revision_digest()
+    let encoded = std.json.encode(comp)
+    ws.write_text("$item_dir/composition.json", encoded)?
+    ws.write_text("$history_dir/$rev.json", encoded)?
+    rev
+}
+
+/// Load `items/<item_id>/planning.json`, defaulting to an empty `PlanningDoc` when absent.
+pub fn load_planning(ws: Workspace, item_id: str) -> PlanningDoc needs { std.sys.Fs } {
+    let items_dir = ws.config.paths.items
+    let rel = "$items_dir/$item_id/planning.json"
+    let raw = ws.read_text(rel) ?? ""
+    if raw.is_empty() {
+        return PlanningDoc {}
+    }
+    try {
+        std.json.decode<PlanningDoc>(raw)?
+    } catch {
+        std.json.Bad { .. } => PlanningDoc {}
+    }
+}
+
+/// Persist `items/<item_id>/planning.json` and return `doc.rev`.
+pub fn save_planning(
+    ws: Workspace,
+    item_id: str,
+    doc: PlanningDoc,
+) -> u64 needs { std.sys.Fs } fails { WorkspaceError } {
+    let items_dir = ws.config.paths.items
+    let item_dir = "$items_dir/$item_id"
+    ws.mkdir(item_dir)?
+    let encoded = std.json.encode(doc)
+    ws.write_text("$item_dir/planning.json", encoded)?
+    doc.rev
+}

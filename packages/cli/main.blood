@@ -3,7 +3,7 @@ namespace cutfac
 pub const VERSION: str = "2.0.0-blood"
 
 pub fn help_text() -> str {
-    "Cutfac $VERSION — Local-first short-form video studio (native Blood)\n\nUsage:\n  cutfac init [dir] [--name NAME] [--agent AGENT] [--no-connect]\n  cutfac studio [--workspace DIR]\n  cutfac serve [--workspace DIR] [--host HOST] [--port PORT]\n  cutfac mcp [--workspace DIR]\n  cutfac overview [--workspace DIR]\n  cutfac items [--workspace DIR]\n  cutfac bench\n  cutfac --version | --help\n"
+    "Cutfac $VERSION — Local-first short-form video studio (native Blood)\n\nUsage:\n  cutfac init [dir] [--name NAME] [--agent AGENT] [--no-connect]\n  cutfac studio [--workspace DIR]\n  cutfac serve [--workspace DIR] [--host HOST] [--port PORT]\n  cutfac mcp [--workspace DIR]\n  cutfac overview [--workspace DIR]\n  cutfac items [--workspace DIR]\n  cutfac formats [--workspace DIR]\n  cutfac learned [--workspace DIR]\n  cutfac verify <item_id> [--workspace DIR]\n  cutfac render <item_id> [--workspace DIR] [--output FILE]\n  cutfac review <item_id> <file> [--workspace DIR]\n  cutfac undo <item_id> [--workspace DIR]\n  cutfac redo <item_id> [--workspace DIR]\n  cutfac bench\n  cutfac --version | --help\n"
 }
 
 priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
@@ -33,6 +33,21 @@ priv fn print_out(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError 
     std.sys.Stdio.write_out(bytes.view_of())?
 }
 
+priv fn report_ws_error(prefix: str, err: cutfac.core.WorkspaceError) -> u8 needs { std.sys.Stdio } {
+    match err {
+        cutfac.core.WorkspaceError.NotFound { message }
+        | cutfac.core.WorkspaceError.InvalidConfig { message }
+        | cutfac.core.WorkspaceError.Io { message } => {
+            std.sys.Stdio.eprintln("$prefix: $message")
+            1
+        }
+        cutfac.core.WorkspaceError.PathEscape { path } => {
+            std.sys.Stdio.eprintln("$prefix: path escape blocked ($path)")
+            1
+        }
+    }
+}
+
 priv fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
     let dir = if args.len() >= 2 && !args[1].starts_with("-") { args[1].clone() } else { "." }
     let name = flag_value(args, "--name", "cutfac")
@@ -43,8 +58,20 @@ priv fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
     } else {
         print_out("Workspace already exists at $dir\n")?
     }
+    let ws = cutfac.core.open_workspace(dir)?
     if has_flag(args, "--no-connect") {
         print_out("Connect your agent with: cutfac mcp --workspace $dir\n")?
+    } else {
+        let connections = cutfac.core.connect_workspace_agents(ws, "cutfac")?
+        let i: u64 = 0
+        while i < connections.len() {
+            let c = connections[i].clone()
+            let mark = if c.ok { "+" } else { "-" }
+            let ag = c.agent
+            let detail = c.detail
+            print_out("  [$mark] $ag: $detail\n")?
+            i += 1
+        }
     }
     0
 }
@@ -65,7 +92,83 @@ priv fn cmd_items(ws_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     0
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, ui.WindowHost } {
+priv fn cmd_formats(ws_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
+    let ws = cutfac.core.open_workspace(ws_dir)?
+    let formats = cutfac.core.list_formats(ws)?
+    let encoded = std.json.encode(formats)
+    print_out("$encoded\n")?
+    0
+}
+
+priv fn cmd_learned(ws_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
+    let ws = cutfac.core.open_workspace(ws_dir)?
+    let learned = cutfac.core.list_learned(ws)?
+    let encoded = std.json.encode(learned)
+    print_out("$encoded\n")?
+    0
+}
+
+priv fn cmd_verify(ws_dir: str, item_id: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
+    let ws = cutfac.core.open_workspace(ws_dir)?
+    let report = cutfac.core.verify_item_media(ws, item_id)?
+    let encoded = std.json.encode(report)
+    print_out("$encoded\n")?
+    if report.ok { 0 } else { 1 }
+}
+
+priv fn cmd_render(ws_dir: str, item_id: str, output_name: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError, cutfac.core.CompositionError, cutfac.core.MediaError } {
+    let ws = cutfac.core.open_workspace(ws_dir)?
+    let .Some(comp) = cutfac.core.load_composition(ws, item_id) else {
+        std.sys.Stdio.eprintln("cutfac render: no composition.json found for item '$item_id'")
+        return 1
+    }
+    let out_path = cutfac.core.render_composition_mp4(ws, item_id, comp, output_name)?
+    print_out("Rendered $out_path\n")?
+    0
+}
+
+priv fn cmd_review(ws_dir: str, item_id: str, file_name: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError, cutfac.core.MediaError } {
+    let ws = cutfac.core.open_workspace(ws_dir)?
+    let items_dir = ws.config.paths.items
+    let input_path = ws.resolve("$items_dir/$item_id/$file_name")?
+    ws.mkdir("$items_dir/$item_id/review")?
+    let out_path = ws.resolve("$items_dir/$item_id/review/contact.jpg")?
+    cutfac.core.build_contact_sheet(input_path, out_path, 4, 4)?
+    print_out("Contact sheet written to $out_path\n")?
+    0
+}
+
+priv fn cmd_undo(ws_dir: str, item_id: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
+    let ws = cutfac.core.open_workspace(ws_dir)?
+    match cutfac.core.undo_media(ws, item_id)? {
+        .Some(v) => {
+            let encoded = std.json.encode(v)
+            print_out("$encoded\n")?
+            0
+        }
+        .None => {
+            print_out("Nothing to undo\n")?
+            0
+        }
+    }
+}
+
+priv fn cmd_redo(ws_dir: str, item_id: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
+    let ws = cutfac.core.open_workspace(ws_dir)?
+    match cutfac.core.redo_media(ws, item_id)? {
+        .Some(v) => {
+            let encoded = std.json.encode(v)
+            print_out("$encoded\n")?
+            0
+        }
+        .None => {
+            print_out("Nothing to redo\n")?
+            0
+        }
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
         return try {
             print_out(help_text())?
@@ -88,56 +191,144 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
 
     if cmd == "init" {
         return try { cmd_init(args)? } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cutfac init I/O error")
-                1
-            }
-            cutfac.core.WorkspaceError.NotFound { message }
-            | cutfac.core.WorkspaceError.InvalidConfig { message }
-            | cutfac.core.WorkspaceError.Io { message } => {
-                std.sys.Stdio.eprintln("cutfac init error: $message")
-                1
-            }
-            cutfac.core.WorkspaceError.PathEscape { path } => {
-                std.sys.Stdio.eprintln("cutfac init path escape: $path")
-                1
-            }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac init I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac init", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac init", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac init", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac init", cutfac.core.WorkspaceError.PathEscape { path })
         }
     }
     if cmd == "overview" {
         return try { cmd_overview(ws_dir)? } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cutfac overview I/O error")
-                1
-            }
-            cutfac.core.WorkspaceError.NotFound { message }
-            | cutfac.core.WorkspaceError.InvalidConfig { message }
-            | cutfac.core.WorkspaceError.Io { message } => {
-                std.sys.Stdio.eprintln("cutfac overview error: $message")
-                1
-            }
-            cutfac.core.WorkspaceError.PathEscape { path } => {
-                std.sys.Stdio.eprintln("cutfac overview path escape: $path")
-                1
-            }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac overview I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac overview", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac overview", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac overview", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac overview", cutfac.core.WorkspaceError.PathEscape { path })
         }
     }
     if cmd == "items" {
         return try { cmd_items(ws_dir)? } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cutfac items I/O error")
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac items I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac items", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac items", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac items", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac items", cutfac.core.WorkspaceError.PathEscape { path })
+        }
+    }
+    if cmd == "formats" {
+        return try { cmd_formats(ws_dir)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac formats I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac formats", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac formats", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac formats", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac formats", cutfac.core.WorkspaceError.PathEscape { path })
+        }
+    }
+    if cmd == "learned" {
+        return try { cmd_learned(ws_dir)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac learned I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac learned", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac learned", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac learned", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac learned", cutfac.core.WorkspaceError.PathEscape { path })
+        }
+    }
+    if cmd == "verify" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: cutfac verify <item_id> [--workspace DIR]")
+            return 2
+        }
+        return try { cmd_verify(ws_dir, args[1])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac verify I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac verify", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac verify", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac verify", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac verify", cutfac.core.WorkspaceError.PathEscape { path })
+        }
+    }
+    if cmd == "render" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: cutfac render <item_id> [--workspace DIR] [--output FILE]")
+            return 2
+        }
+        let output_name = flag_value(args, "--output", "[9x16] video.mp4")
+        return try { cmd_render(ws_dir, args[1], output_name)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac render I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac render", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac render", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac render", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac render", cutfac.core.WorkspaceError.PathEscape { path })
+            cutfac.core.CompositionError.InvalidFps { .. }
+            | cutfac.core.CompositionError.InvalidRange { .. }
+            | cutfac.core.CompositionError.SceneNotFound { .. }
+            | cutfac.core.CompositionError.StaleRevision { .. } => {
+                std.sys.Stdio.eprintln("cutfac render: invalid composition")
                 1
             }
-            cutfac.core.WorkspaceError.NotFound { message }
-            | cutfac.core.WorkspaceError.InvalidConfig { message }
-            | cutfac.core.WorkspaceError.Io { message } => {
-                std.sys.Stdio.eprintln("cutfac items error: $message")
+            cutfac.core.MediaError.ToolUnavailable { tool } => {
+                std.sys.Stdio.eprintln("cutfac render: missing tool $tool")
                 1
             }
-            cutfac.core.WorkspaceError.PathEscape { path } => {
-                std.sys.Stdio.eprintln("cutfac items path escape: $path")
+            cutfac.core.MediaError.CommandFailed { tool, message } => {
+                std.sys.Stdio.eprintln("cutfac render: $tool failed: $message")
                 1
             }
+            cutfac.core.MediaError.ParseFailed { message } => {
+                std.sys.Stdio.eprintln("cutfac render: parse error: $message")
+                1
+            }
+        }
+    }
+    if cmd == "review" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: cutfac review <item_id> <file> [--workspace DIR]")
+            return 2
+        }
+        return try { cmd_review(ws_dir, args[1], args[2])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac review I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac review", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac review", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac review", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac review", cutfac.core.WorkspaceError.PathEscape { path })
+            cutfac.core.MediaError.ToolUnavailable { tool } => {
+                std.sys.Stdio.eprintln("cutfac review: missing tool $tool")
+                1
+            }
+            cutfac.core.MediaError.CommandFailed { tool, message } => {
+                std.sys.Stdio.eprintln("cutfac review: $tool failed: $message")
+                1
+            }
+            cutfac.core.MediaError.ParseFailed { message } => {
+                std.sys.Stdio.eprintln("cutfac review: parse error: $message")
+                1
+            }
+        }
+    }
+    if cmd == "undo" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: cutfac undo <item_id> [--workspace DIR]")
+            return 2
+        }
+        return try { cmd_undo(ws_dir, args[1])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac undo I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac undo", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac undo", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac undo", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac undo", cutfac.core.WorkspaceError.PathEscape { path })
+        }
+    }
+    if cmd == "redo" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: cutfac redo <item_id> [--workspace DIR]")
+            return 2
+        }
+        return try { cmd_redo(ws_dir, args[1])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac redo I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac redo", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac redo", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac redo", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac redo", cutfac.core.WorkspaceError.PathEscape { path })
         }
     }
     if cmd == "bench" {
@@ -145,20 +336,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
             run_benchmarks()?
             0
         } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cutfac bench I/O error")
-                1
-            }
-            cutfac.core.WorkspaceError.NotFound { message }
-            | cutfac.core.WorkspaceError.InvalidConfig { message }
-            | cutfac.core.WorkspaceError.Io { message } => {
-                std.sys.Stdio.eprintln("cutfac bench error: $message")
-                1
-            }
-            cutfac.core.WorkspaceError.PathEscape { path } => {
-                std.sys.Stdio.eprintln("cutfac bench path escape: $path")
-                1
-            }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cutfac bench I/O error"); 1 }
+            cutfac.core.WorkspaceError.NotFound { message } => report_ws_error("cutfac bench", cutfac.core.WorkspaceError.NotFound { message })
+            cutfac.core.WorkspaceError.InvalidConfig { message } => report_ws_error("cutfac bench", cutfac.core.WorkspaceError.InvalidConfig { message })
+            cutfac.core.WorkspaceError.Io { message } => report_ws_error("cutfac bench", cutfac.core.WorkspaceError.Io { message })
+            cutfac.core.WorkspaceError.PathEscape { path } => report_ws_error("cutfac bench", cutfac.core.WorkspaceError.PathEscape { path })
         }
     }
     if cmd == "mcp" {

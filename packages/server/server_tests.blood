@@ -177,3 +177,456 @@ test "formats and brief get and update" {
         assert std.text.contains(brief1.body, "Focus on 30s demos.")
     }
 }
+
+test "mime_type_for_path maps media and workspace file extensions" {
+    assert mime_type_for_path("items/demo/cut.mp4") == "video/mp4"
+    assert mime_type_for_path("items/demo/CLIP.MOV") == "video/quicktime"
+    assert mime_type_for_path("preview.webm") == "video/webm"
+    assert mime_type_for_path("thumb.jpg") == "image/jpeg"
+    assert mime_type_for_path("thumb.JPEG") == "image/jpeg"
+    assert mime_type_for_path("frame.png") == "image/png"
+    assert mime_type_for_path("cover.webp") == "image/webp"
+    assert mime_type_for_path("voice.wav") == "audio/wav"
+    assert mime_type_for_path("meta.json") == "application/json; charset=utf-8"
+    assert mime_type_for_path("brief.md") == "text/markdown; charset=utf-8"
+    assert mime_type_for_path("cutfac.yaml") == "text/yaml; charset=utf-8"
+    assert mime_type_for_path("archive.bin") == "application/octet-stream"
+}
+
+test "parse_byte_range handles full, open-ended, suffix, and invalid ranges" {
+    assert parse_byte_range("bytes=0-9", 100) == .Some((0, 9))
+    assert parse_byte_range("bytes=50-500", 100) == .Some((50, 99))
+    assert parse_byte_range("Bytes=10-", 100) == .Some((10, 99))
+    assert parse_byte_range("bytes=-20", 100) == .Some((80, 99))
+    assert parse_byte_range("bytes=-250", 100) == .Some((0, 99))
+
+    assert parse_byte_range("bytes=100-120", 100).is_none()
+    assert parse_byte_range("bytes=100-", 100).is_none()
+    assert parse_byte_range("bytes=20-10", 100).is_none()
+    assert parse_byte_range("bytes=-0", 100).is_none()
+    assert parse_byte_range("bytes=0-0", 0).is_none()
+    assert parse_byte_range("items=0-5", 100).is_none()
+    assert parse_byte_range("bytes=-", 100).is_none()
+}
+
+test "files route serves binary payloads, 206 byte ranges, 416 out-of-range, 403 escape, and 404" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        ws.mkdir("items/reel")?
+        let full_path = ws.resolve("items/reel/clip.mp4")?
+        let payload: Vec<u8> = [0, 255, 254, 65, 66, 67, 68, 69, 70, 71]
+        std.sys.Fs.write(full_path, payload)?
+
+        let full_reply = dispatch_request(ws, "GET", "/files/items/reel/clip.mp4", "")
+        assert full_reply.status == 200
+        assert full_reply.content_type == "video/mp4"
+        assert full_reply.body_bytes == payload
+        assert full_reply.extra_headers.contains(("Accept-Ranges", "bytes"))
+
+        let wire_full = format_http_response_bytes(full_reply)
+        assert wire_full.len() > payload.len()
+        assert wire_full[wire_full.len() - 10] == 0
+        assert wire_full[wire_full.len() - 9] == 255
+        assert wire_full[wire_full.len() - 8] == 254
+
+        let partial = dispatch_request_with_headers(
+            ws,
+            "GET",
+            "/files/items/reel/clip.mp4",
+            [("Range", "bytes=2-5")],
+            "",
+        )
+        assert partial.status == 206
+        assert partial.content_type == "video/mp4"
+        assert partial.body_bytes == [254, 65, 66, 67]
+        assert partial.extra_headers.contains(("Content-Range", "bytes 2-5/10"))
+        assert partial.extra_headers.contains(("Accept-Ranges", "bytes"))
+
+        let wire_partial = format_http_response_bytes(partial)
+        let hdr_prefix = std.text.from_utf8(wire_partial.slice(0, 120)) ?? ""
+        assert std.text.contains(hdr_prefix, "HTTP/1.1 206 Partial Content\r\n")
+        assert std.text.contains(hdr_prefix, "Content-Length: 4\r\n")
+        assert std.text.contains(hdr_prefix, "Content-Range: bytes 2-5/10\r\n")
+
+        let open_end = dispatch_request_with_headers(
+            ws,
+            "GET",
+            "/files/items/reel/clip.mp4",
+            [("range", "bytes=7-")],
+            "",
+        )
+        assert open_end.status == 206
+        assert open_end.body_bytes == [69, 70, 71]
+        assert open_end.extra_headers.contains(("Content-Range", "bytes 7-9/10"))
+
+        let suffix = dispatch_request_with_headers(
+            ws,
+            "GET",
+            "/files/items/reel/clip.mp4",
+            [("Range", "bytes=-3")],
+            "",
+        )
+        assert suffix.status == 206
+        assert suffix.body_bytes == [69, 70, 71]
+        assert suffix.extra_headers.contains(("Content-Range", "bytes 7-9/10"))
+
+        let bad_range = dispatch_request_with_headers(
+            ws,
+            "GET",
+            "/files/items/reel/clip.mp4",
+            [("Range", "bytes=50-60")],
+            "",
+        )
+        assert bad_range.status == 416
+        assert bad_range.extra_headers.contains(("Content-Range", "bytes */10"))
+
+        let escaped = dispatch_request(ws, "GET", "/files/../secret", "")
+        assert escaped.status == 403
+
+        let escaped_enc = dispatch_request(ws, "GET", "/files/..%2Fsecret", "")
+        assert escaped_enc.status == 403
+
+        let missing = dispatch_request(ws, "GET", "/files/items/reel/missing.mp4", "")
+        assert missing.status == 404
+    }
+}
+
+test "parse_http_request_with_headers extracts Range header and /api/events emits SSE frames" {
+    let raw = "GET /files/demo.mp4 HTTP/1.1\r\nHost: 127.0.0.1:4317\r\nRange: bytes=0-99\r\n\r\n"
+    let .Some((method, target, host, headers, body)) = parse_http_request_with_headers(raw) else {
+        assert false
+        return ()
+    }
+    assert method == "GET"
+    assert target == "/files/demo.mp4"
+    assert host == "127.0.0.1:4317"
+    assert body == ""
+    assert headers.contains(("range", "bytes=0-99"))
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let ev = dispatch_request(ws, "GET", "/api/events", "")
+        assert ev.status == 200
+        assert ev.content_type == "text/event-stream"
+        assert ev.extra_headers.contains(("Cache-Control", "no-cache"))
+        assert std.text.contains(ev.body, "event: change\ndata: workspace\n\n")
+        assert std.text.contains(ev.body, "event: workspace\ndata: ")
+        assert std.text.contains(ev.body, "\"Demo Studio\"")
+
+        let wire = format_http_response(ev)
+        assert std.text.contains(wire, "Content-Type: text/event-stream\r\n")
+        assert std.text.contains(wire, "Cache-Control: no-cache\r\n")
+    }
+}
+
+test "item planning GET and POST round-trip and path escape guard" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let created = dispatch_request(ws, "POST", "/api/items", "{\"title\":\"Plan Demo\"}")
+        assert created.status == 201
+
+        let empty_plan = dispatch_request(ws, "GET", "/api/item/planning?id=plan-demo", "")
+        assert empty_plan.status == 200
+        assert std.text.contains(empty_plan.body, "\"rev\":1")
+        assert std.text.contains(empty_plan.body, "\"cuts\":[]")
+
+        let save_body = "{\"id\":\"plan-demo\",\"planning\":{\"rev\":3,\"cuts\":[{\"id\":\"c1\",\"seconds\":2.5,\"line\":\"Hook line\",\"visual\":\"closeup\"}],\"canvas\":[{\"id\":\"n1\",\"kind\":\"note\",\"x\":10.0,\"y\":20.0,\"w\":120.0,\"h\":80.0,\"text\":\"keep snappy\",\"rev\":2}]}}"
+        let saved = dispatch_request(ws, "POST", "/api/item/planning", save_body)
+        assert saved.status == 200
+        assert saved.body == "{\"rev\":3}"
+
+        let loaded = dispatch_request(ws, "GET", "/api/item/planning?id=plan-demo", "")
+        assert loaded.status == 200
+        assert std.text.contains(loaded.body, "\"rev\":3")
+        assert std.text.contains(loaded.body, "\"Hook line\"")
+        assert std.text.contains(loaded.body, "\"keep snappy\"")
+
+        let missing_id = dispatch_request(ws, "GET", "/api/item/planning", "")
+        assert missing_id.status == 400
+
+        let escaped = dispatch_request(ws, "GET", "/api/item/planning?id=..%2Fsecret", "")
+        assert escaped.status == 400
+    }
+}
+
+test "item composition GET, POST, optimistic locking 409 Conflict, and validation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let created = dispatch_request(ws, "POST", "/api/items", "{\"title\":\"Comp Demo\"}")
+        assert created.status == 201
+
+        let none_reply = dispatch_request(ws, "GET", "/api/item/composition?id=comp-demo", "")
+        assert none_reply.status == 200
+        assert none_reply.body == "{\"composition\":null,\"revision\":null}"
+
+        let comp1 = "{\"id\":\"comp-demo\",\"composition\":{\"fps\":30,\"width\":1080,\"height\":1920,\"scenes\":[{\"id\":\"s1\",\"frames\":60,\"source\":\"a.mp4\",\"captions\":[]}]}}"
+        let saved1 = dispatch_request(ws, "POST", "/api/item/composition", comp1)
+        assert saved1.status == 200
+        let rev1 = std.json.Cursor.new(saved1.body).str_or("revision", "")?
+        assert !rev1.is_empty()
+
+        let loaded1 = dispatch_request(ws, "GET", "/api/item/composition?id=comp-demo", "")
+        assert loaded1.status == 200
+        assert std.text.contains(loaded1.body, "\"revision\":\"$rev1\"")
+        assert std.text.contains(loaded1.body, "\"id\":\"s1\"")
+
+        let comp2 = "{\"id\":\"comp-demo\",\"expectedRevision\":\"$rev1\",\"composition\":{\"fps\":30,\"width\":1080,\"height\":1920,\"scenes\":[{\"id\":\"s1\",\"frames\":90,\"source\":\"a.mp4\",\"captions\":[]}]}}"
+        let saved2 = dispatch_request(ws, "POST", "/api/item/composition", comp2)
+        assert saved2.status == 200
+        let rev2 = std.json.Cursor.new(saved2.body).str_or("revision", "")?
+        assert !rev2.is_empty()
+        assert rev2 != rev1
+
+        let stale = dispatch_request(
+            ws,
+            "POST",
+            "/api/item/composition",
+            "{\"id\":\"comp-demo\",\"expectedRevision\":\"$rev1\",\"composition\":{\"fps\":30,\"width\":1080,\"height\":1920,\"scenes\":[]}}",
+        )
+        assert stale.status == 409
+        assert std.text.contains(stale.body, "\"expected\":\"$rev1\"")
+        assert std.text.contains(stale.body, "\"actual\":\"$rev2\"")
+        let wire_stale = format_http_response(stale)
+        assert wire_stale.starts_with("HTTP/1.1 409 Conflict\r\n")
+
+        let bad_fps = dispatch_request(
+            ws,
+            "POST",
+            "/api/item/composition",
+            "{\"id\":\"comp-demo\",\"composition\":{\"fps\":0,\"width\":1080,\"height\":1920,\"scenes\":[]}}",
+        )
+        assert bad_fps.status == 400
+    }
+}
+
+test "item history, undo, and redo endpoints restore snapshots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let created = dispatch_request(ws, "POST", "/api/items", "{\"title\":\"Hist Demo\"}")
+        assert created.status == 201
+
+        let hist0 = dispatch_request(ws, "GET", "/api/item/history?id=hist-demo", "")
+        assert hist0.status == 200
+        assert std.text.contains(hist0.body, "\"cursor\":0")
+
+        ws.write_text("items/hist-demo/cut.mp4", "version-one")?
+        let _ = cutfac.core.record_media_snapshot(ws, "hist-demo", "cut.mp4", "initial", "")?
+        ws.write_text("items/hist-demo/cut.mp4", "version-two")?
+        let _ = cutfac.core.record_media_snapshot(ws, "hist-demo", "cut.mp4", "tighter cut", "")?
+
+        let hist2 = dispatch_request(ws, "GET", "/api/item/history?id=hist-demo", "")
+        assert hist2.status == 200
+        assert std.text.contains(hist2.body, "\"cursor\":2")
+        assert std.text.contains(hist2.body, "\"tighter cut\"")
+
+        let undone = dispatch_request(ws, "POST", "/api/item/undo", "{\"id\":\"hist-demo\"}")
+        assert undone.status == 200
+        assert std.text.contains(undone.body, "\"ok\":true")
+        assert std.text.contains(undone.body, "\"id\":\"v1\"")
+        assert (ws.read_text("items/hist-demo/cut.mp4")?) == "version-one"
+
+        let undone_again = dispatch_request(ws, "POST", "/api/item/undo", "{\"id\":\"hist-demo\"}")
+        assert undone_again.status == 200
+        assert std.text.contains(undone_again.body, "\"ok\":false")
+        assert std.text.contains(undone_again.body, "\"version\":null")
+
+        let redone = dispatch_request(ws, "POST", "/api/item/redo", "{\"id\":\"hist-demo\"}")
+        assert redone.status == 200
+        assert std.text.contains(redone.body, "\"ok\":true")
+        assert std.text.contains(redone.body, "\"id\":\"v2\"")
+        assert (ws.read_text("items/hist-demo/cut.mp4")?) == "version-two"
+    }
+}
+
+test "feedback decide endpoint validates decision and updates item feedback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let created = dispatch_request(ws, "POST", "/api/items", "{\"title\":\"Decide Demo\"}")
+        assert created.status == 201
+
+        let added = dispatch_request(
+            ws,
+            "POST",
+            "/api/feedback",
+            "{\"item\":\"decide-demo\",\"body\":\"Try slower pacing\"}",
+        )
+        assert added.status == 201
+        let fb_id = std.json.Cursor.new(added.body).str_or("id", "")?
+
+        let bad_decision = dispatch_request(
+            ws,
+            "POST",
+            "/api/item/feedback/decide",
+            "{\"item\":\"decide-demo\",\"feedbackId\":\"$fb_id\",\"decision\":\"maybe\"}",
+        )
+        assert bad_decision.status == 400
+
+        let missing_fb = dispatch_request(
+            ws,
+            "POST",
+            "/api/item/feedback/decide",
+            "{\"item\":\"decide-demo\",\"feedbackId\":\"fb-nope\",\"decision\":\"approved\"}",
+        )
+        assert missing_fb.status == 404
+
+        let approved = dispatch_request(
+            ws,
+            "POST",
+            "/api/item/feedback/decide",
+            "{\"item\":\"decide-demo\",\"feedbackId\":\"$fb_id\",\"decision\":\"approved\"}",
+        )
+        assert approved.status == 200
+        assert std.text.contains(approved.body, "\"decided\":true")
+        assert std.text.contains(approved.body, "\"decision\":\"approved\"")
+
+        let item = dispatch_request(ws, "GET", "/api/item?id=decide-demo", "")
+        assert item.status == 200
+        assert std.text.contains(item.body, "\"decision\":\"approved\"")
+
+        let restored = dispatch_request(
+            ws,
+            "POST",
+            "/api/item/feedback/decide",
+            "{\"item\":\"decide-demo\",\"feedbackId\":\"$fb_id\",\"decision\":\"restored\"}",
+        )
+        assert restored.status == 200
+        assert std.text.contains(restored.body, "\"decision\":\"restored\"")
+    }
+}
+
+test "adopt preview computes replaceable, missing, and shifted scenes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let created = dispatch_request(ws, "POST", "/api/items", "{\"title\":\"Adopt Demo\"}")
+        assert created.status == 201
+
+        let save_comp = dispatch_request(
+            ws,
+            "POST",
+            "/api/item/composition",
+            "{\"id\":\"adopt-demo\",\"composition\":{\"fps\":30,\"width\":1080,\"height\":1920,\"scenes\":[{\"id\":\"s1\",\"frames\":60,\"source\":\"\",\"captions\":[]},{\"id\":\"s2\",\"frames\":90,\"source\":\"\",\"captions\":[]}]}}",
+        )
+        assert save_comp.status == 200
+
+        let save_plan = dispatch_request(
+            ws,
+            "POST",
+            "/api/item/planning",
+            "{\"id\":\"adopt-demo\",\"planning\":{\"rev\":2,\"cuts\":[{\"id\":\"s1\",\"seconds\":3.0,\"line\":\"New hook\",\"visual\":\"\"},{\"id\":\"s3\",\"seconds\":2.0,\"line\":\"Outro\",\"visual\":\"\"}],\"canvas\":[]}}",
+        )
+        assert save_plan.status == 200
+
+        let preview = dispatch_request(ws, "POST", "/api/item/adopt/preview", "{\"id\":\"adopt-demo\"}")
+        assert preview.status == 200
+        assert std.text.contains(preview.body, "\"replaceable_scenes\":[\"s1\"]")
+        assert std.text.contains(preview.body, "\"missing_cuts\":[\"s3\"]")
+        assert std.text.contains(preview.body, "\"shifted_scenes\":[\"s2\"]")
+        assert std.text.contains(preview.body, "\"total_frames_before\":150")
+        assert std.text.contains(preview.body, "\"total_frames_after\":240")
+    }
+}
+
+test "item verify reports missing media and open feedback then passes when fixed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let created = dispatch_request(ws, "POST", "/api/items", "{\"title\":\"Verify Demo\"}")
+        assert created.status == 201
+
+        let added = dispatch_request(
+            ws,
+            "POST",
+            "/api/feedback",
+            "{\"item\":\"verify-demo\",\"body\":\"Fix audio\"}",
+        )
+        let fb_id = std.json.Cursor.new(added.body).str_or("id", "")?
+
+        let report0 = dispatch_request(ws, "GET", "/api/item/verify?id=verify-demo", "")
+        assert report0.status == 200
+        assert std.text.contains(report0.body, "\"ok\":false")
+        assert std.text.contains(report0.body, "No media files found")
+        assert std.text.contains(report0.body, "open feedback")
+
+        ws.write_text("items/verify-demo/final.mp4", "fake-mp4")?
+        let _ = dispatch_request(
+            ws,
+            "POST",
+            "/api/feedback/resolve",
+            "{\"item\":\"verify-demo\",\"feedbackId\":\"$fb_id\",\"resolution\":\"Fixed\"}",
+        )
+
+        let report1 = dispatch_request(ws, "GET", "/api/item/verify?id=verify-demo", "")
+        assert report1.status == 200
+        assert std.text.contains(report1.body, "\"ok\":true")
+        assert std.text.contains(report1.body, "\"final.mp4\"")
+        assert std.text.contains(report1.body, "\"issues\":[]")
+    }
+}
+
+test "format detail and format check endpoints" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+
+        let missing = dispatch_request(ws, "GET", "/api/format?id=nope", "")
+        assert missing.status == 404
+
+        ws.mkdir("formats/draft")?
+        ws.write_text("formats/draft/format.yaml", "title: Draft Format\n")?
+
+        let draft_detail = dispatch_request(ws, "GET", "/api/format?id=draft", "")
+        assert draft_detail.status == 200
+        assert std.text.contains(draft_detail.body, "\"Draft Format\"")
+        assert std.text.contains(draft_detail.body, "\"has_readme\":false")
+
+        let draft_check = dispatch_request(ws, "GET", "/api/formats/check?id=draft", "")
+        assert draft_check.status == 200
+        assert std.text.contains(draft_check.body, "\"ready\":false")
+        assert std.text.contains(draft_check.body, "README.md is missing")
+
+        ws.mkdir("formats/ready-fmt")?
+        ws.write_text("formats/ready-fmt/format.yaml", "title: Ready Format\ndescription: Polished demo\n")?
+        ws.write_text("formats/ready-fmt/README.md", "# Ready\n")?
+        ws.write_text("formats/ready-fmt/template.yaml", "fps: 30\n")?
+        ws.write_text("formats/ready-fmt/cover.png", "png-bytes")?
+
+        let ready_detail = dispatch_request(ws, "GET", "/api/format?id=ready-fmt", "")
+        assert ready_detail.status == 200
+        assert std.text.contains(ready_detail.body, "\"has_readme\":true")
+        assert std.text.contains(ready_detail.body, "\"has_template\":true")
+        assert std.text.contains(ready_detail.body, "\"cover.png\"")
+
+        let ready_check = dispatch_request(ws, "GET", "/api/formats/check?id=ready-fmt", "")
+        assert ready_check.status == 200
+        assert std.text.contains(ready_check.body, "\"ready\":true")
+        assert std.text.contains(ready_check.body, "\"issues\":[]")
+    }
+}
+
+test "learned list and create endpoints" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+
+        let list0 = dispatch_request(ws, "GET", "/api/learned", "")
+        assert list0.status == 200
+        assert list0.body == "[]"
+
+        let bad_create = dispatch_request(ws, "POST", "/api/learned", "{}")
+        assert bad_create.status == 400
+
+        let created = dispatch_request(
+            ws,
+            "POST",
+            "/api/learned",
+            "{\"id\":\"hook-study\",\"kind\":\"reference\",\"title\":\"Hook Study\",\"sourceUrl\":\"https://example.com/hook\"}",
+        )
+        assert created.status == 201
+        assert std.text.contains(created.body, "\"id\":\"hook-study\"")
+        assert std.text.contains(created.body, "\"kind\":\"reference\"")
+        assert std.text.contains(created.body, "\"title\":\"Hook Study\"")
+        assert std.text.contains(created.body, "\"unread\":true")
+
+        let list1 = dispatch_request(ws, "GET", "/api/learned", "")
+        assert list1.status == 200
+        assert std.text.contains(list1.body, "\"hook-study\"")
+        assert std.text.contains(list1.body, "\"Hook Study\"")
+    }
+}

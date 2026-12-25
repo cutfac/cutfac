@@ -1,0 +1,429 @@
+namespace cutfac.core
+
+@derive(Show)
+pub enum MediaError {
+    ToolUnavailable { tool: str }
+    CommandFailed { tool: str, message: str }
+    ParseFailed { message: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaProbe {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub duration_seconds: f64 = 0.0
+    pub fps: f64 = 30.0
+    pub has_audio: bool = false
+    pub video_codec: str = ""
+    pub size_bytes: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyItemReport {
+    pub item_id: str
+    pub ok: bool
+    pub media_files: Vec<str>
+    pub issues: Vec<str>
+}
+
+priv fn parse_frame_rate(raw: str) -> Option<f64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parts = trimmed.split("/")
+    if parts.len() == 2 {
+        let num = std.num.parse_f64(parts[0].trim()) ?? 0.0
+        let den = std.num.parse_f64(parts[1].trim()) ?? 0.0
+        if num > 0.0 && den > 0.0 {
+            return .Some(num / den)
+        }
+        return .None
+    }
+    let direct = std.num.parse_f64(trimmed) ?? 0.0
+    if direct > 0.0 {
+        return .Some(direct)
+    }
+    .None
+}
+
+priv fn json_f64_field(obj: view std.json.Value, key: str) -> Option<f64> {
+    let .Some(val) = obj.get_view(key) else { return .None }
+    if val.as_f64() is .Some(n) {
+        return .Some(n)
+    }
+    if val.as_str() is .Some(s) {
+        let parsed = std.num.parse_f64(s.trim()) ?? -1.0
+        if parsed >= 0.0 {
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+priv fn json_u64_field(obj: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(val) = obj.get_view(key) else { return .None }
+    if val.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if val.as_str() is .Some(s) {
+        return try {
+            .Some(std.num.parse_u64(s.trim())?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+    }
+    .None
+}
+
+priv fn json_str_field(obj: view std.json.Value, key: str) -> str {
+    let .Some(val) = obj.get_view(key) else { return "" }
+    val.as_str() ?? ""
+}
+
+/// Parse `ffprobe -print_format json -show_format -show_streams` output into a `MediaProbe`.
+pub fn parse_ffprobe_json(raw: str) -> MediaProbe fails { MediaError } {
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail MediaError.ParseFailed {
+            message: "Invalid ffprobe JSON",
+        }
+    }
+    if !root.is_object() {
+        fail MediaError.ParseFailed { message: "Expected JSON object from ffprobe" }
+    }
+
+    let width: u64 = 0
+    let height: u64 = 0
+    let fps: f64 = 30.0
+    let has_audio = false
+    let video_codec = ""
+    let stream_duration: f64 = 0.0
+    let seen_video = false
+
+    if root.get_view("streams") is .Some(streams) {
+        if streams.is_array() {
+            let i: u64 = 0
+            while i < streams.len() {
+                if streams.at_view(i) is .Some(st) {
+                    let codec_type = json_str_field(st, "codec_type")
+                    if codec_type == "video" && !seen_video {
+                        seen_video = true
+                        width = json_u64_field(st, "width") ?? 0
+                        height = json_u64_field(st, "height") ?? 0
+                        video_codec = json_str_field(st, "codec_name")
+                        let avg_fr = json_str_field(st, "avg_frame_rate")
+                        let r_fr = json_str_field(st, "r_frame_rate")
+                        if parse_frame_rate(avg_fr) is .Some(rate) {
+                            fps = rate
+                        } else if parse_frame_rate(r_fr) is .Some(rate) {
+                            fps = rate
+                        }
+                        if json_f64_field(st, "duration") is .Some(d) {
+                            stream_duration = d
+                        }
+                    } else if codec_type == "audio" {
+                        has_audio = true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+
+    let duration_seconds = stream_duration
+    let size_bytes: u64 = 0
+    if root.get_view("format") is .Some(fmt) {
+        if json_f64_field(fmt, "duration") is .Some(d) {
+            if d > 0.0 {
+                duration_seconds = d
+            }
+        }
+        if json_u64_field(fmt, "size") is .Some(sz) {
+            size_bytes = sz
+        }
+    }
+
+    MediaProbe {
+        width,
+        height,
+        duration_seconds,
+        fps,
+        has_audio,
+        video_codec,
+        size_bytes,
+    }
+}
+
+/// Build an ffmpeg `drawbox` filter expression for a normalized `Region`.
+pub fn build_drawbox_filter(reg: Region) -> str {
+    "drawbox=x=iw*${reg.x}:y=ih*${reg.y}:w=iw*${reg.w}:h=ih*${reg.h}:color=red@0.9:t=4"
+}
+
+/// Build an ffmpeg contact-sheet filter expression (`fps=1,scale=<w>:-1,tile=<cols>x<rows>`).
+pub fn build_contact_sheet_filter(cols: u64, rows: u64, thumb_w: u64) -> str {
+    let c = if cols == 0 { 1 } else { cols }
+    let r = if rows == 0 { 1 } else { rows }
+    let w = if thumb_w == 0 { 320 } else { thumb_w }
+    "fps=1,scale=$w:-1,tile=${c}x$r"
+}
+
+priv fn run_tool(tool: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { MediaError } {
+    let cmd = std.sys.command(tool)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail MediaError.ToolUnavailable { tool: tool.clone() }
+            }
+            fail MediaError.CommandFailed {
+                tool: tool.clone(),
+                message: kind.message(),
+            }
+        }
+        std.sys.Nonzero { output } => {
+            let trimmed = output.stderr.trim()
+            let msg = if trimmed.is_empty() {
+                "$tool exited with non-zero status"
+            } else {
+                trimmed.clone()
+            }
+            fail MediaError.CommandFailed {
+                tool: tool.clone(),
+                message: msg,
+            }
+        }
+    }
+}
+
+/// Probe media dimensions, duration, fps, codec, audio presence, and size via `ffprobe`.
+pub fn probe_media(path: str) -> MediaProbe needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        path.clone(),
+    ]
+    let out = run_tool("ffprobe", args)?
+    parse_ffprobe_json(out.stdout)?
+}
+
+/// Extract a subclip from `input_path` between `start_sec` and `end_sec` into `output_path`.
+pub fn extract_clip(
+    input_path: str,
+    output_path: str,
+    start_sec: f64,
+    end_sec: f64,
+) -> () needs { std.sys.Process } fails { MediaError } {
+    if end_sec <= start_sec {
+        fail MediaError.CommandFailed {
+            tool: "ffmpeg",
+            message: "end_sec must be greater than start_sec",
+        }
+    }
+    let args: Vec<str> = [
+        "-y",
+        "-ss",
+        "$start_sec",
+        "-to",
+        "$end_sec",
+        "-i",
+        input_path.clone(),
+        "-c",
+        "copy",
+        output_path.clone(),
+    ]
+    let _ = run_tool("ffmpeg", args)?
+    ()
+}
+
+/// Extract a single frame at `at_sec`, optionally overlaying a `drawbox` highlight for `reg`.
+pub fn extract_frame(
+    input_path: str,
+    output_path: str,
+    at_sec: f64,
+    reg: Option<Region>,
+) -> () needs { std.sys.Process } fails { MediaError } {
+    let args: Vec<str> = [
+        "-y",
+        "-ss",
+        "$at_sec",
+        "-i",
+        input_path.clone(),
+    ]
+    if reg is .Some(r) {
+        args.push("-vf")
+        args.push(build_drawbox_filter(r))
+    }
+    args.push("-frames:v")
+    args.push("1")
+    args.push(output_path.clone())
+    let _ = run_tool("ffmpeg", args)?
+    ()
+}
+
+/// Build a tiled contact sheet image from `input_path` using `cols` x `rows` thumbnails.
+pub fn build_contact_sheet(
+    input_path: str,
+    output_path: str,
+    cols: u64,
+    rows: u64,
+) -> () needs { std.sys.Process } fails { MediaError } {
+    let filter = build_contact_sheet_filter(cols, rows, 320)
+    let args: Vec<str> = [
+        "-y",
+        "-i",
+        input_path.clone(),
+        "-vf",
+        filter,
+        "-frames:v",
+        "1",
+        output_path.clone(),
+    ]
+    let _ = run_tool("ffmpeg", args)?
+    ()
+}
+
+/// Validate `comp` and render a real H.264/MP4 matching its resolution, fps, and duration.
+/// Returns the workspace-resolved output path.
+pub fn render_composition_mp4(
+    ws: Workspace,
+    item_id: str,
+    comp: Composition,
+    output_name: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
+    validate_composition(comp)?
+
+    let items_dir = ws.config.paths.items
+    let item_dir = "$items_dir/$item_id"
+    ws.mkdir(item_dir)?
+
+    let fname = if output_name.trim().is_empty() {
+        "render.mp4"
+    } else {
+        output_name.trim().clone()
+    }
+    let out_path = ws.resolve("$item_dir/$fname")?
+
+    let w = if comp.width == 0 { 1080 } else { comp.width }
+    let h = if comp.height == 0 { 1920 } else { comp.height }
+    let fps = comp.fps
+    let raw_dur = comp.duration_seconds()
+    let dur = if raw_dur <= 0.0 { 1.0 } else { raw_dur }
+
+    let args: Vec<str> = [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=${w}x$h:r=$fps:d=$dur",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        out_path.clone(),
+    ]
+    let _ = run_tool("ffmpeg", args)?
+    out_path
+}
+
+priv fn has_media_ext(name: str) -> bool {
+    name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
+    name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") || name.ends_with(".webp")
+}
+
+/// Verify an item's `item.yaml`, media files, optional `composition.json`, and open feedback.
+pub fn verify_item_media(ws: Workspace, item_id: str) -> VerifyItemReport needs { std.sys.Fs } fails { WorkspaceError } {
+    let items_dir = ws.config.paths.items
+    let item_dir = "$items_dir/$item_id"
+    let _ = ws.resolve(item_dir)?
+
+    let issues: Vec<str> = []
+    let media_files: Vec<str> = []
+
+    let yaml_rel = "$item_dir/item.yaml"
+    if !(ws.exists(yaml_rel)?) {
+        issues.push("item.yaml is missing")
+    } else {
+        let maybe_doc: Option<ItemDoc> = try {
+            .Some(get_item(ws, item_id)?)
+        } catch {
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => .None
+        }
+        match maybe_doc {
+            .None => issues.push("item.yaml is invalid or unreadable")
+            .Some(doc) => {
+                let open_count: u64 = 0
+                let i: u64 = 0
+                while i < doc.feedback.len() {
+                    if doc.feedback[i].is_open() {
+                        open_count += 1
+                    }
+                    i += 1
+                }
+                if open_count > 0 {
+                    issues.push("$open_count open feedback item(s) remain unresolved")
+                }
+            }
+        }
+    }
+
+    let entries = ws.list_dir(item_dir)?
+    let j: u64 = 0
+    while j < entries.len() {
+        let name = entries[j].name.clone()
+        if !name.starts_with(".") && has_media_ext(name) {
+            media_files.push(move name)
+        }
+        j += 1
+    }
+    if media_files.is_empty() {
+        issues.push("No media files found in item directory")
+    }
+
+    let comp_rel = "$item_dir/composition.json"
+    if ws.exists(comp_rel)? {
+        match load_composition(ws, item_id) {
+            .None => issues.push("composition.json is malformed JSON")
+            .Some(comp) => {
+                let valid = try {
+                    validate_composition(comp)?
+                    true
+                } catch {
+                    CompositionError.InvalidFps { .. } |
+                    CompositionError.InvalidRange { .. } |
+                    CompositionError.SceneNotFound { .. } |
+                    CompositionError.StaleRevision { .. } => false
+                }
+                if !valid {
+                    issues.push("composition.json failed validation (invalid fps=${comp.fps})")
+                } else if comp.scenes.is_empty() {
+                    issues.push("composition.json has no scenes")
+                }
+            }
+        }
+    }
+
+    let ok = issues.is_empty()
+    VerifyItemReport {
+        item_id: item_id.clone(),
+        ok,
+        media_files,
+        issues,
+    }
+}

@@ -1,0 +1,163 @@
+namespace cutfac.core
+
+test "composition_store saves, loads, pins history, and rejects stale revisions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Launch Clip", "", "Hook", "")?
+
+        assert load_composition(ws, id).is_none()
+
+        let comp1 = Composition {
+            fps: 30,
+            width: 1080,
+            height: 1920,
+            scenes: [
+                Scene { id: "s1", frames: 90, captions: [CaptionLayer { id: "c1", text: "Hello" }] },
+            ],
+        }
+        let rev1 = save_composition(ws, id, comp1, .None)?
+        assert rev1 == comp1.revision_digest()
+        assert ws.exists("items/$id/history/compositions/$rev1.json")?
+
+        let .Some(loaded1) = load_composition(ws, id) else {
+            assert false
+            return
+        }
+        assert loaded1 == comp1
+
+        let comp2 = Composition {
+            fps: 60,
+            width: 1080,
+            height: 1920,
+            scenes: [
+                Scene { id: "s1", frames: 120, captions: [] },
+                Scene { id: "s2", frames: 60, captions: [] },
+            ],
+        }
+
+        // Stale revision must fail with CompositionError.StaleRevision
+        let stale_failed = try {
+            let _ = save_composition(ws, id, comp2, .Some("wrong-rev"))?
+            false
+        } catch {
+            CompositionError.StaleRevision { expected, actual } => {
+                assert expected == "wrong-rev"
+                assert actual == rev1
+                true
+            }
+            WorkspaceError.NotFound { .. } |
+            WorkspaceError.PathEscape { .. } |
+            WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } |
+            CompositionError.InvalidFps { .. } |
+            CompositionError.InvalidRange { .. } |
+            CompositionError.SceneNotFound { .. } => false
+        }
+        assert stale_failed
+
+        // Matching expected_rev succeeds and pins a second snapshot
+        let rev2 = save_composition(ws, id, comp2, .Some(rev1.clone()))?
+        assert rev2 == comp2.revision_digest()
+        assert rev2 != rev1
+        assert ws.exists("items/$id/history/compositions/$rev1.json")?
+        assert ws.exists("items/$id/history/compositions/$rev2.json")?
+
+        let .Some(loaded2) = load_composition(ws, id) else {
+            assert false
+            return
+        }
+        assert loaded2 == comp2
+    }
+}
+
+test "planning save and load round-trip in MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Storyboard Test", "", "", "")?
+
+        let empty = load_planning(ws, id)
+        assert empty.rev == 1
+        assert empty.cuts.is_empty()
+        assert empty.canvas.is_empty()
+
+        let doc = PlanningDoc {
+            rev: 4,
+            cuts: [
+                StoryCut { id: "cut-1", seconds: 2.5, line: "First beat", visual: "Close-up" },
+            ],
+            canvas: [
+                CanvasItem { id: "note-1", kind: "note", x: 10.0, y: 20.0, w: 200.0, h: 80.0, text: "Hook", rev: 4 },
+            ],
+        }
+        let saved_rev = save_planning(ws, id, doc)?
+        assert saved_rev == 4
+
+        let loaded = load_planning(ws, id)
+        assert loaded == doc
+    }
+}
+
+test "parse_ffprobe_json parses realistic video and audio streams" {
+    let raw = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":1080,\"height\":1920,\"r_frame_rate\":\"30/1\",\"avg_frame_rate\":\"30000/1001\",\"duration\":\"12.500000\"},{\"codec_type\":\"audio\",\"codec_name\":\"aac\"}],\"format\":{\"duration\":\"12.500000\",\"size\":\"4194304\"}}"
+    let probe = parse_ffprobe_json(raw)?
+    assert probe.width == 1080
+    assert probe.height == 1920
+    assert probe.video_codec == "h264"
+    assert probe.has_audio
+    assert probe.size_bytes == 4194304
+    assert probe.duration_seconds >= 12.49 && probe.duration_seconds <= 12.51
+    assert probe.fps >= 29.96 && probe.fps <= 29.98
+
+    let bad = try parse_ffprobe_json("not valid json")
+    assert bad.is_err()
+}
+
+test "build_drawbox_filter and build_contact_sheet_filter format ffmpeg filters" {
+    let reg = Region { x: 0.1, y: 0.2, w: 0.5, h: 0.25, at: 1.5 }
+    let drawbox = build_drawbox_filter(reg)
+    assert drawbox.starts_with("drawbox=x=iw*")
+    assert drawbox.contains(":y=ih*")
+    assert drawbox.contains(":w=iw*")
+    assert drawbox.contains(":h=ih*")
+    assert drawbox.ends_with(":color=red@0.9:t=4")
+
+    let sheet = build_contact_sheet_filter(4, 3, 320)
+    assert sheet == "fps=1,scale=320:-1,tile=4x3"
+    assert build_contact_sheet_filter(0, 0, 0) == "fps=1,scale=320:-1,tile=1x1"
+}
+
+test "verify_item_media reports actionable issues on empty and valid items" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+
+        // Empty non-existent item
+        let empty_report = verify_item_media(ws, "ghost-item")?
+        assert !empty_report.ok
+        assert empty_report.media_files.is_empty()
+        assert empty_report.issues.len() >= 2
+
+        // Valid item with media file and valid composition
+        let (id, _) = create_item(ws, "Ready Video", "", "Hook", "")?
+        ws.write_text("items/$id/final.mp4", "fake-mp4-bytes")?
+        let comp = Composition {
+            fps: 30,
+            scenes: [Scene { id: "s1", frames: 90 }],
+        }
+        let _ = save_composition(ws, id, comp, .None)?
+
+        let ok_report = verify_item_media(ws, id)?
+        assert ok_report.ok
+        assert ok_report.media_files.len() == 1
+        assert ok_report.media_files[0] == "final.mp4"
+        assert ok_report.issues.is_empty()
+
+        // Adding open feedback makes verify_item_media report an issue
+        let _ = add_feedback(ws, id, "Trim intro by 0.5s", "final.mp4", 0.0, 1.0, 1)?
+        let fb_report = verify_item_media(ws, id)?
+        assert !fb_report.ok
+        assert fb_report.issues.len() == 1
+    }
+}
