@@ -9,9 +9,13 @@ const PROC_MAX_LINE_BYTES: u64 = 1048576u64
 const PROC_MAX_PENDING_INPUT: u64 = 4194304u64
 const PROC_WRITE_CHUNK: u64 = 16384u64
 const PROC_WRITE_BYTES_PER_PUMP: u64 = 131072u64
-const PROC_MAX_WRITES_PER_PUMP: u64 = 16u64
 const PROC_READ_CHUNK_CAP: u64 = 8192u64
 const PROC_MAX_READS_PER_PUMP: u64 = 16u64
+const PROC_PREFLIGHT_READ_BYTES_PER_PUMP: u64 = 131072u64
+const PROC_PREFLIGHT_MAX_READS_PER_PUMP: u64 = 512u64
+const PROC_PREFLIGHT_PUMP_NS: u64 = 5000000u64
+const PROC_WRITE_SLICE_NS: u64 = 2000000u64
+const PROC_WRITE_RETRY_NS: u64 = 100000u64
 const PROC_STDERR_CHUNK_CAP: u64 = 4096u64
 const PROC_MAX_RUNTIME_NS: u64 = 1800000000000u64
 const PROC_CANCEL_GRACE_NS: u64 = 2000000000u64
@@ -886,11 +890,12 @@ priv fn proc_apply_actions(
 priv fn proc_write_pending(
     mut r: ActiveRun,
     mut child: std.sys.IoChild,
-) -> bool {
-    let writes: u64 = 0
+) -> bool needs { std.sys.Clock } {
     let budget: u64 = PROC_WRITE_BYTES_PER_PUMP
-    while r.out_pos < r.out_buf.len() && writes < PROC_MAX_WRITES_PER_PUMP &&
-        budget > 0 {
+    // Under pipe-buffer pressure the OS may hand the child a tiny pipe (512 bytes); retry
+    // WouldBlock for a bounded slice so one pump can still deliver more than one buffer.
+    let slice_deadline = std.sys.Clock.now() + PROC_WRITE_SLICE_NS
+    while r.out_pos < r.out_buf.len() && budget > 0 {
         let remaining = r.out_buf.len() - r.out_pos
         let step = if remaining > PROC_WRITE_CHUNK {
             PROC_WRITE_CHUNK
@@ -918,7 +923,6 @@ priv fn proc_write_pending(
                 } else {
                     budget -= n
                 }
-                writes += 1
                 if r.out_pos >= r.out_buf.len() {
                     r.out_buf.clear()
                     r.out_pos = 0
@@ -926,7 +930,12 @@ priv fn proc_write_pending(
             }
             .Err(err) => {
                 match err.kind {
-                    .WouldBlock => break,
+                    .WouldBlock => {
+                        if std.sys.Clock.now() >= slice_deadline {
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.nanos(PROC_WRITE_RETRY_NS))
+                    }
                     .BrokenPipe => {
                         r.out_buf.clear()
                         r.out_pos = 0
@@ -1214,15 +1223,31 @@ priv fn proc_pump_preflight(
     let read_failed = false
     let timed_out = false
     let reads: u64 = 0
-    while reads < PROC_MAX_READS_PER_PUMP && !r.preflight_eof && r.active {
+    let read_bytes: u64 = 0
+    // A pipe read can return far less than the chunk capacity (down to the OS pipe buffer),
+    // so drain with a small blocking slice and a byte budget; a zero-timeout poll loop
+    // throttles the listing to one pipe buffer per runner pump.
+    let pump_deadline = std.sys.Clock.now() + PROC_PREFLIGHT_PUMP_NS
+    while reads < PROC_PREFLIGHT_MAX_READS_PER_PUMP &&
+        read_bytes < PROC_PREFLIGHT_READ_BYTES_PER_PUMP &&
+        !r.preflight_eof && r.active {
         let tick = std.sys.Clock.now()
         if r.preflight_deadline_ns > 0 && tick >= r.preflight_deadline_ns {
             timed_out = true
             break
         }
+        if tick >= pump_deadline {
+            break
+        }
+        let wait_ns = if r.preflight_deadline_ns > tick &&
+            r.preflight_deadline_ns - tick < pump_deadline - tick {
+            r.preflight_deadline_ns - tick
+        } else {
+            pump_deadline - tick
+        }
         let chunk = std.bytes.Bytes.with_capacity(PROC_READ_CHUNK_CAP)
         let res: std.Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, 0)?)
+            .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns)?)
         } catch {
             e => .Err(e)
         }
@@ -1241,6 +1266,7 @@ priv fn proc_pump_preflight(
                     r.preflight_out.push(data[j])
                     j += 1
                 }
+                read_bytes += n
                 reads += 1
             }
             .Err(err) => {

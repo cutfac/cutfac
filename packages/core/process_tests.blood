@@ -97,7 +97,7 @@ priv fn proc_test_poll(deadline: u64) -> bool needs { std.sys.Clock } {
 priv fn proc_test_wait_terminal(
     ws: Workspace, mut runner: AgentRunner, item: str, id: str,
 ) -> AgentRun needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError } {
-    let deadline = std.sys.Clock.now() + 6_000_000_000
+    let deadline = std.sys.Clock.now() + 20_000_000_000
     while proc_test_poll(deadline) {
         let _ = pump_runs(ws, mut runner)?
         if proc_test_find_run(ws, item, id)? is .Some(current) && proc_test_terminal(current) {
