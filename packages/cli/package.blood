@@ -1,0 +1,12 @@
+Package {
+    name: "cutfac"
+    version: "2.0.0"
+    entry: "cutfac.main"
+    deps: [
+        Dep { name: "cutfac.core" }
+        Dep { name: "cutfac.mcp" }
+        Dep { name: "cutfac.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "cutfac.ui", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

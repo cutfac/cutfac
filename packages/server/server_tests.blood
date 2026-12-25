@@ -1,0 +1,179 @@
+namespace cutfac.server
+
+priv fn setup_workspace() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    cutfac.core.init_workspace("/studio", "Demo Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+test "is_allowed_host accepts localhost variants and rejects foreign hosts" {
+    assert is_allowed_host("127.0.0.1:4317", "127.0.0.1")
+    assert is_allowed_host("127.0.0.1", "127.0.0.1")
+    assert is_allowed_host("localhost:4317", "127.0.0.1")
+    assert is_allowed_host("LOCALHOST:8080", "127.0.0.1")
+    assert is_allowed_host("[::1]:4317", "127.0.0.1")
+    assert is_allowed_host("[::1]", "::1")
+
+    assert !is_allowed_host("", "127.0.0.1")
+    assert !is_allowed_host("evil.com", "127.0.0.1")
+    assert !is_allowed_host("evil.com:4317", "127.0.0.1")
+    assert !is_allowed_host("localhost.evil.com:4317", "127.0.0.1")
+    assert !is_allowed_host("127.0.0.1.evil.com", "127.0.0.1")
+    assert !is_allowed_host("attacker@localhost:4317", "127.0.0.1")
+    assert !is_allowed_host("localhost:abc", "127.0.0.1")
+}
+
+test "parse_http_request parses GET and POST requests and rejects malformed input" {
+    let get_raw = "GET /api/item?id=demo HTTP/1.1\r\nHost: 127.0.0.1:4317\r\nUser-Agent: test\r\n\r\n"
+    let parsed = parse_http_request(get_raw)
+    assert parsed == .Some(("GET", "/api/item?id=demo", "127.0.0.1:4317", ""))
+
+    let post_raw = "POST /api/items HTTP/1.1\r\nhost: localhost:4317\r\nContent-Length: 16\r\n\r\n{\"title\":\"Hook\"}extra"
+    let parsed_post = parse_http_request(post_raw)
+    assert parsed_post == .Some(("POST", "/api/items", "localhost:4317", "{\"title\":\"Hook\"}"))
+
+    assert parse_http_request("not an http request").is_none()
+    assert parse_http_request("GET /api/health\r\n\r\n").is_none()
+}
+
+test "format_http_response emits valid HTTP/1.1 headers with exact byte Content-Length" {
+    let reply = HttpReply {
+        status: 200,
+        content_type: "application/json; charset=utf-8",
+        body: "{\"title\":\"영상\"}",
+    }
+    let wire = format_http_response(reply)
+    assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+    assert std.text.contains(wire, "Content-Type: application/json; charset=utf-8\r\n")
+    assert std.text.contains(wire, "Content-Length: 18\r\n")
+    assert std.text.contains(wire, "Connection: close\r\n\r\n{\"title\":\"영상\"}")
+}
+
+test "health check, root status page, and 404 routing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+
+        let health = dispatch_request(ws, "GET", "/api/health", "")
+        assert health.status == 200
+        assert health.body == "{\"ok\":true}"
+
+        let root = dispatch_request(ws, "GET", "/", "")
+        assert root.status == 200
+        assert std.text.contains(root.content_type, "text/html")
+        assert std.text.contains(root.body, "Demo Studio")
+
+        let missing = dispatch_request(ws, "GET", "/api/does-not-exist", "")
+        assert missing.status == 404
+        assert missing.body == "{\"error\":\"No such API route\"}"
+    }
+}
+
+test "workspace overview, items CRUD, and item lookup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+
+        let ov0 = dispatch_request(ws, "GET", "/api/workspace", "")
+        assert ov0.status == 200
+        assert std.text.contains(ov0.body, "\"Demo Studio\"")
+        assert std.text.contains(ov0.body, "\"total_items\":0")
+
+        let bad_create = dispatch_request(ws, "POST", "/api/items", "{}")
+        assert bad_create.status == 400
+
+        let created = dispatch_request(
+            ws,
+            "POST",
+            "/api/items",
+            "{\"title\":\"Launch Reel\",\"format\":\"reel\",\"hook\":\"3s hook\",\"notes\":\"first cut\"}",
+        )
+        assert created.status == 201
+        assert std.text.contains(created.body, "\"id\":\"launch-reel\"")
+        assert std.text.contains(created.body, "\"title\":\"Launch Reel\"")
+
+        let list = dispatch_request(ws, "GET", "/api/items", "")
+        assert list.status == 200
+        assert std.text.contains(list.body, "\"launch-reel\"")
+
+        let detail = dispatch_request(ws, "GET", "/api/item?id=launch-reel", "")
+        assert detail.status == 200
+        assert std.text.contains(detail.body, "\"hook\":\"3s hook\"")
+
+        let missing_item = dispatch_request(ws, "GET", "/api/item?id=nope", "")
+        assert missing_item.status == 404
+
+        let escaped = dispatch_request(ws, "GET", "/api/item?id=..%2Fsecret", "")
+        assert escaped.status == 400
+    }
+}
+
+test "feedback add, list, and resolve lifecycle" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let created = dispatch_request(ws, "POST", "/api/items", "{\"title\":\"Clip One\"}")
+        assert created.status == 201
+
+        let added = dispatch_request(
+            ws,
+            "POST",
+            "/api/feedback",
+            "{\"item\":\"clip-one\",\"body\":\"Bigger captions\",\"media\":\"v1.mp4\",\"timecode\":1.5,\"end\":4.0,\"variants\":3}",
+        )
+        assert added.status == 201
+        let fb_cur = std.json.Cursor.new(added.body)
+        let fb_id = fb_cur.str_or("id", "")?
+        assert !fb_id.is_empty()
+
+        let open_before = dispatch_request(ws, "GET", "/api/feedback", "")
+        assert open_before.status == 200
+        assert std.text.contains(open_before.body, "Bigger captions")
+
+        let resolved = dispatch_request(
+            ws,
+            "POST",
+            "/api/feedback/resolve",
+            "{\"item\":\"clip-one\",\"feedbackId\":\"$fb_id\",\"resolution\":\"Bumped to 64pt\"}",
+        )
+        assert resolved.status == 200
+        assert std.text.contains(resolved.body, "\"resolved\":true")
+
+        let open_after = dispatch_request(ws, "GET", "/api/feedback", "")
+        assert open_after.status == 200
+        assert open_after.body == "[]"
+
+        let missing_fb = dispatch_request(
+            ws,
+            "POST",
+            "/api/feedback/resolve",
+            "{\"item\":\"clip-one\",\"feedbackId\":\"fb-missing\",\"resolution\":\"n/a\"}",
+        )
+        assert missing_fb.status == 404
+    }
+}
+
+test "formats and brief get and update" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        ws.mkdir("formats/explainer")?
+        ws.write_text("formats/explainer/format.yaml", "title: Explainer\ndescription: Short product demo\n")?
+
+        let formats = dispatch_request(ws, "GET", "/api/formats", "")
+        assert formats.status == 200
+        assert std.text.contains(formats.body, "\"Explainer\"")
+
+        let brief0 = dispatch_request(ws, "GET", "/api/brief", "")
+        assert brief0.status == 200
+        assert std.text.contains(brief0.body, "Workspace Brief")
+
+        let updated = dispatch_request(
+            ws,
+            "POST",
+            "/api/brief",
+            "{\"body\":\"# Updated Brief\\nFocus on 30s demos.\"}",
+        )
+        assert updated.status == 200
+        assert std.text.contains(updated.body, "\"ok\":true")
+
+        let brief1 = dispatch_request(ws, "GET", "/api/brief", "")
+        assert brief1.status == 200
+        assert std.text.contains(brief1.body, "Focus on 30s demos.")
+    }
+}

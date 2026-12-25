@@ -1,0 +1,173 @@
+namespace cutfac.core
+
+pub const MAX_FILE_NAME_BYTES: u64 = 255
+pub const MAX_KEY_BYTES: u64 = 200
+pub const MAX_SLUG_BYTES: u64 = 150
+pub const MAX_SLUG_CHARS: u64 = 60
+
+const FNV_OFFSET: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+/// Cut `text` to at most `max_bytes` UTF-8 bytes without splitting a character.
+pub fn truncate_bytes(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let end = text.floor_char_boundary(max_bytes)
+    text[0..end].clone()
+}
+
+/// FNV-1a 64-bit hash rendered as 16 lowercase hex digits.
+@overflow(wrap)
+pub fn fnv1a_u64(text: str) -> u64 {
+    let h: u64 = FNV_OFFSET
+    let i: u64 = 0
+    while i < text.len() {
+        h = (h ^ text.byte(i).to_u64()) * FNV_PRIME
+        i += 1
+    }
+    h
+}
+
+priv fn hex_digit_lower(nibble: u8) -> u8 {
+    if nibble < 10 { 48 + nibble } else { 97 + (nibble - 10) }
+}
+
+priv fn hex_digit_upper(nibble: u8) -> u8 {
+    if nibble < 10 { 48 + nibble } else { 65 + (nibble - 10) }
+}
+
+pub fn fnv1a(text: str) -> str {
+    let h = fnv1a_u64(text)
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    loop (i: u64 = 0) {
+        if i >= 16 { break }
+        let nib = ((h >> (shift - i * 4)) & 15).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_uri_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 || b == 95 || b == 46 || b == 33 || b == 126 ||
+    b == 42 || b == 39 || b == 40 || b == 41
+}
+
+/// Percent-encode a string like JavaScript's `encodeURIComponent`.
+pub fn encode_uri_component(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if is_uri_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex_digit_upper((b >> 4) & 15))
+            out.push_byte(hex_digit_upper(b & 15))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Convert any id (including non-ASCII / Korean) into a filesystem-safe key under 200 bytes.
+pub fn file_key(id: str) -> str {
+    let encoded = encode_uri_component(id)
+    if encoded.len() <= MAX_KEY_BYTES {
+        return encoded
+    }
+    let hash = fnv1a(id)
+    let limit = MAX_KEY_BYTES - hash.len() - 1
+    let cut = limit
+    if cut >= 1 && encoded.byte(cut - 1) == 37 {
+        cut -= 1
+    } else if cut >= 2 && encoded.byte(cut - 2) == 37 {
+        cut -= 2
+    }
+    let prefix = encoded[0..cut]
+    "$prefix-$hash"
+}
+
+priv fn is_ascii_alpha_num(c: u32) -> bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+}
+
+priv fn is_unicode_letter_or_digit(c: u32) -> bool {
+    if is_ascii_alpha_num(c) { return true }
+    // Hangul syllables, Jamo, CJK Unified Ideographs, Hiragana, Katakana, Latin Extended
+    (c >= 0xAC00 && c <= 0xD7A3) ||
+    (c >= 0x1100 && c <= 0x11FF) ||
+    (c >= 0x3130 && c <= 0x318F) ||
+    (c >= 0x4E00 && c <= 0x9FFF) ||
+    (c >= 0x3040 && c <= 0x30FF) ||
+    (c >= 0x00C0 && c <= 0x024F)
+}
+
+priv fn fold_char(c: u32) -> u32 {
+    if c >= 0x41 && c <= 0x5A { return c + 32 }
+    // Common Latin-1 accented letters folded to ASCII base
+    if (c >= 0xC0 && c <= 0xC5) || (c >= 0xE0 && c <= 0xE5) { return 0x61 }
+    if c == 0xC7 || c == 0xE7 { return 0x63 }
+    if (c >= 0xC8 && c <= 0xCB) || (c >= 0xE8 && c <= 0xEB) { return 0x65 }
+    if (c >= 0xCC && c <= 0xCF) || (c >= 0xEC && c <= 0xEF) { return 0x69 }
+    if c == 0xD1 || c == 0xF1 { return 0x6E }
+    if (c >= 0xD2 && c <= 0xD6) || (c >= 0xF2 && c <= 0xF6) { return 0x6F }
+    if (c >= 0xD9 && c <= 0xDC) || (c >= 0xF9 && c <= 0xFC) { return 0x75 }
+    if c == 0xDD || c == 0xFD || c == 0xFF { return 0x79 }
+    c
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// A file-system-safe, readable id fragment: "Hello, World!" -> "hello-world".
+pub fn slugify(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let prev_dash = true
+    let char_count: u64 = 0
+    for raw in text.chars() {
+        if char_count >= MAX_SLUG_CHARS { break }
+        let cp = fold_char(raw)
+        if is_unicode_letter_or_digit(cp) {
+            push_utf8(mut out, cp)
+            prev_dash = false
+            char_count += 1
+        } else if !prev_dash {
+            out.push_byte(45)
+            prev_dash = true
+            char_count += 1
+        }
+    }
+    let raw_slug = out.to_str() ?? ""
+    let fitted = truncate_bytes(raw_slug, MAX_SLUG_BYTES)
+    let end = fitted.len()
+    while end > 0 && fitted.byte(end - 1) == 45 {
+        end -= 1
+    }
+    if end == 0 {
+        "untitled"
+    } else {
+        fitted[0..end].clone()
+    }
+}

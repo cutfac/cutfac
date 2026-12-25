@@ -1,0 +1,345 @@
+namespace cutfac.ui
+
+priv fn status_tone(status: str) -> ui.kit.BadgeTone {
+    match status {
+        "drafting" => .Neutral
+        "review" => .Warn
+        "done" => .Ok
+        "archived" => .Link
+        _ => .Neutral
+    }
+}
+
+priv fn draw_top_bar(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(16.0, 10.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    let ws_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+
+    v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("title", "Cutfac Studio", title_st)
+            v.text("workspace", s.workspace_name, ws_st)
+        }
+
+        let labels = ["Board", "Editor", "Storyboard", "Brief"]
+        ui.kit.tabs(mut v, "tabs", labels, s.active_tab.index(), .Pill, .Dark, |ix: u64| {
+            StudioMsg.SetTab(ix.to_u8())
+        })
+
+        v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let open_fb = s.open_feedback_count()
+            let fb_tone: ui.kit.BadgeTone = if open_fb > 0 { .Warn } else { .Ok }
+            ui.kit.badge(mut v, "open-fb", "$open_fb open feedback", fb_tone, .Dark)
+            ui.kit.button(
+                mut v,
+                "quit",
+                "Quit",
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                .Dark,
+                StudioMsg.Quit,
+            )
+        }
+    }
+}
+
+priv fn draw_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let side_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.all(12.0)
+    })
+    let item_title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fill, gap: 8.0, style: side_st }) { mut v =>
+        ui.kit.section_heading(mut v, "items-heading", "WORKSPACE ITEMS", .Dark)
+        if s.items.is_empty() {
+            v.text("empty-items", "No items in workspace yet.", muted_st)
+        } else {
+            v.scroll("items-scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                let i: u64 = 0
+                while i < s.items.len() {
+                    let item = s.items[i].clone()
+                    let is_selected = i == s.selected_index
+                    let bg = if is_selected { t.accent.with_alpha(0.16) } else { t.bg.with_alpha(0.45) }
+                    let border = if is_selected { t.accent.with_alpha(0.55) } else { t.subtle.with_alpha(0.18) }
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(bg)
+                        hover_bg: .Some(t.accent.with_alpha(0.10))
+                        border: .Some(border)
+                        border_w: 1.0
+                        radius: 6.0
+                        pad: ui.Insets.xy(10.0, 8.0)
+                    })
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st }) { mut v =>
+                        v.on_click(StudioMsg.SelectItem(i))
+                        v.text("title", item.title, item_title_st)
+                        v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            ui.kit.badge(mut v, "status", item.status, status_tone(item.status), .Dark)
+                            if item.open_feedback > 0 {
+                                let fb_count = item.open_feedback
+                                ui.kit.badge(mut v, "fb", "$fb_count fb", .Warn, .Dark)
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_board_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let metric_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+
+    let drafting: u64 = 0
+    let review: u64 = 0
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < s.items.len() {
+        match s.items[i].status {
+            "drafting" => drafting += 1
+            "review" => review += 1
+            "done" => done += 1
+            _ => {}
+        }
+        i += 1
+    }
+
+    v.col("board-stage", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        ui.kit.section_heading(mut v, "board-heading", "PRODUCTION BOARD", .Dark)
+        v.row("summary-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            ui.kit.card_titled(mut v, "card-drafting", "Drafting", "Active drafts", .Default, .Dark) { mut v =>
+                v.text("count", "$drafting", metric_st)
+            }
+            ui.kit.card_titled(mut v, "card-review", "In Review", "Needs feedback", .Default, .Dark) { mut v =>
+                v.text("count", "$review", metric_st)
+            }
+            ui.kit.card_titled(mut v, "card-done", "Done", "Ready to publish", .Default, .Dark) { mut v =>
+                v.text("count", "$done", metric_st)
+            }
+        }
+
+        ui.kit.card_titled(mut v, "workspace-card", s.workspace_name, s.workspace_root, .Subtle, .Dark) { mut v =>
+            let total = s.items.len()
+            let cuts_n = s.cuts.len()
+            v.text("stats", "$total items tracked · $cuts_n storyboard cuts loaded", body_st)
+        }
+    }
+}
+
+priv fn draw_editor_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+
+    v.col("editor-stage", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        ui.kit.section_heading(mut v, "editor-heading", "VIDEO EDITOR", .Dark)
+        let .Some(doc) = s.selected_doc.clone() else {
+            ui.kit.card_toned(mut v, "no-selection", .Outlined, .Dark) { mut v =>
+                v.text("empty", "Select an item from the sidebar to inspect its hook and feedback.", muted_st)
+            }
+            return
+        }
+
+        ui.kit.card_titled(mut v, "item-detail", doc.title, doc.format, .Default, .Dark) { mut v =>
+            v.row("status-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                ui.kit.badge(mut v, "item-status", doc.status, status_tone(doc.status), .Dark)
+                ui.kit.button(
+                    mut v,
+                    "cycle-status",
+                    "Cycle Status",
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                    .Dark,
+                    StudioMsg.CycleStatus,
+                )
+            }
+            let hook_text = if doc.hook.is_empty() { "No hook written yet." } else { doc.hook }
+            v.text("hook-label", "Hook: $hook_text", body_st)
+            if !doc.notes.is_empty() {
+                v.text("notes-label", doc.notes, muted_st)
+            }
+        }
+
+        ui.kit.card_titled(mut v, "feedback-card", "Feedback", "Point-and-change notes", .Default, .Dark) { mut v =>
+            let has_open = false
+            let k: u64 = 0
+            while k < doc.feedback.len() {
+                if doc.feedback[k].is_open() {
+                    has_open = true
+                    break
+                }
+                k += 1
+            }
+
+            if doc.feedback.is_empty() {
+                v.text("no-fb", "No feedback notes on this item.", muted_st)
+            } else {
+                v.col("fb-list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    let j: u64 = 0
+                    while j < doc.feedback.len() {
+                        let fb = doc.feedback[j].clone()
+                        v.row_ix(j, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("body", fb.body, body_st)
+                            let tone: ui.kit.BadgeTone = if fb.is_open() { .Warn } else { .Ok }
+                            ui.kit.badge(mut v, "fb-status", fb.status, tone, .Dark)
+                        }
+                        j += 1
+                    }
+                }
+            }
+
+            ui.kit.button(
+                mut v,
+                "resolve-fb",
+                "Resolve First Open Feedback",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !has_open },
+                .Dark,
+                StudioMsg.ResolveFirstFeedback,
+            )
+        }
+    }
+}
+
+priv fn draw_storyboard_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let line_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    let visual_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+
+    v.col("storyboard-stage", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.row("sb-header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            ui.kit.section_heading(mut v, "sb-heading", "STORYBOARD CUTS", .Dark)
+            ui.kit.button(
+                mut v,
+                "add-cut",
+                "+ Add Quick Cut",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                .Dark,
+                StudioMsg.AddQuickCut,
+            )
+        }
+
+        v.scroll("cuts-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            let i: u64 = 0
+            while i < s.cuts.len() {
+                let cut = s.cuts[i].clone()
+                let overrun = cutfac.core.line_overrun(cut.line, cut.seconds)
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    ui.kit.card_toned(mut v, "cut-card", .Default, .Dark) { mut v =>
+                        v.row("cut-top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            let sec = cut.seconds
+                            let cut_id = cut.id
+                            v.text("cut-id", "$cut_id · $sec s", visual_st)
+                            match overrun {
+                                .Some(needed) => ui.kit.badge(mut v, "timing", "Overrun · needs $needed s", .Danger, .Dark)
+                                .None => ui.kit.badge(mut v, "timing", "Timing OK", .Ok, .Dark)
+                            }
+                        }
+                        v.text("cut-line", cut.line, line_st)
+                        if !cut.visual.is_empty() {
+                            v.text("cut-visual", cut.visual, visual_st)
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn draw_brief_stage(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+    })
+
+    v.col("brief-stage", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        ui.kit.section_heading(mut v, "brief-heading", "WORKSPACE BRIEF", .Dark)
+        ui.kit.card_titled(mut v, "brief-card", "brief.md", s.workspace_root, .Default, .Dark) { mut v =>
+            let content = if s.brief.is_empty() {
+                "No brief.md content yet. Add a workspace brief to guide agents."
+            } else {
+                s.brief
+            }
+            v.text("brief-body", content, body_st)
+        }
+    }
+}
+
+pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let root_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+    })
+    let stage_st = v.style(ui.Style {
+        pad: ui.Insets.all(16.0)
+    })
+    let footer_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(16.0, 6.0)
+    })
+    let banner_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        draw_top_bar(s, mut v)
+        ui.kit.divider_h(mut v, "top-div", .Dark)
+
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(s, mut v)
+            ui.kit.divider_v(mut v, "side-div", .Dark)
+            v.col("stage", ui.Box { w: .Fill, h: .Fill, style: stage_st }) { mut v =>
+                match s.active_tab {
+                    .Board => draw_board_stage(s, mut v)
+                    .Editor => draw_editor_stage(s, mut v)
+                    .Storyboard => draw_storyboard_stage(s, mut v)
+                    .Brief => draw_brief_stage(s, mut v)
+                }
+            }
+        }
+
+        ui.kit.divider_h(mut v, "bot-div", .Dark)
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, style: footer_st }) { mut v =>
+            v.text("status-banner", s.status_banner, banner_st)
+        }
+    }
+}

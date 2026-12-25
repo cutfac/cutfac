@@ -1,0 +1,207 @@
+namespace cutfac.core
+
+pub const MAX_CANVAS_ITEMS: u64 = 400
+
+@derive(Show)
+pub enum PlanningError {
+    CanvasFull { limit: u64 }
+    ItemNotFound { id: str }
+    OutOfSelection { id: str }
+    CannotRemoveRow { id: str }
+    Conflict { message: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StoryCut {
+    pub id: str
+    pub seconds: f64
+    pub line: str
+    pub visual: str = ""
+}
+
+pub fn StoryCut.line_needs(cut: StoryCut) -> Option<f64> {
+    line_overrun(cut.line, cut.seconds)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CanvasItem {
+    pub id: str
+    pub kind: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub text: str = ""
+    pub rev: u64 = 1
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlanningDoc {
+    pub rev: u64 = 1
+    pub cuts: Vec<StoryCut> = []
+    pub canvas: Vec<CanvasItem> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CanvasApplyReport {
+    pub changed: u64
+    pub added: u64
+    pub removed: u64
+    pub skipped: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CanvasOp {
+    AddNote { id: str, text: str, x: f64, y: f64, w: f64, h: f64 }
+    Move { id: str, x: f64, y: f64 }
+    Resize { id: str, w: f64, h: f64 }
+    WriteText { id: str, text: str }
+    Remove { id: str }
+}
+
+priv fn find_canvas_idx(items: Vec<CanvasItem>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn in_selection(selected: Vec<str>, id: str) -> bool {
+    if selected.is_empty() {
+        return true
+    }
+    let i: u64 = 0
+    while i < selected.len() {
+        if selected[i] == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Apply atomic canvas operations with selection checks, 400-item cap, duplicate note convergence,
+/// and per-item `rev` conflict skipping so user moves made while an agent works are preserved.
+pub fn apply_canvas_ops(
+    mut doc: PlanningDoc,
+    ops: Vec<CanvasOp>,
+    selected: Vec<str>,
+    request_rev: u64,
+) -> CanvasApplyReport fails { PlanningError } {
+    let added: u64 = 0
+    let changed: u64 = 0
+    let removed: u64 = 0
+    let skipped: Vec<str> = []
+
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i].clone()
+        match move op {
+            .AddNote { id, text, x, y, w, h } => {
+                let trimmed = text.trim()
+                let dup = false
+                let j: u64 = 0
+                while j < doc.canvas.len() {
+                    if doc.canvas[j].kind == "note" && doc.canvas[j].text.trim() == trimmed {
+                        dup = true
+                        break
+                    }
+                    j += 1
+                }
+                if dup {
+                    skipped.push(id)
+                } else {
+                    if doc.canvas.len() >= MAX_CANVAS_ITEMS {
+                        fail .CanvasFull { limit: MAX_CANVAS_ITEMS }
+                    }
+                    doc.rev += 1
+                    doc.canvas.push(CanvasItem { id, kind: "note", x, y, w, h, text, rev: doc.rev })
+                    added += 1
+                }
+            }
+            .Move { id, x, y } => {
+                if !in_selection(selected, id) {
+                    fail .OutOfSelection { id }
+                }
+                let .Some(idx) = find_canvas_idx(doc.canvas, id) else {
+                    fail .ItemNotFound { id }
+                }
+                if doc.canvas[idx].rev > request_rev {
+                    skipped.push(id)
+                } else {
+                    doc.rev += 1
+                    doc.canvas[idx].x = x
+                    doc.canvas[idx].y = y
+                    doc.canvas[idx].rev = doc.rev
+                    changed += 1
+                }
+            }
+            .Resize { id, w, h } => {
+                if !in_selection(selected, id) {
+                    fail .OutOfSelection { id }
+                }
+                let .Some(idx) = find_canvas_idx(doc.canvas, id) else {
+                    fail .ItemNotFound { id }
+                }
+                if doc.canvas[idx].rev > request_rev {
+                    skipped.push(id)
+                } else {
+                    doc.rev += 1
+                    doc.canvas[idx].w = w
+                    doc.canvas[idx].h = h
+                    doc.canvas[idx].rev = doc.rev
+                    changed += 1
+                }
+            }
+            .WriteText { id, text } => {
+                if !in_selection(selected, id) {
+                    fail .OutOfSelection { id }
+                }
+                let .Some(idx) = find_canvas_idx(doc.canvas, id) else {
+                    fail .ItemNotFound { id }
+                }
+                if doc.canvas[idx].rev > request_rev {
+                    skipped.push(id)
+                } else {
+                    doc.rev += 1
+                    doc.canvas[idx].text = text
+                    doc.canvas[idx].rev = doc.rev
+                    changed += 1
+                }
+            }
+            .Remove { id } => {
+                if !in_selection(selected, id) {
+                    fail .OutOfSelection { id }
+                }
+                let .Some(idx) = find_canvas_idx(doc.canvas, id) else {
+                    fail .ItemNotFound { id }
+                }
+                if doc.canvas[idx].kind == "row" {
+                    fail .CannotRemoveRow { id }
+                }
+                if doc.canvas[idx].rev > request_rev {
+                    skipped.push(id)
+                } else {
+                    let next: Vec<CanvasItem> = []
+                    let k: u64 = 0
+                    while k < doc.canvas.len() {
+                        if k != idx {
+                            next.push(doc.canvas[k].clone())
+                        }
+                        k += 1
+                    }
+                    doc.canvas = move next
+                    doc.rev += 1
+                    removed += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    CanvasApplyReport { changed, added, removed, skipped }
+}

@@ -1,0 +1,185 @@
+namespace cutfac.mcp
+
+priv fn setup_workspace() -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/studio", "Test Studio", "claude")?
+    cutfac.core.open_workspace("/studio")?
+}
+
+priv fn extract_tool_text(resp: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(resp)
+    let res = c.field("result")?
+    let content = res.field("content")?
+    let first = content.index(0)?
+    first.field("text")?.as_str()?
+}
+
+test "initialize negotiates supported and fallback protocol versions and handles notifications/ping" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+
+        let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}"
+        let .Some(init_resp) = handle_jsonrpc_line(ws, init_req) else { assert false; return }
+        let c = std.json.Cursor.new(init_resp)
+        assert c.field("jsonrpc")?.as_str()? == "2.0"
+        assert c.field("id")?.as_u64()? == 1
+        let res = c.field("result")?
+        assert res.field("protocolVersion")?.as_str()? == "2025-03-26"
+        assert res.field("serverInfo")?.field("name")?.as_str()? == "cutfac"
+
+        let fallback_req = "{\"jsonrpc\":\"2.0\",\"id\":\"init-2\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2020-01-01\"}}"
+        let .Some(fb_resp) = handle_jsonrpc_line(ws, fallback_req) else { assert false; return }
+        let fc = std.json.Cursor.new(fb_resp)
+        assert fc.field("id")?.as_str()? == "init-2"
+        assert fc.field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25"
+
+        let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        assert handle_jsonrpc_line(ws, notif).is_none()
+
+        let ping_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+        let .Some(ping_resp) = handle_jsonrpc_line(ws, ping_req) else { assert false; return }
+        let pc = std.json.Cursor.new(ping_resp)
+        assert pc.field("id")?.as_u64()? == 2
+        assert pc.field("result")?.kind()? == .Object
+    }
+}
+
+test "tools/list advertises all ten core tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}"
+        let .Some(resp) = handle_jsonrpc_line(ws, req) else { assert false; return }
+        let c = std.json.Cursor.new(resp)
+        let tools = c.field("result")?.field("tools")?
+        let count: u64 = 0
+        let found_overview = false
+        let found_timing = false
+        while tools.next_elem()? is .Some(elem) {
+            let name = elem.field("name")?.as_str()?
+            if name == "workspace_overview" { found_overview = true }
+            if name == "check_line_timing" { found_timing = true }
+            assert elem.field("inputSchema")?.kind()? == .Object
+            count += 1
+        }
+        assert count == 10
+        assert found_overview
+        assert found_timing
+    }
+}
+
+test "workspace_overview, create_item, get_item, update_item, and list_items filters" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+
+        let ov_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_overview\",\"arguments\":{}}}"
+        let .Some(ov_resp) = handle_jsonrpc_line(ws, ov_req) else { assert false; return }
+        let ov_text = extract_tool_text(ov_resp)?
+        let ov_c = std.json.Cursor.new(ov_text)
+        assert ov_c.field("total_items")?.as_u64()? == 0
+        assert ov_c.field("config")?.field("name")?.as_str()? == "Test Studio"
+
+        let create_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"create_item\",\"arguments\":{\"title\":\"Launch Teaser\",\"format\":\"reel\",\"hook\":\"3s hook\",\"notes\":\"first cut\"}}}"
+        let .Some(create_resp) = handle_jsonrpc_line(ws, create_req) else { assert false; return }
+        let create_text = extract_tool_text(create_resp)?
+        let create_c = std.json.Cursor.new(create_text)
+        let item_id = create_c.field("id")?.as_str()?
+        assert item_id == "launch-teaser"
+        assert create_c.field("item")?.field("status")?.as_str()? == "drafting"
+
+        let get_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_item\",\"arguments\":{\"id\":\"launch-teaser\"}}}"
+        let .Some(get_resp) = handle_jsonrpc_line(ws, get_req) else { assert false; return }
+        let get_c = std.json.Cursor.new(extract_tool_text(get_resp)?)
+        assert get_c.field("item")?.field("title")?.as_str()? == "Launch Teaser"
+        assert get_c.field("item")?.field("hook")?.as_str()? == "3s hook"
+
+        let upd_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_item\",\"arguments\":{\"id\":\"launch-teaser\",\"status\":\"review\"}}}"
+        let .Some(upd_resp) = handle_jsonrpc_line(ws, upd_req) else { assert false; return }
+        let upd_c = std.json.Cursor.new(extract_tool_text(upd_resp)?)
+        assert upd_c.field("item")?.field("status")?.as_str()? == "review"
+
+        let list_match = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{\"status\":\"review\",\"format\":\"reel\"}}}"
+        let .Some(lm_resp) = handle_jsonrpc_line(ws, list_match) else { assert false; return }
+        let lm_c = std.json.Cursor.new(extract_tool_text(lm_resp)?)
+        assert lm_c.index(0)?.field("id")?.as_str()? == "launch-teaser"
+
+        let list_miss = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{\"status\":\"done\"}}}"
+        let .Some(miss_resp) = handle_jsonrpc_line(ws, list_miss) else { assert false; return }
+        let miss_c = std.json.Cursor.new(extract_tool_text(miss_resp)?)
+        assert miss_c.next_elem()?.is_none()
+    }
+}
+
+test "list_open_feedback, resolve_feedback, update_brief, and list_formats" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+        let (id, _) = cutfac.core.create_item(ws, "Demo Video", "", "", "")?
+        let fb = cutfac.core.add_feedback(ws, id, "Make captions larger", "v1.mp4", 0.0, 2.0, 2)?
+
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_open_feedback\",\"arguments\":{}}}"
+        let .Some(open_resp) = handle_jsonrpc_line(ws, open_req) else { assert false; return }
+        let open_c = std.json.Cursor.new(extract_tool_text(open_resp)?)
+        assert open_c.index(0)?.field("item_id")?.as_str()? == id
+        assert open_c.index(0)?.field("feedback")?.field("id")?.as_str()? == fb.id
+
+        let fb_id = fb.id.clone()
+        let res_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"resolve_feedback\",\"arguments\":{\"item\":\"$id\",\"feedbackId\":\"$fb_id\",\"resolution\":\"Bumped caption size to 64px\"}}}"
+        let .Some(res_resp) = handle_jsonrpc_line(ws, res_req) else { assert false; return }
+        let res_c = std.json.Cursor.new(extract_tool_text(res_resp)?)
+        assert res_c.field("resolved")?.as_bool()?
+
+        let open_after = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_open_feedback\",\"arguments\":{}}}"
+        let .Some(after_resp) = handle_jsonrpc_line(ws, open_after) else { assert false; return }
+        let after_c = std.json.Cursor.new(extract_tool_text(after_resp)?)
+        assert after_c.next_elem()?.is_none()
+
+        let brief_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_brief\",\"arguments\":{\"body\":\"# Updated Brief\\nShort vertical tips.\"}}}"
+        let .Some(brief_resp) = handle_jsonrpc_line(ws, brief_req) else { assert false; return }
+        let brief_c = std.json.Cursor.new(extract_tool_text(brief_resp)?)
+        assert brief_c.field("updated")?.as_bool()?
+        assert cutfac.core.read_brief(ws).starts_with("# Updated Brief")
+
+        let fmts_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_formats\",\"arguments\":{}}}"
+        let .Some(fmts_resp) = handle_jsonrpc_line(ws, fmts_req) else { assert false; return }
+        let fmts_c = std.json.Cursor.new(extract_tool_text(fmts_resp)?)
+        assert fmts_c.kind()? == .Array
+    }
+}
+
+test "check_line_timing reports fit and overrun accurately" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+
+        let short_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check_line_timing\",\"arguments\":{\"line\":\"Hello world\",\"seconds\":2.0}}}"
+        let .Some(short_resp) = handle_jsonrpc_line(ws, short_req) else { assert false; return }
+        let sc = std.json.Cursor.new(extract_tool_text(short_resp)?)
+        assert sc.field("fits")?.as_bool()?
+        assert sc.field("voice_rate")?.as_f64()? == 1.0
+
+        let long_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"check_line_timing\",\"arguments\":{\"line\":\"이 자막은 일 초 안에 절대 읽을 수 없을 정도로 아주 깁니다\",\"seconds\":1.0}}}"
+        let .Some(long_resp) = handle_jsonrpc_line(ws, long_req) else { assert false; return }
+        let lc = std.json.Cursor.new(extract_tool_text(long_resp)?)
+        assert !lc.field("fits")?.as_bool()?
+        assert lc.field("needed_seconds")?.as_f64()? > 1.65
+    }
+}
+
+test "unknown tool, unknown method, and malformed JSON return JSON-RPC errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = setup_workspace()?
+
+        let unknown_tool = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}"
+        let .Some(ut_resp) = handle_jsonrpc_line(ws, unknown_tool) else { assert false; return }
+        let utc = std.json.Cursor.new(ut_resp)
+        assert utc.field("id")?.as_u64()? == 99
+        assert utc.field("error")?.field("code")?.as_i64()? == ERR_INVALID_PARAMS
+
+        let unknown_method = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"resources/list\"}"
+        let .Some(um_resp) = handle_jsonrpc_line(ws, unknown_method) else { assert false; return }
+        let umc = std.json.Cursor.new(um_resp)
+        assert umc.field("error")?.field("code")?.as_i64()? == ERR_METHOD_NOT_FOUND
+
+        let bad_json = "{not valid json"
+        let .Some(bj_resp) = handle_jsonrpc_line(ws, bad_json) else { assert false; return }
+        let bjc = std.json.Cursor.new(bj_resp)
+        assert bjc.field("error")?.field("code")?.as_i64()? == ERR_PARSE
+    }
+}

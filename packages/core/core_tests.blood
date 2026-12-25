@@ -1,0 +1,128 @@
+namespace cutfac.core
+
+test "slugify handles ascii, accents, and korean" {
+    assert slugify("Hello, World!") == "hello-world"
+    assert slugify("  Café Résumé  ") == "cafe-resume"
+    assert slugify("숏폼 테스트 영상 #1") == "숏폼-테스트-영상-1"
+    assert slugify("!!!") == "untitled"
+}
+
+test "file_key keeps short ids and hashes long korean ids under 200 bytes" {
+    assert file_key("simple-id") == "simple-id"
+    let long_id = "formats/2026-12-25-very-long-korean-slug-테스트-비디오-프로젝트-이름이-아주-긴-경우-해시-충돌-방지"
+    let key = file_key(long_id)
+    assert key.len() <= MAX_KEY_BYTES
+    assert key.ends_with(fnv1a(long_id))
+}
+
+test "line_timing distinguishes east asian and latin pacing" {
+    let kr = line_seconds("안녕하세요!")
+    assert kr >= 0.99 && kr <= 1.01
+    let en = line_seconds("Hello   world!")
+    assert en >= 0.85 && en <= 0.86
+    assert line_overrun("이 자막은 일 초 안에 절대 읽을 수 없을 정도로 아주 깁니다", 1.0).is_some()
+    assert line_overrun("짧음", 2.0).is_none()
+    assert voice_rate("짧음", 5.0) == 1.0
+}
+
+test "status migration maps retired statuses" {
+    assert parse_item_status("idea") == .Some(.Drafting)
+    assert parse_item_status("published") == .Some(.Done)
+    assert parse_item_status("approved") == .Some(.Done)
+    assert parse_item_status("review") == .Some(.Review)
+    assert parse_item_status("unknown") == .None
+}
+
+test "workspace root guard rejects path escape" {
+    let ws = Workspace { root: "/ws", config: WorkspaceConfig { name: "demo" } }
+    assert ws.resolve("items/video-1/item.yaml")? == "/ws/items/video-1/item.yaml"
+    let escaped = try ws.resolve("../secret.txt")
+    assert escaped.is_err()
+    let abs = try ws.resolve("/etc/passwd")
+    assert abs.is_err()
+}
+
+test "workspace init, item lifecycle, feedback, and overview in MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let created = init_workspace("/studio", "My Studio", "claude")?
+        assert created
+        assert !init_workspace("/studio", "My Studio", "claude")?
+
+        let ws = open_workspace("/studio/items")?
+        assert ws.root == "/studio"
+        assert ws.config.name == "My Studio"
+
+        let (id, doc) = create_item(ws, "숏폼 런칭 영상", "", "3초 훅", "첫 테스트")?
+        assert id == "숏폼-런칭-영상"
+        assert doc.status == "drafting"
+
+        let fb = add_feedback(ws, id, "자막을 더 크게 해줘", "video.mp4", 0.0, 3.0, 3)?
+        assert fb.is_open()
+
+        let ov = workspace_overview(ws)?
+        assert ov.total_items == 1
+        assert ov.drafting_count == 1
+        assert ov.open_feedback == 1
+
+        let resolved = resolve_feedback(ws, id, fb.id, "자막 크기 64pt로 키움")?
+        assert resolved
+        let ov2 = workspace_overview(ws)?
+        assert ov2.open_feedback == 0
+    }
+}
+
+test "canvas ops enforce selection, rev conflict skipping, and duplicate note convergence" {
+    let doc = PlanningDoc {
+        rev: 2,
+        cuts: [StoryCut { id: "cut-1", seconds: 2.0, line: "Hello world" }],
+        canvas: [
+            CanvasItem { id: "n1", kind: "note", x: 10.0, y: 10.0, w: 100.0, h: 60.0, text: "Hook", rev: 2 },
+            CanvasItem { id: "n2", kind: "note", x: 50.0, y: 50.0, w: 100.0, h: 60.0, text: "Moved by user", rev: 5 },
+        ],
+    }
+    let ops: Vec<CanvasOp> = [
+        CanvasOp.Move { id: "n1", x: 20.0, y: 30.0 },
+        CanvasOp.Move { id: "n2", x: 99.0, y: 99.0 },
+        CanvasOp.AddNote { id: "n3", text: "  Hook  ", x: 0.0, y: 0.0, w: 80.0, h: 40.0 },
+        CanvasOp.AddNote { id: "n4", text: "CTA", x: 0.0, y: 120.0, w: 80.0, h: 40.0 },
+    ]
+    let sel: Vec<str> = ["n1", "n2"]
+    let report = apply_canvas_ops(mut doc, ops, sel, 2)?
+    assert report.changed == 1
+    assert report.added == 1
+    assert report.skipped.len() == 2
+    assert doc.canvas[0].x == 20.0
+    assert doc.canvas[1].x == 50.0
+}
+
+test "composition computes total frames, duration, and stable revision digest" {
+    let comp = Composition {
+        fps: 30,
+        scenes: [
+            Scene { id: "s1", frames: 60, captions: [CaptionLayer { id: "c1", text: "Intro" }] },
+            Scene { id: "s2", frames: 90, captions: [] },
+        ],
+    }
+    validate_composition(comp)?
+    assert comp.total_frames() == 150
+    assert comp.duration_seconds() == 5.0
+    assert comp.scene_range("s2") == .Some((60, 150))
+    assert comp.revision_digest().len() == 16
+}
+
+test "property: slugify and file_key always fit filesystem limits" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(220)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = (32 + random.pick(94)).to_u8()
+        buf.push_byte(ch)
+        i += 1
+    }
+    let s = buf.to_str() ?? ""
+    let slug = slugify(s)
+    assert !slug.is_empty()
+    assert slug.len() <= MAX_SLUG_BYTES
+    let key = file_key(s)
+    assert key.len() <= MAX_KEY_BYTES
+}

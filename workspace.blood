@@ -1,0 +1,15 @@
+Workspace {
+    toolchain: "0.0.22"
+    members: [
+        "packages/core"
+        "packages/mcp"
+        "packages/server"
+        "packages/ui"
+        "packages/cli"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

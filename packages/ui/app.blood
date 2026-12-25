@@ -1,0 +1,16 @@
+namespace cutfac.ui
+
+pub fn app_title() -> str { "Cutfac Studio" }
+
+priv fn on_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) {
+    let should_quit = msg == .Quit
+    update_state(mut s, move msg)
+    if should_quit {
+        cmds.quit()
+    }
+}
+
+pub fn launch_studio(ws: cutfac.core.Workspace) -> u8 needs { std.sys.Fs, ui.WindowHost } {
+    let state = build_initial_state(ws)
+    ui.app.run(app_title(), 1200.0, 780.0, move state, draw_studio, on_studio)
+}

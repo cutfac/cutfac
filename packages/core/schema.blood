@@ -1,0 +1,221 @@
+namespace cutfac.core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ItemStatus {
+    Drafting
+    Review
+    Done
+    Archived
+}
+
+pub fn ItemStatus.as_str(s: ItemStatus) -> str {
+    match s {
+        .Drafting => "drafting"
+        .Review => "review"
+        .Done => "done"
+        .Archived => "archived"
+    }
+}
+
+pub fn parse_item_status(raw: str) -> Option<ItemStatus> {
+    match raw.trim() {
+        "drafting" | "idea" => .Some(.Drafting)
+        "review" => .Some(.Review)
+        "done" | "approved" | "scheduled" | "published" => .Some(.Done)
+        "archived" => .Some(.Archived)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Aspect {
+    Portrait9x16
+    Portrait4x5
+    Portrait3x4
+    Square1x1
+    Landscape16x9
+}
+
+pub fn Aspect.as_str(a: Aspect) -> str {
+    match a {
+        .Portrait9x16 => "9x16"
+        .Portrait4x5 => "4x5"
+        .Portrait3x4 => "3x4"
+        .Square1x1 => "1x1"
+        .Landscape16x9 => "16x9"
+    }
+}
+
+pub fn parse_aspect(raw: str) -> Option<Aspect> {
+    match raw.trim() {
+        "9x16" => .Some(.Portrait9x16)
+        "4x5" => .Some(.Portrait4x5)
+        "3x4" => .Some(.Portrait3x4)
+        "1x1" => .Some(.Square1x1)
+        "16x9" => .Some(.Landscape16x9)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AgentName {
+    Claude
+    Codex
+    OpenCode
+    Antigravity
+}
+
+pub fn AgentName.as_str(a: AgentName) -> str {
+    match a {
+        .Claude => "claude"
+        .Codex => "codex"
+        .OpenCode => "opencode"
+        .Antigravity => "antigravity"
+    }
+}
+
+pub fn AgentName.binary(a: AgentName) -> str {
+    match a {
+        .Claude => "claude"
+        .Codex => "codex"
+        .OpenCode => "opencode"
+        .Antigravity => "agy"
+    }
+}
+
+pub fn AgentName.is_acp(a: AgentName) -> bool {
+    match a {
+        .OpenCode | .Antigravity => true
+        .Claude | .Codex => false
+    }
+}
+
+pub fn parse_agent_name(raw: str) -> Option<AgentName> {
+    match raw.trim() {
+        "claude" => .Some(.Claude)
+        "codex" => .Some(.Codex)
+        "opencode" => .Some(.OpenCode)
+        "antigravity" => .Some(.Antigravity)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspacePaths {
+    pub formats: str = "formats"
+    pub items: str = "items"
+    pub learned: str = "learned"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspaceConfig {
+    pub name: str
+    pub paths: WorkspacePaths = WorkspacePaths {}
+    pub default_agent: str = "claude"
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Region {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub at: f64
+}
+
+pub fn Region.is_valid(r: Region) -> bool {
+    r.x >= 0.0 && r.y >= 0.0 &&
+    r.w > 0.0 && r.h > 0.0 &&
+    r.x + r.w <= 1.0001 && r.y + r.h <= 1.0001 &&
+    r.at >= 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Variant {
+    pub label: str
+    pub file: str
+    pub revision: str = ""
+    pub saved_at: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Feedback {
+    pub id: str
+    pub at: str
+    pub body: str
+    pub author: str = "you"
+    pub status: str = "open"
+    pub media: str = ""
+    pub timecode: f64 = -1.0
+    pub end: f64 = -1.0
+    pub resolution: str = ""
+    pub resolved_at: str = ""
+    pub decision: str = ""
+    pub variants_wanted: u64 = 1
+    pub variants_saved: Vec<Variant> = []
+}
+
+pub fn Feedback.is_open(f: Feedback) -> bool {
+    f.status == "open"
+}
+
+pub fn Feedback.awaits_decision(f: Feedback) -> bool {
+    f.status == "resolved" && f.decision.is_empty() && !f.variants_saved.is_empty()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ItemDoc {
+    pub title: str
+    pub status: str = "drafting"
+    pub format: str = ""
+    pub hook: str = ""
+    pub notes: str = ""
+    pub created: str = ""
+    pub updated: str = ""
+    pub feedback: Vec<Feedback> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ItemSummary {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub format: str
+    pub media_count: u64
+    pub open_feedback: u64
+    pub awaiting_decision: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FormatSummary {
+    pub id: str
+    pub title: str
+    pub description: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LearnedSummary {
+    pub id: str
+    pub kind: str
+    pub title: str
+    pub abs_dir: str
+    pub unread: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspaceOverview {
+    pub root: str
+    pub config: WorkspaceConfig
+    pub total_items: u64
+    pub drafting_count: u64
+    pub review_count: u64
+    pub done_count: u64
+    pub archived_count: u64
+    pub formats: Vec<FormatSummary>
+    pub learned: Vec<LearnedSummary>
+    pub brief_path: str
+    pub about_path: str
+    pub open_feedback: u64
+    pub awaiting_decision: u64
+    pub notices: Vec<str>
+}

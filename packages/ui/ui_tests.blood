@@ -1,0 +1,152 @@
+namespace cutfac.ui
+
+test "build_initial_state loads workspace items, selected doc, and brief from MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = cutfac.core.init_workspace("/studio", "Demo Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let (id1, _) = cutfac.core.create_item(ws, "Launch Teaser", "reel", "3-second hook", "First cut")?
+        let _ = cutfac.core.add_feedback(ws, id1, "Make caption larger", "clip.mp4", 0.0, 2.0, 2)?
+        let (_, _) = cutfac.core.create_item(ws, "Behind the Scenes", "short", "Quick intro", "Second cut")?
+        let _ = cutfac.core.update_brief(ws, "# Studio Brief\nShip sharp 9x16 demos.")?
+
+        let state = build_initial_state(ws)
+        assert state.workspace_name == "Demo Studio"
+        assert state.workspace_root == "/studio"
+        assert state.items.len() == 2
+        assert state.selected_index == 0
+        assert state.selected_doc.is_some()
+        assert state.active_tab == .Board
+        assert state.cuts.len() >= 3
+        assert state.brief.contains("Ship sharp 9x16 demos.")
+        assert state.open_feedback_count() == 1
+    }
+}
+
+test "update_state handles selection, tab switching, status cycling, quick cuts, feedback resolution, and quit" {
+    let doc0 = cutfac.core.ItemDoc {
+        title: "Launch Teaser"
+        status: "drafting"
+        hook: "3-second hook"
+        feedback: [
+            cutfac.core.Feedback { id: "fb-1", at: "1", body: "Tighten intro", status: "open" },
+            cutfac.core.Feedback { id: "fb-2", at: "2", body: "Boost contrast", status: "open" },
+        ]
+    }
+    let doc1 = cutfac.core.ItemDoc {
+        title: "Product Walkthrough"
+        status: "review"
+        hook: "Show the board first"
+    }
+    let s = StudioState {
+        workspace_name: "Demo Studio"
+        workspace_root: "/studio"
+        items: [
+            cutfac.core.ItemSummary {
+                id: "launch-teaser"
+                title: "Launch Teaser"
+                status: "drafting"
+                format: "reel"
+                media_count: 1
+                open_feedback: 2
+                awaiting_decision: 0
+            },
+            cutfac.core.ItemSummary {
+                id: "product-walkthrough"
+                title: "Product Walkthrough"
+                status: "review"
+                format: "short"
+                media_count: 0
+                open_feedback: 0
+                awaiting_decision: 0
+            },
+        ]
+        item_docs: [doc0.clone(), doc1]
+        selected_index: 0
+        selected_doc: .Some(doc0)
+        active_tab: .Board
+        cuts: [cutfac.core.StoryCut { id: "cut-1", seconds: 2.0, line: "Intro line" }]
+        brief: "# Brief"
+        status_banner: "Ready"
+    }
+
+    update_state(mut s, .SetTab(1))
+    assert s.active_tab == .Editor
+
+    update_state(mut s, .CycleStatus)
+    assert s.items[0].status == "review"
+    let .Some(d_after_cycle) = s.selected_doc.clone() else { assert false }
+    assert d_after_cycle.status == "review"
+
+    update_state(mut s, .ResolveFirstFeedback)
+    assert s.items[0].open_feedback == 1
+    let .Some(d_after_fb) = s.selected_doc.clone() else { assert false }
+    assert !d_after_fb.feedback[0].is_open()
+    assert d_after_fb.feedback[1].is_open()
+
+    update_state(mut s, .SelectItem(1))
+    assert s.selected_index == 1
+    let .Some(d_sel) = s.selected_doc.clone() else { assert false }
+    assert d_sel.title == "Product Walkthrough"
+
+    update_state(mut s, .AddQuickCut)
+    assert s.cuts.len() == 2
+    assert s.cuts[1].id == "cut-2"
+
+    update_state(mut s, .SetTab(2))
+    assert s.active_tab == .Storyboard
+
+    update_state(mut s, .SetTab(3))
+    assert s.active_tab == .Brief
+
+    update_state(mut s, .Quit)
+    assert s.status_banner == "Closing Cutfac Studio"
+}
+
+test "draw_studio renders all four tabs in headless dark window" {
+    let doc = cutfac.core.ItemDoc {
+        title: "Launch Teaser"
+        status: "drafting"
+        hook: "3-second hook"
+        feedback: [
+            cutfac.core.Feedback { id: "fb-1", at: "1", body: "Tighten intro", status: "open" },
+        ]
+    }
+    let s = StudioState {
+        workspace_name: "Demo Studio"
+        workspace_root: "/studio"
+        items: [
+            cutfac.core.ItemSummary {
+                id: "launch-teaser"
+                title: "Launch Teaser"
+                status: "drafting"
+                format: "reel"
+                media_count: 1
+                open_feedback: 1
+                awaiting_decision: 0
+            },
+        ]
+        item_docs: [doc.clone()]
+        selected_index: 0
+        selected_doc: .Some(doc)
+        active_tab: .Board
+        cuts: [
+            cutfac.core.StoryCut { id: "cut-1", seconds: 2.5, line: "Short hook" },
+            cutfac.core.StoryCut { id: "cut-2", seconds: 1.0, line: "This subtitle line is far too long to read cleanly inside one second" },
+        ]
+        brief: "# Workspace Brief"
+        status_banner: "Ready"
+    }
+
+    let w = ui.Scene.open<StudioMsg>(256, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+
+    let tab_ix: u8 = 0
+    while tab_ix < 4 {
+        update_state(mut s, .SetTab(tab_ix))
+        w.invalidate()
+        let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+        assert !(kind is .Idle)
+        tab_ix += 1
+    }
+    w.close()
+}

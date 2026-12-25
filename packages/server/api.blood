@@ -1,0 +1,461 @@
+namespace cutfac.server
+
+@derive(Eq, Show)
+pub struct HttpReply {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ItemDetail {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub format: str
+    pub hook: str
+    pub notes: str
+    pub created: str
+    pub updated: str
+    pub feedback: Vec<cutfac.core.Feedback>
+}
+
+priv fn item_detail_json(id: str, doc: cutfac.core.ItemDoc) -> str {
+    let detail = ItemDetail {
+        id: id.clone(),
+        title: doc.title.clone(),
+        status: doc.status.clone(),
+        format: doc.format.clone(),
+        hook: doc.hook.clone(),
+        notes: doc.notes.clone(),
+        created: doc.created.clone(),
+        updated: doc.updated.clone(),
+        feedback: doc.feedback.clone(),
+    }
+    std.json.encode(detail)
+}
+
+priv fn json_reply(status: u16, body: str) -> HttpReply {
+    HttpReply {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: body.clone(),
+    }
+}
+
+priv fn html_reply(status: u16, body: str) -> HttpReply {
+    HttpReply {
+        status,
+        content_type: "text/html; charset=utf-8",
+        body: body.clone(),
+    }
+}
+
+priv fn error_reply(status: u16, message: str) -> HttpReply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", message)
+    w.end_object()
+    json_reply(status, w.finish())
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn extract_host_name(raw: str) -> Option<str> {
+    let trimmed = ascii_lower(raw.trim())
+    if trimmed.is_empty() { return .None }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32 || b == 47 || b == 64 || b == 92 {
+            return .None
+        }
+        i += 1
+    }
+    if trimmed.starts_with("[") {
+        let close = try { std.text.find(trimmed, "]")? } catch { NotFound { .. } => return .None }
+        let host = trimmed[0..(close + 1)].clone()
+        let rest = trimmed[(close + 1)..trimmed.len()].clone()
+        if rest.is_empty() {
+            return .Some(host)
+        }
+        if !rest.starts_with(":") { return .None }
+        let port = rest[1..rest.len()].clone()
+        if !is_ascii_digits(port) { return .None }
+        return .Some(host)
+    }
+    let colon = try { std.text.find(trimmed, ":")? } catch { NotFound { .. } => return .Some(trimmed) }
+    let host = trimmed[0..colon].clone()
+    let port = trimmed[(colon + 1)..trimmed.len()].clone()
+    if host.is_empty() || !is_ascii_digits(port) {
+        return .None
+    }
+    .Some(host)
+}
+
+pub fn is_allowed_host(host_header: str, bind_host: str) -> bool {
+    let .Some(req_host) = extract_host_name(host_header) else {
+        return false
+    }
+    if req_host == "localhost" || req_host == "127.0.0.1" || req_host == "[::1]" {
+        return true
+    }
+    let normalized_bind = ascii_lower(bind_host.trim())
+    if normalized_bind.is_empty() || normalized_bind == "0.0.0.0" || normalized_bind == "::" {
+        return false
+    }
+    if req_host == normalized_bind {
+        return true
+    }
+    if normalized_bind == "::1" && req_host == "[::1]" {
+        return true
+    }
+    false
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+priv fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 && i + 2 < s.len() {
+            if hex_val(s.byte(i + 1)) is .Some(hi) {
+                if hex_val(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+            out.push_byte(b)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn split_target(target: str) -> (str, str) {
+    let hash = std.text.find(target, "#") ?? target.len()
+    let clean = target[0..hash].clone()
+    let q = try { std.text.find(clean, "?")? } catch { NotFound { .. } => return (clean, "") }
+    let path = clean[0..q].clone()
+    let query = clean[(q + 1)..clean.len()].clone()
+    (path, query)
+}
+
+priv fn query_param(query: str, name: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let pairs = query.split("&")
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs[i].clone()
+        if !pair.is_empty() {
+            let eq = std.text.find(pair, "=") ?? pair.len()
+            let k = url_decode(pair[0..eq].clone())
+            if k == name {
+                if eq >= pair.len() { return .Some("") }
+                return .Some(url_decode(pair[(eq + 1)..pair.len()].clone()))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn workspace_error_reply(err: cutfac.core.WorkspaceError, not_found_msg: str) -> HttpReply {
+    match err {
+        .PathEscape { path } => error_reply(400, "Invalid path: $path")
+        .NotFound { message } => error_reply(404, message)
+        .Io { .. } => error_reply(404, not_found_msg)
+        .InvalidConfig { message } => error_reply(500, message)
+    }
+}
+
+priv fn parse_json_object(body: str) -> Option<std.json.Cursor> {
+    let cur = std.json.Cursor.new(body)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Object => .Some(cur)
+        _ => .None
+    }
+}
+
+priv fn handle_get_workspace(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let ov = try {
+        cutfac.core.workspace_overview(ws)?
+    } catch {
+        err => return workspace_error_reply(err, "Workspace overview unavailable")
+    }
+    json_reply(200, std.json.encode(ov))
+}
+
+priv fn handle_list_items(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let items = try {
+        cutfac.core.list_items(ws)?
+    } catch {
+        err => return workspace_error_reply(err, "Items unavailable")
+    }
+    json_reply(200, std.json.encode(items))
+}
+
+priv fn handle_get_item(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(id) = query_param(query, "id") else {
+        return error_reply(400, "Missing id query parameter")
+    }
+    if id.trim().is_empty() {
+        return error_reply(400, "Missing id query parameter")
+    }
+    let doc = try {
+        cutfac.core.get_item(ws, id)?
+    } catch {
+        err => return workspace_error_reply(err, "Item not found")
+    }
+    json_reply(200, item_detail_json(id, doc))
+}
+
+priv fn handle_create_item(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cur) = parse_json_object(body) else {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let title = try { cur.str_or("title", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid title field") }
+    if title.trim().is_empty() {
+        return error_reply(400, "Missing title")
+    }
+    let format = try { cur.str_or("format", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid format field") }
+    let hook = try { cur.str_or("hook", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid hook field") }
+    let notes = try { cur.str_or("notes", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid notes field") }
+    let (id, doc) = try {
+        cutfac.core.create_item(ws, title.trim(), format, hook, notes)?
+    } catch {
+        err => return workspace_error_reply(err, "Could not create item")
+    }
+    json_reply(201, item_detail_json(id, doc))
+}
+
+priv fn handle_list_feedback(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let fb = try {
+        cutfac.core.open_feedback(ws)?
+    } catch {
+        err => return workspace_error_reply(err, "Feedback unavailable")
+    }
+    json_reply(200, std.json.encode(fb))
+}
+
+priv fn handle_add_feedback(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cur) = parse_json_object(body) else {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let item = try { cur.str_or("item", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid item field") }
+    if item.trim().is_empty() {
+        return error_reply(400, "Missing item")
+    }
+    let fb_body = try { cur.str_or("body", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid body field") }
+    if fb_body.trim().is_empty() {
+        return error_reply(400, "Missing body")
+    }
+    let media = try { cur.str_or("media", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid media field") }
+    let timecode = try { cur.f64_or("timecode", -1.0)? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid timecode field") }
+    let end = try { cur.f64_or("end", -1.0)? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid end field") }
+    let variants = try {
+        match cur.opt_u64("variants")? {
+            .Some(v) => v
+            .None => cur.u64_or("variantsWanted", 1)?
+        }
+    } catch {
+        std.json.Bad { .. } => return error_reply(400, "Invalid variants field")
+    }
+    let fb = try {
+        cutfac.core.add_feedback(ws, item, fb_body, media, timecode, end, variants)?
+    } catch {
+        err => return workspace_error_reply(err, "Item not found")
+    }
+    json_reply(201, std.json.encode(fb))
+}
+
+priv fn handle_resolve_feedback(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cur) = parse_json_object(body) else {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let item = try { cur.str_or("item", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid item field") }
+    if item.trim().is_empty() {
+        return error_reply(400, "Missing item")
+    }
+    let feedback_id = try {
+        match cur.opt_str("feedbackId")? {
+            .Some(id) => id
+            .None => cur.str_or("feedback_id", "")?
+        }
+    } catch {
+        std.json.Bad { .. } => return error_reply(400, "Invalid feedbackId field")
+    }
+    if feedback_id.trim().is_empty() {
+        return error_reply(400, "Missing feedbackId")
+    }
+    let resolution = try { cur.str_or("resolution", "")? } catch { std.json.Bad { .. } => return error_reply(400, "Invalid resolution field") }
+    let resolved = try {
+        cutfac.core.resolve_feedback(ws, item, feedback_id, resolution)?
+    } catch {
+        err => return workspace_error_reply(err, "Item not found")
+    }
+    if !resolved {
+        return error_reply(404, "Feedback not found")
+    }
+    json_reply(200, "{\"ok\":true,\"resolved\":true}")
+}
+
+priv fn handle_list_formats(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let formats = try {
+        cutfac.core.list_formats(ws)?
+    } catch {
+        err => return workspace_error_reply(err, "Formats unavailable")
+    }
+    json_reply(200, std.json.encode(formats))
+}
+
+priv fn handle_get_brief(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.Fs } {
+    let brief_body = cutfac.core.read_brief(ws)
+    let brief_path = ws.resolve(cutfac.core.BRIEF_FILE) ?? cutfac.core.BRIEF_FILE
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", brief_path)
+    w.field_str("body", brief_body)
+    w.end_object()
+    json_reply(200, w.finish())
+}
+
+priv fn handle_update_brief(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs } {
+    let .Some(cur) = parse_json_object(body) else {
+        return error_reply(400, "Request body must be a JSON object")
+    }
+    let brief_body = try {
+        match cur.opt_str("body")? {
+            .Some(b) => b
+            .None => match cur.opt_str("content")? {
+                .Some(c) => c
+                .None => return error_reply(400, "Missing body")
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => return error_reply(400, "Invalid body field")
+    }
+    let path = try {
+        cutfac.core.update_brief(ws, brief_body)?
+    } catch {
+        err => return workspace_error_reply(err, "Could not update brief")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("path", path)
+    w.field_str("body", brief_body)
+    w.end_object()
+    json_reply(200, w.finish())
+}
+
+priv fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38 {
+            out.push_str("&amp;")
+        } else if b == 60 {
+            out.push_str("&lt;")
+        } else if b == 62 {
+            out.push_str("&gt;")
+        } else if b == 34 {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn status_page_html(ws: cutfac.core.Workspace) -> str {
+    let name = html_escape(ws.config.name)
+    let root = html_escape(ws.root)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Cutfac Local API</title>")
+    out.push_str("<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:680px;margin:48px auto;padding:0 20px;color:#111;line-height:1.5}")
+    out.push_str("code{background:#f4f4f5;padding:2px 6px;border-radius:4px}ul{padding-left:20px}li{margin:6px 0}</style></head>")
+    out.push_str("<body><h1>Cutfac</h1><p>Local-first short-form video studio powered by Blood.</p>")
+    out.push_str("<p>Workspace: <strong>$name</strong> (<code>$root</code>)</p>")
+    out.push_str("<h2>Local API</h2><ul>")
+    out.push_str("<li><code>GET /api/health</code></li>")
+    out.push_str("<li><code>GET /api/workspace</code></li>")
+    out.push_str("<li><code>GET /api/items</code> / <code>POST /api/items</code></li>")
+    out.push_str("<li><code>GET /api/item?id=...</code></li>")
+    out.push_str("<li><code>GET /api/feedback</code> / <code>POST /api/feedback</code> / <code>POST /api/feedback/resolve</code></li>")
+    out.push_str("<li><code>GET /api/formats</code></li>")
+    out.push_str("<li><code>GET /api/brief</code> / <code>POST /api/brief</code></li>")
+    out.push_str("</ul></body></html>")
+    out.to_str() ?? ""
+}
+
+pub fn dispatch_request(
+    ws: cutfac.core.Workspace,
+    method: str,
+    target: str,
+    body: str,
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let (path, query) = split_target(target)
+    match (method, path) {
+        ("GET", "/") => html_reply(200, status_page_html(ws))
+        ("GET", "/api/health") => json_reply(200, "{\"ok\":true}")
+        ("GET", "/api/workspace") => handle_get_workspace(ws)
+        ("GET", "/api/items") => handle_list_items(ws)
+        ("POST", "/api/items") => handle_create_item(ws, body)
+        ("GET", "/api/item") => handle_get_item(ws, query)
+        ("GET", "/api/feedback") => handle_list_feedback(ws)
+        ("POST", "/api/feedback") => handle_add_feedback(ws, body)
+        ("POST", "/api/feedback/resolve") => handle_resolve_feedback(ws, body)
+        ("GET", "/api/formats") => handle_list_formats(ws)
+        ("GET", "/api/brief") => handle_get_brief(ws)
+        ("POST", "/api/brief") => handle_update_brief(ws, body)
+        _ => {
+            if path == "/api" || path.starts_with("/api/") {
+                error_reply(404, "No such API route")
+            } else {
+                error_reply(404, "Not found")
+            }
+        }
+    }
+}

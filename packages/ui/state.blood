@@ -1,0 +1,247 @@
+namespace cutfac.ui
+
+@derive(Copy, Eq, Show)
+pub enum StudioTab {
+    Board
+    Editor
+    Storyboard
+    Brief
+}
+
+pub fn StudioTab.index(t: StudioTab) -> u64 {
+    match t {
+        .Board => 0
+        .Editor => 1
+        .Storyboard => 2
+        .Brief => 3
+    }
+}
+
+pub fn StudioTab.from_index(ix: u8) -> StudioTab {
+    match ix {
+        0 => .Board
+        1 => .Editor
+        2 => .Storyboard
+        3 => .Brief
+        _ => .Board
+    }
+}
+
+pub fn StudioTab.label(t: StudioTab) -> str {
+    match t {
+        .Board => "Board"
+        .Editor => "Editor"
+        .Storyboard => "Storyboard"
+        .Brief => "Brief"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StudioMsg {
+    SelectItem(u64)
+    SetTab(u8)
+    CycleStatus
+    AddQuickCut
+    ResolveFirstFeedback
+    Quit
+}
+
+@derive(Eq, Show)
+pub struct StudioState {
+    pub workspace_name: str
+    pub workspace_root: str
+    pub items: Vec<cutfac.core.ItemSummary> = []
+    pub item_docs: Vec<cutfac.core.ItemDoc> = []
+    pub selected_index: u64 = 0
+    pub selected_doc: Option<cutfac.core.ItemDoc> = .None
+    pub active_tab: StudioTab = .Board
+    pub cuts: Vec<cutfac.core.StoryCut> = []
+    pub brief: str = ""
+    pub status_banner: str = ""
+}
+
+pub fn StudioState.open_feedback_count(s: StudioState) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < s.items.len() {
+        total += s.items[i].open_feedback
+        i += 1
+    }
+    total
+}
+
+pub fn StudioState.selected_summary(s: StudioState) -> Option<cutfac.core.ItemSummary> {
+    if s.selected_index < s.items.len() {
+        .Some(s.items[s.selected_index].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn next_status(raw: str) -> str {
+    match raw {
+        "drafting" => "review"
+        "review" => "done"
+        "done" => "archived"
+        _ => "drafting"
+    }
+}
+
+priv fn default_sample_cuts() -> Vec<cutfac.core.StoryCut> {
+    [
+        cutfac.core.StoryCut {
+            id: "cut-1"
+            seconds: 2.5
+            line: "Stop editing short-form clips by hand"
+            visual: "Hook title over workspace timeline"
+        },
+        cutfac.core.StoryCut {
+            id: "cut-2"
+            seconds: 2.0
+            line: "Point at any moment in your video, leave one note, and let your agent render three variations side by side"
+            visual: "Split-screen variation picker"
+        },
+        cutfac.core.StoryCut {
+            id: "cut-3"
+            seconds: 3.0
+            line: "Pick the winner and ship."
+            visual: "Export confirmation card"
+        },
+    ]
+}
+
+priv fn doc_for_index(s: StudioState, idx: u64) -> Option<cutfac.core.ItemDoc> {
+    if idx < s.item_docs.len() {
+        return .Some(s.item_docs[idx].clone())
+    }
+    if idx < s.items.len() {
+        let item = s.items[idx].clone()
+        return .Some(cutfac.core.ItemDoc {
+            title: item.title
+            status: item.status
+            format: item.format
+        })
+    }
+    .None
+}
+
+pub fn build_initial_state(ws: cutfac.core.Workspace) -> StudioState needs { std.sys.Fs } {
+    let items = cutfac.core.list_items(ws) ?? []
+    let item_docs: Vec<cutfac.core.ItemDoc> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let id = items[i].id.clone()
+        let loaded = cutfac.core.get_item(ws, id) ?? cutfac.core.ItemDoc {
+            title: items[i].title.clone()
+            status: items[i].status.clone()
+            format: items[i].format.clone()
+        }
+        item_docs.push(move loaded)
+        i += 1
+    }
+
+    let selected_doc: Option<cutfac.core.ItemDoc> = if !item_docs.is_empty() {
+        .Some(item_docs[0].clone())
+    } else {
+        .None
+    }
+
+    let brief = cutfac.core.read_brief(ws)
+    let count = items.len()
+    let status_banner = if count == 0 {
+        "Workspace ready — no items yet"
+    } else {
+        "Loaded $count workspace items"
+    }
+
+    StudioState {
+        workspace_name: ws.config.name.clone()
+        workspace_root: ws.root.clone()
+        items
+        item_docs
+        selected_index: 0
+        selected_doc
+        active_tab: .Board
+        cuts: default_sample_cuts()
+        brief
+        status_banner
+    }
+}
+
+pub fn update_state(mut s: StudioState, move msg: StudioMsg) {
+    match move msg {
+        .SelectItem(idx) => {
+            if idx < s.items.len() {
+                s.selected_index = idx
+                s.selected_doc = doc_for_index(s, idx)
+                let title = s.items[idx].title.clone()
+                s.status_banner = "Selected: $title"
+            }
+        }
+        .SetTab(ix) => {
+            let tab = StudioTab.from_index(ix)
+            s.active_tab = tab
+            let label = tab.label()
+            s.status_banner = "Viewing $label"
+        }
+        .CycleStatus => {
+            if s.selected_index < s.items.len() {
+                let next = next_status(s.items[s.selected_index].status)
+                s.items[s.selected_index].status = next.clone()
+                if s.selected_index < s.item_docs.len() {
+                    s.item_docs[s.selected_index].status = next.clone()
+                }
+                if s.selected_doc is .Some(doc) {
+                    let updated = doc.clone()
+                    updated.status = next.clone()
+                    s.selected_doc = .Some(move updated)
+                }
+                let title = s.items[s.selected_index].title.clone()
+                s.status_banner = "$title -> $next"
+            }
+        }
+        .AddQuickCut => {
+            let next_num = s.cuts.len() + 1
+            let cut = cutfac.core.StoryCut {
+                id: "cut-$next_num"
+                seconds: 2.5
+                line: "Scene beat #$next_num"
+                visual: "B-roll clip"
+            }
+            s.cuts.push(move cut)
+            s.status_banner = "Added cut-$next_num"
+        }
+        .ResolveFirstFeedback => {
+            let .Some(doc) = s.selected_doc.clone() else {
+                s.status_banner = "No item selected"
+                return
+            }
+            let resolved_id = ""
+            let i: u64 = 0
+            while i < doc.feedback.len() {
+                if doc.feedback[i].is_open() {
+                    doc.feedback[i].status = "resolved"
+                    doc.feedback[i].resolution = "Resolved in Studio"
+                    resolved_id = doc.feedback[i].id.clone()
+                    break
+                }
+                i += 1
+            }
+            if resolved_id.is_empty() {
+                s.status_banner = "No open feedback to resolve"
+                return
+            }
+            s.selected_doc = .Some(doc.clone())
+            if s.selected_index < s.item_docs.len() {
+                s.item_docs[s.selected_index] = move doc
+            }
+            if s.selected_index < s.items.len() && s.items[s.selected_index].open_feedback > 0 {
+                s.items[s.selected_index].open_feedback -= 1
+            }
+            s.status_banner = "Resolved feedback $resolved_id"
+        }
+        .Quit => {
+            s.status_banner = "Closing Cutfac Studio"
+        }
+    }
+}

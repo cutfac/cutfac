@@ -1,0 +1,25 @@
+namespace cutfac
+
+test "help text lists all primary commands" {
+    let h = help_text()
+    assert h.contains("cutfac init")
+    assert h.contains("cutfac studio")
+    assert h.contains("cutfac serve")
+    assert h.contains("cutfac mcp")
+    assert h.contains("cutfac bench")
+}
+
+test "cli init and overview work end-to-end in MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let created = cutfac.core.init_workspace("/demo", "Demo", "claude")?
+        assert created
+        let ws = cutfac.core.open_workspace("/demo")?
+        let (id, _) = cutfac.core.create_item(ws, "First Short", "", "Hook", "")?
+        assert id == "first-short"
+        let ov = cutfac.core.workspace_overview(ws)?
+        assert ov.total_items == 1
+        let reply = cutfac.server.dispatch_request(ws, "GET", "/api/workspace", "")
+        assert reply.status == 200
+        assert reply.body.contains("Demo")
+    }
+}

@@ -1,0 +1,317 @@
+namespace cutfac.mcp
+
+@derive(Eq, Show)
+pub enum ToolCallOutcome {
+    Ok { text: str }
+    ToolError { message: str }
+    UnknownTool { name: str }
+    InvalidArgs { message: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ItemOutput {
+    pub id: str
+    pub item: cutfac.core.ItemDoc
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ResolveFeedbackOutput {
+    pub resolved: bool
+    pub item: str
+    pub feedbackId: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpdateBriefOutput {
+    pub path: str
+    pub updated: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LineTimingOutput {
+    pub line: str
+    pub target_seconds: f64
+    pub natural_seconds: f64
+    pub fits: bool
+    pub needed_seconds: Option<f64>
+    pub voice_rate: f64
+}
+
+pub fn list_tool_defs() -> Vec<ToolDef> {
+    [
+        ToolDef {
+            name: "workspace_overview",
+            description: "Return workspace status counts, formats, open feedback counts, and notices.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "list_items",
+            description: "List workspace items with optional status and format filters.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "get_item",
+            description: "Read a single item's metadata and feedback by id.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "create_item",
+            description: "Create a new item folder and item.yaml in the workspace.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"hook\":{\"type\":\"string\"},\"notes\":{\"type\":\"string\"}},\"required\":[\"title\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "update_item",
+            description: "Update an existing item's title, status, hook, or notes.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"hook\":{\"type\":\"string\"},\"notes\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "list_open_feedback",
+            description: "List all open feedback entries across workspace items.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "resolve_feedback",
+            description: "Mark a feedback entry on an item as resolved with a resolution note.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"item\":{\"type\":\"string\"},\"feedbackId\":{\"type\":\"string\"},\"resolution\":{\"type\":\"string\"}},\"required\":[\"item\",\"feedbackId\",\"resolution\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "update_brief",
+            description: "Overwrite the workspace brief.md content.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"body\":{\"type\":\"string\"}},\"required\":[\"body\"],\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "list_formats",
+            description: "List available video formats in the workspace.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+        },
+        ToolDef {
+            name: "check_line_timing",
+            description: "Check whether a spoken or subtitle line fits within a target duration in seconds.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"line\":{\"type\":\"string\"},\"seconds\":{\"type\":\"number\"}},\"required\":[\"line\",\"seconds\"],\"additionalProperties\":false}",
+        },
+    ]
+}
+
+priv fn workspace_error_message(err: cutfac.core.WorkspaceError) -> str {
+    match err {
+        .NotFound { message } => message.clone()
+        .PathEscape { path } => "Path escapes workspace root: $path"
+        .InvalidConfig { message } => message.clone()
+        .Io { message } => message.clone()
+    }
+}
+
+priv fn parse_args_object(args_json: str) -> Option<std.json.Cursor> {
+    let trimmed = args_json.trim()
+    if trimmed.is_empty() {
+        return .Some(std.json.Cursor.new("{}"))
+    }
+    let c = std.json.Cursor.new(args_json)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Object {
+        return .None
+    }
+    .Some(c)
+}
+
+priv fn req_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let v = try { c.opt_str(key)? } catch { std.json.Bad { .. } => return .None }
+    match v {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s) }
+        .None => .None
+    }
+}
+
+priv fn req_str_allow_empty(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_str_arg(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn req_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn call_tool(
+    ws: cutfac.core.Workspace,
+    name: str,
+    args_json: str,
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(args) = parse_args_object(args_json) else {
+        return .InvalidArgs { message: "Tool arguments must be a JSON object" }
+    }
+
+    match name {
+        "workspace_overview" => {
+            try {
+                let ov = cutfac.core.workspace_overview(ws)?
+                .Ok { text: std.json.encode(ov) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "list_items" => {
+            let status_filter = opt_str_arg(args, "status")
+            let format_filter = opt_str_arg(args, "format")
+            try {
+                let all = cutfac.core.list_items(ws)?
+                let filtered: Vec<cutfac.core.ItemSummary> = []
+                let norm_status: Option<str> = match status_filter {
+                    .Some(s) => {
+                        if s.trim().is_empty() {
+                            .None
+                        } else {
+                            match cutfac.core.parse_item_status(s) {
+                                .Some(st) => .Some(st.as_str())
+                                .None => .Some(s.trim().clone())
+                            }
+                        }
+                    }
+                    .None => .None
+                }
+                let norm_format: Option<str> = match format_filter {
+                    .Some(f) => if f.trim().is_empty() { .None } else { .Some(f.trim().clone()) }
+                    .None => .None
+                }
+                let i: u64 = 0
+                while i < all.len() {
+                    let keep = true
+                    if norm_status is .Some(st) {
+                        if all[i].status != st {
+                            keep = false
+                        }
+                    }
+                    if keep {
+                        if norm_format is .Some(fm) {
+                            if all[i].format != fm {
+                                keep = false
+                            }
+                        }
+                    }
+                    if keep {
+                        filtered.push(all[i].clone())
+                    }
+                    i += 1
+                }
+                .Ok { text: std.json.encode(filtered) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "get_item" => {
+            let .Some(id) = req_str(args, "id") else {
+                return .InvalidArgs { message: "get_item requires a non-empty string 'id'" }
+            }
+            try {
+                let doc = cutfac.core.get_item(ws, id)?
+                let out = ItemOutput { id, item: doc }
+                .Ok { text: std.json.encode(out) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "create_item" => {
+            let .Some(title) = req_str(args, "title") else {
+                return .InvalidArgs { message: "create_item requires a non-empty string 'title'" }
+            }
+            let format = opt_str_arg(args, "format") ?? ""
+            let hook = opt_str_arg(args, "hook") ?? ""
+            let notes = opt_str_arg(args, "notes") ?? ""
+            try {
+                let (id, doc) = cutfac.core.create_item(ws, title, format, hook, notes)?
+                let out = ItemOutput { id, item: doc }
+                .Ok { text: std.json.encode(out) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "update_item" => {
+            let .Some(id) = req_str(args, "id") else {
+                return .InvalidArgs { message: "update_item requires a non-empty string 'id'" }
+            }
+            let title = opt_str_arg(args, "title")
+            let status = opt_str_arg(args, "status")
+            let hook = opt_str_arg(args, "hook")
+            let notes = opt_str_arg(args, "notes")
+            try {
+                let doc = cutfac.core.update_item(ws, id, title, status, hook, notes)?
+                let out = ItemOutput { id, item: doc }
+                .Ok { text: std.json.encode(out) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "list_open_feedback" => {
+            try {
+                let open = cutfac.core.open_feedback(ws)?
+                .Ok { text: std.json.encode(open) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "resolve_feedback" => {
+            let .Some(item) = req_str(args, "item") else {
+                return .InvalidArgs { message: "resolve_feedback requires a non-empty string 'item'" }
+            }
+            let .Some(feedback_id) = req_str(args, "feedbackId") else {
+                return .InvalidArgs { message: "resolve_feedback requires a non-empty string 'feedbackId'" }
+            }
+            let .Some(resolution) = req_str_allow_empty(args, "resolution") else {
+                return .InvalidArgs { message: "resolve_feedback requires string 'resolution'" }
+            }
+            try {
+                let resolved = cutfac.core.resolve_feedback(ws, item, feedback_id, resolution)?
+                if !resolved {
+                    return .ToolError { message: "Feedback '$feedback_id' not found on item '$item'" }
+                }
+                let out = ResolveFeedbackOutput { resolved: true, item, feedbackId: feedback_id }
+                .Ok { text: std.json.encode(out) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "update_brief" => {
+            let .Some(body) = req_str_allow_empty(args, "body") else {
+                return .InvalidArgs { message: "update_brief requires string 'body'" }
+            }
+            try {
+                let path = cutfac.core.update_brief(ws, body)?
+                let out = UpdateBriefOutput { path, updated: true }
+                .Ok { text: std.json.encode(out) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "list_formats" => {
+            try {
+                let formats = cutfac.core.list_formats(ws)?
+                .Ok { text: std.json.encode(formats) }
+            } catch {
+                e => .ToolError { message: workspace_error_message(e) }
+            }
+        }
+        "check_line_timing" => {
+            let .Some(line) = req_str_allow_empty(args, "line") else {
+                return .InvalidArgs { message: "check_line_timing requires string 'line'" }
+            }
+            let .Some(seconds) = req_f64(args, "seconds") else {
+                return .InvalidArgs { message: "check_line_timing requires numeric 'seconds'" }
+            }
+            let natural = cutfac.core.line_seconds(line)
+            let overrun = cutfac.core.line_overrun(line, seconds)
+            let rate = cutfac.core.voice_rate(line, seconds)
+            let out = LineTimingOutput {
+                line,
+                target_seconds: seconds,
+                natural_seconds: natural,
+                fits: overrun.is_none(),
+                needed_seconds: overrun,
+                voice_rate: rate,
+            }
+            .Ok { text: std.json.encode(out) }
+        }
+        _ => .UnknownTool { name: name.clone() }
+    }
+}

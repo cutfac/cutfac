@@ -1,0 +1,86 @@
+namespace cutfac
+
+priv fn bench_filename_10k() -> (u64, u64) needs { std.sys.Clock } {
+    let samples: Vec<str> = [
+        "Hello, World! 2026",
+        "숏폼 테스트 영상 — 제품 런칭 하이라이트 #1",
+        "Café résumé naïve über",
+        "formats/2026-12-25-very-long-korean-slug-테스트-비디오-프로젝트-이름이-아주-긴-경우-해시-충돌-방지",
+    ]
+    let t0 = std.sys.Clock.now()
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < 10000 {
+        let s = samples[i & 3]
+        acc += cutfac.core.slugify(s).len() + cutfac.core.file_key(s).len() + cutfac.core.fnv1a(s).len()
+        i += 1
+    }
+    let dt_ns = std.sys.Clock.now() - t0
+    (dt_ns, acc)
+}
+
+priv fn bench_line_timing_10k() -> (u64, f64) needs { std.sys.Clock } {
+    let lines: Vec<str> = [
+        "첫 3초 자막을 더 임팩트 있게 바꿔주세요!",
+        "Build short-form videos directly with your own coding agent.",
+        "Cutfac은 로컬 우선 숏폼 비디오 스튜디오입니다.",
+        "Fast, type-safe, zero-GC systems performance.",
+    ]
+    let t0 = std.sys.Clock.now()
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < 10000 {
+        let s = lines[i & 3]
+        sum += cutfac.core.line_seconds(s) + cutfac.core.voice_rate(s, 3.0)
+        i += 1
+    }
+    let dt_ns = std.sys.Clock.now() - t0
+    (dt_ns, sum)
+}
+
+priv fn seed_50_items(ws_dir: str) -> cutfac.core.Workspace needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace(ws_dir, "Bench Studio", "claude")?
+    let ws = cutfac.core.open_workspace(ws_dir)?
+    let i: u64 = 0
+    while i < 50 {
+        let id = "2026-12-25-video-$i"
+        ws.mkdir("items/$id")?
+        let yaml_body = "title: \"숏폼 테스트 영상 #$i — Product Launch\"\nstatus: drafting\ncreated: \"2026-12-25T10:00:00Z\"\nupdated: \"2026-12-25T12:00:00Z\"\nfeedback:\n  - id: fb-$i-1\n    at: \"2026-12-25T12:00:00Z\"\n    body: \"첫 3초 자막을 더 임팩트 있게 바꿔줘\"\n    status: open\n"
+        ws.write_text("items/$id/item.yaml", yaml_body)?
+        i += 1
+    }
+    ws
+}
+
+pub fn run_benchmarks() -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, cutfac.core.WorkspaceError } {
+    let (fn_ns, fn_acc) = bench_filename_10k()
+    let (lt_ns, lt_sum) = bench_line_timing_10k()
+
+    let now = std.sys.Clock.now()
+    let bench_dir = "/tmp/cutfac-blood-bench-$now"
+    let ws = seed_50_items(bench_dir)?
+
+    let t_cold0 = std.sys.Clock.now()
+    let cold_items = cutfac.core.list_items(ws)?
+    let cold_ns = std.sys.Clock.now() - t_cold0
+
+    let warm_total_ns: u64 = 0
+    let r: u64 = 0
+    while r < 10 {
+        let tw0 = std.sys.Clock.now()
+        let _ = cutfac.core.list_items(ws)?
+        warm_total_ns += std.sys.Clock.now() - tw0
+        r += 1
+    }
+    let warm_avg_ns = warm_total_ns / 10
+
+    let fn_ms = fn_ns.to_f64() / 1000000.0
+    let lt_ms = lt_ns.to_f64() / 1000000.0
+    let cold_ms = cold_ns.to_f64() / 1000000.0
+    let warm_ms = warm_avg_ns.to_f64() / 1000000.0
+    let count = cold_items.len()
+
+    let out = "{\"micro_filename_10k_ms\":$fn_ms,\"micro_filename_acc\":$fn_acc,\"micro_line_timing_10k_ms\":$lt_ms,\"micro_line_timing_sum\":$lt_sum,\"workspace_scan_50_items_count\":$count,\"workspace_scan_50_items_cold_ms\":$cold_ms,\"workspace_scan_50_items_warm_avg_ms\":$warm_ms}\n"
+    let out_bytes = std.bytes.of_str(out)
+    std.sys.Stdio.write_out(out_bytes.view_of())?
+}

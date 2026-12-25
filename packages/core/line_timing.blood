@@ -1,0 +1,76 @@
+namespace cutfac.core
+
+pub const FASTEST_READ: f64 = 1.65
+pub const EAST_ASIAN_CPS: f64 = 6.0
+pub const LATIN_CPS: f64 = 14.0
+
+priv fn is_east_asian(cp: u32) -> bool {
+    (cp >= 0xAC00 && cp <= 0xD7A3) ||
+    (cp >= 0x1100 && cp <= 0x11FF) ||
+    (cp >= 0x3130 && cp <= 0x318F) ||
+    (cp >= 0x3040 && cp <= 0x30FF) ||
+    (cp >= 0x4E00 && cp <= 0x9FFF) ||
+    (cp >= 0x3400 && cp <= 0x4DBF)
+}
+
+priv fn is_space(cp: u32) -> bool {
+    cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D || cp == 0x0B || cp == 0x0C || cp == 0xA0 || cp == 0x3000
+}
+
+/// Natural reading duration in seconds for a subtitle or script line.
+/// 6 chars/sec for lines containing Hangul/Kana/Han, 14 chars/sec otherwise,
+/// collapsing runs of whitespace to a single space.
+pub fn line_seconds(line: str) -> f64 {
+    let chars: u64 = 0
+    let has_cjk = false
+    let in_space = false
+    let started = false
+    for cp in line.chars() {
+        if is_space(cp) {
+            if started {
+                in_space = true
+            }
+        } else {
+            if in_space {
+                chars += 1
+                in_space = false
+            }
+            started = true
+            chars += 1
+            if !has_cjk && is_east_asian(cp) {
+                has_cjk = true
+            }
+        }
+    }
+    let cps = if has_cjk { EAST_ASIAN_CPS } else { LATIN_CPS }
+    chars.to_f64() / cps
+}
+
+/// Returns `.Some(needed_seconds)` rounded to 0.1s if the line cannot fit even at `FASTEST_READ`.
+pub fn line_overrun(line: str, seconds: f64) -> Option<f64> {
+    if seconds <= 0.0 || seconds != seconds {
+        return .None
+    }
+    let needs = line_seconds(line)
+    if needs > seconds * FASTEST_READ {
+        let tenths = (needs * 10.0 + 0.5).to_u64()
+        .Some(tenths.to_f64() / 10.0)
+    } else {
+        .None
+    }
+}
+
+/// Clamped temp-voice playback rate in [1.0, FASTEST_READ].
+pub fn voice_rate(line: str, seconds: f64) -> f64 {
+    if seconds <= 0.0 || seconds != seconds {
+        return 1.0
+    }
+    let ratio = line_seconds(line) / seconds
+    if ratio < 1.0 {
+        1.0
+    } else if ratio > FASTEST_READ {
+        FASTEST_READ
+    } else {
+        ratio
+    }
+}

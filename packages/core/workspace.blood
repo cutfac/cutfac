@@ -1,0 +1,218 @@
+namespace cutfac.core
+
+pub const CONFIG_FILE: str = "cutfac.yaml"
+pub const LEGACY_CONFIG_FILE: str = "factory.yaml"
+pub const STATE_DIR: str = ".cutfac"
+pub const BRIEF_FILE: str = "brief.md"
+pub const ABOUT_FILE: str = "about.md"
+
+@derive(Show)
+pub enum WorkspaceError {
+    NotFound { message: str }
+    PathEscape { path: str }
+    InvalidConfig { message: str }
+    Io { message: str }
+}
+
+@derive(Eq, Show)
+pub struct Workspace {
+    pub root: str
+    pub config: WorkspaceConfig
+}
+
+priv fn strip_trailing_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+/// Guard against path traversal outside the workspace root.
+pub fn Workspace.resolve(ws: Workspace, rel: str) -> str fails { WorkspaceError } {
+    if rel.starts_with("/") {
+        fail .PathEscape { path: rel.clone() }
+    }
+    let parts = rel.split("/")
+    let clean: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg == ".." {
+            fail .PathEscape { path: rel.clone() }
+        }
+        if !seg.is_empty() && seg != "." {
+            clean.push(move seg)
+        }
+        i += 1
+    }
+    let base = strip_trailing_slashes(ws.root)
+    if clean.is_empty() {
+        return base
+    }
+    let suffix = std.text.join(clean, "/")
+    "$base/$suffix"
+}
+
+pub fn Workspace.read_text(ws: Workspace, rel: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.resolve(rel)?
+    try {
+        std.sys.Fs.read_text(full)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not read $rel" }
+        std.Malformed { .. } => fail .InvalidConfig { message: "Invalid UTF-8 in $rel" }
+    }
+}
+
+pub fn Workspace.write_text(ws: Workspace, rel: str, content: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.resolve(rel)?
+    try {
+        std.sys.write_text(full, content)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not write $rel" }
+    }
+}
+
+pub fn Workspace.mkdir(ws: Workspace, rel: str) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.resolve(rel)?
+    try {
+        std.sys.Fs.make_dir_all(full)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not create directory $rel" }
+    }
+}
+
+pub fn Workspace.exists(ws: Workspace, rel: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.resolve(rel)?
+    std.sys.Fs.exists(full) ?? false
+}
+
+pub fn Workspace.list_dir(ws: Workspace, rel: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { WorkspaceError } {
+    let full = ws.resolve(rel)?
+    try {
+        std.sys.Fs.list(full)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+priv fn yaml_str(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: str) -> str {
+    let .Some(child) = doc.get(node, key) else { return fallback.clone() }
+    doc.as_str(child) ?? fallback.clone()
+}
+
+pub fn parse_workspace_config(raw: str) -> WorkspaceConfig fails { WorkspaceError } {
+    let doc = try {
+        yaml.Doc.parse(raw)?
+    } catch {
+        _ => fail .InvalidConfig { message: "cutfac.yaml is not valid YAML" }
+    }
+    let .Some(root) = doc.doc_root(0) else {
+        fail .InvalidConfig { message: "cutfac.yaml is empty" }
+    }
+    let name = yaml_str(doc, root, "name", "workspace")
+    let formats = "formats"
+    let items = "items"
+    let learned = "learned"
+    if doc.get(root, "paths") is .Some(pnode) {
+        formats = yaml_str(doc, pnode, "formats", "formats")
+        items = yaml_str(doc, pnode, "items", "items")
+        learned = yaml_str(doc, pnode, "learned", "learned")
+    }
+    let default_agent = "claude"
+    if doc.get(root, "agent") is .Some(anode) {
+        default_agent = yaml_str(doc, anode, "default", "claude")
+    }
+    WorkspaceConfig {
+        name,
+        paths: WorkspacePaths { formats, items, learned },
+        default_agent,
+    }
+}
+
+pub fn format_workspace_config(cfg: WorkspaceConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("name: ")
+    out.push_str(cfg.name)
+    out.push_str("\npaths:\n  formats: ")
+    out.push_str(cfg.paths.formats)
+    out.push_str("\n  items: ")
+    out.push_str(cfg.paths.items)
+    out.push_str("\n  learned: ")
+    out.push_str(cfg.paths.learned)
+    out.push_str("\nagent:\n  default: ")
+    out.push_str(cfg.default_agent)
+    out.push_str("\n")
+    out.to_str() ?? ""
+}
+
+pub fn is_workspace_root(dir: str) -> bool needs { std.sys.Fs } {
+    let base = strip_trailing_slashes(dir)
+    let has_new = std.sys.Fs.exists("$base/$CONFIG_FILE") ?? false
+    if has_new { return true }
+    std.sys.Fs.exists("$base/$LEGACY_CONFIG_FILE") ?? false
+}
+
+pub fn find_root(start: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = strip_trailing_slashes(start)
+    loop (depth: u64 = 0) {
+        if depth > 64 { return .None }
+        if is_workspace_root(cur) {
+            return .Some(cur)
+        }
+        let next = std.path.parent(cur) ?? ""
+        if next == cur || next.is_empty() {
+            return .None
+        }
+        cur = next
+        continue(depth + 1)
+    }
+    .None
+}
+
+/// Initialize a Cutfac workspace on disk (or in MemFs). Returns true if newly created.
+pub fn init_workspace(dir: str, name: str, default_agent: str) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let root = strip_trailing_slashes(dir)
+    if is_workspace_root(root) {
+        return false
+    }
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("$root/items")?
+        std.sys.Fs.make_dir_all("$root/formats")?
+        std.sys.Fs.make_dir_all("$root/learned")?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not create workspace folders at $root" }
+    }
+    let cfg = WorkspaceConfig {
+        name: if name.is_empty() { "cutfac" } else { name.clone() },
+        paths: WorkspacePaths {},
+        default_agent: if default_agent.is_empty() { "claude" } else { default_agent.clone() },
+    }
+    try {
+        std.sys.write_text("$root/$CONFIG_FILE", format_workspace_config(cfg))?
+        std.sys.write_text("$root/$BRIEF_FILE", "# Workspace Brief\n\nDescribe what your videos are for and where they go.\n")?
+        std.sys.write_text("$root/$ABOUT_FILE", "# About\n\nProduct, audience, and voice notes.\n")?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not write workspace files at $root" }
+    }
+    true
+}
+
+pub fn open_workspace(dir: str) -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(root) = find_root(dir) else {
+        fail .NotFound { message: "No cutfac.yaml found at or above $dir" }
+    }
+    let cfg_path = "$root/$CONFIG_FILE"
+    let raw = try {
+        std.sys.Fs.read_text(cfg_path)?
+    } catch {
+        _ => try {
+            std.sys.Fs.read_text("$root/$LEGACY_CONFIG_FILE")?
+        } catch {
+            _ => fail .NotFound { message: "Could not read cutfac.yaml in $root" }
+        }
+    }
+    let config = parse_workspace_config(raw)?
+    Workspace { root, config }
+}

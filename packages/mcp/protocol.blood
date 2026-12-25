@@ -1,0 +1,243 @@
+namespace cutfac.mcp
+
+pub const SERVER_NAME: str = "cutfac"
+pub const SERVER_VERSION: str = "2.0.0"
+pub const DEFAULT_PROTOCOL_VERSION: str = "2025-11-25"
+
+pub const ERR_PARSE: i64 = -32700
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+pub const ERR_INTERNAL: i64 = -32603
+
+pub fn version() -> str { SERVER_VERSION }
+
+@derive(Show)
+pub enum ProtocolError {
+    ParseError { message: str }
+    InvalidRequest { id_raw: Option<str>, message: str }
+}
+
+@derive(Eq, Show)
+pub struct JsonRpcRequest {
+    pub id_raw: Option<str>
+    pub method: str
+    pub params_raw: Option<str>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ToolsCapability {
+    pub listChanged: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ServerCapabilities {
+    pub tools: ToolsCapability = ToolsCapability {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServerInfo {
+    pub name: str
+    pub version: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InitializeResult {
+    pub protocolVersion: str
+    pub capabilities: ServerCapabilities
+    pub serverInfo: ServerInfo
+}
+
+@derive(Eq, Show)
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str
+}
+
+pub fn is_supported_protocol_version(v: str) -> bool {
+    match v {
+        "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => true
+        _ => false
+    }
+}
+
+pub fn negotiate_protocol_version(requested: Option<str>) -> str {
+    match requested {
+        .Some(v) => if is_supported_protocol_version(v) { v.clone() } else { DEFAULT_PROTOCOL_VERSION }
+        .None => DEFAULT_PROTOCOL_VERSION
+    }
+}
+
+pub fn json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn raw_cursor_to_str(c: std.json.Cursor) -> str fails { ProtocolError } {
+    let raw = try {
+        c.raw()?
+    } catch {
+        _ => fail .ParseError { message: "Invalid JSON value" }
+    }
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => fail .ParseError { message: "Invalid UTF-8 in JSON" }
+    }
+}
+
+pub fn parse_jsonrpc_request(line: str) -> JsonRpcRequest fails { ProtocolError } {
+    let check = std.json.Cursor.new(line)
+    try {
+        check.skip_value()?
+    } catch {
+        _ => fail .ParseError { message: "Parse error: invalid JSON" }
+    }
+    if !check.at_end() {
+        fail .ParseError { message: "Parse error: trailing content after JSON value" }
+    }
+
+    let c = std.json.Cursor.new(line)
+    let kind = try {
+        c.kind()?
+    } catch {
+        _ => fail .ParseError { message: "Parse error: invalid JSON" }
+    }
+    if kind != .Object {
+        fail .InvalidRequest { id_raw: .None, message: "JSON-RPC request must be an object" }
+    }
+
+    let id_raw: Option<str> = .None
+    let id_field = try {
+        c.get_field("id")?
+    } catch {
+        _ => fail .ParseError { message: "Parse error while reading id" }
+    }
+    if id_field is .Some(ic) {
+        let ik = try {
+            ic.kind()?
+        } catch {
+            _ => fail .ParseError { message: "Parse error in id" }
+        }
+        match ik {
+            .Number | .Str | .Null => {
+                id_raw = .Some(raw_cursor_to_str(ic)?)
+            }
+            _ => fail .InvalidRequest { id_raw: .None, message: "JSON-RPC id must be string, number, or null" }
+        }
+    }
+
+    let version_opt = try {
+        c.opt_str("jsonrpc")?
+    } catch {
+        _ => fail .InvalidRequest { id_raw: id_raw.clone(), message: "Invalid jsonrpc field" }
+    }
+    match version_opt {
+        .Some(v) => {
+            if v != "2.0" {
+                fail .InvalidRequest { id_raw: id_raw.clone(), message: "Unsupported jsonrpc version: $v" }
+            }
+        }
+        .None => fail .InvalidRequest { id_raw: id_raw.clone(), message: "Missing jsonrpc version 2.0" }
+    }
+
+    let method_opt = try {
+        c.opt_str("method")?
+    } catch {
+        _ => fail .InvalidRequest { id_raw: id_raw.clone(), message: "Invalid method field" }
+    }
+    let .Some(method) = method_opt else {
+        fail .InvalidRequest { id_raw: id_raw.clone(), message: "Missing method field" }
+    }
+    if method.is_empty() {
+        fail .InvalidRequest { id_raw: id_raw.clone(), message: "Method must not be empty" }
+    }
+
+    let params_raw: Option<str> = .None
+    let params_field = try {
+        c.get_field("params")?
+    } catch {
+        _ => fail .ParseError { message: "Parse error while reading params" }
+    }
+    if params_field is .Some(pc) {
+        params_raw = .Some(raw_cursor_to_str(pc)?)
+    }
+
+    JsonRpcRequest { id_raw, method, params_raw }
+}
+
+pub fn format_result_response(id_raw: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + id_raw.len() + 36)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn format_error_response(id_raw: Option<str>, code: i64, message: str) -> str {
+    let id_text = match id_raw {
+        .Some(id) => id
+        .None => "null"
+    }
+    let msg_json = json_quote(message)
+    let out = std.bytes.Bytes.with_capacity(msg_json.len() + id_text.len() + 64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_text)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    out.push_str(msg_json)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+pub fn format_initialize_result(requested_version: Option<str>) -> str {
+    let res = InitializeResult {
+        protocolVersion: negotiate_protocol_version(requested_version),
+        capabilities: ServerCapabilities { tools: ToolsCapability { listChanged: false } },
+        serverInfo: ServerInfo { name: SERVER_NAME, version: SERVER_VERSION },
+    }
+    std.json.encode(res)
+}
+
+pub fn format_ping_result() -> str {
+    "{}"
+}
+
+pub fn format_tools_list_result(tools: Vec<ToolDef>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"tools\":[")
+    let i: u64 = 0
+    while i < tools.len() {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        out.push_str("{\"name\":")
+        out.push_str(json_quote(tools[i].name))
+        out.push_str(",\"description\":")
+        out.push_str(json_quote(tools[i].description))
+        out.push_str(",\"inputSchema\":")
+        out.push_str(tools[i].input_schema_json)
+        out.push_byte(125)
+        i += 1
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"tools\":[]}"
+}
+
+pub fn format_tool_call_result(text: str, is_error: bool) -> str {
+    let text_json = json_quote(text)
+    let out = std.bytes.Bytes.with_capacity(text_json.len() + 64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push_str(text_json)
+    out.push_str("}],\"isError\":")
+    if is_error {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}

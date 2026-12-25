@@ -1,0 +1,459 @@
+namespace cutfac.core
+
+@derive(Eq, Show, std.Json)
+pub struct OpenFeedbackItem {
+    pub item_id: str
+    pub title: str
+    pub abs_dir: str
+    pub feedback: Feedback
+}
+
+priv fn y_str(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: str) -> str {
+    let .Some(child) = doc.get(node, key) else { return fallback.clone() }
+    doc.as_str(child) ?? fallback.clone()
+}
+
+priv fn y_f64(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: f64) -> f64 {
+    let .Some(child) = doc.get(node, key) else { return fallback }
+    let raw = doc.as_str(child) ?? ""
+    std.num.parse_f64(raw.trim()) ?? fallback
+}
+
+priv fn y_u64(doc: yaml.Doc, node: yaml.NodeId, key: str, fallback: u64) -> u64 {
+    let .Some(child) = doc.get(node, key) else { return fallback }
+    let raw = doc.as_str(child) ?? ""
+    std.num.parse_u64(raw.trim()) ?? fallback
+}
+
+priv fn yaml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+pub fn parse_item_yaml(raw: str) -> ItemDoc fails { WorkspaceError } {
+    let doc = try {
+        yaml.Doc.parse(raw)?
+    } catch {
+        _ => fail .InvalidConfig { message: "item.yaml is not valid YAML" }
+    }
+    let .Some(root) = doc.doc_root(0) else {
+        fail .InvalidConfig { message: "item.yaml is empty" }
+    }
+    let title = y_str(doc, root, "title", "Untitled")
+    let raw_status = y_str(doc, root, "status", "drafting")
+    let status = match parse_item_status(raw_status) {
+        .Some(st) => st.as_str()
+        .None => "drafting"
+    }
+    let format = y_str(doc, root, "format", "")
+    let hook = y_str(doc, root, "hook", "")
+    let notes = y_str(doc, root, "notes", "")
+    let created = y_str(doc, root, "created", "")
+    let updated = y_str(doc, root, "updated", "")
+
+    let feedback: Vec<Feedback> = []
+    if doc.get(root, "feedback") is .Some(fb_list) {
+        let count = doc.child_count(fb_list)
+        let i: u64 = 0
+        while i < count {
+            if doc.at(fb_list, i) is .Some(entry) {
+                let fb = Feedback {
+                    id: y_str(doc, entry, "id", "fb-$i"),
+                    at: y_str(doc, entry, "at", ""),
+                    body: y_str(doc, entry, "body", ""),
+                    author: y_str(doc, entry, "author", "you"),
+                    status: y_str(doc, entry, "status", "open"),
+                    media: y_str(doc, entry, "media", ""),
+                    timecode: y_f64(doc, entry, "timecode", -1.0),
+                    end: y_f64(doc, entry, "end", -1.0),
+                    resolution: y_str(doc, entry, "resolution", ""),
+                    resolved_at: y_str(doc, entry, "resolvedAt", ""),
+                    decision: y_str(doc, entry, "decision", ""),
+                    variants_wanted: y_u64(doc, entry, "variantsWanted", 1),
+                    variants_saved: [],
+                }
+                feedback.push(move fb)
+            }
+            i += 1
+        }
+    }
+
+    ItemDoc { title, status, format, hook, notes, created, updated, feedback }
+}
+
+pub fn format_item_yaml(doc: ItemDoc) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("title: ")
+    out.push_str(yaml_escape(doc.title))
+    out.push_str("\nstatus: ")
+    out.push_str(doc.status)
+    out.push_byte(10)
+    if !doc.format.is_empty() {
+        out.push_str("format: ")
+        out.push_str(yaml_escape(doc.format))
+        out.push_byte(10)
+    }
+    if !doc.hook.is_empty() {
+        out.push_str("hook: ")
+        out.push_str(yaml_escape(doc.hook))
+        out.push_byte(10)
+    }
+    if !doc.notes.is_empty() {
+        out.push_str("notes: ")
+        out.push_str(yaml_escape(doc.notes))
+        out.push_byte(10)
+    }
+    if !doc.created.is_empty() {
+        out.push_str("created: ")
+        out.push_str(yaml_escape(doc.created))
+        out.push_byte(10)
+    }
+    if !doc.updated.is_empty() {
+        out.push_str("updated: ")
+        out.push_str(yaml_escape(doc.updated))
+        out.push_byte(10)
+    }
+    if !doc.feedback.is_empty() {
+        out.push_str("feedback:\n")
+        let i: u64 = 0
+        while i < doc.feedback.len() {
+            let fb = doc.feedback[i].clone()
+            out.push_str("  - id: ")
+            out.push_str(yaml_escape(fb.id))
+            out.push_str("\n    at: ")
+            out.push_str(yaml_escape(fb.at))
+            out.push_str("\n    body: ")
+            out.push_str(yaml_escape(fb.body))
+            out.push_str("\n    author: ")
+            out.push_str(yaml_escape(fb.author))
+            out.push_str("\n    status: ")
+            out.push_str(fb.status)
+            out.push_byte(10)
+            if !fb.media.is_empty() {
+                out.push_str("    media: ")
+                out.push_str(yaml_escape(fb.media))
+                out.push_byte(10)
+            }
+            if !fb.resolution.is_empty() {
+                out.push_str("    resolution: ")
+                out.push_str(yaml_escape(fb.resolution))
+                out.push_byte(10)
+            }
+            if !fb.resolved_at.is_empty() {
+                out.push_str("    resolvedAt: ")
+                out.push_str(yaml_escape(fb.resolved_at))
+                out.push_byte(10)
+            }
+            if !fb.decision.is_empty() {
+                out.push_str("    decision: ")
+                out.push_str(fb.decision)
+                out.push_byte(10)
+            }
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_media_file(name: str) -> bool {
+    name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
+    name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") || name.ends_with(".webp")
+}
+
+pub fn get_item(ws: Workspace, id: str) -> ItemDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    let items_dir = ws.config.paths.items
+    let raw = ws.read_text("$items_dir/$id/item.yaml")?
+    parse_item_yaml(raw)?
+}
+
+pub fn list_items(ws: Workspace) -> Vec<ItemSummary> needs { std.sys.Fs } fails { WorkspaceError } {
+    let items_dir = ws.config.paths.items
+    let entries = ws.list_dir(items_dir)?
+    let summaries: Vec<ItemSummary> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if !name.starts_with(".") {
+            let rel_yaml = "$items_dir/$name/item.yaml"
+            if ws.exists(rel_yaml) ?? false {
+                let raw = ws.read_text(rel_yaml) ?? ""
+                if !raw.is_empty() {
+                    let doc = parse_item_yaml(raw) ?? ItemDoc { title: "" }
+                    if !doc.title.is_empty() {
+                        let open_fb: u64 = 0
+                        let awaiting: u64 = 0
+                        let j: u64 = 0
+                        while j < doc.feedback.len() {
+                            if doc.feedback[j].is_open() { open_fb += 1 }
+                            if doc.feedback[j].awaits_decision() { awaiting += 1 }
+                            j += 1
+                        }
+                        let media_count: u64 = 0
+                        let sub = ws.list_dir("$items_dir/$name") ?? []
+                        let k: u64 = 0
+                        while k < sub.len() {
+                            if is_media_file(sub[k].name) {
+                                media_count += 1
+                            }
+                            k += 1
+                        }
+                        summaries.push(ItemSummary {
+                            id: name,
+                            title: doc.title,
+                            status: doc.status,
+                            format: doc.format,
+                            media_count,
+                            open_feedback: open_fb,
+                            awaiting_decision: awaiting,
+                        })
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    summaries
+}
+
+pub fn create_item(
+    ws: Workspace,
+    title: str,
+    format: str,
+    hook: str,
+    notes: str,
+) -> (str, ItemDoc) needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let now = std.sys.Clock.now()
+    let id = slugify(title)
+    let items_dir = ws.config.paths.items
+    let rel_dir = "$items_dir/$id"
+    if ws.exists("$rel_dir/item.yaml")? {
+        id = "$id-$now"
+        rel_dir = "$items_dir/$id"
+    }
+    ws.mkdir(rel_dir)?
+    ws.mkdir("$rel_dir/references")?
+    let ts = "$now"
+    let doc = ItemDoc {
+        title: title.clone(),
+        status: "drafting",
+        format: format.clone(),
+        hook: hook.clone(),
+        notes: notes.clone(),
+        created: ts.clone(),
+        updated: ts,
+        feedback: [],
+    }
+    ws.write_text("$rel_dir/item.yaml", format_item_yaml(doc))?
+    (id, doc)
+}
+
+pub fn update_item(
+    ws: Workspace,
+    id: str,
+    title: Option<str>,
+    status: Option<str>,
+    hook: Option<str>,
+    notes: Option<str>,
+) -> ItemDoc needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let doc = get_item(ws, id)?
+    if title is .Some(t) { doc.title = t.clone() }
+    if status is .Some(s) {
+        if parse_item_status(s) is .Some(valid) {
+            doc.status = valid.as_str()
+        }
+    }
+    if hook is .Some(h) { doc.hook = h.clone() }
+    if notes is .Some(n) { doc.notes = n.clone() }
+    let now = std.sys.Clock.now()
+    doc.updated = "$now"
+    let items_dir = ws.config.paths.items
+    ws.write_text("$items_dir/$id/item.yaml", format_item_yaml(doc))?
+    doc
+}
+
+pub fn add_feedback(
+    ws: Workspace,
+    id: str,
+    body: str,
+    media: str,
+    timecode: f64,
+    end: f64,
+    variants_wanted: u64,
+) -> Feedback needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let doc = get_item(ws, id)?
+    let now = std.sys.Clock.now()
+    let idx = doc.feedback.len() + 1
+    let fb = Feedback {
+        id: "fb-$now-$idx",
+        at: "$now",
+        body: body.clone(),
+        author: "you",
+        status: "open",
+        media: media.clone(),
+        timecode,
+        end,
+        variants_wanted: if variants_wanted == 0 { 1 } else { variants_wanted },
+    }
+    doc.feedback.push(fb.clone())
+    doc.updated = "$now"
+    let items_dir = ws.config.paths.items
+    ws.write_text("$items_dir/$id/item.yaml", format_item_yaml(doc))?
+    fb
+}
+
+pub fn resolve_feedback(
+    ws: Workspace,
+    id: str,
+    feedback_id: str,
+    resolution: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
+    let doc = get_item(ws, id)?
+    let now = std.sys.Clock.now()
+    let found = false
+    let i: u64 = 0
+    while i < doc.feedback.len() {
+        if doc.feedback[i].id == feedback_id {
+            doc.feedback[i].status = "resolved"
+            doc.feedback[i].resolution = resolution.clone()
+            doc.feedback[i].resolved_at = "$now"
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found { return false }
+    doc.updated = "$now"
+    let items_dir = ws.config.paths.items
+    ws.write_text("$items_dir/$id/item.yaml", format_item_yaml(doc))?
+    true
+}
+
+pub fn open_feedback(ws: Workspace) -> Vec<OpenFeedbackItem> needs { std.sys.Fs } fails { WorkspaceError } {
+    let items_dir = ws.config.paths.items
+    let entries = ws.list_dir(items_dir)?
+    let out: Vec<OpenFeedbackItem> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if !name.starts_with(".") {
+            let rel_yaml = "$items_dir/$name/item.yaml"
+            if ws.exists(rel_yaml) ?? false {
+                let doc = get_item(ws, name) ?? ItemDoc { title: "" }
+                if !doc.title.is_empty() {
+                    let abs_dir = ws.resolve("$items_dir/$name") ?? ""
+                    let j: u64 = 0
+                    while j < doc.feedback.len() {
+                        if doc.feedback[j].is_open() {
+                            out.push(OpenFeedbackItem {
+                                item_id: name.clone(),
+                                title: doc.title.clone(),
+                                abs_dir: abs_dir.clone(),
+                                feedback: doc.feedback[j].clone(),
+                            })
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn list_formats(ws: Workspace) -> Vec<FormatSummary> needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = ws.config.paths.formats
+    let entries = ws.list_dir(dir)?
+    let out: Vec<FormatSummary> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if !name.starts_with(".") {
+            let rel = "$dir/$name/format.yaml"
+            let title = name.clone()
+            let desc = ""
+            if ws.exists(rel) ?? false {
+                let raw = ws.read_text(rel) ?? ""
+                let ydoc = yaml.Doc.parse(raw) ?? yaml.Doc.new()
+                if ydoc.doc_root(0) is .Some(root) {
+                    title = y_str(ydoc, root, "title", name)
+                    desc = y_str(ydoc, root, "description", "")
+                }
+            }
+            out.push(FormatSummary { id: name, title, description: desc })
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn read_brief(ws: Workspace) -> str needs { std.sys.Fs } {
+    ws.read_text(BRIEF_FILE) ?? ""
+}
+
+pub fn update_brief(ws: Workspace, body: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.write_text(BRIEF_FILE, body)?
+    ws.resolve(BRIEF_FILE)?
+}
+
+pub fn workspace_overview(ws: Workspace) -> WorkspaceOverview needs { std.sys.Fs } fails { WorkspaceError } {
+    let items = list_items(ws)?
+    let formats = list_formats(ws)?
+    let drafting: u64 = 0
+    let review: u64 = 0
+    let done: u64 = 0
+    let archived: u64 = 0
+    let open_fb: u64 = 0
+    let awaiting: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        match items[i].status {
+            "drafting" => drafting += 1
+            "review" => review += 1
+            "done" => done += 1
+            "archived" => archived += 1
+            _ => drafting += 1
+        }
+        open_fb += items[i].open_feedback
+        awaiting += items[i].awaiting_decision
+        i += 1
+    }
+    let brief_path = ws.resolve(BRIEF_FILE)?
+    let about_path = ws.resolve(ABOUT_FILE)?
+    let notices: Vec<str> = []
+    if !(ws.exists(BRIEF_FILE) ?? false) {
+        notices.push("brief.md is missing; call update_brief to describe what the videos are for.")
+    }
+    WorkspaceOverview {
+        root: ws.root.clone(),
+        config: ws.config.clone(),
+        total_items: items.len(),
+        drafting_count: drafting,
+        review_count: review,
+        done_count: done,
+        archived_count: archived,
+        formats,
+        learned: [],
+        brief_path,
+        about_path,
+        open_feedback: open_fb,
+        awaiting_decision: awaiting,
+        notices,
+    }
+}

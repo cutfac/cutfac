@@ -1,0 +1,86 @@
+namespace cutfac.core
+
+@derive(Show)
+pub enum CompositionError {
+    InvalidFps { fps: u64 }
+    InvalidRange { from: u64, until: u64 }
+    SceneNotFound { id: str }
+    StaleRevision { expected: str, actual: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptionLayer {
+    pub id: str
+    pub text: str
+    pub x: f64 = 0.5
+    pub y: f64 = 0.8
+    pub font_size: u64 = 48
+    pub color: str = "#FFFFFF"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Scene {
+    pub id: str
+    pub frames: u64
+    pub source: str = ""
+    pub captions: Vec<CaptionLayer> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Composition {
+    pub fps: u64 = 30
+    pub width: u64 = 1080
+    pub height: u64 = 1920
+    pub scenes: Vec<Scene> = []
+}
+
+pub fn Composition.total_frames(c: Composition) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < c.scenes.len() {
+        total += c.scenes[i].frames
+        i += 1
+    }
+    total
+}
+
+pub fn Composition.duration_seconds(c: Composition) -> f64 {
+    if c.fps == 0 {
+        0.0
+    } else {
+        c.total_frames().to_f64() / c.fps.to_f64()
+    }
+}
+
+pub fn Composition.revision_digest(c: Composition) -> str {
+    let encoded = std.json.encode(c)
+    fnv1a(encoded)
+}
+
+pub fn Composition.scene_range(c: Composition, scene_id: str) -> Option<(u64, u64)> {
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < c.scenes.len() {
+        let len = c.scenes[i].frames
+        if c.scenes[i].id == scene_id {
+            return .Some((cursor, cursor + len))
+        }
+        cursor += len
+        i += 1
+    }
+    .None
+}
+
+pub fn seconds_to_frames(seconds: f64, fps: u64) -> u64 {
+    if seconds <= 0.0 || fps == 0 {
+        return 0
+    }
+    (seconds * fps.to_f64() + 0.5).to_u64()
+}
+
+pub fn validate_composition(comp: Composition) -> () fails { CompositionError } {
+    if comp.fps == 0 || comp.fps > 240 {
+        fail .InvalidFps { fps: comp.fps }
+    }
+    ()
+}
