@@ -440,6 +440,15 @@ icon_symlink="$(find "$ICON" -type l -print -quit)"
 LICENSE_SRC="$REPO_ROOT/LICENSE"
 assert_no_symlink_components "$LICENSE_SRC" "project license"
 [ -f "$LICENSE_SRC" ] && [ ! -L "$LICENSE_SRC" ] || die "project license not found: $LICENSE_SRC"
+FONTS_DIR="$REPO_ROOT/packages/ui/assets/fonts"
+FONT_SRC="$FONTS_DIR/lucide.ttf"
+FONT_LICENSE_SRC="$FONTS_DIR/LICENSE-lucide.txt"
+assert_no_symlink_components "$FONTS_DIR" "Lucide font directory"
+[ -d "$FONTS_DIR" ] && [ ! -L "$FONTS_DIR" ] || die "Lucide font directory not found: $FONTS_DIR"
+for font_file in "$FONT_SRC" "$FONT_LICENSE_SRC"; do
+    assert_no_symlink_components "$font_file" "Lucide font resource"
+    [ -f "$font_file" ] && [ ! -L "$font_file" ] && [ -s "$font_file" ] || die "Lucide font resource not found: $font_file"
+done
 DEV_BADGE="$REPO_ROOT/build/icon-dev-badge.svg"
 if [ "$MODE" = "dev" ]; then
     assert_no_symlink_components "$DEV_BADGE" "dev icon badge"
@@ -461,7 +470,8 @@ for sub, names in [
     ("", {"Contents"}),
     ("Contents", {"Info.plist", "MacOS", "PkgInfo", "Resources", "_CodeSignature"}),
     ("Contents/_CodeSignature", {"CodeResources"}),
-    ("Contents/Resources", {"icon.icns", "Assets.car", "LICENSE.txt", "samples"}),
+    ("Contents/Resources", {"icon.icns", "Assets.car", "LICENSE.txt", "samples", "fonts"}),
+    ("Contents/Resources/fonts", {"lucide.ttf", "LICENSE-lucide.txt"}),
 ]:
     if set(os.listdir(os.path.join(root, sub))) != names:
         sys.exit(1)
@@ -609,7 +619,11 @@ chmod 755 "$EXE"
 cp "$ICON_OUT/icon.icns" "$RESOURCES/icon.icns"
 cp "$ICON_OUT/Assets.car" "$RESOURCES/Assets.car"
 cp "$LICENSE_SRC" "$RESOURCES/LICENSE.txt"
+mkdir "$RESOURCES/fonts"
+cp "$FONT_SRC" "$RESOURCES/fonts/lucide.ttf"
+cp "$FONT_LICENSE_SRC" "$RESOURCES/fonts/LICENSE-lucide.txt"
 chmod 644 "$RESOURCES/icon.icns" "$RESOURCES/Assets.car" "$RESOURCES/LICENSE.txt"
+chmod 644 "$RESOURCES/fonts/lucide.ttf" "$RESOURCES/fonts/LICENSE-lucide.txt"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 
 # ---- Info.plist ------------------------------------------------------------

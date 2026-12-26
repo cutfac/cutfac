@@ -1,0 +1,765 @@
+namespace cutfac.ui
+
+// Shared visual foundation for the native studio shell: the original app's dark
+// palette, SPI typography weights, shadcn control metrics, fields, and the icon
+// font registration path. Pages keep their own layout; these helpers only draw.
+
+// ---------------------------------------------------------------------------
+// Colors (sRGB tokens from the original app's dark theme)
+// ---------------------------------------------------------------------------
+
+pub fn th_bg() -> ui.Color { ui.Color.from_rgb(0x171717u32, 1.0) }
+pub fn th_fg() -> ui.Color { ui.Color.from_rgb(0xFAFAFAu32, 1.0) }
+pub fn th_card() -> ui.Color { ui.Color.from_rgb(0x1F1F1Fu32, 1.0) }
+pub fn th_popover() -> ui.Color { ui.Color.from_rgb(0x222222u32, 1.0) }
+pub fn th_muted() -> ui.Color { ui.Color.from_rgb(0x2A2A2Au32, 1.0) }
+pub fn th_secondary_hover() -> ui.Color { ui.Color.from_rgb(0x333333u32, 1.0) }
+pub fn th_muted_fg() -> ui.Color { ui.Color.from_rgb(0xA1A1A1u32, 1.0) }
+pub fn th_ring() -> ui.Color { ui.Color.from_rgb(0x737373u32, 1.0) }
+pub fn th_primary() -> ui.Color { ui.Color.from_rgb(0xE5E5E5u32, 1.0) }
+pub fn th_brand() -> ui.Color { ui.Color.from_rgb(0xF3BA25u32, 1.0) }
+/// `#F3BA25` at 85% composited over `#171717` (precomputed opaque sRGB `#D2A223`).
+pub fn th_brand_hover() -> ui.Color { ui.Color.from_rgb(0xD2A223u32, 1.0) }
+pub fn th_brand_fg() -> ui.Color { ui.Color.from_rgb(0x2D1F01u32, 1.0) }
+pub fn th_destructive() -> ui.Color { ui.Color.from_rgb(0xFF6467u32, 1.0) }
+pub fn th_dock() -> ui.Color { ui.Color.from_rgb(0x53A0FFu32, 1.0) }
+
+/// Encoded-sRGB composite of `rgb` at alpha `a` over an opaque `base`. The native
+/// framebuffer blends in linear light, so translucent tokens are precomposited here.
+pub fn th_over(base: ui.Color, rgb: u32, a: f32) -> ui.Color {
+    ui.Color.over_srgb(base, ui.Color.from_rgb(rgb, 1.0), a)
+}
+
+priv fn th_srgb_to_linear(c: f32) -> f32 {
+    let v = if c <= 0.0 { 0.0 } else if c >= 1.0 { 1.0 } else { c }
+    if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+/// A premultiplied-encoded color for overlays drawn over the macOS vibrancy layer
+/// (where CoreAnimation composites encoded values). `a` is the CSS alpha and the
+/// linear channels are scaled so the encoded result matches CSS `#RRGGBB@a`.
+pub fn th_glass(rgb: u32, a: f32) -> ui.Color {
+    let alpha = if a <= 0.0 { 0.0 } else if a >= 1.0 { 1.0 } else { a }
+    if alpha <= 0.0 {
+        return ui.Color.from_rgb(0x000000u32, 0.0)
+    }
+    let r = ((rgb >> 16) & 255u32).to_f32() / 255.0 * alpha
+    let g = ((rgb >> 8) & 255u32).to_f32() / 255.0 * alpha
+    let b = (rgb & 255u32).to_f32() / 255.0 * alpha
+    let lr = ui.linear_to_srgb_u8(th_srgb_to_linear(r) / alpha)
+    let lg = ui.linear_to_srgb_u8(th_srgb_to_linear(g) / alpha)
+    let lb = ui.linear_to_srgb_u8(th_srgb_to_linear(b) / alpha)
+    let packed = (lr.to_u32() << 16u32) | (lg.to_u32() << 8u32) | lb.to_u32()
+    ui.Color.from_rgb(packed, alpha)
+}
+
+/// Opaque theme alpha tokens over the content panel (`#171717`).
+pub fn th_fg_a(a: f32) -> ui.Color { th_over(th_bg(), 0xFAFAFA, a) }
+pub fn th_white_a(a: f32) -> ui.Color { th_over(th_bg(), 0xFFFFFF, a) }
+pub fn th_muted_a(a: f32) -> ui.Color { th_over(th_bg(), 0x2A2A2A, a) }
+pub fn th_border() -> ui.Color { th_over(th_bg(), 0xFFFFFF, 0.08) }
+pub fn th_input() -> ui.Color { th_over(th_bg(), 0xFFFFFF, 0.12) }
+
+// ---------------------------------------------------------------------------
+// Typography and the Lucide icon face
+// ---------------------------------------------------------------------------
+
+/// Registered face slot for `assets/fonts/lucide.ttf` (`ui.FACE_USER`).
+pub const TH_ICON_FACE: u8 = 16u8
+
+pub fn th_face(weight: u16) -> u8 {
+    if weight <= 300u16 { return ui.FACE_LIGHT }
+    if weight < 450u16 { return ui.FACE_REGULAR }
+    if weight < 550u16 { return ui.FACE_MEDIUM }
+    if weight < 700u16 { return ui.FACE_SEMIBOLD }
+    ui.FACE_BOLD
+}
+
+pub fn th_font(size: f32, weight: u16) -> ui.Font {
+    ui.Font.sized(size, th_face(weight))
+}
+
+pub fn th_text(mut v: ui.View<StudioMsg>, key: str, text: str, size: f32, weight: u16, color: ui.Color) {
+    let st = v.style(ui.Style {
+        font: th_font(size, weight)
+        color: .Some(color)
+    })
+    v.text(key, text, st)
+}
+
+/// Draws a single-line heading with CSS letter-spacing semantics. `tracking` is
+/// added after every grapheme, so the line box is `measure(text) + n*tracking`
+/// wide and a centred box shifts by half the total tracking. Each grapheme is
+/// positioned at `measure(prefix) + i*tracking` (keeping kerning from the
+/// measured prefix) as its own decorative text node, so it never participates
+/// in layout or accessibility.
+pub fn th_text_tracked(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    text: str,
+    size: f32,
+    weight: u16,
+    color: ui.Color,
+    tracking: f32,
+    align: ui.TextAlign,
+    box_w: f32,
+    box_h: f32,
+) {
+    let font = th_font(size, weight)
+    let st = v.style(ui.Style {
+        font
+        color: .Some(color)
+    })
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let at = 0u64
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        if next <= at { break }
+        starts.push(at)
+        ends.push(next)
+        at = next
+    }
+    let n = starts.len()
+    let total = v.measure_text(text.clone(), font) + tracking * n.to_f32()
+    let start_x = match align {
+        ui.TextAlign.Center => (box_w - total) * 0.5,
+        ui.TextAlign.Right => box_w - total,
+        _ => 0.0,
+    }
+    v.stack(key, ui.Box { w: .Fixed { pt: box_w }, h: .Fixed { pt: box_h }, gap: 0.0 }, |mut v| {
+        let i = 0u64
+        while i < n {
+            let prefix = text[0..starts[i]].clone()
+            let piece = text[starts[i]..ends[i]].clone()
+            let x = start_x + v.measure_text(prefix, font) + tracking * i.to_f32()
+            v.col("g-$i", ui.Box {
+                w: .Fixed { pt: box_w }
+                h: .Fixed { pt: box_h }
+                gap: 0.0
+                pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 }
+            }, |mut v| {
+                v.text_box("glyph", piece.clone(), .Fill, .Fixed { pt: box_h }, st)
+            })
+            v.decorative()
+            i += 1u64
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Buttons, toggles, chips, status dots
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub enum ThVariant { Primary, Outline, Secondary, Quiet, Ghost, Soft, Destructive }
+
+@derive(Eq, Show, Copy)
+pub enum ThSize { Md, Sm, Xs, Lg }
+
+@derive(Copy)
+priv struct ThButtonMetrics {
+    h: f32
+    /// CSS horizontal padding; the box adds its 1pt transparent border on top.
+    pad_x: f32
+    pad_icon: f32
+    gap: f32
+    text_pt: f32
+    icon_pt: f32
+    radius: f32
+}
+
+priv fn th_button_metrics(size: ThSize) -> ThButtonMetrics {
+    match size {
+        ThSize.Md => ThButtonMetrics { h: 32.0, pad_x: 12.0, pad_icon: 10.0, gap: 6.0, text_pt: 13.0, icon_pt: 16.0, radius: 8.0 }
+        ThSize.Sm => ThButtonMetrics { h: 28.0, pad_x: 12.0, pad_icon: 8.0, gap: 4.0, text_pt: 13.0, icon_pt: 16.0, radius: 8.0 }
+        ThSize.Xs => ThButtonMetrics { h: 24.0, pad_x: 10.0, pad_icon: 8.0, gap: 4.0, text_pt: 12.0, icon_pt: 12.0, radius: 8.0 }
+        ThSize.Lg => ThButtonMetrics { h: 36.0, pad_x: 16.0, pad_icon: 12.0, gap: 6.0, text_pt: 13.0, icon_pt: 16.0, radius: 8.0 }
+    }
+}
+
+/// `(background, hover background, ink)` for a variant. The shadcn button carries a
+/// transparent 1pt border, so the caller adds that border's width to the layout padding.
+priv fn th_variant_colors(variant: ThVariant, enabled: bool, surface: ui.Color) -> (ui.Color, ui.Color, ui.Color) {
+    match variant {
+        ThVariant.Primary => {
+            if enabled {
+                (th_brand(), th_brand_hover(), th_brand_fg())
+            } else {
+                (th_over(surface, 0x2A2A2A, 1.0), th_over(surface, 0x2A2A2A, 1.0), th_muted_fg())
+            }
+        }
+        ThVariant.Outline => (
+            th_over(surface, 0xFAFAFA, 0.06),
+            th_over(surface, 0xFAFAFA, 0.10),
+            th_fg(),
+        )
+        ThVariant.Secondary => (
+            th_over(surface, 0x2A2A2A, 1.0),
+            th_over(surface, 0x333333, 1.0),
+            th_fg(),
+        )
+        ThVariant.Quiet => (ui.Color.clear(), th_over(surface, 0x333333, 1.0), th_fg())
+        ThVariant.Ghost => (ui.Color.clear(), th_over(surface, 0x2A2A2A, 0.50), th_fg())
+        ThVariant.Soft => (
+            th_over(surface, 0xFAFAFA, 0.08),
+            th_over(surface, 0xFAFAFA, 0.12),
+            th_fg(),
+        )
+        ThVariant.Destructive => (
+            th_over(surface, 0xFF6467, 0.20),
+            th_over(surface, 0xFF6467, 0.30),
+            th_destructive(),
+        )
+    }
+}
+
+pub fn th_button(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    variant: ThVariant,
+    size: ThSize,
+    pill: bool,
+    enabled: bool,
+    move msg: StudioMsg,
+) {
+    th_button_on(mut v, key, label, icon, variant, size, pill, enabled, move msg, th_bg())
+}
+
+/// The default dark macOS sidebar vibrancy the title bar and sidebar sit on.
+pub fn th_vibrancy() -> ui.Color { ui.Color.from_rgb(0x4C4A49u32, 1.0) }
+
+/// Appearance of `#FAFAFA` at 50% opacity over the vibrancy, precomposited in
+/// encoded sRGB. Disabled glass controls use this instead of `Style.opacity`,
+/// whose linear premultiplication lightens glyphs over the vibrancy.
+pub fn th_glass_disabled_ink() -> ui.Color { th_over(th_vibrancy(), 0xFAFAFA, 0.5) }
+
+/// Variant colors for controls drawn on the translucent window vibrancy, where
+/// CoreAnimation composites premultiplied encoded values: use `th_glass`, not
+/// `th_over`, so CSS `#RRGGBB@alpha` overlays match the original app. Disabled
+/// variants are precomposited over the default vibrancy at half strength.
+priv fn th_variant_colors_glass(variant: ThVariant, enabled: bool) -> (ui.Color, ui.Color, ui.Color) {
+    if !enabled {
+        let base = th_vibrancy()
+        let dim = th_glass_disabled_ink()
+        return match variant {
+            ThVariant.Primary => (th_over(base, 0xF3BA25, 0.5), th_over(base, 0xF3BA25, 0.5), dim)
+            ThVariant.Outline => (th_over(base, 0xFAFAFA, 0.03), th_over(base, 0xFAFAFA, 0.03), dim)
+            ThVariant.Secondary => (th_over(base, 0x2A2A2A, 0.5), th_over(base, 0x2A2A2A, 0.5), dim)
+            ThVariant.Quiet => (ui.Color.clear(), ui.Color.clear(), dim)
+            ThVariant.Ghost => (ui.Color.clear(), ui.Color.clear(), dim)
+            ThVariant.Soft => (th_over(base, 0xFAFAFA, 0.04), th_over(base, 0xFAFAFA, 0.04), dim)
+            ThVariant.Destructive => (
+                th_over(base, 0xFF6467, 0.10),
+                th_over(base, 0xFF6467, 0.10),
+                th_over(base, 0xFF6467, 0.5),
+            )
+        }
+    }
+    match variant {
+        ThVariant.Primary => (th_brand(), th_brand_hover(), th_brand_fg())
+        ThVariant.Outline => (th_glass(0xFAFAFA, 0.06), th_glass(0xFAFAFA, 0.10), th_fg())
+        ThVariant.Secondary => (th_muted(), th_secondary_hover(), th_fg())
+        ThVariant.Quiet => (ui.Color.clear(), th_glass(0x333333, 0.50), th_fg())
+        ThVariant.Ghost => (ui.Color.clear(), th_glass(0x2A2A2A, 0.50), th_fg())
+        ThVariant.Soft => (th_glass(0xFAFAFA, 0.08), th_glass(0xFAFAFA, 0.12), th_fg())
+        ThVariant.Destructive => (
+            th_glass(0xFF6467, 0.20),
+            th_glass(0xFF6467, 0.30),
+            th_destructive(),
+        )
+    }
+}
+
+/// Same as `th_button` but for the title bar over window vibrancy (`th_glass` fills).
+pub fn th_button_glass(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    variant: ThVariant,
+    size: ThSize,
+    pill: bool,
+    enabled: bool,
+    move msg: StudioMsg,
+) {
+    let m = th_button_metrics(size)
+    let (bg, hover, fg) = th_variant_colors_glass(variant, enabled)
+    let has_icon = !icon.is_empty()
+    let left = (if has_icon { m.pad_icon } else { m.pad_x }) + 1.0
+    let right = m.pad_x + 1.0
+    let id = v.scope_id().child(key)
+    let capsule = pill || variant is ThVariant.Soft
+    let outer_st = v.style(ui.Style { focus_for: id })
+    // bg-clip-padding: the fill sits inside the 1pt transparent border, so its
+    // glass alpha never paints the outer ring. The content row keeps the
+    // original border-box padding.
+    let fill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        inherit_hover: true
+        radius: if capsule { 0.0 } else { m.radius - 1.0 }
+        corners: if capsule { ui.CornerShape.Capsule } else { ui.CornerShape.Rounded }
+    })
+    let content_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        pad: ui.Insets { left, top: 0.0, right, bottom: 0.0 }
+    })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: m.h }, gap: 0.0, style: outer_st }, |mut v| {
+        v.col("bg-layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets.all(1.0) }, |mut v| {
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+            v.decorative()
+        })
+        v.row("content", ui.Box { w: .Hug, h: .Fill, gap: m.gap, align: .Center, style: content_st }, |mut v| {
+            if has_icon {
+                th_icon(mut v, "icon", icon.clone(), m.icon_pt, fg)
+            }
+            th_text(mut v, "label", label.clone(), m.text_pt, 500u16, fg)
+        })
+    })
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
+}
+
+pub fn th_button_on(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    variant: ThVariant,
+    size: ThSize,
+    pill: bool,
+    enabled: bool,
+    move msg: StudioMsg,
+    surface: ui.Color,
+) {
+    let m = th_button_metrics(size)
+    let (bg, hover, fg) = th_variant_colors(variant, enabled, surface)
+    let has_icon = !icon.is_empty()
+    let left = (if has_icon { m.pad_icon } else { m.pad_x }) + 1.0
+    let right = m.pad_x + 1.0
+    let id = v.scope_id().child(key)
+    let capsule = pill || variant is ThVariant.Soft
+    // shadcn buttons carry `border border-transparent bg-clip-padding`: the fill
+    // is painted inside the 1pt border, not under it. Painting that outer ring
+    // in the opaque surface colour clips the fill to the same inset rounded
+    // rect (radius m.radius - 1) while the outer 1pt stays in layout.
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        border_w: 1.0
+        border: .Some(surface)
+        hover_border: .Some(surface)
+        pressed_border: .Some(surface)
+        radius: m.radius
+        corners: if capsule { ui.CornerShape.Capsule } else { ui.CornerShape.Rounded }
+        pad: ui.Insets { left, top: 0.0, right, bottom: 0.0 }
+        opacity: if enabled { 1.0 } else { 0.5 }
+        focus_for: id
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: m.h }, gap: m.gap, align: .Center, style: st }, |mut v| {
+        if has_icon {
+            th_icon(mut v, "icon", icon.clone(), m.icon_pt, fg)
+        }
+        th_text(mut v, "label", label.clone(), m.text_pt, 500u16, fg)
+    })
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
+}
+
+pub fn th_icon_button(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    variant: ThVariant,
+    box_pt: f32,
+    icon_pt: f32,
+    round: bool,
+    enabled: bool,
+    move msg: StudioMsg,
+) {
+    th_icon_button_on(mut v, key, icon, variant, box_pt, icon_pt, round, enabled, move msg, th_bg())
+}
+
+pub fn th_icon_button_on(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    variant: ThVariant,
+    box_pt: f32,
+    icon_pt: f32,
+    round: bool,
+    enabled: bool,
+    move msg: StudioMsg,
+    surface: ui.Color,
+) {
+    let (bg, hover, fg) = th_variant_colors(variant, enabled, surface)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        border_w: 1.0
+        border: .Some(surface)
+        hover_border: .Some(surface)
+        pressed_border: .Some(surface)
+        radius: 8.0
+        corners: if round { ui.CornerShape.Circle } else { ui.CornerShape.Rounded }
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+        opacity: if enabled { 1.0 } else { 0.5 }
+        focus_for: id
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: box_pt }
+        h: .Fixed { pt: box_pt }
+        gap: 0.0
+        align: .Center
+        justify: .Center
+        style: st
+    }, |mut v| {
+        th_icon(mut v, "icon", icon.clone(), icon_pt, fg)
+    })
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, icon)
+}
+
+pub fn th_toggle(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    active: bool,
+    move msg: StudioMsg,
+) {
+    th_toggle_on(mut v, key, label, icon, active, move msg, th_bg())
+}
+
+/// Same as `th_icon_button` but for the title bar over window vibrancy (`th_glass` fills).
+pub fn th_icon_button_glass(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    variant: ThVariant,
+    box_pt: f32,
+    icon_pt: f32,
+    round: bool,
+    enabled: bool,
+    move msg: StudioMsg,
+) {
+    let (bg, hover, fg) = th_variant_colors_glass(variant, enabled)
+    let id = v.scope_id().child(key)
+    let outer_st = v.style(ui.Style { focus_for: id })
+    // bg-clip-padding: the fill paints inside the 1pt transparent border.
+    let fill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        inherit_hover: true
+        radius: if round { 0.0 } else { 7.0 }
+        corners: if round { ui.CornerShape.Circle } else { ui.CornerShape.Rounded }
+    })
+    let content_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+    })
+    v.stack(key, ui.Box {
+        w: .Fixed { pt: box_pt }
+        h: .Fixed { pt: box_pt }
+        gap: 0.0
+        style: outer_st
+    }, |mut v| {
+        v.col("bg-layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets.all(1.0) }, |mut v| {
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+            v.decorative()
+        })
+        v.row("content", ui.Box {
+            w: .Fill, h: .Fill, gap: 0.0, align: .Center, justify: .Center, style: content_st
+        }, |mut v| {
+            th_icon(mut v, "icon", icon.clone(), icon_pt, fg)
+        })
+    })
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, icon)
+}
+
+pub fn th_toggle_on(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    active: bool,
+    move msg: StudioMsg,
+    surface: ui.Color,
+) {
+    let ink = if active { th_fg() } else { th_muted_fg() }
+    let st = v.style(ui.Style {
+        bg: .Some(if active { th_over(surface, 0xFAFAFA, 0.10) } else { ui.Color.clear() })
+        hover_bg: .Some(if active { th_over(surface, 0xFAFAFA, 0.10) } else { th_over(surface, 0x2A2A2A, 0.50) })
+        radius: 8.0
+        pad: ui.Insets { left: 6.0, top: 0.0, right: 10.0, bottom: 0.0 }
+        focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: st }, |mut v| {
+        if !icon.is_empty() {
+            th_icon(mut v, "icon", icon.clone(), 16.0, ink)
+        }
+        th_text(mut v, "label", label.clone(), 13.0, 500u16, ink)
+    })
+    v.on_click(move msg)
+    v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+}
+
+/// Same as `th_toggle` but for the title bar over window vibrancy (`th_glass` fills).
+pub fn th_toggle_glass(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    active: bool,
+    move msg: StudioMsg,
+) {
+    let ink = if active { th_fg() } else { th_muted_fg() }
+    let st = v.style(ui.Style {
+        bg: .Some(if active { th_glass(0xFAFAFA, 0.10) } else { ui.Color.clear() })
+        hover_bg: .Some(if active { th_glass(0xFAFAFA, 0.10) } else { th_glass(0x2A2A2A, 0.50) })
+        radius: 8.0
+        pad: ui.Insets { left: 6.0, top: 0.0, right: 10.0, bottom: 0.0 }
+        focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: st }, |mut v| {
+        if !icon.is_empty() {
+            th_icon(mut v, "icon", icon.clone(), 16.0, ink)
+        }
+        th_text(mut v, "label", label.clone(), 13.0, 500u16, ink)
+    })
+    v.on_click(move msg)
+    v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+}
+
+pub fn th_chip(mut v: ui.View<StudioMsg>, key: str, label: str, move msg: StudioMsg) {
+    th_chip_on(mut v, key, label, move msg, th_bg())
+}
+
+pub fn th_chip_on(mut v: ui.View<StudioMsg>, key: str, label: str, move msg: StudioMsg, surface: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(th_over(surface, 0xFAFAFA, 0.08))
+        hover_bg: .Some(th_over(surface, 0xFAFAFA, 0.12))
+        border_w: 1.0
+        // bg-clip-padding: the pill fill is painted inside the 1pt transparent border.
+        border: .Some(surface)
+        hover_border: .Some(surface)
+        pressed_border: .Some(surface)
+        corners: ui.CornerShape.Capsule
+        // CSS px-2.5 (10px) plus the 1pt transparent border matches the 130.2x24 dump chip.
+        pad: ui.Insets { left: 11.0, top: 0.0, right: 11.0, bottom: 0.0 }
+        focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 0.0, align: .Center, style: st }, |mut v| {
+        th_text(mut v, "label", label.clone(), 12.0, 500u16, th_fg())
+    })
+    v.on_click(move msg)
+    v.describe(ui.SELECTABLE, label)
+}
+
+pub fn th_status_dot(mut v: ui.View<StudioMsg>, key: str, status: str, box_pt: f32) {
+    let d = box_pt * 0.5
+    let dot_st = if status == "archived" {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            border_w: 1.5
+            border: .Some(th_over(th_bg(), 0xA1A1A1, 0.5))
+            corners: ui.CornerShape.Circle
+        })
+    } else {
+        let c = match status {
+            "review" => th_brand()
+            "done" => th_primary()
+            _ => th_muted_fg()
+        }
+        v.style(ui.Style {
+            bg: .Some(c)
+            corners: ui.CornerShape.Circle
+        })
+    }
+    v.row(key, ui.Box {
+        w: .Fixed { pt: box_pt }
+        h: .Fixed { pt: box_pt }
+        gap: 0.0
+        align: .Center
+        justify: .Center
+    }, |mut v| {
+        v.rect("dot", ui.Box { w: .Fixed { pt: d }, h: .Fixed { pt: d }, style: dot_st })
+    })
+}
+
+pub fn th_vsep(mut v: ui.View<StudioMsg>, key: str, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(th_border()) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: h }, style: st })
+    v.decorative()
+}
+
+// ---------------------------------------------------------------------------
+// Fields
+// ---------------------------------------------------------------------------
+
+pub fn th_field(mut v: ui.View<StudioMsg>) -> ui.FieldSpec {
+    th_field_on(mut v, th_bg())
+}
+
+pub fn th_field_on(mut v: ui.View<StudioMsg>, surface: ui.Color) -> ui.FieldSpec {
+    th_field_h_on(mut v, 32.0, surface)
+}
+
+pub fn th_field_h(mut v: ui.View<StudioMsg>, h: f32) -> ui.FieldSpec {
+    th_field_h_on(mut v, h, th_bg())
+}
+
+pub fn th_field_h_on(mut v: ui.View<StudioMsg>, h: f32, surface: ui.Color) -> ui.FieldSpec {
+    // Multiline areas use 8pt vertical padding; single-line inputs use 4pt.
+    let pad_y = if h > 32.0 { 8.0 } else { 4.0 }
+    let font = th_font(13.0, 400u16)
+    let st = v.style(ui.Style {
+        font
+        bg: .Some(th_over(surface, 0xFFFFFF, 0.06))
+        color: .Some(th_fg())
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        radius: 8.0
+        // CSS padding plus the 1pt transparent border, so text starts at the same inset.
+        pad: ui.Insets { left: 11.0, top: pad_y + 1.0, right: 11.0, bottom: pad_y + 1.0 }
+    })
+    ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: h }
+        font: .Some(font)
+        style: st
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lucide icon font resolution and registration
+// ---------------------------------------------------------------------------
+
+/// A regular file at `path` whose every component (from `/` down) is a real
+/// directory, never a symbolic link. Uses lstat semantics at each step.
+priv fn th_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || path.byte(0) != 47u8 { return false }
+    let i = 1u64
+    let start = 1u64
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == 47u8 {
+            if i <= start { return false }
+            let comp = path[start..i].clone()
+            if comp == "." || comp == ".." { return false }
+            let prefix = path[0..i].clone()
+            let last = i == path.len()
+            let ok: bool = try {
+                let st = std.sys.Fs.lstat(prefix)?
+                if last {
+                    st.kind is std.sys.FileKind.File
+                } else {
+                    st.kind is std.sys.FileKind.Dir
+                }
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !ok { return false }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn th_dirname(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47u8 { end -= 1 }
+    let last: i64 = -1i64
+    let i = 0u64
+    while i < end {
+        if p.byte(i) == 47u8 { last = i.to_i64() }
+        i += 1u64
+    }
+    if last < 0i64 { return "." }
+    let cut = last.to_u64()
+    if cut == 0u64 { return "/" }
+    p[0..cut].clone()
+}
+
+/// Last byte offset of `needle` in `hay`, or `-1`.
+priv fn th_rfind(hay: str, needle: str) -> i64 {
+    let n = needle.len()
+    if n == 0u64 || hay.len() < n { return -1i64 }
+    let i = hay.len() - n + 1u64
+    while i > 0u64 {
+        i -= 1u64
+        if hay[i..i + n] == needle { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Path of the bundled Lucide icon font, or `""` when no trusted path exists.
+/// (1) Inside a `.app` bundle: `<bundle>/Contents/Resources/fonts/lucide.ttf`.
+/// (2) Otherwise walk up from the executable's folder (at most 8 levels) to the
+///     nearest folder with a regular `workspace.blood`: `<root>/packages/ui/assets/fonts/lucide.ttf`.
+/// Only regular, non-symlink files are accepted.
+/// Font-path resolution for a known release flag. The checkout walk-up is only
+/// used by non-release builds; a bundled `.app` uses its Resources font in both.
+pub fn th_font_path(release: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    // A process without a program path (for example a virtual test process) has no font.
+    let raw = std.sys.Process.self_path() ?? ""
+    if raw.is_empty() { return "" }
+    // Resolve the executable path first: a symlinked checkout, /tmp, /var or an aliased
+    // Applications folder must still find its font. The lstat component checks below then
+    // guard the resolved tree (and reject symlinked files/directories inside it).
+    let exe = std.sys.Fs.resolve(raw) ?? ""
+    if exe.is_empty() { return "" }
+    let marker = ".app/Contents/MacOS/"
+    let at = th_rfind(exe, marker)
+    if at >= 0i64 {
+        let cut = at.to_u64() + 4u64
+        let bundle = exe[0..cut].clone()
+        let font = "$bundle/Contents/Resources/fonts/lucide.ttf"
+        if th_regular_file(font) { return font }
+        return ""
+    }
+    if release { return "" }
+    let cur = th_dirname(exe)
+    if cur.is_empty() { return "" }
+    let level = 0u8
+    while level <= 8u8 {
+        if th_regular_file("$cur/workspace.blood") {
+            let font = "$cur/packages/ui/assets/fonts/lucide.ttf"
+            if th_regular_file(font) { return font }
+            return ""
+        }
+        let up = th_dirname(cur)
+        if up.is_empty() || up == cur { return "" }
+        cur = move up
+        level += 1u8
+    }
+    ""
+}
+
+pub fn ui_font_path() -> str needs { std.sys.Fs, std.sys.Process, cutfac.desktop.DesktopHost } {
+    th_font_path(cutfac.desktop.is_release())
+}
+
+/// Registers the Lucide icon font as `TH_ICON_FACE`; silently does nothing when
+/// no trusted font file is installed.
+pub fn register_ui_fonts<WinId: std.Copy + std.Eq, Msg>(
+    mut r: ui.app.Runner<WinId, Msg>,
+) needs { std.sys.Fs, std.sys.Process, ui.WindowHost, cutfac.desktop.DesktopHost } {
+    let path = ui_font_path()
+    if path.is_empty() { return }
+    r.font(TH_ICON_FACE, path, 0u8)
+}

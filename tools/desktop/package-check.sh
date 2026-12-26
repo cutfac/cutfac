@@ -145,6 +145,22 @@ printf 'extra' > "$SAMPLES/extra.txt"
 must_fail "unexpected sample" "invalid sample resources" "$VERIFY" "$APP"
 rm "$SAMPLES/extra.txt"
 
+# The Lucide icon font and its license ship under Contents/Resources/fonts.
+FONTS="$APP/Contents/Resources/fonts"
+[ "$(find "$FONTS" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d ' ')" = 2 ] || fail "expected two bundled Lucide font resources"
+cmp -s "$FONTS/lucide.ttf" "$REPO_ROOT/packages/ui/assets/fonts/lucide.ttf" || fail "bundled Lucide font differs from the checkout"
+cmp -s "$FONTS/LICENSE-lucide.txt" "$REPO_ROOT/packages/ui/assets/fonts/LICENSE-lucide.txt" || fail "bundled Lucide license differs from the checkout"
+pass "both Lucide font resources match the checkout byte for byte"
+mv "$FONTS/lucide.ttf" "$TMP/lucide.ttf"
+must_fail "missing Lucide font" "missing bundle file: Contents/Resources/fonts/lucide.ttf" "$VERIFY" "$APP"
+cp "$TMP/lucide.ttf" "$FONTS/lucide.ttf"
+printf '!' | dd of="$FONTS/lucide.ttf" bs=1 count=1 conv=notrunc 2>/dev/null
+must_fail "altered Lucide font" "lucide.ttf differs from the checkout Lucide font" "$VERIFY" "$APP"
+mv "$TMP/lucide.ttf" "$FONTS/lucide.ttf"
+printf 'extra' > "$FONTS/extra.txt"
+must_fail "unexpected font resource" "must contain only lucide.ttf and LICENSE-lucide.txt" "$VERIFY" "$APP"
+rm "$FONTS/extra.txt"
+
 # ---- metadata assertions the verifier does not own --------------------------
 
 PLIST="$APP/Contents/Info.plist"
@@ -166,6 +182,9 @@ pass "dev metadata defaults, usage descriptions, URL scheme, and overrides are w
 [ -s "$APP/Contents/Resources/Assets.car" ] || fail "Assets.car is missing"
 [ -s "$APP/Contents/Resources/LICENSE.txt" ] || fail "project license is missing"
 grep -q "GNU AFFERO GENERAL PUBLIC LICENSE" "$APP/Contents/Resources/LICENSE.txt" || fail "project license text is wrong"
+[ -s "$FONTS/lucide.ttf" ] || fail "Lucide font is missing"
+[ -s "$FONTS/LICENSE-lucide.txt" ] || fail "Lucide font license is missing"
+grep -q "ISC License" "$FONTS/LICENSE-lucide.txt" || fail "Lucide font license text is wrong"
 [ -x "$APP/Contents/MacOS/cutfac" ] || fail "native executable is not executable"
 [ ! -e "$APP/Contents/Frameworks" ] || fail "bundle must not carry Contents/Frameworks"
 bundled_libs="$(find "$APP" \( -name '*.dylib' -o -name '*.framework' -o -name '*.so' -o -name '*.bundle' \) | wc -l | tr -d ' ')"

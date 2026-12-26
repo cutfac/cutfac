@@ -1,0 +1,488 @@
+namespace cutfac.ui
+
+priv fn th_variant_key(v: ThVariant) -> str {
+    match v {
+        ThVariant.Primary => "primary"
+        ThVariant.Outline => "outline"
+        ThVariant.Secondary => "secondary"
+        ThVariant.Quiet => "quiet"
+        ThVariant.Ghost => "ghost"
+        ThVariant.Soft => "soft"
+        ThVariant.Destructive => "destructive"
+    }
+}
+
+priv fn th_size_key(s: ThSize) -> str {
+    match s {
+        ThSize.Md => "md"
+        ThSize.Sm => "sm"
+        ThSize.Xs => "xs"
+        ThSize.Lg => "lg"
+    }
+}
+
+priv fn th_size_height(s: ThSize) -> f32 {
+    match s {
+        ThSize.Md => 32.0
+        ThSize.Sm => 28.0
+        ThSize.Xs => 24.0
+        ThSize.Lg => 36.0
+    }
+}
+
+priv fn th_size_icon(s: ThSize) -> f32 {
+    match s {
+        ThSize.Xs => 12.0
+        _ => 16.0
+    }
+}
+
+priv fn th_test_draw(_state: u64, mut v: ui.View<StudioMsg>) {
+    let variants = [
+        ThVariant.Primary,
+        ThVariant.Outline,
+        ThVariant.Secondary,
+        ThVariant.Quiet,
+        ThVariant.Ghost,
+        ThVariant.Soft,
+        ThVariant.Destructive,
+    ]
+    let sizes = [ThSize.Md, ThSize.Sm, ThSize.Xs, ThSize.Lg]
+    v.col("th-root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(12.0) }, |mut v| {
+        let vi = 0u64
+        while vi < variants.len() {
+            let vv = variants[vi]
+            let si = 0u64
+            while si < sizes.len() {
+                let ss = sizes[si]
+                let key = "btn-${th_variant_key(vv)}-${th_size_key(ss)}"
+                th_button(mut v, key, "Go", "plus", vv, ss, false, true, .RefreshTick)
+                si += 1u64
+            }
+            vi += 1u64
+        }
+        v.row("th_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            th_button(mut v, "btn-pill", "Pill", "", .Primary, .Md, true, true, .RefreshTick)
+            th_button(mut v, "btn-disabled", "Off", "plus", .Primary, .Sm, false, false, .RefreshTick)
+            th_toggle(mut v, "toggle-on", "Gallery", "layout-grid", true, .RefreshTick)
+            th_toggle(mut v, "toggle-off", "Board", "kanban", false, .RefreshTick)
+            th_chip(mut v, "chip", "Tighten the pacing", .RefreshTick)
+            th_icon_button(mut v, "iconbtn-rounded", "plus", .Ghost, 32.0, 16.0, true, true, .RefreshTick)
+            th_icon_button(mut v, "iconbtn-square", "arrow-left", .Outline, 28.0, 16.0, false, true, .RefreshTick)
+            th_icon_button(mut v, "iconbtn-disabled", "arrow-right", .Ghost, 28.0, 16.0, false, false, .RefreshTick)
+        })
+        v.row("th_dots", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            th_status_dot(mut v, "dot-drafting", "drafting", 16.0)
+            th_status_dot(mut v, "dot-review", "review", 16.0)
+            th_status_dot(mut v, "dot-done", "done", 14.0)
+            th_status_dot(mut v, "dot-archived", "archived", 16.0)
+            th_status_dot(mut v, "dot-unknown", "zzz", 14.0)
+            th_vsep(mut v, "vsep", 16.0)
+            th_icon(mut v, "icon-standalone", "clapperboard", 20.0, th_fg())
+        })
+        v.row("th_fields", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+            let single = th_field(mut v)
+            v.field("field-single", "Name", "", single, |move val| StudioMsg.NewPrompt(move val))
+            let multi = th_field_h(mut v, 64.0)
+            v.field("field-multi", "Notes", "", multi, |move val| StudioMsg.NewPrompt(move val))
+        })
+    })
+}
+
+priv fn th_test_click(mut scene: ui.Scene<StudioMsg>, key: ui.Id) -> Option<StudioMsg> {
+    let r = scene.rect_of(key) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.h > 0.0
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let sent: Option<StudioMsg> = .None
+    for event in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+        scene.input_with(mut sent, event, |_, mut v| th_test_draw(0u64, mut v), |mut out, move msg, move cmds| {
+            assert out.is_none()
+            out = .Some(move msg)
+            move cmds
+        })
+    }
+    sent
+}
+
+priv fn th_rgb(c: ui.Color) -> u32 {
+    (ui.linear_to_srgb_u8(c.r).to_u32() << 16u32) |
+        (ui.linear_to_srgb_u8(c.g).to_u32() << 8u32) |
+        ui.linear_to_srgb_u8(c.b).to_u32()
+}
+
+test "theme palette, weights and icon face match the visual contract" {
+    assert th_rgb(th_bg()) == 0x171717u32
+    assert th_rgb(th_fg()) == 0xFAFAFAu32
+    assert th_rgb(th_card()) == 0x1F1F1Fu32
+    assert th_rgb(th_popover()) == 0x222222u32
+    assert th_rgb(th_muted()) == 0x2A2A2Au32
+    assert th_rgb(th_secondary_hover()) == 0x333333u32
+    assert th_rgb(th_muted_fg()) == 0xA1A1A1u32
+    // Translucent tokens are precomposited over the #171717 panel so the
+    // hardware's linear blending cannot lighten them.
+    assert th_border().a == 1.0 && th_rgb(th_border()) == th_rgb(th_over(th_bg(), 0xFFFFFFu32, 0.08))
+    assert th_input().a == 1.0 && th_rgb(th_input()) == th_rgb(th_over(th_bg(), 0xFFFFFFu32, 0.12))
+    assert th_rgb(th_border()) != 0xFFFFFFu32 && th_rgb(th_input()) != 0xFFFFFFu32
+    assert th_rgb(th_ring()) == 0x737373u32
+    assert th_rgb(th_primary()) == 0xE5E5E5u32
+    assert th_rgb(th_brand()) == 0xF3BA25u32
+    assert th_rgb(th_brand_hover()) == 0xD2A223u32 && th_brand_hover().a == 1.0
+    assert th_rgb(th_brand_fg()) == 0x2D1F01u32
+    assert th_rgb(th_destructive()) == 0xFF6467u32
+    assert th_rgb(th_dock()) == 0x53A0FFu32
+    assert th_rgb(th_fg_a(0.25)) == th_rgb(th_over(th_bg(), 0xFAFAFAu32, 0.25)) && th_fg_a(0.25).a == 1.0
+    assert th_rgb(th_white_a(0.5)) == th_rgb(th_over(th_bg(), 0xFFFFFFu32, 0.5)) && th_white_a(0.5).a == 1.0
+    assert th_rgb(th_muted_a(0.5)) == th_rgb(th_over(th_bg(), 0x2A2A2Au32, 0.5)) && th_muted_a(0.5).a == 1.0
+    assert th_rgb(th_fg_a(0.25)) != 0xFAFAFAu32 && th_rgb(th_white_a(0.5)) != 0xFFFFFFu32
+    // over_srgb composites in encoded sRGB: banner #FAFAFA@0.04 over #171717 is #202020.
+    assert th_rgb(th_over(th_bg(), 0xFAFAFAu32, 0.04)) == 0x202020u32
+    assert th_over(th_bg(), 0xFAFAFAu32, 0.04).a == 1.0
+    // Overlay glass keeps the CSS alpha and premultiplies the encoded linear channel:
+    // white@0.10 becomes #595959 at alpha 0.10 (CoreAnimation composites over vibrancy).
+    let glass = th_glass(0xFFFFFFu32, 0.10)
+    assert th_rgb(glass) == 0x595959u32 && glass.a >= 0.0999 && glass.a <= 0.1001
+    let glass_dark = th_glass(0x2A2A2Au32, 0.50)
+    assert glass_dark.a == 0.5 && th_rgb(glass_dark) != 0x2A2A2Au32
+    assert th_glass(0x000000u32, 0.0).a == 0.0
+    // Disabled glass controls composite #FAFAFA@0.5 over the default dark vibrancy in
+    // encoded sRGB instead of relying on Style.opacity (which lightens to #DEDDDC).
+    assert th_rgb(th_glass_disabled_ink()) == 0xA3A2A2u32
+    assert th_glass_disabled_ink().a == 1.0
+
+    assert TH_ICON_FACE == ui.FACE_USER
+    assert th_face(200u16) == ui.FACE_LIGHT
+    assert th_face(300u16) == ui.FACE_LIGHT
+    assert th_face(400u16) == ui.FACE_REGULAR
+    assert th_face(500u16) == ui.FACE_MEDIUM
+    assert th_face(600u16) == ui.FACE_SEMIBOLD
+    assert th_face(700u16) == ui.FACE_BOLD
+    assert th_face(900u16) == ui.FACE_BOLD
+    assert th_font(13.0, 500u16) == ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    assert th_font(16.0, 700u16) == ui.Font.sized(16.0, ui.FACE_BOLD)
+}
+
+test "lucide maps names to the bundled font codepoints" {
+    assert lucide("plus") == "\u{E13D}"
+    assert lucide("plus").len() == 3u64
+    assert lucide("chevron-down") == "\u{E06D}"
+    assert lucide("clapperboard") == "\u{E29B}"
+    assert lucide("message-circle") == "\u{E116}"
+    assert lucide("nope") == ""
+    assert lucide("").is_empty()
+}
+
+test "ui_font_path stays silent when the program has no file" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Process.Test } {
+            assert ui_font_path() == ""
+        }
+    }
+}
+
+priv layer ThFontProcess(move exe: str): std.sys.Process needs { std.sys.Process } {
+    fn self_path() -> str { exe.clone() }
+    ..
+}
+
+test "ui_font_path prefers the app bundle, walks to the repo, and rejects symlinks" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        // (1) Inside an .app bundle, the packaged Resources font wins.
+        std.sys.Fs.make_dir_all("/Applications/Cutfac.app/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("/Applications/Cutfac.app/Contents/Resources/fonts")?
+        std.sys.write_text("/Applications/Cutfac.app/Contents/Resources/fonts/lucide.ttf", "font")?
+        let bundle_path = provide { ThFontProcess("/Applications/Cutfac.app/Contents/MacOS/cutfac") } {
+            ui_font_path()
+        }
+        assert bundle_path == "/Applications/Cutfac.app/Contents/Resources/fonts/lucide.ttf"
+        // The bundle path is still accepted in a release build.
+        let release_bundle = provide { ThFontProcess("/Applications/Cutfac.app/Contents/MacOS/cutfac") } {
+            th_font_path(true)
+        }
+        assert release_bundle == "/Applications/Cutfac.app/Contents/Resources/fonts/lucide.ttf"
+
+        // (2) A dev binary walks up to the nearest folder with a regular workspace.blood.
+        std.sys.Fs.make_dir_all("/work/repo/target")?
+        std.sys.write_text("/work/repo/workspace.blood", "workspace")?
+        std.sys.Fs.make_dir_all("/work/repo/packages/ui/assets/fonts")?
+        std.sys.write_text("/work/repo/packages/ui/assets/fonts/lucide.ttf", "font")?
+        let dev_path = provide { ThFontProcess("/work/repo/target/cutfac") } {
+            ui_font_path()
+        }
+        assert dev_path == "/work/repo/packages/ui/assets/fonts/lucide.ttf"
+        // Release builds never walk into a source checkout.
+        let release_dev = provide { ThFontProcess("/work/repo/target/cutfac") } {
+            th_font_path(true)
+        }
+        assert release_dev == ""
+
+        // A bundle without its font does not fall through to source folders.
+        let missing = provide { ThFontProcess("/Applications/Missing.app/Contents/MacOS/cutfac") } {
+            ui_font_path()
+        }
+        assert missing == ""
+
+        // A symlinked bundle / Applications alias resolves to the real bundle, so its font is found.
+        std.sys.Fs.make_dir_all("/opt/Cutfac.app/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("/opt/Cutfac.app/Contents/Resources/fonts")?
+        std.sys.write_text("/opt/Cutfac.app/Contents/Resources/fonts/lucide.ttf", "font")?
+        std.sys.Fs.symlink("/opt/Cutfac.app", "/Applications/Linked.app")?
+        let linked_bundle = provide { ThFontProcess("/Applications/Linked.app/Contents/MacOS/cutfac") } {
+            ui_font_path()
+        }
+        assert linked_bundle == "/opt/Cutfac.app/Contents/Resources/fonts/lucide.ttf"
+
+        // A symlinked checkout (as with /tmp, /var or an aliased path) resolves before the walk-up.
+        std.sys.Fs.make_dir_all("/opt/realrepo/target")?
+        std.sys.write_text("/opt/realrepo/workspace.blood", "workspace")?
+        std.sys.Fs.make_dir_all("/opt/realrepo/packages/ui/assets/fonts")?
+        std.sys.write_text("/opt/realrepo/packages/ui/assets/fonts/lucide.ttf", "font")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.symlink("/opt/realrepo", "/work/viarepo")?
+        let linked_repo = provide { ThFontProcess("/work/viarepo/target/cutfac") } {
+            ui_font_path()
+        }
+        assert linked_repo == "/opt/realrepo/packages/ui/assets/fonts/lucide.ttf"
+
+        // Inside the resolved tree a symlinked directory is still rejected.
+        std.sys.Fs.make_dir_all("/opt/bad.app/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("/opt/bad.app/Contents/Resources")?
+        std.sys.Fs.make_dir_all("/opt/fonts-real")?
+        std.sys.write_text("/opt/fonts-real/lucide.ttf", "font")?
+        std.sys.Fs.symlink("/opt/fonts-real", "/opt/bad.app/Contents/Resources/fonts")?
+        let bad_suffix = provide { ThFontProcess("/opt/bad.app/Contents/MacOS/cutfac") } {
+            ui_font_path()
+        }
+        assert bad_suffix == ""
+
+        // A symlinked workspace marker or font file is never accepted.
+        std.sys.Fs.make_dir_all("/work/evil/target")?
+        std.sys.Fs.make_dir_all("/work/evil/packages/ui/assets/fonts")?
+        std.sys.write_text("/work/evil/packages/ui/assets/fonts/lucide.ttf", "font")?
+        std.sys.write_text("/work/evil/real-workspace.blood", "workspace")?
+        std.sys.Fs.symlink("/work/evil/real-workspace.blood", "/work/evil/workspace.blood")?
+        let linked_marker = provide { ThFontProcess("/work/evil/target/cutfac") } {
+            ui_font_path()
+        }
+        assert linked_marker == ""
+
+        std.sys.Fs.make_dir_all("/work/evilfont/target")?
+        std.sys.write_text("/work/evilfont/workspace.blood", "workspace")?
+        std.sys.Fs.make_dir_all("/work/evilfont/packages/ui/assets/fonts")?
+        std.sys.write_text("/work/evilfont/real.ttf", "font")?
+        std.sys.Fs.symlink("/work/evilfont/real.ttf", "/work/evilfont/packages/ui/assets/fonts/lucide.ttf")?
+        let linked_font = provide { ThFontProcess("/work/evilfont/target/cutfac") } {
+            ui_font_path()
+        }
+        assert linked_font == ""
+    }
+    }
+}
+
+test "theme controls render every variant and size and keep their exact metrics" {
+    let scene = ui.Scene.open<StudioMsg>(2048, 900.0, 1500.0)
+    defer scene.close()
+    let sh = ui.Window.headless(.Dark)
+    scene.invalidate()
+    let _ = scene.step_with(0u64, mut sh, ui.OutlineText {}, th_test_draw)
+    let root = ui.key("th-root")
+
+    let variants = [
+        ThVariant.Primary,
+        ThVariant.Outline,
+        ThVariant.Secondary,
+        ThVariant.Quiet,
+        ThVariant.Ghost,
+        ThVariant.Soft,
+        ThVariant.Destructive,
+    ]
+    let sizes = [ThSize.Md, ThSize.Sm, ThSize.Xs, ThSize.Lg]
+    let vi = 0u64
+    while vi < variants.len() {
+        let vv = variants[vi]
+        let si = 0u64
+        while si < sizes.len() {
+            let ss = sizes[si]
+            let key = root.child("btn-${th_variant_key(vv)}-${th_size_key(ss)}")
+            let r = scene.rect_of(key) ?? ui.Rect.zero()
+            let want_h = th_size_height(ss)
+            assert r.w > 0.0 && r.h >= want_h - 0.01 && r.h <= want_h + 0.01
+            let icon_pt = th_size_icon(ss)
+            let icon = scene.rect_of(key.child("icon")) ?? ui.Rect.zero()
+            assert icon.w >= icon_pt - 0.01 && icon.w <= icon_pt + 0.01
+            assert icon.h >= icon_pt - 0.01 && icon.h <= icon_pt + 0.01
+            let label = scene.rect_of(key.child("label")) ?? ui.Rect.zero()
+            assert label.w > 0.0 && label.h > 0.0
+            assert icon.x >= r.x && icon.right() <= label.x + 0.001 && label.right() <= r.right() + 0.001
+            si += 1u64
+        }
+        vi += 1u64
+    }
+
+    let row = root.child("th_row")
+    let pill = scene.rect_of(row.child("btn-pill")) ?? ui.Rect.zero()
+    assert pill.w >= 30.0 && pill.h >= 31.99 && pill.h <= 32.01
+
+    let toggle_on = scene.rect_of(row.child("toggle-on")) ?? ui.Rect.zero()
+    assert toggle_on.h >= 27.99 && toggle_on.h <= 28.01
+    let toggle_icon = scene.rect_of(row.child("toggle-on").child("icon")) ?? ui.Rect.zero()
+    assert toggle_icon.w == 16.0 && toggle_icon.h == 16.0
+    let toggle_off = scene.rect_of(row.child("toggle-off")) ?? ui.Rect.zero()
+    assert toggle_off.w > 0.0 && toggle_off.h >= 27.99 && toggle_off.h <= 28.01
+    let chip = scene.rect_of(row.child("chip")) ?? ui.Rect.zero()
+    assert chip.w > 100.0 && chip.h >= 23.99 && chip.h <= 24.01
+    let iconbtn = scene.rect_of(row.child("iconbtn-rounded")) ?? ui.Rect.zero()
+    assert iconbtn.w == 32.0 && iconbtn.h == 32.0
+    let iconbtn_icon = scene.rect_of(row.child("iconbtn-rounded").child("icon")) ?? ui.Rect.zero()
+    assert iconbtn_icon.w == 16.0 && iconbtn_icon.h == 16.0
+    let iconbtn_sq = scene.rect_of(row.child("iconbtn-square")) ?? ui.Rect.zero()
+    assert iconbtn_sq.w == 28.0 && iconbtn_sq.h == 28.0
+
+    let dots = root.child("th_dots")
+    let drafting = scene.rect_of(dots.child("dot-drafting")) ?? ui.Rect.zero()
+    assert drafting.w == 16.0 && drafting.h == 16.0
+    let dot_core = scene.rect_of(dots.child("dot-drafting").child("dot")) ?? ui.Rect.zero()
+    assert dot_core.w == 8.0 && dot_core.h == 8.0
+    assert dot_core.x == drafting.x + 4.0 && dot_core.y == drafting.y + 4.0
+    let archived_dot = scene.rect_of(dots.child("dot-archived").child("dot")) ?? ui.Rect.zero()
+    assert archived_dot.w == 8.0 && archived_dot.h == 8.0
+    let small_dot = scene.rect_of(dots.child("dot-unknown").child("dot")) ?? ui.Rect.zero()
+    assert small_dot.w == 7.0 && small_dot.h == 7.0
+    let sep = scene.rect_of(dots.child("vsep")) ?? ui.Rect.zero()
+    assert sep.w == 1.0 && sep.h == 16.0
+    let standalone = scene.rect_of(dots.child("icon-standalone")) ?? ui.Rect.zero()
+    assert standalone.w == 20.0 && standalone.h == 20.0
+
+    let fields = root.child("th_fields")
+    let single = scene.rect_of(fields.child("field-single")) ?? ui.Rect.zero()
+    assert single.w > 0.0 && single.h >= 31.99 && single.h <= 32.01
+    let multi = scene.rect_of(fields.child("field-multi")) ?? ui.Rect.zero()
+    assert multi.w > 0.0 && multi.h >= 63.99 && multi.h <= 64.01
+
+    // Enabled buttons, toggles, chips and icon buttons dispatch; disabled ones stay silent.
+    let .Some(hit) = th_test_click(mut scene, root.child("btn-primary-md")) else { assert false; return }
+    match move hit {
+        .RefreshTick => ()
+        _ => assert false
+    }
+    scene.invalidate()
+    let _ = scene.step_with(0u64, mut sh, ui.OutlineText {}, th_test_draw)
+    assert th_test_click(mut scene, row.child("btn-disabled")).is_none()
+    assert th_test_click(mut scene, row.child("iconbtn-disabled")).is_none()
+    let .Some(toggled) = th_test_click(mut scene, row.child("toggle-off")) else { assert false; return }
+    match move toggled {
+        .RefreshTick => ()
+        _ => assert false
+    }
+    let .Some(chipped) = th_test_click(mut scene, row.child("chip")) else { assert false; return }
+    match move chipped {
+        .RefreshTick => ()
+        _ => assert false
+    }
+}
+
+priv fn th_tracked_draw(_state: u64, mut v: ui.View<StudioMsg>) {
+    v.col("tr-root", ui.Box { w: .Fixed { pt: 320.0 }, h: .Hug, gap: 8.0, pad: ui.Insets.all(4.0) }, |mut v| {
+        th_text_tracked(mut v, "tr-hi-zero-left", "Hi", 13.0, 400u16, th_fg(), 0.0, ui.TextAlign.Left, 300.0, 18.0)
+        th_text_tracked(mut v, "tr-hi-zero-right", "Hi", 13.0, 400u16, th_fg(), 0.0, ui.TextAlign.Right, 300.0, 18.0)
+        th_text_tracked(mut v, "tr-hi-left", "Hi", 13.0, 400u16, th_fg(), -0.6, ui.TextAlign.Left, 300.0, 18.0)
+        th_text_tracked(mut v, "tr-hi-center", "Hi", 13.0, 400u16, th_fg(), -0.6, ui.TextAlign.Center, 300.0, 18.0)
+        th_text_tracked(mut v, "tr-hi-right", "Hi", 13.0, 400u16, th_fg(), -0.6, ui.TextAlign.Right, 300.0, 18.0)
+        th_text_tracked(mut v, "tr-wave-zero-left", "Wave", 18.0, 600u16, th_fg(), 0.0, ui.TextAlign.Left, 300.0, 28.0)
+        th_text_tracked(mut v, "tr-wave-zero-right", "Wave", 18.0, 600u16, th_fg(), 0.0, ui.TextAlign.Right, 300.0, 28.0)
+        th_text_tracked(mut v, "tr-wave-center", "Wave", 18.0, 600u16, th_fg(), -0.45, ui.TextAlign.Center, 300.0, 28.0)
+        // Glass buttons paint their fill inside the 1pt transparent border.
+        v.row("tr-glass-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            th_button(mut v, "tr-pbtn", "Go", "plus", .Outline, .Md, false, true, .RefreshTick)
+            th_button_glass(mut v, "tr-gbtn", "Go", "plus", .Outline, .Md, false, true, .RefreshTick)
+            th_icon_button(mut v, "tr-picon", "arrow-left", .Ghost, 28.0, 16.0, false, true, .RefreshTick)
+            th_icon_button_glass(mut v, "tr-gicon", "arrow-left", .Ghost, 28.0, 16.0, false, true, .RefreshTick)
+        })
+    })
+}
+
+priv fn tr_close(a: f32, b: f32) -> bool {
+    a >= b - 0.05 && a <= b + 0.05
+}
+
+test "th_text_tracked applies CSS letter spacing and centres by the tracked width" {
+    let scene = ui.Scene.open<StudioMsg>(2048, 900.0, 1000.0)
+    defer scene.close()
+    let sh = ui.Window.headless(.Dark)
+    scene.invalidate()
+    let _ = scene.step_with(0u64, mut sh, ui.OutlineText {}, th_tracked_draw)
+    let root = ui.key("tr-root")
+
+    let zero_left = scene.rect_of(root.child("tr-hi-zero-left")) ?? ui.Rect.zero()
+    let zero_right = scene.rect_of(root.child("tr-hi-zero-right")) ?? ui.Rect.zero()
+    assert zero_left.w == 300.0 && zero_left.h == 18.0
+    let zl0 = scene.rect_of(root.child("tr-hi-zero-left").child("g-0").child("glyph")) ?? ui.Rect.zero()
+    let zl1 = scene.rect_of(root.child("tr-hi-zero-left").child("g-1").child("glyph")) ?? ui.Rect.zero()
+    assert tr_close(zl0.x, zero_left.x)
+    let mh = zl1.x - zero_left.x
+    assert mh > 0.0
+    let mhi = (300.0 - ((scene.rect_of(root.child("tr-hi-zero-right").child("g-0").child("glyph")) ?? ui.Rect.zero()).x - zero_right.x))
+    assert mhi > mh
+    assert scene.rect_of(root.child("tr-hi-zero-left").child("g-2")) is .None
+
+    // Left: each glyph at measure(prefix) + i*tracking.
+    let left = scene.rect_of(root.child("tr-hi-left")) ?? ui.Rect.zero()
+    let lg0 = scene.rect_of(root.child("tr-hi-left").child("g-0").child("glyph")) ?? ui.Rect.zero()
+    let lg1 = scene.rect_of(root.child("tr-hi-left").child("g-1").child("glyph")) ?? ui.Rect.zero()
+    assert tr_close(lg0.x, left.x)
+    assert tr_close(lg1.x - left.x, mh - 0.6)
+    assert lg0.h == 18.0 && lg1.h == 18.0
+
+    // Center: the box is measured + n*tracking wide, then centred.
+    let center = scene.rect_of(root.child("tr-hi-center")) ?? ui.Rect.zero()
+    let c0 = scene.rect_of(root.child("tr-hi-center").child("g-0").child("glyph")) ?? ui.Rect.zero()
+    let c1 = scene.rect_of(root.child("tr-hi-center").child("g-1").child("glyph")) ?? ui.Rect.zero()
+    let want_total = mhi + 2.0 * -0.6
+    let want_start = (300.0 - want_total) * 0.5
+    assert tr_close(c0.x - center.x, want_start)
+    assert tr_close(c1.x - center.x, want_start + mh - 0.6)
+
+    // Right: the tracked line ends at the box edge.
+    let right = scene.rect_of(root.child("tr-hi-right")) ?? ui.Rect.zero()
+    let r0 = scene.rect_of(root.child("tr-hi-right").child("g-0").child("glyph")) ?? ui.Rect.zero()
+    assert tr_close(r0.x - right.x, 300.0 - want_total)
+
+    // Four graphemes: kerning-preserving prefix positions plus i*tracking.
+    let wzl = scene.rect_of(root.child("tr-wave-zero-left")) ?? ui.Rect.zero()
+    let wzr = scene.rect_of(root.child("tr-wave-zero-right")) ?? ui.Rect.zero()
+    let mwave = 300.0 - ((scene.rect_of(root.child("tr-wave-zero-right").child("g-0").child("glyph")) ?? ui.Rect.zero()).x - wzr.x)
+    let wave = scene.rect_of(root.child("tr-wave-center")) ?? ui.Rect.zero()
+    assert wave.w == 300.0 && wave.h == 28.0
+    let wave_start = (300.0 - (mwave + 4.0 * -0.45)) * 0.5
+    let wi = 0u64
+    while wi < 4u64 {
+        let zero_g = scene.rect_of(root.child("tr-wave-zero-left").child("g-$wi").child("glyph")) ?? ui.Rect.zero()
+        let tracked_g = scene.rect_of(root.child("tr-wave-center").child("g-$wi").child("glyph")) ?? ui.Rect.zero()
+        let prefix = zero_g.x - wzl.x
+        let want = wave_start + prefix + (-0.45) * wi.to_f32()
+        assert tr_close(tracked_g.x - wave.x, want)
+        assert tracked_g.h == 28.0
+        wi += 1u64
+    }
+    assert scene.rect_of(root.child("tr-wave-center").child("g-4")) is .None
+
+    let glass_row = root.child("tr-glass-row")
+    let pbtn = scene.rect_of(glass_row.child("tr-pbtn")) ?? ui.Rect.zero()
+    let gbtn = scene.rect_of(glass_row.child("tr-gbtn")) ?? ui.Rect.zero()
+    assert pbtn.h == 32.0 && gbtn.h == 32.0 && pbtn.w > 20.0
+    assert tr_close(pbtn.w, gbtn.w)
+    let picon = scene.rect_of(glass_row.child("tr-picon")) ?? ui.Rect.zero()
+    assert picon.w == 28.0 && picon.h == 28.0
+    let fill = scene.rect_of(glass_row.child("tr-gbtn").child("bg-layer").child("fill")) ?? ui.Rect.zero()
+    assert tr_close(fill.x, gbtn.x + 1.0)
+    assert tr_close(fill.y, gbtn.y + 1.0)
+    assert tr_close(fill.w, gbtn.w - 2.0)
+    assert tr_close(fill.h, gbtn.h - 2.0)
+    let gicon = scene.rect_of(glass_row.child("tr-gicon")) ?? ui.Rect.zero()
+    assert gicon.w == 28.0 && gicon.h == 28.0
+    let gfill = scene.rect_of(glass_row.child("tr-gicon").child("bg-layer").child("fill")) ?? ui.Rect.zero()
+    assert tr_close(gfill.x, gicon.x + 1.0)
+    assert tr_close(gfill.w, 26.0)
+    assert tr_close(gfill.h, 26.0)
+}

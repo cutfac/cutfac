@@ -148,11 +148,23 @@ for path in \
     "$EXE" \
     "$RESOURCES/icon.icns" \
     "$RESOURCES/Assets.car" \
-    "$RESOURCES/LICENSE.txt"; do
+    "$RESOURCES/LICENSE.txt" \
+    "$RESOURCES/fonts/lucide.ttf" \
+    "$RESOURCES/fonts/LICENSE-lucide.txt"; do
     [ -f "$path" ] || fail "missing bundle file: ${path#"$APP"/}"
     [ ! -L "$path" ] || fail "bundle file must not be a symlink: ${path#"$APP"/}"
     [ -s "$path" ] || fail "bundle file is empty: ${path#"$APP"/}"
 done
+[ ! -L "$RESOURCES/fonts" ] && [ -d "$RESOURCES/fonts" ] || fail "Contents/Resources/fonts must be a real directory"
+font_entries="$(find "$RESOURCES/fonts" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+[ "$font_entries" = "2" ] || fail "Contents/Resources/fonts must contain only lucide.ttf and LICENSE-lucide.txt"
+REPO_FONT="$REPO_ROOT/packages/ui/assets/fonts/lucide.ttf"
+REPO_FONT_LICENSE="$REPO_ROOT/packages/ui/assets/fonts/LICENSE-lucide.txt"
+[ -f "$REPO_FONT" ] && [ ! -L "$REPO_FONT" ] || fail "missing checkout Lucide font source"
+[ -f "$REPO_FONT_LICENSE" ] && [ ! -L "$REPO_FONT_LICENSE" ] || fail "missing checkout Lucide font license"
+cmp -s "$RESOURCES/fonts/lucide.ttf" "$REPO_FONT" || fail "Contents/Resources/fonts/lucide.ttf differs from the checkout Lucide font"
+cmp -s "$RESOURCES/fonts/LICENSE-lucide.txt" "$REPO_FONT_LICENSE" || fail "Contents/Resources/fonts/LICENSE-lucide.txt differs from the checkout Lucide license"
+grep -q "ISC License" "$RESOURCES/fonts/LICENSE-lucide.txt" || fail "Lucide font license text is wrong"
 [ -x "$EXE" ] || fail "Contents/MacOS/cutfac is not executable"
 /bin/bash "$SCRIPT_DIR/sample-assets.sh" verify "$RESOURCES" || fail "invalid sample resources"
 
