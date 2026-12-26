@@ -257,7 +257,7 @@ fn studio_turn(
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, cutfac.desktop.DesktopHost } {
     r.next(mut s, studio_shell, studio_draw, |mut st, move msg, mut cmds| {
         if !tick.quit && st.platform.switch_to.is_empty() {
-            let focus_now = msg is .PaletteFocus
+            let focus_now = msg is .PaletteFocus || msg is .TimeFocus
             match move msg {
                 .PlayerTick => tick.player = true
                 .GalleryTick => tick.gallery = true
@@ -284,6 +284,14 @@ fn studio_turn(
                     cmds.focus(cutfac.ui.shell_palette_input_id())
                 } else {
                     cmds.after(std.time.millis(30), StudioMsg.PaletteFocus)
+                }
+            }
+            if st.edit.time_focus_pending && st.edit.time_open && st.active_tab.is_video_workspace() {
+                if focus_now {
+                    st.edit.time_focus_pending = false
+                    cmds.focus(cutfac.ui.edit_time_start_id())
+                } else {
+                    cmds.after(std.time.millis(30), StudioMsg.TimeFocus)
                 }
             }
             if st.quit_pending {

@@ -59,6 +59,13 @@ priv fn edit_test_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
     draw_edit(s, mut v, width, height)
 }
 
+priv fn edit_test_measure_draw(spec: (str, f32), mut v: ui.View<StudioMsg>) {
+    let st = v.style(ui.Style { font: th_font(spec.1, 600u16) })
+    v.col("box", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 100.0 }, gap: 0.0, align: .Start }, |mut v| {
+        v.text("m", spec.0.clone(), st)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Pure geometry, time and label helpers
 // ---------------------------------------------------------------------------
@@ -1205,13 +1212,15 @@ test "editor field focus resets when the focused field disappears" {
             s.edit.field_focus = true
             on_edit(ws, mut s, EditMsg.ApplyCaption)
             assert !s.edit.field_focus
+            assert !s.edit.caption_new && s.edit.caption_scene == -1 && s.edit.caption_ix == -1
+            on_edit(ws, mut s, EditMsg.SelectCaption(0, 0))
             assert s.edit.caption_ix >= 0
             scene.invalidate()
             let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
             s.edit.muted = false
             edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 109u32 }, ui.Mods {})
             assert s.edit.muted
-            // Caption Delete clears it (the applied caption is still selected).
+            // Caption Delete clears it (re-select the applied caption explicitly).
             s.edit.field_focus = true
             on_edit(ws, mut s, EditMsg.DeleteCaption)
             assert !s.edit.field_focus
@@ -1316,6 +1325,548 @@ test "editor shortcuts stay off while a real chat field holds focus" {
                 update_studio(ws, mut s, move msg)
             }
             assert s.edit.muted
+        }
+    }
+}
+
+test "split turns a raw clip into an editable film and leaves the file untouched" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Raw split")?
+            ws.write_bytes("items/$id/render.mp4", [1u8, 2u8, 3u8, 4u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "render.mp4"
+            s.duration = 14.0
+            s.player.width = 1080
+            s.player.height = 1920
+            s.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s.playhead = 0.0
+            assert s.selected_composition.is_none()
+            assert !edit_can_split(s)
+            s.playhead = 5.0
+            assert edit_can_split(s)
+            on_edit(ws, mut s, .Split)
+            assert s.edit.load_error.is_empty()
+            let .Some(comp) = s.selected_composition.clone() else { assert false; return }
+            assert comp.scenes.len() == 2
+            assert comp.scenes[0].frames == 150u64
+            assert comp.scenes[1].frames == 270u64
+            assert comp.total_frames() == 420u64
+            assert ws.read_bytes("items/$id/render.mp4")? == [1u8, 2u8, 3u8, 4u8]
+
+            // An explicitly selected raw clip (file mode) splits too.
+            let id2 = edit_test_item(ws, "Raw split file mode")?
+            ws.write_bytes("items/$id2/render.mp4", [5u8, 6u8])?
+            let s2 = edit_test_state(ws, id2)
+            s2.media = "render.mp4"
+            s2.edit.source_file = "render.mp4"
+            s2.duration = 14.0
+            s2.player.width = 1080
+            s2.player.height = 1920
+            s2.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s2.playhead = 5.0
+            assert edit_file_mode(s2)
+            assert edit_can_split(s2)
+            on_edit(ws, mut s2, .Split)
+            assert s2.edit.load_error.is_empty()
+            let .Some(comp2) = s2.selected_composition.clone() else { assert false; return }
+            assert comp2.scenes.len() == 2
+            assert comp2.scenes[0].frames == 150u64
+            assert comp2.scenes[1].frames == 270u64
+            assert ws.read_bytes("items/$id2/render.mp4")? == [5u8, 6u8]
+        }
+    }
+}
+
+test "new captions store scene-relative time range and keep it when edited" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Caption timing")?
+            ws.write_bytes("items/$id/render.mp4", [1u8, 2u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "render.mp4"
+            s.duration = 14.0
+            s.player.width = 1080
+            s.player.height = 1920
+            s.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s.playhead = 5.0
+            on_edit(ws, mut s, .Split)
+            let .Some(split_comp) = s.selected_composition.clone() else { assert false; return }
+            assert split_comp.scenes.len() == 2
+            s.playhead = 5.0
+            on_edit(ws, mut s, .AddCaption)
+            assert s.edit.caption_new && s.edit.caption_scene == 1
+            on_edit(ws, mut s, .CaptionText("Scene two"))
+            on_edit(ws, mut s, .ApplyCaption)
+            assert s.edit.load_error.is_empty()
+            // Apply closes caption mode and selects the caption's timeline range.
+            assert !s.edit.caption_new && s.edit.caption_scene == -1 && s.edit.caption_ix == -1
+            assert s.edit.caption_draft == "" && !s.edit.field_focus
+            assert (s.range_start - 5.0).abs() < 0.001 && (s.range_end - 8.0).abs() < 0.001
+            assert s.status_banner == tr(s.ko, "Caption added", "캡션을 추가했습니다")
+            let .Some(comp) = cutfac.core.load_composition(ws, id) else { assert false; return }
+            assert comp.scenes.len() == 2
+            assert comp.scenes[1].captions.len() == 1
+            assert comp.scenes[1].captions[0].from == 0u64
+            assert comp.scenes[1].captions[0].until == 90u64
+            // Re-selecting the existing caption shows its stored range in the hint.
+            on_edit(ws, mut s, .SelectCaption(1, 0))
+            let range_now = edit_caption_range_seconds(s)
+            let .Some((ra, rb)) = range_now else { assert false; return }
+            assert (ra - 5.0).abs() < 0.001 && (rb - 8.0).abs() < 0.001
+            // Editing its text keeps the stored timing and closes caption mode again.
+            on_edit(ws, mut s, .CaptionText("Scene two edited"))
+            on_edit(ws, mut s, .ApplyCaption)
+            assert s.edit.load_error.is_empty()
+            assert !s.edit.caption_new && s.edit.caption_scene == -1 && s.edit.caption_ix == -1
+            assert (s.range_start - 5.0).abs() < 0.001 && (s.range_end - 8.0).abs() < 0.001
+            assert s.status_banner == tr(s.ko, "Caption updated", "캡션을 저장했습니다")
+            on_edit(ws, mut s, .SelectCaption(1, 0))
+            let range_after = edit_caption_range_seconds(s)
+            let .Some((ra2, rb2)) = range_after else { assert false; return }
+            assert (ra2 - 5.0).abs() < 0.001 && (rb2 - 8.0).abs() < 0.001
+            let .Some(after) = cutfac.core.load_composition(ws, id) else { assert false; return }
+            assert after.scenes[1].captions[0].text == "Scene two edited"
+            assert after.scenes[1].captions[0].from == 0u64
+            assert after.scenes[1].captions[0].until == 90u64
+
+            // A caption on a raw clip uses the whole clip after creation.
+            let raw_id = edit_test_item(ws, "Raw caption timing")?
+            ws.write_bytes("items/$raw_id/render.mp4", [3u8, 4u8])?
+            let sr = edit_test_state(ws, raw_id)
+            sr.media = "render.mp4"
+            sr.duration = 14.0
+            sr.playhead = 2.0
+            sr.player.width = 1080
+            sr.player.height = 1920
+            sr.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            on_edit(ws, mut sr, .AddCaption)
+            assert sr.edit.caption_new
+            on_edit(ws, mut sr, .CaptionText("Raw caption"))
+            on_edit(ws, mut sr, .ApplyCaption)
+            assert sr.edit.load_error.is_empty()
+            assert !sr.edit.caption_new && sr.edit.caption_scene == -1 && sr.edit.caption_ix == -1
+            assert (sr.range_start - 2.0).abs() < 0.001 && (sr.range_end - 5.0).abs() < 0.001
+            assert sr.status_banner == tr(sr.ko, "Caption film created from the original video", "원본 영상으로 캡션 필름을 만들었습니다")
+            let .Some(raw_comp) = cutfac.core.load_composition(ws, raw_id) else { assert false; return }
+            assert raw_comp.scenes.len() == 1
+            assert raw_comp.scenes[0].frames == 420u64
+            assert raw_comp.scenes[0].captions[0].from == 60u64
+            assert raw_comp.scenes[0].captions[0].until == 150u64
+
+            // An untimed existing caption still shows the whole scene.
+            let untimed_id = edit_test_item(ws, "Untimed caption")?
+            let untimed_film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#101010\",\"layers\":[{\"kind\":\"text\",\"id\":\"title\",\"text\":\"Hi\",\"size\":20,\"color\":\"#ffffff\",\"x\":160,\"y\":120}]}]}"
+            let _ = cutfac.core.compose_json(ws, untimed_id, "{\"film\":$untimed_film}")?
+            let su = edit_test_state(ws, untimed_id)
+            on_edit(ws, mut su, .SelectCaption(0, 0))
+            let untimed_range = edit_caption_range_seconds(su)
+            let .Some((ua, ub)) = untimed_range else { assert false; return }
+            assert ua == 0.0 && (ub - 2.0).abs() < 0.001
+        }
+    }
+}
+
+test "title-bar export uses the save-panel flow for compositions and save-copy for raw clips" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Export msg")?
+            let film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#101010\",\"layers\":[]}]}"
+            let _ = cutfac.core.compose_json(ws, id, "{\"film\":$film}")?
+            let s = edit_test_state(ws, id)
+            assert s.selected_composition.is_some()
+            let comp_msg = match edit_export_msg(s) {
+                .Some(.Edit(.ExportAndSave)) => true
+                _ => false
+            }
+            assert comp_msg
+
+            let raw_id = edit_test_item(ws, "Raw export msg")?
+            ws.write_bytes("items/$raw_id/render.mp4", [1u8, 2u8])?
+            let sr = edit_test_state(ws, raw_id)
+            sr.media = "render.mp4"
+            assert sr.selected_composition.is_none()
+            let raw_msg = match edit_export_msg(sr) {
+                .Some(.Edit(.SaveExport)) => true
+                _ => false
+            }
+            assert raw_msg
+        }
+    }
+}
+
+test "select-by-time Enter applies from fields and focus targets the studio Start field" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Time enter")?
+            ws.mkdir("items/$id/references")?
+            ws.write_bytes("items/$id/references/one.mp4", [1u8, 2u8])?
+            let film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#101010\",\"video\":{\"src\":\"references/one.mp4\"},\"layers\":[]}]}"
+            let _ = cutfac.core.compose_json(ws, id, "{\"film\":$film}")?
+            let s = edit_test_state(ws, id)
+            on_edit(ws, mut s, .ToggleTime)
+            assert s.edit.time_open && s.edit.time_focus_pending
+            on_edit(ws, mut s, .TimeStart("0:00.5"))
+            on_edit(ws, mut s, .TimeEnd("0:01.5"))
+            let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            let start_id = ui.key("edit-root").child("edit-time-panel").child("edit-time-start")
+            let end_id = ui.key("edit-root").child("edit-time-panel").child("edit-time-end")
+            assert scene.rect_of(start_id).is_some()
+            assert scene.rect_of(end_id).is_some()
+            // Enter in the Start field applies the typed range.
+            edit_test_input(ws, mut scene, mut s, ui.Input.Focus { id: start_id })
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Enter, ui.Mods {})
+            assert !s.edit.time_open && !s.edit.time_focus_pending
+            assert (s.range_start - 0.5).abs() < 0.001 && (s.range_end - 1.5).abs() < 0.001
+            assert (s.playhead - 0.5).abs() < 0.001
+
+            // Enter in the End field also applies.
+            on_edit(ws, mut s, .ToggleTime)
+            assert s.edit.time_focus_pending
+            on_edit(ws, mut s, .TimeStart("0:00.25"))
+            on_edit(ws, mut s, .TimeEnd("0:00.75"))
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            edit_test_input(ws, mut scene, mut s, ui.Input.Focus { id: end_id })
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Enter, ui.Mods {})
+            assert !s.edit.time_open && !s.edit.time_focus_pending
+            assert (s.range_start - 0.25).abs() < 0.001 && (s.range_end - 0.75).abs() < 0.001
+
+            // The deferred-focus target matches the real studio field path.
+            let id2 = edit_test_item(ws, "Time focus studio")?
+            ws.write_bytes("items/$id2/clip.mp4", [1u8, 2u8])?
+            let s2 = edit_test_state(ws, id2)
+            s2.active_tab = .Editor
+            s2.duration = 2.0
+            s2.playhead = 0.5
+            s2.player.width = 640
+            s2.player.height = 360
+            s2.player.meta = PlayerMedia { fps: 30.0, duration: 2.0 }
+            on_edit(ws, mut s2, .ToggleTime)
+            assert s2.edit.time_open && s2.edit.time_focus_pending
+            let studio = ui.Scene.open<StudioMsg>(2048, 1280.0, 800.0)
+            defer studio.close()
+            studio.invalidate()
+            let _ = studio.step_with(s2, mut sh, ui.OutlineText {}, draw_studio)
+            assert studio.rect_of(edit_time_start_id()).is_some()
+        }
+    }
+}
+
+test "on-stage caption draft measures Hangul text instead of estimating characters" {
+    let (base, _img) = edit_test_pane_state()
+    let sc = base.clone()
+    sc.edit.caption_new = true
+    sc.edit.caption_scene = 0
+    sc.edit.caption_ix = -1
+    sc.edit.caption_new_id = "cap-1"
+    sc.edit.caption_draft = "아침 커피 20초"
+    sc.edit.caption_size = "77"
+    sc.edit.caption_color = "#FFFFFF"
+    sc.edit.caption_base_revision = ""
+    let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+    defer scene.close()
+    let sh = ui.Window.headless(.Dark)
+    scene.invalidate()
+    let _ = scene.step_with(sc, mut sh, ui.OutlineText {}, edit_test_draw)
+    let root = ui.key("edit-root")
+    let stage = scene.rect_of(root.child("edit-stage-row").child("edit-stage")) ?? ui.Rect.zero()
+    let cap = scene.rect_of(root.child("edit-stage-row").child("edit-stage").child("edit-caption-overlay").child("cap-line").child("cap-text")) ?? ui.Rect.zero()
+    assert stage.w > 100.0 && cap.w > 0.0
+    let pt = 77.0 * stage.w.to_f64() / 1080.0
+    let measured_scene = ui.Scene.open<StudioMsg>(64, 400.0, 200.0)
+    defer measured_scene.close()
+    let measured_spec = ("아침 커피 20초", pt.to_f32())
+    let _ = measured_scene.step_with(measured_spec, mut sh, ui.OutlineText {}, edit_test_measure_draw)
+    let measured = measured_scene.rect_of(ui.key("box").child("m")) ?? ui.Rect.zero()
+    assert measured.w > 0.0
+    // The box is the measured text plus 8pt, not the old chars*0.55*pt estimate.
+    assert cap.w.to_f64() >= measured.w.to_f64() + 7.5
+    let chars: u64 = 0
+    for _c in "아침 커피 20초".chars() { chars += 1 }
+    assert chars == 9u64
+    assert cap.w.to_f64() > chars.to_f64() * 0.55 * pt + 8.0
+}
+
+test "export names follow the original exportName rules" {
+    assert edit_export_name("Launch", "[9x16] demo.mp4", false) == "Launch.mp4"
+    assert edit_export_name("Launch", "[9x16] demo.mp4", true) == "Launch 9x16.mp4"
+    assert edit_export_name("Launch", "references/[9x16] demo.mp4", true) == "Launch 9x16.mp4"
+    assert edit_export_name("  Launch  ", "[4x5] draft.mov", true) == "Launch 4x5.mov"
+    assert edit_export_name("Launch", "[9x16]  demo.mp4", true) == "Launch 9x16.mp4"
+    assert edit_export_name("  ", "[9x16] demo.mp4", true) == "demo.mp4"
+    assert edit_export_name("", "[9x16] Demo.mp4", false) == "Demo.mp4"
+    assert edit_export_name("", "references/[4x5] still.png", false) == "still.png"
+    assert edit_export_name("", "[abc] demo.mp4", false) == "[abc] demo.mp4"
+    assert edit_export_name("아침 커피 20초", "render.mp4", false) == "아침 커피 20초.mp4"
+    assert edit_export_name("아침 / 커피: 20초", "render.mp4", false) == "아침 - 커피 - 20초.mp4"
+    assert edit_export_name("Coffee / Morning: 20s", "[9x16] demo.mp4", true) == "Coffee - Morning - 20s 9x16.mp4"
+    assert edit_export_name("A\\B:C/D", "clip.mp4", false) == "A - B - C - D.mp4"
+    assert edit_export_name("Launch", "[9x16] demo", false) == "Launch"
+    assert edit_export_name("Launch", "bare", false) == "Launch"
+    assert edit_export_name("", "bare", false) == "bare"
+}
+
+test "new caption timing is captured at Add and ignores later playhead moves" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            // Raw clip: added at 2s, then the playhead moves to the end before Apply.
+            let id = edit_test_item(ws, "Raw add timing")?
+            ws.write_bytes("items/$id/render.mp4", [1u8, 2u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "render.mp4"
+            s.duration = 14.0
+            s.player.width = 1080
+            s.player.height = 1920
+            s.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s.playhead = 2.0
+            on_edit(ws, mut s, .AddCaption)
+            assert s.edit.caption_range_from == 60u64
+            assert s.edit.caption_range_until == 150u64
+            s.playhead = 14.0
+            on_edit(ws, mut s, .CaptionText("Raw end"))
+            on_edit(ws, mut s, .ApplyCaption)
+            assert s.edit.load_error.is_empty()
+            let .Some(raw_comp) = cutfac.core.load_composition(ws, id) else { assert false; return }
+            assert raw_comp.scenes[0].captions[0].from == 60u64
+            assert raw_comp.scenes[0].captions[0].until == 150u64
+            assert (s.range_start - 2.0).abs() < 0.001 && (s.range_end - 5.0).abs() < 0.001
+            // Cancelling a draft forgets its captured range.
+            s.playhead = 3.0
+            on_edit(ws, mut s, .AddCaption)
+            assert s.edit.caption_range_num > 0u64
+            on_edit(ws, mut s, .CancelCaption)
+            assert s.edit.caption_range_num == 0u64 && s.edit.caption_range_den == 0u64
+
+            // Split film: added at 1s in scene 1, then seeked to 9s before Apply.
+            let id2 = edit_test_item(ws, "Split add timing")?
+            ws.write_bytes("items/$id2/render.mp4", [3u8, 4u8])?
+            let s2 = edit_test_state(ws, id2)
+            s2.media = "render.mp4"
+            s2.duration = 14.0
+            s2.player.width = 1080
+            s2.player.height = 1920
+            s2.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s2.playhead = 5.0
+            on_edit(ws, mut s2, .Split)
+            s2.playhead = 1.0
+            on_edit(ws, mut s2, .AddCaption)
+            assert s2.edit.caption_scene == 0
+            assert s2.edit.caption_range_from == 30u64 && s2.edit.caption_range_until == 120u64
+            on_edit(ws, mut s2, .Seek(9.0))
+            on_edit(ws, mut s2, .CaptionText("Split start"))
+            on_edit(ws, mut s2, .ApplyCaption)
+            assert s2.edit.load_error.is_empty()
+            let .Some(split_comp) = cutfac.core.load_composition(ws, id2) else { assert false; return }
+            assert split_comp.scenes[0].captions[0].from == 30u64
+            assert split_comp.scenes[0].captions[0].until == 120u64
+            assert (s2.range_start - 1.0).abs() < 0.001 && (s2.range_end - 4.0).abs() < 0.001
+
+            // A selected timeline range is used for the new caption.
+            let id3 = edit_test_item(ws, "Range add timing")?
+            ws.write_bytes("items/$id3/render.mp4", [5u8, 6u8])?
+            let s3 = edit_test_state(ws, id3)
+            s3.media = "render.mp4"
+            s3.duration = 14.0
+            s3.player.width = 1080
+            s3.player.height = 1920
+            s3.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s3.playhead = 2.0
+            s3.range_start = 6.0
+            s3.range_end = 7.5
+            on_edit(ws, mut s3, .AddCaption)
+            on_edit(ws, mut s3, .CaptionText("Range cap"))
+            on_edit(ws, mut s3, .ApplyCaption)
+            assert s3.edit.load_error.is_empty()
+            let .Some(range_comp) = cutfac.core.load_composition(ws, id3) else { assert false; return }
+            assert range_comp.scenes[0].captions[0].from == 180u64
+            assert range_comp.scenes[0].captions[0].until == 225u64
+            assert (s3.range_start - 6.0).abs() < 0.001 && (s3.range_end - 7.5).abs() < 0.001
+
+            // A selected range outside the scene clamps to the scene.
+            let id4 = edit_test_item(ws, "Clamped add timing")?
+            ws.write_bytes("items/$id4/render.mp4", [7u8, 8u8])?
+            let s4 = edit_test_state(ws, id4)
+            s4.media = "render.mp4"
+            s4.duration = 14.0
+            s4.player.width = 1080
+            s4.player.height = 1920
+            s4.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s4.playhead = 5.0
+            on_edit(ws, mut s4, .Split)
+            s4.playhead = 5.5
+            s4.range_start = 1.0
+            s4.range_end = 7.0
+            // The selected range starts at 1 s in scene 1, so the caption lives there and
+            // the range's far end clamps to that scene's end (5 s).
+            on_edit(ws, mut s4, .AddCaption)
+            assert s4.edit.caption_scene == 0
+            on_edit(ws, mut s4, .CaptionText("Clamped"))
+            on_edit(ws, mut s4, .ApplyCaption)
+            assert s4.edit.load_error.is_empty()
+            let .Some(clamp_comp) = cutfac.core.load_composition(ws, id4) else { assert false; return }
+            assert clamp_comp.scenes[0].captions[0].from == 30u64
+            assert clamp_comp.scenes[0].captions[0].until == 150u64
+            assert clamp_comp.scenes[1].captions.is_empty()
+            assert (s4.range_start - 1.0).abs() < 0.001 && (s4.range_end - 5.0).abs() < 0.001
+        }
+    }
+}
+
+test "refused export never enters the save step and keeps the real reason" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Export refused")?
+            let film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#101010\",\"layers\":[]}]}"
+            let _ = cutfac.core.compose_json(ws, id, "{\"film\":$film}")?
+            let s = edit_test_state(ws, id)
+            // Stale "done" from an earlier export of an older revision.
+            s.edit.export_status = "done"
+            s.edit.export_revision = "old"
+            s.edit.export_item = id.clone()
+            s.edit.export_file = "film.mp4"
+            s.edit.export_saved_path = "/tmp/old-copy.mp4"
+            // The work guard refuses: the item changed on disk.
+            let .Some(doc) = s.selected_doc.clone() else { assert false; return }
+            doc.created = "2000-01-01T00:00:00Z"
+            s.selected_doc = .Some(doc)
+            on_edit(ws, mut s, .Export)
+            let reason = s.status_banner.clone()
+            assert !reason.is_empty()
+            on_edit(ws, mut s, .ExportAndSave)
+            assert s.status_banner == reason
+            assert s.edit.export_saved_path == "/tmp/old-copy.mp4"
+            assert s.edit.export_status != "done"
+
+            // A failed export before work-guard also never runs save.
+            let s2 = edit_test_state(ws, id)
+            s2.edit.revision = ""
+            s2.edit.export_status = "done"
+            s2.edit.export_file = "film.mp4"
+            s2.edit.export_revision = "old"
+            s2.edit.export_item = id.clone()
+            s2.edit.export_saved_path = ""
+            on_edit(ws, mut s2, .ExportAndSave)
+            assert s2.edit.export_status == "failed"
+            assert s2.status_banner == tr(s2.ko, "Open a saved composition to export.", "저장된 구성을 열고 내보내세요.")
+            assert s2.edit.export_saved_path == ""
+        }
+    }
+}
+
+test "ruler press clears a caption range and new captions follow the selected range scene" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let ruler = ui.Rect.new(0.0, 0.0, 1400.0, 24.0)
+            let scrub_9 = ui.DragEvent { kind: .Start, x: 900.0, y: 5.0, start_x: 900.0, start_y: 5.0, dx: 0.0, dy: 0.0, rect: ruler }
+            let scrub_10 = ui.DragEvent { kind: .Start, x: 1000.0, y: 5.0, start_x: 1000.0, start_y: 5.0, dx: 0.0, dy: 0.0, rect: ruler }
+            let scrub_2 = ui.DragEvent { kind: .Start, x: 200.0, y: 5.0, start_x: 200.0, start_y: 5.0, dx: 0.0, dy: 0.0, rect: ruler }
+
+            // Cut at 5 s: a ruler press at 9 s clears the old range; the next caption uses scene 2.
+            let id = edit_test_item(ws, "Range scrub cut")?
+            ws.write_bytes("items/$id/render.mp4", [1u8, 2u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "render.mp4"
+            s.duration = 14.0
+            s.player.width = 1080
+            s.player.height = 1920
+            s.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s.playhead = 5.0
+            on_edit(ws, mut s, .Split)
+            s.playhead = 1.0
+            on_edit(ws, mut s, .AddCaption)
+            on_edit(ws, mut s, .CaptionText("One"))
+            on_edit(ws, mut s, .ApplyCaption)
+            assert (s.range_start - 1.0).abs() < 0.001 && (s.range_end - 4.0).abs() < 0.001
+            on_edit(ws, mut s, .Scrub(scrub_9))
+            assert (s.playhead - 9.0).abs() < 0.001
+            assert s.range_start == -1.0 && s.range_end == -1.0
+            on_edit(ws, mut s, .AddCaption)
+            assert s.edit.caption_scene == 1
+            on_edit(ws, mut s, .CaptionText("Two"))
+            on_edit(ws, mut s, .ApplyCaption)
+            assert s.edit.load_error.is_empty()
+            assert (s.range_start - 9.0).abs() < 0.001 && (s.range_end - 12.0).abs() < 0.001
+            let .Some(comp) = cutfac.core.load_composition(ws, id) else { assert false; return }
+            assert comp.scenes[0].captions.len() == 1
+            assert comp.scenes[0].captions[0].text == "One"
+            assert comp.scenes[0].captions[0].from == 30u64 && comp.scenes[0].captions[0].until == 120u64
+            assert comp.scenes[1].captions.len() == 1
+            assert comp.scenes[1].captions[0].text == "Two"
+            assert comp.scenes[1].captions[0].from == 120u64 && comp.scenes[1].captions[0].until == 210u64
+            // Pressing inside the selected range keeps it; pressing outside clears it.
+            on_edit(ws, mut s, .Scrub(scrub_10))
+            assert (s.playhead - 10.0).abs() < 0.001
+            assert (s.range_start - 9.0).abs() < 0.001 && (s.range_end - 12.0).abs() < 0.001
+            on_edit(ws, mut s, .Scrub(scrub_2))
+            assert (s.playhead - 2.0).abs() < 0.001
+            assert s.range_start == -1.0 && s.range_end == -1.0
+
+            // No cut: a ruler press at 9 s clears the old range and the next caption uses 9-12 s.
+            let id2 = edit_test_item(ws, "Range scrub plain")?
+            ws.write_bytes("items/$id2/render.mp4", [3u8, 4u8])?
+            let s2 = edit_test_state(ws, id2)
+            s2.media = "render.mp4"
+            s2.duration = 14.0
+            s2.player.width = 1080
+            s2.player.height = 1920
+            s2.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s2.playhead = 1.0
+            on_edit(ws, mut s2, .AddCaption)
+            on_edit(ws, mut s2, .CaptionText("One"))
+            on_edit(ws, mut s2, .ApplyCaption)
+            assert (s2.range_start - 1.0).abs() < 0.001 && (s2.range_end - 4.0).abs() < 0.001
+            on_edit(ws, mut s2, .Scrub(scrub_9))
+            assert s2.range_start == -1.0 && s2.range_end == -1.0
+            on_edit(ws, mut s2, .AddCaption)
+            assert s2.edit.caption_scene == 0
+            on_edit(ws, mut s2, .CaptionText("Two"))
+            on_edit(ws, mut s2, .ApplyCaption)
+            let .Some(comp2) = cutfac.core.load_composition(ws, id2) else { assert false; return }
+            assert comp2.scenes[0].captions.len() == 2
+            assert comp2.scenes[0].captions[1].text == "Two"
+            assert comp2.scenes[0].captions[1].from == 270u64 && comp2.scenes[0].captions[1].until == 360u64
+
+            // Seek and step keep the selected range; the caption picks the range's start scene.
+            let id3 = edit_test_item(ws, "Range seek cut")?
+            ws.write_bytes("items/$id3/render.mp4", [5u8, 6u8])?
+            let s3 = edit_test_state(ws, id3)
+            s3.media = "render.mp4"
+            s3.duration = 14.0
+            s3.player.width = 1080
+            s3.player.height = 1920
+            s3.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s3.playhead = 5.0
+            on_edit(ws, mut s3, .Split)
+            s3.playhead = 1.0
+            on_edit(ws, mut s3, .AddCaption)
+            on_edit(ws, mut s3, .CaptionText("One"))
+            on_edit(ws, mut s3, .ApplyCaption)
+            on_edit(ws, mut s3, .Seek(9.0))
+            assert (s3.range_start - 1.0).abs() < 0.001 && (s3.range_end - 4.0).abs() < 0.001
+            on_edit(ws, mut s3, .Step(1))
+            assert (s3.range_start - 1.0).abs() < 0.001 && (s3.range_end - 4.0).abs() < 0.001
+            on_edit(ws, mut s3, .AddCaption)
+            assert s3.edit.caption_scene == 0
+            on_edit(ws, mut s3, .CaptionText("Two"))
+            on_edit(ws, mut s3, .ApplyCaption)
+            assert s3.edit.load_error.is_empty()
+            let .Some(comp3) = cutfac.core.load_composition(ws, id3) else { assert false; return }
+            assert comp3.scenes[0].captions.len() == 2
+            assert comp3.scenes[0].captions[1].text == "Two"
+            assert comp3.scenes[0].captions[1].from == 30u64 && comp3.scenes[0].captions[1].until == 120u64
+            assert comp3.scenes[1].captions.is_empty()
         }
     }
 }

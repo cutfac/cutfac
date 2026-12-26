@@ -81,6 +81,8 @@ pub enum StudioMsg {
     PaletteMove(i64)
     PaletteRun(u64)
     PaletteFocus
+    /// Deferred focus for the editor's Select-by-time Start field.
+    TimeFocus
     /// Internal shell timer ticks (never sent by user controls).
     PlayerTick
     ChatTick
@@ -658,6 +660,7 @@ priv fn studio_clear_field_focus(mut s: StudioState) {
     s.chat.answer_focus = false
     s.chat.details_focus = 0u8
     s.edit.field_focus = false
+    s.edit.time_focus_pending = false
 }
 
 priv fn select_studio_item(ws: cutfac.core.Workspace, mut s: StudioState, ix: u64, editor: bool)
@@ -1039,6 +1042,7 @@ priv fn update_studio_inner(
         }
         .PaletteRun(_ix) => ()
         .PaletteFocus => ()
+        .TimeFocus => ()
         .PaletteMove(delta) => {
             let count = cutfac.ui.palette_count(s)
             let cur = s.palette_index

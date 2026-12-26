@@ -31,6 +31,12 @@ pub struct EditState {
     pub caption_source: str = ""
     pub caption_serial: u64 = 0
     pub caption_stamp: Option<std.sys.Stat> = .None
+    /// Frame range captured when a new caption draft is opened.
+    pub caption_range_from: u64 = 0
+    pub caption_range_until: u64 = 0
+    pub caption_range_base: u64 = 0
+    pub caption_range_num: u64 = 0
+    pub caption_range_den: u64 = 0
     pub clip_drag_base_revision: str = ""
     pub export_item: str = ""
     pub preview_revision: str = ""
@@ -65,6 +71,7 @@ pub struct EditState {
     pub zoom_start: f64 = 0.0
     pub zoom_end: f64 = 0.0
     pub time_open: bool = false
+    pub time_focus_pending: bool = false
     pub time_start: str = ""
     pub time_end: str = ""
     pub range_menu: str = ""
@@ -112,6 +119,7 @@ pub enum EditMsg {
     KeepRange
     Preview
     Export
+    ExportAndSave
     SaveExport
     RefreshEdit
     ToggleTools
@@ -973,6 +981,22 @@ pub fn on_edit(
                 return
             }
             let at = edit_view_time(s, edit_drag_ratio_x(ev))
+            // A plain press on the ruler outside the selected range releases the selection.
+            if ev.kind is .Start && s.range_start >= 0.0 {
+                let rate = edit_fps_rate(s)
+                let snapped = if rate > 0.0 {
+                    edit_clamp_f64(((edit_clamp_f64(at, 0.0, dur) * rate) + 0.5).floor() / rate, 0.0, dur)
+                } else {
+                    at
+                }
+                let hi = if s.range_end >= s.range_start { s.range_end } else { s.range_start }
+                if snapped < s.range_start || snapped > hi {
+                    s.range_start = -1.0
+                    s.range_end = -1.0
+                    s.edit.range_active = false
+                    s.edit.range_anchor = -1.0
+                }
+            }
             s.playing = false
             s.playhead = at
             s.seek_serial += 1
@@ -1095,6 +1119,16 @@ pub fn on_edit(
             let _ = edit_ensure_preview(ws, mut s)
         }
         .Export => edit_export(ws, mut s),
+        .ExportAndSave => {
+            if s.edit.export_status == "done" {
+                s.edit.export_status = ""
+                s.edit.export_error = ""
+            }
+            edit_export(ws, mut s)
+            if s.edit.export_status == "done" {
+                edit_save_export(ws, mut s)
+            }
+        }
         .SaveExport => edit_save_export(ws, mut s),
         .RefreshEdit => {
             let id = s.selected_id()
@@ -1139,9 +1173,11 @@ pub fn on_edit(
         .ToggleTime => {
             if s.edit.time_open {
                 s.edit.time_open = false
+                s.edit.time_focus_pending = false
                 s.edit.field_focus = false
             } else {
                 s.edit.time_open = true
+                s.edit.time_focus_pending = true
                 s.edit.range_menu = ""
                 s.edit.caption_menu = false
                 let dur = edit_track_duration(s)
@@ -1160,6 +1196,7 @@ pub fn on_edit(
         .RangeMenu(menu) => {
             if s.edit.range_menu == menu { s.edit.range_menu = "" } else { s.edit.range_menu = menu }
             s.edit.time_open = false
+            s.edit.time_focus_pending = false
         }
         .RangeSpeed(rate) => {
             s.edit.range_menu = ""
@@ -1181,6 +1218,7 @@ pub fn on_edit(
         .ToggleCaptions => {
             s.edit.caption_menu = !s.edit.caption_menu
             s.edit.time_open = false
+            s.edit.time_focus_pending = false
             s.edit.range_menu = ""
         }
         .Seek(at) => {
@@ -1272,6 +1310,7 @@ fn edit_time_apply(mut s: StudioState) {
         s.playhead = start
         s.seek_serial += 1
         s.edit.time_open = false
+        s.edit.time_focus_pending = false
         s.edit.field_focus = false
         let label = edit_fmt_edge(start)
         s.status_banner = tr(s.ko, "Range point at $label", "$label 지점 선택")
@@ -1291,6 +1330,7 @@ fn edit_time_apply(mut s: StudioState) {
     s.playhead = start
     s.seek_serial += 1
     s.edit.time_open = false
+    s.edit.time_focus_pending = false
     s.edit.field_focus = false
     let la = edit_fmt_edge(start)
     let lb = edit_fmt_edge(end)
@@ -1703,8 +1743,8 @@ fn edit_comp_step(ws: cutfac.core.Workspace, mut s: StudioState, redo: bool) nee
 }
 
 fn edit_split(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
-    if s.selected_composition.is_none() && !edit_file_mode(s) && cutfac.core.fp_is_footage_path(s.media) &&
-        edit_decoder_current(s) && s.duration > 0.0 {
+    if s.selected_composition.is_none() && s.chat.preview_feedback.is_empty() &&
+        cutfac.core.fp_is_footage_path(s.media) && edit_decoder_current(s) && s.duration > 0.0 {
         // Splitting raw footage first turns it into an editable film (the original's split).
         if !edit_create_film(ws, mut s, .None) { return }
     }
@@ -1965,6 +2005,29 @@ fn edit_make_caption(
 ) -> cutfac.core.CaptionLayer {
     let size = edit_parse_font_size(s.edit.caption_size)
     let color = s.edit.caption_color.trim().clone()
+    let from: u64 = 0
+    let until: u64 = 0
+    if s.edit.caption_new {
+        // New captions take the same frame range shown by the caption hint,
+        // stored scene-relative on the text layer.
+        if edit_caption_range_frames(s) is .Some(range) {
+            if range.from >= range.base {
+                from = range.from - range.base
+            }
+            if range.until > range.base {
+                until = range.until - range.base
+            }
+        }
+    } else if s.selected_composition is .Some(comp) &&
+        s.edit.caption_scene >= 0 && s.edit.caption_scene.to_u64() < comp.scenes.len() &&
+        s.edit.caption_ix >= 0 {
+        let caps = comp.scenes[s.edit.caption_scene.to_u64()].captions
+        if s.edit.caption_ix.to_u64() < caps.len() {
+            let old = caps[s.edit.caption_ix.to_u64()]
+            from = old.from
+            until = old.until
+        }
+    }
     cutfac.core.CaptionLayer {
         id: id.clone()
         text: text.clone()
@@ -1972,6 +2035,8 @@ fn edit_make_caption(
         y: s.edit.caption_y
         font_size: size
         color
+        from: from
+        until: until
     }
 }
 
@@ -1989,8 +2054,10 @@ fn edit_add_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.s
             return
         }
         let dur = edit_track_duration(s)
+        let range_selected = s.range_start >= 0.0 && s.range_end > s.range_start
+        let anchor_time = if range_selected { s.range_start } else { s.playhead }
         let frame = if dur > 0.0 {
-            cutfac.core.frame_start(comp, edit_clamp_f64(s.playhead, 0.0, dur))
+            cutfac.core.frame_start(comp, edit_clamp_f64(anchor_time, 0.0, dur))
         } else {
             0u64
         }
@@ -2014,6 +2081,14 @@ fn edit_add_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.s
     s.edit.caption_scene = scene_ix
     s.edit.caption_ix = -1
     s.edit.caption_new_id = new_id
+    edit_clear_caption_range(mut s)
+    if edit_caption_new_range(s) is .Some(range) {
+        s.edit.caption_range_from = range.from
+        s.edit.caption_range_until = range.until
+        s.edit.caption_range_base = range.base
+        s.edit.caption_range_num = range.num
+        s.edit.caption_range_den = range.den
+    }
     s.edit.caption_draft = tr(s.ko, "New caption", "새 자막")
     let base_w = if s.selected_composition is .Some(comp) && comp.width > 0 {
         comp.width
@@ -2044,7 +2119,15 @@ fn edit_add_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.s
     s.status_banner = tr(s.ko, "Type the caption text, then choose Apply.", "캡션 내용을 입력한 뒤 적용을 누르세요.")
 }
 
-fn edit_cancel_caption(mut s: StudioState) {
+fn edit_clear_caption_range(mut s: StudioState) {
+    s.edit.caption_range_from = 0
+    s.edit.caption_range_until = 0
+    s.edit.caption_range_base = 0
+    s.edit.caption_range_num = 0
+    s.edit.caption_range_den = 0
+}
+
+fn edit_clear_caption_draft_state(mut s: StudioState) {
     s.edit.caption_new = false
     s.edit.caption_new_id = ""
     s.edit.caption_base_revision = ""
@@ -2057,7 +2140,12 @@ fn edit_cancel_caption(mut s: StudioState) {
     s.edit.caption_place = false
     s.edit.caption_dragging = false
     s.edit.caption_drag_moved = false
+    edit_clear_caption_range(mut s)
     s.edit.field_focus = false
+}
+
+fn edit_cancel_caption(mut s: StudioState) {
+    edit_clear_caption_draft_state(mut s)
     s.status_banner = tr(s.ko, "Caption draft cancelled", "캡션 초안을 취소했습니다")
 }
 
@@ -2078,6 +2166,7 @@ fn edit_select_caption(mut s: StudioState, scene_ix: i64, cap_ix: i64) {
     s.playing = false
     s.edit.caption_new = false
     s.edit.caption_new_id = ""
+    edit_clear_caption_range(mut s)
     s.edit.caption_base_revision = s.edit.revision.clone()
     s.edit.caption_scene = scene_ix
     s.edit.caption_ix = cap_ix
@@ -2123,10 +2212,13 @@ fn edit_apply_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std
         }
         let cap_id = if s.edit.caption_new_id.is_empty() { "cap-1" } else { s.edit.caption_new_id.clone() }
         let layer = edit_make_caption(s, cap_id, text)
+        let cap_from = layer.from
+        let cap_until = layer.until
         if edit_create_film(ws, mut s, .Some(layer)) {
-            s.edit.caption_dirty = false
-            s.edit.field_focus = false
-            edit_select_caption(mut s, 0, 0)
+            if s.selected_composition is .Some(created) {
+                edit_apply_caption_range(mut s, created, 0, cap_from, cap_until)
+            }
+            edit_clear_caption_draft_state(mut s)
             s.status_banner = tr(s.ko, "Caption film created from the original video", "원본 영상으로 캡션 필름을 만들었습니다")
         }
         return
@@ -2149,13 +2241,13 @@ fn edit_apply_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std
             return
         }
         let layer = edit_make_caption(s, cap_id, text)
+        let cap_from = layer.from
+        let cap_until = layer.until
         let next = comp.clone()
         next.scenes[si.to_u64()].captions.push(layer.clone())
-        let new_ix = (next.scenes[si.to_u64()].captions.len() - 1).to_i64()
         if edit_save_film(ws, mut s, next) {
-            s.edit.caption_dirty = false
-            s.edit.field_focus = false
-            edit_select_caption(mut s, si, new_ix)
+            edit_apply_caption_range(mut s, comp, si, cap_from, cap_until)
+            edit_clear_caption_draft_state(mut s)
             s.status_banner = tr(s.ko, "Caption added", "캡션을 추가했습니다")
         }
         return
@@ -2167,18 +2259,19 @@ fn edit_apply_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std
         return
     }
     let edited = edit_make_caption(s, caps[ci.to_u64()].id, text)
+    let cap_from = edited.from
+    let cap_until = edited.until
     if edited == caps[ci.to_u64()] {
-        s.edit.caption_dirty = false
-        s.edit.field_focus = false
+        edit_apply_caption_range(mut s, comp, si, cap_from, cap_until)
+        edit_clear_caption_draft_state(mut s)
         s.status_banner = tr(s.ko, "Caption unchanged.", "캡션에 변경 사항이 없습니다.")
         return
     }
     let next = comp.clone()
     next.scenes[si.to_u64()].captions[ci.to_u64()] = edited
     if edit_save_film(ws, mut s, next) {
-        s.edit.caption_dirty = false
-        s.edit.field_focus = false
-        edit_select_caption(mut s, si, ci)
+        edit_apply_caption_range(mut s, comp, si, cap_from, cap_until)
+        edit_clear_caption_draft_state(mut s)
         s.status_banner = tr(s.ko, "Caption updated", "캡션을 저장했습니다")
     }
 }
@@ -2456,6 +2549,131 @@ fn edit_export(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs
     s.status_banner = tr(s.ko, "Exported $file", "$file(으)로 내보냈습니다")
 }
 
+fn edit_js_space(cp: u32) -> bool {
+    cp == 0xFEFF || std.text.is_whitespace(std.text.Char(cp))
+}
+
+fn edit_js_trim(raw: str) -> str {
+    let start = raw.len()
+    let end = 0u64
+    let at = 0u64
+    while at < raw.len() {
+        let c = std.text.decode_char(raw, at)
+        if !edit_js_space(c.c) {
+            if start == raw.len() { start = at }
+            end = at + c.len
+        }
+        at += c.len
+    }
+    if start == raw.len() { return "" }
+    raw[start..end].clone()
+}
+
+/// JavaScript `title.trim().replaceAll(/\s*[/\\:]\s*/g, " - ")`.
+fn edit_export_title(title: str) -> str {
+    let t = edit_js_trim(title)
+    let out: str = ""
+    let pending: str = ""
+    let at = 0u64
+    while at < t.len() {
+        let c = std.text.decode_char(t, at)
+        at += c.len
+        let cp = c.c
+        if cp == 47u32 || cp == 92u32 || cp == 58u32 {
+            pending = ""
+            out.push(" - ")
+            while at < t.len() {
+                let n = std.text.decode_char(t, at)
+                if edit_js_space(n.c) { at += n.len } else { break }
+            }
+        } else if edit_js_space(cp) {
+            pending.push_char(cp)
+        } else {
+            if !pending.is_empty() {
+                out.push(pending.clone())
+                pending = ""
+            }
+            out.push_char(cp)
+        }
+    }
+    if !pending.is_empty() { out.push(pending.clone()) }
+    out
+}
+
+/// Leading `[<digits>x<digits>]` tag: `(aspect, consumed prefix bytes)`.
+fn edit_export_aspect(base: str) -> Option<(str, u64)> {
+    if base.len() < 5u64 || base.byte(0) != 91u8 { return .None }
+    let i = 1u64
+    let w0 = i
+    while i < base.len() && base.byte(i) >= 48u8 && base.byte(i) <= 57u8 { i += 1 }
+    if i == w0 || i >= base.len() || base.byte(i) != 120u8 { return .None }
+    i += 1
+    let h0 = i
+    while i < base.len() && base.byte(i) >= 48u8 && base.byte(i) <= 57u8 { i += 1 }
+    if i == h0 || i >= base.len() || base.byte(i) != 93u8 { return .None }
+    let aspect = base[1..i].clone()
+    let j = i + 1u64
+    while j < base.len() {
+        let c = std.text.decode_char(base, j)
+        if !edit_js_space(c.c) { break }
+        j += c.len
+    }
+    .Some((aspect, j))
+}
+
+/// Last extension in a leaf: JavaScript `/\.[^.]+$/.exec(base)?.[0] ?? ""`.
+fn edit_export_ext(base: str) -> str {
+    let dot: i64 = -1
+    let i = 0u64
+    while i < base.len() {
+        if base.byte(i) == 46u8 { dot = i.to_i64() }
+        i += 1
+    }
+    if dot < 0 { return "" }
+    let d = dot.to_u64()
+    if d + 1u64 < base.len() { base[d..base.len()].clone() } else { "" }
+}
+
+/// What Export suggests saving `file` as; port of the original app's `exportName`.
+pub fn edit_export_name(title: str, file: str, several: bool) -> str {
+    let base = edit_basename(file)
+    let extension = edit_export_ext(base)
+    let tag = edit_export_aspect(base)
+    let name = edit_export_title(title)
+    if name.is_empty() {
+        let prefix = match tag {
+            .Some((_aspect, consumed)) => consumed
+            _ => 0u64
+        }
+        if prefix > 0u64 { return base[prefix..base.len()].clone() }
+        return base
+    }
+    let out = name.clone()
+    if several && tag is .Some((aspect, _)) {
+        out = "$out $aspect"
+    }
+    "$out$extension"
+}
+
+/// Item media count using the media strip's listing rules, optionally excluding `exclude`.
+fn edit_media_count(s: StudioState, exclude: str) -> u64 {
+    let count = 0u64
+    for rel in s.media_files {
+        if rel != exclude && !rel.starts_with("review/ranges/") &&
+            (cutfac.core.fp_is_footage_path(rel) || cutfac.core.fp_is_image_path(rel)) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+fn edit_export_title_for(s: StudioState) -> str {
+    match s.selected_doc {
+        .Some(doc) => doc.title.clone()
+        .None => ""
+    }
+}
+
 fn edit_save_export(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
     let id = s.selected_id()
     if s.selected_composition.is_none() {
@@ -2464,11 +2682,14 @@ fn edit_save_export(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.s
             s.status_banner = tr(s.ko, "No media to save yet.", "저장할 미디어가 아직 없습니다.")
             return
         }
+        let title = edit_export_title_for(s)
+        let several = edit_media_count(s, "") > 1u64
+        let suggested = edit_export_name(title, raw.clone(), several)
         let err = ""
         let saved: Option<str> = try {
             let item_dir = cutfac.core.item_dir(ws, id)?
             let rel = "$item_dir/$raw"
-            .Some(cutfac.desktop.save_export(ws, rel, edit_basename(raw))?)
+            .Some(cutfac.desktop.save_export(ws, rel, suggested)?)
         } catch {
             e => {
                 err = describe_workspace_error(e)
@@ -2498,6 +2719,9 @@ fn edit_save_export(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.s
         s.status_banner = s.edit.export_error.clone()
         return
     }
+    let title = edit_export_title_for(s)
+    let several = edit_media_count(s, file.clone()) > 0u64
+    let suggested = edit_export_name(title, file.clone(), several)
     let err = ""
     let saved: Option<str> = try {
         let item_dir = cutfac.core.item_dir(ws, id)?
@@ -2507,7 +2731,7 @@ fn edit_save_export(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.s
             err = tr(s.ko, "The exported file is no longer in the workspace.", "내보낸 파일이 작업공간에 더 이상 없습니다.")
             Option<str>.None
         } else {
-            .Some(cutfac.desktop.save_export(ws, rel, file)?)
+            .Some(cutfac.desktop.save_export(ws, rel, suggested)?)
         }
     } catch {
         e => {
@@ -2829,43 +3053,166 @@ fn edit_ruler_label_views(s: StudioState, w: f32) -> (Vec<f32>, Vec<str>) {
     (xs, texts)
 }
 
-fn edit_caption_range_seconds(s: StudioState) -> Option<(f64, f64)> {
-    if !edit_has_caption_draft(s) {
+@derive(Copy)
+priv struct EditCaptionFrames {
+    from: u64
+    until: u64
+    base: u64
+    num: u64
+    den: u64
+}
+
+/// Frame range for a new caption inside one scene: a selected timeline range or
+/// playhead .. +3 s, clamped to the scene window.
+fn edit_caption_compute_frames(s: StudioState, sf: u64, ef: u64, num: u64, den: u64) -> Option<EditCaptionFrames> {
+    if ef <= sf || num == 0 || den == 0 {
+        return .None
+    }
+    let rate = num.to_f64() / den.to_f64()
+    if !(rate > 0.0) {
         return .None
     }
     let dur = edit_track_duration(s)
     if !(dur > 0.0) {
         return .None
     }
+    let last = ef - 1u64
+    let from_f = sf
+    let until_f = ef
+    if s.range_start >= 0.0 && s.range_end > s.range_start {
+        let rf = cutfac.core.frame_at_rate(num, den, s.range_start)
+        let ru = cutfac.core.frame_until_rate(num, den, s.range_end)
+        let f = if rf < sf { sf } else if rf > last { last } else { rf }
+        let u = if ru > ef { ef } else if ru <= f { f + 1u64 } else { ru }
+        from_f = f
+        until_f = if u > ef { ef } else { u }
+    } else {
+        let pf = cutfac.core.frame_at_rate(num, den, edit_clamp_f64(s.playhead, 0.0, dur))
+        let f = if pf < sf { sf } else if pf > last { last } else { pf }
+        let end_seconds = cutfac.core.seconds_at_rate(num, den, f) + 3.0
+        let ru = cutfac.core.frame_until_rate(num, den, end_seconds)
+        let u = if ru < f + 1u64 { f + 1u64 } else if ru > ef { ef } else { ru }
+        from_f = f
+        until_f = u
+    }
+    if until_f <= from_f || until_f > ef {
+        return .None
+    }
+    .Some(EditCaptionFrames { from: from_f, until: until_f, base: sf, num: num, den: den })
+}
+
+fn edit_caption_new_range(s: StudioState) -> Option<EditCaptionFrames> {
+    let dur = edit_track_duration(s)
+    if !(dur > 0.0) {
+        return .None
+    }
+    if s.selected_composition is .Some(comp) && !comp.scenes.is_empty() &&
+        s.edit.caption_scene >= 0 && s.edit.caption_scene.to_u64() < comp.scenes.len() {
+        let (num, den) = cutfac.core.composition_rate(comp)
+        let .Some((sf, ef)) = edit_scene_range(comp, s.edit.caption_scene) else { return .None }
+        return edit_caption_compute_frames(s, sf, ef, num, den)
+    }
+    let r = edit_source_rate(s.player.meta.fps)
+    let num = r.0
+    let den = r.1
+    if num == 0 || den == 0 {
+        return .None
+    }
+    let total = (dur * num.to_f64() / den.to_f64() + 0.5).floor().to_u64()
+    edit_caption_compute_frames(s, 0, total, num, den)
+}
+
+/// Absolute timeline frames for the current caption draft, the draft scene's base
+/// frame and the timeline rate. A new draft returns the range stored at Add; a
+/// raw clip (no composition yet) is one scene at the source rate with base 0.
+fn edit_caption_range_frames(s: StudioState) -> Option<EditCaptionFrames> {
+    if !edit_has_caption_draft(s) {
+        return .None
+    }
+    if s.edit.caption_new {
+        if s.edit.caption_range_num > 0 && s.edit.caption_range_den > 0 {
+            return .Some(EditCaptionFrames {
+                from: s.edit.caption_range_from
+                until: s.edit.caption_range_until
+                base: s.edit.caption_range_base
+                num: s.edit.caption_range_num
+                den: s.edit.caption_range_den
+            })
+        }
+        return edit_caption_new_range(s)
+    }
     if s.selected_composition is .Some(comp) && !comp.scenes.is_empty() {
         if s.edit.caption_scene >= 0 && s.edit.caption_scene.to_u64() < comp.scenes.len() {
-            let rate = edit_fps_rate_of(comp)
+            let (num, den) = cutfac.core.composition_rate(comp)
+            let rate = if num > 0 && den > 0 { num.to_f64() / den.to_f64() } else { 0.0 }
             if !(rate > 0.0) {
                 return .None
             }
             let .Some((sf, ef)) = edit_scene_range(comp, s.edit.caption_scene) else { return .None }
             let from_f = sf
-            if s.edit.caption_new {
-                let f = cutfac.core.frame_start(comp, edit_clamp_f64(s.playhead, 0.0, dur))
-                if f < sf { from_f = sf }
-                else if f >= ef { from_f = if ef > 0u64 { ef - 1u64 } else { 0u64 } }
-                else { from_f = f }
-            }
             let until_f = ef
-            if s.edit.caption_new {
-                let span = (3.0 * rate + 0.5).floor().to_u64()
-                let cand = from_f + span
-                if cand < ef { until_f = cand } else { until_f = ef }
+            if s.edit.caption_ix >= 0 {
+                let caps = comp.scenes[s.edit.caption_scene.to_u64()].captions
+                let ci = s.edit.caption_ix.to_u64()
+                if ci < caps.len() {
+                    let cap = caps[ci]
+                    let cf = sf.saturating_add(cap.from)
+                    if cf > ef { cf = ef }
+                    let cu = if cap.until == 0 {
+                        ef
+                    } else {
+                        sf.saturating_add(cap.until)
+                    }
+                    if cu > ef { cu = ef }
+                    from_f = cf
+                    until_f = cu
+                }
             }
             if until_f <= from_f {
                 return .None
             }
-            return .Some((from_f.to_f64() / rate, until_f.to_f64() / rate))
+            return .Some(EditCaptionFrames { from: from_f, until: until_f, base: sf, num: num, den: den })
         }
     }
-    let a = edit_clamp_f64(s.playhead, 0.0, dur)
-    let b = edit_clamp_f64(a + 3.0, 0.0, dur)
-    .Some((a, b))
+    edit_caption_new_range(s)
+}
+
+/// Select the timeline range of an applied caption so the timeline keeps showing it.
+fn edit_apply_caption_range(mut s: StudioState, comp: cutfac.core.Composition, si: i64, from_rel: u64, until_rel: u64) {
+    let .Some((sf, ef)) = edit_scene_range(comp, si) else {
+        s.range_start = -1.0
+        s.range_end = -1.0
+        return
+    }
+    let (num, den) = cutfac.core.composition_rate(comp)
+    if num == 0 || den == 0 || ef <= sf {
+        s.range_start = -1.0
+        s.range_end = -1.0
+        return
+    }
+    let cf = sf.saturating_add(from_rel)
+    let from_f = if cf > ef - 1u64 { ef - 1u64 } else { cf }
+    let cu = if until_rel == 0 { ef } else { sf.saturating_add(until_rel) }
+    let until_f = if cu > ef { ef } else { cu }
+    if until_f <= from_f {
+        s.range_start = -1.0
+        s.range_end = -1.0
+        return
+    }
+    s.range_start = cutfac.core.seconds_at_rate(num, den, from_f)
+    s.range_end = cutfac.core.seconds_at_rate(num, den, until_f)
+}
+
+fn edit_caption_range_seconds(s: StudioState) -> Option<(f64, f64)> {
+    let .Some(r) = edit_caption_range_frames(s) else { return .None }
+    if r.num == 0 || r.den == 0 {
+        return .None
+    }
+    let rate = r.num.to_f64() / r.den.to_f64()
+    if !(rate > 0.0) {
+        return .None
+    }
+    .Some((r.from.to_f64() / rate, r.until.to_f64() / rate))
 }
 
 fn edit_range_speed_common(comp: cutfac.core.Composition, from: u64, until: u64) -> Option<f64> {
@@ -3394,6 +3741,10 @@ fn edit_can_split(s: StudioState) -> bool {
     if !(dur > 0.0) || !(s.playhead > 0.0) || !(s.playhead < dur) {
         return false
     }
+    if s.selected_composition.is_none() {
+        return s.chat.preview_feedback.is_empty() && cutfac.core.fp_is_footage_path(s.media) &&
+            edit_decoder_current(s) && s.player.width > 0 && s.player.height > 0 && s.duration > 0.0
+    }
     if edit_file_mode(s) {
         return cutfac.core.fp_is_footage_path(s.media) && edit_decoder_current(s) &&
             s.player.width > 0 && s.player.height > 0 && s.duration > 0.0
@@ -3639,6 +3990,13 @@ priv fn draw_edit_captions_menu(s: StudioState, mut v: ui.View<StudioMsg>, inner
     }
 }
 
+/// Focus target for the Select-by-time Start field inside the studio shell.
+pub fn edit_time_start_id() -> ui.Id {
+    ui.key("root").child("frame").child("body").child("content-slot").child("content").child("stage")
+        .child("video-workspace").child("edit-pane").child("edit-root").child("edit-time-panel")
+        .child("edit-time-start")
+}
+
 priv fn draw_edit_time_panel(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
     let ko = s.ko
     let field_bg = th_over(th_bg(), 0xFAFAFA, 0.04)
@@ -3675,10 +4033,12 @@ priv fn draw_edit_time_panel(s: StudioState, mut v: ui.View<StudioMsg>, inner_w:
         let sspec = th_field_h_on(mut v, 32.0, field_bg)
         let start_spec = ui.FieldSpec { w: .Fixed { pt: 86.0 }, h: .Fixed { pt: 32.0 }, font: sspec.font, style: sspec.style }
         v.field("edit-time-start", tr(ko, "Start", "시작"), s.edit.time_start.clone(), start_spec, |move val| StudioMsg.Edit(EditMsg.TimeStart(move val)))
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Edit(.TimeApply))
         edit_field_focus(mut v)
         let espec = th_field_h_on(mut v, 32.0, field_bg)
         let end_spec = ui.FieldSpec { w: .Fixed { pt: 86.0 }, h: .Fixed { pt: 32.0 }, font: espec.font, style: espec.style }
         v.field("edit-time-end", tr(ko, "End", "끝"), s.edit.time_end.clone(), end_spec, |move val| StudioMsg.Edit(EditMsg.TimeEnd(move val)))
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Edit(.TimeApply))
         edit_field_focus(mut v)
         let note = err.clone()
         let ink = th_destructive()
@@ -3813,14 +4173,26 @@ priv fn draw_edit_caption_on_video(s: StudioState, mut v: ui.View<StudioMsg>, vw
     let font_pt = if pt > 120.0 { 120.0 } else { pt }
     let cx = edit_clamp_f64(s.edit.caption_x, 0.02, 0.98)
     let cy = edit_clamp_f64(s.edit.caption_y, 0.02, 0.98)
-    let chars: u64 = 0
-    for _c in text.chars() { chars += 1 }
-    let lines_factor = if chars > 24u64 { 2.0 } else { 1.0 }
-    let tw = (chars.to_f64() * font_pt.to_f64() * 0.55) + 8.0
+    let font = th_font(font_pt, 600u16)
     let max_w = vw.to_f64() * 0.94
+    let lines = text.split("\n")
+    let widest: f64 = 0.0
+    let line_count: u64 = 0
+    for line in lines {
+        let lw = v.measure_text(line.clone(), font).to_f64()
+        if lw > widest { widest = lw }
+        let wrapped = if max_w > 0.0 && lw > max_w {
+            (lw / max_w).ceil().to_u64()
+        } else {
+            1u64
+        }
+        if wrapped > 1u64 { line_count += wrapped } else { line_count += 1u64 }
+    }
+    if line_count == 0u64 { line_count = 1u64 }
+    let tw = widest + 8.0
     if tw > max_w { tw = max_w }
     if tw < 24.0 { tw = 24.0 }
-    let th = font_pt.to_f64() * 1.3 * lines_factor
+    let th = font_pt.to_f64() * 1.3 * line_count.to_f64()
     let max_h = vh.to_f64() * 0.5
     if th > max_h { th = max_h }
     let mx = cx * vw.to_f64() - tw * 0.5
@@ -3833,7 +4205,7 @@ priv fn draw_edit_caption_on_video(s: StudioState, mut v: ui.View<StudioMsg>, vw
     if my < 0.0 { my = 0.0 }
     let ink = edit_parse_color(edit_caption_color_hex(s))
     let st = v.style(ui.Style {
-        font: th_font(font_pt, 600u16)
+        font: font
         color: .Some(ink)
         text_align: .Some(ui.TextAlign.Center)
         shadow_blur: 3.0
@@ -4599,7 +4971,7 @@ pub fn edit_can_redo(s: StudioState) -> bool {
 
 pub fn edit_export_msg(s: StudioState) -> Option<StudioMsg> {
     if s.selected_composition.is_some() && !edit_file_mode(s) {
-        return .Some(StudioMsg.Edit(EditMsg.Export))
+        return .Some(StudioMsg.Edit(EditMsg.ExportAndSave))
     }
     if !s.media.is_empty() && !s.selected_id().is_empty() {
         return .Some(StudioMsg.Edit(EditMsg.SaveExport))
