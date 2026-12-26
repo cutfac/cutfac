@@ -11,6 +11,11 @@ priv const TRANSPORT_MAX_CONNS: u64 = 128
 priv const TRANSPORT_MAX_STREAMS: u64 = 64
 priv const TRANSPORT_LOOP_IDLE_NS: u64 = 5_000_000
 priv const TRANSPORT_LOOP_PENDING_NS: u64 = 1_000_000
+priv const TRANSPORT_IDLE_WAIT_NS: u64 = 50_000_000
+priv const TRANSPORT_ACTIVE_WAIT_NS: u64 = 5_000_000
+priv const TRANSPORT_TOKEN_LISTENER: u64 = 9223372036854775808
+priv const TRANSPORT_TOKEN_SIGNAL: u64 = 9223372036854775809
+priv const TRANSPORT_TOKEN_FD_BASE: u64 = 2
 priv const TRANSPORT_STREAM_TICK_NS: u64 = 100_000_000
 priv const TRANSPORT_HEARTBEAT_NS: u64 = 25_000_000_000
 priv const TRANSPORT_FILE_BATCH: u64 = 16
@@ -40,6 +45,13 @@ priv enum TFlush {
     Flushed
     Blocked
     Failed
+}
+
+@derive(Eq, Show, Copy)
+priv enum TPollWatch {
+    None
+    Readable
+    Writable
 }
 
 priv struct TConn {
@@ -75,6 +87,7 @@ priv struct TConn {
     u_fd: i32
     u_written: u64
     u_ctype: str
+    poll_watch: TPollWatch
 }
 
 priv struct TServer {
@@ -127,6 +140,7 @@ priv fn tconn_new() -> TConn {
         u_fd: -1,
         u_written: 0,
         u_ctype: "",
+        poll_watch: TPollWatch.None,
     }
 }
 
@@ -235,6 +249,198 @@ priv fn transport_listen_address(host: str, bound_port: u16) -> str {
     "port $bound_port"
 }
 
+priv fn transport_poll_interest(watch: TPollWatch) -> std.sys.Interest {
+    match watch {
+        .Readable => std.sys.Interest.of(.Readable),
+        .Writable => std.sys.Interest.of(.Writable),
+        .None => std.sys.Interest.empty(),
+    }
+}
+
+priv fn transport_poll_register_raw(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    token: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let handle = std.os.from_raw(fd)
+    let ok: bool = try {
+        std.sys.Poll.register_fd(mut poll, handle.borrow(), std.sys.Token { raw: token }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move handle)
+    ok
+}
+
+priv fn transport_poll_modify_raw(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    token: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let handle = std.os.from_raw(fd)
+    let ok: bool = try {
+        std.sys.Poll.modify_fd(mut poll, handle.borrow(), std.sys.Token { raw: token }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move handle)
+    ok
+}
+
+priv fn transport_poll_drop(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    let handle = std.os.from_raw(fd)
+    let _prev: bool = try {
+        std.sys.Poll.deregister_fd(mut poll, handle.borrow())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move handle)
+}
+
+priv fn transport_open_poll(
+    listener_raw: i32,
+    watcher: std.sys.SignalWatcher,
+) -> Option<std.sys.Poller> needs { std.sys.Poll, std.sys.Signals } {
+    let opened: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(poll) = opened else { return .None }
+    let listener_interest = std.sys.Interest.of(.Readable)
+    if !transport_poll_register_raw(mut poll, listener_raw, TRANSPORT_TOKEN_LISTENER, listener_interest) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .None
+    }
+    if std.sys.Signals.poll_fd(watcher) is .Some(sigfd) {
+        let _attached: bool = try {
+            std.sys.Poll.register_fd(
+                mut poll,
+                sigfd,
+                std.sys.Token { raw: TRANSPORT_TOKEN_SIGNAL },
+                listener_interest,
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    .Some(poll)
+}
+
+priv fn tconn_poll_watch(c: TConn) -> TPollWatch {
+    match c.phase {
+        TPhase.Reading => if c.outbox.len() > 0 { .Writable } else { .Readable },
+        TPhase.Upload => if c.outbox.len() > 0 { .Writable } else { .Readable },
+        TPhase.Responding => .Writable,
+        TPhase.FileStream => .Writable,
+        TPhase.Streaming => if c.outbox.len() > 0 { .Writable } else { .None },
+    }
+}
+
+priv fn tconn_poll_deadline(c: TConn, now: u64) -> Option<u64> {
+    if c.phase == TPhase.Streaming {
+        if c.s_done {
+            return .None
+        }
+        if !c.s_started || c.s_last_tick_ns == 0 {
+            return .Some(now)
+        }
+        return .Some(c.s_last_tick_ns + TRANSPORT_STREAM_TICK_NS)
+    }
+    if c.last_activity_ns == 0 {
+        return .None
+    }
+    match c.phase {
+        TPhase.Reading => {
+            let limit: u64 = if !c.head_parsed {
+                TRANSPORT_HEADER_TIMEOUT_NS
+            } else {
+                TRANSPORT_BODY_TIMEOUT_NS
+            }
+            return .Some(c.last_activity_ns + limit + 1)
+        }
+        TPhase.Upload => return .Some(c.last_activity_ns + TRANSPORT_UPLOAD_TIMEOUT_NS + 1),
+        _ => {
+            if c.outbox.len() > 0 {
+                return .Some(c.last_activity_ns + TRANSPORT_STALL_TIMEOUT_NS + 1)
+            }
+            return .None
+        }
+    }
+}
+
+priv fn tserver_poll_wait(
+    mut srv: TServer,
+    mut poll: std.sys.Poller,
+    mut ready: Vec<std.sys.PollEvent>,
+    cap_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let earliest: Option<u64> = .None
+    let keys = srv.conns.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let fd = keys[i]
+        match srv.conns.remove(fd) {
+            .None => ()
+            .Some(c) => {
+                let want = tconn_poll_watch(c)
+                if want != c.poll_watch {
+                    let token = fd.to_u64() + TRANSPORT_TOKEN_FD_BASE
+                    if want == TPollWatch.None {
+                        transport_poll_drop(mut poll, fd)
+                        c.poll_watch = .None
+                    } else if c.poll_watch == TPollWatch.None {
+                        if transport_poll_register_raw(mut poll, fd, token, transport_poll_interest(want)) {
+                            c.poll_watch = want
+                        } else {
+                            c.poll_watch = .None
+                        }
+                    } else {
+                        if transport_poll_modify_raw(mut poll, fd, token, transport_poll_interest(want)) {
+                            c.poll_watch = want
+                        } else {
+                            c.poll_watch = .None
+                        }
+                    }
+                }
+                match tconn_poll_deadline(c, now) {
+                    .Some(deadline) => match earliest {
+                        .None => earliest = .Some(deadline)
+                        .Some(current) => if deadline < current { earliest = .Some(deadline) }
+                    }
+                    .None => ()
+                }
+                srv.conns.insert(fd, move c)
+            }
+        }
+        i += 1
+    }
+    let left = cap_ns
+    match earliest {
+        .Some(deadline) => {
+            let wait_left = if deadline > now { deadline - now } else { 0 }
+            if wait_left < left { left = wait_left }
+        }
+        .None => ()
+    }
+    let waited: Result<(), std.sys.IoError> = try {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(left))?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(std.sys.io(std.sys.IoKind.Invalid, "poll wait"))
+    }
+    if waited.is_err() {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
 priv fn transport_close_watcher(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
     let _ = try std.sys.Signals.close(watcher)
 }
@@ -255,7 +461,7 @@ priv fn transport_serve_board(
     web_dir: str,
     mut runner: cutfac.core.AgentRunner,
     watcher: std.sys.SignalWatcher,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Signals } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Signals, std.sys.Poll } {
     let bound = transport_bind_listener(host.clone(), port, false)
     let .Some(pair) = bound else {
         return 1
@@ -264,6 +470,11 @@ priv fn transport_serve_board(
     let listen_host = if host.trim().is_empty() { default_host() } else { host.trim().clone() }
     std.sys.Stdio.eprintln("Cutfac local API listening on ${transport_listen_address(listen_host, bound_port)}")
     let web_root = transport_resolve_web_root(web_dir.clone())
+    let .Some(poll) = transport_open_poll(listener_raw, watcher) else {
+        std.sys.Net.close_quiet(std.os.from_raw(listener_raw))
+        return 1
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     let srv = TServer {
         ws: ws.clone(),
         listener: listener_raw,
@@ -280,15 +491,20 @@ priv fn transport_serve_board(
         now_ns: 0,
     }
     let code: u8 = 0u8
+    let active_runs: u64 = 0
     loop {
         if transport_shutdown_code(watcher) is .Some(exit_code) {
             code = exit_code
             break
         }
-        let _pumped: u64 = try {
-            cutfac.core.pump_runs(ws, mut runner)?
+        let pumped: Option<u64> = try {
+            .Some(cutfac.core.pump_runs(ws, mut runner)?)
         } catch {
-            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => 0
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
+        }
+        match pumped {
+            .Some(count) => active_runs = count
+            .None => ()
         }
         let delay = tserver_cycle(mut srv)
         // Only this listener has desktop authority. Drain completed requests before
@@ -305,10 +521,13 @@ priv fn transport_serve_board(
             code = if srv.fatal { 1 } else { 0 }
             break
         }
-        if delay > 0 {
-            std.sys.Clock.sleep(std.time.nanos(delay))
+        if srv.progress || delay == 0 {
+            continue
         }
+        let cap = if active_runs > 0 { TRANSPORT_ACTIVE_WAIT_NS } else { TRANSPORT_IDLE_WAIT_NS }
+        tserver_poll_wait(mut srv, mut poll, mut ready, cap)
     }
+    std.sys.Poll.close(mut poll) ?? ()
     tserver_cleanup(mut srv)
     let _ = try cutfac.core.stop_runs(ws, mut runner)
     code
@@ -319,7 +538,7 @@ priv fn transport_serve_trial(
     host: str,
     port: u16,
     watcher: std.sys.SignalWatcher,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Signals } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Signals, std.sys.Poll } {
     let bound = transport_bind_listener(host.clone(), port, true)
     let .Some(pair) = bound else {
         return 1
@@ -327,6 +546,11 @@ priv fn transport_serve_trial(
     let (listener_raw, bound_port) = pair
     let listen_host = if host.trim().is_empty() { default_host() } else { host.trim().clone() }
     std.sys.Stdio.eprintln("Cutfac trial API listening on ${transport_listen_address(listen_host, bound_port)}")
+    let .Some(poll) = transport_open_poll(listener_raw, watcher) else {
+        std.sys.Net.close_quiet(std.os.from_raw(listener_raw))
+        return 1
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     let srv = TServer {
         ws: ws.clone(),
         listener: listener_raw,
@@ -353,10 +577,12 @@ priv fn transport_serve_trial(
             code = if srv.fatal { 1 } else { 0 }
             break
         }
-        if delay > 0 {
-            std.sys.Clock.sleep(std.time.nanos(delay))
+        if srv.progress || delay == 0 {
+            continue
         }
+        tserver_poll_wait(mut srv, mut poll, mut ready, TRANSPORT_IDLE_WAIT_NS)
     }
+    std.sys.Poll.close(mut poll) ?? ()
     tserver_cleanup(mut srv)
     code
 }

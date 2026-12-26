@@ -132,7 +132,7 @@ pub fn plan_trial(args: Vec<str>) -> ServerPlan {
 }
 
 /// `cutfac serve` — board + API listener with workspace skill sync.
-pub fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker } {
+pub fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Poll } {
     if wants_help(args) {
         let _ = print_line(command_usage("serve"))
         return 0
@@ -167,7 +167,7 @@ pub fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
 }
 
 /// `cutfac trial` — isolated trial listener for an explicit workspace; no board setup or skill sync.
-pub fn cmd_trial(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Signals, std.sys.Stdio } {
+pub fn cmd_trial(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Poll } {
     if wants_help(args) {
         let _ = print_line(command_usage("trial"))
         return 0

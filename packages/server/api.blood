@@ -840,13 +840,15 @@ priv fn api_run_absorb(mut info: ApiRunInfo, run: cutfac.core.AgentRun) {
     }
 }
 
-/// Runs for an item and its scene items, so a parent sees active scene requests.
-priv fn api_run_info(ws: cutfac.core.Workspace, id: str) -> ApiRunInfo needs { std.sys.Fs } {
-    let store = try {
-        cutfac.core.run_load(ws)?
-    } catch {
-        // Fail closed: an unreadable run registry is treated as an active owner.
-        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return ApiRunInfo { ok: false, active: true, running: true, agent: "", approvals: 0, questions: 0 }
+priv fn api_run_info_unavailable() -> ApiRunInfo {
+    ApiRunInfo { ok: false, active: true, running: true, agent: "", approvals: 0, questions: 0 }
+}
+
+/// Runs for an item and its scene items, from an already loaded store, so a listing pays one
+/// run-store read instead of one per item.
+priv fn api_run_info_loaded(store_opt: Option<cutfac.core.RunStore>, id: str) -> ApiRunInfo {
+    let .Some(store) = store_opt else {
+        return api_run_info_unavailable()
     }
     let info = ApiRunInfo {}
     let i: u64 = 0
@@ -863,6 +865,17 @@ priv fn api_run_info(ws: cutfac.core.Workspace, id: str) -> ApiRunInfo needs { s
         i += 1
     }
     info
+}
+
+/// Runs for an item and its scene items, so a parent sees active scene requests.
+priv fn api_run_info(ws: cutfac.core.Workspace, id: str) -> ApiRunInfo needs { std.sys.Fs } {
+    let store_opt: Option<cutfac.core.RunStore> = try {
+        .Some(cutfac.core.run_load(ws)?)
+    } catch {
+        // Fail closed: an unreadable run registry is treated as an active owner.
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
+    }
+    api_run_info_loaded(store_opt, id)
 }
 
 priv fn api_fence_error(err: cutfac.core.WorkspaceError) -> HttpReply {
@@ -1332,42 +1345,30 @@ priv fn api_items_reply(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.
     } catch {
         err => return api_ws_error(err, "Items unavailable")
     }
-    let out: Vec<std.json.Value> = []
+    let runs: Option<cutfac.core.RunStore> = try {
+        .Some(cutfac.core.run_load(ws)?)
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
+    }
     let dir_root = ws.config.paths.items
+    let w = std.json.Writer.new()
+    w.begin_array()
     let i: u64 = 0
     while i < summaries.len() {
         let summary = summaries[i].clone()
         let id = summary.id.clone()
-        let mut_val = api_parse_value(std.json.encode(summary.clone()))
-        let mut_val = cutfac.core.pj_set(
-            mut_val,
-            "dir",
-            cutfac.core.pj_str("$dir_root/$id".clone()),
-        )
-        let raw = (cutfac.core.read_item_raw(ws, id.clone()) ?? "")
-        let rev = if raw.is_empty() {
-            "none"
-        } else {
-            cutfac.core.text_revision(raw.clone())
-        }
-        let mut_val = cutfac.core.pj_set(mut_val, "revision", cutfac.core.pj_str(rev))
-        let mut_val = cutfac.core.pj_set(
-            mut_val,
-            "openFeedback",
-            cutfac.core.pj_u64(summary.open_feedback),
-        )
-        let mut_val = cutfac.core.pj_set(
-            mut_val,
-            "hasComposition",
-            cutfac.core.pj_bool(ws.exists("$dir_root/$id/composition.json") ?? false),
-        )
+        let item_dir = "$dir_root/$id"
+        let raw = cutfac.core.read_item_raw(ws, id.clone()) ?? ""
+        let rev = if raw.is_empty() { "none" } else { summary.revision.clone() }
+        let has_comp = ws.exists("$item_dir/composition.json") ?? false
         let requests: Vec<std.json.Value> = []
+        let created_opt: Option<str> = .None
         let doc_opt: Option<cutfac.core.ItemDoc> = try {
             .Some(cutfac.core.parse_item_yaml(raw)?)
         } catch {
             cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
         }
-        let mut_val = match doc_opt {
+        match doc_opt {
             .Some(doc) => {
                 let j: u64 = 0
                 while j < doc.feedback.len() {
@@ -1390,50 +1391,88 @@ priv fn api_items_reply(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.
                     }
                 }
                 if has_created {
-                    cutfac.core.pj_set(mut_val, "created", cutfac.core.pj_str(doc.created))
-                } else {
-                    mut_val
+                    created_opt = .Some(doc.created.clone())
                 }
             }
-            .None => mut_val
+            .None => ()
         }
-        let mut_val = cutfac.core.pj_set(
-            mut_val,
-            "requests",
-            cutfac.core.pj_list(requests),
-        )
-        let item_dir = "$dir_root/$id"
-        let run_info = api_run_info(ws, id.clone())
+        let run_info = api_run_info_loaded(runs, id.clone())
         let running = run_info.running || !run_info.ok
-        let mut_val = cutfac.core.pj_set(mut_val, "running", cutfac.core.pj_bool(running))
-        let mut_val = cutfac.core.pj_set(
-            mut_val,
-            "approvals",
-            cutfac.core.pj_u64(run_info.approvals),
-        )
-        let mut_val = cutfac.core.pj_set(
-            mut_val,
-            "questions",
-            cutfac.core.pj_u64(run_info.questions),
-        )
-        let mut_val = cutfac.core.pj_set(
-            mut_val,
-            "media",
-            api_parse_value(api_media_json(ws, item_dir.clone())),
-        )
-        let mut_val = cutfac.core.pj_set(
-            mut_val,
-            "updatedAt",
-            cutfac.core.pj_u64(api_dir_mtime_ms(ws, item_dir.clone())),
-        )
-        let mut_val = match api_render_value(ws, id.clone()) {
-            .Some(render_state) => cutfac.core.pj_set(mut_val, "render", render_state)
-            .None => mut_val
+        w.begin_object()
+        w.field_str("id", summary.id.clone())
+        w.field_str("revision", rev)
+        w.field_str("title", summary.title.clone())
+        w.field_str("status", summary.status.clone())
+        w.field_str("format", summary.format.clone())
+        w.field_u64("media_count", summary.media_count)
+        w.field_u64("open_feedback", summary.open_feedback)
+        w.field_u64("awaiting_decision", summary.awaiting_decision)
+        w.field_str("dir", item_dir.clone())
+        w.field_u64("openFeedback", summary.open_feedback)
+        w.field_bool("hasComposition", has_comp)
+        match created_opt {
+            .Some(created) => w.field_str("created", created)
+            .None => ()
         }
-        out.push(mut_val)
+        w.field("requests", requests)
+        w.field_bool("running", running)
+        w.field_u64("approvals", run_info.approvals)
+        w.field_u64("questions", run_info.questions)
+        w.key("media")
+        w.begin_array()
+        let entries = ws.list_dir(item_dir.clone()) ?? []
+        let best_mtime: u64 = 0
+        let e: u64 = 0
+        while e < entries.len() {
+            let name = entries[e].name.clone()
+            let kind = entries[e].kind
+            if !name.starts_with(".") {
+                let st_opt = api_stat_rel(ws, "$item_dir/$name")
+                let size: u64 = 0
+                let mtime: u64 = 0
+                match st_opt {
+                    .Some(st) => {
+                        size = st.len
+                        mtime = api_mtime_ms(st)
+                        if mtime > best_mtime {
+                            best_mtime = mtime
+                        }
+                    }
+                    .None => ()
+                }
+                let media_kind = if kind == std.sys.FileKind.File { api_media_kind(name.clone()) } else { "" }
+                if !media_kind.is_empty() {
+                    w.begin_object()
+                    w.field_str("name", name.clone())
+                    w.field_str("kind", media_kind)
+                    if name.starts_with("[") {
+                        if api_find(name.clone(), "]") is .Some(close) {
+                            if close > 1 && close < name.len() {
+                                let aspect = name[1..close].clone()
+                                if cutfac.core.parse_aspect(aspect.clone()) is .Some(_) {
+                                    w.field_str("aspect", aspect)
+                                }
+                            }
+                        }
+                    }
+                    w.field_u64("size", size)
+                    w.field_u64("mtime", mtime)
+                    w.end_object()
+                }
+            }
+            e += 1
+        }
+        w.end_array()
+        w.field_u64("updatedAt", best_mtime)
+        match api_render_value(ws, id.clone()) {
+            .Some(render_state) => w.field("render", render_state)
+            .None => ()
+        }
+        w.end_object()
         i += 1
     }
-    json_reply(200, std.json.encode(cutfac.core.pj_list(out)))
+    w.end_array()
+    json_reply(200, w.finish())
 }
 
 priv fn api_create_error(err: cutfac.core.WorkspaceError) -> HttpReply {

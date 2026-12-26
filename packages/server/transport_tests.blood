@@ -252,6 +252,53 @@ test "stream admission validates item and import ids before SSE starts" {
     }
 }
 
+test "poll wait watches sockets by phase and pending output" {
+    let c = tconn_new()
+    assert tconn_poll_watch(c) == .Readable
+    c.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+    assert tconn_poll_watch(c) == .Writable
+    c.outbox.clear()
+    c.phase = TPhase.Upload
+    assert tconn_poll_watch(c) == .Readable
+    c.outbox.push_str("x")
+    assert tconn_poll_watch(c) == .Writable
+    c.outbox.clear()
+    c.phase = TPhase.Responding
+    assert tconn_poll_watch(c) == .Writable
+    c.phase = TPhase.FileStream
+    assert tconn_poll_watch(c) == .Writable
+    c.phase = TPhase.Streaming
+    assert tconn_poll_watch(c) == .None
+    c.outbox.push_str("event: ping\n\n")
+    assert tconn_poll_watch(c) == .Writable
+}
+
+test "poll wait deadlines cover request timeouts and SSE ticks" {
+    let c = tconn_new()
+    c.phase = TPhase.Reading
+    c.last_activity_ns = 1000
+    c.head_parsed = false
+    assert tconn_poll_deadline(c, 0) == .Some(1000 + TRANSPORT_HEADER_TIMEOUT_NS + 1)
+    c.head_parsed = true
+    assert tconn_poll_deadline(c, 0) == .Some(1000 + TRANSPORT_BODY_TIMEOUT_NS + 1)
+    c.phase = TPhase.Upload
+    assert tconn_poll_deadline(c, 0) == .Some(1000 + TRANSPORT_UPLOAD_TIMEOUT_NS + 1)
+    c.phase = TPhase.Streaming
+    c.s_done = false
+    c.s_started = false
+    assert tconn_poll_deadline(c, 4242) == .Some(4242)
+    c.s_started = true
+    c.s_last_tick_ns = 5000
+    assert tconn_poll_deadline(c, 6000) == .Some(5000 + TRANSPORT_STREAM_TICK_NS)
+    c.s_done = true
+    assert tconn_poll_deadline(c, 6000) == .None
+    c.phase = TPhase.Responding
+    c.last_activity_ns = 1000
+    assert tconn_poll_deadline(c, 6000) == .None
+    c.outbox.push_str("pending")
+    assert tconn_poll_deadline(c, 6000) == .Some(1000 + TRANSPORT_STALL_TIMEOUT_NS + 1)
+}
+
 test "startup recovery preserves authorized queued runs for the first pump" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {

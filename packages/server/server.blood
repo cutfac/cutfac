@@ -145,7 +145,7 @@ pub fn serve_http_with_web(
     host: str,
     port: u16,
     web_dir: str,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Signals } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Signals, std.sys.Poll } {
     let signals: Vec<std.sys.Signal> = [.Term, .Int]
     let .Ok(watcher) = try std.sys.Signals.open(signals) else { return 1 }
     defer transport_close_watcher(move watcher)
@@ -178,7 +178,7 @@ pub fn serve_http(
     ws: cutfac.core.Workspace,
     host: str,
     port: u16,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Signals } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Env, cutfac.desktop.DesktopWorker, std.sys.Signals, std.sys.Poll } {
     serve_http_with_web(ws, host, port, "")
 }
 
@@ -187,7 +187,7 @@ pub fn serve_trial(
     ws: cutfac.core.Workspace,
     host: str,
     port: u16,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Signals } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Signals, std.sys.Poll } {
     let signals: Vec<std.sys.Signal> = [.Term, .Int]
     let .Ok(watcher) = try std.sys.Signals.open(signals) else { return 1 }
     defer transport_close_watcher(move watcher)

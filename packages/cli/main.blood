@@ -274,7 +274,7 @@ fn cli_bin_from_process() -> str needs { std.sys.Process } {
     path
 }
 
-pub fn dispatch_command(name: str, args: Vec<str>, cli_bin: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Env, std.sys.Random, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative } {
+pub fn dispatch_command(name: str, args: Vec<str>, cli_bin: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Env, std.sys.Random, std.tasks.Tasks, std.sys.Poll, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative } {
     if wants_help(args) {
         let usage = command_usage(name)
         if usage != command_usage("") {
@@ -310,7 +310,7 @@ pub fn dispatch_command(name: str, args: Vec<str>, cli_bin: str) -> u8 needs { s
 
 /// CLI entry. `std.sys.Env` and `cutfac.desktop.DesktopHost` are explicit needs because Blood
 /// only lets entry/test roots provide layers and extern service bundles.
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Env, std.sys.Random, std.tasks.Tasks, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Env, std.sys.Random, std.tasks.Tasks, std.sys.Poll, ui.WindowHost, cutfac.desktop.DesktopHost, cutfac.ui.PlayerNative } {
     // Named commands do not need native bundle discovery. Only Finder launches and
     // the implicit desktop flags depend on it; help must never touch DesktopHost.
     let finder = args.is_empty() || args[0].starts_with("-psn_") ||
