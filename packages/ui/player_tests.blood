@@ -590,6 +590,20 @@ test "player uploads real decoded frames and thumbnails to a headless GPU window
             assert !s.player.thumbs[i].is_none()
             i += 1u64
         }
+        assert s.player.thumbs.len() == PLAYER_THUMB_COUNT
+        assert player_settled(s)
+        let settled_frame = s.player.frame
+        let settled_frame_digest = s.player.frame_digest
+        let settled_thumb_digest = s.player.thumb_digest
+        let settled_playhead = s.playhead
+        let settled_width = s.player.width
+        let settled_thumbs = s.player.thumbs.len()
+        // A settled player's pump does no work and changes nothing.
+        assert !pump_player(ws, mut s, mut sh)
+        assert s.player.frame == settled_frame && s.player.frame_digest == settled_frame_digest
+        assert s.player.thumb_digest == settled_thumb_digest && s.player.width == settled_width
+        assert s.playhead == settled_playhead && s.player.thumbs.len() == settled_thumbs
+        assert player_settled(s)
         let frame_id = s.player.frame
         let (initial_red, initial_blue) = pt_center_color(mut sh, frame_id)
         assert initial_red > 200 && initial_blue < 50
@@ -666,4 +680,86 @@ test "player decodes 1080x1920 H.264+AAC media at a nested path with spaces whil
         close_player(mut s, mut sh)
         assert s.player.width == 0u64 && s.player.height == 0u64
     }
+}
+
+test "player settles only when loaded frame and thumbnails need no polling" {
+    let .Some(slot) = ui.ExternalSlot.new(1u32) else { assert false; return }
+    let img = ui.ImageId.external(slot)
+    let empty = StudioState { workspace_name: "S", workspace_root: "/s" }
+    assert player_settled(empty)
+    let items: Vec<cutfac.core.ItemSummary> = [
+        cutfac.core.ItemSummary { id: "a", title: "A", status: "drafting", format: "", media_count: 1u64, open_feedback: 0u64, awaiting_decision: 0u64 },
+    ]
+    let no_media = StudioState {
+        workspace_name: "S"
+        workspace_root: "/s"
+        items: items.clone()
+        selected_index: 0
+        active_tab: .Editor
+        media: ""
+        player: PlayerState {}
+    }
+    assert player_settled(no_media)
+    let base = StudioState {
+        workspace_name: "S"
+        workspace_root: "/s"
+        items: items.clone()
+        selected_index: 0
+        active_tab: .Editor
+        media: "clip.mp4"
+        player: PlayerState {}
+    }
+    assert !player_settled(base)
+    let s = base.clone()
+    s.player.item_id = "a"
+    s.player.media_rel = "clip.mp4"
+    s.player.media_serial = s.media_serial
+    s.player.loaded = true
+    s.player.frame = img
+    s.player.last_seek = s.seek_serial
+    let th = 0u64
+    while th < PLAYER_THUMB_COUNT {
+        s.player.thumbs.push(img)
+        th += 1
+    }
+    assert player_settled(s)
+
+    // Pending seek.
+    s.seek_serial += 1
+    assert !player_settled(s)
+    s.seek_serial -= 1
+    assert player_settled(s)
+    // Pending frame fetch.
+    s.player.fetch_pending = true
+    assert !player_settled(s)
+    s.player.fetch_pending = false
+    assert player_settled(s)
+    // Missing thumbnails.
+    s.player.thumbs = []
+    assert !player_settled(s)
+    let th2 = 0u64
+    while th2 < PLAYER_THUMB_COUNT {
+        s.player.thumbs.push(img)
+        th2 += 1
+    }
+    assert player_settled(s)
+    // Playing (or still latched from playback).
+    s.playing = true
+    assert !player_settled(s)
+    s.playing = false
+    assert player_settled(s)
+    s.player.was_playing = true
+    assert !player_settled(s)
+    s.player.was_playing = false
+    assert player_settled(s)
+    // Different selected item.
+    s.player.item_id = "b"
+    assert !player_settled(s)
+    s.player.item_id = "a"
+    assert player_settled(s)
+    // Media mismatch.
+    s.player.media_rel = "other.mp4"
+    assert !player_settled(s)
+    s.player.media_rel = "clip.mp4"
+    assert player_settled(s)
 }

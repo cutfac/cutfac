@@ -556,6 +556,33 @@ priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { 
     }
 }
 
+/// True when the player has no work left that requires polling at 30 Hz.
+/// No media to load, or a paused loaded frame with every thumbnail finished.
+pub fn player_settled(s: StudioState) -> bool {
+    if s.selected_id().is_empty() || s.media.is_empty() {
+        return true
+    }
+    if s.playing || s.player.was_playing || !s.player.loaded || s.player.retry_at != 0.0 ||
+        s.player.fetch_pending {
+        return false
+    }
+    if s.player.frame.is_none() {
+        return false
+    }
+    if !s.player.meta.is_still && s.seek_serial != s.player.last_seek {
+        return false
+    }
+    if s.player.item_id != s.selected_id() || s.player.media_rel != s.media ||
+        s.player.media_serial != s.media_serial {
+        return false
+    }
+    if !s.player.meta.is_still && s.player.thumbs.len() < PLAYER_THUMB_COUNT &&
+        s.player.error_banner.is_empty() {
+        return false
+    }
+    true
+}
+
 pub fn pump_player(ws: cutfac.core.Workspace, mut s: StudioState, mut window: ui.Window) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
     if !(s.active_tab is .Editor || s.active_tab is .Timeline) {

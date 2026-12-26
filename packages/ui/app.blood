@@ -80,7 +80,13 @@ priv fn studio_shell(s: StudioState, mut sh: ui.app.Shell<ui.app.Main, StudioMsg
     sh.on_close(StudioMsg.Quit)
     sh.on_quit(StudioMsg.Quit)
     if active_video(s) {
-        let ms: i64 = if s.playing { 16 } else { 33 }
+        let ms: i64 = if s.playing {
+            16
+        } else if cutfac.ui.player_settled(s) {
+            500
+        } else {
+            33
+        }
         sh.every("player", std.time.millis(ms), StudioMsg.PlayerTick)
     }
     if active_gallery(s) {
