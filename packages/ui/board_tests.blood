@@ -11,6 +11,10 @@ priv fn board_test_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
     draw_board(s, mut v, 575.0, 346.0)
 }
 
+priv fn board_full_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
+    draw_board(s, mut v, 1050.0, 746.0)
+}
+
 priv fn board_input(ws: cutfac.core.Workspace, mut scene: ui.Scene<StudioMsg>, mut s: StudioState, event: ui.Input)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
     let sent: Option<BoardMsg> = .None
@@ -30,7 +34,12 @@ priv fn board_input(ws: cutfac.core.Workspace, mut scene: ui.Scene<StudioMsg>, m
 priv fn board_click(ws: cutfac.core.Workspace, mut scene: ui.Scene<StudioMsg>, mut s: StudioState, id: ui.Id)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
     let r = scene.rect_of(id) ?? ui.Rect.zero()
-    assert r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.right() <= 575.0 && r.bottom() <= 346.0
+    assert r.w > 0.0
+    assert r.h > 0.0
+    assert r.x >= 0.0
+    assert r.y >= 0.0
+    assert r.right() <= 575.0
+    assert r.bottom() <= 346.0
     let x = r.x + r.w * 0.5
     let y = r.y + r.h * 0.5
     board_input(ws, mut scene, mut s, .Move { x, y })
@@ -47,17 +56,18 @@ test "board create, search filter, edit and stale edit stay honest to disk" {
             assert s.items.len() == 0
 
             on_board(ws, mut s, .ToggleCreateForm)
-            on_board(ws, mut s, .NewTitle("Launch Teaser"))
             let scene = ui.Scene.open<StudioMsg>(1024, 575.0, 346.0)
             defer scene.close()
             let sh = ui.Window.headless(.Dark)
             scene.invalidate()
             let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_test_draw)
-            let form = ui.key("board-root").child("video-form").child("create-card")
-            board_click(ws, mut scene, mut s, form.child("create-hook"))
+            let form = ui.key("board-root").child("new-video-page").child("new-video-stack").child("composer-card").child("composer-input")
+            board_click(ws, mut scene, mut s, form.child("composer-field"))
             board_input(ws, mut scene, mut s, .Commit { text: "한 줄 훅" })
+            on_board(ws, mut s, .NewTitle("Launch Teaser"))
             on_board(ws, mut s, .Refresh)
             assert s.board.hook == "한 줄 훅"
+            assert s.board.title == "Launch Teaser"
             on_board(ws, mut s, .Create)
             let created = cutfac.core.list_items(ws)?
             assert created.len() == 1
@@ -251,7 +261,7 @@ test "brief line editor saves lines, keeps unsaved draft across reload and rever
             on_board(ws, mut s, .BriefAddLine)
             on_board(ws, mut s, .BriefLine(2, "Third line"))
             assert s.board.brief_dirty
-            assert s.board.brief == "# Studio Brief\nSharper second line\nThird line"
+            assert s.board.brief_body == "# Studio Brief\nSharper second line\nThird line"
 
             // A periodic refresh must not clobber the user's unsaved lines.
             on_board(ws, mut s, .Refresh)
@@ -260,7 +270,9 @@ test "brief line editor saves lines, keeps unsaved draft across reload and rever
 
             on_board(ws, mut s, .SaveBrief)
             assert !s.board.brief_dirty
-            assert cutfac.core.read_brief(ws) == "# Studio Brief\nSharper second line\nThird line"
+            let saved_raw = cutfac.core.read_brief(ws)
+            let saved_brief = cutfac.core.parse_brief(saved_raw)
+            assert saved_brief.body == "# Studio Brief\nSharper second line\nThird line"
 
             // An external edit while the draft is dirty is reported, not overwritten.
             on_board(ws, mut s, .BriefLine(0, "My local title"))
@@ -272,12 +284,15 @@ test "brief line editor saves lines, keeps unsaved draft across reload and rever
             assert !s.board.brief_errors.is_empty()
             on_board(ws, mut s, .BriefRevert)
             assert s.board.brief == "# External brief"
+            assert s.board.brief_body == "# External brief"
             assert !s.board.brief_dirty
 
             on_board(ws, mut s, .BriefRemoveLine(0))
-            assert s.board.brief == ""
+            assert s.board.brief_body == ""
+            assert s.board.brief_dirty
             on_board(ws, mut s, .BriefRevert)
             assert s.board.brief == "# External brief"
+            assert s.board.brief_body == "# External brief"
             assert !s.board.brief_dirty
         }
     }
@@ -464,6 +479,8 @@ test "board gallery pages keep a reachable 9:16 cover and route nested status cl
             let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_test_draw)
             let root = ui.key("board-root")
             let pager = root.child("gallery-pager").child("pager-btns")
+            let next_rect = scene.rect_of(pager.child("gallery-next")) ?? ui.Rect.zero()
+            assert next_rect.w > 0.0
             board_click(ws, mut scene, mut s, pager.child("gallery-next"))
             assert s.board.gallery_page == 1
             assert board_filtered_indices(s).len() == 1
@@ -475,6 +492,8 @@ test "board gallery pages keep a reachable 9:16 cover and route nested status cl
             let viewport = scene.rect_of(gallery) ?? ui.Rect.zero()
             assert cover.w >= 80.0 && cover.y >= viewport.y && cover.bottom() <= viewport.bottom()
             assert cover.h / cover.w > 1.74 && cover.h / cover.w < 1.81
+            let move_rect = scene.rect_of(card.child("card-actions").child("move-btn")) ?? ui.Rect.zero()
+            assert move_rect.w > 0.0
             board_click(ws, mut scene, mut s, card.child("card-actions").child("move-btn"))
             assert s.active_tab == .Board && s.board.status_menu_id == last_id
             scene.invalidate()
@@ -491,6 +510,361 @@ test "board gallery pages keep a reachable 9:16 cover and route nested status cl
             assert s.board.gallery_page == 0
             on_board(ws, mut s, .GalleryPrev)
             assert s.board.gallery_page == 0
+        }
+    }
+}
+
+test "gallery order ranks waiting work first, tracks newest change, persists the learn banner and counts visible videos" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let (a, _) = cutfac.core.create_item(ws, "Alpha", "", "", "")?
+            let (b, _) = cutfac.core.create_item(ws, "Beta", "", "", "")?
+            let (c, _) = cutfac.core.create_item(ws, "Gamma", "", "", "")?
+            let s = build_initial_state(ws)
+            assert s.items.len() == 3
+            assert board_visible_count(s) == 3
+            assert board_item_order(s) == [0u64, 1u64, 2u64]
+
+            // Newest change first when no item needs the user.
+            s.board.item_times = [100u64, 300u64, 200u64]
+            assert board_item_order(s) == [1u64, 2u64, 0u64]
+            // Work that waits for the user leads regardless of time.
+            s.items[0].awaiting_decision = 1u64
+            assert board_item_order(s) == [0u64, 1u64, 2u64]
+
+            // Archived items drop from the visible count unless Archived is on.
+            let raw_b = cutfac.core.read_item_raw(ws, b.clone())?
+            let _ = cutfac.core.update_item_checked(ws, b.clone(), .None, .Some("archived"), .None, .None, cutfac.core.text_revision(raw_b))?
+            let s2 = build_initial_state(ws)
+            assert board_visible_count(s2) == 2
+            assert board_matching_indices(s2).len() == 2
+            on_board(ws, mut s2, .ToggleArchived)
+            assert board_visible_count(s2) == 3
+            assert board_matching_indices(s2).len() == 3
+
+            // The learn-about-product banner renders until dismissed, and the dismissal persists.
+            let scene = ui.Scene.open<StudioMsg>(1024, 1050.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            scene.invalidate()
+            let _ = scene.step_with(s2, mut sh, ui.OutlineText {}, board_full_draw)
+            let banner = ui.key("board-root").child("learn-banner-wrap").child("learn-banner")
+            assert (scene.rect_of(banner.child("banner-text").child("banner-title")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(banner.child("banner-actions").child("learn-hint-add")) ?? ui.Rect.zero()).w > 0.0
+            on_board(ws, mut s2, .DismissLearnHint)
+            assert s2.board.learn_hint_dismissed
+            assert ws.read_text(".cutfac/preferences.yaml")?.contains("learn_hint_dismissed: true")
+            let reloaded = build_initial_state(ws)
+            assert reloaded.board.learn_hint_dismissed
+            let discarded = build_initial_state(ws)
+            discarded.board.learn_hint_dismissed = false
+            let _ = cutfac.core.create_learned(ws, cutfac.core.CreateLearnedInput {
+                id: "kept-source"
+                kind: "page"
+                title: "Kept Source"
+                source_url: "https://example.com"
+            })?
+            refresh_studio(ws, mut discarded, discarded.selected_id())
+            assert discarded.learned.len() == 1
+            assert !discarded.board.learn_hint_dismissed
+            scene.invalidate()
+            let _ = scene.step_with(discarded, mut sh, ui.OutlineText {}, board_full_draw)
+            let gone = scene.rect_of(banner.child("banner-text").child("banner-title"))
+            assert gone is .None
+            let bare_cover = ui.key("board-root").child("gallery-scroll").child("grow-0").child("gcell-0").child("card-$a").child("cover")
+            let bare_rect = scene.rect_of(bare_cover) ?? ui.Rect.zero()
+            assert bare_rect.y > 15.0 && bare_rect.y < 17.0
+            let _ = (a, c)
+        }
+    }
+}
+
+test "new video composer maps its text to a drafted title and hook, shows errors and creates the video" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let s = build_initial_state(ws)
+            on_board(ws, mut s, .ToggleCreateForm)
+            assert s.board.show_create
+            on_board(ws, mut s, .NewVideoText("  Brew guide for busy mornings with three quick recipes and one honest mistake  "))
+            assert s.board.hook.contains("Brew guide for busy mornings")
+            assert s.board.title == "Brew guide for busy mornings with three…"
+
+            let scene = ui.Scene.open<StudioMsg>(1024, 1050.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            let stack = ui.key("board-root").child("new-video-page").child("new-video-stack")
+            assert (scene.rect_of(stack.child("new-header").child("new-heading")) ?? ui.Rect.zero()).w > 0.0
+            let card_rect = scene.rect_of(stack.child("composer-card")) ?? ui.Rect.zero()
+            assert card_rect.y > 264.0 && card_rect.y < 266.0
+            assert card_rect.h > 135.0 && card_rect.h < 137.0
+            let input_rect = scene.rect_of(stack.child("composer-card").child("composer-input")) ?? ui.Rect.zero()
+            assert input_rect.x > 173.5 && input_rect.x < 174.5
+            assert input_rect.y > 277.5 && input_rect.y < 278.5
+            assert input_rect.w > 701.0 && input_rect.w < 703.0
+            assert input_rect.h > 81.0 && input_rect.h < 83.0
+            let pickers = stack.child("composer-card").child("composer-pickers")
+            assert (scene.rect_of(pickers.child("composer-model")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(pickers.child("composer-effort")) ?? ui.Rect.zero()).w > 0.0
+            let pickers_rect = scene.rect_of(pickers) ?? ui.Rect.zero()
+            assert pickers_rect.y > 363.5 && pickers_rect.y < 364.5
+            assert pickers_rect.h > 23.5 && pickers_rect.h < 24.5
+            let icon_rect = scene.rect_of(stack.child("new-header").child("new-icon")) ?? ui.Rect.zero()
+            assert icon_rect.y > 130.5 && icon_rect.y < 131.5
+            assert icon_rect.h > 35.5 && icon_rect.h < 36.5
+            let heading_rect = scene.rect_of(stack.child("new-header").child("new-heading")) ?? ui.Rect.zero()
+            assert heading_rect.y > 182.5 && heading_rect.y < 183.5
+            let dz_rect = scene.rect_of(stack.child("new-video-dropzone")) ?? ui.Rect.zero()
+            assert dz_rect.y > 504.5 && dz_rect.y < 505.5
+            assert dz_rect.h > 61.0 && dz_rect.h < 63.0
+            let foot_rect = scene.rect_of(stack.child("new-video-footer")) ?? ui.Rect.zero()
+            assert foot_rect.y > 598.5 && foot_rect.y < 599.5
+            let composer = stack.child("composer-card").child("composer-input")
+            assert (scene.rect_of(composer.child("composer-field")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(composer.child("composer-addon").child("composer-round-right").child("composer-send")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(stack.child("new-video-dropzone")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(stack.child("new-video-dropzone").child("new-video-dropzone-border")) ?? ui.Rect.zero()).w > 0.0
+
+            // Empty input cannot send and the error stays visible inline.
+            on_board(ws, mut s, .NewVideoText(""))
+            on_board(ws, mut s, .Create)
+            assert !s.board.error.is_empty()
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            assert (scene.rect_of(stack.child("new-video-error")) ?? ui.Rect.zero()).w > 0.0
+            assert cutfac.core.list_items(ws)?.len() == 0
+
+            // A real prompt creates one item carrying the full text as its hook and the draft as its title.
+            on_board(ws, mut s, .NewVideoText("Three brewing mistakes"))
+            assert s.board.title == "Three brewing mistakes"
+            on_board(ws, mut s, .Create)
+            assert s.board.error == ""
+            assert !s.board.show_create
+            let created = cutfac.core.list_items(ws)?
+            assert created.len() == 1
+            assert created[0].title == "Three brewing mistakes"
+            assert cutfac.core.get_item(ws, created[0].id.clone())?.hook == "Three brewing mistakes"
+        }
+    }
+}
+
+test "structured brief form toggles purpose and platforms, saves through checked patches and reverts" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let _ = cutfac.core.update_brief(ws, "Old body")?
+            let s = build_initial_state(ws)
+            assert s.board.brief_body == "Old body"
+            on_board(ws, mut s, .ToggleBriefPurpose)
+            assert s.board.brief_purpose_open
+            on_board(ws, mut s, .PickBriefPurpose(0))
+            assert s.board.brief_purpose == "promote"
+            on_board(ws, mut s, .ToggleBriefPlatform("shorts"))
+            on_board(ws, mut s, .ToggleBriefPlatform("tiktok"))
+            assert s.board.brief_platforms == ["tiktok", "shorts"]
+            on_board(ws, mut s, .BriefBody("Notes for the agent"))
+            assert s.board.brief_dirty
+
+            s.active_tab = .Brief
+            let scene = ui.Scene.open<StudioMsg>(1024, 1050.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            let scroll = ui.key("board-root").child("brief-page").child("brief-scroll")
+            let card = scroll.child("what-make-card")
+            let card_rect = scene.rect_of(card) ?? ui.Rect.zero()
+            assert card_rect.y > 75.0 && card_rect.y < 77.0
+            assert card_rect.h > 298.5 && card_rect.h < 301.0
+            assert (scene.rect_of(card.child("brief-purpose-row").child("brief-purpose-inner").child("brief-purpose")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(card.child("brief-notes-row").child("brief-notes-inner").child("brief-body-field-box").child("brief-body")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(card.child("brief-platform-row").child("brief-platform-inner").child("platform-chips").child("brief-platform-shorts")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(scroll.child("learn-add-card").child("learn-add-wrap").child("learn-add-row").child("learn-source")) ?? ui.Rect.zero()).w > 0.0
+            let src_rect = scene.rect_of(scroll.child("learn-add-card")) ?? ui.Rect.zero()
+            assert src_rect.y > 444.5 && src_rect.y < 447.0
+            assert src_rect.h > 114.0 && src_rect.h < 116.5
+            let input_rect = scene.rect_of(scroll.child("learn-add-card").child("learn-add-wrap").child("learn-add-row")) ?? ui.Rect.zero()
+            assert input_rect.w > 598.0 && input_rect.w < 602.0
+            assert input_rect.h > 38.5 && input_rect.h < 41.5
+            // Unfocused notes render wrapped text; focusing swaps in the native field.
+            let body_box = card.child("brief-notes-row").child("brief-notes-inner").child("brief-body-field-box")
+            assert (scene.rect_of(body_box.child("brief-body-static").child("line-0")) ?? ui.Rect.zero()).w > 0.0
+            on_board(ws, mut s, .BriefBodyFocus)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            assert (scene.rect_of(body_box.child("brief-body")) ?? ui.Rect.zero()).w > 0.0
+            let hidden_line = scene.rect_of(body_box.child("brief-body-static").child("line-0"))
+            assert hidden_line is .None
+            on_board(ws, mut s, .BriefBodyBlur)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            assert (scene.rect_of(body_box.child("brief-body-static").child("line-0")) ?? ui.Rect.zero()).w > 0.0
+
+            on_board(ws, mut s, .SaveBrief)
+            assert !s.board.brief_dirty && s.board.brief_errors.is_empty()
+            let saved = cutfac.core.parse_brief(cutfac.core.read_brief(ws))
+            assert saved.purpose is .Some(_)
+            assert saved.body == "Notes for the agent"
+            assert saved.platforms == ["tiktok", "shorts"]
+
+            // A concurrent writer triggers the stale check and the revert reloads the file.
+            on_board(ws, mut s, .BriefBody("My draft"))
+            let _ = cutfac.core.update_brief(ws, "---\npurpose: tips\nplatforms: []\n---\nExternal")?
+            on_board(ws, mut s, .Refresh)
+            on_board(ws, mut s, .SaveBrief)
+            assert !s.board.brief_errors.is_empty()
+            assert s.board.brief_body == "My draft"
+            assert cutfac.core.read_brief(ws).contains("External")
+            on_board(ws, mut s, .BriefRevert)
+            assert s.board.brief_body == "External"
+            assert s.board.brief_purpose == "tips"
+            assert !s.board.brief_dirty
+        }
+    }
+}
+
+test "templates, columns, brief and settings pages render headlessly with their key controls" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let _ = cutfac.core.create_item(ws, "First Cut", "", "Grab attention", "")?
+            let s = build_initial_state(ws)
+            on_board(ws, mut s, .NewFormatId("bold-teaser"))
+            on_board(ws, mut s, .NewFormatTitle("Bold teaser"))
+            on_board(ws, mut s, .NewFormatSummary("Fast cuts"))
+            on_board(ws, mut s, .CreateFormat)
+            assert s.formats.len() == 1
+            ws.write_text("formats/bold-teaser/format.yaml", "title: Bold teaser\nsummary: Fast cuts\naspects:\n  - 9x16\nduration:\n  min: 8\n  max: 15\nrequireAudio: true\n")?
+            on_board(ws, mut s, .Refresh)
+            let scene = ui.Scene.open<StudioMsg>(2048, 1050.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+
+            // Gallery and board columns.
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            let root = ui.key("board-root")
+            assert (scene.rect_of(root.child("gallery-scroll")) ?? ui.Rect.zero()).h > 300.0
+            let first_id = s.items[0].id.clone()
+            let card = root.child("gallery-scroll").child("grow-0").child("gcell-0").child("card-$first_id")
+            let cover_rect = scene.rect_of(card.child("cover")) ?? ui.Rect.zero()
+            assert cover_rect.w > 200.0
+            assert cover_rect.y > 71.0 && cover_rect.y < 73.0
+            on_board(ws, mut s, .SetLayout("board"))
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            let cols = root.child("columns-wrap").child("columns")
+            assert (scene.rect_of(cols.child("col-drafting").child("col-head")) ?? ui.Rect.zero()).w > 200.0
+            assert (scene.rect_of(cols.child("col-done").child("cards-done").child("col-empty")) ?? ui.Rect.zero()).w > 0.0
+
+            // Templates
+            s.active_tab = .Formats
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            let split = root.child("formats-page").child("formats-split")
+            let row = split.child("format-list-pane").child("format-list-scroll").child("fmt-row-bold-teaser")
+            assert (scene.rect_of(row.child("fmt-text").child("fmt-title")) ?? ui.Rect.zero()).w > 0.0
+            let detail = split.child("format-detail-pane").child("format-detail-scroll").child("format-detail-card")
+            assert (scene.rect_of(detail.child("detail-title")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(detail.child("detail-badges").child("badge-audio")) ?? ui.Rect.zero()).w > 0.0
+            // Fix/use actions live in the row's context popover, not a second card on the page.
+            let use_card = scene.rect_of(split.child("format-detail-pane").child("format-detail-scroll").child("use-format-card"))
+            assert use_card is .None
+            s.board.format_menu_id = "bold-teaser"
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            let menu = split.child("format-list-pane").child("format-list-scroll").child("format-menu-row").child("format-menu")
+            assert (scene.rect_of(menu.child("use-title")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(menu.child("format-menu-actions").child("use-btn")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(menu.child("format-menu-actions").child("check-format")) ?? ui.Rect.zero()).w > 0.0
+            s.board.format_menu_id = ""
+
+            // Settings
+            s.active_tab = .Settings
+            s.platform.privacy_loaded = true
+            s.platform.sharing.available = true
+            s.platform.share_errors = .Some(false)
+            s.platform.share_stats = .Some(false)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            let sc = root.child("settings-page").child("settings-scroll")
+            let agents = sc.child("settings-agents-card")
+            assert (scene.rect_of(agents) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(sc.child("settings-privacy-section")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(sc.child("settings-workspace-card").child("ws-folder-row").child("settings-show-folder")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(sc.child("settings-chat-card").child("chat-row").child("follow-select")) ?? ui.Rect.zero()).w > 0.0
+
+            // Without a desktop profile, follow-up and dictation settings refuse and keep the profile.
+            assert s.platform.profile.follow_up == "steer"
+            assert s.platform.profile.dir.is_empty()
+            on_board(ws, mut s, .ToggleFollowUpMenu)
+            on_board(ws, mut s, .PickFollowUp(1))
+            assert s.platform.profile.follow_up == "steer"
+            assert !s.board.follow_up_open
+            assert s.platform.error_text.contains("Desktop profile is not attached")
+            let before_correct = s.platform.profile.auto_correct
+            on_board(ws, mut s, .ToggleDictation)
+            assert s.platform.profile.auto_correct == before_correct
+            assert s.platform.error_text.contains("Desktop profile is not attached")
+
+            // With a profile attached the same messages persist the choice.
+            s.platform.profile.dir = "/profile"
+            on_board(ws, mut s, .PickFollowUp(1))
+            assert s.platform.profile.follow_up == "queue"
+            assert s.platform.error_text == ""
+            on_board(ws, mut s, .ToggleDictation)
+            assert s.platform.profile.auto_correct == !before_correct
+            assert s.platform.error_text == ""
+            on_board(ws, mut s, .ShowFolder)
+            assert s.status_banner.contains(s.workspace_root)
+        }
+    }
+}
+
+test "board item time and hook cache reuses unchanged items and refreshes changed ones" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let (id, _) = cutfac.core.create_item(ws, "Cache Item", "", "", "")?
+            let s = build_initial_state(ws)
+            assert s.items.len() == 1
+            assert s.board.item_cache_ids.len() == 1
+            assert s.board.item_cache_ids[0] == id
+            let loads = s.board.item_cache_reads
+            let times = s.board.item_times.clone()
+            let hooks = s.board.item_hooks.clone()
+            assert s.board.item_hooks[0] == ""
+
+            // An unchanged refresh hits the cache: no directory listing/parsing for the item.
+            refresh_studio(ws, mut s, s.selected_id())
+            assert s.board.item_cache_reads == loads
+            assert s.board.item_times == times
+            assert s.board.item_hooks == hooks
+
+            // Changing the item.yaml revision invalidates only that item's cached entry.
+            let raw = cutfac.core.read_item_raw(ws, id.clone())?
+            let _ = cutfac.core.update_item_checked(
+                ws,
+                id.clone(),
+                .None,
+                .None,
+                .Some("Cached hook"),
+                .None,
+                cutfac.core.text_revision(raw),
+            )?
+            refresh_studio(ws, mut s, s.selected_id())
+            assert s.board.item_cache_reads == loads + 1u64
+            assert s.board.item_hooks[0] == "Cached hook"
+
+            // A second unchanged refresh is a cache hit again.
+            let loads2 = s.board.item_cache_reads
+            let hooks2 = s.board.item_hooks.clone()
+            refresh_studio(ws, mut s, s.selected_id())
+            assert s.board.item_cache_reads == loads2
+            assert s.board.item_hooks == hooks2
         }
     }
 }

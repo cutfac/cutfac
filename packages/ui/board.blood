@@ -53,6 +53,39 @@ pub struct BoardState {
     pub learn_notes: str = ""
     pub forget_id: str = ""
     pub prefs_error: str = ""
+    /// Modified time (ns) of each item's direct folder entries, parallel to `s.items`.
+    /// Matches the original board's newest-change ordering.
+    pub item_times: Vec<u64> = []
+    /// Item hook lines (card subtitles), parallel to `s.items`.
+    pub item_hooks: Vec<str> = []
+    /// Per-item cache of times and hooks keyed by item id; reused while revision+mtime match.
+    pub item_cache_ids: Vec<str> = []
+    pub item_cache_keys: Vec<str> = []
+    pub item_cache_times: Vec<u64> = []
+    pub item_cache_hooks: Vec<str> = []
+    /// Count of item cache misses (directory listing + item parse), for tests.
+    pub item_cache_reads: u64 = 0
+    /// "Teach your agent about your product" banner dismissed in workspace-local prefs.
+    pub learn_hint_dismissed: bool = false
+    /// Structured brief form draft (front matter purpose/platforms and body).
+    pub brief_purpose: str = ""
+    pub brief_platforms: Vec<str> = []
+    pub brief_body: str = ""
+    pub brief_base_purpose: str = ""
+    pub brief_base_platforms: Vec<str> = []
+    pub brief_base_body: str = ""
+    pub brief_purpose_open: bool = false
+    pub brief_loaded: bool = false
+    /// Template detail pills read from the selected format's format.yaml.
+    pub format_aspects: Vec<str> = []
+    pub format_duration_min: u64 = 0
+    pub format_duration_max: u64 = 0
+    pub format_requires_audio: bool = false
+    pub follow_up_open: bool = false
+    /// Template row whose context popover is open.
+    pub format_menu_id: str = ""
+    /// True while the Brief notes field holds keyboard focus (raw single-line field shown).
+    pub brief_body_focused: bool = false
 }
 
 /// Every user action the Board pages can take.
@@ -108,6 +141,20 @@ pub enum BoardMsg {
     CancelForget
     ConfirmForget(str)
     SetLocale(bool)
+    DismissLearnHint
+    OpenBrief
+    NewVideoText(str)
+    ToggleBriefPurpose
+    PickBriefPurpose(u64)
+    ToggleBriefPlatform(str)
+    BriefBody(str)
+    ToggleFollowUpMenu
+    PickFollowUp(u64)
+    ToggleDictation
+    ShowFolder
+    ToggleFormatMenu(str)
+    BriefBodyFocus
+    BriefBodyBlur
 }
 
 /// Status keys in board column order.
@@ -163,19 +210,26 @@ priv fn board_pref_value(raw: str, key: str) -> str {
     ""
 }
 
-priv fn board_read_prefs(ws: cutfac.core.Workspace) -> (str, str) needs { std.sys.Fs } {
+pub fn board_read_prefs(ws: cutfac.core.Workspace) -> (str, str, bool) needs { std.sys.Fs } {
     let raw = ws.read_text(BOARD_PREFS_FILE) ?? ""
     if raw.is_empty() {
-        return ("", "")
+        return ("", "", false)
     }
     let locale = board_pref_value(raw, "locale")
     let layout = board_pref_value(raw, "layout")
-    (locale, layout)
+    let dismissed = board_pref_value(raw, "learn_hint_dismissed") == "true"
+    (locale, layout, dismissed)
 }
 
-priv fn board_write_prefs(ws: cutfac.core.Workspace, ko: bool, layout: str) -> Option<str> needs { std.sys.Fs } {
+pub fn board_write_prefs(
+    ws: cutfac.core.Workspace,
+    ko: bool,
+    layout: str,
+    hint_dismissed: bool,
+) -> Option<str> needs { std.sys.Fs } {
     let loc = if ko { "ko" } else { "en" }
-    let body = "locale: $loc\nlayout: $layout\n"
+    let dismissed = if hint_dismissed { "true" } else { "false" }
+    let body = "locale: $loc\nlayout: $layout\nlearn_hint_dismissed: $dismissed\n"
     let failed: Option<str> = try {
         ws.write_text(BOARD_PREFS_FILE, body)?
         .None
@@ -194,6 +248,66 @@ priv fn board_split_lines(body: str) -> Vec<str> {
 
 priv fn board_join_lines(lines: Vec<str>) -> str {
     std.text.join(lines, "\n")
+}
+
+priv fn board_char_len(text: str) -> u64 {
+    let count = 0u64
+    for _c in text.chars() { count += 1u64 }
+    count
+}
+
+/// Provisional title from the first line of the composer text: at most 40 characters,
+/// ending with an ellipsis when cut.
+priv fn board_draft_title(text: str) -> str {
+    let lines = text.split("\n")
+    let first = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let candidate = lines[i].trim().clone()
+        if !candidate.is_empty() {
+            first = candidate
+            break
+        }
+        i += 1u64
+    }
+    if first.is_empty() { return "" }
+    if board_char_len(first) <= 40u64 { return first.clone() }
+    let low = 0u64
+    let high = first.len()
+    while low < high {
+        let mid = low + (high - low + 1u64) / 2u64
+        let stop = first.floor_char_boundary(mid)
+        if board_char_len(first[0..stop]) <= 40u64 {
+            low = mid
+        } else {
+            high = mid - 1u64
+        }
+    }
+    let end = first.floor_char_boundary(low)
+    // Cut at a word when there is one past the midpoint, as the original draftTitle does.
+    let scan = end
+    let space = -1i64
+    while scan > 0u64 {
+        if first.byte(scan - 1u64) == 32u8 || first.byte(scan - 1u64) == 9u8 {
+            if board_char_len(first[0..scan - 1u64]) > 20u64 {
+                space = (scan - 1u64).to_i64()
+            }
+            break
+        }
+        scan -= 1u64
+    }
+    if space > 0i64 { end = space.to_u64() }
+    // Drop trailing spaces and closing punctuation before the ellipsis.
+    while end > 0u64 {
+        let b = first.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 44u8 || b == 46u8 || b == 59u8 || b == 58u8 ||
+            b == 33u8 || b == 63u8 || b == 45u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    "${first[0..end]}…"
 }
 
 priv fn board_contains_ci(haystack: str, needle: str) -> bool {
@@ -265,15 +379,78 @@ priv fn board_item_matches(s: StudioState, item: cutfac.core.ItemSummary) -> boo
     board_contains_ci(board_status_label(s.ko, item.status), q)
 }
 
+/// Work rank used to order the gallery, columns and the sidebar's In progress list:
+/// what waits for the user first, then open feedback, then the rest.
+pub fn board_item_rank(item: cutfac.core.ItemSummary) -> u8 {
+    if item.awaiting_decision > 0u64 { return 1u8 }
+    if item.open_feedback > 0u64 { return 3u8 }
+    4u8
+}
+
+/// Indices of `s.items` in the order the gallery, board columns and sidebar show them:
+/// work rank first, then newest change (item folder mtime), then original order.
+pub fn board_item_order(s: StudioState) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.items.len() {
+        order.push(i)
+        i += 1
+    }
+    let j: u64 = 1
+    while j < order.len() {
+        let cur = order[j]
+        let cur_rank = board_item_rank(s.items[cur])
+        let cur_time = if cur < s.board.item_times.len() { s.board.item_times[cur] } else { 0u64 }
+        let k = j
+        while k > 0 {
+            let prev = order[k - 1]
+            let prev_rank = board_item_rank(s.items[prev])
+            let prev_time = if prev < s.board.item_times.len() { s.board.item_times[prev] } else { 0u64 }
+            let after = if cur_rank < prev_rank {
+                true
+            } else if cur_rank > prev_rank {
+                false
+            } else if cur_time > prev_time {
+                true
+            } else if cur_time < prev_time {
+                false
+            } else {
+                cur < prev
+            }
+            if !after { break }
+            order[k] = prev
+            order[k - 1] = cur
+            k -= 1
+        }
+        j += 1
+    }
+    order
+}
+
+/// Number of videos shown on the gallery: hidden archived items count only while Archived is on.
+pub fn board_visible_count(s: StudioState) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.board.show_archived || s.items[i].status != "archived" {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
 /// Indices of every workspace item matching the current search, template and archive filters.
 pub fn board_matching_indices(s: StudioState) -> Vec<u64> {
     let out: Vec<u64> = []
-    let i: u64 = 0
-    while i < s.items.len() {
+    let order = board_item_order(s)
+    let k: u64 = 0
+    while k < order.len() {
+        let i = order[k]
         if board_item_matches(s, s.items[i]) {
             out.push(i)
         }
-        i += 1
+        k += 1
     }
     out
 }
@@ -344,6 +521,71 @@ priv fn board_create_template(ws: cutfac.core.Workspace, id: str, draft: BoardSt
     ws.publish_new_text("$dir/format.yaml", yaml_text)?
 }
 
+priv struct BoardFormatMeta {
+    pub aspects: Vec<str> = []
+    pub duration_min: u64 = 0u64
+    pub duration_max: u64 = 0u64
+    pub requires_audio: bool = false
+}
+
+priv fn board_parse_u64(raw: str) -> u64 {
+    let s = raw.trim()
+    let n = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        n = n * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    n
+}
+
+priv fn board_strip_list(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.starts_with("[") && s.ends_with("]") && s.len() >= 2 {
+        return s[1..s.len() - 1].trim()
+    }
+    s
+}
+
+/// Reads the few format.yaml fields the template card's pills show, without adding a YAML dependency.
+priv fn board_parse_format_meta(raw: str) -> BoardFormatMeta {
+    let meta = BoardFormatMeta {}
+    let lines = raw.split("\n")
+    let mode = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let trimmed = line.trim()
+        if trimmed.starts_with("aspects:") {
+            let inline = board_strip_list(trimmed["aspects:".len()..].clone())
+            if !inline.is_empty() && inline != "[]" {
+                meta.aspects.push(inline)
+            }
+            mode = "aspects"
+        } else if trimmed.starts_with("duration:") {
+            mode = "duration"
+        } else if trimmed.starts_with("requireAudio:") || trimmed.starts_with("require_audio:") {
+            meta.requires_audio = trimmed.ends_with("true")
+            mode = ""
+        } else if trimmed.starts_with("- ") && mode == "aspects" {
+            let value = trimmed["- ".len()..].trim()
+            if !value.is_empty() { meta.aspects.push(value) }
+        } else if trimmed.starts_with("min:") && mode == "duration" {
+            meta.duration_min = board_parse_u64(trimmed["min:".len()..])
+        } else if trimmed.starts_with("max:") && mode == "duration" {
+            meta.duration_max = board_parse_u64(trimmed["max:".len()..])
+        } else if !trimmed.is_empty() && !trimmed.starts_with("-") {
+            if !line.starts_with(" ") {
+                mode = ""
+            }
+        }
+        i += 1u64
+    }
+    meta
+}
+
 /// Rebuilds the format detail, check and README shown on the Templates page.
 priv fn board_reload_format(ws: cutfac.core.Workspace, mut s: StudioState, id: str) needs { std.sys.Fs } {
     if id.is_empty() {
@@ -351,6 +593,10 @@ priv fn board_reload_format(ws: cutfac.core.Workspace, mut s: StudioState, id: s
         s.board.format_detail = .None
         s.board.format_check = .None
         s.board.format_readme = ""
+        s.board.format_aspects = []
+        s.board.format_duration_min = 0u64
+        s.board.format_duration_max = 0u64
+        s.board.format_requires_audio = false
         return
     }
     s.board.selected_format = id.clone()
@@ -381,13 +627,20 @@ priv fn board_reload_format(ws: cutfac.core.Workspace, mut s: StudioState, id: s
     s.board.format_check = check
     let readme = ws.read_text("${ws.config.paths.formats}/$id/README.md") ?? ""
     s.board.format_readme = readme
+    let fmt_raw = ws.read_text("${ws.config.paths.formats}/$id/format.yaml") ?? ""
+    let meta = board_parse_format_meta(fmt_raw)
+    s.board.format_aspects = move meta.aspects
+    s.board.format_duration_min = meta.duration_min
+    s.board.format_duration_max = meta.duration_max
+    s.board.format_requires_audio = meta.requires_audio
 }
 
 pub fn load_board(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) needs { std.sys.Fs } {
     let first = !s.board.loaded
     if first {
         s.board.loaded = true
-        let (locale, layout) = board_read_prefs(ws)
+        let (locale, layout, dismissed) = board_read_prefs(ws)
+        s.board.learn_hint_dismissed = dismissed
         if !s.platform.profile.dir.is_empty() && !s.platform.profile.locale.is_empty() {
             if s.platform.profile.locale == "ko" {
                 s.ko = true
@@ -404,6 +657,83 @@ pub fn load_board(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) 
         }
     }
 
+    // Newest direct-entry mtime and hook of each item, as the original board sorts its tiles.
+    // Cache each item's result by revision + item directory mtime so an unchanged load does no
+    // directory listing or item parse; ordering stays identical because cached values are reused.
+    let times: Vec<u64> = []
+    let hooks: Vec<str> = []
+    let new_ids: Vec<str> = []
+    let new_keys: Vec<str> = []
+    let new_ctimes: Vec<u64> = []
+    let new_chooks: Vec<str> = []
+    let ti: u64 = 0
+    while ti < s.items.len() {
+        let item_id = s.items[ti].id.clone()
+        let revision = s.items[ti].revision.clone()
+        let dir = "${ws.config.paths.items}/$item_id"
+        let dir_mtime: u64 = try {
+            let st = ws.stat(dir.clone())?
+            if st.modified.ns > 0i64 { st.modified.ns.to_u64() } else { 0u64 }
+        } catch {
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => 0u64
+        }
+        let key = "$revision|${s.items[ti].media_count}|$dir_mtime"
+        let ci = 0u64
+        while ci < s.board.item_cache_ids.len() {
+            if s.board.item_cache_ids[ci] == item_id { break }
+            ci += 1u64
+        }
+        let hit = ci < s.board.item_cache_ids.len() && s.board.item_cache_keys[ci] == key
+        let newest = 0u64
+        let hook = ""
+        if hit {
+            newest = s.board.item_cache_times[ci]
+            hook = s.board.item_cache_hooks[ci].clone()
+        } else {
+            s.board.item_cache_reads += 1u64
+            let entries = ws.list_dir(dir.clone()) ?? []
+            let ei: u64 = 0
+            while ei < entries.len() {
+                let ep = "$dir/${entries[ei].name}"
+                let stamp: u64 = try {
+                    let st = ws.stat(ep)?
+                    if st.modified.ns > 0i64 { st.modified.ns.to_u64() } else { 0u64 }
+                } catch {
+                    cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } |
+                    cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => 0u64
+                }
+                if stamp > newest { newest = stamp }
+                ei += 1u64
+            }
+            let doc_opt: Option<cutfac.core.ItemDoc> = try {
+                .Some(cutfac.core.get_item(ws, item_id.clone())?)
+            } catch {
+                e => {
+                    let _ = describe_workspace_error(e)
+                    .None
+                }
+            }
+            match doc_opt {
+                .Some(doc) => hook = doc.hook.clone(),
+                .None => hook = ""
+            }
+        }
+        times.push(newest)
+        new_ctimes.push(newest)
+        hooks.push(hook.clone())
+        new_chooks.push(hook)
+        new_ids.push(item_id)
+        new_keys.push(key)
+        ti += 1u64
+    }
+    s.board.item_times = move times
+    s.board.item_hooks = move hooks
+    s.board.item_cache_ids = move new_ids
+    s.board.item_cache_keys = move new_keys
+    s.board.item_cache_times = move new_ctimes
+    s.board.item_cache_hooks = move new_chooks
+
     if changed {
         s.board.format_filter_open = false
         s.board.create_format_open = false
@@ -412,6 +742,7 @@ pub fn load_board(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) 
         s.board.status_expected_rev = ""
         s.board.drag_id = ""
         s.board.drag_target = ""
+        s.board.format_menu_id = ""
     }
 
     let page_total = board_matching_indices(s).len()
@@ -421,9 +752,18 @@ pub fn load_board(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) 
     }
 
     // The brief draft is the user's while it is dirty; otherwise it follows the file.
-    if !s.board.brief_dirty && (first || s.board.brief != s.brief) {
+    if !s.board.brief_dirty && (first || s.board.brief != s.brief || !s.board.brief_loaded) {
         s.board.brief = s.brief.clone()
-        s.board.brief_lines = board_split_lines(s.brief.clone())
+        let parsed = cutfac.core.parse_brief(s.brief.clone())
+        s.board.brief_loaded = true
+        s.board.brief_purpose = match parsed.purpose { .Some(p) => p.clone(), .None => "" }
+        s.board.brief_platforms = parsed.platforms.clone()
+        s.board.brief_body = parsed.body.clone()
+        s.board.brief_lines = board_split_lines(parsed.body.clone())
+        s.board.brief_base_purpose = s.board.brief_purpose.clone()
+        s.board.brief_base_platforms = parsed.platforms.clone()
+        s.board.brief_base_body = parsed.body.clone()
+        s.board.brief_dirty = false
     }
     if !s.board.brief_dirty {
         s.board.brief_base = s.brief.clone()
@@ -570,9 +910,25 @@ priv fn board_apply_status(ws: cutfac.core.Workspace, mut s: StudioState, id: st
     }
 }
 
+priv fn board_brief_sync(mut s: StudioState) {
+    let platforms_differ = s.board.brief_platforms.len() != s.board.brief_base_platforms.len()
+    if !platforms_differ {
+        let pi: u64 = 0
+        while pi < s.board.brief_platforms.len() {
+            if s.board.brief_platforms[pi] != s.board.brief_base_platforms[pi] {
+                platforms_differ = true
+                break
+            }
+            pi += 1
+        }
+    }
+    s.board.brief_dirty = s.board.brief_purpose != s.board.brief_base_purpose ||
+        s.board.brief_body != s.board.brief_base_body || platforms_differ
+}
+
 priv fn board_brief_changed(mut s: StudioState) {
-    s.board.brief = board_join_lines(s.board.brief_lines)
-    s.board.brief_dirty = s.board.brief != s.board.brief_base
+    s.board.brief_body = board_join_lines(s.board.brief_lines.clone())
+    board_brief_sync(mut s)
     s.board.brief_errors = ""
     s.board.error = ""
 }
@@ -717,7 +1073,7 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
                 s.board.layout = layout.clone()
                 s.board.gallery_page = 0
                 s.board.error = ""
-                let failed = board_write_prefs(ws, s.ko, s.board.layout.clone())
+                let failed = board_write_prefs(ws, s.ko, s.board.layout.clone(), s.board.learn_hint_dismissed)
                 if failed is .Some(e) {
                     s.board.prefs_error = e.clone()
                     s.status_banner = tr(s.ko, "Could not save preferences: $e", "환경설정을 저장하지 못했습니다: $e")
@@ -944,19 +1300,35 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
             s.board.brief = s.brief.clone()
             s.board.brief_base = s.brief.clone()
             s.board.brief_rev = cutfac.core.text_revision(s.brief.clone())
-            s.board.brief_lines = board_split_lines(s.brief.clone())
+            let parsed = cutfac.core.parse_brief(s.brief.clone())
+            s.board.brief_loaded = true
+            s.board.brief_purpose = match parsed.purpose { .Some(p) => p.clone(), .None => "" }
+            s.board.brief_platforms = parsed.platforms.clone()
+            s.board.brief_body = parsed.body.clone()
+            s.board.brief_lines = board_split_lines(parsed.body.clone())
+            s.board.brief_base_purpose = s.board.brief_purpose.clone()
+            s.board.brief_base_platforms = parsed.platforms.clone()
+            s.board.brief_base_body = parsed.body.clone()
             s.board.brief_dirty = false
             s.board.brief_errors = ""
             s.board.error = ""
             s.status_banner = tr(s.ko, "Reverted the brief draft", "브리프 초안을 되돌렸습니다")
         }
         .SaveBrief => {
-            let body = s.board.brief.clone()
+            // The draft holds the form fields; lines edited through the brief-line messages
+            // already synced into `brief_body`.
+            let body = s.board.brief_body.trim().clone()
             s.board.brief_errors = ""
             s.board.error = ""
+            let expected = s.board.brief_rev.clone()
+            let patch = cutfac.core.BriefPatch {
+                purpose: if s.board.brief_purpose.is_empty() { .None } else { .Some(s.board.brief_purpose.clone()) }
+                platforms: .Some(s.board.brief_platforms.clone())
+                body: .Some(body)
+            }
             let saved = false
             try {
-                let _path = cutfac.core.update_brief_checked(ws, body, s.board.brief_rev)?
+                let _brief = cutfac.core.patch_brief_checked(ws, patch, expected)?
                 saved = true
             } catch {
                 e => {
@@ -973,10 +1345,21 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
                 }
             }
             if saved {
+                let raw = ws.read_text(cutfac.core.BRIEF_FILE) ?? ""
+                let parsed = cutfac.core.parse_brief(raw.clone())
+                s.brief = raw.clone()
+                s.board.brief = raw.clone()
+                s.board.brief_base = raw.clone()
+                s.board.brief_rev = cutfac.core.text_revision(raw)
+                s.board.brief_loaded = true
+                s.board.brief_purpose = match parsed.purpose { .Some(p) => p.clone(), .None => "" }
+                s.board.brief_platforms = parsed.platforms.clone()
+                s.board.brief_body = parsed.body.clone()
+                s.board.brief_lines = board_split_lines(parsed.body.clone())
+                s.board.brief_base_purpose = s.board.brief_purpose.clone()
+                s.board.brief_base_platforms = parsed.platforms.clone()
+                s.board.brief_base_body = parsed.body.clone()
                 s.board.brief_dirty = false
-                s.board.brief_base = body.clone()
-                s.board.brief_lines = board_split_lines(body)
-                s.board.brief_rev = cutfac.core.text_revision(body)
                 s.board.brief_errors = ""
                 s.status_banner = tr(s.ko, "Brief saved", "브리프를 저장했습니다")
                 board_refresh_keep(ws, mut s)
@@ -986,6 +1369,7 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
         }
         .SelectFormat(id) => {
             s.board.error = ""
+            s.board.format_menu_id = ""
             board_reload_format(ws, mut s, id.clone())
             if s.board.format_detail is .None {
                 s.board.error = tr(s.ko, "That template could not be opened.", "해당 템플릿을 열지 못했습니다.")
@@ -993,6 +1377,7 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
         }
         .ToggleCreateFormatForm => {
             s.board.show_format_create = !s.board.show_format_create
+            s.board.format_menu_id = ""
             s.board.error = ""
         }
         .NewFormatId(text) => {
@@ -1058,6 +1443,7 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
         }
         .CheckFormat => {
             let id = s.board.selected_format.clone()
+            s.board.format_menu_id = ""
             s.board.error = ""
             if id.is_empty() {
                 return
@@ -1104,6 +1490,7 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
         .UseFormat => {
             let id = s.board.selected_format.clone()
             let title = s.board.use_title.trim().clone()
+            s.board.format_menu_id = ""
             s.board.error = ""
             if id.is_empty() || !board_has_format(s, id) || s.board.format_detail.is_none() {
                 s.board.error = tr(s.ko, "Choose a template first.", "먼저 템플릿을 고르세요.")
@@ -1232,7 +1619,7 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
         .SetLocale(ko) => {
             s.ko = ko
             s.board.error = ""
-            let failed = board_write_prefs(ws, s.ko, s.board.layout.clone())
+            let failed = board_write_prefs(ws, s.ko, s.board.layout.clone(), s.board.learn_hint_dismissed)
             let profile_failed: Option<str> = .None
             if !s.platform.profile.dir.is_empty() {
                 let locale = if s.ko { "ko" } else { "en" }
@@ -1255,6 +1642,129 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
                 s.board.prefs_error = ""
                 s.status_banner = tr(s.ko, "Language saved", "언어를 저장했습니다")
             }
+        }
+        .DismissLearnHint => {
+            s.board.learn_hint_dismissed = true
+            let failed = board_write_prefs(ws, s.ko, s.board.layout.clone(), true)
+            if failed is .Some(e) {
+                s.board.prefs_error = e.clone()
+                s.status_banner = tr(s.ko, "Could not save preferences: $e", "환경설정을 저장하지 못했습니다: $e")
+            }
+        }
+        .OpenBrief => {
+            s.active_tab = .Brief
+        }
+        .NewVideoText(text) => {
+            s.board.hook = text.clone()
+            s.board.title = board_draft_title(text)
+            s.board.error = ""
+        }
+        .ToggleBriefPurpose => {
+            s.board.brief_purpose_open = !s.board.brief_purpose_open
+        }
+        .PickBriefPurpose(ix) => {
+            s.board.brief_purpose_open = false
+            let purposes = cutfac.core.brief_purposes()
+            if ix < purposes.len() {
+                s.board.brief_purpose = purposes[ix].clone()
+                board_brief_sync(mut s)
+                s.board.brief_errors = ""
+                s.board.error = ""
+            }
+        }
+        .ToggleBriefPlatform(platform) => {
+            if cutfac.core.is_brief_platform(platform.clone()) {
+                let next: Vec<str> = []
+                let order = cutfac.core.brief_platforms()
+                let oi: u64 = 0
+                while oi < order.len() {
+                    let p = order[oi].clone()
+                    let was = s.board.brief_platforms.contains(p.clone())
+                    let want = if p == platform { !was } else { was }
+                    if want { next.push(p) }
+                    oi += 1u64
+                }
+                s.board.brief_platforms = move next
+                board_brief_sync(mut s)
+                s.board.brief_errors = ""
+                s.board.error = ""
+            }
+        }
+        .BriefBody(text) => {
+            s.board.brief_body = text.clone()
+            s.board.brief_lines = board_split_lines(text)
+            board_brief_sync(mut s)
+            s.board.brief_errors = ""
+            s.board.error = ""
+        }
+        .ToggleFollowUpMenu => {
+            s.board.follow_up_open = !s.board.follow_up_open
+        }
+        .PickFollowUp(ix) => {
+            s.board.follow_up_open = false
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            let mode = if ix == 0u64 { "steer" } else { "queue" }
+            s.platform.profile.follow_up = mode.clone()
+            let failed: Option<str> = try {
+                cutfac.desktop.save_profile(s.platform.profile.clone())?
+                .None
+            } catch {
+                e => .Some(describe_workspace_error(e))
+            }
+            if failed is .Some(e) {
+                s.board.error = tr(s.ko, "Could not save the setting: $e", "설정을 저장하지 못했습니다: $e")
+                s.platform.error_text = s.board.error.clone()
+                s.status_banner = s.board.error.clone()
+            } else {
+                s.board.error = ""
+                s.platform.error_text = ""
+                s.status_banner = tr(s.ko, "Follow-up behavior saved", "후속 메시지 방식을 저장했습니다")
+            }
+        }
+        .ToggleDictation => {
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
+                return
+            }
+            let next = !s.platform.profile.auto_correct
+            s.platform.profile.auto_correct = next
+            s.platform.auto_correct = next
+            let failed: Option<str> = try {
+                cutfac.desktop.save_profile(s.platform.profile.clone())?
+                .None
+            } catch {
+                e => .Some(describe_workspace_error(e))
+            }
+            if failed is .Some(e) {
+                s.board.error = tr(s.ko, "Could not save the setting: $e", "설정을 저장하지 못했습니다: $e")
+                s.platform.error_text = s.board.error.clone()
+                s.status_banner = s.board.error.clone()
+            } else {
+                s.board.error = ""
+                s.platform.error_text = ""
+            }
+        }
+        .ShowFolder => {
+            s.status_banner = tr(s.ko, "Workspace folder: ${s.workspace_root}", "작업공간 폴더: ${s.workspace_root}")
+        }
+        .ToggleFormatMenu(id) => {
+            s.board.error = ""
+            if s.board.format_menu_id == id {
+                s.board.format_menu_id = ""
+            } else {
+                s.board.format_menu_id = id.clone()
+                s.board.selected_format = id.clone()
+                board_reload_format(ws, mut s, id)
+            }
+        }
+        .BriefBodyFocus => {
+            s.board.brief_body_focused = true
+        }
+        .BriefBodyBlur => {
+            s.board.brief_body_focused = false
         }
     }
 }

@@ -78,9 +78,13 @@ test "gallery tracks visible nested items, skips archived, blocks symlinks, and 
         defer sh.close()
         assert sh.is_open()
 
+        // A platform dialog drawn over the Board keeps the gallery covers tracked and decoding.
         s.platform.open = true
-        let _ = pump_gallery(ws, mut s, mut sh)
-        assert s.gallery.attempts == 0u64
+        let tracked = pump_gallery(ws, mut s, mut sh)
+        assert tracked
+        assert s.gallery.entries.len() == 5u64
+        assert s.gallery.attempts == 1u64
+        assert s.gallery.failures == 1u64
         s.platform.open = false
         let pumped = pump_gallery(ws, mut s, mut sh)
         assert pumped
@@ -387,5 +391,80 @@ test "gallery decodes a real isolated video cover into a 9:16 GPU thumbnail" {
         assert !gallery_cover(s, id.clone()).is_none()
         assert s.gallery.attempts == 1u64
         close_gallery(mut s, mut sh)
+    }
+}
+
+priv fn gallery_test_make_red_png(abs_path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=320x180,drawbox=x=100:y=0:w=120:h=180:color=red:t=fill",
+        "-frames:v",
+        "1",
+        "-update",
+        "1",
+        abs_path.clone(),
+    ]
+    let i = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i += 1u64
+    }
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let ok: bool = try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+test "gallery decodes a still image cover at t=0 without video seeking" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.test.TempDir.with_prefix("cutfac-gallery-img-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = cutfac.core.init_workspace(root.clone(), "Gallery Image", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let (id, _) = cutfac.core.create_item(ws, "Red Poster", "", "", "")?
+        let png_rel = "items/$id/poster.png"
+        let png_abs = ws.checked_path(png_rel.clone())?
+        assert gallery_test_make_red_png(png_abs)
+
+        let s = build_initial_state(ws)
+        let sh = ui.Window.open(
+            216.0,
+            384.0,
+            "Cutfac gallery image fixture",
+            .Dark,
+            .Headless { scale: ui.BackingScale.Scale1x },
+        )
+        defer sh.close()
+        assert sh.is_open()
+
+        assert gallery_cover(s, id.clone()).is_none()
+        assert pump_gallery(ws, mut s, mut sh)
+        assert s.gallery.entries.len() == 1u64
+        let entry = s.gallery.entries[0].clone()
+        assert entry.item_id == id
+        assert entry.media == "poster.png"
+        assert entry.error == ""
+        assert entry.state == GALLERY_READY
+        assert s.gallery.failures == 0u64
+        assert !gallery_cover(s, id.clone()).is_none()
+        gallery_test_pixel_red(mut sh, s, GALLERY_COVER_WIDTH, GALLERY_COVER_HEIGHT, 108u64, 192u64)
+        close_gallery(mut s, mut sh)
+        assert s.gallery.entries.is_empty()
     }
 }

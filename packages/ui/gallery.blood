@@ -13,7 +13,7 @@ pub const GALLERY_FAILED: u8 = 2u8
 priv const GALLERY_TIMEOUT_NS: u64 = 1_000_000_000u64
 
 /// Single-file demuxers only. In particular, image2 may interpret a filename as a sequence.
-priv const GALLERY_INPUT_FORMATS: str = "mov,matroska,webm,png_pipe,jpeg_pipe,webp_pipe"
+priv const GALLERY_INPUT_FORMATS: str = "mov,matroska,webm,gif,png_pipe,jpeg_pipe,webp_pipe"
 
 /// One item's board cover cache slot. `signature` identifies the chosen media source
 /// (relative path, byte length, modification time); replacing that media invalidates the cover.
@@ -80,7 +80,7 @@ priv fn gallery_media_rank(name: str) -> u8 {
         return 0u8
     }
     if name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") ||
-        name.ends_with(".webp") {
+        name.ends_with(".webp") || name.ends_with(".gif") {
         return 1u8
     }
     9u8
@@ -115,10 +115,11 @@ priv fn gallery_has_id(ids: Vec<str>, id: str) -> bool {
 
 /// Only covers for the currently rendered gallery page are wanted: `board_filtered_indices`
 /// applies search/archive filters and gallery pagination (one page matches the cache bound).
+/// Covers stay tracked while a platform dialog overlays the Board page.
 priv fn gallery_page(s: StudioState) -> (Vec<str>, str) {
     let out: Vec<str> = []
     let key = ""
-    if s.platform.open || !(s.active_tab is .Board) || s.board.layout != "gallery" {
+    if !(s.active_tab is .Board) {
         return (out, key)
     }
     let filtered = board_filtered_indices(s)
@@ -249,6 +250,13 @@ priv fn gallery_pick_media(ws: cutfac.core.Workspace, item_id: str) -> GalleryPi
 /// Spawn one ffmpeg that streams a single 9:16 center-cropped RGBA frame from a guarded regular
 /// workspace file. The process service captures bounded binary output and reaps the child
 /// before returning; no subprocess handles are stored in the view model.
+/// True for video cover inputs; still images (PNG/JPEG/WebP/GIF) are decoded at t=0.
+priv fn gallery_media_is_video(media_rel: str) -> bool {
+    let name = std.text.ascii_lower_str(media_rel)
+    name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") ||
+        name.ends_with(".m4v") || name.ends_with(".mkv")
+}
+
 priv fn gallery_decode(
     ws: cutfac.core.Workspace,
     item_id: str,
@@ -296,8 +304,16 @@ priv fn gallery_decode(
         "1",
         "-max_pixels",
         "33554432",
-        "-i",
-        in_abs,
+    ]
+    // The original shows the poster at POSTER_TIME = 0.1 s (Thumbnail.tsx) for videos;
+    // a still image has only its frame at t=0, so seeking would drop it.
+    if gallery_media_is_video(media_rel.clone()) {
+        args.push("-ss")
+        args.push("0.1")
+    }
+    args.push("-i")
+    args.push(in_abs)
+    let tail: Vec<str> = [
         "-map",
         "0:v:0",
         "-frames:v",
@@ -314,6 +330,11 @@ priv fn gallery_decode(
         "rgba",
         "pipe:1",
     ]
+    let ti = 0u64
+    while ti < tail.len() {
+        args.push(tail[ti].clone())
+        ti += 1u64
+    }
     let cmd = std.sys.command("ffmpeg")
     let ai = 0u64
     while ai < args.len() {

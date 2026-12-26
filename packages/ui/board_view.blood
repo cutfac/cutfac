@@ -1,94 +1,12 @@
 namespace cutfac.ui
 
-priv fn board_gold() -> ui.Color {
-    ui.Color.from_rgb(0xF3BD55u32, 1.0)
-}
+// Board, gallery, New video, Templates, Brief, Learn and Settings pages.
+// Geometry and copy follow the original app's DOM dumps at a 1280x800 window
+// (content panel 1050x746 at (224,48)); the shell draws the title bar and sidebar.
 
-priv fn board_button(mut v: ui.View<StudioMsg>, key: str, label: str, move msg: BoardMsg, primary: bool) {
-    studio_button(mut v, key, label, StudioMsg.Board(move msg), primary)
-}
-
-priv fn board_small_button(mut v: ui.View<StudioMsg>, key: str, label: str, move msg: BoardMsg, disabled: bool) {
-    ui.kit.button(
-        mut v,
-        key,
-        label,
-        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled },
-        .Dark,
-        StudioMsg.Board(move msg),
-    )
-}
-
-priv fn board_outline_button(mut v: ui.View<StudioMsg>, key: str, label: str, move msg: BoardMsg, disabled: bool) {
-    ui.kit.button(
-        mut v,
-        key,
-        label,
-        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled },
-        .Dark,
-        StudioMsg.Board(move msg),
-    )
-}
-
-priv fn board_danger_button(mut v: ui.View<StudioMsg>, key: str, label: str, move msg: BoardMsg, disabled: bool) {
-    ui.kit.button(
-        mut v,
-        key,
-        label,
-        ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled },
-        .Dark,
-        StudioMsg.Board(move msg),
-    )
-}
-
-priv fn board_segment_button(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, move msg: BoardMsg) {
-    ui.kit.button(
-        mut v,
-        key,
-        label,
-        ui.kit.ButtonStyle { kind: if active { .Secondary } else { .Ghost }, size: .Sm },
-        .Dark,
-        StudioMsg.Board(move msg),
-    )
-    v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-}
-
-priv fn board_selected_button(mut v: ui.View<StudioMsg>, key: str, label: str, move msg: BoardMsg, selected: bool) {
-    studio_button(mut v, key, label, StudioMsg.Board(move msg), selected)
-    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-}
-
-priv fn board_heading(mut v: ui.View<StudioMsg>, key: str, title: str, subtitle: str) {
-    let t = ui.Theme.dark()
-    let title_st = v.style(ui.Style {
-        font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD)
-        color: .Some(t.text)
-    })
-    let sub_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
-    })
-    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
-        v.text("title", title, title_st)
-        if !subtitle.is_empty() {
-            v.text("subtitle", subtitle, sub_st)
-        }
-    })
-}
-
-priv fn board_callout_error(s: StudioState, mut v: ui.View<StudioMsg>, key: str, message: str) {
-    if message.is_empty() {
-        return
-    }
-    ui.kit.callout(
-        mut v,
-        key,
-        .Danger,
-        tr(s.ko, "Couldn't finish that", "작업을 마치지 못했습니다"),
-        message.clone(),
-        .Dark,
-    )
-}
+// ---------------------------------------------------------------------------
+// Local helpers
+// ---------------------------------------------------------------------------
 
 /// Index for the template chooser: 0 is "No template", then each workspace template.
 pub fn board_format_index(s: StudioState, format_id: str) -> u64 {
@@ -105,19 +23,6 @@ pub fn board_format_index(s: StudioState, format_id: str) -> u64 {
     0
 }
 
-priv fn board_format_filter_index(s: StudioState) -> u64 {
-    if s.board.format_filter.is_empty() {
-        return 0
-    }
-    let i: u64 = 0
-    while i < s.formats.len() {
-        if s.formats[i].id == s.board.format_filter {
-            return i + 1
-        }
-        i += 1
-    }
-    0
-}
 
 priv fn board_create_format_labels(s: StudioState) -> Vec<str> {
     let labels: Vec<str> = [tr(s.ko, "No template", "템플릿 없음")]
@@ -129,15 +34,366 @@ priv fn board_create_format_labels(s: StudioState) -> Vec<str> {
     labels
 }
 
-priv fn board_filter_format_labels(s: StudioState) -> Vec<str> {
-    let labels: Vec<str> = [tr(s.ko, "All templates", "모든 템플릿")]
-    let i: u64 = 0
-    while i < s.formats.len() {
-        labels.push(s.formats[i].title.clone())
-        i += 1
-    }
-    labels
+priv fn board_btn(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    variant: ThVariant,
+    size: ThSize,
+    enabled: bool,
+    move msg: BoardMsg,
+) {
+    th_button(mut v, key, label, icon, variant, size, false, enabled, StudioMsg.Board(move msg))
 }
+
+priv fn board_btn_on(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    variant: ThVariant,
+    size: ThSize,
+    enabled: bool,
+    move msg: BoardMsg,
+    surface: ui.Color,
+) {
+    th_button_on(mut v, key, label, icon, variant, size, false, enabled, StudioMsg.Board(move msg), surface)
+}
+
+priv fn board_icon_btn_on(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    variant: ThVariant,
+    box_pt: f32,
+    icon_pt: f32,
+    round: bool,
+    enabled: bool,
+    move msg: StudioMsg,
+    surface: ui.Color,
+) {
+    th_icon_button_on(mut v, key, icon, variant, box_pt, icon_pt, round, enabled, move msg, surface)
+}
+
+priv fn board_divider_on(mut v: ui.View<StudioMsg>, key: str, surface: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(th_over(surface, 0xFFFFFF, 0.08)) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+    v.decorative()
+}
+
+priv fn board_error_line(s: StudioState, mut v: ui.View<StudioMsg>, key: str, message: str) {
+    if message.trim().is_empty() { return }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(th_destructive())
+    })
+    v.text(key, message.clone(), st)
+}
+
+/// A long title stays on one line; the full title is still in the card's accessible value.
+priv fn board_one_line(mut v: ui.View<StudioMsg>, text: str, font: ui.Font, width: f32) -> str {
+    let line = text.replace("\n", " ")
+    if width <= 0.0 { return "" }
+    if v.measure_text(line.clone(), font) <= width { return line }
+    let limit = width - v.measure_text("…", font)
+    if limit <= 0.0 { return "…" }
+    let low = 0u64
+    let high = line.len()
+    while low < high {
+        let mid = low + (high - low + 1u64) / 2u64
+        let stop = line.floor_char_boundary(mid)
+        if v.measure_text(line[0..stop], font) <= limit {
+            low = mid
+        } else {
+            high = mid - 1u64
+        }
+    }
+    let end = line.floor_char_boundary(low)
+    "${line[0..end]}…"
+}
+
+
+priv fn board_status_text(s: StudioState, item: cutfac.core.ItemSummary) -> str {
+    let label = board_status_label(s.ko, item.status.clone())
+    if item.format.is_empty() { return label }
+    let fmt = board_format_title(s, item.format.clone())
+    if fmt.is_empty() { label } else { "$label · $fmt" }
+}
+
+/// Width and left inset of the 624pt narrow page column (Page width="narrow").
+priv fn board_narrow_col(w: f32) -> (f32, f32) {
+    let width = if w >= 672.0 { 624.0f32 } else { ui.nonneg_f32(w - 48.0) }
+    let left = if w >= 672.0 { ui.nonneg_f32((w - 11.0 - width) / 2.0) } else { 24.0f32 }
+    (left, width)
+}
+
+// ---------------------------------------------------------------------------
+// Gallery
+// ---------------------------------------------------------------------------
+
+priv fn board_cover_style(mut v: ui.View<StudioMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(th_muted())
+        radius: 8.0
+        clip_children: true
+    })
+}
+
+priv fn draw_status_choices(s: StudioState, mut v: ui.View<StudioMsg>, item: cutfac.core.ItemSummary) {
+    let st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border: .Some(th_over(th_popover(), 0xFFFFFF, 0.08))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(8.0)
+    })
+    v.col("status-menu", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: st }, |mut v| {
+        th_text(mut v, "status-menu-label", tr(s.ko, "Move to", "옮길 상태"), 12.0, 500u16, th_muted_fg())
+        let si: u64 = 0
+        while si < 4 {
+            let status = board_status_at(si)
+            if status != item.status {
+                let label = board_status_label(s.ko, status)
+                board_btn_on(
+                    mut v,
+                    "move-to-$status",
+                    label.clone(),
+                    "",
+                    .Outline,
+                    .Sm,
+                    true,
+                    .SetStatus(item.id.clone(), status.clone()),
+                    th_popover(),
+                )
+                v.describe(0u8, tr(s.ko, "Move ${item.title} to $label", "${item.title} 상태를 $label로 변경"))
+            }
+            si += 1
+        }
+    })
+}
+
+/// Empty 9:16 cover: #2A2A2A with a centered muted clapperboard; a ready image fills it.
+priv fn draw_gallery_cover(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    item: cutfac.core.ItemSummary,
+    width: f32,
+    height: f32,
+) {
+    let menu = s.board.status_menu_id == item.id
+    let cover_st = board_cover_style(mut v)
+    v.col("cover", ui.Box {
+        w: .Fixed { pt: width }, h: .Fixed { pt: height }, align: .Center, justify: .Center, style: cover_st
+    }, |mut v| {
+        if menu {
+            draw_status_choices(s, mut v, item.clone())
+        } else {
+            let image = gallery_cover(s, item.id.clone())
+            if image.is_none() {
+                th_icon(mut v, "cover-empty-icon", "clapperboard", 32.0, th_muted_fg())
+            } else {
+                v.image("cover-img", ui.Size { w: width, h: height }, image)
+                v.decorative()
+            }
+        }
+    })
+}
+
+priv fn board_gallery_cols(inner: f32) -> u64 {
+    if inner >= 1280.0 { 7u64 }
+    else if inner >= 1152.0 { 6u64 }
+    else if inner >= 1024.0 { 5u64 }
+    else if inner >= 768.0 { 4u64 }
+    else if inner >= 576.0 { 3u64 }
+    else { 2u64 }
+}
+
+priv fn draw_gallery_tile(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    orig_ix: u64,
+    item: cutfac.core.ItemSummary,
+    tile_w: f32,
+    cover_w: f32,
+) {
+    let cover_h = cover_w * 16.0 / 9.0
+    let is_selected = orig_ix == s.selected_index
+    let item_id = item.id.clone()
+    let item_title = item.title.clone()
+    let item_status = item.status.clone()
+    let menu = s.board.status_menu_id == item_id
+
+    let card_id = v.scope_id().child("card-$item_id")
+    let card_st = v.style(ui.Style {
+        radius: 8.0
+        focus_for: card_id
+    })
+    v.col("card-$item_id", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start, style: card_st }, |mut v| {
+        draw_gallery_cover(s, mut v, item.clone(), cover_w, cover_h)
+        v.spacer("title-gap", .Fill, .Fixed { pt: 8.0 })
+        let title_font = th_font(13.0, 500u16)
+        let title_st = v.style(ui.Style { font: title_font, color: .Some(th_fg()) })
+        let short = board_one_line(mut v, item_title.clone(), title_font, tile_w - 8.0)
+        v.row("title-row", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, pad: ui.Insets { left: 4.0, right: 4.0, top: 0.0, bottom: 0.0 }, align: .Center }, |mut v| {
+            v.text_box("title", short.clone(), .Fill, .Fixed { pt: 18.0 }, title_st)
+        })
+        v.spacer("status-gap", .Fill, .Fixed { pt: 2.0 })
+        v.row("card-actions", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, gap: 0.0, align: .Center }, |mut v| {
+            let move_id = v.scope_id().child("move-btn")
+            let move_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(th_fg_a(0.06))
+                pressed_bg: .Some(th_fg_a(0.10))
+                radius: 4.0
+                pad: ui.Insets { left: 2.0, top: 0.0, right: 4.0, bottom: 0.0 }
+                focus_for: move_id
+            })
+            v.row("move-btn", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, gap: 4.0, align: .Center, style: move_st }, |mut v| {
+                th_status_dot(mut v, "dot", item_status.clone(), 14.0)
+                let label = board_status_text(s, item.clone())
+                let max_w = ui.nonneg_f32(tile_w - 60.0)
+                let muted_font = th_font(12.0, 400u16)
+                let short_label = board_one_line(mut v, label.clone(), muted_font, max_w)
+                let st = v.style(ui.Style { font: muted_font, color: .Some(th_muted_fg()) })
+                v.text_box("status-label", short_label, .Hug, .Fixed { pt: 16.0 }, st)
+            })
+            v.on_click(StudioMsg.Board(.ToggleStatusMenu(item_id.clone())))
+            v.describe(if menu { ui.EXPANDED | ui.SELECTABLE } else { ui.SELECTABLE }, tr(s.ko, "Change status of $item_title", "$item_title 상태 변경"))
+        })
+    })
+    if !menu {
+        v.on_click(StudioMsg.Board(.OpenVideo(orig_ix)))
+        v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, tr(s.ko, "Open $item_title", "$item_title 열기"))
+    }
+}
+
+priv fn draw_gallery_pager(s: StudioState, mut v: ui.View<StudioMsg>, total: u64, top_pad: f32) {
+    let pages = board_gallery_pages(total)
+    let page = s.board.gallery_page + 1
+    v.row("gallery-pager", ui.Box {
+        w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End,
+        pad: ui.Insets { left: 24.0, top: top_pad, right: 24.0, bottom: 8.0 }
+    }, |mut v| {
+        th_text(mut v, "pager-count", tr(s.ko, "$total videos · page $page of $pages", "영상 $total개 · $page / $pages 쪽"), 12.0, 400u16, th_muted_fg())
+        v.row("pager-btns", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            board_btn(mut v, "gallery-prev", tr(s.ko, "Previous", "이전"), "", .Ghost, .Sm, s.board.gallery_page > 0, .GalleryPrev)
+            board_btn(mut v, "gallery-next", tr(s.ko, "Next", "다음"), "", .Ghost, .Sm, s.board.gallery_page + 1 < pages, .GalleryNext)
+        })
+    })
+}
+
+priv fn draw_gallery_rows(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    filtered: Vec<u64>,
+    w: f32,
+    viewport_h: f32,
+) {
+    let inner = ui.nonneg_f32(w - 48.0)
+    let gap = 16.0f32
+    let cols = board_gallery_cols(inner)
+    let tile_w = ui.nonneg_f32((inner - gap * (cols - 1).to_f32()) / cols.to_f32())
+    let cell_w = tile_w + 16.0
+    // Keep the first row's poster, title and status line within the visible scroll viewport.
+    let max_cover_h = viewport_h - 60.0
+    let cap_h = if max_cover_h < 90.0 { 90.0f32 } else { max_cover_h }
+    let cap_w = cap_h * 9.0 / 16.0
+    let cover_w = if cap_w < tile_w { ui.nonneg_f32(cap_w) } else { tile_w }
+    let at: u64 = 0
+    while at < filtered.len() {
+        let base = at
+        v.row("grow-$base", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }, |mut v| {
+            let c: u64 = 0
+            while c < cols && base + c < filtered.len() {
+                let orig = filtered[base + c]
+                let item = s.items[orig].clone()
+                let wrap_id = v.scope_id().child("gcell-$c")
+                let wrap_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(th_muted_a(0.50))
+                    pressed_bg: .Some(th_muted_a(0.50))
+                    radius: 10.0
+                    pad: ui.Insets.all(8.0)
+                    focus_for: wrap_id
+                })
+                v.col("gcell-$c", ui.Box {
+                    w: .Fixed { pt: cell_w }, h: .Hug, style: wrap_st
+                }, |mut v| {
+                    draw_gallery_tile(s, mut v, orig, item.clone(), tile_w, cover_w)
+                })
+                c += 1u64
+            }
+        })
+        at += cols
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Learn-about-product banner
+// ---------------------------------------------------------------------------
+
+priv fn board_button_w(mut v: ui.View<StudioMsg>, label: str, has_icon: bool, icon_pt: f32, size: ThSize) -> f32 {
+    let (text_pt, gap, pad_x, pad_icon) = match size {
+        ThSize.Sm => (13.0f32, 4.0f32, 12.0f32, 8.0f32)
+        ThSize.Md => (13.0f32, 6.0f32, 12.0f32, 10.0f32)
+        _ => (12.0f32, 4.0f32, 10.0f32, 8.0f32)
+    }
+    let tw = v.measure_text(label.clone(), th_font(text_pt, 500u16))
+    let border = 2.0f32
+    if has_icon { pad_icon + icon_pt + gap + tw + pad_x + border } else { tw + pad_x * 2.0 + border }
+}
+
+priv fn draw_learn_banner(s: StudioState, mut v: ui.View<StudioMsg>, full_w: f32) {
+    let inner_w = ui.nonneg_f32(full_w - 48.0)
+    let title = tr(s.ko, "Teach your agent about your product", "에이전트에게 제품을 알려 주세요")
+    let body = tr(
+        s.ko,
+        " · Paste a link to your app or site, or point at a project folder. The next videos will fit it better.",
+        " · 앱이나 사이트 링크를 붙여 넣거나 프로젝트 폴더를 가리키면, 다음 영상부터 제품에 더 잘 맞춰 만들어요.",
+    )
+    let dismiss = tr(s.ko, "Not now", "나중에")
+    let action = tr(s.ko, "Add material", "자료 추가")
+    let w_dismiss = board_button_w(mut v, dismiss.clone(), false, 16.0, .Sm)
+    let w_action = board_button_w(mut v, action.clone(), false, 16.0, .Sm)
+    let buttons_w = w_dismiss + 4.0 + w_action
+    let text_w = ui.nonneg_f32(inner_w - 18.0 - 16.0 - 12.0 - buttons_w - 12.0)
+    let title_font = th_font(13.0, 500u16)
+    let title_w = v.measure_text(title.clone(), title_font)
+    let body_w = ui.nonneg_f32(text_w - title_w)
+    let body_font = th_font(13.0, 400u16)
+    let body_short = board_one_line(mut v, body.clone(), body_font, body_w)
+    let row_st = v.style(ui.Style {
+        bg: .Some(th_fg_a(0.04))
+        radius: 8.0
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 }
+    })
+    v.col("learn-banner-wrap", ui.Box {
+        w: .Fill, h: .Hug,
+        pad: ui.Insets { left: 24.0, top: 8.0, right: 24.0, bottom: 0.0 }
+    }, |mut v| {
+        v.row("learn-banner", ui.Box {
+            w: .Fill, h: .Fixed { pt: 40.0 }, gap: 12.0, align: .Center, style: row_st
+        }, |mut v| {
+            th_icon(mut v, "banner-icon", "book-open", 16.0, th_muted_fg())
+            v.row("banner-text", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
+                let title_st = v.style(ui.Style { font: title_font, color: .Some(th_fg()) })
+                v.text_box("banner-title", title.clone(), .Hug, .Fixed { pt: 18.0 }, title_st)
+                let body_st = v.style(ui.Style { font: body_font, color: .Some(th_muted_fg()) })
+                v.text_box("banner-body", body_short.clone(), .Fill, .Fixed { pt: 18.0 }, body_st)
+            })
+            let banner_surface = th_fg_a(0.04)
+            v.row("banner-actions", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center }, |mut v| {
+                board_btn_on(mut v, "learn-hint-dismiss", dismiss, "", .Ghost, .Sm, true, .DismissLearnHint, banner_surface)
+                board_btn_on(mut v, "learn-hint-add", action, "", .Outline, .Sm, true, .OpenBrief, banner_surface)
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Board columns
+// ---------------------------------------------------------------------------
 
 priv fn board_count_in_status(s: StudioState, filtered: Vec<u64>, status: str) -> u64 {
     let count: u64 = 0
@@ -150,27 +406,6 @@ priv fn board_count_in_status(s: StudioState, filtered: Vec<u64>, status: str) -
         i += 1
     }
     count
-}
-
-priv fn board_for_each_card_in_status(
-    s: StudioState,
-    mut v: ui.View<StudioMsg>,
-    filtered: Vec<u64>,
-    status: str,
-    drag_ok: bool,
-    col_w: f32,
-    max_status: u64,
-    fstyle: ui.FieldSpec,
-) {
-    let i: u64 = 0
-    while i < filtered.len() {
-        let orig = filtered[i]
-        if orig < s.items.len() && s.items[orig].status == status {
-            let item = s.items[orig].clone()
-            draw_board_card(s, mut v, orig, item, drag_ok, col_w, max_status, fstyle, 0.0)
-        }
-        i += 1
-    }
 }
 
 priv fn bail_drag_target(start_status: str, dx: f32, col_w: f32, max_status: u64) -> str {
@@ -190,79 +425,26 @@ priv fn bail_drag_target(start_status: str, dx: f32, col_w: f32, max_status: u64
     board_status_at(ix.to_u64())
 }
 
-priv fn draw_status_choices(s: StudioState, mut v: ui.View<StudioMsg>, item: cutfac.core.ItemSummary) {
-    v.col("status-menu", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-        studio_text(mut v, "status-menu-label", tr(s.ko, "Move to", "옮길 상태"), true)
-        let si: u64 = 0
-        while si < 4 {
-            let status = board_status_at(si)
-            if status != item.status {
-                let label = board_status_label(s.ko, status)
-                board_outline_button(mut v, "move-to-$status", label, .SetStatus(item.id.clone(), status.clone()), false)
-                v.describe(0u8, tr(s.ko, "Move ${item.title} to $label", "${item.title} 상태를 $label로 변경"))
-            }
-            si += 1
-        }
-    })
-}
-
-priv fn draw_board_cover(s: StudioState, mut v: ui.View<StudioMsg>, item: cutfac.core.ItemSummary, width: f32, selected: bool) {
-    let menu = item.id == s.board.status_menu_id
-    let cover_st = v.style(ui.Style {
-        bg: .Some(if selected && !menu { board_gold() } else { studio_border() })
-        radius: 7.0
+priv fn draw_board_thumb(s: StudioState, mut v: ui.View<StudioMsg>, item: cutfac.core.ItemSummary, w: f32, h: f32, pt: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(th_muted())
+        radius: 8.0
         clip_children: true
     })
-    let height = width * 16.0 / 9.0
-    v.col("cover", ui.Box {
-        w: .Fixed { pt: width }, h: .Fixed { pt: height }
-        align: .Center, justify: .Center, style: cover_st
+    v.col("thumb", ui.Box {
+        w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: st
     }, |mut v| {
-        if menu {
-            // Put the choices in the visible poster area, not below the scroll viewport.
-            draw_status_choices(s, mut v, item)
+        let image = gallery_cover(s, item.id.clone())
+        if image.is_none() {
+            th_icon(mut v, "thumb-empty", "clapperboard", pt, th_muted_fg())
         } else {
-            let image = gallery_cover(s, item.id)
-            let w = width - 4.0
-            let h = w * 16.0 / 9.0
-            if image.is_none() {
-                let empty_st = v.style(ui.Style {
-                    font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
-                    color: .Some(studio_muted())
-                })
-                let surface = v.style(ui.Style { bg: .Some(studio_surface()), radius: 5.0 })
-                v.col("cover-empty", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: surface }, |mut v| {
-                    v.text("cover-empty-text", tr(s.ko, "No cover yet", "아직 표지 없음"), empty_st)
-                })
-            } else {
-                v.image("cover-img", ui.Size { w, h }, image)
-                v.decorative()
-            }
+            v.image("thumb-img", ui.Size { w, h }, image)
+            v.decorative()
         }
     })
 }
 
-/// A long title stays on one line; the full title is still in the card's accessible value.
-priv fn board_one_line(mut v: ui.View<StudioMsg>, text: str, font: ui.Font, width: f32) -> str {
-    let line = text.replace("\n", " ")
-    if v.measure_text(line, font) <= width { return line }
-    let limit = width - v.measure_text("…", font)
-    let low = 0u64
-    let high = line.len()
-    while low < high {
-        let mid = low + (high - low + 1) / 2
-        let stop = line.floor_char_boundary(mid)
-        if v.measure_text(line[0..stop], font) <= limit {
-            low = mid
-        } else {
-            high = mid - 1
-        }
-    }
-    let end = line.floor_char_boundary(low)
-    "${line[0..end]}…"
-}
-
-pub fn draw_board_card(
+priv fn draw_column_card(
     s: StudioState,
     mut v: ui.View<StudioMsg>,
     orig_ix: u64,
@@ -270,1227 +452,2057 @@ pub fn draw_board_card(
     drag_ok: bool,
     col_w: f32,
     max_status: u64,
-    fstyle: ui.FieldSpec,
-    cover_w: f32,
 ) {
-    let _ = fstyle
-    let gallery = cover_w > 4.0
-    let t = ui.Theme.dark()
-    let gold = board_gold()
     let is_selected = orig_ix == s.selected_index
-    let border = if is_selected { gold.with_alpha(0.65) } else { t.border }
-    let bg = if is_selected { gold.with_alpha(0.07) } else { t.surface }
-    let card_id = v.scope_id().child("card-${item.id}")
-    let card_st = v.style(ui.Style {
-        bg: .Some(if gallery { ui.Color.clear() } else { bg })
-        hover_bg: .Some(gold.with_alpha(0.08))
-        pressed_bg: .Some(gold.with_alpha(0.14))
-        border: .Some(border)
-        border_w: if gallery { 0.0 } else { 1.0 }
-        radius: 8.0
-        pad: ui.Insets.all(if gallery { 0.0 } else { 10.0 })
-        focus_for: card_id
-    })
-    let title_font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
-    let title_st = v.style(ui.Style {
-        font: title_font
-        color: .Some(t.text)
-    })
-    let muted_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
-    let muted_st = v.style(ui.Style {
-        font: muted_font
-        color: .Some(t.muted)
-    })
     let item_id = item.id.clone()
     let item_title = item.title.clone()
     let item_status = item.status.clone()
-
-    let label = board_status_label(s.ko, item_status)
-    let menu = s.board.status_menu_id == item_id
-    v.col("card-$item_id", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0, style: card_st }, |mut v| {
-        if gallery {
-            draw_board_cover(s, mut v, item, cover_w, is_selected)
-            let short = board_one_line(mut v, item_title, title_font, col_w - 2.0)
-            v.text_box("title", short, .Fill, .Fixed { pt: 18.0 }, title_st)
-        } else {
-            v.text_box("title", item_title, .Fill, .Hug, title_st)
-        }
-        v.row("card-actions", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 2.0, align: .Center }, |mut v| {
-            let status_st = v.style(ui.Style {
-                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                color: .Some(if item_status == "review" || menu { gold } else { t.muted })
-                hover_bg: .Some(t.border)
-                pressed_bg: .Some(gold.with_alpha(0.14))
-                radius: 5.0
-                pad: ui.Insets.xy(2.0, 3.0)
-                focus_for: v.scope_id().child("move-btn")
-            })
-            v.button_box("move-btn", "$label ▾", .Fill, .Fill, status_st, StudioMsg.Board(.ToggleStatusMenu(item_id.clone())))
-            v.describe(if menu { ui.EXPANDED } else { 0u8 }, tr(s.ko, "Change status of $item_title: $label", "$item_title 상태 변경: $label"))
-            board_small_button(mut v, "edit-btn", tr(s.ko, "Edit", "편집"), .BeginEdit(item_id.clone()), false)
-            v.describe(0u8, tr(s.ko, "Edit $item_title", "$item_title 편집"))
-            if drag_ok {
-                let handle_st = v.style(ui.Style {
-                    pad: ui.Insets.xy(7.0, 4.0)
-                    radius: 5.0
-                    bg: .Some(ui.Color.clear())
-                    hover_bg: .Some(gold.with_alpha(0.14))
-                    border: .Some(t.subtle.with_alpha(0.35))
-                    border_w: 1.0
-                })
-                let grip_st = v.style(ui.Style {
-                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                    color: .Some(t.muted)
-                })
-                v.row("drag-handle", ui.Box { w: .Hug, h: .Hug, style: handle_st }, |mut v| {
-                    v.text("grip", "⋮⋮", grip_st)
-                })
-                v.on_drag(|ev: ui.DragEvent| -> Option<StudioMsg> {
-                    match ev.kind {
-                        .Start => .Some(StudioMsg.Board(.DragStart(item_id.clone())))
-                        .Move => {
-                            let target = bail_drag_target(item_status, ev.dx, col_w, max_status)
-                            .Some(StudioMsg.Board(.DragOver(item_id.clone(), move target)))
-                        }
-                        .End => {
-                            let target = bail_drag_target(item_status, ev.dx, col_w, max_status)
-                            .Some(StudioMsg.Board(.DragDrop(item_id.clone(), move target)))
-                        }
-                        .Cancel => .Some(StudioMsg.Board(.DragCancel))
-                    }
-                })
-                v.describe(ui.SELECTABLE, tr(s.ko, "Drag to change status", "끌어서 상태 바꾸기"))
-            }
-        })
-        if menu && !gallery {
-            draw_status_choices(s, mut v, item)
-        }
-        if !item.format.is_empty() {
-            let title = board_format_title(s, item.format)
-            let fmt = if gallery { board_one_line(mut v, title, muted_font, col_w - 2.0) } else { title.clone() }
-            v.text_box("format", fmt, .Fill, .Hug, muted_st)
-        }
-        if item.awaiting_decision > 0 {
-            let n = item.awaiting_decision
-            v.text_box("awaiting", tr(s.ko, "$n to pick", "선택 대기 $n건"), .Fill, .Hug, muted_st)
-        } else if item.open_feedback > 0 {
-            let n = item.open_feedback
-            v.text_box("feedback", tr(s.ko, "$n open", "미해결 $n건"), .Fill, .Hug, muted_st)
-        }
-    })
-    if !menu {
-        v.on_click(StudioMsg.Board(.OpenVideo(orig_ix)))
-        v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, tr(s.ko, "Open $item_title · $label", "$item_title 열기 · $label"))
-    }
-}
-
-priv fn draw_videos_header(s: StudioState, mut v: ui.View<StudioMsg>, narrow: bool, compact: bool, shown: u64, total: u64) {
-    let subtitle = tr(s.ko, "$shown of $total videos", "$shown / $total 영상")
-    let title = tr(s.ko, "Videos", "영상")
-    if compact && !narrow {
-        v.row("videos-head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            studio_heading(mut v, "videos-title", "$title · $shown")
-            draw_videos_actions(s, mut v)
-        })
-    } else if narrow {
-        v.col("videos-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            board_heading(mut v, "videos-title", title, subtitle)
-            draw_videos_actions(s, mut v)
-        })
-    } else {
-        v.row("videos-head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            board_heading(mut v, "videos-title", title, subtitle)
-            draw_videos_actions(s, mut v)
-        })
-    }
-}
-
-priv fn draw_videos_actions(s: StudioState, mut v: ui.View<StudioMsg>) {
-    v.row("videos-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-        board_segment_button(
-            mut v,
-            "layout-gallery",
-            tr(s.ko, "Gallery", "갤러리"),
-            s.board.layout == "gallery",
-            .SetLayout("gallery"),
-        )
-        board_segment_button(
-            mut v,
-            "layout-board",
-            tr(s.ko, "Board", "보드"),
-            s.board.layout == "board",
-            .SetLayout("board"),
-        )
-        board_small_button(mut v, "reload-videos", tr(s.ko, "Reload", "새로고침"), .Refresh, false)
-        if s.board.editing_id.is_empty() {
-            board_button(
-                mut v,
-                "new-video-toggle",
-                if s.board.show_create { tr(s.ko, "Close form", "양식 닫기") } else { tr(s.ko, "New video", "새 영상") },
-                .ToggleCreateForm,
-                !s.board.show_create,
-            )
-        }
-    })
-}
-
-priv fn draw_create_card(s: StudioState, mut v: ui.View<StudioMsg>, inner: f32, fstyle: ui.FieldSpec) {
-    let t = ui.Theme.dark()
-    let narrow = inner < 480.0
+    let col_surface = th_muted_a(0.40)
+    let border = th_over(col_surface, 0xFAFAFA, 0.10)
+    let card_id = v.scope_id().child("card-$item_id")
     let card_st = v.style(ui.Style {
-        bg: .Some(t.surface)
-        border: .Some(t.border)
+        bg: .Some(th_card())
+        hover_bg: .Some(th_over(col_surface, 0x2A2A2A, 0.50))
+        pressed_bg: .Some(th_over(col_surface, 0x2A2A2A, 0.50))
+        border: .Some(border)
         border_w: 1.0
-        radius: 8.0
-        pad: ui.Insets.all(10.0)
+        radius: 10.0
+        pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 12.0 }
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+        focus_for: card_id
     })
-    v.col("create-card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }, |mut v| {
-        if narrow {
-            v.field(
-                "create-title",
-                tr(s.ko, "Video title", "영상 제목"),
-                s.board.title.clone(),
-                fstyle,
-                |move text| StudioMsg.Board(.NewTitle(move text)),
-            )
-            v.row("create-btn-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .End }, |mut v| {
-                board_button(mut v, "create-btn", tr(s.ko, "Create", "만들기"), .Create, true)
-            })
-        } else {
-            v.row("create-title-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
-                v.col("create-title-col", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                    v.field(
-                        "create-title",
-                        tr(s.ko, "Video title", "영상 제목"),
-                        s.board.title.clone(),
-                        fstyle,
-                        |move text| StudioMsg.Board(.NewTitle(move text)),
-                    )
+    v.col("card-$item_id", ui.Box { w: .Fill, h: .Hug, style: card_st }, |mut v| {
+        v.row("card-content", ui.Box {
+            w: .Fill, h: .Hug, gap: 12.0, align: .Start,
+            pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 }
+        }, |mut v| {
+            draw_board_thumb(s, mut v, item.clone(), 64.0, 113.8, 20.0)
+            v.col("card-text", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                let title_st = v.style(ui.Style {
+                    font: th_font(13.0, 500u16)
+                    color: .Some(th_fg())
                 })
-                if !s.formats.is_empty() || !s.board.format.is_empty() {
-                    let options = board_create_format_labels(s)
-                    let selected = board_format_index(s, s.board.format.clone())
-                    v.col("create-format-col", ui.Box { w: .Fixed { pt: 150.0 }, h: .Hug }, |mut v| {
-                        ui.kit.select(
-                            mut v,
-                            "create-format",
-                            tr(s.ko, "No template", "템플릿 없음"),
-                            options.view_of(),
-                            .Some(selected),
-                            s.board.create_format_open,
-                            .Dark,
-                            StudioMsg.Board(.ToggleCreateFormat),
-                            |ix: u64| StudioMsg.Board(.NewFormatIndex(ix)),
-                        )
-                    })
-                }
-                board_button(mut v, "create-btn", tr(s.ko, "Create", "만들기"), .Create, true)
-            })
-        }
-        if narrow && (!s.formats.is_empty() || !s.board.format.is_empty()) {
-            let options = board_create_format_labels(s)
-            let selected = board_format_index(s, s.board.format.clone())
-            ui.kit.select(
-                mut v,
-                "create-format",
-                tr(s.ko, "No template", "템플릿 없음"),
-                options.view_of(),
-                .Some(selected),
-                s.board.create_format_open,
-                .Dark,
-                StudioMsg.Board(.ToggleCreateFormat),
-                |ix: u64| StudioMsg.Board(.NewFormatIndex(ix)),
-            )
-        }
-        studio_text(mut v, "create-hook-label", tr(s.ko, "Hook or prompt", "훅 또는 프롬프트"), true)
-        v.field(
-            "create-hook",
-            tr(s.ko, "How should the video start? (optional)", "영상을 어떻게 시작할까요? (선택)"),
-            s.board.hook,
-            fstyle,
-            |move text| StudioMsg.Board(.NewHook(move text)),
-        )
-    })
-}
-
-priv fn draw_pending_edit_card(s: StudioState, mut v: ui.View<StudioMsg>, inner: f32, fstyle: ui.FieldSpec) {
-    let t = ui.Theme.dark()
-    let gold = board_gold()
-    let narrow = inner < 480.0
-    let card_st = v.style(ui.Style {
-        bg: .Some(gold.with_alpha(0.07))
-        border: .Some(gold.with_alpha(0.55))
-        border_w: 1.0
-        radius: 8.0
-        pad: ui.Insets.all(10.0)
-    })
-    let head_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
-        color: .Some(t.text)
-    })
-    v.col("pending-edit-card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }, |mut v| {
-        v.row("pending-edit-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.text("pending-edit-title", tr(s.ko, "Editing video", "영상 편집"), head_st)
-            let edit_id_short = cutfac.core.truncate_bytes(s.board.editing_id.clone(), 24u64)
-            studio_text(mut v, "pending-edit-id", edit_id_short, true)
-        })
-        if narrow {
-            v.field(
-                "edit-title",
-                tr(s.ko, "Title", "제목"),
-                s.board.edit_title.clone(),
-                fstyle,
-                |move text| StudioMsg.Board(.EditTitle(move text)),
-            )
-        } else {
-            v.row("edit-top-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
-                v.col("edit-title-col", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                    v.field(
-                        "edit-title",
-                        tr(s.ko, "Title", "제목"),
-                        s.board.edit_title.clone(),
-                        fstyle,
-                        |move text| StudioMsg.Board(.EditTitle(move text)),
-                    )
-                })
-                if s.formats.len() > 0 {
-                    let options = board_create_format_labels(s)
-                    let selected = board_format_index(s, s.board.edit_format.clone())
-                    v.col("edit-format-col", ui.Box { w: .Fixed { pt: 150.0 }, h: .Hug }, |mut v| {
-                        ui.kit.select(
-                            mut v,
-                            "edit-format",
-                            tr(s.ko, "No template", "템플릿 없음"),
-                            options.view_of(),
-                            .Some(selected),
-                            s.board.edit_format_open,
-                            .Dark,
-                            StudioMsg.Board(.ToggleEditFormat),
-                            |ix: u64| StudioMsg.Board(.EditFormatIndex(ix)),
-                        )
-                    })
-                }
-            })
-        }
-        if narrow && s.formats.len() > 0 {
-            let options = board_create_format_labels(s)
-            let selected = board_format_index(s, s.board.edit_format.clone())
-            ui.kit.select(
-                mut v,
-                "edit-format",
-                tr(s.ko, "No template", "템플릿 없음"),
-                options.view_of(),
-                .Some(selected),
-                s.board.edit_format_open,
-                .Dark,
-                StudioMsg.Board(.ToggleEditFormat),
-                |ix: u64| StudioMsg.Board(.EditFormatIndex(ix)),
-            )
-        }
-        v.field(
-            "edit-hook",
-            tr(s.ko, "Hook", "훅"),
-            s.board.edit_hook.clone(),
-            fstyle,
-            |move text| StudioMsg.Board(.EditHook(move text)),
-        )
-        v.row("edit-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            board_button(mut v, "save-edit", tr(s.ko, "Save", "저장"), .SaveEdit, true)
-            board_small_button(mut v, "cancel-edit", tr(s.ko, "Cancel", "취소"), .CancelEdit, false)
-        })
-    })
-}
-
-priv fn draw_search_field(s: StudioState, mut v: ui.View<StudioMsg>, fstyle: ui.FieldSpec) {
-    v.field(
-        "search-field",
-        tr(s.ko, "Search videos", "영상 검색"),
-        s.board.search.clone(),
-        fstyle,
-        |move text| StudioMsg.Board(.Search(move text)),
-    )
-}
-
-priv fn draw_filter_controls(s: StudioState, mut v: ui.View<StudioMsg>) {
-    if s.formats.len() > 0 {
-        let options = board_filter_format_labels(s)
-        let selected = board_format_filter_index(s)
-        v.col("filter-format-col", ui.Box { w: .Fixed { pt: 150.0 }, h: .Hug }, |mut v| {
-            ui.kit.select(
-                mut v,
-                "filter-format",
-                tr(s.ko, "All templates", "모든 템플릿"),
-                options.view_of(),
-                .Some(selected),
-                s.board.format_filter_open,
-                .Dark,
-                StudioMsg.Board(.ToggleFormatFilter),
-                |ix: u64| StudioMsg.Board(.PickFormatFilter(ix)),
-            )
-        })
-    }
-    board_segment_button(
-        mut v,
-        "filter-archived",
-        if s.board.show_archived { tr(s.ko, "Archived shown", "보관함 표시 중") } else { tr(s.ko, "Show archived", "보관함 보기") },
-        s.board.show_archived,
-        .ToggleArchived,
-    )
-}
-
-priv fn draw_search_row(s: StudioState, mut v: ui.View<StudioMsg>, inner: f32, fstyle: ui.FieldSpec) {
-    let narrow = inner < 460.0
-    if narrow {
-        v.col("search-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            draw_search_field(s, mut v, fstyle)
-            v.row("filter-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                draw_filter_controls(s, mut v)
-            })
-        })
-    } else {
-        v.row("search-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
-            v.col("search-col", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                draw_search_field(s, mut v, fstyle)
-            })
-            draw_filter_controls(s, mut v)
-        })
-    }
-}
-
-priv fn draw_empty_board(s: StudioState, mut v: ui.View<StudioMsg>, filtered_empty: bool) {
-    let t = ui.Theme.dark()
-    let title_st = v.style(ui.Style {
-        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
-        color: .Some(t.text)
-    })
-    let body_st = v.style(ui.Style {
-        font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center)
-        color: .Some(t.muted)
-    })
-    v.col("empty-board", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
-        if filtered_empty {
-            v.text("empty-title", tr(s.ko, "No videos match these filters", "이 조건에 맞는 영상이 없습니다"), title_st)
-            v.spacer("gap", .Fixed { pt: 2.0 }, .Fixed { pt: 2.0 })
-            board_outline_button(mut v, "clear-filters", tr(s.ko, "Clear filters", "조건 지우기"), .ClearFilters, false)
-        } else {
-            v.text("empty-title", tr(s.ko, "Create your first video", "첫 영상을 만들어 보세요"), title_st)
-            v.text("empty-body", tr(s.ko, "Choose New video to add a title and a hook.", "새 영상을 눌러 제목과 훅을 입력하세요."), body_st)
-        }
-    })
-}
-
-priv fn draw_columns(s: StudioState, mut v: ui.View<StudioMsg>, filtered: Vec<u64>, inner: f32, fstyle: ui.FieldSpec) {
-    let statuses: u64 = if s.board.show_archived { 4 } else { 3 }
-    let gap = 10.0
-    let col_w = ui.nonneg_f32((inner - gap * (statuses - 1).to_f32()) / statuses.to_f32())
-    let max_status = statuses - 1
-    v.row("columns", ui.Box { w: .Fill, h: .Fill, gap: gap }, |mut v| {
-        let si: u64 = 0
-        while si < statuses {
-            let status = board_status_at(si)
-            let active_drop = !s.board.drag_id.is_empty() && s.board.drag_target == status
-            let gold = board_gold()
-            let t = ui.Theme.dark()
-            let col_st = v.style(ui.Style {
-                bg: .Some(if active_drop { gold.with_alpha(0.12) } else { t.surface.with_alpha(0.55) })
-                border: .Some(if active_drop { gold.with_alpha(0.75) } else { t.border })
-                border_w: 1.0
-                radius: 8.0
-                pad: ui.Insets.all(8.0)
-            })
-            let count = board_count_in_status(s, filtered.clone(), status)
-            v.col("col-$status", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: col_st }, |mut v| {
-                v.row("col-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                    studio_heading(mut v, "col-name", board_status_label(s.ko, status))
-                    studio_text(mut v, "col-count", "$count", true)
-                })
-                v.scroll("cards-$status", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                    if count == 0 {
-                        studio_text(mut v, "col-empty", tr(s.ko, "Nothing here", "아직 없음"), true)
-                    } else {
-                        board_for_each_card_in_status(s, mut v, filtered, status, true, col_w + gap, max_status, fstyle)
-                    }
-                }
-            })
-            si += 1
-        }
-    })
-}
-
-priv fn draw_compact_board(s: StudioState, mut v: ui.View<StudioMsg>, filtered: Vec<u64>, fstyle: ui.FieldSpec) {
-    let statuses: u64 = if s.board.show_archived { 4 } else { 3 }
-    v.scroll("compact-board", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-        let si: u64 = 0
-        while si < statuses {
-            let status = board_status_at(si)
-            let count = board_count_in_status(s, filtered.clone(), status)
-            let active_drop = !s.board.drag_id.is_empty() && s.board.drag_target == status
-            let gold = board_gold()
-            let t = ui.Theme.dark()
-            let section_st = v.style(ui.Style {
-                bg: .Some(if active_drop { gold.with_alpha(0.12) } else { t.surface.with_alpha(0.55) })
-                border: .Some(if active_drop { gold.with_alpha(0.75) } else { t.border })
-                border_w: 1.0
-                radius: 8.0
-                pad: ui.Insets.all(8.0)
-            })
-            v.col("section-$status", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_st }, |mut v| {
-                v.row("sec-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                    studio_heading(mut v, "sec-name", board_status_label(s.ko, status))
-                    studio_text(mut v, "sec-count", "$count", true)
-                })
-                if count == 0 {
-                    studio_text(mut v, "sec-empty", tr(s.ko, "Nothing here", "아직 없음"), true)
+                v.text_box("title", item_title.clone(), .Fill, .Hug, title_st)
+                if !s.board.editing_id.is_empty() && s.board.editing_id == item_id {
+                    let st = v.style(ui.Style { font: th_font(12.0, 400u16), color: .Some(th_muted_fg()) })
+                    v.text("hook", tr(s.ko, "Editing…", "편집 중…"), st)
                 } else {
-                    board_for_each_card_in_status(s, mut v, filtered.clone(), status, false, 1.0, 0, fstyle)
+                    let hook = if orig_ix < s.board.item_hooks.len() { s.board.item_hooks[orig_ix].clone() } else { "" }
+                    if !hook.is_empty() {
+                        let hook_st = v.style(ui.Style {
+                            font: th_font(12.0, 400u16)
+                            color: .Some(th_muted_fg())
+                        })
+                        v.text("hook", hook, hook_st)
+                    }
                 }
             })
-            si += 1
-        }
+        })
+    })
+    // The card opens the video; a drag over its neighbours moves it between columns.
+    v.on_click(StudioMsg.Board(.OpenVideo(orig_ix)))
+    v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, tr(s.ko, "Open $item_title", "$item_title 열기"))
+    if drag_ok {
+        v.on_drag(|ev: ui.DragEvent| -> Option<StudioMsg> {
+            match ev.kind {
+                .Start => .Some(StudioMsg.Board(.DragStart(item_id.clone())))
+                .Move => {
+                    let target = bail_drag_target(item_status.clone(), ev.dx, col_w, max_status)
+                    .Some(StudioMsg.Board(.DragOver(item_id.clone(), move target)))
+                }
+                .End => {
+                    let target = bail_drag_target(item_status.clone(), ev.dx, col_w, max_status)
+                    .Some(StudioMsg.Board(.DragDrop(item_id.clone(), move target)))
+                }
+                .Cancel => .Some(StudioMsg.Board(.DragCancel))
+            }
+        })
     }
 }
 
-priv fn draw_gallery(s: StudioState, mut v: ui.View<StudioMsg>, filtered: Vec<u64>, inner: f32, viewport: f32, fstyle: ui.FieldSpec) {
-    let compact = viewport < 350.0
-    let gap: f32 = if compact { 8.0 } else { 14.0 }
-    let min_w: f32 = if compact { 119.0 } else { 168.0 }
-    let cols_raw = ((inner + gap) / (min_w + gap)).to_u64()
-    let cols: u64 = if cols_raw < 1 { 1 } else if cols_raw > 6 { 6 } else { cols_raw }
-    let card_w = ui.nonneg_f32((inner - gap * (cols - 1).to_f32()) / cols.to_f32())
-    // Reserve a title and two independent controls beneath the 9:16 image. In a
-    // short window, cap the poster instead of pushing its hit area below the fold.
-    let cap = (viewport - 56.0) * 9.0 / 16.0
-    let limit: f32 = if cap < 84.0 { 84.0 } else { cap }
-    let cover_w = if card_w < limit { card_w } else { limit }
-    v.scroll("gallery-scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-        let at: u64 = 0
-        while at < filtered.len() {
-            let base = at
-            v.row("grow-$base", ui.Box { w: .Fill, h: .Hug, gap: gap, align: .Start }, |mut v| {
-                let c: u64 = 0
-                while c < cols && base + c < filtered.len() {
-                    let orig = filtered[base + c]
-                    let item = s.items[orig].clone()
-                    v.col("gcell-$c", ui.Box { w: .Fixed { pt: card_w }, h: .Hug }, |mut v| {
-                        draw_board_card(s, mut v, orig, item, false, card_w, 0, fstyle, cover_w)
+priv fn draw_board_columns_rest(s: StudioState, mut v: ui.View<StudioMsg>, filtered: Vec<u64>, w: f32, h: f32, has_error: bool) {
+    let _ = h
+    let inner = ui.nonneg_f32(w - 48.0)
+    let statuses: u64 = if s.board.show_archived { 4 } else { 3 }
+    let gap = 12.0f32
+    let fit_w = ui.nonneg_f32((inner - gap * (statuses - 1).to_f32()) / statuses.to_f32())
+    let col_w = if fit_w < 288.0 { 288.0f32 } else { fit_w }
+    let max_status = statuses - 1
+    let row_st = v.style(ui.Style { clip_children: true })
+    let show_banner = s.items.len() > 0 && !s.board.learn_hint_dismissed && s.learned.len() == 0
+    let top_pad: f32 = if has_error { 0.0 } else if show_banner { 16.0 } else { 8.0 }
+    v.col("columns-wrap", ui.Box {
+        w: .Fill, h: .Fill,
+        pad: ui.Insets { left: 24.0, top: top_pad, right: 0.0, bottom: 0.0 },
+        style: row_st
+    }, |mut v| {
+        v.row("columns", ui.Box { w: .Fill, h: .Fill, gap: gap, align: .Start }, |mut v| {
+            let si: u64 = 0
+            while si < statuses {
+                let status = board_status_at(si)
+                let active_drop = !s.board.drag_id.is_empty() && s.board.drag_target == status
+                let col_st = v.style(ui.Style {
+                    bg: .Some(if active_drop { th_muted() } else { th_muted_a(0.40) })
+                    border: .Some(if active_drop { th_over(th_bg(), 0x737373, 0.40) } else { ui.Color.clear() })
+                    border_w: if active_drop { 2.0 } else { 0.0 }
+                    radius: 10.0
+                    pad: ui.Insets.all(8.0)
+                })
+                let count = board_count_in_status(s, filtered.clone(), status)
+                v.col("col-$status", ui.Box {
+                    w: .Fixed { pt: col_w }, h: .Fill, gap: 8.0, style: col_st
+                }, |mut v| {
+                    v.row("col-head", ui.Box {
+                        w: .Fill, h: .Fixed { pt: 20.0 }, gap: 6.0, align: .Center, justify: .SpaceBetween,
+                        pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 0.0 }
+                    }, |mut v| {
+                        th_text(mut v, "col-name", board_status_label(s.ko, status.clone()), 12.0, 500u16, th_muted_fg())
+                        th_text(mut v, "col-count", "$count", 12.0, 500u16, th_muted_fg())
                     })
-                    c += 1
-                }
-            })
-            at += cols
-        }
-    }
-}
-
-priv fn draw_gallery_pager(s: StudioState, mut v: ui.View<StudioMsg>, total: u64) {
-    let pages = board_gallery_pages(total)
-    let page = s.board.gallery_page + 1
-    v.row("gallery-pager", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-        studio_text(mut v, "pager-count", tr(s.ko, "$total videos · page $page of $pages", "영상 $total개 · $page / $pages 쪽"), true)
-        v.row("pager-btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            board_small_button(mut v, "gallery-prev", tr(s.ko, "Previous", "이전"), .GalleryPrev, s.board.gallery_page == 0)
-            board_small_button(mut v, "gallery-next", tr(s.ko, "Next", "다음"), .GalleryNext, s.board.gallery_page + 1 >= pages)
+                    v.scroll("cards-$status", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                        if count == 0 {
+                            let st = v.style(ui.Style {
+                                font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
+                                color: .Some(th_muted_fg())
+                            })
+                            v.row("col-empty", ui.Box {
+                                w: .Fill, h: .Hug,
+                                pad: ui.Insets { left: 4.0, top: 24.0, right: 4.0, bottom: 24.0 },
+                                justify: .Center
+                            }, |mut v| {
+                                v.text_box("col-empty-text", tr(s.ko, "Nothing here", "비어 있어요"), .Fill, .Fixed { pt: 16.0 }, st)
+                            })
+                        } else {
+                            let i: u64 = 0
+                            while i < filtered.len() {
+                                let orig = filtered[i]
+                                if orig < s.items.len() && s.items[orig].status == status {
+                                    let item = s.items[orig].clone()
+                                    draw_column_card(s, mut v, orig, item, true, col_w + gap, max_status)
+                                }
+                                i += 1u64
+                            }
+                        }
+                    }
+                })
+                si += 1u64
+            }
         })
     })
 }
 
-priv fn draw_videos_page(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
-    let compact = height < 480.0
-    let outer: f32 = if compact { 20.0 } else { 32.0 }
-    let gap: f32 = if compact { 6.0 } else { 10.0 }
-    let inner = ui.nonneg_f32(width - outer)
-    let narrow = inner < 470.0
-    let fstyle = studio_field_style(mut v)
-    let matching = board_matching_indices(s)
-    let shown = matching.len()
-    let filtered = board_filtered_indices(s)
-    let total = s.items.len()
-    draw_videos_header(s, mut v, narrow, compact, shown, total)
-    if !s.board.editing_id.is_empty() || s.board.show_create {
-        v.scroll("video-form", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-            board_callout_error(s, mut v, "videos-error", s.board.error)
-            if !s.board.editing_id.is_empty() {
-                draw_pending_edit_card(s, mut v, inner, fstyle)
-            } else {
-                draw_create_card(s, mut v, inner, fstyle)
+priv fn draw_board_columns_compact(s: StudioState, mut v: ui.View<StudioMsg>, filtered: Vec<u64>, w: f32) {
+    let statuses: u64 = if s.board.show_archived { 4 } else { 3 }
+    let inner = ui.nonneg_f32(w - 48.0)
+    let top_pad: f32 = if s.items.len() > 0 && !s.board.learn_hint_dismissed && s.learned.len() == 0 { 16.0 } else { 8.0 }
+    v.col("columns-wrap", ui.Box {
+        w: .Fill, h: .Fill,
+        pad: ui.Insets { left: 24.0, top: top_pad, right: 24.0, bottom: 0.0 }
+    }, |mut v| {
+        v.scroll("compact-board", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            let si: u64 = 0
+            while si < statuses {
+                let status = board_status_at(si)
+                let count = board_count_in_status(s, filtered.clone(), status)
+                let active_drop = !s.board.drag_id.is_empty() && s.board.drag_target == status
+                let section_st = v.style(ui.Style {
+                    bg: .Some(if active_drop { th_muted() } else { th_muted_a(0.40) })
+                    radius: 10.0
+                    pad: ui.Insets.all(8.0)
+                })
+                v.col("section-$status", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: section_st }, |mut v| {
+                    v.row("sec-head", ui.Box {
+                        w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, justify: .SpaceBetween,
+                        pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 0.0 }
+                    }, |mut v| {
+                        th_text(mut v, "sec-name", board_status_label(s.ko, status.clone()), 12.0, 500u16, th_muted_fg())
+                        th_text(mut v, "sec-count", "$count", 12.0, 500u16, th_muted_fg())
+                    })
+                    if count == 0 {
+                        let st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(th_muted_fg()) })
+                        v.text_box("sec-empty-text", tr(s.ko, "Nothing here", "비어 있어요"), .Fill, .Fixed { pt: 16.0 }, st)
+                    } else {
+                        let i: u64 = 0
+                        while i < filtered.len() {
+                            let orig = filtered[i]
+                            if orig < s.items.len() && s.items[orig].status == status {
+                                let item = s.items[orig].clone()
+                                draw_column_card(s, mut v, orig, item, false, inner, 0)
+                            }
+                            i += 1u64
+                        }
+                    }
+                })
+                si += 1u64
             }
         }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// New video page (composer)
+// ---------------------------------------------------------------------------
+
+priv fn draw_composer_field(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let font = th_font(13.0, 400u16)
+    let st = v.style(ui.Style {
+        font
+        bg: .Some(ui.Color.clear())
+        color: .Some(th_fg())
+        border_w: 0.0
+        pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 4.0 }
+    })
+    let fstyle = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 34.0 }
+        font: .Some(font)
+        style: st
+    }
+    v.field(
+        "composer-field",
+        tr(s.ko, "Describe a video or ask for ideas…", "만들고 싶은 영상이나 고민을 편하게 적어 주세요…"),
+        s.board.hook.clone(),
+        fstyle,
+        |move text| StudioMsg.Board(.NewVideoText(move text)),
+    )
+}
+
+priv fn board_brief_col(w: f32) -> (f32, f32) {
+    let width = if w >= 672.0 { 624.0f32 } else { ui.nonneg_f32(w - 48.0) }
+    let left = if w >= 672.0 { ui.nonneg_f32((w - width) / 2.0) } else { 24.0f32 }
+    (left, width)
+}
+
+priv fn board_model_label(s: StudioState) -> str {
+    let choice = s.chat.agent.trim().clone()
+    if choice == "queue" {
+        return tr(s.ko, "Queue", "대기열")
+    }
+    let model = s.chat.model.trim().clone()
+    if !model.is_empty() {
+        if model.len() <= 24u64 { return model }
+        let cut = cutfac.core.truncate_bytes(model, 24u64)
+        return "$cut…"
+    }
+    tr(s.ko, "Default model", "기본 모델")
+}
+
+/// Mirrors chat.blood's private effort labels so the new-video picker shows the same words.
+priv fn board_effort_label(ko: bool, value: str) -> str {
+    match value.trim() {
+        "" => tr(ko, "Default", "기본값")
+        "none" => tr(ko, "None", "없음")
+        "minimal" => tr(ko, "Minimal", "최소")
+        "low" => tr(ko, "Low", "낮음")
+        "medium" => tr(ko, "Medium", "보통")
+        "high" => tr(ko, "High", "높음")
+        "xhigh" => tr(ko, "Extra high", "매우 높음")
+        "max" => tr(ko, "Max", "최대")
+        other => other.clone()
+    }
+}
+
+priv fn board_effort_next_index(value: str) -> u8 {
+    match value.trim() {
+        "" => 1u8
+        "low" => 2u8
+        "medium" => 3u8
+        _ => 0u8
+    }
+}
+
+priv fn board_agent_mark(mut v: ui.View<StudioMsg>, agent: str) {
+    let choice = agent.trim().clone()
+    if !(choice == "claude" || choice == "codex" || choice == "opencode" || choice == "antigravity") {
         return
     }
-    board_callout_error(s, mut v, "videos-error", s.board.error)
-    draw_search_row(s, mut v, inner, fstyle)
-    if s.items.is_empty() {
-        draw_empty_board(s, mut v, false)
-    } else if shown == 0 {
-        draw_empty_board(s, mut v, true)
-    } else if s.board.layout == "gallery" {
-        let paged = shown > BOARD_GALLERY_PAGE_SIZE
-        if paged {
-            draw_gallery_pager(s, mut v, shown)
+    let label = board_agent_label(false, choice.clone())
+    let letter = if label.is_empty() { "?" } else { label[0..1u64].clone() }
+    let bg = match choice.clone() {
+        "claude" => ui.Color.from_rgb(0xD97757u32, 1.0)
+        "codex" => th_fg()
+        "opencode" => ui.Color.from_rgb(0x3B3B3Bu32, 1.0)
+        _ => th_muted()
+    }
+    let ink = if choice == "codex" { th_bg() } else { th_fg() }
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 4.0 })
+    let tx = v.style(ui.Style {
+        font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(ink)
+    })
+    v.col("composer-model-mark", ui.Box {
+        w: .Fixed { pt: 14.0 }
+        h: .Fixed { pt: 14.0 }
+        align: .Center
+        justify: .Center
+        style: st
+    }, |mut v| {
+        v.decorative()
+        v.text("glyph", letter, tx)
+    })
+}
+
+priv fn draw_composer_model(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let id = v.scope_id().child("composer-model")
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(th_over(th_card(), 0x2A2A2A, 0.50))
+        pressed_bg: .Some(th_over(th_card(), 0x2A2A2A, 0.50))
+        radius: 12.0
+        corners: ui.CornerShape.Capsule
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 }
+        focus_for: id
+    })
+    let agent = s.chat.agent.trim().clone()
+    let label = board_model_label(s)
+    let short = board_one_line(mut v, label.clone(), th_font(13.0, 500u16), 120.0)
+    v.row("composer-model", ui.Box {
+        w: .Hug, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center, style: st
+    }, |mut v| {
+        if agent != "queue" && !agent.is_empty() {
+            board_agent_mark(mut v, agent.clone())
         }
-        let header_h: f32 = if narrow { 82.0 } else if compact { 32.0 } else { 46.0 }
-        let search_h: f32 = if inner < 460.0 { 72.0 } else { 34.0 }
-        let pager_h: f32 = if paged { 26.0 + gap } else { 0.0 }
-        let viewport = height - outer - header_h - search_h - pager_h - 2.0 * gap
-        draw_gallery(s, mut v, filtered, inner, viewport, fstyle)
-    } else if inner >= 700.0 && (!s.board.show_archived || inner >= 850.0) {
-        draw_columns(s, mut v, filtered, inner, fstyle)
+        th_text(mut v, "label", short.clone(), 13.0, 500u16, th_fg())
+        th_icon(mut v, "chev", "chevron-down", 14.0, th_muted_fg())
+    })
+    v.describe(0, tr(s.ko, "Model: $short", "모델: $short"))
+}
+
+priv fn draw_composer_effort(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let id = v.scope_id().child("composer-effort")
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(th_over(th_card(), 0x2A2A2A, 0.50))
+        pressed_bg: .Some(th_over(th_card(), 0x2A2A2A, 0.50))
+        radius: 12.0
+        corners: ui.CornerShape.Capsule
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 }
+        focus_for: id
+    })
+    let shown = board_effort_label(s.ko, s.chat.effort.clone())
+    let next = board_effort_next_index(s.chat.effort.clone())
+    v.row("composer-effort", ui.Box {
+        w: .Hug, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center, style: st
+    }, |mut v| {
+        th_text(mut v, "label", shown.clone(), 13.0, 500u16, th_fg())
+        th_icon(mut v, "chev", "chevron-down", 14.0, th_muted_fg())
+    })
+    v.on_click(StudioMsg.Chat(.SetEffort(next)))
+    v.describe(0, tr(s.ko, "Reasoning effort: $shown", "추론 강도: $shown"))
+}
+
+priv fn draw_composer_update(s: StudioState, mut v: ui.View<StudioMsg>) {
+    if s.chat.agent_update.trim().is_empty() || s.chat.agent_update_dismissed {
+        return
+    }
+    v.row("composer-update-row", ui.Box {
+        w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center,
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 }
+    }, |mut v| {
+        let text_font = th_font(12.0, 400u16)
+        let text_st = v.style(ui.Style { font: text_font, color: .Some(th_muted_fg()) })
+        let msg = s.chat.agent_update.clone()
+        let short = board_one_line(mut v, msg, text_font, 560.0)
+        v.col("composer-update-text", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 } }, |mut v| {
+            v.text_box("text", short.clone(), .Fill, .Fixed { pt: 16.0 }, text_st)
+        })
+        let uid = v.scope_id().child("composer-update")
+        let u_st = v.style(ui.Style {
+            font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+            bg: .Some(th_over(th_card(), 0xFAFAFA, 0.06))
+            hover_bg: .Some(th_over(th_card(), 0xFAFAFA, 0.10))
+            pressed_bg: .Some(th_over(th_card(), 0xFAFAFA, 0.14))
+            color: .Some(th_muted_fg())
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            radius: 8.0
+            pad: ui.Insets { left: 11.0, top: 0.0, right: 11.0, bottom: 0.0 }
+            focus_for: uid
+        })
+        let label = tr(s.ko, "Update", "업데이트")
+        v.row("composer-update", ui.Box {
+            w: .Hug, h: .Fixed { pt: 24.0 }, gap: 0.0, align: .Center, justify: .Center, style: u_st
+        }, |mut v| {
+            th_text(mut v, "label", label.clone(), 12.0, 500u16, th_muted_fg())
+        })
+        v.on_click(StudioMsg.Chat(.UpdateAgent))
+        v.describe(0, label)
+        board_icon_btn_on(
+            mut v,
+            "composer-update-dismiss",
+            "x",
+            .Ghost,
+            24.0,
+            12.0,
+            false,
+            true,
+            StudioMsg.Chat(.DismissAgentUpdate),
+            th_card(),
+        )
+    })
+}
+
+priv fn draw_format_picker_menu(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let labels = board_create_format_labels(s)
+    let menu_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border: .Some(th_over(th_popover(), 0xFFFFFF, 0.08))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 }
+    })
+    v.col("composer-format-menu", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: menu_st }, |mut v| {
+        let current = board_format_index(s, s.board.format.clone())
+        let i: u64 = 0
+        while i < labels.len() {
+            let selected = i == current
+            let row_st = v.style(ui.Style {
+                bg: .Some(if selected { th_over(th_popover(), 0xFAFAFA, 0.10) } else { ui.Color.clear() })
+                hover_bg: .Some(th_over(th_popover(), 0xFAFAFA, 0.08))
+                color: .Some(th_fg())
+                font: th_font(13.0, if selected { 500u16 } else { 400u16 })
+                radius: 6.0
+                pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }
+            })
+            let label = labels[i].clone()
+            v.button_styled("create-format-opt-$i", label.clone(), row_st, StudioMsg.Board(.NewFormatIndex(i)))
+            v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+            i += 1
+        }
+    })
+}
+
+priv fn draw_composer_card(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
+    let has_text = !s.board.hook.trim().is_empty()
+    let card_st = v.style(ui.Style {
+        bg: .Some(th_card())
+        border: .Some(th_over(th_card(), 0xFFFFFF, 0.08))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets { left: 13.0, top: 13.0, right: 13.0, bottom: 13.0 }
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+    v.col("composer-card", ui.Box { w: .Fill, h: .Hug, style: card_st }, |mut v| {
+        let input_surface = th_over(th_card(), 0xFFFFFF, 0.06)
+        let group_st = v.style(ui.Style {
+            bg: .Some(input_surface)
+            border: .Some(th_over(th_card(), 0xFAFAFA, 0.10))
+            border_w: 1.0
+            radius: 24.0
+            squircle: true
+            pad: ui.Insets.all(1.0)
+        })
+        v.col("composer-input", ui.Box { w: .Fill, h: .Fixed { pt: 82.0 }, gap: 0.0, style: group_st }, |mut v| {
+            draw_composer_field(s, mut v)
+            v.row("composer-addon", ui.Box {
+                w: .Fill, h: .Fixed { pt: 46.0 }, gap: 0.0, align: .Center, justify: .SpaceBetween,
+                pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 8.0 }
+            }, |mut v| {
+                board_icon_btn_on(
+                    mut v,
+                    "composer-plus",
+                    "plus",
+                    .Ghost,
+                    32.0,
+                    16.0,
+                    true,
+                    true,
+                    StudioMsg.Board(.ToggleCreateFormat),
+                    input_surface,
+                )
+                v.row("composer-round-right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    board_icon_btn_on(mut v, "composer-mic", "mic", .Ghost, 32.0, 16.0, true, true, StudioMsg.Menu("dictate"), input_surface)
+                    board_icon_btn_on(
+                        mut v,
+                        "composer-send",
+                        "arrow-up",
+                        .Primary,
+                        32.0,
+                        16.0,
+                        true,
+                        has_text,
+                        StudioMsg.Board(.Create),
+                        input_surface,
+                    )
+                })
+            })
+        })
+        v.spacer("composer-picker-gap", .Fill, .Fixed { pt: 4.0 })
+        v.row("composer-pickers", ui.Box {
+            w: .Fill, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center, justify: .End
+        }, |mut v| {
+            draw_composer_model(s, mut v)
+            draw_composer_effort(s, mut v)
+        })
+        if !s.chat.agent_update.trim().is_empty() && !s.chat.agent_update_dismissed {
+            v.spacer("composer-update-gap", .Fill, .Fixed { pt: 8.0 })
+            draw_composer_update(s, mut v)
+        }
+        if s.board.create_format_open {
+            v.spacer("fmt-gap", .Fill, .Fixed { pt: 6.0 })
+            draw_format_picker_menu(s, mut v)
+        }
+    })
+    let _ = inner_w
+}
+
+/// Dashed 1pt rounded-rectangle border: 4pt dashes and 3pt gaps along all four edges and
+/// quarter-circle corners (radius 8).
+priv fn board_paint_dashed_border(mut c: ui.canvas.Ctx, w: f32, h: f32, ink: ui.Color) {
+    if !(w > 16.0) || !(h > 16.0) { return }
+    let st = ui.canvas.StrokeStyle {
+        width: 1.0
+        ink
+        dash_period: 7.0
+        dash_duty: 4.0 / 7.0
+        ..ui.canvas.StrokeStyle.plain(ink)
+    }
+    let inset = 0.5f32
+    let x0 = inset
+    let y0 = inset
+    let x1 = w - inset
+    let y1 = h - inset
+    let r = 7.5f32
+    let half_pi = 1.5707963f32
+    c.line(ui.canvas.Pt.new(x0 + r, y0), ui.canvas.Pt.new(x1 - r, y0), st)
+    c.arc(ui.canvas.Pt.new(x1 - r, y0 + r), r, -half_pi, 0.0, st)
+    c.line(ui.canvas.Pt.new(x1, y0 + r), ui.canvas.Pt.new(x1, y1 - r), st)
+    c.arc(ui.canvas.Pt.new(x1 - r, y1 - r), r, 0.0, half_pi, st)
+    c.line(ui.canvas.Pt.new(x1 - r, y1), ui.canvas.Pt.new(x0 + r, y1), st)
+    c.arc(ui.canvas.Pt.new(x0 + r, y1 - r), r, half_pi, half_pi * 2.0, st)
+    c.line(ui.canvas.Pt.new(x0, y1 - r), ui.canvas.Pt.new(x0, y0 + r), st)
+    c.arc(ui.canvas.Pt.new(x0 + r, y0 + r), r, half_pi * 3.0, half_pi * 4.0, st)
+}
+
+priv fn draw_new_video_page(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    let stack_w = if w >= 768.0 { 728.0f32 } else { ui.nonneg_f32(w - 40.0) }
+    let narrow = stack_w < 728.0
+    // Stack heights mirror the original centred column: icon 36, heading 32, intro 18,
+    // composer card, two suggestion rows, dropzone and the footer note.
+    let base_after_card = 16.0 + 32.0 + 8.0 + 32.0 + 16.0 + 62.0 + 32.0 + 16.0
+    let header_h = 36.0 + 16.0 + 32.0 + 8.0 + 18.0
+    let error_h = if s.board.error.is_empty() { 0.0f32 } else { 24.0f32 }
+    // Card height without the optional update row: 13pt padding top/bottom + input 82 + picker 24 + 4.
+    let card_h = 136.0f32
+    let total = header_h + 24.0 + card_h + error_h + base_after_card
+
+    v.col("new-video-page", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Center, justify: .Center
+    }, |mut v| {
+        v.col("new-video-stack", ui.Box { w: .Fixed { pt: stack_w }, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
+            // Header
+            v.col("new-header", ui.Box { w: .Fill, h: .Fixed { pt: header_h }, gap: 0.0, align: .Center }, |mut v| {
+                th_icon(mut v, "new-icon", "clapperboard", 36.0, th_brand())
+                v.spacer("ic-gap", .Fill, .Fixed { pt: 16.0 })
+                let heading = tr(s.ko, "What would you like to make?", "어떤 영상을 만들어 볼까요?")
+                th_text_tracked(mut v, "new-heading", heading, 24.0, 600u16, th_fg(), -0.6, .Center, stack_w, 32.0)
+                v.spacer("h2-gap", .Fill, .Fixed { pt: 8.0 })
+                let p_font = th_font(13.0, 400u16)
+                let p_st = v.style(ui.Style { font: p_font, color: .Some(th_muted_fg()), text_align: .Some(.Center) })
+                let intro = tr(
+                    s.ko,
+                    "Get ideas with no brief, or start with a thought, a link, a script or a clip.",
+                    "주제가 없어도 아이디어를 추천받을 수 있어요. 떠오른 생각이나 참고 자료가 있다면 여기에 남겨 주세요.",
+                )
+                let p_short = board_one_line(mut v, intro.clone(), p_font, stack_w)
+                v.text_box("new-intro", p_short, .Fill, .Fixed { pt: 18.0 }, p_st)
+            })
+            v.spacer("header-gap", .Fill, .Fixed { pt: 24.0 })
+            draw_composer_card(s, mut v, stack_w)
+            if !s.board.error.is_empty() {
+                v.spacer("err-gap", .Fill, .Fixed { pt: 8.0 })
+                let err_st = v.style(ui.Style {
+                    font: th_font(12.0, 400u16)
+                    color: .Some(th_destructive())
+                    text_align: .Some(.Center)
+                })
+                let msg = s.board.error.clone()
+                let short = board_one_line(mut v, msg, th_font(12.0, 400u16), stack_w)
+                v.text_box("new-video-error", short, .Fill, .Fixed { pt: 16.0 }, err_st)
+            }
+            v.spacer("sugg-gap", .Fill, .Fixed { pt: 16.0 })
+            let suggest_prompt = tr(
+                s.ko,
+                "Suggest three videos we can make now and explain which one to start with.",
+                "지금 만들 수 있는 영상 아이디어 세 가지와 그중 하나를 먼저 추천하는 이유를 알려 줘.",
+            )
+            let blank_prompt = tr(s.ko, "Start from a blank canvas", "빈 캔버스에서 시작")
+            let ref_prompt = tr(s.ko, "Use a reference", "참고 자료로 시작")
+            let idea_prompt = tr(s.ko, "Develop an idea", "아이디어 구체화")
+            let script_prompt = tr(s.ko, "I have a script", "대본이 있어요")
+            let now_prompt = tr(s.ko, "Make it now", "바로 만들기")
+            v.row("sugg-row-1", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }, |mut v| {
+                board_btn(mut v, "suggest-ideas", tr(s.ko, "Suggest ideas", "아이디어 추천받기"), "lightbulb", .Primary, .Md, true, .NewVideoText(suggest_prompt.clone()))
+                board_btn(mut v, "start-blank", tr(s.ko, "Start from blank canvas", "빈 캔버스에서 시작"), "panels-top-left", .Secondary, .Md, true, .NewVideoText(blank_prompt.clone()))
+                board_btn(mut v, "use-reference", tr(s.ko, "Use a reference", "참고 자료로 시작"), "link", .Outline, .Md, true, .NewVideoText(ref_prompt.clone()))
+                board_btn(mut v, "develop-idea", tr(s.ko, "Develop an idea", "아이디어 구체화"), "sparkles", .Outline, .Md, true, .NewVideoText(idea_prompt.clone()))
+            })
+            v.spacer("sugg-gap2", .Fill, .Fixed { pt: 8.0 })
+            v.row("sugg-row-2", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }, |mut v| {
+                board_btn(mut v, "have-script", tr(s.ko, "I have a script", "대본으로 콘티 만들기"), "file-text", .Outline, .Md, true, .NewVideoText(script_prompt.clone()))
+                board_btn(mut v, "make-now", tr(s.ko, "Make it now", "바로 만들기"), "arrow-up-right", .Outline, .Md, true, .NewVideoText(now_prompt.clone()))
+            })
+            v.spacer("drop-gap", .Fill, .Fixed { pt: 16.0 })
+            let dash_ink = th_over(th_bg(), 0xFFFFFFu32, 0.08)
+            v.stack("new-video-dropzone", ui.Box {
+                w: .Fill, h: .Fixed { pt: 62.0 }
+            }, |mut v| {
+                v.canvas_static("new-video-dropzone-border", ui.Size { w: stack_w, h: 62.0 }, |mut c| {
+                    board_paint_dashed_border(mut c, stack_w, 62.0, dash_ink)
+                })
+                v.decorative()
+                v.row("new-video-dropzone-content", ui.Box {
+                    w: .Fixed { pt: stack_w }, h: .Fixed { pt: 62.0 },
+                    gap: 12.0, align: .Center, justify: .Center
+                }, |mut v| {
+                    board_btn(mut v, "edit-clip", tr(s.ko, "Edit a clip", "클립 편집"), "film", .Ghost, .Sm, true, .NewVideoText(tr(s.ko, "Edit a clip: ", "클립 편집: ")))
+                    th_text(
+                        mut v,
+                        "drop-hint",
+                        tr(s.ko, "Drop a video or picture to edit it. Attach multiple files as references.", "편집할 영상이나 이미지를 여기에 놓으세요. 여러 파일은 참고 자료로 붙어요."),
+                        12.0,
+                        400u16,
+                        th_muted_fg(),
+                    )
+                })
+            })
+            v.spacer("footer-gap", .Fill, .Fixed { pt: 32.0 })
+            let footer_font = th_font(12.0, 400u16)
+            let footer_st = v.style(ui.Style { font: footer_font, color: .Some(th_muted_fg()), text_align: .Some(.Center) })
+            let footer = tr(s.ko, "Your first request creates one video. You can return to any idea later.", "첫 요청을 보내면 영상 하나가 생겨요. 고르지 않은 아이디어도 나중에 다시 볼 수 있어요.")
+            let footer_short = board_one_line(mut v, footer.clone(), footer_font, stack_w)
+            v.text_box("new-video-footer", footer_short, .Fill, .Fixed { pt: 16.0 }, footer_st)
+        })
+    })
+    let _ = (total, narrow)
+}
+
+// ---------------------------------------------------------------------------
+// Videos page root
+// ---------------------------------------------------------------------------
+
+priv fn draw_empty_videos(s: StudioState, mut v: ui.View<StudioMsg>, filtered_empty: bool, w: f32) {
+    let _ = w
+    v.col("empty-board", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }, |mut v| {
+        if filtered_empty {
+            th_text(mut v, "empty-title", tr(s.ko, "Nothing here", "비어 있어요"), 16.0, 500u16, th_fg())
+            board_btn(mut v, "clear-filters", tr(s.ko, "Clear filters", "조건 지우기"), "", .Outline, .Sm, true, .ClearFilters)
+        } else {
+            th_text(mut v, "empty-title", tr(s.ko, "Create your first video — the agent will make it", "첫 영상을 만들어 보세요. 에이전트가 제작해요"), 16.0, 500u16, th_fg())
+            let body = tr(
+                s.ko,
+                "Say what to make. Your agent reads your brief first, and you review the result here and ask for changes.",
+                "무엇을 만들지 말해 주세요. 에이전트가 브리프를 먼저 읽고 만들고, 결과는 여기서 검토하고 수정을 요청하면 돼요.",
+            )
+            let st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(th_muted_fg()) })
+            v.text_box("empty-body", body.clone(), .Fill, .Hug, st)
+        }
+    })
+}
+
+priv fn draw_videos_page(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    if s.board.show_create {
+        draw_new_video_page(s, mut v, w, h)
+        return
+    }
+    let show_banner = s.items.len() > 0 && !s.board.learn_hint_dismissed && s.learned.len() == 0
+    if show_banner {
+        draw_learn_banner(s, mut v, w)
+    }
+    let content_top: f32 = if show_banner { 16.0 } else { 8.0 }
+    let content_y: f32 = if show_banner { 48.0 } else { 0.0 }
+    let has_error = !s.board.error.trim().is_empty()
+    if has_error {
+        v.col("videos-error-wrap", ui.Box {
+            w: .Fill, h: .Hug,
+            pad: ui.Insets { left: 24.0, top: content_top, right: 24.0, bottom: 0.0 }
+        }, |mut v| {
+            board_error_line(s, mut v, "videos-error", s.board.error.clone())
+        })
+    }
+    let matching = board_matching_indices(s)
+    let shown = matching.len()
+    if s.items.is_empty() {
+        v.spacer("empty-top", .Fill, .Fixed { pt: if has_error { 0.0 } else { content_top } })
+        draw_empty_videos(s, mut v, false, w)
+        return
+    }
+    if shown == 0 {
+        v.spacer("empty-top", .Fill, .Fixed { pt: if has_error { 0.0 } else { content_top } })
+        draw_empty_videos(s, mut v, true, w)
+        return
+    }
+    let err_h: f32 = if has_error { content_top + 20.0 } else { 0.0 }
+    if s.board.layout == "gallery" || w < 720.0 {
+        let paged = s.board.layout == "gallery" && shown > BOARD_GALLERY_PAGE_SIZE
+        let pager_top: f32 = if has_error { 0.0 } else { content_top }
+        if paged {
+            draw_gallery_pager(s, mut v, shown, pager_top)
+        }
+        if !paged && !has_error {
+            v.spacer("gallery-top-gap", .Fill, .Fixed { pt: content_top })
+        }
+        let filtered = board_filtered_indices(s)
+        let after_pager: f32 = if paged { pager_top + 36.0 } else if has_error { 0.0 } else { content_top }
+        let scroll_top: f32 = content_y + err_h + after_pager
+        let viewport_h = ui.nonneg_f32(h - scroll_top - 24.0)
+        v.scroll("gallery-scroll", ui.Box {
+            w: .Fill, h: .Fill, gap: 8.0,
+            pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 }
+        }) { mut v =>
+            draw_gallery_rows(s, mut v, filtered, w, viewport_h)
+        }
+        v.spacer("gallery-bottom", .Fill, .Fixed { pt: 24.0 })
     } else {
-        draw_compact_board(s, mut v, filtered, fstyle)
+        let filtered = board_filtered_indices(s)
+        let inner = ui.nonneg_f32(w - 48.0)
+        let statuses: u64 = if s.board.show_archived { 4 } else { 3 }
+        if inner >= 288.0 * statuses.to_f32() + 12.0 * (statuses - 1).to_f32() || inner >= 700.0 {
+            draw_board_columns_rest(s, mut v, filtered, w, h, has_error)
+        } else {
+            draw_board_columns_compact(s, mut v, filtered, w)
+        }
+        v.spacer("columns-bottom", .Fill, .Fixed { pt: 24.0 })
     }
 }
 
-priv fn board_format_check(s: StudioState, id: str) -> Option<cutfac.core.FormatCheckResult> {
+// ---------------------------------------------------------------------------
+// Templates
+// ---------------------------------------------------------------------------
+
+
+priv fn board_select_list(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    placeholder: str,
+    options: Vec<str>,
+    selected: Option<u64>,
+    open: bool,
+    width: f32,
+    surface: ui.Color,
+    move on_toggle: StudioMsg,
+    pick: |u64| -> StudioMsg,
+) {
+    let _ = s
+    let trigger_id = v.scope_id().child("$key-trigger")
+    let trigger_st = v.style(ui.Style {
+        bg: .Some(th_over(surface, 0xFFFFFF, 0.06))
+        hover_bg: .Some(th_over(surface, 0xFFFFFF, 0.10))
+        pressed_bg: .Some(th_over(surface, 0xFFFFFF, 0.12))
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        radius: 8.0
+        pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        focus_for: trigger_id
+    })
+    let value_text = placeholder.clone()
+    if selected is .Some(ix) && ix < options.len() {
+        value_text = options[ix].clone()
+    }
+    let has_sel = selected is .Some(ix) && ix < options.len()
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 4.0 }, |mut v| {
+        v.row("trigger", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, justify: .SpaceBetween, style: trigger_st }, |mut v| {
+            let font = th_font(13.0, 400u16)
+            let st = v.style(ui.Style { font, color: .Some(if has_sel { th_fg() } else { th_muted_fg() }) })
+            let short = board_one_line(mut v, value_text.clone(), font, ui.nonneg_f32(width - 44.0))
+            v.text_box("value", short, .Fill, .Fixed { pt: 18.0 }, st)
+            th_icon(mut v, "chev", "chevron-down", 16.0, th_muted_fg())
+        })
+        v.on_click(on_toggle)
+        v.describe(if open { ui.EXPANDED | ui.SELECTABLE } else { ui.SELECTABLE }, value_text.clone())
+        if open {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(th_popover())
+                border: .Some(th_over(th_popover(), 0xFFFFFF, 0.08))
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 }
+            })
+            v.col("menu", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: menu_st }, |mut v| {
+                let i: u64 = 0
+                while i < options.len() {
+                    let is_sel = selected is .Some(ix) && ix == i
+                    let rs = v.style(ui.Style {
+                        bg: .Some(if is_sel { th_over(th_popover(), 0xFAFAFA, 0.10) } else { ui.Color.clear() })
+                        hover_bg: .Some(th_over(th_popover(), 0xFAFAFA, 0.08))
+                        color: .Some(th_fg())
+                        font: th_font(13.0, if is_sel { 500u16 } else { 400u16 })
+                        radius: 6.0
+                        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }
+                    })
+                    let label = options[i].clone()
+                    v.button_styled("item-$i", label.clone(), rs, pick(i))
+                    v.describe(if is_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+                    i += 1
+                }
+            })
+        }
+    })
+}
+
+priv fn board_format_ready(s: StudioState, id: str) -> bool {
     let i: u64 = 0
     while i < s.board.format_checks.len() {
         if s.board.format_checks[i].id == id {
-            return .Some(s.board.format_checks[i].clone())
+            return s.board.format_checks[i].ready
         }
         i += 1
     }
-    .None
+    false
 }
 
-priv fn draw_format_list(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let gold = board_gold()
+priv fn board_format_has_check(s: StudioState, id: str) -> bool {
+    let i: u64 = 0
+    while i < s.board.format_checks.len() {
+        if s.board.format_checks[i].id == id { return true }
+        i += 1
+    }
+    false
+}
+
+/// Template order: ready templates first, then those needing work, each by title.
+priv fn board_format_order(s: StudioState) -> Vec<u64> {
+    let order: Vec<u64> = []
     let i: u64 = 0
     while i < s.formats.len() {
-        let fmt = s.formats[i].clone()
-        let selected = s.board.selected_format == fmt.id
-        let check = board_format_check(s, fmt.id)
-        let row_st = v.style(ui.Style {
-            bg: .Some(if selected { gold.with_alpha(0.10) } else { t.surface })
-            hover_bg: .Some(gold.with_alpha(0.15))
-            border: .Some(if selected { gold.with_alpha(0.65) } else { t.border })
-            border_w: 1.0
-            radius: 7.0
-            pad: ui.Insets.all(9.0)
-        })
-        let title_st = v.style(ui.Style {
-            font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
-            color: .Some(t.text)
-        })
-        let desc_st = v.style(ui.Style {
-            font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-            color: .Some(t.muted)
-        })
-        let fid = fmt.id.clone()
-        v.col("fmt-row-$fid", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st }, |mut v| {
-            v.text("fmt-title", fmt.title.clone(), title_st)
-            if !fmt.description.is_empty() {
-                v.text("fmt-desc", fmt.description.clone(), desc_st)
-            }
-            match check {
-                .Some(c) => {
-                    if c.ready {
-                        ui.kit.badge(mut v, "fmt-state", tr(s.ko, "Ready", "준비됨"), .Ok, .Dark)
-                    } else {
-                        let n = c.issues.len()
-                        ui.kit.badge(mut v, "fmt-state", tr(s.ko, "Needs setup ($n)", "설정 필요 ($n)"), .Warn, .Dark)
-                    }
-                }
-                .None => ui.kit.badge(mut v, "fmt-state", tr(s.ko, "Not checked", "확인 안 됨"), .Neutral, .Dark)
-            }
-        })
-        v.on_click(StudioMsg.Board(.SelectFormat(fid)))
-        v.describe(
-            if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },
-            tr(s.ko, "Template ${fmt.title}", "템플릿 ${fmt.title}"),
-        )
+        order.push(i)
         i += 1
     }
+    let j: u64 = 1
+    while j < order.len() {
+        let cur = order[j]
+        let cur_id = s.formats[cur].id.clone()
+        let cur_rank: u8 = if !board_format_has_check(s, cur_id.clone()) { 2u8 } else if board_format_ready(s, cur_id.clone()) { 0u8 } else { 1u8 }
+        let cur_title = s.formats[cur].title.clone()
+        let k = j
+        while k > 0 {
+            let prev = order[k - 1]
+            let prev_id = s.formats[prev].id.clone()
+            let prev_rank: u8 = if !board_format_has_check(s, prev_id.clone()) { 2u8 } else if board_format_ready(s, prev_id.clone()) { 0u8 } else { 1u8 }
+            let prev_title = s.formats[prev].title.clone()
+            let after = if cur_rank < prev_rank {
+                true
+            } else if cur_rank > prev_rank {
+                false
+            } else {
+                board_ascii_less(cur_title, prev_title)
+            }
+            if !after { break }
+            order[k] = prev
+            order[k - 1] = cur
+            k -= 1
+        }
+        j += 1
+    }
+    order
 }
 
-priv fn draw_format_detail(s: StudioState, mut v: ui.View<StudioMsg>, inner: f32, fstyle: ui.FieldSpec) {
-    let t = ui.Theme.dark()
-    let .Some(detail) = s.board.format_detail.clone() else {
-        let st = v.style(ui.Style {
-            font: ui.Font.sized(12.5, ui.FACE_REGULAR)
-            color: .Some(t.muted)
+priv fn board_ascii_less(a: str, b: str) -> bool {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    la < lb
+}
+
+priv fn draw_format_list(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    let order = board_format_order(s)
+    let idx: u64 = 0
+    while idx < order.len() {
+        let fi = order[idx]
+        let fmt = s.formats[fi].clone()
+        let selected = s.board.selected_format == fmt.id
+        let menu_open = s.board.format_menu_id == fmt.id
+        let row_id = v.scope_id().child("fmt-row-${fmt.id}")
+        let row_st = v.style(ui.Style {
+            bg: .Some(if selected { th_muted_a(0.50) } else { ui.Color.clear() })
+            hover_bg: .Some(if selected { th_muted_a(0.50) } else { th_muted_a(0.25) })
+            radius: 8.0
+            pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 12.0 }
+            focus_for: row_id
         })
-        if s.board.format_check is .Some(result) && !result.issues.is_empty() {
-            board_callout_error(s, mut v, "detail-error", std.text.join(result.issues, "\n"))
-        } else {
-            v.text("detail-empty", tr(s.ko, "Choose a template to see its details.", "세부 내용을 보려면 템플릿을 고르세요."), st)
-        }
-        return
-    }
-    let check = s.board.format_check.clone()
-    let title_st = v.style(ui.Style {
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
-        color: .Some(t.text)
-    })
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
-        color: .Some(t.text)
-    })
-    let muted_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-        color: .Some(t.muted)
-    })
-    let narrow = inner < 430.0
-    v.col("format-detail-${detail.id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-        v.text("detail-title", detail.title.clone(), title_st)
-        v.text("detail-id", detail.id.clone(), muted_st)
-        match check.clone() {
-            .Some(c) => {
-                if c.ready {
-                    ui.kit.badge(mut v, "detail-state", tr(s.ko, "Ready to use", "사용할 준비가 됨"), .Ok, .Dark)
-                } else {
-                    let n = c.issues.len()
-                    ui.kit.badge(mut v, "detail-state", tr(s.ko, "Needs setup ($n)", "설정 필요 ($n)"), .Warn, .Dark)
+        v.row("fmt-row-${fmt.id}", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Start, style: row_st }, |mut v| {
+            th_icon(mut v, "fmt-icon", "layout-template", 16.0, th_fg())
+            v.col("fmt-text", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                let title_st = v.style(ui.Style { font: th_font(13.0, 500u16), color: .Some(th_fg()) })
+                v.text_box("fmt-title", fmt.title.clone(), .Fill, .Hug, title_st)
+                if !fmt.description.is_empty() {
+                    let desc_st = v.style(ui.Style { font: th_font(13.0, 400u16), color: .Some(th_muted_fg()) })
+                    v.text_box("fmt-desc", fmt.description.clone(), .Fill, .Hug, desc_st)
                 }
-            }
-            .None => ui.kit.badge(mut v, "detail-state", tr(s.ko, "Not checked", "확인 안 됨"), .Neutral, .Dark)
-        }
-        if detail.description.is_empty() {
-            v.text("detail-desc", tr(s.ko, "No description yet.", "아직 설명이 없습니다."), muted_st)
-        } else {
-            v.text("detail-desc", detail.description.clone(), body_st)
-        }
-        v.row("detail-facts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            if detail.has_readme {
-                ui.kit.badge(mut v, "fact-readme", "README", .Ok, .Dark)
-            } else {
-                ui.kit.badge(mut v, "fact-readme", tr(s.ko, "No README", "README 없음"), .Warn, .Dark)
-            }
-            if detail.has_template {
-                ui.kit.badge(mut v, "fact-template", tr(s.ko, "Template code", "템플릿 코드"), .Ok, .Dark)
-            } else {
-                ui.kit.badge(mut v, "fact-template", tr(s.ko, "No template code", "템플릿 코드 없음"), .Neutral, .Dark)
-            }
-            let previews = detail.previews.len()
-            ui.kit.badge(mut v, "fact-previews", tr(s.ko, "$previews previews", "미리보기 $previews"), .Neutral, .Dark)
-        })
-        match check.clone() {
-            .Some(c) => {
-                if !c.issues.is_empty() {
-                    let issues = std.text.join(c.issues, "\n")
-                    ui.kit.callout(
+            })
+            let hovered = v.is_hovered(row_id)
+            if hovered || menu_open {
+                v.col("fmt-more-wrap", ui.Box {
+                    w: .Fixed { pt: 24.0 }, h: .Hug,
+                    pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 }
+                }, |mut v| {
+                    let row_surface = if selected { th_muted_a(0.50) } else { th_bg() }
+                    board_icon_btn_on(
                         mut v,
-                        "detail-issues",
-                        .Warn,
-                        tr(s.ko, "This template needs a little work", "이 템플릿은 조금 손봐야 합니다"),
-                        issues,
-                        .Dark,
-                    )
-                }
-            }
-            .None => {}
-        }
-        if !s.board.format_readme.trim().is_empty() {
-            ui.kit.card_toned(mut v, "detail-readme", .Subtle, .Dark) { mut v =>
-                v.text("readme-title", "README.md", muted_st)
-                v.text("readme-body", s.board.format_readme.clone(), body_st)
-            }
-        }
-        if detail.previews.len() > 0 {
-            let preview_list = std.text.join(detail.previews.clone(), " · ")
-            v.text("detail-previews", tr(s.ko, "Previews: $preview_list", "미리보기: $preview_list"), muted_st)
-        }
-        let meta = detail.abs_dir.clone()
-        v.text("detail-dir", meta, muted_st)
-        v.row("detail-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            board_outline_button(mut v, "check-format", tr(s.ko, "Check again", "다시 확인"), .CheckFormat, false)
-        })
-        ui.kit.card_titled(
-            mut v,
-            "use-format-card",
-            tr(s.ko, "Make a video from this template", "이 템플릿으로 영상 만들기"),
-            tr(s.ko, "The template id is saved on the new video.", "새 영상에 이 템플릿 ID가 저장됩니다."),
-            .Default,
-            .Dark,
-        ) { mut v =>
-            if narrow {
-                v.field(
-                    "use-title",
-                    tr(s.ko, "New video title", "새 영상 제목"),
-                    s.board.use_title.clone(),
-                    fstyle,
-                    |move text| StudioMsg.Board(.UseTitle(move text)),
-                )
-                v.row("use-btn-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .End }, |mut v| {
-                    board_button(
-                        mut v,
-                        "use-btn",
-                        tr(s.ko, "Use template", "템플릿 사용"),
-                        .UseFormat,
-                        !s.board.show_format_create,
+                        "fmt-more",
+                        "ellipsis",
+                        .Ghost,
+                        24.0,
+                        14.0,
+                        false,
+                        true,
+                        StudioMsg.Board(.ToggleFormatMenu(fmt.id.clone())),
+                        row_surface,
                     )
                 })
-            } else {
-                v.row("use-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
+            }
+        })
+        v.on_click(StudioMsg.Board(.SelectFormat(fmt.id.clone())))
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, tr(s.ko, "Template ${fmt.title}", "템플릿 ${fmt.title}"))
+        if menu_open {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(th_popover())
+                border: .Some(th_over(th_popover(), 0xFFFFFF, 0.08))
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets.all(8.0)
+                shadow_blur: 14.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.24
+            })
+            v.row("format-menu-row", ui.Box { w: .Fill, h: .Hug, justify: .End }, |mut v| {
+                v.col("format-menu", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, gap: 6.0, style: menu_st }, |mut v| {
+                    let mf = th_field_on(mut v, th_popover())
                     v.field(
                         "use-title",
                         tr(s.ko, "New video title", "새 영상 제목"),
                         s.board.use_title.clone(),
-                        fstyle,
+                        mf,
                         |move text| StudioMsg.Board(.UseTitle(move text)),
                     )
-                    board_button(
-                        mut v,
-                        "use-btn",
-                        tr(s.ko, "Use template", "템플릿 사용"),
-                        .UseFormat,
-                        !s.board.show_format_create,
-                    )
+                    v.row("format-menu-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .End }, |mut v| {
+                        board_btn_on(mut v, "check-format", tr(s.ko, "Check again", "다시 확인"), "", .Ghost, .Sm, true, .CheckFormat, th_popover())
+                        board_btn_on(mut v, "use-btn", tr(s.ko, "Use template", "템플릿 사용"), "", .Primary, .Sm, !s.board.show_format_create, .UseFormat, th_popover())
+                    })
                 })
-            }
+            })
         }
-    })
+        idx += 1
+    }
+    let _ = width
 }
 
-priv fn draw_format_create_card(s: StudioState, mut v: ui.View<StudioMsg>, inner: f32, fstyle: ui.FieldSpec) {
-    let narrow = inner < 560.0
-    ui.kit.card_titled(
-        mut v,
-        "create-format-card",
-        tr(s.ko, "New template", "새 템플릿"),
-        tr(s.ko, "Stored under formats/<id>/. You can refine the files with your agent later.", "formats/<id>/ 아래에 저장됩니다. 나중에 에이전트와 파일을 다듬을 수 있습니다."),
-        .Default,
-        .Dark,
-    ) { mut v =>
+priv fn draw_format_create_card(s: StudioState, mut v: ui.View<StudioMsg>, inner: f32) {
+    let fstyle = th_field_on(mut v, th_card())
+    let narrow = inner < 520.0
+    let card_st = v.style(ui.Style {
+        bg: .Some(th_card())
+        border: .Some(th_over(th_card(), 0xFAFAFA, 0.10))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+    v.col("create-format-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+        th_text(mut v, "create-format-title", tr(s.ko, "New template", "새 템플릿"), 16.0, 500u16, th_fg())
+        let desc_st = v.style(ui.Style { font: th_font(13.0, 400u16), color: .Some(th_muted_fg()) })
+        v.text(
+            "create-format-desc",
+            tr(s.ko, "Stored under formats/<id>/. You can refine the files with your agent later.", "formats/<id>/ 아래에 저장됩니다. 나중에 에이전트와 파일을 다듬을 수 있습니다."),
+            desc_st,
+        )
         if narrow {
-            v.field(
-                "format-new-id",
-                tr(s.ko, "Template id (optional)", "템플릿 ID (선택)"),
-                s.board.new_format_id.clone(),
-                fstyle,
-                |move text| StudioMsg.Board(.NewFormatId(move text)),
-            )
-            v.field(
-                "format-new-title",
-                tr(s.ko, "Title", "제목"),
-                s.board.new_format_title.clone(),
-                fstyle,
-                |move text| StudioMsg.Board(.NewFormatTitle(move text)),
-            )
+            v.field("format-new-id", tr(s.ko, "Template id (optional)", "템플릿 ID (선택)"), s.board.new_format_id.clone(), fstyle, |move text| StudioMsg.Board(.NewFormatId(move text)))
+            v.field("format-new-title", tr(s.ko, "Title", "제목"), s.board.new_format_title.clone(), fstyle, |move text| StudioMsg.Board(.NewFormatTitle(move text)))
         } else {
             v.row("format-new-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
-                v.col("new-id-col", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                    v.field(
-                        "format-new-id",
-                        tr(s.ko, "Template id (optional)", "템플릿 ID (선택)"),
-                        s.board.new_format_id.clone(),
-                        fstyle,
-                        |move text| StudioMsg.Board(.NewFormatId(move text)),
-                    )
-                })
-                v.col("new-title-col", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                    v.field(
-                        "format-new-title",
-                        tr(s.ko, "Title", "제목"),
-                        s.board.new_format_title.clone(),
-                        fstyle,
-                        |move text| StudioMsg.Board(.NewFormatTitle(move text)),
-                    )
-                })
+                v.field("format-new-id", tr(s.ko, "Template id (optional)", "템플릿 ID (선택)"), s.board.new_format_id.clone(), fstyle, |move text| StudioMsg.Board(.NewFormatId(move text)))
+                v.field("format-new-title", tr(s.ko, "Title", "제목"), s.board.new_format_title.clone(), fstyle, |move text| StudioMsg.Board(.NewFormatTitle(move text)))
             })
         }
-        v.field(
-            "format-new-summary",
-            tr(s.ko, "What it makes", "무엇을 만드는지"),
-            s.board.new_format_summary.clone(),
-            fstyle,
-            |move text| StudioMsg.Board(.NewFormatSummary(move text)),
-        )
-        v.field(
-            "format-new-readme",
-            tr(s.ko, "README (optional)", "README (선택)"),
-            s.board.new_format_readme.clone(),
-            fstyle,
-            |move text| StudioMsg.Board(.NewFormatReadme(move text)),
-        )
-        v.row("format-new-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            board_button(mut v, "save-format", tr(s.ko, "Create template", "템플릿 만들기"), .CreateFormat, true)
-            board_small_button(mut v, "cancel-format", tr(s.ko, "Cancel", "취소"), .ToggleCreateFormatForm, false)
+        v.field("format-new-summary", tr(s.ko, "What it makes", "무엇을 만드는지"), s.board.new_format_summary.clone(), fstyle, |move text| StudioMsg.Board(.NewFormatSummary(move text)))
+        v.field("format-new-readme", tr(s.ko, "README (optional)", "README (선택)"), s.board.new_format_readme.clone(), fstyle, |move text| StudioMsg.Board(.NewFormatReadme(move text)))
+        v.row("format-new-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            board_btn_on(mut v, "save-format", tr(s.ko, "Create template", "템플릿 만들기"), "", .Primary, .Sm, true, .CreateFormat, th_card())
+            board_btn_on(mut v, "cancel-format", tr(s.ko, "Cancel", "취소"), "", .Ghost, .Sm, true, .ToggleCreateFormatForm, th_card())
         })
-    }
+    })
 }
 
-priv fn draw_formats_page(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
-    let inner = ui.nonneg_f32(width - 32.0)
-    let stacked = inner < 700.0 || height < 470.0
-    let narrow = inner < 470.0
-    let fmt_count = s.formats.len()
-    let subtitle = tr(s.ko, "$fmt_count reusable recipes for your agent", "에이전트가 쓰는 재사용 레시피 $fmt_count개")
-    let fstyle = studio_field_style(mut v)
-    if narrow {
-        v.col("formats-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            board_heading(mut v, "formats-title", tr(s.ko, "Templates", "템플릿"), subtitle)
-            draw_formats_head_actions(s, mut v)
-        })
-    } else {
-        v.row("formats-head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            board_heading(mut v, "formats-title", tr(s.ko, "Templates", "템플릿"), subtitle)
-            draw_formats_head_actions(s, mut v)
-        })
-    }
-    board_callout_error(s, mut v, "formats-error", s.board.error)
-    if s.formats.len() == 0 {
-        let t = ui.Theme.dark()
-        let st = v.style(ui.Style {
-            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-            color: .Some(t.muted)
-        })
-        if s.board.show_format_create {
-            v.scroll("formats-empty-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-                draw_format_create_card(s, mut v, inner, fstyle)
-                v.text("formats-empty-text", tr(s.ko, "No templates yet. Create one from a title above, or ask your agent to write one under formats/.", "아직 템플릿이 없습니다. 위에서 제목으로 만들거나, 에이전트에게 formats/ 아래에 만들어 달라고 하세요."), st)
-            }
+priv fn draw_format_badge(mut v: ui.View<StudioMsg>, key: str, label: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(th_muted())
+        color: .Some(th_fg())
+        font: th_font(12.0, 500u16)
+        radius: 8.0
+        pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 }
+    })
+    v.text_box(key, label, .Hug, .Fixed { pt: 20.0 }, st)
+}
+
+priv fn draw_format_detail_card(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let .Some(detail) = s.board.format_detail.clone() else {
+        if s.board.format_check is .Some(result) && !result.issues.is_empty() {
+            board_error_line(s, mut v, "detail-error", std.text.join(result.issues, "\n"))
         } else {
-            v.col("formats-empty", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
-                v.text("formats-empty-text", tr(s.ko, "No templates yet. Create one from a title above, or ask your agent to write one under formats/.", "아직 템플릿이 없습니다. 위에서 제목으로 만들거나, 에이전트에게 formats/ 아래에 만들어 달라고 하세요."), st)
-            })
+            th_text(mut v, "detail-empty", tr(s.ko, "Choose a template to see its details.", "세부 내용을 보려면 템플릿을 고르세요."), 13.0, 400u16, th_muted_fg())
         }
         return
     }
-    if stacked {
-        v.scroll("formats-stacked", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-            if s.board.show_format_create {
-                draw_format_create_card(s, mut v, inner, fstyle)
-            }
-            v.col("format-list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                draw_format_list(s, mut v)
-            })
-            ui.kit.divider_h(mut v, "formats-div", .Dark)
-            draw_format_detail(s, mut v, inner, fstyle)
-        }
-    } else {
-        if s.board.show_format_create {
-            draw_format_create_card(s, mut v, inner, fstyle)
-        }
-        v.row("formats-split", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, |mut v| {
-            v.col("format-list-pane", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill }, |mut v| {
-                v.scroll("format-list-scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-                    draw_format_list(s, mut v)
-                }
-            })
-            v.col("format-detail-pane", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-                v.scroll("format-detail-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    draw_format_detail(s, mut v, ui.nonneg_f32(inner - 230.0), fstyle)
-                }
-            })
-        })
-    }
-}
-
-priv fn draw_formats_head_actions(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let primary_new = s.formats.len() == 0 && !s.board.show_format_create
-    board_button(
-        mut v,
-        "new-format-toggle",
-        if s.board.show_format_create { tr(s.ko, "Close form", "양식 닫기") } else { tr(s.ko, "New template", "새 템플릿") },
-        .ToggleCreateFormatForm,
-        primary_new,
-    )
-}
-
-priv fn draw_brief_actions(s: StudioState, mut v: ui.View<StudioMsg>) {
-    v.row("brief-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-        board_small_button(mut v, "brief-revert", tr(s.ko, "Revert", "되돌리기"), .BriefRevert, !s.board.brief_dirty)
-        board_button(mut v, "brief-save", tr(s.ko, "Save brief", "브리프 저장"), .SaveBrief, true)
-    })
-}
-
-priv fn draw_brief_page(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
-    let _ = height
-    let inner = ui.nonneg_f32(width - 32.0)
-    let narrow = inner < 620.0
-    let fstyle = studio_field_style(mut v)
-    let subtitle = if s.board.brief_dirty {
-        tr(s.ko, "brief.md · unsaved changes", "brief.md · 저장되지 않은 변경")
-    } else {
-        tr(s.ko, "brief.md · your agent reads this before every video", "brief.md · 에이전트가 모든 영상 전에 읽습니다")
-    }
-    if narrow {
-        v.col("brief-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            board_heading(mut v, "brief-title", tr(s.ko, "Brief", "브리프"), subtitle)
-            draw_brief_actions(s, mut v)
-        })
-    } else {
-        v.row("brief-head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            board_heading(mut v, "brief-title", tr(s.ko, "Brief", "브리프"), subtitle)
-            draw_brief_actions(s, mut v)
-        })
-    }
-    board_callout_error(s, mut v, "brief-error", s.board.error)
-    board_callout_error(s, mut v, "brief-save-error", s.board.brief_errors)
-    v.scroll("brief-lines", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-        if s.board.brief_lines.len() == 0 {
-            studio_text(mut v, "brief-empty", tr(s.ko, "This brief is empty. Add a line to begin.", "브리프가 비어 있습니다. 줄을 추가해 시작하세요."), true)
-        } else {
-            let i: u64 = 0
-            while i < s.board.brief_lines.len() {
-                let ix = i
-                v.row("brief-line-$ix", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .End }, |mut v| {
-                    v.field(
-                        "brief-line-field",
-                        tr(s.ko, "Line ${ix + 1}", "${ix + 1}번째 줄"),
-                        s.board.brief_lines[ix].clone(),
-                        fstyle,
-                        |move text| StudioMsg.Board(.BriefLine(ix, move text)),
-                    )
-                    board_small_button(mut v, "brief-remove", tr(s.ko, "Remove", "삭제"), .BriefRemoveLine(ix), false)
-                })
-                i += 1
-            }
-        }
-    }
-    v.row("brief-footer", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-        board_outline_button(mut v, "brief-add", tr(s.ko, "+ Add line", "+ 줄 추가"), .BriefAddLine, false)
-        studio_text(mut v, "brief-hint", tr(s.ko, "Each field is one line of brief.md.", "각 입력칸이 brief.md의 한 줄입니다."), true)
-    })
-}
-
-priv fn draw_learn_card(s: StudioState, mut v: ui.View<StudioMsg>, entry: cutfac.core.LearnedSummary) {
-    let t = ui.Theme.dark()
-    let muted_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-        color: .Some(t.muted)
-    })
-    let title_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
-        color: .Some(t.text)
-    })
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
-        color: .Some(t.text)
-    })
-    let lid = entry.id.clone()
     let card_st = v.style(ui.Style {
-        bg: .Some(t.surface)
-        border: .Some(t.border)
+        bg: .Some(th_card())
+        border: .Some(th_over(th_card(), 0xFAFAFA, 0.10))
         border_w: 1.0
-        radius: 8.0
-        pad: ui.Insets.all(10.0)
+        radius: 10.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
     })
+    v.col("format-detail-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+        let title_st = v.style(ui.Style { font: th_font(16.0, 500u16), color: .Some(th_fg()) })
+        v.text_box("detail-title", detail.title.clone(), .Fill, .Fixed { pt: 24.0 }, title_st)
+        v.spacer("t-gap", .Fill, .Fixed { pt: 6.0 })
+        let desc = detail.description.clone()
+        if desc.is_empty() { desc = "formats/${detail.id}".clone() }
+        let desc_st = v.style(ui.Style { font: th_font(13.0, 400u16), color: .Some(th_muted_fg()) })
+        v.text_box("detail-desc", desc.clone(), .Fill, .Fixed { pt: 18.0 }, desc_st)
+        v.spacer("d-gap", .Fill, .Fixed { pt: 16.0 })
+        v.row("detail-badges", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            let ai: u64 = 0
+            while ai < s.board.format_aspects.len() {
+                draw_format_badge(mut v, "badge-aspect-$ai", s.board.format_aspects[ai].clone())
+                ai += 1
+            }
+            if s.board.format_duration_max > 0u64 || s.board.format_duration_min > 0u64 {
+                let label = if s.ko {
+                    "${s.board.format_duration_min}–${s.board.format_duration_max}초"
+                } else {
+                    "${s.board.format_duration_min}–${s.board.format_duration_max}s"
+                }
+                draw_format_badge(mut v, "badge-duration", label)
+            }
+            if s.board.format_requires_audio {
+                draw_format_badge(mut v, "badge-audio", tr(s.ko, "Needs audio", "오디오 필요"))
+            }
+        })
+    })
+    // Native actions that keep working beneath the summary card.
+    let check = s.board.format_check.clone()
+    match check {
+        .Some(c) => {
+            if !c.issues.is_empty() {
+                v.spacer("issues-gap", .Fill, .Fixed { pt: 12.0 })
+                let issues = std.text.join(c.issues, "\n")
+                board_error_line(s, mut v, "detail-issues", issues)
+            }
+        }
+        .None => {}
+    }
+    if !s.board.format_readme.trim().is_empty() {
+        v.spacer("readme-gap", .Fill, .Fixed { pt: 12.0 })
+        let readme_box = v.style(ui.Style {
+            bg: .Some(th_over(th_card(), 0xFAFAFA, 0.04))
+            radius: 8.0
+            pad: ui.Insets.all(12.0)
+        })
+        v.col("detail-readme", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: readme_box }, |mut v| {
+            th_text(mut v, "readme-title", "README.md", 12.0, 400u16, th_muted_fg())
+            let st = v.style(ui.Style { font: th_font(13.0, 400u16), color: .Some(th_fg()) })
+            v.text("readme-body", s.board.format_readme.clone(), st)
+        })
+    }
+}
+
+priv fn draw_formats_page(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    let inner_w = ui.nonneg_f32(w - 48.0)
+    let narrow = inner_w < 640.0 || h < 360.0
+    v.col("formats-page", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0,
+        pad: ui.Insets { left: 24.0, top: 8.0, right: 24.0, bottom: 24.0 }
+    }, |mut v| {
+        let desc_font = th_font(13.0, 400u16)
+        let desc_st = v.style(ui.Style { font: desc_font, color: .Some(th_muted_fg()) })
+        let desc = tr(
+            s.ko,
+            "The recipes your agent makes videos from. Bring one in from any link, or have your agent distill one from a video it learned.",
+            "에이전트가 영상을 만들 때 따르는 레시피예요. 어떤 링크에서든 가져오거나, 학습한 영상에서 뽑아낼 수 있어요.",
+        )
+        let short_desc = board_one_line(mut v, desc.clone(), desc_font, inner_w)
+        v.text_box("formats-desc", short_desc, .Fill, .Fixed { pt: 18.0 }, desc_st)
+        v.spacer("desc-gap", .Fill, .Fixed { pt: 24.0 })
+        if s.formats.len() == 0 && !s.board.show_format_create {
+            v.col("formats-empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }, |mut v| {
+                let icon_box = v.style(ui.Style { bg: .Some(th_fg_a(0.06)), radius: 8.0 })
+                v.col("empty-icon", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: icon_box }, |mut v| {
+                    th_icon(mut v, "empty-glyph", "layout-template", 16.0, th_muted_fg())
+                })
+                th_text(mut v, "formats-empty-title", tr(s.ko, "No templates yet", "아직 템플릿이 없어요"), 16.0, 500u16, th_fg())
+                let body = tr(
+                    s.ko,
+                    "Add one from a link, or learn a video you like and ask your agent to save a template from it.",
+                    "링크로 추가하거나, 마음에 드는 영상을 학습시킨 뒤 에이전트에게 템플릿으로 저장해 달라고 하세요.",
+                )
+                let st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(th_muted_fg()) })
+                v.text_box("formats-empty-body", body.clone(), .Fill, .Hug, st)
+            })
+            if !s.board.error.is_empty() {
+                board_error_line(s, mut v, "formats-error", s.board.error.clone())
+            }
+            return
+        }
+        if !s.board.error.is_empty() {
+            board_error_line(s, mut v, "formats-error", s.board.error.clone())
+            v.spacer("err-gap", .Fill, .Fixed { pt: 8.0 })
+        }
+        if narrow {
+            v.scroll("formats-stacked", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                if s.board.show_format_create {
+                    draw_format_create_card(s, mut v, inner_w)
+                }
+                v.col("format-list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                    draw_format_list(s, mut v, inner_w)
+                })
+                draw_format_detail_card(s, mut v)
+            }
+        } else {
+            v.row("formats-split", ui.Box { w: .Fill, h: .Fill, gap: 24.0, align: .Start }, |mut v| {
+                let list_w = if inner_w >= 700.0 { 288.0f32 } else { 240.0f32 }
+                v.col("format-list-pane", ui.Box { w: .Fixed { pt: list_w }, h: .Fill }, |mut v| {
+                    v.scroll("format-list-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                        draw_format_list(s, mut v, list_w)
+                    }
+                })
+                v.col("format-detail-pane", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    v.scroll("format-detail-scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                        if s.board.show_format_create {
+                            draw_format_create_card(s, mut v, inner_w - list_w - 24.0)
+                        }
+                        draw_format_detail_card(s, mut v)
+                    }
+                })
+            })
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Brief / Learn
+// ---------------------------------------------------------------------------
+
+priv fn board_purpose_title(ko: bool, purpose: str) -> str {
+    match purpose {
+        "promote" => tr(ko, "I run a business", "사업을 해요")
+        "tips" => tr(ko, "I teach what I know", "노하우를 나눠요")
+        "brand" => tr(ko, "I'm a creator", "크리에이터예요")
+        "own" => tr(ko, "Something else", "다른 일을 해요")
+        _ => ""
+    }
+}
+
+priv fn board_purpose_hint(ko: bool, purpose: str) -> str {
+    match purpose {
+        "promote" => tr(ko, "A product, app, shop or service", "제품, 앱, 가게, 서비스")
+        "tips" => tr(ko, "Expertise, how-tos, lessons", "전문 지식, 팁, 강의")
+        "brand" => tr(ko, "My day, my thoughts, my story", "내 일상, 생각, 이야기")
+        "own" => tr(ko, "Say it in your own words", "직접 설명할게요")
+        _ => tr(ko, "Pick the one closest to you.", "가장 가까운 걸 골라 주세요.")
+    }
+}
+
+priv fn board_purpose_placeholder(ko: bool, purpose: str) -> str {
+    match purpose {
+        "promote" => tr(ko, "e.g. A budgeting app for students. Light and friendly.", "예: 대학생을 위한 가계부 앱. 밝고 친근하게.")
+        "tips" => tr(ko, "e.g. Quick cooking tips for busy people.", "예: 바쁜 사람을 위한 간단 요리 팁.")
+        "brand" => tr(ko, "e.g. A designer sharing their day. Calm and honest.", "예: 디자이너의 하루를 담담하게 보여줘요.")
+        "own" => tr(ko, "e.g. Lyric videos for my band's songs.", "예: 우리 밴드 노래의 가사 영상.")
+        _ => tr(ko, "Who it's for, how it should feel, what to never say.", "누구를 위한 영상인지, 어떤 느낌이면 좋은지, 절대 하면 안 되는 말은 뭔지.")
+    }
+}
+
+priv fn board_platform_label(ko: bool, platform: str) -> str {
+    match platform {
+        "tiktok" => tr(ko, "TikTok", "틱톡")
+        "shorts" => tr(ko, "Shorts", "쇼츠")
+        "reels" => tr(ko, "Reels", "릴스")
+        "other" => tr(ko, "Other", "기타")
+        _ => platform.clone()
+    }
+}
+
+/// A simple coloured mark standing in for each platform's logo (the original ships
+/// its SVG brand marks; the native app has only Lucide glyphs).
+priv fn draw_platform_mark(mut v: ui.View<StudioMsg>, key: str, platform: str) {
+    let icon = "ellipsis"
+    let color = th_muted_fg()
+    match platform {
+        "tiktok" => { icon = "music"; color = th_fg() }
+        "shorts" => { icon = "play"; color = ui.Color.from_rgb(0xFF0000u32, 1.0) }
+        "reels" => { icon = "video"; color = ui.Color.from_rgb(0xFF0069u32, 1.0) }
+        _ => { icon = "ellipsis"; color = th_muted_fg() }
+    }
+    th_icon(mut v, key, icon, 16.0, color)
+}
+
+priv fn board_platform_chip(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    platform: str,
+) {
+    let selected = s.board.brief_platforms.contains(platform.clone())
+    let chip_id = v.scope_id().child("brief-platform-$platform")
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { th_over(th_card(), 0xF3BA25, 0.12) } else { th_over(th_card(), 0xFAFAFA, 0.06) })
+        hover_bg: .Some(if selected { th_over(th_card(), 0xF3BA25, 0.16) } else { th_over(th_card(), 0xFAFAFA, 0.10) })
+        pressed_bg: .Some(if selected { th_over(th_card(), 0xF3BA25, 0.20) } else { th_over(th_card(), 0xFAFAFA, 0.12) })
+        border_w: 1.0
+        border: .Some(if selected { th_brand() } else { ui.Color.clear() })
+        color: .Some(if selected { th_fg() } else { th_muted_fg() })
+        radius: 8.0
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
+        focus_for: chip_id
+    })
+    let label = board_platform_label(s.ko, platform.clone())
+    v.row("brief-platform-$platform", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: st }, |mut v| {
+        draw_platform_mark(mut v, "pl-icon", platform.clone())
+        th_text(mut v, "pl-label", label.clone(), 13.0, 500u16, if selected { th_fg() } else { th_muted_fg() })
+    })
+    v.on_click(StudioMsg.Board(.ToggleBriefPlatform(platform.clone())))
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+}
+
+priv fn board_brief_purpose_trigger(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let trigger_id = v.scope_id().child("brief-purpose-trigger")
+    let trigger_st = v.style(ui.Style {
+        bg: .Some(th_over(th_card(), 0xFFFFFF, 0.06))
+        hover_bg: .Some(th_over(th_card(), 0xFFFFFF, 0.10))
+        pressed_bg: .Some(th_over(th_card(), 0xFFFFFF, 0.12))
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        radius: 8.0
+        pad: ui.Insets { left: 13.0, top: 0.0, right: 9.0, bottom: 0.0 }
+        focus_for: trigger_id
+    })
+    let has_sel = !s.board.brief_purpose.is_empty()
+    let value = if has_sel { board_purpose_title(s.ko, s.board.brief_purpose.clone()) } else { tr(s.ko, "Choose", "고르기") }
+    v.col("brief-purpose", ui.Box { w: .Fixed { pt: 136.6 }, h: .Hug, gap: 4.0 }, |mut v| {
+        v.row("trigger", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, justify: .SpaceBetween, style: trigger_st }, |mut v| {
+            let font = th_font(13.0, 400u16)
+            let st = v.style(ui.Style { font, color: .Some(if has_sel { th_fg() } else { th_muted_fg() }) })
+            let short = board_one_line(mut v, value.clone(), font, 92.0)
+            v.text_box("value", short, .Fill, .Fixed { pt: 18.0 }, st)
+            th_icon(mut v, "chev", "chevron-down", 16.0, th_muted_fg())
+        })
+        v.on_click(StudioMsg.Board(.ToggleBriefPurpose))
+        v.describe(if s.board.brief_purpose_open { ui.EXPANDED | ui.SELECTABLE } else { ui.SELECTABLE }, value)
+        if s.board.brief_purpose_open {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(th_popover())
+                border: .Some(th_over(th_popover(), 0xFFFFFF, 0.08))
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 }
+            })
+            let options = cutfac.core.brief_purposes()
+            v.col("menu", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: menu_st }, |mut v| {
+                let i: u64 = 0
+                while i < options.len() {
+                    let p = options[i].clone()
+                    let is_sel = p == s.board.brief_purpose
+                    let rs = v.style(ui.Style {
+                        bg: .Some(if is_sel { th_over(th_popover(), 0xFAFAFA, 0.10) } else { ui.Color.clear() })
+                        hover_bg: .Some(th_over(th_popover(), 0xFAFAFA, 0.08))
+                        color: .Some(th_fg())
+                        font: th_font(13.0, if is_sel { 500u16 } else { 400u16 })
+                        radius: 6.0
+                        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }
+                    })
+                    let label = board_purpose_title(s.ko, p.clone())
+                    v.button_styled("brief-purpose-opt-$i", label.clone(), rs, StudioMsg.Board(.PickBriefPurpose(i)))
+                    v.describe(if is_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+                    i += 1
+                }
+            })
+        }
+    })
+}
+
+priv fn board_row_rule(mut v: ui.View<StudioMsg>, key: str, visible: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if visible { th_over(th_card(), 0xFFFFFF, 0.08) } else { ui.Color.clear() })
+    })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+    v.decorative()
+}
+
+priv fn draw_learn_row(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    entry: cutfac.core.LearnedSummary,
+) {
+    let lid = entry.id.clone()
+    let title = entry.title.clone()
     let is_notes = s.board.learn_notes_id == lid
     let is_forget = s.board.forget_id == lid
-    v.col("learn-card-$lid", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }, |mut v| {
-        v.row("learn-top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.text("learn-title", entry.title.clone(), title_st)
-            v.row("learn-badges", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                ui.kit.badge(mut v, "learn-kind", entry.kind.clone(), .Neutral, .Dark)
+    let kind_label = entry.kind.clone()
+    match entry.kind.clone() {
+        "page" => kind_label = tr(s.ko, "Web page", "웹 페이지")
+        "app" => kind_label = tr(s.ko, "App", "앱")
+        "video" => kind_label = tr(s.ko, "Video", "영상")
+        "folder" => kind_label = tr(s.ko, "Folder", "폴더")
+        "file" => kind_label = tr(s.ko, "File", "파일")
+        _ => {}
+    }
+    let icon = "file"
+    match entry.kind.clone() {
+        "page" => icon = "link"
+        "app" => icon = "app-window"
+        "video" => icon = "film"
+        "folder" => icon = "folder"
+        _ => icon = "file"
+    }
+    v.col("learn-row-wrap", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+        board_divider_on(mut v, "learn-row-div", th_card())
+        v.col("learn-card-$lid", ui.Box {
+            w: .Fill, h: .Hug, gap: 8.0,
+            pad: ui.Insets { left: 16.0, top: 12.0, right: 8.0, bottom: 12.0 }
+        }, |mut v| {
+            v.row("learn-top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
+                let thumb_st = v.style(ui.Style { bg: .Some(th_muted()), radius: 8.0 })
+                v.col("learn-thumb", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: thumb_st }, |mut v| {
+                    th_icon(mut v, "learn-thumb-icon", icon, 16.0, th_muted_fg())
+                })
+                v.col("learn-text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    let title_font = th_font(13.0, 500u16)
+                    let title_st = v.style(ui.Style { font: title_font, color: .Some(th_fg()) })
+                    let short_title = board_one_line(mut v, title.clone(), title_font, 260.0)
+                    v.text_box("learn-title", short_title, .Fill, .Fixed { pt: 18.0 }, title_st)
+                    let sub_font = th_font(12.0, 400u16)
+                    let sub_st = v.style(ui.Style { font: sub_font, color: .Some(th_muted_fg()) })
+                    let path = entry.abs_dir.clone()
+                    let sub = board_one_line(mut v, "$kind_label · $path", sub_font, 280.0)
+                    v.text_box("learn-sub", sub, .Fill, .Fixed { pt: 16.0 }, sub_st)
+                })
                 if entry.unread {
-                    ui.kit.badge(mut v, "learn-unread", tr(s.ko, "Unread", "읽지 않음"), .Warn, .Dark)
-                } else {
-                    ui.kit.badge(mut v, "learn-read", tr(s.ko, "Read", "읽음"), .Ok, .Dark)
+                    v.row("learn-unread", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        let dot_st = v.style(ui.Style { bg: .Some(th_brand()), corners: ui.CornerShape.Circle })
+                        v.rect("unread-dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                        v.decorative()
+                        th_text(mut v, "unread-label", tr(s.ko, "Not read yet", "아직 안 읽음"), 12.0, 400u16, th_muted_fg())
+                    })
                 }
+                v.row("learn-actions", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
+                    board_btn_on(
+                        mut v,
+                        "learn-notes-btn",
+                        if is_notes { tr(s.ko, "Hide notes", "노트 숨기기") } else { tr(s.ko, "Notes", "노트") },
+                        "",
+                        .Ghost,
+                        .Sm,
+                        true,
+                        .ToggleNotes(lid.clone()),
+                        th_card(),
+                    )
+                    board_icon_btn_on(
+                        mut v,
+                        "learn-forget-btn",
+                        "trash-2",
+                        .Ghost,
+                        28.0,
+                        16.0,
+                        false,
+                        true,
+                        StudioMsg.Board(.AskForget(lid.clone())),
+                        th_card(),
+                    )
+                    v.describe(if is_forget { ui.EXPANDED } else { 0u8 }, tr(s.ko, "Forget $title", "$title 잊기"))
+                })
             })
-        })
-        v.text("learn-path", entry.abs_dir.clone(), muted_st)
-        v.row("learn-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            board_small_button(
-                mut v,
-                "learn-notes-btn",
-                if is_notes { tr(s.ko, "Hide notes", "노트 숨기기") } else { tr(s.ko, "Notes", "노트") },
-                .ToggleNotes(lid.clone()),
-                false,
-            )
-            board_danger_button(mut v, "learn-forget-btn", tr(s.ko, "Forget", "잊기"), .AskForget(lid.clone()), false)
-        })
-        if is_notes {
-            ui.kit.card_toned(mut v, "learn-notes-panel", .Subtle, .Dark) { mut v =>
-                v.text("learn-notes-head", tr(s.ko, "Notes your agent kept", "에이전트가 남긴 노트"), muted_st)
-                if s.board.learn_notes.trim().is_empty() {
-                    v.text("learn-notes-empty", tr(s.ko, "Your agent kept nothing from this source yet.", "에이전트가 이 자료에서 아직 남긴 내용이 없습니다."), muted_st)
-                } else {
-                    v.text("learn-notes-body", s.board.learn_notes.clone(), body_st)
-                }
+            if is_notes {
+                let notes_box = v.style(ui.Style {
+                    bg: .Some(th_over(th_card(), 0xFAFAFA, 0.04))
+                    radius: 8.0
+                    pad: ui.Insets.all(10.0)
+                })
+                v.col("learn-notes-panel", ui.Box {
+                    w: .Fill, h: .Hug, gap: 4.0, style: notes_box,
+                    pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 }
+                }, |mut v| {
+                    th_text(mut v, "learn-notes-head", tr(s.ko, "Notes your agent kept", "에이전트가 남긴 노트"), 12.0, 400u16, th_muted_fg())
+                    if s.board.learn_notes.trim().is_empty() {
+                        th_text(mut v, "learn-notes-empty", tr(s.ko, "Your agent kept nothing from this source yet.", "에이전트가 이 자료에서 아직 남긴 내용이 없습니다."), 12.0, 400u16, th_muted_fg())
+                    } else {
+                        let st = v.style(ui.Style { font: th_font(13.0, 400u16), color: .Some(th_fg()) })
+                        v.text("learn-notes-body", s.board.learn_notes.clone(), st)
+                    }
+                })
             }
-        }
-        if is_forget {
-            ui.kit.callout(
-                mut v,
-                "learn-forget-confirm",
-                .Warn,
-                tr(s.ko, "Forget this source?", "이 자료를 잊을까요?"),
-                tr(s.ko, "Its saved files and the notes your agent wrote about it are removed. This cannot be undone.", "저장된 파일과 에이전트가 남긴 노트가 삭제됩니다. 되돌릴 수 없습니다."),
-                .Dark,
-            )
-            v.row("learn-forget-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                board_danger_button(mut v, "learn-forget-confirm-btn", tr(s.ko, "Forget source", "자료 잊기"), .ConfirmForget(lid.clone()), false)
-                board_small_button(mut v, "learn-forget-cancel", tr(s.ko, "Cancel", "취소"), .CancelForget, false)
-            })
-        }
+            if is_forget {
+                let confirm_st = v.style(ui.Style {
+                    bg: .Some(th_over(th_card(), 0xFF6467, 0.10))
+                    border: .Some(th_over(th_card(), 0xFF6467, 0.30))
+                    border_w: 1.0
+                    radius: 8.0
+                    pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+                })
+                v.col("learn-forget-confirm", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: confirm_st }, |mut v| {
+                    th_text(mut v, "forget-title", tr(s.ko, "Forget this source?", "이 자료를 잊을까요?"), 13.0, 500u16, th_destructive())
+                    let st = v.style(ui.Style { font: th_font(12.0, 400u16), color: .Some(th_muted_fg()) })
+                    v.text("forget-body", tr(s.ko, "Its saved files and the notes your agent wrote about it are removed. This cannot be undone.", "저장된 파일과 에이전트가 남긴 노트가 삭제됩니다. 되돌릴 수 없습니다."), st)
+                    v.row("learn-forget-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        let confirm_bg = th_over(th_card(), 0xFF6467, 0.10)
+                        board_btn_on(mut v, "learn-forget-confirm-btn", tr(s.ko, "Forget source", "자료 잊기"), "", .Destructive, .Sm, true, .ConfirmForget(lid.clone()), confirm_bg)
+                        board_btn_on(mut v, "learn-forget-cancel", tr(s.ko, "Cancel", "취소"), "", .Ghost, .Sm, true, .CancelForget, th_card())
+                    })
+                })
+            }
+        })
     })
 }
 
-priv fn draw_learn_page(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
-    let _ = height
-    let inner = ui.nonneg_f32(width - 32.0)
-    let narrow = inner < 620.0
-    let fstyle = studio_field_style(mut v)
-    let unread: u64 = 0
-    let i: u64 = 0
-    while i < s.learned.len() {
-        if s.learned[i].unread {
-            unread += 1
+priv fn board_wrap_text(mut v: ui.View<StudioMsg>, text: str, font: ui.Font, max_w: f32, max_lines: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let paras = text.split("\n")
+    let pi: u64 = 0
+    while pi < paras.len() {
+        let para = paras[pi].trim().clone()
+        if para.is_empty() {
+            if pi + 1 < paras.len() { lines.push("") }
+            pi += 1
+            continue
         }
+        let words = para.split(" ")
+        let cur = ""
+        let wi: u64 = 0
+        while wi < words.len() {
+            let word = words[wi].clone()
+            if word.is_empty() {
+                wi += 1
+                continue
+            }
+            let candidate = if cur.is_empty() { word.clone() } else { "$cur $word" }
+            if cur.is_empty() || v.measure_text(candidate.clone(), font) <= max_w {
+                cur = candidate
+            } else {
+                lines.push(cur.clone())
+                cur = word.clone()
+            }
+            wi += 1
+        }
+        if !cur.is_empty() { lines.push(cur.clone()) }
+        pi += 1
+    }
+    if lines.len() <= max_lines { return lines }
+    let out: Vec<str> = []
+    let k = max_lines - 1u64
+    let i: u64 = 0
+    while i < k {
+        out.push(lines[i].clone())
         i += 1
     }
-    let count = s.learned.len()
-    let subtitle = tr(s.ko, "$count sources · $unread unread", "자료 $count개 · 읽지 않음 $unread개")
-    board_heading(mut v, "learn-title", tr(s.ko, "Learn", "학습"), subtitle)
-    board_callout_error(s, mut v, "learn-error", s.board.error)
-    ui.kit.card_titled(
-        mut v,
-        "learn-add-card",
-        tr(s.ko, "Add a source", "자료 추가"),
-        tr(s.ko, "Paste a link or a folder path. Your agent reads it and keeps what matters for the next video.", "링크나 폴더 경로를 붙여 넣으세요. 에이전트가 읽고 다음 영상에 필요한 내용을 남깁니다."),
-        .Default,
-        .Dark,
-    ) { mut v =>
-        if narrow {
-            v.field(
-                "learn-source",
-                tr(s.ko, "Link or folder path", "링크 또는 폴더 경로"),
-                s.board.learn_source.clone(),
-                fstyle,
-                |move text| StudioMsg.Board(.LearnSource(move text)),
+    let rest: Vec<str> = []
+    let ri = k
+    while ri < lines.len() {
+        rest.push(lines[ri].clone())
+        ri += 1
+    }
+    let joined = std.text.join(rest, " ")
+    out.push(board_one_line(mut v, "$joined …", font, max_w))
+    out
+}
+
+priv fn board_brief_body_events(move ev: ui.InputEvent) -> ui.Reply<StudioMsg> {
+    match ev.kind {
+        .Focus => .Send(StudioMsg.Board(.BriefBodyFocus)),
+        .Blur => .Send(StudioMsg.Board(.BriefBodyBlur)),
+        _ => .Pass
+    }
+}
+
+priv fn draw_brief_page(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    let _ = h
+    let (left, col_w) = board_brief_col(w)
+    v.col("brief-page", ui.Box {
+        w: .Fill, h: .Fill,
+        pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 }
+    }, |mut v| {
+        v.scroll("brief-scroll", ui.Box {
+            w: .Fixed { pt: col_w }, h: .Fill, gap: 0.0,
+            pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 24.0 }
+        }) { mut v =>
+            let desc_font = th_font(13.0, 400u16)
+            let desc_st = v.style(ui.Style { font: desc_font, color: .Some(th_muted_fg()) })
+            let desc = tr(
+                s.ko,
+                "Your agent reads this page before every video, so the next one follows what you change.",
+                "에이전트가 영상을 만들 때마다 먼저 읽는 페이지예요. 여기서 바꾸면 다음 영상부터 반영돼요.",
             )
-            v.row("learn-add-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .End }, |mut v| {
-                board_button(mut v, "learn-add-btn", tr(s.ko, "Read source", "자료 읽기"), .AddLearnSource, true)
+            let short_desc = board_one_line(mut v, desc.clone(), desc_font, col_w)
+            v.text_box("brief-desc", short_desc, .Fill, .Fixed { pt: 18.0 }, desc_st)
+            v.spacer("brief-gap1", .Fill, .Fixed { pt: 24.0 })
+
+            let title_st = v.style(ui.Style { font: th_font(13.0, 500u16), color: .Some(th_fg()) })
+            let body_st = v.style(ui.Style { font: th_font(13.0, 400u16), color: .Some(th_muted_fg()) })
+            let dirty = s.board.brief_dirty || !s.board.brief_errors.is_empty()
+
+            // Section 1: What you make.
+            v.row("brief-sect-head", ui.Box {
+                w: .Fill, h: .Fixed { pt: 18.0 }, gap: 8.0, align: .End, justify: .SpaceBetween,
+                pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 }
+            }, |mut v| {
+                v.text_box("brief-sect-title", tr(s.ko, "What you make", "만드는 것"), .Hug, .Fixed { pt: 18.0 }, title_st)
+                if dirty {
+                    v.row("brief-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        board_btn(mut v, "brief-revert", tr(s.ko, "Revert", "되돌리기"), "", .Ghost, .Sm, s.board.brief_dirty, .BriefRevert)
+                        board_btn(mut v, "brief-save", tr(s.ko, "Save brief", "브리프 저장"), "", .Primary, .Sm, true, .SaveBrief)
+                    })
+                } else {
+                    // Original autosave note, shown only while saving/saved (invisible when idle).
+                    let out_st = v.style(ui.Style { opacity: 0.0 })
+                    v.row("brief-save-note", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, gap: 6.0, align: .Center, style: out_st }, |mut v| {
+                        th_icon(mut v, "save-check", "check", 14.0, th_muted_fg())
+                        th_text(mut v, "save-text", tr(s.ko, "Saved", "저장했어요"), 12.0, 400u16, th_muted_fg())
+                    })
+                }
             })
-        } else {
-            v.row("learn-add-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
-                v.field(
-                    "learn-source",
-                    tr(s.ko, "Link or folder path", "링크 또는 폴더 경로"),
-                    s.board.learn_source.clone(),
-                    fstyle,
-                    |move text| StudioMsg.Board(.LearnSource(move text)),
+            v.spacer("brief-gap2", .Fill, .Fixed { pt: 8.0 })
+            if !s.board.error.is_empty() {
+                board_error_line(s, mut v, "brief-error", s.board.error.clone())
+                v.spacer("brief-err-gap", .Fill, .Fixed { pt: 6.0 })
+            }
+            if !s.board.brief_errors.is_empty() {
+                board_error_line(s, mut v, "brief-save-error", s.board.brief_errors.clone())
+                v.spacer("brief-save-err-gap", .Fill, .Fixed { pt: 6.0 })
+            }
+
+            let card_st = v.style(ui.Style {
+                bg: .Some(th_card())
+                border: .Some(th_over(th_card(), 0xFAFAFA, 0.10))
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 4.0 }
+                shadow_blur: 2.0
+                shadow_dy: 1.0
+                shadow_alpha: 0.10
+            })
+            v.col("what-make-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+                // Purpose row.
+                v.col("brief-purpose-row", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                    board_row_rule(mut v, "brief-purpose-rule", false)
+                    v.row("brief-purpose-inner", ui.Box {
+                        w: .Fill, h: .Hug, gap: 14.0, align: .Center,
+                        pad: ui.Insets { left: 1.0, top: 14.0, right: 1.0, bottom: 15.0 }
+                    }, |mut v| {
+                        v.col("purpose-text", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            v.text_box("purpose-label", tr(s.ko, "What you do", "하는 일"), .Fill, .Fixed { pt: 17.9 }, title_st)
+                            v.text_box("purpose-hint", board_purpose_hint(s.ko, s.board.brief_purpose.clone()), .Fill, .Fixed { pt: 18.0 }, body_st)
+                        })
+                        board_brief_purpose_trigger(s, mut v)
+                    })
+                })
+                // Platforms row.
+                v.col("brief-platform-row", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                    board_row_rule(mut v, "brief-platform-rule", true)
+                    v.row("brief-platform-inner", ui.Box {
+                        w: .Fill, h: .Hug, gap: 14.0, align: .Center,
+                        pad: ui.Insets { left: 1.0, top: 14.0, right: 1.0, bottom: 15.0 }
+                    }, |mut v| {
+                        v.col("platform-text", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            v.text_box("platform-label", tr(s.ko, "Where videos go", "올리는 곳"), .Fill, .Fixed { pt: 17.9 }, title_st)
+                            let vertical = s.board.brief_platforms.contains("tiktok") ||
+                                s.board.brief_platforms.contains("shorts") ||
+                                s.board.brief_platforms.contains("reels")
+                            let hint = if vertical {
+                                tr(s.ko, "Vertical, 9:16", "세로, 9:16")
+                            } else {
+                                tr(s.ko, "Pick any. They set the shape and length.", "여러 개 골라도 돼요. 화면 비율과 길이가 여기에 맞춰져요.")
+                            }
+                            v.text_box("platform-hint", hint, .Fill, .Fixed { pt: 18.0 }, body_st)
+                        })
+                        v.row("platform-chips", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }, |mut v| {
+                            let order = cutfac.core.brief_platforms()
+                            let pi: u64 = 0
+                            while pi < order.len() {
+                                board_platform_chip(s, mut v, order[pi].clone())
+                                pi += 1
+                            }
+                        })
+                    })
+                })
+                // Notes row.
+                v.col("brief-notes-row", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                    board_row_rule(mut v, "brief-notes-rule", true)
+                    v.col("brief-notes-inner", ui.Box {
+                        w: .Fill, h: .Hug, gap: 0.0,
+                        pad: ui.Insets { left: 1.0, top: 14.0, right: 1.0, bottom: 15.0 }
+                    }, |mut v| {
+                        let label = if s.board.brief_purpose == "own" {
+                            tr(s.ko, "What do you want to make?", "무엇을 만들고 싶나요?")
+                        } else {
+                            tr(s.ko, "Notes for your agent", "에이전트에게 남길 말")
+                        }
+                        v.text_box("brief-body-label", label, .Fill, .Fixed { pt: 17.9 }, title_st)
+                        v.spacer("brief-label-gap", .Fill, .Fixed { pt: 8.0 })
+                        let font = th_font(13.0, 400u16)
+                        let focused = s.board.brief_body_focused
+                        let box_st = v.style(ui.Style {
+                            bg: .Some(th_over(th_card(), 0xFFFFFF, 0.06))
+                            border_w: 1.0
+                            border: .Some(ui.Color.clear())
+                            radius: 8.0
+                            clip_children: true
+                        })
+                        v.stack("brief-body-field-box", ui.Box {
+                            w: .Fill, h: .Fixed { pt: 96.0 }, style: box_st
+                        }, |mut v| {
+                            let line_font = th_font(13.0, 400u16)
+                            let line_h = 18.0f32
+                            let lines = if !focused {
+                                let raw = if s.board.brief_body.trim().is_empty() {
+                                    board_purpose_placeholder(s.ko, s.board.brief_purpose.clone())
+                                } else {
+                                    s.board.brief_body.clone()
+                                }
+                                board_wrap_text(mut v, raw, line_font, 570.0, 4u64)
+                            } else {
+                                []
+                            }
+                            v.col("brief-body-static", ui.Box {
+                                w: .Fill, h: .Fixed { pt: 96.0 }, gap: 0.0,
+                                pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+                            }, |mut v| {
+                                if !focused {
+                                    let empty = s.board.brief_body.trim().is_empty()
+                                    let color = if empty { th_muted_fg() } else { th_fg() }
+                                    let st = v.style(ui.Style { font: line_font, color: .Some(color) })
+                                    let li: u64 = 0
+                                    while li < lines.len() {
+                                        let line = lines[li].clone()
+                                        v.text_box("line-$li", line, .Fill, .Fixed { pt: line_h }, st)
+                                        li += 1
+                                    }
+                                }
+                            })
+                            let fg = if focused { th_fg() } else { ui.Color.clear() }
+                            let field_st = v.style(ui.Style {
+                                font
+                                bg: .Some(ui.Color.clear())
+                                color: .Some(fg)
+                                border_w: 0.0
+                                radius: 0.0
+                                pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+                            })
+                            let layer_spec = ui.FieldSpec {
+                                w: .Fill
+                                h: .Fixed { pt: 96.0 }
+                                font: .Some(font)
+                                style: field_st
+                            }
+                            v.field(
+                                "brief-body",
+                                board_purpose_placeholder(s.ko, s.board.brief_purpose.clone()),
+                                s.board.brief_body.clone(),
+                                layer_spec,
+                                |move text| StudioMsg.Board(.BriefBody(move text)),
+                            )
+                            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+                                board_brief_body_events(move ev)
+                            })
+                        })
+                    })
+                })
+            })
+            v.spacer("brief-gap3", .Fill, .Fixed { pt: 24.0 })
+
+            // Section 2: What your agent read.
+            v.col("materials-head", ui.Box {
+                w: .Fill, h: .Hug, gap: 2.0,
+                pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 }
+            }, |mut v| {
+                v.text_box("materials-title", tr(s.ko, "What your agent read", "에이전트가 읽은 자료"), .Fill, .Fixed { pt: 18.0 }, title_st)
+                v.text_box(
+                    "materials-desc",
+                    tr(s.ko, "Links, folders and files about what you make. Your agent keeps what matters from each.", "만드는 것에 관한 링크, 폴더, 파일이에요. 에이전트가 각각에서 중요한 내용을 간추려 둬요."),
+                    .Fill,
+                    .Fixed { pt: 18.0 },
+                    body_st,
                 )
-                board_button(mut v, "learn-add-btn", tr(s.ko, "Read source", "자료 읽기"), .AddLearnSource, true)
+            })
+            v.spacer("material-gap", .Fill, .Fixed { pt: 8.0 })
+
+            let src_st = v.style(ui.Style {
+                bg: .Some(th_card())
+                border: .Some(th_over(th_card(), 0xFAFAFA, 0.10))
+                border_w: 1.0
+                radius: 10.0
+                shadow_blur: 2.0
+                shadow_dy: 1.0
+                shadow_alpha: 0.10
+            })
+            v.col("learn-add-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: src_st }, |mut v| {
+                v.col("learn-add-wrap", ui.Box {
+                    w: .Fill, h: .Hug,
+                    pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0 }
+                }, |mut v| {
+                    let input_st = v.style(ui.Style {
+                        bg: .Some(th_over(th_card(), 0xFFFFFF, 0.06))
+                        border_w: 1.0
+                        border: .Some(ui.Color.clear())
+                        radius: 8.0
+                        pad: ui.Insets { left: 1.0, top: 0.0, right: 4.0, bottom: 0.0 }
+                    })
+                    v.row("learn-add-row", ui.Box {
+                        w: .Fill, h: .Fixed { pt: 40.0 }, gap: 0.0, align: .Center, style: input_st
+                    }, |mut v| {
+                        v.row("learn-input-addon", ui.Box {
+                            w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 28.0 }, gap: 0.0, align: .Center,
+                            pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                        }, |mut v| {
+                            th_icon(mut v, "learn-input-icon", "link", 16.0, th_muted_fg())
+                        })
+                        let font = th_font(13.0, 400u16)
+                        let field_st = v.style(ui.Style {
+                            font
+                            bg: .Some(ui.Color.clear())
+                            color: .Some(th_fg())
+                            border_w: 0.0
+                            radius: 0.0
+                            pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 }
+                        })
+                        let fspec = ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: 32.0 }
+                            font: .Some(font)
+                            style: field_st
+                        }
+                        v.field(
+                            "learn-source",
+                            tr(s.ko, "Paste a link or a folder path, or drop a file", "링크나 폴더 경로를 붙여 넣거나, 파일을 끌어 놓으세요"),
+                            s.board.learn_source.clone(),
+                            fspec,
+                            |move text| StudioMsg.Board(.LearnSource(move text)),
+                        )
+                        if !s.board.learn_source.trim().is_empty() {
+                            board_btn_on(mut v, "learn-add-btn", tr(s.ko, "Add", "추가"), "", .Primary, .Sm, true, .AddLearnSource, th_card())
+                        }
+                        // The folder picker needs a desktop panel outside the studio update path;
+                        // the affordance stays visible like the original's Choose…
+                        let choose_id = v.scope_id().child("learn-choose")
+                        let choose_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(th_over(th_card(), 0x2A2A2A, 0.50))
+                            pressed_bg: .Some(th_over(th_card(), 0x2A2A2A, 0.70))
+                            color: .Some(th_muted_fg())
+                            border_w: 1.0
+                            border: .Some(ui.Color.clear())
+                            corners: ui.CornerShape.Capsule
+                            radius: 16.0
+                            pad: ui.Insets { left: 11.0, top: 0.0, right: 13.0, bottom: 0.0 }
+                            focus_for: choose_id
+                        })
+                        v.row("learn-choose", ui.Box {
+                            w: .Fixed { pt: 106.0 }, h: .Fixed { pt: 32.0 }, gap: 4.0, align: .Center, justify: .Center, style: choose_st
+                        }, |mut v| {
+                            th_icon(mut v, "choose-icon", "folder-open", 16.0, th_muted_fg())
+                            th_text(mut v, "choose-label", tr(s.ko, "Choose…", "고르기…"), 13.0, 500u16, th_muted_fg())
+                        })
+                        v.describe(0, tr(s.ko, "Choose a folder or file", "폴더나 파일 고르기"))
+                    })
+                })
+                if s.learned.len() == 0 {
+                    board_divider_on(mut v, "learn-empty-div", th_card())
+                    v.col("learn-empty-hint", ui.Box {
+                        w: .Fill, h: .Hug, align: .Start,
+                        pad: ui.Insets.all(16.0)
+                    }, |mut v| {
+                        let hint_font = th_font(13.0, 400u16)
+                        let hint_st = v.style(ui.Style { font: hint_font, color: .Some(th_muted_fg()) })
+                        let hint = tr(s.ko, "Start with your website or your app's store page. A project folder or a video you like works too.", "웹사이트나 앱의 스토어 페이지로 시작해 보세요. 프로젝트 폴더나 마음에 드는 영상도 돼요.")
+                        let short = board_one_line(mut v, hint.clone(), hint_font, col_w - 34.0)
+                        v.text_box("learn-empty-text", short, .Fill, .Fixed { pt: 18.0 }, hint_st)
+                    })
+                } else {
+                    let j: u64 = 0
+                    while j < s.learned.len() {
+                        let entry = s.learned[j].clone()
+                        draw_learn_row(s, mut v, entry)
+                        j += 1
+                    }
+                }
             })
         }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+priv fn board_agent_label(ko: bool, id: str) -> str {
+    match id {
+        "claude" => "Claude Code"
+        "codex" => "Codex"
+        "opencode" => "OpenCode"
+        "antigravity" => "Antigravity"
+        "queue" => tr(ko, "Copy-paste queue", "복사해서 붙여넣기")
+        _ => id.clone()
     }
-    if s.learned.len() == 0 {
-        let t = ui.Theme.dark()
-        let st = v.style(ui.Style {
-            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-            color: .Some(t.muted)
+}
+
+priv fn board_settings_switch(mut v: ui.View<StudioMsg>, key: str, checked: bool, move msg: StudioMsg) {
+    let track_st = v.style(ui.Style {
+        bg: .Some(if checked { th_brand() } else { th_over(th_card(), 0xFAFAFA, 0.16) })
+        hover_bg: .Some(if checked { th_brand_hover() } else { th_over(th_card(), 0xFAFAFA, 0.22) })
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.all(2.0)
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 18.0 }, gap: 0.0, align: .Center,
+        justify: if checked { .End } else { .Start }, style: track_st
+    }, |mut v| {
+        let knob_st = v.style(ui.Style {
+            bg: .Some(if checked { th_fg() } else { th_muted_fg() })
+            corners: ui.CornerShape.Circle
         })
-        v.col("learn-empty", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
-            v.text("learn-empty-text", tr(s.ko, "Nothing learned yet. Start with your website, a folder of notes, or a video you like.", "아직 배운 자료가 없습니다. 웹사이트, 노트 폴더, 좋아하는 영상부터 시작해 보세요."), st)
-        })
-        return
-    }
-    v.scroll("learn-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-        let j: u64 = 0
-        while j < s.learned.len() {
-            let entry = s.learned[j].clone()
-            draw_learn_card(s, mut v, entry)
-            j += 1
-        }
-    }
+        v.rect("knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: knob_st })
+        v.decorative()
+    })
+    v.on_click(msg)
+    v.describe_switch(checked)
 }
 
-priv fn draw_kv_row(s: StudioState, mut v: ui.View<StudioMsg>, key: str, label: str, value: str) {
-    let t = ui.Theme.dark()
-    let label_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
+priv fn board_section_header(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    title: str,
+    description: str,
+) {
+    let st = v.style(ui.Style { font: th_font(13.0, 500u16), color: .Some(th_fg()) })
+    v.col("sect-head", ui.Box {
+        w: .Fill, h: .Hug, gap: 2.0,
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 }
+    }, |mut v| {
+        v.text_box("sect-title", title, .Fill, .Fixed { pt: 18.0 }, st)
+        if !description.is_empty() {
+            let d = v.style(ui.Style { font: th_font(13.0, 400u16), color: .Some(th_muted_fg()) })
+            v.text_box("sect-desc", description, .Fill, .Hug, d)
+        }
     })
-    let value_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
-        color: .Some(t.text)
-    })
-    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-        v.text("label", label, label_st)
-        v.text("value", value, value_st)
+    let _ = s
+}
+
+priv fn board_section_card_st(mut v: ui.View<StudioMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(th_card())
+        border: .Some(th_over(th_card(), 0xFAFAFA, 0.10))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 4.0 }
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
     })
 }
 
-priv fn draw_settings_page(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
-    let _ = width
-    let _ = height
-    let subtitle = tr(s.ko, "Project settings and language for this workspace.", "이 작업공간의 프로젝트 설정과 언어입니다.")
-    board_heading(mut v, "settings-title", tr(s.ko, "Settings", "설정"), subtitle)
-    board_callout_error(s, mut v, "settings-error", s.board.error)
-    if !s.board.prefs_error.is_empty() {
-        ui.kit.callout(
-            mut v,
-            "settings-prefs-error",
-            .Warn,
-            tr(s.ko, "Preferences only partly saved", "환경설정이 일부만 저장되었습니다"),
-            s.board.prefs_error.clone(),
-            .Dark,
-        )
-    }
-    v.scroll("settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-        ui.kit.card_titled(
-            mut v,
-            "settings-language",
-            tr(s.ko, "Language", "언어"),
-            tr(s.ko, "Used across Cutfac Studio.", "Cutfac Studio 전체에서 사용합니다."),
-            .Default,
-            .Dark,
-        ) { mut v =>
-            v.row("lang-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                board_selected_button(mut v, "lang-en", "English", .SetLocale(false), !s.ko)
-                board_selected_button(mut v, "lang-ko", "한국어", .SetLocale(true), s.ko)
+priv fn draw_settings_page(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    let _ = h
+    let (left, col_w) = board_narrow_col(w)
+    let desc_font = th_font(13.0, 400u16)
+    let desc_st = v.style(ui.Style { font: desc_font, color: .Some(th_muted_fg()) })
+    let title_st = v.style(ui.Style { font: th_font(13.0, 500u16), color: .Some(th_fg()) })
+    let body_st = v.style(ui.Style { font: th_font(13.0, 400u16), color: .Some(th_muted_fg()) })
+    let hint_st = v.style(ui.Style { font: th_font(12.0, 400u16), color: .Some(th_muted_fg()) })
+    v.col("settings-page", ui.Box {
+        w: .Fill, h: .Fill,
+        pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 }
+    }, |mut v| {
+        v.scroll("settings-scroll", ui.Box {
+            w: .Fixed { pt: col_w }, h: .Fill, gap: 0.0,
+            pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 24.0 }
+        }) { mut v =>
+            let desc = tr(s.ko, "Which agents make your videos, what they may do, and where the files live.", "영상을 만들 에이전트, 에이전트가 할 수 있는 일, 파일이 있는 곳을 정해요.")
+            let short_desc = board_one_line(mut v, desc.clone(), desc_font, col_w)
+            v.text_box("settings-desc", short_desc, .Fill, .Fixed { pt: 18.0 }, desc_st)
+            if !s.board.error.is_empty() {
+                v.spacer("err-gap", .Fill, .Fixed { pt: 8.0 })
+                board_error_line(s, mut v, "settings-error", s.board.error.clone())
+            }
+            if !s.board.prefs_error.is_empty() {
+                v.spacer("prefs-gap", .Fill, .Fixed { pt: 8.0 })
+                board_error_line(s, mut v, "settings-prefs-error", s.board.prefs_error.clone())
+            }
+            v.spacer("gap1", .Fill, .Fixed { pt: 24.0 })
+
+            // Your agents
+            board_section_header(
+                s,
+                mut v,
+                tr(s.ko, "Your agents", "에이전트"),
+                tr(
+                    s.ko,
+                    "Work you start from the board runs your agent with Cutfac's tools, connected or not. Connect it to use Cutfac from your agent's own chat too.",
+                    "보드에서 시작한 작업은 연결하지 않아도 컷팩의 도구로 에이전트를 실행해요. 연결하면 에이전트 자체 채팅에서도 컷팩을 쓸 수 있어요.",
+                ),
+            )
+            v.spacer("agents-gap", .Fill, .Fixed { pt: 8.0 })
+            draw_settings_agents(s, mut v, col_w)
+            v.spacer("gap2", .Fill, .Fixed { pt: 24.0 })
+
+            // Chat
+            board_section_header(s, mut v, tr(s.ko, "Chat", "채팅"), "")
+            v.spacer("chat-gap", .Fill, .Fixed { pt: 8.0 })
+            let chat_card = board_section_card_st(mut v)
+            v.col("settings-chat-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: chat_card }, |mut v| {
+                v.row("chat-row", ui.Box {
+                    w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween,
+                    pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 14.0 }
+                }, |mut v| {
+                    v.col("chat-text", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        v.text_box("follow-label", tr(s.ko, "Follow-up behavior", "후속 메시지 전송 방식"), .Fill, .Fixed { pt: 18.0 }, title_st)
+                        let is_queue = s.platform.profile.follow_up == "queue"
+                        let desc_text = if is_queue {
+                            tr(
+                                s.ko,
+                                "While the agent works, Enter queues a message for the next turn. ⌘Enter sends it right away. OpenCode and Antigravity always queue.",
+                                "작업 중 Enter를 누르면 대기열에 추가하고, ⌘Enter를 누르면 바로 전달해요. OpenCode와 Antigravity는 항상 대기열에 추가해요.",
+                            )
+                        } else {
+                            tr(
+                                s.ko,
+                                "While the agent works, Enter sends a message right away. ⌘Enter queues it for the next turn. OpenCode and Antigravity always queue.",
+                                "작업 중 Enter를 누르면 바로 전달하고, ⌘Enter를 누르면 대기열에 추가해요. OpenCode와 Antigravity는 항상 대기열에 추가해요.",
+                            )
+                        }
+                        let _ = desc_text
+                        let d_font = th_font(13.0, 400u16)
+                        let short_d = board_one_line(mut v, desc_text.clone(), d_font, col_w - 32.0 - 136.0)
+                        v.text_box("follow-desc", short_d, .Fill, .Fixed { pt: 18.0 }, body_st)
+                    })
+                    let selected_ix: u64 = if s.platform.profile.follow_up == "queue" { 1u64 } else { 0u64 }
+                    let labels: Vec<str> = [tr(s.ko, "Steer", "스티어링"), tr(s.ko, "Queue", "큐")]
+                    board_select_list(
+                        s,
+                        mut v,
+                        "follow-select",
+                        tr(s.ko, "Steer", "스티어링"),
+                        labels,
+                        .Some(selected_ix),
+                        s.board.follow_up_open,
+                        112.0,
+                        th_card(),
+                        StudioMsg.Board(.ToggleFollowUpMenu),
+                        |ix: u64| StudioMsg.Board(.PickFollowUp(ix)),
+                    )
+                })
+            })
+            v.spacer("gap3", .Fill, .Fixed { pt: 24.0 })
+
+            // Dictation
+            board_section_header(s, mut v, tr(s.ko, "Dictation", "음성 입력"), "")
+            v.spacer("dict-gap", .Fill, .Fixed { pt: 8.0 })
+            let dict_card = board_section_card_st(mut v)
+            v.col("settings-dictation-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: dict_card }, |mut v| {
+                v.row("dictation-row", ui.Box {
+                    w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween,
+                    pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 14.0 }
+                }, |mut v| {
+                    v.col("dictation-text", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        v.text_box("dictation-label", tr(s.ko, "Automatically correct dictation with AI", "AI로 받아쓰기 자동 교정"), .Fill, .Fixed { pt: 18.0 }, title_st)
+                        let desc_text = tr(
+                            s.ko,
+                            "Audio stays on this Mac. With Claude Code or Codex selected, only the new transcript goes to that agent for correction. This may count toward your usage. OpenCode and Antigravity skip automatic correction.",
+                            "녹음은 이 Mac에서만 처리해요. Claude Code나 Codex를 선택하면 새로 받아쓴 문장만 보내서 다듬어요. 에이전트 사용량에 포함될 수 있어요. OpenCode와 Antigravity에서는 자동 교정을 건너뛰어요.",
+                        )
+                        v.text("dictation-desc", desc_text, hint_st)
+                    })
+                    board_settings_switch(mut v, "dictation-switch", s.platform.profile.auto_correct, StudioMsg.Board(.ToggleDictation))
+                })
+            })
+            v.spacer("gap4", .Fill, .Fixed { pt: 24.0 })
+
+            // Your workspace
+            board_section_header(
+                s,
+                mut v,
+                tr(s.ko, "Your workspace", "워크스페이스"),
+                tr(s.ko, "Everything Cutfac makes is a plain file in this folder. You can back it up or put it in git.", "컷팩이 만드는 모든 것은 이 폴더의 일반 파일이에요. 백업하거나 git에 올려도 돼요."),
+            )
+            v.spacer("ws-gap", .Fill, .Fixed { pt: 8.0 })
+            let ws_card = board_section_card_st(mut v)
+            v.col("settings-workspace-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: ws_card }, |mut v| {
+                v.row("ws-name-row", ui.Box {
+                    w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween,
+                    pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 14.0 }
+                }, |mut v| {
+                    v.text_box("ws-name-label", tr(s.ko, "Name", "이름"), .Fill, .Fixed { pt: 18.0 }, title_st)
+                    th_text(mut v, "ws-name-value", s.workspace_name.clone(), 13.0, 400u16, th_fg())
+                })
+                board_divider_on(mut v, "ws-div-1", th_card())
+                v.row("ws-folder-row", ui.Box {
+                    w: .Fill, h: .Hug, gap: 12.0, align: .Start, justify: .SpaceBetween,
+                    pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 14.0 }
+                }, |mut v| {
+                    v.col("ws-folder-text", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        v.text_box("ws-folder-label", tr(s.ko, "Folder", "폴더"), .Fill, .Fixed { pt: 18.0 }, title_st)
+                        let mono = ui.Font.sized(12.0, ui.FACE_REGULAR)
+                        let path_st = v.style(ui.Style { font: mono, color: .Some(th_muted_fg()) })
+                        v.text("ws-folder-path", s.workspace_root.clone(), path_st)
+                    })
+                    board_btn_on(mut v, "settings-show-folder", tr(s.ko, "Show folder", "폴더 보기"), "folder-open", .Outline, .Sm, true, .ShowFolder, th_card())
+                })
+                board_divider_on(mut v, "ws-div-2", th_card())
+                v.row("ws-agent-row", ui.Box {
+                    w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween,
+                    pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 14.0 }
+                }, |mut v| {
+                    v.text_box("ws-agent-label", tr(s.ko, "Default agent", "기본 에이전트"), .Fill, .Fixed { pt: 18.0 }, title_st)
+                    let configured = if !s.chat.agent.is_empty() { s.chat.agent.clone() } else { "claude" }
+                    th_text(mut v, "ws-agent-value", board_agent_label(s.ko, configured), 13.0, 400u16, th_fg())
+                })
+            })
+            v.spacer("gap5", .Fill, .Fixed { pt: 24.0 })
+            draw_settings_privacy(s, mut v, col_w)
+            v.spacer("gap-priv", .Fill, .Fixed { pt: 24.0 })
+
+            // Language
+            board_section_header(s, mut v, tr(s.ko, "Language", "언어"), tr(s.ko, "Used across Cutfac Studio.", "Cutfac Studio 전체에서 사용합니다."))
+            v.spacer("lang-gap", .Fill, .Fixed { pt: 8.0 })
+            let lang_card = board_section_card_st(mut v)
+            v.col("settings-language-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: lang_card }, |mut v| {
+                v.row("lang-row", ui.Box {
+                    w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End,
+                    pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 12.0 }
+                }, |mut v| {
+                    board_btn_on(mut v, "lang-en", "English", "", if s.ko { .Ghost } else { .Primary }, .Sm, true, .SetLocale(false), th_card())
+                    board_btn_on(mut v, "lang-ko", "한국어", "", if s.ko { .Primary } else { .Ghost }, .Sm, true, .SetLocale(true), th_card())
+                })
             })
         }
-        ui.kit.card_titled(
-            mut v,
-            "settings-layout",
-            tr(s.ko, "Default video layout", "기본 영상 레이아웃"),
-            tr(s.ko, "How the Videos page arranges your items.", "영상 페이지에서 항목을 배치하는 방식입니다."),
-            .Default,
-            .Dark,
-        ) { mut v =>
-            v.row("layout-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                board_segment_button(mut v, "settings-layout-board", tr(s.ko, "Board", "보드"), s.board.layout == "board", .SetLayout("board"))
-                board_segment_button(mut v, "settings-layout-gallery", tr(s.ko, "Gallery", "갤러리"), s.board.layout == "gallery", .SetLayout("gallery"))
-            })
-        }
-        ui.kit.card_titled(
-            mut v,
-            "settings-project",
-            s.workspace_name.clone(),
-            tr(s.ko, "Plain files you can back up or keep in git.", "백업하거나 git에 넣을 수 있는 일반 파일입니다."),
-            .Default,
-            .Dark,
-        ) { mut v =>
-            draw_kv_row(s, mut v, "ws-name", tr(s.ko, "Name", "이름"), s.workspace_name.clone())
-            v.col("ws-path-col", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                studio_text(mut v, "ws-path-label", tr(s.ko, "Folder", "폴더"), true)
-                studio_text(mut v, "ws-path-value", s.workspace_root.clone(), false)
-            })
-            let item_n = s.items.len()
-            let fmt_n = s.formats.len()
-            let learn_n = s.learned.len()
-            draw_kv_row(s, mut v, "ws-items", tr(s.ko, "Videos", "영상"), "$item_n")
-            draw_kv_row(s, mut v, "ws-formats", tr(s.ko, "Templates", "템플릿"), "$fmt_n")
-            draw_kv_row(s, mut v, "ws-learned", tr(s.ko, "Learned sources", "학습한 자료"), "$learn_n")
-            draw_kv_row(s, mut v, "ws-brief", tr(s.ko, "Brief file", "브리프 파일"), "brief.md")
-        }
-    }
+    })
+    let _ = title_st;
 }
 
-/// Draws the Board, Templates, Brief, Learn and Settings pages into the center pane.
+// ---------------------------------------------------------------------------
+// Draw
+// ---------------------------------------------------------------------------
+
+/// Draws the Board, Templates, Brief, Learn and Settings pages into the content panel.
 pub fn draw_board(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
     let w = ui.nonneg_f32(width)
     let h = ui.nonneg_f32(height)
     if w <= 1.0 || h <= 1.0 {
         return
     }
-    let t = ui.Theme.dark()
-    let compact = s.active_tab is .Board && h < 480.0
-    let gap: f32 = if compact { 6.0 } else { 10.0 }
-    let root_st = v.style(ui.Style {
-        bg: .Some(t.bg)
-        pad: ui.Insets.all(if compact { 10.0 } else { 16.0 })
-        clip_children: true
-    })
-    v.col("board-root", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap, style: root_st }) { mut v =>
+    v.col("board-root", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 0.0 }) { mut v =>
         match s.active_tab {
             .Formats => draw_formats_page(s, mut v, w, h),
             .Brief => draw_brief_page(s, mut v, w, h),
-            .Learn => draw_learn_page(s, mut v, w, h),
+            .Learn => draw_brief_page(s, mut v, w, h),
             .Settings => draw_settings_page(s, mut v, w, h),
             _ => draw_videos_page(s, mut v, w, h),
         }
