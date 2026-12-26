@@ -1,0 +1,349 @@
+namespace cutfac.ui
+
+// Media and references strips under the preview (item-media.tsx, attachments.tsx).
+
+@derive(Eq, Show)
+pub struct EditMediaTile {
+    name: str
+    label: str
+    draft: bool
+    selected: bool
+    virtual: bool
+}
+
+priv fn edit_top_media(s: StudioState) -> Vec<str> {
+    let out: Vec<str> = []
+    for rel in s.media_files {
+        if rel.starts_with("references/") || rel.starts_with("review/ranges/") {
+            continue
+        }
+        if cutfac.core.fp_is_footage_path(rel) || cutfac.core.fp_is_image_path(rel) {
+            out.push(rel.clone())
+        }
+    }
+    out
+}
+
+pub fn edit_media_tiles(s: StudioState) -> Vec<EditMediaTile> {
+    let out: Vec<EditMediaTile> = []
+    let top = edit_top_media(s)
+    let caption_raw = edit_has_caption_draft(s) && s.selected_composition.is_none() &&
+        !edit_file_mode(s) && cutfac.core.fp_is_footage_path(s.media)
+    if caption_raw {
+        out.push(EditMediaTile {
+            name: "__caption_draft__"
+            label: tr(s.ko, "Draft", "편집본")
+            draft: true
+            selected: true
+            virtual: true
+        })
+        let i = 0u64
+        for rel in top {
+            out.push(EditMediaTile {
+                name: rel.clone()
+                label: edit_media_name(rel.clone())
+                draft: false
+                selected: false
+                virtual: false
+            })
+            i += 1u64
+        }
+        let _ = i
+        return out
+    }
+    if s.selected_composition is .Some(comp) && !edit_file_mode(s) {
+        let output = cutfac.core.fm_get_str(comp.film.clone(), "output") ?? "render.mp4"
+        let publishing = !s.edit.published
+        let mut_found = false
+        let rest: Vec<str> = []
+        for rel in top.clone() {
+            if rel == output {
+                mut_found = true
+            } else {
+                rest.push(rel.clone())
+            }
+        }
+        out.push(EditMediaTile {
+            name: output.clone()
+            label: if publishing { tr(s.ko, "Draft", "편집본") } else { edit_media_name(output.clone()) }
+            draft: publishing
+            selected: !edit_file_mode(s)
+            virtual: !mut_found
+        })
+        for rel in rest {
+            out.push(EditMediaTile {
+                name: rel.clone()
+                label: edit_media_name(rel.clone())
+                draft: false
+                selected: s.media == rel
+                virtual: false
+            })
+        }
+        return out
+    }
+    for rel in top {
+        out.push(EditMediaTile {
+            name: rel.clone()
+            label: edit_media_name(rel.clone())
+            draft: false
+            selected: s.media == rel
+            virtual: false
+        })
+    }
+    out
+}
+
+pub fn edit_has_media_strip(s: StudioState) -> bool {
+    edit_media_tiles(s).len() >= 2u64
+}
+
+priv fn edit_media_tile(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    tile: EditMediaTile,
+) {
+    let id = v.scope_id().child(key)
+    let selected = tile.selected
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(th_over(th_bg(), 0x2A2A2A, 0.50))
+        radius: 8.0
+        pad: ui.Insets.all(4.0)
+        focus_for: id
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 100.0 }, gap: 4.0, style: st }) { mut v =>
+        let thumb_st = v.style(ui.Style {
+            bg: .Some(th_muted())
+            radius: 8.0
+            border_w: if selected { 2.0 } else { 0.0 }
+            border: .Some(th_brand())
+            clip_children: true
+        })
+        v.stack("thumb", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 72.0 }, style: thumb_st }) { mut v =>
+            if tile.draft {
+                v.col("draft-icon", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                    th_icon(mut v, "icon", "layers", 20.0, th_muted_fg())
+                }
+            } else {
+                let shown = false
+                if tile.name == s.media && edit_decoder_current(s) && s.player.thumbs.len() > 0u64 {
+                    let img = s.player.thumbs[0]
+                    if !ui.ImageId.is_none(img) {
+                        v.image("thumb-img", ui.Size { w: 72.0, h: 72.0 }, img)
+                        shown = true
+                    }
+                }
+                if !shown {
+                    v.col("thumb-empty", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                        if cutfac.core.fp_is_image_path(tile.name.clone()) {
+                            th_icon(mut v, "icon", "image", 20.0, th_muted_fg())
+                        } else {
+                            th_icon(mut v, "icon", "clapperboard", 20.0, th_muted_fg())
+                        }
+                    }
+                }
+            }
+        }
+        let label_color = if selected { th_fg() } else { th_muted_fg() }
+        let weight = if selected { 500u16 } else { 400u16 }
+        edit_text(mut v, "name", edit_fit_text(tile.label.clone(), 68.0, 12.0), 12.0, weight, label_color, .Fixed { pt: 72.0 }, .Fixed { pt: 16.0 }, .Left)
+    }
+    if !tile.virtual {
+        v.on_click(StudioMsg.Edit(EditMsg.SelectMedia(tile.name.clone())))
+    } else if tile.draft && tile.name != "__caption_draft__" {
+        v.on_click(StudioMsg.Edit(EditMsg.SelectMedia(tile.name.clone())))
+    }
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, tile.label)
+}
+
+priv fn edit_paint_dashed_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let dash = 5.0
+    let gap = 4.0
+    let t = 0.0f32
+    while t < w {
+        let a = t
+        let b = if t + dash < w { t + dash } else { w }
+        edit_line(mut c, x + a, y, x + b, y, 1.0, ink)
+        edit_line(mut c, x + a, y + h, x + b, y + h, 1.0, ink)
+        t += dash + gap
+    }
+    t = 0.0
+    while t < h {
+        let a = t
+        let b = if t + dash < h { t + dash } else { h }
+        edit_line(mut c, x, y + a, x, y + b, 1.0, ink)
+        edit_line(mut c, x + w, y + a, x + w, y + b, 1.0, ink)
+        t += dash + gap
+    }
+}
+
+priv fn edit_add_tile(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    title: str,
+    move msg: StudioMsg,
+) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(th_over(th_bg(), 0x2A2A2A, 0.50))
+        radius: 8.0
+        pad: ui.Insets.all(1.0)
+        border_w: 1.0
+        border: .Some(th_border())
+        clip_children: false
+        focus_for: id
+    })
+    let _ = st
+    v.stack(key, ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 100.0 } }) { mut v =>
+        v.canvas_static("edit-media-add-border", ui.Size { w: 80.0, h: 100.0 }, |mut c| {
+            edit_paint_dashed_rect(mut c, 0.5, 0.5, 79.0, 99.0, th_border())
+        })
+        v.col("add-box", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 100.0 }, justify: .Center, align: .Center, gap: 4.0 }) { mut v =>
+            th_icon(mut v, "icon", "plus", 16.0, th_muted_fg())
+            edit_text(mut v, "label", tr(s.ko, "Add", "추가"), 12.0, 400u16, th_muted_fg(), .Hug, .Fixed { pt: 16.0 }, .Center)
+        }
+    }
+    v.on_click(move msg)
+    v.describe(ui.SELECTABLE, title)
+}
+
+pub fn edit_media_strip_shown(s: StudioState) -> bool {
+    edit_has_media_strip(s) || !s.edit.references.is_empty()
+}
+
+priv fn edit_draw_strip_title(
+    mut v: ui.View<StudioMsg>,
+    title: str,
+    panel_w: f32,
+) {
+    let h_st = v.style(ui.Style {
+        font: th_font(12.0, 500u16)
+        color: .Some(th_muted_fg())
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 4.0 }
+    })
+    v.col("head", ui.Box { w: .Fixed { pt: panel_w }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        v.text_box("title", title, .Fixed { pt: panel_w }, .Fixed { pt: 20.0 }, h_st)
+    }
+}
+
+priv fn edit_draw_media_strip(s: StudioState, mut v: ui.View<StudioMsg>, panel_w: f32, panel_h: f32) {
+    v.col("edit-media-panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Fixed { pt: panel_h }, gap: 0.0 }) { mut v =>
+        edit_draw_strip_title(mut v, tr(s.ko, "Media", "미디어"), panel_w)
+        let clip_st = v.style(ui.Style { clip_children: true })
+        v.row("edit-media-tiles", ui.Box { w: .Fixed { pt: panel_w }, h: .Fixed { pt: 100.0 }, gap: 8.0, align: .Start, style: clip_st }) { mut v =>
+            let tiles = edit_media_tiles(s)
+            let count = 0u64
+            let placed = 0u64
+            for tile in tiles {
+                if panel_w > 4.0 && placed.to_f32() * 88.0 < panel_w + 8.0 {
+                    if tile.draft {
+                        edit_media_tile(s, mut v, "edit-media-draft", tile)
+                    } else {
+                        edit_media_tile(s, mut v, "edit-media-tile-$count", tile)
+                        count += 1u64
+                    }
+                }
+                placed += 1u64
+            }
+            edit_add_tile(s, mut v, "edit-media-add", tr(s.ko, "Add a video or image", "영상이나 이미지 추가"), StudioMsg.Edit(.ImportMedia))
+        }
+    }
+}
+
+priv fn edit_draw_reference_strip(s: StudioState, mut v: ui.View<StudioMsg>, panel_w: f32, panel_h: f32) {
+    v.col("edit-reference-panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Fixed { pt: panel_h }, gap: 0.0 }) { mut v =>
+        edit_draw_strip_title(mut v, tr(s.ko, "Reference files", "참고 파일"), panel_w)
+        let clip_st = v.style(ui.Style { clip_children: true })
+        v.row("edit-reference-tiles", ui.Box { w: .Fixed { pt: panel_w }, h: .Fixed { pt: 100.0 }, gap: 8.0, align: .Start, style: clip_st }) { mut v =>
+            let i = 0u64
+            let placed = 0u64
+            for reference in s.edit.references {
+                if panel_w > 4.0 && placed.to_f32() * 88.0 < panel_w + 8.0 {
+                    let key = "edit-ref-tile-$i"
+                    let id = v.scope_id().child(key)
+                    let st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(th_over(th_bg(), 0x2A2A2A, 0.50))
+                        radius: 8.0
+                        pad: ui.Insets.all(4.0)
+                        focus_for: id
+                    })
+                    v.col(key, ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 100.0 }, gap: 4.0, style: st }) { mut v =>
+                        let thumb_st = v.style(ui.Style { bg: .Some(th_muted()), radius: 8.0 })
+                        v.row("thumb", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 72.0 }, gap: 0.0, align: .Center, justify: .Center, style: thumb_st }) { mut v =>
+                            let icon = if reference.dir {
+                                "folder"
+                            } else if reference.kind == "video" {
+                                "clapperboard"
+                            } else if reference.kind == "image" {
+                                "image"
+                            } else {
+                                "file-text"
+                            }
+                            th_icon(mut v, "icon", icon, 20.0, th_muted_fg())
+                        }
+                        edit_text(mut v, "name", edit_fit_text(reference.name.clone(), 68.0, 12.0), 12.0, 400u16, th_muted_fg(), .Fixed { pt: 72.0 }, .Fixed { pt: 16.0 }, .Left)
+                    }
+                    if !reference.dir && (reference.kind == "video" || reference.kind == "image") {
+                        v.on_click(StudioMsg.Edit(EditMsg.SelectMedia(reference.path.clone())))
+                    }
+                    v.describe(ui.SELECTABLE, reference.name.clone())
+                    placed += 1u64
+                }
+                i += 1u64
+            }
+            edit_add_tile(s, mut v, "edit-reference-add", tr(s.ko, "Attach files", "파일 첨부"), StudioMsg.Edit(.AttachReference))
+        }
+    }
+}
+
+pub fn edit_draw_dock_strips(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    inner_w: f32,
+    dock_h: f32,
+) {
+    let has_media = edit_has_media_strip(s)
+    let has_refs = !s.edit.references.is_empty()
+    if !has_media && !has_refs {
+        return
+    }
+    // 12px gap handle with the centered pill; drag to resize, double-click to reset.
+    let handle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(th_over(th_bg(), 0xFAFAFA, 0.03))
+    })
+    v.stack("edit-media-handle", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 12.0 } }) { mut v =>
+        v.row("handle-row", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 12.0 }, gap: 0.0, align: .Center, justify: .Center, style: handle_st }) { mut v =>
+            let pill_st = v.style(ui.Style { bg: .Some(th_over(th_bg(), 0xFFFFFF, 0.08)), radius: 6.0 })
+            v.rect("handle-pill", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 4.0 }, style: pill_st })
+        }
+        v.rect("edit-dock-handle-hit", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 12.0 } })
+        v.on_drag(|ev| .Some(StudioMsg.Edit(EditMsg.DockDrag(ev))))
+        v.on_click(StudioMsg.Edit(.DockReset))
+        v.describe(ui.SELECTABLE, tr(s.ko, "Drag to resize, double-click to reset", "드래그해서 크기 조절, 더블클릭하면 원래 크기"))
+    }
+    if has_media && has_refs {
+        let gap: f32 = 12.0
+        let half_raw = (inner_w - gap) / 2.0
+        let half = if half_raw < 1.0 { 1.0 } else { half_raw }
+        v.row("edit-dock-strips", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: dock_h }, gap: 0.0, align: .Start }) { mut v =>
+            edit_draw_media_strip(s, mut v, half, dock_h)
+            let split_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+            v.stack("edit-strip-split-handle", ui.Box { w: .Fixed { pt: gap }, h: .Fixed { pt: dock_h }, style: split_st }) { mut v =>
+                v.row("split-pill-row", ui.Box { w: .Fixed { pt: gap }, h: .Fixed { pt: dock_h }, gap: 0.0, align: .Center, justify: .Center }) { mut v =>
+                    let pill_st = v.style(ui.Style { bg: .Some(th_over(th_bg(), 0xFFFFFF, 0.08)), radius: 6.0 })
+                    v.rect("split-pill", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 24.0 }, style: pill_st })
+                }
+            }
+            edit_draw_reference_strip(s, mut v, half, dock_h)
+        }
+    } else if has_media {
+        edit_draw_media_strip(s, mut v, inner_w, dock_h)
+    } else {
+        edit_draw_reference_strip(s, mut v, inner_w, dock_h)
+    }
+}

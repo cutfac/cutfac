@@ -593,3 +593,34 @@ test "resume keeps only the 48 most recent views" {
         assert newest.playhead == 49.0
     }
 }
+
+test "pointed hint flag and dock height persist in the resume envelope" {
+    provide { std.sys.MemFs } {
+        rt_fixture_profile()?
+        let s = rt_state("/studio", "item-p", "70", ["clip.mp4"])
+        resume_ensure_loaded(mut s)
+        assert !s.resume.pointed
+        s.resume.pointed = true
+        s.resume.dock_bottom = 176.0
+        resume_save_prefs(mut s)
+        let s2 = StudioState {
+            workspace_name: "Resume Tests"
+            workspace_root: "/studio"
+            platform: PlatformState { profile: rt_profile("/studio") }
+        }
+        resume_ensure_loaded(mut s2)
+        assert s2.resume.pointed
+        assert (s2.resume.dock_bottom - 176.0).abs() < 0.001
+        // Double-click reset returns the dock to its default height.
+        s2.resume.dock_bottom = 0.0
+        resume_save_prefs(mut s2)
+        let s3 = StudioState {
+            workspace_name: "Resume Tests"
+            workspace_root: "/studio"
+            platform: PlatformState { profile: rt_profile("/studio") }
+        }
+        resume_ensure_loaded(mut s3)
+        assert s3.resume.pointed
+        assert s3.resume.dock_bottom == 0.0
+    }
+}

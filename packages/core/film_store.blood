@@ -14,8 +14,36 @@ priv struct FilmStoreLive {
     revision: str
     output: str
     assets: Vec<FilmAsset>
+    stamps: Vec<FilmSourceStamp> = []
     published: bool
     changes: Option<Vec<FilmChange>>
+}
+
+priv struct FilmSourceStamp {
+    src: str
+    ok: bool = false
+    len: u64 = 0
+    modified_ns: i64 = 0
+    inode: u64 = 0
+    inode_hi: u64 = 0
+    dev: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+priv struct FilmDigestEntry {
+    src: str
+    digest: str
+    len: u64 = 0
+    modified_ns: i64 = 0
+    inode: u64 = 0
+    inode_hi: u64 = 0
+    dev: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+priv struct FilmDigestCache {
+    version: u64 = 1
+    entries: Vec<FilmDigestEntry> = []
 }
 
 priv struct FilmStoreUpdated {
@@ -33,6 +61,7 @@ priv struct FilmStoreReq {
     restore: Option<str> = .None
     if_match_owner: Option<str> = .None
     if_match_film: Option<str> = .None
+    record_at: Option<str> = .None
 }
 
 priv struct FilmStorePlan {
@@ -43,11 +72,23 @@ priv struct FilmStorePlan {
     manifest: FilmManifest
     manifest_changed: bool
     before_revision: str
+    before_stamps: Vec<FilmSourceStamp> = []
+    asset_stamps: Vec<FilmSourceStamp> = []
     owner: str
     capture: Option<FilmStoreCapture>
     adopt_request: std.json.Value
     clear_review: bool = false
     native_alias: Option<str> = .None
+    record: Option<FilmStoreRecord> = .None
+}
+
+priv struct FilmStoreRecord {
+    has_prev: bool
+    prev_revision: str
+    prev_film: std.json.Value
+    prev_assets: Vec<FilmAsset>
+    feedback_id: str
+    at: str
 }
 
 priv struct FilmStoreCapture {
@@ -190,33 +231,260 @@ priv fn film_store_check_film_token(
     ()
 }
 
+priv fn film_store_stat(ws: Workspace, rel: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(ws.stat(rel)?)
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => .None
+    }
+}
+
+priv fn film_store_stamp_of(ws: Workspace, src: str, rel: str) -> FilmSourceStamp needs { std.sys.Fs } {
+    match film_store_stat(ws, rel) {
+        .Some(st) => {
+            if st.kind == .File {
+                FilmSourceStamp {
+                    src: src.clone(),
+                    ok: true,
+                    len: st.len,
+                    modified_ns: st.modified.ns,
+                    inode: st.inode,
+                    inode_hi: st.inode_hi,
+                    dev: st.dev,
+                }
+            } else {
+                FilmSourceStamp { src: src.clone(), ok: false }
+            }
+        }
+        .None => FilmSourceStamp { src: src.clone(), ok: false }
+    }
+}
+
+priv fn film_store_stamp_matches(ws: Workspace, rel: str, stamp: FilmSourceStamp) -> bool needs { std.sys.Fs } {
+    if !stamp.ok {
+        return false
+    }
+    match film_store_stat(ws, rel) {
+        .Some(st) => st.kind == .File && st.len == stamp.len && st.modified.ns == stamp.modified_ns &&
+            st.inode == stamp.inode && st.inode_hi == stamp.inode_hi && st.dev == stamp.dev
+        .None => false
+    }
+}
+
+priv fn film_store_find_stamp(stamps: Vec<FilmSourceStamp>, src: str) -> Option<FilmSourceStamp> {
+    for stamp in stamps {
+        if stamp.src == src {
+            return .Some(stamp.clone())
+        }
+    }
+    .None
+}
+
+priv fn film_store_cache_rel(ws: Workspace, item_id: str) -> str {
+    ".cutfac/compose-cache/${file_key(item_id)}.json"
+}
+
+priv fn film_store_cache_load(ws: Workspace, item_id: str) -> Vec<FilmDigestEntry> needs { std.sys.Fs } {
+    let rel = film_store_cache_rel(ws, item_id.clone())
+    let raw: Option<str> = try {
+        if ws.exists(rel.clone())? { .Some(ws.read_text(rel)?) } else { .None }
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => .None
+    }
+    let .Some(text) = raw else { return [] }
+    let parsed = std.json.decode<FilmDigestCache>(text) ?? FilmDigestCache {}
+    if parsed.version != 1u64 { return [] }
+    parsed.entries
+}
+
+priv fn film_store_cache_save(
+    ws: Workspace,
+    item_id: str,
+    assets: Vec<FilmAsset>,
+    stamps: Vec<FilmSourceStamp>,
+) -> () needs { std.sys.Fs } fails { WorkspaceError } {
+    let entries: Vec<FilmDigestEntry> = []
+    let i = 0u64
+    while i < assets.len() {
+        let asset = assets[i].clone()
+        if asset.digest != "missing" && i < stamps.len() {
+            let st = stamps[i].clone()
+            if st.ok && st.src == asset.src {
+                entries.push(FilmDigestEntry {
+                    src: asset.src.clone(),
+                    digest: asset.digest.clone(),
+                    len: st.len,
+                    modified_ns: st.modified_ns,
+                    inode: st.inode,
+                    inode_hi: st.inode_hi,
+                    dev: st.dev,
+                })
+            }
+        }
+        i += 1u64
+    }
+    let cache = FilmDigestCache { version: 1u64, entries }
+    let rel = film_store_cache_rel(ws, item_id)
+    let encoded = std.json.encode(cache)
+    let same = try {
+        ws.exists(rel.clone())? && ws.read_text(rel.clone())? == encoded
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+    }
+    if same { return }
+    ws.mkdir(".cutfac")?
+    ws.mkdir(".cutfac/compose-cache")?
+    film_rev_write_text(ws, rel, encoded)?
+}
+
+priv fn film_store_cache_digest(
+    entries: Vec<FilmDigestEntry>,
+    src: str,
+    stamp: FilmSourceStamp,
+) -> Option<str> {
+    if !stamp.ok {
+        return .None
+    }
+    for e in entries {
+        if e.src == src && e.len == stamp.len && e.modified_ns == stamp.modified_ns &&
+            e.inode == stamp.inode && e.inode_hi == stamp.inode_hi && e.dev == stamp.dev &&
+            e.digest.len() == 64u64 {
+            return .Some(e.digest.clone())
+        }
+    }
+    .None
+}
+
+priv fn film_store_collect_assets_stamped(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    prev_assets: Vec<FilmAsset>,
+    prev_stamps: Vec<FilmSourceStamp>,
+    mut mut_stamps: Vec<FilmSourceStamp>,
+) -> Vec<FilmAsset> needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let sources = film_sources(film)
+    let assets: Vec<FilmAsset> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = sources[i].clone()
+        let rel = "$item_dir/$src"
+        if !film_path_ok(src) {
+            fail CompositionError.SceneNotFound { id: src }
+        }
+        let prior_digest = film_rev_asset_digest(prev_assets, src.clone())
+        let prior_stamp = film_store_find_stamp(prev_stamps, src.clone())
+        if !fp_is_model_path(src) && prior_digest is .Some(d) && prior_stamp is .Some(ps) &&
+            d != "missing" && film_store_stamp_matches(ws, rel.clone(), ps.clone()) {
+            assets.push(FilmAsset { src: src.clone(), digest: d.clone() })
+            mut_stamps.push(ps.clone())
+            i += 1
+            continue
+        }
+        let stamp = film_store_stamp_of(ws, src.clone(), rel.clone())
+        let maybe = film_rev_read_source_opt(ws, rel)?
+        match move maybe {
+            .None => {
+                if fp_is_model_path(src) {
+                    fail CompositionError.SceneNotFound { id: src }
+                }
+                assets.push(FilmAsset { src: src.clone(), digest: "missing" })
+                mut_stamps.push(FilmSourceStamp { src: src.clone(), ok: false })
+            }
+            .Some(bytes) => {
+                if fp_is_model_path(src) && !ca_model_self_contained(bytes.view_of()) {
+                    fail CompositionError.SceneNotFound { id: src }
+                }
+                let digest = film_rev_sha256_vec(bytes)
+                assets.push(FilmAsset { src: src.clone(), digest })
+                mut_stamps.push(stamp)
+            }
+        }
+        i += 1
+    }
+    assets
+}
+
 priv fn film_store_precommit(
     ws: Workspace,
     item_id: str,
     plan: FilmStorePlan,
 ) -> () needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
     let item_dir = film_rev_item_dir(ws, item_id)
-    for asset in plan.assets {
-        let stamp = match film_rev_read_source_opt(ws, "$item_dir/${asset.src}")? {
-            .Some(bytes) => film_rev_sha256_vec(bytes)
-            .None => "missing"
-        }
-        if stamp != asset.digest {
-            fail CompositionError.StaleRevision { expected: asset.digest.clone(), actual: stamp }
-        }
-    }
-    let current_opt = film_store_observe(ws, item_id)
-    let actual_rev = film_store_current_revision(current_opt)
-    if current_opt.is_none() && film_rev_file_exists(ws, film_rev_live_rel(ws, item_id)) {
-        fail CompositionError.SceneNotFound { id: FILM_LIVE_FILE.clone() }
-    }
-    if actual_rev != plan.before_revision {
-        fail CompositionError.StaleRevision {
-            expected: plan.before_revision.clone(),
-            actual: actual_rev,
+    let mut_assets_ok = plan.asset_stamps.len() == plan.assets.len()
+    if mut_assets_ok {
+        let i = 0u64
+        while i < plan.assets.len() {
+            let asset = plan.assets[i].clone()
+            let st = plan.asset_stamps[i].clone()
+            if st.src != asset.src || !film_store_stamp_matches(ws, "$item_dir/${asset.src}", st) {
+                mut_assets_ok = false
+                break
+            }
+            i += 1u64
         }
     }
-    if actual_rev.is_empty() && !film_rev_output_allowed(ws, item_id, plan.prepared.output) {
+    if !mut_assets_ok {
+        let i = 0u64
+        while i < plan.assets.len() {
+            let asset = plan.assets[i].clone()
+            let stamp = match film_rev_read_source_opt(ws, "$item_dir/${asset.src}")? {
+                .Some(bytes) => film_rev_sha256_vec(bytes)
+                .None => "missing"
+            }
+            if stamp != asset.digest {
+                fail CompositionError.StaleRevision { expected: asset.digest.clone(), actual: stamp }
+            }
+            i += 1u64
+        }
+    }
+    let live_rel = film_rev_live_rel(ws, item_id)
+    let mut_before_ok = true
+    if plan.before_revision.is_empty() {
+        if film_rev_file_exists(ws, live_rel.clone()) {
+            fail CompositionError.SceneNotFound { id: FILM_LIVE_FILE.clone() }
+        }
+    } else if plan.before_stamps.len() > 0u64 {
+        let i = 0u64
+        while i < plan.before_stamps.len() {
+            let st = plan.before_stamps[i].clone()
+            if !film_store_stamp_matches(ws, "$item_dir/${st.src}", st) {
+                mut_before_ok = false
+                break
+            }
+            i += 1u64
+        }
+    } else {
+        let current_opt = film_store_observe(ws, item_id)
+        let actual_rev = film_store_current_revision(current_opt)
+        if current_opt.is_none() && film_rev_file_exists(ws, live_rel.clone()) {
+            fail CompositionError.SceneNotFound { id: FILM_LIVE_FILE.clone() }
+        }
+        if actual_rev != plan.before_revision {
+            fail CompositionError.StaleRevision {
+                expected: plan.before_revision.clone(),
+                actual: actual_rev,
+            }
+        }
+    }
+    if !mut_before_ok {
+        let current_opt = film_store_observe(ws, item_id)
+        let actual_rev = film_store_current_revision(current_opt)
+        if current_opt.is_none() && film_rev_file_exists(ws, live_rel.clone()) {
+            fail CompositionError.SceneNotFound { id: FILM_LIVE_FILE.clone() }
+        }
+        if actual_rev != plan.before_revision {
+            fail CompositionError.StaleRevision {
+                expected: plan.before_revision.clone(),
+                actual: actual_rev,
+            }
+        }
+    }
+    if plan.before_revision.is_empty() && !film_rev_output_allowed(ws, item_id, plan.prepared.output) {
         fail CompositionError.SceneNotFound { id: plan.prepared.output.clone() }
     }
     let _ = film_store_check_owner(ws, item_id, .Some(plan.owner.clone()))?
@@ -338,16 +606,31 @@ priv fn film_store_observe(ws: Workspace, item_id: str) -> Option<FilmStoreLive>
     let item_dir = film_rev_item_dir(ws, item_id)
     let stamps: Vec<str> = []
     let assets: Vec<FilmAsset> = []
+    let source_stamps: Vec<FilmSourceStamp> = []
+    let cached = film_store_cache_load(ws, item_id.clone())
     let i: u64 = 0
     while i < sources.len() {
         let src = sources[i].clone()
-        let maybe = film_rev_read_bytes(ws, "$item_dir/$src")
-        let digest = match move maybe {
-            .Some(bytes) => film_rev_sha256_vec(bytes)
-            .None => "missing"
+        let rel = "$item_dir/$src"
+        let st = film_store_stamp_of(ws, src.clone(), rel.clone())
+        let mut_digest = "missing"
+        match film_store_cache_digest(cached, src.clone(), st.clone()) {
+            .Some(d) => { mut_digest = d }
+            .None => {
+                let maybe = film_rev_read_bytes(ws, rel)
+                mut_digest = match move maybe {
+                    .Some(bytes) => film_rev_sha256_vec(bytes)
+                    .None => "missing"
+                }
+            }
         }
-        stamps.push(digest.clone())
-        assets.push(FilmAsset { src, digest })
+        if mut_digest == "missing" {
+            source_stamps.push(FilmSourceStamp { src: src.clone(), ok: false })
+        } else {
+            source_stamps.push(st)
+        }
+        stamps.push(mut_digest.clone())
+        assets.push(FilmAsset { src, digest: mut_digest })
         i += 1
     }
     let revision = film_rev_compute(comp, film, stamps)
@@ -356,6 +639,7 @@ priv fn film_store_observe(ws: Workspace, item_id: str) -> Option<FilmStoreLive>
         revision,
         output,
         assets,
+        stamps: source_stamps,
         published: false,
         changes: .None,
     })
@@ -537,6 +821,35 @@ pub fn compose_json(
     item_id: str,
     request: str,
 ) -> str needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    film_store_compose(ws, item_id, request, .None)?
+}
+
+/// Recording variant for callers without a Clock effect (production/adoption): uses the item's stored time.
+fn compose_edit_recorded(
+    ws: Workspace,
+    item_id: str,
+    request: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    let at = get_item(ws, item_id)?.updated.clone()
+    film_store_compose(ws, item_id, request, .Some(at))?
+}
+
+/// compose_json for user/agent edits: also records the item's undo history like main's commitRevision.
+pub fn compose_edit_json(
+    ws: Workspace,
+    item_id: str,
+    request: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError, CompositionError } {
+    let at = persistence_now_iso()
+    film_store_compose(ws, item_id, request, .Some(at))?
+}
+
+priv fn film_store_compose(
+    ws: Workspace,
+    item_id: str,
+    request: str,
+    record_at: Option<str>,
+) -> str needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
     if !film_item_ok(item_id) {
         fail WorkspaceError.PathEscape { path: item_id.clone() }
     }
@@ -610,6 +923,7 @@ pub fn compose_json(
         restore,
         if_match_owner,
         if_match_film,
+        record_at: record_at.clone(),
     }
     let lock = ws.lock_edit()?
     defer unlock_edit(move lock)
@@ -702,10 +1016,29 @@ priv fn film_store_publish_plan(
     let response = film_store_write_response(ws, item_id, move live_opt, move updated_opt, move resized_opt)?
 
     let pins: Vec<FilmStagedPin> = []
+    let mut_pin_assets: Vec<FilmAsset> = []
     if plan.capture is .Some(before) {
-        film_hist_stage_pins(ws, item_id, before.assets, mut pins)?
+        for asset in before.assets { mut_pin_assets.push(asset.clone()) }
     }
-    film_hist_stage_pins(ws, item_id, plan.assets, mut pins)?
+    let pi = 0u64
+    while pi < plan.assets.len() {
+        let asset = plan.assets[pi].clone()
+        let mut_trusted = false
+        if asset.digest != "missing" && pi < plan.asset_stamps.len() {
+            let st = plan.asset_stamps[pi].clone()
+            if st.ok && st.src == asset.src {
+                let pin = film_rev_pin_rel(ws, item_id, asset.digest.clone(), asset.src.clone())
+                if film_store_stat(ws, pin.clone()) is .Some(pst) {
+                    if pst.kind == .File && pst.len == st.len {
+                        mut_trusted = true
+                    }
+                }
+            }
+        }
+        if !mut_trusted { mut_pin_assets.push(asset.clone()) }
+        pi += 1u64
+    }
+    film_hist_stage_pins(ws, item_id, mut_pin_assets, mut pins)?
     let created: Vec<str> = []
     for pin in pins {
         if !film_rev_file_exists(ws, pin.rel) { created.push(pin.rel.clone()) }
@@ -723,9 +1056,14 @@ priv fn film_store_publish_plan(
     let review_rel = film_rev_review_rel(ws, item_id)
     let live_rel = film_rev_live_rel(ws, item_id)
     let lineage_rel = adopt_lineage_rel(ws, item_id)
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let hist_yaml = "$item_dir/history/history.yaml"
+    let hist_json = "$item_dir/history/history.json"
     let old_manifest = film_rev_read_bytes(ws, manifest_rel)
     let old_review = film_rev_read_bytes(ws, review_rel)
     let old_lineage = film_rev_read_bytes(ws, lineage_rel)
+    let old_hist_yaml = film_rev_read_source_opt(ws, hist_yaml.clone())?
+    let old_hist_json = film_rev_read_source_opt(ws, hist_json.clone())?
 
     // Nothing in the item has been written yet, including staged media.
     film_store_precommit(ws, item_id, plan)?
@@ -745,12 +1083,47 @@ priv fn film_store_publish_plan(
         film_store_rollback_file(ws, review_rel, old_review)
         film_store_rollback_file(ws, lineage_rel, old_lineage)
     }
+    let history_written = false
+    match plan.record {
+        .Some(rec) => {
+            match film_hist_record_edit(
+                ws,
+                item_id,
+                plan.prepared.output.clone(),
+                plan.revision.clone(),
+                rec.has_prev,
+                rec.prev_revision,
+                rec.prev_film,
+                rec.prev_assets,
+                rec.feedback_id,
+                rec.at,
+            )? {
+                .Some(doc) => {
+                    hist_save_unlocked(ws, item_id, doc)?
+                    history_written = true
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    errdefer if history_written {
+        film_store_rollback_file(ws, hist_yaml, old_hist_yaml)
+        film_store_rollback_file(ws, hist_json, old_hist_json)
+    }
     if plan.manifest_changed {
         film_hist_save_manifest(ws, item_id, plan.manifest)?
     }
     film_hist_save_review(ws, item_id, plan.revision, move review)?
     adopt_commit_lineage(ws, item_id, plan.adopt_request, plan.revision, plan.before_revision, plan.prepared.output)?
     film_rev_write_text(ws, live_rel, plan.prepared.text)?
+    let _ = try {
+        film_store_cache_save(ws, item_id, plan.assets.clone(), plan.asset_stamps.clone())?
+        true
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => false
+    }
     response
 }
 
@@ -773,8 +1146,17 @@ priv fn film_store_build_plan(
             fail CompositionError.InvalidRange { from: 0, until: 0 }
         }
     }
-    let assets = film_hist_collect_assets(ws, item_id, prepared.film, false)?
-    let stamps = film_rev_stamps(assets)
+    let prev_assets: Vec<FilmAsset> = match current_opt {
+        .Some(cur) => cur.assets.clone()
+        .None => []
+    }
+    let prev_stamps: Vec<FilmSourceStamp> = match current_opt {
+        .Some(cur) => cur.stamps.clone()
+        .None => []
+    }
+    let asset_stamps: Vec<FilmSourceStamp> = []
+    let assets = film_store_collect_assets_stamped(ws, item_id, prepared.film.clone(), prev_assets, prev_stamps.clone(), mut asset_stamps)?
+    let stamps = film_rev_stamps(assets.clone())
     let revision = film_rev_compute(prepared.comp, prepared.film, stamps)
     let current_rev = film_store_current_revision(current_opt)
     let navigating = navigation.is_some()
@@ -800,6 +1182,8 @@ priv fn film_store_build_plan(
         manifest,
         manifest_changed: manifest_changed || captured,
         before_revision: current_rev,
+        before_stamps: prev_stamps,
+        asset_stamps,
         owner: owner.clone(),
         capture: history.capture,
         adopt_request: adopt_request.clone(),
@@ -833,6 +1217,51 @@ priv fn film_store_restore_plan_from_snapshot(
     plan
 }
 
+priv fn film_store_request_feedback_id(request: std.json.Value) -> str {
+    let top = fm_get_str(request.clone(), "feedbackId") ?? ""
+    if !top.is_empty() {
+        return top
+    }
+    for key in ["command", "patch"] {
+        match fm_get(request, key) {
+            .Some(v) => {
+                let id = fm_get_str(v, "feedbackId") ?? ""
+                if !id.is_empty() {
+                    return id
+                }
+            }
+            .None => {}
+        }
+    }
+    ""
+}
+
+priv fn film_store_with_record(
+    plan: FilmStorePlan,
+    record_at: Option<str>,
+    feedback_id: str,
+    has_prev: bool,
+    prev_revision: str,
+    prev_film: std.json.Value,
+    prev_assets: Vec<FilmAsset>,
+) -> FilmStorePlan {
+    let out = plan.clone()
+    match record_at {
+        .Some(at) => {
+            out.record = .Some(FilmStoreRecord {
+                has_prev,
+                prev_revision: prev_revision.clone(),
+                prev_film: prev_film.clone(),
+                prev_assets: prev_assets.clone(),
+                feedback_id: feedback_id.clone(),
+                at: at.clone(),
+            })
+        }
+        .None => {}
+    }
+    out
+}
+
 priv fn film_store_do_write(
     ws: Workspace,
     item_id: str,
@@ -851,6 +1280,20 @@ priv fn film_store_do_write(
     let flag_redo = req.redo
     let flag_command = req.command
     let flag_patch = req.patch
+    let record_at = req.record_at.clone()
+    let record_feedback = film_store_request_feedback_id(request_val.clone())
+    let prev_has = current_opt.is_some()
+    let prev_revision = ""
+    let prev_film: std.json.Value = .Null
+    let prev_assets: Vec<FilmAsset> = []
+    match current_opt.clone() {
+        .Some(prev) => {
+            prev_revision = prev.revision.clone()
+            prev_film = prev.film.clone()
+            prev_assets = prev.assets.clone()
+        }
+        .None => {}
+    }
     let current_revision_now = film_store_current_revision(current_opt)
     film_store_check_film_token(req.if_match_film, current_revision_now)?
     let requested = revision_opt ?? ""
@@ -925,6 +1368,15 @@ priv fn film_store_do_write(
             adjusted_request,
             plan.assets,
         )?
+        let plan = film_store_with_record(
+            plan,
+            record_at,
+            record_feedback,
+            prev_has,
+            prev_revision,
+            prev_film,
+            prev_assets,
+        )
         return film_store_publish_plan(ws, item_id, plan)?
     }
 
@@ -949,6 +1401,15 @@ priv fn film_store_do_write(
                 .None,
                 adjusted_request,
             )?
+            let plan = film_store_with_record(
+                plan,
+                record_at,
+                record_feedback,
+                prev_has,
+                prev_revision,
+                prev_film,
+                prev_assets,
+            )
             film_store_publish_plan(ws, item_id, plan)?
         }
         .None => {
@@ -968,6 +1429,15 @@ priv fn film_store_do_write(
                 .None,
                 adjusted_request,
             )?
+            let plan = film_store_with_record(
+                plan,
+                record_at,
+                record_feedback,
+                prev_has,
+                prev_revision,
+                prev_film,
+                prev_assets,
+            )
             film_store_publish_plan(ws, item_id, plan)?
         }
     }

@@ -1,0 +1,423 @@
+namespace cutfac.ui
+
+// Toolbar, range fieldset, transport and popover menus of the editor (reference:
+// composition.tsx, clip-actions.tsx, clip-layers.tsx, caption-editor.tsx, transport.tsx).
+
+fn edit_has_real_range(s: StudioState) -> bool {
+    s.range_start >= 0.0 && s.range_end > s.range_start
+}
+
+fn edit_has_nontext_layers(comp: cutfac.core.Composition) -> bool {
+    let film = try {
+        cutfac.core.film_normalized(comp)?
+    } catch {
+        cutfac.core.CompositionError.InvalidFps { .. } |
+        cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } |
+        cutfac.core.CompositionError.StaleRevision { .. } => return false
+    }
+    let .Some(scenes) = cutfac.core.fm_get(film, "scenes") else { return false }
+    if !scenes.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < scenes.len() {
+        match scenes.at_view(i) {
+            .Some(scene) => {
+                match cutfac.core.fm_get(scene, "layers") {
+                    .Some(layers) => {
+                        if layers.is_array() {
+                            let j = 0u64
+                            while j < layers.len() {
+                                match layers.at_view(j) {
+                                    .Some(layer) => {
+                                        let kind = cutfac.core.fm_get_str(layer, "kind") ?? ""
+                                        if !kind.is_empty() && kind != "text" {
+                                            return true
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                j += 1u64
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn edit_time_total_w(s: StudioState, compact: bool) -> f32 {
+    if compact { 149.9 } else { 238.3 }
+}
+
+fn edit_toolbar_button_hidden_width(icon_only: bool, extra_w: f32) -> f32 {
+    if icon_only {
+        extra_w + 16.0 + 12.0
+    } else {
+        extra_w
+    }
+}
+
+priv fn edit_status_dot(mut v: ui.View<StudioMsg>) {
+    let dot_st = v.style(ui.Style { bg: .Some(th_brand()), corners: ui.CornerShape.Circle })
+    v.rect("edit-status-dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+}
+
+priv fn draw_edit_toolbar(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32, caption_mode: bool) {
+    let ko = s.ko
+    let has_comp = s.selected_composition.is_some() && !edit_file_mode(s)
+    if s.edit.lost_selection && !caption_mode {
+        v.row("edit-toolbar", ui.Box {
+            w: .Fixed { pt: inner_w }
+            h: .Fixed { pt: 28.0 }
+            gap: 8.0
+            align: .Center
+        }) { mut v =>
+            let st = v.style(ui.Style { font: th_font(12.0, 400u16), color: .Some(th_fg()) })
+            let msg = tr(ko, "The selected shot changed. Select the range again.", "선택한 장면이 바뀌었어요. 구간을 다시 선택해 주세요.")
+            let shown = edit_fit_text(msg, inner_w - 110.0, 12.0)
+            v.text_box("edit-lost-message", shown, .Hug, .Fixed { pt: 16.0 }, st)
+            edit_soft_xs(mut v, "edit-lost-clear", tr(ko, "Clear selection", "선택 해제"), "", 0.0, true, StudioMsg.Edit(.ClearSelection))
+        }
+        return
+    }
+    v.row("edit-toolbar", ui.Box {
+        w: .Fixed { pt: inner_w }
+        h: .Fixed { pt: 28.0 }
+        gap: 8.0
+        align: .Start
+        justify: .SpaceBetween
+    }) { mut v =>
+        let left_st = v.style(ui.Style { clip_children: true })
+        v.row("edit-toolbar-left", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 24.0 }
+            gap: 6.0
+            align: .Center
+            style: left_st
+        }) { mut v =>
+            let (label, show, error) = edit_status_label(s)
+            if show {
+                if has_comp && !error && s.chat.preview_feedback.is_empty() {
+                    edit_status_dot(mut v)
+                }
+                let ink = if error { th_destructive() } else { th_muted_fg() }
+                edit_text(mut v, "edit-status-label", label, 12.0, 400u16, ink, .Hug, .Fixed { pt: 16.0 }, .Left)
+            }
+            let merged = cutfac.ui.edit_review_ranges(s.edit.changes.clone())
+            if merged.len() > 0u64 && !error {
+                edit_text(mut v, "edit-changed-label", tr(ko, "Changed", "바뀐 곳"), 12.0, 400u16, th_muted_fg(), .Hug, .Fixed { pt: 16.0 }, .Left)
+                let rate = match s.selected_composition.clone() {
+                    .Some(comp) => edit_fps_rate_of(comp)
+                    .None => 30.0
+                }
+                let safe_rate = if rate > 0.0 { rate } else { 30.0 }
+                let i = 0u64
+                while i < merged.len() {
+                    let from_s = merged[i].0.to_f64() / safe_rate
+                    let until_s = merged[i].1.to_f64() / safe_rate
+                    let range_label = "${edit_fmt_edge(from_s)} – ${edit_fmt_edge(until_s)}"
+                    edit_ghost_btn(
+                        mut v,
+                        "edit-review-$i",
+                        range_label,
+                        "play",
+                        0.0,
+                        24.0,
+                        8.0,
+                        10.0,
+                        th_bg(),
+                        true,
+                        StudioMsg.Edit(EditMsg.PlayReview(from_s, until_s)),
+                    )
+                    i += 1u64
+                }
+            }
+        }
+        v.row("edit-toolbar-right", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            edit_soft_xs(mut v, "edit-split", tr(ko, "Split", "분할"), "scissors", 62.2, edit_can_split(s), StudioMsg.Edit(.Split))
+            if has_comp {
+                let .Some(comp) = s.selected_composition.clone() else { return }
+                if edit_has_nontext_layers(comp) {
+                    edit_soft_xs(mut v, "edit-layers", tr(ko, "Layers", "레이어"), "layers", 0.0, true, StudioMsg.Edit(.ToggleLayerMenu))
+                }
+                edit_soft_xs(mut v, "edit-captions", tr(ko, "Captions", "자막"), "type", 0.0, true, StudioMsg.Edit(.ToggleCaptions))
+            } else {
+                edit_soft_xs(mut v, "edit-caption-add", tr(ko, "Add caption", "자막 추가"), "type", 105.4, true, StudioMsg.Edit(.AddCaption))
+            }
+        }
+    }
+}
+
+priv fn edit_ghost_icon_only(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    label: str,
+    w: f32,
+    surface: ui.Color,
+    enabled: bool,
+    move msg: StudioMsg,
+) {
+    let fg = if enabled { th_fg() } else { th_muted_fg() }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(th_over(surface, 0x2A2A2A, 0.50))
+        radius: 8.0
+        opacity: if enabled { 1.0 } else { 0.5 }
+        focus_for: id
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: w }
+        h: .Fixed { pt: 24.0 }
+        gap: 4.0
+        align: .Center
+        justify: .Center
+        style: st
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+    }) { mut v =>
+        th_icon(mut v, "icon", icon.clone(), 12.0, fg)
+    }
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
+}
+
+priv fn edit_change_value_btn(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    label: str,
+    value: str,
+    w: f32,
+    show_label: bool,
+    surface: ui.Color,
+    enabled: bool,
+    move msg: StudioMsg,
+) {
+    let fg = if enabled { th_fg() } else { th_muted_fg() }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(th_over(surface, 0x2A2A2A, 0.50))
+        radius: 8.0
+        opacity: if enabled { 1.0 } else { 0.5 }
+        focus_for: id
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: w }
+        h: .Fixed { pt: 24.0 }
+        gap: 4.0
+        align: .Center
+        style: st
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+    }) { mut v =>
+        th_icon(mut v, "icon", icon.clone(), 12.0, fg)
+        if show_label {
+            edit_text(mut v, "label", label.clone(), 12.0, 500u16, fg, .Hug, .Fixed { pt: 16.0 }, .Left)
+        }
+        edit_text(mut v, "value", value.clone(), 12.0, 500u16, fg, .Hug, .Fixed { pt: 16.0 }, .Center)
+        th_icon(mut v, "chev", "chevron-down", 12.0, fg)
+    }
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
+}
+
+priv fn draw_edit_range_bar(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
+    let ko = s.ko
+    let field_bg = th_over(th_bg(), 0xFAFAFA, 0.04)
+    let row_st = v.style(ui.Style {
+        bg: .Some(field_bg)
+        radius: 8.0
+        pad: ui.Insets.all(4.0)
+        clip_children: true
+    })
+    let dur = edit_track_duration(s)
+    let from = if s.range_start >= 0.0 { s.range_start } else { 0.0 }
+    let until = if s.range_end > s.range_start { s.range_end } else { from }
+    let has_comp = s.selected_composition.is_some() && !edit_file_mode(s)
+    let speed: Option<f64> = .None
+    let gain: Option<f64> = .None
+    let from_f: u64 = 0
+    let until_f: u64 = 0
+    let total_frames: u64 = 0
+    if has_comp && s.selected_composition is .Some(comp) {
+        total_frames = comp.total_frames()
+        from_f = cutfac.core.frame_start(comp.clone(), edit_clamp_f64(from, 0.0, dur))
+        until_f = cutfac.core.frame_until(comp.clone(), edit_clamp_f64(until, 0.0, dur))
+        if from_f < until_f && until_f <= total_frames {
+            speed = edit_range_speed_common(comp.clone(), from_f, until_f)
+            gain = edit_range_volume_common(comp, from_f, until_f)
+        }
+    }
+    let length_s = if until > from { until - from } else { 0.0 }
+    let length_label = if ko { "${edit_fmt_secs(length_s)}초" } else { "${edit_fmt_secs(length_s)}s" }
+    let speed_label = if speed is .Some(sv) { "${edit_fmt_num(sv)}×" } else { "1×" }
+    let volume_label = if gain is .Some(gv) { "${gv.to_i64()}%" } else { "100%" }
+    let volume_enabled = !has_comp || (gain.is_some() && from_f < until_f && until_f <= total_frames) ||
+        (has_comp && s.edit.range_menu == "volume")
+    let show_duration = inner_w >= 384.0
+    let show_replace = inner_w >= 320.0
+    let show_speed_label = inner_w >= 432.0
+    let show_volume_label = inner_w >= 432.0
+    let show_keep = inner_w >= 512.0
+    let show_delete = inner_w >= 528.0
+    let all = if has_comp {
+        from_f == 0u64 && until_f >= total_frames
+    } else {
+        from <= 0.0 && until >= dur
+    }
+    let replace_w = if show_replace { 82.0 } else { 28.0 }
+    let speed_w = if show_speed_label { 106.2 } else { 64.0 }
+    let volume_w = if show_volume_label { 156.2 } else { 76.0 }
+    let keep_w = if show_keep { 148.5 } else { 30.0 }
+    let delete_w = if show_delete { 129.3 } else { 30.0 }
+    v.row("edit-range-bar", ui.Box {
+        w: .Fixed { pt: inner_w }
+        h: .Fixed { pt: 32.0 }
+        gap: 2.0
+        align: .Center
+        style: row_st
+    }) { mut v =>
+        if show_duration {
+            let dur_st = v.style(ui.Style {
+                font: th_font(12.0, 500u16)
+                color: .Some(th_muted_fg())
+                pad: ui.Insets { left: 8.0, top: 0.0, right: 2.0, bottom: 0.0 }
+            })
+            v.text_box("edit-range-length", length_label.clone(), .Fixed { pt: 41.7 }, .Fixed { pt: 16.0 }, dur_st)
+        }
+        if show_replace {
+            edit_ghost_btn(mut v, "edit-range-replace", tr(ko, "Replace", "교체"), "replace", replace_w, 24.0, 8.0, 10.0, field_bg, true, .Edit(.RangeMenu("replace")))
+        } else {
+            edit_ghost_icon_only(mut v, "edit-range-replace", "replace", tr(ko, "Replace", "교체"), replace_w, field_bg, true, .Edit(.RangeMenu("replace")))
+        }
+        edit_change_value_btn(mut v, "edit-range-speed", "gauge", tr(ko, "Speed", "속도"), speed_label, speed_w, show_speed_label, field_bg, true, .Edit(.RangeMenu("speed")))
+        edit_change_value_btn(mut v, "edit-range-volume", "volume-2", tr(ko, "Clip volume", "클립 음량"), volume_label, volume_w, show_volume_label, field_bg, volume_enabled, .Edit(.RangeMenu("volume")))
+        edit_gap_x(mut v, "sep-pad-l", 2.0)
+        th_vsep(mut v, "edit-range-sep", 12.0)
+        edit_gap_x(mut v, "sep-pad-r", 2.0)
+        if show_keep {
+            edit_ghost_btn(mut v, "edit-range-keep", tr(ko, "Keep only selection", "선택만 남기기"), "crop", keep_w, 24.0, 8.0, 10.0, field_bg, !all, .Edit(.KeepRange))
+        } else {
+            edit_ghost_icon_only(mut v, "edit-range-keep", "crop", tr(ko, "Keep only selection", "선택만 남기기"), keep_w, field_bg, !all, .Edit(.KeepRange))
+        }
+        if show_delete {
+            edit_ghost_btn(mut v, "edit-range-delete", tr(ko, "Delete selection", "구간 삭제"), "trash", delete_w, 24.0, 8.0, 10.0, field_bg, !all, .Edit(.DeleteRange))
+        } else {
+            edit_ghost_icon_only(mut v, "edit-range-delete", "trash", tr(ko, "Delete selection", "구간 삭제"), delete_w, field_bg, !all, .Edit(.DeleteRange))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport (transport.tsx)
+// ---------------------------------------------------------------------------
+
+priv fn edit_pointed(s: StudioState) -> bool {
+    s.resume.pointed || s.range_start >= 0.0 || s.range_end >= 0.0 || s.r#region.is_some() ||
+        s.edit.range_active || s.edit.region_active
+}
+
+priv fn draw_edit_controls(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
+    let ko = s.ko
+    let dur = edit_track_duration(s)
+    let has_range = edit_has_real_range(s)
+    let zoomed = s.edit.zoom_end > s.edit.zoom_start && dur > 0.0
+    let has_selection = has_range || s.range_start >= 0.0 || s.r#region.is_some()
+    let want_zoom = zoomed || (dur > 1.5 && (has_selection || dur >= 12.0))
+    let pointed = edit_pointed(s)
+    let show_hint = !zoomed && !has_selection && !pointed
+    let mut_compact_time = false
+    let mut_time_w = 238.3f32
+    let mut_use_zoom = want_zoom
+    let mut_use_loop = true
+    let mut_use_vol = true
+    if inner_w < 597.0 {
+        show_hint = false
+        if inner_w < 520.0 {
+            mut_compact_time = true
+            mut_time_w = 149.9
+        }
+        let need = 32.0 + 8.0 + mut_time_w + 12.0 + 1.0 + 12.0 + 36.0 + 8.0 + 36.0
+        if mut_use_zoom && zoomed {
+            // zoomed shows the zoom-out button plus the range text
+        } else if mut_use_zoom {
+            if need + 8.0 + 28.0 > inner_w { mut_use_zoom = false }
+        }
+        if need + (if mut_use_zoom { 8.0 + 28.0 } else { 0.0 }) > inner_w && mut_use_vol {
+            mut_use_vol = false
+        }
+        if need + (if mut_use_zoom { 8.0 + 28.0 } else { 0.0 }) - (if mut_use_vol { 0.0 } else { 12.0 + 1.0 + 12.0 + 36.0 }) > inner_w && mut_use_loop {
+            mut_use_loop = false
+        }
+    }
+    let use_zoom = mut_use_zoom
+    let use_loop = mut_use_loop
+    let use_vol = mut_use_vol
+    let compact_time = mut_compact_time
+    let time_w = mut_time_w
+    v.row("edit-transport", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 32.0 }, gap: 0.0, align: .Center }) { mut v =>
+        let play_icon = if s.playing { "pause" } else { "play" }
+        th_icon_button(mut v, "edit-play", play_icon, .Secondary, 32.0, 16.0, false, true, StudioMsg.Edit(.TogglePlay))
+        edit_gap_x(mut v, "gap-play-time", 8.0)
+        edit_time_trigger(s, mut v, compact_time, time_w)
+        let sep_shown = false
+        if use_vol {
+            edit_gap_x(mut v, "gap-time-sep", 12.0)
+            th_vsep(mut v, "edit-vsep", 20.0)
+            edit_gap_x(mut v, "gap-sep-vol", 12.0)
+            let vol_label = if s.edit.muted { tr(ko, "Unmute", "소리 켜기") } else { tr(ko, "Mute", "소리 끄기") }
+            let vol_icon = if s.edit.muted { "volume-x" } else { "volume-2" }
+            edit_toggle_btn(mut v, "edit-mute", vol_icon, s.edit.muted, true, vol_label, .Edit(.ToggleMute))
+            sep_shown = true
+        }
+        if use_loop {
+            if sep_shown { edit_gap_x(mut v, "gap-vol-loop", 8.0) } else { edit_gap_x(mut v, "gap-time-loop", 12.0) }
+            edit_toggle_btn(mut v, "edit-loop", "repeat", s.edit.looping, has_range, tr(ko, "Loop the selection", "선택 구간 반복"), .Edit(.ToggleLoop))
+        }
+        if use_zoom {
+            edit_gap_x(mut v, "gap-zoom", 8.0)
+            let zoom_icon = if zoomed { "zoom-out" } else { "zoom-in" }
+            let zoom_label = if zoomed { tr(ko, "Show full timeline", "타임라인 전체 보기") } else { tr(ko, "Zoom in on selection or playhead", "선택한 구간이나 재생 위치 확대") }
+            if zoomed {
+                let st = v.style(ui.Style {
+                    bg: .Some(th_over(th_bg(), 0xFAFAFA, 0.08))
+                    hover_bg: .Some(th_over(th_bg(), 0xFAFAFA, 0.14))
+                    radius: 8.0
+                })
+                v.row("edit-zoom", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, gap: 0.0, align: .Center, justify: .Center, style: st }) { mut v =>
+                    th_icon(mut v, "icon", zoom_icon, 16.0, th_fg())
+                }
+                v.on_click(StudioMsg.Edit(.ZoomToggle))
+                v.describe(ui.SELECTABLE, zoom_label)
+            } else {
+                th_icon_button(mut v, "edit-zoom", zoom_icon, .Ghost, 28.0, 16.0, false, true, StudioMsg.Edit(.ZoomToggle))
+            }
+            if zoomed {
+                let range_txt = "${edit_fmt_edge(s.edit.zoom_start)}–${edit_fmt_edge(s.edit.zoom_end)}"
+                edit_text(mut v, "edit-zoom-range", range_txt, 12.0, 400u16, th_muted_fg(), .Hug, .Fixed { pt: 16.0 }, .Left)
+            }
+        }
+        if show_hint && inner_w >= 520.0 {
+            edit_gap_x(mut v, "gap-hint", 8.0)
+            let used = 32.0 + 8.0 + time_w + 12.0 + 1.0 + 12.0 + 36.0 + 8.0 + 36.0 + 8.0 + 28.0 + 8.0
+            let avail = inner_w - used
+            if avail > 40.0 {
+                let hint = tr(ko, "Click the timeline to jump · drag to select a part · drag on the video to mark an area", "타임라인을 클릭해 이동 · 끌어 구간 선택 · 영상을 끌어 영역 표시")
+                let shown = edit_fit_text(hint, avail, 12.0)
+                edit_text(mut v, "edit-hint", shown, 12.0, 400u16, th_muted_fg(), .Fill, .Fixed { pt: 16.0 }, .Right)
+            }
+        }
+    }
+}

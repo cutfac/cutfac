@@ -705,3 +705,56 @@ test "a replaced owner or racing outside source leaves no history or pins from t
         assert ws.read_text("$dir/composition.json")? == raw
     }
 }
+
+test "compose_edit_json records original and edit history and undo/redo restores each revision" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "History film", "", "", "")?
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/one.mp4", "source-v1")?
+        let film_a = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let reply_a = std.json.Value.parse(compose_edit_json(ws, id, "{\"film\":${film_a}}")?)?
+        let rev_a = fs_t_str(fs_t_field(reply_a, "composition"), "revision")
+        assert rev_a.len() > 0
+        let h1 = load_history_checked(ws, id)?
+        assert h1.versions.len() == 1 && h1.versions[0].cause == "original"
+        assert h1.entries.len() == 0 && h1.cursor == 0
+        assert h1.versions[0].revision == rev_a
+        let film_b = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#654321\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let reply_b = std.json.Value.parse(compose_edit_json(ws, id, "{\"revision\":\"${rev_a}\",\"film\":${film_b}}")?)?
+        let rev_b = fs_t_str(fs_t_field(reply_b, "composition"), "revision")
+        assert rev_b != rev_a
+        let h2 = load_history_checked(ws, id)?
+        assert h2.versions.len() == 2 && h2.entries.len() == 1 && h2.cursor == 1
+        assert h2.entries[0].cause == "edit"
+        assert h2.versions[1].revision == rev_b
+        let undone = undo_media_checked(ws, id, .None, .None, .None, .None)?
+        assert undone is .Some(_)
+        let .Some(comp_a) = load_composition(ws, id) else { assert false; return }
+        assert film_live_revision(ws, id, comp_a)? == rev_a
+        let redone = redo_media_checked(ws, id, .None, .None, .None, .None)?
+        assert redone is .Some(_)
+        let .Some(comp_b) = load_composition(ws, id) else { assert false; return }
+        assert film_live_revision(ws, id, comp_b)? == rev_b
+    }
+}
+
+test "compose_edit_json defers recording while an open request wants several variants" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        init_workspace("/studio", "Demo", "claude")?
+        let ws = open_workspace("/studio")?
+        let (id, _) = create_item(ws, "Variant film", "", "", "")?
+        ws.mkdir("items/$id/references")?
+        ws.write_text("items/$id/references/one.mp4", "source-v1")?
+        let film_a = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#123456\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let reply_a = std.json.Value.parse(compose_edit_json(ws, id, "{\"film\":${film_a}}")?)?
+        let rev_a = fs_t_str(fs_t_field(reply_a, "composition"), "revision")
+        let _ = add_feedback(ws, id, "Make two takes", "film.mp4", -1.0, -1.0, 2)?
+        let film_b = "{\"version\":1,\"output\":\"film.mp4\",\"fps\":{\"num\":30,\"den\":1},\"width\":320,\"height\":180,\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#654321\",\"layers\":[],\"video\":{\"src\":\"references/one.mp4\"}}]}"
+        let reply_b = std.json.Value.parse(compose_edit_json(ws, id, "{\"revision\":\"${rev_a}\",\"film\":${film_b}}")?)?
+        assert fs_t_str(fs_t_field(reply_b, "composition"), "revision") != rev_a
+        let h = load_history_checked(ws, id)?
+        assert h.versions.len() == 1 && h.entries.len() == 0
+    }
+}

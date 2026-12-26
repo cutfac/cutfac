@@ -580,6 +580,42 @@ pub fn refresh_studio(ws: cutfac.core.Workspace, mut s: StudioState, preferred_i
     let _ = load_studio(ws, mut s, preferred_id, false)
 }
 
+/// Refresh only the edited item after a film write: item list, board, story and chat are
+/// unchanged, so skip re-reading them and reload history plus the editor state.
+pub fn refresh_studio_edited(ws: cutfac.core.Workspace, mut s: StudioState, preferred_id: str) needs { std.sys.Fs } {
+    let same_item = !preferred_id.is_empty() && preferred_id == s.selected_id() &&
+        ws.root == s.workspace_root
+    let ready = if same_item {
+        try { ws.exists(cutfac.core.CONFIG_FILE)? } catch {
+            cutfac.core.WorkspaceError.NotFound { .. } |
+            cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.InvalidConfig { .. } |
+            cutfac.core.WorkspaceError.Io { .. } => false
+        }
+    } else { false }
+    if !ready {
+        let _ = load_studio(ws, mut s, preferred_id, false)
+        return
+    }
+    let hist_ok = try {
+        s.selected_history = cutfac.core.load_history_checked(ws, preferred_id)?
+        true
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } |
+        cutfac.core.WorkspaceError.Io { .. } => false
+    }
+    if !hist_ok {
+        let _ = load_studio(ws, mut s, preferred_id, false)
+        return
+    }
+    cutfac.ui.load_edit(ws, mut s, false)
+    if s.media_sig_name != s.media {
+        refresh_media_signature(ws, mut s)
+    }
+}
+
 /// The hash is an identifier, never a path to open. Only resolve a saved item page
 /// against the current workspace's enumerated, non-archived items.
 pub fn studio_page(s: StudioState) -> str {

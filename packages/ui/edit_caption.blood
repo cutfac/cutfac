@@ -1,0 +1,241 @@
+namespace cutfac.ui
+
+// Caption drafts over the core caption/removeLayer commands (src/core/clipLayers.ts,
+// web lib/caption-edit.ts). Ranges are global timeline frames.
+
+fn edit_caption_film(comp: cutfac.core.Composition) -> Option<std.json.Value> {
+    try {
+        .Some(cutfac.core.film_normalized(comp)?)
+    } catch {
+        cutfac.core.CompositionError.InvalidFps { .. } |
+        cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } |
+        cutfac.core.CompositionError.StaleRevision { .. } => .None
+    }
+}
+
+priv fn edit_caption_scene_frames(scene: std.json.Value) -> u64 {
+    cutfac.core.fm_get_u64(scene, "frames") ?? 0u64
+}
+
+priv fn edit_caption_scene_clip_id(scene: std.json.Value) -> str {
+    match cutfac.core.fm_get(scene, "clip") {
+        .Some(clip) => {
+            if clip.is_object() {
+                let id = cutfac.core.fm_get_str(clip, "id") ?? ""
+                if !id.is_empty() {
+                    return id
+                }
+            }
+        }
+        .None => {}
+    }
+    cutfac.core.fm_get_str(scene, "id") ?? ""
+}
+
+priv fn edit_caption_layer_span(layer: std.json.Value, frames: u64) -> (u64, u64) {
+    let from = cutfac.core.fm_get_u64(layer, "from") ?? 0u64
+    let until_raw = cutfac.core.fm_get_u64(layer, "until") ?? 0u64
+    let until = if until_raw == 0u64 || until_raw > frames { frames } else { until_raw }
+    let start = if from > frames { frames } else { from }
+    if until <= start {
+        (start, frames)
+    } else {
+        (start, until)
+    }
+}
+
+/// The global frame range covered by a text layer, following sliced shots and linked text.
+pub fn edit_caption_global_range(
+    comp: cutfac.core.Composition,
+    scene_id: str,
+    layer_id: str,
+) -> Option<(u64, u64)> {
+    let .Some(film) = edit_caption_film(comp) else { return .None }
+    let .Some(scenes_v) = cutfac.core.fm_get(film, "scenes") else { return .None }
+    if !scenes_v.is_array() {
+        return .None
+    }
+    let count = scenes_v.len()
+    let mut_frames: Vec<u64> = []
+    let mut_froms: Vec<u64> = []
+    let cursor = 0u64
+    let i = 0u64
+    while i < count {
+        match scenes_v.at_view(i) {
+            .Some(scene) => {
+                mut_froms.push(cursor)
+                let frames = edit_caption_scene_frames(scene)
+                mut_frames.push(frames)
+                cursor += frames
+            }
+            .None => {
+                mut_froms.push(cursor)
+                mut_frames.push(0u64)
+            }
+        }
+        i += 1u64
+    }
+    let middle: Option<u64> = .None
+    let j = 0u64
+    while j < count {
+        match scenes_v.at_view(j) {
+            .Some(sc) => {
+                if (cutfac.core.fm_get_str(sc, "id") ?? "") == scene_id {
+                    middle = .Some(j)
+                }
+            }
+            .None => {}
+        }
+        j += 1u64
+    }
+    let .Some(mi) = middle else { return .None }
+    let .Some(subject) = scenes_v.at_view(mi) else { return .None }
+    let .Some(layers_v) = cutfac.core.fm_get(subject.clone(), "layers") else { return .None }
+    if !layers_v.is_array() {
+        return .None
+    }
+    let layer: Option<std.json.Value> = .None
+    let k = 0u64
+    while k < layers_v.len() {
+        match layers_v.at_view(k) {
+            .Some(lv) => {
+                if (cutfac.core.fm_get_str(lv, "id") ?? "") == layer_id &&
+                    cutfac.core.fm_get_str(lv, "kind") == .Some("text") {
+                    layer = .Some(lv.to_owned())
+                }
+            }
+            .None => {}
+        }
+        k += 1u64
+    }
+    let .Some(first) = layer else { return .None }
+    let frames = mut_frames[mi]
+    let (sf, su) = edit_caption_layer_span(first.clone(), frames)
+    let range_from = mut_froms[mi] + sf
+    let range_until = mut_froms[mi] + su
+    let origin = edit_caption_scene_clip_id(subject.clone())
+    let first_linked = edit_caption_linked(first.clone())
+    let first_text = cutfac.core.fm_get_str(first, "text") ?? ""
+    // left
+    let li = mi
+    while li > 0u64 {
+        li -= 1u64
+        let .Some(adj) = scenes_v.at_view(li) else { break }
+        let .Some(adj_layers) = cutfac.core.fm_get(adj.clone(), "layers") else { break }
+        if !adj_layers.is_array() { break }
+        let cand: Option<std.json.Value> = .None
+        let m = 0u64
+        while m < adj_layers.len() {
+            match adj_layers.at_view(m) {
+                .Some(lv) => {
+                    if (cutfac.core.fm_get_str(lv, "id") ?? "") == layer_id &&
+                        cutfac.core.fm_get_str(lv, "kind") == .Some("text") {
+                        cand = .Some(lv.to_owned())
+                    }
+                }
+                .None => {}
+            }
+            m += 1u64
+        }
+        let .Some(candidate) = cand else { break }
+        let sliced = !origin.is_empty() && edit_caption_scene_clip_id(adj.clone()) == origin
+        let c_linked = edit_caption_linked(candidate.clone())
+        let linked = first_linked && c_linked &&
+            (cutfac.core.fm_get_str(candidate.clone(), "text") ?? "") == first_text
+        if !sliced && !linked { break }
+        let (lf, lu) = edit_caption_layer_span(candidate, mut_frames[li])
+        if mut_froms[li] + lu == range_from {
+            range_from = mut_froms[li] + lf
+        } else { break }
+    }
+    // right
+    let ri = mi + 1u64
+    while ri < count {
+        let .Some(adj) = scenes_v.at_view(ri) else { break }
+        let .Some(adj_layers) = cutfac.core.fm_get(adj.clone(), "layers") else { break }
+        if !adj_layers.is_array() { break }
+        let cand: Option<std.json.Value> = .None
+        let m = 0u64
+        while m < adj_layers.len() {
+            match adj_layers.at_view(m) {
+                .Some(lv) => {
+                    if (cutfac.core.fm_get_str(lv, "id") ?? "") == layer_id &&
+                        cutfac.core.fm_get_str(lv, "kind") == .Some("text") {
+                        cand = .Some(lv.to_owned())
+                    }
+                }
+                .None => {}
+            }
+            m += 1u64
+        }
+        let .Some(candidate) = cand else { break }
+        let sliced = !origin.is_empty() && edit_caption_scene_clip_id(adj.clone()) == origin
+        let c_linked = edit_caption_linked(candidate.clone())
+        let linked = first_linked && c_linked &&
+            (cutfac.core.fm_get_str(candidate.clone(), "text") ?? "") == first_text
+        if !sliced && !linked { break }
+        let (lf, lu) = edit_caption_layer_span(candidate, mut_frames[ri])
+        if mut_froms[ri] + lf == range_until {
+            range_until = mut_froms[ri] + lu
+            ri += 1u64
+        } else { break }
+    }
+    .Some((range_from, range_until))
+}
+
+priv fn edit_caption_linked(layer: std.json.Value) -> bool {
+    match cutfac.core.fm_get(layer, "linked") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+}
+
+/// main freeLayerId: first unused `caption-N` across every scene's layers.
+pub fn edit_free_caption_id(comp: Option<cutfac.core.Composition>) -> str {
+    let .Some(c) = comp else { return "caption-1" }
+    let .Some(film) = edit_caption_film(c) else { return "caption-1" }
+    let .Some(scenes) = cutfac.core.fm_get(film, "scenes") else { return "caption-1" }
+    if !scenes.is_array() {
+        return "caption-1"
+    }
+    let used: Vec<str> = []
+    let si = 0u64
+    while si < scenes.len() {
+        match scenes.at_view(si) {
+            .Some(scene) => match cutfac.core.fm_get(scene, "layers") {
+                .Some(layers) => {
+                    if layers.is_array() {
+                        let li = 0u64
+                        while li < layers.len() {
+                            match layers.at_view(li) {
+                                .Some(lv) => {
+                                    if cutfac.core.fm_get_str(lv, "id") is .Some(id) {
+                                        used.push(id.clone())
+                                    }
+                                }
+                                .None => {}
+                            }
+                            li += 1u64
+                        }
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+        si += 1u64
+    }
+    let n = 1u64
+    while vec_has(used.clone(), "caption-$n") {
+        n += 1u64
+    }
+    "caption-$n"
+}
+
+fn vec_has(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}

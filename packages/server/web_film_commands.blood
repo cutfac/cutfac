@@ -2,9 +2,9 @@ namespace cutfac.server
 
 // Create a film, edit its timeline or caption layers and travel through its history.
 
-priv fn wp_compose_apply(ws: cutfac.core.Workspace, id: str, request: str) -> u16 needs { std.sys.Fs } {
+priv fn wp_compose_apply(ws: cutfac.core.Workspace, id: str, request: str) -> u16 needs { std.sys.Fs, std.sys.Clock } {
     try {
-        let _ = cutfac.core.compose_json(ws, id, request)?
+        let _ = cutfac.core.compose_edit_json(ws, id, request)?
         0
     } catch {
         cutfac.core.CompositionError.StaleRevision { .. } => 409
@@ -25,7 +25,7 @@ priv fn wp_save_film(
     ko: bool,
     request: str,
     create_from: str,
-) -> HttpReply needs { std.sys.Fs, WebAdmission } {
+) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
     if web_admit(ws, id, ko) is .Some(err) { return err }
     // Admission can take time. Recheck the storyboard before passing its pinned
     // scenes to compose_json, which checks the film revision under its own lock.
@@ -40,7 +40,7 @@ priv fn wp_save_film(
     web_redirect(wp_tab_url(id, tab, ko))
 }
 
-priv fn wp_post_compose(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> HttpReply needs { std.sys.Fs, WebAdmission } {
+priv fn wp_post_compose(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) -> HttpReply needs { std.sys.Fs, std.sys.Clock, WebAdmission } {
     let tab = match wp_tab_value(p, "film") {
         .Some(t) => t
         .None => return web_error(ko, 400, "Invalid tab.", "잘못된 탭입니다."),

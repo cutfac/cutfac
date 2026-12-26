@@ -584,7 +584,7 @@ priv fn mt_compose_call(
     }
 
     let resp = try {
-        cutfac.core.compose_json(ws, id.clone(), req)?
+        cutfac.core.compose_edit_json(ws, id.clone(), req)?
     } catch {
         cutfac.core.WorkspaceError.NotFound { message }
         | cutfac.core.WorkspaceError.InvalidConfig { message }

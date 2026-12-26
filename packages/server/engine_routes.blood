@@ -940,6 +940,18 @@ priv fn eng_compose_result(ws: cutfac.core.Workspace, id: str, request: str) -> 
     }
 }
 
+priv fn eng_compose_edit_result(ws: cutfac.core.Workspace, id: str, request: str) -> Result<str, HttpReply> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        .Ok(cutfac.core.compose_edit_json(ws, id, request)?)
+    } catch {
+        cutfac.core.CompositionError.StaleRevision { actual, .. } => .Err(eng_stale_reply("film", actual))
+        cutfac.core.CompositionError.InvalidFps { fps } => .Err(eng_error_reply(400, "Invalid fps: $fps"))
+        cutfac.core.CompositionError.InvalidRange { from, until } => .Err(eng_error_reply(400, "Invalid range: $from..$until"))
+        cutfac.core.CompositionError.SceneNotFound { id } => .Err(eng_error_reply(400, "Invalid composition: $id"))
+        err => .Err(eng_workspace_reply(err, "Item not found"))
+    }
+}
+
 priv fn eng_unwrap_composition(raw: str) -> Result<str, HttpReply> {
     if !eng_valid_json(raw) {
         return .Err(eng_error_reply(500, "Composition response was invalid"))
@@ -1081,7 +1093,7 @@ priv fn eng_composition_post(ws: cutfac.core.Workspace, query: str, body: str) -
     }
     if !raw_ok { return .Some(eng_error_reply(400, "Invalid film field")) }
     w.end_object()
-    let raw = match eng_compose_result(ws, id, w.finish()) {
+    let raw = match eng_compose_edit_result(ws, id, w.finish()) {
         .Ok(value) => value
         .Err(reply) => return .Some(reply)
     }
@@ -1148,7 +1160,7 @@ priv fn eng_composition_command(ws: cutfac.core.Workspace, query: str, body: str
     }
     if !raw_ok { return eng_error_reply(400, "Invalid command") }
     w.end_object()
-    let raw = match eng_compose_result(ws, id, w.finish()) {
+    let raw = match eng_compose_edit_result(ws, id, w.finish()) {
         .Ok(value) => value
         .Err(reply) => return reply
     }

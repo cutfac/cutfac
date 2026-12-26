@@ -33,11 +33,18 @@ pub struct ResumeEnvelope {
     pub version: u64 = RESUME_VERSION
     pub workspace: str = ""
     pub items: Vec<EditorResume> = []
+    /// Editor preferences persisted with the same per-user record.
+    pub pointed: bool = false
+    pub dock_bottom: f64 = 0.0
 }
 
 /// In-memory recent views owned by StudioState.
 pub struct ResumeState {
     pub items: Vec<EditorResume> = []
+    /// The user has pointed at a part (transport hint stays hidden once true).
+    pub pointed: bool = false
+    pub pointed_loaded: bool = false
+    pub dock_bottom: f64 = 0.0
     pub loaded: bool = false
     pub loaded_workspace: str = ""
     pub loaded_profile_dir: str = ""
@@ -248,9 +255,9 @@ priv fn resume_sanitize_entry(raw: EditorResume, workspace_root: str) -> Option<
 
 /// `.None` means the stored record is unsupported/corrupt for this workspace and must not be
 /// overwritten. `.Some(items)` is a valid v1 record (possibly empty).
-priv fn resume_decode(raw: str, workspace_root: str) -> Option<Vec<EditorResume>> {
+priv fn resume_decode(raw: str, workspace_root: str) -> Option<(Vec<EditorResume>, bool, f64)> {
     if raw.is_empty() {
-        return .Some([])
+        return .Some(([], false, 0.0))
     }
     let decoded: Option<ResumeEnvelope> = try {
         .Some(std.json.decode<ResumeEnvelope>(raw)?)
@@ -275,16 +282,19 @@ priv fn resume_decode(raw: str, workspace_root: str) -> Option<Vec<EditorResume>
         }
         i += 1u64
     }
-    .Some(out)
+    let dock = if std.f64.is_finite(env.dock_bottom) && env.dock_bottom >= 0.0 && env.dock_bottom <= 10000.0 {
+        env.dock_bottom
+    } else { 0.0 }
+    .Some((out, env.pointed, dock))
 }
 
 /// Read the separate resume record only for an attached matching profile. The boolean is true
 /// when the read failed or the record was unsupported, which blocks overwriting it.
-priv fn resume_read_disk(s: StudioState) -> (Vec<EditorResume>, bool) needs { std.sys.Fs } {
+priv fn resume_read_disk(s: StudioState) -> (Vec<EditorResume>, bool, bool, f64) needs { std.sys.Fs } {
     let root = s.workspace_root.clone()
     let profile = s.platform.profile.clone()
     if !resume_profile_usable(profile, root) {
-        return ([], false)
+        return ([], false, false, 0.0)
     }
     let dir = resume_record_dir(profile)
     let name = resume_record_name(root)
@@ -296,17 +306,17 @@ priv fn resume_read_disk(s: StudioState) -> (Vec<EditorResume>, bool) needs { st
         | cutfac.core.WorkspaceError.Io { .. }
         | cutfac.core.WorkspaceError.PathEscape { .. } => .None
     }
-    let .Some(text) = raw else { return ([], true) }
+    let .Some(text) = raw else { return ([], true, false, 0.0) }
     if text.is_empty() {
-        return ([], false)
+        return ([], false, false, 0.0)
     }
     match resume_decode(text, root) {
-        .Some(items) => (move items, false)
-        .None => ([], true)
+        .Some(decoded) => (move decoded.0, false, decoded.1, decoded.2)
+        .None => ([], true, false, 0.0)
     }
 }
 
-priv fn resume_ensure_loaded(mut s: StudioState) needs { std.sys.Fs } {
+pub fn resume_ensure_loaded(mut s: StudioState) needs { std.sys.Fs } {
     let root = s.workspace_root.clone()
     if root.is_empty() {
         return
@@ -322,8 +332,13 @@ priv fn resume_ensure_loaded(mut s: StudioState) needs { std.sys.Fs } {
         return
     }
 
-    let (disk, blocked) = resume_read_disk(s)
+    let (disk, blocked, disk_pointed, disk_dock) = resume_read_disk(s)
     s.resume.read_blocked = blocked
+    if !s.resume.pointed_loaded {
+        s.resume.pointed = disk_pointed
+        s.resume.pointed_loaded = true
+    }
+    s.resume.dock_bottom = disk_dock
     if blocked {
         s.status_banner = tr(
             s.ko,
@@ -413,6 +428,8 @@ pub fn remember_editor(mut s: StudioState) needs { std.sys.Fs } {
             version: RESUME_VERSION
             workspace: root.clone()
             items: s.resume.items.clone()
+            pointed: s.resume.pointed
+            dock_bottom: s.resume.dock_bottom
         }
         let encoded = std.json.encode(env)
         let dir = resume_record_dir(profile)
@@ -518,4 +535,36 @@ pub fn restore_editor(mut s: StudioState) needs { std.sys.Fs } {
     s.region = normalize_resume_region(entry.region_rect, s.duration)
     s.playing = false
     s.seek_serial += 1u64
+}
+
+/// Persist the editor preferences (hint dismissed, dock height) without changing the selection memory.
+pub fn resume_save_prefs(mut s: StudioState) needs { std.sys.Fs } {
+    let root = s.workspace_root.clone()
+    if root.is_empty() {
+        return
+    }
+    resume_ensure_loaded(mut s)
+    let profile = s.platform.profile.clone()
+    if !resume_profile_usable(profile, root) || s.resume.read_blocked {
+        return
+    }
+    let env = ResumeEnvelope {
+        version: RESUME_VERSION
+        workspace: root.clone()
+        items: s.resume.items.clone()
+        pointed: s.resume.pointed
+        dock_bottom: s.resume.dock_bottom
+    }
+    let encoded = std.json.encode(env)
+    let dir = resume_record_dir(profile)
+    let name = resume_record_name(root)
+    let _ = try {
+        cutfac.desktop.write_record(dir, name, encoded)?
+        true
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. }
+        | cutfac.core.WorkspaceError.InvalidConfig { .. }
+        | cutfac.core.WorkspaceError.Io { .. }
+        | cutfac.core.WorkspaceError.PathEscape { .. } => false
+    }
 }

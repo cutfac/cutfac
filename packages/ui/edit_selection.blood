@@ -1,0 +1,354 @@
+namespace cutfac.ui
+
+// Selection anchors and projection over saved films (main core/clipSelection.ts, web lib/target.ts).
+
+priv const EDIT_SEL_EPS: f64 = 1e-7
+
+priv struct EditClipSpan {
+    id: str
+    from: f64
+    until: f64
+    shot_from: f64
+    frames: f64
+}
+
+@derive(Eq, Show)
+pub struct EditProjected {
+    pub lost: bool = false
+    pub start: f64 = -1.0
+    pub end: f64 = -1.0
+    pub area: Option<cutfac.core.Region> = .None
+}
+
+priv fn edit_film_spans(comp: cutfac.core.Composition) -> Vec<EditClipSpan> {
+    let out: Vec<EditClipSpan> = []
+    let film = try {
+        cutfac.core.film_normalized(comp)?
+    } catch {
+        cutfac.core.CompositionError.InvalidFps { .. } |
+        cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } |
+        cutfac.core.CompositionError.StaleRevision { .. } => return out
+    }
+    let .Some(scenes) = cutfac.core.fm_get(film, "scenes") else { return out }
+    if !scenes.is_array() {
+        return out
+    }
+    let cursor = 0.0
+    let i = 0u64
+    while i < scenes.len() {
+        if scenes.at_view(i) is .Some(scene) {
+            let frames = cutfac.core.fm_get_f64(scene, "frames") ?? 0.0
+            let id = cutfac.core.fm_get_str(scene, "id") ?? ""
+            let from = 0.0
+            let until = frames
+            if cutfac.core.fm_get(scene, "clip") is .Some(clip) {
+                if clip.is_object() {
+                    let cid = cutfac.core.fm_get_str(clip, "id") ?? ""
+                    if !cid.is_empty() {
+                        id = cid.clone()
+                    }
+                    from = cutfac.core.fm_get_f64(clip, "from") ?? 0.0
+                    until = cutfac.core.fm_get_f64(clip, "until") ?? frames
+                }
+            }
+            out.push(EditClipSpan {
+                id: id.clone(),
+                from,
+                until,
+                shot_from: cursor,
+                frames,
+            })
+            cursor += frames
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn edit_spans_total(spans: Vec<EditClipSpan>) -> f64 {
+    let last = spans.len()
+    if last == 0u64 {
+        return 0.0
+    }
+    spans[last - 1u64].shot_from + spans[last - 1u64].frames
+}
+
+// The source clip identity and source position of a timeline boundary frame.
+priv fn edit_spans_source_at(
+    spans: Vec<EditClipSpan>,
+    boundary: f64,
+    start_side: bool,
+) -> Option<(str, f64)> {
+    let total = edit_spans_total(spans.clone())
+    if total <= 0.0 || boundary < 0.0 {
+        return .None
+    }
+    for span in spans {
+        let inside = if start_side {
+            boundary >= span.shot_from - EDIT_SEL_EPS && boundary < span.shot_from + span.frames - EDIT_SEL_EPS
+        } else {
+            boundary > span.shot_from + EDIT_SEL_EPS && boundary <= span.shot_from + span.frames + EDIT_SEL_EPS
+        }
+        let at_end = start_side && boundary >= total - EDIT_SEL_EPS
+        if inside || at_end {
+            let local = if start_side {
+                boundary - span.shot_from
+            } else {
+                boundary - span.shot_from
+            }
+            let p = if span.frames > 0.0 {
+                span.from + (local * (span.until - span.from)) / span.frames
+            } else {
+                span.from
+            }
+            return .Some((span.id.clone(), p))
+        }
+    }
+    .None
+}
+
+priv fn edit_spans_timeline_at(
+    spans: Vec<EditClipSpan>,
+    id: str,
+    p: f64,
+    end_side: bool,
+) -> Option<f64> {
+    let total = edit_spans_total(spans.clone())
+    if total <= 0.0 {
+        return .None
+    }
+    let tolerance = EDIT_SEL_EPS
+    for span in spans {
+        if span.id != id {
+            continue
+        }
+        let inside = if end_side {
+            p > span.from - tolerance && p <= span.until + tolerance
+        } else {
+            p >= span.from - tolerance && p < span.until - tolerance
+        }
+        if !inside {
+            continue
+        }
+        let local = if span.until > span.from {
+            ((p - span.from) * span.frames) / (span.until - span.from)
+        } else {
+            0.0
+        }
+        let global = span.shot_from + local
+        let boundary = if end_side {
+            (global - EDIT_SEL_EPS).ceil()
+        } else {
+            (global + EDIT_SEL_EPS).floor()
+        }
+        if boundary < 0.0 {
+            return .Some(0.0)
+        }
+        if boundary > total {
+            return .Some(total)
+        }
+        return .Some(boundary)
+    }
+    .None
+}
+
+priv fn edit_spans_project_time(
+    old_spans: Vec<EditClipSpan>,
+    new_spans: Vec<EditClipSpan>,
+    time: f64,
+    num: u64,
+    den: u64,
+    end_side: bool,
+) -> Option<f64> {
+    if num == 0u64 || den == 0u64 || !std.f64.is_finite(time) {
+        return .None
+    }
+    let raw = (time * num.to_f64()) / den.to_f64()
+    let boundary = if end_side {
+        (raw - EDIT_SEL_EPS).ceil()
+    } else {
+        (raw + EDIT_SEL_EPS).floor()
+    }
+    let .Some((id, p)) = edit_spans_source_at(old_spans, boundary, !end_side) else { return .None }
+    let .Some(frame) = edit_spans_timeline_at(new_spans, id, p, end_side) else { return .None }
+    .Some((frame * den.to_f64()) / num.to_f64())
+}
+
+/// Project a selected range/point and marked area from an earlier film revision to the
+/// saved one. A point keeps start == end; an unresolvable target is lost.
+pub fn edit_project_target(
+    old_comp: cutfac.core.Composition,
+    new_comp: cutfac.core.Composition,
+    start: f64,
+    end: f64,
+    area_opt: Option<cutfac.core.Region>,
+) -> EditProjected {
+    if start < 0.0 && end < 0.0 && area_opt.is_none() {
+        return EditProjected {}
+    }
+    let (old_num, old_den) = cutfac.core.composition_rate(old_comp)
+    let (new_num, new_den) = cutfac.core.composition_rate(new_comp)
+    if old_num == 0u64 || new_num == 0u64 || old_num * new_den != new_num * old_den {
+        return EditProjected { lost: true }
+    }
+    let old_spans = edit_film_spans(old_comp)
+    let new_spans = edit_film_spans(new_comp)
+    if old_spans.is_empty() || new_spans.is_empty() {
+        return EditProjected { lost: true }
+    }
+    let mut_start = -1.0
+    let mut_end = -1.0
+    if start >= 0.0 {
+        let .Some(ns) = edit_spans_project_time(old_spans.clone(), new_spans.clone(), start, new_num, new_den, false) else {
+            return EditProjected { lost: true }
+        }
+        mut_start = ns
+        if end > start {
+            let .Some(ne) = edit_spans_project_time(old_spans.clone(), new_spans.clone(), end, new_num, new_den, true) else {
+                return EditProjected { lost: true }
+            }
+            mut_end = if ne > ns { ne } else { ns }
+        } else {
+            mut_end = ns
+        }
+    }
+    let mut_region: Option<cutfac.core.Region> = .None
+    match area_opt {
+        .Some(reg) => {
+            let .Some(at) = edit_spans_project_time(old_spans, new_spans, reg.at, new_num, new_den, false) else {
+                return EditProjected { lost: true }
+            }
+            let fin = (new_spans_total_frames(new_comp).to_f64() * new_den.to_f64()) / new_num.to_f64()
+            let clamped = if at > fin { fin } else if at < 0.0 { 0.0 } else { at }
+            mut_region = .Some(cutfac.core.Region { x: reg.x, y: reg.y, w: reg.w, h: reg.h, at: clamped })
+        }
+        .None => {}
+    }
+    EditProjected { lost: false, start: mut_start, end: mut_end, area: mut_region }
+}
+
+priv fn new_spans_total_frames(comp: cutfac.core.Composition) -> u64 {
+    comp.total_frames()
+}
+
+/// main timeline-window focusWindow: the selected range padded by half (1.5x), else 6 s.
+pub fn edit_focus_window(
+    time: f64,
+    duration: f64,
+    start_opt: Option<f64>,
+    end_opt: Option<f64>,
+) -> (f64, f64) {
+    if !(duration > 0.0) {
+        return (0.0, 0.0)
+    }
+    let from = match start_opt {
+        .Some(v) => v
+        .None => time
+    }
+    let until = match end_opt {
+        .Some(v) => v
+        .None => from
+    }
+    let span = until - from
+    let raw_len = if from == until { 6.0 } else { span * 1.5 }
+    let padded = if raw_len < 1.5 { 1.5 } else { raw_len }
+    let length = if padded > duration { duration } else { padded }
+    let centered = (from + until - length) * 0.5
+    let hi = duration - length
+    let start = if centered < 0.0 { 0.0 } else if centered > hi { hi } else { centered }
+    (start, start + length)
+}
+
+/// main reviewRanges: merge overlapping or touching changed frame ranges.
+pub fn edit_review_ranges(changes: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for ch in changes {
+        if ch.1 <= ch.0 {
+            continue
+        }
+        let n = out.len()
+        if n > 0u64 && out[n - 1u64].1 >= ch.0 {
+            let prev = out[n - 1u64]
+            let until = if prev.1 > ch.1 { prev.1 } else { ch.1 }
+            out[n - 1u64] = (prev.0, until)
+        } else {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+/// main cutTimes: scene edges and visible caption edges, as seconds.
+pub fn edit_cut_times(s: StudioState) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if edit_file_mode(s) {
+        return out
+    }
+    let .Some(comp) = s.selected_composition else { return out }
+    let (num, den) = cutfac.core.composition_rate(comp)
+    if num == 0u64 || den == 0u64 {
+        return out
+    }
+    let cursor = 0u64
+    for scene in comp.scenes {
+        let sf = cursor
+        let ef = cursor + scene.frames
+        cursor = ef
+        out.push(cutfac.core.seconds_at_rate(num, den, sf))
+        out.push(cutfac.core.seconds_at_rate(num, den, ef))
+        for cap in scene.captions {
+            if cap.from > 0u64 {
+                out.push(cutfac.core.seconds_at_rate(num, den, sf + cap.from))
+            }
+            if cap.until > 0u64 {
+                out.push(cutfac.core.seconds_at_rate(num, den, sf + cap.until))
+            }
+        }
+    }
+    out.sort()
+    let unique: Vec<f64> = []
+    for t in out {
+        if unique.len() == 0u64 || (t - unique[unique.len() - 1u64]).abs() > 1e-7 {
+            unique.push(t)
+        }
+    }
+    unique
+}
+
+/// main timeOnTrack: pointer ratio to seconds, snapping to a cut within 3 px.
+pub fn edit_time_on_track(s: StudioState, ratio: f64, width: f32) -> f64 {
+    let dur = edit_track_duration(s)
+    if !(dur > 0.0) {
+        return 0.0
+    }
+    let (vs, ve) = edit_view(s)
+    let span = ve - vs
+    if !(span > 0.0) {
+        return 0.0
+    }
+    let clamped_ratio = edit_clamp_f64(ratio, 0.0, 1.0)
+    let point = vs + clamped_ratio * span
+    let mut_nearest = point
+    let mut_dist = if width > 1.0 {
+        let px = span / width.to_f64()
+        let d = px * 3.0
+        if d < 0.15 { d } else { 0.15 }
+    } else { 0.15 }
+    for edge in edit_cut_times(s) {
+        if edge > point + mut_dist {
+            break
+        }
+        let d = (edge - point).abs()
+        if d < mut_dist {
+            mut_nearest = edge
+            mut_dist = d
+        }
+    }
+    let mut_nearest_clamped = if mut_nearest < vs { vs } else if mut_nearest > ve { ve } else { mut_nearest }
+    let rate = edit_fps_rate(s)
+    if rate > 0.0 {
+        mut_nearest_clamped = ((mut_nearest_clamped * rate) + 0.5).floor() / rate
+    }
+    if mut_nearest_clamped < vs { vs } else if mut_nearest_clamped > ve { ve } else { mut_nearest_clamped }
+}

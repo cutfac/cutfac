@@ -256,3 +256,197 @@ priv fn hist_verified_master(
     }
     bytes
 }
+
+// ---------------------------------------------------------------------------------------------
+// commitRevision item history for saved film edits (main src/core/compositionHistory.ts)
+
+pub fn film_hist_feedback_planning(fb: Feedback) -> bool {
+    let body = fb.body.clone()
+    if body == "/storyboard" || body.starts_with("/storyboard ") || body.starts_with("/storyboard\n") {
+        return true
+    }
+    let root = meta_parse_object(fb.raw_json.clone())
+    match meta_get(root.clone(), "storyboard") {
+        .Some(sb) => if sb.is_object() { return true }
+        .None => {}
+    }
+    match meta_get(root, "creative") {
+        .Some(cv) => {
+            if cv.is_object() {
+                let kind = meta_get_str(cv, "kind") ?? ""
+                return !kind.is_empty() && kind != "auto" && kind != "produce"
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+pub fn film_hist_feedback_waiting(fb: Feedback) -> bool {
+    meta_has(meta_parse_object(fb.raw_json.clone()), "waiting")
+}
+
+priv fn film_hist_feedback_before(fb: Feedback) -> bool {
+    match meta_get(meta_parse_object(fb.raw_json.clone()), "context") {
+        .Some(ctx) => ctx.is_object() && meta_has(ctx, "beforeRevision")
+        .None => false
+    }
+}
+
+/// main compositionHistory.openRequest: the last open edit request for `media`.
+pub fn film_hist_open_request(item: ItemDoc, media: str, feedback_id: str) -> Option<Feedback> {
+    let i = item.feedback.len()
+    while i > 0 {
+        i -= 1
+        let fb = item.feedback[i].clone()
+        if !feedback_id.is_empty() && fb.id != feedback_id {
+            continue
+        }
+        if fb.status != "open" || film_hist_feedback_planning(fb.clone()) ||
+            film_hist_feedback_waiting(fb.clone()) {
+            continue
+        }
+        let before = film_hist_feedback_before(fb.clone())
+        if before && fb.media == media {
+            return .Some(fb)
+        }
+        if fb.media.is_empty() && (fb.variants_media.is_empty() || fb.variants_media == media) {
+            return .Some(fb)
+        }
+    }
+    .None
+}
+
+/// True while an open edit request for this film asks for more than one variant.
+pub fn film_hist_edit_pending(item: ItemDoc, media: str) -> bool {
+    for fb in item.feedback {
+        if fb.status != "open" || fb.variants_wanted <= 1u64 ||
+            film_hist_feedback_planning(fb.clone()) || film_hist_feedback_waiting(fb.clone()) {
+            continue
+        }
+        let asks_for_media = if !fb.variants_media.is_empty() {
+            fb.variants_media == media
+        } else if !fb.media.is_empty() {
+            fb.media == media
+        } else {
+            true
+        }
+        if fb.media == media || asks_for_media {
+            return true
+        }
+    }
+    false
+}
+
+priv fn film_hist_assets_missing(assets: Vec<FilmAsset>) -> bool {
+    for asset in assets {
+        if asset.digest == "missing" {
+            return true
+        }
+    }
+    false
+}
+
+/// main withRevision: append a version for this revision and (when a head exists) its entry.
+priv fn film_hist_push_revision(
+    ws: Workspace,
+    item_id: str,
+    mut doc: HistoryDoc,
+    media: str,
+    revision: str,
+    cause: str,
+    feedback_id: str,
+    at: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let has_head = false
+    match doc.heads.lookup(media.clone()) {
+        .Some(head) => {
+            has_head = true
+            match hist_find_version(doc.versions.clone(), head.version.clone()) {
+                .Some(prev) => {
+                    if !prev.revision.is_empty() && prev.revision == revision {
+                        return false
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let actual_cause = if has_head { cause } else { "original" }
+    let v = hist_film_version(
+        ws,
+        item_id,
+        doc.clone(),
+        media.clone(),
+        revision,
+        "",
+        actual_cause,
+        feedback_id,
+        "",
+        .None,
+        at,
+    )?
+    hist_add_film(mut doc, v)
+    true
+}
+
+/// Record one saved film edit like main's commitRevision: capture an outside draft first, then
+/// add this revision as an "edit" (feedbackId of the open request). None when nothing changed or
+/// an open multi-variant request defers recording.
+pub fn film_hist_record_edit(
+    ws: Workspace,
+    item_id: str,
+    media: str,
+    revision: str,
+    has_prev: bool,
+    prev_revision: str,
+    prev_film: std.json.Value,
+    prev_assets: Vec<FilmAsset>,
+    feedback_id: str,
+    at: str,
+) -> Option<HistoryDoc> needs { std.sys.Fs } fails { WorkspaceError } {
+    let item = get_item(ws, item_id)?
+    if film_hist_edit_pending(item.clone(), media.clone()) {
+        return .None
+    }
+    let loaded = load_history_checked(ws, item_id)?
+    let doc = hist_to_main(loaded)
+    let request = film_hist_open_request(item, media.clone(), feedback_id)
+    let request_id = match request {
+        .Some(fb) => fb.id.clone()
+        .None => ""
+    }
+    let next = doc.clone()
+    let changed = false
+    if has_prev && !prev_revision.is_empty() {
+        let skip = film_hist_assets_missing(prev_assets.clone())
+        if !skip {
+            match next.heads.lookup(media.clone()) {
+                .Some(head) => match hist_find_version(next.versions.clone(), head.version.clone()) {
+                    .Some(prev) => {
+                        if !prev.revision.is_empty() &&
+                            (prev.revision == prev_revision ||
+                                film_hist_matches_slot(ws, item_id, prev.revision, prev_film.clone(), prev_assets.clone())) {
+                            skip = true
+                        }
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+        }
+        if !skip {
+            if film_hist_push_revision(ws, item_id, mut next, media.clone(), prev_revision, "outside", "", at.clone())? {
+                changed = true
+            }
+        }
+    }
+    if film_hist_push_revision(ws, item_id, mut next, media.clone(), revision, "edit", request_id, at)? {
+        changed = true
+    }
+    if !changed {
+        return .None
+    }
+    .Some(next)
+}

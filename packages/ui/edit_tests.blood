@@ -190,12 +190,14 @@ test "on_edit keeps playhead, range and normalized region in sync" {
             // Range drag selects from anchor to pointer, then returns to range start.
             let strip = ui.Rect.new(0.0, 0.0, 200.0, 48.0)
             on_edit(ws, mut s, EditMsg.Range(edit_test_drag(.Start, 50.0, 20.0, 50.0, 20.0, strip)))
-            assert s.range_start == 0.5 && s.range_end == 0.5
+            assert s.range_start == -1.0 && s.range_end == -1.0
+            assert (s.playhead - 0.5).abs() < 0.001
             on_edit(ws, mut s, EditMsg.Range(edit_test_drag(.Move, 150.0, 20.0, 50.0, 20.0, strip)))
-            assert s.range_start == 0.5 && s.range_end == 1.5
+            assert (s.range_start - 0.5).abs() < 0.001 && (s.range_end - 1.5).abs() < 0.001
+            assert (s.playhead - 0.5).abs() < 0.001
             on_edit(ws, mut s, EditMsg.Range(edit_test_drag(.End, 150.0, 20.0, 50.0, 20.0, strip)))
-            assert s.range_start == 0.5 && s.range_end == 1.5
-            assert s.playhead == 0.5
+            assert (s.range_start - 0.5).abs() < 0.001 && (s.range_end - 1.5).abs() < 0.001
+            assert (s.playhead - 0.5).abs() < 0.001
             assert !s.playing
 
             // In/Out edit the range at the playhead; clearing resets to -1.
@@ -208,12 +210,14 @@ test "on_edit keeps playhead, range and normalized region in sync" {
             on_edit(ws, mut s, EditMsg.ClearRange)
             assert s.range_start == -1.0 && s.range_end == -1.0
 
-            // Releasing without a Move still uses the release coordinates, and pauses.
+            // A press and release without dragging is a plain click: it moves the playhead and
+            // does not start a selection.
             s.playing = true
             on_edit(ws, mut s, EditMsg.Range(edit_test_drag(.Start, 50.0, 20.0, 50.0, 20.0, strip)))
             assert !s.playing
-            on_edit(ws, mut s, EditMsg.Range(edit_test_drag(.End, 150.0, 20.0, 50.0, 20.0, strip)))
-            assert s.range_start == 0.5 && s.range_end == 1.5
+            on_edit(ws, mut s, EditMsg.Range(edit_test_drag(.End, 50.0, 20.0, 50.0, 20.0, strip)))
+            assert s.range_start == -1.0 && s.range_end == -1.0
+            assert (s.playhead - 0.5).abs() < 0.001
             on_edit(ws, mut s, EditMsg.ClearRange)
 
             // Region drag is normalized inside the actual video rect and anchored to time.
@@ -285,7 +289,7 @@ test "caption drafts stay local until applied and clip selection steps" {
             assert s.edit.caption_new
             assert s.edit.caption_draft == "New caption"
             assert s.edit.caption_size == "77"
-            assert s.edit.caption_scene == 0
+            assert s.edit.caption_scene == -1
             let rev_before = s.edit.revision.clone()
             on_edit(ws, mut s, EditMsg.CaptionText("Draft only"))
             on_edit(ws, mut s, EditMsg.CancelCaption)
@@ -542,8 +546,8 @@ test "editor exact-time entry, range speed/volume and split from raw footage wor
             assert s.edit.revision != rev0
             let raw = cutfac.core.compose_json(ws, id, "{}")?
             assert raw.contains("\"volume\":0.5") || raw.contains("\"volume\":0.50")
-            // Speed changes the timeline duration (a saved edit clears the old range).
-            assert s.range_start == -1.0
+            // Volume keeps the selection in place (use-clip-editing.ts run + projectTarget).
+            assert (s.range_start - 0.5).abs() < 0.001 && (s.range_end - 1.5).abs() < 0.001
             s.range_start = 0.5
             s.range_end = 1.5
             let rev1 = s.edit.revision.clone()
@@ -1397,7 +1401,7 @@ test "new captions store scene-relative time range and keep it when edited" {
             assert split_comp.scenes.len() == 2
             s.playhead = 5.0
             on_edit(ws, mut s, .AddCaption)
-            assert s.edit.caption_new && s.edit.caption_scene == 1
+            assert s.edit.caption_new && s.edit.caption_scene == -1
             on_edit(ws, mut s, .CaptionText("Scene two"))
             on_edit(ws, mut s, .ApplyCaption)
             assert s.edit.load_error.is_empty()
@@ -1449,7 +1453,7 @@ test "new captions store scene-relative time range and keep it when edited" {
             assert sr.edit.load_error.is_empty()
             assert !sr.edit.caption_new && sr.edit.caption_scene == -1 && sr.edit.caption_ix == -1
             assert (sr.range_start - 2.0).abs() < 0.001 && (sr.range_end - 5.0).abs() < 0.001
-            assert sr.status_banner == tr(sr.ko, "Caption film created from the original video", "원본 영상으로 캡션 필름을 만들었습니다")
+            assert sr.status_banner == tr(sr.ko, "Caption added", "캡션을 추가했습니다")
             let .Some(raw_comp) = cutfac.core.load_composition(ws, raw_id) else { assert false; return }
             assert raw_comp.scenes.len() == 1
             assert raw_comp.scenes[0].frames == 420u64
@@ -1517,8 +1521,8 @@ test "select-by-time Enter applies from fields and focus targets the studio Star
             let sh = ui.Window.headless(.Dark)
             scene.invalidate()
             let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
-            let start_id = ui.key("edit-root").child("edit-time-panel").child("edit-time-start")
-            let end_id = ui.key("edit-root").child("edit-time-panel").child("edit-time-end")
+            let start_id = ui.key("edit-time-overlay").child("edit-time-popover").child("time-fields").child("time-start-col").child("edit-time-start")
+            let end_id = ui.key("edit-time-overlay").child("edit-time-popover").child("time-fields").child("time-end-col").child("edit-time-end")
             assert scene.rect_of(start_id).is_some()
             assert scene.rect_of(end_id).is_some()
             // Enter in the Start field applies the typed range.
@@ -1660,7 +1664,7 @@ test "new caption timing is captured at Add and ignores later playhead moves" {
             on_edit(ws, mut s2, .Split)
             s2.playhead = 1.0
             on_edit(ws, mut s2, .AddCaption)
-            assert s2.edit.caption_scene == 0
+            assert s2.edit.caption_scene == -1
             assert s2.edit.caption_range_from == 30u64 && s2.edit.caption_range_until == 120u64
             on_edit(ws, mut s2, .Seek(9.0))
             on_edit(ws, mut s2, .CaptionText("Split start"))
@@ -1706,18 +1710,19 @@ test "new caption timing is captured at Add and ignores later playhead moves" {
             s4.playhead = 5.5
             s4.range_start = 1.0
             s4.range_end = 7.0
-            // The selected range starts at 1 s in scene 1, so the caption lives there and
-            // the range's far end clamps to that scene's end (5 s).
+            // The selected range spans the cut at 5 s: the caption gains a layer in both scenes.
             on_edit(ws, mut s4, .AddCaption)
-            assert s4.edit.caption_scene == 0
+            assert s4.edit.caption_scene == -1
             on_edit(ws, mut s4, .CaptionText("Clamped"))
             on_edit(ws, mut s4, .ApplyCaption)
             assert s4.edit.load_error.is_empty()
             let .Some(clamp_comp) = cutfac.core.load_composition(ws, id4) else { assert false; return }
             assert clamp_comp.scenes[0].captions[0].from == 30u64
             assert clamp_comp.scenes[0].captions[0].until == 150u64
-            assert clamp_comp.scenes[1].captions.is_empty()
-            assert (s4.range_start - 1.0).abs() < 0.001 && (s4.range_end - 5.0).abs() < 0.001
+            assert clamp_comp.scenes[1].captions.len() == 1
+            assert clamp_comp.scenes[1].captions[0].from == 0u64
+            assert clamp_comp.scenes[1].captions[0].until == 60u64
+            assert (s4.range_start - 1.0).abs() < 0.001 && (s4.range_end - 7.0).abs() < 0.001
         }
     }
 }
@@ -1770,8 +1775,6 @@ test "ruler press clears a caption range and new captions follow the selected ra
             let ws = edit_test_ws()?
             let ruler = ui.Rect.new(0.0, 0.0, 1400.0, 24.0)
             let scrub_9 = ui.DragEvent { kind: .Start, x: 900.0, y: 5.0, start_x: 900.0, start_y: 5.0, dx: 0.0, dy: 0.0, rect: ruler }
-            let scrub_10 = ui.DragEvent { kind: .Start, x: 1000.0, y: 5.0, start_x: 1000.0, start_y: 5.0, dx: 0.0, dy: 0.0, rect: ruler }
-            let scrub_2 = ui.DragEvent { kind: .Start, x: 200.0, y: 5.0, start_x: 200.0, start_y: 5.0, dx: 0.0, dy: 0.0, rect: ruler }
 
             // Cut at 5 s: a ruler press at 9 s clears the old range; the next caption uses scene 2.
             let id = edit_test_item(ws, "Range scrub cut")?
@@ -1791,9 +1794,10 @@ test "ruler press clears a caption range and new captions follow the selected ra
             assert (s.range_start - 1.0).abs() < 0.001 && (s.range_end - 4.0).abs() < 0.001
             on_edit(ws, mut s, .Scrub(scrub_9))
             assert (s.playhead - 9.0).abs() < 0.001
-            assert s.range_start == -1.0 && s.range_end == -1.0
+            assert (s.range_start - 1.0).abs() < 0.001 && (s.range_end - 4.0).abs() < 0.001
+            on_edit(ws, mut s, .ClearSelection)
             on_edit(ws, mut s, .AddCaption)
-            assert s.edit.caption_scene == 1
+            assert s.edit.caption_scene == -1
             on_edit(ws, mut s, .CaptionText("Two"))
             on_edit(ws, mut s, .ApplyCaption)
             assert s.edit.load_error.is_empty()
@@ -1805,11 +1809,18 @@ test "ruler press clears a caption range and new captions follow the selected ra
             assert comp.scenes[1].captions.len() == 1
             assert comp.scenes[1].captions[0].text == "Two"
             assert comp.scenes[1].captions[0].from == 120u64 && comp.scenes[1].captions[0].until == 210u64
-            // Pressing inside the selected range keeps it; pressing outside clears it.
-            on_edit(ws, mut s, .Scrub(scrub_10))
+            // A plain click on the frames inside the selection keeps it; outside clears it.
+            let strip_rect = ui.Rect.new(0.0, 0.0, 1400.0, 56.0)
+            let click_in = ui.DragEvent { kind: .Start, x: 1000.0, y: 20.0, start_x: 1000.0, start_y: 20.0, dx: 0.0, dy: 0.0, rect: strip_rect }
+            let click_in_end = ui.DragEvent { kind: .End, x: 1000.0, y: 20.0, start_x: 1000.0, start_y: 20.0, dx: 0.0, dy: 0.0, rect: strip_rect }
+            on_edit(ws, mut s, .Range(click_in))
+            on_edit(ws, mut s, .Range(click_in_end))
             assert (s.playhead - 10.0).abs() < 0.001
             assert (s.range_start - 9.0).abs() < 0.001 && (s.range_end - 12.0).abs() < 0.001
-            on_edit(ws, mut s, .Scrub(scrub_2))
+            let click_out = ui.DragEvent { kind: .Start, x: 200.0, y: 20.0, start_x: 200.0, start_y: 20.0, dx: 0.0, dy: 0.0, rect: strip_rect }
+            let click_out_end = ui.DragEvent { kind: .End, x: 200.0, y: 20.0, start_x: 200.0, start_y: 20.0, dx: 0.0, dy: 0.0, rect: strip_rect }
+            on_edit(ws, mut s, .Range(click_out))
+            on_edit(ws, mut s, .Range(click_out_end))
             assert (s.playhead - 2.0).abs() < 0.001
             assert s.range_start == -1.0 && s.range_end == -1.0
 
@@ -1828,9 +1839,10 @@ test "ruler press clears a caption range and new captions follow the selected ra
             on_edit(ws, mut s2, .ApplyCaption)
             assert (s2.range_start - 1.0).abs() < 0.001 && (s2.range_end - 4.0).abs() < 0.001
             on_edit(ws, mut s2, .Scrub(scrub_9))
-            assert s2.range_start == -1.0 && s2.range_end == -1.0
+            assert (s2.range_start - 1.0).abs() < 0.001 && (s2.range_end - 4.0).abs() < 0.001
+            on_edit(ws, mut s2, .ClearSelection)
             on_edit(ws, mut s2, .AddCaption)
-            assert s2.edit.caption_scene == 0
+            assert s2.edit.caption_scene == -1
             on_edit(ws, mut s2, .CaptionText("Two"))
             on_edit(ws, mut s2, .ApplyCaption)
             let .Some(comp2) = cutfac.core.load_composition(ws, id2) else { assert false; return }
@@ -1858,7 +1870,7 @@ test "ruler press clears a caption range and new captions follow the selected ra
             on_edit(ws, mut s3, .Step(1))
             assert (s3.range_start - 1.0).abs() < 0.001 && (s3.range_end - 4.0).abs() < 0.001
             on_edit(ws, mut s3, .AddCaption)
-            assert s3.edit.caption_scene == 0
+            assert s3.edit.caption_scene == -1
             on_edit(ws, mut s3, .CaptionText("Two"))
             on_edit(ws, mut s3, .ApplyCaption)
             assert s3.edit.load_error.is_empty()
@@ -1887,7 +1899,7 @@ test "saved captions show on the source stage and the draft replaces only its ca
             on_edit(ws, mut s, .Split)
             s.playhead = 5.0
             on_edit(ws, mut s, .AddCaption)
-            assert s.edit.caption_new && s.edit.caption_scene == 1
+            assert s.edit.caption_new && s.edit.caption_scene == -1
             on_edit(ws, mut s, .CaptionText("아침 커피 20초"))
             on_edit(ws, mut s, .ApplyCaption)
             assert s.edit.load_error.is_empty()
@@ -2005,4 +2017,450 @@ test "saved captions show on the source stage and the draft replaces only its ca
             assert scene.rect_of(draft).is_none()
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Editing parity acceptance: history, selection, captions, strips and menus
+// ---------------------------------------------------------------------------
+
+test "raw split and caption edits record item history and undo redo across rebuilt state" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Undo split")?
+            ws.write_bytes("items/$id/clip.mp4", [1u8, 2u8, 3u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "clip.mp4"
+            s.duration = 2.0
+            s.player.width = 320
+            s.player.height = 240
+            s.player.meta = PlayerMedia { fps: 30.0 }
+            s.playhead = 0.5
+            s.range_start = 0.5
+            s.range_end = 1.0
+            on_edit(ws, mut s, .Split)
+            assert s.edit.load_error.is_empty()
+            assert edit_can_undo(s)
+            let split_rev = s.edit.revision.clone()
+            let .Some(split_comp) = s.selected_composition.clone() else { assert false; return }
+            assert split_comp.scenes.len() == 2
+            // Media stays on the film's output (shown as the Draft tile while unpublished).
+            let split_media = s.media.clone()
+            assert !split_media.is_empty() && split_media != "clip.mp4"
+            // Selection survives our own split (anchorSelection/projectTarget).
+            assert (s.range_start - 0.5).abs() < 0.001 && (s.range_end - 1.0).abs() < 0.001
+            let hist = cutfac.core.load_history_checked(ws, id)?
+            let entries = if hist.legacy { hist.versions.len() - 1u64 } else { hist.entries.len() }
+            assert entries == 1u64
+
+            // Undo enabled after a rebuild from disk, then undo returns to the unedited film
+            // created from raw footage (original) and redo restores the exact split revision.
+            let s2 = edit_test_state(ws, id)
+            assert edit_can_undo(s2)
+            assert s2.edit.revision == split_rev
+            on_edit(ws, mut s2, .Undo)
+            assert s2.edit.revision != split_rev
+            let .Some(original) = s2.selected_composition.clone() else { assert false; return }
+            assert original.scenes.len() == 1
+            let original_rev = s2.edit.revision.clone()
+            assert edit_can_redo(s2)
+            on_edit(ws, mut s2, .Redo)
+            assert s2.edit.revision == split_rev
+            let .Some(restored) = cutfac.core.load_composition(ws, id) else { assert false; return }
+            assert restored.total_frames() == 60u64
+            // Rebuilt state after undo also enables Redo and restores the same revision.
+            on_edit(ws, mut s2, .Undo)
+            assert s2.edit.revision == original_rev
+            let s3 = edit_test_state(ws, id)
+            assert edit_can_redo(s3)
+            on_edit(ws, mut s3, .Redo)
+            assert s3.edit.revision == split_rev
+            // In-session undo/redo keep media on the film output.
+            on_edit(ws, mut s, .Undo)
+            assert s.media == split_media
+            on_edit(ws, mut s, .Redo)
+            assert s.edit.revision == split_rev && s.media == split_media
+        }
+    }
+}
+
+test "raw caption apply creates original plus caption commits and undo returns to the film" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Undo caption")?
+            ws.write_bytes("items/$id/clip.mp4", [1u8, 2u8, 3u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "clip.mp4"
+            s.duration = 2.0
+            s.player.width = 320
+            s.player.height = 240
+            s.player.meta = PlayerMedia { fps: 30.0 }
+            s.playhead = 0.0
+            on_edit(ws, mut s, .AddCaption)
+            assert s.edit.caption_new
+            assert s.edit.caption_range_from == 0u64 && s.edit.caption_range_until == 60u64
+            on_edit(ws, mut s, .CaptionText("Hello history"))
+            on_edit(ws, mut s, .ApplyCaption)
+            assert s.edit.load_error.is_empty()
+            assert edit_can_undo(s)
+            assert s.edit.changes.len() > 0u64
+            let caption_rev = s.edit.revision.clone()
+            let .Some(captioned) = s.selected_composition.clone() else { assert false; return }
+            assert captioned.scenes[0].captions.len() == 1
+            // Range fieldset is present after applying the caption (draft is closed).
+            let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            assert scene.rect_of(ui.key("edit-root").child("edit-range-bar")) is .Some(_)
+
+            let s2 = edit_test_state(ws, id)
+            assert edit_can_undo(s2)
+            on_edit(ws, mut s2, .Undo)
+            let .Some(original) = s2.selected_composition.clone() else { assert false; return }
+            assert original.scenes[0].captions.is_empty()
+            assert s2.edit.revision != caption_rev
+            on_edit(ws, mut s2, .Redo)
+            assert s2.edit.revision == caption_rev
+            let .Some(recap) = s2.selected_composition.clone() else { assert false; return }
+            assert recap.scenes[0].captions.len() == 1 && recap.scenes[0].captions[0].text == "Hello history"
+        }
+    }
+}
+
+test "undo is disabled while a caption draft, run or comparison is active" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Undo guard")?
+            let film = edit_test_film()
+            let _ = cutfac.core.compose_edit_json(ws, id, "{\"film\":$film}")?
+            let s = edit_test_state(ws, id)
+            s.range_start = 0.2
+            s.range_end = 0.8
+            on_edit(ws, mut s, .RangeSpeed(0.5))
+            assert edit_can_undo(s)
+            let rev = s.edit.revision.clone()
+            s.edit.caption_new = true
+            assert !edit_can_undo(s) && !edit_can_redo(s)
+            on_edit(ws, mut s, .Undo)
+            assert s.edit.revision == rev
+            s.edit.caption_new = false
+            s.chat.running = true
+            assert !edit_can_undo(s)
+            on_edit(ws, mut s, .Undo)
+            assert s.edit.revision == rev
+            s.chat.running = false
+            s.chat.preview_feedback = "compare"
+            assert !edit_can_undo(s)
+            on_edit(ws, mut s, .Undo)
+            assert s.edit.revision == rev
+        }
+    }
+}
+
+test "media strip follows two files with film and caption drafts and hides for one file" {
+    let raw = StudioState {
+        workspace_name: "Studio"
+        workspace_root: "/studio"
+        media: "clip.mp4"
+        media_files: ["clip.mp4"]
+        duration: 2.0
+    }
+    assert edit_media_tiles(raw).len() == 1u64
+    assert !edit_has_media_strip(raw)
+    assert !edit_media_strip_shown(raw)
+
+    let two = raw.clone()
+    two.media_files.push("second.mp4")
+    assert edit_media_tiles(two).len() == 2u64
+    assert edit_media_strip_shown(two)
+
+    // Caption draft on raw footage adds the virtual draft film tile.
+    let draft = raw.clone()
+    draft.edit.caption_new = true
+    let tiles = edit_media_tiles(draft)
+    assert tiles.len() == 2u64
+    assert tiles[0].draft && tiles[0].selected && tiles[0].virtual
+    assert edit_media_strip_shown(draft)
+
+    // Film draft counts as the first tile even when the item has one source file.
+    let film = raw.clone()
+    film.selected_composition = .Some(edit_test_comp())
+    film.media_files = ["clip.mp4"]
+    let ftiles = edit_media_tiles(film)
+    assert ftiles.len() == 2u64
+    assert ftiles[0].draft && ftiles[0].selected && ftiles[0].label == "Draft"
+    assert edit_media_strip_shown(film)
+
+    // A film with only its output file (and no other media) stays hidden.
+    let only = raw.clone()
+    only.selected_composition = .Some(edit_test_comp())
+    only.media_files = []
+    only.media = ""
+    assert edit_media_tiles(only).len() == 1u64
+    assert !edit_media_strip_shown(only)
+}
+
+test "editor popover menus do not change the stage height and geometry" {
+    let (base, _img) = edit_test_pane_state()
+    let s = base.clone()
+    s.selected_composition = .Some(edit_test_comp())
+    s.media = "references/one.mp4"
+    s.media_files = ["references/one.mp4"]
+    s.duration = 2.0
+    s.range_start = 0.5
+    s.range_end = 1.5
+    let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+    defer scene.close()
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+    let root = ui.key("edit-root")
+    let stage0 = scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()
+    let strip0 = scene.rect_of(root.child("edit-strip")) ?? ui.Rect.zero()
+    let transport0 = scene.rect_of(root.child("edit-transport")) ?? ui.Rect.zero()
+    assert stage0.h > 100.0 && stage0.y > 40.0
+
+    let st = s.clone()
+    st.edit.range_menu = "speed"
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, edit_test_draw)
+    let stage = scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()
+    assert (stage.y - stage0.y).abs() < 0.01 && (stage.h - stage0.h).abs() < 0.01
+    assert (scene.rect_of(root.child("edit-strip")) ?? ui.Rect.zero()).y == strip0.y
+    assert (scene.rect_of(root.child("edit-transport")) ?? ui.Rect.zero()).y == transport0.y
+    assert scene.rect_of(ui.key("edit-range-menu-overlay").child("edit-speed-menu")) is .Some(_)
+
+    let vol = s.clone()
+    vol.edit.range_menu = "volume"
+    scene.invalidate()
+    let _ = scene.step_with(vol, mut sh, ui.OutlineText {}, edit_test_draw)
+    assert (scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()).h == stage0.h
+    assert scene.rect_of(ui.key("edit-range-menu-overlay").child("edit-volume-menu")) is .Some(_)
+
+    let rep = s.clone()
+    rep.edit.range_menu = "replace"
+    scene.invalidate()
+    let _ = scene.step_with(rep, mut sh, ui.OutlineText {}, edit_test_draw)
+    assert (scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()).h == stage0.h
+    assert scene.rect_of(ui.key("edit-range-menu-overlay").child("edit-replace-popover")) is .Some(_)
+
+    let cap = s.clone()
+    cap.edit.caption_menu = true
+    scene.invalidate()
+    let _ = scene.step_with(cap, mut sh, ui.OutlineText {}, edit_test_draw)
+    assert (scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()).h == stage0.h
+    assert scene.rect_of(ui.key("edit-captions-overlay").child("edit-captions-menu")) is .Some(_)
+
+    let layers = s.clone()
+    layers.edit.layer_menu = true
+    scene.invalidate()
+    let _ = scene.step_with(layers, mut sh, ui.OutlineText {}, edit_test_draw)
+    assert (scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()).h == stage0.h
+    assert scene.rect_of(ui.key("edit-layers-overlay").child("edit-layers-menu")) is .Some(_)
+
+    let time = s.clone()
+    time.edit.time_open = true
+    time.edit.time_start = "0:00.5"
+    time.edit.time_end = "0:01.5"
+    scene.invalidate()
+    let _ = scene.step_with(time, mut sh, ui.OutlineText {}, edit_test_draw)
+    assert (scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()).h == stage0.h
+    assert scene.rect_of(ui.key("edit-time-overlay").child("edit-time-popover")) is .Some(_)
+}
+
+test "zoom window follows focusWindow and resets when the playhead leaves it" {
+    let (a0, b0) = edit_focus_window(3.0, 14.0, .Some(2.0), .Some(4.0))
+    assert (a0 - 1.5).abs() < 0.001 && (b0 - 4.5).abs() < 0.001
+    let (a1, b1) = edit_focus_window(7.0, 14.0, .None, .None)
+    assert (a1 - 4.0).abs() < 0.001 && (b1 - 10.0).abs() < 0.001
+    let (a2, b2) = edit_focus_window(0.5, 14.0, .Some(0.0), .Some(1.0))
+    assert a2 == 0.0 && (b2 - 1.5).abs() < 0.001
+    let (a3, b3) = edit_focus_window(13.5, 14.0, .Some(13.0), .Some(14.0))
+    assert (a3 - 12.5).abs() < 0.001 && (b3 - 14.0).abs() < 0.001
+    let (a4, b4) = edit_focus_window(5.0, 4.0, .Some(1.0), .Some(3.0))
+    assert (a4 - 0.5).abs() < 0.001 && (b4 - 3.5).abs() < 0.001
+
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let s = StudioState { workspace_name: "Studio", workspace_root: "/studio", duration: 14.0 }
+            s.playhead = 3.0
+            s.range_start = 2.0
+            s.range_end = 4.0
+            on_edit(ws, mut s, .ZoomToggle)
+            assert (s.edit.zoom_start - 1.5).abs() < 0.001 && (s.edit.zoom_end - 4.5).abs() < 0.001
+            on_edit(ws, mut s, .Seek(5.0))
+            assert s.edit.zoom_start == 0.0 && s.edit.zoom_end == 0.0
+            on_edit(ws, mut s, .ZoomToggle)
+            assert (s.edit.zoom_start - 1.5).abs() < 0.001
+            on_edit(ws, mut s, .ZoomToggle)
+            assert s.edit.zoom_start == 0.0 && s.edit.zoom_end == 0.0
+        }
+    }
+}
+
+test "changed review ranges show ghost toolbar buttons and play the range" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Changed ranges")?
+            ws.write_bytes("items/$id/clip.mp4", [1u8, 2u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "clip.mp4"
+            s.duration = 2.0
+            s.player.width = 320
+            s.player.height = 240
+            s.player.meta = PlayerMedia { fps: 30.0 }
+            s.playhead = 0.25
+            on_edit(ws, mut s, .Split)
+            let split_rev = s.edit.revision.clone()
+            s.range_start = 0.5
+            s.range_end = 1.5
+            on_edit(ws, mut s, .RangeSpeed(2.0))
+            assert s.edit.revision != split_rev
+            assert s.edit.changes.len() > 0u64
+            let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            let toolbar = ui.key("edit-root").child("edit-toolbar")
+            assert scene.rect_of(toolbar.child("edit-toolbar-left").child("edit-changed-label")).is_some()
+            assert scene.rect_of(toolbar.child("edit-toolbar-left").child("edit-review-0")).is_some()
+
+            // The ghost review action selects, loops and plays the changed range.
+            let raw_id = edit_test_item(ws, "Review raw")?
+            ws.write_bytes("items/$raw_id/clip.mp4", [3u8, 4u8])?
+            let sr = edit_test_state(ws, raw_id)
+            sr.media = "clip.mp4"
+            sr.duration = 2.0
+            on_edit(ws, mut sr, .PlayReview(0.5, 1.5))
+            assert sr.playing && sr.edit.looping
+            assert (sr.range_start - 0.5).abs() < 0.001 && (sr.range_end - 1.5).abs() < 0.001
+            assert (sr.playhead - 0.5).abs() < 0.001
+        }
+    }
+}
+
+test "point target survives split and Split is disabled at an existing cut" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Point split")?
+            ws.write_bytes("items/$id/clip.mp4", [1u8, 2u8, 3u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "clip.mp4"
+            s.duration = 2.0
+            s.player.width = 320
+            s.player.height = 240
+            s.player.meta = PlayerMedia { fps: 30.0 }
+            s.playhead = 0.5
+            s.range_start = 0.5
+            s.range_end = 0.5
+            assert edit_can_split(s)
+            on_edit(ws, mut s, .Split)
+            assert s.edit.load_error.is_empty()
+            assert (s.range_start - 0.5).abs() < 0.001
+            assert (s.range_end - 0.5).abs() < 0.001
+            // At the freshly created cut, Split stays disabled.
+            s.playhead = 0.5
+            assert !edit_can_split(s)
+            s.playhead = 0.25
+            assert edit_can_split(s)
+        }
+    }
+}
+
+test "caption draft focus pending, multiline newline, and range retime while open" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Caption retime")?
+            let film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#101010\",\"layers\":[]}]}"
+            let _ = cutfac.core.compose_json(ws, id, "{\"film\":$film}")?
+            let s = edit_test_state(ws, id)
+            s.playhead = 0.0
+            on_edit(ws, mut s, .AddCaption)
+            assert s.edit.caption_new
+            assert s.edit.caption_focus_pending
+            assert s.edit.caption_range_from == 0u64 && s.edit.caption_range_until == 60u64
+            on_edit(ws, mut s, .CaptionText("Line one"))
+            on_edit(ws, mut s, .CaptionNewline)
+            assert s.edit.caption_draft.contains("\n")
+            assert s.edit.caption_dirty
+            on_edit(ws, mut s, .CaptionText("Line one\nLine two"))
+            // Selecting a time range while the caption editor is open retimes the draft.
+            s.playhead = 0.5
+            on_edit(ws, mut s, .SetIn)
+            s.playhead = 1.0
+            on_edit(ws, mut s, .SetOut)
+            assert s.edit.caption_range_from == 15u64 && s.edit.caption_range_until == 30u64
+            assert (s.range_start - 0.5).abs() < 0.001 && (s.range_end - 1.0).abs() < 0.001
+            on_edit(ws, mut s, .ApplyCaption)
+            assert s.edit.load_error.is_empty() && !s.edit.caption_focus_pending
+            let .Some(comp) = cutfac.core.load_composition(ws, id) else { assert false; return }
+            assert comp.scenes[0].captions.len() == 1
+            let cap = comp.scenes[0].captions[0].clone()
+            assert cap.from == 15u64 && cap.until == 30u64
+            assert cap.text == "Line one\nLine two"
+            // Selecting an existing caption requests focus and keeps its global range.
+            on_edit(ws, mut s, .SelectCaption(0, 0))
+            assert s.edit.caption_focus_pending && !s.edit.caption_new
+            assert s.edit.caption_range_from == 15u64 && s.edit.caption_range_until == 30u64
+            on_edit(ws, mut s, .CancelCaption)
+            assert !s.edit.caption_focus_pending
+        }
+    }
+}
+
+test "caption across a cut writes a layer in both scenes" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Caption cross cut")?
+            let film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":30,\"background\":\"#101010\",\"layers\":[]},{\"id\":\"b\",\"frames\":30,\"background\":\"#202020\",\"layers\":[]}]}"
+            let _ = cutfac.core.compose_json(ws, id, "{\"film\":$film}")?
+            let s = edit_test_state(ws, id)
+            s.range_start = 0.5
+            s.range_end = 1.5
+            s.playhead = 0.5
+            on_edit(ws, mut s, .AddCaption)
+            on_edit(ws, mut s, .CaptionText("Across"))
+            on_edit(ws, mut s, .ApplyCaption)
+            assert s.edit.load_error.is_empty()
+            let .Some(comp) = cutfac.core.load_composition(ws, id) else { assert false; return }
+            assert comp.scenes[0].captions.len() == 1 && comp.scenes[1].captions.len() == 1
+            assert comp.scenes[0].captions[0].from == 15u64 && comp.scenes[0].captions[0].until == 30u64
+            assert comp.scenes[1].captions[0].from == 0u64 && comp.scenes[1].captions[0].until == 15u64
+            assert comp.scenes[0].captions[0].id == comp.scenes[1].captions[0].id
+        }
+    }
+}
+
+test "media and reference strips share the dock with a 12px gap handle" {
+    let (base, _img) = edit_test_pane_state()
+    let s = base.clone()
+    s.selected_composition = .Some(edit_test_comp())
+    s.media = "clip.mp4"
+    s.media_files = ["clip.mp4", "two.mp4"]
+    s.edit.references = [
+        cutfac.core.Reference { path: "references/ref.mp4", name: "ref.mp4", size: 4u64, kind: "video", dir: false },
+        cutfac.core.Reference { path: "references/notes", name: "notes", size: 0u64, kind: "", dir: true },
+    ]
+    let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+    defer scene.close()
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+    let media = scene.rect_of(ui.key("edit-root").child("edit-dock-strips").child("edit-media-panel")) ?? ui.Rect.zero()
+    let refs = scene.rect_of(ui.key("edit-root").child("edit-dock-strips").child("edit-reference-panel")) ?? ui.Rect.zero()
+    let split = scene.rect_of(ui.key("edit-root").child("edit-dock-strips").child("edit-strip-split-handle")) ?? ui.Rect.zero()
+    assert media.w > 100.0 && refs.w > 100.0
+    assert (media.w - refs.w).abs() < 0.5
+    assert (split.w - 12.0).abs() < 0.1
+    assert (split.x - media.right()).abs() < 0.5
+    assert (refs.x - split.right()).abs() < 0.5
+    let dock = ui.key("edit-root").child("edit-dock-strips")
+    assert scene.rect_of(dock.child("edit-media-panel").child("edit-media-tiles").child("edit-media-add")) is .Some(_)
+    assert scene.rect_of(dock.child("edit-reference-panel").child("edit-reference-tiles").child("edit-reference-add")) is .Some(_)
 }

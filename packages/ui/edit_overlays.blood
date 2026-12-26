@@ -1,0 +1,565 @@
+namespace cutfac.ui
+
+// Floating editor popovers and dropdown menus, anchored over the pane so the
+// stage height never changes when they open (composition.tsx, clip-actions.tsx,
+// caption-editor.tsx, transport.tsx, clip-layers.tsx).
+
+priv fn edit_popover_style(mut v: ui.View<StudioMsg>, pad: ui.Insets) -> ui.StyleId {
+    let surface = th_popover()
+    v.style(ui.Style {
+        bg: .Some(surface)
+        border_w: 1.0
+        border: .Some(th_over(surface, 0xFAFAFA, 0.10))
+        radius: 8.0
+        pad: pad
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+}
+
+
+priv fn edit_menu_row(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    label: str,
+    selected: bool,
+    enabled: bool,
+    move msg: StudioMsg,
+) {
+    let fg = if enabled { th_fg() } else { th_muted_fg() }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(th_muted())
+        radius: 6.0
+        opacity: if enabled { 1.0 } else { 0.5 }
+        focus_for: id
+    })
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 28.0 }
+        gap: 8.0
+        align: .Center
+        style: st
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+    }) { mut v =>
+        if !icon.is_empty() {
+            th_icon(mut v, "icon", icon.clone(), 16.0, fg)
+        }
+        edit_text(mut v, "label", label.clone(), 13.0, 400u16, fg, .Fill, .Fixed { pt: 18.0 }, .Left)
+        if selected {
+            th_icon(mut v, "check", "check", 16.0, fg)
+        }
+    }
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { ui.SELECTABLE } else { ui.DISABLED }, label)
+}
+
+priv fn edit_switch_row(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    on: bool,
+    move msg: StudioMsg,
+) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        edit_text(mut v, "label", label.clone(), 12.0, 400u16, th_fg(), .Hug, .Fixed { pt: 16.0 }, .Left)
+        let track_st = v.style(ui.Style {
+            bg: .Some(if on { th_brand() } else { th_over(th_bg(), 0xFFFFFF, 0.12) })
+            corners: ui.CornerShape.Capsule
+        })
+        let knob_st = v.style(ui.Style {
+            bg: .Some(th_fg())
+            corners: ui.CornerShape.Circle
+        })
+        v.stack("switch", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 18.0 }, style: track_st }) { mut v =>
+            v.row("knob-row", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 18.0 }, gap: 0.0, align: .Center }, |mut v| {
+                if on {
+                    edit_gap_x(mut v, "knob-left", 15.0)
+                } else {
+                    edit_gap_x(mut v, "knob-left", 1.0)
+                }
+                v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob_st })
+            })
+        }
+        v.on_click(move msg)
+    }
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+}
+
+priv fn draw_edit_layers_overlay(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    let .Some(comp) = s.selected_composition.clone() else { return }
+    if edit_file_mode(s) {
+        return
+    }
+    let x = width - 16.0 - 92.0 - 8.0 - 192.0
+    if x < 0.0 {
+        return
+    }
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets { left: x, top: 36.0, right: 0.0, bottom: 0.0 }
+    })
+    let pop_st = edit_popover_style(mut v, ui.Insets.all(4.0))
+    v.col("edit-layers-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Start, style: layer_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.Edit(.ToggleLayerMenu))
+        v.on_click(StudioMsg.Edit(.ToggleLayerMenu))
+        v.col("edit-layers-menu", ui.Box {
+            w: .Fixed { pt: 192.0 }, h: .Hug, gap: 0.0, style: pop_st
+        }, |mut v| {
+            let items = edit_layer_menu_items(comp.clone(), s)
+            if items.len() == 0u64 {
+                edit_menu_row(mut v, "edit-layer-none", "", tr(s.ko, "No images or shapes here", "이 위치에 이미지나 도형이 없어요"), false, false, StudioMsg.Edit(.ToggleLayerMenu))
+            } else {
+                let i = 0u64
+                while i < items.len() {
+                    let (id, kind) = items[i].clone()
+                    let icon = if kind == "image" { "image" } else { "square" }
+                    edit_menu_row(mut v, "edit-layer-$i", icon, id.clone(), false, true, StudioMsg.Edit(EditMsg.LayerPick(id.clone())))
+                    i += 1u64
+                }
+            }
+        })
+    })
+}
+
+fn edit_layer_menu_items(comp: cutfac.core.Composition, s: StudioState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let film = try {
+        cutfac.core.film_normalized(comp)?
+    } catch {
+        cutfac.core.CompositionError.InvalidFps { .. } |
+        cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } |
+        cutfac.core.CompositionError.StaleRevision { .. } => return out
+    }
+    let dur = edit_track_duration(s)
+    let total = cutfac.core.fm_get_u64(film.clone(), "scenes") ?? 0u64
+    let _ = total
+    let frame = if dur > 0.0 { cutfac.core.frame_start(comp.clone(), edit_clamp_f64(s.playhead, 0.0, dur)) } else { 0u64 }
+    let scene_ix = edit_clip_at_frame(comp.clone(), frame)
+    if scene_ix < 0 {
+        return out
+    }
+    let .Some(scenes) = cutfac.core.fm_get(film, "scenes") else { return out }
+    if !scenes.is_array() {
+        return out
+    }
+    let .Some(scene) = scenes.at_view(scene_ix.to_u64()) else { return out }
+    let .Some(layers) = cutfac.core.fm_get(scene, "layers") else { return out }
+    if !layers.is_array() {
+        return out
+    }
+    let i = 0u64
+    while i < layers.len() {
+        match layers.at_view(i) {
+            .Some(layer) => {
+                let kind = cutfac.core.fm_get_str(layer, "kind") ?? ""
+                if !kind.is_empty() && kind != "text" {
+                    let id = cutfac.core.fm_get_str(layer, "id") ?? ""
+                    if !id.is_empty() {
+                        out.push((id.clone(), kind.clone()))
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_edit_captions_overlay(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    let .Some(comp) = s.selected_composition.clone() else { return }
+    if edit_file_mode(s) {
+        return
+    }
+    let x = width - 16.0 - 224.0
+    if x < 0.0 {
+        return
+    }
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets { left: x, top: 36.0, right: 0.0, bottom: 0.0 }
+    })
+    let pop_st = edit_popover_style(mut v, ui.Insets.all(4.0))
+    v.col("edit-captions-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Start, style: layer_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.Edit(.ToggleCaptions))
+        v.on_click(StudioMsg.Edit(.ToggleCaptions))
+        v.col("edit-captions-menu", ui.Box {
+            w: .Fixed { pt: 224.0 }, h: .Hug, gap: 0.0, style: pop_st
+        }, |mut v| {
+            let dur = edit_track_duration(s)
+            let frame = if dur > 0.0 { cutfac.core.frame_start(comp.clone(), edit_clamp_f64(s.playhead, 0.0, dur)) } else { 0u64 }
+            let scene_ix = edit_clip_at_frame(comp.clone(), frame)
+            let mut_visible = 0u64
+            if scene_ix >= 0 && scene_ix.to_u64() < comp.scenes.len() {
+                let sf = 0u64
+                let ef = 0u64
+                match edit_scene_range(comp.clone(), scene_ix) {
+                    .Some((a, b)) => {
+                        sf = a
+                        ef = b
+                    }
+                    .None => {}
+                }
+                let rel = if frame >= sf && frame < ef { frame - sf } else { 0u64 }
+                let caps = comp.scenes[scene_ix.to_u64()].captions
+                let ci = caps.len()
+                while ci > 0u64 {
+                    ci -= 1u64
+                    let cap = caps[ci].clone()
+                    let end = if cap.until == 0u64 { comp.scenes[scene_ix.to_u64()].frames } else { cap.until }
+                    if rel >= cap.from && rel < end && !cap.text.trim().is_empty() {
+                        let label = edit_fit_text(cap.text.clone(), 176.0, 13.0)
+                        edit_menu_row(mut v, "edit-caption-pick-$ci", "type", label, false, true, StudioMsg.Edit(EditMsg.SelectCaption(scene_ix, ci.to_i64())))
+                        mut_visible += 1u64
+                    }
+                }
+            }
+            if mut_visible > 0u64 {
+                edit_space(mut v, "edit-captions-sep-top", 4.0)
+                let sep_st = v.style(ui.Style { bg: .Some(th_over(th_popover(), 0xFAFAFA, 0.08)) })
+                v.rect("edit-captions-sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                edit_space(mut v, "edit-captions-sep-bottom", 4.0)
+            }
+            edit_menu_row(mut v, "edit-caption-menu-add", "plus", tr(s.ko, "Add caption", "자막 추가"), false, true, StudioMsg.Edit(.AddCaption))
+        })
+    })
+}
+
+priv fn draw_edit_range_overlays(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    if s.edit.range_menu.is_empty() || !edit_has_real_range(s) {
+        return
+    }
+    let ko = s.ko
+    if s.edit.range_menu == "replace" {
+        let x = 64.0
+        let layer_st = v.style(ui.Style {
+            overlay: true
+            blocks_input: true
+            bg: .Some(ui.Color.clear())
+            pad: ui.Insets { left: x, top: 76.0, right: 0.0, bottom: 0.0 }
+        })
+        let pop_st = edit_popover_style(mut v, ui.Insets.all(16.0))
+        let sources = edit_range_replace_sources(s)
+        let selected = if !s.edit.replace_source.is_empty() && vec_has(sources.clone(), s.edit.replace_source.clone()) {
+            s.edit.replace_source.clone()
+        } else if !sources.is_empty() {
+            sources[0].clone()
+        } else {
+            ""
+        }
+        let offset_ok = match edit_parse_f64(s.edit.replace_offset.trim().clone()) {
+            .Some(v) => std.f64.is_finite(v) && v >= 0.0 && v <= 86400.0
+            .None => false
+        }
+        let can_submit = !selected.is_empty() && offset_ok
+        let offset_err = !s.edit.replace_offset.trim().is_empty() && !offset_ok
+        let error_text = if !s.edit.replace_error.is_empty() {
+            s.edit.replace_error.clone()
+        } else if offset_err {
+            tr(ko, "Enter a start offset of 0 or more seconds.", "0초 이상의 시작 위치를 입력하세요.")
+        } else {
+            ""
+        }
+        v.col("edit-range-menu-overlay", ui.Box {
+            w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Start, style: layer_st
+        }, |mut v| {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.Edit(EditMsg.RangeMenu("")))
+            v.on_click(StudioMsg.Edit(EditMsg.RangeMenu("")))
+            v.col("edit-replace-popover", ui.Box {
+                w: .Fixed { pt: 300.0 }, h: .Hug, gap: 12.0, style: pop_st
+            }, |mut v| {
+                edit_text(mut v, "replace-title", tr(ko, "Replace selected video", "선택 구간 영상 교체"), 13.0, 500u16, th_fg(), .Fill, .Fixed { pt: 18.0 }, .Left)
+                if sources.len() == 0u64 {
+                    edit_text(mut v, "replace-no-video", tr(ko, "Add a video under References to use here.", "참고 파일에 영상을 추가하면 여기서 선택할 수 있어요."), 12.0, 400u16, th_muted_fg(), .Fill, .Fixed { pt: 32.0 }, .Left)
+                } else {
+                    let list_h = if sources.len() > 5u64 { 140.0 } else { sources.len().to_f32() * 28.0 }
+                    v.scroll("replace-sources", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 2.0 }, |mut v| {
+                        let i = 0u64
+                        while i < sources.len() {
+                            let src = sources[i].clone()
+                            let chosen = src == selected
+                            let id = v.scope_id().child("replace-src-$i")
+                            let st = v.style(ui.Style {
+                                bg: .Some(if chosen { th_muted() } else { ui.Color.clear() })
+                                hover_bg: .Some(if chosen { th_secondary_hover() } else { th_over(th_popover(), 0x2A2A2A, 0.50) })
+                                radius: 6.0
+                                focus_for: id
+                            })
+                            v.row("replace-src-$i", ui.Box {
+                                w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: st,
+                                pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+                            }, |mut v| {
+                                edit_text(mut v, "name", edit_fit_text(edit_media_name(src.clone()), 220.0, 13.0), 13.0, 400u16, th_fg(), .Fill, .Fixed { pt: 18.0 }, .Left)
+                                if chosen {
+                                    th_icon(mut v, "check", "check", 16.0, th_fg())
+                                }
+                            })
+                            v.on_click(StudioMsg.Edit(EditMsg.RangeReplaceSource(src.clone())))
+                            v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, src)
+                            i += 1u64
+                        }
+                    })
+                }
+                v.row("replace-offset-row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    edit_text(mut v, "replace-offset-label", tr(ko, "Start in source (seconds)", "원본 시작 위치(초)"), 12.0, 400u16, th_fg(), .Hug, .Fixed { pt: 16.0 }, .Left)
+                    let fst = th_field_h_on(mut v, 28.0, th_popover())
+                    let fspec = ui.FieldSpec { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 28.0 }, font: fst.font, style: fst.style }
+                    v.field("replace-offset", "", s.edit.replace_offset.clone(), fspec, |move val| StudioMsg.Edit(EditMsg.RangeReplaceOffset(move val)))
+                    edit_field_focus(mut v)
+                })
+                edit_switch_row(mut v, "replace-keep-audio", tr(ko, "Keep original sound", "기존 소리 유지"), s.edit.replace_keep_audio, StudioMsg.Edit(EditMsg.RangeReplaceKeepAudio(!s.edit.replace_keep_audio)))
+                edit_switch_row(mut v, "replace-keep-layers", tr(ko, "Keep captions and graphics", "자막과 그래픽 유지"), s.edit.replace_keep_layers, StudioMsg.Edit(EditMsg.RangeReplaceKeepLayers(!s.edit.replace_keep_layers)))
+                if !error_text.is_empty() {
+                    edit_text(mut v, "replace-error", error_text.clone(), 12.0, 400u16, th_destructive(), .Fill, .Fixed { pt: 16.0 }, .Left)
+                }
+                th_button_on(mut v, "replace-submit", tr(ko, "Replace selection", "선택 구간 교체"), "", .Primary, .Sm, false, can_submit, StudioMsg.Edit(.RangeReplaceSubmit), th_popover())
+            })
+        })
+        return
+    }
+    let has_comp = s.selected_composition.is_some() && !edit_file_mode(s)
+    let speed_current: Option<f64> = if has_comp && s.selected_composition is .Some(comp) {
+        let total = comp.total_frames()
+        let dur = edit_track_duration(s)
+        let from = cutfac.core.frame_start(comp.clone(), edit_clamp_f64(s.range_start, 0.0, dur))
+        let until = cutfac.core.frame_until(comp.clone(), edit_clamp_f64(s.range_end, 0.0, dur))
+        if from < until && until <= total { edit_range_speed_common(comp.clone(), from, until) } else { .None }
+    } else {
+        .Some(1.0)
+    }
+    let gain_current: Option<f64> = if has_comp && s.selected_composition is .Some(comp) {
+        let total = comp.total_frames()
+        let dur = edit_track_duration(s)
+        let from = cutfac.core.frame_start(comp.clone(), edit_clamp_f64(s.range_start, 0.0, dur))
+        let until = cutfac.core.frame_until(comp.clone(), edit_clamp_f64(s.range_end, 0.0, dur))
+        if from < until && until <= total { edit_range_volume_common(comp.clone(), from, until) } else { .None }
+    } else {
+        .Some(100.0)
+    }
+    let is_speed = s.edit.range_menu == "speed"
+    let x: f32 = if is_speed { 148.0 } else { 256.0 }
+    if x < 0.0 || width < x {
+        return
+    }
+    let menu_w = 104.0
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets { left: x, top: 76.0, right: 0.0, bottom: 0.0 }
+    })
+    let pop_st = edit_popover_style(mut v, ui.Insets.all(4.0))
+    v.col("edit-range-menu-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Start, style: layer_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.Edit(EditMsg.RangeMenu("")))
+        v.on_click(StudioMsg.Edit(EditMsg.RangeMenu("")))
+        v.col(if is_speed { "edit-speed-menu" } else { "edit-volume-menu" }, ui.Box {
+            w: .Fixed { pt: menu_w }, h: .Hug, gap: 0.0, style: pop_st
+        }, |mut v| {
+            if is_speed {
+                let values = [0.5f64, 0.75, 1.0, 1.25, 1.5, 2.0]
+                let i = 0u64
+                while i < values.len() {
+                    let rate = values[i]
+                    let rounded = (rate * 100.0 + 0.5).floor() / 100.0
+                    let label = "${edit_fmt_num(rate)}×"
+                    let current = match speed_current { .Some(cur) => (cur - rounded).abs() < 0.001, .None => false }
+                    edit_menu_row(mut v, "edit-speed-item-$i", "", label, current, !current, StudioMsg.Edit(EditMsg.RangeSpeed(rate)))
+                    i += 1u64
+                }
+            } else {
+                let values = [0u64, 25u64, 50u64, 75u64, 100u64]
+                let i = 0u64
+                while i < values.len() {
+                    let pct = values[i]
+                    let label = "$pct%"
+                    let current = match gain_current { .Some(cur) => (cur - pct.to_f64()).abs() < 0.001, .None => false }
+                    edit_menu_row(mut v, "edit-volume-item-$i", "", label, current, !current, StudioMsg.Edit(EditMsg.RangeVolume(pct.to_f64() / 100.0)))
+                    i += 1u64
+                }
+            }
+        })
+    })
+}
+
+priv fn draw_edit_time_overlay(s: StudioState, mut v: ui.View<StudioMsg>, transport_y: f32) {
+    if !s.edit.time_open {
+        return
+    }
+    let ko = s.ko
+    let dur = edit_track_duration(s)
+    let start_opt = edit_parse_time(s.edit.time_start)
+    let end_trim = s.edit.time_end.trim().clone()
+    let valid = false
+    let err = ""
+    let outside = false
+    if start_opt is .Some(st) {
+        if st < 0.0 || st > dur {
+            err = tr(ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.")
+        } else if end_trim.is_empty() {
+            if edit_has_caption_draft(s) {
+                err = tr(ko, "Select a range within this caption.", "자막이 나오는 시간 안에서 구간을 선택하세요.")
+                outside = true
+            } else {
+                valid = true
+            }
+        } else if edit_parse_time(end_trim.clone()) is .Some(en) {
+            if en <= st || en > dur {
+                err = tr(ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.")
+            } else if edit_has_caption_draft(s) && s.edit.caption_range_num > 0 && s.edit.caption_range_den > 0 &&
+                (cutfac.core.frame_at_rate(s.edit.caption_range_num, s.edit.caption_range_den, st) < s.edit.caption_scope_from ||
+                    cutfac.core.frame_until_rate(s.edit.caption_range_num, s.edit.caption_range_den, en) > s.edit.caption_scope_until) {
+                err = tr(ko, "Select a range within this caption.", "자막이 나오는 시간 안에서 구간을 선택하세요.")
+                outside = true
+            } else {
+                valid = true
+            }
+        } else {
+            err = tr(ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.")
+        }
+    } else {
+        err = tr(ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.")
+    }
+    let pop_h: f32 = if !err.is_empty() { 216.0 } else { 192.0 }
+    let x = 56.0
+    let y_raw = transport_y - 4.0 - pop_h
+    let y = if y_raw < 4.0 { 4.0 } else { y_raw }
+    let _ = outside
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    })
+    let pop_st = edit_popover_style(mut v, ui.Insets.all(16.0))
+    v.col("edit-time-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Start, style: layer_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.Edit(.ToggleTime))
+        v.on_click(StudioMsg.Edit(.ToggleTime))
+        v.col("edit-time-popover", ui.Box {
+            w: .Fixed { pt: 288.0 }, h: .Hug, gap: 10.0, style: pop_st
+        }, |mut v| {
+            edit_text(mut v, "time-title", tr(ko, "Select by time", "시간으로 선택"), 14.0, 500u16, th_fg(), .Fill, .Fixed { pt: 20.0 }, .Left)
+            edit_text(mut v, "time-hint", tr(ko, "Enter seconds or minutes and seconds (0:12.5).", "12.5초는 12.5 또는 0:12.5로 입력하세요."), 12.0, 400u16, th_muted_fg(), .Fill, .Fixed { pt: 16.0 }, .Left)
+            v.row("time-fields", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }, |mut v| {
+                v.col("time-start-col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                    edit_text(mut v, "time-start-label", tr(ko, "Start", "시작"), 12.0, 400u16, th_fg(), .Fill, .Fixed { pt: 16.0 }, .Left)
+                    let fst = th_field_h_on(mut v, 32.0, th_popover())
+                    let fspec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, font: fst.font, style: fst.style }
+                    v.field("edit-time-start", tr(ko, "Start", "시작"), s.edit.time_start.clone(), fspec, |move val| StudioMsg.Edit(EditMsg.TimeStart(move val)))
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Edit(.TimeApply))
+                    edit_field_focus(mut v)
+                })
+                v.col("time-end-col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                    edit_text(mut v, "time-end-label", tr(ko, "End", "끝"), 12.0, 400u16, th_fg(), .Fill, .Fixed { pt: 16.0 }, .Left)
+                    let est = th_field_h_on(mut v, 32.0, th_popover())
+                    let espec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, font: est.font, style: est.style }
+                    v.field("edit-time-end", tr(ko, "End", "끝"), s.edit.time_end.clone(), espec, |move val| StudioMsg.Edit(EditMsg.TimeEnd(move val)))
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Edit(.TimeApply))
+                    edit_field_focus(mut v)
+                })
+            })
+            if !err.is_empty() {
+                edit_text(mut v, "time-error", err.clone(), 12.0, 400u16, th_destructive(), .Fill, .Fixed { pt: 16.0 }, .Left)
+            }
+            let apply_label = if end_trim.is_empty() { tr(ko, "Select this point only", "이 시점만 선택") } else { tr(ko, "Select range", "구간 선택") }
+            th_button_on(mut v, "edit-time-apply", apply_label, "", .Primary, .Sm, false, valid, StudioMsg.Edit(.TimeApply), th_popover())
+        })
+    })
+}
+
+priv fn draw_edit_hover_pill(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, transport_y: f32) {
+    if s.edit.hover_time < 0.0 || s.edit.strip_mode != 0i64 || s.edit.range_active {
+        return
+    }
+    let dur = edit_track_duration(s)
+    if !(dur > 0.0) {
+        return
+    }
+    let (vs, ve) = edit_view(s)
+    let span = ve - vs
+    if !(span > 0.0) || s.edit.hover_time < vs || s.edit.hover_time > ve {
+        return
+    }
+    let inner_w = width - 32.0
+    let frac = edit_clamp_f64((s.edit.hover_time - vs) / span, 0.0, 1.0)
+    let point_x = 16.0 + (frac * inner_w.to_f64()).to_f32()
+    let pill_w: f32 = 56.0
+    let pill_h: f32 = 18.0
+    let mut_x = point_x - pill_w * 0.5
+    if frac < 0.06 {
+        mut_x = point_x
+    } else if frac > 0.94 {
+        mut_x = point_x - pill_w
+    }
+    if mut_x < 2.0 { mut_x = 2.0 }
+    if mut_x + pill_w > width - 2.0 { mut_x = width - 2.0 - pill_w }
+    let ruler_y = transport_y - 96.0
+    let mut_y = ruler_y - pill_h - 1.0
+    if mut_y < 0.0 { mut_y = 0.0 }
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets { left: mut_x, top: mut_y, right: 0.0, bottom: 0.0 }
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border_w: 1.0
+        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+        radius: 6.0
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+    v.col("edit-hover-pill-layer", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Start, style: layer_st
+    }, |mut v| {
+        v.row("edit-hover-time", ui.Box {
+            w: .Fixed { pt: pill_w }, h: .Fixed { pt: pill_h }, gap: 0.0, align: .Center, justify: .Center, style: pill_st
+        }, |mut v| {
+            let st = v.style(ui.Style { font: th_font(12.0, 400u16), color: .Some(th_fg()) })
+            v.text_box("label", edit_fmt_edge(s.edit.hover_time), .Fixed { pt: pill_w - 8.0 }, .Fixed { pt: 16.0 }, st)
+        })
+    })
+}
+
+pub fn edit_draw_overlays(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    width: f32,
+    height: f32,
+    transport_y: f32,
+) {
+    let _ = height
+    if s.edit.time_open {
+        draw_edit_time_overlay(s, mut v, transport_y)
+    }
+    if s.edit.caption_menu && !edit_has_caption_draft(s) {
+        draw_edit_captions_overlay(s, mut v, width)
+    }
+    if s.edit.layer_menu {
+        draw_edit_layers_overlay(s, mut v, width)
+    }
+    if !s.edit.range_menu.is_empty() && edit_has_real_range(s) {
+        draw_edit_range_overlays(s, mut v, width)
+    }
+    draw_edit_hover_pill(s, mut v, width, transport_y)
+}

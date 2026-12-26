@@ -866,7 +866,7 @@ pub fn adopt_request(ws: Workspace, item_id: str, request: std.json.Value) -> st
     if !feedback_id.is_empty() {
         save_req.push("feedbackId", sj_str_value(feedback_id))
     }
-    let saved_raw = compose_json(ws, item_id, std.json.Value.encode(save_req.finish()))?
+    let saved_raw = compose_edit_recorded(ws, item_id, std.json.Value.encode(save_req.finish()))?
     let saved = sj_parse_object(saved_raw, "Compose response")?
     let composition = sj_get(saved, "composition") ?? .Null
     let from_updated = if sj_get(saved, "updated") is .Some(updated) {

@@ -14,6 +14,7 @@ pub struct EditState {
     pub selected_clip: i64 = -1
     pub caption_scene: i64 = -1
     pub caption_ix: i64 = -1
+    pub caption_scene_id: str = ""
     pub caption_draft: str = ""
     pub caption_dirty: bool = false
     pub caption_size: str = "48"
@@ -37,6 +38,31 @@ pub struct EditState {
     pub caption_range_base: u64 = 0
     pub caption_range_num: u64 = 0
     pub caption_range_den: u64 = 0
+    pub caption_scope_from: u64 = 0
+    pub caption_scope_until: u64 = 0
+    /// Focus + select-all requested when the caption editor opens.
+    pub caption_focus_pending: bool = false
+    /// Merged-range source: the compose envelope's changed frame ranges.
+    pub changes: Vec<(u64, u64)> = []
+    pub layer_menu: bool = false
+    pub replace_source: str = ""
+    pub replace_offset: str = "0"
+    pub replace_keep_audio: bool = true
+    pub replace_keep_layers: bool = true
+    pub replace_error: str = ""
+    pub references: Vec<cutfac.core.Reference> = []
+    pub dock_drag_base: f64 = 0.0
+    pub dock_click_ns: u64 = 0
+    pub prefs_dirty: bool = false
+    pub strip_mode: i64 = 0
+    pub strip_from: f64 = 0.0
+    pub strip_edge_fixed: f64 = 0.0
+    pub strip_press_x: f32 = 0.0
+    pub strip_dragging: bool = false
+    pub hover_time: f64 = -1.0
+    /// A past request's range drawn as the dashed ghost span.
+    pub ghost_start: f64 = -1.0
+    pub ghost_end: f64 = -1.0
     pub clip_drag_base_revision: str = ""
     pub export_item: str = ""
     pub preview_revision: str = ""
@@ -76,6 +102,8 @@ pub struct EditState {
     pub time_end: str = ""
     pub range_menu: str = ""
     pub caption_menu: bool = false
+    /// A selection could not follow an outside revision change.
+    pub lost_selection: bool = false
     /// True while one of the editor's own text fields holds keyboard focus.
     pub field_focus: bool = false
 }
@@ -108,6 +136,7 @@ pub enum EditMsg {
     AddCaption
     SelectCaption(i64, i64)
     CaptionText(str)
+    CaptionNewline
     CaptionSizeText(str)
     CaptionColor(str)
     CaptionPlace(bool)
@@ -134,7 +163,20 @@ pub enum EditMsg {
     RangeSpeed(f64)
     RangeVolume(f64)
     RangeReplace(str)
+    RangeReplaceSource(str)
+    RangeReplaceOffset(str)
+    RangeReplaceKeepAudio(bool)
+    RangeReplaceKeepLayers(bool)
+    RangeReplaceSubmit
+    PlayReview(f64, f64)
+    ToggleLayerMenu
+    LayerPick(str)
     ToggleCaptions
+    ImportMedia
+    AttachReference
+    DockDrag(ui.DragEvent)
+    DockReset
+    Hover(f64, f32)
     Seek(f64)
     ClearSelection
     FieldFocus(bool)
@@ -524,6 +566,22 @@ pub fn edit_call_compose(ws: cutfac.core.Workspace, id: str, req: str) -> (str, 
     }
 }
 
+pub fn edit_call_edit(ws: cutfac.core.Workspace, id: str, req: str) -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let raw = cutfac.core.compose_edit_json(ws, id, req)?
+        (raw, "")
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { message } => ("", message.clone())
+        cutfac.core.WorkspaceError.PathEscape { path } => ("", "Path blocked: $path")
+        cutfac.core.WorkspaceError.InvalidConfig { message } => ("", message.clone())
+        cutfac.core.WorkspaceError.Io { message } => ("", message.clone())
+        cutfac.core.CompositionError.InvalidFps { fps } => ("", "Invalid fps: $fps")
+        cutfac.core.CompositionError.InvalidRange { from, until } => ("", "Invalid range: $from..$until")
+        cutfac.core.CompositionError.SceneNotFound { id: sid } => ("", "Scene not found: $sid")
+        cutfac.core.CompositionError.StaleRevision { .. } => ("", "Revision changed")
+    }
+}
+
 fn edit_call_render(ws: cutfac.core.Workspace, id: str, req: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
     try {
         let raw = cutfac.core.render_json(ws, id, req)?
@@ -618,6 +676,222 @@ fn edit_detail_msg(ko: bool, en: str, kr: str, detail: str) -> str {
     "$prefix $detail"
 }
 
+fn edit_envelope_changes(raw: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if raw.is_empty() {
+        return out
+    }
+    let root = std.json.Value.parse(raw) ?? .Null
+    let .Some(comp) = cutfac.core.fm_get(root, "composition") else { return out }
+    let .Some(changes) = cutfac.core.fm_get(comp, "changes") else { return out }
+    if !changes.is_array() {
+        return out
+    }
+    let i = 0u64
+    while i < changes.len() {
+        match changes.at_view(i) {
+            .Some(ch) => {
+                let from = cutfac.core.fm_get_u64(ch, "from") ?? 0u64
+                let until = cutfac.core.fm_get_u64(ch, "until") ?? 0u64
+                if until > from {
+                    out.push((from, until))
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn edit_preview_ready(ws: cutfac.core.Workspace, mut s: StudioState) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    edit_ensure_preview(ws, mut s)
+}
+
+fn edit_dock_height(s: StudioState) -> f32 {
+    let raw = s.resume.dock_bottom
+    let h = if raw > 0.0 && std.f64.is_finite(raw) { raw.to_f32() } else { 140.0 }
+    if h < 112.0 { 112.0 } else { h }
+}
+
+pub fn edit_note_pointed(mut s: StudioState) {
+    if !s.resume.pointed && (s.range_start >= 0.0 || s.range_end >= 0.0 || s.r#region.is_some()) {
+        s.resume.pointed = true
+        s.edit.prefs_dirty = true
+    }
+}
+
+fn edit_zoom_follow(mut s: StudioState) {
+    if s.edit.zoom_end > s.edit.zoom_start {
+        let dur = edit_track_duration(s)
+        if dur <= 0.0 || s.edit.zoom_end > dur + 0.0001 ||
+            s.playhead < s.edit.zoom_start - 0.001 || s.playhead > s.edit.zoom_end + 0.001 {
+            s.edit.zoom_start = 0.0
+            s.edit.zoom_end = 0.0
+        }
+    }
+}
+
+fn edit_play_review(ws: cutfac.core.Workspace, mut s: StudioState, from_s: f64, until_s: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let dur = edit_track_duration(s)
+    if !(dur > 0.0) {
+        return
+    }
+    let from = edit_clamp_f64(from_s, 0.0, dur)
+    let until = edit_clamp_f64(until_s, 0.0, dur)
+    if !(until > from) {
+        return
+    }
+    s.range_start = from
+    s.range_end = until
+    s.edit.lost_selection = false
+    s.edit.looping = true
+    s.edit.range_menu = ""
+    s.edit.time_open = false
+    s.edit.caption_menu = false
+    s.edit.layer_menu = false
+    s.playing = false
+    s.playhead = from
+    s.seek_serial += 1
+    if s.selected_composition.is_some() && !edit_file_mode(s) {
+        if !edit_preview_ready(ws, mut s) {
+            return
+        }
+    } else if !edit_file_in_item(ws, s.selected_id(), s.media) || s.duration <= 0.0 {
+        s.status_banner = tr(s.ko, "No playable video selected.", "재생할 영상을 선택하세요.")
+        return
+    }
+    edit_note_pointed(mut s)
+    edit_zoom_follow(mut s)
+    s.playing = true
+    let la = edit_fmt_edge(from)
+    let lb = edit_fmt_edge(until)
+    s.status_banner = tr(s.ko, "Reviewing changes $la–$lb", "$la–$lb 변경 구간 재생")
+}
+
+fn edit_range_ensure_film(ws: cutfac.core.Workspace, mut s: StudioState) -> Option<cutfac.core.Composition> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    match s.selected_composition.clone() {
+        .Some(comp) => return .Some(comp)
+        .None => {}
+    }
+    if s.chat.preview_feedback.is_empty() && cutfac.core.fp_is_footage_path(s.media) &&
+        edit_decoder_current(s) && s.duration > 0.0 {
+        if edit_create_film(ws, mut s, .None) {
+            return s.selected_composition.clone()
+        }
+        return .None
+    }
+    s.status_banner = tr(s.ko, "Create a composition first.", "먼저 구성을 만드세요.")
+    .None
+}
+
+fn edit_range_replace_sources(s: StudioState) -> Vec<str> {
+    let out: Vec<str> = []
+    let output = match s.selected_composition.clone() {
+        .Some(comp) => cutfac.core.fm_get_str(comp.film.clone(), "output") ?? "",
+        .None => "",
+    }
+    for rel in s.media_files {
+        if rel.starts_with("review/ranges/") || !cutfac.core.fp_is_footage_path(rel) {
+            continue
+        }
+        if rel == s.media || (!output.is_empty() && rel == output) {
+            continue
+        }
+        out.push(rel.clone())
+    }
+    out
+}
+
+priv fn edit_probe_duration(ws: cutfac.core.Workspace, id: str, src: str) -> Option<f64> needs { std.sys.Fs, std.sys.Process } {
+    let abs = try {
+        ws.checked_path("items/$id/$src")?
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None
+    }
+    let probe = try {
+        cutfac.core.probe_media(abs)?
+    } catch {
+        cutfac.core.MediaError.ToolUnavailable { .. } | cutfac.core.MediaError.CommandFailed { .. } |
+        cutfac.core.MediaError.ParseFailed { .. } => return .None
+    }
+    .Some(probe.duration_seconds)
+}
+
+fn edit_range_replace_submit(ws: cutfac.core.Workspace, mut s: StudioState, explicit_src: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let .Some(comp) = edit_range_ensure_film(ws, mut s) else { return }
+    if s.range_start < 0.0 || !(s.range_end > s.range_start) {
+        s.edit.replace_error = tr(s.ko, "Select a range on the timeline first.", "먼저 타임라인에서 구간을 선택하세요.")
+        s.status_banner = s.edit.replace_error.clone()
+        return
+    }
+    let sources = edit_range_replace_sources(s)
+    let src = if !explicit_src.is_empty() {
+        explicit_src
+    } else if !s.edit.replace_source.is_empty() {
+        s.edit.replace_source.clone()
+    } else if !sources.is_empty() {
+        sources[0].clone()
+    } else {
+        ""
+    }
+    if src.is_empty() || !edit_file_in_item(ws, s.selected_id(), src) {
+        s.edit.replace_error = tr(s.ko, "Add a video under References to use here.", "참고 파일에 영상을 추가하면 여기서 선택할 수 있어요.")
+        s.status_banner = s.edit.replace_error.clone()
+        return
+    }
+    let offset_s = s.edit.replace_offset.trim().clone()
+    let offset_opt = edit_parse_f64(offset_s)
+    let .Some(offset_sec) = offset_opt else {
+        s.edit.replace_error = tr(s.ko, "Enter a start offset of 0 or more seconds.", "0초 이상의 시작 위치를 입력하세요.")
+        s.status_banner = s.edit.replace_error.clone()
+        return
+    }
+    if !std.f64.is_finite(offset_sec) || offset_sec < 0.0 || offset_sec > 86400.0 {
+        s.edit.replace_error = tr(s.ko, "Enter a start offset of 0 or more seconds.", "0초 이상의 시작 위치를 입력하세요.")
+        s.status_banner = s.edit.replace_error.clone()
+        return
+    }
+    let total = comp.total_frames()
+    let from = cutfac.core.frame_start(comp.clone(), s.range_start)
+    let until = cutfac.core.frame_until(comp.clone(), s.range_end)
+    if from >= until || until > total {
+        s.edit.replace_error = tr(s.ko, "That range is outside the timeline.", "구간이 타임라인 밖에 있습니다.")
+        s.status_banner = s.edit.replace_error.clone()
+        return
+    }
+    let (num, den) = cutfac.core.composition_rate(comp)
+    let rate = if num > 0 && den > 0 { num.to_f64() / den.to_f64() } else { 0.0 }
+    if rate > 0.0 {
+        match edit_probe_duration(ws, s.selected_id(), src.clone()) {
+            .Some(dur) => {
+                let needed = (until - from).to_f64() / rate
+                if dur > 0.0 && offset_sec + needed > dur + 0.00001 {
+                    s.edit.replace_error = tr(s.ko, "The clip is too short. Start earlier or choose a longer video.", "선택한 구간보다 영상이 짧아요. 시작 위치를 앞당기거나 다른 영상을 선택하세요.")
+                    s.status_banner = s.edit.replace_error.clone()
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
+    let offset_frames = if num > 0 && den > 0 {
+        (offset_sec * num.to_f64() / den.to_f64() + 1e-7).floor().to_u64()
+    } else { 0u64 }
+    let jsrc = std.json.encode(src)
+    let keep_audio = if s.edit.replace_keep_audio { "true" } else { "false" }
+    let keep_layers = if s.edit.replace_keep_layers { "true" } else { "false" }
+    let op = "\"command\":{\"kind\":\"replace\",\"range\":{\"from\":$from,\"until\":$until},\"src\":$jsrc,\"offset\":$offset_frames,\"keepAudio\":$keep_audio,\"keepLayers\":$keep_layers}"
+    if edit_commit(ws, mut s, op) {
+        s.edit.range_menu = ""
+        s.edit.replace_error = ""
+        s.status_banner = tr(s.ko, "Replaced the selection", "선택 구간을 바꿨습니다")
+    } else {
+        s.edit.replace_error = tr(s.ko, "This video could not be opened. Choose a different video.", "이 영상을 열 수 없어요. 다른 영상을 선택하세요.")
+    }
+}
+
 // A single checked transaction for film writes, commands and film history.
 // Refresh is authoritative: never pair an old response token with a newer film.
 fn edit_commit(
@@ -645,17 +919,32 @@ fn edit_commit(
     let token = std.json.encode(rev)
     let expected = if rev.is_empty() { "\"none\"" } else { token.clone() }
     let req = "{\"revision\":$token,\"ifMatch\":{\"owner\":$owner,\"film\":$expected},$operation}"
-    let (raw, err) = edit_call_compose(ws, id, req)
+    let before_comp = s.selected_composition.clone()
+    let before_playhead = s.playhead
+    let (raw, err) = edit_call_edit(ws, id, req)
     if !err.is_empty() {
         s.status_banner = edit_detail_msg(s.ko, "Edit failed:", "편집에 실패했습니다:", err)
         return false
     }
     let new_rev = edit_envelope_revision(raw)
     s.edit.source_file = ""
-    refresh_studio(ws, mut s, id)
+    cutfac.ui.refresh_studio_edited(ws, mut s, id)
     if id != s.selected_id() || new_rev.is_empty() || s.edit.revision != new_rev || !s.edit.load_error.is_empty() {
         s.status_banner = tr(s.ko, "The saved revision changed or could not be reloaded. Refresh to check your edit.", "저장된 버전이 바뀌었거나 다시 불러오지 못했습니다. 새로고침 후 편집 내용을 확인하세요.")
         return false
+    }
+    match before_comp {
+        .Some(old_c) => match s.selected_composition.clone() {
+            .Some(new_c) => {
+                let proj = cutfac.ui.edit_project_target(old_c, new_c, before_playhead, before_playhead, .None)
+                if !proj.lost && proj.start >= 0.0 && (proj.start - before_playhead).abs() > 0.00001 {
+                    s.playhead = edit_clamp_f64(proj.start, 0.0, s.duration)
+                    s.seek_serial += 1
+                }
+            }
+            .None => {}
+        }
+        .None => {}
     }
     true
 }
@@ -730,7 +1019,28 @@ fn edit_create_film(
     if caption is .Some(layer) {
         film.scenes[0].captions.push(layer.clone())
     }
-    edit_save_film(ws, mut s, film)
+    let keep_sel = s.range_start >= 0.0 || s.range_end >= 0.0 || s.r#region.is_some()
+    let keep_start = s.range_start
+    let keep_end = s.range_end
+    let keep_area = s.r#region
+    let keep_playhead = s.playhead
+    let saved = edit_save_film(ws, mut s, film)
+    if saved {
+        let dur = edit_track_duration(s)
+        if keep_sel {
+            s.range_start = keep_start
+            s.range_end = keep_end
+            s.r#region = keep_area
+            s.edit.lost_selection = false
+        }
+        s.media = output.clone()
+        s.media_serial += 1
+        s.player.frame = ui.ImageId.none()
+        s.player.thumbs.clear()
+        s.playhead = edit_clamp_f64(keep_playhead, 0.0, dur)
+        s.seek_serial += 1
+    }
+    saved
 }
 
 // ---------------------------------------------------------------------------
@@ -739,11 +1049,21 @@ fn edit_create_film(
 
 pub fn load_edit(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) needs { std.sys.Fs } {
     let id = s.selected_id()
+    resume_ensure_loaded(mut s)
     let item_changed = changed || !s.edit.loaded || s.edit.item_id != id
     if item_changed {
         s.edit = EditState { loaded: true, item_id: id.clone() }
     }
     let old_rev = s.edit.revision.clone()
+    let prev_sel_comp: Option<cutfac.core.Composition> = if item_changed {
+        .None
+    } else {
+        s.edit.good_comp.clone()
+    }
+    let prev_range_start = s.range_start
+    let prev_range_end = s.range_end
+    let prev_area = s.r#region
+    let had_selection = prev_range_start >= 0.0 || prev_range_end >= 0.0 || prev_area.is_some()
     let showing_export = false
     if s.edit.published && !s.media.is_empty() && !edit_file_mode(s) && s.edit.good_comp is .Some(previous) {
         showing_export = cutfac.core.fm_get_str(previous.film, "output") == .Some(s.media.clone())
@@ -807,6 +1127,17 @@ pub fn load_edit(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) n
 
     s.edit.revision = effective_rev.clone()
     s.edit.published = !malformed && new_published
+    s.edit.changes = if malformed { [] } else { edit_envelope_changes(read_raw.clone()) }
+    let mut_refs: Vec<cutfac.core.Reference> = []
+    if !id.is_empty() {
+        mut_refs = try {
+            cutfac.core.list_references(ws, id.clone())?
+        } catch {
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } |
+            cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => []
+        }
+    }
+    s.edit.references = move mut_refs
     s.selected_composition = comp_now.clone()
     let revision_changed = !item_changed && old_rev != effective_rev
     let had_preview = !s.edit.preview_file.is_empty() && s.media == s.edit.preview_file
@@ -833,11 +1164,51 @@ pub fn load_edit(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) n
             s.edit.caption_ix = -1
             s.edit.caption_draft = ""
         }
+        s.edit.range_active = false
+        s.edit.region_active = false
+    }
+    if malformed {
         s.range_start = -1.0
         s.range_end = -1.0
         s.r#region = .None
-        s.edit.range_active = false
-        s.edit.region_active = false
+        s.edit.lost_selection = false
+    } else if revision_changed && had_selection {
+        let projected_opt: Option<EditProjected> = match prev_sel_comp.clone() {
+            .Some(old_c) => match comp_now.clone() {
+                .Some(new_c) => .Some(cutfac.ui.edit_project_target(
+                    old_c,
+                    new_c,
+                    prev_range_start,
+                    prev_range_end,
+                    prev_area,
+                ))
+                .None => Option<EditProjected>.None,
+            }
+            .None => Option<EditProjected>.None,
+        }
+        match projected_opt {
+            .Some(proj) => {
+                if proj.lost {
+                    s.range_start = -1.0
+                    s.range_end = -1.0
+                    s.r#region = .None
+                    s.edit.lost_selection = true
+                } else {
+                    s.range_start = proj.start
+                    s.range_end = proj.end
+                    s.r#region = proj.area
+                    s.edit.lost_selection = false
+                }
+            }
+            .None => {
+                s.range_start = -1.0
+                s.range_end = -1.0
+                s.r#region = .None
+                s.edit.lost_selection = true
+            }
+        }
+    } else if item_changed {
+        s.edit.lost_selection = false
     }
     if s.edit.export_status == "done" && (!s.edit.published || s.edit.export_revision != effective_rev) {
         s.edit.export_status = "stale"
@@ -850,8 +1221,7 @@ pub fn load_edit(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) n
         }
         let output = cutfac.core.fm_get_str(comp.film, "output") ?? ""
         if !edit_file_mode(s) && !s.media.is_empty() &&
-            ((!s.edit.published && s.media == output) ||
-                (s.media.starts_with("review/ranges/") && !edit_preview_current(s, effective_rev))) {
+            s.media.starts_with("review/ranges/") && !edit_preview_current(s, effective_rev) {
             edit_detach_media(mut s)
             s.edit.preview_status = "stale"
         }
@@ -881,6 +1251,7 @@ pub fn load_edit(ws: cutfac.core.Workspace, mut s: StudioState, changed: bool) n
         }
         if s.media.is_empty() { s.duration = 0.0 }
     }
+    edit_zoom_follow(mut s)
 }
 
 fn edit_detach_media(mut s: StudioState) {
@@ -913,6 +1284,9 @@ pub fn on_edit(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
     match move msg {
         .SelectMedia(rel) => {
+            if s.media == rel && !edit_file_in_item(ws, s.selected_id(), rel) {
+                return
+            }
             if !s.chat.preview_feedback.is_empty() || !edit_file_in_item(ws, s.selected_id(), rel) ||
                 rel.starts_with("review/ranges/") {
                 s.status_banner = tr(s.ko, "This source is unavailable.", "이 원본을 사용할 수 없습니다.")
@@ -930,7 +1304,11 @@ pub fn on_edit(
                 s.duration = s.player.meta.duration
             }
             s.playing = false
-            s.edit.source_file = rel.clone()
+            let output = match s.selected_composition.clone() {
+                .Some(comp) => cutfac.core.fm_get_str(comp.film, "output") ?? "",
+                .None => ""
+            }
+            s.edit.source_file = if !output.is_empty() && rel == output { "" } else { rel.clone() }
             s.media = rel
             refresh_media_signature(ws, mut s)
         }
@@ -946,7 +1324,7 @@ pub fn on_edit(
                 return
             }
             if s.selected_composition.is_some() && !edit_file_mode(s) {
-                if !edit_ensure_preview(ws, mut s) { return }
+                if !edit_preview_ready(ws, mut s) { return }
             } else {
                 if !edit_file_in_item(ws, s.selected_id(), s.media) || s.duration <= 0.0 {
                     s.status_banner = tr(s.ko, "No playable video selected.", "재생할 영상을 선택하세요.")
@@ -972,6 +1350,7 @@ pub fn on_edit(
             if next != s.playhead {
                 s.playhead = next
                 s.seek_serial += 1
+                edit_zoom_follow(mut s)
             }
         }
         .Scrub(ev) => {
@@ -980,32 +1359,18 @@ pub fn on_edit(
             if dur <= 0.0 {
                 return
             }
-            let at = edit_view_time(s, edit_drag_ratio_x(ev))
-            // A plain press on the ruler outside the selected range releases the selection.
-            if ev.kind is .Start && s.range_start >= 0.0 {
-                let rate = edit_fps_rate(s)
-                let snapped = if rate > 0.0 {
-                    edit_clamp_f64(((edit_clamp_f64(at, 0.0, dur) * rate) + 0.5).floor() / rate, 0.0, dur)
-                } else {
-                    at
-                }
-                let hi = if s.range_end >= s.range_start { s.range_end } else { s.range_start }
-                if snapped < s.range_start || snapped > hi {
-                    s.range_start = -1.0
-                    s.range_end = -1.0
-                    s.edit.range_active = false
-                    s.edit.range_anchor = -1.0
-                }
-            }
+            let at = edit_time_on_track(s, edit_drag_ratio_x(ev), ev.rect.w)
             s.playing = false
             s.playhead = at
             s.seek_serial += 1
+            edit_zoom_follow(mut s)
         }
         .Range(ev) => edit_on_range(mut s, ev),
         .Region(ev) => edit_on_region(mut s, ev),
         .CaptionDrag(ev) => edit_on_caption_drag(mut s, ev),
         .ClipDrag(ev) => edit_on_clip_drag(ws, mut s, ev),
         .SetIn => {
+            s.edit.lost_selection = false
             let dur = edit_track_duration(s)
             if dur <= 0.0 {
                 return
@@ -1016,10 +1381,13 @@ pub fn on_edit(
             if s.range_end < s.range_start {
                 s.range_end = s.range_start
             }
+            edit_caption_retime(mut s)
+            edit_note_pointed(mut s)
             let label = edit_fmt_time(s.range_start)
             s.status_banner = tr(s.ko, "Range in at $label", "$label에서 구간 시작")
         }
         .SetOut => {
+            s.edit.lost_selection = false
             let dur = edit_track_duration(s)
             if dur <= 0.0 {
                 return
@@ -1030,10 +1398,13 @@ pub fn on_edit(
             if s.range_start < 0.0 || s.range_start > s.range_end {
                 s.range_start = s.range_end
             }
+            edit_caption_retime(mut s)
+            edit_note_pointed(mut s)
             let label = edit_fmt_time(s.range_end)
             s.status_banner = tr(s.ko, "Range out at $label", "$label에서 구간 끝")
         }
         .ClearRange => {
+            s.edit.lost_selection = false
             s.range_start = -1.0
             s.range_end = -1.0
             s.edit.range_active = false
@@ -1041,6 +1412,7 @@ pub fn on_edit(
             s.status_banner = tr(s.ko, "Range cleared", "구간을 지웠습니다")
         }
         .ClearRegion => {
+            s.edit.lost_selection = false
             s.r#region = .None
             s.edit.region_active = false
             s.status_banner = tr(s.ko, "Area cleared", "영역을 지웠습니다")
@@ -1067,11 +1439,28 @@ pub fn on_edit(
         .MoveClip(delta) => edit_move_selected(ws, mut s, delta),
         .PrevClip => edit_step_clip_selection(mut s, -1),
         .NextClip => edit_step_clip_selection(mut s, 1),
-        .AddCaption => edit_add_caption(ws, mut s),
-        .SelectCaption(scene_ix, cap_ix) => edit_select_caption(mut s, scene_ix, cap_ix),
+        .AddCaption => {
+            s.edit.caption_menu = false
+            s.edit.time_open = false
+            s.edit.range_menu = ""
+            s.edit.layer_menu = false
+            edit_add_caption(ws, mut s)
+        }
+        .SelectCaption(scene_ix, cap_ix) => {
+            s.edit.caption_menu = false
+            edit_select_caption(mut s, scene_ix, cap_ix)
+        }
         .CaptionText(text) => {
             s.edit.caption_dirty = true
             s.edit.caption_draft = text
+        }
+        .CaptionNewline => {
+            let next = s.edit.caption_draft.clone()
+            next.push("\n")
+            if !edit_caption_invalid(next.clone()) {
+                s.edit.caption_dirty = true
+                s.edit.caption_draft = move next
+            }
         }
         .CaptionSizeText(text) => {
             s.edit.caption_dirty = true
@@ -1116,7 +1505,7 @@ pub fn on_edit(
         .KeepRange => edit_keep_range(ws, mut s),
         .Preview => {
             s.playing = false
-            let _ = edit_ensure_preview(ws, mut s)
+            let _ = edit_preview_ready(ws, mut s)
         }
         .Export => edit_export(ws, mut s),
         .ExportAndSave => {
@@ -1149,25 +1538,15 @@ pub fn on_edit(
                 s.edit.zoom_start = 0.0
                 s.edit.zoom_end = 0.0
             } else if dur > 0.0 {
-                let a = 0.0
-                let b = dur
-                if s.range_start >= 0.0 && s.range_end > s.range_start {
-                    let pad = (s.range_end - s.range_start) * 0.25
-                    a = edit_clamp_f64(s.range_start - pad, 0.0, dur)
-                    b = edit_clamp_f64(s.range_end + pad, 0.0, dur)
-                } else {
-                    let span = dur / 3.0
-                    if span < 0.5 { span = 0.5 }
-                    if span > 2.0 && dur > 2.0 { span = 2.0 }
-                    if span > dur * 0.8 { span = dur * 0.8 }
-                    a = edit_clamp_f64(s.playhead - span * 0.5, 0.0, dur)
-                    b = edit_clamp_f64(a + span, 0.0, dur)
-                    a = edit_clamp_f64(b - span, 0.0, dur)
-                }
-                if b - a > 0.2 && b - a < dur {
-                    s.edit.zoom_start = a
-                    s.edit.zoom_end = b
-                }
+                let has_end = s.range_start >= 0.0 && s.range_end > s.range_start
+                let (a, b) = edit_focus_window(
+                    s.playhead,
+                    dur,
+                    if s.range_start >= 0.0 { .Some(s.range_start) } else { .None },
+                    if has_end { .Some(s.range_end) } else { .None },
+                )
+                s.edit.zoom_start = a
+                s.edit.zoom_end = b
             }
         }
         .ToggleTime => {
@@ -1180,6 +1559,7 @@ pub fn on_edit(
                 s.edit.time_focus_pending = true
                 s.edit.range_menu = ""
                 s.edit.caption_menu = false
+                s.edit.layer_menu = false
                 let dur = edit_track_duration(s)
                 let start_t = if s.range_start >= 0.0 { s.range_start } else { s.playhead }
                 s.edit.time_start = edit_fmt_edge(edit_clamp_f64(start_t, 0.0, if dur > 0.0 { dur } else { 0.0 }))
@@ -1194,9 +1574,25 @@ pub fn on_edit(
         .TimeEnd(text) => { s.edit.time_end = text }
         .TimeApply => edit_time_apply(mut s),
         .RangeMenu(menu) => {
-            if s.edit.range_menu == menu { s.edit.range_menu = "" } else { s.edit.range_menu = menu }
             s.edit.time_open = false
             s.edit.time_focus_pending = false
+            s.edit.caption_menu = false
+            s.edit.layer_menu = false
+            if s.edit.range_menu == menu {
+                s.edit.range_menu = ""
+            } else {
+                s.edit.range_menu = menu.clone()
+                if menu == "replace" {
+                    let sources = edit_range_replace_sources(s)
+                    if s.edit.replace_source.is_empty() || !vec_has(sources.clone(), s.edit.replace_source.clone()) {
+                        s.edit.replace_source = if !sources.is_empty() { sources[0].clone() } else { "" }
+                    }
+                    s.edit.replace_offset = "0"
+                    s.edit.replace_keep_audio = true
+                    s.edit.replace_keep_layers = true
+                    s.edit.replace_error = ""
+                }
+            }
         }
         .RangeSpeed(rate) => {
             s.edit.range_menu = ""
@@ -1207,19 +1603,39 @@ pub fn on_edit(
             edit_range_apply(ws, mut s, "volume", ",\"level\":$level", "Changed the clip volume", "클립 볼륨을 바꿨습니다")
         }
         .RangeReplace(rel) => {
+            edit_range_replace_submit(ws, mut s, rel)
+        }
+        .RangeReplaceSource(rel) => {
+            s.edit.replace_source = rel
+            s.edit.replace_error = ""
+        }
+        .RangeReplaceOffset(text) => {
+            s.edit.replace_offset = text
+            s.edit.replace_error = ""
+        }
+        .RangeReplaceKeepAudio(on) => { s.edit.replace_keep_audio = on }
+        .RangeReplaceKeepLayers(on) => { s.edit.replace_keep_layers = on }
+        .RangeReplaceSubmit => edit_range_replace_submit(ws, mut s, "")
+        .PlayReview(a, b) => edit_play_review(ws, mut s, a, b)
+        .ToggleLayerMenu => {
+            s.edit.layer_menu = !s.edit.layer_menu
+            s.edit.time_open = false
+            s.edit.time_focus_pending = false
             s.edit.range_menu = ""
-            if !edit_file_in_item(ws, s.selected_id(), rel) || rel.starts_with("review/ranges/") {
-                s.status_banner = tr(s.ko, "This source is unavailable.", "이 원본을 사용할 수 없습니다.")
-                return
-            }
-            let src = std.json.encode(rel)
-            edit_range_apply(ws, mut s, "replace", ",\"src\":$src", "Replaced the selection", "선택 구간을 바꿨습니다")
+            s.edit.caption_menu = false
+            s.playing = false
+        }
+        .LayerPick(id) => {
+            s.edit.layer_menu = false
+            s.status_banner = tr(s.ko, "Selected layer $id", "레이어 $id 선택됨")
         }
         .ToggleCaptions => {
             s.edit.caption_menu = !s.edit.caption_menu
             s.edit.time_open = false
             s.edit.time_focus_pending = false
             s.edit.range_menu = ""
+            s.edit.layer_menu = false
+            s.playing = false
         }
         .Seek(at) => {
             let dur = edit_track_duration(s)
@@ -1229,9 +1645,11 @@ pub fn on_edit(
             if next != s.playhead {
                 s.playhead = next
                 s.seek_serial += 1
+                edit_zoom_follow(mut s)
             }
         }
         .ClearSelection => {
+            s.edit.lost_selection = false
             s.range_start = -1.0
             s.range_end = -1.0
             s.edit.range_active = false
@@ -1240,7 +1658,110 @@ pub fn on_edit(
             s.edit.region_active = false
             s.status_banner = tr(s.ko, "Selection cleared", "선택을 지웠습니다")
         }
+        .ImportMedia => {
+            let path = cutfac.desktop.choose_media()
+            if !path.is_empty() {
+                let id = s.selected_id()
+                let mut_rel = ""
+                let mut_err = ""
+                try {
+                    mut_rel = cutfac.core.import_item_media(ws, id.clone(), path.clone())?
+                } catch {
+                    cutfac.core.WorkspaceError.NotFound { message } => mut_err = message.clone()
+                    cutfac.core.WorkspaceError.PathEscape { path: bad } => mut_err = "Path blocked: $bad"
+                    cutfac.core.WorkspaceError.InvalidConfig { message } => mut_err = message.clone()
+                    cutfac.core.WorkspaceError.Io { message } => mut_err = message.clone()
+                }
+                if !mut_err.is_empty() {
+                    s.status_banner = edit_detail_msg(s.ko, "Could not add the file:", "파일을 추가하지 못했습니다:", mut_err)
+                } else if !mut_rel.is_empty() {
+                    refresh_studio(ws, mut s, id.clone())
+                    if s.selected_id() == id {
+                        s.duration = 0.0
+                        s.playhead = 0.0
+                        s.range_start = -1.0
+                        s.range_end = -1.0
+                        s.r#region = .None
+                        s.seek_serial += 1
+                        s.media_serial += 1
+                        s.playing = false
+                        s.edit.source_file = mut_rel.clone()
+                        s.media = mut_rel.clone()
+                        refresh_media_signature(ws, mut s)
+                        let name = edit_media_name(mut_rel.clone())
+                        s.status_banner = tr(s.ko, "Added $name", "$name 파일을 추가했습니다")
+                    }
+                }
+            }
+        }
+        .AttachReference => {
+            let path = cutfac.desktop.choose_media()
+            if !path.is_empty() {
+                let id = s.selected_id()
+                let name = edit_basename(path.clone())
+                let read_opt: Option<std.bytes.Bytes> = try {
+                    .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 1_000_000_000)?)
+                } catch { std.sys.IoError { .. } => .None }
+                match read_opt {
+                    .Some(raw) => {
+                        let data = std.bytes.Bytes.into_vec(move raw)
+                        let saved: Option<cutfac.core.Reference> = try {
+                            .Some(cutfac.core.add_reference(ws, id.clone(), name.clone(), data)?)
+                        } catch {
+                            e => {
+                                s.status_banner = edit_detail_msg(s.ko, "Could not attach the file:", "파일을 첨부하지 못했습니다:", describe_workspace_error(e))
+                                .None
+                            }
+                        }
+                        if saved is .Some(_) {
+                            cutfac.ui.refresh_studio_edited(ws, mut s, id)
+                            s.status_banner = tr(s.ko, "Attached $name", "$name 파일을 첨부했습니다")
+                        }
+                    }
+                    .None => {
+                        s.status_banner = tr(s.ko, "Could not read the file to attach.", "첨부할 파일을 읽을 수 없습니다.")
+                    }
+                }
+            }
+        }
+        .DockDrag(ev) => {
+            match ev.kind {
+                .Start => { s.edit.dock_drag_base = edit_dock_height(s).to_f64() }
+                .Move | .End => {
+                    let delta = (ev.y - ev.start_y).to_f64()
+                    let next = s.edit.dock_drag_base - delta
+                    if next < 112.0 { next = 112.0 }
+                    if next > 560.0 { next = 560.0 }
+                    s.resume.dock_bottom = next
+                    if ev.kind is .End {
+                        resume_save_prefs(mut s)
+                    }
+                }
+                .Cancel => {}
+            }
+        }
+        .DockReset => {
+            let now = std.sys.Clock.now()
+            if s.edit.dock_click_ns > 0u64 && now >= s.edit.dock_click_ns && now - s.edit.dock_click_ns <= 400_000_000u64 {
+                s.resume.dock_bottom = 0.0
+                s.edit.dock_click_ns = 0u64
+                resume_save_prefs(mut s)
+            } else {
+                s.edit.dock_click_ns = now
+            }
+        }
         .FieldFocus(on) => { s.edit.field_focus = on }
+        .Hover(ratio, width) => {
+            if ratio < 0.0 {
+                s.edit.hover_time = -1.0
+            } else {
+                s.edit.hover_time = edit_time_on_track(s, ratio, width)
+            }
+        }
+    }
+    if s.edit.prefs_dirty {
+        s.edit.prefs_dirty = false
+        resume_save_prefs(mut s)
     }
 }
 
@@ -1295,15 +1816,33 @@ fn edit_time_apply(mut s: StudioState) {
     }
     let start_opt = edit_parse_time(s.edit.time_start)
     let .Some(start) = start_opt else {
-        s.status_banner = tr(s.ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 합니다.")
+        s.status_banner = tr(s.ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.")
         return
     }
     if start < 0.0 || start > dur {
-        s.status_banner = tr(s.ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 합니다.")
+        s.status_banner = tr(s.ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.")
         return
     }
     let end_trim = s.edit.time_end.trim().clone()
+    if edit_has_caption_draft(s) {
+        let num = s.edit.caption_range_num
+        let den = s.edit.caption_range_den
+        if end_trim.is_empty() {
+            s.status_banner = tr(s.ko, "Select a range within this caption.", "자막이 나오는 시간 안에서 구간을 선택하세요.")
+            return
+        }
+        let end_chk = edit_parse_time(end_trim.clone())
+        if end_chk is .Some(en) && num > 0 && den > 0 {
+            let f0 = cutfac.core.frame_at_rate(num, den, start)
+            let f1 = cutfac.core.frame_until_rate(num, den, en)
+            if f0 < s.edit.caption_scope_from || f1 > s.edit.caption_scope_until {
+                s.status_banner = tr(s.ko, "Select a range within this caption.", "자막이 나오는 시간 안에서 구간을 선택하세요.")
+                return
+            }
+        }
+    }
     s.playing = false
+    s.edit.lost_selection = false
     if end_trim.is_empty() {
         s.range_start = start
         s.range_end = start
@@ -1312,26 +1851,30 @@ fn edit_time_apply(mut s: StudioState) {
         s.edit.time_open = false
         s.edit.time_focus_pending = false
         s.edit.field_focus = false
+        edit_note_pointed(mut s)
         let label = edit_fmt_edge(start)
         s.status_banner = tr(s.ko, "Range point at $label", "$label 지점 선택")
         return
     }
     let end_opt = edit_parse_time(end_trim)
     let .Some(end) = end_opt else {
-        s.status_banner = tr(s.ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 합니다.")
+        s.status_banner = tr(s.ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.")
         return
     }
     if end <= start || end > dur {
-        s.status_banner = tr(s.ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 합니다.")
+        s.status_banner = tr(s.ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.")
         return
     }
     s.range_start = start
     s.range_end = end
-    s.playhead = start
+    edit_caption_retime(mut s)
+    s.playhead = s.range_start
     s.seek_serial += 1
+    edit_zoom_follow(mut s)
     s.edit.time_open = false
     s.edit.time_focus_pending = false
     s.edit.field_focus = false
+    edit_note_pointed(mut s)
     let la = edit_fmt_edge(start)
     let lb = edit_fmt_edge(end)
     s.status_banner = tr(s.ko, "Range $la–$lb", "구간 $la–$lb")
@@ -1345,10 +1888,7 @@ fn edit_range_apply(
     done_en: str,
     done_kr: str,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
-    let .Some(comp) = s.selected_composition.clone() else {
-        s.status_banner = tr(s.ko, "Create a composition first.", "먼저 구성을 만드세요.")
-        return
-    }
+    let .Some(comp) = edit_range_ensure_film(ws, mut s) else { return }
     let total = comp.total_frames()
     if s.range_start < 0.0 || s.range_start >= s.range_end {
         s.status_banner = tr(s.ko, "Select a range on the timeline first.", "먼저 타임라인에서 구간을 선택하세요.")
@@ -1366,74 +1906,140 @@ fn edit_range_apply(
     }
 }
 
+fn edit_x_of_time(s: StudioState, t: f64, rect_x: f32, width: f32) -> f32 {
+    let dur = edit_track_duration(s)
+    if !(dur > 0.0) || !(width > 0.0) {
+        return rect_x
+    }
+    let (vs, ve) = edit_view(s)
+    let span = ve - vs
+    if !(span > 0.0) {
+        return rect_x
+    }
+    let frac = edit_clamp_f64((t - vs) / span, 0.0, 1.0)
+    rect_x + (frac * width.to_f64()).to_f32()
+}
+
 fn edit_on_range(mut s: StudioState, ev: ui.DragEvent) {
     let dur = edit_track_duration(s)
-    if dur <= 0.0 {
+    if !(dur > 0.0) {
         return
     }
-    let at = edit_view_time(s, edit_drag_ratio_x(ev))
+    let width = ev.rect.w
+    let ratio_x = edit_drag_ratio_x(ev)
+    let at = edit_time_on_track(s, ratio_x, width)
     match ev.kind {
         .Start => {
             s.playing = false
-            s.edit.range_anchor = at
+            s.edit.lost_selection = false
+            let press_x = ev.start_x
+            let mut_edge = 0i64
+            let mut_fixed = 0.0f64
+            let mut_from = at
+            if s.range_start >= 0.0 {
+                let x_start = edit_x_of_time(s, s.range_start, ev.rect.x, width)
+                let end_t = if s.range_end > s.range_start { s.range_end } else { s.range_start }
+                let x_end = edit_x_of_time(s, end_t, ev.rect.x, width)
+                if s.range_end > s.range_start && (press_x - x_start).abs() <= 8.0 {
+                    mut_edge = 3i64
+                    mut_fixed = s.range_end
+                    mut_from = s.range_start
+                } else if (press_x - x_end).abs() <= 8.0 {
+                    mut_edge = 3i64
+                    mut_fixed = s.range_start
+                    mut_from = end_t
+                }
+            }
+            if mut_edge == 3i64 {
+                s.edit.strip_mode = 3
+                s.edit.strip_from = mut_from
+                s.edit.strip_edge_fixed = mut_fixed
+                s.edit.strip_dragging = true
+                s.edit.range_active = false
+                s.edit.range_anchor = -1.0
+                return
+            }
+            s.edit.strip_mode = 2
+            s.edit.strip_from = at
+            s.edit.strip_press_x = press_x
+            s.edit.strip_dragging = false
             s.edit.range_active = true
-            s.range_start = at
-            s.range_end = at
+            s.edit.range_anchor = at
             s.playhead = at
             s.seek_serial += 1
         }
         .Move => {
-            if !s.edit.range_active {
+            if s.edit.strip_mode == 3 {
+                let lo = edit_min_f64(s.edit.strip_edge_fixed, at)
+                let hi = edit_max_f64(s.edit.strip_edge_fixed, at)
+                s.edit.strip_dragging = true
+                s.range_start = lo
+                s.range_end = hi
+                edit_caption_retime(mut s)
                 return
             }
-            let a = s.edit.range_anchor
-            s.range_start = edit_min_f64(a, at)
-            s.range_end = edit_max_f64(a, at)
-            s.playing = false
-            s.playhead = at
-            s.seek_serial += 1
+            if s.edit.strip_mode != 2 {
+                return
+            }
+            if !s.edit.strip_dragging && (ev.x - s.edit.strip_press_x).abs() > 4.0 {
+                s.edit.strip_dragging = true
+            }
+            if s.edit.strip_dragging {
+                let a = s.edit.strip_from
+                s.range_start = edit_min_f64(a, at)
+                s.range_end = edit_max_f64(a, at)
+                edit_caption_retime(mut s)
+            }
         }
         .End => {
-            if !s.edit.range_active {
+            let mode = s.edit.strip_mode
+            if mode == 0i64 {
                 return
             }
-            s.edit.range_active = false
-            let a = s.edit.range_anchor
-            let lo = edit_min_f64(a, at)
-            let hi = edit_max_f64(a, at)
-            s.range_start = lo
-            s.range_end = hi
-            if lo < 0.0 || hi - lo < 0.0005 {
-                s.range_start = -1.0
-                s.range_end = -1.0
-                s.status_banner = tr(s.ko, "Range cleared", "구간을 지웠습니다")
-            } else {
-                let rate = edit_fps_rate(s)
-                let min_span = 1.0 / rate
-                if hi - lo < min_span {
-                    let next_hi = edit_min_f64(dur, lo + min_span)
-                    if next_hi - lo < min_span {
-                        let next_lo = edit_max_f64(0.0, next_hi - min_span)
-                        s.range_start = next_lo
-                        s.range_end = next_hi
-                    } else {
-                        s.range_end = next_hi
-                    }
-                }
+            if mode == 3i64 {
+                let lo = edit_min_f64(s.edit.strip_edge_fixed, at)
+                let hi = edit_max_f64(s.edit.strip_edge_fixed, at)
+                s.range_start = lo
+                s.range_end = hi
+                edit_caption_retime(mut s)
                 s.playhead = s.range_start
                 s.seek_serial += 1
-                let la = edit_fmt_time(s.range_start)
-                let lb = edit_fmt_time(s.range_end)
-                s.status_banner = tr(s.ko, "Range $la–$lb", "구간 $la–$lb")
+                edit_note_pointed(mut s)
+            } else if mode == 2i64 {
+                if s.edit.strip_dragging {
+                    let a = s.edit.strip_from
+                    s.range_start = edit_min_f64(a, at)
+                    s.range_end = edit_max_f64(a, at)
+                    edit_caption_retime(mut s)
+                    s.playhead = s.range_start
+                    s.seek_serial += 1
+                    edit_note_pointed(mut s)
+                } else {
+                    // A plain click on the frames outside the selection releases it (keeps the box).
+                    let click_at = s.edit.strip_from
+                    s.playhead = click_at
+                    s.seek_serial += 1
+                    if s.range_start >= 0.0 {
+                        let hi = if s.range_end > s.range_start { s.range_end } else { s.range_start }
+                        if click_at < s.range_start || click_at > hi {
+                            s.range_start = -1.0
+                            s.range_end = -1.0
+                            s.edit.lost_selection = false
+                        }
+                    }
+                }
             }
+            s.edit.strip_mode = 0
+            s.edit.strip_dragging = false
+            s.edit.range_active = false
+            s.edit.range_anchor = -1.0
+            edit_zoom_follow(mut s)
         }
         .Cancel => {
-            if s.edit.range_active {
-                s.edit.range_active = false
-                s.edit.range_anchor = -1.0
-                s.range_start = -1.0
-                s.range_end = -1.0
-            }
+            s.edit.strip_mode = 0
+            s.edit.strip_dragging = false
+            s.edit.range_active = false
+            s.edit.range_anchor = -1.0
         }
     }
 }
@@ -1442,6 +2048,7 @@ fn edit_on_region(mut s: StudioState, ev: ui.DragEvent) {
     match ev.kind {
         .Start => {
             s.playing = false
+            s.edit.lost_selection = false
             s.edit.region_at = s.playhead
             s.edit.region_active = true
             s.r#region = .None
@@ -1457,6 +2064,7 @@ fn edit_on_region(mut s: StudioState, ev: ui.DragEvent) {
             if ev.kind is .End {
                 s.edit.region_active = false
                 if s.r#region is .Some(reg) {
+                    edit_note_pointed(mut s)
                     let label = edit_fmt_time(reg.at)
                     s.status_banner = tr(s.ko, "Area marked at $label", "$label에 영역을 표시했습니다")
                 }
@@ -1641,6 +2249,10 @@ fn edit_on_clip_drag(ws: cutfac.core.Workspace, mut s: StudioState, ev: ui.DragE
 }
 
 fn edit_history_step(ws: cutfac.core.Workspace, mut s: StudioState, redo: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if edit_history_blocked(s) {
+        s.status_banner = tr(s.ko, "Finish or cancel the current edit before undoing.", "되돌리기 전에 진행 중인 편집을 적용하거나 취소하세요.")
+        return
+    }
     let id = s.selected_id()
     if id.is_empty() {
         s.status_banner = tr(s.ko, "Select a video first.", "먼저 영상을 선택하세요.")
@@ -1675,6 +2287,8 @@ fn edit_history_step(ws: cutfac.core.Workspace, mut s: StudioState, redo: bool) 
     if !edit_work_guard(ws, mut s, id) {
         return
     }
+    let before_comp = s.selected_composition.clone()
+    let before_playhead = s.playhead
     let (version, err) = edit_call_media_step(ws, s, token, redo)
     if !err.is_empty() {
         s.status_banner = edit_detail_msg(s.ko, "Version change failed:", "버전 변경에 실패했습니다:", err)
@@ -1684,10 +2298,28 @@ fn edit_history_step(ws: cutfac.core.Workspace, mut s: StudioState, redo: bool) 
         .Some(ver) => {
             let vid = if !ver.label.is_empty() { ver.label.clone() } else if !ver.id.is_empty() { ver.id.clone() } else { ver.at.clone() }
             let media = ver.media.clone()
-            refresh_studio(ws, mut s, id)
+            if before_comp.is_some() {
+                cutfac.ui.refresh_studio_edited(ws, mut s, id)
+            } else {
+                refresh_studio(ws, mut s, id)
+            }
             if s.selected_id() != id {
                 s.status_banner = tr(s.ko, "Video changed during restore. Refresh to check the result.", "복원 중 영상이 변경되었습니다. 새로고침 후 결과를 확인하세요.")
                 return
+            }
+            // positionAfter: keep watching the same source moment through the restored revision.
+            match before_comp {
+                .Some(old_c) => match s.selected_composition.clone() {
+                    .Some(new_c) => {
+                        let proj = cutfac.ui.edit_project_target(old_c, new_c, before_playhead, before_playhead, .None)
+                        if !proj.lost && proj.start >= 0.0 && (proj.start - before_playhead).abs() > 0.00001 {
+                            s.playhead = edit_clamp_f64(proj.start, 0.0, s.duration)
+                            s.seek_serial += 1
+                        }
+                    }
+                    .None => {}
+                }
+                .None => {}
             }
             if !media.is_empty() && edit_file_in_item(ws, id, media) && ver.revision.is_empty() {
                 s.media = media.clone()
@@ -1981,63 +2613,58 @@ fn edit_step_clip_selection(mut s: StudioState, delta: i64) {
     s.status_banner = tr(s.ko, "Selected clip $sid", "클립 $sid 선택됨")
 }
 
-fn edit_new_caption_id(comp: cutfac.core.Composition, ix: u64) -> str {
-    // Caption IDs share the scene's namespace with boxes, images and 3D layers.
-    let ids = Map.new<str, bool>()
-    for cap in comp.scenes[ix].captions { ids.insert(cap.id.clone(), true) }
-    if comp.film.get_view("scenes") is .Some(scenes) && scenes.at_view(ix) is .Some(scene) &&
-        scene.get_view("layers") is .Some(layers) {
-        for i in 0..layers.len() {
-            if layers.at_view(i) is .Some(layer) && cutfac.core.fm_get_str(layer, "id") is .Some(id) {
-                ids.insert(id.clone(), true)
+fn edit_caption_rate(s: StudioState, comp_opt: Option<cutfac.core.Composition>) -> (u64, u64, u64) {
+    // (total frames, fps num, fps den) for the film or raw source caption draft.
+    match comp_opt {
+        .Some(comp) => {
+            let (num, den) = cutfac.core.composition_rate(comp)
+            (comp.total_frames(), num, den)
+        }
+        .None => {
+            let r = edit_source_rate(s.player.meta.fps)
+            let num = r.0
+            let den = r.1
+            if num == 0 || den == 0 || !(s.duration > 0.0) {
+                return (0u64, num, den)
             }
+            let total = (s.duration * num.to_f64() / den.to_f64() + 0.5).floor().to_u64()
+            (total, num, den)
         }
     }
-    let n = comp.scenes[ix].captions.len() + 1
-    while ids.contains("cap-$n") { n += 1 }
-    "cap-$n"
 }
 
-fn edit_make_caption(
-    s: StudioState,
-    id: str,
-    text: str,
-) -> cutfac.core.CaptionLayer {
-    let size = edit_parse_font_size(s.edit.caption_size)
-    let color = s.edit.caption_color.trim().clone()
-    let from: u64 = 0
-    let until: u64 = 0
-    if s.edit.caption_new {
-        // New captions take the same frame range shown by the caption hint,
-        // stored scene-relative on the text layer.
-        if edit_caption_range_frames(s) is .Some(range) {
-            if range.from >= range.base {
-                from = range.from - range.base
-            }
-            if range.until > range.base {
-                until = range.until - range.base
-            }
-        }
-    } else if s.selected_composition is .Some(comp) &&
-        s.edit.caption_scene >= 0 && s.edit.caption_scene.to_u64() < comp.scenes.len() &&
-        s.edit.caption_ix >= 0 {
-        let caps = comp.scenes[s.edit.caption_scene.to_u64()].captions
-        if s.edit.caption_ix.to_u64() < caps.len() {
-            let old = caps[s.edit.caption_ix.to_u64()]
-            from = old.from
-            until = old.until
+fn edit_caption_begin_range(s: StudioState, total: u64, num: u64, den: u64) -> (u64, u64) {
+    if total == 0 || num == 0 || den == 0 {
+        return (0u64, 0u64)
+    }
+    let dur = edit_track_duration(s)
+    let selected = s.range_start >= 0.0
+    let anchor_time = if selected {
+        s.range_start
+    } else {
+        match s.r#region {
+            .Some(reg) => reg.at
+            .None => s.playhead
         }
     }
-    cutfac.core.CaptionLayer {
-        id: id.clone()
-        text: text.clone()
-        x: s.edit.caption_x
-        y: s.edit.caption_y
-        font_size: size
-        color
-        from: from
-        until: until
+    let clamped = edit_clamp_f64(anchor_time, 0.0, if dur > 0.0 { dur } else { 0.0 })
+    let from_f = cutfac.core.frame_at_rate(num, den, clamped)
+    let start_f = if from_f >= total { total - 1u64 } else { from_f }
+    let end_time = if selected && s.range_end > s.range_start {
+        s.range_end
+    } else {
+        cutfac.core.seconds_at_rate(num, den, start_f) + 3.0
     }
+    let end_clamped = edit_clamp_f64(end_time, 0.0, 36000.0)
+    let until_raw = cutfac.core.frame_until_rate(num, den, end_clamped)
+    let until_f = if until_raw < start_f + 1u64 {
+        start_f + 1u64
+    } else if until_raw > total {
+        total
+    } else {
+        until_raw
+    }
+    (start_f, until_f)
 }
 
 fn edit_add_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs } {
@@ -2046,27 +2673,12 @@ fn edit_add_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.s
         return
     }
     s.playing = false
-    let scene_ix = -1i64
-    let new_id = "cap-1"
-    if s.selected_composition is .Some(comp) {
+    let comp_opt = s.selected_composition.clone()
+    if comp_opt is .Some(comp) {
         if comp.scenes.is_empty() {
             s.status_banner = tr(s.ko, "Composition has no scenes yet.", "구성에 아직 장면이 없습니다.")
             return
         }
-        let dur = edit_track_duration(s)
-        let range_selected = s.range_start >= 0.0 && s.range_end > s.range_start
-        let anchor_time = if range_selected { s.range_start } else { s.playhead }
-        let frame = if dur > 0.0 {
-            cutfac.core.frame_start(comp, edit_clamp_f64(anchor_time, 0.0, dur))
-        } else {
-            0u64
-        }
-        scene_ix = edit_clip_at_frame(comp, frame)
-        if scene_ix < 0 {
-            s.status_banner = tr(s.ko, "Move the playhead onto a clip to add a caption.", "캡션을 추가하려면 재생 헤드를 클립 위로 옮기세요.")
-            return
-        }
-        new_id = edit_new_caption_id(comp, scene_ix.to_u64())
     } else {
         let stamp = edit_file_stamp(ws, s.selected_id(), s.media)
         if stamp.is_none() || !cutfac.core.fp_is_footage_path(s.media) || !(s.duration > 0.0) {
@@ -2077,45 +2689,73 @@ fn edit_add_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.s
         s.edit.caption_serial = s.media_serial
         s.edit.caption_stamp = stamp
     }
+    let (total, num, den) = edit_caption_rate(s, comp_opt.clone())
+    if total == 0 || num == 0 || den == 0 {
+        s.status_banner = tr(s.ko, "Load a video first to add a caption.", "캡션을 추가하려면 먼저 영상을 불러오세요.")
+        return
+    }
+    let (from_f, until_f) = edit_caption_begin_range(s, total, num, den)
+    if until_f <= from_f {
+        s.status_banner = tr(s.ko, "Move the playhead onto a clip to add a caption.", "캡션을 추가하려면 재생 헤드를 클립 위로 옮기세요.")
+        return
+    }
+    let new_id = cutfac.ui.edit_free_caption_id(comp_opt.clone())
+    let base_w = match comp_opt.clone() {
+        .Some(comp) => if comp.width > 0 { comp.width } else { 1080u64 }
+        .None => if s.player.width > 0 { s.player.width } else { 1080u64 }
+    }
+    let base_h = match comp_opt.clone() {
+        .Some(comp) => if comp.height > 0 { comp.height } else { 1920u64 }
+        .None => if s.player.height > 0 { s.player.height } else { 1920u64 }
+    }
+    let prev_time = edit_clamp_f64(s.playhead, 0.0, if s.duration > 0.0 { s.duration } else { 0.0 })
     s.edit.caption_new = true
-    s.edit.caption_scene = scene_ix
-    s.edit.caption_ix = -1
     s.edit.caption_new_id = new_id
-    edit_clear_caption_range(mut s)
-    if edit_caption_new_range(s) is .Some(range) {
-        s.edit.caption_range_from = range.from
-        s.edit.caption_range_until = range.until
-        s.edit.caption_range_base = range.base
-        s.edit.caption_range_num = range.num
-        s.edit.caption_range_den = range.den
-    }
+    s.edit.caption_scene = -1
+    s.edit.caption_ix = -1
+    s.edit.caption_scene_id = ""
     s.edit.caption_draft = tr(s.ko, "New caption", "새 자막")
-    let base_w = if s.selected_composition is .Some(comp) && comp.width > 0 {
-        comp.width
-    } else if s.player.width > 0 {
-        s.player.width
-    } else {
-        1080u64
-    }
     let cap_size = (base_w + 7u64) / 14u64
     s.edit.caption_size = if cap_size < 4u64 { "4" } else { "$cap_size" }
-    s.edit.caption_color = "#FFFFFF"
-    let base_h = if s.selected_composition is .Some(comp) && comp.height > 0 {
-        comp.height
-    } else if s.player.height > 0 {
-        s.player.height
-    } else {
-        1920u64
+    s.edit.caption_color = "#ffffff"
+    let center_x = match s.r#region {
+        .Some(reg) => reg.x + reg.w * 0.5
+        .None => 0.5
     }
-    let y_px = (base_h.to_f64() * 0.76 + 0.5).floor()
-    s.edit.caption_x = 0.5
-    s.edit.caption_y = y_px / base_h.to_f64()
-    s.edit.caption_x_text = edit_coord_text(0.5)
-    s.edit.caption_y_text = edit_coord_text(s.edit.caption_y)
+    let center_y = match s.r#region {
+        .Some(reg) => reg.y + reg.h * 0.5
+        .None => 0.76
+    }
+    let px = edit_round_i64(base_w.to_f64() * center_x)
+    let py = edit_round_i64(base_h.to_f64() * center_y)
+    let xf = edit_clamp_f64(px.to_f64() / base_w.to_f64(), 0.0, 1.0)
+    let yf = edit_clamp_f64(py.to_f64() / base_h.to_f64(), 0.0, 1.0)
+    s.edit.caption_x = xf
+    s.edit.caption_y = yf
+    s.edit.caption_x_text = edit_coord_text(xf)
+    s.edit.caption_y_text = edit_coord_text(yf)
+    s.edit.caption_range_from = from_f
+    s.edit.caption_range_until = until_f
+    s.edit.caption_range_base = 0
+    s.edit.caption_range_num = num
+    s.edit.caption_range_den = den
+    s.edit.caption_scope_from = 0
+    s.edit.caption_scope_until = total
     s.edit.caption_base_revision = s.edit.revision.clone()
     s.edit.caption_place = false
     s.edit.caption_dragging = false
+    s.edit.caption_dirty = false
+    s.edit.caption_focus_pending = true
     s.edit.field_focus = false
+    // captionTarget: the timeline selection becomes the caption range.
+    s.range_start = cutfac.core.seconds_at_rate(num, den, from_f)
+    s.range_end = cutfac.core.seconds_at_rate(num, den, until_f)
+    s.edit.lost_selection = false
+    let frame_dur = den.to_f64() / num.to_f64()
+    let hi = if s.range_end - frame_dur > s.range_start { s.range_end - frame_dur } else { s.range_start }
+    s.playhead = edit_clamp_f64(prev_time, s.range_start, hi)
+    s.seek_serial += 1
+    edit_note_pointed(mut s)
     s.status_banner = tr(s.ko, "Type the caption text, then choose Apply.", "캡션 내용을 입력한 뒤 적용을 누르세요.")
 }
 
@@ -2125,6 +2765,8 @@ fn edit_clear_caption_range(mut s: StudioState) {
     s.edit.caption_range_base = 0
     s.edit.caption_range_num = 0
     s.edit.caption_range_den = 0
+    s.edit.caption_scope_from = 0
+    s.edit.caption_scope_until = 0
 }
 
 fn edit_clear_caption_draft_state(mut s: StudioState) {
@@ -2133,6 +2775,7 @@ fn edit_clear_caption_draft_state(mut s: StudioState) {
     s.edit.caption_base_revision = ""
     s.edit.caption_scene = -1
     s.edit.caption_ix = -1
+    s.edit.caption_scene_id = ""
     s.edit.caption_draft = ""
     s.edit.caption_dirty = false
     s.edit.caption_source = ""
@@ -2140,6 +2783,7 @@ fn edit_clear_caption_draft_state(mut s: StudioState) {
     s.edit.caption_place = false
     s.edit.caption_dragging = false
     s.edit.caption_drag_moved = false
+    s.edit.caption_focus_pending = false
     edit_clear_caption_range(mut s)
     s.edit.field_focus = false
 }
@@ -2163,13 +2807,21 @@ fn edit_select_caption(mut s: StudioState, scene_ix: i64, cap_ix: i64) {
         return
     }
     let cap = caps[cap_ix.to_u64()].clone()
+    let scene_id = comp.scenes[scene_ix.to_u64()].id.clone()
+    let range_opt = cutfac.ui.edit_caption_global_range(comp.clone(), scene_id.clone(), cap.id.clone())
+    let .Some((from_f, until_f)) = range_opt else { return }
+    let (num, den) = cutfac.core.composition_rate(comp)
+    if num == 0 || den == 0 || until_f <= from_f {
+        return
+    }
+    let prev_time = edit_clamp_f64(s.playhead, 0.0, comp.duration_seconds())
     s.playing = false
     s.edit.caption_new = false
     s.edit.caption_new_id = ""
-    edit_clear_caption_range(mut s)
     s.edit.caption_base_revision = s.edit.revision.clone()
     s.edit.caption_scene = scene_ix
     s.edit.caption_ix = cap_ix
+    s.edit.caption_scene_id = scene_id
     s.edit.caption_draft = cap.text.clone()
     s.edit.caption_size = "${cap.font_size}"
     s.edit.caption_color = cap.color.clone()
@@ -2177,114 +2829,202 @@ fn edit_select_caption(mut s: StudioState, scene_ix: i64, cap_ix: i64) {
     s.edit.caption_y = cap.y
     s.edit.caption_x_text = edit_coord_text(cap.x)
     s.edit.caption_y_text = edit_coord_text(cap.y)
+    s.edit.caption_range_from = from_f
+    s.edit.caption_range_until = until_f
+    s.edit.caption_range_base = 0
+    s.edit.caption_range_num = num
+    s.edit.caption_range_den = den
+    s.edit.caption_scope_from = from_f
+    s.edit.caption_scope_until = until_f
     s.edit.caption_place = false
     s.edit.caption_source = ""
     s.edit.caption_stamp = .None
+    s.edit.caption_dirty = false
+    s.edit.caption_focus_pending = true
     s.edit.field_focus = false
+    s.range_start = cutfac.core.seconds_at_rate(num, den, from_f)
+    s.range_end = cutfac.core.seconds_at_rate(num, den, until_f)
+    s.edit.lost_selection = false
+    let frame_dur = den.to_f64() / num.to_f64()
+    let hi = if s.range_end - frame_dur > s.range_start { s.range_end - frame_dur } else { s.range_start }
+    s.playhead = edit_clamp_f64(prev_time, s.range_start, hi)
+    s.seek_serial += 1
+    edit_note_pointed(mut s)
     s.status_banner = tr(s.ko, "Caption selected", "캡션을 선택했습니다")
+}
+
+fn edit_caption_draft_timing(s: StudioState, comp: cutfac.core.Composition) -> (u64, u64, u64, u64) {
+    // (from, until, num, den) global frames; recomputes when a draft was made by hand.
+    let from_f = s.edit.caption_range_from
+    let until_f = s.edit.caption_range_until
+    let num = s.edit.caption_range_num
+    let den = s.edit.caption_range_den
+    if num > 0 && den > 0 && until_f > from_f {
+        return (from_f, until_f, num, den)
+    }
+    let (total, tnum, tden) = edit_caption_rate(s, .Some(comp.clone()))
+    if s.edit.caption_new {
+        let (f, u) = edit_caption_begin_range(s, total, tnum, tden)
+        return (f, u, tnum, tden)
+    }
+    if s.edit.caption_scene >= 0 && s.edit.caption_scene.to_u64() < comp.scenes.len() && s.edit.caption_ix >= 0 {
+        let caps = comp.scenes[s.edit.caption_scene.to_u64()].captions
+        if s.edit.caption_ix.to_u64() < caps.len() {
+            let cap = caps[s.edit.caption_ix.to_u64()].clone()
+            let sid = comp.scenes[s.edit.caption_scene.to_u64()].id.clone()
+            match cutfac.ui.edit_caption_global_range(comp.clone(), sid, cap.id.clone()) {
+                .Some((f, u)) => return (f, u, tnum, tden)
+                .None => {}
+            }
+        }
+    }
+    (from_f, until_f, tnum, tden)
+}
+
+fn edit_caption_draft_valid(s: StudioState, comp: cutfac.core.Composition, text: str, remove: bool, range_from: u64, range_until: u64) -> bool {
+    if !remove {
+        if text.is_empty() || edit_caption_invalid(text) {
+            return false
+        }
+        let size = edit_parse_font_size(s.edit.caption_size)
+        if size < 4u64 || size > 512u64 {
+            return false
+        }
+        if !cutfac.core.fv_color_ok(s.edit.caption_color.trim()) {
+            return false
+        }
+        let width = if comp.width > 0 { comp.width } else { 1080u64 }
+        if !cutfac.core.fv_text_height_ok(text, size, width) {
+            return false
+        }
+    }
+    range_until > range_from
+}
+
+fn edit_caption_command_json(
+    s: StudioState,
+    comp: cutfac.core.Composition,
+    remove: bool,
+    from_f: u64,
+    until_f: u64,
+    id: str,
+) -> str {
+    let width = if comp.width > 0 { comp.width } else { 1080u64 }
+    let height = if comp.height > 0 { comp.height } else { 1920u64 }
+    let px = edit_round_i64(s.edit.caption_x * width.to_f64())
+    let py = edit_round_i64(s.edit.caption_y * height.to_f64())
+    let size = edit_parse_font_size(s.edit.caption_size)
+    let jid = std.json.encode(id)
+    let range = "{\"from\":$from_f,\"until\":$until_f}"
+    if remove {
+        let jscene = std.json.encode(s.edit.caption_scene_id.clone())
+        return "{\"kind\":\"removeLayer\",\"sceneId\":$jscene,\"layerId\":$jid,\"range\":$range}"
+    }
+    let jtext = std.json.encode(s.edit.caption_draft.trim().clone())
+    let jcolor = std.json.encode(s.edit.caption_color.trim().clone())
+    let cap = "{\"kind\":\"text\",\"id\":$jid,\"text\":$jtext,\"color\":$jcolor,\"size\":$size,\"x\":$px,\"y\":$py}"
+    if s.edit.caption_new {
+        return "{\"kind\":\"caption\",\"range\":$range,\"caption\":$cap}"
+    }
+    let jscene = std.json.encode(s.edit.caption_scene_id.clone())
+    "{\"kind\":\"caption\",\"sceneId\":$jscene,\"range\":$range,\"caption\":$cap}"
 }
 
 fn edit_apply_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
     let text = s.edit.caption_draft.trim().clone()
-    if text.is_empty() {
-        s.status_banner = tr(s.ko, "Type caption text before applying.", "적용하기 전에 캡션 내용을 입력하세요.")
+    if s.selected_composition is .Some(_) {
+        let .Some(comp) = s.selected_composition.clone() else { return }
+        if !s.edit.caption_base_revision.is_empty() && s.edit.caption_base_revision != s.edit.revision {
+            s.status_banner = tr(s.ko, "The film changed. Your caption draft was not applied.", "구성이 변경되어 캡션 초안을 적용하지 않았습니다.")
+            return
+        }
+        let remove = !s.edit.caption_new && text.is_empty()
+        let (from_f, until_f, _, _) = edit_caption_draft_timing(s, comp.clone())
+        if !edit_caption_draft_valid(s, comp.clone(), text.clone(), remove, from_f, until_f) {
+            if text.is_empty() && s.edit.caption_new {
+                s.status_banner = tr(s.ko, "Type caption text before applying.", "적용하기 전에 캡션 내용을 입력하세요.")
+            } else {
+                s.status_banner = tr(s.ko, "Check caption text, size (4–512) and color (#RRGGBB).", "캡션 내용, 크기(4~512), 색상(#RRGGBB)을 확인하세요.")
+            }
+            return
+        }
+        let was_new = s.edit.caption_new
+        let id = if was_new {
+            if s.edit.caption_new_id.is_empty() {
+                cutfac.ui.edit_free_caption_id(.Some(comp.clone()))
+            } else {
+                s.edit.caption_new_id.clone()
+            }
+        } else {
+            let caps = comp.scenes[s.edit.caption_scene.to_u64()].captions
+            caps[s.edit.caption_ix.to_u64()].id.clone()
+        }
+        let cmd = edit_caption_command_json(s, comp.clone(), remove, from_f, until_f, id)
+        let op = "\"command\":$cmd"
+        if edit_commit(ws, mut s, op) {
+            edit_clear_caption_draft_state(mut s)
+            if remove {
+                s.status_banner = tr(s.ko, "Caption deleted", "캡션을 삭제했습니다")
+            } else if was_new {
+                s.status_banner = tr(s.ko, "Caption added", "캡션을 추가했습니다")
+            } else {
+                s.status_banner = tr(s.ko, "Caption updated", "캡션을 저장했습니다")
+            }
+        }
         return
     }
-    if !cutfac.core.fv_text_ok(text) || edit_parse_font_size(s.edit.caption_size) == 0 ||
+    // Raw footage: create the editable film first (its own "original" version), then
+    // apply the caption as a second commit so Undo returns to the unedited film.
+    if !s.edit.caption_new {
+        s.status_banner = tr(s.ko, "Select a caption first.", "먼저 캡션을 선택하세요.")
+        return
+    }
+    if s.media != s.edit.caption_source || s.media_serial != s.edit.caption_serial ||
+        edit_file_stamp(ws, s.selected_id(), s.media) != s.edit.caption_stamp {
+        s.status_banner = tr(s.ko, "The source changed. Your caption draft was not applied.", "원본이 변경되어 캡션 초안을 적용하지 않았습니다.")
+        return
+    }
+    let size = edit_parse_font_size(s.edit.caption_size)
+    if text.is_empty() || edit_caption_invalid(text.clone()) || size < 4u64 || size > 512u64 ||
         !cutfac.core.fv_color_ok(s.edit.caption_color.trim()) {
         s.status_banner = tr(s.ko, "Check caption text, size (4–512) and color (#RRGGBB).", "캡션 내용, 크기(4~512), 색상(#RRGGBB)을 확인하세요.")
         return
     }
-    if s.edit.caption_base_revision != s.edit.revision {
+    let raw_from = s.edit.caption_range_from
+    let raw_until = s.edit.caption_range_until
+    let raw_num = s.edit.caption_range_num
+    let raw_den = s.edit.caption_range_den
+    let raw_id = if s.edit.caption_new_id.is_empty() { "caption-1" } else { s.edit.caption_new_id.clone() }
+    if !edit_create_film(ws, mut s, .None) {
+        return
+    }
+    let .Some(created) = s.selected_composition.clone() else { return }
+    let (num, den) = cutfac.core.composition_rate(created)
+    s.edit.caption_range_num = if num > 0 && den > 0 { num } else { raw_num }
+    s.edit.caption_range_den = if num > 0 && den > 0 { den } else { raw_den }
+    s.edit.caption_range_from = raw_from
+    s.edit.caption_range_until = raw_until
+    s.edit.caption_scope_from = 0
+    s.edit.caption_scope_until = created.total_frames()
+    s.edit.caption_new = true
+    s.edit.caption_new_id = raw_id.clone()
+    s.edit.caption_scene_id = ""
+    s.edit.caption_base_revision = s.edit.revision.clone()
+    s.range_start = cutfac.core.seconds_at_rate(num, den, raw_from)
+    s.range_end = cutfac.core.seconds_at_rate(num, den, raw_until)
+    s.edit.lost_selection = false
+    let total = created.total_frames()
+    if raw_from >= total || raw_until <= raw_from {
         s.status_banner = tr(s.ko, "The film changed. Your caption draft was not applied.", "구성이 변경되어 캡션 초안을 적용하지 않았습니다.")
         return
     }
-    let comp_opt = s.selected_composition.clone()
-    if comp_opt is .None {
-        if !s.edit.caption_new {
-            s.status_banner = tr(s.ko, "Select a caption first.", "먼저 캡션을 선택하세요.")
-            return
-        }
-        if s.media != s.edit.caption_source || s.media_serial != s.edit.caption_serial ||
-            edit_file_stamp(ws, s.selected_id(), s.media) != s.edit.caption_stamp {
-            s.status_banner = tr(s.ko, "The source changed. Your caption draft was not applied.", "원본이 변경되어 캡션 초안을 적용하지 않았습니다.")
-            return
-        }
-        let cap_id = if s.edit.caption_new_id.is_empty() { "cap-1" } else { s.edit.caption_new_id.clone() }
-        let layer = edit_make_caption(s, cap_id, text)
-        let cap_from = layer.from
-        let cap_until = layer.until
-        if edit_create_film(ws, mut s, .Some(layer)) {
-            if s.selected_composition is .Some(created) {
-                edit_apply_caption_range(mut s, created, 0, cap_from, cap_until)
-            }
-            edit_clear_caption_draft_state(mut s)
-            s.status_banner = tr(s.ko, "Caption film created from the original video", "원본 영상으로 캡션 필름을 만들었습니다")
-        }
-        return
-    }
-    let .Some(comp) = comp_opt else { return }
-    let si = s.edit.caption_scene
-    if si < 0 || si.to_u64() >= comp.scenes.len() {
-        s.status_banner = tr(s.ko, "Move the playhead onto a clip and add the caption again.", "재생 헤드를 클립 위로 옮긴 뒤 캡션을 다시 추가하세요.")
-        return
-    }
-    if s.edit.caption_new {
-        let cap_id = if s.edit.caption_new_id.is_empty() {
-            edit_new_caption_id(comp, si.to_u64())
-        } else {
-            s.edit.caption_new_id.clone()
-        }
-        let taken = edit_caption_id_taken(comp.scenes[si.to_u64()], cap_id)
-        if taken {
-            s.status_banner = tr(s.ko, "That caption id is already in use. Cancel and add again.", "이미 사용 중인 캡션 ID입니다. 취소한 뒤 다시 추가하세요.")
-            return
-        }
-        let layer = edit_make_caption(s, cap_id, text)
-        let cap_from = layer.from
-        let cap_until = layer.until
-        let next = comp.clone()
-        next.scenes[si.to_u64()].captions.push(layer.clone())
-        if edit_save_film(ws, mut s, next) {
-            edit_apply_caption_range(mut s, comp, si, cap_from, cap_until)
-            edit_clear_caption_draft_state(mut s)
-            s.status_banner = tr(s.ko, "Caption added", "캡션을 추가했습니다")
-        }
-        return
-    }
-    let ci = s.edit.caption_ix
-    let caps = comp.scenes[si.to_u64()].captions
-    if ci < 0 || ci.to_u64() >= caps.len() {
-        s.status_banner = tr(s.ko, "Select a caption first.", "먼저 캡션을 선택하세요.")
-        return
-    }
-    let edited = edit_make_caption(s, caps[ci.to_u64()].id, text)
-    let cap_from = edited.from
-    let cap_until = edited.until
-    if edited == caps[ci.to_u64()] {
-        edit_apply_caption_range(mut s, comp, si, cap_from, cap_until)
+    let capped_until = if raw_until > total { total } else { raw_until }
+    let cmd = edit_caption_command_json(s, created.clone(), false, raw_from, capped_until, raw_id)
+    let op = "\"command\":$cmd"
+    if edit_commit(ws, mut s, op) {
         edit_clear_caption_draft_state(mut s)
-        s.status_banner = tr(s.ko, "Caption unchanged.", "캡션에 변경 사항이 없습니다.")
-        return
+        s.status_banner = tr(s.ko, "Caption added", "캡션을 추가했습니다")
     }
-    let next = comp.clone()
-    next.scenes[si.to_u64()].captions[ci.to_u64()] = edited
-    if edit_save_film(ws, mut s, next) {
-        edit_apply_caption_range(mut s, comp, si, cap_from, cap_until)
-        edit_clear_caption_draft_state(mut s)
-        s.status_banner = tr(s.ko, "Caption updated", "캡션을 저장했습니다")
-    }
-}
-
-fn edit_caption_id_taken(scene: cutfac.core.Scene, id: str) -> bool {
-    let i: u64 = 0
-    while i < scene.captions.len() {
-        if scene.captions[i].id == id {
-            return true
-        }
-        i += 1
-    }
-    false
 }
 
 fn edit_delete_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
@@ -2296,17 +3036,6 @@ fn edit_delete_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { st
         s.status_banner = tr(s.ko, "Select a caption first.", "먼저 캡션을 선택하세요.")
         return
     }
-    let si = s.edit.caption_scene
-    let ci = s.edit.caption_ix
-    if si < 0 || si.to_u64() >= comp.scenes.len() {
-        s.status_banner = tr(s.ko, "Select a caption first.", "먼저 캡션을 선택하세요.")
-        return
-    }
-    let caps = comp.scenes[si.to_u64()].captions
-    if ci < 0 || ci.to_u64() >= caps.len() {
-        s.status_banner = tr(s.ko, "Select a caption first.", "먼저 캡션을 선택하세요.")
-        return
-    }
     if !s.edit.caption_base_revision.is_empty() && s.edit.caption_base_revision != s.edit.revision {
         s.status_banner = tr(
             s.ko,
@@ -2315,30 +3044,33 @@ fn edit_delete_caption(ws: cutfac.core.Workspace, mut s: StudioState) needs { st
         )
         return
     }
-    let next = comp.clone()
-    let remaining: Vec<cutfac.core.CaptionLayer> = []
-    let j: u64 = 0
-    while j < next.scenes[si.to_u64()].captions.len() {
-        if j != ci.to_u64() {
-            remaining.push(next.scenes[si.to_u64()].captions[j].clone())
-        }
-        j += 1
+    if s.edit.caption_scene < 0 || s.edit.caption_scene.to_u64() >= comp.scenes.len() || s.edit.caption_ix < 0 {
+        s.status_banner = tr(s.ko, "Select a caption first.", "먼저 캡션을 선택하세요.")
+        return
     }
-    next.scenes[si.to_u64()].captions = move remaining
-    if edit_save_film(ws, mut s, next) {
-        edit_cancel_caption(mut s)
+    let caps = comp.scenes[s.edit.caption_scene.to_u64()].captions
+    if s.edit.caption_ix.to_u64() >= caps.len() {
+        s.status_banner = tr(s.ko, "Select a caption first.", "먼저 캡션을 선택하세요.")
+        return
+    }
+    let id = caps[s.edit.caption_ix.to_u64()].id.clone()
+    let (from_f, until_f, _, _) = edit_caption_draft_timing(s, comp.clone())
+    if until_f <= from_f {
+        return
+    }
+    let cmd = edit_caption_command_json(s, comp.clone(), true, from_f, until_f, id)
+    let op = "\"command\":$cmd"
+    if edit_commit(ws, mut s, op) {
+        edit_clear_caption_draft_state(mut s)
         s.status_banner = tr(s.ko, "Caption deleted", "캡션을 삭제했습니다")
     }
 }
 
 fn edit_range_command(ws: cutfac.core.Workspace, mut s: StudioState, keep: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
-    let .Some(comp) = s.selected_composition else {
-        s.status_banner = tr(s.ko, "Create a composition first.", "먼저 구성을 만드세요.")
-        return
-    }
+    let .Some(comp) = edit_range_ensure_film(ws, mut s) else { return }
     let total = comp.total_frames()
-    let from = cutfac.core.frame_start(comp, s.range_start)
-    let until = cutfac.core.frame_until(comp, s.range_end)
+    let from = cutfac.core.frame_start(comp.clone(), s.range_start)
+    let until = cutfac.core.frame_until(comp.clone(), s.range_end)
     if s.range_start < 0.0 || s.range_start >= s.range_end || from >= until || until > total {
         s.status_banner = tr(s.ko, "Select a range on the timeline first.", "먼저 타임라인에서 구간을 선택하세요.")
         return
@@ -2349,13 +3081,19 @@ fn edit_range_command(ws: cutfac.core.Workspace, mut s: StudioState, keep: bool)
     }
     let kind = if keep { "trim" } else { "delete" }
     let op = "\"command\":{\"kind\":\"$kind\",\"range\":{\"from\":$from,\"until\":$until}}"
-    let target = if keep { 0.0 } else { cutfac.core.seconds_at(comp, from) }
+    let target = if keep { 0.0 } else { cutfac.core.seconds_at(comp.clone(), from) }
     if !edit_commit(ws, mut s, op) { return }
     s.playhead = edit_clamp_f64(target, 0.0, s.duration)
     s.seek_serial += 1
     s.edit.selected_clip = -1
-    s.range_start = -1.0
-    s.range_end = -1.0
+    if !keep {
+        s.range_start = -1.0
+        s.range_end = -1.0
+        s.r#region = .None
+        s.edit.range_active = false
+        s.edit.region_active = false
+        s.edit.lost_selection = false
+    }
     if keep {
         s.status_banner = tr(s.ko, "Kept frames $from–$until", "$from–$until 프레임만 유지했습니다")
     } else {
@@ -3053,166 +3791,65 @@ fn edit_ruler_label_views(s: StudioState, w: f32) -> (Vec<f32>, Vec<str>) {
     (xs, texts)
 }
 
-@derive(Copy)
-priv struct EditCaptionFrames {
-    from: u64
-    until: u64
-    base: u64
-    num: u64
-    den: u64
-}
-
-/// Frame range for a new caption inside one scene: a selected timeline range or
-/// playhead .. +3 s, clamped to the scene window.
-fn edit_caption_compute_frames(s: StudioState, sf: u64, ef: u64, num: u64, den: u64) -> Option<EditCaptionFrames> {
-    if ef <= sf || num == 0 || den == 0 {
-        return .None
-    }
-    let rate = num.to_f64() / den.to_f64()
-    if !(rate > 0.0) {
-        return .None
-    }
-    let dur = edit_track_duration(s)
-    if !(dur > 0.0) {
-        return .None
-    }
-    let last = ef - 1u64
-    let from_f = sf
-    let until_f = ef
-    if s.range_start >= 0.0 && s.range_end > s.range_start {
-        let rf = cutfac.core.frame_at_rate(num, den, s.range_start)
-        let ru = cutfac.core.frame_until_rate(num, den, s.range_end)
-        let f = if rf < sf { sf } else if rf > last { last } else { rf }
-        let u = if ru > ef { ef } else if ru <= f { f + 1u64 } else { ru }
-        from_f = f
-        until_f = if u > ef { ef } else { u }
-    } else {
-        let pf = cutfac.core.frame_at_rate(num, den, edit_clamp_f64(s.playhead, 0.0, dur))
-        let f = if pf < sf { sf } else if pf > last { last } else { pf }
-        let end_seconds = cutfac.core.seconds_at_rate(num, den, f) + 3.0
-        let ru = cutfac.core.frame_until_rate(num, den, end_seconds)
-        let u = if ru < f + 1u64 { f + 1u64 } else if ru > ef { ef } else { ru }
-        from_f = f
-        until_f = u
-    }
-    if until_f <= from_f || until_f > ef {
-        return .None
-    }
-    .Some(EditCaptionFrames { from: from_f, until: until_f, base: sf, num: num, den: den })
-}
-
-fn edit_caption_new_range(s: StudioState) -> Option<EditCaptionFrames> {
-    let dur = edit_track_duration(s)
-    if !(dur > 0.0) {
-        return .None
-    }
-    if s.selected_composition is .Some(comp) && !comp.scenes.is_empty() &&
-        s.edit.caption_scene >= 0 && s.edit.caption_scene.to_u64() < comp.scenes.len() {
-        let (num, den) = cutfac.core.composition_rate(comp)
-        let .Some((sf, ef)) = edit_scene_range(comp, s.edit.caption_scene) else { return .None }
-        return edit_caption_compute_frames(s, sf, ef, num, den)
-    }
-    let r = edit_source_rate(s.player.meta.fps)
-    let num = r.0
-    let den = r.1
-    if num == 0 || den == 0 {
-        return .None
-    }
-    let total = (dur * num.to_f64() / den.to_f64() + 0.5).floor().to_u64()
-    edit_caption_compute_frames(s, 0, total, num, den)
-}
-
-/// Absolute timeline frames for the current caption draft, the draft scene's base
-/// frame and the timeline rate. A new draft returns the range stored at Add; a
-/// raw clip (no composition yet) is one scene at the source rate with base 0.
-fn edit_caption_range_frames(s: StudioState) -> Option<EditCaptionFrames> {
+fn edit_caption_range_seconds(s: StudioState) -> Option<(f64, f64)> {
     if !edit_has_caption_draft(s) {
         return .None
     }
-    if s.edit.caption_new {
-        if s.edit.caption_range_num > 0 && s.edit.caption_range_den > 0 {
-            return .Some(EditCaptionFrames {
-                from: s.edit.caption_range_from
-                until: s.edit.caption_range_until
-                base: s.edit.caption_range_base
-                num: s.edit.caption_range_num
-                den: s.edit.caption_range_den
-            })
+    let mut_from = s.edit.caption_range_from
+    let mut_until = s.edit.caption_range_until
+    let mut_num = s.edit.caption_range_num
+    let mut_den = s.edit.caption_range_den
+    if mut_num == 0 || mut_den == 0 || mut_until <= mut_from {
+        let (total, num, den) = edit_caption_rate(s, s.selected_composition.clone())
+        if total == 0 || num == 0 || den == 0 {
+            return .None
         }
-        return edit_caption_new_range(s)
-    }
-    if s.selected_composition is .Some(comp) && !comp.scenes.is_empty() {
-        if s.edit.caption_scene >= 0 && s.edit.caption_scene.to_u64() < comp.scenes.len() {
-            let (num, den) = cutfac.core.composition_rate(comp)
-            let rate = if num > 0 && den > 0 { num.to_f64() / den.to_f64() } else { 0.0 }
-            if !(rate > 0.0) {
-                return .None
-            }
-            let .Some((sf, ef)) = edit_scene_range(comp, s.edit.caption_scene) else { return .None }
-            let from_f = sf
-            let until_f = ef
-            if s.edit.caption_ix >= 0 {
-                let caps = comp.scenes[s.edit.caption_scene.to_u64()].captions
-                let ci = s.edit.caption_ix.to_u64()
-                if ci < caps.len() {
-                    let cap = caps[ci]
-                    let cf = sf.saturating_add(cap.from)
-                    if cf > ef { cf = ef }
-                    let cu = if cap.until == 0 {
-                        ef
-                    } else {
-                        sf.saturating_add(cap.until)
-                    }
-                    if cu > ef { cu = ef }
-                    from_f = cf
-                    until_f = cu
-                }
-            }
-            if until_f <= from_f {
-                return .None
-            }
-            return .Some(EditCaptionFrames { from: from_f, until: until_f, base: sf, num: num, den: den })
+        let (f, u) = edit_caption_begin_range(s, total, num, den)
+        if u <= f {
+            return .None
         }
+        mut_from = f
+        mut_until = u
+        mut_num = num
+        mut_den = den
     }
-    edit_caption_new_range(s)
+    .Some((
+        cutfac.core.seconds_at_rate(mut_num, mut_den, mut_from),
+        cutfac.core.seconds_at_rate(mut_num, mut_den, mut_until),
+    ))
 }
 
-/// Select the timeline range of an applied caption so the timeline keeps showing it.
-fn edit_apply_caption_range(mut s: StudioState, comp: cutfac.core.Composition, si: i64, from_rel: u64, until_rel: u64) {
-    let .Some((sf, ef)) = edit_scene_range(comp, si) else {
-        s.range_start = -1.0
-        s.range_end = -1.0
+/// retimeCaption: choosing a real time range while the caption editor is open retimes it in scope.
+fn edit_caption_retime(mut s: StudioState) {
+    if !edit_has_caption_draft(s) {
         return
     }
-    let (num, den) = cutfac.core.composition_rate(comp)
-    if num == 0 || den == 0 || ef <= sf {
-        s.range_start = -1.0
-        s.range_end = -1.0
+    let num = s.edit.caption_range_num
+    let den = s.edit.caption_range_den
+    if num == 0 || den == 0 {
         return
     }
-    let cf = sf.saturating_add(from_rel)
-    let from_f = if cf > ef - 1u64 { ef - 1u64 } else { cf }
-    let cu = if until_rel == 0 { ef } else { sf.saturating_add(until_rel) }
-    let until_f = if cu > ef { ef } else { cu }
+    if s.range_start < 0.0 || !(s.range_end > s.range_start) {
+        return
+    }
+    let scope_from = s.edit.caption_scope_from
+    let scope_until = s.edit.caption_scope_until
+    if scope_until <= scope_from {
+        return
+    }
+    let raw_from = cutfac.core.frame_at_rate(num, den, s.range_start)
+    let raw_until = cutfac.core.frame_until_rate(num, den, s.range_end)
+    let from_f = if raw_from < scope_from { scope_from } else { raw_from }
+    let until_f = if raw_until > scope_until { scope_until } else { raw_until }
     if until_f <= from_f {
-        s.range_start = -1.0
-        s.range_end = -1.0
         return
     }
-    s.range_start = cutfac.core.seconds_at_rate(num, den, from_f)
-    s.range_end = cutfac.core.seconds_at_rate(num, den, until_f)
-}
-
-fn edit_caption_range_seconds(s: StudioState) -> Option<(f64, f64)> {
-    let .Some(r) = edit_caption_range_frames(s) else { return .None }
-    if r.num == 0 || r.den == 0 {
-        return .None
+    if from_f != s.edit.caption_range_from || until_f != s.edit.caption_range_until {
+        s.edit.caption_range_from = from_f
+        s.edit.caption_range_until = until_f
+        s.range_start = cutfac.core.seconds_at_rate(num, den, from_f)
+        s.range_end = cutfac.core.seconds_at_rate(num, den, until_f)
     }
-    let rate = r.num.to_f64() / r.den.to_f64()
-    if !(rate > 0.0) {
-        return .None
-    }
-    .Some((r.from.to_f64() / rate, r.until.to_f64() / rate))
 }
 
 fn edit_range_speed_common(comp: cutfac.core.Composition, from: u64, until: u64) -> Option<f64> {
@@ -3454,7 +4091,7 @@ fn edit_paint_ruler_gap(s: StudioState, w: f32, h: f32, mut c: ui.canvas.Ctx) {
 
 fn edit_paint_strip_art(s: StudioState, w: f32, h: f32, mut c: ui.canvas.Ctx) {
     let dur = edit_track_duration(s)
-    // Clip boundaries inside the filmstrip.
+    // Clip boundaries inside the filmstrip and changed-range brand bars.
     if !edit_file_mode(s) && s.selected_composition is .Some(comp) && comp.total_frames() > 0 {
         let total = comp.total_frames()
         let (vs, ve) = edit_view(s)
@@ -3469,17 +4106,35 @@ fn edit_paint_strip_art(s: StudioState, w: f32, h: f32, mut c: ui.canvas.Ctx) {
                 let frac = (t - vs) / span
                 if frac > 0.0 && frac < 1.0 {
                     let x = (frac * w.to_f64()).to_f32()
-                    edit_fill_rect(mut c, x, 0.0, 1.0, h, th_bg().with_alpha(0.55))
+                    edit_fill_rect(mut c, x, 0.0, 1.0, h, th_over(th_muted(), 0x171717, 0.55))
                 }
-                j += 1
+                j += 1u64
             }
             let _ = total
+            let merged = edit_review_ranges(s.edit.changes.clone())
+            let safe_rate = if rate > 0.0 { rate } else { 30.0 }
+            for ch in merged {
+                let from_s = ch.0.to_f64() / safe_rate
+                let until_s = ch.1.to_f64() / safe_rate
+                if until_s <= vs || from_s >= ve {
+                    continue
+                }
+                let x0 = edit_clamp_f64((from_s - vs) / span, 0.0, 1.0).to_f32() * w
+                let x1 = edit_clamp_f64((until_s - vs) / span, 0.0, 1.0).to_f32() * w
+                let bw = if x1 - x0 > 1.0 { x1 - x0 } else { 1.0 }
+                edit_fill_rect(mut c, x0, 0.0, bw, 4.0, th_brand())
+            }
         }
     }
     if dur > 0.0 {
         let (vs, ve) = edit_view(s)
         let span = ve - vs
         if span > 0.0 {
+            if s.edit.hover_time >= 0.0 && s.edit.strip_mode == 0i64 && !s.edit.range_active &&
+                s.edit.hover_time >= vs && s.edit.hover_time <= ve {
+                let hx = edit_clamp_f64((s.edit.hover_time - vs) / span, 0.0, 1.0).to_f32() * w
+                edit_fill_rect(mut c, hx - 0.5, 0.0, 1.0, h, th_over(th_bg(), 0xFAFAFA, 0.40))
+            }
             let px = (edit_clamp_f64((s.playhead - vs) / span, 0.0, 1.0) * w.to_f64()).to_f32()
             edit_paint_playhead_line(mut c, px, 0.0, h)
         }
@@ -3563,45 +4218,6 @@ priv fn edit_ghost_btn(
     v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
 }
 
-priv fn edit_menu_value_btn(
-    mut v: ui.View<StudioMsg>,
-    key: str,
-    icon: str,
-    label: str,
-    value: str,
-    w: f32,
-    surface: ui.Color,
-    enabled: bool,
-    move msg: StudioMsg,
-) {
-    let fg = if enabled { th_fg() } else { th_muted_fg() }
-    let id = v.scope_id().child(key)
-    let st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(th_over(surface, 0x2A2A2A, 0.50))
-        radius: 8.0
-        opacity: if enabled { 1.0 } else { 0.5 }
-        focus_for: id
-    })
-    let box_w: ui.Sizing = if w > 0.0 { .Fixed { pt: w } } else { .Hug }
-    v.row(key, ui.Box {
-        w: box_w
-        h: .Fixed { pt: 24.0 }
-        gap: 4.0
-        align: .Center
-        style: st
-        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
-    }) { mut v =>
-        th_icon(mut v, "icon", icon.clone(), 12.0, fg)
-        edit_text(mut v, "label", label.clone(), 12.0, 500u16, fg, .Hug, .Fixed { pt: 16.0 }, .Left)
-        edit_text(mut v, "value", value.clone(), 12.0, 500u16, fg, .Hug, .Fixed { pt: 16.0 }, .Center)
-        th_icon(mut v, "chev", "chevron-down", 12.0, fg)
-    }
-    if enabled {
-        v.on_click(move msg)
-    }
-    v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
-}
 
 priv fn edit_soft_xs(
     mut v: ui.View<StudioMsg>,
@@ -3729,9 +4345,9 @@ priv fn edit_status_label(s: StudioState) -> (str, bool, bool) {
     }
     if s.selected_composition is .Some(comp) && !edit_file_mode(s) {
         if s.edit.published && cutfac.core.fm_get_str(comp.film, "output") == .Some(s.media.clone()) {
-            return (tr(s.ko, "Live · MP4 ready", "라이브 · MP4 준비됨"), true, false)
+            return (tr(s.ko, "Live · MP4 ready", "실시간 · MP4 준비됨"), true, false)
         }
-        return (tr(s.ko, "Live preview", "라이브 미리보기"), true, false)
+        return (tr(s.ko, "Live preview", "실시간 미리보기"), true, false)
     }
     ("", false, false)
 }
@@ -3772,36 +4388,6 @@ fn edit_can_split(s: StudioState) -> bool {
     false
 }
 
-priv fn draw_edit_toolbar(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32, caption_mode: bool) {
-    let ko = s.ko
-    let has_comp = s.selected_composition.is_some() && !edit_file_mode(s)
-    v.row("edit-toolbar", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.row("edit-toolbar-left", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center }) { mut v =>
-            let (label, show, error) = edit_status_label(s)
-            if show {
-                let tw = inner_w - 220.0
-                if tw > 40.0 {
-                    if has_comp && !error && s.chat.preview_feedback.is_empty() {
-                        let dot_st = v.style(ui.Style { bg: .Some(th_brand()), corners: ui.CornerShape.Circle })
-                        v.rect("edit-status-dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
-                    }
-                    let ink = if error { th_destructive() } else { th_muted_fg() }
-                    let shown = edit_fit_text(label, tw, 12.0)
-                    edit_text(mut v, "edit-status-label", shown, 12.0, 400u16, ink, .Hug, .Fixed { pt: 16.0 }, .Left)
-                }
-            }
-        }
-        v.row("edit-toolbar-right", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
-            edit_soft_xs(mut v, "edit-split", tr(ko, "Split", "분할"), "scissors", 62.2, edit_can_split(s), StudioMsg.Edit(.Split))
-            if has_comp {
-                edit_soft_xs(mut v, "edit-captions", tr(ko, "Captions", "캡션"), "type", 92.0, true, StudioMsg.Edit(.ToggleCaptions))
-            } else {
-                edit_soft_xs(mut v, "edit-caption-add", tr(ko, "Add caption", "캡션 추가"), "type", 105.4, true, StudioMsg.Edit(.AddCaption))
-            }
-        }
-    }
-}
-
 priv fn draw_edit_caption_bar(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
     let ko = s.ko
     let has_existing = !s.edit.caption_new
@@ -3816,13 +4402,18 @@ priv fn draw_edit_caption_bar(s: StudioState, mut v: ui.View<StudioMsg>, inner_w
         let fs = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, font: spec.font, style: spec.style }
         v.field(
             "edit-caption-text",
-            tr(ko, "Edit caption", "캡션 편집"),
+            tr(ko, "Edit caption", "자막 수정"),
             s.edit.caption_draft.clone(),
             fs,
             |move value| StudioMsg.Edit(EditMsg.CaptionText(move value)),
         )
         edit_field_focus(mut v)
-        edit_color_swatch(mut v, "edit-caption-color", s.edit.caption_color)
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.Edit(.CancelCaption))
+        if !(empty && has_existing) {
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Edit(.ApplyCaption))
+        }
+        v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, StudioMsg.Edit(.CaptionNewline))
+        edit_color_swatch(mut v, "edit-caption-color", s.edit.caption_color, tr(ko, "Caption color", "자막 색상"))
         let minus_size = if size > 4u64 { size - 4u64 } else { 4u64 }
         th_icon_button(mut v, "edit-caption-minus", "minus", .Ghost, 24.0, 12.0, false, size > 4u64, StudioMsg.Edit(EditMsg.CaptionSizeText("$minus_size")))
         edit_text(mut v, "edit-caption-size", "$size", 12.0, 400u16, th_fg(), .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }, .Center)
@@ -3830,7 +4421,7 @@ priv fn draw_edit_caption_bar(s: StudioState, mut v: ui.View<StudioMsg>, inner_w
         th_icon_button(mut v, "edit-caption-plus", "plus", .Ghost, 24.0, 12.0, false, size < 512u64, StudioMsg.Edit(EditMsg.CaptionSizeText("$plus_size")))
         th_icon_button(mut v, "edit-caption-cancel", "x", .Ghost, 24.0, 12.0, false, true, StudioMsg.Edit(.CancelCaption))
         if empty && has_existing {
-            th_button(mut v, "edit-caption-apply", tr(ko, "Delete caption", "캡션 삭제"), "trash-2", .Primary, .Xs, false, !blocked, StudioMsg.Edit(.DeleteCaption))
+            th_button(mut v, "edit-caption-apply", tr(ko, "Delete caption", "자막 삭제"), "trash-2", .Primary, .Xs, false, !blocked, StudioMsg.Edit(.DeleteCaption))
         } else {
             th_button(mut v, "edit-caption-apply", tr(ko, "Apply", "적용"), "check", .Primary, .Xs, false, !blocked, StudioMsg.Edit(.ApplyCaption))
         }
@@ -3843,225 +4434,47 @@ priv fn draw_edit_caption_hint(s: StudioState, mut v: ui.View<StudioMsg>, inner_
     let invalid = edit_caption_invalid(s.edit.caption_draft)
     let text = ""
     let ink = th_muted_fg()
+    let alert = conflict || invalid
     if conflict {
-        text = tr(ko, "Another edit was saved. Review the new version.", "다른 편집이 저장되었습니다. 새 버전을 확인하세요.")
+        text = tr(ko, "Another edit was saved. Review the new version.", "다른 편집이 저장됐어요. 새 버전을 확인해 주세요.")
         ink = th_destructive()
     } else if invalid {
-        text = tr(ko, "Use up to 5 lines and 600 characters.", "최대 5줄, 600자까지 사용할 수 있습니다.")
+        text = tr(ko, "Use up to 5 lines and 600 characters.", "자막은 5줄, 600자까지 입력할 수 있어요.")
         ink = th_destructive()
     } else if edit_caption_range_seconds(s) is .Some(range) {
         let a = edit_fmt_edge(range.0)
         let b = edit_fmt_edge(range.1)
-        text = "$a–$b · ${tr(ko, "Drag on the video to move the caption", "영상을 끌어 캡션을 옮기세요")}"
+        text = "$a–$b · ${tr(ko, "Drag on the video to move the caption", "영상 위를 드래그해 자막을 옮기세요")}"
     } else {
-        text = tr(ko, "Drag on the video to move the caption", "영상을 끌어 캡션을 옮기세요")
+        text = tr(ko, "Drag on the video to move the caption", "영상 위를 드래그해 자막을 옮기세요")
     }
     v.row("edit-caption-hint-row", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 16.0 }, gap: 0.0, align: .Center }) { mut v =>
-        edit_text(mut v, "edit-caption-hint", text, 12.0, 400u16, ink, .Fill, .Fixed { pt: 16.0 }, .Center)
+        edit_text(mut v, "edit-caption-hint", text, 12.0, 400u16, ink, .Fill, .Fixed { pt: 16.0 }, if alert { .Left } else { .Center })
     }
 }
 
-priv fn draw_edit_range_bar(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
-    let ko = s.ko
-    let field_bg = th_over(th_bg(), 0xFAFAFA, 0.04)
-    let row_st = v.style(ui.Style {
-        bg: .Some(field_bg)
-        radius: 8.0
-        pad: ui.Insets.all(4.0)
-        clip_children: true
-    })
-    let dur = edit_track_duration(s)
-    let from = if s.range_start >= 0.0 { s.range_start } else { 0.0 }
-    let until = if s.range_end > s.range_start { s.range_end } else { from }
-    if edit_caption_range_seconds(s) is .Some(cr) && edit_has_caption_draft(s) {
-        from = cr.0
-        until = cr.1
-    }
-    let has_comp = s.selected_composition.is_some() && !edit_file_mode(s)
-    let speed: Option<f64> = .None
-    let gain: Option<f64> = .None
-    let from_f: u64 = 0
-    let until_f: u64 = 0
-    if has_comp && s.selected_composition is .Some(comp) {
-        let total = comp.total_frames()
-        from_f = cutfac.core.frame_start(comp, edit_clamp_f64(from, 0.0, dur))
-        until_f = cutfac.core.frame_until(comp, edit_clamp_f64(until, 0.0, dur))
-        if from_f < until_f && until_f <= total {
-            speed = edit_range_speed_common(comp, from_f, until_f)
-            gain = edit_range_volume_common(comp, from_f, until_f)
-        }
-    }
-    let length_s = if until > from { until - from } else { 0.0 }
-    let length_label = "${edit_fmt_secs(length_s)}s"
-    let speed_label = "1×"
-    if speed is .Some(sv) { speed_label = "${edit_fmt_num(sv)}×" }
-    let volume_label = "100%"
-    if gain is .Some(gv) { volume_label = "${gv.to_i64()}%" }
-    v.row("edit-range-bar", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 32.0 }, gap: 2.0, align: .Center, style: row_st }) { mut v =>
-        let menu = s.edit.range_menu.clone()
-        if menu == "speed" {
-            edit_text(mut v, "range-label", tr(ko, "Speed", "속도"), 12.0, 500u16, th_muted_fg(), .Hug, .Fixed { pt: 16.0 }, .Left)
-            edit_space(mut v, "pad-1", 0.0)
-            let rates = [0.5f64, 0.75, 1.0, 1.25, 1.5, 2.0]
-            for rate in rates {
-                let label = "${edit_fmt_num(rate)}×"
-                th_button_on(mut v, "range-speed-$label", label, "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.RangeSpeed(rate)), field_bg)
-            }
-            th_icon_button_on(mut v, "range-menu-close", "x", .Ghost, 24.0, 12.0, false, true, StudioMsg.Edit(EditMsg.RangeMenu("")), field_bg)
-        } else if menu == "volume" {
-            edit_text(mut v, "range-label", tr(ko, "Clip volume", "클립 볼륨"), 12.0, 500u16, th_muted_fg(), .Hug, .Fixed { pt: 16.0 }, .Left)
-            let gains = [0u64, 25, 50, 75, 100]
-            for g in gains {
-                let label = "$g%"
-                th_button_on(mut v, "range-vol-$g", label, "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.RangeVolume(g.to_f64() / 100.0)), field_bg)
-            }
-            th_icon_button_on(mut v, "range-menu-close", "x", .Ghost, 24.0, 12.0, false, true, StudioMsg.Edit(EditMsg.RangeMenu("")), field_bg)
-        } else if menu == "replace" {
-            edit_text(mut v, "range-label", tr(ko, "Replace with", "다음으로 바꾸기"), 12.0, 500u16, th_muted_fg(), .Hug, .Fixed { pt: 16.0 }, .Left)
-            let count: u64 = 0
-            for rel in s.media_files {
-                if !rel.starts_with("review/ranges/") && cutfac.core.fp_is_footage_path(rel) {
-                    let name = edit_basename(rel)
-                    let label = edit_fit_text(name, 150.0, 12.0)
-                    th_button_on(mut v, "range-replace-$count", label, "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.RangeReplace(rel.clone())), field_bg)
-                    count += 1
-                    if count >= 4u64 { break }
-                }
-            }
-            if count == 0u64 {
-                edit_text(mut v, "range-none", tr(ko, "Add a video under References to use here.", "여기에 사용할 영상을 References에 추가하세요."), 12.0, 400u16, th_muted_fg(), .Hug, .Fixed { pt: 16.0 }, .Left)
-            }
-            th_icon_button_on(mut v, "range-menu-close", "x", .Ghost, 24.0, 12.0, false, true, StudioMsg.Edit(EditMsg.RangeMenu("")), field_bg)
-        } else {
-            let dur_st = v.style(ui.Style {
-                font: th_font(12.0, 500u16)
-                color: .Some(th_muted_fg())
-                pad: ui.Insets { left: 8.0, top: 0.0, right: 2.0, bottom: 0.0 }
-            })
-            v.text_box("edit-range-length", length_label, .Fixed { pt: 41.7 }, .Fixed { pt: 16.0 }, dur_st)
-            edit_ghost_btn(mut v, "edit-range-replace", tr(ko, "Replace", "바꾸기"), "replace", 82.0, 24.0, 8.0, 10.0, field_bg, true, .Edit(.RangeMenu("replace")))
-            edit_menu_value_btn(mut v, "edit-range-speed", "gauge", tr(ko, "Speed", "속도"), speed_label, 106.2, field_bg, true, .Edit(.RangeMenu("speed")))
-            edit_menu_value_btn(mut v, "edit-range-volume", "volume-2", tr(ko, "Clip volume", "클립 볼륨"), volume_label, 156.2, field_bg, true, .Edit(.RangeMenu("volume")))
-            edit_gap_x(mut v, "sep-pad-l", 2.0)
-            th_vsep(mut v, "edit-range-sep", 12.0)
-            edit_gap_x(mut v, "sep-pad-r", 2.0)
-            edit_ghost_btn(mut v, "edit-range-keep", tr(ko, "Keep only selection", "선택 구간만 유지"), "crop", 148.5, 24.0, 8.0, 10.0, field_bg, true, .Edit(.KeepRange))
-            edit_ghost_btn(mut v, "edit-range-delete", tr(ko, "Delete selection", "선택 구간 삭제"), "trash", 129.3, 24.0, 8.0, 10.0, field_bg, true, .Edit(.DeleteRange))
-        }
-    }
-}
-
-priv fn draw_edit_captions_menu(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
-    let ko = s.ko
-    let field_bg = th_over(th_bg(), 0xFAFAFA, 0.04)
-    let row_st = v.style(ui.Style {
-        bg: .Some(field_bg)
-        radius: 8.0
-        pad: ui.Insets.all(4.0)
-        clip_children: true
-    })
-    v.row("edit-captions-menu", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 32.0 }, gap: 2.0, align: .Center, style: row_st }) { mut v =>
-        let scene_ix = -1i64
-        let caps: Vec<cutfac.core.CaptionLayer> = []
-        if s.selected_composition is .Some(comp) && !comp.scenes.is_empty() {
-            let dur = edit_track_duration(s)
-            let frame = if dur > 0.0 { cutfac.core.frame_start(comp, edit_clamp_f64(s.playhead, 0.0, dur)) } else { 0u64 }
-            scene_ix = edit_clip_at_frame(comp, frame)
-            if scene_ix >= 0 && scene_ix.to_u64() < comp.scenes.len() {
-                caps = comp.scenes[scene_ix.to_u64()].captions.clone()
-            }
-        }
-        let shown: u64 = 0
-        for ci in 0..caps.len() {
-            if shown < 4u64 {
-                let cap = caps[ci].clone()
-                let label = if cap.text.trim().is_empty() { tr(ko, "(empty caption)", "(빈 캡션)") } else { edit_fit_text(cap.text, 130.0, 12.0) }
-                th_button_on(mut v, "edit-caption-pick-$ci", label, "type", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.SelectCaption(scene_ix, ci.to_i64())), field_bg)
-                shown += 1
-            }
-        }
-        if shown > 0u64 {
-            edit_gap_x(mut v, "cap-sep-pad", 4.0)
-            th_vsep(mut v, "cap-sep", 12.0)
-            edit_gap_x(mut v, "cap-sep-pad2", 4.0)
-        }
-        th_button_on(mut v, "edit-caption-menu-add", tr(ko, "Add caption", "캡션 추가"), "plus", .Ghost, .Xs, false, true, StudioMsg.Edit(.AddCaption), field_bg)
-        th_icon_button_on(mut v, "edit-captions-close", "x", .Ghost, 24.0, 12.0, false, true, StudioMsg.Edit(.ToggleCaptions), field_bg)
-    }
-}
 
 /// Focus target for the Select-by-time Start field inside the studio shell.
 pub fn edit_time_start_id() -> ui.Id {
     ui.key("root").child("frame").child("body").child("content-slot").child("content").child("stage")
-        .child("video-workspace").child("edit-pane").child("edit-root").child("edit-time-panel")
-        .child("edit-time-start")
+        .child("video-workspace").child("edit-pane").child("edit-time-overlay").child("edit-time-popover")
+        .child("time-fields").child("time-start-col").child("edit-time-start")
 }
 
-priv fn draw_edit_time_panel(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
-    let ko = s.ko
-    let field_bg = th_over(th_bg(), 0xFAFAFA, 0.04)
-    let row_st = v.style(ui.Style {
-        bg: .Some(field_bg)
-        radius: 8.0
-        pad: ui.Insets.all(4.0)
-        clip_children: true
-    })
-    let dur = edit_track_duration(s)
-    let start_opt = edit_parse_time(s.edit.time_start)
-    let end_trim = s.edit.time_end.trim().clone()
-    let valid = false
-    let err = ""
-    if start_opt is .Some(st) {
-        if st < 0.0 || st > dur {
-            err = tr(ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 합니다.")
-        } else if end_trim.is_empty() {
-            valid = true
-        } else if edit_parse_time(end_trim) is .Some(en) {
-            if en <= st || en > dur {
-                err = tr(ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 합니다.")
-            } else {
-                valid = true
-            }
-        } else {
-            err = tr(ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 합니다.")
-        }
-    } else {
-        err = tr(ko, "Enter a time in the video. The end must come after the start.", "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 합니다.")
-    }
-    v.row("edit-time-panel", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 40.0 }, gap: 6.0, align: .Center, style: row_st }) { mut v =>
-        edit_text(mut v, "time-title", tr(ko, "Select by time", "시간으로 선택"), 12.0, 500u16, th_muted_fg(), .Hug, .Fixed { pt: 16.0 }, .Left)
-        let sspec = th_field_h_on(mut v, 32.0, field_bg)
-        let start_spec = ui.FieldSpec { w: .Fixed { pt: 86.0 }, h: .Fixed { pt: 32.0 }, font: sspec.font, style: sspec.style }
-        v.field("edit-time-start", tr(ko, "Start", "시작"), s.edit.time_start.clone(), start_spec, |move val| StudioMsg.Edit(EditMsg.TimeStart(move val)))
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Edit(.TimeApply))
-        edit_field_focus(mut v)
-        let espec = th_field_h_on(mut v, 32.0, field_bg)
-        let end_spec = ui.FieldSpec { w: .Fixed { pt: 86.0 }, h: .Fixed { pt: 32.0 }, font: espec.font, style: espec.style }
-        v.field("edit-time-end", tr(ko, "End", "끝"), s.edit.time_end.clone(), end_spec, |move val| StudioMsg.Edit(EditMsg.TimeEnd(move val)))
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Edit(.TimeApply))
-        edit_field_focus(mut v)
-        let note = err.clone()
-        let ink = th_destructive()
-        if note.is_empty() {
-            note = tr(ko, "Enter seconds or minutes and seconds (0:12.5).", "초 또는 분:초(0:12.5)로 입력하세요.")
-            ink = th_muted_fg()
-        }
-        let avail = inner_w - 470.0
-        if avail > 60.0 {
-            edit_text(mut v, "edit-time-note", edit_fit_text(note, avail, 12.0), 12.0, 400u16, ink, .Fill, .Fixed { pt: 16.0 }, .Left)
-        }
-        let apply_label = if end_trim.is_empty() { tr(ko, "Select this point only", "이 지점만 선택") } else { tr(ko, "Select range", "구간 선택") }
-        th_button_on(mut v, "edit-time-apply", apply_label, "", .Primary, .Xs, false, valid, StudioMsg.Edit(.TimeApply), field_bg)
-        th_icon_button_on(mut v, "edit-time-close", "x", .Ghost, 24.0, 12.0, false, true, StudioMsg.Edit(.ToggleTime), field_bg)
-    }
+/// Focus target for the caption editor text field inside the studio shell.
+pub fn edit_caption_text_id() -> ui.Id {
+    ui.key("root").child("frame").child("body").child("content-slot").child("content").child("stage")
+        .child("video-workspace").child("edit-pane").child("edit-root").child("edit-caption-bar")
+        .child("edit-caption-text")
 }
+
 
 priv fn edit_caption_color_hex(s: StudioState) -> str {
     let raw = s.edit.caption_color.trim().clone()
     if raw.len() == 7 && raw.starts_with("#") { raw } else { "#FFFFFF" }
 }
 
-priv fn edit_color_swatch(mut v: ui.View<StudioMsg>, key: str, color_hex: str) {
+priv fn edit_color_swatch(mut v: ui.View<StudioMsg>, key: str, color_hex: str, label: str) {
     let c = edit_parse_color(color_hex)
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
@@ -4073,7 +4486,73 @@ priv fn edit_color_swatch(mut v: ui.View<StudioMsg>, key: str, color_hex: str) {
     })
     v.rect(key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, style: st })
     v.on_click(.Edit(.CaptionColor(edit_next_color(color_hex))))
-    v.describe(0u8, "Caption color")
+    v.describe(0u8, label)
+}
+
+/// Whether the raw decoder frame at the playhead is still the film's frame there.
+/// Until live playback lands, hide the decoder rather than show a frame of the wrong time.
+fn edit_stage_decoder_frame_valid(s: StudioState) -> bool {
+    if edit_file_mode(s) {
+        return true
+    }
+    let .Some(comp) = s.selected_composition else { return true }
+    if s.media.is_empty() {
+        return false
+    }
+    let output = cutfac.core.fm_get_str(comp.film.clone(), "output") ?? ""
+    if s.edit.published && s.media == output {
+        return true
+    }
+    if edit_preview_current(s, s.edit.revision.clone()) {
+        return true
+    }
+    if !cutfac.core.film_sources(comp.film.clone()).contains(s.media.clone()) {
+        return true
+    }
+    let film = try {
+        cutfac.core.film_normalized(comp.clone())?
+    } catch {
+        cutfac.core.CompositionError.InvalidFps { .. } |
+        cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } |
+        cutfac.core.CompositionError.StaleRevision { .. } => return false
+    }
+    let .Some(scenes) = cutfac.core.fm_get(film, "scenes") else { return false }
+    if !scenes.is_array() {
+        return false
+    }
+    let (num, den) = cutfac.core.composition_rate(comp.clone())
+    let comp_rate = if num > 0 && den > 0 { num.to_f64() / den.to_f64() } else { 0.0 }
+    if comp_rate > 0.0 {
+        let comp_frames_raw = comp.total_frames().to_f64() / comp_rate
+        if (s.duration - comp_frames_raw).abs() > 1.5 / comp_rate {
+            return false
+        }
+    }
+    let cursor = 0.0
+    let i = 0u64
+    while i < scenes.len() {
+        let .Some(scene) = scenes.at_view(i) else { return false }
+        let frames = cutfac.core.fm_get_f64(scene, "frames") ?? -1.0
+        if !(frames > 0.0) {
+            return false
+        }
+        let .Some(video) = cutfac.core.fm_get(scene, "video") else { return false }
+        if (cutfac.core.fm_get_str(video.clone(), "src") ?? "") != s.media {
+            return false
+        }
+        let offset = cutfac.core.fm_get_f64(video.clone(), "offset") ?? 0.0
+        if (offset - cursor).abs() > 0.001 {
+            return false
+        }
+        let speed = cutfac.core.fm_get_f64(video.clone(), "speed") ?? 1.0
+        if (speed - 1.0).abs() > 0.001 {
+            return false
+        }
+        cursor += frames
+        i += 1u64
+    }
+    (cursor - comp.total_frames().to_f64()).abs() < 0.001
 }
 
 priv fn draw_edit_stage(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32, stage_h: f32, caption_mode: bool) {
@@ -4092,7 +4571,7 @@ priv fn draw_edit_stage(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
     let vw = want.0
     let vh = want.1
     let duration = edit_track_duration(s)
-    let visible = edit_decoder_current(s) && !s.player.frame.is_none()
+    let visible = edit_decoder_current(s) && !s.player.frame.is_none() && edit_stage_decoder_frame_valid(s)
     let stage_style = v.style(ui.Style {
         bg: .Some(th_muted())
         radius: 10.0
@@ -4122,7 +4601,7 @@ priv fn draw_edit_stage(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
                     color: .Some(th_muted_fg())
                     text_align: .Some(ui.TextAlign.Center)
                 })
-                let label = if s.selected_composition.is_some() && s.media.is_empty() {
+                let label = if s.selected_composition.is_some() && (s.media.is_empty() || !visible) {
                     tr(ko, "Play to preview", "재생하여 미리보기")
                 } else if duration > 0.0 {
                     tr(ko, "No frame yet", "아직 프레임 없음")
@@ -4147,7 +4626,7 @@ priv fn draw_edit_stage(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
             v.rect("edit-stage-hit", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh } })
             if caption_mode {
                 v.on_drag(|ev| .Some(StudioMsg.Edit(EditMsg.CaptionDrag(ev))))
-                v.describe(ui.SELECTABLE, tr(ko, "Drag on the video to move the caption", "영상을 끌어 캡션을 옮기세요"))
+                v.describe(ui.SELECTABLE, tr(ko, "Drag on the video to move the caption", "영상 위를 드래그해 자막을 옮기세요"))
             } else {
                 v.on_drag(|ev| .Some(StudioMsg.Edit(EditMsg.Region(ev))))
                 v.describe(ui.SELECTABLE, tr(ko, "Drag on the video to mark an area", "영상 위를 끌어 영역 표시"))
@@ -4167,6 +4646,9 @@ fn edit_stage_shows_source_captions(s: StudioState) -> bool {
         return false
     }
     if s.edit.published && cutfac.core.fm_get_str(comp.film, "output") == .Some(s.media.clone()) {
+        return false
+    }
+    if !edit_stage_decoder_frame_valid(s) {
         return false
     }
     cutfac.core.film_sources(comp.film.clone()).contains(s.media.clone())
@@ -4352,6 +4834,19 @@ priv fn draw_edit_range_overlay(s: StudioState, mut v: ui.View<StudioMsg>, inner
     }
 }
 
+priv fn edit_hover_input(mut v: ui.View<StudioMsg>) {
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        match ev.kind {
+            .Move => {
+                let ratio = if ev.rect.w > 0.0 { (ev.x.to_f64() / ev.rect.w.to_f64()) } else { 0.0 }
+                .Send(StudioMsg.Edit(EditMsg.Hover(ratio, ev.rect.w)))
+            }
+            .Leave => .Send(StudioMsg.Edit(EditMsg.Hover(-1.0, 0.0)))
+            _ => .Pass
+        }
+    })
+}
+
 priv fn draw_edit_ruler(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
     let (xs, texts) = edit_ruler_label_views(s, inner_w)
     v.stack("edit-ruler", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 24.0 } }) { mut v =>
@@ -4375,8 +4870,65 @@ priv fn draw_edit_ruler(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32)
         }
         v.rect("edit-ruler-hit", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 24.0 } })
         v.on_drag(|ev| .Some(StudioMsg.Edit(EditMsg.Scrub(ev))))
+        edit_hover_input(mut v)
         v.describe(ui.SELECTABLE, tr(s.ko, "Drag the ruler to scrub", "눈금을 끌어 탐색"))
     }
+}
+
+priv fn edit_draw_ghost_range(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32, h: f32) {
+    if !(s.edit.ghost_start >= 0.0) || !(s.edit.ghost_end > s.edit.ghost_start) {
+        return
+    }
+    let dur = edit_track_duration(s)
+    let (vs, ve) = edit_view(s)
+    let span = ve - vs
+    if !(dur > 0.0) || !(span > 0.0) {
+        return
+    }
+    let left = edit_clamp_f64((s.edit.ghost_start - vs) / span, 0.0, 1.0).to_f32() * inner_w
+    let right = edit_clamp_f64((s.edit.ghost_end - vs) / span, 0.0, 1.0).to_f32() * inner_w
+    if !(right > left) {
+        return
+    }
+    let w = right - left
+    let fill_st = v.style(ui.Style { bg: .Some(th_brand().with_alpha(0.10)) })
+    let edge_st = v.style(ui.Style { bg: .Some(th_brand().with_alpha(0.65)) })
+    v.row("edit-ghost-range", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: h }, gap: 0.0 }) { mut v =>
+        if left > 0.0 {
+            edit_gap_x(mut v, "ghost-left", left)
+        }
+        v.rect("ghost-edge-l", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: h }, style: edge_st })
+        let mid = if w > 4.0 { w - 4.0 } else { 0.0 }
+        if mid > 0.0 {
+            v.rect("ghost-fill", ui.Box { w: .Fixed { pt: mid }, h: .Fixed { pt: h }, style: fill_st })
+        }
+        v.rect("ghost-edge-r", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: h }, style: edge_st })
+    }
+}
+
+priv fn edit_draw_point_overlay(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32, h: f32) {
+    if !(s.range_start >= 0.0) || s.range_end > s.range_start || caption_mode_overlay(s) {
+        return
+    }
+    let dur = edit_track_duration(s)
+    let (vs, ve) = edit_view(s)
+    let span = ve - vs
+    if !(dur > 0.0) || !(span > 0.0) {
+        return
+    }
+    let left = edit_clamp_f64((s.range_start - vs) / span, 0.0, 1.0).to_f32() * inner_w
+    let left_clamped = if left > inner_w - 2.0 { inner_w - 2.0 } else if left < 0.0 { 0.0 } else { left }
+    let edge_st = v.style(ui.Style { bg: .Some(th_brand()) })
+    v.row("edit-point-overlay", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: h }, gap: 0.0 }) { mut v =>
+        if left_clamped > 0.0 {
+            edit_gap_x(mut v, "point-left", left_clamped)
+        }
+        v.rect("point-edge", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: h }, style: edge_st })
+    }
+}
+
+priv fn caption_mode_overlay(s: StudioState) -> bool {
+    edit_has_caption_draft(s)
 }
 
 priv fn draw_edit_strip(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32, caption_mode: bool) {
@@ -4404,8 +4956,6 @@ priv fn draw_edit_strip(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
             v.row("edit-strip-thumbs", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: strip_h }, gap: 0.0 }) { mut v =>
                 let i: u64 = 0
                 while i < cells {
-                    // Each tile shows the frame at its center time (the player's thumbs sit at
-                    // (j + 0.5) / PLAYER_THUMB_COUNT of the source duration).
                     let center_frac = (i.to_f64() + 0.5) / cells.to_f64()
                     if span > 0.0 && span < dur && dur > 0.0 {
                         let at = vs + center_frac * span
@@ -4430,23 +4980,26 @@ priv fn draw_edit_strip(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
                     } else {
                         v.rect("edit-thumb-empty-$i", ui.Box { w: .Fixed { pt: w_use }, h: .Fixed { pt: strip_h } })
                     }
-                    i += 1
+                    i += 1u64
                 }
             }
         }
         v.canvas_static("edit-strip-art", ui.Size { w: inner_w, h: strip_h }, |mut c| {
             edit_paint_strip_art(s, inner_w, strip_h, mut c)
         })
-        // Selected range or caption range.
+        edit_draw_ghost_range(s, mut v, inner_w, strip_h)
+        // Selected range, caption range or point.
         if caption_mode {
             if edit_caption_range_seconds(s) is .Some(cr) {
                 draw_edit_range_overlay(s, mut v, inner_w, strip_h, cr.0, cr.1)
             }
         } else if s.range_start >= 0.0 && s.range_end > s.range_start {
             draw_edit_range_overlay(s, mut v, inner_w, strip_h, s.range_start, s.range_end)
+        } else if s.range_start >= 0.0 {
+            edit_draw_point_overlay(s, mut v, inner_w, strip_h)
         }
         // Range time pill while dragging out a range.
-        if s.edit.range_active && s.range_end > s.range_start && !caption_mode {
+        if s.edit.range_active && s.edit.strip_dragging && s.range_end >= s.range_start && !caption_mode {
             let dur = edit_track_duration(s)
             let (vs, ve) = edit_view(s)
             let span = ve - vs
@@ -4454,8 +5007,7 @@ priv fn draw_edit_strip(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
                 let x = edit_clamp_f64((s.range_end - vs) / span, 0.0, 1.0).to_f32() * inner_w
                 let pill_w = 58.0
                 let left = x - pill_w * 0.5
-                if left < 0.0 { left = 0.0 }
-                if left > inner_w - pill_w { left = inner_w - pill_w }
+                let left_clamped = if left < 0.0 { 0.0 } else if left > inner_w - pill_w { inner_w - pill_w } else { left }
                 let pill_st = v.style(ui.Style {
                     bg: .Some(th_popover())
                     border_w: 1.0
@@ -4463,7 +5015,7 @@ priv fn draw_edit_strip(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
                     radius: 6.0
                 })
                 v.row("edit-range-pill-row", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: strip_h }, gap: 0.0, align: .Start }) { mut v =>
-                    edit_gap_x(mut v, "pill-left", left)
+                    edit_gap_x(mut v, "pill-left", left_clamped)
                     v.row("edit-range-pill", ui.Box { w: .Fixed { pt: pill_w }, h: .Fixed { pt: 18.0 }, gap: 0.0, align: .Center, justify: .Center, style: pill_st }) { mut v =>
                         edit_text(mut v, "edit-range-pill-text", edit_fmt_edge(s.range_end), 12.0, 400u16, th_fg(), .Fixed { pt: pill_w - 4.0 }, .Fixed { pt: 16.0 }, .Center)
                     }
@@ -4472,345 +5024,14 @@ priv fn draw_edit_strip(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
         }
         v.rect("edit-strip-hit", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: strip_h } })
         v.on_drag(|ev| .Some(StudioMsg.Edit(EditMsg.Range(ev))))
+        edit_hover_input(mut v)
         v.describe(ui.SELECTABLE, tr(s.ko, "Drag across the thumbnails to select a range", "썸네일을 가로질러 끌어 구간 선택"))
     }
 }
 
-priv fn draw_edit_controls(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
-    let ko = s.ko
-    let dur = edit_track_duration(s)
-    let has_range = s.range_start >= 0.0 && s.range_end > s.range_start
-    let zoomed = s.edit.zoom_end > s.edit.zoom_start && dur > 0.0
-    let want_zoom = zoomed || (dur > 1.5 && (has_range || dur >= 12.0))
-    let show_hint = !zoomed && !has_range && s.r#region.is_none()
-    let compact_time = false
-    let time_w = 238.3f32
-    let use_zoom = want_zoom
-    let use_loop = true
-    let use_vol = true
-    // Shrink the row to fit narrow panes.
-    if inner_w < 597.0 {
-        show_hint = false
-        if inner_w < 520.0 {
-            compact_time = true
-            time_w = 149.9
-        }
-        let need = 32.0 + 8.0 + time_w + 12.0 + 1.0 + 12.0 + 36.0 + 8.0 + 36.0
-        if use_zoom { need += 8.0 + 28.0 }
-        if need > inner_w && use_zoom && !zoomed { use_zoom = false; need -= 36.0 }
-        if need > inner_w && use_vol { use_vol = false; need -= 12.0 + 1.0 + 12.0 + 36.0 }
-        if need > inner_w && use_loop { use_loop = false; need -= 8.0 + 36.0 }
-        if need > inner_w && use_zoom { use_zoom = false }
-    }
-    v.row("edit-transport", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 32.0 }, gap: 0.0, align: .Center }) { mut v =>
-        let play_icon = if s.playing { "pause" } else { "play" }
-        th_icon_button(mut v, "edit-play", play_icon, .Secondary, 32.0, 16.0, false, true, StudioMsg.Edit(.TogglePlay))
-        edit_gap_x(mut v, "gap-play-time", 8.0)
-        edit_time_trigger(s, mut v, compact_time, time_w)
-        let sep_shown = false
-        if use_vol {
-            edit_gap_x(mut v, "gap-time-sep", 12.0)
-            th_vsep(mut v, "edit-vsep", 20.0)
-            edit_gap_x(mut v, "gap-sep-vol", 12.0)
-            let vol_label = if s.edit.muted { tr(ko, "Unmute", "소리 켜기") } else { tr(ko, "Mute", "소리 끄기") }
-            edit_toggle_btn(mut v, "edit-mute", "volume-2", s.edit.muted, true, vol_label, .Edit(.ToggleMute))
-            sep_shown = true
-        }
-        if use_loop {
-            if sep_shown { edit_gap_x(mut v, "gap-vol-loop", 8.0) } else { edit_gap_x(mut v, "gap-time-loop", 12.0) }
-            edit_toggle_btn(mut v, "edit-loop", "repeat", s.edit.looping, has_range, tr(ko, "Loop the selection", "선택 구간 반복"), .Edit(.ToggleLoop))
-        }
-        if use_zoom {
-            edit_gap_x(mut v, "gap-zoom", 8.0)
-            let zoom_icon = if zoomed { "minimize-2" } else { "zoom-in" }
-            let zoom_label = if zoomed { tr(ko, "Show full timeline", "전체 타임라인 보기") } else { tr(ko, "Zoom in on selection or playhead", "선택 구간이나 재생 헤드 확대") }
-            th_icon_button(mut v, "edit-zoom", zoom_icon, .Ghost, 28.0, 16.0, false, true, StudioMsg.Edit(.ZoomToggle))
-            let _ = zoom_label
-        }
-        if show_hint && inner_w >= 520.0 {
-            edit_gap_x(mut v, "gap-hint", 8.0)
-            let used = 32.0 + 8.0 + time_w + 12.0 + 1.0 + 12.0 + 36.0 + 8.0 + 36.0 + 8.0 + 28.0 + 8.0
-            let avail = inner_w - used
-            if avail > 40.0 {
-                let hint = tr(ko, "Click the timeline to jump · drag to select a part · drag on the video to mark an area", "타임라인을 클릭해 이동 · 끌어 구간 선택 · 영상을 끌어 영역 표시")
-                let shown = edit_fit_text(hint, avail, 12.0)
-                edit_text(mut v, "edit-hint", shown, 12.0, 400u16, th_muted_fg(), .Fill, .Fixed { pt: 16.0 }, .Right)
-            }
-        }
-    }
-}
 
-priv fn draw_edit_clip_lane(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
-    let lane_h: f32 = 42.0
-    let lane_st = v.style(ui.Style {
-        bg: .Some(th_bg())
-        radius: 8.0
-        clip_children: true
-    })
-    let block_a = v.style(ui.Style { bg: .Some(th_muted()) })
-    let block_b = v.style(ui.Style { bg: .Some(th_secondary_hover()) })
-    let block_sel = v.style(ui.Style {
-        bg: .Some(th_over(th_bg(), 0xF3BA25, 0.16))
-        border_w: 1.5
-        border: .Some(th_brand())
-        radius: 4.0
-    })
-    v.stack("edit-clip-lane", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: lane_h }, style: lane_st }) { mut v =>
-        if s.selected_composition is .Some(comp) {
-            let total = comp.total_frames()
-            if total > 0 && !comp.scenes.is_empty() && inner_w > 8.0 {
-                v.row("edit-clip-blocks", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: lane_h }, gap: 0.0 }) { mut v =>
-                    let cursor: u64 = 0
-                    let count = comp.scenes.len()
-                    let i: u64 = 0
-                    while i < count {
-                        let len = comp.scenes[i].frames
-                        let x0 = (cursor.to_f64() / total.to_f64() * inner_w.to_f64()).to_f32()
-                        cursor += len
-                        let x1 = if i + 1u64 == count {
-                            inner_w
-                        } else {
-                            (cursor.to_f64() / total.to_f64() * inner_w.to_f64()).to_f32()
-                        }
-                        let w_use = if x1 > x0 { x1 - x0 } else { 0.0 }
-                        let selected = s.edit.selected_clip == i.to_i64()
-                        let block_st = if selected {
-                            block_sel
-                        } else if i % 2u64 == 0u64 {
-                            block_a
-                        } else {
-                            block_b
-                        }
-                        v.rect("edit-clip-block-$i", ui.Box {
-                            w: .Fixed { pt: w_use }
-                            h: .Fixed { pt: lane_h }
-                            style: block_st
-                        })
-                        i += 1
-                    }
-                }
-            }
-        }
-        v.canvas_static("edit-clip-lane-art", ui.Size { w: inner_w, h: lane_h }, |mut c| {
-            edit_paint_clip_overlay(s, inner_w, lane_h, mut c)
-        })
-        v.rect("edit-clip-lane-hit", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: lane_h } })
-        v.on_drag(|ev| .Some(StudioMsg.Edit(EditMsg.ClipDrag(ev))))
-        v.describe(ui.SELECTABLE, tr(s.ko, "Clips: drag edges to trim, drag middle to reorder", "클립: 가장자리를 끌어 다듬고 가운데를 끌어 순서 변경"))
-    }
-}
 
-fn edit_paint_clip_overlay(s: StudioState, w: f32, h: f32, mut c: ui.canvas.Ctx) {
-    let dur = edit_track_duration(s)
-    if dur > 0.0 {
-        let px = edit_clamp_f64(s.playhead / dur, 0.0, 1.0).to_f32() * w
-        edit_fill_rect(mut c, px - 1.0, 0.0, 2.0, h, th_fg())
-    }
-    if !s.edit.clip_drag_active { return }
-    let .Some(comp) = s.selected_composition else {
-        return
-    }
-    let total = comp.total_frames()
-    if total == 0 || comp.scenes.is_empty() {
-        return
-    }
-    let draw_count = comp.scenes.len()
-    if s.edit.clip_drag_active && s.edit.clip_drag_ix >= 0 && s.edit.clip_drag_ix.to_u64() < draw_count {
-        let ix = s.edit.clip_drag_ix.to_u64()
-        if s.edit.clip_drag_mode == 1 || s.edit.clip_drag_mode == 2 {
-            let preview = s.edit.clip_drag_preview
-            let orig = s.edit.clip_drag_frames
-            let .Some((sf, ef)) = edit_scene_range(comp, ix.to_i64()) else { return }
-            let start = if s.edit.clip_drag_mode == 1 && preview <= orig { ef - preview } else { sf }
-            let x0 = edit_clamp_f64(start.to_f64() / total.to_f64(), 0.0, 1.0).to_f32() * w
-            let x1 = edit_clamp_f64((start + preview).to_f64() / total.to_f64(), 0.0, 1.0).to_f32() * w
-            edit_box_stroke(mut c, x0 + 1.0, 2.0, (x1 - x0) - 2.0, h - 4.0, 2.0, edit_gold(1.0))
-        } else if s.edit.clip_drag_mode == 3 && s.edit.clip_drag_drop >= 0 && s.edit.clip_drag_drop.to_u64() < draw_count {
-            let drop = s.edit.clip_drag_drop.to_u64()
-            let start: u64 = 0
-            let j: u64 = 0
-            while j < drop {
-                start += comp.scenes[j].frames
-                j += 1
-            }
-            let mid = start.to_f64() + comp.scenes[drop].frames.to_f64() * 0.5
-            let x = edit_clamp_f64(mid / total.to_f64(), 0.0, 1.0).to_f32() * w
-            edit_line(mut c, x, 1.0, x, h - 1.0, 2.0, edit_gold(1.0))
-        }
-    }
-}
 
-priv fn draw_edit_captions_panel(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32) {
-    let ko = s.ko
-    let label_st = v.style(ui.Style {
-        font: th_font(12.0, 600u16)
-        color: .Some(th_fg())
-    })
-    let muted_st = v.style(ui.Style {
-        font: th_font(12.0, 400u16)
-        color: .Some(th_muted_fg())
-    })
-    let text_w = if inner_w > 24.0 { inner_w - 16.0 } else { inner_w }
-    let existing_valid = !s.edit.caption_new && edit_has_caption_draft(s) && s.edit.caption_base_revision == s.edit.revision
-    v.col("edit-caption-panel", ui.Box { w: .Fixed { pt: inner_w }, h: .Hug, gap: 6.0 }) { mut v =>
-        v.text_box("edit-caption-heading", tr(ko, "CAPTIONS", "캡션"), .Fixed { pt: text_w }, .Fixed { pt: 16.0 }, label_st)
-        let editing = edit_has_caption_draft(s)
-        if editing {
-            let fstyle = th_field_on(mut v, th_card())
-            v.field("edit-caption-text-legacy", tr(ko, "Caption text", "캡션 내용"), s.edit.caption_draft.clone(), fstyle, |move value| StudioMsg.Edit(EditMsg.CaptionText(move value)))
-            edit_field_focus(mut v)
-            let fstyle2 = th_field_on(mut v, th_card())
-            v.field("edit-caption-size-legacy", tr(ko, "Font size", "글자 크기"), s.edit.caption_size.clone(), fstyle2, |move value| StudioMsg.Edit(EditMsg.CaptionSizeText(move value)))
-            edit_field_focus(mut v)
-            let fstyle3 = th_field_on(mut v, th_card())
-            v.field("edit-caption-color-legacy", tr(ko, "Color (#RRGGBB)", "색상 (#RRGGBB)"), s.edit.caption_color.clone(), fstyle3, |move value| StudioMsg.Edit(EditMsg.CaptionColor(move value)))
-            edit_field_focus(mut v)
-            v.row("edit-cap-pos", ui.Box { w: .Fixed { pt: text_w }, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center }) { mut v =>
-                let place_label = if s.edit.caption_place { tr(ko, "Drag on frame", "프레임 끌기") } else { tr(ko, "Place on frame", "프레임에 배치") }
-                th_button_on(mut v, "edit-caption-place", place_label, "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.CaptionPlace(!s.edit.caption_place)), th_card())
-                th_button_on(mut v, "edit-caption-center", tr(ko, "Center", "가운데"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.CaptionPreset(0)), th_card())
-                th_button_on(mut v, "edit-caption-top", tr(ko, "Top", "위"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.CaptionPreset(1)), th_card())
-                th_button_on(mut v, "edit-caption-bottom", tr(ko, "Bottom", "아래"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.CaptionPreset(2)), th_card())
-            }
-            v.row("edit-cap-actions", ui.Box { w: .Fixed { pt: text_w }, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center }) { mut v =>
-                th_button_on(mut v, "edit-caption-apply-legacy", tr(ko, "Apply caption", "캡션 적용"), "check", .Primary, .Xs, false, true, StudioMsg.Edit(.ApplyCaption), th_card())
-                th_button_on(mut v, "edit-caption-cancel-legacy", tr(ko, "Cancel", "취소"), "x", .Ghost, .Xs, false, true, StudioMsg.Edit(.CancelCaption), th_card())
-                if existing_valid {
-                    th_button_on(mut v, "edit-caption-delete-legacy", tr(ko, "Delete caption", "캡션 삭제"), "trash-2", .Ghost, .Xs, false, true, StudioMsg.Edit(.DeleteCaption), th_card())
-                }
-            }
-            let pos = "x ${s.edit.caption_x_text} · y ${s.edit.caption_y_text}"
-            v.text_box("edit-caption-pos-text", pos, .Fixed { pt: text_w }, .Fixed { pt: 16.0 }, muted_st)
-        }
-        if s.selected_composition is .Some(comp) {
-            let dur = edit_track_duration(s)
-            let frame = if dur > 0.0 { cutfac.core.frame_start(comp, edit_clamp_f64(s.playhead, 0.0, dur)) } else { 0u64 }
-            let scene_ix = edit_clip_at_frame(comp, frame)
-            if comp.scenes.is_empty() || scene_ix < 0 {
-                v.text_box("edit-caption-empty", tr(ko, "Move the playhead onto a clip to see its captions.", "캡션을 보려면 재생 헤드를 클립 위로 옮기세요."), .Fixed { pt: text_w }, .Fixed { pt: 16.0 }, muted_st)
-            } else {
-                let si = scene_ix.to_u64()
-                let caps = comp.scenes[si].captions
-                let scene_id = comp.scenes[si].id.clone()
-                v.text_box("edit-caption-scene", tr(ko, "Clip $scene_id · ${caps.len()} captions", "클립 $scene_id · 캡션 ${caps.len()}개"), .Fixed { pt: text_w }, .Fixed { pt: 16.0 }, muted_st)
-                if caps.is_empty() {
-                    v.text_box("edit-caption-none", tr(ko, "No captions in this clip yet.", "이 클립에는 아직 캡션이 없습니다."), .Fixed { pt: text_w }, .Fixed { pt: 16.0 }, muted_st)
-                } else {
-                    let ci: u64 = 0
-                    while ci < caps.len() {
-                        let cap = caps[ci].clone()
-                        let prefix = if existing_valid && s.edit.caption_scene == scene_ix && s.edit.caption_ix == ci.to_i64() { "● " } else { "○ " }
-                        let raw_label = if cap.text.trim().is_empty() {
-                            tr(ko, "(empty caption)", "(빈 캡션)")
-                        } else {
-                            edit_utf8_prefix(cap.text, 22)
-                        }
-                        let label = "$prefix$raw_label"
-                        th_button_on(mut v, "edit-caption-item-$ci", label, "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.SelectCaption(scene_ix, ci.to_i64())), th_card())
-                        ci += 1
-                    }
-                }
-            }
-        } else if !s.edit.caption_new && !editing {
-            v.text_box("edit-caption-media-hint", tr(ko, "Add a caption to this video to create an editable film. The original video stays untouched.", "이 영상에 캡션을 추가하면 편집 가능한 필름이 만들어집니다. 원본 영상은 그대로 유지됩니다."), .Fixed { pt: text_w }, .Fixed { pt: 32.0 }, muted_st)
-        }
-        if s.edit.load_error.len() > 0 {
-            v.text_box("edit-load-error", s.edit.load_error.clone(), .Fixed { pt: text_w }, .Fixed { pt: 28.0 }, muted_st)
-        }
-    }
-}
-
-priv fn draw_edit_tools(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32, tray_h: f32) {
-    let ko = s.ko
-    let muted_st = v.style(ui.Style {
-        font: th_font(12.0, 400u16)
-        color: .Some(th_muted_fg())
-    })
-    let panel_st = v.style(ui.Style {
-        bg: .Some(th_card())
-        radius: 8.0
-        pad: ui.Insets.all(8.0)
-    })
-    v.col("edit-tools", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: tray_h }, style: panel_st }) { mut v =>
-        v.scroll("edit-lower-scroll", ui.Box { w: .Fixed { pt: inner_w - 16.0 }, h: .Fixed { pt: tray_h - 16.0 }, gap: 6.0 }) { mut v =>
-            let has_film = s.selected_composition.is_some()
-            let timeline = has_film && !edit_file_mode(s)
-            if timeline {
-                draw_edit_clip_lane(s, mut v, inner_w - 16.0)
-                v.row("edit-clip-actions-a", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center }) { mut v =>
-                    th_button_on(mut v, "edit-prev-clip", tr(ko, "Prev clip", "이전 클립"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(.PrevClip), th_card())
-                    th_button_on(mut v, "edit-next-clip", tr(ko, "Next clip", "다음 클립"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(.NextClip), th_card())
-                    th_button_on(mut v, "edit-trim-m1", tr(ko, "Trim -1", "1f 줄이기"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.TrimSelected(-1)), th_card())
-                    th_button_on(mut v, "edit-trim-p1", tr(ko, "Trim +1", "1f 늘리기"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.TrimSelected(1)), th_card())
-                }
-                v.row("edit-clip-actions-b", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center }) { mut v =>
-                    th_button_on(mut v, "edit-trim-m10", tr(ko, "Trim -10", "10f 줄이기"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.TrimSelected(-10)), th_card())
-                    th_button_on(mut v, "edit-trim-p10", tr(ko, "Trim +10", "10f 늘리기"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.TrimSelected(10)), th_card())
-                    th_button_on(mut v, "edit-move-left", tr(ko, "Move left", "왼쪽으로"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.MoveClip(-1)), th_card())
-                    th_button_on(mut v, "edit-move-right", tr(ko, "Move right", "오른쪽으로"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.MoveClip(1)), th_card())
-                }
-            }
-            v.row("edit-tool-actions", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center }) { mut v =>
-                if has_film {
-                    th_button_on(mut v, "edit-preview", tr(ko, "Preview edits", "편집 미리보기"), "play", .Ghost, .Xs, false, true, StudioMsg.Edit(.Preview), th_card())
-                    th_button_on(mut v, "edit-undo-edit", tr(ko, "Undo edit", "편집 취소"), "undo-2", .Ghost, .Xs, false, true, StudioMsg.Edit(.UndoEdit), th_card())
-                    th_button_on(mut v, "edit-redo-edit", tr(ko, "Redo edit", "편집 재실행"), "redo-2", .Ghost, .Xs, false, true, StudioMsg.Edit(.RedoEdit), th_card())
-                } else if s.duration > 0.0 && cutfac.core.fp_is_footage_path(s.media) {
-                    th_button_on(mut v, "edit-make-film", tr(ko, "Edit clips", "클립 편집"), "clapperboard", .Ghost, .Xs, false, true, StudioMsg.Edit(.MakeEditable), th_card())
-                }
-                if s.range_start >= 0.0 {
-                    th_button_on(mut v, "edit-clear-range", tr(ko, "Clear range", "구간 지우기"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(.ClearRange), th_card())
-                }
-                if s.r#region.is_some() {
-                    th_button_on(mut v, "edit-clear-area", tr(ko, "Clear area", "영역 지우기"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(.ClearRegion), th_card())
-                }
-            }
-            if edit_history_can_undo(s.selected_history) || edit_history_can_redo(s.selected_history) {
-                v.row("edit-version-row", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center }) { mut v =>
-                    if edit_history_can_undo(s.selected_history) {
-                        th_button_on(mut v, "edit-undo", tr(ko, "Undo version", "버전 되돌리기"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(.Undo), th_card())
-                    }
-                    if edit_history_can_redo(s.selected_history) {
-                        th_button_on(mut v, "edit-redo", tr(ko, "Redo version", "버전 다시 실행"), "", .Ghost, .Xs, false, true, StudioMsg.Edit(.Redo), th_card())
-                    }
-                }
-            }
-            if s.edit.export_status == "done" && !s.edit.export_file.is_empty() {
-                let msg = tr(ko, "Last export: ${s.edit.export_file}", "마지막 내보내기: ${s.edit.export_file}")
-                v.text_box("edit-export-note", msg, .Fill, .Fixed { pt: 16.0 }, muted_st)
-                if !s.edit.export_path.is_empty() {
-                    v.text_box("edit-export-path", s.edit.export_path.clone(), .Fill, .Fixed { pt: 16.0 }, muted_st)
-                }
-                if !s.edit.export_saved_path.is_empty() {
-                    v.text_box("edit-export-saved", s.edit.export_saved_path.clone(), .Fill, .Fixed { pt: 16.0 }, muted_st)
-                }
-                th_button_on(mut v, "edit-export-save", tr(ko, "Save a copy…", "사본 저장…"), "download", .Ghost, .Xs, false, true, StudioMsg.Edit(.SaveExport), th_card())
-            }
-            if s.edit.export_status == "failed" && !s.edit.export_error.is_empty() {
-                let err_st = v.style(ui.Style {
-                    font: th_font(12.0, 400u16)
-                    color: .Some(th_destructive())
-                })
-                v.text_box("edit-export-error", s.edit.export_error.clone(), .Fill, .Fixed { pt: 28.0 }, err_st)
-            }
-            if timeline || edit_has_caption_draft(s) {
-                draw_edit_captions_panel(s, mut v, inner_w - 16.0)
-            }
-            if !s.media_files.is_empty() {
-                v.text_box("edit-media-heading", tr(ko, "Media", "미디어"), .Fill, .Fixed { pt: 16.0 }, muted_st)
-                let count: u64 = 0
-                for rel in s.media_files {
-                    if !rel.starts_with("review/ranges/") && (cutfac.core.fp_is_footage_path(rel) || cutfac.core.fp_is_image_path(rel)) {
-                        let label = edit_utf8_prefix(rel, 42u64)
-                        let display = if s.media == rel { "● $label" } else { label.clone() }
-                        th_button_on(mut v, "edit-media-$count", display, "", .Ghost, .Xs, false, true, StudioMsg.Edit(EditMsg.SelectMedia(rel.clone())), th_card())
-                        count += 1
-                    }
-                }
-            }
-        }
-    }
-}
 
 priv fn edit_media_name(rel: str) -> str {
     edit_basename(rel)
@@ -4826,129 +5047,6 @@ priv fn edit_basename(rel: str) -> str {
         i -= 1u64
     }
     rel.clone()
-}
-
-priv fn draw_edit_media_tile(
-    s: StudioState,
-    mut v: ui.View<StudioMsg>,
-    key: str,
-    label: str,
-    rel: str,
-    selected: bool,
-    draft: bool,
-    move msg: StudioMsg,
-) {
-    let id = v.scope_id().child(key)
-    let st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(th_over(th_bg(), 0x2A2A2A, 0.50))
-        radius: 8.0
-        pad: ui.Insets.all(4.0)
-        focus_for: id
-    })
-    v.col(key, ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 100.0 }, gap: 4.0, style: st }) { mut v =>
-        let thumb_st = v.style(ui.Style {
-            bg: .Some(th_muted())
-            radius: 8.0
-            border_w: if selected { 2.0 } else { 0.0 }
-            border: .Some(th_brand())
-            clip_children: true
-        })
-        v.stack("thumb", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 72.0 }, style: thumb_st }) { mut v =>
-            if draft {
-                v.col("draft-icon", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
-                    th_icon(mut v, "icon", "layers", 20.0, th_muted_fg())
-                }
-            } else {
-                let shown = false
-                if rel == s.media && edit_decoder_current(s) && s.player.thumbs.len() > 0u64 {
-                    let img = s.player.thumbs[0]
-                    if !ui.ImageId.is_none(img) {
-                        v.image("thumb-img", ui.Size { w: 72.0, h: 72.0 }, img)
-                        shown = true
-                    }
-                }
-                if !shown {
-                    v.col("thumb-empty", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
-                        th_icon(mut v, "icon", "clapperboard", 20.0, th_muted_fg())
-                    }
-                }
-            }
-        }
-        edit_text(mut v, "name", edit_fit_text(label, 68.0, 12.0), 12.0, if selected { 500u16 } else { 400u16 }, if selected { th_fg() } else { th_muted_fg() }, .Fixed { pt: 72.0 }, .Fixed { pt: 16.0 }, .Left)
-    }
-    v.on_click(move msg)
-    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
-}
-
-priv fn edit_paint_dashed_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
-    let dash = 5.0
-    let gap = 4.0
-    let t = 0.0f32
-    while t < w {
-        let a = t
-        let b = if t + dash < w { t + dash } else { w }
-        edit_line(mut c, x + a, y, x + b, y, 1.0, ink)
-        edit_line(mut c, x + a, y + h, x + b, y + h, 1.0, ink)
-        t += dash + gap
-    }
-    t = 0.0
-    while t < h {
-        let a = t
-        let b = if t + dash < h { t + dash } else { h }
-        edit_line(mut c, x, y + a, x, y + b, 1.0, ink)
-        edit_line(mut c, x + w, y + a, x + w, y + b, 1.0, ink)
-        t += dash + gap
-    }
-}
-
-priv fn draw_edit_media_panel(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32, panel_h: f32, caption_mode: bool) {
-    let ko = s.ko
-    let caption_editing = edit_has_caption_draft(s)
-    v.col("edit-media-panel", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: panel_h }, gap: 0.0 }) { mut v =>
-        if caption_editing && s.edit.tools_open {
-            draw_edit_tools(s, mut v, inner_w, panel_h)
-            return
-        }
-        v.stack("edit-media-head", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 20.0 } }) { mut v =>
-            let h_st = v.style(ui.Style {
-                font: th_font(12.0, 500u16)
-                color: .Some(th_muted_fg())
-                pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 4.0 }
-            })
-            v.text_box("edit-media-title", tr(ko, "Media", "미디어"), .Fixed { pt: inner_w }, .Fixed { pt: 20.0 }, h_st)
-            v.row("edit-media-head-actions", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 24.0 }, gap: 0.0, align: .Center, justify: .End }) { mut v =>
-                th_icon_button(mut v, "edit-media-menu", "grip-vertical", .Ghost, 24.0, 12.0, false, true, StudioMsg.Edit(.ToggleTools))
-            }
-        }
-        v.row("edit-media-tiles", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 100.0 }, gap: 8.0, align: .Start }) { mut v =>
-            if caption_editing {
-                draw_edit_media_tile(s, mut v, "edit-media-draft", tr(ko, "Draft", "초안"), "", true, true, StudioMsg.Edit(.ToggleTools))
-            }
-            let count: u64 = 0
-            for rel in s.media_files {
-                if !rel.starts_with("review/ranges/") && (cutfac.core.fp_is_footage_path(rel) || cutfac.core.fp_is_image_path(rel)) {
-                    if count < 6u64 {
-                        let selected = !caption_editing && s.media == rel
-                        let label = edit_basename(rel)
-                        draw_edit_media_tile(s, mut v, "edit-media-tile-$count", label, rel.clone(), selected, false, StudioMsg.Edit(EditMsg.SelectMedia(rel.clone())))
-                        count += 1
-                    }
-                }
-            }
-            // Add tile (no native upload action; shown as the original's dashed placeholder).
-            v.stack("edit-media-add", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 100.0 } }) { mut v =>
-                v.canvas_static("edit-media-add-border", ui.Size { w: 80.0, h: 100.0 }, |mut c| {
-                    edit_paint_dashed_rect(mut c, 0.5, 0.5, 79.0, 99.0, th_border())
-                })
-                v.col("add-box", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 100.0 }, justify: .Center, align: .Center, gap: 4.0 }) { mut v =>
-                    th_icon(mut v, "icon", "plus", 16.0, th_muted_fg())
-                    edit_text(mut v, "label", tr(ko, "Add", "추가"), 12.0, 400u16, th_muted_fg(), .Hug, .Fixed { pt: 16.0 }, .Center)
-                }
-            }
-            v.describe(ui.DISABLED, tr(ko, "Add", "추가"))
-        }
-    }
 }
 
 priv fn draw_edit_tiny(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
@@ -4975,34 +5073,29 @@ pub fn draw_edit(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: 
     }
     let inner_w = width - 32.0
     let caption_mode = edit_has_caption_draft(s)
-    let has_comp = s.selected_composition.is_some() && !edit_file_mode(s)
-    let has_range = s.range_start >= 0.0 && s.range_end > s.range_start
-    let range_bar_any = !caption_mode && has_range && !s.edit.time_open && !s.edit.caption_menu
-    let top_panel = range_bar_any || (!caption_mode && (s.edit.time_open || s.edit.caption_menu))
-    let bottom_pad: f32 = if top_panel { 27.0 } else { 16.0 }
-    let _ = has_comp
-    // Media strip in caption editing (hidden on short panes).
-    let media_h: f32 = if caption_mode && height >= 560.0 { 152.0 } else { 0.0 }
-    // Tools tray (hidden on short panes or while caption editing unless in the media slot).
-    let tray_h: f32 = if !caption_mode && s.edit.tools_open && height >= 620.0 { 160.0 } else { 0.0 }
-    let top_block: f32 = 0.0
-    if caption_mode {
-        top_block = 36.0 + 4.0 + 16.0 + 12.0
+    let has_range = edit_has_real_range(s)
+    let bottom_pad: f32 = if !caption_mode && has_range { 27.0 } else { 16.0 }
+    let top_block: f32 = if caption_mode {
+        36.0 + 4.0 + 16.0 + 12.0
+    } else if has_range {
+        28.0 + 8.0 + 32.0 + 12.0
     } else {
-        top_block = 24.0 + 12.0
-        if range_bar_any {
-            top_block += 32.0 + 12.0
-        } else if s.edit.time_open {
-            top_block += 40.0 + 12.0
-        } else if s.edit.caption_menu {
-            top_block += 32.0 + 12.0
-        }
+        28.0 + 8.0
     }
-    let fixed: f32 = 4.0 + top_block + 12.0 + 24.0 + 4.0 + 56.0 + 12.0 + 32.0 + bottom_pad + media_h + (if tray_h > 0.0 { 12.0 + tray_h } else { 0.0 });
-    let stage_h: f32 = height - fixed;
-    if stage_h < 40.0 {
-        stage_h = 40.0
+    let strips = edit_media_strip_shown(s)
+    let base_fixed: f32 = 4.0 + top_block + 12.0 + 24.0 + 4.0 + 56.0 + 12.0 + 32.0 + bottom_pad
+    let dock_h_raw = edit_dock_height(s)
+    let max_dock = height - base_fixed - 12.0 - 280.0
+    let dock_h = if dock_h_raw > max_dock { if max_dock > 112.0 { max_dock } else { 112.0 } } else { dock_h_raw }
+    let strips_extra: f32 = if strips { 12.0 + dock_h } else { 0.0 }
+    let mut_stage_h: f32 = height - base_fixed - strips_extra
+    if mut_stage_h < 280.0 && !strips {
+        if mut_stage_h < 40.0 { mut_stage_h = 40.0 }
+    } else if mut_stage_h < 40.0 {
+        mut_stage_h = 40.0
     }
+    let stage_h = mut_stage_h
+    let transport_y = 4.0 + top_block + stage_h + 12.0 + 24.0 + 4.0 + 56.0 + 12.0
     v.col("edit-root", ui.Box {
         w: .Fixed { pt: width }
         h: .Fixed { pt: height }
@@ -5016,14 +5109,8 @@ pub fn draw_edit(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: 
             edit_space(mut v, "gap-hint-stage", 12.0)
         } else {
             draw_edit_toolbar(s, mut v, inner_w, caption_mode)
-            edit_space(mut v, "gap-toolbar", 12.0)
-            if s.edit.time_open {
-                draw_edit_time_panel(s, mut v, inner_w)
-                edit_space(mut v, "gap-time-stage", 12.0)
-            } else if s.edit.caption_menu {
-                draw_edit_captions_menu(s, mut v, inner_w)
-                edit_space(mut v, "gap-menu-stage", 12.0)
-            } else if has_range {
+            edit_space(mut v, "gap-toolbar", 8.0)
+            if has_range {
                 draw_edit_range_bar(s, mut v, inner_w)
                 edit_space(mut v, "gap-range-stage", 12.0)
             }
@@ -5037,36 +5124,31 @@ pub fn draw_edit(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: 
         draw_edit_strip(s, mut v, inner_w, caption_mode)
         edit_space(mut v, "gap-strip-controls", 12.0)
         draw_edit_controls(s, mut v, inner_w)
-        if caption_mode && media_h > 0.0 {
-            v.stack("edit-media-handle", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 12.0 } }) { mut v =>
-                let pill_st = v.style(ui.Style { bg: .Some(th_border()), radius: 6.0 })
-                v.row("handle-pill-row", ui.Box { w: .Fixed { pt: inner_w }, h: .Fixed { pt: 12.0 }, gap: 0.0, align: .Center, justify: .Center }) { mut v =>
-                    v.rect("handle-pill", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 4.0 }, style: pill_st })
-                }
-            }
-            draw_edit_media_panel(s, mut v, inner_w, 140.0, caption_mode)
+        if strips {
+            edit_draw_dock_strips(s, mut v, inner_w, dock_h)
         }
-        if tray_h > 0.0 {
-            edit_space(mut v, "gap-controls-tools", 12.0)
-            draw_edit_tools(s, mut v, inner_w, tray_h)
-        }
-        if top_panel && bottom_pad > 16.0 {
-            // Matches the reference layout's extra 11pt below the transport while the range bar shows.
+        if !caption_mode && has_range && bottom_pad > 16.0 {
             v.rect("edit-bottom-pad", ui.Box { w: .Fill, h: .Fixed { pt: 11.0 } })
         }
     }
+    edit_draw_overlays(s, mut v, width, height, transport_y)
 }
 
 // ---------------------------------------------------------------------------
 // Export for the shell's title bar
 // ---------------------------------------------------------------------------
 
+priv fn edit_history_blocked(s: StudioState) -> bool {
+    edit_has_caption_draft(s) || !s.chat.preview_feedback.is_empty() ||
+        s.chat.running || !s.chat.run_id.is_empty()
+}
+
 pub fn edit_can_undo(s: StudioState) -> bool {
-    edit_history_can_undo(s.selected_history)
+    !edit_history_blocked(s) && edit_history_can_undo(s.selected_history)
 }
 
 pub fn edit_can_redo(s: StudioState) -> bool {
-    edit_history_can_redo(s.selected_history)
+    !edit_history_blocked(s) && edit_history_can_redo(s.selected_history)
 }
 
 pub fn edit_export_msg(s: StudioState) -> Option<StudioMsg> {
