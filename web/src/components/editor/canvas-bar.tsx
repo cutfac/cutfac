@@ -162,7 +162,7 @@ export function CanvasBar({
               {compareLabel}
             </Button>
           )}
-          <span className={cn("px-1 text-xs text-muted-foreground tabular-nums", fold.duration)}>
+          <span className={cn("px-1 text-xs text-muted-foreground", fold.duration)}>
             {total}
             {story.seconds} · {count}
             {story.shots}

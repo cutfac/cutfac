@@ -96,7 +96,7 @@ export function ReadOnlyCut({
       )}
     >
       {number !== undefined && (
-        <header className="mb-2 flex items-center gap-2 text-xs tabular-nums">
+        <header className="mb-2 flex items-center gap-2 text-xs">
           <span className="shrink-0 rounded-lg bg-muted px-2 py-1 font-semibold">
             {String(number).padStart(2, "0")}
           </span>

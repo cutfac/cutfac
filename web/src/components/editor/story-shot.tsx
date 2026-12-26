@@ -171,7 +171,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
     >
       <header
         className={cn(
-          "mb-2 flex items-center text-xs tabular-nums",
+          "mb-2 flex items-center text-xs",
           compact && !small ? "flex-wrap gap-x-1 gap-y-1" : "gap-1",
         )}
       >

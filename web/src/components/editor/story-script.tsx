@@ -50,7 +50,7 @@ export function StoryScript({
                     choose(i + 1);
                   }}
                 >
-                  <span className="min-w-0 truncate tabular-nums" title={time.title}>
+                  <span className="min-w-0 truncate" title={time.title}>
                     {time.label}
                   </span>
                   <span className="grid content-start gap-1">

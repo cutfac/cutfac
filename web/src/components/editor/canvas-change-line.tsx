@@ -39,9 +39,9 @@ export function CanvasChangeLine({ item, feedback }: { item: ItemDetail; feedbac
 
   return (
     <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-      {total > 0 ? <span className="tabular-nums">{t.requestChanged(total)}</span> : null}
-      {stale > 0 ? <span className="tabular-nums">{t.skippedCount(stale)}</span> : null}
-      {repeated > 0 ? <span className="tabular-nums">{t.repeatedNotes(repeated)}</span> : null}
+      {total > 0 ? <span>{t.requestChanged(total)}</span> : null}
+      {stale > 0 ? <span>{t.skippedCount(stale)}</span> : null}
+      {repeated > 0 ? <span>{t.repeatedNotes(repeated)}</span> : null}
       {total > 0 && undone ? <span>{t.undoneShort}</span> : null}
       {total > 0 && !undone ? (
         <Button variant="ghost" pill size="xs" disabled={undoing} onClick={() => void undo()}>

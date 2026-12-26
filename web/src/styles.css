@@ -12,6 +12,8 @@
   --typeset-size: 15px;
   --typeset-leading: 1.75;
   --typeset-flow: 1.25em;
+  /* Prose reads with proportional numbers; a table in it keeps its own tabular figures. */
+  font-variant-numeric: proportional-nums;
 }
 
 /* Agent replies in the chat: body-sized and tighter, so a reply reads as a message, not a page. */
@@ -22,6 +24,7 @@
   --typeset-size: 13px;
   --typeset-leading: 1.6;
   --typeset-flow: 0.75em;
+  font-variant-numeric: proportional-nums;
 }
 
 @theme {
@@ -256,8 +259,10 @@
   [data-slot$="-content"] {
     -webkit-app-region: no-drag;
   }
+  /* Numbers keep one width across the app, so a running time or progress count that changes
+     in place doesn't shift the words around it. */
   html {
-    @apply font-sans antialiased;
+    @apply font-sans tabular-nums antialiased;
     color-scheme: dark;
     overscroll-behavior: none;
   }

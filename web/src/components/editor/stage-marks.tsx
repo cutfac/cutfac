@@ -114,7 +114,7 @@ export function RegionBox({
       >
         <button
           type="button"
-          className="rounded-md px-1.5 py-0.5 tabular-nums hover:bg-foreground/10"
+          className="rounded-md px-1.5 py-0.5 hover:bg-foreground/10"
           title={t.target.goToBox}
           onClick={() => {
             player.pause();

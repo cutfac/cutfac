@@ -169,7 +169,7 @@ function SessionLine({ session }: { session: RunSession }) {
   }
 
   return parts.length ? (
-    <p className="text-xs wrap-anywhere text-muted-foreground tabular-nums">{parts.join(" · ")}</p>
+    <p className="text-xs wrap-anywhere text-muted-foreground">{parts.join(" · ")}</p>
   ) : null;
 }
 

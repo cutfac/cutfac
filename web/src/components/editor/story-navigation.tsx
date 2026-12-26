@@ -104,7 +104,7 @@ export function ZoomMenu({ actions }: { actions: ReturnType<typeof useCanvasZoom
         title={t.zoom}
         render={<Button size="sm" variant="quiet" className="min-w-14" />}
       >
-        <span className="tabular-nums">{Math.round(zoom * 100)}%</span>
+        <span>{Math.round(zoom * 100)}%</span>
       </DropdownMenuTrigger>
       <CanvasMenuContent>
         {Object.values(actions).map(({ id, icon: Icon, label, keys, run }) => (

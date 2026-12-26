@@ -191,7 +191,7 @@ function Column({
       {/* A quiet name and count, as Codex heads the groups in its sidebar. */}
       <h2 className="flex items-center justify-between px-1.5 pt-1 text-xs font-medium text-muted-foreground">
         {t.status[status]}
-        <span className="tabular-nums">{count}</span>
+        <span>{count}</span>
       </h2>
       <div className="-m-1 flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-1">
         {count === 0 ? (
@@ -260,7 +260,7 @@ function CardBody({
                 .join(" · ")}
             </span>
             {work.kind === "quiet" && item.openFeedback > 0 ? (
-              <span className="flex shrink-0 items-center gap-1 tabular-nums">
+              <span className="flex shrink-0 items-center gap-1">
                 <MessageSquareIcon aria-hidden className="size-3" />
                 {t.board.openFeedback(item.openFeedback)}
               </span>

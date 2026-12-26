@@ -221,7 +221,7 @@ export function CaptionEditor({
         >
           <MinusIcon />
         </Button>
-        <span className="text-xs tabular-nums">{caption.size}</span>
+        <span className="text-xs">{caption.size}</span>
         <Button
           size="icon-xs"
           variant="ghost"

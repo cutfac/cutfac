@@ -285,17 +285,17 @@ export function CanvasRowHeader({
       {detailed && layout.stats && (
         <>
           {kind === "inactive" && (
-            <span className="shrink-0 whitespace-nowrap tabular-nums">
+            <span className="shrink-0 whitespace-nowrap">
               {total}
               {s.seconds} · {shotCount}
               {s.shots}
             </span>
           )}
           {!viewing && versionLabel !== undefined && (
-            <span className="shrink-0 whitespace-nowrap tabular-nums">{versionLabel}</span>
+            <span className="shrink-0 whitespace-nowrap">{versionLabel}</span>
           )}
           {painted > 0 && (
-            <span className="shrink-0 whitespace-nowrap tabular-nums">
+            <span className="shrink-0 whitespace-nowrap">
               {s.color} {painted}/{shotCount}
             </span>
           )}

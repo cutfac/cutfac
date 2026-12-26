@@ -77,7 +77,7 @@ export function Ago({ at }: { at: string }) {
   const locale = useLocale();
 
   return (
-    <time dateTime={at} title={new Date(at).toLocaleString(locale)} className="tabular-nums">
+    <time dateTime={at} title={new Date(at).toLocaleString(locale)}>
       {formatAgo(at, locale)}
     </time>
   );

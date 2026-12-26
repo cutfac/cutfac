@@ -237,7 +237,7 @@ function Panes({
                 <span className="truncate">
                   {label}
                   {anchor && range && (
-                    <span className="ml-2 text-muted-foreground tabular-nums">
+                    <span className="ml-2 text-muted-foreground">
                       {formatEdge(range.start)}
                       {target.end !== undefined && "–" + formatEdge(range.end)}
                     </span>

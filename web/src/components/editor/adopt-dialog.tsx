@@ -90,7 +90,7 @@ export function AdoptDialogBody({
               disabled={applying}
               onChange={(event) => onToggle(choice.shot, event.target.checked)}
             />
-            <span className="shrink-0 font-medium tabular-nums">{t.cut(choice.number)}</span>
+            <span className="shrink-0 font-medium">{t.cut(choice.number)}</span>
             <span className="min-w-0 text-muted-foreground select-text">{choice.headline}</span>
           </label>
         ))}

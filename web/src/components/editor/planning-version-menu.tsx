@@ -145,7 +145,7 @@ export function PlanningBreadcrumb({
       </div>
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button size="xs" variant="quiet" className="ml-0.5" />}>
-          <span className="tabular-nums">{number(version)}</span>
+          <span>{number(version)}</span>
           {active && <CheckIcon className="size-3 text-muted-foreground" aria-label={t.current} />}
           <ChevronDownIcon />
         </DropdownMenuTrigger>
@@ -168,7 +168,7 @@ export function PlanningBreadcrumb({
           {actions && <DropdownMenuSeparator />}
           {sameStage.toReversed().map((v) => (
             <DropdownMenuItem key={v.id} onClick={() => show(v)} disabled={v.id === version.id}>
-              <span className="tabular-nums">{number(v)}</span>
+              <span>{number(v)}</span>
               <span className="truncate">{planTitle(v.value)}</span>
               {v.id === version.id && <CheckIcon className="ml-auto" />}
             </DropdownMenuItem>

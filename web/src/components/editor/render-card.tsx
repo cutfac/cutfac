@@ -342,7 +342,7 @@ export function RenderCard({
               ))}
             </ol>
             <Progress value={Option.isSome(share) ? Math.round(share.value * 100) : null} />
-            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs whitespace-nowrap text-muted-foreground">
               {progress.unit === "frames" &&
               progress.done !== undefined &&
               progress.total !== undefined ? (
@@ -380,9 +380,7 @@ function ShellCard({ command, now, compact }: { command: string; now: number; co
       <div className="flex items-center gap-2 text-foreground">
         <Spinner />
         {t.render.rendering}
-        <span className="ml-auto text-muted-foreground tabular-nums">
-          {spanTime(Math.max(0, now - since))}
-        </span>
+        <span className="ml-auto text-muted-foreground">{spanTime(Math.max(0, now - since))}</span>
       </div>
       {compact ? null : (
         <>
@@ -460,7 +458,7 @@ function Versions({ versions }: { versions: ReadonlyArray<RenderState> }) {
   const t = useMessages();
 
   return (
-    <p className="text-xs text-muted-foreground tabular-nums">
+    <p className="text-xs text-muted-foreground">
       {versions.map((version) => `${version.label} ${versionState(version, t)}`).join(" · ")}
     </p>
   );

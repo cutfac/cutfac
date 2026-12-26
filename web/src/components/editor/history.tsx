@@ -214,9 +214,7 @@ function RequestEntry({ latest, earlier, number, body }: RequestEntryProps) {
 
   const title = (
     <>
-      {number === undefined ? null : (
-        <span className="text-muted-foreground tabular-nums">#{number} </span>
-      )}
+      {number === undefined ? null : <span className="text-muted-foreground">#{number} </span>}
       {body === undefined ? t.history.goneRequest : `“${quote(body)}”`}
     </>
   );

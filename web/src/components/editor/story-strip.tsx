@@ -414,7 +414,7 @@ function StoryStripView({
                         <span className="pointer-events-none flex size-5 shrink-0 items-center justify-evenly overflow-hidden rounded-md bg-muted text-xs leading-none">
                           <StoryDrawing shot={segment.shot} />
                         </span>
-                        <span className="shrink-0 font-medium tabular-nums">{segment.number}</span>
+                        <span className="shrink-0 font-medium">{segment.number}</span>
                       </>
                     ) : (
                       <span className="truncate font-medium">{label.label}</span>

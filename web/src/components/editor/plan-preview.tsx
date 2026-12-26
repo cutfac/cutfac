@@ -57,7 +57,7 @@ function ShotCard({
 
   return (
     <div className={style(edited)}>
-      <div className="mb-1 flex justify-between gap-2 text-xs text-muted-foreground tabular-nums">
+      <div className="mb-1 flex justify-between gap-2 text-xs text-muted-foreground">
         <span className="shrink-0">{story.selection(String(beat.number))}</span>
         <span className="min-w-0 truncate" title={story.planTime}>
           {planTimeLabels(start, end, story).label}

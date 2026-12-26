@@ -193,7 +193,7 @@ export function SelectionBar({
     <div className="flex min-h-8 w-fit max-w-full flex-wrap items-center gap-0.5 rounded-3xl bg-popover p-1 text-xs whitespace-nowrap text-muted-foreground shadow-md ring-1 ring-foreground/10">
       <span
         title={selection?.subjects ?? label}
-        className="max-w-36 truncate px-2 font-medium text-foreground tabular-nums"
+        className="max-w-36 truncate px-2 font-medium text-foreground"
       >
         {label}
       </span>

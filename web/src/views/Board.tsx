@@ -158,7 +158,7 @@ export function Board() {
         title={t.board.title}
         aside={
           items ? (
-            <span className="shrink-0 text-sm text-muted-foreground tabular-nums">
+            <span className="shrink-0 text-sm text-muted-foreground">
               {t.board.count(items.length)}
             </span>
           ) : null

@@ -250,7 +250,7 @@ function UserMessage({
         {isEmptyTarget(target) ? null : (
           <Button variant="soft" pill size="xs" title={t.chat.showTarget} onClick={show}>
             <CrosshairIcon data-icon="inline-start" />
-            <span className="tabular-nums">
+            <span>
               {describeRequestTarget(target, feedback.shot, t.target.boxAt, (cut) =>
                 t.strip.cutsLabel(cut),
               )}
@@ -304,7 +304,7 @@ function UserMessage({
           </span>
         ) : null}
         <MessageFooter>
-          {number === undefined ? null : <span className="tabular-nums">#{number}</span>}
+          {number === undefined ? null : <span>#{number}</span>}
           {number === undefined ? "" : " · "}
           {Option.match(about, { onNone: () => "", onSome: (name) => `${name} · ` })}
           {clockTime(feedback.at, locale)}
@@ -350,7 +350,7 @@ function Waiting({
           {t.chat.waiting(agent, ahead)}
         </p>
         {wanted !== undefined && wanted > 1 ? (
-          <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
+          <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
             {t.chat.versionsRequested(wanted)}
           </span>
         ) : null}

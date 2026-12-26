@@ -129,7 +129,7 @@ export function SceneStrip({ item, track, media, target, onRefresh }: SceneStrip
     <section aria-label={t.title} className="flex min-w-0 shrink-0 flex-col gap-1.5">
       <div className="flex min-h-6 min-w-0 items-center gap-2 text-xs">
         <span className="shrink-0 font-medium">{t.title}</span>
-        <span className="text-muted-foreground tabular-nums" aria-live="polite">
+        <span className="text-muted-foreground" aria-live="polite">
           {ready.length}/{scenes.length}
         </span>
         {question ? (
@@ -193,7 +193,7 @@ export function SceneStrip({ item, track, media, target, onRefresh }: SceneStrip
 
           const content = (
             <>
-              <span className="flex h-11 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted text-xs text-muted-foreground tabular-nums">
+              <span className="flex h-11 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted text-xs text-muted-foreground">
                 {scene.version !== undefined ? (
                   <SceneThumbnail
                     src={fileUrl(root + scene.id + "/" + SCENE_FILE, scene.version)}
@@ -208,7 +208,7 @@ export function SceneStrip({ item, track, media, target, onRefresh }: SceneStrip
                 <span className="truncate font-medium">{scene.title}</span>
                 <span
                   className={cn(
-                    "truncate tabular-nums",
+                    "truncate",
                     scene.asking || scene.changed ? "text-brand" : "text-muted-foreground",
                   )}
                 >

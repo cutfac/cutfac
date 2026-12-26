@@ -363,7 +363,7 @@ export function CutCompare({
           className="h-4 w-full accent-brand disabled:opacity-50"
         />
         <div className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate text-muted-foreground tabular-nums">{timeLabel}</span>
+          <span className="min-w-0 truncate text-muted-foreground">{timeLabel}</span>
           <Button
             size="xs"
             variant="outline"

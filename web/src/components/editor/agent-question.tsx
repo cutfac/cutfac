@@ -137,7 +137,7 @@ function TimeLink({ node: _node, children, ...props }: ComponentProps<"a"> & { n
     <button
       type="button"
       title={t.chat.pickTime}
-      className="rounded-sm font-medium text-brand tabular-nums underline-offset-4 hover:underline"
+      className="rounded-sm font-medium text-brand underline-offset-4 hover:underline"
       onClick={() => onPick(from, to === undefined || duration === 0 ? to : Math.min(to, duration))}
     >
       {children}

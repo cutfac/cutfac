@@ -138,7 +138,7 @@ function IdeaChip({ idea, onPick }: { idea: Idea; onPick: (idea: PickedIdea) => 
       ) : null}
       <span className="truncate">{idea.title}</span>
       {seconds === undefined ? null : (
-        <span className="text-muted-foreground tabular-nums">{t.composer.seconds(seconds)}</span>
+        <span className="text-muted-foreground">{t.composer.seconds(seconds)}</span>
       )}
     </Button>
   );

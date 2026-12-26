@@ -83,7 +83,7 @@ function Recording({ stream }: { stream: MediaStream }) {
         aria-hidden="true"
         className="h-4 w-12 motion-reduce:hidden"
       />
-      <span aria-hidden="true" className="tabular-nums">
+      <span aria-hidden="true">
         {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
       </span>
     </>

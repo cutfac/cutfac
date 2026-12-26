@@ -92,7 +92,7 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
                 detach?.reveal();
               }}
             >
-              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+              <span className="shrink-0 text-xs text-muted-foreground">
                 {historyLabel(record, number, parent, t)}
               </span>
               {rowVersions.has(record.version) && (

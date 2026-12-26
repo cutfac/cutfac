@@ -70,7 +70,7 @@ export function FirstCut({ item, run, view }: FirstCutProps) {
           {progress?.unit === "frames" &&
           progress.done !== undefined &&
           progress.total !== undefined ? (
-            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+            <span className="shrink-0 text-xs text-muted-foreground">
               {t.render.frames(progress.done, progress.total)}
             </span>
           ) : null}
@@ -83,12 +83,12 @@ export function FirstCut({ item, run, view }: FirstCutProps) {
               {t.render.stop}
             </Button>
           ) : start > 0 ? (
-            <span className="text-muted-foreground tabular-nums">{spanTime(now - start)}</span>
+            <span className="text-muted-foreground">{spanTime(now - start)}</span>
           ) : null}
         </div>
         {percent !== null ? <Progress aria-label={t.render.rendering} value={percent} /> : null}
         {rendering ? (
-          <div className="flex justify-between gap-2 text-xs text-muted-foreground tabular-nums">
+          <div className="flex justify-between gap-2 text-xs text-muted-foreground">
             <span>{t.render.elapsed(spanTime(now - start))}</span>
             {percent !== null ? <span>{t.item.overall(percent)}</span> : null}
           </div>
@@ -157,7 +157,7 @@ function ScenePlan({
                   ) : (
                     shot.sketch
                   )}
-                  <span className="absolute top-1 left-1 rounded-md bg-background/90 px-1.5 text-xs tabular-nums">
+                  <span className="absolute top-1 left-1 rounded-md bg-background/90 px-1.5 text-xs">
                     {i + 1}
                   </span>
                 </div>
@@ -195,7 +195,7 @@ function ScenePlan({
             {shots.map(({ time, text }, index) => (
               <li key={index} className="col-span-2 grid grid-cols-subgrid items-baseline">
                 {time ? (
-                  <span className="rounded-lg bg-muted px-2 py-0.5 text-xs text-muted-foreground tabular-nums">
+                  <span className="rounded-lg bg-muted px-2 py-0.5 text-xs text-muted-foreground">
                     {time}
                   </span>
                 ) : null}

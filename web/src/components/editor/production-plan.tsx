@@ -218,9 +218,7 @@ export function ProductionPlan({
         <PanelsTopLeftIcon />
         {t.viewPlan}
         {version && (
-          <span className="text-muted-foreground tabular-nums">
-            {t.version(versions.indexOf(version) + 1)}
-          </span>
+          <span className="text-muted-foreground">{t.version(versions.indexOf(version) + 1)}</span>
         )}
       </DialogTrigger>
       {open && (

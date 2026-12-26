@@ -73,7 +73,7 @@ function Playhead({ beats }: { beats: readonly Beat[] }) {
               aria-current={i === index ? "step" : undefined}
               onClick={() => dispatch({ type: "seek", index: i })}
               className={cn(
-                "relative h-8 min-w-8 grow-(--length) basis-0 overflow-hidden rounded-lg text-xs font-medium tabular-nums outline-none hover:bg-foreground/15 focus-visible:ring-2 focus-visible:ring-selection focus-visible:ring-inset",
+                "relative h-8 min-w-8 grow-(--length) basis-0 overflow-hidden rounded-lg text-xs font-medium outline-none hover:bg-foreground/15 focus-visible:ring-2 focus-visible:ring-selection focus-visible:ring-inset",
                 i === index ? "bg-brand/25" : "bg-foreground/5",
               )}
               style={{ "--length": shot.seconds }}
@@ -90,7 +90,7 @@ function Playhead({ beats }: { beats: readonly Beat[] }) {
           );
         })}
       </fieldset>
-      <span className="shrink-0 text-sm tabular-nums">
+      <span className="shrink-0 text-sm">
         {seconds.toFixed(1)} / {total}
         {t.seconds}
       </span>
@@ -205,7 +205,7 @@ export function StoryPlayer({
             key={number}
             className="grid min-h-0 content-start gap-3 overflow-auto text-sm leading-relaxed wrap-anywhere break-keep"
           >
-            <p className="flex items-center gap-2 text-muted-foreground tabular-nums">
+            <p className="flex items-center gap-2 text-muted-foreground">
               <span className="shrink-0 rounded-lg bg-brand px-2 py-0.5 font-semibold text-brand-foreground">
                 {t.selection(String(number))}
               </span>

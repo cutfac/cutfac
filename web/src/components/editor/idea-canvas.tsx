@@ -144,7 +144,7 @@ function Card({ data }: NodeProps<IdeaNode>) {
         >
           <span
             className={cn(
-              "flex size-7 items-center justify-center rounded-full border tabular-nums",
+              "flex size-7 items-center justify-center rounded-full border",
               chosen ? "border-brand bg-brand text-brand-foreground" : "text-muted-foreground",
             )}
           >

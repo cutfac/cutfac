@@ -35,7 +35,7 @@ export function PlanningElapsed() {
   if (start <= 0) return null;
 
   return (
-    <span className="text-sm text-muted-foreground tabular-nums">
+    <span className="text-sm text-muted-foreground">
       {render.elapsed(spanTime(Math.max(0, now - start)))}
     </span>
   );

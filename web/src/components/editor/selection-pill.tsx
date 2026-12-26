@@ -54,7 +54,7 @@ export function SelectionPill({
 
   return (
     <div className="flex w-fit flex-wrap items-center gap-1">
-      <span className="flex w-fit max-w-full items-center gap-1 rounded-full bg-selection p-0.5 text-xs font-medium text-selection-foreground tabular-nums">
+      <span className="flex w-fit max-w-full items-center gap-1 rounded-full bg-selection p-0.5 text-xs font-medium text-selection-foreground">
         {grip?.capture ? (
           <SelectionHandle capture={grip.capture} inputRef={inputRef}>
             {label}

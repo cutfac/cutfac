@@ -117,7 +117,7 @@ export function SentMessage({
           <p className="whitespace-pre-wrap">{body}</p>
         </BubbleContent>
         {versions !== undefined && versions > 1 ? (
-          <span className="self-end text-xs font-medium text-muted-foreground tabular-nums">
+          <span className="self-end text-xs font-medium text-muted-foreground">
             {t.chat.versionsRequested(versions)}
           </span>
         ) : null}

@@ -127,7 +127,7 @@ export function Transport({
         </Hint>
       ) : null}
       {zoom ? (
-        <span className="text-xs text-muted-foreground tabular-nums">
+        <span className="text-xs text-muted-foreground">
           {formatEdge(zoom.start)}–{formatEdge(zoom.end)}
         </span>
       ) : null}
@@ -214,7 +214,7 @@ function SelectTime({
             setOpen(false);
           }}
         >
-          <div className="grid grid-cols-2 gap-2 tabular-nums">
+          <div className="grid grid-cols-2 gap-2">
             <label className="space-y-1 text-xs">
               {t.startTime}
               <Input
@@ -255,7 +255,7 @@ function Clock({ player, duration }: { player: Player; duration: number }) {
   );
 
   return (
-    <span className="text-sm text-muted-foreground tabular-nums">
+    <span className="text-sm text-muted-foreground">
       <span className="inline-grid text-right text-foreground">
         <span className="invisible col-start-1 row-start-1" aria-hidden="true">
           {formatTime(duration)}00

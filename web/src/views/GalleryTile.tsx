@@ -177,7 +177,7 @@ export function Tile({
                 {item.format ? ` · ${formatTitle(item.format)}` : null}
               </span>
               {work.kind === "quiet" && item.openFeedback > 0 ? (
-                <span className="flex shrink-0 items-center gap-1 tabular-nums">
+                <span className="flex shrink-0 items-center gap-1">
                   <MessageSquareIcon aria-hidden className="size-3" />
                   {t.board.openFeedback(item.openFeedback)}
                 </span>

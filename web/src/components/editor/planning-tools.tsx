@@ -133,7 +133,7 @@ export function PlanningActions({
           )}
           {dirty && (
             <>
-              <span className="text-xs text-muted-foreground tabular-nums">
+              <span className="text-xs text-muted-foreground">
                 {changed ? canvasBar.edits(changed) : t.edited}
               </span>
               <Button
@@ -382,7 +382,7 @@ export function ProductionDialog({ close }: { close: () => void }) {
         {page.kind === "board" && (
           <div className="flex min-w-0 flex-wrap items-center gap-2 rounded-2xl bg-muted p-3 text-sm">
             <span className="mr-auto truncate">{page.plan.title}</span>
-            <span className="tabular-nums">
+            <span>
               {timeline(page.plan.shots).at(-1)?.end}
               {t.story.seconds} · {page.plan.shots.length}
               {t.story.shots}

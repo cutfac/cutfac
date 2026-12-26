@@ -108,7 +108,7 @@ function ChangeMenu({
         <Icon data-icon="inline-start" />
         <span className="hidden @[27rem]:inline">{label}</span>
         {current === undefined ? null : (
-          <span className="tabular-nums">
+          <span>
             {current}
             {unit}
           </span>
@@ -315,7 +315,7 @@ export function RangeActions({ clips }: { clips: ClipEditing }) {
       aria-label={t.editRange}
       className="@container flex min-w-0 items-center gap-0.5 rounded-2xl bg-foreground/4 p-1"
     >
-      <span className="mr-auto hidden px-2 text-xs font-medium text-muted-foreground tabular-nums @[24rem]:inline">
+      <span className="mr-auto hidden px-2 text-xs font-medium text-muted-foreground @[24rem]:inline">
         {t.clipDuration(+length.toFixed(2))}
       </span>
       <Replacement clips={clips} />

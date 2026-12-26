@@ -253,7 +253,7 @@ export function Timeline({
                   ? "end"
                   : "mid"
             }
-            className="pointer-events-none absolute bottom-full left-(--at) mb-1 -translate-x-1/2 rounded-md bg-popover px-1.5 py-0.5 text-xs text-popover-foreground tabular-nums shadow-sm ring-1 ring-foreground/10 data-[edge=end]:-translate-x-full data-[edge=start]:translate-x-0"
+            className="pointer-events-none absolute bottom-full left-(--at) mb-1 -translate-x-1/2 rounded-md bg-popover px-1.5 py-0.5 text-xs text-popover-foreground shadow-sm ring-1 ring-foreground/10 data-[edge=end]:-translate-x-full data-[edge=start]:translate-x-0"
           >
             {formatEdge(hover)}
           </span>
@@ -404,7 +404,7 @@ function Ruler({ view }: { view: TimelineWindow }) {
             aria-hidden="true"
             style={{ "--at": percent(fraction) }}
             data-edge={fraction < 0.06 ? "start" : fraction > 0.94 ? "end" : "mid"}
-            className="pointer-events-none absolute bottom-2.5 left-(--at) -translate-x-1/2 text-xs leading-none text-muted-foreground tabular-nums data-[edge=end]:-translate-x-full data-[edge=start]:translate-x-0"
+            className="pointer-events-none absolute bottom-2.5 left-(--at) -translate-x-1/2 text-xs leading-none text-muted-foreground data-[edge=end]:-translate-x-full data-[edge=start]:translate-x-0"
           >
             {text}
           </span>

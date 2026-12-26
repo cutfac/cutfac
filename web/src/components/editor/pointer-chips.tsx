@@ -143,7 +143,7 @@ function FrameCard({ title, part }: { title: string; part: NonNullable<ItemPoint
       )}
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="truncate font-medium">{title}</span>
-        <span className="tabular-nums">{partLabel(part, t)}</span>
+        <span>{partLabel(part, t)}</span>
         <span className="opacity-70">{hint}</span>
       </span>
     </span>

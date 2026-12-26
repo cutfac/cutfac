@@ -70,9 +70,7 @@ export function PartPanel({ part }: { part: VersionPart }) {
         return (
           <div key={item.id} className="flex min-w-0 flex-col gap-1.5 rounded-2xl bg-muted/50 p-2">
             <p>
-              <span className="tabular-nums">
-                {mine === undefined ? name : `${mine} · ${name}`}
-              </span>
+              <span>{mine === undefined ? name : `${mine} · ${name}`}</span>
             </p>
             {item.layer?.kind === "text" && item.layer.mine !== item.layer.theirs ? (
               <p className="text-xs whitespace-pre-line text-muted-foreground">

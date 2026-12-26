@@ -36,7 +36,7 @@ export function VersionsPicker({
         aria-label={`${t.composer.versions.label}: ${value}`}
       >
         <LayersIcon />
-        <span className="tabular-nums">{t.composer.versions.count(value)}</span>
+        <span>{t.composer.versions.count(value)}</span>
       </SelectTrigger>
       <SelectContent alignItemWithTrigger={false}>
         {counts.map((option) => (
