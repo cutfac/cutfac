@@ -987,3 +987,720 @@ test "draw_chat renders disk-backed review, compare, pending approval/question a
         }
     }
 }
+
+priv fn chat_test_draw_panel(s: StudioState, mut v: ui.View<StudioMsg>) {
+    draw_chat(s, mut v, 420.0, 746.0)
+}
+
+test "draw_chat full panel matches tabs, empty state, composer and footer at the clean-ref metrics" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.platform.profile.dir = "/chat-test-profile"
+            let w = ui.Scene.open<StudioMsg>(600u64, 420.0, 746.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert !(kind is .Idle)
+            let root = ui.key("chat-root")
+            let tabs = root.child("chat-tabs")
+            let tab0 = w.rect_of(tabs.child("chat-tab-row").child("chat-tab-list").child("chat-tab-0")) ?? ui.Rect.zero()
+            let tab1 = w.rect_of(tabs.child("chat-tab-row").child("chat-tab-list").child("chat-tab-1")) ?? ui.Rect.zero()
+            let grip = w.rect_of(tabs.child("chat-tab-row").child("chat-grip-wrap").child("chat-grip")) ?? ui.Rect.zero()
+            assert tab0.w >= 185.0 && tab0.w <= 187.0 && tab0.h == 32.0
+            assert tab0.x >= 7.5 && tab0.x <= 8.5 && tab0.y >= 7.5 && tab0.y <= 8.5
+            assert tab1.x >= 197.5 && tab1.x <= 198.5 && tab1.w >= 185.0 && tab1.w <= 187.0
+            assert grip.w == 24.0 && grip.h == 24.0
+            assert grip.x >= 387.5 && grip.x <= 388.5 && grip.y >= 11.5 && grip.y <= 12.5
+
+            // No update row and no overflow: the scroller has no scrollbar gutter, so the
+            // empty state spans 388pt (panel width - 32) and the 468pt content height.
+            let empty = w.rect_of(tabs.child("chat-content").child("chat-empty-wrap").child("chat-empty")) ?? ui.Rect.zero()
+            assert empty.x >= 15.5 && empty.x <= 16.5
+            assert empty.w >= 387.5 && empty.w <= 388.5 && empty.h >= 467.5 && empty.h <= 468.5
+            let header = w.rect_of(tabs.child("chat-content").child("chat-empty-wrap").child("chat-empty")
+                .child("chat-empty-header")) ?? ui.Rect.zero()
+            assert header.w >= 291.5 && header.w <= 292.5 && header.x >= 63.5 && header.x <= 64.5
+            assert header.y >= 179.9 && header.y <= 181.3
+            let tile = w.rect_of(tabs.child("chat-content").child("chat-empty-wrap").child("chat-empty")
+                .child("chat-empty-header").child("chat-empty-tile-row").child("chat-empty-icon")) ?? ui.Rect.zero()
+            assert tile.w == 40.0 && tile.h == 40.0
+            assert tile.y >= 179.9 && tile.y <= 181.3
+            assert tile.x >= 189.5 && tile.x <= 190.5
+            let title_box = w.rect_of(tabs.child("chat-content").child("chat-empty-wrap").child("chat-empty")
+                .child("chat-empty-header").child("chat-empty-title")) ?? ui.Rect.zero()
+            assert title_box.y >= 235.9 && title_box.y <= 237.3 && title_box.h == 28.0
+            let title_text = w.rect_of(tabs.child("chat-content").child("chat-empty-wrap").child("chat-empty")
+                .child("chat-empty-header").child("chat-empty-title").child("text")) ?? ui.Rect.zero()
+            let title_center = title_text.x + title_text.w * 0.5
+            assert title_center >= 208.5 && title_center <= 211.5
+            let desc_col = tabs.child("chat-content").child("chat-empty-wrap").child("chat-empty")
+                .child("chat-empty-header").child("chat-empty-desc")
+            let d0 = w.rect_of(desc_col.child("chat-desc-line-0")) ?? ui.Rect.zero()
+            let d1 = w.rect_of(desc_col.child("chat-desc-line-1")) ?? ui.Rect.zero()
+            let d5 = w.rect_of(desc_col.child("chat-desc-line-5")) ?? ui.Rect.zero()
+            assert d0.y >= 271.9 && d0.y <= 273.3 && d0.h >= 21.0 && d0.h <= 21.3
+            assert d1.y >= 293.0 && d1.y <= 294.5
+            assert d5.y >= 377.5 && d5.y <= 379.0
+            assert w.rect_of(desc_col.child("chat-desc-line-6")).is_none()
+            assert d0.w >= 291.5 && d0.w <= 292.5
+
+            // Whole-video chips wrap two on the first row and one on the second.
+            let ideas_block = root.child("chat-ideas-wrap").child("chat-ideas-block")
+            let heading = w.rect_of(ideas_block.child("chat-ask-heading")) ?? ui.Rect.zero()
+            assert heading.y >= 535.3 && heading.y <= 536.7 && heading.h == 16.0
+            let ideas = ideas_block.child("chat-ideas")
+            let c00 = w.rect_of(ideas.child("chat-idea-row-0").child("chat-chip-0")) ?? ui.Rect.zero()
+            let c01 = w.rect_of(ideas.child("chat-idea-row-0").child("chat-chip-1")) ?? ui.Rect.zero()
+            let c10 = w.rect_of(ideas.child("chat-idea-row-1").child("chat-chip-0")) ?? ui.Rect.zero()
+            assert c00.h == 24.0 && c01.h == 24.0 && c10.h == 24.0
+            assert c00.y >= 557.3 && c00.y <= 558.7
+            assert c10.y >= 587.3 && c10.y <= 588.7
+            assert c00.w >= 100.0 && c01.w > c00.w && c10.w > c00.w
+            assert c01.x >= c00.right() + 5.5
+
+            // Composer input group 396x82 at x=12, y=620 with the 34pt field and 46pt addon.
+            let composer = root.child("chat-composer")
+            let input = w.rect_of(composer.child("chat-input")) ?? ui.Rect.zero()
+            let field = w.rect_of(composer.child("chat-input").child("chat-draft-$id-${s.chat.target_created}")) ?? ui.Rect.zero()
+            let addon = w.rect_of(composer.child("chat-input").child("chat-addon")) ?? ui.Rect.zero()
+            let plus = w.rect_of(composer.child("chat-input").child("chat-addon").child("chat-plus")) ?? ui.Rect.zero()
+            let mic = w.rect_of(composer.child("chat-input").child("chat-addon").child("chat-dictate")) ?? ui.Rect.zero()
+            let send = w.rect_of(composer.child("chat-input").child("chat-addon").child("chat-primary")) ?? ui.Rect.zero()
+            assert input.x >= 11.5 && input.x <= 12.5 && input.w >= 395.5 && input.w <= 396.5 && input.h == 82.0
+            assert input.y >= 619.3 && input.y <= 620.7
+            assert field.x >= 12.5 && field.x <= 13.5 && field.w >= 393.5 && field.w <= 394.5 && field.h == 34.0
+            assert field.y >= 620.5 && field.y <= 622.2
+            assert addon.x >= 12.5 && addon.x <= 13.5 && addon.y >= 654.5 && addon.y <= 656.0 && addon.h == 46.0
+            assert plus.w == 32.0 && plus.h == 32.0 && plus.x >= 20.5 && plus.x <= 21.5
+            assert mic.w == 32.0 && send.w == 32.0
+            assert send.x >= 366.5 && send.x <= 367.5 && send.right() <= 399.5
+
+            // Footer row: versions select left, model/effort right.
+            let footer = w.rect_of(composer.child("chat-options")) ?? ui.Rect.zero()
+            assert footer.x >= 11.5 && footer.x <= 12.5 && footer.w >= 395.5 && footer.w <= 396.5
+            assert footer.h == 28.0 && footer.y >= 705.3 && footer.y <= 706.7
+            let variants = w.rect_of(composer.child("chat-options").child("chat-variants")) ?? ui.Rect.zero()
+            let model = w.rect_of(composer.child("chat-options").child("chat-options-right").child("chat-agent")) ?? ui.Rect.zero()
+            let effort = w.rect_of(composer.child("chat-options").child("chat-options-right").child("chat-effort")) ?? ui.Rect.zero()
+            assert variants.h == 28.0 && variants.w >= 100.0 && variants.w <= 140.0
+            assert model.h == 24.0 && effort.h == 24.0
+            assert effort.right() <= 408.5
+            assert w.rect_of(root.child("chat-update-wrap")).is_none()
+
+            // With an agent update notice, the 32pt row appears and takes 40pt from the scroller.
+            s.chat.agent_update = "Claude Code 2.1.358 is available (you have 2.1.323)."
+            w.invalidate()
+            let kind_upd = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert !(kind_upd is .Idle)
+            let update = w.rect_of(root.child("chat-update-wrap").child("chat-update-row").child("chat-update")) ?? ui.Rect.zero()
+            let dismiss = w.rect_of(root.child("chat-update-wrap").child("chat-update-row").child("chat-update-dismiss")) ?? ui.Rect.zero()
+            assert update.h == 24.0 && update.w > 40.0 && dismiss.w == 24.0 && dismiss.h == 24.0
+            assert update.y >= 700.0 && update.bottom() <= 734.5
+            let empty_upd = w.rect_of(tabs.child("chat-content").child("chat-empty-wrap").child("chat-empty")) ?? ui.Rect.zero()
+            assert empty_upd.h >= 427.5 && empty_upd.h <= 428.5
+        }
+    }
+}
+
+test "chat range pill, caption notice and empty-state layout match the recaptured dumps" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.platform.profile.dir = "/chat-test-profile"
+            s.range_start = 6.567
+            s.range_end = 10.767
+            s.edit.caption_new = true
+            let w = ui.Scene.open<StudioMsg>(601u64, 420.0, 746.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert !(kind is .Idle)
+            let root = ui.key("chat-root")
+            let notice = w.rect_of(root.child("chat-caption-notice")) ?? ui.Rect.zero()
+            assert notice.h == 16.0 && notice.y >= 471.3 && notice.y <= 472.7
+            let pill = w.rect_of(root.child("chat-pill-row").child("chat-selection-pill")) ?? ui.Rect.zero()
+            assert pill.h == 28.0 && pill.x >= 11.5 && pill.x <= 12.5
+            assert pill.y >= 583.3 && pill.y <= 584.7
+            let pill_clear = w.rect_of(root.child("chat-pill-row").child("chat-selection-pill").child("chat-pill-clear")) ?? ui.Rect.zero()
+            assert pill_clear.w == 24.0 && pill_clear.h == 24.0
+            let ideas = root.child("chat-ideas-wrap").child("chat-ideas-block").child("chat-ideas")
+            let c00 = w.rect_of(ideas.child("chat-idea-row-0").child("chat-chip-0")) ?? ui.Rect.zero()
+            let c10 = w.rect_of(ideas.child("chat-idea-row-1").child("chat-chip-0")) ?? ui.Rect.zero()
+            assert c00.h == 24.0 && c10.h == 24.0 && c10.y > c00.y
+            assert c00.y >= 521.3 && c00.y <= 522.7
+            assert c10.y >= 551.3 && c10.y <= 552.7
+            assert c00.w >= 80.0 && c10.w >= 80.0
+            let input = w.rect_of(root.child("chat-composer").child("chat-input")) ?? ui.Rect.zero()
+            assert input.y >= 619.3 && input.y <= 620.7
+            assert input.h == 82.0
+            let empty = w.rect_of(root.child("chat-tabs").child("chat-content").child("chat-empty-wrap").child("chat-empty")) ?? ui.Rect.zero()
+            assert empty.w >= 387.5 && empty.w <= 388.5
+            assert empty.h >= 415.5 && empty.h <= 416.5
+            let tile = w.rect_of(root.child("chat-tabs").child("chat-content").child("chat-empty-wrap").child("chat-empty")
+                .child("chat-empty-header").child("chat-empty-tile-row").child("chat-empty-icon")) ?? ui.Rect.zero()
+            assert tile.y >= 153.9 && tile.y <= 155.3
+
+            // Without the caption notice the scroller grows to 432pt; the pill/composer stay put.
+            s.edit.caption_new = false
+            w.invalidate()
+            let kind2 = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert !(kind2 is .Idle)
+            assert w.rect_of(root.child("chat-caption-notice")).is_none()
+            let empty2 = w.rect_of(root.child("chat-tabs").child("chat-content").child("chat-empty-wrap").child("chat-empty")) ?? ui.Rect.zero()
+            assert empty2.h >= 431.5 && empty2.h <= 432.5
+            let pill2 = w.rect_of(root.child("chat-pill-row").child("chat-selection-pill")) ?? ui.Rect.zero()
+            assert pill2.y >= 583.3 && pill2.y <= 584.7
+            let tile2 = w.rect_of(root.child("chat-tabs").child("chat-content").child("chat-empty-wrap").child("chat-empty")
+                .child("chat-empty-header").child("chat-empty-tile-row").child("chat-empty-icon")) ?? ui.Rect.zero()
+            assert tile2.y >= 162.0 && tile2.y <= 163.5
+            assert tile2.x >= 189.5 && tile2.x <= 190.5
+        }
+    }
+}
+
+test "chat details tab edits save through checked item updates and keep newer item.yaml" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            on_chat(ws, mut s, .SetTab(1u8))
+            assert s.chat.tab == 1u8
+            assert s.chat.details_title == "Launch Teaser"
+            assert s.chat.details_hook == "3-second hook"
+            assert s.chat.details_notes.is_empty()
+
+            on_chat(ws, mut s, .DetailsField(0u8, "Morning pour-over in 20 seconds"))
+            assert s.chat.details_title_dirty
+            on_chat(ws, mut s, .SaveDetails(0u8))
+            assert s.chat.error.is_empty()
+            assert cutfac.core.get_item(ws, id.clone())?.title == "Morning pour-over in 20 seconds"
+            assert !s.chat.details_title_dirty
+
+            on_chat(ws, mut s, .DetailsField(1u8, "The cup first, then how we got there"))
+            on_chat(ws, mut s, .SaveDetails(1u8))
+            assert cutfac.core.get_item(ws, id.clone())?.hook == "The cup first, then how we got there"
+
+            on_chat(ws, mut s, .DetailsField(2u8, "Calm explainer. Music: house library."))
+            on_chat(ws, mut s, .SaveDetails(2u8))
+            assert cutfac.core.get_item(ws, id.clone())?.notes == "Calm explainer. Music: house library."
+
+            // The details tab renders its fields at the dump sizes (no overflow -> 388 wide).
+            on_chat(ws, mut s, .SetTab(1u8))
+            let w = ui.Scene.open<StudioMsg>(602u64, 420.0, 746.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert !(kind is .Idle)
+            let root = ui.key("chat-root")
+            let details = root.child("chat-tabs").child("chat-content").child("chat-details-scroll").child("chat-details")
+            let title_field = w.rect_of(details.child("chat-field-title").child("chat-detail-title")) ?? ui.Rect.zero()
+            let hook_box = details.child("chat-field-hook").child("chat-detail-hook-box")
+            let notes_box = details.child("chat-field-notes").child("chat-detail-notes-box")
+            let hook_field = w.rect_of(hook_box.child("chat-detail-hook")) ?? ui.Rect.zero()
+            let notes_field = w.rect_of(notes_box.child("chat-detail-notes")) ?? ui.Rect.zero()
+            let source_toggle = w.rect_of(details.child("chat-field-sources").child("chat-source-toggle")) ?? ui.Rect.zero()
+            assert title_field.x >= 15.5 && title_field.x <= 16.5 && title_field.w >= 387.5 && title_field.w <= 388.5
+            assert hook_field.x >= 15.5 && hook_field.x <= 16.5 && hook_field.w >= 387.5 && hook_field.w <= 388.5
+            assert title_field.h == 32.0 && hook_field.h == 64.0 && notes_field.h == 64.0
+            assert title_field.y >= 101.5 && title_field.y <= 102.5
+            assert hook_field.y >= 187.5 && hook_field.y <= 188.5
+            assert notes_field.y >= 305.5 && notes_field.y <= 306.5
+            assert source_toggle.h == 28.0 && source_toggle.w > 100.0
+            assert source_toggle.y >= 451.0 && source_toggle.y <= 452.5
+
+            // Unfocused multiline fields show wrapped static lines at the 18pt pitch; the field
+            // layer is transparent until focused, and hiding the static lines when focused.
+            let hook_static = w.rect_of(hook_box.child("chat-detail-hook-static").child("line-0")) ?? ui.Rect.zero()
+            let notes_static = w.rect_of(notes_box.child("chat-detail-notes-static").child("line-0")) ?? ui.Rect.zero()
+            assert hook_static.h == 18.0 && notes_static.h == 18.0
+            assert hook_static.y >= hook_field.y + 8.5 && hook_static.y <= hook_field.y + 9.5
+            on_chat(ws, mut s, .DetailsFocus(1u8))
+            assert s.chat.details_focus == 1u8
+            w.invalidate()
+            let kind_focus = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert !(kind_focus is .Idle)
+            assert w.rect_of(hook_box.child("chat-detail-hook-static").child("line-0")).is_none()
+            assert w.rect_of(notes_box.child("chat-detail-notes-static").child("line-0")).is_some()
+            on_chat(ws, mut s, .DetailsBlur(1u8))
+            assert s.chat.details_focus == 0u8
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert w.rect_of(hook_box.child("chat-detail-hook-static").child("line-0")).is_some()
+            // A newer item.yaml on disk is never overwritten by a stale draft.
+            let _ = cutfac.core.update_item(ws, id.clone(), .Some("External title"), .None, .None, .None)?
+            on_chat(ws, mut s, .DetailsField(2u8, "Local note"))
+            on_chat(ws, mut s, .SaveDetails(2u8))
+            assert !s.chat.error.is_empty()
+            let disk = cutfac.core.get_item(ws, id.clone())?
+            assert disk.title == "External title"
+            assert disk.notes == "Calm explainer. Music: house library."
+
+            // Refresh picks up the new revision; the dirty notes draft still saves without
+            // touching the newer title.
+            refresh_studio(ws, mut s, id.clone())
+            assert s.chat.tab == 1u8
+            assert s.chat.details_title == "External title"
+            assert s.chat.details_notes == "Local note" && s.chat.details_notes_dirty
+            on_chat(ws, mut s, .SaveDetails(2u8))
+            assert s.chat.error.is_empty()
+            let after = cutfac.core.get_item(ws, id.clone())?
+            assert after.title == "External title"
+            assert after.notes == "Local note"
+
+            // Sources add/remove keep their siblings and reject empty input.
+            on_chat(ws, mut s, .ToggleSource)
+            assert s.chat.details_source_open
+            on_chat(ws, mut s, .DetailsSource("https://example.com/ref"))
+            on_chat(ws, mut s, .AddSource)
+            assert s.chat.error.is_empty() && !s.chat.details_source_open
+            assert cutfac.core.read_item_raw(ws, id.clone())?.contains("https://example.com/ref")
+            on_chat(ws, mut s, .ToggleSource)
+            on_chat(ws, mut s, .DetailsSource("refs/guide.md"))
+            on_chat(ws, mut s, .AddSource)
+            let raw_two = cutfac.core.read_item_raw(ws, id.clone())?
+            assert raw_two.contains("https://example.com/ref") && raw_two.contains("refs/guide.md")
+            on_chat(ws, mut s, .RemoveSource(0u64))
+            let raw_one = cutfac.core.read_item_raw(ws, id.clone())?
+            assert !raw_one.contains("https://example.com/ref") && raw_one.contains("refs/guide.md")
+            on_chat(ws, mut s, .ToggleSource)
+            on_chat(ws, mut s, .DetailsSource("   "))
+            on_chat(ws, mut s, .AddSource)
+            assert !s.chat.error.is_empty()
+            assert cutfac.core.read_item_raw(ws, id.clone())? == raw_one
+
+            // An emptied title is refused and restored when leaving the tab.
+            on_chat(ws, mut s, .DetailsField(0u8, "   "))
+            on_chat(ws, mut s, .SaveDetails(0u8))
+            assert !s.chat.error.is_empty()
+            assert cutfac.core.get_item(ws, id.clone())?.title == "External title"
+            on_chat(ws, mut s, .SetTab(0u8))
+            assert s.chat.tab == 0u8
+            assert s.chat.details_title == "External title"
+            assert cutfac.core.get_item(ws, id.clone())?.title == "External title"
+
+            // Leaving the tab commits a valid dirty title.
+            on_chat(ws, mut s, .SetTab(1u8))
+            on_chat(ws, mut s, .DetailsField(0u8, "Switch Save"))
+            on_chat(ws, mut s, .SetTab(0u8))
+            assert s.chat.tab == 0u8
+            assert cutfac.core.get_item(ws, id.clone())?.title == "Switch Save"
+
+            // Two source chips make the details content overflow (489.5 > 468), so the
+            // scroller reserves the 11pt gutter and the fields narrow to 377pt.
+            on_chat(ws, mut s, .ToggleSource)
+            on_chat(ws, mut s, .DetailsSource("refs/second.md"))
+            on_chat(ws, mut s, .AddSource)
+            assert s.chat.error.is_empty()
+            on_chat(ws, mut s, .SetTab(1u8))
+            w.invalidate()
+            let kind_gutter = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert !(kind_gutter is .Idle)
+            let root2 = ui.key("chat-root")
+            let details2 = root2.child("chat-tabs").child("chat-content").child("chat-details-scroll").child("chat-details")
+            let title_field2 = w.rect_of(details2.child("chat-field-title").child("chat-detail-title")) ?? ui.Rect.zero()
+            assert title_field2.w >= 376.5 && title_field2.w <= 377.5
+
+        }
+    }
+}
+
+test "chat effort picker reaches queued runs and the plus menu keeps note and take controls" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            on_chat(ws, mut s, .SetEffort(2u8))
+            assert s.chat.effort == "medium"
+            on_chat(ws, mut s, .ToggleMore)
+            assert s.chat.more_open
+            on_chat(ws, mut s, .SetVariants(2u64))
+            assert s.chat.variants_wanted == 2u64 && !s.chat.more_open
+            on_chat(ws, mut s, .SetVariants(1u64))
+            on_chat(ws, mut s, .Draft("Run with medium effort"))
+            on_chat(ws, mut s, .Send)
+            let .Some(job) = cutfac.core.claim_authorized_run(ws, s.chat.authorized_runs)? else {
+                assert false
+                return
+            }
+            assert job.input.effort == "medium" && job.run.feedback == cutfac.core.get_item(ws, id)?.feedback[0].id
+
+            on_chat(ws, mut s, .SetEffort(3u8))
+            assert s.chat.effort == "high"
+            on_chat(ws, mut s, .SetEffort(0u8))
+            assert s.chat.effort.is_empty()
+            s.chat.agent_update = "Agent update"
+            on_chat(ws, mut s, .DismissAgentUpdate)
+            assert s.chat.agent_update_dismissed
+        }
+    }
+}
+
+priv fn chat_test_draw_conflict_scene(s: StudioState, mut v: ui.View<StudioMsg>) {
+    draw_chat(s, mut v, 420.0, 746.0)
+}
+
+test "chat draft conflict shows the reload-draft row and ReloadDraft clears it" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            on_chat(ws, mut s, .Draft("first draft"))
+            assert cutfac.core.load_chat_draft(ws, id.clone())? == "first draft"
+            // Another window writes a newer draft, then local typing conflicts.
+            let _ = cutfac.core.save_chat_draft(ws, id.clone(), "from another window")?
+            on_chat(ws, mut s, .Draft("local unsaved text"))
+            assert s.chat.draft_conflict
+            let w = ui.Scene.open<StudioMsg>(650u64, 420.0, 746.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_conflict_scene)
+            assert !(kind is .Idle)
+            let root = ui.key("chat-root")
+            let row = w.rect_of(root.child("chat-draft-conflict-row")) ?? ui.Rect.zero()
+            let ctext = w.rect_of(root.child("chat-draft-conflict-row").child("chat-draft-conflict-text")) ?? ui.Rect.zero()
+            let reload = w.rect_of(root.child("chat-draft-conflict-row").child("chat-reload-draft")) ?? ui.Rect.zero()
+            assert row.h > 0.0 && row.w >= 419.5 && row.w <= 420.5
+            assert ctext.x >= 11.5 && ctext.x <= 12.5
+            assert reload.h == 24.0 && reload.w > 60.0
+            // The composer stays visible below the notice.
+            let input = w.rect_of(root.child("chat-composer").child("chat-input")) ?? ui.Rect.zero()
+            assert input.w >= 395.5 && input.w <= 396.5 && input.h == 82.0
+            assert reload.bottom() <= input.y
+
+            on_chat(ws, mut s, .ReloadDraft)
+            assert !s.chat.draft_conflict
+            assert s.chat.draft == "from another window"
+            assert cutfac.core.load_chat_draft(ws, id)? == "from another window"
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_conflict_scene)
+            assert w.rect_of(root.child("chat-draft-conflict-row")).is_none()
+        }
+    }
+}
+
+priv fn chat_test_replace_yaml_line(raw: str, prefix: str, replacement: str) -> str {
+    let out = ""
+    let saw = false
+    let lines = raw.split("\n")
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with(prefix) {
+            out = "$out$replacement"
+            saw = true
+        } else {
+            out = "$out$line"
+        }
+        if i + 1u64 < lines.len() { out = "$out\n" }
+        i += 1u64
+    }
+    assert saw
+    out
+}
+
+test "chat sources read flow-style YAML and write through checked item update" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let raw = cutfac.core.read_item_raw(ws, id.clone())?
+            let flow = "sources: [{path: 'refs/it''s.md'}, {url: \"https://x.example/p?q=1&r=2\"}, {path: \"refs/back\\\\slash.md\", note: keep}]"
+            let seeded = chat_test_replace_yaml_line(raw, "sources:", flow)
+            let seeded2 = chat_test_replace_yaml_line(seeded, "updated:", "updated: \"2000-01-01T00:00:00.000Z\"")
+            ws.write_text("items/$id/item.yaml", seeded2)?
+            let s = build_initial_state(ws)
+            let .Some(doc) = s.selected_doc.clone() else { assert false; return }
+            assert doc.updated == "2000-01-01T00:00:00.000Z"
+            let read = chat_sources_read(doc)
+            assert read.len() == 3u64
+            assert read[0].0 == "path" && read[0].1 == "refs/it's.md"
+            assert read[1].0 == "url" && read[1].1 == "https://x.example/p?q=1&r=2"
+            assert read[2].0 == "path" && read[2].1 == "refs/back\\slash.md"
+
+            // Adding a source goes through patch_item_checked: entries/escapes survive,
+            // `updated` is stamped, and a details history entry is recorded for field edits.
+            s.active_tab = .Editor
+            on_chat(ws, mut s, .SetTab(1u8))
+            on_chat(ws, mut s, .ToggleSource)
+            on_chat(ws, mut s, .DetailsSource("refs/added.md"))
+            on_chat(ws, mut s, .AddSource)
+            assert s.chat.error.is_empty()
+            let .Some(added_doc) = s.selected_doc.clone() else { assert false; return }
+            assert !added_doc.updated.is_empty() && added_doc.updated != "2000-01-01T00:00:00.000Z"
+            let after_add = chat_sources_read(added_doc.clone())
+            assert after_add.len() == 4u64
+            assert after_add[0].1 == "refs/it's.md"
+            assert after_add[1].1 == "https://x.example/p?q=1&r=2"
+            assert after_add[2].1 == "refs/back\\slash.md"
+            assert after_add[3].1 == "refs/added.md"
+
+            // A duplicate is deduped by core's with_item_sources instead of duplicating.
+            on_chat(ws, mut s, .ToggleSource)
+            on_chat(ws, mut s, .DetailsSource("refs/added.md"))
+            on_chat(ws, mut s, .AddSource)
+            assert s.chat.error.is_empty()
+            let .Some(dup_doc) = s.selected_doc.clone() else { assert false; return }
+            assert chat_sources_read(dup_doc).len() == 4u64
+
+            // Removing the URL keeps the other entries.
+            on_chat(ws, mut s, .RemoveSource(1u64))
+            assert s.chat.error.is_empty()
+            let .Some(removed_doc) = s.selected_doc.clone() else { assert false; return }
+            let after_remove = chat_sources_read(removed_doc.clone())
+            assert after_remove.len() == 3u64
+            assert after_remove[0].1 == "refs/it's.md"
+            assert after_remove[1].1 == "refs/back\\slash.md"
+            assert after_remove[2].1 == "refs/added.md"
+            assert !cutfac.core.item_json(removed_doc).contains("https://x.example/p?q=1&r=2")
+
+            // Values with quotes and backslashes are JSON-encoded safely.
+            on_chat(ws, mut s, .ToggleSource)
+            on_chat(ws, mut s, .DetailsSource("refs/a\"b.md"))
+            on_chat(ws, mut s, .AddSource)
+            assert s.chat.error.is_empty()
+            on_chat(ws, mut s, .ToggleSource)
+            on_chat(ws, mut s, .DetailsSource("C:\\new"))
+            on_chat(ws, mut s, .AddSource)
+            assert s.chat.error.is_empty()
+            let .Some(esc_doc) = s.selected_doc.clone() else { assert false; return }
+            let esc_sources = chat_sources_read(esc_doc)
+            let saw_quote = false
+            let saw_backslash = false
+            for src in esc_sources {
+                if src.1 == "refs/a\"b.md" { saw_quote = true }
+                if src.1 == "C:\\new" { saw_backslash = true }
+            }
+            assert saw_quote && saw_backslash
+
+            // Details field edits through the same path leave a details history entry.
+            on_chat(ws, mut s, .DetailsField(1u8, "History hook"))
+            on_chat(ws, mut s, .SaveDetails(1u8))
+            assert s.chat.error.is_empty()
+            let hist = cutfac.core.load_history_checked(ws, id.clone())?
+            assert hist.entries.len() >= 1u64
+            let last = hist.entries[hist.entries.len() - 1u64].clone()
+            assert last.kind == "details" && last.after.hook is .Some("History hook")
+        }
+    }
+}
+
+test "chat details drafts commit on blur, explicit commit and stale revisions refuse" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let (second_id, _) = cutfac.core.create_item(ws, "Second Clip", "short", "Second hook", "")?
+            let s = build_initial_state(ws)
+            assert s.selected_id() == id
+            s.active_tab = .Editor
+            on_chat(ws, mut s, .SetTab(1u8))
+
+            // Blur commits dirty Details fields.
+            on_chat(ws, mut s, .DetailsField(1u8, "Blur hook"))
+            assert s.chat.details_hook_dirty
+            on_chat(ws, mut s, .DetailsFocus(1u8))
+            on_chat(ws, mut s, .DetailsBlur(1u8))
+            assert s.chat.error.is_empty() && !s.chat.details_hook_dirty
+            assert cutfac.core.get_item(ws, id.clone())?.hook == "Blur hook"
+            on_chat(ws, mut s, .DetailsField(0u8, "Blur title"))
+            on_chat(ws, mut s, .DetailsBlur(0u8))
+            assert s.chat.error.is_empty() && !s.chat.details_title_dirty
+            assert cutfac.core.get_item(ws, id.clone())?.title == "Blur title"
+
+            // The exported commit saves every dirty draft (builder A calls it before a switch).
+            on_chat(ws, mut s, .DetailsField(1u8, "Commit hook"))
+            on_chat(ws, mut s, .DetailsField(2u8, "Commit notes"))
+            assert s.chat.details_hook_dirty && s.chat.details_notes_dirty
+            chat_details_commit(ws, mut s)
+            assert s.chat.error.is_empty()
+            assert !s.chat.details_hook_dirty && !s.chat.details_notes_dirty
+            let committed = cutfac.core.get_item(ws, id.clone())?
+            assert committed.hook == "Commit hook"
+            assert committed.notes == "Commit notes"
+
+            // load_chat alone does not silently write on an item switch.
+            on_chat(ws, mut s, .DetailsField(2u8, "Unsaved switch note"))
+            refresh_studio(ws, mut s, second_id.clone())
+            assert s.selected_id() == second_id
+            assert s.chat.tab == 0u8
+            let untouched = cutfac.core.get_item(ws, id.clone())?
+            assert untouched.notes == "Commit notes"
+
+            // An agent editing another field does not block my field: the unchanged-baseline
+            // field still commits on top of the newer item.yaml.
+            refresh_studio(ws, mut s, id.clone())
+            assert s.selected_id() == id
+            on_chat(ws, mut s, .SetTab(1u8))
+            on_chat(ws, mut s, .DetailsField(2u8, "Stale commit note"))
+            let _ = cutfac.core.update_item(ws, id.clone(), .None, .None, .Some("External hook"), .None)?
+            chat_details_commit(ws, mut s)
+            assert s.chat.error.is_empty()
+            assert !chat_details_dirty(s)
+            let kept = cutfac.core.get_item(ws, id.clone())?
+            assert kept.hook == "External hook"
+            assert kept.notes == "Stale commit note"
+
+            // If the agent changed the same field, the draft is kept and a conflict banner shows;
+            // another dirty field whose disk value is unchanged still commits.
+            refresh_studio(ws, mut s, id.clone())
+            on_chat(ws, mut s, .SetTab(1u8))
+            on_chat(ws, mut s, .DetailsField(1u8, "My hook"))
+            on_chat(ws, mut s, .DetailsField(2u8, "Conflicting note"))
+            let _ = cutfac.core.update_item(ws, id.clone(), .None, .None, .None, .Some("Agent newer note"))?
+            chat_details_commit(ws, mut s)
+            assert !s.chat.error.is_empty()
+            assert s.chat.error.contains("changed on disk")
+            assert s.status_banner.contains("changed on disk")
+            assert chat_details_dirty(s)
+            let merged = cutfac.core.get_item(ws, id.clone())?
+            assert merged.hook == "My hook"
+            assert merged.notes == "Agent newer note"
+            assert s.chat.details_notes == "Conflicting note" && s.chat.details_notes_dirty
+            assert !s.chat.details_hook_dirty
+
+            // A stale blur save also keeps the draft and reports the conflict banner.
+            refresh_studio(ws, mut s, id.clone())
+            on_chat(ws, mut s, .SetTab(1u8))
+            on_chat(ws, mut s, .DetailsField(2u8, "Blur stale note"))
+            let _ = cutfac.core.update_item(ws, id.clone(), .None, .None, .None, .Some("External notes"))?
+            on_chat(ws, mut s, .DetailsBlur(0u8))
+            assert !s.chat.error.is_empty()
+            assert s.chat.error.contains("changed on disk")
+            let disk = cutfac.core.get_item(ws, id.clone())?
+            assert disk.notes == "External notes"
+            assert s.chat.details_notes == "Blur stale note" && s.chat.details_notes_dirty
+            assert chat_details_dirty(s)
+        }
+    }
+}
+
+test "chat composer focus flag toggles with ComposerFocus" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let (second_id, _) = cutfac.core.create_item(ws, "Second Clip", "short", "Second hook", "")?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.platform.profile.dir = "/chat-test-profile"
+            assert !s.chat.composer_focus
+            on_chat(ws, mut s, .ComposerFocus(true))
+            assert s.chat.composer_focus
+            let w = ui.Scene.open<StudioMsg>(660u64, 420.0, 746.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert !(kind is .Idle)
+            let root = ui.key("chat-root")
+            let field = w.rect_of(root.child("chat-composer").child("chat-input")
+                .child("chat-draft-$id-${s.chat.target_created}")) ?? ui.Rect.zero()
+            assert field.h == 34.0 && field.w >= 393.5 && field.w <= 394.5
+            on_chat(ws, mut s, .ComposerFocus(false))
+            assert !s.chat.composer_focus
+            assert !chat_typing(s)
+
+            // Every chat text field reports typing: details title/hook/notes focus values,
+            // source input, agent answer and the composer.
+            on_chat(ws, mut s, .SetTab(1u8))
+            on_chat(ws, mut s, .DetailsFocus(3u8))
+            assert chat_typing(s)
+            on_chat(ws, mut s, .DetailsBlur(0u8))
+            assert !chat_typing(s)
+            on_chat(ws, mut s, .DetailsFocus(1u8))
+            assert chat_typing(s)
+            on_chat(ws, mut s, .DetailsFocus(2u8))
+            assert chat_typing(s)
+            on_chat(ws, mut s, .SourceFocus(true))
+            assert chat_typing(s)
+            // Leaving Details resets its focus flags.
+            on_chat(ws, mut s, .SetTab(0u8))
+            assert !s.chat.source_focus && s.chat.details_focus == 0u8 && !chat_typing(s)
+            on_chat(ws, mut s, .AnswerFocus(true))
+            assert chat_typing(s)
+            // Switching to Details hides the chat answer field; the flag resets.
+            on_chat(ws, mut s, .SetTab(1u8))
+            assert !s.chat.answer_focus && !chat_typing(s)
+            on_chat(ws, mut s, .ComposerFocus(true))
+            assert chat_typing(s)
+
+            // Switching items resets every focus flag.
+            refresh_studio(ws, mut s, second_id.clone())
+            assert !chat_typing(s) && !s.chat.composer_focus && !s.chat.source_focus && !s.chat.answer_focus
+        }
+    }
+}
+
+test "chat details conflict recovery keeps mine or uses disk and surfaces the Details tab" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            on_chat(ws, mut s, .SetTab(1u8))
+            assert !chat_details_conflict(s)
+
+            // Conflict: the agent changed the hook while my hook draft was dirty.
+            on_chat(ws, mut s, .DetailsField(1u8, "My hook"))
+            let _ = cutfac.core.update_item(ws, id.clone(), .None, .None, .Some("Agent hook"), .None)?
+            chat_details_commit(ws, mut s)
+            assert chat_details_conflict(s)
+            assert chat_details_dirty(s)
+            assert s.chat.error.contains("changed on disk")
+            assert cutfac.core.get_item(ws, id.clone())?.hook == "Agent hook"
+            assert s.chat.details_hook == "My hook"
+
+            // The shell can bring the user to the Details tab where the recovery row lives.
+            s.chat.tab = 0u8
+            chat_show_details(mut s)
+            assert s.chat.tab == 1u8
+            let w = ui.Scene.open<StudioMsg>(670u64, 420.0, 746.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert !(kind is .Idle)
+            let root = ui.key("chat-root")
+            let details = root.child("chat-tabs").child("chat-content").child("chat-details-scroll").child("chat-details")
+            let msg_row = w.rect_of(details.child("chat-details-conflict").child("chat-details-conflict-message")) ?? ui.Rect.zero()
+            let keep_btn = w.rect_of(details.child("chat-details-conflict").child("chat-details-conflict-actions")
+                .child("chat-details-keep-mine")) ?? ui.Rect.zero()
+            let disk_btn = w.rect_of(details.child("chat-details-conflict").child("chat-details-conflict-actions")
+                .child("chat-details-use-disk")) ?? ui.Rect.zero()
+            assert msg_row.h > 0.0 && msg_row.w >= 376.0
+            assert keep_btn.h == 24.0 && keep_btn.w > 50.0
+            assert disk_btn.h == 24.0 && disk_btn.w > 80.0 && disk_btn.x > keep_btn.x
+
+            // Keep mine writes the dirty drafts over the current disk revision.
+            on_chat(ws, mut s, .DetailsKeepMine)
+            assert !chat_details_conflict(s)
+            assert !chat_details_dirty(s)
+            assert s.chat.error.is_empty()
+            assert cutfac.core.get_item(ws, id.clone())?.hook == "My hook"
+            assert s.chat.details_hook == "My hook"
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert w.rect_of(details.child("chat-details-conflict")).is_none()
+
+            // Conflict again on notes; Use disk version drops the draft and reloads fields.
+            on_chat(ws, mut s, .DetailsField(2u8, "My note"))
+            let _ = cutfac.core.update_item(ws, id.clone(), .None, .None, .None, .Some("Agent note"))?
+            chat_details_commit(ws, mut s)
+            assert chat_details_conflict(s) && chat_details_dirty(s)
+            assert s.chat.details_notes == "My note"
+            on_chat(ws, mut s, .DetailsUseDisk)
+            assert !chat_details_conflict(s)
+            assert !chat_details_dirty(s)
+            assert s.chat.details_notes == "Agent note"
+            assert s.chat.details_hook == "My hook"
+            let disk = cutfac.core.get_item(ws, id.clone())?
+            assert disk.notes == "Agent note"
+            assert disk.hook == "My hook"
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
+            assert w.rect_of(details.child("chat-details-conflict")).is_none()
+        }
+    }
+}
